@@ -37,7 +37,15 @@ import socket
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Generator
+import weakref
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Generator,
+    Mapping,
+)
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from typing import (
@@ -52,6 +60,7 @@ from typing import (
 from urllib.parse import parse_qsl, urlsplit
 
 import aiohttp
+import msgpack
 from aiohttp import web
 
 from ..trace import emit_scheduler_trace
@@ -84,7 +93,122 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-TransportMode = Literal["auto", "connection", "ws-stream", "http-frame", "http-json"]
+TransportMode = Literal[
+    "auto", "connection", "ws-stream", "http-frame", "http-msgpack", "http-json"
+]
+
+
+def _is_msgpack_content_type(content_type: str) -> bool:
+    """Return whether ``content_type`` denotes a standard MessagePack media type."""
+    ct = content_type.split(";", 1)[0].strip().lower()
+    return ct in ("application/msgpack", "application/x-msgpack") or ct.endswith(
+        "+msgpack"
+    )
+
+
+def _set_header_ci(
+    headers: dict[str, str],
+    name: str,
+    value: str,
+    *,
+    overwrite: bool = False,
+    fallback: Mapping[str, str] | None = None,
+) -> None:
+    """Set HTTP header ``name`` case-insensitively without duplicate keys."""
+    lower = name.lower()
+    existing = [k for k in headers if k.lower() == lower]
+    if not overwrite and (
+        existing or (fallback is not None and any(k.lower() == lower for k in fallback))
+    ):
+        return
+    for key in existing:
+        del headers[key]
+    headers[name] = value
+
+
+def _extract_error_text(raw: bytes, content_type: str, fallback: str = "") -> str:
+    """Decode an HTTP error body without failing on binary MessagePack payloads."""
+    if not raw:
+        return fallback
+    ct = content_type.split(";", 1)[0].strip().lower()
+    if _is_msgpack_content_type(ct):
+        try:
+            parsed = msgpack.unpackb(raw, raw=False, strict_map_key=False)
+            if isinstance(parsed, dict) and "error" in parsed:
+                return str(parsed["error"])
+            return str(parsed)
+        except Exception:
+            return raw.decode("utf-8", errors="replace")
+    text = raw.decode("utf-8", errors="replace")
+    if ct == "application/json" or ct.endswith("+json"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict) and "error" in parsed:
+                return str(parsed["error"])
+        except (json.JSONDecodeError, TypeError):
+            pass
+    return text
+
+
+def _remaining_or_timeout(deadline: float | None, timeout_msg: str) -> float | None:
+    """Return positive remaining seconds before ``deadline`` or raise ``TimeoutError``."""
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError(timeout_msg)
+    return remaining
+
+
+async def _await_with_deadline(
+    awaitable: Awaitable[_T],
+    deadline: float | None,
+    timeout_msg: str,
+) -> _T:
+    """Await ``awaitable`` within ``deadline`` or raise ``TimeoutError``."""
+    try:
+        remaining = _remaining_or_timeout(deadline, timeout_msg)
+    except BaseException:
+        if inspect.iscoroutine(awaitable):
+            awaitable.close()
+        raise
+    if remaining is None:
+        return await awaitable
+    try:
+        return await asyncio.wait_for(awaitable, timeout=remaining)
+    except (TimeoutError, asyncio.TimeoutError) as exc:
+        raise TimeoutError(timeout_msg) from exc
+
+
+@contextlib.asynccontextmanager
+async def _acquire_lock(
+    lock: asyncio.Lock,
+    deadline: float | None,
+    timeout_msg: str,
+) -> AsyncIterator[None]:
+    """Acquire an ``asyncio.Lock`` within ``deadline`` without leaking ownership."""
+    if deadline is None:
+        await lock.acquire()
+    else:
+        remaining = _remaining_or_timeout(deadline, timeout_msg)
+        acquire_task = asyncio.ensure_future(lock.acquire())
+        try:
+            await asyncio.wait_for(asyncio.shield(acquire_task), timeout=remaining)
+        except BaseException as exc:
+            if not acquire_task.done():
+                acquire_task.cancel()
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                if await acquire_task:
+                    lock.release()
+            if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+                raise TimeoutError(timeout_msg) from exc
+            raise
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 _AdaptedRouteHandler = Callable[[Any, dict[str, str]], Awaitable[Any]]
 _T = TypeVar("_T")
 _HandlerT = TypeVar("_HandlerT", bound=Callable[..., Any])
@@ -109,6 +233,46 @@ class RPCError(RuntimeError):
         super().__init__(message)
         self.status = int(status)
         self.message = str(message)
+
+    def __reduce__(self) -> tuple[type[RPCError], tuple[int, str]]:
+        """Preserve ``status`` and ``message`` when pickled across Ray workers."""
+        return (type(self), (self.status, self.message))
+
+
+class HTTPResponse(NamedTuple):
+    """Raw HTTP response returned by :meth:`HTTPClient.request`."""
+
+    status: int
+    headers: Mapping[str, str]
+    body: bytes
+
+    def text(self, encoding: str = "utf-8", errors: str = "replace") -> str:
+        """Decode ``body`` as text."""
+        return self.body.decode(encoding, errors=errors)
+
+    def json(self) -> Any:
+        """Decode ``body`` as JSON."""
+        return json.loads(self.body)
+
+    def msgpack(self, *, object_hook: Callable[[Any], Any] | None = None) -> Any:
+        """Decode ``body`` as MessagePack."""
+        return msgpack.unpackb(
+            self.body,
+            object_hook=object_hook,
+            raw=False,
+            strict_map_key=False,
+        )
+
+    def raise_for_status(self, url: str = "") -> None:
+        """Raise :class:`TransportError` when ``status`` is 400 or above."""
+        if self.status >= 400:
+            target = f" for {url}" if url else ""
+            body_text = self.text()
+            raise TransportError(
+                f"HTTP {self.status}{target}: {body_text[:500]}",
+                status=self.status,
+                body=body_text,
+            )
 
 
 class WebSocketStream:
@@ -205,6 +369,7 @@ class HTTPServer:
     TUPLE_TAG: ClassVar[str] = "__rlinf_tuple__"
     JSON_TAGGED_HEADER: ClassVar[str] = "X-RLinf-JSON-Tagged"
     RPC_ERROR_HEADER: ClassVar[str] = "X-RLinf-RPC-Error"
+    MSGPACK_CONTENT_TYPE: ClassVar[str] = "application/msgpack"
 
     # 2 GiB - 1: fits aiohttp's Cython WebSocketReader 32-bit unsigned int limit.
     _DEFAULT_CLIENT_MAX_SIZE: ClassVar[int] = 2 * 1024 * 1024 * 1024 - 1
@@ -503,7 +668,7 @@ class HTTPServer:
             compression=compression,
             max_decompressed_bytes=self._DEFAULT_CLIENT_MAX_SIZE,
         )
-        self._send_ring = StagingRingBuffer(self._DEFAULT_STAGING_RING_BYTES)
+        self._send_ring: StagingRingBuffer | None = None
         self._coalesce_threshold_bytes = self._DEFAULT_COALESCE_THRESHOLD_BYTES
         self._direct_threshold_bytes = self._DEFAULT_DIRECT_THRESHOLD_BYTES
         self._explicit_device: torch.device | None = None
@@ -749,9 +914,9 @@ class HTTPServer:
     def transport_capabilities(self) -> dict[str, Any]:
         """Return server transport capability metadata for discovery and diagnostics."""
         protocols = (
-            ["connection", "ws-stream", "http-frame", "http-json"]
+            ["connection", "ws-stream", "http-frame", "http-msgpack", "http-json"]
             if self._has_torch()
-            else ["ws-stream", "http-frame", "http-json"]
+            else ["ws-stream", "http-frame", "http-msgpack", "http-json"]
         )
         return {
             "version": 2,
@@ -801,17 +966,20 @@ class HTTPServer:
                 else b""
             )
             if result.status >= 400:
-                text = raw.decode("utf-8", errors="replace") if raw else result.reason
-                err_msg = text
-                if raw and (result.content_type or "").lower() == "application/json":
-                    try:
-                        parsed = json.loads(text)
-                        if isinstance(parsed, dict) and "error" in parsed:
-                            err_msg = str(parsed["error"])
-                    except (json.JSONDecodeError, TypeError):
-                        pass
+                err_msg = _extract_error_text(
+                    raw, result.content_type or "", result.reason or ""
+                )
                 return {"__err__": err_msg, "__status__": int(result.status)}
-            if raw and (result.content_type or "").lower() == "application/json":
+            ct = (result.content_type or "").lower()
+            if _is_msgpack_content_type(ct):
+                return {
+                    "__ok__": (
+                        None
+                        if not raw
+                        else msgpack.unpackb(raw, raw=False, strict_map_key=False)
+                    )
+                }
+            if raw and (ct == "application/json" or ct.endswith("+json")):
                 return {"__ok__": json.loads(raw.decode("utf-8"))}
             return {"__ok__": raw}
         return {"__ok__": result}
@@ -1426,6 +1594,11 @@ class HTTPServer:
                     self._emit_conn_close(conn_id)
                 self._connection_tasks.pop(conn_id, None)
 
+    def _get_send_ring(self) -> StagingRingBuffer:
+        if self._send_ring is None:
+            self._send_ring = StagingRingBuffer(self._DEFAULT_STAGING_RING_BYTES)
+        return self._send_ring
+
     def _register_route(
         self,
         method: str,
@@ -1447,8 +1620,15 @@ class HTTPServer:
             accept = (request.headers.get("Accept") or "").lower()
             is_frame_req = content_type == BinaryFrameCodec.CONTENT_TYPE
             wants_frame = is_frame_req or (BinaryFrameCodec.CONTENT_TYPE in accept)
+            is_msgpack_req = _is_msgpack_content_type(content_type)
+            wants_msgpack = not wants_frame and (
+                is_msgpack_req
+                or any(_is_msgpack_content_type(part) for part in accept.split(","))
+            )
             tagged_json = (
-                not wants_frame and request.headers.get(self.JSON_TAGGED_HEADER) == "1"
+                not wants_frame
+                and not wants_msgpack
+                and request.headers.get(self.JSON_TAGGED_HEADER) == "1"
             )
             payload: Any = None
             try:
@@ -1456,13 +1636,27 @@ class HTTPServer:
                     if is_frame_req:
                         raw = await request.read()
                         payload = self._codec.decode(raw)
+                    elif is_msgpack_req:
+                        raw = await request.read()
+                        if raw:
+                            payload = msgpack.unpackb(
+                                raw, raw=False, strict_map_key=False
+                            )
                     elif request.can_read_body:
                         raw = await request.read()
                         if raw:
                             payload = self._from_json_compatible(
                                 json.loads(raw.decode("utf-8"))
                             )
-            except (ValueError, KeyError, TypeError, ImportError) as exc:
+            except (
+                ValueError,
+                KeyError,
+                TypeError,
+                ImportError,
+                msgpack.ExtraData,
+                msgpack.FormatError,
+                msgpack.StackError,
+            ) as exc:
                 return web.json_response(
                     {"error": str(exc)},
                     status=400,
@@ -1494,6 +1688,19 @@ class HTTPServer:
                     result.headers[self.RPC_ERROR_HEADER] = "1"
                 return result
 
+            if wants_msgpack:
+                try:
+                    return web.Response(
+                        body=msgpack.packb(result, use_bin_type=True),
+                        content_type=self.MSGPACK_CONTENT_TYPE,
+                    )
+                except Exception as exc:
+                    return web.json_response(
+                        {"error": f"Failed to encode msgpack reply: {exc}"},
+                        status=500,
+                        headers={self.RPC_ERROR_HEADER: "1"},
+                    )
+
             if not wants_frame:
                 try:
                     return web.json_response(
@@ -1511,7 +1718,7 @@ class HTTPServer:
             try:
                 with self._codec.encode_frame(
                     result,
-                    ring=self._send_ring,
+                    ring=self._get_send_ring(),
                     coalesce_threshold=self._coalesce_threshold_bytes,
                 ) as frame:
                     if frame.is_contiguous:
@@ -2055,6 +2262,9 @@ class SyncHTTPClient:
         compression: CompressionCodec = "none",
         device: torch.device | str | None = None,
         timeout_s: float | None = None,
+        connect_timeout_s: float | None = None,
+        keepalive_timeout_s: float | None = None,
+        max_connections: int | None = None,
         headers: dict[str, str] | None = None,
     ) -> None:
         """Create a synchronous HTTP client for ``url``.
@@ -2062,12 +2272,16 @@ class SyncHTTPClient:
         Args:
             url: Target server base URL.
             transport: Transport mode (``"auto"``, ``"connection"``,
-                ``"ws-stream"``, ``"http-frame"``, or ``"http-json"``).
+                ``"ws-stream"``, ``"http-frame"``, ``"http-msgpack"``, or
+                ``"http-json"``).
             compression: Optional payload compression (``"none"``, ``"lz4"``,
                 or ``"zstd"``).
             device: Optional PyTorch device for 2-rank accelerator transfers.
             timeout_s: Optional default request timeout in seconds (``None``
                 disables per-request timeouts while keeping handshakes bounded).
+            connect_timeout_s: Optional TCP connect timeout in seconds.
+            keepalive_timeout_s: Optional idle keep-alive timeout in seconds.
+            max_connections: Optional connection pool size limit.
             headers: Optional default HTTP headers.
         """
         self._client = HTTPClient(
@@ -2076,6 +2290,9 @@ class SyncHTTPClient:
             compression=compression,
             device=device,
             timeout_s=timeout_s,
+            connect_timeout_s=connect_timeout_s,
+            keepalive_timeout_s=keepalive_timeout_s,
+            max_connections=max_connections,
             headers=headers,
         )
 
@@ -2100,16 +2317,46 @@ class SyncHTTPClient:
         """Return the underlying 2-rank :class:`Connection`, if active."""
         return self._client.connection
 
+    @property
+    def closed(self) -> bool:
+        """Return whether the underlying client has been closed."""
+        return self._client.closed
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        data: bytes | bytearray | memoryview | None = None,
+        json: Any = None,
+        params: Mapping[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout_s: float | None = None,
+    ) -> HTTPResponse:
+        """Send a synchronous raw HTTP request without RLinf transport probing."""
+        return self._client._run_sync(
+            self._client.request(
+                method,
+                path,
+                data=data,
+                json=json,
+                params=params,
+                headers=headers,
+                timeout_s=timeout_s,
+            )
+        )
+
     def get(
         self,
         path: str,
         *,
         params: dict[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
         timeout_s: float | None = None,
     ) -> Any:
-        """Send a synchronous ``GET`` request and return the decoded response."""
+        """Send a synchronous ``GET`` request (per-request ``headers`` apply only to HTTP modes)."""
         return self._client._run_sync(
-            self._client.get(path, params=params, timeout_s=timeout_s)
+            self._client.get(path, params=params, headers=headers, timeout_s=timeout_s)
         )
 
     def post(
@@ -2118,11 +2365,14 @@ class SyncHTTPClient:
         data: Any = None,
         *,
         params: dict[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
         timeout_s: float | None = None,
     ) -> Any:
-        """Send a synchronous ``POST`` request and return the decoded response."""
+        """Send a synchronous ``POST`` request (per-request ``headers`` apply only to HTTP modes)."""
         return self._client._run_sync(
-            self._client.post(path, data, params=params, timeout_s=timeout_s)
+            self._client.post(
+                path, data, params=params, headers=headers, timeout_s=timeout_s
+            )
         )
 
     def delete(
@@ -2130,16 +2380,19 @@ class SyncHTTPClient:
         path: str,
         *,
         params: dict[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
         timeout_s: float | None = None,
     ) -> Any:
-        """Send a synchronous ``DELETE`` request and return the decoded response."""
+        """Send a synchronous ``DELETE`` request (per-request ``headers`` apply only to HTTP modes)."""
         return self._client._run_sync(
-            self._client.delete(path, params=params, timeout_s=timeout_s)
+            self._client.delete(
+                path, params=params, headers=headers, timeout_s=timeout_s
+            )
         )
 
     def close(self) -> None:
         """Synchronously close the underlying client and its background loop."""
-        self._client._close_sync()
+        self._client.close_sync()
 
     def __enter__(self) -> SyncHTTPClient:
         """Return self on sync context entry."""
@@ -2154,6 +2407,90 @@ class SyncHTTPClient:
         """Close the client on sync context exit."""
         del exc_type, exc, tb
         self.close()
+
+
+class _ClientHandles:
+    """Mutable transport handles owned by an HTTPClient without back-references."""
+
+    __slots__ = (
+        "client_id",
+        "trace_lock",
+        "close_trace_emitted",
+        "session",
+        "conn",
+        "ws_stream",
+        "conn_detach_reader",
+    )
+
+    def __init__(self, client_id: str) -> None:
+        self.client_id = client_id
+        self.trace_lock = threading.Lock()
+        self.close_trace_emitted = False
+        self.session: aiohttp.ClientSession | None = None
+        self.conn: Connection | None = None
+        self.ws_stream: WebSocketStream | None = None
+        self.conn_detach_reader: Callable[[], None] | None = None
+
+    def detach_reader(self) -> None:
+        """Detach any installed event-loop reader callback idempotently."""
+        detach = self.conn_detach_reader
+        self.conn_detach_reader = None
+        if detach is not None:
+            with contextlib.suppress(Exception):
+                detach()
+
+    def emit_close_trace(self) -> None:
+        """Emit the client close trace event at most once."""
+        with self.trace_lock:
+            if not self.close_trace_emitted:
+                emit_scheduler_trace("http_client_close", client_id=self.client_id)
+                self.close_trace_emitted = True
+
+    def close_sync(self) -> None:
+        """Synchronously close any remaining handles and emit close trace."""
+        self.detach_reader()
+        conn = self.conn
+        self.conn = None
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close(peer_dead=True)
+        self.ws_stream = None
+        session = self.session
+        self.session = None
+        if session is not None:
+            HTTPClient._close_session_sync(session)
+        self.emit_close_trace()
+
+    def close_on_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Tear down remaining handles on a stopped loop before closing it."""
+        self.detach_reader()
+        if self.conn is not None:
+            with contextlib.suppress(Exception):
+                self.conn.abort_local("HTTPClient loop stopping")
+        pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            with contextlib.suppress(Exception):
+                loop.run_until_complete(
+                    asyncio.wait_for(
+                        asyncio.gather(*pending, return_exceptions=True),
+                        timeout=1.5,
+                    )
+                )
+        ws = self.ws_stream
+        self.ws_stream = None
+        if ws is not None:
+            with contextlib.suppress(Exception):
+                loop.run_until_complete(asyncio.wait_for(ws.close(), timeout=1.0))
+        if self.session is not None and not self.session.closed:
+            with contextlib.suppress(Exception):
+                loop.run_until_complete(
+                    asyncio.wait_for(self.session.close(), timeout=1.5)
+                )
+        with contextlib.suppress(Exception):
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        self.close_sync()
 
 
 class HTTPClient:
@@ -2171,6 +2508,9 @@ class HTTPClient:
         compression: CompressionCodec = "none",
         device: torch.device | str | None = None,
         timeout_s: float | None = None,
+        connect_timeout_s: float | None = None,
+        keepalive_timeout_s: float | None = None,
+        max_connections: int | None = None,
         headers: dict[str, str] | None = None,
     ) -> None:
         """Initialize the client for ``url`` without opening sockets yet.
@@ -2178,13 +2518,17 @@ class HTTPClient:
         Args:
             url: Target server base URL.
             transport: Transport mode (``"auto"``, ``"connection"``,
-                ``"ws-stream"``, ``"http-frame"``, or ``"http-json"``).
+                ``"ws-stream"``, ``"http-frame"``, ``"http-msgpack"``, or
+                ``"http-json"``).
             compression: Optional payload compression (``"none"``, ``"lz4"``,
                 or ``"zstd"``).
             device: Optional PyTorch device (e.g. ``"cuda:0"`` or ``"cpu"``) for
                 2-rank accelerator transfers. Requires PyTorch when specified.
             timeout_s: Optional default request timeout in seconds (``None``
                 disables per-request timeouts while keeping handshakes bounded).
+            connect_timeout_s: Optional TCP connect timeout in seconds.
+            keepalive_timeout_s: Optional idle keep-alive timeout in seconds.
+            max_connections: Optional connection pool size limit (defaults to 64).
             headers: Optional default HTTP headers.
         """
         if transport not in (
@@ -2192,17 +2536,20 @@ class HTTPClient:
             "connection",
             "ws-stream",
             "http-frame",
+            "http-msgpack",
             "http-json",
         ):
             raise ValueError(
                 f"Unsupported transport mode {transport!r}; expected one of "
-                "'auto', 'connection', 'ws-stream', 'http-frame', 'http-json'."
+                "'auto', 'connection', 'ws-stream', 'http-frame', "
+                "'http-msgpack', 'http-json'."
             )
         torch_mod = _torch
         if transport == "connection" and torch_mod is None:
             raise ImportError(
                 "transport='connection' requires PyTorch ('torch'); use "
-                "transport='auto', 'ws-stream', 'http-frame', or 'http-json'."
+                "transport='auto', 'ws-stream', 'http-frame', 'http-msgpack', "
+                "or 'http-json'."
             )
         if device is not None and torch_mod is None:
             raise ImportError(
@@ -2218,10 +2565,17 @@ class HTTPClient:
             compression=compression,
             max_decompressed_bytes=HTTPServer._DEFAULT_CLIENT_MAX_SIZE,
         )
-        self._timeout_s: float | None = (
-            float(timeout_s) if timeout_s is not None else None
+        self._timeout_s: float | None = None if timeout_s is None else float(timeout_s)
+        self._connect_timeout_s = (
+            None if connect_timeout_s is None else float(connect_timeout_s)
         )
-        self._send_ring = StagingRingBuffer(self._DEFAULT_STAGING_RING_BYTES)
+        self._keepalive_timeout_s = (
+            None if keepalive_timeout_s is None else float(keepalive_timeout_s)
+        )
+        self._max_connections = (
+            None if max_connections is None else int(max_connections)
+        )
+        self._send_ring: StagingRingBuffer | None = None
         self._coalesce_threshold_bytes = self._DEFAULT_COALESCE_THRESHOLD_BYTES
         self._direct_threshold_bytes = self._DEFAULT_DIRECT_THRESHOLD_BYTES
         self._explicit_device: torch.device | None = None
@@ -2238,15 +2592,13 @@ class HTTPClient:
                 self._local_device = AccelPlane.current_device(init_if_needed=False)
         self._headers = dict(headers) if headers else {}
 
-        self._session: aiohttp.ClientSession | None = None
-        self._conn: Connection | None = None
+        self._client_id = f"http-cli-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        self._handles = _ClientHandles(self._client_id)
         self._conn_id: str | None = None
         self._conn_lock: asyncio.Lock | None = None
         self._conn_req_counter = itertools.count(1)
         self._conn_pending: dict[int, asyncio.Future[Any]] = {}
         self._conn_reader_task: asyncio.Task[None] | None = None
-        self._conn_detach_reader: Callable[[], None] | None = None
-        self._ws_stream: WebSocketStream | None = None
         self._ws_lock: asyncio.Lock | None = None
         self._ws_req_counter = itertools.count(1)
         self._ws_pending: dict[int, asyncio.Future[Any]] = {}
@@ -2254,15 +2606,13 @@ class HTTPClient:
         self._negotiate_lock: asyncio.Lock | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._closed = False
-        self._close_trace_emitted = False
         self._close_task: asyncio.Task[None] | None = None
-        self._trace_lock = threading.Lock()
         self._abort_event = threading.Event()
-        self._client_id = f"http-cli-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         emit_scheduler_trace("http_client_open", client_id=self._client_id)
 
         self._sync_loop: asyncio.AbstractEventLoop | None = None
         self._sync_thread: threading.Thread | None = None
+        self._sync_finalizer: weakref.finalize | None = None
         self._sync_lock = threading.Lock()
 
     @property
@@ -2278,7 +2628,12 @@ class HTTPClient:
     @property
     def connection(self) -> Connection | None:
         """Return the underlying 2-rank :class:`Connection`, if active."""
-        return self._conn
+        return self._handles.conn
+
+    @property
+    def closed(self) -> bool:
+        """Return whether this client has been closed."""
+        return self._closed
 
     def sync(self) -> SyncHTTPClient:
         """Return a synchronous :class:`SyncHTTPClient` sharing this client."""
@@ -2297,6 +2652,18 @@ class HTTPClient:
             self._negotiate_lock = asyncio.Lock()
         return self._negotiate_lock, self._conn_lock, self._ws_lock
 
+    def _effective_timeout_s(self, default: float = 60.0) -> float:
+        return default if self._timeout_s is None else self._timeout_s
+
+    def _build_timeout(self, timeout_s: float | None) -> aiohttp.ClientTimeout:
+        if self._connect_timeout_s is not None:
+            return aiohttp.ClientTimeout(
+                total=timeout_s,
+                sock_connect=self._connect_timeout_s,
+                sock_read=timeout_s,
+            )
+        return aiohttp.ClientTimeout(total=timeout_s)
+
     async def _ensure_session(self) -> aiohttp.ClientSession:
         if self._closed:
             raise RuntimeError("HTTPClient has been closed.")
@@ -2304,20 +2671,27 @@ class HTTPClient:
         if self._closed:
             self._loop = None
             raise RuntimeError("HTTPClient has been closed.")
-        if self._session is None or self._session.closed:
-            connector = aiohttp.TCPConnector(
-                limit=64,
-                enable_cleanup_closed=True,
-                force_close=False,
-            )
-            timeout = aiohttp.ClientTimeout(total=self._timeout_s)
-            self._session = aiohttp.ClientSession(
+        if self._handles.session is None or self._handles.session.closed:
+            connector_kwargs: dict[str, Any] = {
+                "limit": (
+                    self._max_connections if self._max_connections is not None else 64
+                ),
+                "enable_cleanup_closed": True,
+                "force_close": False,
+            }
+            if self._max_connections is not None:
+                connector_kwargs["limit_per_host"] = 0
+            if self._keepalive_timeout_s is not None:
+                connector_kwargs["keepalive_timeout"] = self._keepalive_timeout_s
+            connector = aiohttp.TCPConnector(**connector_kwargs)
+            timeout = self._build_timeout(self._timeout_s)
+            self._handles.session = aiohttp.ClientSession(
                 connector=connector,
                 timeout=timeout,
                 headers=self._headers,
                 trust_env=False,
             )
-        return self._session
+        return self._handles.session
 
     def _resolve_outbound_ip(self) -> str:
         from ..transport.cpu_plane import SocketStreamIO
@@ -2394,7 +2768,7 @@ class HTTPClient:
             device_uuid=dev_uuid,
         )
 
-    async def _open_connection(self) -> Connection:
+    async def _open_connection(self, *, timeout_s: float | None = None) -> Connection:
         if self._closed:
             raise RuntimeError("HTTPClient has been closed.")
         (
@@ -2407,15 +2781,22 @@ class HTTPClient:
             _PeerSpec,
         ) = HTTPServer._import_connection_runtime()
         session = await self._ensure_session()
+        handshake_budget = (
+            timeout_s if timeout_s is not None else self._effective_timeout_s()
+        )
+        deadline = time.monotonic() + handshake_budget
         effective_device = self._resolve_local_device()
         client_peer = await asyncio.to_thread(
             self._build_client_peer_spec, local_device=effective_device
         )
         url = f"{self._base_url}{HTTPServer.HANDSHAKE_PATH}"
+        post_timeout = _remaining_or_timeout(
+            deadline, f"HTTP POST {url} timed out during connection handshake"
+        )
         async with session.post(
             url,
             json={"client_peer": client_peer.to_wire_dict()},
-            timeout=aiohttp.ClientTimeout(total=self._bounded_control_timeout(15.0)),
+            timeout=self._build_timeout(post_timeout),
         ) as resp:
             if resp.status != 200:
                 text = await resp.text()
@@ -2429,12 +2810,16 @@ class HTTPClient:
         spec = ConnectionSpec.from_wire_dict(data["spec"])
         parsed = urlsplit(self._base_url)
         connect_host = parsed.hostname or spec.master_addr
-        timeout = timedelta(seconds=self._bounded_control_timeout(15.0))
+        remaining = _remaining_or_timeout(
+            deadline, f"Connection handshake to {self._base_url} timed out"
+        )
+        assert remaining is not None
         io_timeout = (
             timedelta(seconds=self._timeout_s)
             if self._timeout_s is not None
             else timedelta(days=1)
         )
+        timeout = timedelta(seconds=min(remaining, 15.0))
         hs_cancel = threading.Event()
         conn_box: list[Connection | None] = [None]
 
@@ -2451,7 +2836,7 @@ class HTTPClient:
         def _connect_client() -> Connection:
             if combined_abort.is_set():
                 raise RuntimeError("HTTPClient handshake cancelled before connect.")
-            probe_timeout = max(0.2, self._bounded_control_timeout(1.0))
+            probe_timeout = min(1.0, remaining)
             with socket.create_connection(
                 (connect_host, store_port), timeout=probe_timeout
             ):
@@ -2505,7 +2890,7 @@ class HTTPClient:
                         async with session.delete(
                             f"{self._base_url}/__rlinf_connection__/{conn_id}",
                             timeout=aiohttp.ClientTimeout(
-                                total=self._bounded_control_timeout(1.0)
+                                total=min(self._effective_timeout_s(1.0), 1.0)
                             ),
                         ) as _resp:
                             await _resp.release()
@@ -2517,48 +2902,76 @@ class HTTPClient:
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(conn.close, peer_dead=True)
             raise RuntimeError("HTTPClient was closed during connection handshake.")
-        self._conn = conn
+        self._handles.conn = conn
         self._conn_id = conn_id
         loop = asyncio.get_running_loop()
-        self._conn_reader_task = loop.create_task(self._run_conn_reader(conn))
+        self._conn_reader_task = loop.create_task(
+            self._run_conn_reader(
+                weakref.ref(self),
+                conn,
+                self._conn_pending,
+                self._handles,
+                self._abort_event,
+                self._base_url,
+                self._effective_timeout_s(1.0),
+            )
+        )
         return conn
 
-    async def _open_ws_stream(self) -> WebSocketStream:
+    async def _open_ws_stream(
+        self, *, timeout_s: float | None = None
+    ) -> WebSocketStream:
         if self._closed:
             raise RuntimeError("HTTPClient has been closed.")
         session = await self._ensure_session()
+        handshake_budget = (
+            timeout_s if timeout_s is not None else self._effective_timeout_s(15.0)
+        )
         ws = await asyncio.wait_for(
             session.ws_connect(
                 f"{self._base_url}{HTTPServer.WS_STREAM_PATH}",
                 max_msg_size=HTTPServer._DEFAULT_CLIENT_MAX_SIZE,
             ),
-            timeout=self._bounded_control_timeout(15.0),
+            timeout=handshake_budget,
         )
         stream = WebSocketStream(ws, self._codec)
         if self._closed:
             with contextlib.suppress(Exception):
                 await stream.close()
             raise RuntimeError("HTTPClient was closed during WebSocket connect.")
-        self._ws_stream = stream
+        self._handles.ws_stream = stream
         loop = asyncio.get_running_loop()
-        self._ws_reader_task = loop.create_task(self._run_ws_reader(stream))
+        self._ws_reader_task = loop.create_task(
+            self._run_ws_reader(
+                weakref.ref(self), stream, self._ws_pending, self._handles
+            )
+        )
         return stream
 
     async def _open_custom_ws(self, path: str) -> WebSocketStream:
         session = await self._ensure_session()
-        ws = await session.ws_connect(
-            f"{self._base_url}{path}",
-            max_msg_size=HTTPServer._DEFAULT_CLIENT_MAX_SIZE,
+        ws = await asyncio.wait_for(
+            session.ws_connect(
+                f"{self._base_url}{path}",
+                max_msg_size=HTTPServer._DEFAULT_CLIENT_MAX_SIZE,
+            ),
+            timeout=self._effective_timeout_s(),
         )
         return WebSocketStream(ws, self._codec)
 
     async def _probe_rlinf_transport_info(
-        self, session: aiohttp.ClientSession
+        self,
+        session: aiohttp.ClientSession,
+        *,
+        timeout_s: float | None = None,
     ) -> dict[str, Any] | None:
         """Fetch and validate RLinf transport discovery metadata, or return None for plain HTTP."""
+        probe_budget = (
+            timeout_s if timeout_s is not None else self._effective_timeout_s()
+        )
         async with session.get(
             f"{self._base_url}{HTTPServer.TRANSPORT_INFO_PATH}",
-            timeout=aiohttp.ClientTimeout(total=self._bounded_control_timeout(15.0)),
+            timeout=self._build_timeout(probe_budget),
         ) as resp:
             if resp.status != 200:
                 return None
@@ -2581,34 +2994,54 @@ class HTTPClient:
             return None
         return data
 
-    async def _ensure_transport(self) -> str:
+    async def _ensure_transport(self, *, timeout_s: float | None = None) -> str:
         if self._closed:
             raise RuntimeError("HTTPClient has been closed.")
         negotiate_lock, conn_lock, ws_lock = self._ensure_locks()
+        budget_s = timeout_s if timeout_s is not None else self._effective_timeout_s()
+        deadline = time.monotonic() + budget_s
+        timeout_msg = f"Timed out negotiating transport with {self._base_url}"
+
         if self._negotiated_transport is not None:
-            if self._negotiated_transport == "connection" and self._conn is None:
-                async with conn_lock:
+            if (
+                self._negotiated_transport == "connection"
+                and self._handles.conn is None
+            ):
+                async with _acquire_lock(conn_lock, deadline, timeout_msg):
                     if self._closed:
                         raise RuntimeError("HTTPClient has been closed.")
-                    if self._conn is None:
-                        await self._open_connection()
-            elif self._negotiated_transport == "ws-stream" and self._ws_stream is None:
-                async with ws_lock:
+                    if self._handles.conn is None:
+                        rem = _remaining_or_timeout(deadline, timeout_msg)
+                        await self._open_connection(timeout_s=rem)
+            elif (
+                self._negotiated_transport == "ws-stream"
+                and self._handles.ws_stream is None
+            ):
+                async with _acquire_lock(ws_lock, deadline, timeout_msg):
                     if self._closed:
                         raise RuntimeError("HTTPClient has been closed.")
-                    if self._ws_stream is None:
-                        await self._open_ws_stream()
+                    if self._handles.ws_stream is None:
+                        rem = _remaining_or_timeout(deadline, timeout_msg)
+                        await self._open_ws_stream(timeout_s=rem)
             elif (
                 self._negotiated_transport == "http-json" and self._json_tagged is None
             ):
-                async with negotiate_lock:
+                async with _acquire_lock(negotiate_lock, deadline, timeout_msg):
                     if self._closed:
                         raise RuntimeError("HTTPClient has been closed.")
                     if self._json_tagged is None:
                         session = await self._ensure_session()
                         try:
-                            info = await self._probe_rlinf_transport_info(session)
-                        except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+                            rem = _remaining_or_timeout(deadline, timeout_msg)
+                            info = await self._probe_rlinf_transport_info(
+                                session, timeout_s=rem
+                            )
+                        except (
+                            aiohttp.ClientError,
+                            asyncio.TimeoutError,
+                            TimeoutError,
+                            OSError,
+                        ) as exc:
                             raise TransportError(
                                 f"Failed to reach {self._base_url} during transport probe: {exc}"
                             ) from exc
@@ -2619,37 +3052,55 @@ class HTTPClient:
                         )
             return self._negotiated_transport
 
-        # Auto-negotiation order (fastest to most portable):
+        # Auto-negotiation order (fastest to most portable), sharing one
+        # bounded deadline so stalled peers fail once instead of per step:
         # 1) 2-rank Connection (SHM/TCP/IPC/CCL) when PyTorch is available.
         # 2) Persistent binary WebSocket (ws-stream) on the HTTP port.
         # 3) Single-request binary HTTP frames (http-frame).
         # 4) Plain JSON (http-json) only if the server replied over HTTP
         #    without RLinf metadata; transient network errors stay retryable.
-        async with negotiate_lock:
+        async with _acquire_lock(negotiate_lock, deadline, timeout_msg):
             if self._closed:
                 raise RuntimeError("HTTPClient has been closed.")
             if self._negotiated_transport is not None:
                 return self._negotiated_transport
             if HTTPServer._has_torch():
                 try:
-                    async with conn_lock:
-                        await self._open_connection()
+                    async with _acquire_lock(conn_lock, deadline, timeout_msg):
+                        rem = _remaining_or_timeout(deadline, timeout_msg)
+                        await self._open_connection(timeout_s=rem)
                     self._negotiated_transport = "connection"
                     return "connection"
-                except Exception:
+                except Exception as exc:
                     if self._closed:
                         raise
+                    if (
+                        isinstance(exc, (TimeoutError, asyncio.TimeoutError))
+                        or time.monotonic() >= deadline
+                    ):
+                        raise TransportError(
+                            f"Failed to reach {self._base_url} during transport negotiation: {exc}"
+                        ) from exc
             try:
-                async with ws_lock:
-                    await self._open_ws_stream()
+                async with _acquire_lock(ws_lock, deadline, timeout_msg):
+                    rem = _remaining_or_timeout(deadline, timeout_msg)
+                    await self._open_ws_stream(timeout_s=rem)
                 self._negotiated_transport = "ws-stream"
                 return "ws-stream"
-            except Exception:
+            except Exception as exc:
                 if self._closed:
                     raise
+                if (
+                    isinstance(exc, (TimeoutError, asyncio.TimeoutError))
+                    or time.monotonic() >= deadline
+                ):
+                    raise TransportError(
+                        f"Failed to reach {self._base_url} during transport negotiation: {exc}"
+                    ) from exc
             session = await self._ensure_session()
             try:
-                info = await self._probe_rlinf_transport_info(session)
+                rem = _remaining_or_timeout(deadline, timeout_msg)
+                info = await self._probe_rlinf_transport_info(session, timeout_s=rem)
                 if info is not None and "http-frame" in info["protocols"]:
                     self._negotiated_transport = "http-frame"
                     return "http-frame"
@@ -2658,22 +3109,29 @@ class HTTPClient:
                 self._json_tagged = False
                 self._negotiated_transport = "http-json"
                 return "http-json"
-            except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+            except (
+                aiohttp.ClientError,
+                asyncio.TimeoutError,
+                TimeoutError,
+                OSError,
+            ) as exc:
                 # Server is unreachable/transiently down: do NOT permanently latch
                 # http-json so the next request retries full negotiation.
                 raise TransportError(
                     f"Failed to reach {self._base_url} during transport negotiation: {exc}"
                 ) from exc
 
-    def _bounded_control_timeout(self, cap_s: float) -> float:
-        return cap_s if self._timeout_s is None else min(self._timeout_s, cap_s)
+    def _get_send_ring(self) -> StagingRingBuffer:
+        if self._send_ring is None:
+            self._send_ring = StagingRingBuffer(self._DEFAULT_STAGING_RING_BYTES)
+        return self._send_ring
 
     def _call_timeout(self, timeout_s: float | None) -> aiohttp.ClientTimeout:
-        effective = timeout_s if timeout_s is not None else self._timeout_s
-        return aiohttp.ClientTimeout(total=effective)
+        return self._build_timeout(self._timeout_s if timeout_s is None else timeout_s)
 
+    @staticmethod
     def _fail_pending(
-        self, pending: dict[int, asyncio.Future[Any]], exc: BaseException
+        pending: dict[int, asyncio.Future[Any]], exc: BaseException
     ) -> None:
         items = list(pending.values())
         pending.clear()
@@ -2681,7 +3139,12 @@ class HTTPClient:
             if not fut.done():
                 fut.set_exception(exc)
 
-    async def _wait_conn_readable(self, conn: Connection) -> None:
+    @staticmethod
+    async def _wait_conn_readable(
+        conn: Connection,
+        handles: _ClientHandles,
+        abort_event: threading.Event,
+    ) -> None:
         loop = asyncio.get_running_loop()
         sock_fut: asyncio.Future[socket.socket | None] = loop.create_future()
 
@@ -2703,7 +3166,7 @@ class HTTPClient:
                 conn.unregister_recv_socket_callback(ch_id, _on_socket_ready)
             if sock is None:
                 raise EOFError("Connection transport closed.")
-        if self._closed:
+        if abort_event.is_set():
             raise EOFError("HTTPClient closed.")
         fd = sock.fileno()
         if fd < 0:
@@ -2715,8 +3178,8 @@ class HTTPClient:
             nonlocal reader_installed
             if reader_installed:
                 reader_installed = False
-                if self._conn_detach_reader is _remove_reader_once:
-                    self._conn_detach_reader = None
+                if handles.conn_detach_reader is _remove_reader_once:
+                    handles.conn_detach_reader = None
                 with contextlib.suppress(Exception):
                     loop.remove_reader(fd)
 
@@ -2727,13 +3190,24 @@ class HTTPClient:
 
         loop.add_reader(fd, _on_readable)
         reader_installed = True
-        self._conn_detach_reader = _remove_reader_once
+        handles.conn_detach_reader = _remove_reader_once
         try:
             await ready_fut
         finally:
             _remove_reader_once()
 
-    async def _run_conn_reader(self, conn: Connection) -> None:
+    @staticmethod
+    async def _run_conn_reader(
+        client_ref: weakref.ref[HTTPClient],
+        conn: Connection,
+        pending: dict[int, asyncio.Future[Any]],
+        handles: _ClientHandles,
+        abort_event: threading.Event,
+        base_url: str,
+        delete_timeout_s: float,
+    ) -> None:
+        # Hold only a weakref to HTTPClient so unclosed sync clients can be
+        # garbage-collected even while the background loop runs this reader.
         try:
             inline_streak = 0
             while True:
@@ -2745,96 +3219,104 @@ class HTTPClient:
                         await asyncio.sleep(0)
                 else:
                     inline_streak = 0
-                    await self._wait_conn_readable(conn)
+                    await HTTPClient._wait_conn_readable(conn, handles, abort_event)
                     if conn.peek_next_recv_inline_ready():
                         reply = conn.recv()
                     else:
                         reply = await asyncio.to_thread(conn.recv)
                 req_id = reply.get("__id__") if isinstance(reply, dict) else None
                 if req_id is not None:
-                    fut = self._conn_pending.pop(int(req_id), None)
-                elif len(self._conn_pending) == 1:
-                    _, fut = self._conn_pending.popitem()
+                    fut = pending.pop(int(req_id), None)
+                elif len(pending) == 1:
+                    _, fut = pending.popitem()
                 else:
                     fut = None
                 if fut is not None and not fut.done():
                     fut.set_result(reply)
         except asyncio.CancelledError:
-            self._fail_pending(
-                self._conn_pending, RuntimeError("HTTPClient connection closed.")
+            HTTPClient._fail_pending(
+                pending, RuntimeError("HTTPClient connection closed.")
             )
             raise
         except Exception as exc:
-            self._fail_pending(self._conn_pending, exc)
-            if self._conn is conn:
-                conn_id = self._conn_id
-                self._conn = None
-                self._conn_id = None
+            HTTPClient._fail_pending(pending, exc)
+            if handles.conn is conn:
+                client = client_ref()
+                conn_id = client._conn_id if client is not None else None
+                handles.conn = None
+                if client is not None:
+                    client._conn_id = None
+                session = handles.session
+                client = None
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(conn.close, peer_dead=True)
-                if (
-                    conn_id is not None
-                    and self._session is not None
-                    and not self._session.closed
-                ):
+                if conn_id is not None and session is not None and not session.closed:
                     with contextlib.suppress(Exception):
-                        async with self._session.delete(
-                            f"{self._base_url}/__rlinf_connection__/{conn_id}",
+                        async with session.delete(
+                            f"{base_url}/__rlinf_connection__/{conn_id}",
                             timeout=aiohttp.ClientTimeout(
-                                total=self._bounded_control_timeout(1.0)
+                                total=min(delete_timeout_s, 1.0)
                             ),
                         ) as _resp:
                             await _resp.release()
         finally:
-            if self._conn_reader_task is asyncio.current_task():
-                self._conn_reader_task = None
+            client = client_ref()
+            if (
+                client is not None
+                and client._conn_reader_task is asyncio.current_task()
+            ):
+                client._conn_reader_task = None
 
-    async def _run_ws_reader(self, ws_stream: WebSocketStream) -> None:
+    @staticmethod
+    async def _run_ws_reader(
+        client_ref: weakref.ref[HTTPClient],
+        ws_stream: WebSocketStream,
+        pending: dict[int, asyncio.Future[Any]],
+        handles: _ClientHandles,
+    ) -> None:
         try:
             while True:
                 reply = await ws_stream.recv()
                 req_id = reply.get("__id__") if isinstance(reply, dict) else None
                 if req_id is not None:
-                    fut = self._ws_pending.pop(int(req_id), None)
-                elif len(self._ws_pending) == 1:
-                    _, fut = self._ws_pending.popitem()
+                    fut = pending.pop(int(req_id), None)
+                elif len(pending) == 1:
+                    _, fut = pending.popitem()
                 else:
                     fut = None
                 if fut is not None and not fut.done():
                     fut.set_result(reply)
         except asyncio.CancelledError:
-            self._fail_pending(
-                self._ws_pending, RuntimeError("HTTPClient WebSocket closed.")
+            HTTPClient._fail_pending(
+                pending, RuntimeError("HTTPClient WebSocket closed.")
             )
             raise
         except Exception as exc:
-            self._fail_pending(self._ws_pending, exc)
-            if self._ws_stream is ws_stream:
-                self._ws_stream = None
+            HTTPClient._fail_pending(pending, exc)
+            if handles.ws_stream is ws_stream:
+                handles.ws_stream = None
                 with contextlib.suppress(Exception):
                     await ws_stream.close()
         finally:
-            if self._ws_reader_task is asyncio.current_task():
-                self._ws_reader_task = None
+            client = client_ref()
+            if client is not None and client._ws_reader_task is asyncio.current_task():
+                client._ws_reader_task = None
 
     async def _stop_conn_reader(self, *, abort_conn: bool = False) -> None:
-        detach = self._conn_detach_reader
-        self._conn_detach_reader = None
-        if detach is not None:
-            detach()
+        self._handles.detach_reader()
         task = self._conn_reader_task
         self._conn_reader_task = None
         if task is not None and not task.done():
             task.cancel()
-            if abort_conn and self._conn is not None:
+            if abort_conn and self._handles.conn is not None:
                 with contextlib.suppress(Exception):
-                    self._conn.abort_local("HTTPClient closing")
+                    self._handles.conn.abort_local("HTTPClient closing")
             try:
                 await asyncio.wait_for(asyncio.shield(task), timeout=0.05)
             except asyncio.TimeoutError:
-                if self._conn is not None:
+                if self._handles.conn is not None:
                     with contextlib.suppress(Exception):
-                        self._conn.abort_local("HTTPClient closing")
+                        self._handles.conn.abort_local("HTTPClient closing")
                 with contextlib.suppress(Exception, asyncio.CancelledError):
                     await task
             except (Exception, asyncio.CancelledError):
@@ -2856,30 +3338,27 @@ class HTTPClient:
 
     async def _reset_broken_connection(self) -> None:
         await self._stop_conn_reader(abort_conn=True)
-        conn = self._conn
+        conn = self._handles.conn
         conn_id = self._conn_id
-        self._conn = None
+        self._handles.conn = None
         self._conn_id = None
         if conn is not None:
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(conn.close, peer_dead=True)
-        if (
-            conn_id is not None
-            and self._session is not None
-            and not self._session.closed
-        ):
+        session = self._handles.session
+        if conn_id is not None and session is not None and not session.closed:
             with contextlib.suppress(Exception):
-                async with self._session.delete(
+                async with session.delete(
                     f"{self._base_url}/__rlinf_connection__/{conn_id}",
                     timeout=aiohttp.ClientTimeout(
-                        total=self._bounded_control_timeout(1.0)
+                        total=min(self._effective_timeout_s(1.0), 1.0)
                     ),
                 ) as _resp:
                     await _resp.release()
 
     async def _reset_broken_ws_stream(self) -> None:
-        ws = self._ws_stream
-        self._ws_stream = None
+        ws = self._handles.ws_stream
+        self._handles.ws_stream = None
         if ws is not None:
             with contextlib.suppress(Exception):
                 await ws.close()
@@ -2896,6 +3375,96 @@ class HTTPClient:
                 return reply["__ok__"]
         return reply
 
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        data: bytes | bytearray | memoryview | None = None,
+        json: Any = None,
+        params: Mapping[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout_s: float | None = None,
+    ) -> HTTPResponse:
+        """Send a raw HTTP request over the pooled session without transport probing.
+
+        Releases the underlying response context before returning so callers can
+        inspect status codes or retry without pinning a pooled connection.
+        """
+        verb = method.upper()
+        url = f"{self._base_url}{path}"
+        req_params: list[tuple[str, str]] | None = None
+        if params is not None:
+            parts = urlsplit(path)
+            merged_pairs = list(parse_qsl(parts.query, keep_blank_values=True))
+            merged_pairs.extend((str(k), str(v)) for k, v in params.items())
+            url = f"{self._base_url}{parts.path or '/'}"
+            req_params = merged_pairs or None
+        session = await self._ensure_session()
+        req_kwargs: dict[str, Any] = {
+            "params": req_params,
+            "headers": dict(headers) if headers is not None else None,
+            "timeout": self._call_timeout(timeout_s),
+        }
+        if data is not None:
+            req_kwargs["data"] = data
+        if json is not None:
+            req_kwargs["json"] = json
+        try:
+            async with session.request(verb, url, **req_kwargs) as resp:
+                body = await resp.read()
+                return HTTPResponse(status=resp.status, headers=resp.headers, body=body)
+        except asyncio.TimeoutError as exc:
+            # On Python 3.10, asyncio.TimeoutError is not a subclass of TimeoutError.
+            if not isinstance(exc, TimeoutError):
+                raise TimeoutError(f"HTTP {verb} {url} timed out") from exc
+            raise
+
+    @staticmethod
+    async def _raise_http_error(
+        resp: aiohttp.ClientResponse,
+        *,
+        label: str,
+        verb: str,
+        url: str,
+    ) -> None:
+        raw = await resp.read()
+        err_text = _extract_error_text(raw, resp.content_type or "", resp.reason or "")
+        if resp.headers.get(HTTPServer.RPC_ERROR_HEADER) == "1":
+            raise RPCError(resp.status, err_text)
+        raise TransportError(
+            f"{label} {verb} {url} failed ({resp.status}): {err_text}",
+            status=resp.status,
+            body=err_text,
+        )
+
+    async def _decode_http_response(
+        self,
+        resp: aiohttp.ClientResponse,
+        *,
+        tagged_json: bool = False,
+        allow_frame: bool = False,
+    ) -> Any:
+        ct = (resp.content_type or "").lower()
+        if allow_frame and ct == BinaryFrameCodec.CONTENT_TYPE:
+            raw = await resp.read()
+            return None if not raw else self._codec.decode(raw)
+        if resp.status == 204:
+            return None
+        if _is_msgpack_content_type(ct):
+            raw = await resp.read()
+            return (
+                None
+                if not raw
+                else msgpack.unpackb(raw, raw=False, strict_map_key=False)
+            )
+        if ct == "application/json" or ct.endswith("+json"):
+            raw_json = await resp.json()
+            return (
+                HTTPServer._from_json_compatible(raw_json) if tagged_json else raw_json
+            )
+        return await resp.read()
+
     async def _request(
         self,
         method: str,
@@ -2903,6 +3472,113 @@ class HTTPClient:
         data: Any = None,
         *,
         params: dict[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout_s: float | None = None,
+    ) -> Any:
+        try:
+            return await self._request_impl(
+                method,
+                path,
+                data,
+                params=params,
+                headers=headers,
+                timeout_s=timeout_s,
+            )
+        except asyncio.TimeoutError as exc:
+            # On Python 3.10, asyncio.TimeoutError is not a subclass of TimeoutError.
+            if not isinstance(exc, TimeoutError):
+                raise TimeoutError(
+                    f"HTTP {method.upper()} {self._base_url}{path} timed out"
+                ) from exc
+            raise
+
+    async def _send_upgraded_rpc(
+        self,
+        mode: Literal["connection", "ws-stream"],
+        path: str,
+        envelope: dict[str, Any],
+        deadline: float | None,
+        timeout_msg: str,
+    ) -> Any:
+        """Send a multiplexed RPC envelope over ``connection`` or ``ws-stream``."""
+        _, conn_lock, ws_lock = self._ensure_locks()
+        is_conn = mode == "connection"
+        lock = conn_lock if is_conn else ws_lock
+        pending = self._conn_pending if is_conn else self._ws_pending
+        req_id = next(self._conn_req_counter if is_conn else self._ws_req_counter)
+        envelope["__id__"] = req_id
+        fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+
+        # Full-duplex multiplexed RPC: register the response future before writing,
+        # reconnect broken streams under the per-transport lock, and share one
+        # deadline across lock wait, send, and reply.
+        async with _acquire_lock(lock, deadline, timeout_msg):
+            if self._closed:
+                raise RuntimeError("HTTPClient has been closed.")
+            rem = _remaining_or_timeout(deadline, timeout_msg)
+            conn: Connection | None = None
+            ws_stream: WebSocketStream | None = None
+            if is_conn:
+                conn = self._handles.conn
+                if (
+                    conn is None
+                    or self._conn_reader_task is None
+                    or self._conn_reader_task.done()
+                ):
+                    if conn is not None:
+                        await self._reset_broken_connection()
+                    conn = await self._open_connection(timeout_s=rem)
+            else:
+                ws_stream = self._handles.ws_stream
+                if (
+                    ws_stream is None
+                    or self._ws_reader_task is None
+                    or self._ws_reader_task.done()
+                ):
+                    if ws_stream is not None:
+                        await self._reset_broken_ws_stream()
+                    ws_stream = await self._open_ws_stream(timeout_s=rem)
+            # Check remaining budget before mutating pending or sending so an
+            # already-expired deadline does not tear down a healthy shared stream.
+            _remaining_or_timeout(deadline, timeout_msg)
+            pending[req_id] = fut
+            try:
+                if is_conn:
+                    assert conn is not None
+                    if not conn.try_send_inline(envelope):
+                        await _await_with_deadline(
+                            asyncio.to_thread(conn.send, envelope),
+                            deadline,
+                            timeout_msg,
+                        )
+                else:
+                    assert ws_stream is not None
+                    await _await_with_deadline(
+                        ws_stream.send(envelope), deadline, timeout_msg
+                    )
+            except BaseException:
+                pending.pop(req_id, None)
+                await (
+                    self._reset_broken_connection()
+                    if is_conn
+                    else self._reset_broken_ws_stream()
+                )
+                raise
+        try:
+            reply = await _await_with_deadline(fut, deadline, timeout_msg)
+        except BaseException:
+            pending.pop(req_id, None)
+            raise
+        return self._unwrap_envelope_reply(path, reply)
+
+    async def _request_impl(
+        self,
+        method: str,
+        path: str,
+        data: Any = None,
+        *,
+        params: dict[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
         timeout_s: float | None = None,
     ) -> Any:
         verb = method.upper()
@@ -2913,131 +3589,45 @@ class HTTPClient:
             path, explicit_params
         )
         str_params = merged_params if merged_params else None
-        mode = await self._ensure_transport()
+        effective_timeout_s = self._timeout_s if timeout_s is None else timeout_s
+        call_deadline = (
+            time.monotonic() + effective_timeout_s
+            if effective_timeout_s is not None
+            else None
+        )
+        timeout_msg = f"HTTP {verb} {self._base_url}{clean_path} timed out"
+        mode = await self._ensure_transport(timeout_s=effective_timeout_s)
 
-        if mode in ("connection", "ws-stream"):
-            _, conn_lock, ws_lock = self._ensure_locks()
+        if mode == "connection" or mode == "ws-stream":
+            if headers:
+                raise ValueError(
+                    f"Per-request headers are not supported on upgraded {mode!r} "
+                    "transport; use request() or an http-* transport mode."
+                )
             envelope: dict[str, Any] = {"method": verb, "path": clean_path}
             if verb == "POST":
                 envelope["payload"] = data
             if str_params is not None:
                 envelope["params"] = str_params
-
-            # Full-duplex multiplexed Connection RPC:
-            # register a response future under req_id before writing, try the
-            # non-blocking inline path for small scalar envelopes, and fall back
-            # to a worker-thread conn.send for tensor or large payloads.
-            if mode == "connection":
-                loop = asyncio.get_running_loop()
-                req_id = next(self._conn_req_counter)
-                envelope["__id__"] = req_id
-                fut: asyncio.Future[Any] = loop.create_future()
-                effective_timeout = (
-                    timeout_s if timeout_s is not None else self._timeout_s
-                )
-                deadline = (
-                    time.monotonic() + effective_timeout
-                    if effective_timeout is not None
-                    else None
-                )
-                async with conn_lock:
-                    if self._closed:
-                        raise RuntimeError("HTTPClient has been closed.")
-                    conn = self._conn
-                    if (
-                        conn is None
-                        or self._conn_reader_task is None
-                        or self._conn_reader_task.done()
-                    ):
-                        if conn is not None:
-                            await self._reset_broken_connection()
-                        conn = await self._open_connection()
-                    self._conn_pending[req_id] = fut
-                    try:
-                        if not conn.try_send_inline(envelope):
-                            send_coro = asyncio.to_thread(conn.send, envelope)
-                            if deadline is not None:
-                                await asyncio.wait_for(
-                                    send_coro,
-                                    timeout=max(0.001, deadline - time.monotonic()),
-                                )
-                            else:
-                                await send_coro
-                    except BaseException:
-                        self._conn_pending.pop(req_id, None)
-                        await self._reset_broken_connection()
-                        raise
-                try:
-                    reply = (
-                        await asyncio.wait_for(
-                            fut, timeout=max(0.001, deadline - time.monotonic())
-                        )
-                        if deadline is not None
-                        else await fut
-                    )
-                except BaseException:
-                    self._conn_pending.pop(req_id, None)
-                    raise
-                return self._unwrap_envelope_reply(path, reply)
-
-            loop = asyncio.get_running_loop()
-            req_id = next(self._ws_req_counter)
-            envelope["__id__"] = req_id
-            fut = loop.create_future()
-            effective_timeout = timeout_s if timeout_s is not None else self._timeout_s
-            deadline = (
-                time.monotonic() + effective_timeout
-                if effective_timeout is not None
-                else None
+            return await self._send_upgraded_rpc(
+                mode, path, envelope, call_deadline, timeout_msg
             )
-            async with ws_lock:
-                if self._closed:
-                    raise RuntimeError("HTTPClient has been closed.")
-                ws_stream = self._ws_stream
-                if (
-                    ws_stream is None
-                    or self._ws_reader_task is None
-                    or self._ws_reader_task.done()
-                ):
-                    if ws_stream is not None:
-                        await self._reset_broken_ws_stream()
-                    ws_stream = await self._open_ws_stream()
-                self._ws_pending[req_id] = fut
-                try:
-                    if deadline is not None:
-                        await asyncio.wait_for(
-                            ws_stream.send(envelope),
-                            timeout=max(0.001, deadline - time.monotonic()),
-                        )
-                    else:
-                        await ws_stream.send(envelope)
-                except BaseException:
-                    self._ws_pending.pop(req_id, None)
-                    await self._reset_broken_ws_stream()
-                    raise
-            try:
-                reply = (
-                    await asyncio.wait_for(
-                        fut, timeout=max(0.001, deadline - time.monotonic())
-                    )
-                    if deadline is not None
-                    else await fut
-                )
-            except BaseException:
-                self._ws_pending.pop(req_id, None)
-                raise
-            return self._unwrap_envelope_reply(path, reply)
 
         session = await self._ensure_session()
         url = f"{self._base_url}{clean_path}"
+        effective_call_timeout = _remaining_or_timeout(call_deadline, timeout_msg)
 
         if mode == "http-json":
             tagged = bool(self._json_tagged)
-            headers = {HTTPServer.JSON_TAGGED_HEADER: "1"} if tagged else None
+            req_headers = dict(headers) if headers else {}
+            if tagged:
+                _set_header_ci(
+                    req_headers, HTTPServer.JSON_TAGGED_HEADER, "1", overwrite=True
+                )
             req_kwargs: dict[str, Any] = {
                 "params": str_params,
-                "headers": headers,
-                "timeout": self._call_timeout(timeout_s),
+                "headers": req_headers or None,
+                "timeout": self._call_timeout(effective_call_timeout),
             }
             if verb == "POST" and data is not None:
                 req_kwargs["json"] = HTTPServer._to_json_compatible(
@@ -3045,38 +3635,61 @@ class HTTPClient:
                 )
             async with session.request(verb, url, **req_kwargs) as resp:
                 if resp.status >= 400:
-                    text = await resp.text()
-                    if resp.headers.get(HTTPServer.RPC_ERROR_HEADER) == "1":
-                        try:
-                            err_msg = str(json.loads(text).get("error", text))
-                        except (json.JSONDecodeError, AttributeError, TypeError):
-                            err_msg = text
-                        raise RPCError(resp.status, err_msg)
-                    raise TransportError(
-                        f"HTTP JSON {verb} {url} failed ({resp.status}): {text}",
-                        status=resp.status,
-                        body=text,
+                    await self._raise_http_error(
+                        resp, label="HTTP JSON", verb=verb, url=url
                     )
-                if resp.status == 204:
-                    return None
-                ct = (resp.content_type or "").lower()
-                if ct == "application/json" or ct.endswith("+json"):
-                    raw_json = await resp.json()
-                    return (
-                        HTTPServer._from_json_compatible(raw_json)
-                        if tagged
-                        else raw_json
+                return await self._decode_http_response(resp, tagged_json=tagged)
+
+        if mode == "http-msgpack":
+            mp_headers = dict(headers) if headers else {}
+            _set_header_ci(
+                mp_headers,
+                "Accept",
+                HTTPServer.MSGPACK_CONTENT_TYPE,
+                fallback=self._headers,
+            )
+            mp_body: bytes | None = None
+            if verb == "POST" and data is not None:
+                _set_header_ci(
+                    mp_headers,
+                    "Content-Type",
+                    HTTPServer.MSGPACK_CONTENT_TYPE,
+                    fallback=self._headers,
+                )
+                mp_body = msgpack.packb(data, use_bin_type=True)
+            async with session.request(
+                verb,
+                url,
+                data=mp_body,
+                params=str_params,
+                headers=mp_headers or None,
+                timeout=self._call_timeout(effective_call_timeout),
+            ) as resp:
+                if resp.status >= 400:
+                    await self._raise_http_error(
+                        resp, label="HTTP msgpack", verb=verb, url=url
                     )
-                return await resp.read()
+                return await self._decode_http_response(resp)
 
         # http-frame
-        headers = {"Accept": BinaryFrameCodec.CONTENT_TYPE}
+        frame_headers = dict(headers) if headers else {}
+        _set_header_ci(
+            frame_headers,
+            "Accept",
+            BinaryFrameCodec.CONTENT_TYPE,
+            fallback=self._headers,
+        )
         body: bytes | None = None
         if verb == "POST":
-            headers["Content-Type"] = BinaryFrameCodec.CONTENT_TYPE
+            _set_header_ci(
+                frame_headers,
+                "Content-Type",
+                BinaryFrameCodec.CONTENT_TYPE,
+                overwrite=True,
+            )
             with self._codec.encode_frame(
                 data,
-                ring=self._send_ring,
+                ring=self._get_send_ring(),
                 coalesce_threshold=self._coalesce_threshold_bytes,
             ) as frame:
                 body = (
@@ -3089,41 +3702,27 @@ class HTTPClient:
             url,
             data=body,
             params=str_params,
-            headers=headers,
-            timeout=self._call_timeout(timeout_s),
+            headers=frame_headers,
+            timeout=self._call_timeout(effective_call_timeout),
         ) as resp:
             if resp.status >= 400:
-                text = await resp.text()
-                if resp.headers.get(HTTPServer.RPC_ERROR_HEADER) == "1":
-                    try:
-                        err_msg = str(json.loads(text).get("error", text))
-                    except (json.JSONDecodeError, AttributeError, TypeError):
-                        err_msg = text
-                    raise RPCError(resp.status, err_msg)
-                raise TransportError(
-                    f"HTTP frame {verb} {url} failed ({resp.status}): {text}",
-                    status=resp.status,
-                    body=text,
+                await self._raise_http_error(
+                    resp, label="HTTP frame", verb=verb, url=url
                 )
-            ct = (resp.content_type or "").lower()
-            if ct == BinaryFrameCodec.CONTENT_TYPE:
-                raw = await resp.read()
-                return self._codec.decode(raw)
-            if resp.status == 204:
-                return None
-            if ct == "application/json" or ct.endswith("+json"):
-                return await resp.json()
-            return await resp.read()
+            return await self._decode_http_response(resp, allow_frame=True)
 
     async def get(
         self,
         path: str,
         *,
         params: dict[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
         timeout_s: float | None = None,
     ) -> Any:
-        """Send a ``GET`` request over the negotiated transport."""
-        return await self._request("GET", path, params=params, timeout_s=timeout_s)
+        """Send a ``GET`` request (per-request ``headers`` apply only to HTTP modes)."""
+        return await self._request(
+            "GET", path, params=params, headers=headers, timeout_s=timeout_s
+        )
 
     async def post(
         self,
@@ -3131,11 +3730,12 @@ class HTTPClient:
         data: Any = None,
         *,
         params: dict[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
         timeout_s: float | None = None,
     ) -> Any:
-        """Send a ``POST`` request with arbitrary Python/NumPy/Tensor ``data``."""
+        """Send a ``POST`` request (per-request ``headers`` apply only to HTTP modes)."""
         return await self._request(
-            "POST", path, data, params=params, timeout_s=timeout_s
+            "POST", path, data, params=params, headers=headers, timeout_s=timeout_s
         )
 
     async def delete(
@@ -3143,10 +3743,13 @@ class HTTPClient:
         path: str,
         *,
         params: dict[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
         timeout_s: float | None = None,
     ) -> Any:
-        """Send a ``DELETE`` request over the negotiated transport."""
-        return await self._request("DELETE", path, params=params, timeout_s=timeout_s)
+        """Send a ``DELETE`` request (per-request ``headers`` apply only to HTTP modes)."""
+        return await self._request(
+            "DELETE", path, params=params, headers=headers, timeout_s=timeout_s
+        )
 
     def websocket(self, path: str) -> _WebSocketConnectContext:
         """Open a bidirectional WebSocket binary stream at ``path``.
@@ -3155,12 +3758,6 @@ class HTTPClient:
         ``ws = await client.websocket("/stream")``.
         """
         return _WebSocketConnectContext(self, path)
-
-    def _finalize_client_close_trace(self) -> None:
-        with self._trace_lock:
-            if not self._close_trace_emitted:
-                emit_scheduler_trace("http_client_close", client_id=self._client_id)
-                self._close_trace_emitted = True
 
     @staticmethod
     def _close_session_sync(session: aiohttp.ClientSession) -> None:
@@ -3174,6 +3771,39 @@ class HTTPClient:
             with contextlib.suppress(Exception):
                 session.detach()
 
+    @staticmethod
+    def _stop_sync_loop_handle(
+        loop: asyncio.AbstractEventLoop,
+        thread: threading.Thread | None,
+    ) -> None:
+        if not loop.is_closed():
+            with contextlib.suppress(Exception):
+                loop.call_soon_threadsafe(loop.stop)
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            thread.join(timeout=5.0)
+        if (thread is None or not thread.is_alive()) and not loop.is_closed():
+            with contextlib.suppress(Exception):
+                loop.close()
+
+    @staticmethod
+    def _run_sync_loop_thread(
+        loop: asyncio.AbstractEventLoop,
+        ready: threading.Event,
+        handles: _ClientHandles,
+        abort_event: threading.Event,
+    ) -> None:
+        asyncio.set_event_loop(loop)
+        ready.set()
+        try:
+            loop.run_forever()
+        finally:
+            abort_event.set()
+            handles.close_on_loop(loop)
+
     async def _shutdown_sync_loop(
         self, running_loop: asyncio.AbstractEventLoop
     ) -> None:
@@ -3182,8 +3812,12 @@ class HTTPClient:
                 return
             loop = self._sync_loop
             thread = self._sync_thread
+            finalizer = self._sync_finalizer
             self._sync_loop = None
             self._sync_thread = None
+            self._sync_finalizer = None
+        if finalizer is not None:
+            finalizer.detach()
         if not loop.is_closed():
             with contextlib.suppress(Exception):
                 loop.call_soon_threadsafe(loop.stop)
@@ -3198,7 +3832,7 @@ class HTTPClient:
         self._closed = True
         self._abort_event.set()
         running_loop = asyncio.get_running_loop()
-        if self._close_trace_emitted:
+        if self._handles.close_trace_emitted:
             await self._shutdown_sync_loop(running_loop)
             return
         owner_loop = self._loop
@@ -3235,20 +3869,20 @@ class HTTPClient:
         pending_session: aiohttp.ClientSession | None = None
         try:
             negotiate_lock, conn_lock, ws_lock = self._ensure_locks()
-            inflight_conn = self._conn
+            inflight_conn = self._handles.conn
             if inflight_conn is not None and conn_lock.locked():
                 with contextlib.suppress(Exception):
                     inflight_conn.abort_local("HTTPClient closing")
-            inflight_ws = self._ws_stream
+            inflight_ws = self._handles.ws_stream
             if inflight_ws is not None and ws_lock.locked():
                 with contextlib.suppress(Exception):
                     await inflight_ws.close()
             async with negotiate_lock:
                 async with conn_lock:
                     await self._stop_conn_reader(abort_conn=False)
-                    conn = self._conn
+                    conn = self._handles.conn
                     conn_id = self._conn_id
-                    self._conn = None
+                    self._handles.conn = None
                     self._conn_id = None
                     if conn is not None:
                         pending_conn = conn
@@ -3264,32 +3898,33 @@ class HTTPClient:
                                 conn.close, peer_dead=not sent_close
                             )
                         pending_conn = None
+                        session = self._handles.session
                         if (
                             not sent_close
                             and conn_id is not None
-                            and self._session is not None
-                            and not self._session.closed
+                            and session is not None
+                            and not session.closed
                         ):
                             with contextlib.suppress(Exception):
-                                async with self._session.delete(
+                                async with session.delete(
                                     f"{self._base_url}/__rlinf_connection__/{conn_id}",
                                     timeout=aiohttp.ClientTimeout(
-                                        total=self._bounded_control_timeout(1.0)
+                                        total=min(self._effective_timeout_s(1.0), 1.0)
                                     ),
                                 ) as _resp:
                                     await _resp.release()
 
                 async with ws_lock:
-                    if self._ws_stream is not None:
-                        ws = self._ws_stream
-                        self._ws_stream = None
+                    if self._handles.ws_stream is not None:
+                        ws = self._handles.ws_stream
+                        self._handles.ws_stream = None
                         with contextlib.suppress(Exception):
                             await ws.close()
                     await self._stop_ws_reader()
 
-                if self._session is not None:
-                    session = self._session
-                    self._session = None
+                if self._handles.session is not None:
+                    session = self._handles.session
+                    self._handles.session = None
                     pending_session = session
                     if not session.closed:
                         with contextlib.suppress(Exception):
@@ -3327,34 +3962,19 @@ class HTTPClient:
         if self._sync_loop is None or self._sync_loop.is_closed():
             loop = asyncio.new_event_loop()
             ready = threading.Event()
-
-            def _run() -> None:
-                asyncio.set_event_loop(loop)
-                ready.set()
-                try:
-                    loop.run_forever()
-                finally:
-                    pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
-                    for task in pending:
-                        task.cancel()
-                    if pending:
-                        with contextlib.suppress(Exception):
-                            loop.run_until_complete(
-                                asyncio.wait_for(
-                                    asyncio.gather(*pending, return_exceptions=True),
-                                    timeout=1.5,
-                                )
-                            )
-                    with contextlib.suppress(Exception):
-                        loop.run_until_complete(loop.shutdown_asyncgens())
-
             thread = threading.Thread(
-                target=_run, name="rlinf-http-client-loop", daemon=True
+                target=self._run_sync_loop_thread,
+                args=(loop, ready, self._handles, self._abort_event),
+                name="rlinf-http-client-loop",
+                daemon=True,
             )
             thread.start()
             ready.wait()
             self._sync_loop = loop
             self._sync_thread = thread
+            self._sync_finalizer = weakref.finalize(
+                self, self._stop_sync_loop_handle, loop, thread
+            )
         return self._sync_loop
 
     def _run_sync(self, coro: Coroutine[Any, Any, _T]) -> _T:
@@ -3376,41 +3996,32 @@ class HTTPClient:
 
     def _teardown_sync_fallback(self) -> None:
         """Close non-loop handles and emit close trace when async close cannot run."""
-        detach = self._conn_detach_reader
-        self._conn_detach_reader = None
-        if detach is not None:
-            detach()
+        self._handles.detach_reader()
         self._fail_pending(
             self._conn_pending, RuntimeError("HTTPClient connection closed.")
         )
         self._fail_pending(
             self._ws_pending, RuntimeError("HTTPClient WebSocket closed.")
         )
-        conn = self._conn
-        self._conn = None
         self._conn_id = None
-        if conn is not None:
-            with contextlib.suppress(Exception):
-                conn.close(peer_dead=True)
-        self._ws_stream = None
-        session = self._session
-        self._session = None
-        if session is not None:
-            self._close_session_sync(session)
         self._loop = None
-        self._finalize_client_close_trace()
+        self._handles.close_sync()
 
-    def _close_sync(self) -> None:
+    def close_sync(self) -> None:
         """Synchronously close the client and stop any background event loop."""
         self._closed = True
         self._abort_event.set()
-        if self._close_trace_emitted and self._sync_loop is None:
+        if self._handles.close_trace_emitted and self._sync_loop is None:
             return
         with self._sync_lock:
             loop = self._sync_loop
             thread = self._sync_thread
+            finalizer = self._sync_finalizer
             self._sync_loop = None
             self._sync_thread = None
+            self._sync_finalizer = None
+        if finalizer is not None:
+            finalizer.detach()
         if loop is not None and not loop.is_closed():
             closed_ok = False
             try:
@@ -3452,12 +4063,12 @@ class HTTPClient:
             and running_loop.is_running()
             and (owner_loop is None or owner_loop is running_loop)
         ):
-            if self._conn is not None and (
+            if self._handles.conn is not None and (
                 self._conn_pending
                 or (self._conn_lock is not None and self._conn_lock.locked())
             ):
                 with contextlib.suppress(Exception):
-                    self._conn.abort_local("HTTPClient closing")
+                    self._handles.conn.abort_local("HTTPClient closing")
             if (
                 self._close_task is None
                 or self._close_task.cancelled()

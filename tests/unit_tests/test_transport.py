@@ -145,6 +145,7 @@ def _cleanup_procs(procs: list[subprocess.Popen]) -> None:
             p.wait(timeout=5)
 
 
+@pytest.mark.cpu_only
 def test_binary_frame_codec_roundtrip_all_dtypes_and_edge_shapes():
     codec = BinaryFrameCodec()
     non_contig = torch.arange(12, dtype=torch.float32).reshape(3, 4).t()
@@ -386,6 +387,7 @@ def test_staging_ring_buffer_wraparound_out_of_order_and_saturation():
     s3.release()
 
 
+@pytest.mark.cpu_only
 def test_init_false_dataclass_and_zero_ray_aiohttp_layering():
     """Unregistered init=False dataclasses round-trip and transport/connection stay Ray/aiohttp-free."""
     codec = BinaryFrameCodec()
@@ -461,6 +463,7 @@ def test_connection_manager_epoch_and_endpoint_registry():
     assert mgr.get_http_endpoint("svc_a") is None
 
 
+@pytest.mark.cpu_only
 def test_http_server_client_all_transports_proxy_bypass_and_external_json(monkeypatch):
     """Test HTTPServer + HTTPClient across connection, ws-stream, http-frame, http-json, and external JSON server."""
     import aiohttp
@@ -622,6 +625,7 @@ def test_http_server_client_all_transports_proxy_bypass_and_external_json(monkey
     asyncio.run(_run())
 
 
+@pytest.mark.cpu_only
 def test_http_server_recovers_after_abrupt_client_crash(tmp_path):
     """Abrupt RLinf client exit cleans up its server Connection without hanging."""
     server_script = tmp_path / "srv.py"
@@ -706,6 +710,7 @@ def test_http_server_recovers_after_abrupt_client_crash(tmp_path):
             srv_proc.wait(timeout=5)
 
 
+@pytest.mark.cpu_only
 def test_cpu_tensor_group_p2p_shm_and_binomial_broadcast(tmp_path):
     """Verify zero-Gloo CPUTensorGroup for 2-rank P2P (small+SHM+async) and 3-rank broadcast."""
     child_code = "\n".join(
@@ -783,6 +788,7 @@ def test_cpu_tensor_group_p2p_shm_and_binomial_broadcast(tmp_path):
             _cleanup_procs(procs)
 
 
+@pytest.mark.cpu_only
 def test_cpu_tensor_group_bidirectional_stress_all_dtypes_and_4rank_broadcast(tmp_path):
     """Stress real multi-process CPUTensorGroup across concurrent P2P, 4-rank broadcast, and forced TCP."""
     child_code = "\n".join(
@@ -904,6 +910,7 @@ def test_cpu_tensor_group_bidirectional_stress_all_dtypes_and_4rank_broadcast(tm
             _cleanup_procs(procs)
 
 
+@pytest.mark.cpu_only
 def test_cpu_tensor_group_peer_crash_propagates_error_without_hanging(tmp_path):
     """Abrupt peer exit must fail pending async recv work promptly."""
     child_code = "\n".join(
@@ -1201,6 +1208,7 @@ class _HTTPClientWorker(Worker):
             await self.close_all_http()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.placement
 def test_worker_first_class_http_server_and_client_discovery():
     """Workers create/register/connect/close HTTP servers through first-class Worker APIs."""
@@ -3272,6 +3280,7 @@ def test_wave10_host_id_shm_mount_and_auto_transport_fast_fallback(monkeypatch):
     asyncio.run(_check_fast_fallback())
 
 
+@pytest.mark.cpu_only
 def test_wave12_shm_spawn_resource_tracker_and_nested_structured_numpy_dtype(tmp_path):
     """SHMBufferPool.attach across spawned children emits zero resource_tracker KeyErrors; nested structured NumPy dtypes round-trip."""
     # M4: Parent creates SHMBufferPool, spawned child attaches & reads & closes,
@@ -3356,6 +3365,7 @@ def test_wave12_shm_spawn_resource_tracker_and_nested_structured_numpy_dtype(tmp
         )
 
 
+@pytest.mark.cpu_only
 def test_http_zero_torch_and_zero_ray_standalone_and_mixed_peers(tmp_path):
     """HTTPServer/HTTPClient/BinaryFrameCodec run without torch/ray/numpy and interoperate with PyTorch peers."""
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -5645,7 +5655,12 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
 
     # 2. Full Connection P2P round-trip using persistent double-buffered slabs
     #    (slab size shrunk to 4 KB to exercise multi-chunk ping-pong wraparound).
-    def _run_pair(fake_lib: _FakeAscendCLLib, expect_disabled: bool) -> None:
+    def _run_pair(
+        fake_lib: _FakeAscendCLLib,
+        expect_disabled: bool,
+        *,
+        native_ipc: bool = False,
+    ) -> None:
         rt = AscendIpcRuntime(
             fake_lib,
             stream_provider=lambda _d: 1,
@@ -5661,8 +5676,22 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
             mp.setattr(
                 AcceleratorUtil,
                 "supports_tensor_ipc",
-                staticmethod(lambda _t: False),
+                staticmethod(lambda _t: native_ipc),
             )
+            if native_ipc:
+                from rlinf.scheduler.transport.accel_plane import AccelPlane
+
+                mp.setattr(
+                    AccelPlane,
+                    "pack_ipc_tensor",
+                    staticmethod(
+                        lambda _t: (_ for _ in ()).throw(
+                            AssertionError(
+                                "native tensor IPC must not preempt DeviceIpcRuntime"
+                            )
+                        )
+                    ),
+                )
 
             port, pair_stores = _make_tcp_stores(2, timeout_s=20)
 
@@ -5775,6 +5804,17 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
                         assert torch.equal(got, exp)
 
                 assert (
+                    conns[0]._get_ready_transport().supports_native_tensor_ipc is False
+                )
+                assert (
+                    conns[0]
+                    ._get_ready_transport()
+                    .preferred_slab_bytes(
+                        torch.device("privateuseone:0"), same_device_ipc=True
+                    )
+                    == 4096
+                )
+                assert (
                     conns[0]._get_ready_transport().device_ipc_slab_disabled
                     is expect_disabled
                 )
@@ -5801,7 +5841,45 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
             assert len(fake_lib.imported) == 0
 
     _run_pair(_FakeAscendCLLib(fail_import=False), expect_disabled=False)
+    _run_pair(
+        _FakeAscendCLLib(fail_import=False),
+        expect_disabled=False,
+        native_ipc=True,
+    )
     _run_pair(_FakeAscendCLLib(fail_import=True), expect_disabled=True)
+
+    # Native per-tensor IPC remains the fallback when no DeviceIpcRuntime is available.
+    fallback_spec = ConnectionSpec(
+        name="native_ipc_fallback_probe",
+        peers=(
+            PeerSpec(
+                rank=0,
+                name="np0",
+                ip="127.0.0.1",
+                accelerator_type=AcceleratorType.NPU,
+            ),
+            PeerSpec(
+                rank=1,
+                name="np1",
+                ip="127.0.0.1",
+                accelerator_type=AcceleratorType.NPU,
+            ),
+        ),
+        master_addr="127.0.0.1",
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            AcceleratorUtil, "get_device_ipc_runtime", staticmethod(lambda _t: None)
+        )
+        mp.setattr(
+            AcceleratorUtil, "supports_tensor_ipc", staticmethod(lambda _t: True)
+        )
+        assert (
+            Transport(
+                rank=0, num_channels=1, spec=fallback_spec
+            ).supports_native_tensor_ipc
+            is True
+        )
 
     # 2a. Per-lane fallback isolation: OOM on a second lane (rank 1 -> rank 0)
     #     must fall back only that lane to CPU-SHM while the established lane
@@ -8128,10 +8206,10 @@ def test_http_default_unbounded_timeout_across_transports():
                         await cli.post(
                             "/slow", {"m": mode, "delay_s": 0.4}, timeout_s=0.03
                         )
-                    if mode == "connection" and cli._conn is not None:
+                    if mode == "connection" and cli.connection is not None:
                         # Exercise the DELETE /__rlinf_connection__/{id} fallback path on close
                         # when timeout_s is None.
-                        cli._conn.abort_local("test close cleanup")
+                        cli.connection.abort_local("test close cleanup")
                 finally:
                     await cli.close()
 
@@ -8297,3 +8375,571 @@ def test_http_server_and_client_support_compressed_payloads_above_256mib():
                         assert int(got[0]) == 17 and int(got[-1]) == 63
 
     asyncio.run(_run())
+
+
+def test_transport_error_and_rpc_error_pickle_roundtrip():
+    """TransportError and RPCError preserve HTTP status and body across pickle."""
+    import pickle
+
+    from rlinf.scheduler.connection.http import RPCError
+    from rlinf.scheduler.transport.errors import TransportError
+
+    err = TransportError("request failed", status=503, body="overloaded")
+    restored = pickle.loads(pickle.dumps(err))
+    assert type(restored) is TransportError
+    assert str(restored) == "request failed"
+    assert restored.status == 503
+    assert restored.body == "overloaded"
+
+    plain = TransportError("plain error")
+    restored_plain = pickle.loads(pickle.dumps(plain))
+    assert restored_plain.status is None
+    assert restored_plain.body == ""
+
+    rpc = RPCError(422, "bad field")
+    restored_rpc = pickle.loads(pickle.dumps(rpc))
+    assert type(restored_rpc) is RPCError
+    assert restored_rpc.status == 422
+    assert restored_rpc.message == "bad field"
+
+
+def test_http_client_raw_request_and_per_request_headers(monkeypatch):
+    """HTTPClient.request skips transport probing, bypasses proxies, and forwards headers."""
+    import pickle
+    import threading
+    from http.server import BaseHTTPRequestHandler
+    from http.server import HTTPServer as StdHTTPServer
+
+    from rlinf.scheduler import HTTPClient, HTTPServer, SyncHTTPClient, TransportError
+    from rlinf.scheduler.transport.codec import BinaryFrameCodec
+
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+
+    seen_paths: list[str] = []
+    codec = BinaryFrameCodec()
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen_paths.append(f"GET {self.path}")
+            if self.path == "/health" or self.path.startswith("/health?"):
+                body = json.dumps({"status": "ok"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("X-Echo-Header", self.headers.get("X-Custom", ""))
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "9")
+            self.end_headers()
+            self.wfile.write(b"not found")
+
+        def do_POST(self):
+            seen_paths.append(f"POST {self.path}")
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            if self.path == "/frame":
+                payload = codec.decode(raw)
+                reply = bytes(
+                    codec.encode(
+                        {"payload": payload, "hdr": self.headers.get("X-Trace")}
+                    )
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", BinaryFrameCodec.CONTENT_TYPE)
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+                return
+            if self.path == "/err_msgpack":
+                body = msgpack.packb({"error": "busy"}, use_bin_type=True)
+                self.send_response(503)
+                self.send_header("Content-Type", "application/msgpack")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/err":
+                self.send_response(418)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", "6")
+                self.end_headers()
+                self.wfile.write(b"teapot")
+                return
+            if self.path == "/inspect_accept":
+                body = json.dumps(
+                    {
+                        "accept": self.headers.get("Accept", ""),
+                        "content_type": self.headers.get("Content-Type", ""),
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            body = json.dumps(
+                {"raw": raw.decode("utf-8"), "hdr": self.headers.get("X-Key")}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    server = StdHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        with SyncHTTPClient(
+            base_url,
+            transport="http-frame",
+            timeout_s=None,
+            connect_timeout_s=5.0,
+            keepalive_timeout_s=4.0,
+            max_connections=16,
+        ) as sync_client:
+            resp = sync_client.request("GET", "/health", headers={"X-Custom": "yes"})
+            assert resp.status == 200
+            assert resp.json() == {"status": "ok"}
+            assert resp.headers.get("x-echo-header") == "yes"
+            assert resp.headers.get("X-Echo-Header") == "yes"
+
+            err_resp = sync_client.request("POST", "/err", data=b"x")
+            assert err_resp.status == 418
+            with pytest.raises(TransportError) as exc_info:
+                err_resp.raise_for_status(f"{base_url}/err")
+            restored = pickle.loads(pickle.dumps(exc_info.value))
+            assert restored.status == 418
+            assert restored.body == "teapot"
+
+            frame_reply = sync_client.post(
+                "/frame", {"n": 3}, headers={"X-Trace": "t-1"}
+            )
+            assert frame_reply == {"payload": {"n": 3}, "hdr": "t-1"}
+
+        with SyncHTTPClient(base_url, transport="auto") as auto_sync:
+            resp = auto_sync.request("GET", "/health")
+            assert resp.status == 200
+            assert resp.json() == {"status": "ok"}
+
+        async def _run_async() -> None:
+            async with HTTPClient(
+                base_url,
+                transport="http-frame",
+                timeout_s=None,
+                connect_timeout_s=5.0,
+                keepalive_timeout_s=4.0,
+                max_connections=16,
+            ) as async_client:
+                resp = await async_client.request(
+                    "POST", "/echo", data=b"hello", headers={"X-Key": "k-9"}
+                )
+                assert resp.status == 200
+                assert resp.json() == {"raw": "hello", "hdr": "k-9"}
+
+            # Lowercase per-request and client-level headers must not be overwritten.
+            for mode in ("http-msgpack", "http-frame"):
+                async with HTTPClient(base_url, transport=mode) as client:
+                    res = await client.post(
+                        "/inspect_accept",
+                        {"x": 1},
+                        headers={"accept": "application/json"},
+                    )
+                    assert res["accept"] == "application/json"
+
+            async with HTTPClient(
+                base_url,
+                transport="http-msgpack",
+                headers={
+                    "Accept": "application/x-msgpack",
+                    "Content-Type": "application/x-msgpack",
+                },
+            ) as mp_client:
+                res = await mp_client.post("/inspect_accept", {"x": 1})
+                assert res == {
+                    "accept": "application/x-msgpack",
+                    "content_type": "application/x-msgpack",
+                }
+                assert mp_client._send_ring is None
+                with pytest.raises(TransportError) as mp_err:
+                    await mp_client.post("/err_msgpack", {"x": 1})
+                assert mp_err.value.status == 503
+                assert "busy" in mp_err.value.body
+
+            async with HTTPClient(
+                base_url,
+                transport="http-frame",
+                headers={"accept": "application/json"},
+            ) as frame_client:
+                res = await frame_client.post("/inspect_accept", {"x": 1})
+                assert res["accept"] == "application/json"
+                assert frame_client._send_ring is not None
+
+            auto_async = HTTPClient(base_url, transport="auto")
+            try:
+                resp = await auto_async.request("GET", "/health")
+                assert resp.status == 200
+                assert auto_async._send_ring is None
+                # Repeated query parameters must be preserved in raw request().
+                resp_q = await auto_async.request("GET", "/health?tag=one&tag=two")
+                assert resp_q.status == 200
+                resp_q2 = await auto_async.request(
+                    "GET", "/health?tag=one&tag=two", params={"extra": "3"}
+                )
+                assert resp_q2.status == 200
+            finally:
+                await auto_async.close()
+
+        asyncio.run(_run_async())
+        assert not any(HTTPServer.TRANSPORT_INFO_PATH in p for p in seen_paths)
+        assert set(seen_paths) == {
+            "GET /health",
+            "GET /health?tag=one&tag=two",
+            "GET /health?tag=one&tag=two&extra=3",
+            "POST /err",
+            "POST /err_msgpack",
+            "POST /frame",
+            "POST /echo",
+            "POST /inspect_accept",
+        }
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_http_client_and_server_standard_msgpack():
+    """HTTPServer and HTTPClient support standard application/msgpack requests and responses."""
+    from aiohttp import web
+
+    from rlinf.scheduler import (
+        HTTPClient,
+        HTTPServer,
+        RPCError,
+        SyncHTTPClient,
+    )
+
+    async def _run() -> None:
+        server = HTTPServer(host="127.0.0.1", port=0)
+
+        @server.post("/echo")
+        def echo(data):
+            return {"echo": data, "raw": b"\x01\x02", 7: "int-key"}
+
+        @server.post("/fail")
+        def fail(data):
+            del data
+            raise RPCError(422, "bad msgpack input")
+
+        @server.post("/json_to_msgpack")
+        def json_to_msgpack(data):
+            return web.Response(
+                body=msgpack.packb(
+                    [{"prompt": data["prompt"], 0: b"blob"}], use_bin_type=True
+                ),
+                content_type="application/msgpack",
+            )
+
+        @server.post("/msgpack_error")
+        def msgpack_error(data):
+            del data
+            return web.Response(
+                status=422,
+                body=msgpack.packb({"error": "busy"}, use_bin_type=True),
+                content_type="application/msgpack",
+            )
+
+        async with server:
+            assert "http-msgpack" in server.transport_capabilities()["protocols"]
+
+            # Explicit http-msgpack async round-trip (no transport probe)
+            async with HTTPClient(server.url, transport="http-msgpack") as client:
+                reply = await client.post("/echo", {"k": [1, 2], "b": b"xyz", 3: True})
+                assert reply == {
+                    "echo": {"k": [1, 2], "b": b"xyz", 3: True},
+                    "raw": b"\x01\x02",
+                    7: "int-key",
+                }
+                with pytest.raises(RPCError) as err:
+                    await client.post("/fail", {"bad": 1})
+                assert err.value.status == 422
+                assert "bad msgpack input" in err.value.message
+
+            # JSON request -> automatic application/msgpack response decoding
+            # must be consistent across HTTP and upgraded transports (auto/ws-stream).
+            for mode in ("http-json", "ws-stream", "auto"):
+                async with HTTPClient(server.url, transport=mode) as client:
+                    out = await client.post(
+                        "/json_to_msgpack", {"prompt": f"pick-{mode}"}
+                    )
+                    assert out == [{"prompt": f"pick-{mode}", 0: b"blob"}]
+                    if mode in ("ws-stream", "auto"):
+                        with pytest.raises(ValueError, match="Per-request headers"):
+                            await client.post(
+                                "/json_to_msgpack",
+                                {"prompt": "hdr"},
+                                headers={"X-Auth": "secret"},
+                            )
+
+            # Binary MessagePack error bodies must preserve HTTP status without UnicodeDecodeError.
+            for mode in (
+                "http-msgpack",
+                "http-json",
+                "http-frame",
+                "ws-stream",
+                "auto",
+            ):
+                async with HTTPClient(server.url, transport=mode) as client:
+                    with pytest.raises(RPCError) as err:
+                        await client.post("/msgpack_error", {"x": 1})
+                    assert err.value.status == 422
+                    assert "busy" in err.value.message
+
+            # SyncHTTPClient with http-msgpack, raw HTTPResponse.msgpack(), and close_sync()
+            def _sync_calls() -> None:
+                with SyncHTTPClient(server.url, transport="http-msgpack") as sc:
+                    sync_reply = sc.post("/echo", {"sync": b"ok"})
+                    assert sync_reply["echo"] == {"sync": b"ok"}
+                    assert sync_reply["raw"] == b"\x01\x02"
+                    raw_resp = sc.request(
+                        "POST",
+                        "/echo",
+                        data=msgpack.packb({"via": "raw"}, use_bin_type=True),
+                        headers={
+                            "Content-Type": "application/msgpack",
+                            "Accept": "application/msgpack",
+                        },
+                    )
+                    assert raw_resp.status == 200
+                    assert raw_resp.msgpack()["echo"] == {"via": "raw"}
+
+                direct_client = HTTPClient(server.url, transport="http-msgpack")
+                direct_client.sync().post("/echo", {"direct": True})
+                direct_client.close_sync()
+                assert direct_client.closed
+
+            await asyncio.to_thread(_sync_calls)
+
+    asyncio.run(_run())
+
+
+def test_unclosed_sync_http_client_gc_closes_session_and_loop(caplog):
+    """Unclosed SyncHTTPClient instances GC cleanly across HTTP and upgraded modes."""
+    import gc
+    import logging
+    import warnings
+    import weakref
+
+    from rlinf.scheduler import HTTPServer, SyncHTTPClient
+
+    async def _run() -> None:
+        server = HTTPServer(host="127.0.0.1", port=0)
+
+        @server.post("/ping")
+        def ping(data):
+            return {"pong": data["v"]}
+
+        async with server:
+
+            def _exercise_gc(mode: str) -> None:
+                client = SyncHTTPClient(server.url, transport=mode)
+                assert client.post("/ping", {"v": mode}) == {"pong": mode}
+                inner = client._client
+                handles = inner._handles
+                client_ref = weakref.ref(inner)
+                loop = inner._sync_loop
+                thread = inner._sync_thread
+                session = handles.session
+                assert loop is not None and thread is not None and session is not None
+                del inner
+                del client
+                gc.collect()
+                assert client_ref() is None, (
+                    f"SyncHTTPClient(transport={mode!r}) leaked strong reference on GC"
+                )
+                assert not thread.is_alive(), (
+                    f"Background loop thread stayed alive after GC in mode={mode!r}"
+                )
+                assert loop.is_closed()
+                assert session.closed
+                assert handles.close_trace_emitted
+
+            with (
+                caplog.at_level(logging.ERROR, logger="asyncio"),
+                warnings.catch_warnings(record=True) as caught,
+            ):
+                warnings.simplefilter("always", ResourceWarning)
+                for mode in ("http-json", "ws-stream", "auto"):
+                    await asyncio.to_thread(_exercise_gc, mode)
+                gc.collect()
+
+            unclosed_warnings = [
+                str(w.message)
+                for w in caught
+                if "Unclosed client session" in str(w.message)
+                or "Unclosed connector" in str(w.message)
+            ]
+            assert not unclosed_warnings, (
+                f"Leaked session warnings: {unclosed_warnings}"
+            )
+            assert not any(
+                "Unclosed client session" in rec.getMessage() for rec in caplog.records
+            )
+
+    asyncio.run(_run())
+
+
+def test_http_client_normalizes_timeout_errors(monkeypatch):
+    """HTTPClient normalizes non-TimeoutError asyncio timeouts (Python 3.10) to TimeoutError/TransportError."""
+    import socket
+    import time
+
+    from rlinf.scheduler import HTTPClient, SyncHTTPClient, TransportError
+
+    # 1. Live stalled TCP listener: request() raises TimeoutError and negotiation honors
+    # per-call timeout_s even when the client was constructed with timeout_s=None.
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(8)
+    port = sock.getsockname()[1]
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        with SyncHTTPClient(base_url, transport="http-json", timeout_s=None) as sc:
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError):
+                sc.request("GET", "/health", timeout_s=0.15)
+            assert time.monotonic() - t0 < 1.0
+
+        # Client-level timeout_s and connect_timeout_s must remain active when
+        # per-request timeout_s is omitted (aiohttp treats explicit timeout=None as unbounded).
+        with SyncHTTPClient(base_url, transport="http-json", timeout_s=0.15) as sc:
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError):
+                sc.request("GET", "/health")
+            assert time.monotonic() - t0 < 1.0
+
+        with SyncHTTPClient(base_url, transport="http-msgpack", timeout_s=0.15) as sc:
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError):
+                sc.post("/health", {"ping": 1})
+            assert time.monotonic() - t0 < 1.0
+
+        unbounded = HTTPClient(base_url, timeout_s=None, connect_timeout_s=3.5)
+        try:
+            default_timeout = unbounded._call_timeout(None)
+            assert default_timeout.total is None
+            assert default_timeout.sock_connect == 3.5
+            assert unbounded._send_ring is None
+        finally:
+            unbounded.close_sync()
+
+        for mode, expected_exc in (
+            ("auto", TransportError),
+            ("http-json", TransportError),
+            ("ws-stream", TimeoutError),
+            ("connection", TimeoutError),
+        ):
+            with SyncHTTPClient(base_url, transport=mode, timeout_s=None) as sc:
+                t0 = time.monotonic()
+                with pytest.raises(expected_exc):
+                    sc.get("/health", timeout_s=0.15)
+                assert time.monotonic() - t0 < 1.0, (
+                    f"Negotiation in mode={mode!r} with timeout_s=None exceeded per-call budget"
+                )
+    finally:
+        sock.close()
+
+    # 2. Simulate Python 3.10 where asyncio.TimeoutError is not a subclass of TimeoutError.
+    #    Scope the monkeypatch so section 3 runs with the real asyncio.TimeoutError on Python 3.10.
+    class _Py310AsyncioTimeout(Exception):
+        pass
+
+    async def _run_py310_sim(mp: pytest.MonkeyPatch) -> None:
+        async with HTTPClient(base_url, transport="http-json") as client:
+            session = await client._ensure_session()
+
+            def _raise_timeout(*args, **kwargs):
+                del args, kwargs
+                raise _Py310AsyncioTimeout("stalled")
+
+            mp.setattr(session, "request", _raise_timeout)
+            with pytest.raises(TimeoutError):
+                await client.request("GET", "/health", timeout_s=0.1)
+            client._json_tagged = False
+            with pytest.raises(TimeoutError):
+                await client.get("/health", timeout_s=0.1)
+
+        async with HTTPClient(base_url, transport="auto") as auto_client:
+
+            async def _probe_timeout(session, *, timeout_s=None):
+                del session, timeout_s
+                raise _Py310AsyncioTimeout("probe stalled")
+
+            mp.setattr(auto_client, "_probe_rlinf_transport_info", _probe_timeout)
+            with pytest.raises(TransportError):
+                await auto_client.get("/health", timeout_s=0.1)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(asyncio, "TimeoutError", _Py310AsyncioTimeout)
+        asyncio.run(_run_py310_sim(mp))
+
+    # 3. Upgraded RPC honors client-level timeout_s and rejects expired requests waiting on locks
+    #    before sending them to the server.
+    async def _run_deadline_checks() -> None:
+        from rlinf.scheduler import HTTPServer
+
+        update_hits = 0
+        server = HTTPServer(host="127.0.0.1", port=0)
+
+        @server.post("/slow")
+        async def slow(data):
+            await asyncio.sleep(0.6)
+            return {"echo": data}
+
+        @server.post("/update")
+        def update(data):
+            nonlocal update_hits
+            update_hits += 1
+            return {"ok": data}
+
+        async with server:
+            # Client-level timeout_s must bound upgraded RPCs even without per-call timeout_s.
+            # Give the initial 2-rank handshake generous headroom, then omit timeout_s on /slow.
+            async with HTTPClient(
+                server.url, transport="auto", timeout_s=0.15
+            ) as client:
+                assert await client.post(
+                    "/update", {"warmup": True}, timeout_s=5.0
+                ) == {"ok": {"warmup": True}}
+                update_hits = 0
+                t0 = time.monotonic()
+                with pytest.raises(TimeoutError):
+                    await client.post("/slow", {"v": 1})
+                assert time.monotonic() - t0 < 0.5
+
+            # A short-deadline POST queued behind a slow handshake must time out without hitting /update.
+            async with HTTPClient(server.url, transport="ws-stream") as ws_client:
+                orig_open = ws_client._open_ws_stream
+
+                async def _slow_open(*, timeout_s=None):
+                    await asyncio.sleep(0.4)
+                    return await orig_open(timeout_s=timeout_s)
+
+                ws_client._open_ws_stream = _slow_open
+                t1 = asyncio.create_task(ws_client.post("/slow", {"first": 1}))
+                await asyncio.sleep(0.02)
+                t0 = time.monotonic()
+                with pytest.raises(TimeoutError):
+                    await ws_client.post("/update", {"expired": 1}, timeout_s=0.05)
+                assert time.monotonic() - t0 < 0.35
+                await t1
+                assert update_hits == 0
+
+    asyncio.run(_run_deadline_checks())

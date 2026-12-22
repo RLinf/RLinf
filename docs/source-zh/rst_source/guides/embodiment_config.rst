@@ -124,6 +124,8 @@ algorithm
      - 重要性比值的 PPO 上/下裁剪界（非对称裁剪）。
    * - ``algorithm.clip_ratio_c``
      - PPO 的 dual-clip 边界常数（``null`` 或省略表示禁用；设为大于 ``1.0`` 的有限数值，如 ``3.0``，即可启用）。
+   * - ``algorithm.kl_clip_target``
+     - 同步 FSDP OpenPI PPO/GRPO 中按动作块条件 KL 收紧概率比 clip 范围的目标值（``null`` 或省略表示禁用；命令行需加 ``+``，如 ``+algorithm.kl_clip_target=0.05``）。详见 :ref:`按 KL 收紧概率比的 clip 范围 <kl-adaptive-clip-bounds>`。
    * - ``algorithm.value_clip``
      - 价值函数裁剪阈值（PPO 价值损失）。
    * - ``algorithm.huber_delta``
@@ -133,9 +135,7 @@ algorithm
    * - ``algorithm.gae_lambda``
      - GAE 平滑因子。
    * - ``algorithm.max_recompute_logprob_gap``
-     - 开启 ``algorithm.recompute_logprobs`` 时，若某个样本的总 log-probability 在 rollout
-       与 actor 之间的差值超过该值，则停止训练。``null``\ （默认）只把最大差值记录为
-       ``actor/rollout_train_joint_logprob_gap_max``。
+     - 开启 ``algorithm.recompute_logprobs`` 时，若某个样本的总 log-probability 在 rollout 与 actor 之间的差值超过该值，则停止训练。``null``\ （默认）只把最大差值记录为 ``actor/rollout_train_joint_logprob_gap_max``。OpenPI 减小跨 batch size 差异的配置见 :ref:`用 Batch-Invariant 算子对齐 rollout 与 actor 的 log-prob <openpi-batch-invariant>`。
 
 ``algorithm.group_size``\ （每个 prompt 的回复数；GRPO 始终 > 1）为共享键，在
 :doc:`basic_config` 中说明。
@@ -398,6 +398,8 @@ actor
      - 动作空间维度。
    * - ``actor.model.num_action_chunks``
      - 环境实际执行的动作块长度。对 OpenPI（``openpi``）而言，这 **不是** 网络 horizon：后者优先用 ``openpi.action_horizon``，否则用 ``openpi.config_name`` 对应官方 OpenPI ``TrainConfig.model.action_horizon``。参见 :doc:`../examples/embodied/pi0`。
+   * - ``actor.model.openpi.batch_invariant_ops``
+     - 为 OpenPI 的图像 patch 投影、线性层、FFN、RMSNorm 方差归约、注意力与 RL head 启用 batch-invariant 算子，以减小不同 batch size 下的 log-prob 差异。默认为 ``False``，需要 NVIDIA Ampere（SM80+）及以上 GPU、PyTorch 2.6+ 与 Triton。参见 :ref:`用 Batch-Invariant 算子对齐 rollout 与 actor 的 log-prob <openpi-batch-invariant>`。
    * - ``actor.model.use_proprio``
      - 是否向模型输入本体感受状态。
    * - ``actor.model.use_film``

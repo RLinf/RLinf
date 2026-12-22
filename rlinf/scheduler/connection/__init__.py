@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from .connection import Connection, ConnectionWorkQueue
     from .http import (
         HTTPClient,
+        HTTPResponse,
         HTTPServer,
         RPCError,
         SyncHTTPClient,
@@ -59,6 +60,7 @@ _LAZY_EXPORTS: dict[str, str] = {
     "ConnectionSpec": ".spec",
     "ConnectionWorkQueue": ".connection",
     "HTTPClient": ".http",
+    "HTTPResponse": ".http",
     "HTTPServer": ".http",
     "LocalConnection": ".local",
     "PeerCommunicationError": ".async_work",
@@ -84,6 +86,7 @@ __all__ = [
     "ConnectionSpec",
     "ConnectionWorkQueue",
     "HTTPClient",
+    "HTTPResponse",
     "HTTPServer",
     "LocalConnection",
     "PeerCommunicationError",

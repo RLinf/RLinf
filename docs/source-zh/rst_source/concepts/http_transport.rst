@@ -19,7 +19,7 @@ RLinf 的做法是对外保持标准 HTTP，底层自动换更快的通道。服
    :widths: 24 24 52
 
    * - 运行环境
-     - 自动使用的传输方式
+     - 传输方式
      - 数据如何传输
    * - 同机同卡 GPU
      - ``connection``\ （CUDA IPC）
@@ -36,6 +36,9 @@ RLinf 的做法是对外保持标准 HTTP，底层自动换更快的通道。服
    * - 未装 PyTorch 或经过 HTTP 代理
      - ``ws-stream`` / ``http-frame``
      - 留在同一个 HTTP 端口上，用二进制帧收发数据，可选 LZ4 或 Zstd 压缩。
+   * - 外部 MessagePack HTTP 服务
+     - ``http-msgpack``\ （显式指定）
+     - 标准 ``application/msgpack`` 收发（任意 HTTP 模式收到 MessagePack 响应头时均自动解码）。
    * - 外部 HTTP 服务或 ``curl``
      - ``http-json``
      - 标准 ``application/json``\ ，不依赖 RLinf 客户端。
@@ -80,7 +83,7 @@ RLinf 的做法是对外保持标准 HTTP，底层自动换更快的通道。服
 
 如果两端都装了 PyTorch 且网络直通，客户端会建一条专用的点对点连接（底层复用 RLinf worker 间的通信模块）。同一条消息里同时包含 CPU 数据和 GPU tensor 时，CPU tensor 和 NumPy 数组走共享内存或 TCP，GPU tensor 按所在显卡走 CUDA IPC（不支持 IPC 的硬件自动改走共享内存）或 CCL。消息里只有 CPU 数据时，整个过程不会初始化 CUDA。
 
-如果任意一端没有安装 PyTorch，或者中间经过了只放行 HTTP 端口的代理，客户端会停留在同一个 HTTP 端口上，改用二进制 WebSocket（\ ``ws-stream``\ ）或二进制 HTTP 帧（\ ``http-frame``\ ，支持 LZ4 和 Zstd 压缩）；对接外部普通服务时会自动退回标准 JSON。客户端意外退出后，服务端会回收该客户端占用的连接、共享内存和通信组，不影响其他客户端。
+如果任意一端没有安装 PyTorch，或者中间经过了只放行 HTTP 端口的代理，客户端会停留在同一个 HTTP 端口上，改用二进制 WebSocket（\ ``ws-stream``\ ）或二进制 HTTP 帧（\ ``http-frame``\ ，支持 LZ4 和 Zstd 压缩）；对接外部普通服务时，自动模式退回标准 JSON，显式选择 ``http-msgpack`` 可收发标准 MessagePack，任意 HTTP 模式收到 MessagePack 响应头时也会自动解码。客户端意外退出后，服务端会回收该客户端占用的连接、共享内存和通信组，不影响其他客户端。
 
 实测性能
 --------

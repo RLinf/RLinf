@@ -36,6 +36,9 @@ With the default ``transport="auto"``, the client picks the transport that fits 
    * - No PyTorch or HTTP proxy
      - ``ws-stream`` or ``http-frame``
      - Traffic stays on the HTTP port using binary frames with optional LZ4 or Zstd compression.
+   * - External MessagePack HTTP service
+     - ``http-msgpack`` (explicit)
+     - Standard ``application/msgpack`` requests and responses (auto-decoded on any HTTP response with a MessagePack content type).
    * - External HTTP server or ``curl``
      - ``http-json``
      - Plain ``application/json`` with no RLinf client required.
@@ -80,7 +83,7 @@ On its first request in ``transport="auto"`` mode, the client sends a small disc
 
 When both sides have PyTorch and can connect directly, the client opens a dedicated peer-to-peer connection built on the same transport layer RLinf workers use. If a single request mixes CPU data and GPU tensors, CPU tensors and NumPy arrays go over shared memory or TCP while GPU tensors go over CUDA IPC on the same GPU (falling back to shared memory on hardware without IPC) or CCL across GPUs and machines. CPU-only requests never initialize CUDA.
 
-If either side runs without PyTorch, or traffic goes through a proxy that exposes only the HTTP port, the client stays on the HTTP port and uses binary WebSockets (``ws-stream``) or binary HTTP frames (``http-frame``, with optional LZ4 or Zstd compression). Against a non-RLinf server, it falls back to standard JSON. If a client crashes, the server cleans up that client's sockets, shared memory, and CCL group without affecting other clients.
+If either side runs without PyTorch, or traffic goes through a proxy that exposes only the HTTP port, the client stays on the HTTP port and uses binary WebSockets (``ws-stream``) or binary HTTP frames (``http-frame``, with optional LZ4 or Zstd compression). Against a non-RLinf server, auto mode falls back to standard JSON, explicit ``http-msgpack`` mode sends and receives standard MessagePack, and any HTTP mode decodes MessagePack responses automatically. If a client crashes, the server cleans up that client's sockets, shared memory, and CCL group without affecting other clients.
 
 Performance
 -----------
