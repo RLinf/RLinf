@@ -22,6 +22,7 @@ from omegaconf import DictConfig
 
 from rlinf.data.schema.actor_batch import DynamicActorBatch, TokenRows
 from rlinf.scheduler import Worker
+from rlinf.scheduler.worker import get_current_device
 from rlinf.utils.data_iter_utils import (
     get_iterator_k_split,
     merge_list,
@@ -29,7 +30,6 @@ from rlinf.utils.data_iter_utils import (
     split_list,
 )
 from rlinf.utils.torch_functionals import batch_pad_to_fixed_len
-from rlinf.utils.utils import get_current_device
 
 if TYPE_CHECKING:
     from vllm.outputs import CompletionOutput

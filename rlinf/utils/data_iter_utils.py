@@ -23,7 +23,7 @@ import numpy as np
 import torch
 from torch import distributed as dist
 
-from rlinf.utils.utils import get_current_device
+from rlinf.scheduler.worker import get_current_device
 
 if TYPE_CHECKING:
     from rlinf.data.schema.actor_batch import DynamicActorBatch

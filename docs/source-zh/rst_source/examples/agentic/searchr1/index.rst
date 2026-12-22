@@ -256,8 +256,8 @@ Search-R1 强化学习训练
 
       .. code-block:: bash
 
-         hf download Qwen/Qwen2.5-3B-Instruct --local-dir ./Qwen2.5-3B-Instruct
-         hf download --repo-type dataset RLinf/Search-R1-Data --local-dir ./Search-R1-Data
+         .venv-ascend/bin/hf download Qwen/Qwen2.5-3B-Instruct --local-dir ./Qwen2.5-3B-Instruct
+         .venv-ascend/bin/hf download --repo-type dataset RLinf/Search-R1-Data --local-dir ./Search-R1-Data
 
       按 :ref:`本地检索服务说明 <searchr1-retriever>`，在配有 NVIDIA GPU 或昇腾 NPU 的独立主机上部署 Qdrant 检索服务，或使用训练 worker 可以访问的现有服务。
 
@@ -267,14 +267,10 @@ Search-R1 强化学习训练
 
       .. code-block:: bash
 
-         export HCCL_INTRA_ROCE_ENABLE=1
-         export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
-         export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
-         export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
          rlinf train --venv .venv-ascend searchr1/train_qwen2.5_ascend \
            rollout.model.model_path=./Qwen2.5-3B-Instruct \
            'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
-           tools.search.server_addr=<server_ip>:8000
+           'tools.search.server_addr=<server_ip>:8000'
 
       .. note::
 

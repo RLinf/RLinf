@@ -1,5 +1,6 @@
 defaults:
   - qwen2.5-1.5b-enginehttp-multiturn-fsdp
+  - _self_
 
 runner:
   logger:
@@ -19,7 +20,7 @@ rollout:
 
 actor:
   model:
-    attn_implementation: ascend_fusion
+    attn_implementation: flash_attention_2
 
 data:
   train_data_paths: ["/path/to/calc_x/train.parquet"]

@@ -3322,4 +3322,15 @@ class Worker(metaclass=WorkerMeta):
         return f"{group_name}(rank={rank})"
 
 
+def get_current_device(worker: Worker | type[Worker] = Worker) -> torch.device:
+    """Use the worker's device settings, defaulting to the process-wide settings."""
+    device_type = worker.torch_device_type
+    if device_type in (None, "cpu"):
+        return torch.device("cpu")
+    current = worker.torch_platform.current_device()
+    if isinstance(current, (str, torch.device)):
+        return torch.device(current)
+    return torch.device(device_type, current)
+
+
 _DEFAULT_CHECK_WORKER_ALIVE = Worker.check_worker_alive

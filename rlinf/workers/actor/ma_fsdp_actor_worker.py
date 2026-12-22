@@ -49,6 +49,7 @@ from rlinf.hybrid_engines.fsdp.utils import (
     unpack_sequences,
 )
 from rlinf.scheduler import Channel
+from rlinf.scheduler.worker import get_current_device
 from rlinf.utils.data_iter_utils import (
     get_iterator_k_split,
     get_reverse_idx,
@@ -72,7 +73,6 @@ from rlinf.utils.utils import (
     compute_entropy_from_logits,
     cpu_dict,
     cpu_weight_swap,
-    get_current_device,
     validate_valid_token_scale_cfg,
 )
 from rlinf.workers.actor.fsdp_actor_worker import (

@@ -120,15 +120,16 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
       .. include:: _ascend_agentic.rst
 
-      Install the calculator workflow dependencies in the active environment:
+      Activate the Ascend environment and install the calculator dependencies:
 
       .. code-block:: bash
 
+         source .venv-ascend/bin/activate
          UV_TORCH_BACKEND=cpu uv pip install --no-config \
            --override requirements/agentic/sglang_0.5.12.post1_npu_overrides.txt \
            -r requirements/agentic/agentlightning_npu.txt
 
-      Training runs on one Ascend node using all visible NPUs. The shared Ascend agentic runtime is verified on 8×910B3 (64 GB each) with Search-R1; minimum NPU memory and convergence for ``calc_x`` remain unverified.
+      Training uses all visible NPUs on one Ascend node. The minimum NPU memory and convergence for ``calc_x`` remain unverified.
 
       **2. Download**
 
@@ -140,13 +141,10 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
       **3. Launch**
 
-      Export the HCCL settings for multi-process NPU sharing and launch from the repository root (results save to ``./results``):
+      Launch training from the repository root (results save to ``./results``):
 
       .. code-block:: bash
 
-         export HCCL_INTRA_ROCE_ENABLE=1
-         export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
-         export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
          rlinf train --venv .venv-ascend calc_x/qwen2.5-1.5b-enginehttp-multiturn-fsdp_ascend \
            rollout.model.model_path=./Qwen2.5-1.5B-Instruct \
            data.train_data_paths='["./calc_x/train.parquet"]' \

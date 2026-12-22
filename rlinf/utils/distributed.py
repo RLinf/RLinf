@@ -32,8 +32,8 @@ from torch.distributed import ProcessGroup, ReduceOp
 from typing_extensions import Self
 
 from rlinf.scheduler import Tracer, Worker
+from rlinf.scheduler.worker import get_current_device
 from rlinf.utils.timers import NamedTimer
-from rlinf.utils.utils import get_current_device
 
 if TYPE_CHECKING:
     from rlinf.data.schema.actor_batch import DynamicActorBatch

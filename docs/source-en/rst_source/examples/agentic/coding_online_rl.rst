@@ -141,13 +141,14 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
       .. include:: _ascend_agentic.rst
 
-      Install ``httpx`` (for LLM-as-judge requests) and ``modelscope`` (for downloading the dataset) in the active environment:
+      Activate the Ascend environment and install ``httpx`` (for LLM-as-judge requests) and ``modelscope`` (for downloading the dataset):
 
       .. code-block:: bash
 
+         source .venv-ascend/bin/activate
          uv pip install httpx modelscope
 
-      This tab runs offline GRPO with an LLM judge on one Ascend node using all visible NPUs (online Continue PPO is not validated on Ascend). The shared Ascend agentic runtime is verified on 8×910B3 (64 GB each) with Search-R1; minimum NPU memory and convergence for Coding RL remain unverified.
+      Offline GRPO uses an LLM judge and all visible NPUs on one Ascend node. Online Continue PPO, minimum NPU memory, and convergence remain unverified on Ascend.
 
       **2. Download**
 
@@ -160,13 +161,10 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
       **3. Launch**
 
-      Export the HCCL settings for multi-process NPU sharing and your LLM-as-judge API credentials, then launch from the repository root:
+      Set the API credentials for the LLM judge, then launch from the repository root:
 
       .. code-block:: bash
 
-         export HCCL_INTRA_ROCE_ENABLE=1
-         export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
-         export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
          export LLMASJUDGE_API_URL=your_api_url
          export LLMASJUDGE_API_KEY=your_api_key
          export LLMASJUDGE_MODEL=your_model  # optional; ensure the prompt fits your model

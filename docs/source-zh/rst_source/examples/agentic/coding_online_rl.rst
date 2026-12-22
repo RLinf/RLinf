@@ -141,13 +141,14 @@ Coding Online RL
 
       .. include:: _ascend_agentic.rst
 
-      在已激活的环境中安装 ``httpx``\ （用于请求 LLM judge）和 ``modelscope``\ （用于下载数据集）：
+      激活昇腾环境并安装 ``httpx``\ （用于请求 LLM judge）和 ``modelscope``\ （用于下载数据集）：
 
       .. code-block:: bash
 
+         source .venv-ascend/bin/activate
          uv pip install httpx modelscope
 
-      本流程在单台昇腾主机上使用所有可见 NPU，配合 LLM judge 运行离线 GRPO（Continue 在线 PPO 流程尚未在昇腾上验证）。共用昇腾 agentic 环境已在 8 张昇腾 910B3（每张 64 GB）上通过 Search-R1 验证；Coding RL 的最低显存要求和收敛效果尚未验证。
+      在单台昇腾主机上使用所有可见的 NPU 运行离线 GRPO，由大模型评分。在线 Continue PPO、最低显存要求和训练收敛情况尚未在昇腾上验证。
 
       **2. 下载模型与数据**
 
@@ -160,13 +161,10 @@ Coding Online RL
 
       **3. 启动训练**
 
-      配置多进程共享单张 NPU 所需的 HCCL 环境变量与 LLM-as-judge API 凭证，并在仓库根目录启动训练：
+      设置 LLM judge 的 API 凭证，并在仓库根目录启动训练：
 
       .. code-block:: bash
 
-         export HCCL_INTRA_ROCE_ENABLE=1
-         export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
-         export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
          export LLMASJUDGE_API_URL=your_api_url
          export LLMASJUDGE_API_KEY=your_api_key
          export LLMASJUDGE_MODEL=your_model  # 可选；确保 prompt 适配所选模型

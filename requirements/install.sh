@@ -1641,6 +1641,7 @@ restore_pyproject() {
 AGENTIC_DEFAULT_ENGINE="sglang"
 # agentic is validated with 0.5.12.post1 (torch 2.11); embodied `--engine sglang` uses 0.5.19 (torch 2.13).
 AGENTIC_DEFAULT_SGLANG_VERSION="0.5.12.post1"
+ASCEND_AGENTIC_SGLANG_VERSION="0.5.12.post1"
 EMBODIED_SGLANG_VERSION="0.5.19"
 
 agentic_latest_version() {
@@ -1658,7 +1659,13 @@ effective_engine_version() {
     local engine
     engine=$(effective_engine)
     case "$engine" in
-        sglang) printf '%s\n' "${SGLANG_VERSION:-$AGENTIC_DEFAULT_SGLANG_VERSION}" ;;
+        sglang)
+            local default_version="$AGENTIC_DEFAULT_SGLANG_VERSION"
+            if [ "$PLATFORM" = "ascend" ]; then
+                default_version="$ASCEND_AGENTIC_SGLANG_VERSION"
+            fi
+            printf '%s\n' "${SGLANG_VERSION:-$default_version}"
+            ;;
         vllm)   printf '%s\n' "${VLLM_VERSION:-$(agentic_latest_version vllm)}" ;;
     esac
 }
@@ -5158,8 +5165,8 @@ EOF
 
 install_sglang_npu() {
     local version="$1" source_dir kernel_dir archive chip kernel_release=2026.05.01
-    if [ "$version" != "0.5.12.post1" ] || [ "$TORCH_VERSION" != "2.8.0" ]; then
-        echo "[install.sh] Ascend agentic requires SGLang 0.5.12.post1 and torch 2.8.0." >&2
+    if [ "$version" != "$ASCEND_AGENTIC_SGLANG_VERSION" ] || [ "$TORCH_VERSION" != "2.8.0" ]; then
+        echo "[install.sh] Ascend agentic requires SGLang $ASCEND_AGENTIC_SGLANG_VERSION and torch 2.8.0." >&2
         return 1
     fi
     python -c 'import sys; assert sys.version_info[:2] == (3, 11), "Ascend SGLang requires Python 3.11"'
@@ -5173,7 +5180,7 @@ install_sglang_npu() {
         source_dir="$staged_dir"
     fi
     (cd "$source_dir/python" && install -m 644 pyproject_npu.toml pyproject.toml)
-    uv pip install --override "$SCRIPT_DIR/agentic/sglang_0.5.12.post1_npu_overrides.txt" \
+    uv pip install --override "$SCRIPT_DIR/agentic/sglang_${version}_npu_overrides.txt" \
         -r "$(agentic_requirements_file sglang "$version")" -e "$source_dir/python"
 
     # This release matches Triton Ascend 3.2.0; post3 needs extra.cann.

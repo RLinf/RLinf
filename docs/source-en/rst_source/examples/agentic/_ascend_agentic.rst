@@ -1,4 +1,4 @@
-Install on an Ascend 910B host with CANN 8.5.0 and NNAL configured (adjust the ``set_env.sh`` paths if they differ on your host); ``--no-root`` skips system package installation:
+Install RLinf on an Ascend 910B host with CANN 8.5.0 and NNAL. Adjust the two ``set_env.sh`` paths to match your installation. The ``--no-root`` option skips system package installation.
 
 .. code-block:: bash
 
@@ -7,7 +7,8 @@ Install on an Ascend 910B host with CANN 8.5.0 and NNAL configured (adjust the `
    source /usr/local/Ascend/nnal/atb/set_env.sh
    pip install rlinf-cli
    rlinf install --platform ascend --no-root agentic --venv .venv-ascend
-   source .venv-ascend/bin/activate
+
+RLinf sets NPU visibility for each worker. These single-node commands use the default HCCL settings. If your cluster restricts network ports, use the HCCL port ranges assigned by your administrator.
 
 .. note::
 

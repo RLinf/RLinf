@@ -120,15 +120,16 @@ AgentLightning 强化学习
 
       .. include:: _ascend_agentic.rst
 
-      在已激活的环境中安装计算器工作流依赖：
+      激活昇腾环境并安装计算器工作流依赖：
 
       .. code-block:: bash
 
+         source .venv-ascend/bin/activate
          UV_TORCH_BACKEND=cpu uv pip install --no-config \
            --override requirements/agentic/sglang_0.5.12.post1_npu_overrides.txt \
            -r requirements/agentic/agentlightning_npu.txt
 
-      在单台昇腾主机上使用所有可见 NPU 训练。共用昇腾 agentic 环境已在 8 张昇腾 910B3（每张 64 GB）上通过 Search-R1 验证；``calc_x`` 的最低显存要求和收敛效果尚未验证。
+      训练使用单台昇腾主机上所有可见的 NPU。``calc_x`` 的最低显存要求和收敛效果尚未验证。
 
       **2. 下载模型与数据**
 
@@ -140,13 +141,10 @@ AgentLightning 强化学习
 
       **3. 启动训练**
 
-      配置多进程共享单张 NPU 所需的 HCCL 环境变量，并在仓库根目录启动训练（结果保存在 ``./results``）：
+      在仓库根目录启动训练（结果保存在 ``./results``）：
 
       .. code-block:: bash
 
-         export HCCL_INTRA_ROCE_ENABLE=1
-         export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
-         export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
          rlinf train --venv .venv-ascend calc_x/qwen2.5-1.5b-enginehttp-multiturn-fsdp_ascend \
            rollout.model.model_path=./Qwen2.5-1.5B-Instruct \
            data.train_data_paths='["./calc_x/train.parquet"]' \

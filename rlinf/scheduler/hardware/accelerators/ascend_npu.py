@@ -82,6 +82,31 @@ def boolean_attention_mask(attn_mask, _cache={}, *, use_cache: bool = True):
     return result
 
 
+def prepare_packed_fa_kwargs(module: object, args: tuple, kwargs: dict) -> None:
+    """Prepare host sequence lengths once for all native NPU FA2 layers."""
+    positions = kwargs.get("position_ids")
+    if (
+        positions is None
+        or positions.ndim != 2
+        or positions.size(0) != 1
+        or kwargs.get("attention_mask") is not None
+        or "cu_seq_lens_q" in kwargs
+    ):
+        return
+
+    from transformers.modeling_flash_attention_utils import (
+        prepare_fa_kwargs_from_position_ids,
+    )
+
+    (cu_q, cu_k), (max_q, max_k) = prepare_fa_kwargs_from_position_ids(positions.cpu())
+    kwargs.update(
+        cu_seq_lens_q=cu_q,
+        cu_seq_lens_k=cu_k,
+        max_length_q=int(max_q),
+        max_length_k=int(max_k),
+    )
+
+
 def install_npu_sdpa_mask_cast() -> bool:
     """Cast {0, -inf} float SDPA masks to boolean so the NPU keeps its fused kernel.
 

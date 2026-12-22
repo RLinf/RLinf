@@ -5472,6 +5472,34 @@ def test_embodied_weight_sync_drains_buckets_on_resume_failure_and_polls_handles
     assert peer_scheduler._sync_failed and not peer_scheduler._weights_ready
 
 
+def test_send_hf_weights_uses_late_ipc_reducer(monkeypatch):
+    """An accelerator can install its IPC reducer after FSDP was imported."""
+    sent = []
+
+    class Transport(FSDPModelManager):
+        def __init__(self):
+            self.bucket_capacity = 1024
+            self.device = torch.device("cpu")
+
+        def send(self, bucket, dst_group_name, dst_rank, *, async_op):
+            sent.append(bucket)
+            return _PendingWeightBucket(bucket)
+
+    def reduce_tensor(tensor):
+        return torch.from_numpy, (tensor.numpy(),)
+
+    monkeypatch.setattr(
+        torch.multiprocessing.reductions, "reduce_tensor", reduce_tensor
+    )
+    weight = torch.arange(4)
+    Transport().send_hf_weights(
+        {"weight": weight}, "RolloutGroup", [(0, 0)], use_cuda_ipc=True
+    )
+    rebuild, args = sent[0]["weight"]
+    assert rebuild is torch.from_numpy
+    torch.testing.assert_close(rebuild(*args), weight)
+
+
 def test_send_hf_weights_gates_vlm_key_rewrite(monkeypatch):
     from types import SimpleNamespace
 

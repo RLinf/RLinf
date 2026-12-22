@@ -15,6 +15,5 @@ rollout:
 
 actor:
   model:
-    # Ascend fused attention requires the packed-input path.
-    attn_implementation: ascend_fusion
+    attn_implementation: flash_attention_2
     variable_seq_lengths: True
