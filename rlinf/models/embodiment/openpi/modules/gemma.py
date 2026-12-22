@@ -476,7 +476,7 @@ class FeedForward(nn.Module):
             activations = (
                 F.gelu(gate, approximate="tanh") * value
                 if self.pytorch_numerics
-                else gelu_glu(gate, value)
+                else gelu_glu(gate, value, dynamic=True)
             )
             return self.linear_fn(activations, self.w_linear.T.to(dtype))
         if self.pytorch_numerics:
@@ -579,8 +579,9 @@ class Block(nn.Module):
         post_attn = [self.dropout(p) if p is not None else None for p in post_attn]
 
         # Gated residual for attention
+        dynamic_residual = self.attn.batch_invariant_attention
         xs = [
-            _gated_residual(x, y, gate)
+            _gated_residual(x, y, gate, dynamic=dynamic_residual)
             for x, y, gate in zip(xs, post_attn, gates, strict=True)
         ]
 
@@ -608,7 +609,7 @@ class Block(nn.Module):
         # Dropout and gated residual for FFN
         out = [self.dropout(o) if o is not None else None for o in out]
         xs = [
-            _gated_residual(x, y, gate)
+            _gated_residual(x, y, gate, dynamic=dynamic_residual)
             for x, y, gate in zip(xs, out, gates, strict=True)
         ]
 
@@ -798,7 +799,7 @@ def _apply_rope_eager(
     return res.to(x.dtype)
 
 
-_apply_rope_compiled = torch.compile(_apply_rope_eager, dynamic=True)
+_apply_rope_compiled = torch.compile(_apply_rope_eager)
 
 
 def _apply_rope(
@@ -813,23 +814,23 @@ def _fused_gated_residual_eager(x, y, gate):
     return x + y * gate
 
 
-_fused_gated_residual_compiled = torch.compile(
-    _fused_gated_residual_eager, dynamic=True
-)
+_fused_gated_residual_compiled = torch.compile(_fused_gated_residual_eager)
+_fused_gated_residual_dynamic = torch.compile(_fused_gated_residual_eager, dynamic=True)
 
 
-def _fused_gated_residual(x, y, gate):
-    fn = (
-        _fused_gated_residual_compiled
-        if torch_compile_enabled()
-        else _fused_gated_residual_eager
-    )
+def _fused_gated_residual(x, y, gate, *, dynamic: bool = False):
+    if not torch_compile_enabled():
+        fn = _fused_gated_residual_eager
+    elif dynamic:
+        fn = _fused_gated_residual_dynamic
+    else:
+        fn = _fused_gated_residual_compiled
     return fn(x, y, gate)
 
 
-def _gated_residual(x, y, gate):
+def _gated_residual(x, y, gate, *, dynamic: bool = False):
     if x is None:
         return None
     if gate is None:
         return x + y
-    return _fused_gated_residual(x, y, gate)
+    return _fused_gated_residual(x, y, gate, dynamic=dynamic)
