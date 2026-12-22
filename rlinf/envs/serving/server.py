@@ -154,6 +154,7 @@ class _HostedEnv:
     is_forked: bool = False
     op_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _active_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+    _cleanup_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     _server_cancelled_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     _active_thread_futs: set[ConcurrentFuture[Any]] = field(default_factory=set)
     _idle_event: asyncio.Event | None = None
@@ -206,8 +207,10 @@ class _HostedEnv:
 
     @property
     def is_busy(self) -> bool:
-        """Return whether any async operation or OS worker thread is active on this env."""
-        return bool(self._active_tasks or self._active_thread_futs)
+        """Return whether any op, cleanup task, or OS worker thread is active on this env."""
+        return bool(
+            self._active_tasks or self._cleanup_tasks or self._active_thread_futs
+        )
 
     def claim(self, lease_id: str) -> None:
         """Transition this hosted environment from ``FREE`` to ``LEASED``."""
@@ -221,6 +224,7 @@ class _HostedEnv:
     def _notify_idle_if_ready(self) -> None:
         if (
             not self._active_tasks
+            and not self._cleanup_tasks
             and not self._active_thread_futs
             and self._idle_event is not None
         ):
@@ -237,6 +241,18 @@ class _HostedEnv:
         self._active_tasks.discard(task)
         self._server_cancelled_tasks.discard(task)
         self._notify_idle_if_ready()
+
+    def register_cleanup_task(self, task: asyncio.Task[Any]) -> None:
+        """Record a non-cancellable cleanup task blocking reuse until completion."""
+        self._cleanup_tasks.add(task)
+        if self._idle_event is not None:
+            self._idle_event.clear()
+
+        def _done(done_task: asyncio.Task[Any]) -> None:
+            self._cleanup_tasks.discard(done_task)
+            self._notify_idle_if_ready()
+
+        task.add_done_callback(_done)
 
     def mark_tasks_server_cancelled(self) -> list[asyncio.Task[Any]]:
         """Mark all active operation tasks as server-cancelled and return them."""
@@ -1120,8 +1136,15 @@ class EnvServer(Generic[EnvT]):
         try:
             await inst.start(self._manifest, lease_spec)
         except BaseException:
-            with contextlib.suppress(Exception):
-                await asyncio.shield(inst.close())
+
+            async def _close_partial() -> None:
+                with contextlib.suppress(Exception):
+                    await inst.close()
+
+            close_task: asyncio.Task[None] = asyncio.create_task(_close_partial())
+            self._pending_teardowns.add(close_task)
+            close_task.add_done_callback(self._pending_teardowns.discard)
+            await asyncio.shield(close_task)
             raise
         return inst
 
@@ -1206,6 +1229,32 @@ class EnvServer(Generic[EnvT]):
             return None
         return await entry.call(fn, *args, out_of_band=out_of_band, **kwargs)
 
+    def _spawn_uncommitted_close(
+        self,
+        entry: _HostedEnv,
+        *,
+        env_obj: Any | None,
+        env_layers: Sequence[Any] = (),
+        sandbox: Sandbox | None,
+    ) -> asyncio.Task[None]:
+        """Close uncommitted/displaced env and sandbox in a non-cancellable slot cleanup task."""
+
+        async def _close() -> None:
+            if env_obj is not None:
+                with contextlib.suppress(Exception):
+                    await self._invoke_env_hook(
+                        entry, env_obj, "close", layers=env_layers or None
+                    )
+            if sandbox is not None:
+                with contextlib.suppress(Exception):
+                    await sandbox.close()
+
+        task: asyncio.Task[None] = asyncio.create_task(_close())
+        entry.register_cleanup_task(task)
+        self._pending_teardowns.add(task)
+        task.add_done_callback(self._pending_teardowns.discard)
+        return task
+
     async def _close_uncommitted_runtime(
         self,
         entry: _HostedEnv,
@@ -1214,15 +1263,13 @@ class EnvServer(Generic[EnvT]):
         env_layers: Sequence[Any] = (),
         sandbox: Sandbox | None,
     ) -> None:
-        """Close newly constructed env/sandbox objects not committed to ``entry``."""
-        if env_obj is not None:
-            with contextlib.suppress(Exception):
-                await self._invoke_env_hook(
-                    entry, env_obj, "close", layers=env_layers or None
-                )
-        if sandbox is not None:
-            with contextlib.suppress(Exception):
-                await sandbox.close()
+        """Await a shielded, slot-tracked close of uncommitted env/sandbox resources."""
+        if env_obj is None and sandbox is None:
+            return
+        task = self._spawn_uncommitted_close(
+            entry, env_obj=env_obj, env_layers=env_layers, sandbox=sandbox
+        )
+        await asyncio.shield(task)
 
     def _resolve_sandbox_mode(
         self, factory: Callable[..., Any]
@@ -1385,13 +1432,9 @@ class EnvServer(Generic[EnvT]):
                     return
                 if late_obj is None:
                     return
-                late_task = asyncio.create_task(
-                    self._close_uncommitted_runtime(
-                        entry, env_obj=late_obj, env_layers=(late_obj,), sandbox=None
-                    )
+                self._spawn_uncommitted_close(
+                    entry, env_obj=late_obj, env_layers=(late_obj,), sandbox=None
                 )
-                self._pending_teardowns.add(late_task)
-                late_task.add_done_callback(self._pending_teardowns.discard)
 
             async def _rollback_prepare() -> None:
                 nonlocal raw_env
@@ -1439,6 +1482,7 @@ class EnvServer(Generic[EnvT]):
                         await sb.close()
 
             rb_task = asyncio.create_task(_rollback_prepare())
+            entry.register_cleanup_task(rb_task)
             self._pending_teardowns.add(rb_task)
             rb_task.add_done_callback(self._pending_teardowns.discard)
             await asyncio.shield(rb_task)
@@ -2888,19 +2932,14 @@ class EnvServer(Generic[EnvT]):
 
                 if displaced_runtimes:
                     close_tasks = [
-                        asyncio.create_task(
-                            self._close_uncommitted_runtime(
-                                d_entry,
-                                env_obj=d_env,
-                                env_layers=d_layers,
-                                sandbox=d_sb,
-                            )
+                        self._spawn_uncommitted_close(
+                            d_entry,
+                            env_obj=d_env,
+                            env_layers=d_layers,
+                            sandbox=d_sb,
                         )
                         for d_entry, d_env, d_layers, d_sb in displaced_runtimes
                     ]
-                    for task in close_tasks:
-                        self._pending_teardowns.add(task)
-                        task.add_done_callback(self._pending_teardowns.discard)
                     await asyncio.gather(*(asyncio.shield(t) for t in close_tasks))
 
                 # Phase 3: atomically publish branch leases with a fresh commit_ts
@@ -2952,27 +2991,33 @@ class EnvServer(Generic[EnvT]):
                     )
                 return {"branches": branches_out}
             except BaseException:
-                # Unregister cur_task synchronously before any await so concurrent
-                # branch releases cannot cancel rollback a second time.
-                for _, _, b_entry in branch_specs:
-                    b_entry.unregister_task(cur_task)
+                # Spawn non-cancellable per-entry cleanup tasks BEFORE unregistering
+                # cur_task so concurrent branch releases see is_busy=True and cannot
+                # mark any branch FREE while its uncommitted env/sandbox is still closing.
                 cleanup_items = list(uncommitted_cleanup) + [
                     (b_entry, b_rt.env, b_rt.env_layers, b_rt.sandbox)
                     for _, _, b_entry, b_rt in prepared_branches
                 ]
                 uncommitted_cleanup.clear()
                 prepared_branches.clear()
+                close_tasks = [
+                    self._spawn_uncommitted_close(
+                        u_entry,
+                        env_obj=u_env,
+                        env_layers=u_layers,
+                        sandbox=u_sb,
+                    )
+                    for u_entry, u_env, u_layers, u_sb in cleanup_items
+                    if u_env is not None or u_sb is not None
+                ]
+                for _, _, b_entry in branch_specs:
+                    b_entry.unregister_task(cur_task)
                 swapped_snapshot = list(swapped_branches)
                 specs_snapshot = list(branch_specs)
 
                 async def _rollback_fork() -> None:
-                    for u_entry, u_env, u_layers, u_sb in cleanup_items:
-                        await self._close_uncommitted_runtime(
-                            u_entry,
-                            env_obj=u_env,
-                            env_layers=u_layers,
-                            sandbox=u_sb,
-                        )
+                    if close_tasks:
+                        await asyncio.gather(*close_tasks, return_exceptions=True)
                     rb_work: list[_EnvTeardown] = []
                     swapped_set = {b_lid for b_lid, _ in swapped_snapshot}
                     async with self._lease_lock:
@@ -3184,6 +3229,12 @@ class EnvServer(Generic[EnvT]):
             async with entry.op_lock:
                 async with self._lease_lock:
                     if entry.is_releasing:
+                        continue
+                    if (
+                        env_index is None
+                        and lease_id
+                        and entry.owner_lease_id != lease_id
+                    ):
                         continue
                     if entry.owner_lease_id is not None:
                         if lease_id and entry.owner_lease_id != lease_id:

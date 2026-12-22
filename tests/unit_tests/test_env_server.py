@@ -10323,16 +10323,19 @@ def test_review_r8_fork_preclaim_double_cancel_pause_race_deferred_close_and_fau
                         )
                     )
                     await asyncio.sleep(0.05)
+                    # While b0's rollback sandbox close is still running, slot 1 must remain
+                    # busy/non-free so no new client can claim it early.
+                    assert dbl_srv._envs[1].is_busy is True
+                    assert dbl_srv._envs[1].is_free is False
+                    async with dbl_srv.client() as early_c:
+                        with pytest.raises(RPCError) as early_err:
+                            await early_c[1].reset()
+                        assert early_err.value.status == 409
                     close_release.set()
                     await asyncio.gather(rel0, rel1)
                     with pytest.raises(RPCError) as fork_err:
                         await fork_call
                     assert fork_err.value.status == 409
-                    # Wait for shielded rollback task to complete.
-                    for _ in range(100):
-                        if not dbl_srv._pending_teardowns:
-                            break
-                        await asyncio.sleep(0.02)
                     assert all(e.is_free for e in dbl_srv._envs[1:])
                     for sb in created_sbs[1:]:
                         assert not await sb.health()
@@ -10505,5 +10508,125 @@ def test_review_r8_fork_preclaim_double_cancel_pause_race_deferred_close_and_fau
                 assert not sb_workdir.exists()
         finally:
             await deferred_srv.close()
+
+        # F1b: Cancelling a second reset() mid-displaced_env.close() must still close
+        # the displaced non-recyclable sandbox cleanly (no permanent sandbox leak).
+        disp_close_entered = asyncio.Event()
+        disp_close_release = asyncio.Event()
+        reset_sbs: list[Any] = []
+
+        class _NonRecyclableTrackedSandbox(LocalSandbox):
+            def __init__(self) -> None:
+                super().__init__()
+                self.closed_flag = False
+
+            def is_recyclable(self) -> bool:
+                return False
+
+            async def start(self, manifest=None, lease=None):
+                res = await super().start(manifest=manifest, lease=lease)
+                reset_sbs.append(self)
+                return res
+
+            async def close(self) -> None:
+                self.closed_flag = True
+                await super().close()
+
+        class _SlowDisplacedResetEnv(Env):
+            def __init__(self, sandbox: Any) -> None:
+                self.sandbox = sandbox
+
+            def reset(self, *, seed=None, options=None):
+                del seed, options
+                return {"ok": True}, {}
+
+            def step(self, action):
+                del action
+                return {"ok": True}, 0.0, False, False, {}
+
+            async def close(self) -> None:
+                if not disp_close_entered.is_set():
+                    disp_close_entered.set()
+                    await disp_close_release.wait()
+
+        async with EnvServer(
+            _SlowDisplacedResetEnv,
+            num_envs=1,
+            dir=tmp_path / "reset_disp",
+            sandbox=_NonRecyclableTrackedSandbox(),
+        ) as reset_disp_srv:
+            try:
+                async with EnvClient(
+                    reset_disp_srv.url, transport="http-frame", timeout_s=5.0
+                ) as c_disp:
+                    await c_disp.reset()
+                    reset2_task = asyncio.create_task(c_disp.reset())
+                    await asyncio.wait_for(disp_close_entered.wait(), timeout=5.0)
+                    # Cancel reset2 via lease release while displaced env.close() is running.
+                    rel_task = asyncio.create_task(c_disp.release())
+                    await asyncio.sleep(0.05)
+                    # Slot must not be FREE while displaced sandbox close is pending.
+                    assert reset_disp_srv._envs[0].is_free is False
+                    disp_close_release.set()
+                    await rel_task
+                    with pytest.raises(RPCError):
+                        await reset2_task
+            finally:
+                disp_close_release.set()
+        assert len(reset_sbs) == 2
+        assert all(sb.closed_flag for sb in reset_sbs)
+        assert all(
+            sb.workdir is not None and not sb.workdir.exists() for sb in reset_sbs
+        )
+
+        # F2 (R9): Unpinned lease-scoped pause() queued on op_lock must NOT pause the slot
+        # if that lease is released to FREE before pause() acquires op_lock.
+        stale_step_entered = asyncio.Event()
+        stale_step_release = asyncio.Event()
+        stale_offloads: list[str] = []
+
+        class _StalePauseEnv(Env):
+            def reset(self, *, seed=None, options=None):
+                del seed, options
+                return {"ok": True}, {}
+
+            async def step(self, action):
+                del action
+                stale_step_entered.set()
+                await stale_step_release.wait()
+                return {"ok": True}, 0.0, False, False, {}
+
+            async def offload(self) -> None:
+                stale_offloads.append("offload")
+
+        async with EnvServer(_StalePauseEnv, num_envs=1) as stale_pause_srv:
+            try:
+                async with (
+                    stale_pause_srv.client() as c_stale,
+                    stale_pause_srv.client() as c_http,
+                ):
+                    await c_stale.reset()
+                    lease_a = c_stale.lease_id
+                    assert lease_a
+                    step_t = asyncio.create_task(c_stale.step(1))
+                    await asyncio.wait_for(stale_step_entered.wait(), timeout=5.0)
+                    # Queue an unpinned lease-scoped /pause behind op_lock.
+                    pause_t = asyncio.create_task(
+                        c_http._get_http_client(stale_pause_srv.url).post(
+                            "/pause", {"lease_id": lease_a}
+                        )
+                    )
+                    await asyncio.sleep(0.05)
+                    # Release lease_a -> cancels step and returns slot 0 to FREE (owner=None).
+                    await c_stale.release()
+                    with pytest.raises(RPCError):
+                        await step_t
+                    pause_reply = await pause_t
+                    assert pause_reply["count"] == 0
+                    assert stale_pause_srv._envs[0].is_free is True
+                    assert stale_pause_srv._envs[0].paused is False
+                    assert stale_offloads == []
+            finally:
+                stale_step_release.set()
 
     asyncio.run(_run_async())
