@@ -215,8 +215,12 @@ def validate_smooth_intervention(cfg: Mapping[str, Any]) -> None:
                 "smooth_intervene with SO-101 leader requires "
                 "env.train.so101_episode_wrapper=hg_dagger"
             )
+    elif names == ["spacemouse_toggle"]:
+        from rlinf.robotics.parts.teleop.spacemouse import SpaceMouseToggle
+
+        SpaceMouseToggle.validate_config(cfg)
     elif not names or any(name != "pico" for name in names):
         raise ValueError(
-            "smooth_intervene requires PICO teleop or one SO-101 leader "
+            "smooth_intervene requires PICO teleop, one spacemouse_toggle or one SO-101 leader "
             f"with the hg_dagger episode wrapper, got {names!r}"
         )

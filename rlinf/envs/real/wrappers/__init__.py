@@ -35,6 +35,7 @@ from rlinf.envs.real.wrappers.transforms import (
     Quat2EulerWrapper,
     RelativeFrame,
 )
+from rlinf.utils.logging import get_logger
 
 #: Wrappers available to ``ACTION_WRAPPERS`` and ``TRANSFORMS`` declarations.
 WRAPPERS: dict[str, type] = {
@@ -147,5 +148,13 @@ class WrapperStack:
 
 
 def build_stack(env: gym.Env, cfg: Mapping[str, Any]) -> gym.Env:
-    """Apply the wrappers declared by the environment and configuration."""
-    return WrapperStack(env, cfg).build()
+    """Apply the configured wrappers, closing the partial stack on failure."""
+    stack = WrapperStack(env, cfg)
+    try:
+        return stack.build()
+    except BaseException:
+        try:
+            stack.env.close()
+        except Exception:
+            get_logger().exception("Could not close the partially built environment.")
+        raise

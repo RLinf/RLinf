@@ -112,7 +112,7 @@ Compare what each robot guide covers before choosing a platform.
      - ✓
      - ✓
      - ✓
-     - —
+     - HG-DAgger
      - :doc:`UR5e Guide <embodied/ur5e>`
    * - XSquare Turtle2
      - ✓
@@ -181,7 +181,7 @@ Single-arm and dual-arm manipulators for hardware setup, teleoperation, data col
       :link: embodied/ur5e
       :link-type: doc
 
-      Collect demonstrations with a SpaceMouse, fine-tune OpenPI π₀.₅, and evaluate the policy on a UR5e.
+      Collect SpaceMouse demonstrations, fine-tune and evaluate OpenPI π₀.₅, then train online with HG-DAgger.
 
    .. grid-item-card:: YAM
       :link: embodied/yam_index

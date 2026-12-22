@@ -1,7 +1,7 @@
 UR5e 配置与控制
 ================
 
-用 SpaceMouse 在 UR5e 上采集演示数据，微调 OpenPI π₀.₅，再用真机评估训练后的模型。
+用 SpaceMouse 采集 UR5e 演示数据，微调 OpenPI π₀.₅，在真机上评估模型并用 HG-DAgger 在线纠正动作。
 
 概览
 ----
@@ -22,14 +22,14 @@ UR5e 配置与控制
    .. grid-item-card:: 工作流程
       :text-align: center
 
-      LeRobot 数据采集 · OpenPI π₀.₅ 微调和评估
+      LeRobot 数据采集 · OpenPI π₀.₅ 微调与评估 · HG-DAgger
 
    .. grid-item-card:: 硬件
       :text-align: center
 
-      Linux 控制主机 · 微调和评估使用 NVIDIA GPU
+      Linux 控制主机 · 训练和推理使用 NVIDIA GPU
 
-| **前置条件：** 将上方设备和实体键盘接到 Linux 控制主机。夹爪通过 USB–RS485 连接，控制主机需能访问 UR5e 控制器。运行微调或评估的主机需配备 NVIDIA GPU。系统依赖见 :doc:`安装 </rst_source/start/installation>`。
+| **前置条件：** 将上方设备和实体键盘接到 Linux 控制主机。夹爪通过 USB–RS485 连接，控制主机需能访问 UR5e 控制器。系统依赖见 :doc:`安装 </rst_source/start/installation>`。
 
 观测与动作
 ~~~~~~~~~~
@@ -170,6 +170,24 @@ UR5e 配置与控制
            rollout.model.openpi_data.norm_stats_path=./assets/pi05_ur5e/data/ur5e_dataset/norm_stats.json
 
       在实体键盘上按 **a** 启动 policy，按 **c** 标记成功，按 **b** 标记失败。标记结果后，评估结束当前 episode 并复位 TCP。把操作对象放回起始位置后再开始下一次评估。按 Ctrl-C 退出。
+
+   .. tab-item:: 4. 在线 HG-DAgger
+
+      按 :doc:`多节点指南 <../../guides/multi_node>` 搭建双节点 Ray 集群。节点 0 训练动作专家，节点 1 负责推理和控制 UR5e。两个节点都要能从相同路径读取 SFT 权重和归一化统计文件。
+
+      在 ``examples/embodiment/config/realworld_ur5e_hg_dagger_openpi.yaml`` 中沿用评估时的硬件和任务设置。如需指定键盘，将 ``env.train.keyboard_device`` 设为节点 1 上的设备路径。机械臂回位前会先松开夹爪。确认复位路径安全后，在节点 0 启动训练。
+
+      .. code-block:: bash
+
+         rlinf train --async realworld_ur5e_hg_dagger_openpi \
+           actor.model.model_path=./checkpoints/ur5e_openpi_sft/global_step_30000 \
+           actor.model.openpi_data.norm_stats_path=./assets/pi05_ur5e/data/ur5e_dataset/norm_stats.json
+
+      按 **a** 启动 policy。按 SpaceMouse 左键接管机械臂，接管期间可按右键开合夹爪。再按一次左键交还控制权。机械臂会停在原位，等待 policy 给出下一组动作。
+
+      按 **b** 丢弃失败的 episode，按 **c** 标记成功。机械臂复位后，按 **a** 开始下一轮。
+
+      每轮采集结束后，节点 0 将成功的 episode 存入本次运行日志目录下的 ``online_lerobot/``。每个训练窗口包含 10 步，除填充步外都必须由你接管。有一个有效窗口即可开始训练。可在 TensorBoard 的 ``train/lerobot_dataset/logical_samples`` 查看有效窗口数。
 
 结果与排错
 ----------

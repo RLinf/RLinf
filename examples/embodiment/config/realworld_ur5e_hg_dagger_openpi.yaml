@@ -1,0 +1,163 @@
+defaults:
+  - env/realworld_ur5e_collect@env.train
+  - env/realworld_ur5e_collect@env.eval
+  - model/pi0_5@actor.model
+  - hybrid_engines/openpi_fsdp@actor.fsdp_config
+  - weight_syncer/patch_syncer@weight_syncer
+  - override hydra/job_logging: stdout
+  - _self_
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+cluster:
+  num_nodes: 2
+  component_placement:
+    actor:
+      node_group: train
+      placement: 0
+    env:
+      node_group: ur5e
+      placement: 0
+    rollout:
+      node_group: ur5e
+      placement: 0
+  node_groups:
+    - label: train
+      node_ranks: 0
+    - label: ur5e
+      node_ranks: 1
+      hardware:
+        type: UR5e
+        configs:
+          - robot_ip: ROBOT_IP
+            node_rank: 1
+            gripper_type: robotiq
+            gripper_connection: /dev/serial/by-id/ROBOTIQ_SERIAL
+            end_effector_config:
+              max_width: 0.085
+            camera_serials: ["CAMERA_SERIAL"]
+            camera_type: orbbec
+            camera_resolution: [1280, 720]
+            camera_fps: 15
+
+weight_syncer:
+  patch:
+    # Assemble sparse indices in host memory to limit peak actor GPU memory.
+    transport_device: cpu
+
+runner:
+  task_type: embodied
+  logger:
+    log_path: ../results
+    project_name: rlinf
+    experiment_name: realworld_ur5e_hg_dagger_openpi
+    logger_backends: [tensorboard]
+  max_epochs: 8000
+  max_steps: -1
+  only_eval: False
+  val_check_interval: -1
+  save_interval: 100
+  resume_dir: null
+  ckpt_path: null
+
+algorithm:
+  dagger:
+    only_save_expert: True
+    online_lerobot:
+      enabled: True
+      only_success: True
+      robot_type: ur5e
+      fps: 10
+      finalize_interval: 1
+      data_path: ${runner.logger.log_path}/online_lerobot
+      rolling_lerobot_window_size: 50000
+  gamma: 0.99
+  update_epoch: 1
+  adv_type: gae
+  loss_type: embodied_dagger
+
+env:
+  group_name: EnvGroup
+  train:
+    rollout_epoch: 1
+    total_num_envs: 1
+    auto_reset: True
+    smooth_intervene: True
+    teleop: spacemouse_toggle
+    keyboard_reward_wrapper: null
+    override_cfg:
+      task_description: TASK_DESCRIPTION
+      open_gripper_on_reset: True
+      camera_names:
+        "CAMERA_SERIAL": main
+  eval:
+    rollout_epoch: 1
+    total_num_envs: 1
+    auto_reset: True
+    max_episode_steps: 300
+    max_steps_per_rollout_epoch: 300
+    teleop: none
+    keyboard_reward_wrapper: eval_control
+    wait_for_reset_after_outcome: true
+    keyboard_device: ${env.train.keyboard_device}
+    override_cfg: ${env.train.override_cfg}
+
+rollout:
+  group_name: RolloutGroup
+  rollout_backend: huggingface
+  pipeline_stage_num: 1
+  recompute_logprobs: False
+  collect_prev_infos: False
+  model:
+    model_path: ${actor.model.model_path}
+    precision: null
+
+actor:
+  group_name: ActorGroup
+  training_backend: fsdp
+  micro_batch_size: 8
+  global_batch_size: 32
+  seed: 0
+  model:
+    precision: fp32
+    model_path: /path/to/ur5e_sft/checkpoints/global_step_30000
+    rewrite_chunk_gripper: False
+    openpi:
+      task: dagger
+      embed_dtype: bf16
+      config_name: pi05_ur5e
+      num_images_in_input: 1
+      discrete_state_input: True
+      action_horizon: 20
+    openpi_data:
+      norm_stats_path: /path/to/ur5e_dataset/norm_stats.json
+  optim:
+    lr: 1.0e-5
+    adam_beta1: 0.9
+    adam_beta2: 0.95
+    adam_eps: 1.0e-8
+    weight_decay: 1.0e-10
+    clip_grad: 4.0
+    lr_scheduler: cosine
+    lr_warmup_steps: 20
+    total_training_steps: ${runner.max_epochs}
+  fsdp_config:
+    sharding_strategy: no_shard
+    use_orig_params: True
+    gradient_checkpointing: True
+    gradient_checkpointing_use_reentrant: False
+    mixed_precision:
+      param_dtype: bf16
+      reduce_dtype: fp32
+      buffer_dtype: fp32
+
+reward:
+  use_reward_model: False
+
+critic:
+  use_critic_model: False

@@ -134,16 +134,114 @@ class SpaceMouse(TeleopDevice):
         return {"hand_driving": bool(reading["buttons"][1])}
 
 
+@TeleopDevice.register("spacemouse_toggle")
+class SpaceMouseToggle(SpaceMouse):
+    """Toggle control with the left button and the gripper with the right."""
+
+    LEGACY_FLAGS = {}
+    _intervening = False
+    _toggle_grip = False
+    _chunk_taken_over = False
+    HOLD_WINDOW = 0.0
+    APPLIES_WHILE_IDLE = True
+
+    @staticmethod
+    def validate_config(cfg: Mapping[str, Any]) -> None:
+        """Require exclusive keyboard control and reset after each outcome."""
+        if (
+            cfg.get("keyboard_reward_wrapper")
+            or not cfg.get("auto_reset")
+            or cfg.get("ignore_terminations")
+            or cfg.get("max_episode_steps") is not None
+        ):
+            raise ValueError(
+                "spacemouse_toggle requires keyboard_reward_wrapper=null, "
+                "auto_reset=true, ignore_terminations=false and max_episode_steps=null."
+            )
+
+    @classmethod
+    def from_config(
+        cls, cfg: Mapping[str, Any], options: Mapping[str, Any], facts: Any
+    ) -> Any:
+        """Check episode controls before opening the input devices."""
+        cls.validate_config(cfg)
+        return super().from_config(cfg, options, facts)
+
+    def _open(self) -> SpaceMouseExpert:
+        return SpaceMouseExpert(
+            device_index=self._device_index, record_button_presses=True
+        )
+
+    def on_reset(self, context: Mapping[str, Any] = MappingProxyType({})) -> None:
+        """Discard button presses from before the rollout."""
+        self._device.get_sample()
+        self._intervening = False
+        self._toggle_grip = False
+        self._chunk_taken_over = False
+
+    def get_observation(self) -> Observation:
+        """Latch button presses together with the corresponding puck motion."""
+        twist, buttons, presses = self._device.get_sample()
+        for button in presses:
+            if button == 0:
+                self._intervening = not self._intervening
+                self._toggle_grip = False
+                self._chunk_taken_over = True
+            elif button == 1 and self._intervening:
+                self._toggle_grip = not self._toggle_grip
+        return {
+            "twist": np.asarray(twist, dtype=np.float32),
+            "buttons": np.asarray(buttons, dtype=bool),
+        }
+
+    def poll_intervention(self) -> tuple[bool, bool]:
+        """Return operator control before and after processing queued presses."""
+        previous = self._intervening
+        self.get_observation()
+        return previous, self._intervening
+
+    def on_action_chunk_begin(self) -> None:
+        """Keep holding if the operator released after inference was skipped."""
+        self._chunk_taken_over = self._intervening
+
+    def action(
+        self, reading: Mapping[str, Any], context: Mapping[str, Any]
+    ) -> TeleopAction:
+        """Apply the puck only while driving and suppress stale policy actions."""
+        if not self._chunk_taken_over:
+            return TeleopAction()
+        if not self._intervening:
+            return TeleopAction(
+                parts={"arm": np.zeros(6), "end_effector": np.zeros(1)},
+                info={"action_suppressed": True},
+            )
+        gripper_open = bool(context.get("gripper_open", True)) ^ self._toggle_grip
+        self._toggle_grip = False
+        return TeleopAction(
+            parts={
+                "arm": reading["twist"],
+                "end_effector": jittered_grip(is_open=gripper_open),
+            },
+            driving=True,
+        )
+
+
 # The vendor SDK this device speaks to.
 
 
 class SpaceMouseExpert:
     """Read SpaceMouse motion and button state in a background thread."""
 
-    def __init__(self, device_index: int = 0) -> None:
+    def __init__(
+        self, device_index: int = 0, record_button_presses: bool = False
+    ) -> None:
         import pyspacemouse
 
         self._device = pyspacemouse.open(device_index=device_index)
+        if record_button_presses and not self._device:
+            raise OSError(f"Could not open SpaceMouse device {device_index}.")
+        self._button_presses: list[int] | None = [] if record_button_presses else None
+        self._read_error: Exception | None = None
 
         self.state_lock = threading.Lock()
         self.latest_data: dict = {"action": np.zeros(6), "buttons": [0, 0]}
@@ -158,17 +256,29 @@ class SpaceMouseExpert:
                 return
             try:
                 state = device.read()
-            except Exception:
-                # close() releases the HID handle this loop is reading, so a
-                # failure during shutdown is expected. Anything else is not.
-                if self._stop:
-                    return
-                raise
-            with self.state_lock:
-                self.latest_data["action"] = np.array(
+                buttons = list(state.buttons)
+                action = np.array(
                     [-state.y, state.x, state.z, -state.roll, -state.pitch, -state.yaw]
                 )  # Express SpaceMouse axes in the robot base frame.
-                self.latest_data["buttons"] = state.buttons
+            except Exception as error:
+                if self._stop:
+                    return
+                if self._button_presses is None:
+                    raise
+                with self.state_lock:
+                    self._read_error = error
+                return
+            with self.state_lock:
+                if self._button_presses is not None:
+                    self._button_presses.extend(
+                        index
+                        for index, (was_pressed, pressed) in enumerate(
+                            zip(self.latest_data["buttons"], buttons)
+                        )
+                        if pressed and not was_pressed
+                    )
+                self.latest_data["action"] = action
+                self.latest_data["buttons"] = buttons
             # HID reads are nonblocking; yield outside the state lock between polls.
             time.sleep(0.001)
 
@@ -190,6 +300,16 @@ class SpaceMouseExpert:
         """Return the latest motion and button state."""
         with self.state_lock:
             return self.latest_data["action"], self.latest_data["buttons"]
+
+    def get_sample(self) -> tuple[np.ndarray, list[int], list[int]]:
+        """Consume press edges and read motion from the same HID snapshot."""
+        with self.state_lock:
+            if self._read_error is not None:
+                raise RuntimeError("SpaceMouse input stopped.") from self._read_error
+            if self._button_presses is None:
+                raise RuntimeError("SpaceMouse button recording is disabled.")
+            presses, self._button_presses = self._button_presses, []
+            return self.latest_data["action"], self.latest_data["buttons"], presses
 
 
 if __name__ == "__main__":

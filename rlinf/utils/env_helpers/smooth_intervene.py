@@ -16,9 +16,8 @@
 
 Bypasses policy inference across action-chunk boundaries while human teleop
 continues. Requires ``algorithm.loss_type=embodied_dagger`` with online LeRobot
-collection enabled, and a ``realworld`` env. PICO and SO-101 Leader with the
-HG-DAgger keyboard wrapper are supported; SpaceMouse is not supported. The env
-supplies hold actions and reports whether its controller still owns control.
+collection enabled, and a ``realworld`` env. The env supplies hold actions and
+reports whether its controller still owns control.
 This module owns external-action request construction and per-stage state.
 """
 

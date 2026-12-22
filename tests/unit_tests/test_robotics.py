@@ -2046,6 +2046,7 @@ def test_spacemouse_yields_between_polls_without_holding_the_state_lock(monkeypa
         reader._device = made["pyspacemouse"].open()
         reader.state_lock = threading.Lock()
         reader.latest_data = {}
+        reader._button_presses = None
         reader._stop = False
         waits = []
 
