@@ -397,6 +397,7 @@ The components below cover simulators, real-world environments, and training alg
               <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/r2.html">Robbyant R2</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/lekiwi.html">LeKiwi</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/ur5e.html">UR5e</a> ✅</li>
+              <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/go2.html">Unitree Go2 EDU</a> (high-level motion control)</li>
               <li>More...</li>
             </ul>
           </li>

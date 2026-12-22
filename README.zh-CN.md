@@ -397,6 +397,7 @@ RLinf 支持监督微调（SFT）、仿真强化学习和真机强化学习。�
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/r2.html">Robbyant R2</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/lekiwi.html">LeKiwi</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/ur5e.html">UR5e</a> ✅</li>
+              <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/go2.html">宇树 Go2 EDU</a>（高层运动控制）</li>
               <li>更多…</li>
             </ul>
           </li>

@@ -243,6 +243,7 @@ jobs:
               - 'tests/e2e_tests/embodied/*dagger*'
               - 'tests/e2e_tests/evaluations/*realworld*'
               - 'tests/e2e_tests/evaluations/*sac*'
+              - 'tests/e2e_tests/evaluations/*go2*'
             embodied_d4rl: &embodied_d4rl
               - 'rlinf/envs/sim/d4rl/**'
               - 'rlinf/data/datasets/d4rl.py'
@@ -888,6 +889,8 @@ jobs:
               - 'toolkits/cosmos3/convert_checkpoint.py'
               - 'toolkits/openwam/**'
               - 'examples/reward/preprocess_reward_dataset.py'
+              - 'toolkits/realworld_check/check_go2_*.py'
+              - 'tests/robot_mocks/unitree_go2.py'
               - 'tests/unit_tests/**'
             unit_openvla: &unit_openvla
               - 'rlinf/models/embodiment/__init__.py'
