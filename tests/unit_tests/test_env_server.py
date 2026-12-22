@@ -1,0 +1,3257 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit and integration tests for EnvServer, EnvClient, pure-Python Sandboxes, and EnvInstaller."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+import warnings
+from pathlib import Path
+from typing import Any
+
+import pytest
+import torch
+from omegaconf import DictConfig, OmegaConf
+
+from rlinf.algorithms.supermimic.reset_sampler import RECORD_STEPS, ReturnResetSampler
+from rlinf.config import (
+    parse_sandboxes_cfg,
+    resolve_env_sandbox,
+    validate_env_sandbox_cfg,
+)
+from rlinf.envs import (
+    BwrapSandbox,
+    ContainerSandbox,
+    Env,
+    EnvClient,
+    EnvManifest,
+    EnvRegistry,
+    EnvServer,
+    EvalResult,
+    LeaseSpec,
+    LocalWorkspaceSandbox,
+    NonoSandbox,
+    OpenEnvAdapter,
+    ResourceSpec,
+    SandboxCapabilities,
+    SandboxRegistry,
+    ShardConfig,
+    SyncEnvClient,
+    VectorEnv,
+    VenvSandbox,
+    register_env,
+)
+from rlinf.envs.sandbox import ExecResult
+from rlinf.envs.sim.g1_mimic.constants import ACTION_DIM
+from rlinf.envs.utils import get_env_attr
+from rlinf.scheduler.connection.http import RPCError
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+# ---------------------------------------------------------------------------
+# Reusable top-level test environments (importable across subprocesses & Ray)
+# ---------------------------------------------------------------------------
+
+
+class CounterEnv(Env):
+    """Simple single-instance environment with typed methods and state cloning."""
+
+    def __init__(self, *, seed_offset: int = 0) -> None:
+        self.seed_offset = int(seed_offset)
+        self.pos = 0
+        self.tag = "init"
+        self.is_start = False
+
+    def reset(
+        self,
+        *,
+        seed: int | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, int], dict[str, Any]]:
+        self.pos = int(seed or 0) + self.seed_offset
+        return {"pos": self.pos}, {"is_start": self.is_start, "options": options}
+
+    def step(
+        self, action: Any
+    ) -> tuple[dict[str, int], float, bool, bool, dict[str, Any]]:
+        self.pos += int(action)
+        return {"pos": self.pos}, float(self.pos), False, False, {"tag": self.tag}
+
+    def set_tag(self, value: str) -> str:
+        self.tag = value
+        return self.tag
+
+    def get_tag(self) -> str:
+        return self.tag
+
+    def evaluate(self, sample: dict[str, Any] | None = None) -> EvalResult:
+        target = int((sample or {}).get("target", 10))
+        hit = self.pos >= target
+        return EvalResult(
+            reward=1.0 if hit else 0.0, success=hit, info={"pos": self.pos}
+        )
+
+    def _private_secret(self) -> str:
+        return "must-not-be-reachable"
+
+
+class NoisyCounterEnv(CounterEnv):
+    """CounterEnv emitting >128 KiB to stderr/stdout on step() to test pipe draining."""
+
+    def step(
+        self, action: Any
+    ) -> tuple[dict[str, int], float, bool, bool, dict[str, Any]]:
+        sys.stderr.write("x" * (130 * 1024) + "\n")
+        sys.stderr.flush()
+        return super().step(action)
+
+
+class StoppableEvalEnv(VectorEnv):
+    """VectorEnv testing cooperative request_stop(), close_slot() errors, and finalize_eval_results."""
+
+    supports_cooperative_stop = True
+
+    def __init__(
+        self,
+        cfg: Any = None,
+        num_envs: int = 1,
+        seed_offset: int = 0,
+        total_num_processes: int = 1,
+        worker_info: Any = None,
+    ) -> None:
+        del cfg, seed_offset, total_num_processes, worker_info
+        self.num_envs = int(num_envs)
+        self._stop_event = threading.Event()
+        self.closed = False
+        self.fail_on_close = False
+
+    def reset(self, *, seed: int | None = None, options: dict[str, Any] | None = None):
+        del seed
+        self._stop_event.clear()
+        wait_s = float((options or {}).get("block_s", 0.0))
+        if wait_s > 0.0:
+            interrupted = self._stop_event.wait(timeout=wait_s)
+            return {"interrupted": interrupted}, {}
+        return {"interrupted": False}, {}
+
+    def step(self, action: Any):
+        del action
+        return {"interrupted": False}, 0.0, False, False, {}
+
+    def request_stop(self) -> None:
+        self._stop_event.set()
+
+    def set_fail_on_close(self, fail: bool) -> None:
+        self.fail_on_close = bool(fail)
+
+    def finalize_eval_results(
+        self, cfg: Any, env_results: list[dict | None], step: int | None = None
+    ) -> tuple[dict[str, float], str | None]:
+        cfg_obj = cfg if isinstance(cfg, DictConfig) else OmegaConf.create(cfg)
+        return {"count": float(len(env_results)), "step": float(step or 0)}, str(
+            cfg_obj.env.eval.env_type
+        )
+
+    def close(self) -> None:
+        self.closed = True
+        if self.fail_on_close:
+            raise RuntimeError("robot park timeout")
+
+
+class StatefulSandboxEnv(Env):
+    """Python Env paired with a non-venv sandbox supporting get_state/load_state."""
+
+    def __init__(self, sandbox: Any = None) -> None:
+        self.sandbox = sandbox
+        self.counter = 0
+
+    def reset(self, *, seed: int | None = None, options: dict[str, Any] | None = None):
+        del options
+        self.counter = int(seed or 0)
+        return {"counter": self.counter}, {}
+
+    def step(self, action: Any):
+        self.counter += int(action)
+        return {"counter": self.counter}, float(self.counter), False, False, {}
+
+    def get_state(self) -> dict[str, int]:
+        return {"counter": self.counter}
+
+    def load_state(self, state: dict[str, int]) -> None:
+        self.counter = int(state["counter"])
+
+
+class TrackingWorkspaceSandbox(LocalWorkspaceSandbox):
+    """In-memory-tracked local workspace sandbox verifying fork, cleanup, and task options."""
+
+    name = "tracking_ws"
+    created_instances: list[TrackingWorkspaceSandbox] = []
+
+    @classmethod
+    def probe(cls) -> SandboxCapabilities:
+        return SandboxCapabilities(isolation="none", supports_fork=True, available=True)
+
+    async def start(
+        self, manifest: EnvManifest | None = None, lease: LeaseSpec | None = None
+    ) -> TrackingWorkspaceSandbox:
+        self._require_unstarted()
+        resolved = self._resolve_lease(manifest, lease)
+        self.captured_task = dict(resolved.task)
+        self._init_local_workspace(resolved)
+        type(self).created_instances.append(self)
+        return self
+
+    async def exec(
+        self,
+        command: Any,
+        *,
+        timeout_s: float = 30.0,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> ExecResult:
+        del timeout_s, cwd, env
+        self._require_alive()
+        text = command if isinstance(command, str) else " ".join(command)
+        return ExecResult(exit_code=0, stdout=text, stderr="")
+
+
+class VectorSimEnv(VectorEnv):
+    """Batched GPU/CPU tensor environment mimicking an embodied simulator."""
+
+    supports_cooperative_stop = True
+
+    def __init__(
+        self,
+        cfg: Any = None,
+        num_envs: int = 4,
+        seed_offset: int = 0,
+        total_num_processes: int = 1,
+        worker_info: Any = None,
+    ) -> None:
+        del cfg, worker_info
+        self.num_envs = int(num_envs)
+        self.seed_offset = int(seed_offset)
+        self.total_num_processes = int(total_num_processes)
+        self.device = torch.device("cpu")
+        self.is_start = False
+        self.offloaded = False
+        self.reset_state_updates = 0
+        self.step_count = 0
+
+    def spec(self) -> dict[str, Any]:
+        return {
+            "num_envs": self.num_envs,
+            "seed_offset": self.seed_offset,
+            "total_num_processes": self.total_num_processes,
+        }
+
+    def reset(
+        self,
+        *,
+        seed: int | None = None,
+        options: dict[str, Any] | None = None,
+        env_ids: Any = None,
+    ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+        del options
+        was_start = self.is_start
+        self.is_start = False
+        base = float((seed or 0) + self.seed_offset)
+        obs = {"states": torch.full((self.num_envs, 4), base, dtype=torch.float32)}
+        return obs, {
+            "seed_offset": self.seed_offset,
+            "is_start": was_start,
+            "env_ids": env_ids,
+        }
+
+    def step(self, actions: torch.Tensor):
+        self.step_count += 1
+        t = torch.as_tensor(actions, dtype=torch.float32)
+        obs = {"states": t + float(self.seed_offset)}
+        rew = t.sum(dim=-1)
+        term = torch.zeros(self.num_envs, dtype=torch.bool)
+        trunc = torch.zeros(self.num_envs, dtype=torch.bool)
+        return obs, rew, term, trunc, {"step": self.step_count}
+
+    def chunk_step(self, chunk_actions: torch.Tensor):
+        self.step_count += 1
+        t = torch.as_tensor(chunk_actions, dtype=torch.float32)
+        obs = [{"states": t[:, 0] + float(self.seed_offset)}]
+        rew = torch.ones((self.num_envs, 1), dtype=torch.float32)
+        term = torch.zeros((self.num_envs, 1), dtype=torch.bool)
+        trunc = torch.zeros((self.num_envs, 1), dtype=torch.bool)
+        return obs, rew, term, trunc, [{"step": self.step_count}]
+
+    def update_reset_state_ids(self) -> int:
+        self.reset_state_updates += 1
+        return self.reset_state_updates
+
+    def offload(self) -> None:
+        self.offloaded = True
+
+    def onload(self) -> None:
+        self.offloaded = False
+
+    def is_offloaded(self) -> bool:
+        return self.offloaded
+
+
+class FailingFirstResetEnv(Env):
+    """Fails when options['fail'] is True so rollback behavior can be tested."""
+
+    def reset(self, *, seed=None, options=None):
+        del seed
+        if options and options.get("fail"):
+            raise RuntimeError("boom during reset")
+        return {"ok": True}, {}
+
+    def step(self, action):
+        return {"ok": action}, 0.0, False, False, {}
+
+
+class PhysicalHoldEnv(Env):
+    """Physical robot contract: hold() must be called on lease expiry or server close."""
+
+    physical = True
+    hold_calls: int = 0
+
+    def reset(self, *, seed=None, options=None):
+        del seed, options
+        return {"qpos": [0.0]}, {}
+
+    def step(self, action):
+        return {"qpos": [float(action)]}, 0.0, False, False, {}
+
+    def hold(self) -> None:
+        type(self).hold_calls += 1
+
+
+class FakeG1MimicContractEnv(VectorEnv):
+    """Lightweight CPU env matching G1MimicEnv's exact fine-grained contract."""
+
+    def __init__(
+        self,
+        cfg: Any = None,
+        num_envs: int = 2,
+        seed_offset: int = 0,
+        total_num_processes: int = 1,
+        worker_info: Any = None,
+    ) -> None:
+        del cfg, seed_offset, total_num_processes, worker_info
+        self.num_envs = int(num_envs)
+        self.device = torch.device("cpu")
+        self.encoding_dim = 6
+        self.state_dim = 10
+        self.motion_ends = torch.tensor([50, 100], dtype=torch.long)
+        self.probs_history: list[torch.Tensor] = []
+        self._steps = 0
+
+    def spec(self) -> dict[str, Any]:
+        return {
+            "num_envs": self.num_envs,
+            "device": str(self.device),
+            "encoding_dim": self.encoding_dim,
+            "state_dim": self.state_dim,
+            "motion_ends": self.motion_ends.tolist(),
+        }
+
+    def set_reset_probs(self, probs: torch.Tensor) -> None:
+        self.probs_history.append(probs.detach().cpu().clone())
+
+    def get_probs_update_count(self) -> int:
+        return len(self.probs_history)
+
+    def reset(
+        self,
+        *,
+        seed: int | None = None,
+        options: dict[str, Any] | None = None,
+        env_ids: Any = None,
+    ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+        del seed, options, env_ids
+        obs = self.observe()
+        return {"states": torch.cat((obs["enc"], obs["goal"]), dim=-1)}, {}
+
+    def observe(self) -> dict[str, torch.Tensor]:
+        return {
+            "enc": torch.ones((self.num_envs, self.encoding_dim), dtype=torch.float32),
+            "goal": torch.zeros((self.num_envs, 4), dtype=torch.float32),
+        }
+
+    def step(self, action: torch.Tensor) -> dict[str, torch.Tensor]:
+        self._steps += 1
+        return {
+            "state": torch.zeros((self.num_envs, self.state_dim), dtype=torch.float32),
+            "action": action.clone(),
+            "prev_action": torch.zeros_like(action),
+            "motion_time": torch.full((self.num_envs,), self._steps, dtype=torch.long),
+            "terminated": torch.zeros(self.num_envs, dtype=torch.bool),
+            "truncated": torch.zeros(self.num_envs, dtype=torch.bool),
+            "sim_context": torch.zeros((self.num_envs, 3), dtype=torch.float32),
+            "reward": torch.ones(self.num_envs, dtype=torch.float32),
+            "pd_target": action.clone(),
+            "scored_frame": torch.full(
+                (self.num_envs,), self._steps % 99, dtype=torch.long
+            ),
+            "clip_end": torch.zeros(self.num_envs, dtype=torch.bool),
+            "timed_out": torch.zeros(self.num_envs, dtype=torch.bool),
+        }
+
+    def consume_metrics(self) -> dict[str, float]:
+        return {
+            "sim/reward_mean": 1.0,
+            "sim/terminal_rate": 0.0,
+            "sim/episodes_finished": float(self._steps),
+        }
+
+
+# ---------------------------------------------------------------------------
+# 1. Zero-torch & zero-ray standalone pure-Python guarantee
+# ---------------------------------------------------------------------------
+
+
+def test_env_server_client_and_sandboxes_run_without_torch_or_ray(tmp_path: Path):
+    """Importing and running EnvServer/EnvClient/VenvSandbox/Installer needs zero torch or ray."""
+    script = textwrap.dedent(
+        f"""
+        import asyncio, sys
+        from importlib.abc import MetaPathFinder
+        from pathlib import Path
+
+        class _BlockTorchRay(MetaPathFinder):
+            def find_spec(self, fullname, path, target=None):
+                if fullname.split(".", 1)[0] in ("torch", "ray"):
+                    raise ImportError(f"Blocked optional dependency: {{fullname}}")
+                return None
+
+        sys.meta_path.insert(0, _BlockTorchRay())
+
+        from rlinf.envs import (
+            Env, EvalResult, EnvServer, EnvClient, SyncEnvClient,
+            EnvInstaller, EnvManifest, EnvRegistry, SandboxRegistry,
+            VenvSandbox, OpenEnvAdapter, register_env,
+        )
+
+        class _Grid(Env):
+            def __init__(self):
+                self.x = 0
+            def reset(self, *, seed=None, options=None):
+                self.x = int(seed or 0)
+                return {{"x": self.x}}, {{}}
+            def step(self, action):
+                self.x += int(action)
+                return {{"x": self.x}}, float(self.x), False, False, {{}}
+            def add_bonus(self, n):
+                self.x += int(n)
+                return self.x
+
+        async def _run():
+            async with EnvServer(_Grid, num_envs=4) as srv:
+                async with srv.client() as c:
+                    obs, _ = await c.reset(seed=2)
+                    assert obs == {{"x": 2}}
+                    assert await c.add_bonus(3) == 5
+                    branches = await c.fork(2)
+                    o0, *_ = await branches[0].step(10)
+                    o1, *_ = await branches[1].step(20)
+                    assert o0 == {{"x": 15}} and o1 == {{"x": 25}}
+                    for b in branches:
+                        await b.close()
+
+        asyncio.run(_run())
+
+        with EnvClient.launch(_Grid, num_envs=2).sync() as sc:
+            obs, _ = sc.reset(seed=7)
+            assert obs == {{"x": 7}}
+            assert sc.add_bonus(1) == 8
+
+        env_dir = Path({str(tmp_path / "inst")!r})
+        installer = EnvInstaller(env_dir=env_dir)
+        mfile = Path({str(tmp_path / "manifest.yaml")!r})
+        mfile.write_text("name: pure_py_env\\nmode: session\\nsandbox: venv\\n", encoding="utf-8")
+        plan = installer.resolve_plan(mfile)
+        rec, rep = installer.install(plan)
+        assert rep is not None and rep.passed
+
+        assert "torch" not in sys.modules
+        assert "ray" not in sys.modules
+        print("PURE_PYTHON_OK")
+        """
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT)
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "PURE_PYTHON_OK" in proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# 2. Constructor contract, from_name, from_yaml, multi-slot, and typed RPC
+# ---------------------------------------------------------------------------
+
+
+def test_env_server_rejects_string_constructor_and_supports_from_name_and_from_yaml(
+    tmp_path: Path,
+):
+    with pytest.raises(TypeError, match="EnvServer.from_name"):
+        EnvServer("maniskill")
+
+    @register_env("unit_counter_env", mode="session", sandbox="venv", override=True)
+    class _RegCounter(CounterEnv):
+        pass
+
+    try:
+
+        async def _run():
+            async with EnvServer.from_name("unit_counter_env", num_envs=2) as srv:
+                async with srv.client() as c:
+                    obs, _ = await c.reset(seed=5)
+                    assert obs == {"pos": 5}
+                    assert await c.set_tag("reg") == "reg"
+                    res = await c.evaluate({"target": 5})
+                    assert res.success and res.reward == 1.0
+
+            cfg_path = tmp_path / "train.yaml"
+            cfg_path.write_text(
+                textwrap.dedent(
+                    """
+                    sandboxes:
+                      local_venv:
+                        type: venv
+                    rollout:
+                      pipeline_stage_num: 2
+                    env:
+                      train:
+                        env_type: unit_counter_env
+                        total_num_envs: 4
+                        sandbox: local_venv
+                    """
+                ),
+                encoding="utf-8",
+            )
+            async with EnvServer.from_yaml(cfg_path, split="train") as ysrv:
+                health = await ysrv.client().health()
+                assert health["env_name"] == "unit_counter_env"
+                assert health["capacity"] >= 2
+
+        asyncio.run(_run())
+    finally:
+        EnvRegistry.unregister("unit_counter_env")
+
+
+def test_single_process_multi_slot_typed_rpc_security_and_is_start():
+    async def _run():
+        async with EnvServer(
+            VectorSimEnv,
+            num_envs=3,
+            num_slots=2,
+            shard=ShardConfig(seed_offset=10, total_num_processes=4),
+        ) as srv:
+            async with srv.client() as root:
+                assert root.num_envs == 3
+                assert root.supports_cooperative_stop is True
+                assert "update_reset_state_ids" in root.methods
+                assert "_private_secret" not in root.methods
+                assert get_env_attr(root, "nonexistent_attr") is None
+                assert callable(get_env_attr(root, "offload"))
+
+                stage0 = root.slot(0)
+                stage1 = root.slot(1)
+
+                stage0.is_start = True
+                obs0, info0 = await stage0.reset(seed=1, env_ids=[0, 2])
+                obs1, info1 = await stage1.reset(seed=1)
+
+                assert info0["seed_offset"] == 10
+                assert info0["is_start"] is True
+                assert info0["env_ids"] == [0, 2]
+                assert info1["seed_offset"] == 11
+                assert info1["is_start"] is False
+                torch.testing.assert_close(obs0["states"], torch.full((3, 4), 11.0))
+                torch.testing.assert_close(obs1["states"], torch.full((3, 4), 12.0))
+
+                # Subsequent reset without setting is_start clears the pending flag.
+                _, info0_next = await stage0.reset(seed=1)
+                assert info0_next["is_start"] is False
+
+                # Transparent typed RPC hits only the owning slot.
+                assert await stage0.update_reset_state_ids() == 1
+                assert await stage0.update_reset_state_ids() == 2
+                assert await stage1.update_reset_state_ids() == 1
+
+                # Direct /rpc attempt against a private method is rejected with 403.
+                http = stage0._require_target_http()
+                with pytest.raises(RPCError) as exc_info:
+                    await http.post(
+                        "/rpc",
+                        {
+                            "lease_id": stage0.lease_id,
+                            "slot_id": stage0.slot_id,
+                            "method": "_private_secret",
+                        },
+                    )
+                assert exc_info.value.status == 403
+
+                # Phase pause / resume calls offload / onload on server slots.
+                await root.pause()
+                assert await stage0.is_offloaded() is True
+                assert await stage1.is_offloaded() is True
+                await root.resume()
+                assert await stage0.is_offloaded() is False
+
+                # Closing stage0 releases only stage0; stage1 stays usable.
+                await stage0.close()
+                obs1_step, rew1, *_ = await stage1.step(torch.ones((3, 4)))
+                assert rew1.shape == (3,)
+                assert obs1_step["states"].shape == (3, 4)
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 3. Single-lock lease accounting, rollback, release, expiry, and shard validation
+# ---------------------------------------------------------------------------
+
+
+def test_lease_isolation_rollback_release_and_no_batch_slot_deadlock():
+    async def _run():
+        # F5: Rejected batch_size=3 on 2-slot server does NOT retain ownership.
+        async with EnvServer(CounterEnv, num_envs=2) as srv:
+            async with srv.client() as bad_client, srv.client() as good_client:
+                with pytest.raises(RPCError) as exc_info:
+                    await bad_client.reset(batch_size=3)
+                assert exc_info.value.status == 400
+                obs, _ = await good_client.reset(seed=1)
+                assert obs == {"pos": 1}
+
+                # F2: Mixing dynamic reset() and explicit slot() never deadlocks;
+                # slot 0 is taken by good_client, so bad_client claiming slot 1 succeeds,
+                # while claiming slot 0 fails cleanly with 409.
+                slot0 = bad_client.slot(0)
+                with pytest.raises(RPCError) as c_exc:
+                    await slot0.reset()
+                assert c_exc.value.status == 409
+                slot1 = bad_client.slot(1)
+                obs1, _ = await slot1.reset(seed=20)
+                assert obs1 == {"pos": 20}
+
+                # F4: release() frees good_client's slot immediately while client stays open.
+                assert await good_client.release() == 1
+                obs0_reclaimed, _ = await slot0.reset(seed=99)
+                assert obs0_reclaimed == {"pos": 99}
+
+        # F5: Exception inside initial reset() rolls back slot ownership cleanly.
+        async with EnvServer(FailingFirstResetEnv, num_envs=1) as srv:
+            async with srv.client() as c1, srv.client() as c2:
+                with pytest.raises(RuntimeError, match="boom during reset"):
+                    await c1.reset(options={"fail": True})
+                obs, _ = await c2.reset()
+                assert obs == {"ok": True}
+
+        # F6: Expected shard metadata mismatch fails fast on connect().
+        async with EnvServer(
+            VectorSimEnv,
+            num_envs=2,
+            num_slots=1,
+            shard=ShardConfig(seed_offset=0, total_num_processes=1),
+        ) as srv:
+            bad = EnvClient(srv.url)
+            with pytest.raises(ValueError, match="Shard metadata mismatch"):
+                await bad.connect(
+                    expected_env_name="VectorSimEnv",
+                    expected_seed_offset=1,
+                    expected_total_num_processes=2,
+                )
+            await bad.close()
+
+    asyncio.run(_run())
+
+
+def test_physical_env_hold_called_on_lease_expiry_and_immediate_release_on_close():
+    PhysicalHoldEnv.hold_calls = 0
+
+    async def _run():
+        async with EnvServer(PhysicalHoldEnv, num_envs=1, lease_ttl_s=0.4) as srv:
+            c1 = EnvClient(srv.url, heartbeat_interval_s=0.0)
+            await c1.reset()
+            # Server is occupied while c1 holds the lease.
+            async with srv.client() as c2:
+                with pytest.raises(RPCError) as exc_info:
+                    await c2.reset()
+                assert exc_info.value.status == 409
+                # Wait past lease_ttl_s so reaper reclaims c1 and calls hold().
+                await asyncio.sleep(0.9)
+                assert PhysicalHoldEnv.hold_calls >= 1
+                obs, _ = await c2.reset()
+                assert obs == {"qpos": [0.0]}
+            # c2 closed cleanly -> immediate reuse with zero wait.
+            async with srv.client() as c3:
+                obs3, _ = await c3.reset()
+                assert obs3 == {"qpos": [0.0]}
+            c1._lease_active = False
+            await c1.close()
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 4. Sandbox fork(), workspace isolation, cancel_group, and pure-Python Sandboxes
+# ---------------------------------------------------------------------------
+
+
+def test_sandbox_server_exec_files_cow_fork_and_cancel_group():
+    manifest = EnvManifest(name="ws_test", mode="session", sandbox="venv")
+
+    async def _run():
+        async with EnvServer.from_manifest(
+            manifest,
+            num_envs=6,
+            warm_size=1,
+            sandbox=VenvSandbox(),
+        ) as srv:
+            assert srv.warm_count == 1
+            async with srv.client() as root:
+                await root.reset(group_id="g1")
+                await root.put_file("data/seed.txt", b"base-state")
+                assert await root.get_file("data/seed.txt") == b"base-state"
+                res = await root.exec(["python3", "-c", "print(2 + 40)"])
+                assert res.exit_code == 0 and res.stdout.strip() == "42"
+
+                # Path traversal must be rejected with HTTP 400.
+                with pytest.raises(RPCError) as trav:
+                    await root.put_file("../escape.txt", b"bad")
+                assert trav.value.status == 400
+
+                # CoW fork into 2 independent branches + recursive fork.
+                b0, b1 = await root.fork(2)
+                await b0.put_file("data/seed.txt", b"branch-0")
+                assert await root.get_file("data/seed.txt") == b"base-state"
+                assert await b1.get_file("data/seed.txt") == b"base-state"
+                assert await b0.get_file("data/seed.txt") == b"branch-0"
+
+                (grandchild,) = await b0.fork(1)
+                assert await grandchild.get_file("data/seed.txt") == b"branch-0"
+
+                # Start an unrelated lease in group g2, then cancel g1.
+                async with srv.client() as other:
+                    await other.reset(group_id="g2")
+                    cancelled = await root.cancel_group("g1")
+                    assert cancelled == 4  # root + b0 + b1 + grandchild
+                    h = await other.health()
+                    assert h["active_slots"] == 1
+                    await other.put_file("alive.txt", b"yes")
+                    assert await other.get_file("alive.txt") == b"yes"
+
+    asyncio.run(_run())
+
+
+def test_pure_python_sandboxes_config_commands_and_no_envd():
+    # ContainerSandbox must have zero envd fields/mounts.
+    caps = ContainerSandbox.probe()
+    assert not hasattr(caps, "uses_envd")
+    sb = ContainerSandbox(
+        image="python:3.11-slim",
+        cpu=2.0,
+        memory_mb=2048,
+        pids_limit=128,
+        network=False,
+        warm_size=2,
+    )
+    roundtrip = SandboxRegistry.from_config(sb.to_config())
+    assert isinstance(roundtrip, ContainerSandbox)
+    assert roundtrip.image == "python:3.11-slim"
+    assert roundtrip.cpu == 2.0
+    assert roundtrip.memory_mb == 2048
+
+    lease = LeaseSpec(
+        lease_id="demo-1", resources=ResourceSpec(cpu=2.0, memory_mb=2048)
+    )
+    run_cmd = sb.build_run_command(
+        cli="/usr/bin/docker",
+        image="python:3.11-slim",
+        workdir=Path("/tmp/ws-demo"),
+        lease=lease,
+        network=False,
+        env_vars={"FOO": "bar"},
+    )
+    assert "/workspace:rw" in " ".join(run_cmd)
+    assert "--network" in run_cmd and "none" in run_cmd
+    assert all("envd" not in tok for tok in run_cmd)
+
+    exec_cmd = ContainerSandbox.build_exec_command(
+        cli="/usr/bin/docker",
+        container_id="cid123",
+        command=["python3", "-V"],
+        cwd_in_container="/workspace/sub",
+        env={"A": "1"},
+    )
+    assert exec_cmd[:4] == ["/usr/bin/docker", "exec", "-w", "/workspace/sub"]
+    assert "A=1" in exec_cmd
+
+    # Nono and Bwrap command construction.
+    nono_cmd = NonoSandbox.build_command(
+        nono_bin="/usr/bin/nono",
+        workdir=Path("/tmp/ws"),
+        command="echo hi",
+        network=False,
+    )
+    assert "--net-deny" in nono_cmd
+    bwrap_cmd = BwrapSandbox.build_command(
+        bwrap_bin="/usr/bin/bwrap",
+        workdir=Path("/tmp/ws"),
+        command=["echo", "hi"],
+        network=False,
+    )
+    assert "--unshare-all" in bwrap_cmd and "--share-net" not in bwrap_cmd
+
+
+# ---------------------------------------------------------------------------
+# 5. Isolated --dir .venv launch (zero parent proxy) & single-call RLINF_EXT_MODULE
+# ---------------------------------------------------------------------------
+
+
+def test_isolated_dir_venv_spawns_direct_child_server_without_parent_proxy(
+    tmp_path: Path,
+):
+    env_dir = tmp_path / "rlinf_dir"
+    bin_dir = env_dir / "envs" / "iso_counter" / "bin"
+    bin_dir.mkdir(parents=True)
+    # A small wrapper script acting as an isolated Python executable distinct from sys.executable.
+    wrapper_py = bin_dir / "python"
+    wrapper_py.write_text(
+        f'#!/bin/sh\nexec {sys.executable} "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper_py.chmod(0o755)
+
+    reg_data = {
+        "version": 1,
+        "envs": {
+            "iso_counter": {
+                "sandbox": "venv",
+                "slot_dir": str(env_dir / "envs" / "iso_counter"),
+                "manifest": {
+                    "name": "iso_counter",
+                    "mode": "session",
+                    "sandbox": "venv",
+                    "loader": f"{CounterEnv.__module__}:CounterEnv",
+                },
+                "installed_at": 0.0,
+            }
+        },
+    }
+    (env_dir / "registry.json").write_text(json.dumps(reg_data), encoding="utf-8")
+
+    async def _run():
+        async with EnvServer.from_name("iso_counter", num_envs=2, dir=env_dir) as srv:
+            # Parent spawned child directly and holds no local HTTPServer proxy!
+            assert srv._child_proc is not None
+            assert srv._http_server is None
+            async with srv.client() as c:
+                obs, _ = await c.reset(seed=33)
+                assert obs == {"pos": 33}
+                assert await c.set_tag("isolated") == "isolated"
+                obs2, r, *_ = await c.step(7)
+                assert obs2 == {"pos": 40} and r == 40.0
+
+    asyncio.run(_run())
+
+
+def test_extension_module_register_runs_exactly_once(tmp_path: Path, monkeypatch):
+    ext_mod = tmp_path / "ext_once_test_mod.py"
+    ext_mod.write_text(
+        textwrap.dedent(
+            """
+            from rlinf.envs import EnvManifest, EnvRegistry
+
+            CALLS = 0
+
+            def register():
+                global CALLS
+                CALLS += 1
+                EnvRegistry.register(
+                    EnvManifest(name="ext_once_env", mode="session", sandbox="venv")
+                )
+            """
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("RLINF_EXT_MODULE", "ext_once_test_mod")
+    try:
+        from rlinf.scheduler.cluster.utils import load_user_extension_module
+
+        load_user_extension_module()
+        EnvRegistry.load_external()
+        SandboxRegistry._ensure_loaded()
+        import ext_once_test_mod
+
+        assert ext_once_test_mod.CALLS == 1
+        assert EnvRegistry.get("ext_once_env").name == "ext_once_env"
+    finally:
+        EnvRegistry.unregister("ext_once_env")
+        sys.modules.pop("ext_once_test_mod", None)
+
+
+# ---------------------------------------------------------------------------
+# 6. Top-level sandboxes: YAML, EnvWorker, SuperMimicEnvWorker, and OpenEnv
+# ---------------------------------------------------------------------------
+
+
+def test_sandboxes_yaml_parsing_and_validation():
+    cfg = OmegaConf.create(
+        {
+            "sandboxes": {
+                "sim": {"type": "venv"},
+                "dev": {"type": "container", "image": "python:3.11-slim", "cpu": 4},
+            },
+            "env": {
+                "train": {
+                    "env_type": "maniskill",
+                    "sandbox": "sim",
+                    "transport_compression": "none",
+                },
+                "eval": {
+                    "env_type": "swe_bench",
+                    "sandbox": "dev",
+                    "endpoint": "http://127.0.0.1:8000",
+                },
+            },
+        }
+    )
+    validate_env_sandbox_cfg(cfg)
+    sbs = parse_sandboxes_cfg(cfg.sandboxes)
+    assert isinstance(resolve_env_sandbox("sim", sbs), VenvSandbox)
+    assert isinstance(resolve_env_sandbox("dev", sbs), ContainerSandbox)
+
+    bad_cfg = OmegaConf.create(
+        {"env": {"train": {"env_type": "maniskill", "sandbox": "missing"}}}
+    )
+    with pytest.raises(ValueError, match="unknown sandbox 'missing'"):
+        validate_env_sandbox_cfg(bad_cfg)
+
+
+def test_env_worker_server_side_insert_delay_and_resident_server_release(monkeypatch):
+    import rlinf.envs as envs_module
+    from rlinf.envs.layout import EnvLayout
+    from rlinf.workers.env.env_worker import EnvWorker
+
+    monkeypatch.setattr(envs_module, "get_env_cls", lambda _t, _c=None: VectorSimEnv)
+
+    # 1. Auto-launched EnvServer with server-side InsertDelay wrapper + async wait_delay.
+    train_cfg = OmegaConf.create(
+        {
+            "env_type": "maniskill",
+            "total_num_envs": 4,
+            "max_steps_per_rollout_epoch": 4,
+            "max_episode_steps": 4,
+            "auto_reset": True,
+            "ignore_terminations": False,
+            "video_cfg": {"save_video": False},
+        }
+    )
+    worker = object.__new__(EnvWorker)
+    worker.cfg = OmegaConf.create(
+        {
+            "env": {
+                "delay_sampler": {"type": "constant", "delay": 0.005},
+                "train": train_cfg,
+            }
+        }
+    )
+    worker.stage_num = 2
+    worker._rank = 0
+    worker._worker_info = None
+    worker.env_list = []
+    worker.eval_env_list = []
+    worker.torch_platform = None
+    worker.train_assignment = EnvLayout(train_cfg, 1, "env.train").assign(0)
+
+    worker.env_list = worker._setup_env_and_wrappers(
+        worker.train_assignment,
+        num_envs_per_stage=2,
+        insert_delay=True,
+        split="train",
+    )
+    try:
+        assert len(worker.env_list) == 2
+        assert all(isinstance(e, SyncEnvClient) for e in worker.env_list)
+        assert "wait_delay" in worker.env_list[0].methods
+        assert "insert_delay_metrics" in worker.env_list[0].methods
+        obs, _ = worker.env_list[0].reset()
+        assert obs["states"].shape == (2, 4)
+        asyncio.run(worker._maybe_wait_env_delay(0))
+        delays = worker.env_list[0].insert_delay_metrics()
+        assert delays.numel() == 1
+    finally:
+        worker._close_env_clients()
+
+    # 2. Connecting EnvWorker to a resident EnvServer and releasing immediately on _close_env_clients().
+    async def _run_resident():
+        async with EnvServer(
+            VectorSimEnv,
+            num_envs=2,
+            num_slots=2,
+            shard=ShardConfig(seed_offset=0, total_num_processes=2),
+            name="maniskill",
+        ) as resident:
+            res_cfg = OmegaConf.create(
+                {
+                    "env_type": "maniskill",
+                    "total_num_envs": 4,
+                    "endpoint": resident.url,
+                    "max_steps_per_rollout_epoch": 4,
+                    "max_episode_steps": 4,
+                    "auto_reset": True,
+                    "ignore_terminations": False,
+                    "video_cfg": {"save_video": False},
+                }
+            )
+            w = object.__new__(EnvWorker)
+            w.cfg = OmegaConf.create({"env": {"train": res_cfg}})
+            w.stage_num = 2
+            w._rank = 0
+            w._worker_info = None
+            w.env_list = []
+            w.eval_env_list = []
+            w.torch_platform = None
+            w.train_assignment = EnvLayout(res_cfg, 1, "env.train").assign(0)
+
+            w.env_list = await asyncio.to_thread(
+                w._setup_env_and_wrappers,
+                w.train_assignment,
+                2,
+                False,
+                split="train",
+            )
+            await asyncio.to_thread(w.env_list[0].reset)
+            await asyncio.to_thread(w.env_list[1].reset)
+            h_busy = await resident.client().health()
+            assert h_busy["active_slots"] == 2
+
+            # Teardown releases leases immediately so another client can reset right away.
+            await asyncio.to_thread(w._close_env_clients)
+            h_free = await resident.client().health()
+            assert h_free["active_slots"] == 0
+
+    asyncio.run(_run_resident())
+
+
+def test_supermimic_worker_drives_env_via_sync_env_client_and_pushes_reset_probs(
+    tmp_path: Path,
+):
+    """SuperMimicEnvWorker runs ReturnResetSampler locally and pushes probs over SyncEnvClient."""
+    with EnvClient.launch(
+        FakeG1MimicContractEnv, num_envs=2, num_slots=1
+    ).sync() as root:
+        env = root.slot(0)
+        spec = env.spec
+        assert spec["encoding_dim"] == 6
+        assert spec["state_dim"] == 10
+        motion_ends = torch.tensor(spec["motion_ends"], dtype=torch.long)
+        sampler = ReturnResetSampler(motion_ends, env.num_envs, torch.device("cpu"))
+        env.set_reset_probs(sampler.probs)
+        assert env.get_probs_update_count() == 1
+
+        action = torch.zeros((env.num_envs, ACTION_DIM), dtype=torch.float32)
+        for _ in range(RECORD_STEPS):
+            obs = env.observe()
+            assert obs["enc"].shape == (2, 6)
+            transition = env.step(action)
+            refreshed = sampler.record(
+                transition["scored_frame"],
+                transition["reward"],
+                transition["terminated"],
+                transition["clip_end"],
+                transition["timed_out"],
+            )
+            if refreshed:
+                env.set_reset_probs(sampler.probs)
+
+        assert env.get_probs_update_count() == 2
+
+        # Checkpoint round-trip via worker state_dict format.
+        ckpt = {"reset_sampler": sampler.state_dict()}
+        sampler2 = ReturnResetSampler(motion_ends, env.num_envs, torch.device("cpu"))
+        sampler2.load_state_dict(ckpt["reset_sampler"])
+        torch.testing.assert_close(sampler2.probs, sampler.probs)
+        env.set_reset_probs(sampler2.probs)
+        assert env.get_probs_update_count() == 3
+
+
+def test_openenv_adapter_speaks_plain_json_to_env_server(tmp_path: Path):
+    oe_yaml = tmp_path / "openenv.yaml"
+    oe_yaml.write_text("name: oe_demo\nimage: python:3.11-slim\n", encoding="utf-8")
+    manifest = OpenEnvAdapter.parse_yaml(oe_yaml)
+    assert manifest.name == "oe_demo" and manifest.sandbox == "container"
+
+    async def _run():
+        async with EnvServer(CounterEnv, num_envs=2) as srv:
+            async with OpenEnvAdapter(srv.url, env_name="counter") as adapter:
+                obs, _ = await adapter.reset(seed=4)
+                assert obs == {"pos": 4}
+                obs2, reward, done, trunc, _ = await adapter.step(3)
+                assert obs2 == {"pos": 7}
+                assert reward == 7.0 and done is False and trunc is False
+                state = await adapter.state()
+                assert state.step_count == 1
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 7. Multi-shard Ray Cluster placement test (single-URL head discovery)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.placement
+def test_env_server_cluster_shards_single_url_discovery():
+    from rlinf.scheduler import Cluster, NodePlacementStrategy
+
+    cluster = Cluster(num_nodes=1)
+    placement = NodePlacementStrategy([0, 0])
+
+    async def _run():
+        async with EnvServer(
+            VectorSimEnv,
+            num_envs=2,
+            num_slots=1,
+            cluster=cluster,
+            placement=placement,
+        ) as srv:
+            async with EnvClient(srv.url) as client:
+                health = await client.health()
+                assert len(health["slots"]) == 2
+                # Two distinct shard URLs discovered from one head URL.
+                assert health["slots"][0]["url"] != health["slots"][1]["url"]
+                assert health["slots"][0]["seed_offset"] == 0
+                assert health["slots"][1]["seed_offset"] == 1
+
+                s0 = client.slot(0)
+                s1 = client.slot(1)
+                assert s0.url == health["slots"][0]["url"]
+                assert s1.url == health["slots"][1]["url"]
+
+                obs0, info0 = await s0.reset(seed=5)
+                obs1, info1 = await s1.reset(seed=5)
+                assert info0["seed_offset"] == 0
+                assert info1["seed_offset"] == 1
+                torch.testing.assert_close(obs0["states"], torch.full((2, 4), 5.0))
+                torch.testing.assert_close(obs1["states"], torch.full((2, 4), 6.0))
+                assert await s0.update_reset_state_ids() == 1
+                assert await s1.update_reset_state_ids() == 1
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 8. Regression tests for venv symlinks, pipe draining, leases, stop, Hydra YAML
+# ---------------------------------------------------------------------------
+
+
+def test_venv_symlink_identity_subprocess_logs_and_callable_loader(tmp_path: Path):
+    from rlinf.cli.env import EnvCLI
+    from rlinf.cli.launcher import VenvResolver
+
+    # Two distinct virtualenvs whose bin/python symlinks share the same base CPython binary.
+    venv_a = tmp_path / "venv_a"
+    venv_b = tmp_path / "venv_b"
+    for v in (venv_a, venv_b):
+        (v / "bin").mkdir(parents=True)
+        (v / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+        (v / "bin" / "python").symlink_to(sys.executable)
+        (v / "bin" / "python3").symlink_to(sys.executable)
+
+    # Same venv python vs python3 match; two distinct venvs do NOT match.
+    assert VenvResolver.python_env_identity(
+        venv_a / "bin" / "python"
+    ) == VenvResolver.python_env_identity(venv_a / "bin" / "python3")
+    assert VenvResolver.python_env_identity(
+        venv_a / "bin" / "python"
+    ) != VenvResolver.python_env_identity(venv_b / "bin" / "python")
+    assert not EnvCLI._current_python_is(venv_a / "bin" / "python")
+
+    # Isolated subprocess with callable loader, bare int device, and >128 KiB child stderr output.
+    wrapper_py = tmp_path / "iso_py_wrapper"
+    wrapper_py.write_text(
+        f'#!/bin/sh\nexec {sys.executable} "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper_py.chmod(0o755)
+
+    async def _run():
+        async with EnvServer(
+            NoisyCounterEnv,
+            num_envs=1,
+            sandbox=VenvSandbox(python=str(wrapper_py)),
+            device=0 if torch.cuda.is_available() else "cpu",
+        ) as srv:
+            assert srv._child_proc is not None
+            async with srv.client() as c:
+                obs, _ = await c.reset(seed=5)
+                assert obs == {"pos": 5}
+                # Step writes >128 KiB to stderr; must drain cleanly without deadlocking.
+                obs2, reward, *_ = await asyncio.wait_for(c.step(3), timeout=10.0)
+                assert obs2 == {"pos": 8} and reward == 8.0
+
+    asyncio.run(_run())
+
+
+def test_batched_reset_step_release_resize_and_multi_shard_failover():
+    async def _run():
+        # 1. Batched reset/step/re-reset, atomic resize rollback, dynamic release, pre-reset 404, bad phase 400.
+        async with EnvServer(CounterEnv, num_envs=2) as srv:
+            async with srv.client() as c:
+                obs, _ = await c.reset(batch_size=2, seed=10)
+                assert obs == [{"pos": 10}, {"pos": 11}]
+                assert c.slot_id is None
+                step_obs, rewards, *_ = await c.step([2, 3])
+                assert step_obs == [{"pos": 12}, {"pos": 14}]
+                assert rewards == [12.0, 14.0]
+                # Second batched reset must succeed cleanly.
+                obs_again, _ = await c.reset(batch_size=2, seed=20)
+                assert obs_again == [{"pos": 20}, {"pos": 21}]
+                await c.release()
+
+            # Dynamic release clears slot affinity so re-reset picks any free slot.
+            async with srv.client() as c1, srv.client() as c2:
+                await c1.reset(seed=1)
+                assert c1.slot_id == 0
+                assert await c1.release() == 1
+                assert c1.slot_id is None
+                await c2.reset(seed=2)
+                assert c2.slot_id == 0
+                await c1.reset(seed=3)
+                assert c1.slot_id == 1
+
+                # Failed resize from 1 -> 2 while c2 holds slot 0 preserves c1's lease!
+                with pytest.raises(RPCError) as resize_err:
+                    await c1.reset(batch_size=2)
+                assert resize_err.value.status == 409
+                o_still, *_ = await c1.step(4)
+                assert o_still == {"pos": 7}
+
+            # Out-of-range slot_id in /phase raises HTTP 400 instead of offloading all slots.
+            http = srv.client()._get_http_client(srv.url)
+            try:
+                with pytest.raises(RPCError) as phase_err:
+                    await http.post("/phase", {"phase": "actor_update", "slot_id": 99})
+                assert phase_err.value.status == 400
+            finally:
+                await http.close()
+
+        # 2. Pre-reset call with explicit slot_id on session server must reject without leaking slot.
+        async with EnvServer(CounterEnv, num_envs=1) as srv1:
+            async with srv1.client() as root:
+                with pytest.raises(RPCError) as pre_err:
+                    await root.slot(0).step(1)
+                assert pre_err.value.status == 404
+                health = await root.health()
+                assert health["active_slots"] == 0
+
+        # 3. Multi-shard EnvClient.reset() fails over past full shard 0 to free shard 1.
+        async with (
+            EnvServer(CounterEnv, num_envs=1) as s0,
+            EnvServer(CounterEnv, num_envs=1) as s1,
+        ):
+            async with (
+                EnvClient([s0.url, s1.url]) as c1,
+                EnvClient([s0.url, s1.url]) as c2,
+            ):
+                await c1.reset(seed=1)
+                obs2, _ = await c2.reset(seed=2)
+                assert obs2 == {"pos": 2}
+                assert c1.url != c2.url
+
+    asyncio.run(_run())
+
+
+def test_cooperative_stop_unblocks_eval_and_close_slot_and_worker_helpers(monkeypatch):
+    import rlinf.envs as envs_module
+    from rlinf.envs.layout import EnvLayout
+    from rlinf.workers.env.env_worker import EnvWorker
+
+    # 1. Cooperative request_stop() unblocks blocked reset() immediately + close_slot() surfaces errors.
+    with EnvClient.launch(StoppableEvalEnv, num_envs=1, num_slots=1).sync() as root:
+        slot0 = root.slot(0)
+        result_box: list[Any] = []
+
+        def _blocked_reset() -> None:
+            result_box.append(slot0.reset(options={"block_s": 10.0}))
+
+        t = threading.Thread(target=_blocked_reset)
+        t0 = time.monotonic()
+        t.start()
+        time.sleep(0.15)
+        slot0.request_stop()
+        t.join(timeout=3.0)
+        elapsed = time.monotonic() - t0
+        assert not t.is_alive()
+        assert elapsed < 3.0
+        assert result_box and result_box[0][0] == {"interrupted": True}
+
+        # finalize_eval_results passes OmegaConf DictConfig over SyncEnvClient cleanly.
+        w = object.__new__(EnvWorker)
+        w.cfg = OmegaConf.create({"env": {"eval": {"env_type": "stoppable_eval"}}})
+        w.eval_env_list = [slot0]
+        w._active_proxy_eval_tasks = {}
+        w._eval_future = None
+        w.should_stop = False
+        w.log_info = lambda *_a, **_kw: None
+        summary, tag = w.finalize_eval_results([{"ok": 1}], step=7)
+        assert summary == {"count": 1.0, "step": 7.0}
+        assert tag == "stoppable_eval"
+
+        # close_eval_envs() calls close_slot(), runs server-side close(), and propagates close() error.
+        slot0.set_fail_on_close(True)
+        with pytest.raises(RPCError, match="robot park timeout"):
+            asyncio.run(w.close_eval_envs())
+
+    # 2. _maybe_wait_env_delay() works cleanly on ws-stream and http-frame transports (no cross-loop error).
+    monkeypatch.setattr(envs_module, "get_env_cls", lambda _t, _c=None: VectorSimEnv)
+    for transport in ("ws-stream", "http-frame"):
+        train_cfg = OmegaConf.create(
+            {
+                "env_type": "maniskill",
+                "total_num_envs": 2,
+                "max_steps_per_rollout_epoch": 2,
+                "max_episode_steps": 2,
+                "auto_reset": True,
+                "ignore_terminations": False,
+                "video_cfg": {"save_video": False},
+            }
+        )
+        with EnvClient.launch(
+            VectorSimEnv,
+            num_envs=2,
+            num_slots=1,
+            transport=transport,
+            shard=ShardConfig(
+                seed_offset=0,
+                total_num_processes=1,
+                wrapper_cfg={"delay_sampler": {"type": "constant", "delay": 0.005}},
+            ),
+        ).sync() as root:
+            slot = root.slot(0)
+            slot.reset()
+            w = object.__new__(EnvWorker)
+            w.cfg = OmegaConf.create({"env": {"train": train_cfg}})
+            w.env_list = [slot]
+            w.train_assignment = EnvLayout(train_cfg, 1, "env.train").assign(0)
+            asyncio.run(w._maybe_wait_env_delay(0))
+            assert slot.insert_delay_metrics().numel() == 1
+
+
+def test_from_yaml_composes_hydra_defaults_and_enforces_sandboxes_schema(
+    tmp_path: Path,
+):
+    # Real Hydra training YAML with defaults: composes env.train and derives control_mode.
+    hydra_yaml = REPO_ROOT / "examples/embodiment/config/maniskill_ppo_openvla.yaml"
+    srv = EnvServer.from_yaml(hydra_yaml, split="train")
+    assert srv.name == "maniskill"
+    assert srv._env_cfg.init_params.control_mode is not None
+    assert srv.num_slots == 2
+
+    # EnvServer.from_yaml enforces the same sandboxes: schema as rlinf/config.py.
+    bad_yaml = tmp_path / "bad_sandbox.yaml"
+    bad_yaml.write_text(
+        textwrap.dedent(
+            """
+            env:
+              train:
+                env_type: python_sandbox
+                sandbox: venv
+            """
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="references unknown sandbox 'venv'"):
+        EnvServer.from_yaml(bad_yaml, split="train")
+
+
+def test_fork_stateful_sandbox_cleanup_task_options_container_env_and_cli_execv(
+    tmp_path: Path, monkeypatch
+):
+    from rlinf.cli.env import EnvCLI
+
+    TrackingWorkspaceSandbox.created_instances.clear()
+
+    async def _run():
+        # 1. Forking stateful env with non-venv sandbox reuses forked sandbox & cleans up on release.
+        async with EnvServer(
+            StatefulSandboxEnv,
+            num_envs=2,
+            sandbox=TrackingWorkspaceSandbox(),
+        ) as srv:
+            async with srv.client() as c:
+                await c.reset(seed=10, options={"tag": "v2"})
+                assert len(TrackingWorkspaceSandbox.created_instances) == 1
+                assert TrackingWorkspaceSandbox.created_instances[0].captured_task == {
+                    "tag": "v2"
+                }
+                await c.put_file("state.txt", b"parent-data")
+                (b0,) = await c.fork(1)
+                # Exactly 2 sandboxes created (parent + 1 forked branch, no duplicate/leak).
+                assert len(TrackingWorkspaceSandbox.created_instances) == 2
+                assert await b0.get_file("state.txt") == b"parent-data"
+                obs, *_ = await b0.step(5)
+                assert obs == {"counter": 15}
+                await b0.close()
+                # Forked branch sandbox is closed on lease release.
+                assert not await TrackingWorkspaceSandbox.created_instances[1].health()
+
+    asyncio.run(_run())
+    for sb_inst in TrackingWorkspaceSandbox.created_instances:
+        assert not asyncio.run(sb_inst.health())
+
+    # 2. ContainerSandbox build_run_command overrides ENTRYPOINT and reset() does not re-clone parent.
+    sb = ContainerSandbox(image="python:3.11-slim")
+    run_cmd = sb.build_run_command(
+        cli="docker",
+        image="python:3.11-slim",
+        workdir=tmp_path,
+        lease=LeaseSpec(lease_id="c1", resources=ResourceSpec()),
+        network=False,
+        env_vars={},
+    )
+    ep_idx = run_cmd.index("--entrypoint")
+    assert run_cmd[ep_idx + 1] == ""
+    assert run_cmd[ep_idx + 2] == "python:3.11-slim"
+
+    ws = tmp_path / "container_ws"
+    ws.mkdir()
+    (ws / "secret.txt").write_text("tenant-a", encoding="utf-8")
+    sb.workdir = ws
+    sb._started = True
+    sb._alive = True
+    asyncio.run(sb.reset())
+    assert not (ws / "secret.txt").exists()
+
+    # 3. ContainerSandbox.exec() preserves host CLI env (e.g. DOCKER_HOST).
+    captured_env: dict[str, str] = {}
+
+    async def _fake_exec(argv, *, cwd, env, timeout_s=30.0):
+        del argv, cwd, timeout_s
+        captured_env.update(env)
+        return ExecResult(exit_code=0, stdout="ok", stderr="")
+
+    monkeypatch.setenv("DOCKER_HOST", "unix:///custom/docker.sock")
+    monkeypatch.setattr(sb, "run_subprocess_exec", _fake_exec)
+    sb._cli = "docker"
+    sb.container_id = "cid-123"
+    asyncio.run(sb.exec("echo hi"))
+    assert captured_env.get("DOCKER_HOST") == "unix:///custom/docker.sock"
+
+    # 4. EnvCLI skips delegation when _RLINF_ENV_CLI_DELEGATED=1 even with --venv set.
+    monkeypatch.setenv("_RLINF_ENV_CLI_DELEGATED", "1")
+    dummy_args = type("Args", (), {"venv": tmp_path / "other_venv"})()
+    assert (
+        EnvCLI._maybe_delegate_to_venv(
+            dummy_args,
+            raw_env_args=["serve", "--venv", str(tmp_path / "other_venv")],
+            repo_root=REPO_ROOT,
+            stream=sys.stdout,
+            err_stream=sys.stderr,
+        )
+        is None
+    )
+
+
+def test_gym_wrapper_rpc_isolation_is_start_and_async_reset_filtering():
+    import gymnasium as gym
+
+    class OffloadableGymEnv(gym.Env):
+        def __init__(self) -> None:
+            super().__init__()
+            self.num_envs = 2
+            self.is_start = False
+            self.offloaded = False
+            self.last_is_start: bool | None = None
+
+        def reset(
+            self, *, seed: int | None = None, options: dict[str, Any] | None = None
+        ):
+            del seed, options
+            self.last_is_start = self.is_start
+            return {"obs": torch.zeros(2, 3)}, {"is_start": self.is_start}
+
+        def step(self, action: Any):
+            del action
+            return (
+                {"obs": torch.ones(2, 3)},
+                torch.ones(2),
+                torch.zeros(2, dtype=torch.bool),
+                torch.zeros(2, dtype=torch.bool),
+                {},
+            )
+
+        def offload(self) -> bool:
+            self.offloaded = True
+            return True
+
+        def was_offloaded(self) -> bool:
+            return self.offloaded
+
+    class AsyncMinimalResetEnv(Env):
+        def __init__(self) -> None:
+            self.is_start = False
+
+        async def reset(self, *, seed: int | None = None):
+            return {"seed": seed, "is_start": self.is_start}, {}
+
+        async def step(self, action: Any):
+            return {"a": action}, 1.0, False, False, {}
+
+    # 1. InsertDelay(gym.Env) hides Gymnasium wrapper-introspection methods from RPC,
+    #    forwards is_start, and emits zero Gymnasium deprecation warnings.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with EnvClient.launch(
+            OffloadableGymEnv,
+            num_envs=2,
+            num_slots=1,
+            shard=ShardConfig(
+                seed_offset=0,
+                total_num_processes=1,
+                wrapper_cfg={"delay_sampler": {"type": "constant", "delay": 0.001}},
+            ),
+        ).sync() as root:
+            slot = root.slot(0)
+            assert "get_wrapper_attr" not in slot.methods
+            assert "has_wrapper_attr" not in slot.methods
+            assert "set_wrapper_attr" not in slot.methods
+
+            slot.is_start = True
+            _, info = slot.reset()
+            assert info["is_start"] is True
+
+            offload_fn = get_env_attr(slot, "offload")
+            assert callable(offload_fn)
+            assert offload_fn() is True
+            assert slot.was_offloaded() is True
+            assert callable(get_env_attr(slot, "insert_delay_metrics"))
+            assert get_env_attr(slot, "nonexistent", default="fallback") == "fallback"
+
+    gym_deprecations = [
+        w
+        for w in caught
+        if "gymnasium" in str(w.filename) or "wrapper" in str(w.message).lower()
+    ]
+    assert not gym_deprecations
+
+    # 2. Async reset() filters unsupported kwargs and applies is_start identically to sync reset().
+    async def _run_async():
+        async with EnvServer(AsyncMinimalResetEnv, num_envs=1) as srv:
+            async with srv.client() as c:
+                obs, _ = await c.reset(
+                    seed=17,
+                    options={"ignored": True},
+                    env_ids=[0],
+                    is_start=True,
+                )
+                assert obs == {"seed": 17, "is_start": True}
+
+    asyncio.run(_run_async())
+
+
+def test_lease_fencing_on_stop_close_slot_and_reset_cancel_race():
+    entered = threading.Event()
+    proceed = threading.Event()
+
+    class SlowResetEnv(Env):
+        def reset(
+            self, *, seed: int | None = None, options: dict[str, Any] | None = None
+        ):
+            del options
+            entered.set()
+            proceed.wait(timeout=5.0)
+            return {"seed": seed}, {}
+
+        def step(self, action: Any):
+            return {"a": action}, 0.0, False, False, {}
+
+    async def _run():
+        # 1. Cross-lease /stop and /close_slot must return HTTP 409 and preserve owner's slot.
+        async with EnvServer(StoppableEvalEnv, num_envs=1, num_slots=2) as srv:
+            async with srv.client() as root:
+                c1 = root.slot(0)
+                c2 = EnvClient(srv.url, slot_id=0)
+                try:
+                    await c1.reset()
+                    await c2.connect()
+                    with pytest.raises(RPCError) as stop_err:
+                        await c2.stop()
+                    assert stop_err.value.status == 409
+                    with pytest.raises(RPCError) as close_err:
+                        await c2.close_slot()
+                    assert close_err.value.status == 409
+                    # Owner c1 still owns slot 0 intact and was not interrupted by c2.
+                    obs, *_ = await c1.step(1)
+                    assert obs == {"interrupted": False}
+                finally:
+                    await c2.close()
+
+        # 2. cancel_group() during slow reset() fences out the stale reset with HTTP 409.
+        async with EnvServer(SlowResetEnv, num_envs=1, num_slots=1) as srv:
+            async with srv.client() as c1, srv.client() as admin:
+                reset_task = asyncio.create_task(
+                    c1.reset(seed=9, group_id="race-group")
+                )
+                await asyncio.to_thread(entered.wait, 5.0)
+                assert entered.is_set()
+                cancelled = await admin.cancel_group("race-group")
+                assert cancelled == 1
+                proceed.set()
+                with pytest.raises(RPCError) as race_err:
+                    await reset_task
+                assert race_err.value.status == 409
+                health = await admin.health()
+                assert health["active_slots"] == 0
+
+    asyncio.run(_run())
+
+
+def test_client_cleanup_on_close_slot_and_failed_connect():
+    # 1. Root SyncEnvClient.close_slot() tears down HTTP clients, managed server, and loop runner.
+    client = EnvClient.launch(CounterEnv, num_envs=1, num_slots=1).sync()
+    client.connect()
+    srv = client.async_client._managed_server
+    assert srv is not None
+    client.reset(seed=3)
+    client.close_slot()
+    assert client.async_client._shared_clients == {}
+    assert client.async_client._managed_server is None
+    assert srv._closed is True
+    assert client._runner._closed is True
+
+    # 2. Failed EnvClient.connect() closes any managed server it started and HTTP sessions.
+    async def _run_failed_connect():
+        c = EnvClient.launch(CounterEnv, num_envs=1, num_slots=1)
+        managed = c._managed_server
+        assert managed is not None
+        with pytest.raises(ValueError, match="Expected environment 'wrong_env'"):
+            await c.connect(expected_env_name="wrong_env")
+        assert c._shared_clients == {}
+        assert c._managed_server is None
+        assert managed._closed is True
+
+    asyncio.run(_run_failed_connect())
+
+    # 3. Failed `with SyncEnvClient` entry cleans up loop runner too.
+    bad = EnvClient("http://127.0.0.1:1", timeout_s=0.5).sync()
+    with pytest.raises(Exception):
+        with bad:
+            pass
+    assert bad._runner._closed is True
+
+
+def test_register_env_decorator_fork_guard_phase_cache_and_config_contracts(
+    tmp_path: Path, monkeypatch
+):
+    from rlinf.cli.launcher import VenvResolver
+    from rlinf.envs.env import EnvPhase
+    from rlinf.envs.install.installer import EnvInstaller
+    from rlinf.envs.serving.inspector import _EnvInspector
+    from rlinf.scheduler import Worker
+
+    # 1. @register_env with image= and command= always works as a class decorator (F8).
+    try:
+
+        @register_env(
+            "unit_container_decorator_env",
+            mode="session",
+            sandbox="container",
+            image="python:3.11-slim",
+            command=("python3",),
+            override=True,
+        )
+        class DecoratedContainerEnv(Env):
+            def reset(self, *, seed=None, options=None):
+                del seed, options
+                return {"ok": True}, {}
+
+            def step(self, action):
+                return {"a": action}, 0.0, False, False, {}
+
+        assert isinstance(DecoratedContainerEnv, type)
+        manifest = EnvRegistry.get("unit_container_decorator_env")
+        assert manifest.loader is DecoratedContainerEnv
+        assert manifest.image == "python:3.11-slim"
+        assert manifest.command == ("python3",)
+    finally:
+        EnvRegistry.unregister("unit_container_decorator_env")
+
+    # 2. Heterogeneous envs: rejects mode-level serving fields and accepts per-env fields (F9).
+    bad_hetero = OmegaConf.create(
+        {
+            "sandboxes": {"sim": {"type": "venv"}},
+            "env": {
+                "train": {
+                    "sandbox": "sim",
+                    "envs": {
+                        "a": {"env_type": "maniskill", "total_num_envs": 4},
+                        "b": {"env_type": "libero", "total_num_envs": 4},
+                    },
+                }
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="cannot be set at mode level"):
+        validate_env_sandbox_cfg(bad_hetero)
+
+    good_hetero = OmegaConf.create(
+        {
+            "sandboxes": {"sim": {"type": "venv"}},
+            "env": {
+                "train": {
+                    "envs": {
+                        "a": {
+                            "env_type": "maniskill",
+                            "total_num_envs": 4,
+                            "sandbox": "sim",
+                        },
+                        "b": {
+                            "env_type": "libero",
+                            "total_num_envs": 4,
+                            "endpoint": "http://127.0.0.1:8001",
+                        },
+                    }
+                }
+            },
+        }
+    )
+    validate_env_sandbox_cfg(good_hetero)
+
+    # 3. VenvResolver discovers <repo>/.rlinf/venv when .venv is absent (F10).
+    fake_repo = tmp_path / "repo"
+    rlinf_venv_py = fake_repo / ".rlinf" / "venv" / "bin" / "python"
+    rlinf_venv_py.parent.mkdir(parents=True)
+    rlinf_venv_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    rlinf_venv_py.chmod(0o755)
+    py_path, resolved_venv = VenvResolver.resolve_python(fake_repo, base_env={})
+    assert Path(py_path) == rlinf_venv_py.resolve()
+    assert resolved_venv == (fake_repo / ".rlinf" / "venv").resolve()
+
+    # 4. fork() rejects Python Env + Sandbox without get_state/load_state with HTTP 400 (F11),
+    #    and /phase uses cached sandbox caps + preserves global phase on single-slot calls (F12).
+    class UnforkableSandboxEnv(Env):
+        def __init__(self, *, sandbox=None) -> None:
+            self.sandbox = sandbox
+
+        def reset(self, *, seed=None, options=None):
+            del seed, options
+            return {"ready": True}, {}
+
+        def step(self, action):
+            return {"a": action}, 0.0, False, False, {}
+
+    probe_calls = 0
+    orig_probe = TrackingWorkspaceSandbox.probe
+
+    @classmethod
+    def _counting_probe(cls):
+        nonlocal probe_calls
+        probe_calls += 1
+        return orig_probe()
+
+    async def _run_fork_and_phase():
+        nonlocal probe_calls
+        async with EnvServer(
+            UnforkableSandboxEnv,
+            num_envs=2,
+            sandbox=TrackingWorkspaceSandbox(),
+        ) as srv:
+            async with srv.client() as root:
+                s0 = root.slot(0)
+                await s0.reset()
+                with pytest.raises(RPCError) as fork_err:
+                    await s0.fork(1)
+                assert fork_err.value.status == 400
+                assert (await root.health())["active_slots"] == 1
+
+                # /phase must not re-invoke Sandbox.probe() and single-slot pause must not
+                # flip the server's global phase.
+                probe_calls = 0
+                monkeypatch.setattr(TrackingWorkspaceSandbox, "probe", _counting_probe)
+                await s0.pause()
+                assert probe_calls == 0
+                assert srv._phase is EnvPhase.ROLLOUT
+                await root.pause()
+                assert probe_calls == 0
+                assert srv._phase is EnvPhase.ACTOR_UPDATE
+
+        # 5. EnvInstaller.install() and ainstall() work inside a running event loop (F14).
+        env_dir = tmp_path / "async_installer_dir"
+        manifest_dir = tmp_path / "async_manifest"
+        manifest_dir.mkdir()
+        (manifest_dir / "manifest.yaml").write_text(
+            "name: async_loop_env\nmode: session\nsandbox: venv\n",
+            encoding="utf-8",
+        )
+        installer = EnvInstaller(env_dir=env_dir)
+        plan = installer.resolve_plan(manifest_dir)
+        rec1, rep1 = installer.install(plan, verify=True)
+        assert rec1.name == "async_loop_env" and rep1 is not None and rep1.passed
+        rec2, rep2 = await installer.ainstall(plan, verify=True)
+        assert rec2.name == "async_loop_env" and rep2 is not None and rep2.passed
+
+        # 6. ContainerSandbox fails fast on missing image template keys (F14).
+        monkeypatch.setattr(
+            ContainerSandbox,
+            "_detect_cli",
+            staticmethod(lambda: ("/usr/bin/docker", None)),
+        )
+        with pytest.raises(ValueError, match="instance_id"):
+            await ContainerSandbox(image="swebench/{instance_id}:latest").start(
+                lease=LeaseSpec(lease_id="tpl1", task={})
+            )
+
+    asyncio.run(_run_fork_and_phase())
+
+    # 7. Integer device without accelerator raises clear ValueError instead of hardcoding cuda (F14).
+    if Worker.torch_platform is not None:
+        monkeypatch.setattr(Worker.torch_platform, "is_available", lambda: False)
+    with pytest.raises(ValueError, match="without an active accelerator"):
+        _EnvInspector.normalize_device(0)
+
+
+def test_from_yaml_embodied_recipes_and_spec_file_serve_entrypoint(
+    tmp_path: Path, monkeypatch
+):
+    # 1. Real embodied Hydra YAMLs work without pre-set EMBODIED_PATH/REPO_PATH/LINGBOT_VLA_PATH
+    #    and handle null total_num_envs cleanly (F4).
+    for var in ("EMBODIED_PATH", "REPO_PATH", "EVALUATIONS_PATH", "LINGBOT_VLA_PATH"):
+        monkeypatch.delenv(var, raising=False)
+
+    beh_srv = EnvServer.from_yaml(
+        REPO_ROOT / "examples/embodiment/config/behavior_ppo_openpi.yaml",
+        split="train",
+    )
+    assert beh_srv.name == "behavior"
+
+    dosw_srv = EnvServer.from_yaml(
+        REPO_ROOT / "examples/embodiment/config/dosw1_collect_data.yaml",
+        split="eval",
+    )
+    assert dosw_srv.num_envs == 1
+
+    lingbot_srv = EnvServer.from_yaml(
+        REPO_ROOT
+        / "examples/embodiment/config/robotwin_click_bell_grpo_lingbotvla.yaml",
+        split="train",
+    )
+    assert lingbot_srv.name == "robotwin"
+
+    # 2. `python -m rlinf.cli env list` runs cleanly (validates `-m rlinf.cli` delegation target, F2).
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT)
+    cli_proc = subprocess.run(
+        [sys.executable, "-m", "rlinf.cli", "env", "list", "--dir", str(tmp_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+        check=False,
+    )
+    assert cli_proc.returncode == 0, cli_proc.stderr
+    assert "python_sandbox" in cli_proc.stdout
+
+    # 3. `rlinf env serve` execve spec-file launch runs without ready_file, prints banner,
+    #    serves HTTP /health, unlinks spec, and exits cleanly on SIGTERM (F2).
+    spec_dir = tmp_path / "serve_spec"
+    spec_dir.mkdir()
+    spec_path = spec_dir / "spec.json"
+    srv = EnvServer(CounterEnv, num_envs=1, host="127.0.0.1", port=0)
+    srv.write_launch_spec(
+        spec_path,
+        ready_path=None,
+        announce_banner=True,
+        unlink_spec=True,
+    )
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "rlinf.envs.serving.process",
+            "--spec-file",
+            str(spec_path),
+        ],
+        env=srv.build_subprocess_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        banner = proc.stdout.readline().strip()
+        assert banner.startswith("Serving env=") and " at http://" in banner
+        url = banner.split(" at ", 1)[1].strip()
+        assert not spec_path.exists()
+        with EnvClient(url).sync() as c:
+            obs, _ = c.reset(seed=12)
+            assert obs == {"pos": 12}
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5.0)
+
+
+def test_wildcard_host_preserves_client_url_and_batch_size_one_contract():
+    async def _run():
+        # 1. Binding 0.0.0.0 must not overwrite remote client URL with 127.0.0.1 on /health or /fork (F1).
+        async with EnvServer(CounterEnv, num_envs=3, host="0.0.0.0", port=0) as srv:
+            port = int(srv.url.rsplit(":", 1)[1])
+            remote_url = f"http://127.0.0.2:{port}"
+            async with EnvClient(remote_url) as c:
+                assert c.url == remote_url
+                assert all(slot["url"] == remote_url for slot in c.slots)
+                obs, _ = await c.reset(seed=5)
+                assert obs == {"pos": 5}
+                assert c.url == remote_url
+                (branch,) = await c.fork(1)
+                assert branch.url == remote_url
+                b_obs, *_ = await branch.step(2)
+                assert b_obs == {"pos": 7}
+                await branch.close()
+
+        # 2. Explicit reset(batch_size=1) preserves batched return/input contract, and
+        #    batched step() rejects str/bytes instead of splitting characters across slots (F6).
+        async with EnvServer(CounterEnv, num_envs=2) as srv:
+            async with srv.client() as c:
+                obs_b1, info_b1 = await c.reset(batch_size=1, seed=10)
+                assert obs_b1 == [{"pos": 10}]
+                assert isinstance(info_b1, list) and len(info_b1) == 1
+                step_obs, rewards, *_ = await c.step([3])
+                assert step_obs == [{"pos": 13}]
+                assert rewards == [13.0]
+
+                await c.reset(batch_size=2, seed=10)
+                with pytest.raises(RPCError) as str_err:
+                    await c.step("ab")
+                assert str_err.value.status == 400
+
+    asyncio.run(_run())
+
+
+def test_cooperative_stop_keyboard_interrupt_and_isolated_cluster_shard_discovery(
+    tmp_path: Path,
+):
+    from rlinf.scheduler import Cluster
+
+    # 1. Cooperative-stop KeyboardInterrupt (like DualARX5BaseEnv) maps cleanly back to
+    #    KeyboardInterrupt without killing EnvServer's loop or deadlocking SyncEnvClient.close() (F3).
+    stop_evt = threading.Event()
+    entered_evt = threading.Event()
+    closed_flag: list[bool] = []
+
+    class InterruptibleRobotEnv(Env):
+        supports_cooperative_stop = True
+
+        def reset(self, *, seed=None, options=None):
+            del seed, options
+            entered_evt.set()
+            stop_evt.wait(timeout=5.0)
+            if stop_evt.is_set():
+                raise KeyboardInterrupt("ARX5 controlled stop requested")
+            return {"ok": True}, {}
+
+        def step(self, action):
+            return {"a": action}, 0.0, False, False, {}
+
+        def request_stop(self) -> None:
+            stop_evt.set()
+
+        def close(self) -> None:
+            closed_flag.append(True)
+
+    caught_exc: list[BaseException] = []
+    with EnvClient.launch(
+        InterruptibleRobotEnv, num_envs=1, num_slots=1
+    ).sync() as root:
+        slot0 = root.slot(0)
+
+        def _run_reset() -> None:
+            try:
+                slot0.reset()
+            except BaseException as exc:
+                caught_exc.append(exc)
+
+        t = threading.Thread(target=_run_reset)
+        t.start()
+        assert entered_evt.wait(timeout=5.0)
+        slot0.request_stop()
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+        assert len(caught_exc) == 1 and isinstance(caught_exc[0], KeyboardInterrupt)
+        assert "ARX5 controlled stop requested" in str(caught_exc[0])
+        # Slot close and context exit must complete without hanging or deadlocking.
+        slot0.close_slot()
+    assert closed_flag == [True]
+
+    # 2. Cluster EnvServer with an isolated --dir venv advertises child slots and methods (F2).
+    env_dir = tmp_path / "iso_cluster_dir"
+    venv_dir = env_dir / "envs" / "iso_cluster_counter"
+    (venv_dir / "bin").mkdir(parents=True)
+    (venv_dir / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    py_wrapper = venv_dir / "bin" / "python"
+    py_wrapper.write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n', encoding="utf-8")
+    py_wrapper.chmod(0o755)
+
+    manifest = EnvManifest(
+        name="iso_cluster_counter",
+        mode="session",
+        sandbox="venv",
+        loader="test_env_server:CounterEnv",
+    )
+
+    async def _run_cluster():
+        cluster = Cluster(num_nodes=1)
+        async with EnvServer.from_manifest(
+            manifest,
+            num_envs=2,
+            num_slots=2,
+            dir=env_dir,
+            cluster=cluster,
+        ) as srv:
+            async with srv.client() as c:
+                health = await c.health()
+                assert health["capacity"] == 2
+                assert len(health["slots"]) == 2
+                assert "set_tag" in health["methods"]
+                obs, _ = await c.reset(seed=9)
+                assert obs == {"pos": 9}
+                assert await c.set_tag("cluster-ok") == "cluster-ok"
+
+    asyncio.run(_run_cluster())
+
+
+def test_reset_fork_cancel_race_atomic_cleanup_and_fork_task_preservation():
+    gate_started: asyncio.Event | None = None
+    gate_release: asyncio.Event | None = None
+    slow_mode = False
+    created: list[SlowTaskSandbox] = []
+
+    class SlowTaskSandbox(LocalWorkspaceSandbox):
+        name = "slow_task_sb"
+
+        @classmethod
+        def probe(cls) -> SandboxCapabilities:
+            return SandboxCapabilities(
+                isolation="none",
+                supports_fork=True,
+                supports_pause=False,
+                available=True,
+            )
+
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.captured_task: dict[str, Any] = {}
+
+        async def start(self, manifest=None, lease=None):
+            nonlocal gate_started, gate_release
+            resolved = self._resolve_lease(manifest, lease)
+            self.captured_task = dict(resolved.task)
+            self._init_local_workspace(resolved)
+            created.append(self)
+            if slow_mode and gate_started is not None and gate_release is not None:
+                gate_started.set()
+                await gate_release.wait()
+            return self
+
+        async def exec(self, command, *, timeout_s=30.0, cwd=None, env=None):
+            del command, timeout_s, cwd, env
+            return ExecResult(exit_code=0, stdout="ok", stderr="")
+
+    async def _run():
+        nonlocal gate_started, gate_release, slow_mode
+        manifest = EnvManifest(
+            name="slow_task_env", mode="session", sandbox="slow_task_sb"
+        )
+        # 1. cancel_group() during slow sandbox start in _handle_reset cleans up without leak (F4).
+        async with EnvServer.from_manifest(
+            manifest, num_envs=3, sandbox=SlowTaskSandbox()
+        ) as srv:
+            async with srv.client() as c1, srv.client() as admin:
+                gate_started = asyncio.Event()
+                gate_release = asyncio.Event()
+                slow_mode = True
+                created.clear()
+                reset_task = asyncio.create_task(
+                    c1.reset(group_id="g-reset", options={"instance_id": "a1"})
+                )
+                await asyncio.wait_for(gate_started.wait(), timeout=5.0)
+                assert await admin.cancel_group("g-reset") == 1
+                gate_release.set()
+                with pytest.raises(RPCError) as err:
+                    await reset_task
+                assert err.value.status == 409
+                assert srv._slots[0].owner_lease_id is None
+                assert srv._slots[0].sandbox is None
+                assert len(created) == 1
+                assert not await created[0].health()
+                assert (
+                    created[0].workdir is not None and not created[0].workdir.exists()
+                )
+
+                # 2. cancel_group() during slow sandbox start in _handle_fork cleans up without leak (F4).
+                slow_mode = False
+                created.clear()
+                await c1.reset(group_id="g-fork", options={"instance_id": "a2"})
+                assert len(created) == 1
+                gate_started = asyncio.Event()
+                gate_release = asyncio.Event()
+                slow_mode = True
+                fork_task = asyncio.create_task(c1.fork(1))
+                await asyncio.wait_for(gate_started.wait(), timeout=5.0)
+                assert await admin.cancel_group("g-fork") >= 1
+                gate_release.set()
+                with pytest.raises(RPCError) as fork_err:
+                    await fork_task
+                assert fork_err.value.status == 409
+                assert all(
+                    s.owner_lease_id is None and s.sandbox is None for s in srv._slots
+                )
+                for sb in created:
+                    assert not await sb.health()
+                    assert sb.workdir is not None and not sb.workdir.exists()
+
+                # 3. fork() preserves task/last_options and step_count on pure sandboxes and recursive forks (F5).
+                slow_mode = False
+                created.clear()
+                await c1.reset(options={"instance_id": "django__42"})
+                await c1.step("echo step1")
+                (b0,) = await c1.fork(1)
+                assert created[-1].captured_task == {"instance_id": "django__42"}
+                assert srv._slots[b0.slot_id].step_count == 1
+                assert srv._slots[b0.slot_id].last_options == {
+                    "instance_id": "django__42"
+                }
+                (b1,) = await b0.fork(1)
+                assert created[-1].captured_task == {"instance_id": "django__42"}
+                assert srv._slots[b1.slot_id].step_count == 1
+                await b1.close()
+                await b0.close()
+
+    asyncio.run(_run())
+
+
+def test_build_subprocess_env_activates_venv_and_cli_serve_delegation(
+    tmp_path: Path, monkeypatch
+):
+    from rlinf.cli.env import EnvCLI
+
+    # 1. build_subprocess_env() activates the target venv via VenvResolver.load_activate_env (F7).
+    target_venv = tmp_path / "sim_venv"
+    (target_venv / "bin").mkdir(parents=True)
+    (target_venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    target_py = target_venv / "bin" / "python"
+    target_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    target_py.chmod(0o755)
+    (target_venv / "bin" / "activate").write_text(
+        textwrap.dedent(
+            f"""
+            export VIRTUAL_ENV="{target_venv}"
+            export PATH="{target_venv / "bin"}:$PATH"
+            export CUSTOM_SIM_VAR="from_activate"
+            """
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("VIRTUAL_ENV", "/opt/venv/parent_fake")
+    monkeypatch.setenv(
+        "PATH", f"/opt/venv/parent_fake/bin:{os.environ.get('PATH', '')}"
+    )
+    srv = EnvServer(CounterEnv, num_envs=1)
+    child_env = srv.build_subprocess_env(target_py)
+    assert child_env["VIRTUAL_ENV"] == str(target_venv.resolve())
+    assert child_env["PATH"].split(os.pathsep)[0] == str(
+        (target_venv / "bin").resolve()
+    )
+    assert child_env["CUSTOM_SIM_VAR"] == "from_activate"
+
+    # 2. EnvCLI._maybe_delegate_to_venv replaces the process via os.execve on POSIX
+    #    with standard streams (no orphaned serve children on SIGTERM), and falls back
+    #    to subprocess.run when custom streams are supplied (F3).
+    import io
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "rlinf").mkdir(parents=True)
+    (fake_repo / "examples").mkdir(parents=True)
+    repo_venv = fake_repo / ".venv"
+    (repo_venv / "bin").mkdir(parents=True)
+    (repo_venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    repo_py = repo_venv / "bin" / "python"
+    repo_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    repo_py.chmod(0o755)
+
+    class _ExecIntercept(BaseException):
+        pass
+
+    exec_calls: list[tuple[str, list[str], dict[str, str]]] = []
+
+    def _fake_execve(path, argv, env):
+        exec_calls.append((path, list(argv), dict(env)))
+        raise _ExecIntercept()
+
+    captured_cmd: list[str] = []
+
+    def _fake_run(cmd, **_kw):
+        captured_cmd.extend(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.delenv("_RLINF_ENV_CLI_DELEGATED", raising=False)
+    monkeypatch.setattr(os, "execve", _fake_execve)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    args = type(
+        "Args",
+        (),
+        {
+            "env_command": "serve",
+            "venv": None,
+            "env_dir": None,
+            "cluster": True,
+        },
+    )()
+    with pytest.raises(_ExecIntercept):
+        EnvCLI._maybe_delegate_to_venv(
+            args,
+            raw_env_args=["serve", "--config", "cfg.yaml", "--cluster"],
+            repo_root=fake_repo,
+            stream=sys.stdout,
+            err_stream=sys.stderr,
+        )
+    assert len(exec_calls) == 1
+    exec_path, exec_argv, exec_env = exec_calls[0]
+    assert exec_path == str(repo_py.resolve())
+    assert exec_argv[:5] == [str(repo_py.resolve()), "-m", "rlinf.cli", "env", "serve"]
+    assert exec_env["_RLINF_ENV_CLI_DELEGATED"] == "1"
+
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    rc = EnvCLI._maybe_delegate_to_venv(
+        args,
+        raw_env_args=["serve", "--config", "cfg.yaml", "--cluster"],
+        repo_root=fake_repo,
+        stream=out_buf,
+        err_stream=err_buf,
+    )
+    assert rc == 0
+    assert captured_cmd[:5] == [
+        str(repo_py.resolve()),
+        "-m",
+        "rlinf.cli",
+        "env",
+        "serve",
+    ]
+
+    # 3. EnvCLI.handle reports missing dependencies cleanly without a raw traceback (F9).
+    monkeypatch.setattr(
+        EnvCLI,
+        "_maybe_delegate_to_venv",
+        classmethod(lambda cls, *a, **kw: None),
+    )
+
+    def _raise_missing_yaml(*_a, **_kw):
+        raise ModuleNotFoundError("No module named 'yaml'", name="yaml")
+
+    monkeypatch.setattr(EnvCLI, "_dispatch", staticmethod(_raise_missing_yaml))
+    err_missing = io.StringIO()
+    rc_missing = EnvCLI.handle(
+        args,
+        raw_env_args=["doctor"],
+        repo_root=fake_repo,
+        stream=io.StringIO(),
+        err_stream=err_missing,
+    )
+    assert rc_missing == 1
+    assert "'yaml'" in err_missing.getvalue()
+    assert "--venv" in err_missing.getvalue()
+
+
+def test_maniskill_offload_forwarding_worker_info_serialization_and_get_env_cls_none(
+    tmp_path: Path,
+):
+    from rlinf.envs import get_env_cls
+    from rlinf.envs.serving.inspector import _EnvInspector
+    from rlinf.envs.serving.process import _atomic_write_json
+    from rlinf.robotics.discovery.registry import RobotInfo
+    from rlinf.scheduler.hardware import AcceleratorType, HardwareInfo
+    from rlinf.scheduler.manager.worker_manager import WorkerInfo
+
+    # 1. Explicit forwarding methods on delegating wrappers are discoverable by _EnvInspector (F1).
+    class _DelegatingOffloadWrapper:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def reset(self, *args, **kwargs):
+            return self._inner.reset(*args, **kwargs)
+
+        def step(self, *args, **kwargs):
+            return self._inner.step(*args, **kwargs)
+
+        def chunk_step(self, *args, **kwargs):
+            return self._inner.chunk_step(*args, **kwargs)
+
+        def update_reset_state_ids(self):
+            return self._inner.update_reset_state_ids()
+
+        def capture_image(self):
+            return self._inner.capture_image()
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    wrapper_exported = _EnvInspector.collect_class_methods(_DelegatingOffloadWrapper)
+    assert "update_reset_state_ids" in wrapper_exported
+    assert "capture_image" in wrapper_exported
+
+    if (
+        importlib.util.find_spec("gymnasium") is not None
+        and importlib.util.find_spec("sapien") is not None
+        and importlib.util.find_spec("mani_skill") is not None
+    ):
+        from rlinf.envs.sim.maniskill.maniskill_offload_env import (
+            ManiskillOffloadEnv,
+        )
+
+        for name in ("reset", "step", "chunk_step", "update_reset_state_ids"):
+            assert name in ManiskillOffloadEnv.__dict__
+        exported = _EnvInspector.collect_class_methods(ManiskillOffloadEnv)
+        assert "update_reset_state_ids" in exported
+        assert "capture_image" in exported
+
+    # 2. serialize_worker_info preserves GPU HardwareInfo and rejects RobotInfo subclasses (F2).
+    gpu_wi = WorkerInfo(
+        address=None,
+        actor_name="env-0",
+        rank=0,
+        group_world_size=1,
+        cluster_node_rank=0,
+        accelerator_type=AcceleratorType.NV_GPU,
+        accelerator_model="NVIDIA_A100",
+        accelerator_rank=0,
+        node_ip="127.0.0.1",
+        node_port=0,
+        available_accelerators=[0],
+        hardware_infos=[HardwareInfo(type="Accelerator", model="NVIDIA_A100")],
+    )
+    serialized = _EnvInspector.serialize_worker_info(gpu_wi)
+    assert serialized is not None
+    assert serialized["hardware_infos"] == [
+        {"type": "Accelerator", "model": "NVIDIA_A100"}
+    ]
+
+    # Also verify live isolated-subprocess launch succeeds with GPU HardwareInfo in WorkerInfo.
+    wrapper_py = tmp_path / "gpu_wi_py"
+    wrapper_py.write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n', encoding="utf-8")
+    wrapper_py.chmod(0o755)
+
+    async def _run_gpu_wi_subprocess():
+        async with EnvServer(
+            CounterEnv,
+            num_envs=1,
+            sandbox=VenvSandbox(python=str(wrapper_py)),
+            shard=ShardConfig(seed_offset=0, total_num_processes=1, worker_info=gpu_wi),
+        ) as srv:
+            async with srv.client() as c:
+                obs, _ = await c.reset(seed=4)
+                assert obs == {"pos": 4}
+
+    asyncio.run(_run_gpu_wi_subprocess())
+
+    robot_wi = WorkerInfo(
+        address=None,
+        actor_name="env-0",
+        rank=0,
+        group_world_size=1,
+        cluster_node_rank=0,
+        accelerator_type=AcceleratorType.NV_GPU,
+        accelerator_model="NVIDIA_A100",
+        accelerator_rank=0,
+        node_ip="127.0.0.1",
+        node_port=0,
+        available_accelerators=[0],
+        hardware_infos=[
+            RobotInfo(type="Robot", model="franka", config={"ip": "1.2.3.4"})
+        ],
+    )
+    with pytest.raises(RuntimeError, match="RobotInfo"):
+        _EnvInspector.serialize_worker_info(robot_wi)
+
+    # 3. get_env_cls("maniskill", None) never raises AttributeError (F7).
+    try:
+        cls = get_env_cls("maniskill", None)
+        assert cls.__name__ == "ManiskillEnv"
+    except ImportError:
+        pass
+
+    # 4. _atomic_write_json publishes cleanly with no leftover temp files (F8).
+    ready_file = tmp_path / "ready.json"
+    _atomic_write_json(ready_file, {"url": "http://127.0.0.1:9000", "slots": []})
+    assert (
+        json.loads(ready_file.read_text(encoding="utf-8"))["url"]
+        == "http://127.0.0.1:9000"
+    )
+    assert [p.name for p in tmp_path.iterdir() if p.name != "gpu_wi_py"] == [
+        "ready.json"
+    ]
+
+
+def test_lock_free_ttl_reap_displaced_fork_close_recursive_fork_and_tainted_container(
+    tmp_path: Path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from rlinf.envs.serving.cluster import EnvServerShardWorker
+
+    # 1. TTL expiry on a wedged physical slot runs hold() out-of-band without deadlocking
+    #    unrelated slots or /stop (F3).
+    step_entered = threading.Event()
+    step_release = threading.Event()
+    hold_called = threading.Event()
+
+    class WedgedPhysicalEnv(Env):
+        physical = True
+
+        def reset(self, *, seed=None, options=None):
+            del seed, options
+            return {"ok": True}, {}
+
+        def step(self, action):
+            if action == "block":
+                step_entered.set()
+                step_release.wait(timeout=5.0)
+            return {"action": action}, 0.0, False, False, {}
+
+        def hold(self) -> None:
+            hold_called.set()
+
+        def request_stop(self) -> None:
+            step_release.set()
+
+    # 2. Tracking session env verifies _handle_fork closes displaced env on reused slot (F4).
+    next_eid = 0
+    closed_eids: list[int] = []
+
+    class TrackingSessionEnv(Env):
+        def __init__(self) -> None:
+            nonlocal next_eid
+            self.eid = next_eid
+            next_eid += 1
+            self.val = 0
+
+        def reset(self, *, seed=None, options=None):
+            del options
+            self.val = int(seed or 0)
+            return {"val": self.val, "eid": self.eid}, {}
+
+        def step(self, action):
+            self.val += int(action)
+            return {"val": self.val}, float(self.val), False, False, {}
+
+        def close(self) -> None:
+            closed_eids.append(self.eid)
+
+    async def _run():
+        # F3: Wedged slot 0 expires while blocked; hold() fires and slot 1 keeps stepping.
+        async with EnvServer(
+            WedgedPhysicalEnv, num_envs=2, lease_ttl_s=0.3
+        ) as phys_srv:
+            async with (
+                EnvClient(phys_srv.url, heartbeat_interval_s=0.0) as c1,
+                EnvClient(phys_srv.url, heartbeat_interval_s=0.05) as c2,
+            ):
+                await c1.reset()
+                await c2.reset()
+                blocked_task = asyncio.create_task(c1.step("block"))
+                await asyncio.to_thread(step_entered.wait, 5.0)
+                assert step_entered.is_set()
+                assert await asyncio.to_thread(hold_called.wait, 3.0)
+                obs2, *_ = await asyncio.wait_for(c2.step("fast"), timeout=2.0)
+                assert obs2 == {"action": "fast"}
+                step_release.set()
+                await asyncio.wait_for(blocked_task, timeout=2.0)
+
+        # F4: _handle_fork closes displaced env on reused slot.
+        closed_eids.clear()
+        async with EnvServer(TrackingSessionEnv, num_envs=2) as track_srv:
+            async with track_srv.client() as c1, track_srv.client() as c2:
+                await c1.reset(seed=1)
+                await c2.reset(seed=2)
+                assert await c2.release() == 1
+                (branch,) = await c1.fork(1)
+                assert 1 in closed_eids
+                await branch.close()
+
+        # F5: Closing intermediate forked branch keeps grandchildren alive and trims root views.
+        async with EnvServer(CounterEnv, num_envs=4) as fork_srv:
+            async with fork_srv.client() as root:
+                await root.reset(seed=10)
+                (b0,) = await root.fork(1)
+                (gc,) = await b0.fork(1)
+                assert b0 in root._child_views and gc in root._child_views
+                await b0.close()
+                assert b0 not in root._child_views
+                obs_gc, *_ = await gc.step(5)
+                assert obs_gc == {"pos": 15}
+                assert gc in root._child_views
+            async with fork_srv.client() as check_c:
+                assert (await check_c.health())["active_slots"] == 0
+
+        # F9: ContainerSandbox.exec() timeout taints the container so health() is False.
+        sb = ContainerSandbox(image="python:3.11-slim")
+        sb._cli = "docker"
+        sb.container_id = "cid-taint"
+        sb.workdir = tmp_path
+        sb._started = True
+        sb._alive = True
+
+        async def _fake_timeout(argv, *, cwd, env, timeout_s=30.0):
+            del argv, cwd, env, timeout_s
+            return ExecResult(exit_code=-9, stdout="", stderr="", timed_out=True)
+
+        monkeypatch.setattr(sb, "run_subprocess_exec", _fake_timeout)
+        res = await sb.exec("sleep 999", timeout_s=0.1)
+        assert res.timed_out is True
+        assert await sb.health() is False
+
+    asyncio.run(_run())
+
+    # F6: EnvServerShardWorker.start_shard() sets per-shard CollectEpisode rank without mutating spec.
+    w = object.__new__(EnvServerShardWorker)
+    w._rank = 2
+    w._world_size = 3
+    w._worker_info = SimpleNamespace(node_ip="127.0.0.1")
+    w._server = None
+    w._loop = None
+    w._thread = None
+    monkeypatch.setattr(
+        EnvServerShardWorker, "has_accelerator", property(lambda _s: False)
+    )
+    spec = {
+        "manifest": EnvManifest(
+            name="shard_rank_test",
+            mode="session",
+            sandbox="venv",
+            loader="test_env_server:CounterEnv",
+        ).to_dict(),
+        "num_envs": 1,
+        "num_slots": 1,
+        "seed_offset": 0,
+        "dir": str(tmp_path),
+        "warm_size": 0,
+        "compression": "none",
+        "device": None,
+        "lease_ttl_s": 30.0,
+        "wrapper_cfg": {"data_collection": {"enabled": False}},
+    }
+    w._shard_spec = spec
+    try:
+        info = w.start_shard()
+        assert info["rank"] == 2
+        assert w._server is not None
+        assert w._server._wrapper_cfg is not None
+        assert w._server._wrapper_cfg["rank"] == 2
+        assert "rank" not in spec["wrapper_cfg"]
+    finally:
+        w.stop_shard()
+
+
+def test_env_client_launch_in_process_zero_copy_preserves_server_contracts():
+    """EnvClient.launch() dispatches zero-copy in-process while preserving all EnvServer contracts."""
+    import numpy as np
+
+    from rlinf.scheduler.connection.http import RPCError
+
+    stop_evt = threading.Event()
+    entered_evt = threading.Event()
+
+    class _ZeroCopyEnv(Env):
+        supports_cooperative_stop = True
+
+        def __init__(self) -> None:
+            self.buf = np.arange(16, dtype=np.float32)
+            self._secret = "hidden"
+
+        def reset(self, *, seed=None, options=None):
+            del seed
+            if options and options.get("wait_stop"):
+                entered_evt.set()
+                stop_evt.wait(timeout=5.0)
+                if stop_evt.is_set():
+                    raise KeyboardInterrupt("cooperative stop")
+            if options and options.get("sleep_s"):
+                time.sleep(float(options["sleep_s"]))
+            return {"buf": self.buf}, {}
+
+        def step(self, action):
+            return {"buf": self.buf, "action": action}, 1.0, False, False, {}
+
+        def _private_op(self):
+            return self._secret
+
+        def request_stop(self) -> None:
+            stop_evt.set()
+
+    async def _run():
+        # 1. Default transport="auto" on managed in-process EnvServer uses zero-copy dispatch.
+        async with EnvClient.launch(_ZeroCopyEnv, num_envs=2) as root:
+            srv = root._managed_server
+            assert srv is not None
+            hc = root._get_http_client(srv.url)
+            assert hc.transport == "in-process"
+
+            s0 = root.slot(0)
+            s1 = root.slot(1)
+            obs0, _ = await s0.reset()
+            obs1, _ = await s1.reset()
+            assert obs0["buf"] is srv._slots[0].env.buf
+            assert obs1["buf"] is srv._slots[1].env.buf
+            step_obs, rew, *_ = await s0.step(7)
+            assert step_obs["buf"] is srv._slots[0].env.buf
+            assert rew == 1.0
+
+            # Whitelist enforcement (403) still applies identically.
+            with pytest.raises(RPCError) as exc_info:
+                await s0._invoke_rpc("_private_op", (), {})
+            assert exc_info.value.status == 403
+
+            # Timeout enforcement still raises TimeoutError.
+            s0._timeout_s = 0.05
+            with pytest.raises(TimeoutError):
+                await s0.reset(options={"sleep_s": 0.4})
+            s0._timeout_s = 30.0
+
+            # External EnvClient(url) connecting to the same server still uses real HTTP/Connection wire transport.
+            async with EnvClient(srv.url) as ext:
+                await ext.connect()
+                ext_hc = ext._get_http_client(srv.url)
+                assert ext_hc.transport != "in-process"
+
+        # 2. Explicit non-auto transport still uses real wire HTTPClient.
+        async with EnvClient.launch(
+            _ZeroCopyEnv, num_envs=1, transport="http-json"
+        ) as json_client:
+            srv = json_client._managed_server
+            assert srv is not None
+            assert json_client._get_http_client(srv.url).transport == "http-json"
+            obs, _ = await json_client.reset()
+            assert obs["buf"] is not srv._slots[0].env.buf
+
+    asyncio.run(_run())
+
+    # 3. SyncEnvClient + cooperative /stop -> KeyboardInterrupt preserves _LoopRunner liveness.
+    stop_evt.clear()
+    entered_evt.clear()
+    with EnvClient.launch(_ZeroCopyEnv, num_envs=1).sync() as sync_client:
+        sync_client.connect()
+        assert (
+            sync_client.async_client._get_http_client(sync_client.url).transport
+            == "in-process"
+        )
+        t = threading.Thread(
+            target=lambda: (entered_evt.wait(timeout=5.0), sync_client.stop()),
+            daemon=True,
+        )
+        t.start()
+        with pytest.raises(KeyboardInterrupt):
+            sync_client.reset(options={"wait_stop": True})
+        t.join(timeout=5.0)
+        # Subsequent call succeeds cleanly on the same SyncEnvClient.
+        obs, _ = sync_client.reset()
+        assert obs["buf"] is sync_client.async_client._managed_server._slots[0].env.buf
+
+
+def test_review_lifecycle_concurrency_shards_task_sandbox_and_plain_overrides(
+    tmp_path: Path, monkeypatch
+):
+    from rlinf.envs.serving.cluster import EnvServerShardWorker
+    from rlinf.envs.serving.inspector import _YamlConfigLoader
+    from rlinf.scheduler.hardware import AcceleratorType
+    from rlinf.scheduler.manager.worker_manager import WorkerInfo
+
+    # 1. Multi-shard session EnvServerShardWorker derives slot/seed offsets from
+    #    shard capacity max(num_slots, num_envs), preventing cross-shard collisions (F4).
+    shard_spec = {
+        "manifest": EnvManifest(
+            name="shard_session_demo", mode="session", sandbox="venv"
+        ).to_dict(),
+        "num_envs": 4,
+        "num_slots": 1,
+        "sandbox": VenvSandbox().to_config(),
+        "dir": str(tmp_path / "rlinf_root"),
+        "warm_size": 0,
+        "env_cfg": None,
+        "compression": "none",
+        "device": None,
+        "lease_ttl_s": 60.0,
+        "seed_offset": 0,
+        "wrapper_cfg": None,
+    }
+    shard_workers: list[EnvServerShardWorker] = []
+    shard_slots: list[dict[str, Any]] = []
+    try:
+        for rank in range(2):
+            w = object.__new__(EnvServerShardWorker)
+            w._shard_spec = dict(shard_spec)
+            w._server = None
+            w._loop = None
+            w._thread = None
+            w._rank = rank
+            w._world_size = 2
+            w._accelerator_type = AcceleratorType.NO_ACCEL
+            w._worker_info = WorkerInfo(
+                address=None,
+                actor_name=f"shard-{rank}",
+                rank=rank,
+                group_world_size=2,
+                cluster_node_rank=0,
+                accelerator_type=AcceleratorType.NO_ACCEL,
+                accelerator_model="",
+                accelerator_rank=0,
+                node_ip="127.0.0.1",
+                node_port=0,
+                available_accelerators=[],
+                hardware_infos=[],
+            )
+            shard_workers.append(w)
+            info = w.start_shard()
+            shard_slots.extend(info["slots"])
+        assert [s["global_slot_id"] for s in shard_slots] == list(range(8))
+        assert [s["seed_offset"] for s in shard_slots] == list(range(8))
+        assert [s["total_num_processes"] for s in shard_slots] == [8] * 8
+    finally:
+        for w in shard_workers:
+            w.stop_shard()
+
+    # 2. Concurrent reset() calls on the same lease serialize init without leaking (F5).
+    init_stats = {"created": 0, "closed": 0}
+
+    class _SlowInitEnv(Env):
+        def __init__(self) -> None:
+            time.sleep(0.05)
+            init_stats["created"] += 1
+            self.eid = init_stats["created"]
+
+        def reset(self, *, seed=None, options=None):
+            del seed, options
+            return {"eid": self.eid}, {}
+
+        def step(self, action):
+            return {"eid": self.eid, "a": action}, 0.0, False, False, {}
+
+        def close(self) -> None:
+            init_stats["closed"] += 1
+
+    # 3. _handle_close_slot holds the releasing sentinel until async close() finishes (F6).
+    close_events: list[str] = []
+    close_started = asyncio.Event()
+    allow_close_finish = asyncio.Event()
+
+    class _SlowCloseEnv(Env):
+        def __init__(self) -> None:
+            close_events.append("init")
+
+        def reset(self, *, seed=None, options=None):
+            del seed, options
+            close_events.append("reset")
+            return {"ok": True}, {}
+
+        def step(self, action):
+            return {"a": action}, 0.0, False, False, {}
+
+        async def close(self) -> None:
+            close_events.append("close_start")
+            close_started.set()
+            await allow_close_finish.wait()
+            close_events.append("close_end")
+
+    # 4. EnvServer.close() awaits async def hold() and async def close() (F7).
+    async_phys_events: list[str] = []
+
+    class _AsyncPhysicalEnv(Env):
+        physical = True
+
+        def reset(self, *, seed=None, options=None):
+            del seed, options
+            return {"ok": True}, {}
+
+        def step(self, action):
+            return {"a": action}, 0.0, False, False, {}
+
+        async def hold(self) -> None:
+            async_phys_events.append("hold")
+
+        async def close(self) -> None:
+            async_phys_events.append("close")
+
+    # 5. Task change on second reset(options=...) replaces sandbox, and warm_size > 0
+    #    skips prefill for templated container images (F8).
+    seen_tasks: list[dict[str, Any]] = []
+    task_sandboxes: list[LocalWorkspaceSandbox] = []
+
+    class _RecordingTaskSandbox(LocalWorkspaceSandbox):
+        name = "recording_task_sb"
+
+        def requires_task_start(self, manifest=None) -> bool:
+            del manifest
+            return True
+
+        @classmethod
+        def probe(cls):
+            return SandboxCapabilities(
+                isolation="process",
+                supports_snapshot=False,
+                supports_fork=True,
+                supports_pause=False,
+                supports_gpu=False,
+                supports_vectorized=False,
+                available=True,
+            )
+
+        async def start(self, manifest=None, lease=None):
+            self._require_unstarted()
+            resolved = self._resolve_lease(manifest, lease)
+            self._init_local_workspace(resolved)
+            seen_tasks.append(dict(resolved.task))
+            task_sandboxes.append(self)
+            return self
+
+        async def exec(self, command, *, timeout_s=30.0, cwd=None, env=None):
+            del command, timeout_s, cwd, env
+            return ExecResult(exit_code=0, stdout="ok", stderr="")
+
+    async def _run_async_checks():
+        # F5: concurrent resets on one lease
+        async with EnvServer(_SlowInitEnv, num_envs=1) as srv:
+            async with srv.client() as c:
+                (o1, _), (o2, _) = await asyncio.gather(c.reset(), c.reset())
+                assert o1 == {"eid": 1}
+                assert o2 == {"eid": 1}
+                assert init_stats["created"] == 1
+        assert init_stats["closed"] == 1
+
+        # F6: close_slot blocks concurrent claim until async close completes
+        close_events.clear()
+        close_started.clear()
+        allow_close_finish.clear()
+        async with EnvServer(_SlowCloseEnv, num_envs=1) as srv:
+            async with srv.client() as c1, srv.client() as c2:
+                await c1.reset()
+                close_task = asyncio.create_task(c1.close_slot())
+                await asyncio.wait_for(close_started.wait(), timeout=5.0)
+                state_mid = await srv._handle_state()
+                assert state_mid["active_slots"] == 0
+                assert state_mid["episode_id"] == ""
+                with pytest.raises(RPCError) as err:
+                    await c2.reset()
+                assert err.value.status == 409
+                allow_close_finish.set()
+                await close_task
+                await c2.reset()
+        assert close_events == [
+            "init",
+            "reset",
+            "close_start",
+            "close_end",
+            "init",
+            "reset",
+            "close_start",
+            "close_end",
+        ]
+
+        # F7: EnvServer.close() awaits async hold() and async close()
+        async_phys_events.clear()
+        srv_phys = EnvServer(_AsyncPhysicalEnv, num_envs=1)
+        await srv_phys.start()
+        async with srv_phys.client() as c:
+            await c.reset()
+        assert async_phys_events == ["hold"]
+        async_phys_events.clear()
+        await srv_phys.close()
+        assert async_phys_events == ["hold", "close"]
+
+        # F8a: second reset with different options replaces sandbox and closes old one
+        seen_tasks.clear()
+        task_sandboxes.clear()
+        task_manifest = EnvManifest(
+            name="recording_task_env", mode="session", sandbox="recording_task_sb"
+        )
+        async with EnvServer.from_manifest(
+            task_manifest, num_envs=1, sandbox=_RecordingTaskSandbox()
+        ) as srv:
+            async with srv.client() as c:
+                await c.reset(options={"task_id": "issue_1"})
+                assert len(task_sandboxes) == 1
+                assert await task_sandboxes[0].health()
+                await c.reset(options={"task_id": "issue_2"})
+                assert len(task_sandboxes) == 2
+                assert not await task_sandboxes[0].health()
+                assert await task_sandboxes[1].health()
+                # Repeating the same task reuses the active sandbox.
+                await c.reset(options={"task_id": "issue_2"})
+                assert len(task_sandboxes) == 2
+                assert seen_tasks == [
+                    {"task_id": "issue_1"},
+                    {"task_id": "issue_2"},
+                ]
+
+        # F8b: warm_size > 0 with templated container image does not crash start()
+        # (stub host CLI detection so the test is independent of Docker/Podman in PATH).
+        monkeypatch.setattr(
+            ContainerSandbox,
+            "_detect_cli",
+            staticmethod(lambda: ("/usr/bin/docker", None)),
+        )
+        tpl_manifest = EnvManifest(
+            name="templated_img_env",
+            mode="session",
+            sandbox="container",
+            image="repo/{task_id}:latest",
+        )
+        async with EnvServer.from_manifest(
+            tpl_manifest,
+            num_envs=1,
+            sandbox=ContainerSandbox(image="repo/{task_id}:latest"),
+            warm_size=1,
+        ) as srv:
+            assert len(srv._warm_sandboxes) == 0
+
+        # F8c: task-independent sandboxes pop warm pool, reuse across options changes,
+        # and recycle back into the warm pool on release.
+        warm_manifest = EnvManifest(
+            name="warm_venv_env", mode="session", sandbox="venv"
+        )
+        async with EnvServer.from_manifest(
+            warm_manifest, num_envs=2, sandbox=VenvSandbox(), warm_size=2
+        ) as srv:
+            assert len(srv._warm_sandboxes) == 2
+            async with srv.client() as c:
+                _, info1 = await c.reset(options={"instruction": "solve task 1"})
+                assert len(srv._warm_sandboxes) == 1
+                _, info2 = await c.reset(options={"instruction": "solve task 2"})
+                assert info2["workdir"] == info1["workdir"]
+                assert len(srv._warm_sandboxes) == 1
+            assert len(srv._warm_sandboxes) == 2
+
+    asyncio.run(_run_async_checks())
+
+    # 6. Plain-YAML fallback applies dotlist overrides when omegaconf is unavailable (F10).
+    plain_yaml = tmp_path / "plain_env.yaml"
+    plain_yaml.write_text(
+        "env:\n  train:\n    env_type: dummy\n    total_num_envs: 2\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setitem(sys.modules, "omegaconf", None)
+    slices = _YamlConfigLoader.load_slices(
+        plain_yaml,
+        split="train",
+        overrides=["env.train.total_num_envs=8", "+env.train.extra_flag=true"],
+    )
+    assert slices["split_dict"]["total_num_envs"] == 8
+    assert slices["split_dict"]["extra_flag"] is True
+    with pytest.raises(ValueError, match="key=value"):
+        _YamlConfigLoader.load_slices(
+            plain_yaml, split="train", overrides=["malformed_override"]
+        )
+
+
+def test_collocated_placement_container_isolation_teardown_shield_phase_and_async_fork(
+    tmp_path: Path, monkeypatch
+):
+    from rlinf.envs.install.installer import EnvInstaller
+    from rlinf.envs.serving.inspector import _YamlConfigLoader
+
+    # 1. Combined comma-separated cluster.component_placement keys detect "env" (F2).
+    colloc_yaml = tmp_path / "collocated_env.yaml"
+    colloc_yaml.write_text(
+        "cluster:\n"
+        "  num_nodes: 1\n"
+        "  component_placement:\n"
+        "    actor,env,rollout: 0-1\n"
+        "env:\n"
+        "  train:\n"
+        "    env_type: dummy\n"
+        "    total_num_envs: 4\n",
+        encoding="utf-8",
+    )
+    slices_oc = _YamlConfigLoader.load_slices(
+        colloc_yaml, split="train", overrides=None
+    )
+    assert slices_oc["has_env_placement"] is True
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "omegaconf", None)
+        slices_plain = _YamlConfigLoader.load_slices(
+            colloc_yaml, split="train", overrides=None
+        )
+        assert slices_plain["has_env_placement"] is True
+
+    no_env_yaml = tmp_path / "no_env_placement.yaml"
+    no_env_yaml.write_text(
+        "cluster:\n"
+        "  component_placement:\n"
+        "    actor,rollout: 0-1\n"
+        "env:\n"
+        "  train:\n"
+        "    env_type: dummy\n"
+        "    total_num_envs: 2\n",
+        encoding="utf-8",
+    )
+    assert (
+        _YamlConfigLoader.load_slices(no_env_yaml, split="train", overrides=None)[
+            "has_env_placement"
+        ]
+        is False
+    )
+
+    # 2. ContainerSandbox marks executed containers non-recyclable while keeping
+    #    health() True mid-episode, closes them on reset/release, and replenishes warm pool (F3).
+    monkeypatch.setattr(
+        ContainerSandbox,
+        "_detect_cli",
+        staticmethod(lambda: ("/usr/bin/docker", None)),
+    )
+    started_cids: list[str] = []
+    removed_cids: list[str] = []
+
+    async def _fake_run_cli(self, argv):
+        if argv[1] == "run":
+            cid = f"cid-{len(started_cids) + 1}"
+            started_cids.append(cid)
+            return 0, f"{cid}\n", ""
+        if argv[1] == "inspect":
+            cid = argv[-1]
+            return (0, "true\n", "") if cid not in removed_cids else (1, "", "gone")
+        if argv[1] == "rm":
+            removed_cids.append(argv[-1])
+            return 0, "", ""
+        return 0, "", ""
+
+    async def _fake_exec(self, argv, *, cwd, env, timeout_s):
+        del argv, cwd, env, timeout_s
+        return ExecResult(exit_code=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(ContainerSandbox, "_run_cli", _fake_run_cli)
+    monkeypatch.setattr(ContainerSandbox, "run_subprocess_exec", _fake_exec)
+
+    # 3. EnvServer.close() drains in-flight reaper teardowns instead of cancelling them (F4).
+    teardown_state = {"started": False, "completed": False, "cancelled": False}
+
+    # 4. Unpinned EnvClient.pause()/resume() scopes to the caller's active lease (F5).
+    phase_log: list[tuple[int, str]] = []
+    next_eid = {"val": 0}
+
+    class _TrackOffloadEnv(Env):
+        def __init__(self) -> None:
+            next_eid["val"] += 1
+            self.eid = next_eid["val"]
+
+        def reset(self, *, seed=None, options=None):
+            del seed, options
+            return {"eid": self.eid}, {}
+
+        def step(self, action):
+            return {"eid": self.eid, "a": action}, 0.0, False, False, {}
+
+        async def offload(self) -> None:
+            phase_log.append((self.eid, "offload"))
+
+        async def onload(self) -> None:
+            phase_log.append((self.eid, "onload"))
+
+    # 5. Async get_state()/load_state() work seamlessly in _handle_fork() (F7).
+    class _AsyncStateEnv(Env):
+        def __init__(self) -> None:
+            self.pos = 0
+
+        def reset(self, *, seed=None, options=None):
+            del options
+            self.pos = int(seed or 0)
+            return {"pos": self.pos}, {}
+
+        def step(self, action):
+            self.pos += int(action)
+            return {"pos": self.pos}, 0.0, False, False, {}
+
+        async def get_state(self) -> dict[str, int]:
+            await asyncio.sleep(0)
+            return {"pos": self.pos}
+
+        async def load_state(self, state: dict[str, int]) -> None:
+            await asyncio.sleep(0)
+            self.pos = int(state["pos"])
+
+    async def _run_async():
+        # F3: executed ContainerSandbox is healthy mid-episode, not recycled on release/reset
+        c_manifest = EnvManifest(
+            name="container_warm_demo",
+            mode="session",
+            sandbox="container",
+            image="python:3.11-slim",
+        )
+        async with EnvServer.from_manifest(
+            c_manifest,
+            num_envs=2,
+            sandbox=ContainerSandbox(image="python:3.11-slim"),
+            warm_size=1,
+        ) as srv:
+            assert started_cids == ["cid-1"]
+            assert len(srv._warm_sandboxes) == 1
+            async with srv.client() as c:
+                await c.reset()
+                sb1 = srv._slots[0].sandbox
+                assert sb1 is not None and sb1.container_id == "cid-1"
+                assert sb1.is_recyclable() is True
+                await c.exec("echo hi > /tmp/ep1")
+                assert await sb1.health() is True
+                assert sb1.is_recyclable() is False
+                # Second reset on same client replaces executed container instead of reusing it.
+                await c.reset()
+                assert "cid-1" in removed_cids
+                sb2 = srv._slots[0].sandbox
+                assert sb2 is not None and sb2.container_id != "cid-1"
+                await c.exec("echo hi2 > /tmp/ep2")
+            # Release closed executed container cid-2 and replenished warm pool with a fresh cid.
+            assert "cid-2" in removed_cids
+            if srv._warm_refill_task is not None:
+                await srv._warm_refill_task
+            assert len(srv._warm_sandboxes) == 1
+            assert srv._warm_sandboxes[0].container_id not in removed_cids
+
+        # F4: EnvServer.close() shields and awaits in-flight reaper teardown
+        close_started = asyncio.Event()
+
+        class _SlowCloseSandbox(LocalWorkspaceSandbox):
+            name = "slow_close_reap_sb"
+
+            @classmethod
+            def probe(cls):
+                return SandboxCapabilities(
+                    isolation="process",
+                    supports_snapshot=False,
+                    supports_fork=True,
+                    supports_pause=False,
+                    supports_gpu=False,
+                    supports_vectorized=False,
+                    available=True,
+                )
+
+            async def start(self, manifest=None, lease=None):
+                self._require_unstarted()
+                self._init_local_workspace(self._resolve_lease(manifest, lease))
+                return self
+
+            async def exec(self, command, *, timeout_s=30.0, cwd=None, env=None):
+                del command, timeout_s, cwd, env
+                return ExecResult(exit_code=0, stdout="", stderr="")
+
+            async def close(self) -> None:
+                teardown_state["started"] = True
+                close_started.set()
+                try:
+                    await asyncio.sleep(0.15)
+                except asyncio.CancelledError:
+                    teardown_state["cancelled"] = True
+                    raise
+                await super().close()
+                teardown_state["completed"] = True
+
+        reap_manifest = EnvManifest(
+            name="reap_shield_demo", mode="session", sandbox="slow_close_reap_sb"
+        )
+        srv_reap = EnvServer.from_manifest(
+            reap_manifest,
+            num_envs=1,
+            sandbox=_SlowCloseSandbox(),
+            lease_ttl_s=0.1,
+        )
+        await srv_reap.start()
+        c_reap = EnvClient(srv_reap.url, heartbeat_interval_s=0.0)
+        await c_reap.reset()
+        await asyncio.wait_for(close_started.wait(), timeout=5.0)
+        await srv_reap.close()
+        assert teardown_state == {
+            "started": True,
+            "completed": True,
+            "cancelled": False,
+        }
+        await c_reap.close()
+
+        # F5: unpinned pause()/resume() scopes to caller's active lease; unleased admin broadcasts
+        phase_log.clear()
+        async with EnvServer(_TrackOffloadEnv, num_envs=2) as srv_phase:
+            async with (
+                srv_phase.client() as c1,
+                srv_phase.client() as c2,
+                srv_phase.client() as admin,
+            ):
+                o1, _ = await c1.reset()
+                o2, _ = await c2.reset()
+                assert o1["eid"] != o2["eid"]
+                await c1.pause()
+                assert phase_log == [(o1["eid"], "offload")]
+                await c1.resume()
+                assert phase_log == [(o1["eid"], "offload"), (o1["eid"], "onload")]
+                phase_log.clear()
+                await admin.pause()
+                assert sorted(phase_log) == [
+                    (o1["eid"], "offload"),
+                    (o2["eid"], "offload"),
+                ]
+
+        # F6: EnvInstaller.verify() succeeds for templated container images without task keys
+        installer = EnvInstaller(env_dir=tmp_path / "inst_root")
+        tpl_manifest = EnvManifest(
+            name="templated_verify_demo",
+            mode="session",
+            sandbox="container",
+            image="python:{ver}-slim",
+        )
+        report = await installer.verify(
+            "templated_verify_demo",
+            sandbox=ContainerSandbox(image="python:{ver}-slim"),
+            manifest=tpl_manifest,
+        )
+        assert report.passed is True
+        assert "deferred" in report.detail
+
+        # F7: _handle_fork() awaits async get_state()/load_state()
+        async with EnvServer(_AsyncStateEnv, num_envs=3) as srv_fork:
+            async with srv_fork.client() as c:
+                await c.reset(seed=7)
+                await c.step(5)
+                (b0,) = await c.fork(1)
+                obs, *_ = await b0.step(3)
+                assert obs == {"pos": 15}
+                await b0.close()
+
+    asyncio.run(_run_async())

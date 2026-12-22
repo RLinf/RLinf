@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .coll_manager import CollectiveGroupInfo, CollectiveManager
 from .command_manager import CommandManager
-from .lock_manager import DeviceLockManager, PortLockManager
+from .connection_manager import ConnectionManager
+from .lock_manager import DeviceLockManager
 from .manager import Manager
 from .net_emulation import NetEmulationConfig, NetEmulationManager
 from .node_manager import NodeInfo, NodeManager
@@ -24,10 +24,8 @@ from .worker_manager import WorkerAddress, WorkerInfo, WorkerManager
 __all__ = [
     "Manager",
     "CommandManager",
-    "CollectiveManager",
-    "CollectiveGroupInfo",
+    "ConnectionManager",
     "DeviceLockManager",
-    "PortLockManager",
     "NetEmulationManager",
     "NetEmulationConfig",
     "NodeManager",
