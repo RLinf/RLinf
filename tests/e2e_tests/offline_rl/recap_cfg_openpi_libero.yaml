@@ -1,8 +1,9 @@
-# Usage: bash tests/e2e_tests/offline_rl/run_cfg_rl.sh recap_cfg_openpi_libero
+# Usage: rlinf train tests/e2e_tests/offline_rl/recap_cfg_openpi_libero.yaml
 
 defaults:
   - model/pi0_5@actor.model
-  - hybrid_engines/fsdp@actor.fsdp_config
+  - hybrid_engines/openpi_fsdp@actor.fsdp_config
+  - _self_
   - override hydra/job_logging: stdout
 
 hydra:
@@ -18,6 +19,7 @@ cluster:
     actor,env,rollout: 0-1
 
 runner:
+  type: offline_rl/cfg_rl
   task_type: sft
   logger:
     log_path: "/workspace/results/recap_cfg_openpi_libero"
@@ -49,11 +51,13 @@ actor:
   seed: 0
 
   model:
-    precision: null
+    precision: fp32
     model_path: "/workspace/dataset/pi05_base/"
-    model_type: "cfg_model"
+    model_type: "openpi"
     add_value_head: False
     openpi:
+      embed_dtype: bf16
+      task: "cfg"
       config_name: "pi05_libero"
       cfgrl_guidance_scale: 1.0
       unconditional_prob: 0.1
@@ -75,10 +79,11 @@ actor:
 
   fsdp_config:
     strategy: "fsdp"
-    sharding_strategy: "no_shard"
-    use_orig_params: False
+    sharding_strategy: "full_shard"
+    use_orig_params: True
     gradient_checkpointing: True
+    gradient_checkpointing_use_reentrant: False
     mixed_precision:
-      param_dtype: ${actor.model.precision}
-      reduce_dtype: ${actor.model.precision}
-      buffer_dtype: ${actor.model.precision}
+      param_dtype: bf16
+      reduce_dtype: fp32
+      buffer_dtype: fp32

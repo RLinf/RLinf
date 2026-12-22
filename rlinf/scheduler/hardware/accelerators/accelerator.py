@@ -23,7 +23,7 @@ from omegaconf import ListConfig
 from ..hardware import Hardware, HardwareConfig, HardwareInfo, HardwareResource
 
 if TYPE_CHECKING:
-    from ...collective import CollectiveGroupOptions
+    from ...connection import ConnectionOptions
 
 
 # ---------------------------------------------------------------------------
@@ -124,6 +124,58 @@ class AcceleratorType(str, Enum):
     KUNLUN_XPU = "KUNLUN_XPU"
     BIREN_GPU = "BIREN_GPU"
     METAX_GPU = "METAX_GPU"
+    ILUVATAR_GPU = "ILUVATAR_GPU"
+
+
+class DeviceIpcRuntime:
+    """Base interface for cross-process raw device-memory IPC slabs.
+
+    Backends whose PyTorch runtime does not expose per-tensor IPC handles
+    (such as Huawei Ascend CANN ``aclrtIpcMem*``) can provide a persistent
+    slab-based D2D IPC runtime here so :class:`Connection` transfers tensors
+    directly between device HBM without vendor branches in shared transport code.
+    """
+
+    def get_peer_pid(self) -> Optional[int]:
+        """Return the host-namespace PID for importer whitelisting, or ``None``."""
+        return None
+
+    def alloc_exported_slab(
+        self,
+        size_bytes: int,
+        device: torch.device,
+        peer_pid: Optional[int] = None,
+    ) -> tuple[int, bytes]:
+        """Allocate ``size_bytes`` of device memory on ``device`` and export its IPC key."""
+        raise NotImplementedError
+
+    def import_slab(self, key: bytes, device: torch.device) -> int:
+        """Map an exported IPC ``key`` onto ``device`` and return its device pointer."""
+        raise NotImplementedError
+
+    def close_imported_slab(self, key: bytes, device: torch.device) -> None:
+        """Unmap a previously imported IPC ``key`` on ``device``."""
+        raise NotImplementedError
+
+    def free_exported_slab(
+        self, dev_ptr: int, key: bytes, device: torch.device
+    ) -> None:
+        """Close the exported IPC ``key`` and free ``dev_ptr`` on ``device``."""
+        raise NotImplementedError
+
+    def copy_d2d_async(
+        self,
+        dst_ptr: int,
+        src_ptr: int,
+        nbytes: int,
+        device: torch.device,
+    ) -> None:
+        """Enqueue an asynchronous device-to-device copy on ``device``'s current stream."""
+        raise NotImplementedError
+
+    def sync_stream(self, device: torch.device) -> None:
+        """Synchronize the current stream on ``device``."""
+        raise NotImplementedError
 
 
 class AcceleratorManager:
@@ -224,6 +276,42 @@ class AcceleratorManager:
         raise NotImplementedError
 
     @staticmethod
+    def get_ccl_env_vars() -> dict[str, str]:
+        """Return default CCL environment variables shared by workers and servers.
+
+        Returns:
+            dict[str, str]: Default CCL environment variables for this accelerator.
+        """
+        return {}
+
+    @staticmethod
+    def supports_tensor_ipc() -> bool:
+        """Return whether cross-process same-device tensor IPC handles are supported.
+
+        Returns:
+            bool: ``True`` if native tensor IPC handles are supported; ``False``
+            to stage same-device transfers over shared host memory.
+        """
+        return False
+
+    @staticmethod
+    def supports_cached_pinned_host_memory() -> bool:
+        """Return whether CPU reads from page-locked host memory are cacheable.
+
+        Returns:
+            bool: ``True`` if page-locked host buffers support fast cached CPU
+            reads; ``False`` when pinned host memory is uncached or
+            write-combining so D2H staging buffers read by the CPU should stay
+            pageable.
+        """
+        return True
+
+    @staticmethod
+    def get_device_ipc_runtime() -> Optional["DeviceIpcRuntime"]:
+        """Return a raw device-memory IPC slab runtime when supported, else ``None``."""
+        return None
+
+    @staticmethod
     def get_ccl_socket_ifname_env_var() -> str:
         """Get the network socket interface name environment variable.
 
@@ -248,11 +336,11 @@ class AcceleratorManager:
         raise NotImplementedError
 
     @staticmethod
-    def get_accel_pg_options(options: Optional["CollectiveGroupOptions"]):
+    def get_accel_pg_options(options: Optional["ConnectionOptions"]):
         """Get the accelerator CCL process group options.
 
         Args:
-            options (Optional[CollectiveGroupOptions]): The options for the collective group.
+            options (Optional[ConnectionOptions]): The options for the connection.
 
         Returns:
             Optional[dist.ProcessGroup.Options]: The accelerator CCL process group options.
@@ -387,6 +475,7 @@ class AcceleratorUtil:
         AcceleratorType.KUNLUN_XPU,
         AcceleratorType.BIREN_GPU,
         AcceleratorType.METAX_GPU,
+        AcceleratorType.ILUVATAR_GPU,
     ]
 
     @staticmethod
@@ -396,6 +485,17 @@ class AcceleratorUtil:
         if hw_res is not None and len(hw_res.infos) > 0:
             return Accelerator.get_accelerator_type_from_model(hw_res.infos[0].model)
         return AcceleratorType.NO_ACCEL
+
+    @staticmethod
+    def get_accelerator_model(accelerator_type: AcceleratorType) -> Optional[str]:
+        """Get the accelerator model string for ``accelerator_type``, or ``None``."""
+        if accelerator_type == AcceleratorType.NO_ACCEL:
+            return None
+        if accelerator_type in AcceleratorManager.manager_register:
+            return AcceleratorManager.manager_register[
+                accelerator_type
+            ].get_accelerator_model()
+        raise ValueError(f"Unsupported accelerator type: {accelerator_type}")
 
     @staticmethod
     def get_accelerator_env_var(
@@ -470,6 +570,63 @@ class AcceleratorUtil:
         raise ValueError(f"Unsupported accelerator type: {accelerator_type}")
 
     @staticmethod
+    def get_ccl_env_vars(accelerator_type: AcceleratorType) -> dict[str, str]:
+        """Return default CCL environment variables for ``accelerator_type``.
+
+        Args:
+            accelerator_type (AcceleratorType): The type of the accelerator.
+
+        Returns:
+            dict[str, str]: Default CCL environment variables to apply.
+        """
+        if accelerator_type in AcceleratorManager.manager_register:
+            manager = AcceleratorManager.manager_register[accelerator_type]
+            return manager.get_ccl_env_vars()
+        return {}
+
+    @staticmethod
+    def supports_tensor_ipc(accelerator_type: AcceleratorType) -> bool:
+        """Return whether ``accelerator_type`` supports native tensor IPC handles.
+
+        Args:
+            accelerator_type (AcceleratorType): The type of the accelerator.
+
+        Returns:
+            bool: ``True`` if native same-device tensor IPC handles are supported.
+        """
+        if accelerator_type in AcceleratorManager.manager_register:
+            manager = AcceleratorManager.manager_register[accelerator_type]
+            return manager.supports_tensor_ipc()
+        return False
+
+    @staticmethod
+    def supports_cached_pinned_host_memory(
+        accelerator_type: AcceleratorType,
+    ) -> bool:
+        """Return whether CPU reads from pinned host memory are cacheable on ``accelerator_type``.
+
+        Args:
+            accelerator_type (AcceleratorType): The type of the accelerator.
+
+        Returns:
+            bool: ``True`` if page-locked host memory supports cached CPU reads.
+        """
+        if accelerator_type in AcceleratorManager.manager_register:
+            manager = AcceleratorManager.manager_register[accelerator_type]
+            return manager.supports_cached_pinned_host_memory()
+        return True
+
+    @staticmethod
+    def get_device_ipc_runtime(
+        accelerator_type: AcceleratorType,
+    ) -> Optional[DeviceIpcRuntime]:
+        """Return the raw device-memory IPC runtime for ``accelerator_type``, or ``None``."""
+        if accelerator_type in AcceleratorManager.manager_register:
+            manager = AcceleratorManager.manager_register[accelerator_type]
+            return manager.get_device_ipc_runtime()
+        return None
+
+    @staticmethod
     def get_ccl_socket_ifname_env_var(accelerator_type: AcceleratorType):
         """Get the network socket interface name environment variable based on the accelerator type.
 
@@ -515,7 +672,7 @@ class AcceleratorUtil:
 
     @staticmethod
     def get_accel_pg_options(
-        accelerator_type: AcceleratorType, options: Optional["CollectiveGroupOptions"]
+        accelerator_type: AcceleratorType, options: Optional["ConnectionOptions"]
     ):
         """Get the accelerator CCL process group options based on the accelerator type."""
         if accelerator_type == AcceleratorType.NO_ACCEL:

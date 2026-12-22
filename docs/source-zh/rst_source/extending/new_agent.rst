@@ -26,136 +26,15 @@
 整体调用流程
 ------------
 
-``AgentRunner`` 负责创建 Channel 并驱动完整训练循环；开发者只需实现图中高亮的 ``AgentLoopWorker`` 与 ``ToolWorker``，其余组件（Rollout / Session Server、Reward / Actor）均由框架内置接管。
+``AgentRunner`` 负责创建 Channel 并驱动完整训练循环；开发者只需实现图中高亮的 ``AgentLoopWorker`` 与 ``ToolWorker``，其余组件（Rollout、Reward / Actor）均由框架内置接管。
 
-.. raw:: html
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/white_box_agent_flow_zh.svg
+   :align: center
+   :width: 100%
+   :class: no-dark-invert
+   :alt: AgentRunner 完整训练流程中的调用关系，突出 AgentLoopWorker 与 ToolWorker 的自定义接口和 Channel 交互
 
-   <div style="margin: 1.25rem 0;">
-     <svg viewBox="0 0 940 426" width="100%" role="img" aria-label="AgentRunner 完整训练流程中的调用关系，突出 AgentLoopWorker 与 ToolWorker 的自定义接口和 Channel 交互" style="display:block;max-width:940px;margin:0 auto;background:transparent;font-family:var(--pst-font-family-base,Inter,sans-serif);">
-       <defs>
-         <marker id="ar-pur-zh" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-           <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--pst-color-primary, #6d28d9)"/>
-         </marker>
-         <marker id="ar-grn-zh" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-           <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#10b981"/>
-         </marker>
-         <marker id="ar-blu-zh" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-           <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#3b82f6"/>
-         </marker>
-       </defs>
-
-       <!-- Top legend -->
-       <line x1="406" y1="14" x2="432" y2="14" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1.6" stroke-dasharray="4 3"/>
-       <text x="438" y="18" font-size="11" font-weight="600" fill="var(--pst-color-text-muted, #64748b)">Runner 控制调用</text>
-       <line x1="538" y1="14" x2="564" y2="14" stroke="#10b981" stroke-width="2"/>
-       <text x="570" y="18" font-size="11" font-weight="600" fill="var(--pst-color-text-muted, #64748b)">数据 Channel</text>
-       <rect x="656" y="7" width="14" height="14" rx="3" fill="var(--rlinf-surface, #ffffff)" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="2"/>
-       <text x="676" y="18" font-size="11" font-weight="600" fill="var(--pst-color-text-muted, #64748b)">需自定义实现</text>
-       <rect x="762" y="7" width="14" height="14" rx="3" fill="var(--rlinf-code-bg, #f8fafc)" stroke="var(--rlinf-border-strong, #cbd5e1)" stroke-width="1.5"/>
-       <text x="782" y="18" font-size="11" font-weight="600" fill="var(--pst-color-text-muted, #64748b)">内置组件（细节略）</text>
-
-       <!-- AgentRunner Control Plane Bar -->
-       <rect x="16" y="30" width="908" height="56" rx="12" fill="var(--rlinf-nav-active-bg, rgba(109,40,217,0.10))" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1.6"/>
-       <text x="34" y="51" font-size="13" font-weight="700" fill="var(--pst-color-primary, #6d28d9)">AgentRunner（主控循环）</text>
-       <text x="34" y="72" font-size="11" font-weight="500" fill="var(--pst-color-text-base, #0f172a)">① init_workers() 创建并分发 Channel   →   ② start_server()   →   ③ 每步循环：_put_batch() → _sync_weights() → run_agentloop_rollout() → _run_training()   →   ④ stop_server()</text>
-
-       <!-- Dashed control arrows from AgentRunner -->
-       <line x1="84" y1="86" x2="84" y2="128" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#ar-pur-zh)"/>
-       <text x="92" y="112" font-size="10.5" font-weight="600" fill="var(--pst-color-primary, #6d28d9)">_put_batch()</text>
-
-       <line x1="430" y1="86" x2="430" y2="122" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#ar-pur-zh)"/>
-       <text x="438" y="109" font-size="10.5" font-weight="600" fill="var(--pst-color-primary, #6d28d9)">init_worker() · run_agentloop_rollout()</text>
-
-       <path d="M 914 86 L 914 268 L 812 268 L 812 288" fill="none" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#ar-pur-zh)"/>
-       <text x="812" y="261" text-anchor="middle" font-size="10" font-weight="600" fill="var(--pst-color-primary, #6d28d9)">init_worker · start_server · stop_server</text>
-
-       <!-- Left Column: Built-in Dataset & Reward/Actor -->
-       <rect x="16" y="132" width="136" height="72" rx="12" fill="var(--rlinf-code-bg, #f8fafc)" stroke="var(--rlinf-border-strong, #cbd5e1)" stroke-width="1.5"/>
-       <text x="84" y="160" text-anchor="middle" font-size="13" font-weight="700" fill="var(--pst-color-text-base, #0f172a)">Dataloader</text>
-       <text x="84" y="180" text-anchor="middle" font-size="10.5" fill="var(--pst-color-text-muted, #64748b)">每步写入 Query 批次</text>
-
-       <rect x="16" y="294" width="136" height="86" rx="12" fill="var(--rlinf-code-bg, #f8fafc)" stroke="var(--rlinf-border-strong, #cbd5e1)" stroke-width="1.5"/>
-       <text x="84" y="324" text-anchor="middle" font-size="13" font-weight="700" fill="var(--pst-color-text-base, #0f172a)">Reward / Actor</text>
-       <text x="84" y="344" text-anchor="middle" font-size="10.5" fill="var(--pst-color-text-muted, #64748b)">打分与参数更新</text>
-       <text x="84" y="362" text-anchor="middle" font-size="10" fill="var(--pst-color-text-muted, #64748b)">（细节略）</text>
-
-       <!-- Channels: Left <-> Center -->
-       <line x1="152" y1="168" x2="270" y2="168" stroke="#10b981" stroke-width="2" marker-end="url(#ar-grn-zh)"/>
-       <text x="212" y="159" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="10" font-weight="700" fill="#10b981">dataloader_channel</text>
-       <text x="212" y="184" text-anchor="middle" font-size="10" fill="var(--pst-color-text-muted, #64748b)">RolloutRequest</text>
-
-       <line x1="274" y1="337" x2="156" y2="337" stroke="#10b981" stroke-width="2" marker-end="url(#ar-grn-zh)"/>
-       <text x="214" y="328" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="10" font-weight="700" fill="#10b981">rollout_channel</text>
-       <text x="214" y="353" text-anchor="middle" font-size="10" fill="var(--pst-color-text-muted, #64748b)">RolloutResult</text>
-
-       <!-- Center Column: AgentLoopWorker (Highlighted Purple) -->
-       <rect x="274" y="126" width="312" height="284" rx="14" fill="var(--rlinf-surface, #ffffff)" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="2.2"/>
-       <text x="292" y="150" font-size="14" font-weight="700" fill="var(--pst-color-primary, #6d28d9)">AgentLoopWorker</text>
-       <rect x="498" y="135" width="74" height="20" rx="10" fill="rgba(124,58,237,0.14)"/>
-       <text x="535" y="149" text-anchor="middle" font-size="10" font-weight="700" fill="var(--pst-color-primary, #6d28d9)">自定义实现</text>
-       <text x="292" y="167" font-size="10.5" fill="var(--pst-color-text-muted, #64748b)">按组并发执行 run_one_query()</text>
-
-       <!-- Step 1: pre_process -->
-       <rect x="290" y="176" width="280" height="26" rx="7" fill="rgba(124,58,237,0.08)" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1"/>
-       <text x="430" y="193" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="11" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">1. pre_process(prompt_ids)</text>
-
-       <!-- Turn Loop Frame -->
-       <rect x="290" y="210" width="280" height="150" rx="10" fill="none" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1.2" stroke-dasharray="4 3"/>
-       <text x="302" y="226" font-size="10.5" font-weight="700" fill="var(--pst-color-primary, #6d28d9)">2. 多轮循环 run_one_query_turn()</text>
-
-       <!-- Turn 2a: generate_llm_response -->
-       <rect x="302" y="234" width="256" height="46" rx="8" fill="rgba(124,58,237,0.10)" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1.3"/>
-       <text x="430" y="253" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="11" font-weight="700" fill="var(--pst-color-primary, #6d28d9)">generate_llm_response()</text>
-       <text x="430" y="271" text-anchor="middle" font-size="10.5" fill="var(--pst-color-text-muted, #64748b)">调用 self.generate()，掩码置 1</text>
-
-       <!-- Vertical arrow 2a -> 2b -->
-       <line x1="430" y1="280" x2="430" y2="298" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1.5" marker-end="url(#ar-pur-zh)"/>
-
-       <!-- Turn 2b: generate_tool_response -->
-       <rect x="302" y="302" width="256" height="48" rx="8" fill="rgba(59,130,246,0.10)" stroke="#3b82f6" stroke-width="1.3"/>
-       <text x="430" y="321" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="11" font-weight="700" fill="#2563eb">generate_tool_response()</text>
-       <text x="430" y="339" text-anchor="middle" font-size="10.5" fill="var(--pst-color-text-muted, #64748b)">toolcall_parser() + self.tool_call()，掩码置 0</text>
-
-       <!-- Step 3: post_process -->
-       <rect x="290" y="368" width="280" height="28" rx="7" fill="rgba(124,58,237,0.08)" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1"/>
-       <text x="430" y="386" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="11" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">3. post_process(ctx, output)</text>
-
-       <!-- Right-Top: Rollout / Session Server (Built-in, Muted) -->
-       <rect x="726" y="158" width="172" height="82" rx="12" fill="var(--rlinf-code-bg, #f8fafc)" stroke="var(--rlinf-border-strong, #cbd5e1)" stroke-width="1.5"/>
-       <text x="812" y="186" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--pst-color-text-base, #0f172a)">Rollout / Session Server</text>
-       <text x="812" y="206" text-anchor="middle" font-size="10.5" fill="var(--pst-color-text-muted, #64748b)">推理引擎生成 token</text>
-       <text x="812" y="224" text-anchor="middle" font-size="10" fill="var(--pst-color-text-muted, #64748b)">（细节略）</text>
-
-       <!-- Channels: AgentLoopWorker <-> Rollout -->
-       <line x1="586" y1="184" x2="722" y2="184" stroke="#10b981" stroke-width="1.8" marker-end="url(#ar-grn-zh)"/>
-       <text x="656" y="176" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="9.5" font-weight="700" fill="#10b981">generate_input_channel</text>
-
-       <line x1="726" y1="218" x2="590" y2="218" stroke="#10b981" stroke-width="1.8" marker-end="url(#ar-grn-zh)"/>
-       <text x="656" y="210" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="9.5" font-weight="700" fill="#10b981">generate_output_channel</text>
-       <text x="656" y="233" text-anchor="middle" font-size="9.5" fill="var(--pst-color-text-muted, #64748b)">或 Session Server HTTP</text>
-
-       <!-- Right-Bottom: ToolWorker (Highlighted Blue) -->
-       <rect x="726" y="292" width="172" height="118" rx="14" fill="var(--rlinf-surface, #ffffff)" stroke="#3b82f6" stroke-width="2.2"/>
-       <text x="742" y="316" font-size="13.5" font-weight="700" fill="#2563eb">ToolWorker</text>
-       <rect x="826" y="302" width="60" height="18" rx="9" fill="rgba(59,130,246,0.14)"/>
-       <text x="856" y="314.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#2563eb">自定义</text>
-       <rect x="738" y="328" width="148" height="22" rx="6" fill="rgba(59,130,246,0.08)"/>
-       <text x="812" y="343" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="10" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">start_server()</text>
-       <rect x="738" y="355" width="148" height="22" rx="6" fill="rgba(59,130,246,0.08)"/>
-       <text x="812" y="370" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="10" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">_process_requests()</text>
-       <rect x="738" y="382" width="148" height="20" rx="6" fill="rgba(59,130,246,0.08)"/>
-       <text x="812" y="395.5" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="10" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">stop_server()</text>
-
-       <!-- Channels: AgentLoopWorker <-> ToolWorker -->
-       <line x1="586" y1="322" x2="722" y2="322" stroke="#3b82f6" stroke-width="2" marker-end="url(#ar-blu-zh)"/>
-       <text x="656" y="313" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="9.8" font-weight="700" fill="#2563eb">Tool-&lt;group&gt;</text>
-       <text x="656" y="336" text-anchor="middle" font-size="9.5" fill="var(--pst-color-text-muted, #64748b)">ToolChannelRequest</text>
-
-       <line x1="726" y1="368" x2="590" y2="368" stroke="#3b82f6" stroke-width="2" marker-end="url(#ar-blu-zh)"/>
-       <text x="656" y="359" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="9.8" font-weight="700" fill="#2563eb">tool_output_channel</text>
-       <text x="656" y="383" text-anchor="middle" font-size="9.5" fill="var(--pst-color-text-muted, #64748b)">ToolChannelResponse (key=session_id)</text>
-     </svg>
-   </div>
+   AgentRunner 训练调用流程与需自定义的 AgentLoopWorker、ToolWorker 接口。
 
 1. 解析工具调用
 ---------------
@@ -428,8 +307,8 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
 
 4. **收尾并输出：** 调用 ``post_process()`` 完成收尾，整组汇总后写入输出通道，交给下游 Reward 与 Actor 更新参数。
 
-4. 配置、启动与验证
--------------------
+4. 配置与启动
+-------------
 
 在 Hydra YAML 的 ``agentloop`` 下选择注册的解析器（可基于 ``examples/agent/searchr1/config/train_qwen2.5.yaml`` 修改）：
 

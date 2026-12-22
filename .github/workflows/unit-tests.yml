@@ -2,9 +2,16 @@ name: Unit Tests
 
 on:
   workflow_call:
+    inputs:
+      filters:
+        description: "JSON object of active target filter flags"
+        required: false
+        type: string
+        default: '{"all":"true"}'
 
 jobs:
   unit-tests-cuda:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).accel == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -12,35 +19,57 @@ jobs:
 
       - name: Create environment and install dependencies
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          bash requirements/install.sh --no-flash-attn embodied --env dummy
+          pip install -U --pre rlinf-cli
+          rlinf install --no-flash-attn embodied --env dummy
           source .venv/bin/activate
-          uv pip install "transformers<=5.9.0"
+          uv pip install "transformers<=5.9.0" qdrant-client fastapi uvicorn
 
       - name: Run pytest
         timeout-minutes: 40
         run: |
           export PYTHONPATH=$(pwd):$(pwd)/tests/unit_tests
+          # Avoid BLAS/OpenMP thread oversubscription across Ray and mp.spawn workers.
+          export OPENBLAS_NUM_THREADS=1
+          export OMP_NUM_THREADS=1
+          export MKL_NUM_THREADS=1
           source .venv/bin/activate
           no_ray_files=()
           ray_files=()
+          # Pure-CPU suites run on unit-tests-cpu; test_scaling.py, test_scheduler_spec.py, and test_utils.py run only their GPU subsets below.
           for file in tests/unit_tests/test_*.py; do
+              case "$(basename "$file")" in
+                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_pi05_omni_parity.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_utils.py|test_world_model_env.py)
+                      continue
+                      ;;
+              esac
               if grep -qE '\bCluster\(|@pytest\.mark\.placement|\bray\.init\b' "$file"; then
                   ray_files+=("$file")
               else
                   no_ray_files+=("$file")
               fi
           done
-          pytest "${no_ray_files[@]}"
+          if [ ${#no_ray_files[@]} -gt 0 ]; then
+              pytest "${no_ray_files[@]}" -m "not cpu_only"
+          fi
           for file in "${ray_files[@]}"; do
               code=0
-              pytest "$file" || code=$?
-              ray stop
+              pytest "$file" -m "not cpu_only" || code=$?
+              ray stop --force
               [ $code -eq 0 ] || exit $code
           done
+          pytest tests/unit_tests/test_utils.py -k "pinned_offload or graph_manager_restores or reinforce_policy_loss"
+          code=0
+          pytest tests/unit_tests/test_scaling.py -k "gpu" || code=$?
+          ray stop --force
+          [ $code -eq 0 ] || exit $code
+          code=0
+          pytest tests/unit_tests/test_scheduler_spec.py -k "gpu" || code=$?
+          ray stop --force
+          [ $code -eq 0 ] || exit $code
 
       - name: Run doctest
         timeout-minutes: 20
@@ -54,7 +83,12 @@ jobs:
           rm -rf .venv
 
   unit-tests-cpu:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).cpu == 'true' }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [core-and-comm, scaling-and-utils, data-and-robotics]
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
@@ -66,10 +100,10 @@ jobs:
           source .venv/bin/activate
           UV_TORCH_BACKEND=auto uv sync
           UV_TORCH_BACKEND=cpu uv pip install gymnasium imageio opencv-python "torchvision==0.26.0"
-          uv pip install "transformers<=5.9.0"
+          uv pip install "transformers<=5.9.0" qdrant-client fastapi uvicorn
 
-      - name: Run pytest
-        timeout-minutes: 40
+      - name: Run pytest (${{ matrix.shard }})
+        timeout-minutes: 30
         run: |
           export PYTHONPATH=$(pwd):$(pwd)/tests/unit_tests:$PYTHONPATH
           # Avoid BLAS/OpenMP thread oversubscription across mp.spawn workers.
@@ -77,24 +111,39 @@ jobs:
           export OMP_NUM_THREADS=1
           export MKL_NUM_THREADS=1
           source .venv/bin/activate
+          shard="${{ matrix.shard }}"
           no_ray_files=()
           ray_files=()
           for file in tests/unit_tests/test_*.py; do
+              base="$(basename "$file")"
               if grep -qE '\bCluster\(|@pytest\.mark\.placement|\bray\.init\b' "$file"; then
-                  ray_files+=("$file")
+                  case "$base" in
+                      test_channel.py|test_channel_recovery.py|test_cluster_config.py|test_comm.py|test_session_server.py|test_worker.py)
+                          if [ "$shard" = "core-and-comm" ]; then ray_files+=("$file"); fi
+                          ;;
+                      test_scaling.py|test_utils.py)
+                          if [ "$shard" = "scaling-and-utils" ]; then ray_files+=("$file"); fi
+                          ;;
+                      *)
+                          if [ "$shard" = "data-and-robotics" ]; then ray_files+=("$file"); fi
+                          ;;
+                  esac
               else
-                  no_ray_files+=("$file")
+                  if [ "$shard" = "core-and-comm" ]; then no_ray_files+=("$file"); fi
               fi
           done
-          pytest "${no_ray_files[@]}"
+          if [ ${#no_ray_files[@]} -gt 0 ]; then
+              pytest "${no_ray_files[@]}"
+          fi
           for file in "${ray_files[@]}"; do
               code=0
               pytest "$file" || code=$?
-              ray stop
+              ray stop --force
               [ $code -eq 0 ] || exit $code
           done
 
   unit-tests-rocm:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).accel == 'true' }}
     runs-on: rocm
     steps:
       - name: Checkout code
@@ -102,11 +151,13 @@ jobs:
 
       - name: Create ROCm environment and install dependencies
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_LOCK_TIMEOUT=7200
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          bash requirements/install.sh --platform amd --no-flash-attn embodied --env dummy
+          pip install -U --pre rlinf-cli
+          rlinf install --platform amd --no-flash-attn embodied --env dummy
           source .venv/bin/activate
           uv pip install "transformers<=5.9.0"
 
@@ -114,13 +165,17 @@ jobs:
         timeout-minutes: 40
         run: |
           export PYTHONPATH=$(pwd):$(pwd)/tests/unit_tests:$PYTHONPATH
+          # Avoid BLAS/OpenMP thread oversubscription across Ray and mp.spawn workers.
+          export OPENBLAS_NUM_THREADS=1
+          export OMP_NUM_THREADS=1
+          export MKL_NUM_THREADS=1
           source .venv/bin/activate
           no_ray_files=()
           ray_files=()
-          # Pure-CPU, dataset, and mock-robotics suites run on unit-tests-cpu and unit-tests-cuda.
+          # Pure-CPU suites run on unit-tests-cpu; test_scaling.py, test_scheduler_spec.py, and test_utils.py run only their GPU subsets below.
           for file in tests/unit_tests/test_*.py; do
               case "$(basename "$file")" in
-                  test_agentic_tokenizer.py|test_ckpt_convertor.py|test_data.py|test_geniesim_env.py|test_pi05_omni_parity.py|test_real_env.py|test_robot_autoconfig.py|test_robotics.py)
+                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_pi05_omni_parity.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_utils.py|test_world_model_env.py)
                       continue
                       ;;
               esac
@@ -130,13 +185,24 @@ jobs:
                   no_ray_files+=("$file")
               fi
           done
-          pytest "${no_ray_files[@]}"
+          if [ ${#no_ray_files[@]} -gt 0 ]; then
+              pytest "${no_ray_files[@]}" -m "not cpu_only"
+          fi
           for file in "${ray_files[@]}"; do
               code=0
-              pytest "$file" || code=$?
-              ray stop
+              pytest "$file" -m "not cpu_only" || code=$?
+              ray stop --force
               [ $code -eq 0 ] || exit $code
           done
+          pytest tests/unit_tests/test_utils.py -k "pinned_offload or graph_manager_restores or reinforce_policy_loss"
+          code=0
+          pytest tests/unit_tests/test_scaling.py -k "gpu" || code=$?
+          ray stop --force
+          [ $code -eq 0 ] || exit $code
+          code=0
+          pytest tests/unit_tests/test_scheduler_spec.py -k "gpu" || code=$?
+          ray stop --force
+          [ $code -eq 0 ] || exit $code
 
       - name: Clean up
         if: always()
@@ -144,6 +210,7 @@ jobs:
           rm -rf .venv
 
   unit-tests-ascend:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).accel == 'true' || fromJSON(inputs.filters).ascend == 'true' }}
     runs-on: ascend
     steps:
       - name: Checkout code
@@ -152,22 +219,27 @@ jobs:
       - name: Create CANN environment and install dependencies
         run: |
           source .github/scripts/ascend_ci_workspace.sh setup
-          bash requirements/install.sh --platform ascend --no-flash-attn embodied --env dummy
+          pip install -U --pre rlinf-cli
+          rlinf install --platform ascend --no-flash-attn embodied --env dummy
           source .venv/bin/activate
-          uv pip install "transformers<=5.9.0"
+          uv pip install "transformers<=5.9.0" qdrant-client fastapi uvicorn
 
       - name: Run unit tests
-        timeout-minutes: 120
+        timeout-minutes: 60
         run: |
           cd "$ASCEND_WORK_DIR"
           export PYTHONPATH=$(pwd):$(pwd)/tests/unit_tests:$PYTHONPATH
+          # Avoid BLAS/OpenMP thread oversubscription on 192-core Ascend hosts.
+          export OPENBLAS_NUM_THREADS=1
+          export OMP_NUM_THREADS=1
+          export MKL_NUM_THREADS=1
           source .venv/bin/activate
           no_ray_files=()
           ray_files=()
-          # Pure-CPU, dataset, and mock-robotics suites run on unit-tests-cpu and unit-tests-cuda.
+          # Pure-CPU suites run on unit-tests-cpu; CUDA-only subsets in test_scaling.py, test_scheduler_spec.py, test_supermimic.py, and test_utils.py are skipped on Ascend.
           for file in tests/unit_tests/test_*.py; do
               case "$(basename "$file")" in
-                  test_agentic_tokenizer.py|test_ckpt_convertor.py|test_data.py|test_geniesim_env.py|test_pi05_omni_parity.py|test_real_env.py|test_robot_autoconfig.py|test_robotics.py)
+                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_env_server.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_pi05_omni_parity.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_supermimic.py|test_utils.py|test_world_model_env.py)
                       continue
                       ;;
               esac
@@ -177,13 +249,15 @@ jobs:
                   no_ray_files+=("$file")
               fi
           done
-          pytest "${no_ray_files[@]}"
+          if [ ${#no_ray_files[@]} -gt 0 ]; then
+              pytest "${no_ray_files[@]}" -m "not cpu_only"
+          fi
           for file in "${ray_files[@]}"; do
               code=0
-              # One head per file; tests attach to it instead of starting their own.
-              ray start --head > /dev/null || { ray stop > /dev/null; ray start --head > /dev/null; }
-              pytest "$file" || code=$?
-              ray stop
+              # One head per file; cap CPUs so 192-core hosts do not pre-spawn 40+ idle Ray workers.
+              ray start --head --num-cpus=16 --disable-usage-stats > /dev/null || { ray stop --force > /dev/null; ray start --head --num-cpus=16 --disable-usage-stats > /dev/null; }
+              pytest "$file" -m "not cpu_only" || code=$?
+              ray stop --force
               [ $code -eq 0 ] || exit $code
           done
 
@@ -193,6 +267,7 @@ jobs:
           bash "$GITHUB_WORKSPACE/.github/scripts/ascend_ci_workspace.sh" cleanup
 
   unit-tests-musa:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).accel == 'true' }}
     runs-on: musa
     steps:
       - name: Checkout code
@@ -200,11 +275,12 @@ jobs:
 
       - name: Create MUSA environment and install dependencies
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          bash requirements/install.sh --platform musa embodied --env dummy
+          pip install -U --pre rlinf-cli
+          rlinf install --platform musa embodied --env dummy
           source .venv/bin/activate
           uv pip install "transformers<=5.9.0"
 
@@ -223,10 +299,10 @@ jobs:
           target_files=()
           no_ray_files=()
           ray_files=()
-          # Pure-CPU, dataset, and mock-robotics suites run on unit-tests-cpu and unit-tests-cuda.
+          # Pure-CPU suites run on unit-tests-cpu; CUDA-only subsets in test_scaling.py, test_scheduler_spec.py, test_supermimic.py, and test_utils.py are skipped on MUSA.
           for file in tests/unit_tests/test_*.py; do
               case "$(basename "$file")" in
-                  test_agentic_tokenizer.py|test_ckpt_convertor.py|test_data.py|test_geniesim_env.py|test_pi05_omni_parity.py|test_real_env.py|test_robot_autoconfig.py|test_robotics.py)
+                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_env_server.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_pi05_omni_parity.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_supermimic.py|test_utils.py|test_world_model_env.py)
                       continue
                       ;;
               esac
@@ -237,11 +313,13 @@ jobs:
                   no_ray_files+=("$file")
               fi
           done
-          pytest "${no_ray_files[@]}" -m "not placement"
+          if [ ${#no_ray_files[@]} -gt 0 ]; then
+              pytest "${no_ray_files[@]}" -m "not placement and not cpu_only"
+          fi
           for file in "${ray_files[@]}"; do
               code=0
-              pytest "$file" -m "not placement" || code=$?
-              ray stop
+              pytest "$file" -m "not placement and not cpu_only" || code=$?
+              ray stop --force
               [ $code -eq 0 ] || exit $code
           done
           # A placement test hosts parts in real workers. The MUSA image
@@ -249,11 +327,11 @@ jobs:
           # parts over and over in one process leaves it unable to allocate
           # thread-local storage for the next worker, and the run dies rather
           # than reporting a test. Give each of them a fresh process.
-          placement_tests=$(pytest --collect-only -qq -m placement "${target_files[@]}" | grep '::' || true)
+          placement_tests=$(pytest --collect-only -qq -m "placement and not cpu_only" "${target_files[@]}" | grep '::' || true)
           for test in $placement_tests; do
               code=0
               pytest "tests/unit_tests/$test" || code=$?
-              ray stop
+              ray stop --force
               [ $code -eq 0 ] || exit $code
           done
 
@@ -263,6 +341,7 @@ jobs:
           rm -rf .venv
 
   unit-tests-openvla-rocm:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).openvla == 'true' }}
     runs-on: rocm
     steps:
       - name: Checkout code
@@ -270,12 +349,14 @@ jobs:
 
       - name: Create ROCm OpenVLA environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_LOCK_TIMEOUT=7200
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          bash requirements/install.sh --platform amd embodied --model openvla --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform amd embodied --model openvla --env maniskill_libero
 
       - name: OpenVLA accelerator unit test
         timeout-minutes: 40
@@ -292,6 +373,7 @@ jobs:
           rm -rf .venv
 
   unit-tests-openvlaoft-rocm:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).openvlaoft == 'true' }}
     runs-on: rocm
     steps:
       - name: Checkout code
@@ -299,12 +381,14 @@ jobs:
 
       - name: Create ROCm OpenVLA-OFT environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_LOCK_TIMEOUT=7200
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          bash requirements/install.sh --platform amd embodied --model openvla-oft --env libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform amd embodied --model openvla-oft --env libero
 
       - name: OpenVLA-OFT accelerator unit test
         timeout-minutes: 40
@@ -321,6 +405,7 @@ jobs:
           rm -rf .venv
 
   unit-tests-openvla-musa:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).openvla == 'true' }}
     runs-on: musa
     steps:
       - name: Checkout code
@@ -328,11 +413,12 @@ jobs:
 
       - name: Create MUSA OpenVLA environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          bash requirements/install.sh --platform musa embodied --model openvla --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform musa embodied --model openvla --env maniskill_libero
 
       - name: OpenVLA accelerator unit test
         timeout-minutes: 60
@@ -352,6 +438,7 @@ jobs:
           rm -rf .venv
 
   unit-tests-openvlaoft-musa:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).openvlaoft == 'true' }}
     runs-on: musa
     steps:
       - name: Checkout code
@@ -359,11 +446,12 @@ jobs:
 
       - name: Create MUSA OpenVLA-OFT environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          bash requirements/install.sh --platform musa embodied --model openvla-oft --env libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform musa embodied --model openvla-oft --env libero
 
       - name: OpenVLA-OFT accelerator unit test
         timeout-minutes: 60
@@ -383,6 +471,7 @@ jobs:
           rm -rf .venv
 
   unit-tests-openvla-ascend:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).openvla == 'true' || fromJSON(inputs.filters).ascend == 'true' }}
     runs-on: ascend
     steps:
       - name: Checkout code
@@ -392,7 +481,8 @@ jobs:
         run: |
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           source .github/scripts/ascend_ci_workspace.sh setup
-          bash requirements/install.sh --platform ascend embodied --model openvla --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform ascend embodied --model openvla --env maniskill_libero
 
       - name: OpenVLA accelerator unit test
         timeout-minutes: 60
@@ -410,6 +500,7 @@ jobs:
           bash "$GITHUB_WORKSPACE/.github/scripts/ascend_ci_workspace.sh" cleanup
 
   unit-tests-openvlaoft-ascend:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).openvlaoft == 'true' || fromJSON(inputs.filters).ascend == 'true' }}
     runs-on: ascend
     steps:
       - name: Checkout code
@@ -419,7 +510,8 @@ jobs:
         run: |
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           source .github/scripts/ascend_ci_workspace.sh setup
-          bash requirements/install.sh --platform ascend embodied --model openvla-oft --env libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform ascend embodied --model openvla-oft --env libero
 
       - name: OpenVLA-OFT accelerator unit test
         timeout-minutes: 60
@@ -437,6 +529,7 @@ jobs:
           bash "$GITHUB_WORKSPACE/.github/scripts/ascend_ci_workspace.sh" cleanup
 
   package-build-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).package_build == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code

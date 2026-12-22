@@ -5,9 +5,9 @@ description: Reviews an RLinf pull request for correctness, design, and code reu
 
 # Review a PR
 
-Produce one concise, deduplicated review in the step 8 format: a verdict, a two-bullet reproduction summary, the findings table, detail sections only for non-inline (`here`) findings, inline comments printed once, and a two-bullet check summary (not posted). Post to GitHub only when the user asks ([posting.md](posting.md)).
+Produce one concise, deduplicated review matching `lint_review.py template` plus `### Inline comments` and `## Check summary` (not posted). Never edit or push the PR branch; post to GitHub only when the user asks ([posting.md](posting.md)).
 
-Focus on correctness, design, reuse, and unnecessary divergence from `main`. Area checks live in [code](../code/SKILL.md), [docs](../docs/SKILL.md), and [install](../install/SKILL.md). Read [code/patterns.md](../code/patterns.md) and [reference.md](reference.md) before step 5.
+Area checks live in [code](../code/SKILL.md), [docs](../docs/SKILL.md), and [install](../install/SKILL.md). Read [code/patterns.md](../code/patterns.md) and [reference.md](reference.md) before step 3.
 
 ## 1. Set up
 
@@ -24,146 +24,64 @@ gh pr view "$N" --repo RLinf/RLinf --json title,body,author,headRefOid,commits,f
 gh pr checks "$N" --repo RLinf/RLinf
 git log --oneline "$BASE..$PR_HEAD"
 git diff --stat "$BASE...$PR_HEAD"
-git show "$BASE:<path>"
-git grep <pattern> "$BASE"
 gh api "repos/RLinf/RLinf/pulls/$N/comments" --paginate
 ```
 
-Check out `$PR_HEAD` in a separate git worktree for steps 3, 6, and verification; never edit or push the PR branch. Without `gh`, read `<PR URL>.diff` and files on `github.com/RLinf/RLinf/blob/main/<path>` (or ask the user if private).
+Check out `$PR_HEAD` in a separate git worktree for area checks and verification. Without `gh`, read `<PR URL>.diff` and files on `github.com/RLinf/RLinf/blob/main/<path>`.
 
-On a second round, inspect every earlier thread and main-comment finding first. Verify each fix in the current code (never trust commit messages alone) and check for regressions or shifted bugs. Carry open findings forward (reply on open inline threads; keep earlier IDs on open main-comment findings), name fixed earlier findings in the verdict, and do not reopen minor preferences the author already answered reasonably.
+## 2. Read the code for design first
 
-## 2. Understand the PR
+Before running `preflight.py` or `route.py check`, read the PR goal, diff stat, closest current `main` siblings (`git log "$BASE" -- <dir>`), and changed files directly before script output narrows what you look at:
 
-Read the PR description, linked issue, commits, and diff, and note:
+- **Code** (product `.py` files; skip long unit-test files on this pass): check the change against `AGENTS.md` and [code/patterns.md](../code/patterns.md). Look at overall structure first: single-scope PR, clear ownership and lifecycle, small cohesive classes and minimal public APIs, extending shared mechanisms instead of adding `if/elif` special cases, explicit types instead of string heuristics, brief phase comments on core hot paths, and no defensive boilerplate for callers that violate the contract.
+- **Install & tooling** (`requirements/`, `docker/`, `toolkits/`, `ray_utils/`, `.github/`, `tests/e2e_tests/`): check against [install/SKILL.md § Conventions](../install/SKILL.md#conventions)—shared helpers, one requirements file per component, minimal CI/Docker glue, and `rlinf-cli` usage (`rlinf install` and `rlinf train/eval/collect`) in CI and e2e workflows.
+- **Docs** (`docs/`, `README*.md`): read new pages, architecture/index pages, and 3–5 representative edited pages (leave bulk consistency to `route.py check` and scripts in step 4). Check clarity for a first-time user, plain EN and native ZH writing, copy-pasteable `rlinf-cli` commands, and sidebar fit against [docs/SKILL.md](../docs/SKILL.md).
 
-- the problem and core idea;
-- touched areas and what could regress (backends, envs, models, tasks);
-- closest current siblings on `main` for code/config (`git log "$BASE" -- <dir>`) and docs (match model/domain family and shared setup pages, not just the gallery);
-- every claim in the PR description ("behavior-preserving", test coverage, metrics, hardware runs) as a hypothesis to verify against the diff and tests.
+Write down your design findings before moving on.
 
-## 3. Route the change
+## 3. Run automated checks, live tests, and CI audit
 
-In the PR worktree:
+In the PR worktree, run the preflight summary, area checks, and PR linter together (on Round 2+ re-reviews, pass `--base "$BASE" --since <last_reviewed_sha>` to `preflight.py` so merged upstream commits stay excluded):
 
 ```bash
+python3 "$SKILLS/review-pr/preflight.py" --base "$BASE"
 python3 "$SKILLS/route.py" list --base "$BASE"
-```
-
-Check every listed area in step 6; review unrouted files yourself in step 5.
-
-## 4. Run the reproduction
-
-When a PR adds/changes a user-facing workflow or claims metrics, run a reproduction whenever this host has the hardware and assets:
-
-1. **Check prerequisites** from the PR's docs against the host (`nvidia-smi -L` or accelerator tool, install envs, weights/datasets, or `python3 "$SKILLS/install/driver.py" check-paths <config>`). Follow host mirrors and shared-venv rules; verify accelerators are free (`nvidia-smi`, `ray status`) and never stop others' jobs.
-2. **Launch a fresh agent (never a fork)** in the background while you review, working in its own worktree at `$PR_HEAD`. Give it only the PR URL, head SHA, doc pages to follow, allowed hardware, and host install rules. It must follow only user docs, never open `rlinf/` or `tests/`, fix nothing, and report the minimal setup, first failure, every intervention, and functional vs. metric results separately (for long metric claims, run the shortest documented config such as e2e and state what it does and does not prove).
-3. **If blocked**, state what hardware, assets, or accounts are missing (or report the user's run if provided).
-
-Never reproduce the PR yourself after reading the implementation. An undocumented step or failure is a `docs` finding; a passing run still requires step 6 checks on command simplicity and workflow standardness. Unit tests and area scripts are not reproductions—put them in Check summary.
-
-## 5. Review the code
-
-Work through [reference.md](reference.md) against [code/patterns.md](../code/patterns.md). File each finding under one category, ordered within each severity as:
-
-| Category | Covers |
-|---|---|
-| `correctness` | bugs, edge cases, distributed/lifecycle errors, refactor regressions |
-| `design` | extension points, containment, abstractions, test-driven guards, config, scope creep |
-| `reuse` | duplicated logic and the existing helper to reuse |
-| `tests` | test coverage/layout, mocks, install, Docker, CI |
-| `docs` | docs-to-code accuracy, EN/ZH parity, README highlights, assets, workflow/command usability |
-| `docs-style` | readability, conciseness, build/markup, prose/structure rules for page type and language |
-| `style` | code conventions, headers, commits, PR title/description |
-
-- **Large PRs** (> ~15 files or ~1,000 changed lines): partition by concern (core logic, tests/CI, install/config, docs) and review each group explicitly—using parallel focused agents when helpful—so late files (tests, YAMLs, Chinese docs) are not skimmed.
-- **Side-by-side & caller sweep**: compare every changed function against `main` (label `main`-derived findings as main-branch cross-checks). Whenever a signature, return shape, base-class contract, shared helper, or config key changes, `git grep` all callers, subclasses, YAMLs, tests, and docs at `$PR_HEAD` to catch broken untouched consumers.
-
-## 6. Check each area
-
-In the PR worktree, run the automated checks and follow each routed area's `SKILL.md § Check` judgment list:
-
-```bash
 python3 "$SKILLS/route.py" check --base "$BASE"
 python3 "$SKILLS/create-pr/lint_pr.py" lint --pr "$N"
 ```
 
-- **Docs readability pass (fresh agent)**: `check.py` enforces mechanical structure, commands, paths, YAML keys, jargon, and markup, but not workflow ergonomics or prose clarity. Delegate the full EN/ZH reading to a **fresh agent (never a fork)** that sees only the changed doc pages, closest `main` sibling pages (and linked shared setup pages), and [docs/SKILL.md](../docs/SKILL.md) + `docs/rules/`—with no `rlinf/` source context. Prioritize user-friendliness and conciseness: flag (1) unreadable/stiff prose, testing jargon, or machine-translated/literal Chinese, (2) long-winded detail explanations or redundant sections, (3) internal code citations, (4) complex/non-standard commands, multi-step shell glue, or manual YAML edits where a 1-line CLI override works, (5) missing prerequisites (hardware/GPU count, expected output/metrics, next steps), and (6) repeated negative-and-positive framing ("not A, not B, but C" / "不是……而是……"). Prefer fixing YAML defaults, scripts, or Reference links over adding prose workarounds.
-- **Script-to-category mapping**:
-  - `tests`: `code/ci-filter`, `code/test-layout`, `install/*`
-  - `docs`: `docs/symbol`, `docs/path-exists`, `docs/algo-keys`, `docs/eval-command`, `docs/multinode-trap`, `docs/rtd-link`, `docs/parity`, `docs/tab-parity`, `docs/no-todo`, `docs/local-asset`, docs-to-code, sibling alignment, setup reuse, command usability
-  - `docs-style`: `docs/build`, `docs/markup`, `docs/code-name`, `docs/math`, `docs/latex-sanity`, `docs/structure`, `docs/heading`, `docs/en-style`, `docs/zh-style`, `docs/zh-hard-wrap`, `docs/jargon`, `docs/long-paragraph`, `docs/raw-html-grid`, `docs/index-style`, `docs/command-*`, `docs/nested-tabset`, `docs/tab-title`, `docs/mirror-comment`, `docs/dir-tree`, `docs/boilerplate-yaml`, `docs/long-yaml`, `docs/yaml-edit-friction`, `docs/extending-*`, `docs/guide-quality`, `docs/concept-purity`, readability/conciseness
-  - `style`: `code/pre-commit`, `code/init`, `code/license`, PR lint
-- Report any area script that could not run (and what it needs) in Check summary.
+Review unrouted files directly, follow each routed area's `SKILL.md § Check` items, and report any script that could not run in `Check summary`.
 
-## 7. Verify every finding
+**Always run live checks and inspect CI logs:**
+1. **CI failures**: run `gh pr checks "$N" --repo RLinf/RLinf` at the start and again before finalizing. For any failed check, fetch its log (`gh api --allow-escape-sequences repos/RLinf/RLinf/actions/jobs/<job_id>/logs`) and determine whether it is a PR bug or a runner flake.
+2. **Tests and reproduction**: check free hardware (`nvidia-smi`, `ray status`) and available venvs/assets. Run relevant unit tests using CI layout (e.g. with `<repo>/.venv` present and from outside the repo root for CLI/path changes). When user-facing workflows, CLI, models, envs, or metrics change and the host has free GPUs/assets, run the shortest end-to-end command from the PR's docs through `rlinf-cli` and record setup, first failure, interventions, and results.
 
-Try to falsify each candidate before reporting it. Run cheap CPU checks in the PR worktree whenever possible (`hydra.compose`, `validate_cfg`, shape/dtype/mask checks, imports, focused tests) instead of relying on static traces. For third-party libraries (`torch`, `transformers`, `omegaconf`, `ray`, `sglang`, `vllm`), inspect the installed version or source instead of guessing from memory.
+**Subagents and multi-round re-reviews:**
+- Default to **0 subagents** and complete steps 2–6 in one context window. Spawn a fresh read-only subagent (**at most 1–2 total, never a fork, capped at ~12 turns with batched reads**) only for an independent correctness pass on large Round-1 PRs (`blind_pass_required=True` and >500 changed product lines; pass only `preflight.py`, `$BASE...$PR_HEAD`, and [reference.md](reference.md)) or a docs-only fresh-user run on a lighter model.
+- On **Round 2+ re-reviews**, start with the delta since `<last_reviewed_sha>` and open threads. If a new bug appears inside a previous round's fix, or the same module keeps accumulating edge-case bugs across rounds, step back and read the whole module again to check whether the design should be changed or simplified instead of adding another patch.
 
-- **confirmed**: proven by a run or a complete line-cited trace on `$PR_HEAD`.
-- **unresolved**: plausible, but needs hardware, assets, or author intent; state what settles it.
-- **dismissed**: cannot happen or matches `main`; drop silently (never list in the output).
+## 4. Check five areas beyond the diff
 
-Merge findings with the same root cause into one finding listing affected locations. Assign severity strictly per [README.md § Findings](../README.md#findings): `critical` requires a concrete failure path (wrong result, crash, deadlock, data loss, broken backend, failed docs build, or uncompletable workflow); downgrade or drop speculative edge cases and low-value nits. If nothing survives, write `No findings.` and one line on what was checked.
+Do not review only changed lines. Check these five areas across code, tests, workflows, install, and docs using the checklist in [reference.md](reference.md):
 
-## 8. Report
+1. **Callers and consumers across the repo**: list every interface the PR adds, renames, or replaces (API, CLI command, env var, config key, workflow trigger, doc title/prerequisite). `git grep` the whole repo (`rlinf/`, `tests/`, `.github/`, `.agents/`, `docs/`) at `$PR_HEAD` for both old and new names to catch broken callers, stale checkers/linters, unused symbols or compat shims, leftover YAML/doc references, and any `rlinf-cli` bypass hits reported by `preflight.py` or `route.py check`.
+2. **Parallel paths and default behavior**: compare sibling scripts, workflows, backends, EN/ZH docs, and `main` siblings (`git show "$BASE:<path>"`, marking `main`-derived findings clearly). Trace the unchanged default mode end to end against `main` to confirm new opt-in features do not alter default startup order, retry/timeout behavior, failover latency, or background work.
+3. **Real-world environments and failure paths**: check implicit assumptions about the host or container (system Python, CPU-only/`NO_ACCEL`, non-NVIDIA accelerators like Ascend/MUSA/ROCm, different CWD, fresh machine, Ray without dashboard), external payloads (release tags, HTTP/PyPI responses), teardown order, blocking waits, concurrency, and boundary inputs. Focus on realistic failures and real callers, not contrived misuse of private internals.
+4. **Repo-wide claims**: when a PR makes a universal claim ("all recipes updated", "all scripts migrated", "behavior unchanged"), run a short script over every matching file or symbol instead of sampling a few.
+5. **Automated check coverage**: when a PR changes command, workflow, or doc syntax parsed by a repo checker, verify the checker still matches the changed files or jobs instead of trusting an empty exit-0 pass.
 
-Keep the output tight and free of repetition: print the main comment, then each inline comment once, then a two-bullet check summary (not posted).
+## 5. Verify findings, find root causes, and choose fixes
 
-- **Verdict**: bold recommendation (`Ready for senior review`, `Changes requested`, or `Blocked`) + severity counts + head/base SHA, then one short sentence on what blocks merge or needs a maintainer decision.
-- **Reproduction**: two short bullets (under ~300 chars each). `Result:` starts with `**Passed**`, `**Failed**`, `**Partial**`, or `**Not run**` + one-sentence functional/metric conclusion (use a tiny table only for multiple metrics). `Setup:` names only hardware count/type and config/command (omit host, OS, driver, venv/Python paths, and SHA).
-- **No duplicate findings**: the table indexes every finding (`F1`, `F2`, ...), sorted by severity then category. Write a `#### F<n>` section in the main comment **only for `Posted = here` findings**. `inline` findings live once in `### Inline comments` (each carrying problem, `Suggested fix:`, and one-line `Evidence:`).
-- **No trailing noise**: no `Dismissed:` list, no restated Goal/Idea/Changes/Risk bullets, and no tables of passing doc pages.
+Treat every candidate finding as unproven until verified. Run quick local probes in the PR worktree (`hydra.compose`, `validate_cfg`, imports, focused tests, `git grep`) and read installed third-party code when needed. Drop any candidate below **80% confidence**, lacking concrete evidence, or relying on a contrived case real callers cannot hit.
 
-````markdown
-**<Recommendation>** · <n critical, n major, n minor, or no findings> · head `<sha7>` · base `main@<sha7>`
+- **Group by root cause before writing fixes**: look at all confirmed findings in a module together. If several bugs come from the same unclear ownership, duplicated state, or leaky boundary, merge them into one `design` finding instead of posting separate local patches.
+- **Fix the design before suggesting a patch**: before writing `Suggested fix:`, ask whether the bug disappears by changing or simplifying the design—choosing a cleaner abstraction or data flow, reordering operations, moving ownership and invariants to the component that owns the resource, or rejecting invalid input once at the API boundary. Suggest a localized guard only for a genuinely local mistake (such as a missing condition or wrong type). Never suggest adding extra flags, locks, fallback branches, retry loops, or defensive checks that paper over a design problem.
+- **Status**: `confirmed` (proven by a run or complete line-cited trace on `$PR_HEAD`), `unresolved` (needs hardware, assets, or author intent—state what settles it), or `dismissed` (drop silently).
+- **Severity**: follow [README.md § Findings](../README.md#findings); `critical` requires a concrete failure path (wrong result, crash, deadlock, data loss, broken backend, failed docs build, or uncompletable workflow).
+- **Categories** (ordered within each severity): `correctness` (bugs, boundaries, lifecycle/concurrency, regressions), `design` (architecture, ownership, containment, install layout, scope/dead code, config), `reuse` (duplicated logic + `main:<path>:<line>` helper), `tests` (coverage, mocks, CI/install/Docker checks), `docs` (accuracy, parity, usability, prerequisites, assets), `docs-style` (prose, markup, structure, readability), `style` (lint, headers, commits, PR metadata). Map area-script hits accordingly (`install/{containment,req-layout,dispatch}` → `design`; `install/{helper-reuse,clone}` → `reuse`; other `install/*` & `code/{ci-filter,test-layout}` → `tests`; `code/{pre-commit,init,license}` & `lint_pr` → `style`; `docs/*` accuracy/parity → `docs`, prose/structure/markup → `docs-style`).
 
-<One short sentence: what blocks merge, or why it is ready.>
+## 6. Report and post
 
-### Reproduction
+Run `python3 "$SKILLS/review-pr/lint_review.py" template` for the main-comment skeleton (verdict, 2-bullet reproduction under ~300 chars each, Findings table, and `#### F<n>` sections **only** for `Posted = here` findings). Print `inline` findings once under `### Inline comments` (each with `path:line`, `**F<n> · <severity> · <category>: <title>**`, 1–3 sentence problem, `Suggested fix:`, and one-line `Evidence:`), followed by a two-bullet `## Check summary (not posted)` (`Checks:` and `Context:`). Omit dismissed lists, restated PR summaries, and passing-file tables. If nothing survives, write `No findings.` and one line on what was checked.
 
-- Result: **<Passed | Failed | Partial | Not run>** — <one short sentence: functional status and key metric vs. baseline, or first blocker / what is missing>
-- Setup: <hardware count/type and config or command run; or what a run needs if not run>
-
-### Findings
-
-| ID | Severity | Category | Location | Summary | Status | Posted |
-|---|---|---|---|---|---|---|
-| F1 | critical | correctness | `rlinf/x.py:42` | <one line> | confirmed | inline |
-| F2 | major | docs | `docs/source-zh/...` | <one line> | confirmed | here |
-
-#### F2 · major · docs: <plain title>
-
-`docs/source-zh/...`, compared with `main:...` (main-branch cross-check)
-
-<Problem and impact in 1–3 plain sentences.>
-
-Suggested fix: <one sentence, plus code block if code changes.>
-
-Code walkthrough:
-
-<Quoted snippets under `path:line` lines, then input-to-failure steps. Omit when not about code.>
-
-Evidence: <one line: command and result, or trace; for unresolved, what settles it.>
-````
-
-````markdown
-### Inline comments (posted on diff lines)
-
-`rlinf/x.py:42`
-
-**F1 · critical · correctness: <plain title>**
-
-<Problem (1–3 sentences), `Suggested fix:` + verified `suggestion`/code block, and one-line `Evidence:`.>
-````
-
-````markdown
-## Check summary (not posted)
-
-- Checks: `route.py check` (<result>) · `lint_pr` (<result>) · tests (<command, hardware, result; or skipped + why>)
-- Context: compared with <closest sibling on main>; <any area check that could not run and why>
-````
-
-## 9. Post only when asked
-
-Stop after step 8; never post by default. When the user asks to post, update, or reply on GitHub, read [posting.md](posting.md) and run `lint_review.py lint` before posting. Approve only when explicitly asked.
+Stop here unless the user asks to post, update, or reply on GitHub; when asked, follow [posting.md](posting.md) and run `lint_review.py lint` before posting. Approve only when explicitly asked. When editing this skill, validate and score against [golden_bugs.json](golden_bugs.json) with `eval_review.py`.

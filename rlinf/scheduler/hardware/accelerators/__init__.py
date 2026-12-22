@@ -17,11 +17,13 @@ from .accelerator import (
     AcceleratorManager,
     AcceleratorType,
     AcceleratorUtil,
+    DeviceIpcRuntime,
     ProfileConfig,
 )
 from .amd_gpu import AMDGPUManager, RocprofSysConfig  # Must be imported to register
 from .ascend_npu import AscendNPUManager
 from .biren_supa import BirenSUPAManager
+from .iluvatar_gpu import IluvatarGPUManager
 from .intel_gpu import IntelGPUManager
 from .kunlun_xpu import KunlunXPUManager
 from .metax_gpu import METAXGPUManager
@@ -33,11 +35,13 @@ __all__ = [
     "AcceleratorUtil",
     "Accelerator",
     "AcceleratorType",
+    "DeviceIpcRuntime",
     "ProfileConfig",
     "AMDGPUManager",
     "RocprofSysConfig",
     "AscendNPUManager",
     "BirenSUPAManager",
+    "IluvatarGPUManager",
     "IntelGPUManager",
     "NvidiaGPUManager",
     "NsightConfig",

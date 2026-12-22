@@ -71,6 +71,8 @@ RLinf 在具身操作、数学推理、VQA 与智能体任务中均支持 GRPO�
 - **具身（VLA）**：:doc:`LIBERO <../../examples/embodied/libero>` 与 :doc:`π₀ / π₀.₅ <../../examples/embodied/pi0>`\ （``examples/embodiment/config/libero_10_grpo_openpi.yaml``、``examples/embodiment/config/libero_10_grpo_openvlaoft.yaml``，算法预设位于 ``examples/embodiment/config/algorithm/grpo.yaml``）。
 - **数学推理**：:doc:`数学推理 <../../examples/agentic/math_reasoning/reasoning>`\ （``examples/reasoning/config/math/qwen2.5-1.5b-grpo-megatron.yaml``、``examples/reasoning/config/math/qwen2.5-1.5b-grpo-fsdp.yaml``）。
 
+同步 FSDP OpenPI GRPO 也支持按 KL 收紧 clip 范围（``algorithm.kl_clip_target``），配置方式见 :ref:`按 KL 收紧概率比的 clip 范围 <kl-adaptive-clip-bounds>`。
+
 下面给出 LLM 数学推理任务的核心配置片段：  
 
 .. code-block:: yaml
@@ -79,7 +81,7 @@ RLinf 在具身操作、数学推理、VQA 与智能体任务中均支持 GRPO�
     # 核心 GRPO 设置（建议不要修改）
     adv_type: grpo
     loss_type: actor
-    loss_agg_func: "token-mean"
+    loss_agg_func: "token-mean" # 全局有效 token 等权；按序列等权的标准 GRPO 设为 "seq-mean-token-mean"
 
     # 算法参数（通常需要调优）
     group_size: 16              # 每个提示采样的回答数量
@@ -93,8 +95,7 @@ RLinf 在具身操作、数学推理、VQA 与智能体任务中均支持 GRPO�
 
     normalize_advantages: True
     early_stop_imp_ratio: 5.0   # 丢弃重要性比率极端的 minibatch，提升稳定性
-    use_valid_token_scale: False # 标准 GRPO 实现。
-                                 # 若为 True，则优势会除以有效 token 数（DAPO 技巧）。
+    use_valid_token_scale: False # 仅流式 pipeline 或多智能体 pack_traj 需均匀 token 权重时开启
 
 
 4. 注意事项

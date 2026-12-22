@@ -22,8 +22,14 @@ workers exchange work.
      - Asynchronous channels for inter-worker data exchange.
    * - :doc:`Trajectory Collector <../trajectory_collector>`
      - Chunk ownership, accumulation, and Actor output for embodied algorithms.
-   * - :doc:`Collective Communication <../collective>`
-     - Collective operations and asynchronous work handles.
+   * - :doc:`Session Server Architecture <../session_server_architecture>`
+     - Unified rollout data plane for multi-turn agentic and embodied workflows.
+   * - :doc:`Connection and P2P Communication <../collective>`
+     - Symmetric connections, dual-plane P2P/broadcast transfers, and async work handles.
+   * - :doc:`HTTP Transport <../http_transport>`
+     - Standard HTTP endpoints that automatically switch to shared memory, TCP, IPC, or CCL for RLinf clients.
+   * - :doc:`Environment Server and Sandboxes <../env_server>`
+     - Unified client-server runtime, multi-slot GPU sharing, and pure-Python sandboxes.
 
 .. toctree::
    :hidden:
@@ -34,4 +40,7 @@ workers exchange work.
    Cluster <../cluster>
    Channel <../channel>
    Trajectory Collector <../trajectory_collector>
-   Collective Communication <../collective>
+   Session Server Architecture <../session_server_architecture>
+   Connection and P2P Communication <../collective>
+   HTTP Transport <../http_transport>
+   Environment Server and Sandboxes <../env_server>

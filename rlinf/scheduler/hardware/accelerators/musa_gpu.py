@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Optional
 from .accelerator import AcceleratorManager, AcceleratorType, ProfileConfig
 
 if TYPE_CHECKING:
-    from ...collective import CollectiveGroupOptions
+    from ...connection import ConnectionOptions
 
 
 @AcceleratorManager.register_profiling_config(AcceleratorType.MUSA_GPU)
@@ -128,6 +128,21 @@ class MUSAGPUManager(AcceleratorManager):
         return "mccl"
 
     @staticmethod
+    def supports_tensor_ipc() -> bool:
+        """Return whether MUSA cross-process tensor IPC handles are supported."""
+        return True
+
+    @staticmethod
+    def supports_cached_pinned_host_memory() -> bool:
+        """Return whether MUSA page-locked host memory supports cached CPU reads.
+
+        MUSA page-locked host allocations are write-combining, making CPU reads
+        from D2H staging buffers orders of magnitude slower than pageable memory
+        while CPU writes into RX/H2D staging buffers remain fast.
+        """
+        return False
+
+    @staticmethod
     def get_ccl_socket_ifname_env_var() -> str:
         """Get the network socket interface name environment variable.
 
@@ -149,7 +164,7 @@ class MUSAGPUManager(AcceleratorManager):
         return "musa"
 
     @staticmethod
-    def get_accel_pg_options(options: Optional["CollectiveGroupOptions"]):
+    def get_accel_pg_options(options: Optional["ConnectionOptions"]):
         """Get the accelerator CCL process group options."""
         from torch.distributed import ProcessGroupMCCL
 

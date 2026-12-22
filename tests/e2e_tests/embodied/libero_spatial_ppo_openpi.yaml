@@ -31,6 +31,7 @@ cluster:
     output_file: null # defaults to <log_path>/<experiment_name>/trace/trace_events.jsonl
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: "../results/libero_spatial_ppo_openpi"
@@ -63,7 +64,7 @@ algorithm:
   entropy_bonus: 0
   clip_ratio_high: 0.2
   clip_ratio_low: 0.2
-  clip_ratio_c: 3.0
+  clip_ratio_c: null
   value_clip: 0.2
   huber_delta: 10.0
 
@@ -73,6 +74,8 @@ algorithm:
   filter_rewards: False
   rewards_lower_bound: 0.1
   rewards_upper_bound: 0.9
+  recompute_logprobs: True
+  max_recompute_logprob_gap: 1.0e-5
 env:
   group_name: "EnvGroup"
 
@@ -124,6 +127,7 @@ actor:
     openpi:
       task: rl
       detach_critic_input: True
+      batch_invariant_ops: True
 
   optim:
     lr: 5.0e-6

@@ -17,7 +17,7 @@
    * - 扩展点
      - 继承 ``MultiAgentLoopWorker`` 并覆写 ``run_session_trajectory(self, binding, input_ids, answer)``
    * - 接口地址
-     - ``/sessions/<session id>/v1/chat/completions``\ （通过 ``self.session_server_client.session_base_url(...)`` 获取）
+     - ``/sessions/<session id>/v1/chat/completions``\ （通过 ``self.session_proxy.session_base_url(...)`` 获取）
    * - 必需配置
      - ``session_server.enable: true``、``agentloop.agentic_tokenizer`` 与配套的 ``rollout.sglang.tool_call_parser``
    * - 前置条件
@@ -33,13 +33,15 @@
    session_server:
      enable: true
    agentloop:
-     agentic_tokenizer: qwen     # GLM-4.7 填 glm47；不解析工具调用填 default
+     agentic_tokenizer: qwen     # Qwen3.5 填 qwen35；GLM-4.7 填 glm47；不解析工具调用填 default
    rollout:
      sglang:
-       tool_call_parser: qwen25  # GLM-4.7 填 glm47；default 时省略
+       tool_call_parser: qwen25  # Qwen3.5 填 qwen3_coder；GLM-4.7 填 glm47；default 时省略
 
 - 响应采用 OpenAI ``chat.completion`` 格式：带推理标记的模型（如 Qwen3、GLM-4.7）会将推理内容拆入 ``reasoning_content``，工具调用解析到 ``tool_calls``。
 - 其他模型填 ``agentic_tokenizer: default``\ （仅渲染消息，不解析工具调用）；未设置 ``agentloop.agentic_tokenizer`` 时 chat 请求返回 HTTP 500。
+- 多模态 Chat Agent 可以在用户消息的 ``image_url`` 中传入 Base64 ``data:`` 链接。Session Server 会自动探测对话模板中的图片占位 token（例如 Qwen-VL 的 ``<|vision_start|><|image_pad|><|vision_end|>``）；读侧多模态拼装目前支持 Qwen-VL 的 ``image_grid_thw`` 处理器。默认 ``session_server.merge_continuous_turns: "auto"`` 会把连续追加的轮次合并为一条训练序列；改写或删减历史消息则开启新序列。
+- 为更多 ``image_grid_thw`` 处理器变体或自定义多模态适配开启发送前视觉长度校验时，用 ``rlinf.utils.multimodal.register_image_token_estimator``\ （或 ``RLINF_EXT_MODULE``）注册 ``(preprocessor_cfg: dict) -> Callable[[bytes], int]`` 构造函数。
 
 2. 用 AsyncOpenAI 驱动轨迹
 --------------------------
@@ -55,7 +57,7 @@
 
    class MyChatAgentLoopWorker(MultiAgentLoopWorker):
        async def run_session_trajectory(self, binding, input_ids, answer):
-           base_url = self.session_server_client.session_base_url(
+           base_url = self.session_proxy.session_base_url(
                binding.group_id, binding.session_id
            )
            prompt = self.tokenizer.decode(input_ids, skip_special_tokens=True)
@@ -118,7 +120,7 @@
 3. 启动与验证
 -------------
 
-参照 ``examples/agent/searchr1/train.py`` 在入口脚本中启动上述自定义 Agent Loop 类；即便由自定义 Worker 自行打分，配置里也须保留 ``reward.reward_type: searchr1`` 以通过启动校验。
+参照 ``examples/agent/searchr1/train.py`` 在入口脚本中启动上述自定义 Agent Loop 类。
 
 启动后在 ``rollout/session_server/`` 下核对关键指标（完整列表见 :ref:`监控指标 <session-server-metrics>`）：
 
@@ -156,3 +158,7 @@
         - 任何取值（暂不支持）
       * - ``chat_template_kwargs``
         - 与配置值不一致
+      * - ``image_url``
+        - 使用 ``http`` / ``https`` 链接（仅支持 Base64 ``data:`` 链接）
+      * - ``messages``
+        - 视觉语言模型检查点的消息文本中直接包含视觉特殊 token

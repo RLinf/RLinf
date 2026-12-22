@@ -38,7 +38,7 @@ Agent 训练
 
 .. tip::
 
-   **接入自己的 Agent？** 参见 :doc:`新增 Agent </rst_source/extending/agents/index>`，按需选择在 RLinf 内编写白盒 Agent 或通过 OpenAI API 接入外部黑盒 Agent。
+   **了解统一架构或接入新 Agent：** 多轮 Agent 训练与数据面流程见 :doc:`Session Server 架构 </rst_source/concepts/session_server_architecture>`；编写白盒或 OpenAI API 黑盒 Agent 见 :doc:`新增 Agent </rst_source/extending/agents/index>`。
 
 .. toctree::
    :hidden:

@@ -22,6 +22,7 @@ from typing import Any
 class ForwardType(Enum):
     DEFAULT = "default"
     SFT = "sft"
+    CFG = "cfg"
     SAC = "sac"
     SAC_Q = "sac_q"
     CROSSQ = "crossq"
@@ -30,6 +31,7 @@ class ForwardType(Enum):
     IQL_CRITIC = "iql_critic"
     IQL_VALUE = "iql_value"
     NFT = "nft"
+    ART = "art"
     SUPERMIMIC_WORLD_MODEL = "supermimic_world_model"
     SUPERMIMIC_ACTOR = "supermimic_actor"
     SUPERMIMIC_CRITIC = "supermimic_critic"
@@ -55,7 +57,15 @@ class BasePolicy(ABC):
         - iql_forward
         - predict_value_batch
         - prepare_dagger_sft_batch
+        - prepare_for_inference
         - prepare_nft_reference_model
+
+    Per-env I/O for heterogeneous runs:
+        Models that configure per-env I/O under ``model.envs.<name>`` register a
+        ``validate_env_cfg`` hook in :func:`rlinf.models.register_model` and
+        accept ``env_name: str | None = None`` in ``predict_action_batch`` and
+        their forward methods. Rollout and actor workers isolate batches per
+        configured env and pass ``env_name`` automatically.
     """
 
     def forward(self, forward_type=ForwardType.DEFAULT, **kwargs):
@@ -110,6 +120,10 @@ class BasePolicy(ABC):
         raise NotImplementedError(
             f"{self.__class__.__name__} does not support DAgger SFT training."
         )
+
+    def prepare_for_inference(self, device: Any) -> None:
+        """Prepare the policy instance on ``device`` before rollout inference."""
+        del device
 
     def prepare_nft_reference_model(self) -> None:
         """Release state unused by NFT forward on a cached reference model."""

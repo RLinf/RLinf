@@ -70,6 +70,8 @@ RLinf supports GRPO across embodied manipulation, math reasoning, VQA, and agent
 - **Embodied (VLA)**: :doc:`LIBERO <../../examples/embodied/libero>` and :doc:`π₀ / π₀.₅ <../../examples/embodied/pi0>` (``examples/embodiment/config/libero_10_grpo_openpi.yaml``, ``examples/embodiment/config/libero_10_grpo_openvlaoft.yaml``, preset ``examples/embodiment/config/algorithm/grpo.yaml``).
 - **Math reasoning**: :doc:`Math Reasoning <../../examples/agentic/math_reasoning/reasoning>` (``examples/reasoning/config/math/qwen2.5-1.5b-grpo-megatron.yaml``, ``examples/reasoning/config/math/qwen2.5-1.5b-grpo-fsdp.yaml``).
 
+For KL-adaptive clip bounds in synchronous FSDP OpenPI GRPO (``algorithm.kl_clip_target``), see :ref:`KL-Adaptive Clip Bounds <kl-adaptive-clip-bounds>`.
+
 An example configuration for LLM math reasoning is shown below:
 
 .. code-block:: yaml
@@ -78,7 +80,7 @@ An example configuration for LLM math reasoning is shown below:
     # Core GRPO settings (recommended not to change)
     adv_type: grpo
     loss_type: actor
-    loss_agg_func: "token-mean"
+    loss_agg_func: "token-mean" # Global token mean; use "seq-mean-token-mean" for per-sequence GRPO
 
     # Algorithm parameters (typically require tuning)
     group_size: 16              # Number of responses sampled per prompt
@@ -92,8 +94,7 @@ An example configuration for LLM math reasoning is shown below:
 
     normalize_advantages: True
     early_stop_imp_ratio: 5.0   # Drop minibatches with extreme importance ratios for stability
-    use_valid_token_scale: False # Standard GRPO implementation.
-                                 # If True, advantages are divided by valid token count (DAPO trick).
+    use_valid_token_scale: False # Only needed for streaming pipeline mode or multi-agent pack_traj
 
 
 4. Notes

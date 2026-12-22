@@ -1,5 +1,5 @@
-π₀ / π₀.₅ 强化学习
-====================
+OpenPI 强化学习
+===============
 
 .. |huggingface| image:: /_static/svg/hf-logo.svg
    :width: 16px
@@ -10,16 +10,11 @@
    :align: center
    :width: 35%
 
-   π₀ / π₀.₅ 基于流匹配的 VLA 模型。
+   OpenPI π₀ / π₀.₅ 基于流匹配的 VLA 模型。
 
 使用 RLinf 在多种仿真器上对 **π₀** 与 **π₀.₅** 这两类基于流匹配的 VLA 模型做强化学习微调（PPO / GRPO）。方法细节见论文 `πRL: Online RL Fine-Tuning for Flow-Based Vision-Language-Action Models <https://arxiv.org/abs/2510.25889>`__。
 
-需要在 SFT 和评测中使用相机历史时，参阅 :doc:`视觉短期记忆 <pi0/short_memory>`。
-
-.. toctree::
-   :hidden:
-
-   视觉短期记忆 <pi0/short_memory>
+需要微调预训练基座权重得到 SFT checkpoint 时，参阅 :doc:`OpenPI 监督微调 <sft_openpi>`。
 
 概览
 ----------------------------------------
@@ -49,7 +44,7 @@
 
       NVIDIA CUDA · :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <pi0-hardware>`\ （π₀ / π₀.₅，LIBERO · ManiSkill）
 
-| **你将完成：** 安装 → 下载 SFT checkpoint → 选择配置 → 启动 ``run_embodiment.sh`` → 观察 ``env/success_once``。
+| **你将完成：** 安装 → 下载 SFT checkpoint → 选择配置 → 启动 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 一个 π₀ / π₀.₅ SFT checkpoint（见下文）。
 
 任务
@@ -121,7 +116,8 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -192,7 +188,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_spatial_ppo_openpi
+         rlinf train libero_spatial_ppo_openpi
 
       显存较小时改传 ``libero_spatial_ppo_openpi_quickstart``。独立评测见 :doc:`评测 <../../evaluations/index>`。
 
@@ -204,7 +200,8 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -269,7 +266,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_10_ppo_openpi_pi05
+         rlinf train libero_10_ppo_openpi_pi05
 
       独立评测见 :doc:`评测 <../../evaluations/index>`\ （π₀.₅ 还支持通过 :doc:`RTC <../../guides/rtc>` 重叠推理与动作执行以隐藏延迟）。
 
@@ -286,7 +283,8 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform amd --rocm 6.4 embodied --model openpi --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform amd --rocm 6.4 embodied --model openpi --env libero && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -306,7 +304,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_10_ppo_openpi_pi05
+         rlinf train libero_10_ppo_openpi_pi05
 
       **在 AMD ROCm 上运行 ManiSkill**
 
@@ -314,7 +312,8 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform amd --rocm 6.4 embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform amd --rocm 6.4 embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       配置 CPU simulation：
 
@@ -324,7 +323,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openpi_pi05
+         rlinf train maniskill_ppo_openpi_pi05
 
    .. tab-item:: 华为昇腾 CANN
       :sync: ascend
@@ -339,7 +338,8 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform ascend embodied --model openpi --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform ascend embodied --model openpi --env libero && source .venv/bin/activate
 
       .. include:: _ascend_torch.rst
 
@@ -361,7 +361,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_10_ppo_openpi_pi05
+         rlinf train libero_10_ppo_openpi_pi05
 
       **在华为昇腾 CANN 上运行 ManiSkill**
 
@@ -369,7 +369,8 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform ascend embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform ascend embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       配置 CPU simulation：
 
@@ -379,7 +380,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openpi_pi05
+         rlinf train maniskill_ppo_openpi_pi05
 
    .. tab-item:: 摩尔线程 MUSA
       :sync: musa
@@ -394,7 +395,8 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform musa embodied --model openpi --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform musa embodied --model openpi --env libero && source .venv/bin/activate
 
       若 Transformers 模型路径指定 ``attn_implementation: flash_attention_2``，但 Transformers 无法检测厂商包，请改用 ``sdpa``。
 
@@ -416,7 +418,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_10_ppo_openpi_pi05
+         rlinf train libero_10_ppo_openpi_pi05
 
       **在摩尔线程 MUSA 上运行 ManiSkill**
 
@@ -436,7 +438,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openpi_pi05
+         rlinf train maniskill_ppo_openpi_pi05
 
 .. dropdown:: 进阶配置（可选）
 
@@ -454,9 +456,10 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
             openpi:
               torch_compile: False
 
-   **LoRA 与 FSDP 分片**
+   **梯度检查点与 FSDP 分片**
 
-   - 对 VLM 做 LoRA 微调时，设置 ``actor.model.is_lora: True`` 与 ``actor.model.lora_rank: 8``。OpenPI 暂不支持梯度检查点，保持 ``gradient_checkpointing: False``。
+   - RL 配方保持 ``gradient_checkpointing: False``；SFT、CFG 与在线 DAgger 支持开启梯度检查点并配合 ``gradient_checkpointing_use_reentrant: False``\ （见 :doc:`sft_openpi`）。
+   - RLinf 原生 PyTorch ``Pi0`` 主干暂不支持 PEFT LoRA；如需冻结 VLM，请设置 ``actor.model.openpi.train_expert_only: True``。
    - OpenPI 支持 FSDP1 的 ``no_shard``、``shard_grad_op`` 和 ``full_shard``。设置 ``actor.fsdp_config.sharding_strategy: full_shard`` 与 ``actor.fsdp_config.use_orig_params: true`` 可在 actor 各 rank 间分片训练状态，同时保留配方原有的混合精度配置。
 
    **最小测试配置与 OOM 排查**
@@ -476,6 +479,93 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
    **独立子任务评测脚本**
 
    需要输出与官方 ``openpi`` 一致的子任务成功率，或评测 MetaWorld（暂不支持 ``env.eval.auto_reset=True``）时，可使用 `toolkits/standalone_eval_scripts/openpi/README.md <https://github.com/RLinf/RLinf/blob/main/toolkits/standalone_eval_scripts/openpi/README.md>`__ 中的独立脚本。
+
+.. _openpi-batch-invariant:
+
+.. dropdown:: 用 Batch-Invariant 算子对齐 rollout 与 actor 的 log-prob（可选）
+
+   rollout 与 actor replay 的 batch size 或注意力路径不一致时，同一动作算出的 log-prob 可能存在偏差。开启 ``batch_invariant_ops`` 后，OpenPI 的图像 patch 投影、线性投影、FFN、RMSNorm 方差归约与注意力算子会在不同 batch size 下保持一致的前向计算路径，同时 SigLIP 注意力直接走显式 memory-efficient SDPA，自动绕开 ``nn.MultiheadAttention`` 推理专用 fast path。
+
+   前置条件：
+
+   - NVIDIA Ampere（SM80+）及以上 GPU。
+   - PyTorch 2.6 及以上版本与 Triton。
+
+   **开启 batch-invariant 算子**
+
+   在 OpenPI 训练 YAML 中开启 ``actor.model.openpi.batch_invariant_ops: True``\ （或通过 Hydra 命令行传入 ``actor.model.openpi.batch_invariant_ops=true``）：
+
+   .. code-block:: yaml
+
+      actor:
+        model:
+          openpi:
+            batch_invariant_ops: True
+
+   Hugging Face rollout 默认继承 actor 的设置，也可在 ``rollout.model.openpi`` 下单独覆盖（基础配置不含 ``rollout.model.openpi``，命令行覆盖时键名前需加 ``+``，如 ``+rollout.model.openpi.batch_invariant_ops=false``）。省略该项或设为 ``False`` 时使用标准 PyTorch 算子。
+
+   **覆盖范围与边界**
+
+   - **使用 batch-invariant 算子的层**：SigLIP 图像 patch 投影、编码器投影与 MLP，PaliGemma 与 action expert 的注意力投影、FFN、RMSNorm 方差归约与 adaRMS 调制层，以及动作/状态/时间 MLP、value head 与 ``flow_noise`` 噪声头均运行在固定累加顺序的 Triton 算子上（FP32 线性层采用 TF32x3 计算、FP32 累加）；SigLIP 与 Gemma 注意力使用 PyTorch 的 memory-efficient SDPA 后端，Gemma RoPE 保持 eager 执行，GELU-GLU 与 gated residual 使用独立的动态形状编译路径。
+   - **保留标准 PyTorch 算子与互斥项**：短记忆时序注意力（``short_memory: True``）、PEFT LoRA adapter（``is_lora: True``）、RLT token transformer（``use_rlt: True``）与 DSRL SAC head（``task: dsrl``）仍使用标准 PyTorch 算子。``batch_invariant_ops: True`` 不可与 ``pytorch_numerics: True`` 同时启用。
+
+   **验证数值一致与性能开销**
+
+   - 验证前确保 rollout 与 actor 的权重、注意力实现和前向精度一致（使用 FP32 master weights 搭配 BF16 FSDP 时，参见 :ref:`对齐 rollout 与 actor 的 FSDP 混合精度 <openpi-rollout-precision>`）。
+   - 在 YAML 中加入 ``algorithm.recompute_logprobs: True``\ （因 ``algorithm/ppo.yaml`` 未声明该键，命令行需写作 ``+algorithm.recompute_logprobs=True``），观察首次优化器更新前的 ``train/actor/rollout_train_joint_logprob_gap_max``。
+   - 需要自动卡控数值漂移时，可在 YAML 中设置 ``algorithm.max_recompute_logprob_gap``\ （命令行写作 ``+algorithm.max_recompute_logprob_gap=...``）。
+   - 在常用 batch size 下检查每步耗时与峰值显存：固定 tile 的主要开销集中在小 batch rollout 延迟，actor 训练耗时与峰值显存与基线接近。
+
+.. _openpi-rollout-precision:
+
+.. dropdown:: 对齐 rollout 与 actor 的 FSDP 混合精度（可选）
+
+   用 FP32 master weights 搭配 ``hybrid_engines/openpi_fsdp`` 的 BF16 混合精度训练 OpenPI，既能保证 optimizer 更新稳定，又能降低计算开销（详见 :doc:`../../extending/new_model_fsdp`）。如果不对齐，未分片的 Hugging Face rollout 模型会一直跑在全 FP32 上，forward 时容易报 BF16/FP32 dtype 不匹配，或者和 actor 出现数值漂移。开启 ``rollout.match_actor_precision: true`` 后，rollout 会在权重同步前复现 actor 各 FSDP1 wrapper 的参数、buffer 和输入 dtype（权重同步见 :doc:`../../extending/weight_syncer`）。
+
+   前置条件：
+
+   - 仅用于训练（不支持 ``runner.only_eval=True`` 或 ``runner.task_type=embodied_eval``）。
+   - rollout 与 actor 保持相同的模型存储精度（下例为 ``fp32``）。
+   - 关闭 ``actor.fsdp_config.amp_autocast.enabled``、``actor.fsdp_config.mixed_precision.cast_forward_inputs`` 与 ``actor.fsdp_config.mixed_precision.cast_root_forward_inputs``\ （``hybrid_engines/openpi_fsdp`` 默认都已设为 ``false``）。
+   - 使用 bucket 权重同步时，将 ``weight_syncer.bucket.bucket_dtype`` 设为 ``null`` 或 ``fp32``。
+
+   如果配置继承了 ``base/embodied_rl``，把 ``hybrid_engines/openpi_fsdp@actor.fsdp_config`` 紧跟在它后面。如果是直接写 ``hybrid_engines/fsdp@actor.fsdp_config`` 的独立配置（如 ``libero_10_grpo_openpi_pi05.yaml``），原地替换那一行即可，保证它排在 ``_self_`` 和所有 Hydra override 项之前：
+
+   .. code-block:: yaml
+
+      defaults:
+        # ...
+        - hybrid_engines/openpi_fsdp@actor.fsdp_config
+        - _self_  # 原配置包含时保留；openpi_fsdp 须位于 _self_ 和 override 项之前
+
+      rollout:
+        match_actor_precision: true
+        model:
+          precision: fp32
+
+      actor:
+        model:
+          precision: fp32
+          openpi:
+            embed_dtype: bf16
+        fsdp_config:
+          use_orig_params: true
+          mixed_precision:
+            param_dtype: bf16
+            reduce_dtype: fp32
+            buffer_dtype: fp32
+          wrappers:
+            state_projection:        # 仅 π₀ 使用
+              module_names: [state_proj]
+            value_head:              # 仅 PPO 使用
+              module_names: [value_head]
+          mixed_precision_rules:
+            state_projection: fp32   # 仅 π₀ 使用
+            value_head: fp32         # 仅 PPO 使用
+
+   其中 ``actor.model.openpi.embed_dtype: bf16`` 让 backbone 激活以 BF16 计算、master weights 仍保持 FP32；``hybrid_engines/openpi_fsdp`` 已自带 ``fp32`` policy 及基础 wrapper 规则（projection、norm 和 vision embedding）。
+
+   训练 π₀.₅ 时同时删掉 ``wrappers`` 和 ``mixed_precision_rules`` 里的 ``state_projection``；关闭 ``add_value_head``\ （如 GRPO）时同时删掉两处 ``value_head``。两项都删掉时，顺手去掉空的块，避免留空块报错。
 
 可视化与结果
 ----------------------------------------

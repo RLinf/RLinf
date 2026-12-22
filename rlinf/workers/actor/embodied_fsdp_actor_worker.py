@@ -14,7 +14,9 @@
 
 import math
 from collections import defaultdict
+from contextlib import nullcontext
 from functools import cached_property
+from itertools import chain
 from typing import Any, Callable, Iterator
 
 import numpy as np
@@ -25,8 +27,12 @@ from torch import nn
 import rlinf.algorithms  # noqa: F401
 from rlinf.algorithms.expert import build_expert_model_config
 from rlinf.algorithms.registry import calculate_adv_and_returns, policy_loss
-from rlinf.algorithms.utils import compute_entropy_loss, safe_normalize
-from rlinf.config import SupportedModel
+from rlinf.algorithms.utils import (
+    build_policy_loss_kwargs,
+    compute_entropy_loss,
+    safe_normalize,
+)
+from rlinf.config import SupportedModel, torch_dtype_from_precision
 from rlinf.data.schema.embodied_trajectory import RolloutGeometry
 from rlinf.data.schema.embodied_types import Trajectory, batch_format
 from rlinf.data.storage.lerobot import resolve_lerobot_repo_id
@@ -34,7 +40,7 @@ from rlinf.data.storage.replay import EnvReplayBuffer, TrajectoryReplayBuffer
 from rlinf.envs.layout import EnvSpec
 from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
 from rlinf.hybrid_engines.weight_syncer import WeightSyncer
-from rlinf.models import get_model
+from rlinf.models import build_model_kl_controller, get_model
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.scheduler import Channel, Cluster, Worker
 from rlinf.utils.distributed import (
@@ -60,9 +66,7 @@ from rlinf.utils.nested_dict_process import (
     split_dict_to_chunk,
     trim_nested_tensor_time_dim,
 )
-from rlinf.utils.placement import (
-    HybridComponentPlacement,
-)
+from rlinf.utils.placement import EmbodiedComponentPlacement
 from rlinf.utils.utils import (
     add_loss_weights,
     clear_memory,
@@ -98,13 +102,19 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
     updates, and broadcasts updated parameters to rollout workers.
     """
 
+    # Class-level default for unit tests built with ``object.__new__``.
+    _kl_controller: Any = None
+
     def __init__(self, cfg: DictConfig):
         Worker.__init__(self)
         super().__init__(cfg.actor, self._world_size, self._rank)
         self.cfg = cfg
+        self._kl_controller = None
+        self._pool_env_names: list[str | None] = []
         self._env_group_name = cfg.env.group_name
+        self.rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
         self._rollout_group_name = cfg.rollout.group_name
-        self._component_placement = HybridComponentPlacement(cfg, Cluster())
+        self._component_placement = EmbodiedComponentPlacement(cfg, Cluster())
 
         # stage_num: default to 2, use for pipeline rollout process
         self.stage_num = cfg.rollout.pipeline_stage_num
@@ -121,7 +131,12 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
         # create weight syncer
         weight_syncer_cfg = OmegaConf.select(cfg, "weight_syncer")
-        self.weight_syncer = WeightSyncer.create(weight_syncer_cfg)
+        if self.rollout_backend in ("huggingface", "phyai"):
+            self.weight_syncer = WeightSyncer.create(weight_syncer_cfg)
+        elif self.rollout_backend == "sglang" and weight_syncer_cfg is not None:
+            self.weight_syncer = WeightSyncer.create(weight_syncer_cfg)
+        else:
+            self.weight_syncer = None
 
         assert (
             self.cfg.actor.global_batch_size
@@ -136,13 +151,33 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         )
         self.update_epoch = self.cfg.algorithm.get("update_epoch", 1)
 
-        self._sync_weight_comm_options = self.weight_syncer.comm_options
+        self._sync_weight_comm_options = (
+            self.weight_syncer.comm_options if self.weight_syncer is not None else None
+        )
 
         self._is_weight_sender = self._rank == 0
         self._actor_world_size = self._world_size
         self._rollout_all_ranks = list(
             range(self._component_placement.get_world_size("rollout"))
         )
+        if self.rollout_backend == "sglang":
+            from rlinf.workers.rollout.utils import DisaggRankMapper
+
+            placement = self._component_placement
+            self._sglang_weight_targets = (
+                DisaggRankMapper.get_actor_rank_to_rollout_rank_map(
+                    actor_world_size=self._world_size,
+                    rollout_tp_size=placement.rollout_tp_size,
+                    rollout_world_size=placement.rollout_world_size,
+                    rollout_sp_degree=placement.rollout_sp_degree,
+                    rollout_dp_size=placement.rollout_dp_size,
+                )[self._rank]
+            )
+            self._sglang_all_weight_targets = [
+                (instance, rank)
+                for instance in range(placement.get_world_size("rollout"))
+                for rank in range(placement.rollout_gpus_per_process)
+            ]
 
     # Built on first use: offline actors have no env.train and never read them.
     @cached_property
@@ -204,7 +239,16 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             model_dict = torch.load(self.cfg.runner.ckpt_path)
             model.load_state_dict(model_dict)
 
+        self._kl_controller = build_model_kl_controller(
+            self.cfg,
+            model,
+            score_fn=self._score_kl_probe,
+            group=torch.distributed.group.WORLD,
+        )
         return model
+
+    def get_rollout_sync_version(self) -> int:
+        return self.version
 
     def get_rollout_state_dict(self) -> dict:
         return self.get_model_state_dict(cpu_offload=False, full_state_dict=False)
@@ -220,49 +264,154 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
         state_dict = self.get_rollout_state_dict()
 
-        async def send_func(data):
-            if not self._is_weight_sender:
-                return
-            await self.broadcast(
-                data,
-                groups=[
-                    (self._group_name, 0),
-                    (self._rollout_group_name, self._rollout_all_ranks),
-                ],
-                src=(self._group_name, 0),
-                async_op=True,
-                options=self._sync_weight_comm_options,
-            ).async_wait()
+        if self.rollout_backend == "sglang":
+            from rlinf.models.embodiment.sglang_adapter import get_sglang_adapter_cls
 
-        async def recv_func():
-            return await self.recv(
-                src_group_name=self._rollout_group_name,
-                src_rank=0,
-                async_op=True,
-                options=self._sync_weight_comm_options,
-            ).async_wait()
+            adapter_cls = get_sglang_adapter_cls(self.cfg.rollout.model.model_type)
+            serving_state = {
+                name: tensor
+                for name, tensor in state_dict.items()
+                if adapter_cls.map_weight_name(name) is not None
+            }
+            if self.weight_syncer is not None:
+                await self._sync_sglang_patch_weights(serving_state, adapter_cls)
+            else:
+                precision = self.cfg.actor.get("sync_precision") or OmegaConf.select(
+                    self.cfg,
+                    "actor.fsdp_config.mixed_precision.param_dtype",
+                    default=None,
+                )
+                rollout_dtype = (
+                    torch_dtype_from_precision(precision)
+                    if precision is not None
+                    else None
+                )
+                self.send_hf_weights(
+                    serving_state,
+                    self._rollout_group_name,
+                    self._sglang_weight_targets,
+                    dtype=rollout_dtype,
+                    cpu_offload=True,
+                    version=self.get_rollout_sync_version(),
+                )
+        elif self.rollout_backend in ("huggingface", "phyai"):
 
-        if not self.weight_syncer.sender_initialized():
-            await self.weight_syncer.init_sender(
-                state_dict=state_dict,
-                send=send_func,
-                recv=recv_func,
-                param_names_need_sync=self.param_names_need_sync,
-                is_sender=self._is_weight_sender,
+            async def send_func(data):
+                if not self._is_weight_sender:
+                    return
+                await self.broadcast(
+                    data,
+                    groups=[
+                        (self._group_name, 0),
+                        (self._rollout_group_name, self._rollout_all_ranks),
+                    ],
+                    src=(self._group_name, 0),
+                    async_op=True,
+                    options=self._sync_weight_comm_options,
+                ).async_wait()
+
+            async def recv_func():
+                return await self.recv(
+                    src_group_name=self._rollout_group_name,
+                    src_rank=0,
+                    async_op=True,
+                    options=self._sync_weight_comm_options,
+                ).async_wait()
+
+            if not self.weight_syncer.sender_initialized():
+                await self.weight_syncer.init_sender(
+                    state_dict=state_dict,
+                    send=send_func,
+                    recv=recv_func,
+                    param_names_need_sync=self.param_names_need_sync,
+                    is_sender=self._is_weight_sender,
+                )
+
+            await self.weight_syncer.sync(
+                state_dict, send_func, version=self.get_rollout_sync_version()
             )
-
-        version = (
-            self.get_rollout_sync_version()
-            if hasattr(self, "get_rollout_sync_version")
-            else self.version
-        )
-        await self.weight_syncer.sync(state_dict, send_func, version=version)
+        else:
+            raise ValueError(
+                "Embodied weight synchronization supports 'sglang', 'huggingface', "
+                "and 'phyai', "
+                f"got rollout_backend={self.rollout_backend!r}"
+            )
 
         if self.enable_offload:
             assert not self.is_weight_offloaded, (
                 "weight should be offloaded in sync_model_to_rollout"
             )
             self.offload_param_and_grad(True)
+
+    def _prepare_sglang_patch_state(
+        self, serving_state: dict[str, torch.Tensor]
+    ) -> dict[str, torch.Tensor]:
+        prepared = {}
+        for key in self._sglang_patch_keys:
+            tensor = serving_state[key]
+            if self._sglang_patch_shapes.get(key) == () and tensor.shape == (1,):
+                if hasattr(tensor, "full_tensor"):
+                    tensor = tensor.full_tensor()
+                tensor = tensor.reshape(())
+            prepared[key] = tensor
+        return prepared
+
+    async def _sync_sglang_patch_weights(
+        self, state_dict: dict[str, torch.Tensor], adapter_cls: type
+    ) -> None:
+        """Send one patch to all server ranks in serving checkpoint names."""
+        serving_state = {
+            adapter_cls.map_weight_name(name): tensor
+            for name, tensor in state_dict.items()
+        }
+        if len(serving_state) != len(state_dict):
+            raise ValueError("Actor weights must map to unique serving names")
+
+        async def send(data):
+            if self._is_weight_sender:
+                for target in self._sglang_all_weight_targets:
+                    await self.send(
+                        data,
+                        dst_group_name=self._rollout_group_name,
+                        dst_rank=list(target),
+                        async_op=True,
+                        options=self._sync_weight_comm_options,
+                    ).async_wait()
+
+        async def recv():
+            return metadata
+
+        if not self.weight_syncer.sender_initialized():
+            metadata = await self.recv(
+                src_group_name=self._rollout_group_name,
+                src_rank=[0, 0],
+                async_op=True,
+                options=self._sync_weight_comm_options,
+            ).async_wait()
+            self._sglang_patch_keys = metadata["ordered_keys"]
+            self._sglang_patch_shapes = metadata.get("original_shapes", {})
+            serving_state = self._prepare_sglang_patch_state(serving_state)
+            names = list(
+                dict.fromkeys(
+                    key
+                    for name in self.param_names_need_sync
+                    if (key := adapter_cls.map_weight_name(name)) in serving_state
+                )
+            )
+            if not names:
+                raise ValueError("SGLang patch sync found no trainable serving weights")
+            await self.weight_syncer.init_sender(
+                state_dict=serving_state,
+                param_names_need_sync=names,
+                send=send,
+                recv=recv,
+                is_sender=self._is_weight_sender,
+            )
+        else:
+            serving_state = self._prepare_sglang_patch_state(serving_state)
+        await self.weight_syncer.sync(
+            serving_state, send, version=self.get_rollout_sync_version()
+        )
 
     @Worker.timer("actor/recv_traj")
     async def recv_rollout_trajectories(self, input_channel: Channel) -> None:
@@ -411,6 +560,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 "loss_mask": batch.get("loss_mask", None),
                 "loss_mask_sum": batch.get("loss_mask_sum", None),
                 "advantage_mode": algorithm_cfg.get("advantage_mode", None),
+                "algorithm_cfg": algorithm_cfg,
             }
             if normalize_jointly:
                 kwargs["normalize_advantages"] = False
@@ -469,23 +619,32 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         ):
             batch["advantages"] = part.view_as(values)
 
+    def _model_env_name(self, env_name: str | None) -> str | None:
+        """Return ``env_name`` when ``actor.model.envs`` defines a profile for it."""
+        if env_name is None:
+            return None
+        model_envs = self.cfg.actor.model.get("envs", None)
+        if model_envs and env_name in model_envs:
+            return env_name
+        return None
+
     def _merge_env_batches(self) -> list[dict[str, Any]]:
         """Weight each env's steps, flatten them to transitions, and pool them.
 
         Every step gets a ``loss_mask`` and a ``loss_mask_ratio`` (see
         :func:`add_loss_weights`), so the loss treats all envs with one rule.
-        Envs whose transitions share a format, the same keys and trailing
-        shapes, are concatenated into one pool; envs whose policy inputs differ
-        get separate pools. Rows keep env order; :meth:`_order_training_batch`
+        Envs whose transitions share a format (keys and trailing shapes) and
+        model I/O profile are concatenated into one pool; envs that differ get
+        separate pools. Rows keep env order; :meth:`_order_training_batch`
         shuffles them.
 
         Returns:
-            One ``[N, ...]`` batch per format, usually a single one.
+            One ``[N, ...]`` batch per pool, usually a single one.
         """
         reference_lengths = self._rollout_geometry.layout.reference_lengths(
             self.cfg.algorithm.get("env_weighting", "trajectory")
         )
-        pools: dict[Any, list[dict[str, Any]]] = {}
+        pools: dict[tuple[Any, str | None], list[dict[str, Any]]] = {}
         # Env name -> (pool index, first row in the pool, rows).
         self._env_rows: dict[str | None, tuple[int, int, int]] = {}
         for spec in self._rollout_geometry.layout.specs:
@@ -511,14 +670,16 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             )
             rows = batch["prev_logprobs"].shape[0] * batch["prev_logprobs"].shape[1]
             flat = process_nested_dict_for_train(batch)
-            pool = pools.setdefault(batch_format(flat), [])
+            pool_key = (batch_format(flat), self._model_env_name(spec.name))
+            pool = pools.setdefault(pool_key, [])
             self._env_rows[spec.name] = (
-                list(pools).index(batch_format(flat)),
+                list(pools).index(pool_key),
                 sum(entry["prev_logprobs"].shape[0] for entry in pool),
                 rows,
             )
             pool.append(flat)
         self.env_batches = {}
+        self._pool_env_names = [pool_env_name for _, pool_env_name in pools]
         return [
             entries[0] if len(entries) == 1 else cat_list_of_dict_tensor(entries)
             for entries in pools.values()
@@ -590,16 +751,22 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             ]
         self._global_batch_plan = plan
 
-    def _global_batches(self) -> Iterator[list[dict[str, Any]]]:
-        """Yield each planned global batch as its micro-batches.
+    def _global_batch_entries(
+        self,
+    ) -> Iterator[list[tuple[str | None, dict[str, Any]]]]:
+        """Yield each planned global batch as ``(env_name, micro_batch)`` pairs.
 
-        A micro-batch holds rows of one pool, so it never mixes observation
-        formats.
+        Each micro-batch holds rows of one pool, so it never mixes observation
+        formats or per-env model I/O profiles.
         """
         micro_batch_size = self.cfg.actor.micro_batch_size
         offsets = [0] * len(self.rollout_batches)
+        assert len(self._pool_env_names) == len(self.rollout_batches), (
+            f"Expected {len(self.rollout_batches)} pool env names to match "
+            f"rollout_batches, got {len(self._pool_env_names)}."
+        )
         for takes in self._global_batch_plan:
-            micro_batches = []
+            entries: list[tuple[str | None, dict[str, Any]]] = []
             for pool_index, rows in enumerate(takes):
                 if rows == 0:
                     continue
@@ -608,10 +775,14 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     self.rollout_batches[pool_index], slice(start, start + rows)
                 )
                 offsets[pool_index] += rows
-                micro_batches.extend(
-                    split_dict_to_chunk(part, math.ceil(rows / micro_batch_size))
+                env_name = self._pool_env_names[pool_index]
+                entries.extend(
+                    (env_name, chunk)
+                    for chunk in split_dict_to_chunk(
+                        part, math.ceil(rows / micro_batch_size)
+                    )
                 )
-            yield micro_batches
+            yield entries
 
     def _build_env_replay_buffer(
         self,
@@ -719,7 +890,9 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         clear_memory()
 
     @Worker.timer("actor/recompute_logprobs")
-    def recompute_prev_logprobs(self, batch: dict[str, Any]) -> dict[str, float]:
+    def recompute_prev_logprobs(
+        self, batch: dict[str, Any], *, env_name: str | None = None
+    ) -> dict[str, float]:
         """
         Recompute ``prev_logprobs`` with the actor's own forward, so both ends of
         the PPO ratio come from the same path. Runs after the shuffle and scores
@@ -730,6 +903,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         Args:
             batch: One ordered pool of training transitions; its
                 ``prev_logprobs`` are replaced.
+            env_name: Optional ``actor.model.envs`` key for this pool.
 
         Returns:
             Dict with ``actor/rollout_train_logprob_gap`` (mean absolute logprob
@@ -746,7 +920,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
         rollout_logprobs = batch["prev_logprobs"]
         rollout_size = rollout_logprobs.shape[0]
-        kwargs = {}
+        kwargs: dict[str, Any] = {}
         if SupportedModel(self.cfg.actor.model.model_type) in [
             SupportedModel.OPENVLA,
             SupportedModel.OPENVLA_OFT,
@@ -755,6 +929,8 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 "temperature": self.cfg.rollout.sampling_params.temperature_train,
                 "top_k": self.cfg.rollout.sampling_params.top_k,
             }
+        if env_name is not None:
+            kwargs["env_name"] = env_name
 
         recomputed_logprobs = []
         with torch.no_grad():
@@ -912,6 +1088,16 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             )
         return loss
 
+    @torch.no_grad()
+    def _score_kl_probe(self, forward_inputs: Any, **kwargs: Any) -> dict[str, Any]:
+        with (
+            torch.random.fork_rng(
+                devices=[self.device], device_type=self.torch_device_type
+            ),
+            self.amp_context,
+        ):
+            return self.model(forward_inputs=forward_inputs, **kwargs)
+
     @Worker.timer("run_training")
     def run_training(self) -> None:
         """
@@ -927,46 +1113,26 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
         metrics = {}
         if self.cfg.algorithm.get("recompute_logprobs", False):
-            for pool in self.rollout_batches:
-                append_to_dict(metrics, self.recompute_prev_logprobs(pool))
-        update_epoch = self.cfg.algorithm.get("update_epoch", 1)
-        for _ in range(update_epoch):
-            # See PPO paper for details. https://arxiv.org/abs/1707.06347
-            for micro_batches in self._global_batches():
-                global_batch_rows = sum(
-                    batch["prev_logprobs"].shape[0] for batch in micro_batches
+            for pool, env_name in zip(
+                self.rollout_batches, self._pool_env_names, strict=True
+            ):
+                append_to_dict(
+                    metrics, self.recompute_prev_logprobs(pool, env_name=env_name)
                 )
-                self.optimizer.zero_grad()
-                for idx, batch in enumerate(micro_batches):
-                    self.train_micro_batch(
-                        micro_batch=batch,
-                        metrics=metrics,
-                        is_last=(idx + 1) == len(micro_batches),
-                        global_batch_rows=global_batch_rows,
-                    )
-                    # avoid gpu memory leak
-                    micro_batches[idx] = None
-                    del batch
+        self._run_policy_updates(metrics)
 
-                self.torch_platform.empty_cache()
-
-                grad_norm, lr_list = self.optimizer_step()
-                data = {
-                    "actor/grad_norm": grad_norm,
-                    "actor/lr": lr_list[0],
-                }
-                if len(lr_list) > 1:
-                    data["critic/lr"] = lr_list[1]
-                append_to_dict(metrics, data)
         # put LR scheduler step here
         self.lr_scheduler.step()
-        self.optimizer.zero_grad()
         clear_memory()
         explained_variance_stats = pop_critic_explained_variance_stats(metrics)
         mean_metric_dict = {key: np.mean(value) for key, value in metrics.items()}
         mean_metric_dict = all_reduce_dict(
             mean_metric_dict, op=torch.distributed.ReduceOp.AVG
         )
+        if self._kl_controller is not None:
+            mean_metric_dict.update(
+                self._kl_controller.reduce_round_metrics(all_reduce_dict)
+            )
         if explained_variance_stats:
             reduced_stats = all_reduce_dict(
                 explained_variance_stats, op=torch.distributed.ReduceOp.SUM
@@ -977,6 +1143,58 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
         return mean_metric_dict
 
+    def _run_policy_updates(self, metrics: dict[str, list[float]]) -> None:
+        kl_controller = self._kl_controller
+        if kl_controller is not None:
+            kl_controller.begin_round(
+                self.cfg.actor.global_batch_size // self._world_size
+            )
+
+        try:
+            updates_used = 0
+            self.optimizer.zero_grad()
+            global_batches = chain.from_iterable(
+                self._global_batch_entries() for _ in range(self.update_epoch)
+            )
+            for micro_batch_entries in global_batches:
+                global_batch_rows = sum(
+                    batch["prev_logprobs"].shape[0] for _, batch in micro_batch_entries
+                )
+                for idx, (env_name, batch) in enumerate(micro_batch_entries):
+                    self.train_micro_batch(
+                        micro_batch=batch,
+                        metrics=metrics,
+                        is_last=(idx + 1) == len(micro_batch_entries),
+                        global_batch_rows=global_batch_rows,
+                        env_name=env_name,
+                    )
+                    # Drop device tensors before staging the next microbatch.
+                    micro_batch_entries[idx] = None
+                    del batch
+
+                if (
+                    kl_controller is not None
+                    and kl_controller.has_step_check
+                    and updates_used == 0
+                ):
+                    with self.worker_timer("update_kl_reference"):
+                        kl_controller.finish_reference()
+
+                self.finish_global_batch(metrics)
+                updates_used += 1
+                if kl_controller is not None and kl_controller.stopped:
+                    break
+
+            if kl_controller is not None:
+                round_metrics = kl_controller.round_metrics(
+                    updates_used, len(self._global_batch_plan) * self.update_epoch
+                )
+                if round_metrics:
+                    append_to_dict(metrics, round_metrics)
+        finally:
+            if kl_controller is not None:
+                kl_controller.end_round()
+
     def train_micro_batch(
         self,
         micro_batch: dict[str, torch.Tensor],
@@ -984,15 +1202,17 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         *,
         is_last: bool,
         global_batch_rows: int | None = None,
+        env_name: str | None = None,
     ) -> None:
         """Accumulate the gradient of one micro-batch.
 
         Args:
-            micro_batch: Transitions of one observation format.
+            micro_batch: Transitions of one observation format and model I/O profile.
             metrics: Metrics to append to.
             is_last: Whether this micro-batch ends its global batch.
             global_batch_rows: Rows in the global batch; defaults to
                 ``gradient_accumulation`` micro-batches of this size.
+            env_name: Optional ``actor.model.envs`` key for this micro-batch.
         """
         micro_batch_rows = micro_batch["prev_logprobs"].shape[0]
         if global_batch_rows is None:
@@ -1007,7 +1227,16 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         loss_mask_ratio = micro_batch.get("loss_mask_ratio", None)
         forward_inputs = micro_batch.get("forward_inputs", None)
 
-        kwargs = {}
+        kl_controller = self._kl_controller
+        kl_state = None
+        kwargs: dict[str, Any] = {}
+        if kl_controller is not None:
+            forward_inputs, kl_kwargs, kl_state = kl_controller.before_forward(
+                forward_inputs
+            )
+            kwargs.update(kl_kwargs)
+        if env_name is not None:
+            kwargs["env_name"] = env_name
         if SupportedModel(self.cfg.actor.model.model_type) in [
             SupportedModel.OPENVLA,
             SupportedModel.OPENVLA_OFT,
@@ -1053,54 +1282,40 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         ]:
             prev_logprobs = output_dict["prev_logprobs"]
 
-        loss_kwargs = {
-            "loss_type": self.cfg.algorithm.loss_type,
-            "logprob_type": self.cfg.algorithm.logprob_type,
-            "reward_type": self.cfg.algorithm.reward_type,
-            "single_action_dim": self.cfg.actor.model.get("action_dim", 7),
-            "logprobs": output_dict["logprobs"],
-            "values": output_dict.get("values", None),
-            "old_logprobs": prev_logprobs,
-            "advantages": advantages,
-            "returns": returns,
-            "prev_values": prev_values,
-            "clip_ratio_high": self.cfg.algorithm.clip_ratio_high,
-            "clip_ratio_low": self.cfg.algorithm.clip_ratio_low,
-            "value_clip": self.cfg.algorithm.get("value_clip", None),
-            "huber_delta": self.cfg.algorithm.get("huber_delta", None),
-            "loss_mask": loss_mask,
-            "loss_mask_ratio": loss_mask_ratio,
-            "task_type": self.cfg.runner.task_type,
-            "critic_warmup": self.optimizer_steps < self.critic_warmup_steps,
-            "logprob_mask": output_dict.get("logprob_mask", None),
-            "log_logprob_diagnostics": self.cfg.algorithm.get(
+        rollout_logprobs = (
+            micro_batch["rollout_logprobs"]
+            if self.cfg.algorithm.get("importance_sampling_fix", False)
+            else None
+        )
+        loss_kwargs = build_policy_loss_kwargs(
+            task_type=self.cfg.runner.task_type,
+            algorithm_cfg=self.cfg.algorithm,
+            logprobs=output_dict["logprobs"],
+            old_logprobs=prev_logprobs,
+            advantages=advantages,
+            loss_mask=loss_mask,
+            rollout_logprobs=rollout_logprobs,
+            fast_path_zero_loss_mask=False,
+            logprob_type=self.cfg.algorithm.logprob_type,
+            reward_type=self.cfg.algorithm.reward_type,
+            single_action_dim=self.cfg.actor.model.get("action_dim", 7),
+            values=output_dict.get("values", None),
+            returns=returns,
+            prev_values=prev_values,
+            value_clip=self.cfg.algorithm.get("value_clip", None),
+            huber_delta=self.cfg.algorithm.get("huber_delta", None),
+            loss_mask_ratio=loss_mask_ratio,
+            critic_warmup=self.optimizer_steps < self.critic_warmup_steps,
+            logprob_mask=output_dict.get("logprob_mask", None),
+            log_logprob_diagnostics=self.cfg.algorithm.get(
                 "log_logprob_diagnostics", False
             ),
-        }
-        if self.cfg.algorithm.get("importance_sampling_fix", False):
-            loss_kwargs["rollout_logprobs"] = micro_batch["rollout_logprobs"]
-            loss_kwargs["importance_sampling_clip"] = (
-                self.cfg.algorithm.importance_sampling_clip
-            )
-
-        if SupportedModel(self.cfg.actor.model.model_type) in [
-            SupportedModel.GR00T_N1D6,
-            SupportedModel.GR00T_N1D7,
-            SupportedModel.PI0_FAST,
-            SupportedModel.LINGBOTVLAV2,
-        ]:
-            loss_kwargs["clip_ratio_c"] = self.cfg.algorithm.get("clip_ratio_c", 3.0)
-            if self.cfg.algorithm.get("clip_log_ratio_min") is not None:
-                loss_kwargs["clip_log_ratio_min"] = (
-                    self.cfg.algorithm.clip_log_ratio_min
-                )
-            if self.cfg.algorithm.get("clip_log_ratio_max") is not None:
-                loss_kwargs["clip_log_ratio_max"] = (
-                    self.cfg.algorithm.clip_log_ratio_max
-                )
+        )
+        if kl_controller is not None:
+            kl_controller.after_forward(output_dict, loss_kwargs, kl_state)
 
         loss, metrics_data = policy_loss(**loss_kwargs)
-        entropy_loss = torch.tensor(0.0, device=Worker.torch_platform.current_device())
+        entropy_loss = torch.tensor(0.0, device=self.device)
         if compute_entropy and not loss_kwargs["critic_warmup"]:
             entropy = output_dict.get("entropy", None)
             if entropy is not None and self.cfg.algorithm.entropy_bonus <= 0:
@@ -1156,13 +1371,16 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             self.model.set_global_step(global_step)
 
     def finish_global_batch(self, metrics: dict[str, list[float]]) -> None:
+        """Apply the optimizer step and optionally check the updated policy."""
         self.torch_platform.empty_cache()
         grad_norm, lr_list = self.optimizer_step()
         self.optimizer.zero_grad()
-        metric_data = {
-            "actor/grad_norm": grad_norm,
-            "actor/lr": lr_list[0],
-        }
-        if len(lr_list) > 1:
-            metric_data["critic/lr"] = lr_list[1]
-        append_to_dict(metrics, metric_data)
+        kl_controller = self._kl_controller
+        with (
+            self.worker_timer("update_kl_probe")
+            if kl_controller is not None and kl_controller.has_step_check
+            else nullcontext(),
+            kl_controller.check_step() if kl_controller is not None else nullcontext(),
+        ):
+            metric_data = self.build_optimizer_step_metrics(grad_norm, lr_list)
+            append_to_dict(metrics, metric_data)

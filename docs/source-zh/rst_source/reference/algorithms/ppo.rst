@@ -91,7 +91,7 @@ PPO 的目标函数定义如下：
       entropy_bonus: 0          # 可选：鼓励探索
       clip_ratio_high: 0.2      # PPO 裁剪参数 (epsilon)
       clip_ratio_low: 0.2       # 应与 clip_ratio_high 保持一致
-      clip_ratio_c: 3.0         # 双重裁剪上界
+      clip_ratio_c: null        # 可选 dual-clip 边界常数（null 禁用；设为大于 1.0 的有限数值启用）
       value_clip: 0.2           # 稳定价值函数更新
 
       gamma: 0.99               # GAE 折扣因子
@@ -113,6 +113,39 @@ Rollout 与 Actor 的重要性采样修正
 启用 ``algorithm.recompute_logprobs`` 后，actor 会在训练前重算旧 policy 的 log-probability。设 :math:`q` 为 rollout 的行为 policy，:math:`p` 为 actor 重放的 policy；修正时将 advantage 乘以 :math:`\min(p/q,\;c)`，并用 :math:`p` 作为 PPO 的旧 policy 锚点。概率比按 ``logprob_type`` 配置的粒度计算；value 预测和 GAE 仍使用 rollout 返回的 value。
 
 该模式要求使用同步、非流水线的具身训练，``loss_type`` 为 ``actor`` 或 ``actor_critic``。通过 ``actor/importance_sampling_weight``、``actor/importance_sampling_clip_fraction``、``actor/behav_approx_kl`` 和 ``actor/recomputed_logprob_abs_diff`` 监控 rollout 与 actor 的差异。
+
+.. _kl-adaptive-clip-bounds:
+
+按 KL 收紧概率比的 clip 范围
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+设置 ``algorithm.kl_clip_target`` 可以按动作块收紧概率比的 clip 范围。actor 会在每个动作块选中的去噪步骤上，计算从 rollout policy 到当前 policy 的条件 KL。
+
+实测 KL 满足 :math:`D \le D_{\mathrm{target}}` 时，概率比沿用 ``clip_ratio_low`` 和 ``clip_ratio_high`` 配置的 clip 区间 :math:`[1 - \varepsilon_{\mathrm{low}},\, 1 + \varepsilon_{\mathrm{high}}]`。超过目标时，区间两端与 1 的距离按 :math:`s = \max\!\big(0.25,\, \sqrt{D_{\mathrm{target}} / D}\big)` 收缩至 :math:`[1 - s\,\varepsilon_{\mathrm{low}},\, 1 + s\,\varepsilon_{\mathrm{high}}]`。例如目标 KL 为 0.05 时，KL 为 0.20 的动作块会把两端距离减半。
+
+OpenPI 在同时满足以下条件时支持 ``algorithm.kl_clip_target``：
+
+- 使用同步、非流水线的具身 PPO 或 GRPO（``runner.task_type: embodied``、``runner.use_training_pipeline: false``），actor 后端为 ``fsdp``，rollout 后端为 ``huggingface``。
+- ``algorithm.loss_type`` 为 ``actor`` 或 ``actor_critic``。
+- ``algorithm.logprob_type`` 与 ``algorithm.reward_type`` 均为 ``chunk_level``。
+- ``algorithm.recompute_logprobs`` 为 ``false``，使概率比直接以 rollout 返回的 logprob 为基准。
+- OpenPI 处于 RL 任务模式（``actor.model.openpi.task: rl``），使用 Flow-SDE（``noise_method: flow_sde`` 且 ``noise_level`` 为有限正数），且 rollout 与 actor 的 ``noise_level`` 和去噪步数一致。
+- 启用单步去噪打分（``openpi`` 下 ``joint_logprob: false`` 且 ``is_nft: false``）。
+
+在训练 YAML 中设置有限的正数作为 KL 目标（因基础算法预设未声明该键，通过 Hydra 命令行传入时需加前缀 ``+``，如 ``+algorithm.kl_clip_target=0.05``）；省略该配置项或设为 ``null`` 时关闭：
+
+.. code-block:: yaml
+
+   algorithm:
+     kl_clip_target: 0.05
+
+每次 rollout 更新会按全部有效动作块统计以下指标（在 ``train/`` 命名空间下记录，完整列表见 :doc:`训练指标 <../metrics>`）：
+
+- ``train/actor/conditional_kl_mean``：有效动作块的平均条件 KL。
+- ``train/actor/kl_clip_tightened_fraction``：有效动作块中 clip 范围收紧的比例。
+- ``train/actor/kl_clip_extra_fraction``：有效动作块中仅因 clip 范围收紧而触发 PPO clip 的比例。
+
+``algorithm.kl_clip_target`` 只收紧概率比的 clip 范围，不会提前终止更新，也不会改变配置的更新轮数。
 
 3.2. LLM 推理任务
 ~~~~~~~~~~~~~~~~~
@@ -136,7 +169,7 @@ LLM 推理任务的配置与具身任务的配置有相似之处。
        loss_agg_func: "token-mean"
 
        # 用于actor loss
-       clip_ratio_c: 3.0
+       clip_ratio_c: null        # 可选 dual-clip 边界常数（null 禁用；设为大于 1.0 的有限数值启用）
        clip_ratio_low: 0.2
        clip_ratio_high: 0.2
 
@@ -197,7 +230,7 @@ LLM 推理任务的配置与具身任务的配置有相似之处。
 
 .. code-block:: bash
 
-   bash examples/agent/searchr1/run_train.sh train_qwen2.5_ppo
+   rlinf train searchr1/train_qwen2.5_ppo
 
 4. 注意事项
 -----------

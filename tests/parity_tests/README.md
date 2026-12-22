@@ -158,14 +158,14 @@ dimensions each. The report separates matched batch sizes (one and two),
 single-vs-batch drift for each backend, and output order after input reversal.
 
 The command reports mean and maximum absolute error. It exits with status 1
-when an error exceeds its tolerance. The examples enable native OpenPI PyTorch
-numerics. On this two-frame fixture, the maximum cross-backend error on an
-RTX 6000 Ada was `7.15e-7`. To measure the shipped RLinf configuration, omit
-`--rlinf-pytorch-numerics` and use `--atol 0.001` in `run`. Its maximum
-error on the same GPU was `4.20e-4`. The report and reference bundle record
-the effective RLinf setting. Use a distinct output path for each mode to retain
-both bundles. BF16 rollouts and actor log-probability
-recomputation require separate tolerances.
+when an error exceeds its tolerance. To test the default RLinf numerics,
+omit `--rlinf-pytorch-numerics` and keep `--atol 0.00001` in `run`.
+On this two-frame fixture with RLinf `6f7d569a` and an RTX 6000 Ada, the
+maximum cross-backend error across both batch sizes was `7.45e-7` with the
+default numerics and `7.15e-7` with native OpenPI PyTorch numerics.
+The report and reference bundle record the effective RLinf setting. Use a
+distinct output path for each mode to retain both bundles. BF16 rollouts
+and actor log-probability recomputation require separate tolerances.
 
 The report is replaced for each run. A failed comparison leaves an existing
 reference bundle in place. Use the reference
