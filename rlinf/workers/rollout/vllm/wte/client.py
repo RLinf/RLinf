@@ -86,6 +86,13 @@ class WteHttpClient:
         self._wte_initialized = False
         self._nccl_sender: Any = None
 
+    @classmethod
+    def for_initialized_ipc(cls, base_url: str, device_index: int) -> WteHttpClient:
+        """Attach an actor to IPC already initialized by its server worker."""
+        client = cls(base_url, device_index=device_index)
+        client._wte_initialized = True
+        return client
+
     def close(self) -> None:
         """Release the trainer communicator and pooled HTTP connections."""
         try:

@@ -25,6 +25,7 @@ from omegaconf import DictConfig
 from rlinf.config import (
     AGENTIC_SESSION_TASK_TYPES,
     EMBODIED_SESSION_TASK_TYPES,
+    is_vllm_server,
 )
 from rlinf.data.schema.reasoning_requests import SeqGroupInfo
 from rlinf.scheduler.worker.worker import Worker
@@ -341,6 +342,10 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
                 f"rollout_backend {rollout_backend} is not supported. Support {', '.join(SUPPORTED_LLM_ROLLOUT_BACKENDS)}."
             )
         if rollout_backend == "vllm":
+            if is_vllm_server(cfg):
+                from rlinf.workers.rollout.vllm.server_worker import VLLMServerWorker
+
+                return VLLMServerWorker
             from rlinf.workers.rollout.vllm.vllm_worker import VLLMWorker
 
             return VLLMWorker
@@ -451,6 +456,22 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
 
 def launch_session_server(cfg: DictConfig, cluster, rollout_placement):
     """Launch the unified session server group and optional router when required."""
+    if is_vllm_server(cfg):
+        from rlinf.scheduler import NodePlacementStrategy
+        from rlinf.workers.rollout.session_server.server_worker import (
+            SessionServerWorker,
+        )
+
+        # CUDA IPC colocates all actors and servers on the same node. The
+        # CPU session workers reach those servers directly over loopback.
+        session = cfg.session_server
+        return SessionServerWorker.create_group(cfg).launch(
+            cluster=cluster,
+            name=session.group_name,
+            placement_strategy=NodePlacementStrategy(
+                [0] * session.num_servers, node_group_label=session.node_group
+            ),
+        ), None
     if cfg.rollout.get("rollout_backend") != "sglang":
         return None, None
     from omegaconf import OmegaConf

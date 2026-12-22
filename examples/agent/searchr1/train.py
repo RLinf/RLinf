@@ -91,7 +91,7 @@ def main(cfg) -> None:
         placement_strategy=agentloop_placement_strategy,
     )
 
-    # Launch the unified multi-rank SessionServerGroup and router when enabled.
+    # The session group uses either direct server URLs or an SGLang router.
     session_server, session_router = launch_session_server(
         cfg, cluster, rollout_placement_strategy
     )

@@ -1,14 +1,14 @@
 Session Server 架构
 ===================
 
-在 RLinf 中，session server 是多轮 Agent 与具身 SGLang 工作流统一的 rollout 数据面。在多轮 Agent 训练中，它通过 HTTP（``/generate`` 与 OpenAI 兼容的 ``/v1/chat/completions``）代理 SGLang server，将同组轨迹固定路由到同一个服务实例以复用前缀 KV Cache，并把大体积轨迹数据保存在 rollout 节点本地，不经主节点中转。
+会话服务负责处理多轮 Agent 和具身 SGLang 工作流的推理请求，并保存轨迹数据。同组轨迹固定发往同一推理实例，便于复用前缀 KV Cache。大体积数据保存在 rollout 节点本地。
 
-session server 数据面与调度方式、placement 相互独立，同步或共置（collocated）Runner 同样可以复用这套服务组与本地 Payload Channel。多轮 Agent 训练在分离式异步 Runner（``runner.async_mode: true``）与 Megatron 或 FSDP Actor 上使用 HTTP 传输（``session_server.transport: http``），下文即按这一端到端流程展开；具身 SGLang 评测与 RL 训练复用同一套 worker 组并走 RLinf channel 传输（``session_server.transport: channel``，见 :doc:`具身 Rollout 模型（SGLang） <../extending/sglang_embodied_model>`）。如需接入其他自定义 Runner，见 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。
+下图以使用 Megatron 或 FSDP Actor 的 SGLang 异步训练为例。Agent 通过 HTTP 访问会话服务，具身 SGLang 策略则使用 RLinf channel（见 :doc:`具身 Rollout 模型（SGLang） <../extending/sglang_embodied_model>`）。使用 FSDP 和 vLLM 训练时，请参见 :ref:`session-server-vllm`。
 
 端到端架构
 ----------
 
-在 RLinf 内置的异步配置下，Actor 与 Rollout 放置在互不重叠的 GPU 上，Actor 更新权重期间采样持续运行。主节点负责任务调度与过滤（**控制面**），rollout 节点负责推理生成、多轮或具身交互与轨迹本地暂存（**统一数据面**），Actor 节点负责拉取轨迹并更新权重（**训练面**）。
+在图示的 SGLang 配置下，Actor 与 Rollout 放置在互不重叠的 GPU 上，Actor 更新权重期间采样持续运行。主节点负责任务调度与过滤（**控制面**），rollout 节点负责推理生成、多轮或具身交互与轨迹本地暂存（**统一数据面**），Actor 节点负责拉取轨迹并更新权重（**训练面**）。
 
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/session_server_architecture_v2_zh.svg
    :align: center
@@ -63,7 +63,7 @@ Runner、Rollout Buffer、session server、Payload Channel、SGLang Server 与 A
      - 在独立进程中封装外部检索或有状态代码沙箱与环境，避免 I/O 阻塞推理。
    * - **数据集与配置**
      - 必选
-     - 提供任务 prompt 或初始状态数据集，在 YAML 中开启 ``runner.async_mode: true`` 与 ``session_server.enable: true``，设置 ``agentloop.task_name``，并为 Actor 与 Rollout 分配独立 GPU。
+     - 提供任务 prompt 或初始状态数据集，在 YAML 中开启 ``runner.async_mode: true`` 与 ``session_server.enable: true``，设置 ``agentloop.task_name``。使用 SGLang 时为 Actor 和 Rollout 分配独立 GPU，使用 vLLM 时让两者共用 GPU。
 
 内置配置支持使用 Megatron 或 FSDP Actor 运行多轮文本与工具调用 Agent。多模态 Agent 训练支持 FSDP 与 Megatron-Bridge Qwen3-VL / Qwen3.5-VL Actor，通过共享 SGLang Router 转发多模态 TITO ``input_ids + image_data`` 并以内容寻址 ``/media/<sha256>`` URL 缓存历史图像；其他 Megatron 模型在收到多模态 payload 时会直接报错退出。白盒与黑盒的代码接入边界见 :doc:`新增 Agent <../extending/agents/index>`。如果工作流需要不同的执行调度循环，可按下一节方式在自定义 Runner 中复用同一套数据面。
 
@@ -90,7 +90,7 @@ Runner 按四个阶段编排 session server 的生命周期：
    * - **1. 启动进程**
      - 按轮询方式分布到各 rollout 节点启动单个多 rank 的 session server Worker 组；开启路由时，在首个 rollout 节点启动共享 SGLang Router。
    * - **2. 初始化服务**
-     - SGLang server 就绪后，初始化 session server 组、按 rank 创建本地 Payload Channel、向 Router 注册推理服务地址并以非阻塞方式启动服务。随后将 session 代理句柄（HTTP 或 RLinf channel）传给调用方（Agent Loop 或 Env Worker），首次权重同步后下发初始权重版本号并启动采样。
+     - 初始化会话服务组，按 rank 创建本地 Payload Channel。使用 SGLang 时向 Router 注册服务地址，使用 vLLM 时直接把实例地址交给会话服务和 Actor。启动服务后将会话代理传给调用方，首次同步权重后发布版本并开始采样。
    * - **3. 每步循环**
      - 将 Payload Channel 传入 Actor 训练，同时按 rank 监控各服务停止句柄，任一 rank 异常退出时立即终止训练；每次权重同步后刷新权重版本号，每步汇总指标。
    * - **4. 清理退出**
@@ -98,18 +98,28 @@ Runner 按四个阶段编排 session server 的生命周期：
 
 可参考 Search-R1（``examples/agent/searchr1/train.py``）与具身训练入口脚本（``examples/embodiment/train_embodied_agent.py``）了解统一 session server 组与可选 Router 的启动接线。在 Agentic token-ID 路径上，进入正式训练前可先开启 ``session_server.verify_assembly: true`` 运行数步，确认轨迹逐字段装配与直连路径一致且本地 payload 正常清空、无泄漏。
 
+.. _session-server-vllm:
+
 更新同卡部署的 vLLM 服务
 --------------------------
 
-``tests/e2e_tests/reasoning/wte`` 中的单卡示例使用同步 Runner。会话服务把补全请求转发给 RLinf 管理的 vLLM 进程。两次请求之间，Runner 暂停推理并清空前缀缓存。FSDP Actor 逐桶聚合权重，通过权重传输引擎（WTE）用 CUDA IPC 直接发送给 vLLM。Rollout Worker 管理服务进程并核对已加载的版本。核对通过后，Runner 才向会话服务发布版本并恢复推理。
+异步 Agent 训练使用 token ID 时，可参考 ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml``。所有进程部署在同一台主机上，每个 FSDP 进程与对应的 vLLM 实例共用一张 GPU。将 ``rollout.vllm.server_bin`` 设为独立环境中 vLLM 可执行文件的绝对路径。会话服务直接向各实例发送推理请求。
 
-示例对一个小型 Llama 模型做两次更新，每次都检查服务端参数和生成的 token。请在可信的隔离主机上运行。接收端用独立的 Python 环境运行 vLLM 0.34.0，在回环地址上启用开发接口和 pickle 反序列化。将 ``WTE_SERVER_BIN`` 设为该环境中 ``vllm`` 可执行文件的绝对路径，然后在 RLinf 的 Agentic 环境中，从仓库根目录运行测试。
+.. warning::
+
+   请仅在可信的隔离主机上运行。服务进程在回环地址上启用开发接口和 pickle 反序列化。
+
+将 ``rollout.pause_mode`` 设为 ``drain`` 后，Runner 在更新前让新采样请求排队，等待在途请求完成。所有推理引擎暂停并清空前缀缓存后，各服务 Worker 开始更新。每个 Actor 进程逐桶聚合权重，通过权重传输引擎（WTE）和 CUDA IPC 直接发送给同卡的 vLLM 实例。
+
+所有 Actor 发送完毕后，各服务 Worker 提交版本并读回实际加载的版本。Runner 逐个核对实例的版本，全部通过后恢复推理引擎。Runner 将版本发布给 Rollout Buffer 和会话服务后，才重新放行采样请求。
+
+``tests/e2e_tests/reasoning/wte`` 中的单卡测试对一个小型 Llama 模型做两次更新，逐版检查服务端参数、会话版本和生成的 token。测试使用 vLLM 0.34.0。将 ``WTE_SERVER_BIN`` 设为该环境中 vLLM 可执行文件的绝对路径，然后在 RLinf 的 Agentic 环境中，从仓库根目录运行测试。
 
 .. code-block:: bash
 
    PYTHONPATH="$PWD:$PWD/tests/e2e_tests/reasoning/wte" python -m pytest -s tests/e2e_tests/reasoning/wte/test_rollout.py
 
-传输中断时，接收端可能已经写入了部分参数。此时应保持暂停，从已知的检查点重启服务，确认权重一致后再恢复推理。
+传输中断时，接收端可能已经写入部分参数。Runner 会停止服务。请从已知完整的 checkpoint 重启服务后再恢复推理。
 
 下一步
 ------

@@ -1114,30 +1114,6 @@ def test_legacy_named_session_uses_default_finish_id():
         post.assert_called_with("/abort_weight_update", {})
 
 
-@pytest.mark.parametrize("interrupt", [False, True])
-def test_runner_keeps_inference_closed_after_failed_transfer(interrupt):
-    from rlinf.runners.vllm_wte_runner import VLLMWTERunner
-
-    actor, rollout, session = MagicMock(), MagicMock(), MagicMock()
-    rollout.init_worker.return_value.wait.return_value = ["http://receiver"]
-    runner = VLLMWTERunner(actor, rollout, session)
-    runner.init_workers()
-    session.set_loaded_versions.reset_mock()
-    if interrupt:
-        actor.push_weights.return_value.wait.side_effect = RuntimeError("partial")
-    else:
-        actor.push_weights.return_value.wait.return_value = [2]
-        rollout.loaded_version.return_value.wait.return_value = [0]
-    with pytest.raises(RuntimeError, match="partial|Expected version"):
-        runner.update_weights(1)
-    assert runner.version == 0
-    rollout.resume.assert_not_called()
-    session.set_loaded_versions.assert_not_called()
-    with pytest.raises(RuntimeError, match="incomplete update"):
-        runner.complete({})
-    session.complete.assert_not_called()
-
-
 def test_watchdog_stops_service_after_worker_death(tmp_path):
     import signal
     import subprocess

@@ -12,12 +12,13 @@ needs changing and you want to know which one and why.
 Turning It On
 -------------
 
-Asynchronous training is a runner switch on top of an agentic configuration,
-plus two requirements on how the job is deployed. The actor and the rollout
-must sit on separate GPUs, because both run at the same time, and the rollout
-must use the SGLang server backend, because the weight sync pauses and resumes
-generation through the server's HTTP routes. Starting from a synchronous
-Search-R1 configuration, these are the lines that change:
+This guide uses the SGLang server backend. Place the actor and rollout on
+separate GPUs so training and generation can overlap. For single-node text
+training with FSDP and vLLM sharing each GPU, see
+:ref:`Colocated vLLM Servers <session-server-vllm>`.
+
+To enable asynchronous training with SGLang, apply these settings to a
+synchronous Search-R1 configuration.
 
 .. code-block:: yaml
 
@@ -236,7 +237,7 @@ requests that are mid-generation during the sync:
 - ``in_place`` pauses the engine's event loop: the running requests keep their
   KV cache and resume decoding with the new weights once the sync completes.
 - ``drain`` waits for all in-flight requests to finish, then syncs, then lets
-  new requests in.
+  new requests in. With SGLang, this mode requires the session server to be disabled.
 
 The default is ``retract`` for a reason specific to multi-turn rollout. With
 ``in_place`` the engine cannot flush its cache while requests are running, so a
@@ -259,8 +260,7 @@ rollout, giving the rollout more capacity or generating with a smaller model.
 Limitations
 -----------
 
-Asynchronous agentic RL requires a Megatron or FSDP actor, the multi-turn
-agent loop, the SGLang server backend, and a disaggregated placement of
-actor and rollout. There is no off-policy
+This SGLang setup requires a Megatron or FSDP actor, the multi-turn agent
+loop, and separate GPUs for the actor and rollout. There is no off-policy
 correction: the rollout logprob is used directly as the PPO old logprob, so
 the staleness bounds above keep the training data close to the current policy.

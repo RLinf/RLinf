@@ -15,8 +15,8 @@
 """Unified data-plane session server for agentic and embodied rollouts.
 
 A single :class:`SessionServerWorker` class mediates between callers
-(``AgentLoopWorker``, ``EnvWorker``, or external clients) and SGLang backends
-(a shared :class:`SGLangRouterWorker` or direct server URLs):
+(``AgentLoopWorker``, ``EnvWorker``, or external clients) and inference backends
+(a shared :class:`SGLangRouterWorker` or direct SGLang and vLLM server URLs):
 
 - Transport is selectable per workflow: HTTP via lazy FastAPI + uvicorn
   (``http_server.py``) or RLinf channels (:class:`ChannelSessionProxy`).
@@ -34,7 +34,7 @@ from typing import Any, Optional, Sequence
 
 from omegaconf import DictConfig, OmegaConf
 
-from rlinf.config import resolve_session_task_type
+from rlinf.config import is_vllm_server, resolve_session_task_type
 from rlinf.scheduler import Channel, Cluster, Worker
 from rlinf.scheduler.worker.worker_group import WorkerGroup
 from rlinf.utils.http_client import InferenceHTTPClient
@@ -166,6 +166,8 @@ class SessionServerWorker(Worker):
         keepalive_timeout: float = 4.0,
     ) -> None:
         """Bind this session server to a router URL or direct server URLs."""
+        if router_url and is_vllm_server(self._cfg):
+            raise ValueError("vLLM sessions require direct server_urls, got router_url")
         await self._close_backend_clients()
         if router_url:
             self._router_client = InferenceHTTPClient(
@@ -228,6 +230,21 @@ class SessionServerWorker(Worker):
     async def set_loaded_versions(self, versions: dict[int, int]) -> None:
         """Record the weight versions every serving instance has loaded."""
         self._loaded_versions = [int(version) for version in versions.values()]
+
+    async def pause_sampling(self) -> None:
+        """Wait for all admitted agentic turns and block new ones until resumed."""
+        if self._agentic_entry is None:
+            raise RuntimeError("pause_sampling requires an initialized agentic entry")
+        await asyncio.wait_for(
+            self._agentic_entry.pause_sampling(),
+            timeout=self._client_request_timeout_s(),
+        )
+
+    async def resume_sampling(self) -> None:
+        """Release waiting agentic turns after version publication."""
+        if self._agentic_entry is None:
+            raise RuntimeError("resume_sampling requires an initialized agentic entry")
+        self._agentic_entry.resume_sampling()
 
     def min_loaded_version(self) -> Optional[int]:
         """Return the lowest loaded weight version across serving instances."""
@@ -344,9 +361,12 @@ class SessionServerWorker(Worker):
             generate_timeouts = [self._generate_timeout_s] + [
                 float(settings.generate_timeout_s) for settings in per_task.values()
             ]
-            # Cover the longest engine generate plus payload write backpressure
-            # plus local server overhead between router response and HTTP return.
-            return max(generate_timeouts) + self._payload_put_timeout_s + 30.0
+            # A vLLM request can wait for a weight update before its generation
+            # and payload write timeouts start.
+            admission = self._generate_timeout_s if is_vllm_server(self._cfg) else 0.0
+            return (
+                admission + max(generate_timeouts) + self._payload_put_timeout_s + 30.0
+            )
         if self._only_eval:
             if self._embodied_entry is None:
                 raise RuntimeError(
@@ -754,6 +774,8 @@ class SessionServerWorker(Worker):
     async def stop(self) -> None:
         """Stop all serving loops, payload writers, and backend clients with error isolation."""
         self._stopping = True
+        if self._agentic_entry is not None:
+            self._agentic_entry.stop_sampling()
         first_error: Optional[BaseException] = None
 
         if self._channel_server_task is not None:

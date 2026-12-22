@@ -4541,6 +4541,184 @@ def test_agentic_entry_pure_python_lifecycle_without_fastapi():
     assert out_ch.items[0].payload_ref.locator == "channel://SessionPayload-0"
 
 
+@pytest.mark.parametrize("return_logprobs", [True, False])
+def test_vllm_session_drains_before_publishing_the_next_version(
+    tmp_path, return_logprobs
+):
+    """A turn queued during a weight update uses the new policy and exact token IDs."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    from rlinf.utils.http_client import InferenceHTTPClient
+
+    cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "reasoning", "seq_length": 64},
+            "algorithm": {
+                "group_size": 1,
+                "sampling_params": {"do_sample": False, "max_new_tokens": 8},
+            },
+            "rollout": {
+                "rollout_backend": "vllm",
+                "vllm": {"backend_type": "server"},
+                "model": {"model_path": str(tmp_path)},
+                "return_logprobs": return_logprobs,
+            },
+            "session_server": {
+                "per_task": {},
+                "verify_assembly": False,
+                "chat_template_kwargs": {},
+            },
+        }
+    )
+
+    async def scenario():
+        arrived, release = asyncio.Event(), asyncio.Event()
+        sent = []
+        version = None
+        choice = {
+            "text": "answer",
+            "token_ids": [10, 11],
+            "finish_reason": "stop",
+            "stop_reason": 11,
+            "logprobs": {"token_logprobs": [-0.1, -0.2]} if return_logprobs else None,
+        }
+
+        async def complete(request):
+            body = await request.json()
+            sent.append(body)
+            arrived.set()
+            await release.wait()
+            return web.json_response(
+                {
+                    "choices": [dict(choice, prompt_token_ids=body["prompt"])],
+                    "usage": {
+                        "prompt_tokens": len(body["prompt"]),
+                        "prompt_tokens_details": {"cached_tokens": 1},
+                    },
+                }
+            )
+
+        app = web.Application()
+        app.router.add_post("/v1/completions", complete)
+        async with (
+            TestServer(app) as backend,
+            InferenceHTTPClient(str(backend.make_url("/"))) as client,
+        ):
+            entry = AgenticEntry(
+                cfg,
+                rank=0,
+                select_backend_client=lambda key: client,
+                get_min_loaded_version=lambda: version,
+                record_forward=lambda elapsed, count: None,
+                fail_serving=lambda ctx, exc: pytest.fail(f"{ctx}: {exc}"),
+                metrics={},
+            )
+            payloads = _MemoryChannel()
+            writer = PayloadWriter(
+                [payloads],
+                max_pending_bytes=1024,
+                put_timeout_s=5.0,
+                on_write_failure=entry.note_write_failure,
+                on_peer_failure=pytest.fail,
+            )
+            entry.bind_runtime(
+                agent_output_channel=_MemoryChannel(), payload_writer=writer
+            )
+
+            async def create(group_id):
+                response = await entry.create_session(
+                    {
+                        "group_id": group_id,
+                        "traj_index": 0,
+                        "group_size": 1,
+                        "task_name": TASK_NAME,
+                    }
+                )
+                return response.content["session_id"]
+
+            sid, next_sid = await create(1), await create(2)
+            body = {
+                "input_ids": [4, 5],
+                "sampling_params": {
+                    "max_new_tokens": 2,
+                    "min_new_tokens": 1,
+                    "stop_token_ids": [11],
+                    "no_stop_trim": True,
+                },
+            }
+            with pytest.raises(RuntimeError, match="before publishing"):
+                entry.resume_sampling()
+            first = asyncio.create_task(entry.generate(sid, body))
+            await asyncio.sleep(0)
+            assert not first.done() and not sent
+            version = 1
+            choice["weight_versions"] = [{"version": "1", "start": 0, "end": 2}]
+            entry.resume_sampling()
+            await arrived.wait()
+            pause = asyncio.create_task(entry.pause_sampling())
+            await asyncio.sleep(0)
+            assert not pause.done()
+            queued = asyncio.create_task(entry.generate(next_sid, body))
+            release.set()
+            response = await first
+            await pause
+            assert response.content == {
+                "output_ids": [10, 11],
+                "weight_version": 1,
+                "finish_reason": {"type": "stop", "matched": 11},
+                "cached_tokens": 1,
+            }
+            assert len(sent) == 1 and not queued.done()
+            assert sent[0]["model"] == str(tmp_path)
+            assert sent[0]["prompt"] == [4, 5]
+            assert sent[0]["add_special_tokens"] is False
+            assert sent[0]["return_token_ids"] and sent[0]["return_weight_versions"]
+            assert sent[0]["temperature"] == 0
+            assert sent[0]["max_tokens"] == 2 and sent[0]["stop_token_ids"] == [11]
+            assert sent[0]["min_tokens"] == 1
+            assert sent[0]["include_stop_str_in_output"] is True
+            assert sent[0].get("logprobs") == (0 if return_logprobs else None)
+
+            version = 2
+            choice["weight_versions"] = [{"version": "2", "start": 0, "end": 2}]
+            entry.resume_sampling()
+            assert (await queued).content["weight_version"] == 2
+            assert (
+                await entry.generate(sid, {"text": "prompt", "image_data": []})
+            ).status_code == 400
+            if return_logprobs:
+                choice["logprobs"] = {"token_logprobs": [-0.1]}
+                assert (await entry.generate(sid, body)).status_code == 500
+                choice["logprobs"] = {"token_logprobs": [-0.1, -0.2]}
+            for spans in (
+                None,
+                [{"version": "1", "start": 0, "end": 2}],
+                [{"version": "2", "start": 0, "end": 1}],
+                [
+                    {"version": "1", "start": 0, "end": 1},
+                    {"version": "2", "start": 1, "end": 2},
+                ],
+            ):
+                choice["weight_versions"] = spans
+                assert (await entry.generate(sid, body)).status_code == 500
+            await writer.flush()
+            assert len(payloads.items) == 2
+            for published, (_, part) in enumerate(payloads.items, 1):
+                assert part.version_start == part.weight_version == published
+                assert part.input_ids == [4, 5] and part.output_ids == [10, 11]
+                assert part.logprobs == ([-0.1, -0.2] if return_logprobs else None)
+
+            await entry.pause_sampling()
+            blocked = asyncio.create_task(entry.generate(sid, body))
+            await asyncio.sleep(0)
+            entry.stop_sampling()
+            assert (await blocked).status_code == 503
+            await writer.aclose()
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
 def test_agentic_session_server_endpoint_spec_payload_sharding_and_http_proxy():
     """Verify endpoint timeout/keepalive/node_rank metadata, per-rank payload
     channel selection, and HttpSessionProxy sticky routing + pickle roundtrip."""

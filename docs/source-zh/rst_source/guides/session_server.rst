@@ -1,7 +1,9 @@
 Session Server
 ==============
 
-Session Server 在 rollout 节点保存多轮 Agent 轨迹。节点 0 上的 Buffer Worker 只接收组元数据，Actor 取回各轮输入、回复和 logprob 后组装训练序列。Session Server 通过 SGLang Router 转发生成请求，也提供兼容 OpenAI 的 ``/v1/chat/completions`` 接口。
+Session Server 在 rollout 节点保存多轮 Agent 轨迹。节点 0 上的 Buffer Worker 只接收组元数据，Actor 取回各轮输入、回复和 logprob 后组装训练序列。本页以 SGLang 为例。Session Server 通过共享的 SGLang Router 转发生成请求，也提供兼容 OpenAI 的 ``/v1/chat/completions`` 接口。
+
+单机使用 FSDP 训练文本模型时，Session Server 也可以直连 vLLM，详见 :ref:`同卡部署的 vLLM 服务 <session-server-vllm>`。
 
 多轮图文任务可直接查看 :ref:`在自定义 Agent 中逐轮传图 <session-server-images>`。了解数据流和训练流程，参见 :doc:`Session Server 架构 <../concepts/session_server_architecture>` 与 :doc:`异步 Agent RL <async_agentic>`。具身 SGLang 评测与 RL 训练（使用 ``session_server.transport: channel``）见 :doc:`具身 Rollout 模型（SGLang） <../extending/sglang_embodied_model>`。
 
@@ -17,7 +19,7 @@ Session Server 在 rollout 节点保存多轮 Agent 轨迹。节点 0 上的 Buf
    * - **适用场景**
      - 同组轨迹共享长前缀、每组数据量大（如长上下文或大组规模）、node 0 内存紧张，或 Agent 直接调用 OpenAI chat completions 接口。
    * - **保持默认**
-     - Agentic 任务使用同步或评测 Runner、需要 ``pause_mode: drain``，或小规模训练不希望额外部署服务进程时保持关闭；具身 SGLang 训练与评测默认通过 ``transport: channel`` 自动启用。
+     - 使用 SGLang 的 Agentic 任务如需同步训练、评测或 ``pause_mode: drain``，须关闭 session server。小规模训练也可省去这些服务进程。具身 SGLang 训练与评测默认通过 ``transport: channel`` 自动启用。
    * - **启动组件**
      - Agentic 任务在 rollout 节点上启动 HTTP session server、每个服务对应的 payload channel 以及 1 个共享 SGLang Router；具身 SGLang 任务通过 RLinf channel（``transport: channel``，不启动 HTTP 服务）运行 session server，Router 按需启用。
 
@@ -31,7 +33,7 @@ Session Server 在 rollout 节点保存多轮 Agent 轨迹。节点 0 上的 Buf
    session_server:
      enable: true
 
-Agentic 任务启动校验要求满足以下条件：
+使用 SGLang 的 Agentic 任务需满足以下启动条件。
 
 .. list-table::
    :header-rows: 1
@@ -303,7 +305,7 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
         - 说明
       * - ``enable``
         - ``True``\ （Agentic）/ ``False``\ （具身）
-        - 是否启动共享 SGLang Router（Agentic 任务须保持为 ``True``；具身任务开启时需安装包含具身路由支持的 Router 版本）。
+        - 是否启动共享 SGLang Router。使用 SGLang 的 Agentic 任务须保持为 ``True``。具身任务开启时需安装包含具身路由支持的 Router 版本。
       * - ``type``
         - ``sglang``
         - Router 后端类型（须为 ``sglang``）。
@@ -338,7 +340,7 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
       * - 维度
         - 限制说明
       * - Runner 与后端
-        - Agentic 任务仅支持异步 Runner、Megatron 或 FSDP Actor 与 SGLang Server 后端（具身 SGLang 训练与评测通过 ``transport: channel`` 运行在同步 RL 与独立评测 Runner 中）；接入自定义 Runner 见 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。
+        - 使用 SGLang 的 Agentic 任务需要异步 Runner 和 Megatron 或 FSDP Actor。具身 SGLang 训练与评测通过 ``transport: channel`` 运行在同步 RL 与独立评测 Runner 中。接入自定义 Runner 见 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。
       * - 多模态 Actor
         - 内置多模态 session server 训练支持 FSDP Actor 与 Megatron-Bridge Qwen3-VL / Qwen3.5-VL Actor（解冻视觉模块时需设 ``actor.optim.overlap_grad_reduce: False``）；其他 Megatron 模型在收到多模态 payload 时会直接报错退出。
       * - 流式输出

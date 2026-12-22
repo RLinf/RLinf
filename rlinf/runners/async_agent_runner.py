@@ -23,8 +23,9 @@ from omegaconf.dictconfig import DictConfig
 from torch.utils.data import Dataset
 from tqdm import tqdm
 
+from rlinf.config import is_vllm_server
 from rlinf.runners.agent_runner import AgentRunner
-from rlinf.scheduler import Channel
+from rlinf.scheduler import Channel, ErrorPolicy
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.metric_utils import aggregate_agent_metrics
 from rlinf.utils.placement import ModelParallelComponentPlacement
@@ -45,6 +46,7 @@ if typing.TYPE_CHECKING:
     from rlinf.workers.rollout.session_server.server_worker import SessionServerGroup
     from rlinf.workers.rollout.sglang.router_worker import SGLangRouterWorker
     from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+    from rlinf.workers.rollout.vllm.server_worker import VLLMServerWorker
     from rlinf.workers.rollout.vllm.vllm_worker import VLLMWorker
 
 logging.getLogger().setLevel(logging.INFO)
@@ -63,9 +65,9 @@ class AsyncAgentRunner(AgentRunner):
 
     With `session_server` the data plane changes: the agent loop generates
     through a `SessionProxy` against the session server group, which forwards
-    to the engines through the router and writes the payload itself, so no
-    `rollout_serverless` loop runs and the buffer worker and actor consume
-    payload channels instead of inline results.
+    through the SGLang router or directly to colocated vLLM servers. The
+    session servers write payload channels for the buffer worker and actor,
+    so no `rollout_serverless` loop runs.
     """
 
     def __init__(
@@ -74,7 +76,7 @@ class AsyncAgentRunner(AgentRunner):
         placement: ModelParallelComponentPlacement,
         train_dataset: Dataset,
         val_dataset: Optional[Dataset],
-        rollout: Union["SGLangWorker", "VLLMWorker"],
+        rollout: Union["SGLangWorker", "VLLMWorker", "VLLMServerWorker"],
         inference: Optional["MegatronInference"],
         actor: Union["MegatronActor", "FSDPActor"],
         reward: Optional[RewardWorker],
@@ -85,11 +87,28 @@ class AsyncAgentRunner(AgentRunner):
         session_server: Optional["SessionServerGroup"] = None,
         session_router: Optional["SGLangRouterWorker"] = None,
     ):
-        assert placement.is_disaggregated, (
-            "AsyncAgentRunner: rollout and actor must be deployed "
-            "separately (disaggregated placement); with a shared placement "
-            "the runner does not manage weight offload / onload."
-        )
+        self._vllm_server = is_vllm_server(cfg)
+        self._server_urls: Optional[list[str]] = None
+        if self._vllm_server:
+            if (
+                not placement.is_collocated
+                or session_server is None
+                or session_router is not None
+            ):
+                raise ValueError(
+                    "vLLM IPC requires collocated workers and direct session servers."
+                )
+            # A failed RPC must return control to the runner for teardown.
+            rollout = rollout.on_error(ErrorPolicy.RAISE)
+            session_server = session_server.on_error(ErrorPolicy.RAISE)
+            actor = actor.on_error(ErrorPolicy.RAISE)
+            agent_loop = agent_loop.on_error(ErrorPolicy.RAISE)
+        else:
+            assert placement.is_disaggregated, (
+                "AsyncAgentRunner: rollout and actor must be deployed "
+                "separately (disaggregated placement); with a shared placement "
+                "the runner does not manage weight offload / onload."
+            )
         assert reward is None, (
             "AsyncAgentRunner: reward workers are invoked once per training "
             "step by the synchronous runner and are not supported here; "
@@ -115,7 +134,7 @@ class AsyncAgentRunner(AgentRunner):
         self.rollout_buffer = rollout_buffer
         self.pause_mode = cfg.rollout.pause_mode
         # With the session server: the entry script (which owns placement)
-        # launches a single multi-rank SessionServerGroup plus the router
+        # launches a multi-rank SessionServerGroup and an optional router
         # group. Per-rank payload channels are created on each rank's node
         # during _start_session_servers.
         self._session_server = session_server
@@ -131,13 +150,8 @@ class AsyncAgentRunner(AgentRunner):
         # Finished groups from the agent loop arrive here and are buffered
         # by the rollout buffer worker before reaching the actor.
         self.agent_output_channel = Channel.create("AgentOutput")
-        # Weight version each rollout instance has loaded; versions are
-        # reported to the buffer worker, which admits prompts against the
-        # minimum.
-        self._rollout_loaded_versions: dict[int, int] = dict.fromkeys(
-            range(self.component_placement.rollout_num_model_instances),
-            self.global_steps,
-        )
+        # Only expose versions after the first successful weight sync.
+        self._rollout_loaded_versions: dict[int, int] = {}
 
     def _rollout_target(self, instance_ids: Optional[set[int]]):
         """The rollout group restricted to `instance_ids` (None = all).
@@ -160,13 +174,10 @@ class AsyncAgentRunner(AgentRunner):
         instance_ids: Optional[set[int]] = None,
         pause_generation: bool = True,
     ):
-        """Pause generation, sync actor weights to rollout, then resume.
+        """Transfer weights, then publish the loaded versions before sampling.
 
-        Order: pause -> transfer (actor pushes, rollout pulls with `version`,
-        actor drops the reshard buffers) -> continue. `instance_ids` selects
-        the rollout instances to sync; pause and continue target the same
-        ones. `pause_generation=False` skips the pause/continue pair: before
-        the rollout serverless loop starts there is no generation to pause.
+        The first SGLang sync can skip pausing its serverless loop. Direct
+        vLLM endpoints always drain, including on the first sync after resume.
         """
         assert instance_ids is None, (
             "Syncing a subset of rollout instances is not supported: the "
@@ -174,6 +185,14 @@ class AsyncAgentRunner(AgentRunner):
             "sync_model_to_rollout call, so a subset sync needs the actor "
             "side to change first."
         )
+        if self._vllm_server:
+            try:
+                self._sync_vllm_weights(version)
+            except BaseException:
+                # Stock vLLM cannot roll back a partially written update.
+                self._stop_after_failure()
+                raise
+            return
         if pause_generation:
             with self.timer("sync/pause"):
                 self._rollout_target(instance_ids).pause_generation(
@@ -188,28 +207,61 @@ class AsyncAgentRunner(AgentRunner):
         if pause_generation:
             with self.timer("sync/continue"):
                 self._rollout_target(instance_ids).continue_generation().wait()
-        for instance_id in self._synced_instances(instance_ids):
-            self._rollout_loaded_versions[instance_id] = version
+        versions = dict.fromkeys(
+            range(self.component_placement.rollout_num_model_instances), version
+        )
+        self._publish_loaded_versions(versions)
 
-    def _synced_instances(self, instance_ids: Optional[set[int]]) -> set[int]:
-        """The instance ids a sync with `instance_ids` covers (None = all)."""
-        if instance_ids is None:
-            return set(self._rollout_loaded_versions)
-        return instance_ids
+    def _sync_vllm_weights(self, version: int) -> None:
+        # Block new forwards and wait for in-flight requests on every session
+        # rank before touching the engines or their prefix caches.
+        with self.timer("sync/pause"):
+            self._session_server.pause_sampling().wait()
+            self.rollout.pause_generation(mode=self.pause_mode).wait()
+        with self.timer("sync/transfer"):
+            self.rollout.start_weight_update().wait()
+            self.actor.sync_model_to_rollout().wait()
+            self.rollout.finish_weight_update(version).wait()
+            # WorkerGroup results are rank ordered. With one server per GPU
+            # each rollout rank is the corresponding model instance id.
+            values = self.rollout.get_weight_version().wait()
+            expected = self.component_placement.rollout_num_model_instances
+            if (
+                not values
+                or len(values) != expected
+                or any(value != version for value in values)
+            ):
+                raise RuntimeError(
+                    f"Expected version {version} on all {expected} vLLM servers, "
+                    f"received {values!r}."
+                )
+            versions = dict(enumerate(values))
+        with self.timer("sync/continue"):
+            self.rollout.continue_generation().wait()
+            # Keep the session gate closed until both consumers acknowledge
+            # the same verified versions.
+            self._publish_loaded_versions(versions)
+            self._session_server.resume_sampling().wait()
 
     def _start_session_servers(self) -> Optional["SessionProxy"]:
-        """Initialize the session server group, attach the router, and start serving.
-
-        Runs once the rollout engines are up: initializes ``AgenticEntry`` on
-        every rank, creates per-rank local-node payload channels, registers
-        every rollout instance with the router, starts non-blocking serving,
-        attaches the liveness monitor handle, and returns the serializable
-        :class:`SessionProxy` for the agent loop.
-        """
+        """Bind the session servers to the rollout endpoints and start serving."""
         if self._session_server is None:
             return None
-        from rlinf.workers.rollout.sglang import attach_workers_to_router
-
+        if self._vllm_server:
+            urls = self.rollout.get_server_url().wait()
+            expected = self.component_placement.actor_world_size
+            if (
+                not urls
+                or len(urls) != expected
+                or len(urls) != self.component_placement.rollout_num_model_instances
+                or not all(urls)
+                or len(set(urls)) != expected
+            ):
+                raise RuntimeError(
+                    f"Expected one distinct vLLM URL per actor rank ({expected}), "
+                    f"received {urls!r}."
+                )
+            self._server_urls = urls
         self._session_server.init_worker().wait()
         node_ranks = self._session_server.get_node_rank().wait()
         self._session_payload_channels = [
@@ -220,9 +272,17 @@ class AsyncAgentRunner(AgentRunner):
             )
             for server_index, node_rank in enumerate(node_ranks)
         ]
-        router_url = attach_workers_to_router(
-            self._session_router, self.rollout, init_router=True
-        )
+        if self._vllm_server:
+            self._session_server.set_backend_endpoints(
+                server_urls=self._server_urls
+            ).wait()
+            router_url = None
+        else:
+            from rlinf.workers.rollout.sglang import attach_workers_to_router
+
+            router_url = attach_workers_to_router(
+                self._session_router, self.rollout, init_router=True
+            )
         self._session_server.serve(
             router_url,
             self.agent_output_channel,
@@ -312,8 +372,21 @@ class AsyncAgentRunner(AgentRunner):
             start_step=self.global_steps,
         ).wait()
 
-    def init_actor_critic_workers(self):
-        super().init_actor_critic_workers()
+    def init_workers(self) -> None:
+        """Start rollout and session servers before binding the actor senders."""
+        try:
+            super().init_workers()
+        except BaseException:
+            if self._vllm_server:
+                self._stop_after_failure()
+            raise
+
+    def init_actor_critic_workers(self) -> None:
+        """Initialize the actor and restore the buffer at the same step."""
+        if self._vllm_server:
+            super().init_actor_critic_workers(server_urls=self._server_urls)
+        else:
+            super().init_actor_critic_workers()
         self._load_buffer_checkpoint()
 
     def run(self):
@@ -331,16 +404,10 @@ class AsyncAgentRunner(AgentRunner):
 
         self.run_timer.start_time()
 
-        # First weight sync, with the version at the resume point. No
-        # pause/continue: neither the rollout serverless loop nor the
-        # session servers have started yet, so there is no generation to
-        # pause. Its timing is discarded so it does not add to the first
-        # step's.
+        # Publish the resume version before the continuous loops start.
         self._sync_weights_for_instances(
             version=self.global_steps, pause_generation=False
         )
-        self.rollout_buffer.set_loaded_versions(self._rollout_loaded_versions).wait()
-        self._push_loaded_versions_to_session_servers()
         self.timer.consume_durations()
 
         # The session server keeps the rollout workers off the data
@@ -426,10 +493,6 @@ class AsyncAgentRunner(AgentRunner):
                         self._sync_weights_for_instances(
                             version=self.global_steps,
                         )
-                        self.rollout_buffer.set_loaded_versions(
-                            self._rollout_loaded_versions
-                        ).wait()
-                        self._push_loaded_versions_to_session_servers()
                     # Called every step: the session server expires its
                     # discard records on this call, and its metrics join
                     # the step's rollout metrics. Every server-side value
@@ -588,6 +651,12 @@ class AsyncAgentRunner(AgentRunner):
             # confirm both have exited, then stop the rollout engines.
             self._stop_resident_workers(agent_handle, buffer_handle)
             self._stop_rollouts()
+        except BaseException:
+            # A failed sync already tears down the servers and clears the
+            # handles. Also cover failures in the actor and resident loops.
+            if self._vllm_server and self._session_serve_handles:
+                self._stop_after_failure()
+            raise
         finally:
             # Failure path: stop the resident workers again (a repeated
             # stop is harmless) and tear the servers down. On failures
@@ -608,16 +677,15 @@ class AsyncAgentRunner(AgentRunner):
                 logging.error(f"Closing the progress bar failed: {e}")
             self.metric_logger.finish()
 
-    def _push_loaded_versions_to_session_servers(self):
-        """Send the loaded versions to every session server rank.
-
-        The session server records the minimum as the conservative
-        `version_start` lower bound of the generates it forwards.
-        """
+    def _publish_loaded_versions(self, versions: dict[int, int]) -> None:
+        """Publish one version map for staleness checks and session metadata."""
+        buffer = self.rollout_buffer
+        if self._vllm_server:
+            buffer = buffer.on_error(ErrorPolicy.RAISE)
+        buffer.set_loaded_versions(versions).wait()
         if self._session_server is not None:
-            self._session_server.set_loaded_versions(
-                self._rollout_loaded_versions
-            ).wait()
+            self._session_server.set_loaded_versions(versions).wait()
+        self._rollout_loaded_versions = versions
 
     def _stop_resident_workers(
         self,
@@ -633,6 +701,13 @@ class AsyncAgentRunner(AgentRunner):
         if buffer_handle is not None:
             buffer_handle.wait()
             logging.info("Rollout buffer worker stopped")
+
+    def _stop_after_failure(self) -> None:
+        """Tear down partially initialized or updated servers, preserving the error."""
+        try:
+            self._stop_rollouts()
+        except BaseException as exc:
+            logging.error(f"Failed stopping rollout servers: {exc!r}")
 
     def _stop_rollouts(self):
         """Stop the session server group, router, and rollout engines with error isolation.

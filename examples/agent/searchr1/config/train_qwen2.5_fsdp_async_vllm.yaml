@@ -1,0 +1,36 @@
+# Search-R1 on four GPUs. Each FSDP rank shares its GPU with one vLLM server.
+# Set the model, dataset, search service and vLLM executable paths before launch.
+# bash examples/agent/searchr1/run_train.sh train_qwen2.5_fsdp_async_vllm
+
+defaults:
+  - train_qwen2.5_fsdp_async_session_server
+  - _self_
+
+cluster:
+  component_placement:
+    rollout,reward: 0-3
+
+runner:
+  experiment_name: searchr1-grpo-qwen2.5-3b-ins-fsdp-async-vllm
+
+algorithm:
+  sampling_params:
+    top_k: -1
+    no_stop_trim: true  # Preserve </search> for the tool parser.
+
+rollout:
+  rollout_backend: vllm
+  pause_mode: drain
+  max_running_requests: 32
+  vllm:
+    backend_type: server
+    server_bin: /path/to/vllm-venv/bin/vllm
+    args:
+      - --dtype
+      - half
+      - --max-model-len
+      - "7096"
+      - --max-num-seqs
+      - "32"
+      - --gpu-memory-utilization
+      - "0.30"

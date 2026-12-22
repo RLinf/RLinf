@@ -2421,11 +2421,104 @@ class TestSearchr1AsyncAdmissionCfg:
             ("rollout.rollout_backend", "vllm"),
         ],
     )
-    def test_non_sglang_server_backends_are_rejected(self, key, value):
-        """Async training pauses generation through the SGLang server HTTP
-        interface, so the engine backend and vLLM are rejected."""
+    def test_engine_backends_are_rejected(self, key, value):
+        """An async runner needs a server to pause and resume generation."""
         with pytest.raises(ValueError, match="requires.{0,20}rollout_backend: sglang"):
             self._validate(self._make_cfg(**{key: value}))
+
+    @classmethod
+    def _vllm_config(cls):
+        cfg = cls._make_cfg(
+            **{
+                "cluster.component_placement": {"actor,rollout,reward": "0-1"},
+                "actor.training_backend": "fsdp",
+                "actor.model": {},
+                "rollout.model": {"model_type": "qwen2.5", "model_path": "/model"},
+                "rollout.rollout_backend": "vllm",
+                "rollout.vllm": {"backend_type": "server", "server_bin": "vllm"},
+                "session_server.enable": True,
+            }
+        )
+        del cfg.rollout.sglang
+        del cfg.rollout.pause_mode
+        return cfg
+
+    @staticmethod
+    def _validate_vllm(cfg):
+        import rlinf.config as cfg_mod
+
+        cluster = create_fake_cluster(
+            num_nodes=cfg.cluster.num_nodes, accelerators_per_node=4
+        )
+        with mock.patch.object(cfg_mod, "Cluster", return_value=cluster):
+            cfg_mod.validate_rollout_cfg(cfg.rollout, cfg.algorithm, cfg.actor)
+            cfg_mod.validate_async_agent_cfg(cfg)
+            cfg_mod.validate_session_server_cfg(cfg)
+
+    def test_vllm_server_uses_colocated_workers_without_router(self):
+        from rlinf.workers.rollout.session_server.server_worker import (
+            SessionServerWorker,
+        )
+        from rlinf.workers.rollout.utils import (
+            get_rollout_backend_worker,
+            launch_session_server,
+        )
+        from rlinf.workers.rollout.vllm.server_worker import VLLMServerWorker
+
+        cfg = self._vllm_config()
+        self._validate_vllm(cfg)
+        assert cfg.rollout.pause_mode == "drain"
+        assert "router" not in cfg.rollout
+        assert get_rollout_backend_worker(cfg) is VLLMServerWorker
+        cluster = create_fake_cluster(num_nodes=1, accelerators_per_node=2)
+        placement = ModelParallelComponentPlacement(cfg, cluster)
+        with mock.patch.object(SessionServerWorker, "create_group") as create:
+            session, router = launch_session_server(
+                cfg, cluster, placement.get_strategy("rollout")
+            )
+        assert router is None
+        assert session is create.return_value.launch.return_value
+        strategy = create.return_value.launch.call_args.kwargs["placement_strategy"]
+        assert isinstance(strategy, NodePlacementStrategy)
+        assert len(strategy.get_placement(cluster)) == 1
+
+    @pytest.mark.parametrize(
+        ("key", "value", "error"),
+        [
+            (
+                "cluster.component_placement",
+                {"actor": "0-1", "rollout,reward": "2-3"},
+                "collocated",
+            ),
+            ("cluster.num_nodes", 2, "one node"),
+            ("rollout.tensor_parallel_size", 2, "one server per actor rank"),
+            ("rollout.pause_mode", "retract", "pause_mode"),
+            ("rollout.vllm.backend_type", "unknown", "backend_type"),
+            ("rollout.vllm.server_bin", "", "server_bin"),
+            ("rollout.vllm.args", ["--tensor-parallel-size=2"], "managed option"),
+            ("actor.training_backend", "megatron", "fsdp"),
+            ("session_server.enable", False, "session_server.enable"),
+            ("session_server.topk_log_probs", 3, "topk_log_probs"),
+            ("agentloop.agentic_tokenizer", "qwen", "agentic_tokenizer"),
+            ("rollout.router.enable", True, "rollout.router.enable"),
+            ("runner.async_mode", False, "async_mode"),
+        ],
+    )
+    def test_vllm_server_rejects_unsupported_layout(self, key, value, error):
+        cfg = self._vllm_config()
+        OmegaConf.update(cfg, key, value, merge=False)
+        with pytest.raises(ValueError, match=error):
+            self._validate_vllm(cfg)
+
+    def test_vllm_defaults_to_native_engine(self):
+        from rlinf.config import is_vllm_server, validate_rollout_cfg
+
+        cfg = self._vllm_config()
+        cfg.rollout.vllm = {}
+        validate_rollout_cfg(cfg.rollout, cfg.algorithm, cfg.actor)
+        assert not is_vllm_server(cfg)
+        assert cfg.rollout.vllm.backend_type == "engine"
+        assert cfg.rollout.vllm.enable_chunked_prefill
 
     def test_defaults_are_derived(self):
         """Unset caps derive from engine capacity and batch size."""

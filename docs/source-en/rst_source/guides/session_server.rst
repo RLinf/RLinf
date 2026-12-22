@@ -1,7 +1,9 @@
 Session Server
 ==============
 
-The session server keeps multi-turn trajectories on the rollout nodes. The buffer worker on node 0 receives group metadata, and the actor fetches each turn’s inputs, responses, and logprobs to build training sequences. The session server forwards requests through the SGLang router and exposes an OpenAI-compatible ``/v1/chat/completions`` endpoint.
+The session server keeps multi-turn trajectories on the rollout nodes. The buffer worker on node 0 receives group metadata, and the actor fetches each turn’s inputs, responses, and logprobs to build training sequences. In the SGLang setup described here, the session server forwards requests through a shared router and exposes an OpenAI-compatible ``/v1/chat/completions`` endpoint.
+
+For single-node text training with FSDP and direct requests to vLLM, see :ref:`Colocated vLLM Servers <session-server-vllm>`.
 
 For multi-turn image tasks, see :ref:`Send Images from a Custom Agent <session-server-images>`. For background, see :doc:`Session Server Architecture <../concepts/session_server_architecture>` and :doc:`Async Agentic RL <async_agentic>`. For embodied SGLang evaluation and RL (which run over ``session_server.transport: channel``), see :doc:`Embodied Rollout Model (SGLang) <../extending/sglang_embodied_model>`.
 
@@ -17,7 +19,7 @@ When to Use It
    * - **When to enable**
      - Trajectories share long prefixes, groups have large payloads (for example long contexts or large group sizes), node 0 memory is tight, or your agents call the OpenAI chat completions API.
    * - **Keep default when**
-     - For agentic tasks: you use a synchronous or evaluation runner, need ``pause_mode: drain``, or run small jobs that do not need extra server processes. Embodied SGLang training and evaluation enable the session server automatically over ``transport: channel``.
+     - For SGLang agents, keep the session server off if you use a synchronous or evaluation runner, need ``pause_mode: drain``, or run small jobs that do not need extra server processes. Embodied SGLang training and evaluation enable the session server automatically over ``transport: channel``.
    * - **What starts**
      - For agentic tasks: HTTP session servers on rollout nodes, per-server payload channels, and one shared SGLang router. For embodied SGLang tasks: channel-based session servers (``transport: channel``, no HTTP server) with an optional SGLang router.
 
@@ -31,7 +33,7 @@ The setup below applies to **agentic** tasks (embodied SGLang runs enable the se
    session_server:
      enable: true
 
-Startup config validation for agentic tasks requires:
+The following startup requirements apply to agentic tasks with SGLang.
 
 .. list-table::
    :header-rows: 1
@@ -303,7 +305,7 @@ Configuration and Limits
         - Description
       * - ``enable``
         - ``True`` (agentic) / ``False`` (embodied)
-        - Launch the shared SGLang router (must stay ``True`` for agentic session server runs; embodied tasks require a router build with embodied routes when enabled).
+        - Launch the shared SGLang router. Keep this set to ``True`` for agentic SGLang sessions. Embodied tasks need a router build with embodied routes when enabled.
       * - ``type``
         - ``sglang``
         - Router backend type (must be ``sglang``).
@@ -338,7 +340,7 @@ Configuration and Limits
       * - Area
         - Limitation
       * - Runner & backend
-        - Agentic tasks require the async runner, Megatron or FSDP actor, and SGLang server backend (embodied SGLang tasks use ``transport: channel`` in synchronous RL and standalone evaluation). To wire another runner, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
+        - Agentic tasks with SGLang require the async runner and a Megatron or FSDP actor (embodied SGLang tasks use ``transport: channel`` in synchronous RL and standalone evaluation). To wire another runner, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
       * - Multimodal actor
         - Built-in multimodal session server training supports FSDP actors and Megatron-Bridge Qwen3-VL / Qwen3.5-VL actors (set ``actor.optim.overlap_grad_reduce: False`` when vision modules are unfrozen); other Megatron models fail fast on multimodal payloads.
       * - Chat streaming

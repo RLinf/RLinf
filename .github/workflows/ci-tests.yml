@@ -569,8 +569,6 @@ jobs:
               - 'rlinf/workers/actor/fsdp_actor_worker.py'
               - 'rlinf/workers/actor/ma_fsdp_actor_worker.py'
             agent_vllm: &agent_vllm
-              - 'rlinf/runners/vllm_wte_runner.py'
-              - 'rlinf/workers/actor/fsdp_wte.py'
               - 'tests/e2e_tests/reasoning/wte/**'
               - 'requirements/agentic/vllm_*.txt'
               - 'rlinf/hybrid_engines/vllm/**'
@@ -812,6 +810,7 @@ jobs:
             unit_accel: &unit_accel
               - &wte_transport 'rlinf/workers/rollout/vllm/**'
               - 'tests/unit_tests/test_wte_transport.py'
+              - 'tests/unit_tests/test_wte_workers.py'
               - 'tests/conftest.py'
               - 'tests/unit_tests/test_channel.py'
               - 'tests/unit_tests/test_cluster_config.py'

@@ -33,12 +33,14 @@ import json
 import os
 import time
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, AsyncIterator, Callable, Optional
 
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
+from rlinf.config import is_vllm_server
 from rlinf.data.schema.reasoning_results import (
     DiscardedGroup,
     GroupMetadata,
@@ -225,6 +227,20 @@ class _GroupState:
 class AgenticEntry:
     """Plugin runtime executing agentic LLM session requests on CPU."""
 
+    @staticmethod
+    def default_sampling_params(cfg: DictConfig) -> dict:
+        """Resolve the defaults shared by generation and assembly verification."""
+        if not is_vllm_server(cfg):
+            from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+
+            return SGLangWorker.get_default_sampling_params(cfg)
+
+        sampling = cfg.rollout.get("sampling_params") or cfg.algorithm.sampling_params
+        params = OmegaConf.to_container(sampling, resolve=True)
+        if not params.pop("do_sample"):
+            params["temperature"] = 0
+        return params
+
     def __init__(
         self,
         cfg: DictConfig,
@@ -257,12 +273,18 @@ class AgenticEntry:
             for task_name, settings in session_server_cfg.per_task.items()
         }
         self._expected_group_size = int(cfg.algorithm.group_size)
+        self._vllm_server = is_vllm_server(cfg)
+        self._sampling_ready = asyncio.Event()
+        self._drained = asyncio.Event()
+        self._drained.set()
+        self._active_turns = 0
+        self._stopping = False
+        if not self._vllm_server:
+            self._sampling_ready.set()
         if sampling_params is not None:
             self._sampling_params = copy.deepcopy(sampling_params)
         else:
-            from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
-
-            self._sampling_params = SGLangWorker.get_default_sampling_params(cfg)
+            self._sampling_params = self.default_sampling_params(cfg)
         self._return_logprob = bool(cfg.rollout.return_logprobs)
         self._topk_log_probs = int(session_server_cfg.get("topk_log_probs", 0))
         self._detokenize = bool(cfg.rollout.get("detokenize", True))
@@ -270,7 +292,11 @@ class AgenticEntry:
         self._visual_placeholder_ids = _visual_placeholder_ids(
             model.get("model_path") if model else None
         )
-        self._discard_record_ttl_s = float(cfg.rollout.router.max_idle_secs)
+        self._discard_record_ttl_s = (
+            max([self._generate_timeout_s, *self._per_task_generate_timeout_s.values()])
+            if self._vllm_server
+            else float(cfg.rollout.router.max_idle_secs)
+        )
         self._verify_assembly = bool(session_server_cfg.verify_assembly)
         self._use_media_urls = bool(session_server_cfg.get("use_media_urls", True))
         max_media_store_bytes = (
@@ -351,6 +377,10 @@ class AgenticEntry:
         payload_writer: PayloadWriter,
     ) -> None:
         """Bind the per-serve output channel and payload writer."""
+        if self._stopping:
+            self._stopping = False
+            if self._vllm_server:
+                self._sampling_ready.clear()
         self._agent_output_channel = agent_output_channel
         self._payload_writer = payload_writer
         self._media_base_url = None
@@ -447,10 +477,8 @@ class AgenticEntry:
     def expire_discard_records(self) -> None:
         """Drop discard records older than their TTL.
 
-        The sweep piggybacks on the runner's metrics polling. The TTL matches
-        the router's routing-key idle timeout: past it the group's prefix
-        affinity is gone anyway, and any straggler still holding the group is
-        older than any request the run will ever send for it.
+        The sweep runs during metrics polling. Keep records for the router's
+        idle timeout or the longest direct generation timeout.
         """
         now = time.monotonic()
         expired = [
@@ -594,15 +622,62 @@ class AgenticEntry:
             )
         return None
 
+    async def pause_sampling(self) -> None:
+        """Block new turns and drain admitted turns before changing weights."""
+        self._sampling_ready.clear()
+        await self._drained.wait()
+
+    def resume_sampling(self) -> None:
+        """Admit waiting turns after the runner publishes the loaded versions."""
+        if self._get_min_loaded_version() is None:
+            raise RuntimeError(
+                "Cannot resume sampling before publishing a weight version"
+            )
+        self._sampling_ready.set()
+
+    def stop_sampling(self) -> None:
+        """Wake waiting turns so HTTP shutdown can complete after an update fails."""
+        self._stopping = True
+        self._sampling_ready.set()
+
+    @asynccontextmanager
+    async def _admit_turn(
+        self, session: _SessionState
+    ) -> AsyncIterator[Optional[tuple[int, str]]]:
+        # A waiting request owns its session, but does not delay the drain.
+        session.inflight = True
+        try:
+            while not self._sampling_ready.is_set():
+                try:
+                    await asyncio.wait_for(
+                        self._sampling_ready.wait(), timeout=self._generate_timeout_s
+                    )
+                except asyncio.TimeoutError:
+                    yield 503, "timed out waiting for sampling to resume"
+                    return
+            if self._stopping:
+                yield 503, "session server is stopping"
+                return
+            # The gate check and increment run without yielding to pause_sampling.
+            self._active_turns += 1
+            self._drained.clear()
+            try:
+                yield self._turn_refusal(session)
+            finally:
+                self._active_turns -= 1
+                if self._active_turns == 0:
+                    self._drained.set()
+        finally:
+            session.inflight = False
+            self._maybe_release_discarded_group_media(session.group_id)
+
     async def generate(self, sid: str, body: dict) -> AgenticHttpResponse:
         session, error = self._session(sid)
         if error is not None:
             return self._error(*error)
         if session.inflight:
             return self._error(409, _SESSION_BUSY)
-        session.inflight = True
-        try:
-            error = self._turn_refusal(session)
+        async with self._admit_turn(session) as error:
             if error is not None:
                 return self._error(*error)
             rlinf_block = body.get("rlinf") or {}
@@ -616,9 +691,7 @@ class AgenticEntry:
                 return self._error(400, "image_data requires a non-empty text field")
             requested_entry = "multimodal" if is_text_mode else "generate"
             excluded = ("rlinf", "input_ids", "sampling_params", "text", "image_data")
-            # Every other body field rides through to the engine unchanged:
-            # the request is sglang's /generate shape apart from the rlinf
-            # block.
+            # SGLang accepts additional /generate fields directly.
             passthrough = {
                 key: value for key, value in body.items() if key not in excluded
             }
@@ -648,9 +721,6 @@ class AgenticEntry:
                 # responses keep them out of the data plane.
                 content["logprobs"] = result["logprobs"]
             return self._json_response(content)
-        finally:
-            session.inflight = False
-            self._maybe_release_discarded_group_media(session.group_id)
 
     async def _generate_core(
         self,
@@ -675,6 +745,17 @@ class AgenticEntry:
         changing any session state.
         """
         is_text_mode = delta_text is not None
+        if self._vllm_server and (is_text_mode or body_fields):
+            return None, (
+                400,
+                "vLLM text sessions accept input_ids and sampling_params only",
+            )
+        if (
+            self._vllm_server
+            and sampling_overrides is not None
+            and not isinstance(sampling_overrides, dict)
+        ):
+            return None, (400, "vLLM sampling_params must be an object")
         resolved_entry = entry or ("multimodal" if is_text_mode else "generate")
         if session.entry is not None and session.entry != resolved_entry:
             return None, (
@@ -687,6 +768,13 @@ class AgenticEntry:
         if not is_text_mode:
             if not isinstance(input_ids, list) or not input_ids:
                 return None, (400, "input_ids must be a non-empty list")
+            if self._vllm_server and any(
+                type(t) is not int or t < 0 for t in input_ids
+            ):
+                return None, (
+                    400,
+                    "input_ids must contain non-negative integer token IDs",
+                )
         else:
             if self._verify_assembly:
                 return None, (
@@ -847,6 +935,13 @@ class AgenticEntry:
         forwarded["return_logprob"] = self._return_logprob or need_topk
         if need_topk:
             forwarded["top_logprobs_num"] = topk_num
+        if self._vllm_server:
+            try:
+                request = self._vllm_request(input_ids, forwarded["sampling_params"])
+            except ValueError as exc:
+                return None, (400, str(exc))
+        else:
+            request = forwarded
 
         turn_committed = False
         try:
@@ -854,8 +949,10 @@ class AgenticEntry:
                 return None, (410, f"group {session.group_id} was discarded")
             try:
                 result = await self._forward_generate(
-                    forwarded, routing_key, group.task_name
+                    request, routing_key, group.task_name
                 )
+                if self._vllm_server:
+                    result = self._vllm_result(result, input_ids, version_start)
             except Exception as exc:
                 logger.error(
                     "Session server generate forward failed (group %d, traj %d): %r",
@@ -863,7 +960,7 @@ class AgenticEntry:
                     session.traj_index,
                     exc,
                 )
-                return None, (500, f"forwarding to the router failed: {exc!r}")
+                return None, (500, f"backend generation failed: {exc!r}")
 
             meta_info = result.get("meta_info") or {}
             output_ids = result.get("output_ids")
@@ -1042,10 +1139,89 @@ class AgenticEntry:
             params.update(overrides)
         return params
 
+    def _vllm_request(self, input_ids: list[int], params: dict) -> dict:
+        """Build one non-streaming completion from the agent's exact prompt IDs."""
+        supported = {
+            "temperature",
+            "top_k",
+            "top_p",
+            "min_p",
+            "repetition_penalty",
+            "presence_penalty",
+            "frequency_penalty",
+            "seed",
+            "stop",
+            "stop_token_ids",
+            "ignore_eos",
+            "skip_special_tokens",
+            "spaces_between_special_tokens",
+            "max_new_tokens",
+            "min_new_tokens",
+            "no_stop_trim",
+        }
+        unsupported = params.keys() - supported
+        if unsupported:
+            raise ValueError(
+                f"Unsupported vLLM sampling parameters: {sorted(unsupported)}"
+            )
+        request = dict(params)
+        request["max_tokens"] = request.pop("max_new_tokens")
+        request["min_tokens"] = request.pop("min_new_tokens", 0)
+        request["include_stop_str_in_output"] = request.pop("no_stop_trim", False)
+        request.update(
+            model=self._cfg.rollout.model.model_path,
+            prompt=input_ids,
+            add_special_tokens=False,
+            return_token_ids=True,
+            return_weight_versions=True,
+        )
+        if self._return_logprob:
+            request["logprobs"] = 0
+        return request
+
+    @staticmethod
+    def _vllm_result(response: dict, input_ids: list[int], version: int) -> dict:
+        """Normalize vLLM's single completion for the shared turn and payload checks."""
+        (choice,) = response["choices"]
+        reason = choice["finish_reason"]
+        if reason == "abort":
+            return {"output_ids": [], "meta_info": {"finish_reason": {"type": "abort"}}}
+        if reason not in ("stop", "length"):
+            raise ValueError(f"Unexpected vLLM finish reason {reason!r}")
+        if choice.get("prompt_token_ids") != input_ids:
+            raise ValueError(
+                "vLLM prompt_token_ids differ from the submitted input_ids"
+            )
+        output_ids = choice["token_ids"]
+        # Drain mode guarantees a single version for every token in the turn.
+        spans = choice.get("weight_versions")
+        expected = [{"version": str(version), "start": 0, "end": len(output_ids)}]
+        if spans != expected:
+            raise ValueError(f"Expected vLLM weight_versions {expected}, got {spans!r}")
+        usage = response["usage"]
+        finish_reason = {"type": reason}
+        if choice.get("stop_reason") is not None:
+            finish_reason["matched"] = choice["stop_reason"]
+        return {
+            "text": choice["text"],
+            "output_ids": output_ids,
+            "meta_info": {
+                "finish_reason": finish_reason,
+                "weight_version": spans[0]["version"],
+                "prompt_tokens": usage["prompt_tokens"],
+                "cached_tokens": (usage.get("prompt_tokens_details") or {}).get(
+                    "cached_tokens", 0
+                ),
+                "output_token_logprobs": (choice.get("logprobs") or {}).get(
+                    "token_logprobs"
+                ),
+            },
+        }
+
     async def _forward_generate(
         self, body: dict, routing_key: int, task_name: str
     ) -> dict:
-        """POST to the router's /generate; connect failures are retried.
+        """POST one backend request, retrying connection failures.
 
         Only ``ClientConnectorError`` is retried: the connection was never
         established, so the request was never sent and resending draws no new
@@ -1059,14 +1235,14 @@ class AgenticEntry:
         timeout_s = self._per_task_generate_timeout_s.get(
             task_name, self._generate_timeout_s
         )
-        headers = {"X-SMG-Routing-Key": str(routing_key)}
+        headers = {} if self._vllm_server else {"X-SMG-Routing-Key": str(routing_key)}
         max_retries = 3
         for attempt in range(max_retries):
             try:
                 return await self._post_generate(body, headers, routing_key, timeout_s)
             except aiohttp.ClientConnectorError as exc:
                 logger.warning(
-                    "Router connection error on generate attempt %d/%d (%s: %s), retrying",
+                    "Backend connection error on generate attempt %d/%d (%s: %s), retrying",
                     attempt + 1,
                     max_retries + 1,
                     type(exc).__name__,
@@ -1082,11 +1258,12 @@ class AgenticEntry:
         routing_key: int,
         timeout_s: float,
     ) -> dict:
-        """One /generate POST, with the forward-time metrics accounted."""
+        """One generation POST, with the forward-time metrics accounted."""
         started = asyncio.get_running_loop().time()
         client = self._select_backend_client(routing_key)
+        path = "/v1/completions" if self._vllm_server else "/generate"
         result = await client.async_post(
-            "/generate", body, headers=headers, timeout_s=timeout_s
+            path, body, headers=headers, timeout_s=timeout_s
         )
         elapsed = asyncio.get_running_loop().time() - started
         self._record_forward(elapsed, 1)
@@ -1126,9 +1303,7 @@ class AgenticEntry:
             return self._openai_error(400, reason, "invalid_request")
         if session.inflight:
             return self._openai_error(409, _SESSION_BUSY, "session_busy")
-        session.inflight = True
-        try:
-            error = self._turn_refusal(session)
+        async with self._admit_turn(session) as error:
             if error is not None:
                 return self._openai_error(*error, "generation_failed")
             if session.entry is not None and session.entry != "chat":
@@ -1222,9 +1397,6 @@ class AgenticEntry:
                     headers={"cache-control": "no-cache", "x-accel-buffering": "no"},
                 )
             return self._json_response(response)
-        finally:
-            session.inflight = False
-            self._maybe_release_discarded_group_media(session.group_id)
 
     def _session_max_len(self, session: _SessionState) -> int:
         """The longest sequence this session's turns may produce.

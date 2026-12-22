@@ -1,16 +1,123 @@
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor,rollout,reward: "0"
 runner:
   type: reasoning
   task_type: reasoning
+  async_mode: true
+  max_epochs: 1
+  seq_length: 64
+  resume_dir: null
+  logger:
+    log_path: ../results/tiny_llama
+    project_name: rlinf
+    experiment_name: tiny_llama
+    logger_backends: null
+algorithm:
+  group_size: 2
+  n_minibatches: 1
+  training_batch_size_per_gpu: 1
+  logprob_forward_micro_batch_size: 1
+  recompute_logprobs: false
+  adv_type: grpo_dynamic
+  loss_type: actor
+  loss_agg_func: token-mean
+  kl_beta: 0.0
+  kl_penalty_type: low_var_kl
+  ratio_clip_eps: 0.2
+  entropy_bonus: 0.0
+  calculate_entropy: false
+  sampling_params:
+    do_sample: false
+    temperature: 0.0
+    max_new_tokens: 1
+    top_k: -1
+    top_p: 1.0
+data:
+  max_prompt_length: 32
+  rollout_batch_size: 1
+  val_rollout_batch_size: null
+  shuffle: false
+  num_workers: 0
+  seed: 1234
+agentloop:
+  group_name: AgentLoopGroup
+  task_name: tiny
+  is_dynamic_rollout_batch: true
+  print_outputs: false
+rollout_buffer:
+  group_name: RolloutBufferGroup
+session_server:
+  host: 127.0.0.1
+  port: 0
+  enable: true
+  verify_assembly: true
+reward:
+  use_reward_model: false
+critic:
+  use_critic_model: false
 actor:
-  bucket_size: 65536
+  group_name: ActorGroup
+  training_backend: fsdp
+  enable_offload: false
+  seed: 1234
+  sync_bucket_capacity: 65536
+  sync_precision: bf16
+  model:
+    model_type: ${rollout.model.model_type}
+    model_path: ${rollout.model.model_path}
+    precision: fp32
+    seq_length: 64
+    encoder_seq_length: 64
+  optim:
+    optimizer: adam
+    lr: 1.0e-6
+    lr_scheduler: constant
+    total_training_steps: 3
+    lr_warmup_steps_ratio: 0.0
+    min_lr: 0.0
+    clip_grad: 1.0
+    adam_beta1: 0.9
+    adam_beta2: 0.95
+    adam_eps: 1.0e-5
+    weight_decay: 0.0
+  tokenizer:
+    tokenizer_model: ${rollout.model.model_path}
+    use_fast: true
+    trust_remote_code: false
+    padding_side: right
+  fsdp_config:
+    strategy: fsdp2
+    sharding_strategy: full_shard
+    gradient_checkpointing: false
+    use_liger_kernel: false
+    mixed_precision:
+      param_dtype: bf16
+      reduce_dtype: fp32
+      buffer_dtype: fp32
 rollout:
+  group_name: RolloutGroup
+  rollout_backend: vllm
+  pause_mode: drain
+  tensor_parallel_size: 1
+  pipeline_parallel_size: 1
+  max_running_requests: 4
+  return_logprobs: true
+  detokenize: true
+  model:
+    model_path: ???
+    model_type: tiny_llama
+    precision: bf16
+    trust_remote_code: false
   vllm:
+    backend_type: server
     args:
-      - --served-model-name
-      - wte-probe
       - --dtype
       - bfloat16
       - --enforce-eager
+      - --attention-backend
+      - FLASH_ATTN
       - --max-model-len
       - "64"
       - --max-num-seqs
@@ -21,8 +128,3 @@ rollout:
       - "268435456"
       - --worker-extension-cls
       - tiny_llama.WeightProbe
-request:
-  model: wte-probe
-  prompt: [4, 5, 6]
-  max_tokens: 1
-  temperature: 0

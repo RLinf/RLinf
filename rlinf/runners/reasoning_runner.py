@@ -50,6 +50,7 @@ if typing.TYPE_CHECKING:
     )
     from rlinf.workers.reward.reward_worker import RewardWorker
     from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+    from rlinf.workers.rollout.vllm.server_worker import VLLMServerWorker
     from rlinf.workers.rollout.vllm.vllm_worker import VLLMWorker
 
 logging.getLogger().setLevel(logging.INFO)
@@ -64,7 +65,7 @@ class ReasoningRunner:
         placement: "ModelParallelComponentPlacement",
         train_dataset: Dataset,
         val_dataset: Optional[Dataset],
-        rollout: Union["SGLangWorker", "VLLMWorker"],
+        rollout: Union["SGLangWorker", "VLLMWorker", "VLLMServerWorker"],
         actor_inference: Optional[Union["MegatronActorInference", "FSDPInference"]],
         actor: Union["FSDPActor", "MegatronActor"],
         reward: Optional["RewardWorker"],
@@ -243,12 +244,12 @@ class ReasoningRunner:
         if self.use_pre_process_policy:
             self.rollout.offload_engine().wait()
 
-    def init_actor_critic_workers(self):
-        """init actor worker, critic worker and reward worker."""
+    def init_actor_critic_workers(self, **actor_init_kwargs: typing.Any) -> None:
+        """Initialize training workers and restore the checkpoint if requested."""
         if self.reward is not None:
             self.reward.init_worker().wait()
 
-        self.actor.init_worker().wait()
+        self.actor.init_worker(**actor_init_kwargs).wait()
         if self.has_dedicated_actor_inference:
             actor_inference_handle = self.actor_inference.init_worker()
 

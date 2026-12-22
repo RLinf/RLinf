@@ -17,9 +17,8 @@
 Covers `run_agentloop_rollout_continuously` (stop exit, error propagation,
 in-flight cancellation, metric records on the metric channel), the
 multi-turn rollout's per-turn version collection, the loop's idle-time
-accounting, and the runner's metric drain/aggregation. No Ray, sglang, or
-Megatron is launched; the tests importing the runner or the Megatron actor
-skip when those are absent.
+accounting, the runner's metric aggregation and the vLLM update schedule.
+The tests run without starting Ray or a model server.
 """
 
 import asyncio
@@ -137,7 +136,6 @@ class TestGetAgentMetrics:
 
     @staticmethod
     def _make_runner():
-        pytest.importorskip("megatron.core")
         from rlinf.runners.async_agent_runner import AsyncAgentRunner
 
         runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
@@ -559,7 +557,6 @@ class TestRunnerConstruction:
 
     def test_collocated_placement_rejected(self):
         """A non-disaggregated placement fails construction."""
-        pytest.importorskip("megatron.core")
         from omegaconf import DictConfig
 
         from rlinf.runners.async_agent_runner import AsyncAgentRunner
@@ -589,7 +586,6 @@ class TestSyncWeightsInstanceSubset:
 
     def test_instance_subset_rejected(self):
         """Passing instance ids fails: the actor pushes to all instances."""
-        pytest.importorskip("megatron.core")
         from rlinf.runners.async_agent_runner import AsyncAgentRunner
 
         runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
@@ -598,6 +594,162 @@ class TestSyncWeightsInstanceSubset:
             raise AssertionError("expected the sync to fail")
         except AssertionError as e:
             assert "subset" in str(e)
+
+
+class TestVllmServerWeightSync:
+    """Exercise the async runner across the RPC boundary without GPU processes."""
+
+    @pytest.fixture
+    def runner(self):
+        from rlinf.runners.async_agent_runner import AsyncAgentRunner
+        from rlinf.scheduler import Channel
+
+        cfg = OmegaConf.create(
+            {
+                "runner": {
+                    "max_epochs": 1,
+                    "resume_dir": None,
+                    "logger": {"logger_backends": []},
+                },
+                "algorithm": {"kl_beta": 0, "recompute_logprobs": False},
+                "actor": {"training_backend": "fsdp"},
+                "data": {
+                    "shuffle": False,
+                    "rollout_batch_size": 1,
+                    "num_workers": 0,
+                    "val_rollout_batch_size": None,
+                },
+                "rollout": {
+                    "rollout_backend": "vllm",
+                    "vllm": {"backend_type": "server"},
+                    "pause_mode": "drain",
+                },
+                "session_server": {"payload_shards": 1},
+            }
+        )
+        placement = SimpleNamespace(
+            is_collocated=True,
+            is_pipeline=False,
+            rollout_num_model_instances=2,
+            actor_world_size=2,
+        )
+        groups = mock.MagicMock()
+        for group in (
+            groups.servers,
+            groups.actor,
+            groups.session,
+            groups.buffer,
+            groups.agent_loop,
+        ):
+            group.on_error.return_value = group
+        groups.servers.get_server_url.return_value.wait.return_value = [
+            "http://localhost:1",
+            "http://localhost:2",
+        ]
+        groups.session.get_node_rank.return_value.wait.return_value = [0]
+        groups.agent_loop._workers = [object()]
+        with mock.patch.object(
+            Channel, "create", side_effect=lambda *a, **kw: _QueueChannel()
+        ):
+            runner = AsyncAgentRunner(
+                cfg,
+                placement,
+                train_dataset=range(1),
+                val_dataset=None,
+                rollout=groups.servers,
+                inference=None,
+                actor=groups.actor,
+                reward=None,
+                agent_loop=groups.agent_loop,
+                rollout_buffer=groups.buffer,
+                session_server=groups.session,
+            )
+            yield runner, groups
+
+    def test_startup_binds_every_rank_and_first_sync_drains(self, runner):
+        runner, groups = runner
+        runner.init_workers()
+        groups.servers.init_server.return_value.wait.assert_called_once()
+        urls = groups.servers.get_server_url.return_value.wait.return_value
+        groups.session.set_backend_endpoints.assert_called_once_with(server_urls=urls)
+        groups.actor.init_worker.assert_called_once_with(server_urls=urls)
+        groups.session.resume_sampling.assert_not_called()
+        groups.servers.get_weight_version.return_value.wait.return_value = [3, 3]
+        groups.reset_mock()
+        runner._sync_weights_for_instances(3, pause_generation=False)
+        assert runner._rollout_loaded_versions == {0: 3, 1: 3}
+        # Record completions, so dispatch without waiting would fail the test.
+        assert [call[0] for call in groups.mock_calls if call[0].endswith(".wait")] == [
+            "session.pause_sampling().wait",
+            "servers.pause_generation().wait",
+            "servers.start_weight_update().wait",
+            "actor.sync_model_to_rollout().wait",
+            "servers.finish_weight_update().wait",
+            "servers.get_weight_version().wait",
+            "servers.continue_generation().wait",
+            "buffer.set_loaded_versions().wait",
+            "session.set_loaded_versions().wait",
+            "session.resume_sampling().wait",
+        ]
+        groups.servers.pause_generation.assert_called_once_with(mode="drain")
+        groups.actor.sync_model_to_rollout.assert_called_once_with()
+        groups.servers.finish_weight_update.assert_called_once_with(3)
+        groups.session.set_loaded_versions.assert_called_once_with({0: 3, 1: 3})
+        groups.buffer.set_loaded_versions.assert_called_once_with({0: 3, 1: 3})
+
+    @pytest.mark.parametrize("urls", [[], ["one"], ["one", "one"], ["one", None]])
+    def test_invalid_server_map_stops_before_actor_init(self, runner, urls):
+        runner, groups = runner
+        groups.servers.get_server_url.return_value.wait.return_value = urls
+        with pytest.raises(RuntimeError, match="one distinct vLLM URL"):
+            runner.init_workers()
+        groups.actor.init_worker.assert_not_called()
+        groups.servers.stop.return_value.wait.assert_called_once()
+
+    @pytest.mark.parametrize("versions", [None, [], [1], [1, None], [1, 0], [1, 1, 1]])
+    def test_incomplete_readback_keeps_inference_closed(self, runner, versions):
+        runner, groups = runner
+        groups.servers.get_weight_version.return_value.wait.return_value = versions
+        with pytest.raises(RuntimeError, match="Expected version 1"):
+            runner._sync_weights_for_instances(1)
+        groups.servers.continue_generation.assert_not_called()
+        groups.buffer.set_loaded_versions.assert_not_called()
+        groups.session.set_loaded_versions.assert_not_called()
+        groups.session.resume_sampling.assert_not_called()
+        groups.servers.stop.return_value.wait.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "stage", ["pause", "transfer", "commit", "resume", "buffer", "publish"]
+    )
+    def test_failed_update_stops_servers_and_preserves_error(self, runner, stage):
+        runner, groups = runner
+        runner.init_workers()
+        groups.servers.get_weight_version.return_value.wait.return_value = [0, 0]
+        runner._sync_weights_for_instances(0)
+        runner.timer.consume_durations()
+        groups.reset_mock()
+        groups.servers.get_weight_version.return_value.wait.return_value = [1, 1]
+        failure = {
+            "pause": groups.session.pause_sampling,
+            "transfer": groups.actor.sync_model_to_rollout,
+            "commit": groups.servers.finish_weight_update,
+            "resume": groups.servers.continue_generation,
+            "buffer": groups.buffer.set_loaded_versions,
+            "publish": groups.session.set_loaded_versions,
+        }[stage]
+        failure.return_value.wait.side_effect = RuntimeError("injected failure")
+        groups.servers.stop.return_value.wait.side_effect = RuntimeError(
+            "cleanup failure"
+        )
+        with pytest.raises(RuntimeError, match="injected failure"):
+            runner._sync_weights_for_instances(1)
+        if stage == "transfer":
+            groups.servers.finish_weight_update.assert_not_called()
+        if stage != "publish":
+            groups.session.set_loaded_versions.assert_not_called()
+        assert runner._rollout_loaded_versions == {0: 0, 1: 0}
+        groups.session.resume_sampling.assert_not_called()
+        groups.servers.stop.return_value.wait.assert_called_once()
 
 
 def _single_turn_output(

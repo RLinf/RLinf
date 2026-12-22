@@ -390,11 +390,9 @@ def verify_group_assembly(result: DynamicRolloutResult, verify: dict, cfg) -> No
             f"assembled {field} disagrees with the agent reference: "
             f"assembled {actual!r}, reference {expected!r}"
         )
-    # Imported here: the sglang worker module is only importable where the
-    # rollout stack is installed, and this check never runs without it.
-    from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+    from rlinf.workers.rollout.session_server.agentic_entry import AgenticEntry
 
-    defaults = SGLangWorker.get_default_sampling_params(cfg)
+    defaults = AgenticEntry.default_sampling_params(cfg)
     caller = {
         int(traj): turns for traj, turns in verify["caller_sampling_params"].items()
     }

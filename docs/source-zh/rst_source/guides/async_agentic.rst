@@ -6,7 +6,9 @@
 如何开启
 --------
 
-在 agentic 配置上打开异步，只需要一个 runner 开关，外加两条部署要求：actor 和 rollout 必须放在不同的 GPU 上，因为两者同时运行；rollout 必须使用 SGLang server 后端，因为权重同步要通过 server 的 HTTP 接口暂停和恢复生成。以同步的 Search-R1 配置为基础，需要改的是下面几行：
+本页使用 SGLang server 后端。将 actor 和 rollout 部署在不同的 GPU 上，让训练和生成并行。单机文本训练也可以让 FSDP actor 与 vLLM 共用 GPU，详见 :ref:`同卡部署的 vLLM 服务 <session-server-vllm>`。
+
+在 Search-R1 的同步配置中修改以下几项，即可开启 SGLang 异步训练。
 
 .. code-block:: yaml
 
@@ -122,7 +124,7 @@ Staleness
 
 - ``retract`` 是默认模式：把正在生成的请求退回引擎队列，再同步权重。已经生成的 token 保留；KV cache 随旧权重一起清空，恢复后重新计算，所以每个被退回的请求要多做一次 re-prefill。
 - ``in_place`` 暂停引擎的事件循环：正在运行的请求保留原有 KV cache，同步完成后用新权重继续解码。
-- ``drain`` 等所有正在生成的请求结束，再同步权重，之后才接收新请求。
+- ``drain`` 等所有正在生成的请求结束，再同步权重，之后才接收新请求。SGLang 仅在关闭 session server 后支持此模式。
 
 默认使用 ``retract``，原因与多轮 rollout 有关。``in_place`` 模式下，引擎在有请求运行时无法清空 cache，同步前开始、同步后继续的请求会拿旧版本的前缀 KV cache 配新权重继续生成，而调度器完全看不到这部分数据有多旧。``retract`` 让每个请求多做一次 re-prefill，换来的是每个请求都有明确的版本边界。
 
@@ -134,4 +136,4 @@ Staleness
 限制
 ----
 
-异步 Agent RL 需要 Megatron 或 FSDP actor、多轮 agent loop、SGLang server 后端，以及 actor 与 rollout 分离部署的 placement。训练时不做 off-policy 修正，rollout 返回的 logprob 直接作为 PPO 的 old logprob，因此要靠前面介绍的 staleness 上界，让训练数据与当前 policy 保持接近。
+本页的 SGLang 配置需要 Megatron 或 FSDP actor 和多轮 agent loop，actor 与 rollout 必须使用不同的 GPU。训练时不做 off-policy 修正，rollout 返回的 logprob 直接作为 PPO 的 old logprob，因此要靠前面介绍的 staleness 上界，让训练数据与当前 policy 保持接近。

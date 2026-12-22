@@ -1,14 +1,14 @@
 Session Server Architecture
 ===========================
 
-The session server is RLinf's unified rollout data plane across both multi-turn agentic workflows and embodied SGLang workflows. For multi-turn agents, it fronts SGLang rollout servers over HTTP (``/generate`` and OpenAI-compatible ``/v1/chat/completions``), pins sibling trajectories to the same rollout server for KV prefix reuse, and stores heavy trajectory payloads locally on rollout nodes instead of routing them through the head node.
+The session server handles inference requests and stores trajectory data for multi-turn agents and embodied SGLang workflows. It keeps sibling trajectories on the same rollout instance to reuse the KV prefix cache. Large payloads stay on rollout nodes.
 
-Conceptually, the session server data plane is independent of execution scheduling and placement: a synchronous or collocated runner can share the same session server group and payload channels. Agentic training uses HTTP transport (``session_server.transport: http``) in the disaggregated asynchronous runner (``runner.async_mode: true``) with a Megatron or FSDP actor, which is the end-to-end flow shown below. Embodied SGLang evaluation and RL training reuse the same worker group over RLinf channels (``session_server.transport: channel``; see :doc:`Embodied Rollout Model (SGLang) <../extending/sglang_embodied_model>`). To wire another runner into this data plane, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
+The diagram below shows asynchronous SGLang training with a Megatron or FSDP actor. Agents use HTTP to reach the session server. Embodied SGLang policies use RLinf channels (see :doc:`Embodied Rollout Model (SGLang) <../extending/sglang_embodied_model>`). For FSDP training with vLLM, see :ref:`session-server-vllm`.
 
 End-to-End Architecture
 -----------------------
 
-In RLinf's built-in asynchronous setup, actor training and rollout generation run on disjoint GPU groups so sampling continues while the actor updates weights. The head node schedules groups (**control plane**), rollout nodes handle inference, multi-turn or embodied interaction, and local payload storage (**unified data plane**), and actor nodes fetch payloads and update weights (**training plane**).
+In this SGLang setup, actor training and rollout generation run on disjoint GPU groups so sampling continues while the actor updates weights. The head node schedules groups (**control plane**), rollout nodes handle inference, multi-turn or embodied interaction, and local payload storage (**unified data plane**), and actor nodes fetch payloads and update weights (**training plane**).
 
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/session_server_architecture_v2_en.svg
    :align: center
@@ -63,7 +63,7 @@ The runner, rollout buffer, session server, payload channels, rollout servers, a
      - Wraps external tools or stateful sandboxes and environments in isolated worker processes so I/O does not block generation.
    * - **Dataset & Config**
      - Required
-     - Provides task prompts or initial states, enables ``runner.async_mode: true`` and ``session_server.enable: true``, sets ``agentloop.task_name``, and assigns disjoint GPU placements for actor and rollout.
+     - Provides task prompts or initial states, enables ``runner.async_mode: true`` and ``session_server.enable: true``, sets ``agentloop.task_name``, and places actors and rollout servers on separate GPUs for SGLang or on the same GPUs for vLLM.
 
 The built-in configuration supports a Megatron or FSDP actor for multi-turn text and tool-calling agents. Multimodal agent training supports FSDP and Megatron-Bridge Qwen3-VL / Qwen3.5-VL actors with TITO ``input_ids + image_data`` forwarding and content-addressed ``/media/<sha256>`` URL caching through the shared SGLang router, while other Megatron models fail fast on multimodal payloads. See :doc:`Add an Agent <../extending/agents/index>` for the white-box and black-box code interfaces. When a workflow needs a different execution schedule, keep the same data plane and wire it into another runner as described next.
 
@@ -90,7 +90,7 @@ The runner coordinates the session server across four phases:
    * - **1. Launch**
      - Launch one multi-rank session server worker group placed round-robin across rollout nodes and, when routing is enabled, one shared SGLang router on the first rollout node.
    * - **2. Startup**
-     - After rollout servers are ready, initialize the session server group, create per-rank local payload channels, register rollout server URLs with the router, and start non-blocking serving. Then pass a session proxy handle (HTTP or RLinf channel) to the callers (agent loop or env workers), push initial loaded weight versions after the first sync, and start sampling.
+     - Initialize the session servers and create local payload channels for each rank. Register the SGLang servers with the router, or pass the vLLM URLs directly to the session servers and actors. Start serving and pass a session proxy to callers. Publish the loaded versions after the first weight sync and start sampling.
    * - **3. Per-step loop**
      - Pass the payload channels to actor training while watching per-rank stop handles so any single server rank crash aborts the run immediately; push updated weight versions after every weight sync and collect session server metrics each step.
    * - **4. Shutdown**
@@ -98,18 +98,28 @@ The runner coordinates the session server across four phases:
 
 For working end-to-end references, inspect how Search-R1 (``examples/agent/searchr1/train.py``) and embodied SGLang training (``examples/embodiment/train_embodied_agent.py``) launch the unified session server group and optional router. On the agentic token-ID path, enable ``session_server.verify_assembly: true`` for a few steps before full training on a custom runner to confirm field-by-field parity against the direct path and verify that queued local payloads drain without leaking.
 
-Updating a colocated vLLM server
----------------------------------
+.. _session-server-vllm:
 
-The single-GPU example in ``tests/e2e_tests/reasoning/wte`` uses a synchronous runner. The session worker forwards each completion to the managed vLLM process. Between requests, the runner pauses inference and clears the prefix cache. The FSDP actor gathers one bucket of weights at a time and sends it directly to vLLM through the weight transfer engine (WTE) over CUDA IPC. The rollout worker owns the process and checks the loaded version. Only then does the runner publish that version to the session worker and resume inference.
+Weight Updates on Colocated vLLM Servers
+----------------------------------------
 
-The example changes a tiny Llama checkpoint twice and checks the server parameters and generated token at each version. Use a trusted, isolated host. The receiver runs vLLM 0.34.0 in a separate Python environment and enables development endpoints and pickle deserialization on loopback. Set ``WTE_SERVER_BIN`` to that environment's absolute ``vllm`` executable path. From the repository root, run the test in your RLinf agentic environment.
+For asynchronous agentic training with token IDs, start from ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml``. Each FSDP rank shares one GPU with its own vLLM instance on a single host. Set ``rollout.vllm.server_bin`` to the absolute path of the vLLM executable in a separate environment. The session server forwards requests directly to each instance.
+
+.. warning::
+
+   Run only on a trusted, isolated host. The worker enables development endpoints and pickle deserialization on the loopback interface.
+
+With ``rollout.pause_mode`` set to ``drain``, the runner holds new sampling requests until in-flight requests finish. Once all engines have paused and cleared their prefix caches, each server worker starts an update. Each actor rank gathers weights one bucket at a time and sends them directly to its local vLLM instance using the weight transfer engine (WTE) over CUDA IPC.
+
+After all actors finish sending, each server worker commits the version and reads it back. The runner checks every instance before resuming the engines. It publishes the verified versions to the rollout buffer and session servers before reopening sampling.
+
+The single-GPU test in ``tests/e2e_tests/reasoning/wte`` updates a tiny Llama checkpoint twice. It checks the server parameters, session version and generated token at each version. The test uses vLLM 0.34.0. Set ``WTE_SERVER_BIN`` to the absolute path of its executable and run the test from the repository root in your RLinf agentic environment.
 
 .. code-block:: bash
 
    PYTHONPATH="$PWD:$PWD/tests/e2e_tests/reasoning/wte" python -m pytest -s tests/e2e_tests/reasoning/wte/test_rollout.py
 
-An interrupted transfer may already have changed some parameters. Keep inference paused and restart from a known checkpoint before serving again.
+A failed transfer can leave partially updated parameters. The runner stops the servers. Restart from a known checkpoint before serving again.
 
 Where to Go Next
 ----------------
