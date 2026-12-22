@@ -6062,6 +6062,7 @@ def test_env_worker_cooperative_stop_cancels_inflight_proxy_eval_and_commits():
         worker._interact_task = None
         worker._interact_future = None
         worker._eval_future = None
+        worker._setup_future = worker._eval_stop_task = None
         worker._pending_proxy_tasks = {}
         worker._pending_proxy_commits = []
         worker._active_proxy_eval_tasks = {}
@@ -6113,10 +6114,14 @@ def test_env_worker_cooperative_stop_cancels_inflight_proxy_eval_and_commits():
 
         eval_task = asyncio.create_task(worker.evaluate())
         await eval_started.wait()
+        await worker._close_envs([_CoopEnv()], ())
+        await asyncio.sleep(0)
+        assert not eval_cancelled and not eval_task.done()
+        assert closed_envs == ["closed"]
         await worker.close_eval_envs()
         assert await eval_task == {}
         assert eval_cancelled is True
-        assert closed_envs == ["closed"]
+        assert closed_envs == ["closed", "closed"]
 
         # close_session_proxy cancels any running _eval_future.
         stuck = asyncio.create_task(asyncio.sleep(60))

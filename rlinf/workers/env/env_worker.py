@@ -99,6 +99,8 @@ class EnvWorker(Worker):
         self._interact_task: asyncio.Task | None = None
         self._interact_future: asyncio.Future | None = None
         self._eval_future: asyncio.Future | None = None
+        self._setup_future = None
+        self._eval_stop_task = None
 
         self.env_list = []
         self.eval_env_list = []
@@ -268,14 +270,21 @@ class EnvWorker(Worker):
         """Set the trajectory step used to correlate distributed events."""
         self._trajectory_step = global_step
 
-    def init_worker(self):
-        # This is a barrier to ensure all envs' initial setup upon import is done
-        # Essential for RealWorld env to ensure initial ROS node setup is done
-        self.broadcast(
+    def _sync_setup_barrier(self, *, async_op: bool = False):
+        # Ensure all env workers finish module import before creating envs
+        # (required by real-world envs that initialize ROS nodes).
+        return self.broadcast(
             True,
             groups=[(self._group_name, list(range(self._world_size)))],
+            async_op=async_op,
         )
 
+    def init_worker(self):
+        self._sync_setup_barrier()
+        self._setup_envs()
+        self._init_env()
+
+    def _setup_envs(self):
         self.update_env_cfg()
 
         if self.enable_train:
@@ -313,8 +322,6 @@ class EnvWorker(Worker):
                     for _ in range(self.stage_num)
                 ]
                 self.history_lengths = [{} for _ in range(self.stage_num)]
-
-        self._init_env()
 
     def update_env_cfg(self):
         for assignment in (self.train_assignment, self.eval_assignment):
@@ -1194,7 +1201,7 @@ class EnvWorker(Worker):
             else:
                 self._pending_proxy_tasks[("train", stage_id)] = task
 
-    def _publish_step(
+    async def _publish_step(
         self,
         rollout_channel: Channel,
         env_output: EnvOutput,
@@ -1242,7 +1249,8 @@ class EnvWorker(Worker):
             env=(self.env_list[stage_id] if self.smooth_intervene.enabled else None),
         )
         if continue_smooth and not is_last:
-            policy_input = self.smooth_intervene.build_external_policy_input(
+            policy_input = await self._call_train_env(
+                self.smooth_intervene.build_external_policy_input,
                 stage_id,
                 env=self.env_list[stage_id],
                 obs=self._train_policy_obs(env_output, env_output.obs),
@@ -1321,11 +1329,15 @@ class EnvWorker(Worker):
         env_outputs: list[EnvOutput],
         step_id: int,
         epoch_id: int,
+        *,
+        policy_inputs: list[PolicyInput] | None = None,
     ) -> None:
         for stage_id in range(self.stage_num):
             # Bootstrap starts chunk zero; no earlier transition exists yet.
             key = TrajectoryKey(step_id, epoch_id, self._rank, stage_id, 0)
-            if self.smooth_intervene.is_active(stage_id):
+            if policy_inputs is not None:
+                policy_input = policy_inputs[stage_id]
+            elif self.smooth_intervene.is_active(stage_id):
                 policy_input = self.smooth_intervene.build_external_policy_input(
                     stage_id,
                     env=self.env_list[stage_id],
@@ -1518,10 +1530,31 @@ class EnvWorker(Worker):
                             epoch,
                         )
                 else:
-                    env_outputs = self._bootstrap_and_send_train(
+                    env_outputs = await self._call_train_env(self.bootstrap_step)
+                    policy_inputs = None
+                    if any(
+                        self.smooth_intervene.is_active(stage_id)
+                        for stage_id in range(self.stage_num)
+                    ):
+                        policy_inputs = [
+                            await self._call_train_env(
+                                self.smooth_intervene.build_external_policy_input,
+                                stage_id,
+                                env=self.env_list[stage_id],
+                                obs=self._train_policy_obs(
+                                    env_outputs[stage_id], env_outputs[stage_id].obs
+                                ),
+                            )
+                            if self.smooth_intervene.is_active(stage_id)
+                            else self._build_policy_input(env_outputs[stage_id])
+                            for stage_id in range(self.stage_num)
+                        ]
+                    self._send_train_bootstrap(
                         rollout_channel,
+                        env_outputs,
                         self._trajectory_step,
                         epoch,
+                        policy_inputs=policy_inputs,
                     )
                 # Preserve the pre-action boundary until chunk zero completes.
                 initial_transitions = [
@@ -1550,7 +1583,12 @@ class EnvWorker(Worker):
                             initial_observation = clone_nested_to_cpu(
                                 env_outputs[stage_id].obs
                             )
-                        env_output, env_info, chunk_step_data = self.env_interact_step(
+                        (
+                            env_output,
+                            env_info,
+                            chunk_step_data,
+                        ) = await self._call_train_env(
+                            self.env_interact_step,
                             actions,
                             stage_id,
                         )
@@ -1579,7 +1617,7 @@ class EnvWorker(Worker):
                                     .cpu()
                                 )
 
-                        self._publish_step(
+                        await self._publish_step(
                             rollout_channel,
                             env_output,
                             initial_transitions[stage_id],
@@ -1623,6 +1661,9 @@ class EnvWorker(Worker):
             env_metrics[key] = torch.cat(value, dim=0).contiguous().cpu()
 
         return {**env_metrics, **self.train_assignment.scoped(env_metrics)}
+
+    async def _call_train_env(self, func, *args, **kwargs):
+        return func(*args, **kwargs)
 
     def set_session_proxy(self, session_proxy: Any) -> None:
         """Bind a transport-agnostic :class:`SessionProxy` for session-server rollouts."""
@@ -2091,11 +2132,31 @@ class EnvWorker(Worker):
         )
         return finalize_fn(cfg_arg, env_results, step=step)
 
-    async def close_eval_envs(self) -> None:
+    async def close_eval_envs(self) -> bool | None:
         self.should_stop = True
+        if self._setup_future is not None:
+            await asyncio.wait([self._setup_future])
+        if not self.eval_env_list:
+            return None
+        if not self.supports_cooperative_stop():
+            return False
+        if self._eval_stop_task is None:
+            self._eval_stop_task = asyncio.create_task(self._stop_eval())
+        await asyncio.shield(self._eval_stop_task)
+        return True
+
+    async def _stop_eval(self):
         self.log_info("Closing evaluation environments.")
+        await self._close_envs(
+            self.eval_env_list,
+            (self._eval_future,),
+            cancel_tasks=tuple(self._active_proxy_eval_tasks.values()),
+        )
+        self.log_info("Evaluation environments closed.")
+
+    async def _close_envs(self, env_list, pending, *, cancel_tasks=()):
         first_error: BaseException | None = None
-        for env in self.eval_env_list:
+        for env in env_list:
             request_stop = get_env_attr(env, "request_stop")
             if request_stop is not None:
                 try:
@@ -2106,14 +2167,18 @@ class EnvWorker(Worker):
                 except BaseException as exc:
                     if first_error is None:
                         first_error = exc
-        for task in list(self._active_proxy_eval_tasks.values()):
-            if not task.done():
+        for task in cancel_tasks:
+            if task is not None and not task.done():
                 task.cancel()
+        pending = [task for task in pending if task is not None]
         try:
-            if self._eval_future is not None:
-                await asyncio.wait([self._eval_future])
+            if pending:
+                await asyncio.wait(pending)
+                for task in pending:
+                    if not task.cancelled():
+                        task.exception()
         finally:
-            for env in self.eval_env_list:
+            for env in env_list:
                 close = (
                     env.close_slot
                     if isinstance(env, SyncEnvClient)
@@ -2121,13 +2186,15 @@ class EnvWorker(Worker):
                 )
                 if close is not None:
                     try:
-                        close()
+                        if isinstance(env, SyncEnvClient):
+                            await asyncio.to_thread(close)
+                        else:
+                            close()
                     except BaseException as exc:
                         if first_error is None:
                             first_error = exc
         if first_error is not None:
             raise first_error
-        self.log_info("Evaluation environments closed.")
 
     def _close_env_clients(self) -> None:
         """Close owned train and eval environment clients and managed servers idempotently."""

@@ -1,0 +1,183 @@
+defaults:
+- env/realworld_dual_arx5_tcp_rot6d@env.train
+- env/realworld_dual_arx5_tcp_rot6d@env.eval
+- model/pi0_5@actor.model
+- hybrid_engines/openpi_fsdp@actor.fsdp_config
+- weight_syncer/patch_syncer@weight_syncer
+- _self_
+- override hydra/job_logging: stdout
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+  - file://${oc.env:EMBODIED_PATH}/config/
+cluster:
+  num_nodes: 2
+  component_placement:
+    actor:
+      node_group: inference
+      placement: 0
+    rollout:
+      node_group: inference
+      placement: 0
+    env:
+      node_group: arx5
+      placement: 0
+  node_groups:
+  - label: inference
+    node_ranks: 0
+  - label: arx5
+    node_ranks: 1
+    hardware:
+      type: DualARX5
+      configs:
+      - node_rank: 1
+        left_can_port: can1
+        right_can_port: can3
+        arm_type: 0
+        camera_type: v4l2
+        camera_fps: 30
+        camera_rotations: {}
+        base_camera_serials:
+        - /dev/v4l/by-path/BASE_CAMERA
+        left_camera_serials:
+        - /dev/v4l/by-path/LEFT_WRIST_CAMERA
+        right_camera_serials:
+        - /dev/v4l/by-path/RIGHT_WRIST_CAMERA
+runner:
+  task_type: embodied
+  logger:
+    log_path: ../results
+    project_name: dual-arx5-openpi
+    experiment_name: realworld-dual-arx5-dagger-openpi
+    logger_backends:
+    - tensorboard
+  max_epochs: 1000
+  max_steps: 1000
+  only_eval: false
+  val_check_interval: -1
+  save_interval: 20
+  weight_sync_interval: 20
+  resume_dir: null
+  ckpt_path: null
+  enable_decoupled_mode: false
+algorithm:
+  dagger:
+    only_save_expert: true
+    online_lerobot:
+      enabled: true
+      only_success: true
+      intervene_step_filter: 20
+      robot_type: dual_arx5
+      fps: 30
+      finalize_interval: 1
+      data_path: ${runner.logger.log_path}/online_lerobot
+      rolling_lerobot_window_size: 30000
+      min_frames: 2000
+      lerobot_num_workers: 0
+  gamma: 0.99
+  update_epoch: 1
+  adv_type: gae
+  loss_type: embodied_dagger
+env:
+  group_name: EnvGroup
+  enable_offload: false
+  train:
+    rollout_epoch: 1
+    smooth_intervene: true
+    teleop:
+    - pico:
+        drives: left
+    - pico:
+        drives: right
+    max_episode_steps: 1000
+    max_steps_per_rollout_epoch: 1000
+    pico:
+      zmq_addr: tcp://127.0.0.1:5555
+      hand: dual
+      hold_current_when_inactive: false
+      control_trigger: grip
+      gripper_trigger: trigger
+      position_scale: 1.0
+      rotation_scale: 1.0
+      max_stale_s: 0.2
+      calibration:
+        enabled: true
+        required: true
+        auto_calibrate_on_start: true
+        button: Y
+    override_cfg:
+      max_num_steps: 1000
+      step_frequency: 30
+      task_description: ${oc.env:ARX5_TASK_DESCRIPTION}
+      max_step: 0.05
+    data_collection:
+      enabled: false
+  eval:
+    rollout_epoch: 1
+    max_episode_steps: 1000
+    max_steps_per_rollout_epoch: 1000
+    override_cfg:
+      max_num_steps: 1000
+      step_frequency: 30
+      task_description: ${oc.env:ARX5_TASK_DESCRIPTION}
+      max_step: 0.05
+    data_collection:
+      enabled: false
+rollout:
+  group_name: RolloutGroup
+  rollout_backend: huggingface
+  recompute_logprobs: false
+  enable_offload: false
+  pipeline_stage_num: 1
+  collect_transitions: false
+  collect_prev_infos: false
+  sync_weight_nccl_max_ctas: 32
+  model:
+    model_path: ${actor.model.model_path}
+    precision: bf16
+actor:
+  group_name: ActorGroup
+  training_backend: fsdp
+  micro_batch_size: 8
+  global_batch_size: 256
+  seed: 1234
+  enable_offload: false
+  model:
+    model_path: ${oc.env:ARX5_SFT_CHECKPOINT}
+    precision: bf16
+    num_action_chunks: 20
+    action_dim: 20
+    openpi:
+      embed_dtype: bf16
+      task: dagger
+      config_name: pi05_dualarx5_tcp_rot6d
+      train_expert_only: false
+      detach_critic_input: true
+      torch_compile: false
+      num_images_in_input: 3
+      discrete_state_input: false
+    openpi_data:
+      repo_id: id_0
+      norm_stats_path: ${oc.env:ARX5_NORM_STATS}
+      main_image_key: base_0_rgb
+  optim:
+    lr: 5.0e-05
+    value_lr: 0.0001
+    adam_beta1: 0.9
+    adam_beta2: 0.95
+    adam_eps: 1.0e-08
+    weight_decay: 1.0e-10
+    clip_grad: 1.0
+    lr_scheduler: constant
+    lr_warmup_steps: 80
+    total_training_steps: 1000
+  fsdp_config:
+    sharding_strategy: no_shard
+    use_orig_params: true
+    gradient_checkpointing: true
+reward:
+  use_reward_model: false
+critic:
+  use_critic_model: false
