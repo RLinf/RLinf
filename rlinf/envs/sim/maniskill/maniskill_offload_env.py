@@ -354,11 +354,14 @@ class ManiskillOffloadEnv(EnvOffloadMixin):
     def onload(self, force: bool = False):
         if not force and self.process is not None and self.process.is_alive():
             return
+        restored_from_buffer = self._has_valid_state_buffer
         self.start_env()
+        self.state_buffer = None
+        self._has_valid_state_buffer = False
         # If no valid serialized state is available, bootstrap with one reset so
         # auto-reset environments can step after onload. Evaluation requests
         # a separate full reset when it needs to rebuild the scene.
-        if (not self._has_valid_state_buffer) and getattr(
+        if (not restored_from_buffer) and getattr(
             self.cfg, "auto_reset", False
         ):
             options = (

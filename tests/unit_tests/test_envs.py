@@ -1339,3 +1339,66 @@ def test_robodojo_and_robolab_reject_enable_offload(monkeypatch, config_name, en
         AssertionError, match=f"enable_offload must be false for {env_type}"
     ):
         validate_embodied_cfg(eval_offload_cfg)
+
+
+def test_maniskill_offload_env_onload_clears_consumed_state_buffer(monkeypatch):
+    import importlib.util
+    import sys
+    import types
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    ms_dir = root / "rlinf/envs/sim/maniskill"
+    pkg_name = "rlinf.envs.sim.maniskill"
+
+    if pkg_name not in sys.modules:
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = [str(ms_dir)]
+        pkg.__package__ = pkg_name
+        monkeypatch.setitem(sys.modules, pkg_name, pkg)
+
+    ms_env_name = f"{pkg_name}.maniskill_env"
+    if ms_env_name not in sys.modules:
+        stub = types.ModuleType(ms_env_name)
+        stub.ManiskillEnv = type("ManiskillEnv", (), {})
+        monkeypatch.setitem(sys.modules, ms_env_name, stub)
+
+    mod_name = f"{pkg_name}.maniskill_offload_env"
+    spec = importlib.util.spec_from_file_location(
+        mod_name, ms_dir / "maniskill_offload_env.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, mod_name, mod)
+    spec.loader.exec_module(mod)
+
+    env = object.__new__(mod.ManiskillOffloadEnv)
+    env.cfg = OmegaConf.create({"auto_reset": True, "_reconfigure_on_full_reset": False})
+    env.process = None
+    env.state_buffer = b"SNAP:10"
+    env._has_valid_state_buffer = True
+
+    seen_buffers = []
+    rpc_calls = []
+
+    def fake_start_env(self):
+        seen_buffers.append(self.state_buffer)
+
+    def fake_rpc(self, method_name, args=None, kwargs=None, timeout_s=None):
+        rpc_calls.append((method_name, args, kwargs))
+        return None
+
+    monkeypatch.setattr(mod.ManiskillOffloadEnv, "start_env", fake_start_env)
+    monkeypatch.setattr(mod.ManiskillOffloadEnv, "_rpc", fake_rpc)
+
+    # First onload consumes the saved snapshot and should not trigger a bootstrap reset.
+    env.onload()
+    assert seen_buffers == [b"SNAP:10"]
+    assert rpc_calls == []
+    assert env.state_buffer is None
+    assert env._has_valid_state_buffer is False
+
+    # A subsequent forced restart must not replay the already-consumed snapshot.
+    env.onload(force=True)
+    assert seen_buffers == [b"SNAP:10", None]
+    assert len(rpc_calls) == 1 and rpc_calls[0][0] == "reset"
+
