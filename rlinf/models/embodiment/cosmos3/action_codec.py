@@ -385,7 +385,9 @@ class Cosmos3ActionCodec:
         )
 
     @classmethod
-    def concatenate_images(cls, env_obs: Mapping[str, Any], n: int) -> np.ndarray | None:
+    def concatenate_images(
+        cls, env_obs: Mapping[str, Any], n: int
+    ) -> np.ndarray | None:
         """Concatenate camera views while preserving their spatial dimensions."""
         main = cls._main_images(env_obs)
         if main is None:
