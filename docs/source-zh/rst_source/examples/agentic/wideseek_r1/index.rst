@@ -85,7 +85,7 @@ WideSeek-R1
       .. code-block:: bash
 
          python rlinf/agents/wideseek_r1/tools.py --is_online false
-         python rlinf/agents/wideseek_r1/utils/sglang_client.py --llm-ip 127.0.0.1
+         curl -fsS http://127.0.0.1:30000/health
 
       .. dropdown:: 在线/离线 YAML 配置、内置本地评判器与多节点说明
 

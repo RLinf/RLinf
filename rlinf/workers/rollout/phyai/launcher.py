@@ -27,11 +27,11 @@ import time
 from pathlib import Path
 from typing import Optional
 
-import requests
+import aiohttp
 import yaml
 from omegaconf import DictConfig, OmegaConf
 
-from rlinf.scheduler import Cluster, PlacementStrategy, Worker
+from rlinf.scheduler import Cluster, PlacementStrategy, SyncHTTPClient, Worker
 from rlinf.utils.http_client import no_proxy_env
 from rlinf.utils.logging import get_logger
 
@@ -221,13 +221,11 @@ class PhyAIServiceWorker(Worker):
         if self._gateway_url is None or self._server_port is None:
             return False
         try:
-            with requests.Session() as session:
-                session.trust_env = False
-                response = session.get(
-                    f"{self._gateway_url}/v1/backends",
-                    timeout=2,
-                )
-            if response.status_code != 200:
+            with SyncHTTPClient(
+                self._gateway_url, transport="http-json", timeout_s=2.0
+            ) as client:
+                response = client.request("GET", "/v1/backends", timeout_s=2.0)
+            if response.status != 200:
                 return False
             endpoint = f"127.0.0.1:{self._server_port}"
             return _backend_is_healthy(
@@ -235,7 +233,7 @@ class PhyAIServiceWorker(Worker):
                 self._cfg.get("model_name", "pi05"),
                 endpoint,
             )
-        except (requests.RequestException, ValueError):
+        except (aiohttp.ClientError, TimeoutError, OSError, ValueError):
             return False
 
     def stop(self) -> None:
@@ -434,8 +432,7 @@ def _wait_for_gateway(
     server_log_path: Optional[Path] = None,
 ) -> None:
     last_error = None
-    with requests.Session() as session:
-        session.trust_env = False
+    with SyncHTTPClient(gateway_url, transport="http-json", timeout_s=2.0) as client:
         while time.monotonic() < deadline:
             gateway_code = gateway_proc.poll()
             if gateway_code is not None:
@@ -451,15 +448,15 @@ def _wait_for_gateway(
                     f"{_format_log_hint(server_log_path)}"
                 )
             try:
-                response = session.get(f"{gateway_url}/v1/backends", timeout=2)
-                if response.status_code == 200:
+                response = client.request("GET", "/v1/backends", timeout_s=2.0)
+                if response.status == 200:
                     backends = response.json().get("backends", [])
                     if _backend_is_healthy(backends, model_name, endpoint):
                         return
                     last_error = f"HTTP 200 with backends={backends!r}"
                 else:
-                    last_error = f"HTTP {response.status_code}: {response.text[:200]!r}"
-            except (requests.RequestException, ValueError) as error:
+                    last_error = f"HTTP {response.status}: {response.text()[:200]!r}"
+            except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as error:
                 last_error = error
             time.sleep(1)
     raise RuntimeError(
