@@ -6436,7 +6436,8 @@ def test_rpent_planner_reads_each_chat_with_its_own_images(
     for episode in ("one", "two"):
         manifest = tmp_path / episode / "samples.jsonl"
         manifest.parent.mkdir()
-        manifest.write_text(json.dumps({**row, "episode_id": episode}) + "\n")
+        record = json.dumps({**row, "episode_id": episode})
+        manifest.write_text(f"\n{record}\n \n")
         (manifest.parent / "report.json").write_text('{"sample_count": 1}\n')
         paths.append(str(manifest))
 
@@ -6714,11 +6715,16 @@ def test_vlm_collate_stacks_mm_token_type_ids_without_padding():
     assert torch.equal(mm_ids[1], torch.tensor([0, 0, 1, 1, 0]))
 
 
-def test_vlm_collate_keeps_images_in_mixed_batches():
+@pytest.mark.parametrize(
+    "text_inputs",
+    [{}, {"pixel_values": None, "image_grid_thw": None, "mm_token_type_ids": None}],
+    ids=["missing", "none"],
+)
+def test_vlm_collate_keeps_images_in_mixed_batches(text_inputs):
     from rlinf.data.datasets.vlm.collate_fn import collate_fn
 
     text = _vlm_sft_sample(0, 3, [0, 0, 0])
-    text.multi_modal_inputs = {}
+    text.multi_modal_inputs = text_inputs
     image = _vlm_sft_sample(1, 5, [0, 1, 1, 0, 0])
     mm = collate_fn([text, image])["multi_modal_inputs"]
     torch.testing.assert_close(

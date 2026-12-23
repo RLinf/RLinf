@@ -223,9 +223,9 @@ def save_state_dict_sharded_safetensors(
         for idx, (keys, _) in enumerate(shards_plan):
             shard_idx = idx + 1
             shard_dict = {}
-            seen_storage_ptrs: set[int] = set()
 
             # (CPU transfer happens here)
+            seen_storage_ptrs: set[int] = set()
             for k in keys:
                 t = state_dict[k]
                 t = t.detach()
@@ -235,13 +235,11 @@ def save_state_dict_sharded_safetensors(
                     t = t.to(dtype=dtype)
                 if not t.is_contiguous():
                     t = t.contiguous()
-                # safetensors rejects tensors sharing storage within one shard.
-                storage_ptr = t.untyped_storage().data_ptr()
-                if storage_ptr in seen_storage_ptrs:
+                ptr = t.untyped_storage().data_ptr()
+                if ptr in seen_storage_ptrs:
                     t = t.clone()
-                    storage_ptr = t.untyped_storage().data_ptr()
-                if storage_ptr:
-                    seen_storage_ptrs.add(storage_ptr)
+                    ptr = t.untyped_storage().data_ptr()
+                seen_storage_ptrs.add(ptr)
                 shard_dict[k] = t
 
             fname = f"{base_name}-{shard_idx:05d}-of-{num_shards:05d}.safetensors"
