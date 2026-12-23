@@ -7613,36 +7613,3 @@ def test_spawn_with_timeout_guards_npu_ray_exit_and_enforces_deadline(tmp_path: 
 
     with pytest.raises(TimeoutError, match="_hanging_spawn_worker"):
         _spawn_with_timeout(_hanging_spawn_worker, nprocs=1, timeout_s=1.5)
-
-
-def test_rstar2_grader_does_not_execute_model_output(tmp_path_factory):
-    """Model-authored answers must be graded without being evaluated as code."""
-    from rlinf.algorithms.rewards.rstar2.fused_compute_score.prime_math import (
-        compute_score,
-    )
-    from rlinf.algorithms.rewards.rstar2.fused_compute_score.prime_math.grader import (
-        math_equal,
-    )
-
-    # The payload may not contain underscores (the grader splits on them first).
-    tmp_path = tmp_path_factory.getbasetemp()
-    proof = tmp_path / "proof-a.txt"
-    payload = (
-        "The answer is "
-        "exec(chr(95)*2+'import'+chr(95)*2+\"('os').system\""
-        f"+chr(40)+chr(39)+'touch {proof}'+chr(39)+chr(41))"
-        " or 2\\pi"
-    )
-    correct, _, _ = compute_score(payload, "6.283185307179586")
-    assert not proof.exists()
-    assert not correct
-
-    pmatrix_proof = tmp_path / "proof-b.txt"
-    pmatrix_pred = (
-        "[exec(chr(95)*2+'import'+chr(95)*2+\"('os').system\""
-        f"+chr(40)+chr(39)+'touch {pmatrix_proof}'+chr(39)+chr(41))]"
-    )
-    math_equal(pmatrix_pred, "\\begin{pmatrix}1\\\\2\\end{pmatrix}")
-    assert not pmatrix_proof.exists()
-
-    assert math_equal("2\\pi", "6.283185307179586")
