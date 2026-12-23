@@ -33,6 +33,7 @@ import rlinf.robotics.robots  # noqa: F401
 from rlinf.envs import SupportedEnvType
 from rlinf.envs.layout import EnvLayout, EnvSpec, resolve_env_worker_interpreter
 from rlinf.scheduler.cluster import Cluster, load_user_extension_module
+from rlinf.scheduler.placement import ComponentPlacement
 from rlinf.utils.fsdp_config import validate_fsdp_wrapper_config
 from rlinf.utils.placement import (
     EmbodiedComponentPlacement,
@@ -130,7 +131,6 @@ SupportedModel.LINGBOTVLA = SupportedModel.register("lingbotvla", force=True)
 SupportedModel.LINGBOTVLAV2 = SupportedModel.register("lingbotvlav2", force=True)
 SupportedModel.ABOT_M0 = SupportedModel.register("abot_m0", force=True)
 SupportedModel.RESNET_REWARD = SupportedModel.register("resnet", force=True)
-SupportedModel.CFG_MODEL = SupportedModel.register("cfg_model", force=True)
 SupportedModel.RECAP_VALUE_MODEL = SupportedModel.register(
     "recap_value_model", force=True
 )
@@ -194,7 +194,6 @@ EMBODIED_MODEL = set(
         SupportedModel.RESNET_REWARD,
         SupportedModel.GR00T_N1D6,
         SupportedModel.GR00T_N1D7,
-        SupportedModel.CFG_MODEL,
         SupportedModel.RECAP_VALUE_MODEL,
         SupportedModel.STEAM_VALUE_MODEL,
         SupportedModel.EVO1,
@@ -368,6 +367,10 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
             f"rollout.sglang.backend_type must be 'engine' or 'server', "
             f"but got {backend_type!r}."
         )
+        assert serving_mode in (None, "worker_http"), (
+            f"rollout.sglang.serving_mode must be None or 'worker_http' for "
+            f"LLM rollout, but got {serving_mode!r}."
+        )
         # For LLM rollout, only SGLangWorker (serving_mode unset) supports
         # backend_type='server'; serving_mode='worker_http' runs in-process.
         assert not (serving_mode is not None and backend_type == "server"), (
@@ -375,28 +378,6 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
             f"backend_type=server; the server backend is only implemented for "
             f"the default serving worker (leave serving_mode unset)."
         )
-        raw_env = cfg.get("env", None)
-        if raw_env is not None:
-            if not isinstance(raw_env, (dict, DictConfig)):
-                raise ValueError(
-                    f"rollout.sglang.env must be a mapping, found {raw_env!r}."
-                )
-            for key, value in raw_env.items():
-                if not isinstance(key, str) or not key:
-                    raise ValueError(
-                        "rollout.sglang.env keys must be non-empty strings, "
-                        f"found {key!r}."
-                    )
-                if not isinstance(value, str):
-                    raise ValueError(
-                        f"rollout.sglang.env[{key!r}] must be a string, "
-                        f"found {value!r}."
-                    )
-            if len(raw_env) > 0 and backend_type != "server":
-                raise ValueError(
-                    "rollout.sglang.env is only supported with "
-                    f"rollout.sglang.backend_type='server', found {backend_type!r}."
-                )
         return cfg
 
     def validate_vllm_cfg(cfg):
@@ -490,6 +471,15 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
                     for name, value in defaults.items():
                         if cfg.sglang.get(name) is None:
                             cfg.sglang[name] = value
+            from rlinf.workers.rollout.sglang.server_args import (
+                validate_sglang_config,
+            )
+
+            validate_sglang_config(
+                cfg.sglang,
+                sync_mtp=cfg.sync_mtp,
+                is_rl_training=actor_cfg is not None,
+            )
 
         else:
             if qwen_megatron and load_mtp:
@@ -2448,6 +2438,11 @@ def validate_embodied_cfg(cfg):
             f"got {model_cfg.model_type!r}."
         )
         openpi_cfg = model_cfg.get("openpi", {})
+        openpi_task = str(openpi_cfg.get("task", "sft") or "sft").lower()
+        assert openpi_task != "cfg", (
+            "rollout_backend='phyai' does not support OpenPI CFG guidance "
+            "(openpi.task='cfg'); use rollout_backend='huggingface'."
+        )
         assert model_cfg.get("pi05", True), (
             "Expected model.pi05=True for rollout_backend='phyai', "
             f"got {model_cfg.get('pi05')!r}."
@@ -3535,6 +3530,90 @@ def _is_ma_fsdp_reinforce(cfg: DictConfig) -> bool:
     )
 
 
+def _ensure_searchr1_ppo_sglang_server_default(cfg: DictConfig) -> None:
+    """Default ``rollout.sglang.backend_type`` to ``'server'`` for sync SearchR1 PPO."""
+    if (
+        OmegaConf.select(cfg, "reward.reward_type", default=None) != "searchr1"
+        or not OmegaConf.select(cfg, "critic.use_critic_model", default=False)
+        or not OmegaConf.select(cfg, "runner.synchronous", default=False)
+        or OmegaConf.select(cfg, "actor.training_backend", default=None) != "megatron"
+        or OmegaConf.select(cfg, "critic.training_backend", default=None) != "megatron"
+        or OmegaConf.select(cfg, "rollout.rollout_backend", default="sglang")
+        != "sglang"
+    ):
+        return
+    with open_dict(cfg.rollout):
+        if cfg.rollout.get("sglang", None) is None:
+            cfg.rollout.sglang = {}
+        cfg.rollout.sglang.setdefault("backend_type", "server")
+
+
+def _component_physical_devices(
+    component_placement: ComponentPlacement,
+    cluster: Cluster,
+    component_name: str,
+) -> set[tuple[int, int]]:
+    """Return ``(cluster_node_rank, local_hardware_rank)`` pairs for a component."""
+    placements = component_placement.get_strategy(component_name).get_placement(cluster)
+    return {
+        (placement.cluster_node_rank, hw_rank)
+        for placement in placements
+        for hw_rank in placement.local_hardware_ranks
+    }
+
+
+def _validate_sglang_offload_speculative_cfg(cfg: DictConfig) -> None:
+    """Reject disabling draft CPU backup when placement offloads SGLang rollout."""
+    rollout_cfg = cfg.get("rollout", None)
+    if (
+        rollout_cfg is None
+        or rollout_cfg.get("rollout_backend", "sglang") != "sglang"
+        or rollout_cfg.get("sglang", None) is None
+    ):
+        return
+
+    from rlinf.workers.rollout.sglang.server_args import (
+        needs_offload_draft_backup_check,
+        validate_sglang_offload_speculative_config,
+    )
+
+    enforce_eager = bool(rollout_cfg.get("enforce_eager", False))
+    sync_mtp = bool(rollout_cfg.get("sync_mtp", False))
+    if not needs_offload_draft_backup_check(
+        rollout_cfg.sglang,
+        enforce_eager=enforce_eager,
+        sync_mtp=sync_mtp,
+    ):
+        return
+
+    cluster = Cluster()
+    component_placement = ComponentPlacement(cfg, cluster)
+    is_auto = (
+        bool(OmegaConf.select(cfg, "cluster.auto_scheduler", default=False))
+        and "critic" not in component_placement.components
+    )
+    will_offload = is_auto
+    if (
+        not will_offload
+        and "actor" in component_placement.components
+        and "rollout" in component_placement.components
+    ):
+        actor_devices = _component_physical_devices(
+            component_placement, cluster, "actor"
+        )
+        rollout_devices = _component_physical_devices(
+            component_placement, cluster, "rollout"
+        )
+        will_offload = not actor_devices.isdisjoint(rollout_devices)
+
+    validate_sglang_offload_speculative_config(
+        rollout_cfg.sglang,
+        enforce_eager=enforce_eager,
+        sync_mtp=sync_mtp,
+        will_offload=will_offload,
+    )
+
+
 def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
     assert (
         _is_ma_fsdp_reinforce(cfg)
@@ -3584,8 +3663,11 @@ def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
         )
         _validate_ppo_clip_cfg(cfg.algorithm)
 
+        _ensure_searchr1_ppo_sglang_server_default(cfg)
         cfg.rollout = validate_rollout_cfg(
-            cfg.rollout, cfg.algorithm, cfg.get("actor", None)
+            cfg.rollout,
+            cfg.algorithm,
+            cfg.get("actor", None),
         )
     return cfg
 
@@ -3693,9 +3775,7 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
             raise ValueError(
                 "SearchR1 PPO requires Megatron actor/critic and SGLang rollout."
             )
-        if "sglang" not in cfg.rollout:
-            cfg.rollout.sglang = {}
-        cfg.rollout.sglang.setdefault("backend_type", "server")
+        _ensure_searchr1_ppo_sglang_server_default(cfg)
         if cfg.algorithm.kl_beta != 0 or cfg.algorithm.get("reinpp_kl_beta", 0) != 0:
             raise ValueError("SearchR1 PPO requires zero KL reward/loss coefficients.")
         if cfg.algorithm.group_size != 1:
@@ -4619,14 +4699,14 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             f"'server', found {backend_type!r}: the session servers forward "
             "generates to the engines' HTTP frontends."
         )
-    sglang_env = OmegaConf.select(cfg, "rollout.sglang.env", default=None)
-    if isinstance(sglang_env, (dict, DictConfig)) and (
-        "SGLANG_TIMEOUT_KEEP_ALIVE" in sglang_env
-    ):
-        raise ValueError(
-            "rollout.sglang.env must not set 'SGLANG_TIMEOUT_KEEP_ALIVE' when "
-            "session_server.enable is true; configure "
-            "session_server.engine_keep_alive_s instead."
+    sglang_cfg = OmegaConf.select(cfg, "rollout.sglang", default=None)
+    if sglang_cfg is not None:
+        from rlinf.workers.rollout.sglang.server_args import validate_env
+
+        validate_env(
+            sglang_cfg.get("env", None),
+            backend_type=sglang_cfg.get("backend_type", "engine"),
+            session_server_enabled=True,
         )
 
     session_task_type = resolve_session_task_type(cfg)
@@ -5204,6 +5284,11 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         cfg = validate_sft_cfg(cfg)
     elif cfg.runner.task_type == "offline":
         cfg = validate_offline_cfg(cfg)
+
+    if cfg.runner.task_type in ("reasoning", "coding_online_rl") and not cfg.runner.get(
+        "only_eval", False
+    ):
+        _validate_sglang_offload_speculative_cfg(cfg)
 
     if cfg.runner.task_type != "sft" and not cfg.runner.get("only_eval", False):
         if adv_requires_group_baseline(

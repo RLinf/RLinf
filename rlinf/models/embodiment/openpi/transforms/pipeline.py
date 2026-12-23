@@ -145,7 +145,8 @@ def build_openpi_transforms(
 ) -> tuple[Sequence, Sequence]:
     """Build ``(input_transforms, output_transforms)`` for ``config_name``.
 
-    Returns two lists ready for :func:`openpi.transforms.compose`:
+    Returns two lists ready for
+    :func:`rlinf.data.datasets.openpi.transform_fn.compose`:
 
     * input:  ``[InjectDefaultPrompt(None), *data.inputs, Normalize, *model.inputs]``
     * output: ``[*model.outputs, Unnormalize, *data.outputs]``

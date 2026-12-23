@@ -19,11 +19,14 @@ from __future__ import annotations
 import copy
 import importlib.util
 import inspect
+import logging
 import math
 import os
+import signal
 import subprocess
 import sys
 import textwrap
+import time
 from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
@@ -32,7 +35,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 from omegaconf import OmegaConf
 
 from rlinf.algorithms.registry import calculate_adv_and_returns, policy_loss
@@ -64,6 +66,55 @@ from rlinf.utils.metric_utils import (
 from rlinf.utils.torch_functionals import batch_pad_to_fixed_len
 from rlinf.utils.utils import masked_mean
 from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+
+
+def _run_spawn_target(rank: int, fn, args) -> None:
+    """Invoke a spawned worker target and guard against NPU/Ray exit deadlocks."""
+    fn(rank, *args)
+    if "torch_npu" in sys.modules and "ray._raylet" in sys.modules:
+        ray_mod = sys.modules.get("ray")
+        if (
+            ray_mod is not None
+            and hasattr(ray_mod, "is_initialized")
+            and ray_mod.is_initialized()
+        ):
+            ray_mod.shutdown(_exiting_interpreter=True)
+        logging.shutdown()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
+
+
+def _spawn_with_timeout(
+    fn, *, args=(), nprocs: int = 1, timeout_s: float = 120.0
+) -> None:
+    """Run ``torch.multiprocessing.spawn`` with a bounded wall-clock deadline."""
+    ctx = torch.multiprocessing.spawn(
+        _run_spawn_target, args=(fn, args), nprocs=nprocs, join=False
+    )
+    deadline = time.monotonic() + timeout_s
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            alive = [
+                (i, p.pid, p.exitcode)
+                for i, p in enumerate(ctx.processes)
+                if p.is_alive()
+            ]
+            for p in ctx.processes:
+                if p.is_alive():
+                    p.terminate()
+            for p in ctx.processes:
+                p.join(timeout=5)
+                if p.is_alive():
+                    p.kill()
+                    p.join(timeout=5)
+            raise TimeoutError(
+                f"Spawned worker {fn.__name__} timed out after {timeout_s:.0f}s "
+                f"(still alive: {alive})."
+            )
+        if ctx.join(timeout=min(remaining, 1.0)):
+            return
 
 
 @pytest.mark.parametrize("left_pad", [False, True])
@@ -278,6 +329,7 @@ def _ppo_empty_rank_process(rank, counts, aggregation, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "aggregation", ["token-mean", "seq-mean-token-mean", "seq-mean-token-sum"]
 )
@@ -285,11 +337,10 @@ def _ppo_empty_rank_process(rank, counts, aggregation, init_file):
 def test_ppo_empty_rank_preserves_distributed_gradients_and_metrics(
     tmp_path, counts, aggregation
 ):
-    mp.spawn(
+    _spawn_with_timeout(
         _ppo_empty_rank_process,
         args=(counts, aggregation, str(tmp_path / "rendezvous")),
         nprocs=2,
-        join=True,
     )
 
 
@@ -1617,6 +1668,7 @@ def _run_redirected_entrypoint(tmp_path, outcome):
     )
 
 
+@pytest.mark.cpu_only
 def test_redirected_entrypoint_exits_zero_and_keeps_its_log(tmp_path):
     result = _run_redirected_entrypoint(tmp_path, "return")
 
@@ -1624,6 +1676,7 @@ def test_redirected_entrypoint_exits_zero_and_keeps_its_log(tmp_path):
     assert "entrypoint ran" in (tmp_path / "exp" / "log" / "main.log").read_text()
 
 
+@pytest.mark.cpu_only
 def test_redirected_entrypoint_failure_is_not_reported_as_success(tmp_path):
     # Hydra catches the exception and calls sys.exit(1) itself, so the failure
     # never reaches sys.excepthook.
@@ -1757,64 +1810,236 @@ def test_msgpack_codec_matches_the_gateway_wire_format():
 
 
 def test_msgpack_codec_rejects_unsupported_dtypes():
+    import msgpack
     import numpy as np
 
-    from rlinf.utils.msgpack_codec import pack_msgpack
+    from rlinf.utils.msgpack_codec import pack_msgpack, unpack_msgpack
 
     with pytest.raises(ValueError, match="Unsupported dtype"):
         pack_msgpack({"x": np.array([1 + 2j], dtype=np.complex64)})
 
+    # Non-string map keys decode cleanly without requiring msgspec.
+    raw = msgpack.packb([{1: b"blob", "ok": True}], use_bin_type=True)
+    assert unpack_msgpack(raw) == [{1: b"blob", "ok": True}]
+
+    # Case-insensitive header defaults do not overwrite lowercase caller headers.
+    from rlinf.utils.http_client import InferenceHTTPClient
+
+    req_headers, _, _ = InferenceHTTPClient._prepare_post_request(
+        {"a": 1},
+        headers={
+            "accept": "application/x-msgpack",
+            "content-type": "application/x-msgpack",
+        },
+        msgpack=True,
+    )
+    assert req_headers == {
+        "accept": "application/x-msgpack",
+        "content-type": "application/x-msgpack",
+    }
+
+
+def test_inference_http_client_concurrent_sync_init_shares_single_client():
+    import json
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from rlinf.utils.http_client import InferenceHTTPClient
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    before_loop_threads = {
+        t.ident for t in threading.enumerate() if t.name == "rlinf-http-client-loop"
+    }
+    try:
+        client = InferenceHTTPClient(f"http://127.0.0.1:{server.server_port}")
+        created: list[object] = []
+        orig_build = client._build_http_client
+
+        def _counting_build():
+            inst = orig_build()
+            created.append(inst)
+            return inst
+
+        client._build_http_client = _counting_build
+        barrier = threading.Barrier(8)
+
+        def _worker(idx: int) -> dict:
+            barrier.wait()
+            return client.post("/generate", {"idx": idx})
+
+        try:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                results = list(pool.map(_worker, range(8)))
+            assert results == [{"ok": True}] * 8
+            assert len(created) == 1
+        finally:
+            client.close()
+
+        after_loop_threads = {
+            t.ident for t in threading.enumerate() if t.name == "rlinf-http-client-loop"
+        }
+        assert after_loop_threads - before_loop_threads == set()
+
+        # Closing still tears down the second client if the first close raises.
+        client2 = InferenceHTTPClient(f"http://127.0.0.1:{server.server_port}")
+        assert client2.post("/generate", {"idx": 0}) == {"ok": True}
+        async_client = client2._get_async_client()
+        orig_sync_close = client2._sync_http.close
+
+        def _failing_sync_close():
+            orig_sync_close()
+            raise RuntimeError("boom")
+
+        client2._sync_http.close = _failing_sync_close
+        with pytest.raises(RuntimeError, match="boom"):
+            client2.close()
+        assert async_client.closed
+    finally:
+        server.shutdown()
+        server.server_close()
+
 
 def test_inference_http_client_msgpack_path_does_not_import_sglang(monkeypatch):
+    import asyncio
+    import json
     import sys
-    import types
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
 
+    import msgpack
     import numpy as np
 
     from rlinf.utils import http_client as http_client_module
-    from rlinf.utils.msgpack_codec import pack_msgpack
+    from rlinf.utils.msgpack_codec import pack_msgpack, unpack_msgpack
 
-    class BlockSglang:
+    class BlockOptionalModules:
         def find_spec(self, fullname, path=None, target=None):
-            if fullname == "sglang" or fullname.startswith("sglang."):
-                raise ImportError(f"blocked sglang import: {fullname}")
+            if fullname in ("sglang", "msgspec") or fullname.startswith(
+                ("sglang.", "msgspec.")
+            ):
+                raise ImportError(f"blocked optional import: {fullname}")
             return None
 
-    for name in [m for m in sys.modules if m == "sglang" or m.startswith("sglang.")]:
+    for name in [
+        m
+        for m in sys.modules
+        if m in ("sglang", "msgspec") or m.startswith(("sglang.", "msgspec."))
+    ]:
         monkeypatch.delitem(sys.modules, name, raising=False)
-    monkeypatch.setattr(sys, "meta_path", [BlockSglang(), *sys.meta_path])
+    monkeypatch.setattr(sys, "meta_path", [BlockOptionalModules(), *sys.meta_path])
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
 
-    captured = {}
+    seen_requests: list[tuple[str, str, bytes]] = []
     response_actions = np.zeros((2, 5, 7), dtype=np.float32)
 
-    def fake_post(url, **kwargs):
-        captured["url"] = url
-        captured["kwargs"] = kwargs
-        body = pack_msgpack({"actions": response_actions})
-        return types.SimpleNamespace(
-            ok=True,
-            status_code=200,
-            content=body,
-            headers={"content-type": "application/msgpack"},
-        )
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/health":
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.end_headers()
 
-    monkeypatch.setattr(http_client_module.requests, "post", fake_post)
-    client = http_client_module.InferenceHTTPClient("http://localhost:30000")
-    request_actions = np.zeros((2, 8), dtype=np.float32)
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            seen_requests.append((self.path, self.headers.get("Content-Type", ""), raw))
+            if self.path == "/v1/actions/generations":
+                req = unpack_msgpack(raw)
+                assert req["observation"]["states"].shape == (2, 8)
+                body = pack_msgpack({"actions": response_actions})
+            elif self.path == "/rollout/generate":
+                req = json.loads(raw.decode("utf-8"))
+                assert req == {"prompt": "pick cube"}
+                body = msgpack.packb(
+                    [{"step": 1, 0: b"raw-tensor-bytes"}], use_bin_type=True
+                )
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/msgpack")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
-    decoded = client.post(
-        "/v1/actions/generations",
-        {"observation": {"states": request_actions}},
-        msgpack=True,
-        timeout_s=5.0,
-        max_retries=0,
-    )
+        def log_message(self, format, *args):
+            return
 
-    assert captured["url"] == "http://localhost:30000/v1/actions/generations"
-    assert isinstance(captured["kwargs"]["data"], bytes)
-    assert captured["kwargs"]["headers"]["Content-Type"] == "application/msgpack"
-    assert captured["kwargs"]["timeout"] == 5.0
-    assert np.array_equal(decoded["actions"], response_actions)
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        request_actions = np.zeros((2, 8), dtype=np.float32)
+
+        with http_client_module.InferenceHTTPClient(base_url) as client:
+            assert client.health() is True
+            decoded = client.post(
+                "/v1/actions/generations",
+                {"observation": {"states": request_actions}},
+                msgpack=True,
+                timeout_s=5.0,
+                max_retries=0,
+            )
+            assert np.array_equal(decoded["actions"], response_actions)
+
+            rollout_decoded = client.post(
+                "/rollout/generate",
+                {"prompt": "pick cube"},
+                response_msgpack=True,
+                timeout_s=5.0,
+            )
+            assert rollout_decoded == [{"step": 1, 0: b"raw-tensor-bytes"}]
+
+        async def _run_async():
+            async with http_client_module.InferenceHTTPClient(base_url) as client:
+                assert await client.async_health() is True
+                async_decoded = await client.async_post(
+                    "/v1/actions/generations",
+                    {"observation": {"states": request_actions}},
+                    msgpack=True,
+                    timeout_s=5.0,
+                )
+                assert np.array_equal(async_decoded["actions"], response_actions)
+                async_rollout = await client.async_post(
+                    "/rollout/generate",
+                    {"prompt": "pick cube"},
+                    response_msgpack=True,
+                    timeout_s=5.0,
+                )
+                assert async_rollout == [{"step": 1, 0: b"raw-tensor-bytes"}]
+
+        asyncio.run(_run_async())
+
+        action_reqs = [r for r in seen_requests if r[0] == "/v1/actions/generations"]
+        assert len(action_reqs) == 2
+        assert all(ct == "application/msgpack" for _, ct, _ in action_reqs)
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_no_proxy_env_strips_http_and_grpc_proxies_and_restores_them(monkeypatch):
@@ -2665,6 +2890,7 @@ def _balance_groups_process(rank, counts, num_groups, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("counts", "num_groups"),
     [
@@ -2682,11 +2908,10 @@ def _balance_groups_process(rank, counts, num_groups, init_file):
     ],
 )
 def test_balance_complete_rollout_groups(tmp_path, counts, num_groups):
-    mp.spawn(
+    _spawn_with_timeout(
         _balance_groups_process,
         args=(counts, num_groups, str(tmp_path / "rendezvous")),
         nprocs=len(counts) * num_groups,
-        join=True,
     )
 
 
@@ -2754,6 +2979,7 @@ def _balance_groups_chunked_process(rank, counts, num_groups, chunk_bytes, init_
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("counts", "num_groups"),
     [
@@ -2764,11 +2990,10 @@ def _balance_groups_chunked_process(rank, counts, num_groups, chunk_bytes, init_
     ],
 )
 def test_balance_complete_rollout_groups_chunked(tmp_path, counts, num_groups):
-    mp.spawn(
+    _spawn_with_timeout(
         _balance_groups_chunked_process,
         args=(counts, num_groups, 128, str(tmp_path / "rendezvous")),
         nprocs=len(counts) * num_groups,
-        join=True,
     )
 
 
@@ -2909,13 +3134,13 @@ def _source_weights_process(rank, redistribute, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("redistribute", [False, True])
 def test_source_dp_loss_weights_survive_uneven_redistribution(tmp_path, redistribute):
-    mp.spawn(
+    _spawn_with_timeout(
         _source_weights_process,
         args=(redistribute, str(tmp_path / "rendezvous")),
         nprocs=2,
-        join=True,
     )
 
 
@@ -3103,13 +3328,13 @@ def _empty_rollout_metrics_process(rank, empty_rank, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("empty_rank", [0, 1])
 def test_dynamic_rollout_metrics_allow_empty_dp_rank(tmp_path, empty_rank):
-    mp.spawn(
+    _spawn_with_timeout(
         _empty_rollout_metrics_process,
         args=(empty_rank, str(tmp_path / "empty-metrics")),
         nprocs=2,
-        join=True,
     )
 
 
@@ -3206,13 +3431,13 @@ def _empty_static_rollout_metrics_process(rank, empty_rank, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("empty_rank", [0, 1])
 def test_rollout_metrics_allow_empty_dp_rank(tmp_path, empty_rank):
-    mp.spawn(
+    _spawn_with_timeout(
         _empty_static_rollout_metrics_process,
         args=(empty_rank, str(tmp_path / "empty-static-metrics")),
         nprocs=2,
-        join=True,
     )
 
 
@@ -3358,6 +3583,7 @@ class TestMegatronModelConfig:
                 validate_megatron_cfg(actor)
                 validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
 
+    @pytest.mark.cpu_only
     @pytest.mark.placement
     @pytest.mark.parametrize("backend", ["sglang", "vllm"])
     @pytest.mark.parametrize("actor_present", [False, True])
@@ -3413,6 +3639,7 @@ class TestMegatronModelConfig:
         if actor_present:
             assert OmegaConf.to_container(result.actor) == original_actor
 
+    @pytest.mark.cpu_only
     @pytest.mark.placement
     @pytest.mark.parametrize("task", ["sft", "reasoning"])
     @pytest.mark.parametrize("explicit_null", [False, True])
@@ -3556,6 +3783,7 @@ class TestMegatronModelConfig:
             assert result.model.model_type == model_type
             assert result.megatron.get("mbridge", False) is bool(mbridge)
 
+    @pytest.mark.cpu_only
     @pytest.mark.placement
     @pytest.mark.parametrize("explicit_type", [False, True])
     @pytest.mark.parametrize(
@@ -3928,8 +4156,9 @@ def _run_kl_probe(rank, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_update_kl_probe_dp(tmp_path):
-    mp.spawn(
+    _spawn_with_timeout(
         _run_kl_probe,
         args=(tmp_path / "ppo-kl-probe",),
         nprocs=2,
@@ -6272,13 +6501,13 @@ def _all_reduce_dict_gloo_avg_process(rank: int, init_file: str):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_all_reduce_dict_emulates_avg_on_gloo(tmp_path):
     # 2-rank Gloo: AVG is emulated via SUM / world_size without touching Worker.torch_platform.
-    mp.spawn(
+    _spawn_with_timeout(
         _all_reduce_dict_gloo_avg_process,
         args=(str(tmp_path / "gloo_avg_pg"),),
         nprocs=2,
-        join=True,
     )
 
 
@@ -6815,3 +7044,669 @@ def test_validate_score_centering_cfg(monkeypatch):
                 ValueError, match="SearchR1 requires rollout.return_logprobs"
             ):
                 cfg_mod.validate_searchr1_cfg(_make_searchr1_cfg(**bad_kwargs))
+
+
+class TestSGLangServerArgsConfig:
+    """CPU-only tests for rollout.sglang validation, env resolution, and ServerArgs helpers."""
+
+    @pytest.mark.parametrize(
+        "sglang_options,with_actor,error_pattern",
+        [
+            ({"host": "0.0.0.0"}, False, "RLinf-managed field 'host'"),
+            ({"pp_size": 2}, False, "RLinf-managed field 'pp_size'"),
+            ({"api_key": "secret"}, False, "RLinf-managed field 'api_key'"),
+            ({"tp_size": 4}, False, "configure 'rollout.tensor_parallel_size' instead"),
+            (
+                {"cuda_graph_max_bs_decode": 64},
+                False,
+                "configure 'rollout.cuda_graph_max_bs' instead",
+            ),
+            (
+                {"backend_type": "engine", "env": {"SGLANG_MM_PRECOMPUTE_HASH": "1"}},
+                False,
+                "only supported with rollout.sglang.backend_type='server'",
+            ),
+            (
+                {"backend_type": "server", "env": {"SGLANG_MM_PRECOMPUTE_HASH": 1}},
+                False,
+                "must be a string",
+            ),
+            (
+                {"backend_type": "server", "env": {"CUDA_VISIBLE_DEVICES": "1"}},
+                False,
+                "scheduler-managed device visibility variable 'CUDA_VISIBLE_DEVICES'",
+            ),
+            (
+                {"backend_type": "server", "env": {"ASCEND_RT_VISIBLE_DEVICES": "0"}},
+                False,
+                "scheduler-managed device visibility variable 'ASCEND_RT_VISIBLE_DEVICES'",
+            ),
+            (
+                {
+                    "speculative_algorithm": "NEXTN",
+                    "speculative_accept_threshold_single": 0.9,
+                },
+                True,
+                "speculative_accept_threshold_single == 1.0",
+            ),
+            (
+                {
+                    "speculative_algorithm": "NEXTN",
+                    "speculative_accept_threshold_acc": 0.8,
+                },
+                True,
+                "speculative_accept_threshold_acc == 1.0",
+            ),
+            (
+                {
+                    "speculative_algorithm": "NEXTN",
+                    "speculative_accept_threshold_single": True,
+                },
+                True,
+                "speculative_accept_threshold_single == 1.0",
+            ),
+            (
+                {
+                    "speculative_algorithm": "NEXTN",
+                    "speculative_draft_load_format": "DUMMY",
+                },
+                True,
+                "speculative_draft_load_format='dummy'",
+            ),
+            ({"attn_cp_size": 2}, True, "attn_cp_size > 1 is not supported"),
+        ],
+    )
+    def test_validate_rollout_cfg_rejects_invalid_sglang_and_rl_options(
+        self, sglang_options, with_actor, error_pattern
+    ):
+        from omegaconf import OmegaConf
+
+        from rlinf.config import validate_rollout_cfg
+
+        actor = (
+            OmegaConf.create(
+                {"training_backend": "fsdp", "model": {"model_type": "qwen2.5"}}
+            )
+            if with_actor
+            else None
+        )
+        rollout = OmegaConf.create(
+            {
+                "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                "sglang": sglang_options,
+                "return_logprobs": True,
+            }
+        )
+        with pytest.raises(ValueError, match=error_pattern):
+            validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
+
+    def test_validate_rollout_cfg_accepts_passthrough_worker_http_eval_and_rejects_embodied(
+        self,
+    ):
+        from omegaconf import OmegaConf
+
+        from rlinf.config import validate_rollout_cfg
+
+        actor = OmegaConf.create(
+            {"training_backend": "fsdp", "model": {"model_type": "qwen2.5"}}
+        )
+        rollout = OmegaConf.create(
+            {
+                "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                "sglang": {
+                    "backend_type": "server",
+                    "kv_cache_dtype": "fp8_e4m3",
+                    "attn_cp_size": 1,
+                    "env": {"SGLANG_MM_PRECOMPUTE_HASH": "1"},
+                },
+                "return_logprobs": True,
+            }
+        )
+        result = validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
+        assert result.sglang.kv_cache_dtype == "fp8_e4m3"
+        assert result.sglang.env.SGLANG_MM_PRECOMPUTE_HASH == "1"
+
+        validate_rollout_cfg(
+            OmegaConf.create(
+                {
+                    "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                    "sglang": {
+                        "serving_mode": "worker_http",
+                        "backend_type": "engine",
+                    },
+                    "return_logprobs": True,
+                }
+            ),
+            OmegaConf.create({}),
+        )
+
+        with pytest.raises(AssertionError, match="serving_mode"):
+            validate_rollout_cfg(
+                OmegaConf.create(
+                    {
+                        "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                        "sglang": {"serving_mode": "embodied"},
+                        "return_logprobs": False,
+                    }
+                ),
+                OmegaConf.create({}),
+            )
+
+        validate_rollout_cfg(
+            OmegaConf.create(
+                {
+                    "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                    "sglang": {
+                        "speculative_algorithm": "NEXTN",
+                        "speculative_accept_threshold_single": 0.9,
+                        "attn_cp_size": 2,
+                    },
+                    "return_logprobs": False,
+                }
+            ),
+            OmegaConf.create({}),
+        )
+
+    def test_validate_reasoning_cfg_searchr1_ppo_defaults_server_before_env_check(
+        self,
+    ):
+        from omegaconf import OmegaConf
+
+        from rlinf.config import validate_reasoning_cfg
+
+        def _make_cfg(
+            *,
+            synchronous: bool = True,
+            actor_backend: str = "megatron",
+            critic_backend: str = "megatron",
+        ):
+            return OmegaConf.create(
+                {
+                    "runner": {"seq_length": 2048, "synchronous": synchronous},
+                    "data": {"rollout_batch_size": 4, "max_prompt_length": 512},
+                    "algorithm": {
+                        "group_size": 1,
+                        "recompute_logprobs": False,
+                    },
+                    "reward": {"reward_type": "searchr1"},
+                    "actor": {
+                        "training_backend": actor_backend,
+                        "model": {"model_type": "qwen2.5"},
+                    },
+                    "critic": {
+                        "use_critic_model": True,
+                        "training_backend": critic_backend,
+                    },
+                    "rollout": {
+                        "rollout_backend": "sglang",
+                        "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                        "sglang": {"env": {"SGLANG_MM_PRECOMPUTE_HASH": "1"}},
+                        "return_logprobs": True,
+                    },
+                }
+            )
+
+        validated = validate_reasoning_cfg(_make_cfg())
+        assert validated.rollout.sglang.backend_type == "server"
+        assert validated.rollout.sglang.env.SGLANG_MM_PRECOMPUTE_HASH == "1"
+
+        # Non-synchronous or non-Megatron critic configs must not silently
+        # rewrite backend_type to 'server'.
+        for overrides in (
+            {"synchronous": False},
+            {"critic_backend": "fsdp"},
+            {"actor_backend": "fsdp"},
+        ):
+            with pytest.raises(ValueError, match="backend_type='server'"):
+                validate_reasoning_cfg(_make_cfg(**overrides))
+
+    def test_validate_cfg_offload_draft_backup_uses_component_placement(
+        self, monkeypatch
+    ):
+        from omegaconf import OmegaConf
+        from test_placement import create_fake_cluster
+
+        import rlinf.config as cfg_mod
+
+        monkeypatch.setattr(cfg_mod, "validate_fsdp_cfg", lambda actor: actor)
+
+        def _make_cfg(
+            component_placement,
+            *,
+            auto_scheduler: bool = False,
+            enforce_eager: bool = False,
+            extra_sglang: dict | None = None,
+        ):
+            return OmegaConf.create(
+                {
+                    "runner": {
+                        "task_type": "reasoning",
+                        "seq_length": 2048,
+                        "logger": {
+                            "log_path": "/tmp/rlinf-test",
+                            "experiment_name": "sglang-spec-placement",
+                        },
+                    },
+                    "cluster": {
+                        "num_nodes": 1,
+                        "auto_scheduler": auto_scheduler,
+                        "component_placement": component_placement,
+                    },
+                    "data": {"rollout_batch_size": 8, "max_prompt_length": 512},
+                    "algorithm": {
+                        "adv_type": "grpo",
+                        "group_size": 2,
+                        "recompute_logprobs": False,
+                    },
+                    "actor": {
+                        "training_backend": "fsdp",
+                        "model": {"model_type": "qwen2.5"},
+                    },
+                    "rollout": {
+                        "rollout_backend": "sglang",
+                        "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                        "enforce_eager": enforce_eager,
+                        "sglang": {
+                            "backend_type": "server",
+                            "speculative_algorithm": "EAGLE3",
+                            "enable_draft_weights_cpu_backup": False,
+                            **(extra_sglang or {}),
+                        },
+                        "return_logprobs": True,
+                    },
+                }
+            )
+
+        cluster_8gpu = create_fake_cluster(num_nodes=1, accelerators_per_node=8)
+        monkeypatch.setattr(cfg_mod, "Cluster", lambda *a, **kw: cluster_8gpu)
+
+        # Equivalent collocated spellings ("0-3" vs "0,1,2,3"), AUTO mode, and
+        # multi-engine subset overlap all offload and must reject disabling
+        # enable_draft_weights_cpu_backup.
+        for placement, auto_scheduler in (
+            ({"actor": "0-3", "rollout": "0,1,2,3"}, False),
+            ({"actor": "0-3", "rollout": "4-7"}, True),
+            ({"actor": "0-7", "rollout": "0-3", "rollout_1": "4-7"}, False),
+        ):
+            with pytest.raises(
+                ValueError, match="cannot disable enable_draft_weights_cpu_backup"
+            ):
+                cfg_mod.validate_cfg(
+                    _make_cfg(placement, auto_scheduler=auto_scheduler)
+                )
+
+        # Disaggregated placement (including comma-merged component keys) does
+        # not offload and accepts explicit enable_draft_weights_cpu_backup=False.
+        cfg_mod.validate_cfg(_make_cfg({"actor": "0-3", "rollout,reward": "4-7"}))
+
+        # Collocated runs with enforce_eager=True or enable_weights_cpu_backup=True
+        # also accept enable_draft_weights_cpu_backup=False.
+        cfg_mod.validate_cfg(_make_cfg({"actor,rollout": "0-3"}, enforce_eager=True))
+        cfg_mod.validate_cfg(
+            _make_cfg(
+                {"actor,rollout": "0-3"},
+                extra_sglang={"enable_weights_cpu_backup": True},
+            )
+        )
+
+        # Disaggregated placement across separate node_groups (same local ranks
+        # 0-3 on different nodes) is physically disjoint and accepted.
+        cluster_2node = create_fake_cluster(
+            num_nodes=2,
+            accelerators_per_node=4,
+            extra_group_mapping={"train": [0], "gen": [1]},
+        )
+        monkeypatch.setattr(cfg_mod, "Cluster", lambda *a, **kw: cluster_2node)
+        cfg_mod.validate_cfg(
+            _make_cfg(
+                {
+                    "actor": {"node_group": "train", "placement": "0-3"},
+                    "rollout": {"node_group": "gen", "placement": "0-3"},
+                }
+            )
+        )
+
+    def test_resolve_extra_env_and_session_keep_alive_conflict(self):
+        from omegaconf import OmegaConf
+
+        from rlinf.workers.rollout.sglang.server_args import (
+            resolve_extra_env,
+            validate_env,
+        )
+
+        sglang_cfg = OmegaConf.create(
+            {
+                "backend_type": "server",
+                "env": {"SGLANG_MM_PRECOMPUTE_HASH": "1"},
+            }
+        )
+        assert resolve_extra_env(sglang_cfg) == {"SGLANG_MM_PRECOMPUTE_HASH": "1"}
+        assert resolve_extra_env(OmegaConf.create({"backend_type": "server"})) is None
+
+        # Explicit user REQUEST_TIMEOUT takes precedence over session_server default.
+        resolved = resolve_extra_env(
+            OmegaConf.create(
+                {
+                    "backend_type": "server",
+                    "env": {"REQUEST_TIMEOUT": "90"},
+                }
+            ),
+            server_type="srt",
+            session_server_enabled=True,
+            engine_keep_alive_s=120,
+            use_media_urls=True,
+        )
+        assert resolved["REQUEST_TIMEOUT"] == "90"
+        assert resolved["SGLANG_TIMEOUT_KEEP_ALIVE"] == "120"
+
+        with pytest.raises(ValueError, match="SGLANG_TIMEOUT_KEEP_ALIVE"):
+            validate_env(
+                {"SGLANG_TIMEOUT_KEEP_ALIVE": "90"},
+                backend_type="server",
+                session_server_enabled=True,
+            )
+
+        with pytest.raises(
+            ValueError,
+            match="scheduler-managed device visibility variable 'HIP_VISIBLE_DEVICES'",
+        ):
+            validate_env({"HIP_VISIBLE_DEVICES": "0"}, backend_type="server")
+
+    def test_build_server_args_edge_cases(self):
+        from rlinf.workers.rollout.sglang.server_args import build_server_args
+
+        fields = {
+            "model_path",
+            "dtype",
+            "load_format",
+            "cuda_graph_max_bs",
+            "enable_memory_saver",
+            "attn_cp_size",
+            "speculative_algorithm",
+            "speculative_draft_load_format",
+            "speculative_token_map",
+            "speculative_accept_threshold_single",
+            "enable_weights_cpu_backup",
+            "enable_draft_weights_cpu_backup",
+            "moe_a2a_backend",
+            "log_level",
+        }
+        logs: list[str] = []
+        base = {
+            "model_path": "/unused",
+            "dtype": "torch.bfloat16",
+            "load_format": "dummy",
+            "cuda_graph_max_bs": 32,
+            "enable_memory_saver": True,
+        }
+
+        with pytest.raises(ValueError, match="valid_fields must be non-empty"):
+            build_server_args(
+                derived_args=base,
+                sglang_cfg={},
+                valid_fields=set(),
+                sync_mtp=False,
+                is_rl_weight_sync=True,
+                will_offload=True,
+                log_info=logs.append,
+            )
+
+        # Precision=None omits dtype rather than passing dtype=None so SGLang
+        # keeps its native 'auto' default.
+        none_dtype = build_server_args(
+            derived_args={**base, "dtype": None},
+            sglang_cfg={},
+            valid_fields=fields,
+            sync_mtp=False,
+            is_rl_weight_sync=True,
+            will_offload=False,
+            log_info=logs.append,
+        )
+        assert "dtype" not in none_dtype
+
+        # Context parallelism (attn_cp_size > 1) and mixed-case dummy draft
+        # formats are rejected during RL weight sync, while eval permits
+        # approximate acceptance thresholds and attn_cp_size > 1.
+        with pytest.raises(ValueError, match="attn_cp_size > 1 is not supported"):
+            build_server_args(
+                derived_args=base,
+                sglang_cfg={"attn_cp_size": 2},
+                valid_fields=fields,
+                sync_mtp=False,
+                is_rl_weight_sync=True,
+                will_offload=False,
+                log_info=logs.append,
+            )
+        with pytest.raises(ValueError, match="speculative_draft_load_format='dummy'"):
+            build_server_args(
+                derived_args=base,
+                sglang_cfg={
+                    "speculative_algorithm": "NEXTN",
+                    "speculative_draft_load_format": "Dummy",
+                },
+                valid_fields=fields,
+                sync_mtp=False,
+                is_rl_weight_sync=True,
+                will_offload=False,
+                log_info=logs.append,
+            )
+        eval_args = build_server_args(
+            derived_args={**base, "load_format": "auto"},
+            sglang_cfg={
+                "attn_cp_size": 2,
+                "speculative_algorithm": "NEXTN",
+                "speculative_accept_threshold_single": 0.9,
+            },
+            valid_fields=fields,
+            sync_mtp=False,
+            is_rl_weight_sync=False,
+            will_offload=False,
+            log_info=logs.append,
+        )
+        assert eval_args["attn_cp_size"] == 2
+        assert eval_args["speculative_accept_threshold_single"] == 0.9
+
+        # EAGLE + speculative_token_map keeps load_format='auto' even when
+        # speculative_draft_load_format is explicitly configured.
+        for extra_opts in ({}, {"speculative_draft_load_format": "auto"}):
+            eagle_map = build_server_args(
+                derived_args=base,
+                sglang_cfg={
+                    "speculative_algorithm": "EAGLE",
+                    "speculative_token_map": "/unused/frspec.pt",
+                    **extra_opts,
+                },
+                valid_fields=fields,
+                sync_mtp=False,
+                is_rl_weight_sync=True,
+                will_offload=True,
+                log_info=logs.append,
+            )
+            assert eagle_map["load_format"] == "auto"
+            assert eagle_map["enable_draft_weights_cpu_backup"] is True
+            assert "moe_a2a_backend" not in eagle_map
+            assert eagle_map["dtype"] == "bfloat16"
+
+        # NGRAM has no draft weights; blank/"NONE" disables speculative decoding
+        # and strips the field so SGLang does not see a non-None sentinel string.
+        for alg in ("NGRAM", "", "  ", "NONE", "none"):
+            res = build_server_args(
+                derived_args=base,
+                sglang_cfg={"speculative_algorithm": alg},
+                valid_fields=fields,
+                sync_mtp=False,
+                is_rl_weight_sync=True,
+                will_offload=True,
+                log_info=logs.append,
+            )
+            assert res["load_format"] == "dummy"
+            if alg == "NGRAM":
+                assert res["speculative_algorithm"] == "NGRAM"
+            else:
+                assert "speculative_algorithm" not in res
+            assert "speculative_draft_load_format" not in res
+            assert "enable_draft_weights_cpu_backup" not in res
+
+        # Collocated weight_reload='cpu' still offloads and needs draft CPU backup;
+        # explicit enable_weights_cpu_backup=True satisfies draft preservation.
+        cpu_reload = build_server_args(
+            derived_args={**base, "load_format": "auto"},
+            sglang_cfg={"speculative_algorithm": "NEXTN"},
+            valid_fields=fields,
+            sync_mtp=False,
+            is_rl_weight_sync=False,
+            will_offload=True,
+            log_info=logs.append,
+        )
+        assert cpu_reload["enable_draft_weights_cpu_backup"] is True
+        weights_backup = build_server_args(
+            derived_args=base,
+            sglang_cfg={
+                "speculative_algorithm": "NEXTN",
+                "enable_weights_cpu_backup": True,
+                "enable_draft_weights_cpu_backup": False,
+            },
+            valid_fields=fields,
+            sync_mtp=False,
+            is_rl_weight_sync=True,
+            will_offload=True,
+            log_info=logs.append,
+        )
+        assert weights_backup["enable_weights_cpu_backup"] is True
+        assert weights_backup["enable_draft_weights_cpu_backup"] is False
+
+        # Missing enable_draft_weights_cpu_backup fails only when offloading.
+        legacy_fields = set(fields)
+        legacy_fields.discard("enable_draft_weights_cpu_backup")
+        disagg = build_server_args(
+            derived_args=base,
+            sglang_cfg={"speculative_algorithm": "NEXTN"},
+            valid_fields=legacy_fields,
+            sync_mtp=False,
+            is_rl_weight_sync=True,
+            will_offload=False,
+            log_info=logs.append,
+        )
+        assert disagg["speculative_draft_load_format"] == "auto"
+        assert "enable_draft_weights_cpu_backup" not in disagg
+        with pytest.raises(
+            ValueError, match="requires enable_draft_weights_cpu_backup"
+        ):
+            build_server_args(
+                derived_args=base,
+                sglang_cfg={"speculative_algorithm": "NEXTN"},
+                valid_fields=legacy_fields,
+                sync_mtp=False,
+                is_rl_weight_sync=True,
+                will_offload=True,
+                log_info=logs.append,
+            )
+
+    def test_run_sglang_server_extra_env_overrides_inherited_env(self, monkeypatch):
+        import os
+        import sys
+        import types
+
+        from rlinf.workers.rollout.sglang import process as process_mod
+
+        monkeypatch.setenv("SGLANG_MM_PRECOMPUTE_HASH", "0")
+        monkeypatch.setenv("SGLANG_TIMEOUT_KEEP_ALIVE", "5")
+        monkeypatch.setattr(process_mod.os, "setpgrp", lambda: None)
+        monkeypatch.setattr(process_mod, "_watch_parent", lambda _pid: None)
+
+        captured_env: dict[str, str] = {}
+
+        class _FakeServerArgs:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        def _fake_launch_server(server_args, pipe_finish_writer=None):
+            captured_env["SGLANG_MM_PRECOMPUTE_HASH"] = os.environ[
+                "SGLANG_MM_PRECOMPUTE_HASH"
+            ]
+            captured_env["SGLANG_TIMEOUT_KEEP_ALIVE"] = os.environ[
+                "SGLANG_TIMEOUT_KEEP_ALIVE"
+            ]
+            if pipe_finish_writer is not None:
+                pipe_finish_writer.send("ready")
+
+        fake_sglang = types.ModuleType("sglang")
+        fake_srt = types.ModuleType("sglang.srt")
+        fake_entrypoints = types.ModuleType("sglang.srt.entrypoints")
+        fake_http_server = types.ModuleType("sglang.srt.entrypoints.http_server")
+        fake_http_server.launch_server = _fake_launch_server
+        fake_http_server.app = SimpleNamespace(
+            state=SimpleNamespace(reward_video_support=True)
+        )
+        fake_server_args_mod = types.ModuleType("sglang.srt.server_args")
+        fake_server_args_mod.ServerArgs = _FakeServerArgs
+
+        for mod_name, mod_obj in (
+            ("sglang", fake_sglang),
+            ("sglang.srt", fake_srt),
+            ("sglang.srt.entrypoints", fake_entrypoints),
+            ("sglang.srt.entrypoints.http_server", fake_http_server),
+            ("sglang.srt.server_args", fake_server_args_mod),
+        ):
+            monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+
+        sent: list[object] = []
+
+        class _FakePipe:
+            def send(self, msg):
+                sent.append(msg)
+
+            def close(self):
+                pass
+
+        process_mod._run_sglang_server(
+            server_type="srt",
+            server_args_kwargs={"model_path": "/unused"},
+            dist_port=0,
+            ready_pipe=_FakePipe(),
+            apply_rlinf_patch=False,
+            dist_init_addr=None,
+            extra_env={
+                "SGLANG_MM_PRECOMPUTE_HASH": "1",
+                "SGLANG_TIMEOUT_KEEP_ALIVE": "120",
+            },
+            parent_pid=os.getpid(),
+        )
+        assert captured_env == {
+            "SGLANG_MM_PRECOMPUTE_HASH": "1",
+            "SGLANG_TIMEOUT_KEEP_ALIVE": "120",
+        }
+        assert sent == ["ready"]
+
+
+def _npu_ray_exit_bomb_worker(rank: int, marker_path: str) -> None:
+    import atexit
+    import types
+
+    sys.modules["torch_npu"] = types.ModuleType("torch_npu")
+    sys.modules["ray._raylet"] = types.ModuleType("ray._raylet")
+    atexit.register(lambda: os.kill(os.getpid(), signal.SIGSEGV))
+    Path(marker_path).write_text(f"rank-{rank}-ok", encoding="utf-8")
+
+
+def _failing_spawn_worker(rank: int) -> None:
+    raise ValueError(f"boom-{rank}")
+
+
+def _hanging_spawn_worker(rank: int) -> None:
+    del rank
+    time.sleep(60)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGSEGV"), reason="POSIX SIGSEGV required")
+def test_spawn_with_timeout_guards_npu_ray_exit_and_enforces_deadline(tmp_path: Path):
+    """_spawn_with_timeout skips NPU/Ray exit races, propagates errors, and enforces deadlines."""
+    marker = tmp_path / "ok.txt"
+    _spawn_with_timeout(_npu_ray_exit_bomb_worker, args=(str(marker),), nprocs=1)
+    assert marker.read_text(encoding="utf-8") == "rank-0-ok"
+
+    with pytest.raises(Exception, match="boom-0"):
+        _spawn_with_timeout(_failing_spawn_worker, nprocs=1, timeout_s=30.0)
+
+    with pytest.raises(TimeoutError, match="_hanging_spawn_worker"):
+        _spawn_with_timeout(_hanging_spawn_worker, nprocs=1, timeout_s=1.5)
