@@ -100,7 +100,7 @@ class _EnvInspector:
         return cleaned if cleaned and cleaned[0].isalnum() else "custom_env"
 
     @staticmethod
-    def _own_attr(obj: Any, name: str) -> tuple[bool, Any]:
+    def own_attr(obj: Any, name: str) -> tuple[bool, Any]:
         """Look up ``name`` on ``obj`` without invoking ``gym.Wrapper.__getattr__``."""
         try:
             obj_dict = object.__getattribute__(obj, "__dict__")
@@ -137,7 +137,7 @@ class _EnvInspector:
                 last = layer
                 yield layer
             if last is not None and cls._is_wrapper(last):
-                found, inner = cls._own_attr(last, "env")
+                found, inner = cls.own_attr(last, "env")
                 cur = inner if found else None
             else:
                 cur = None
@@ -148,7 +148,7 @@ class _EnvInspector:
             yield cur
             if not cls._is_wrapper(cur):
                 break
-            found, inner = cls._own_attr(cur, "env")
+            found, inner = cls.own_attr(cur, "env")
             cur = inner if found else None
 
     @staticmethod
@@ -426,11 +426,7 @@ class _EnvInspector:
                 if not isinstance(raw, property) and bool(raw):
                     return True
                 continue
-            if cls._is_process_env(target):
-                return bool(target.physical)
-            if isinstance(target, (Env, VectorEnv)) and target.physical:
-                return True
-            found, val = cls._own_attr(target, "physical")
+            found, val = cls.own_attr(target, "physical")
             if found and bool(val):
                 return True
         return False
@@ -448,10 +444,10 @@ class _EnvInspector:
                 if callable(getattr(target, "request_stop", None)):
                     return True
                 continue
-            found, val = cls._own_attr(target, "supports_cooperative_stop")
+            found, val = cls.own_attr(target, "supports_cooperative_stop")
             if found and bool(val):
                 return True
-            if callable(cls.resolve_method(target, "request_stop")):
+            if callable(cls.resolve_method(target, "request_stop", layers=(target,))):
                 return True
         return False
 
@@ -499,7 +495,7 @@ class _EnvInspector:
         }
         chain = list(cls.walk_chain(env_obj, layers=layers))
         for target in chain:
-            found, num_envs_val = cls._own_attr(target, "num_envs")
+            found, num_envs_val = cls.own_attr(target, "num_envs")
             if (
                 found
                 and isinstance(num_envs_val, int)
@@ -508,12 +504,12 @@ class _EnvInspector:
                 meta["num_envs"] = num_envs_val
                 break
         for target in chain:
-            found, dev_val = cls._own_attr(target, "device")
+            found, dev_val = cls.own_attr(target, "device")
             if found and dev_val is not None and not callable(dev_val):
                 meta["device"] = str(dev_val)
                 break
         for target in chain:
-            found, coop_val = cls._own_attr(target, "supports_cooperative_stop")
+            found, coop_val = cls.own_attr(target, "supports_cooperative_stop")
             if found and isinstance(coop_val, bool):
                 meta["supports_cooperative_stop"] = coop_val
                 break

@@ -340,6 +340,7 @@ class ProcessEnv(Generic[EnvT]):
                 with contextlib.suppress(Exception):
                     proc.kill()
                     proc.join(timeout=1.0)
+            ProcessGroupMixin.terminate_pgid(proc.pid)
             with contextlib.suppress(Exception):
                 parent_conn.close(peer_dead=True)
             raise RuntimeError("Cannot spawn ProcessEnv after close().")
@@ -563,17 +564,9 @@ class ProcessEnv(Generic[EnvT]):
         """Forward ``step()`` to the child environment."""
         return self.call("step", *args, **kwargs)
 
-    def _respawn_offload(
-        self, *args: Any, keep_state: bool | None = None, **kwargs: Any
-    ) -> None:
+    def _respawn_offload(self, *, keep_state: bool = True) -> None:
         """Snapshot state (optional) and terminate the child process to release memory."""
-        if args or kwargs:
-            raise TypeError(
-                "ProcessEnv.offload() under offload='process_respawn' only accepts "
-                "keyword argument keep_state."
-            )
-
-        effective_keep_state = True if keep_state is None else bool(keep_state)
+        effective_keep_state = bool(keep_state)
         with self._rpc_lock:
             with self._state_lock:
                 if self._closed:
@@ -616,14 +609,8 @@ class ProcessEnv(Generic[EnvT]):
             self._terminate(graceful=True, from_rpc_thread=True)
             return None
 
-    def _respawn_onload(
-        self, *args: Any, force: bool | None = None, **kwargs: Any
-    ) -> bool:
+    def _respawn_onload(self) -> bool:
         """Respawn an offloaded child process and restore buffered state if present."""
-        if args or kwargs or force is not None:
-            raise TypeError(
-                "ProcessEnv.onload() under offload='process_respawn' does not accept arguments."
-            )
         with self._rpc_lock:
             return self._onload_locked()
 
@@ -668,17 +655,9 @@ class ProcessEnv(Generic[EnvT]):
         close_error: tuple[str, str, str] | None = None
         graceful_locked = False
         if graceful and conn is not None and proc is not None and proc.is_alive():
-            if from_rpc_thread:
-                with contextlib.suppress(Exception):
-                    conn.send(("close", None), timeout=1.0)
-                    if conn.poll(5.0):
-                        tag, payload = conn.recv(timeout=5.0)
-                        if tag in ("error", "fatal"):
-                            close_error = payload
-                with contextlib.suppress(Exception):
-                    proc.join(timeout=5.0)
-            elif self._rpc_lock.acquire(blocking=False):
-                graceful_locked = True
+            if not from_rpc_thread:
+                graceful_locked = self._rpc_lock.acquire(blocking=False)
+            if from_rpc_thread or graceful_locked:
                 try:
                     with contextlib.suppress(Exception):
                         conn.send(("close", None), timeout=1.0)
@@ -689,7 +668,8 @@ class ProcessEnv(Generic[EnvT]):
                     with contextlib.suppress(Exception):
                         proc.join(timeout=5.0)
                 finally:
-                    self._rpc_lock.release()
+                    if graceful_locked:
+                        self._rpc_lock.release()
 
         pid = proc.pid if proc is not None else None
         if wait_for_exit and proc is not None and proc.is_alive():

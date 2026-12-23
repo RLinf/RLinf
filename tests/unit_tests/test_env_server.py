@@ -2010,13 +2010,9 @@ def test_wildcard_host_preserves_client_url():
     asyncio.run(_run())
 
 
-def test_cooperative_stop_keyboard_interrupt_and_isolated_cluster_shard_discovery(
-    tmp_path: Path,
-):
-    from rlinf.scheduler import Cluster
-
-    # 1. Cooperative-stop KeyboardInterrupt (like DualARX5BaseEnv) maps cleanly back to
-    #    KeyboardInterrupt without killing EnvServer's loop or deadlocking SyncEnvClient.close() (F3).
+def test_cooperative_stop_keyboard_interrupt():
+    # Cooperative-stop KeyboardInterrupt (like DualARX5BaseEnv) maps cleanly back to
+    # KeyboardInterrupt without killing EnvServer's loop or deadlocking SyncEnvClient.close() (F3).
     stop_evt = threading.Event()
     entered_evt = threading.Event()
     closed_flag: list[bool] = []
@@ -2063,7 +2059,12 @@ def test_cooperative_stop_keyboard_interrupt_and_isolated_cluster_shard_discover
         env0.close_env()
     assert closed_flag == [True]
 
-    # 2. Cluster EnvServer with an isolated --dir venv advertises child envs and methods (F2).
+
+@pytest.mark.placement
+def test_isolated_cluster_shard_discovery(tmp_path: Path):
+    from rlinf.scheduler import Cluster
+
+    # Cluster EnvServer with an isolated --dir venv advertises child envs and methods (F2).
     env_dir = tmp_path / "iso_cluster_dir"
     venv_dir = env_dir / "envs" / "iso_cluster_counter"
     (venv_dir / "bin").mkdir(parents=True)
@@ -6669,7 +6670,7 @@ def test_serving_config_batch_lease_phase_reinstall_and_writable_actions(
     with ProcessEnv(_StatefulProcessEnv, offload="process_respawn") as penv:
         penv.reset()
         penv.offload()
-        with pytest.raises(TypeError, match="does not accept arguments"):
+        with pytest.raises(TypeError, match="unexpected keyword argument"):
             penv.onload(force=True)
         assert penv.onload() is True
 
@@ -9853,21 +9854,23 @@ def test_review_r6_invariants_physical_real_device_lease_fork_fault_watchdog_and
                 helper_pid = int(nested_helper_file.read_text(encoding="utf-8").strip())
                 assert _pid_alive(worker_pid) and _pid_alive(helper_pid)
                 step_task = asyncio.create_task(c_iso.step(15.0))
-                await asyncio.sleep(0.15)
-                assert (
-                    iso_srv._isolated_proc is not None
-                    and iso_srv._isolated_proc.proc is not None
-                )
-                # Simulate abrupt SIGKILL of the isolated EnvServer process.
-                os.kill(iso_srv._isolated_proc.proc.pid, signal.SIGKILL)
-                iso_srv._isolated_proc.proc.wait(timeout=5.0)
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(step_task, timeout=3.0)
-            deadline = time.monotonic() + 4.0
+                try:
+                    await asyncio.sleep(0.15)
+                    assert (
+                        iso_srv._isolated_proc is not None
+                        and iso_srv._isolated_proc.proc is not None
+                    )
+                    # Simulate abrupt SIGKILL of the isolated EnvServer process.
+                    os.kill(iso_srv._isolated_proc.proc.pid, signal.SIGKILL)
+                    await asyncio.to_thread(iso_srv._isolated_proc.proc.wait, 15.0)
+                finally:
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(step_task, timeout=5.0)
+            deadline = time.monotonic() + 10.0
             while (
                 _pid_alive(worker_pid) or _pid_alive(helper_pid)
             ) and time.monotonic() < deadline:
-                time.sleep(0.05)
+                await asyncio.sleep(0.05)
             assert not _pid_alive(worker_pid)
             assert not _pid_alive(helper_pid)
         finally:
@@ -11175,9 +11178,45 @@ def test_realworld_env_request_stop_interrupts_chunk_step() -> None:
         env.reset()
         env.step(np.zeros((1, 2), dtype=np.float32))
         assert events.count("step") == 2
+
+        # Stop arriving during reset() raises KeyboardInterrupt before returning.
+        orig_inner_reset = env.env.reset
+
+        def _stop_mid_reset(*args: Any, **kwargs: Any):
+            res = orig_inner_reset(*args, **kwargs)
+            env.request_stop()
+            return res
+
+        env.env.reset = _stop_mid_reset
+        with pytest.raises(KeyboardInterrupt, match="RealWorldEnv stop requested"):
+            env.reset()
     finally:
         env.close()
     assert "close" in events
+
+    # SandboxedEnv rejects declaring `sandbox` in __init__ at class definition time.
+    with pytest.raises(TypeError, match="must not declare a 'sandbox' parameter"):
+
+        class _BadSandboxedInit(SandboxedEnv):
+            def __init__(self, sandbox: Any) -> None:
+                del sandbox
+
+            def reset(self, *, seed=None, options=None):
+                del seed, options
+                return {}, {}
+
+            def step(self, action: Any):
+                del action
+                return {}, 0.0, False, False, {}
+
+    # BatchVectorEnv hides offload/onload when supports_offload=False and rejects empty chunks.
+    with BatchVectorEnv(CounterEnv, num_envs=2, in_process=True) as vec:
+        assert vec.supports_offload is False
+        assert not hasattr(vec, "offload")
+        assert not hasattr(vec, "onload")
+        vec.reset()
+        with pytest.raises(ValueError, match="Expected positive chunk length"):
+            vec.chunk_step([[], []])
 
 
 def test_local_sandbox_reaps_lingering_background_processes(tmp_path: Path) -> None:

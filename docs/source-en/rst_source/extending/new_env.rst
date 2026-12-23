@@ -159,7 +159,7 @@ Call Flow
 ~~~~~~~~~
 
 1. ``EnvServer`` hosts ``num_envs`` single-instance environments and exposes the class's public methods over HTTP.
-2. Depending on whether ``__init__`` declares ``sandbox``, the server either hosts the entire instance in a hosting sandbox (such as ``ProcessSandbox``) or injects a command/file sandbox into each instance.
+2. Depending on whether the class subclasses ``SandboxedEnv`` or plain ``Env``, the server either injects a command/file sandbox into ``self.sandbox`` or hosts the entire instance in a hosting sandbox (such as ``ProcessSandbox``).
 3. ``EnvClient`` connects, occupies an exclusive instance (or addresses one directly with ``client[i]``), and calls ``reset``, ``step``, ``evaluate``, and custom public methods directly.
 4. Closing the client releases the instance immediately so subsequent episodes can reuse it (and returns healthy recyclable sandboxes to the warm pool).
 

@@ -1715,6 +1715,7 @@ def test_env_packages_live_under_sim_or_real():
             "process",
             "sandbox",
             "serving",
+            "shell",
             "__pycache__",
         }
         and any(path.rglob("*.py"))

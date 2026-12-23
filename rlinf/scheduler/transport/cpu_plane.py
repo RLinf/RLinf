@@ -202,7 +202,7 @@ class SocketStreamIO:
         use_sendmsg = hasattr(sock, "sendmsg")
         try:
             for chunk in chunks:
-                mv, owned = BinaryFrameCodec._as_byte_view(chunk)
+                mv, owned = BinaryFrameCodec.as_byte_view(chunk)
                 if len(mv) == 0:
                     if owned:
                         mv.release()
@@ -1461,7 +1461,7 @@ class CPUTensorGroup:
                         norm_chunks.append(chunk)
                         nbytes += clen
                     continue
-                mv, owned = BinaryFrameCodec._as_byte_view(chunk)
+                mv, owned = BinaryFrameCodec.as_byte_view(chunk)
                 clen = len(mv)
                 if clen == 0:
                     if owned:
@@ -1516,7 +1516,7 @@ class CPUTensorGroup:
                         stream_owned: list[memoryview] = []
                         try:
                             for c in norm_chunks:
-                                cv, c_owned = BinaryFrameCodec._as_byte_view(c)
+                                cv, c_owned = BinaryFrameCodec.as_byte_view(c)
                                 stream_views.append(cv)
                                 if c_owned:
                                     stream_owned.append(cv)

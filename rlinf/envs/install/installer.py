@@ -52,7 +52,6 @@ from ..sandbox import (
 )
 
 logger = logging.getLogger(__name__)
-_UNSET: Any = object()
 _PEP508_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
@@ -498,7 +497,7 @@ class EnvInstaller:
         self,
         name: str,
         *,
-        sandbox: Sandbox | None = _UNSET,
+        sandbox: Sandbox | None = None,
         manifest: EnvManifest | None = None,
     ) -> VerifyReport:
         """Stage 4 (Verify): run a live quick check on an installed environment."""
@@ -508,9 +507,8 @@ class EnvInstaller:
             if manifest is not None
             else EnvRegistry.get(name, env_dir=self.env_dir)
         )
-        override_sb: Sandbox | None = None if sandbox is _UNSET else sandbox
         inst, inst_caps = SandboxRegistry.resolve_with_caps(
-            resolved_manifest, override=override_sb
+            resolved_manifest, override=sandbox
         )
         self._validate_manifest_sandbox(resolved_manifest, inst, inst_caps)
         if inst is None or inst_caps is None or not inst_caps.supports_exec:
@@ -632,7 +630,7 @@ class EnvInstaller:
         self,
         name: str,
         *,
-        sandbox: Sandbox | None = _UNSET,
+        sandbox: Sandbox | None = None,
         manifest: EnvManifest | None = None,
     ) -> VerifyReport:
         """Synchronous convenience wrapper around :meth:`verify`."""

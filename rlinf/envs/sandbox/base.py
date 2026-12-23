@@ -344,16 +344,14 @@ class ProcessGroupMixin:
 
     @staticmethod
     def _pgid_alive(pgid: int) -> bool:
-        """Return whether any process still belongs to process group ``pgid``."""
+        """Return whether any process owned by this user still belongs to ``pgid``."""
         if os.name != "posix" or pgid <= 0:
             return False
         try:
             os.killpg(pgid, 0)
             return True
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             return False
-        except PermissionError:
-            return True
 
     @staticmethod
     async def run_subprocess_exec(
@@ -401,12 +399,10 @@ class ProcessGroupMixin:
         finally:
             if active_procs is not None:
                 active_procs.discard(proc)
-            if (
-                spawned_pgids is not None
-                and proc.pid
-                and not ProcessGroupMixin._pgid_alive(proc.pid)
-            ):
-                spawned_pgids.discard(proc.pid)
+            if spawned_pgids is not None:
+                for pgid in list(spawned_pgids):
+                    if not ProcessGroupMixin._pgid_alive(pgid):
+                        spawned_pgids.discard(pgid)
         duration_s = loop.time() - start
         return ExecResult(
             exit_code=exit_code,

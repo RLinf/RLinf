@@ -1291,11 +1291,7 @@ class EnvClient(Generic[EnvT]):
         if self._closed:
             return
         self._closed = True
-        if self._heartbeat_task is not None:
-            self._heartbeat_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._heartbeat_task
-            self._heartbeat_task = None
+        await self._cancel_heartbeat()
         payload: dict[str, Any] = {"lease_id": self._lease_id}
         if self._local_env_index is not None:
             payload["env_index"] = self._local_env_index
@@ -1310,22 +1306,8 @@ class EnvClient(Generic[EnvT]):
         finally:
             self._lease_active = False
             self._assigned_env_index = None
-            if self._root_owner:
-                for child in list(self._child_views):
-                    with contextlib.suppress(Exception):
-                        await child.close()
-                self._child_views.clear()
-                self._indexed_views.clear()
-                with contextlib.suppress(Exception):
-                    await self._release_pending_branch_leases()
-                await self._cleanup_owned_resources()
-            else:
-                if self._own_pending_branch_leases:
-                    with contextlib.suppress(Exception):
-                        await self._release_pending_branch_leases(
-                            list(self._own_pending_branch_leases)
-                        )
-                self._detach_from_parent()
+            await self._close_local_views()
+            await self._cleanup_owned_resources()
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_") or name in _EnvInspector.client_reserved_names():
@@ -1389,18 +1371,14 @@ class EnvClient(Generic[EnvT]):
             self._parent_view = None
             self._parent_view_index = None
 
-    async def close(self) -> None:
-        """Idempotently release this client's lease and clean up owned resources."""
-        if self._closed:
-            return
-        self._closed = True
-
+    async def _cancel_heartbeat(self) -> None:
         if self._heartbeat_task is not None:
             self._heartbeat_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._heartbeat_task
             self._heartbeat_task = None
 
+    async def _close_local_views(self) -> None:
         if self._root_owner:
             for child in list(self._child_views):
                 with contextlib.suppress(Exception):
@@ -1416,6 +1394,14 @@ class EnvClient(Generic[EnvT]):
                         list(self._own_pending_branch_leases)
                     )
             self._detach_from_parent()
+
+    async def close(self) -> None:
+        """Idempotently release this client's lease and clean up owned resources."""
+        if self._closed:
+            return
+        self._closed = True
+        await self._cancel_heartbeat()
+        await self._close_local_views()
 
         if self._lease_active:
             with contextlib.suppress(Exception):

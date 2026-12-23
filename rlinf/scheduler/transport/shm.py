@@ -401,7 +401,7 @@ class SHMBufferPool:
                 return chunk, False
             from .codec import BinaryFrameCodec
 
-            return BinaryFrameCodec._as_byte_view(chunk)
+            return BinaryFrameCodec.as_byte_view(chunk)
 
         if total_bytes == 0:
             for chunk in chunks:

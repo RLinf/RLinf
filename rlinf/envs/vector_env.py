@@ -394,7 +394,9 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
         return self._pool.invoke(all_ids, method_name, args, kwargs)
 
     def __getattr__(self, name: str) -> Callable[..., list[Any]]:
-        if name.startswith("_"):
+        if name.startswith("_") or (
+            name in ("offload", "onload") and not self._pool.supports_offload
+        ):
             raise AttributeError(
                 f"'{type(self).__name__}' object has no attribute '{name}'"
             )
@@ -546,6 +548,10 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
                 f"Expected outer length {self.num_envs} in chunk_actions, got {len(chunk_actions)}."
             )
         chunk_len = len(chunk_actions[0])
+        if chunk_len <= 0:
+            raise ValueError(
+                f"Expected positive chunk length in chunk_actions, got {chunk_len}."
+            )
         obs_list: list[Any] = []
         rewards_steps: list[list[Any]] = []
         term_steps: list[list[bool]] = []

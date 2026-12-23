@@ -155,7 +155,6 @@ class _HostedEnv:
     op_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _active_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     _cleanup_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
-    _server_cancelled_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     _active_thread_futs: set[ConcurrentFuture[Any]] = field(default_factory=set)
     _idle_event: asyncio.Event | None = None
 
@@ -239,7 +238,6 @@ class _HostedEnv:
     def unregister_task(self, task: asyncio.Task[Any]) -> None:
         """Remove a finished child operation task and notify waiters when idle."""
         self._active_tasks.discard(task)
-        self._server_cancelled_tasks.discard(task)
         self._notify_idle_if_ready()
 
     def register_cleanup_task(self, task: asyncio.Task[Any]) -> None:
@@ -254,15 +252,9 @@ class _HostedEnv:
 
         task.add_done_callback(_done)
 
-    def mark_tasks_server_cancelled(self) -> list[asyncio.Task[Any]]:
-        """Mark all active operation tasks as server-cancelled and return them."""
-        tasks = list(self._active_tasks)
-        self._server_cancelled_tasks.update(tasks)
-        return tasks
-
-    def was_server_cancelled(self, task: asyncio.Task[Any]) -> bool:
-        """Return whether ``task`` was explicitly cancelled by server teardown."""
-        return task in self._server_cancelled_tasks
+    def active_tasks(self) -> list[asyncio.Task[Any]]:
+        """Return a snapshot of active operation tasks on this hosted environment."""
+        return list(self._active_tasks)
 
     def _on_thread_fut_done(self, fut: ConcurrentFuture[Any]) -> None:
         self._active_thread_futs.discard(fut)
@@ -1281,10 +1273,11 @@ class EnvServer(Generic[EnvT]):
     ]:
         """Resolve ``(effective_sandbox, mode, caps)`` from ``factory`` and sandbox caps.
 
-        - :attr:`SandboxMode.INJECT`: ``factory`` declares a ``sandbox`` parameter,
-          so a command/workspace sandbox (``supports_exec=True``) is started and injected.
-        - :attr:`SandboxMode.HOST`: ``factory`` does not declare ``sandbox``, so the
-          whole ``Env`` or ``VectorEnv`` runs inside a hosting sandbox (``supports_env_host=True``).
+        - :attr:`SandboxMode.INJECT`: ``SandboxedEnv`` subclasses (``sandbox_mode`` is
+          ``INJECT``) receive an exec/workspace sandbox (``supports_exec=True``) via
+          ``self.sandbox``.
+        - :attr:`SandboxMode.HOST`: plain ``Env`` / ``VectorEnv`` classes run inside a
+          hosting sandbox (``supports_env_host=True``).
         - :attr:`SandboxMode.NONE`: runs in-process directly inside ``EnvServer``.
         """
         enable_offload = bool(
@@ -1446,10 +1439,8 @@ class EnvServer(Generic[EnvT]):
         except BaseException:
             # Close any partially constructed env, wrappers, and sandbox cleanly
             # (supporting async close() hooks and surviving repeated cancellations).
-            def _schedule_late_close(
-                done_fut: asyncio.Future[Any], *, skip_close: bool = False
-            ) -> None:
-                if skip_close or done_fut.cancelled():
+            def _schedule_late_close(done_fut: asyncio.Future[Any]) -> None:
+                if done_fut.cancelled():
                     return
                 try:
                     late_obj = done_fut.result()
@@ -1468,12 +1459,7 @@ class EnvServer(Generic[EnvT]):
                         raw_env = await asyncio.shield(build_fut)
                     except asyncio.CancelledError:
                         if not build_fut.done():
-                            build_fut.add_done_callback(
-                                functools.partial(
-                                    _schedule_late_close,
-                                    skip_close=(mode is SandboxMode.HOST),
-                                )
-                            )
+                            build_fut.add_done_callback(_schedule_late_close)
                     except BaseException:
                         pass
                 if wrap_fut is not None:
@@ -1640,7 +1626,7 @@ class EnvServer(Generic[EnvT]):
         entry.sandbox_task = None
         entry.is_forked = False
 
-        tasks_to_cancel = entry.mark_tasks_server_cancelled()
+        tasks_to_cancel = entry.active_tasks()
         self._server_cancelled_tasks.update(tasks_to_cancel)
         env_layers = entry.env_layers
         env_to_close = entry.env if close_env else None
@@ -2075,10 +2061,7 @@ class EnvServer(Generic[EnvT]):
         try:
             return await op_task
         except asyncio.CancelledError:
-            server_cancelled = (
-                op_task in self._server_cancelled_tasks
-                or entry.was_server_cancelled(op_task)
-            )
+            server_cancelled = op_task in self._server_cancelled_tasks
             if not op_task.done():
                 op_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -2225,7 +2208,7 @@ class EnvServer(Generic[EnvT]):
         if self._env_cfg is not None:
             return self._env_cfg
         for target in _EnvInspector.walk_chain(env_obj, layers=layers):
-            found, cfg_val = _EnvInspector._own_attr(target, "cfg")
+            found, cfg_val = _EnvInspector.own_attr(target, "cfg")
             if found and cfg_val is not None:
                 return cfg_val
         return None
@@ -3290,11 +3273,7 @@ class EnvServer(Generic[EnvT]):
                     sb_mode = entry.sandbox_mode
                     sb_caps = entry.sandbox_caps
                     was_paused = entry.paused
-                    if (
-                        env_obj is None
-                        and sb is None
-                        and not (not paused and was_paused)
-                    ):
+                    if env_obj is None and sb is None:
                         continue
 
                 async def _toggle(

@@ -325,6 +325,7 @@ class RealWorldEnv(gym.Env):
         # TODO(agent): Honor reset_state_ids for partial real-environment resets.
         self._stop_requested = False
         raw_obs, infos = self.env.reset(seed=seed, options=options)
+        self._check_stop_requested()
 
         extracted_obs = self._wrap_obs(raw_obs)
         if env_idx is not None:

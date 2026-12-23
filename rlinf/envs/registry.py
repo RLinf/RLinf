@@ -191,8 +191,7 @@ class EnvRegistry:
                     continue
                 if f.name not in raw or raw[f.name] is None:
                     overrides[f.name] = getattr(base, f.name)
-            if not raw_loader or same_as_base_loader:
-                overrides["loader"] = base.loader
+            overrides["loader"] = base.loader
             if "sandbox" not in raw and base.sandbox is not None:
                 overrides["sandbox"] = base.sandbox
             if "env_vars" not in raw or raw["env_vars"] is None:

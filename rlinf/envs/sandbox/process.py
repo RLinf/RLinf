@@ -147,7 +147,6 @@ class ProcessSandbox(Sandbox):
         if manifest is not None and manifest.env_vars:
             merged.update(manifest.env_vars)
         merged.update(self._process_cfg.env_vars)
-        merged.update(self.env_vars)
         if lease is not None and lease.env_vars:
             merged.update(lease.env_vars)
         return merged

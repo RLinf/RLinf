@@ -262,11 +262,6 @@ class ProcessConfig:
         path: str = "process",
     ) -> ProcessConfig:
         """Resolve an optional base ``process`` config plus explicit keyword overrides."""
-        if process is False:
-            raise ValueError(
-                f"Expected a ProcessConfig, mapping, True, or None for {path}; "
-                "process=False is invalid."
-            )
         base_cfg = cls.parse(process, path=path) if process is not None else cls()
         assert base_cfg is not None
         overrides: dict[str, Any] = {}

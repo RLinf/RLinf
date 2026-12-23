@@ -220,7 +220,7 @@ class _BlobSlabWriter:
         )
 
     def encode_memoryview(self, obj: memoryview) -> msgpack.ExtType:
-        mv, owned = self._codec._as_byte_view(obj)
+        mv, owned = self._codec.as_byte_view(obj)
         if self._bulk_threshold > 0 and len(mv) >= self._bulk_threshold:
             offset, stored_nbytes, raw_nbytes, codec_name = self.append(
                 mv, obj, owns_mv=owned
@@ -243,7 +243,7 @@ class _BlobSlabWriter:
         )
 
     def encode_array(self, obj: array.array) -> msgpack.ExtType:
-        mv, owned = self._codec._as_byte_view(obj)
+        mv, owned = self._codec.as_byte_view(obj)
         if self._bulk_threshold > 0 and len(mv) >= self._bulk_threshold:
             offset, stored_nbytes, raw_nbytes, codec_name = self.append(
                 mv, obj, owns_mv=owned
@@ -850,7 +850,7 @@ class _FrameBlobSink(_BlobSink):
         if arr.nbytes == 0:
             mv, owns_mv = memoryview(b""), True
         else:
-            mv, owns_mv = self._codec._as_byte_view(arr)
+            mv, owns_mv = self._codec.as_byte_view(arr)
         offset, stored_nbytes, raw_nbytes, codec_name = self.slab.append(
             mv, arr, owns_mv=owns_mv
         )
@@ -1509,7 +1509,7 @@ class BinaryFrameCodec:
                 mod.synchronize(device)
 
     @staticmethod
-    def _as_byte_view(buf: Any) -> tuple[memoryview, bool]:
+    def as_byte_view(buf: Any) -> tuple[memoryview, bool]:
         """Return a contiguous 1D byte ``memoryview`` and whether this call created it."""
         if isinstance(buf, memoryview):
             if buf.nbytes == 0:
@@ -1923,23 +1923,23 @@ class BinaryFrameCodec:
             and buffer.flags.c_contiguous
         ):
             writable_buf = buffer
-            raw_mv, owns_raw_mv = self._as_byte_view(buffer)
+            raw_mv, owns_raw_mv = self.as_byte_view(buffer)
         elif isinstance(buffer, bytearray):
             writable_buf = buffer
-            raw_mv, owns_raw_mv = self._as_byte_view(buffer)
+            raw_mv, owns_raw_mv = self.as_byte_view(buffer)
         elif isinstance(buffer, memoryview):
             if buffer.c_contiguous:
-                raw_mv, owns_raw_mv = self._as_byte_view(buffer)
+                raw_mv, owns_raw_mv = self.as_byte_view(buffer)
                 if not buffer.readonly and buffer.nbytes > 0:
                     writable_buf = raw_mv
             else:
                 writable_buf = bytearray(buffer.tobytes())
-                raw_mv, owns_raw_mv = self._as_byte_view(writable_buf)
+                raw_mv, owns_raw_mv = self.as_byte_view(writable_buf)
         elif isinstance(buffer, bytes):
-            raw_mv, owns_raw_mv = self._as_byte_view(buffer)
+            raw_mv, owns_raw_mv = self.as_byte_view(buffer)
         else:
             writable_buf = bytearray(buffer)
-            raw_mv, owns_raw_mv = self._as_byte_view(writable_buf)
+            raw_mv, owns_raw_mv = self.as_byte_view(writable_buf)
 
         try:
             total_len = len(raw_mv)
@@ -2265,7 +2265,7 @@ class BinaryFrameCodec:
     ) -> Any:
         """Reconstruct a payload split by :meth:`split_payload` in one Cython pass."""
         self._require_torch("reassemble dual-plane tensor payloads")
-        raw_mv, owns_raw_mv = self._as_byte_view(skeleton_bytes)
+        raw_mv, owns_raw_mv = self.as_byte_view(skeleton_bytes)
         try:
             prefix_size = self._PREFIX_STRUCT.size
             total_len = len(raw_mv)
@@ -2323,7 +2323,7 @@ class BinaryFrameCodec:
 
     def decode_meta(self, raw: bytes | bytearray | memoryview) -> Any:
         """Decode control metadata produced by :meth:`encode_meta`."""
-        mv, owns_mv = self._as_byte_view(raw)
+        mv, owns_mv = self.as_byte_view(raw)
         try:
             if len(mv) >= 4:
                 magic_slice = mv[:4]

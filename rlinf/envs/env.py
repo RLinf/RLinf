@@ -191,9 +191,7 @@ class EnvMeta(ABCMeta):
         else:
             params = list(inspect.signature(cls.__init__).parameters.values())[1:]
         env_cls: Any = cls
-        if env_cls.sandbox_mode is SandboxMode.INJECT and not any(
-            p.name == "sandbox" for p in params
-        ):
+        if env_cls.sandbox_mode is SandboxMode.INJECT:
             sandbox_param = inspect.Parameter("sandbox", inspect.Parameter.KEYWORD_ONLY)
             var_kw = [p for p in params if p.kind is inspect.Parameter.VAR_KEYWORD]
             rest = [p for p in params if p.kind is not inspect.Parameter.VAR_KEYWORD]
@@ -243,6 +241,19 @@ class Env(ABC, metaclass=EnvMeta):
     supports_state_offload: ClassVar[bool] = True
     sandbox_mode: ClassVar[SandboxMode] = SandboxMode.HOST
     _sandbox: Sandbox | None = None
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        init_fn = cls.__dict__.get("__init__")
+        if (
+            cls.sandbox_mode is SandboxMode.INJECT
+            and callable(init_fn)
+            and "sandbox" in inspect.signature(init_fn).parameters
+        ):
+            raise TypeError(
+                f"{cls.__name__}.__init__() must not declare a 'sandbox' parameter; "
+                "SandboxedEnv injects self.sandbox automatically before __init__."
+            )
 
     @abstractmethod
     def reset(

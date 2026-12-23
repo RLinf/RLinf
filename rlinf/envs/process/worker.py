@@ -368,7 +368,7 @@ class _ProcessWorker:
             dict(raw_metadata) if isinstance(raw_metadata, dict) else None
         )
 
-        _, cfg_val = _EnvInspector._own_attr(self._env, "cfg")
+        _, cfg_val = _EnvInspector.own_attr(self._env, "cfg")
         meta = _EnvInspector.extract_static_meta(
             self._env,
             default_num_envs=self._default_num_envs,
