@@ -5524,6 +5524,131 @@ def test_phyai_gateway_auto_launch_config_validation(phyai_example_cfg):
     validate_embodied_cfg(phyai_example_cfg)
 
 
+def test_dagger_worker_uses_model_training_window_and_default_chunk(tmp_path):
+    from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
+    from rlinf.workers.actor.async_fsdp_dagger_policy_worker import (
+        AsyncEmbodiedDAGGERFSDPPolicy,
+    )
+
+    worker = object.__new__(AsyncEmbodiedDAGGERFSDPPolicy)
+    worker.cfg = OmegaConf.create(
+        {
+            "actor": {"model": {"num_action_chunks": 10, "num_frames": 17}},
+            "algorithm": {"dagger": {"online_lerobot": {"data_path": str(tmp_path)}}},
+        }
+    )
+    worker._build_lerobot_dataset()
+    assert type(worker.dataset) is RollingLeRobotDataset
+    assert (worker.dataset.chunk_size, worker.dataset.action_sequence_keys) == (
+        10,
+        ["actions"],
+    )
+
+    online_cfg = worker.cfg.algorithm.dagger.online_lerobot
+    online_cfg.video_window_size = "${actor.model.num_frames}"
+    worker._build_lerobot_dataset()
+    assert (
+        worker.dataset.chunk_size,
+        worker.dataset.video_window_size,
+        worker.dataset.action_sequence_keys,
+        worker.cfg.actor.model.num_action_chunks,
+    ) == (16, 17, ["actions", "expert_executed"], 10)
+
+    online_cfg.video_window_size = 1
+    with pytest.raises(ValueError, match="video_window_size must be >= 2"):
+        worker._build_lerobot_dataset()
+
+
+@pytest.mark.parametrize(("key", "value"), [("task", "dager"), ("action_mode", "wam")])
+def test_cosmos3_rejects_invalid_modes(key, value):
+    from rlinf.models.embodiment.cosmos3 import get_model as get_cosmos3_model
+
+    with pytest.raises(ValueError, match=rf"{key}.*{value}"):
+        get_cosmos3_model(OmegaConf.create({"task": "dagger", key: value}))
+
+
+@pytest.mark.parametrize("dual_view", [False, True])
+def test_cosmos3_dagger_joint_policy_round_trip(monkeypatch, dual_view):
+    """Exercise Cosmos3 DAgger batch preparation and rollout round-trip without weights."""
+    from rlinf.models.embodiment.cosmos3 import _guard_flash_attn_namespace
+    from rlinf.models.embodiment.cosmos3.cosmos3_action_model import Cosmos3ActionModel
+
+    if isinstance(sys.modules.get("imageio"), MagicMock):
+        monkeypatch.delitem(sys.modules, "imageio")
+    _guard_flash_attn_namespace()
+    pytest.importorskip("cosmos_framework")
+    from cosmos_framework.data.generator.action.action_processing import ActionProcessor
+
+    class StubOmni(torch.nn.Linear):
+        def _encode_vision_item(self, state):
+            return state
+
+    omni = StubOmni(1, 1)
+    omni.tensor_kwargs, omni.tensor_kwargs_fp32 = {}, {}
+    omni.config = SimpleNamespace(max_action_dim=64)
+    omni.input_video_key, omni.input_caption_key = "video", "ai_caption"
+    omni.vlm_tokenizer = MagicMock()
+    omni.vlm_tokenizer.apply_chat_template.return_value = [1, 2]
+    cfg = {
+        "task": "dagger",
+        "resolution": None,
+        "seed": 123,
+        "num_frames": 17,
+        "num_action_chunks": 10,
+        "shift": 7.0,
+        "sft_cfg_dropout_rate": 0.0,
+    }
+    model = Cosmos3ActionModel(omni, model_cfg=cfg, ema_enabled=False)
+
+    video = torch.zeros(1, 17, 3, 256, 256, dtype=torch.uint8)
+    actions = torch.zeros(1, 16, 7)
+    actions[..., 0], actions[..., 4], actions[..., 6] = 0.2, 0.1, 1.0
+    executed = torch.ones(3, 16, dtype=torch.bool)
+    executed[1, -1] = False
+    executed[2] = False
+    clips = video.expand(3, -1, -1, -1, -1)
+    batch = model.prepare_lerobot_sft_batch(
+        {
+            "task": ["open the drawer"] * 3,
+            "vision_images": clips,
+            **({"vision_wrist_images": clips} if dual_view else {}),
+            "actions": actions.expand(3, -1, -1),
+            "expert_executed": executed,
+        }
+    )
+    assert batch["mode"] == ["policy"] * 3
+    assert batch["text_token_ids"][0][0].tolist() == [1, 2]
+    assert [v.shape[1] for (v,) in batch["video"]] == [17, 1, 1]
+    assert batch["sequence_plan"][0].condition_frame_indexes_vision == [0]
+    assert batch["sequence_plan"][0].condition_frame_indexes_action == []
+    assert batch["action"][0][0].shape == (16, 64)
+    for (target,) in batch["action"][1:]:
+        torch.testing.assert_close(target, batch["action"][0][0])
+
+    def sample(inputs, **kwargs):
+        assert inputs["mode"] == ["policy"]
+        assert inputs["video"][0][0].shape[1] == 17
+        assert inputs["sequence_plan"][0].condition_frame_indexes_vision == [0]
+        messages = omni.vlm_tokenizer.apply_chat_template.call_args.args[0]
+        assert inputs["ai_caption"] == [messages[0]["content"]]
+        assert kwargs["shift"] == cfg["shift"] and kwargs["seed"] == [cfg["seed"]]
+        return {
+            "action": [
+                ActionProcessor.postprocess_action(
+                    batch["action"][0][0], inputs["action_processing_record"][0]
+                )
+            ]
+        }
+
+    omni.generate_samples_from_batch = sample
+    obs = {"main_images": video[:, 0], "task_descriptions": ["open the drawer"]}
+    if dual_view:
+        obs["wrist_images"] = video[:, 0]
+    predicted, info = model.predict_action_batch(obs, mode="train")
+    torch.testing.assert_close(predicted, actions[:, :10])
+    assert info["forward_inputs"]["model_action"].shape == (1, 16 * 64)
+
+
 def test_cosmos3_weight_mapping_matches_wrapped_trainable_parameters():
     from rlinf.models.embodiment.cosmos3.weight_mapping import actor_to_sglang_key
 
@@ -11588,6 +11713,22 @@ def test_cosmos3_action_codec_validation_and_1d_array():
     }
     with pytest.raises(ValueError, match="matching shapes"):
         Cosmos3ActionCodec.prepare_images(obs_mismatch, 1, 16, 16)
+
+    # Ordinary inference uses the first frame of each camera for each environment.
+    frames = np.arange(4, dtype=np.uint8).reshape(2, 2, 1, 1, 1)
+    main = np.tile(frames, (1, 1, 8, 8, 3))
+    obs = {"main_images": main, "wrist_images": main + 10}
+    images = Cosmos3ActionCodec.prepare_images(obs, 2, 16, 8)
+    np.testing.assert_array_equal(
+        images, np.concatenate([main[:, 0], main[:, 0] + 10], axis=2)
+    )
+
+    # Float [0, 1] frames from LeRobot round-trip back to exact uint8 pixel values.
+    ramp = (
+        torch.arange(256, dtype=torch.uint8).reshape(1, 1, 16, 16).expand(1, 3, 16, 16)
+    )
+    recovered = Cosmos3ActionCodec.camera_frames(ramp.float() / 255.0, image_size=16)
+    assert torch.equal(recovered, ramp)
 
 
 def test_cosmos3_action_model_load_state_dict_normalizes_wrapper_prefixes(monkeypatch):
