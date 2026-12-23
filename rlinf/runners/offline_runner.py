@@ -28,7 +28,11 @@ from rlinf.utils.distributed import ScopedTimer
 from rlinf.utils.logging import get_logger
 from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.metric_utils import compute_evaluate_metrics, print_metrics_table
-from rlinf.utils.runner_utils import check_progress, cleanup_old_checkpoints
+from rlinf.utils.runner_utils import (
+    check_progress,
+    cleanup_old_checkpoints,
+    validate_rollout_versions,
+)
 
 
 class OfflineRunner:
@@ -143,12 +147,14 @@ class OfflineRunner:
         if self.rollout is None:
             raise RuntimeError("Rollout worker group is not initialized.")
         self.publication_version += 1
+        num_workers = len(self.rollout.worker_info_list)
         rollout_handle: Handle = self.rollout.sync_model_from_actor()
         actor_handle: Handle = self.actor.sync_model_to_rollout(
             publication_version=self.publication_version
         )
         actor_handle.wait()
-        rollout_handle.wait()
+        versions = rollout_handle.wait()
+        validate_rollout_versions(versions, self.publication_version, num_workers)
 
     def evaluate(self):
         """Run embodied-style evaluation and return aggregated metrics."""

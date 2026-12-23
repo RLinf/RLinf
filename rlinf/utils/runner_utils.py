@@ -26,6 +26,24 @@ logger = get_logger()
 _GLOBAL_STEP_DIR_RE = re.compile(r"^global_step_(\d+)$")
 
 
+def validate_rollout_versions(
+    versions: list[int], publication_version: int, num_workers: int
+) -> None:
+    """Require every rollout worker to confirm the requested weight version."""
+    if (
+        not versions
+        or len(versions) != num_workers
+        or any(
+            type(version) is not int or version != publication_version
+            for version in versions
+        )
+    ):
+        raise RuntimeError(
+            f"Expected weight version {publication_version} from all "
+            f"{num_workers} rollout workers, got {versions}"
+        )
+
+
 def safe_is_divisible(a, b):
     """a safe divisible check to allow b to be 0"""
     if a == 0 or b == 0:

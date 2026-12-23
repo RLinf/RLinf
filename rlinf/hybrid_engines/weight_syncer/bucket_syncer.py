@@ -434,7 +434,7 @@ class BucketWeightSyncer(WeightSyncer):
 
         bucket: dict[str, torch.Tensor] = await recv()
         total_buckets = int(bucket.pop(self._TOTAL_BUCKETS_KEY).item())
-        self._last_policy_step = int(bucket.pop(self._SYNCER_POLICY_STEP_KEY).item())
+        policy_step = int(bucket.pop(self._SYNCER_POLICY_STEP_KEY).item())
         applied_version = int(bucket.pop(self._SYNCER_VERSION_KEY).item())
 
         fallback_keepalive: list[torch.Tensor] = []
@@ -537,4 +537,5 @@ class BucketWeightSyncer(WeightSyncer):
             prev_pinned.clear()
             cur_pinned.clear()
 
+        self._last_policy_step = policy_step
         return applied_version

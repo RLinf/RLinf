@@ -735,6 +735,10 @@ class EmbodiedIQLFSDPPolicy(EmbodiedFSDPActor):
         self._global_step = int(step)
         return None
 
+    def get_rollout_policy_step(self) -> int:
+        """Return the training step tracked by IQL training and checkpoint recovery."""
+        return self._global_step
+
     def get_policy_state_dict(self) -> dict[str, torch.Tensor]:
         """Return actor policy state dict on its native device for weight syncing."""
         assert self.model is not None, (
@@ -799,7 +803,7 @@ class EmbodiedIQLFSDPPolicy(EmbodiedFSDPActor):
         await self.weight_syncer.sync(
             state_dict,
             send_func,
-            policy_step=int(self.version),
+            policy_step=self.get_rollout_policy_step(),
             version=publication_version,
         )
 

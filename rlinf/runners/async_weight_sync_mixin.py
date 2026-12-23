@@ -14,7 +14,18 @@
 
 """Non-blocking actor-to-rollout weight synchronization for async runners."""
 
+from dataclasses import dataclass
+
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
+from rlinf.utils.runner_utils import validate_rollout_versions
+
+
+@dataclass
+class _PendingWeightSync:
+    rollout: Handle
+    actor: Handle
+    publication_version: int
+    num_workers: int
 
 
 class AsyncWeightSyncMixin:
@@ -50,7 +61,7 @@ class AsyncWeightSyncMixin:
         # the same config key.
         # validate_embodied_cfg enforces that this requires weight_syncer.type=patch.
         self.sync_weight_no_wait = self.cfg.actor.get("sync_weight_no_wait", False)
-        self._pending_rollout_weight_sync: tuple[Handle, Handle] | None = None
+        self._pending_rollout_weight_sync: _PendingWeightSync | None = None
         self._weight_sync_request_total = 0
         self._weight_sync_coalesced_total = 0
 
@@ -64,17 +75,20 @@ class AsyncWeightSyncMixin:
         Returns:
             Whether no sync remains in flight.
         """
-        if self._pending_rollout_weight_sync is None:
+        pending = self._pending_rollout_weight_sync
+        if pending is None:
             return True
 
-        rollout_apply_handle, actor_handle = self._pending_rollout_weight_sync
-        if no_wait and (not rollout_apply_handle.done() or not actor_handle.done()):
+        if no_wait and (not pending.rollout.done() or not pending.actor.done()):
             return False
 
         # request_actor_sync_model keeps its RPC alive until the rollout worker
         # has applied the weights, not merely acknowledged the request.
-        rollout_apply_handle.wait()
-        actor_handle.wait()
+        versions = pending.rollout.wait()
+        pending.actor.wait()
+        validate_rollout_versions(
+            versions, pending.publication_version, pending.num_workers
+        )
         self._pending_rollout_weight_sync = None
         return True
 
@@ -100,11 +114,14 @@ class AsyncWeightSyncMixin:
             return
 
         self.publication_version += 1
+        num_workers = len(self.rollout.worker_info_list)
         rollout_apply_handle: Handle = self.rollout.request_actor_sync_model()
         actor_handle: Handle = self.actor.sync_model_to_rollout(
             publication_version=self.publication_version
         )
-        self._pending_rollout_weight_sync = (rollout_apply_handle, actor_handle)
+        self._pending_rollout_weight_sync = _PendingWeightSync(
+            rollout_apply_handle, actor_handle, self.publication_version, num_workers
+        )
 
     def drain_pending_rollout_weight_sync(self) -> None:
         """Wait out any in-flight sync. Call before stopping the workers."""

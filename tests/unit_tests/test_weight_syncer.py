@@ -56,6 +56,7 @@ from rlinf.hybrid_engines.weight_syncer.patch_syncer import (
 from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
 from rlinf.runners.async_ppo_embodied_runner import AsyncPPOEmbodiedRunner
 from rlinf.runners.async_weight_sync_mixin import AsyncWeightSyncMixin
+from rlinf.runners.offline_runner import OfflineRunner
 from rlinf.scheduler import AcceleratorType, Worker
 from rlinf.utils.env_helpers import SmoothInterveneController  # noqa: E402
 from rlinf.utils.utils import collect_param_names_need_sync
@@ -2175,10 +2176,52 @@ def test_blocking_weight_sync_waits_for_both_sides(runner_cls) -> None:
     assert runner._pending_rollout_weight_sync is None
 
 
+@pytest.mark.parametrize("runner_cls", (*RUNNER_CLASSES, OfflineRunner))
+@pytest.mark.parametrize("versions", [[1, 2], [1], [], [1, None], [True, 1], [1, 1, 1]])
+def test_weight_sync_rejects_incomplete_publication(runner_cls, versions):
+    handle = _Handle(done=True, result=versions)
+    rollout = _Rollout([handle], [handle])
+    rollout.worker_info_list = [0, 1]
+    actor = _Actor([_Handle(done=True)])
+    runner = _make_runner(runner_cls, actor, rollout)
+
+    if runner_cls is OfflineRunner:
+        with pytest.raises(RuntimeError, match="Expected weight version 1 from all 2"):
+            runner.update_rollout_weights()
+    else:
+        runner.update_rollout_weights(no_wait=True)
+        with pytest.raises(RuntimeError, match="Expected weight version 1 from all 2"):
+            runner.drain_pending_rollout_weight_sync()
+    assert actor.published_versions == [1]
+
+
+@pytest.mark.parametrize("runner_cls", RUNNER_CLASSES)
+def test_nonblocking_weight_sync_checks_previous_publication_before_reissue(runner_cls):
+    rollout = _Rollout([], [_Handle(done=True, result=[1])])
+    rollout.worker_info_list = [0, 1]
+    actor = _Actor([_Handle(done=True)])
+    runner = _make_runner(runner_cls, actor, rollout)
+    runner.update_rollout_weights(no_wait=True)
+
+    rollout.worker_info_list = [0]
+    with pytest.raises(RuntimeError, match="Expected weight version 1 from all 2"):
+        runner.update_rollout_weights(no_wait=True)
+    assert actor.published_versions == [1]
+
+
+def test_offline_weight_sync_confirms_all_workers():
+    rollout = _Rollout([_Handle(result=[1, 1])], [])
+    rollout.worker_info_list = [0, 1]
+    actor = _Actor([_Handle()])
+    runner = _make_runner(OfflineRunner, actor, rollout)
+    runner.update_rollout_weights()
+    assert actor.published_versions == [1]
+
+
 @pytest.mark.parametrize("runner_cls", RUNNER_CLASSES)
 def test_nonblocking_weight_sync_does_not_wait(runner_cls) -> None:
     actor_handle = _Handle()
-    rollout_handle = _Handle()
+    rollout_handle = _Handle(result=[1])
     actor = _Actor([actor_handle])
     rollout = _Rollout([], [rollout_handle])
     runner = _make_runner(runner_cls, actor, rollout, no_wait=True)
@@ -2190,7 +2233,8 @@ def test_nonblocking_weight_sync_does_not_wait(runner_cls) -> None:
     assert actor.published_versions == [1]
     assert actor_handle.wait_calls == 0
     assert rollout_handle.wait_calls == 0
-    assert runner._pending_rollout_weight_sync == (rollout_handle, actor_handle)
+    runner.drain_pending_rollout_weight_sync()
+    assert actor_handle.wait_calls == rollout_handle.wait_calls == 1
 
 
 @pytest.mark.parametrize("runner_cls", RUNNER_CLASSES)
@@ -2198,9 +2242,9 @@ def test_nonblocking_weight_sync_coalesces_until_previous_sync_finishes(
     runner_cls,
 ) -> None:
     first_actor_handle = _Handle()
-    first_rollout_handle = _Handle(done=True)
+    first_rollout_handle = _Handle(done=True, result=[1])
     second_actor_handle = _Handle()
-    second_rollout_handle = _Handle(done=True)
+    second_rollout_handle = _Handle(done=True, result=[2])
     actor = _Actor([first_actor_handle, second_actor_handle])
     rollout = _Rollout([], [first_rollout_handle, second_rollout_handle])
     runner = _make_runner(runner_cls, actor, rollout, no_wait=True)
@@ -2227,25 +2271,20 @@ def test_nonblocking_weight_sync_coalesces_until_previous_sync_finishes(
     assert rollout.background_calls == 2
     assert runner._weight_sync_coalesced_total == 1
     assert runner._weight_sync_request_total == 3
-    assert runner._pending_rollout_weight_sync == (
-        second_rollout_handle,
-        second_actor_handle,
-    )
+    runner.drain_pending_rollout_weight_sync()
+    assert second_rollout_handle.wait_calls == second_actor_handle.wait_calls == 1
 
 
 @pytest.mark.parametrize("runner_cls", RUNNER_CLASSES)
 def test_blocking_weight_sync_drains_an_inflight_background_sync(runner_cls) -> None:
     pending_actor_handle = _Handle()
-    pending_rollout_handle = _Handle()
+    pending_rollout_handle = _Handle(result=[1])
     blocking_actor_handle = _Handle()
     blocking_rollout_handle = _Handle()
-    actor = _Actor([blocking_actor_handle])
-    rollout = _Rollout([blocking_rollout_handle], [])
+    actor = _Actor([pending_actor_handle, blocking_actor_handle])
+    rollout = _Rollout([blocking_rollout_handle], [pending_rollout_handle])
     runner = _make_runner(runner_cls, actor, rollout)
-    runner._pending_rollout_weight_sync = (
-        pending_rollout_handle,
-        pending_actor_handle,
-    )
+    runner.update_rollout_weights(no_wait=True)
 
     runner.update_rollout_weights(no_wait=False)
 
@@ -2259,9 +2298,11 @@ def test_blocking_weight_sync_drains_an_inflight_background_sync(runner_cls) -> 
 @pytest.mark.parametrize("runner_cls", RUNNER_CLASSES)
 def test_teardown_drains_an_inflight_background_sync(runner_cls) -> None:
     actor_handle = _Handle()
-    rollout_handle = _Handle()
-    runner = _make_runner(runner_cls, _Actor([]), _Rollout([], []))
-    runner._pending_rollout_weight_sync = (rollout_handle, actor_handle)
+    rollout_handle = _Handle(result=[1])
+    runner = _make_runner(
+        runner_cls, _Actor([actor_handle]), _Rollout([], [rollout_handle])
+    )
+    runner.update_rollout_weights(no_wait=True)
 
     runner.drain_pending_rollout_weight_sync()
 
@@ -3421,6 +3462,63 @@ def test_embodied_actor_sync_version(backend):
     assert actor.version == 18
 
 
+def test_iql_weight_sync_uses_global_step():
+    from rlinf.workers.actor.fsdp_iql_policy_worker import EmbodiedIQLFSDPPolicy
+
+    actor = EmbodiedIQLFSDPPolicy.__new__(EmbodiedIQLFSDPPolicy)
+    actor.version = 0
+    actor.set_global_step(37)
+    actor.enable_offload = False
+    actor._use_fsdp_wrap = False
+    actor.model = torch.nn.Linear(2, 1, bias=False)
+    actor._is_weight_sender = True
+    actor._group_name = "actor"
+    actor._rollout_group_name = "rollout"
+    actor._rollout_all_ranks = [0]
+    actor._sync_weight_comm_options = None
+    actor.param_names_need_sync = ["weight"]
+    actor.weight_syncer = BucketWeightSyncer(128, None, "cpu")
+    transport = _InMemoryTransport()
+    actor.broadcast = lambda data, **kwargs: SimpleNamespace(
+        async_wait=lambda: transport.send(data)
+    )
+
+    sync = inspect.unwrap(EmbodiedIQLFSDPPolicy.sync_model_to_rollout)
+    asyncio.run(sync(actor, publication_version=4))
+    receiver = BucketWeightSyncer(128, None, "cpu")
+    model = torch.nn.Linear(2, 1, bias=False)
+    assert asyncio.run(receiver.apply(model, transport.recv)) == 4
+    assert receiver.last_policy_step == 37
+    torch.testing.assert_close(model.weight, actor.model.weight)
+
+
+def test_bucket_weight_sync_preserves_policy_step_on_failure():
+    receiver = BucketWeightSyncer(128, None, "cpu")
+    model = torch.nn.Linear(2, 1, bias=False)
+
+    async def apply(step, weight):
+        async def recv():
+            return {
+                "total_buckets": torch.tensor(1),
+                "syncer_version": torch.tensor(step + 1),
+                "syncer_policy_step": torch.tensor(step),
+                "weight": weight,
+            }
+
+        return await receiver.apply(model, recv)
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(apply(9, torch.ones(2, 3)))
+    with pytest.raises(RuntimeError, match="unavailable before apply"):
+        _ = receiver.last_policy_step
+    asyncio.run(apply(10, torch.ones(1, 2)))
+    with pytest.raises(RuntimeError):
+        asyncio.run(apply(11, torch.ones(2, 3)))
+    assert receiver.last_policy_step == 10
+    asyncio.run(apply(12, torch.zeros(1, 2)))
+    assert receiver.last_policy_step == 12
+
+
 def test_weight_syncer_transports_version_and_policy_step_independently():
     sender_model = _make_model("cpu")
     receiver_model = _make_model("cpu")
@@ -3487,6 +3585,13 @@ def test_weight_syncer_transports_version_and_policy_step_independently():
             cols=torch.tensor([0], dtype=torch.int64),
             values=torch.tensor([9.5], dtype=torch.float32).view(torch.uint8),
         )
+        invalid_patch = copy.deepcopy(weight_patch)
+        invalid_patch.nnz_per_tensor[0] = 2
+        await duplex.sender_send(invalid_patch)
+        with pytest.raises(AssertionError, match="Patch payload size"):
+            await patch_receiver.apply(patch_model, duplex.receiver_recv)
+        assert patch_receiver.last_policy_step == 42
+
         assert len(weight_patch.tensors()) == 7
         await duplex.sender_send(weight_patch.to("cpu"))
         assert await patch_receiver.apply(patch_model, duplex.receiver_recv) == 6

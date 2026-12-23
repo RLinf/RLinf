@@ -1160,13 +1160,15 @@ class PatchWeightSyncer(WeightSyncer):
         if self.transport_device.type == Worker.torch_device_type:
             fallback_keepalive = tensors_record_stream(payload.tensors())
 
-        self._last_policy_step = int(payload.policy_step.item())
+        policy_step = int(payload.policy_step.item())
 
         if isinstance(payload, EmptyWeightPatch):
             if fallback_keepalive:
                 Worker.torch_platform.current_stream().synchronize()
                 fallback_keepalive.clear()
-            return int(payload.version.item())
+            applied_version = int(payload.version.item())
+            self._last_policy_step = policy_step
+            return applied_version
         patch = self.compressor.decompress(payload)
         applied_version = int(patch.version.item())
         total_nnz = int(patch.nnz_per_tensor.to(torch.int64).sum().item())
@@ -1244,4 +1246,5 @@ class PatchWeightSyncer(WeightSyncer):
             Worker.torch_platform.current_stream().synchronize()
             fallback_keepalive.clear()
 
+        self._last_policy_step = policy_step
         return applied_version

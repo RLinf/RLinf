@@ -34,7 +34,11 @@ from rlinf.utils.distributed import ScopedTimer
 from rlinf.utils.logging import get_logger
 from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.metric_utils import compute_evaluate_metrics, print_metrics_table
-from rlinf.utils.runner_utils import check_progress, cleanup_old_checkpoints
+from rlinf.utils.runner_utils import (
+    check_progress,
+    cleanup_old_checkpoints,
+    validate_rollout_versions,
+)
 from rlinf.utils.timers import Timer
 
 logger = logging.getLogger(__name__)
@@ -271,6 +275,7 @@ class EmbodiedRunner:
         # Training and evaluation can publish different weights at the same step.
         # Reserve the version before sending in case only some workers commit.
         self.publication_version += 1
+        num_workers = len(self.rollout.worker_info_list)
 
         rollout_handle: Handle = self.rollout.sync_model_from_actor()
         actor_handle: Handle = self.actor.sync_model_to_rollout(
@@ -287,19 +292,7 @@ class EmbodiedRunner:
             actor_handle.wait()
             versions = rollout_handle.wait()
 
-        num_workers = len(self.rollout.worker_info_list)
-        if (
-            not versions
-            or len(versions) != num_workers
-            or any(
-                type(version) is not int or version != self.publication_version
-                for version in versions
-            )
-        ):
-            raise RuntimeError(
-                f"Expected weight version {self.publication_version} from all "
-                f"{num_workers} rollout workers, got {versions}"
-            )
+        validate_rollout_versions(versions, self.publication_version, num_workers)
         if self.session_server is not None:
             # SessionServer does not receive weights directly; forward the
             # confirmed serving versions so it can gate and stamp train rollouts.
