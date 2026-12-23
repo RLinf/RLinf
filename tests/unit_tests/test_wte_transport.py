@@ -441,8 +441,7 @@ def test_nccl_invalid_layout_fails_before_broadcast(cuda_trainer):
         sender.broadcast_tensors({"w": torch.ones(1).to_sparse()})
 
 
-def _send(connection, gpu_uuid, pair, senders_ready):
-    os.environ["CUDA_VISIBLE_DEVICES"] = f"GPU-{gpu_uuid}"
+def _send(connection, pair, senders_ready):
     for version in (1, 2):
         base = pair * 32 + version
         weights = {
@@ -458,7 +457,6 @@ def _send(connection, gpu_uuid, pair, senders_ready):
 
 
 def _receive(connection, gpu_uuid, pair):
-    os.environ["CUDA_VISIBLE_DEVICES"] = f"GPU-{gpu_uuid}"
     assert str(torch.cuda.get_device_properties(0).uuid) == gpu_uuid
     for version in (1, 2):
         payload = connection.recv()
@@ -514,14 +512,17 @@ def test_cuda_ipc_rank_pairs(pairs):
             sender, receiver = context.Pipe()
             resources.callback(sender.close)
             resources.callback(receiver.close)
-            for fn, args in (
-                (_send, (sender, uuid, pair, senders_ready)),
-                (_receive, (receiver, uuid, pair)),
-            ):
-                process = context.Process(target=fn, args=args)
-                process.start()
-                resources.callback(_stop_process, process)
-                processes.append(process)
+            # Spawned children can initialize CUDA while importing this module.
+            with pytest.MonkeyPatch.context() as env:
+                env.setenv("CUDA_VISIBLE_DEVICES", f"GPU-{uuid}")
+                for fn, args in (
+                    (_send, (sender, pair, senders_ready)),
+                    (_receive, (receiver, uuid, pair)),
+                ):
+                    process = context.Process(target=fn, args=args)
+                    process.start()
+                    resources.callback(_stop_process, process)
+                    processes.append(process)
         deadline = time.monotonic() + 120
         for process in processes:
             process.join(max(0, deadline - time.monotonic()))
