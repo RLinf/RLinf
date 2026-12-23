@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pure-Python sandbox isolation backends and registry."""
+"""Pluggable Sandbox isolation backends and registry."""
+
+from __future__ import annotations
 
 from .base import (
     ArtifactRef,
@@ -24,12 +26,14 @@ from .base import (
     ProcessGroupMixin,
     Sandbox,
     SandboxCapabilities,
+    SandboxMode,
 )
 from .bwrap import BwrapSandbox
 from .container import ContainerSandbox
+from .local import LocalSandbox
 from .nono import NonoSandbox
-from .registry import SandboxRegistry, load_env_extension_modules
-from .venv import VenvSandbox
+from .process import ProcessSandbox
+from .registry import SandboxRegistry
 
 __all__ = [
     "ArtifactRef",
@@ -39,12 +43,13 @@ __all__ = [
     "ExecResult",
     "IsolationLevel",
     "LeaseSpec",
+    "LocalSandbox",
     "LocalWorkspaceSandbox",
     "NonoSandbox",
     "ProcessGroupMixin",
+    "ProcessSandbox",
     "Sandbox",
     "SandboxCapabilities",
+    "SandboxMode",
     "SandboxRegistry",
-    "VenvSandbox",
-    "load_env_extension_modules",
 ]
