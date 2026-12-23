@@ -128,6 +128,7 @@ class LeRobotDatasetWriter:
         extra_view_image_keys: dict[str, tuple[int, ...]] | None = None,
         has_intervene_flag: bool = True,
         has_segment_id: bool = False,
+        has_expert_executed: bool = False,
     ) -> None:
         """
         Create a new LeRobot dataset.
@@ -155,6 +156,7 @@ class LeRobotDatasetWriter:
             has_segment_id: Whether to include per-frame ``segment_id``
                 (uint8, shape ``(1,)``) in auto-generated features. Used for
                 in-episode sub-task boundaries set by KeyboardStartEndWrapper.
+            has_expert_executed: Record whether the expert acted at each step.
 
         """
 
@@ -188,12 +190,12 @@ class LeRobotDatasetWriter:
                     "names": ["is_success"],
                 },
             }
-            if has_intervene_flag:
-                features["intervene_flag"] = {
-                    "dtype": "bool",
-                    "shape": (1,),
-                    "names": ["intervene_flag"],
-                }
+            for key, enabled in (
+                ("intervene_flag", has_intervene_flag),
+                ("expert_executed", has_expert_executed),
+            ):
+                if enabled:
+                    features[key] = {"dtype": "bool", "shape": (1,), "names": [key]}
             if has_segment_id:
                 features["segment_id"] = {
                     "dtype": "uint8",
