@@ -8723,6 +8723,519 @@ def test_openpi_model_overrides_shared_between_sft_and_eval(monkeypatch):
     assert seen_models[0].max_token_len == 128
 
 
+def test_write_episode_parquet_batches_and_embeds_images(tmp_path):
+    from io import BytesIO
+
+    import datasets
+    import pyarrow.parquet as pq
+
+    from rlinf.data.storage.lerobot.writer import _write_episode_parquet
+
+    features = datasets.Features(
+        {
+            "index": datasets.Value("int64"),
+            "observation.state": datasets.Sequence(datasets.Value("float32")),
+            "observation.images.cam_high": datasets.Image(),
+        }
+    )
+    num_frames = 20  # Exceeds the 16-row write batch size.
+    png_bytes = []
+    for idx in range(num_frames):
+        buf = BytesIO()
+        Image.new("RGB", (4, 4), color=(idx * 10, 20, 30)).save(buf, format="PNG")
+        png_bytes.append(buf.getvalue())
+
+    out_path = tmp_path / "data" / "chunk-000" / "episode_000000.parquet"
+    _write_episode_parquet(
+        out_path,
+        features,
+        {
+            "index": np.arange(num_frames, dtype=np.int64),
+            "observation.state": np.zeros((num_frames, 4), dtype=np.float32),
+            "observation.images.cam_high": [{"bytes": b} for b in png_bytes],
+        },
+    )
+
+    assert out_path.is_file()
+    assert not out_path.with_suffix(".parquet.tmp").exists()
+    table = pq.read_table(out_path)
+    assert table.num_rows == num_frames
+    decoded = table["observation.images.cam_high"].to_pylist()
+    with Image.open(BytesIO(decoded[-1]["bytes"])) as img:
+        assert img.getpixel((0, 0)) == (190, 20, 30)
+
+
+class _FakeLeRobotMeta:
+    def __init__(self, root: Path, fps: int, features: dict, *, mkdir: bool = False):
+        if mkdir:
+            root.mkdir(parents=True, exist_ok=False)
+        self.root = root
+        self.fps = fps
+        self.features = {
+            **features,
+            "index": {"dtype": "int64", "shape": (1,), "names": None},
+            "frame_index": {"dtype": "int64", "shape": (1,), "names": None},
+            "episode_index": {"dtype": "int64", "shape": (1,), "names": None},
+            "task_index": {"dtype": "int64", "shape": (1,), "names": None},
+            "timestamp": {"dtype": "float32", "shape": (1,), "names": None},
+        }
+        self.total_episodes = 0
+        self.total_frames = 0
+        self.tasks: dict[str, int] = {}
+        self.saved: list[tuple[int, int, list[str], dict]] = []
+
+    @classmethod
+    def create(cls, *, repo_id, fps, root, robot_type, features, use_videos=False):
+        del repo_id, robot_type, use_videos
+        return cls(Path(root), fps, features, mkdir=True)
+
+    def get_task_index(self, task: str):
+        return self.tasks.get(task)
+
+    def add_task(self, task: str):
+        self.tasks[task] = len(self.tasks)
+
+    def get_data_file_path(self, ep_index: int) -> Path:
+        return Path(f"data/chunk-000/episode_{ep_index:06d}.parquet")
+
+    def save_episode(self, ep_index, ep_length, ep_tasks, ep_stats):
+        self.total_episodes += 1
+        self.total_frames += ep_length
+        self.saved.append((ep_index, ep_length, ep_tasks, ep_stats))
+
+
+def _install_fake_lerobot_modules(
+    monkeypatch, cameras, *, include_action: bool = False
+):
+    from types import ModuleType
+
+    import datasets
+
+    compute_stats_mod = ModuleType("lerobot.common.datasets.compute_stats")
+    compute_stats_mod.auto_downsample_height_width = lambda arr: arr
+    compute_stats_mod.sample_indices = lambda n: list(range(n))
+    compute_stats_mod.get_feature_stats = lambda arr, axis, keepdims: {
+        "min": np.min(arr, axis=axis, keepdims=keepdims),
+        "max": np.max(arr, axis=axis, keepdims=keepdims),
+        "mean": np.mean(arr, axis=axis, keepdims=keepdims),
+        "std": np.std(arr, axis=axis, keepdims=keepdims),
+        "count": np.array([len(arr)]),
+    }
+    compute_stats_mod.compute_episode_stats = lambda columns, features: {
+        key: compute_stats_mod.get_feature_stats(
+            np.asarray(columns[key]), axis=0, keepdims=True
+        )
+        for key, spec in features.items()
+        if spec["dtype"] != "image"
+    }
+
+    hf_features = {
+        "observation.state": datasets.Sequence(datasets.Value("float32")),
+        **{f"observation.images.{cam}": datasets.Image() for cam in cameras},
+        "index": datasets.Value("int64"),
+        "frame_index": datasets.Value("int64"),
+        "episode_index": datasets.Value("int64"),
+        "task_index": datasets.Value("int64"),
+        "timestamp": datasets.Value("float32"),
+    }
+    if include_action:
+        hf_features["action"] = datasets.Sequence(datasets.Value("float32"))
+
+    utils_mod = ModuleType("lerobot.common.datasets.utils")
+    utils_mod.get_hf_features_from_features = lambda _feats: datasets.Features(
+        hf_features
+    )
+    ds_mod = ModuleType("lerobot.common.datasets.lerobot_dataset")
+    ds_mod.LeRobotDatasetMetadata = _FakeLeRobotMeta
+    for mod_name, mod in (
+        ("lerobot", ModuleType("lerobot")),
+        ("lerobot.common", ModuleType("lerobot.common")),
+        ("lerobot.common.datasets", ModuleType("lerobot.common.datasets")),
+        ("lerobot.common.datasets.compute_stats", compute_stats_mod),
+        ("lerobot.common.datasets.utils", utils_mod),
+        ("lerobot.common.datasets.lerobot_dataset", ds_mod),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+
+def _install_fake_h5py(monkeypatch):
+    from types import ModuleType
+
+    store: dict[Path, dict] = {}
+
+    class _Dataset:
+        def __init__(self, data):
+            self._data = data
+
+        def __getitem__(self, key):
+            if key == ():
+                return self._data
+            return self._data[key]
+
+    class _Group:
+        def __init__(self, mapping: dict):
+            self._mapping = mapping
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def create_group(self, name: str):
+            return _Group(self._mapping.setdefault(name, {}))
+
+        def create_dataset(self, name: str, data):
+            node = self._mapping
+            parts = name.split("/")
+            for part in parts[:-1]:
+                node = node.setdefault(part, {})
+            node[parts[-1]] = _Dataset(data)
+
+        def __getitem__(self, key: str):
+            node = self._mapping
+            for part in key.split("/"):
+                node = node[part]
+            return _Group(node) if isinstance(node, dict) else node
+
+    def _open_file(path, mode="r"):
+        resolved = Path(path).resolve()
+        if mode == "w":
+            resolved.parent.mkdir(parents=True, exist_ok=True)
+            resolved.touch()
+            store[resolved] = {}
+        return _Group(store[resolved])
+
+    h5py_mod = ModuleType("h5py")
+    h5py_mod.File = _open_file
+    monkeypatch.setitem(sys.modules, "h5py", h5py_mod)
+    return h5py_mod
+
+
+def _encode_image(color: tuple[int, int, int], fmt: str = "PNG", **save_kw) -> bytes:
+    from io import BytesIO
+
+    buf = BytesIO()
+    Image.new("RGB", (4, 4), color=color).save(buf, format=fmt, **save_kw)
+    return buf.getvalue()
+
+
+def test_write_embedded_episode_writes_parquet_and_validates_lengths(
+    tmp_path, monkeypatch
+):
+    import pyarrow.parquet as pq
+
+    from rlinf.data.storage.lerobot.writer import write_embedded_episode
+
+    if importlib.util.find_spec("lerobot") is None:
+        _install_fake_lerobot_modules(monkeypatch, ("cam_high",))
+
+    meta = _FakeLeRobotMeta(
+        tmp_path,
+        fps=15,
+        features={
+            "observation.state": {"dtype": "float32", "shape": (2,), "names": None},
+            "observation.images.cam_high": {
+                "dtype": "image",
+                "shape": (4, 4, 3),
+                "names": ("height", "width", "channel"),
+            },
+        },
+    )
+    with pytest.raises(ValueError, match="Expected aligned, nonempty episode columns"):
+        write_embedded_episode(
+            meta,
+            {"observation.state": np.zeros((2, 2), dtype=np.float32)},
+            {"observation.images.cam_high": [_encode_image((255, 0, 0))]},
+            "pick up cup",
+        )
+    with pytest.raises(ValueError, match="Expected aligned, nonempty episode columns"):
+        write_embedded_episode(
+            meta,
+            {"observation.state": np.zeros((0, 2), dtype=np.float32)},
+            {"observation.images.cam_high": []},
+            "pick up cup",
+        )
+
+    write_embedded_episode(
+        meta,
+        {"observation.state": np.arange(6, dtype=np.float32).reshape(3, 2)},
+        {"observation.images.cam_high": [_encode_image((255, 0, 0))] * 3},
+        "pick up cup",
+    )
+    write_embedded_episode(
+        meta,
+        {"observation.state": np.ones((2, 2), dtype=np.float32)},
+        {"observation.images.cam_high": [_encode_image((0, 255, 0))] * 2},
+        "pick up cup",
+    )
+
+    assert meta.tasks == {"pick up cup": 0}
+    assert (meta.total_episodes, meta.total_frames) == (2, 5)
+    ep1_stats = meta.saved[1][3]["observation.images.cam_high"]
+    np.testing.assert_allclose(ep1_stats["min"].reshape(-1), [0.0, 1.0, 0.0])
+    np.testing.assert_allclose(ep1_stats["max"].reshape(-1), [0.0, 1.0, 0.0])
+
+    table1 = pq.read_table(tmp_path / meta.get_data_file_path(1))
+    assert table1["index"].to_pylist() == [3, 4]
+    assert table1["frame_index"].to_pylist() == [0, 1]
+    assert table1["episode_index"].to_pylist() == [1, 1]
+    assert table1["task_index"].to_pylist() == [0, 0]
+    np.testing.assert_allclose(table1["timestamp"].to_pylist(), [0.0, 1.0 / 15.0])
+
+
+def test_rmbench_prepare_data_rgb_image_handles_xpl_rgb1_and_bgr_jpeg():
+    from io import BytesIO
+
+    from PIL import UnidentifiedImageError
+
+    from toolkits.rmbench.prepare_data import _rgb_image
+
+    # Unmarked JPEG storing BGR values (blue=(0, 0, 255) in RGB space) swaps back to red.
+    bgr_jpeg = _encode_image((0, 0, 255), "JPEG", quality=100)
+    for fmt, expected_fmt in (("jpeg", "JPEG"), ("png", "PNG")):
+        with Image.open(BytesIO(_rgb_image(bgr_jpeg, image_format=fmt))) as img:
+            assert img.format == expected_fmt
+            r, g, b = img.getpixel((0, 0))
+            assert r > 240 and g < 15 and b < 15
+
+    # Marked JPEG with an XPL-RGB1 COM segment (after another COM segment) passes through unchanged.
+    raw = _encode_image((255, 0, 0), "JPEG", quality=100)
+    other_com = b"\xff\xfe" + (len(b"OTHER\x00") + 2).to_bytes(2, "big") + b"OTHER\x00"
+    xpl_com = b"\xff\xfe" + (len(b"XPL-RGB1") + 2).to_bytes(2, "big") + b"XPL-RGB1"
+    marked = raw[:2] + other_com + xpl_com + raw[2:]
+    assert _rgb_image(marked) == marked
+
+    # Malformed JPEG segment with seg_len < 2 breaks out cleanly without looping.
+    with pytest.raises((UnidentifiedImageError, OSError)):
+        _rgb_image(b"\xff\xd8\xff\xfe\x00\x01\xff\xfe\x00\x00")
+
+    # Non-JPEG bytes skip COM scanning and swap channels.
+    png_bytes = _encode_image((0, 0, 255), "PNG")
+    with Image.open(BytesIO(_rgb_image(png_bytes, image_format="png"))) as img:
+        assert img.format == "PNG" and img.getpixel((0, 0)) == (255, 0, 0)
+    with pytest.raises(ValueError, match="image_format"):
+        _rgb_image(png_bytes, image_format="webp")
+
+
+def test_rmbench_prepare_data_update_stats_windows_and_tail_padding():
+    from toolkits.rmbench.prepare_data import _update_stats
+
+    class _Recorder:
+        def __init__(self):
+            self.batches: list[np.ndarray] = []
+
+        def update(self, batch: np.ndarray) -> None:
+            self.batches.append(np.asarray(batch))
+
+    delta_mask = np.array([True] * 6 + [False] + [True] * 6 + [False], dtype=bool)
+
+    def _aloha_delta_transform(item: dict) -> dict:
+        actions = item["actions"].copy()
+        actions[:, delta_mask] -= item["state"][delta_mask]
+        return {"state": item["state"], "actions": actions}
+
+    num_frames = 260  # Crosses the 256-frame batch boundary in _update_stats.
+    states = np.arange(num_frames * 14, dtype=np.float32).reshape(num_frames, 14)
+    actions = states + 10.0
+    stats = {"state": _Recorder(), "actions": _Recorder()}
+
+    _update_stats(stats, _aloha_delta_transform, {}, states, actions, np.arange(4))
+
+    assert [b.shape for b in stats["state"].batches] == [(256, 14), (4, 14)]
+    assert [b.shape for b in stats["actions"].batches] == [(256 * 4, 14), (4 * 4, 14)]
+    last_window = stats["actions"].batches[-1][-4:]
+    # At the final frame (index 259), all 4 horizon offsets clamp to frame 259.
+    np.testing.assert_allclose(last_window[:, 0], 10.0)
+    np.testing.assert_allclose(last_window[:, 6], actions[-1, 6])
+
+
+def test_rmbench_prepare_data_contract(tmp_path, monkeypatch):
+    import json
+    from io import BytesIO
+    from types import ModuleType, SimpleNamespace
+
+    import pyarrow.parquet as pq
+
+    from toolkits.rmbench.prepare_data import CAMERAS, FEATURES, prepare_data
+
+    # Stub optional lerobot, openpi, and h5py so this test runs in CPU-only CI.
+    h5py = _install_fake_h5py(monkeypatch)
+    _install_fake_lerobot_modules(monkeypatch, CAMERAS, include_action=True)
+
+    class _RunningStats:
+        def __init__(self):
+            self._chunks: list[np.ndarray] = []
+
+        def update(self, batch: np.ndarray) -> None:
+            self._chunks.append(np.asarray(batch, dtype=np.float64))
+
+        def get_statistics(self) -> dict[str, list[float]]:
+            stacked = np.concatenate(self._chunks, axis=0)
+            return {
+                "mean": stacked.mean(axis=0).tolist(),
+                "min": stacked.min(axis=0).tolist(),
+                "max": stacked.max(axis=0).tolist(),
+            }
+
+    requested_configs: list[str] = []
+    transforms_mod = ModuleType("openpi.transforms")
+    transforms_mod.compose = lambda _fns: lambda item: item
+    normalize_mod = ModuleType("openpi.shared.normalize")
+    normalize_mod.RunningStats = _RunningStats
+    normalize_mod.save = lambda out_dir, norm_stats: (
+        Path(out_dir) / "norm_stats.json"
+    ).write_text(json.dumps({"norm_stats": norm_stats}))
+    dataconfig_mod = ModuleType("rlinf.models.embodiment.openpi.dataconfig")
+    dataconfig_mod.get_openpi_config = lambda name: (
+        requested_configs.append(name)
+        or SimpleNamespace(
+            data=SimpleNamespace(policy_transforms=lambda: SimpleNamespace(inputs=[])),
+            model=SimpleNamespace(action_horizon=4),
+        )
+    )
+    for mod_name, mod in (
+        ("openpi", ModuleType("openpi")),
+        ("openpi.transforms", transforms_mod),
+        ("openpi.shared", ModuleType("openpi.shared")),
+        ("openpi.shared.normalize", normalize_mod),
+        ("rlinf.models.embodiment.openpi.dataconfig", dataconfig_mod),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    raw_red = _encode_image((255, 0, 0), "JPEG", quality=95)
+    xpl_red = (
+        raw_red[:2]
+        + b"\xff\xfe"
+        + (len(b"XPL-RGB1") + 2).to_bytes(2, "big")
+        + b"XPL-RGB1"
+        + raw_red[2:]
+    )
+
+    def _write_episode(
+        path: Path,
+        *,
+        fps: int = 15,
+        frames: int = 3,
+        state_val: float = 1.0,
+        action_val: float = 2.0,
+        arm_dim: int = 6,
+        instructions: list[str] | None = None,
+        image_bytes: bytes = xpl_red,
+    ) -> None:
+        with h5py.File(path, "w") as ep:
+            ep.create_dataset("additional_info/frequency", data=fps)
+            ep.create_dataset(
+                "instructions",
+                data=json.dumps(["pick cup"] if instructions is None else instructions),
+            )
+            for group_name, val in (("state", state_val), ("action", action_val)):
+                grp = ep.create_group(group_name)
+                for field, dim in (
+                    ("left_arm_joint_states", arm_dim),
+                    ("left_ee_joint_states", 1),
+                    ("right_arm_joint_states", arm_dim),
+                    ("right_ee_joint_states", 1),
+                ):
+                    grp.create_dataset(
+                        field, data=np.full((frames, dim), val, dtype=np.float32)
+                    )
+            for source in CAMERAS.values():
+                ep.create_dataset(
+                    f"vision/{source}/colors", data=[image_bytes] * frames
+                )
+
+    # 1. Missing task dirs and under-sized tasks fail before creating output dirs.
+    empty_root = tmp_path / "empty"
+    empty_root.mkdir()
+    with pytest.raises(ValueError, match="task/aloha_agilex/data"):
+        prepare_data(empty_root, tmp_path / "out_empty")
+    assert not (tmp_path / "out_empty").exists()
+
+    short_root = tmp_path / "short"
+    for task_name, count in (("task_a", 6), ("task_b", 5)):
+        for i in range(count):
+            _write_episode(
+                short_root / f"{task_name}/aloha_agilex/data/ep_{i:02d}.hdf5"
+            )
+    with pytest.raises(ValueError, match="Expected more than 5 episodes"):
+        prepare_data(short_root, tmp_path / "out_short")
+    assert not (tmp_path / "out_short").exists()
+
+    # 2. Deterministic 5-episode val split, ~ expansion, and train-only norm_stats.
+    fake_home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(fake_home))
+    val_indices = set(np.random.default_rng(42).permutation(6)[:5])
+    for i in range(6):
+        is_val = i in val_indices
+        _write_episode(
+            fake_home / f"raw/observe_and_pickup/aloha_agilex/data/ep_{i:02d}.hdf5",
+            state_val=1000.0 if is_val else 1.0,
+            action_val=2000.0 if is_val else 2.0,
+        )
+    prepare_data(Path("~/raw"), Path("~/out"))
+
+    out_dir = fake_home / "out"
+    train_parquets = sorted((out_dir / "train/data/chunk-000").glob("*.parquet"))
+    val_parquets = sorted((out_dir / "val/data/chunk-000").glob("*.parquet"))
+    assert (len(train_parquets), len(val_parquets)) == (1, 5)
+    assert set(FEATURES).issubset(set(pq.read_table(train_parquets[0]).column_names))
+    norm_stats = json.loads((out_dir / "norm_stats.json").read_text())["norm_stats"]
+    np.testing.assert_allclose(norm_stats["state"]["mean"], np.full(14, 1.0))
+    np.testing.assert_allclose(norm_stats["actions"]["mean"], np.full(14, 2.0))
+
+    # 3. val_episodes_per_task=0, config_name forwarding, and image_format="png".
+    bgr_jpeg = _encode_image((10, 20, 200), "JPEG", quality=100)
+    small_root = tmp_path / "small"
+    for i in range(2):
+        _write_episode(
+            small_root / f"task_a/aloha_agilex/data/ep_{i:02d}.hdf5",
+            image_bytes=bgr_jpeg,
+        )
+    out_all_train = tmp_path / "out_all_train"
+    prepare_data(
+        small_root,
+        out_all_train,
+        val_episodes_per_task=0,
+        config_name="custom_rmbench",
+        image_format="png",
+    )
+    all_train_parquets = sorted(
+        (out_all_train / "train/data/chunk-000").glob("*.parquet")
+    )
+    assert len(all_train_parquets) == 2 and not (out_all_train / "val").exists()
+    assert requested_configs[-1] == "custom_rmbench"
+    png_cell = (
+        pq.read_table(all_train_parquets[0])
+        .column("observation.images.cam_high")[0]
+        .as_py()
+    )
+    assert png_cell["bytes"].startswith(b"\x89PNG\r\n\x1a\n")
+    with Image.open(BytesIO(png_cell["bytes"])) as decoded:
+        pixel = np.asarray(decoded.convert("RGB"))[0, 0]
+    assert int(pixel[0]) > 180 and int(pixel[2]) < 30
+
+    # 4. Parameter and episode content validation errors.
+    for kw, pattern in (
+        ({"val_episodes_per_task": -1}, "val_episodes_per_task >= 0"),
+        ({"image_format": "webp"}, "image_format"),
+    ):
+        out_bad = tmp_path / f"out_bad_{next(iter(kw))}"
+        with pytest.raises(ValueError, match=pattern):
+            prepare_data(small_root, out_bad, **kw)
+        assert not out_bad.exists()
+
+    for name, ep_kw, pattern in (
+        ("bad_fps", {"fps": 30}, "Expected 15 Hz"),
+        ("bad_dim", {"arm_dim": 5}, "Expected aligned, nonempty 14D"),
+        ("empty_instr", {"instructions": []}, r"non-empty instructions.*ep_00\.hdf5"),
+    ):
+        bad_root = tmp_path / name
+        _write_episode(bad_root / "task_a/aloha_agilex/data/ep_00.hdf5", **ep_kw)
+        with pytest.raises(ValueError, match=pattern):
+            prepare_data(bad_root, tmp_path / f"out_{name}", val_episodes_per_task=0)
+
+
 @pytest.mark.parametrize("phase", ["first_reset", "step", "next_reset"])
 def test_data_collector_stop_requests_stop_and_closes_resources(monkeypatch, phase):
     DataCollector = _load_real_data_collector(monkeypatch).DataCollector
