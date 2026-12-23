@@ -214,24 +214,18 @@ class KunlunXPUManager(AcceleratorManager):
     @staticmethod
     def get_num_devices():
         """Get the number of Kunlun XPU devices on the node."""
-        initialized = False
         try:
             import xpuml
-
-            xpuml.xpumlInit()
-            initialized = True
-            device_count = xpuml.xpumlDeviceGetCount()
-            xpuml.xpumlShutdown()
-            return device_count
-        except Exception:
+        except ImportError:
             return 0
-        finally:
-            if initialized:
-                try:
-                    xpuml.xpumlShutdown()
-                except Exception:
-                    # Ignore shutdown errors to avoid masking earlier exceptions.
-                    pass
+        try:
+            xpuml.xpumlInit()
+            try:
+                return xpuml.xpumlDeviceGetCount()
+            finally:
+                xpuml.xpumlShutdown()
+        except Exception:
+            return 0  # Failed to detect Kunlun XPU devices.
 
     @staticmethod
     def get_accelerator_type():
@@ -307,11 +301,6 @@ class KunlunXPUManager(AcceleratorManager):
     def supports_tensor_ipc() -> bool:
         """Return whether Kunlun XPU cross-process tensor IPC handles are supported."""
         return True
-
-    @staticmethod
-    def supports_cached_pinned_host_memory() -> bool:
-        """Return whether Kunlun XPU page-locked host memory supports cached CPU reads."""
-        return False
 
     @staticmethod
     def get_ccl_socket_ifname_env_var() -> str:
