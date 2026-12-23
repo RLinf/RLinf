@@ -35,45 +35,37 @@ from rlinf.workers.rollout.vllm.wte.cuda_ipc import validate_cuda_device
 
 _NCCL_UNIQUE_ID_BYTES = 128
 
-_TORCH_TO_NCCL_DTYPE: dict[torch.dtype, int] = {
-    torch.int8: 0,
-    torch.uint8: 1,
-    torch.int32: 2,
-    torch.int64: 4,
-    torch.float16: 6,
-    torch.float32: 7,
-    torch.float64: 8,
-    torch.bfloat16: 9,
-}
-
+_NCCL_UINT8 = 1
+_NCCL_FLOAT32 = 7
 _NCCL_SUM = 0
 _PACKED_BUFFER_BYTES = 1 << 30
 
 
-def _pack_bucket(tensors: list[torch.Tensor]) -> list[torch.Tensor]:
-    """Match the broadcast boundaries of vLLM's packed NCCL consumer."""
+def _pack_bucket(
+    tensors: list[torch.Tensor],
+) -> Iterator[tuple[slice, list[torch.Tensor]]]:
+    """Yield the metadata range and packed broadcasts for each WTE request."""
     buffers = []
     parts = []
-    offset = 0
-    for index, tensor in enumerate(tensors):
-        if offset % tensor.element_size():
-            raise ValueError("Unaligned packed tensor offset.")
+    start = offset = 0
+    for end, tensor in enumerate(tensors, 1):
         parts.append(tensor.view(-1).view(torch.uint8))
         offset += tensor.nbytes
-        # The receiver includes the whole tensor that crosses the threshold.
-        # An exact fit stays open until the next tensor or the end of the bucket.
-        if offset > _PACKED_BUFFER_BYTES or index == len(tensors) - 1:
+        # vLLM starts a fresh buffer only after exceeding the threshold.
+        # Otherwise a misaligned dtype view needs a new request to reset it.
+        split = (
+            offset <= _PACKED_BUFFER_BYTES
+            and end < len(tensors)
+            and offset % tensors[end].element_size() != 0
+        )
+        if split or offset > _PACKED_BUFFER_BYTES or end == len(tensors):
             buffers.append(parts[0] if len(parts) == 1 else torch.cat(parts))
             parts = []
             offset = 0
-    return buffers
-
-
-def validate_nccl_dtypes(tensors: dict[str, torch.Tensor]) -> None:
-    """Check the entire update before broadcasting its first chunk."""
-    for name, tensor in tensors.items():
-        if tensor.dtype not in _TORCH_TO_NCCL_DTYPE:
-            raise ValueError(f"Unsupported NCCL dtype for {name}: {tensor.dtype}")
+        if split:
+            yield slice(start, end), buffers
+            start, buffers = end, []
+    yield slice(start, None), buffers
 
 
 class _NcclUniqueId(ctypes.Structure):
@@ -387,7 +379,7 @@ class NcclWteSender:
                         ptr,
                         ptr,
                         1,
-                        _TORCH_TO_NCCL_DTYPE[torch.float32],
+                        _NCCL_FLOAT32,
                         _NCCL_SUM,
                         self._comm,
                         ctypes.c_void_p(stream.cuda_stream),
@@ -413,55 +405,59 @@ class NcclWteSender:
         """Broadcast a packed bucket to the receivers that joined this group."""
         if not self.is_initialized:
             raise RuntimeError("Call init_group() before updating receivers")
-        clients = self._clients
-        validate_nccl_dtypes(tensors)
         with Worker.torch_platform.device(self.device_index):
             names: list[str] = []
-            dtype_names: list[str] = []
-            shapes: list[list[int]] = []
             cuda_tensors: list[torch.Tensor] = []
 
             for name, tensor in tensors.items():
+                if tensor.layout != torch.strided or tensor.is_quantized:
+                    raise ValueError(
+                        f"Expected a dense, unquantized tensor for {name}, "
+                        f"got {tensor.layout} {tensor.dtype}"
+                    )
                 t = tensor.detach().contiguous()
                 if not t.is_cuda or t.device.index != self.device_index:
                     t = t.to(device=f"cuda:{self.device_index}", non_blocking=False)
                 names.append(name)
-                dtype_names.append(str(t.dtype).replace("torch.", ""))
-                shapes.append(list(t.shape))
                 cuda_tensors.append(t)
 
-            cuda_tensors = _pack_bucket(cuda_tensors)
+            for span, buffers in _pack_bucket(cuda_tensors):
+                weights = cuda_tensors[span]
+                update_info = {
+                    "names": names[span],
+                    "dtype_names": [
+                        str(t.dtype).removeprefix("torch.") for t in weights
+                    ],
+                    "shapes": [list(t.shape) for t in weights],
+                    "src": 0,
+                }
+                self._broadcast_update(update_info, buffers)
 
-            update_info = {
-                "names": names,
-                "dtype_names": dtype_names,
-                "shapes": shapes,
-                "src": 0,
-            }
-
-            deadline = time.monotonic() + self.timeout
-            payloads = [{"update_info": update_info} for _ in clients]
-            with self._receiver_posts.post(
-                clients, "/update_weights", payloads, deadline
-            ) as futs:
-                stream = Worker.torch_platform.current_stream(self.device_index)
-                stream_ptr = ctypes.c_void_p(stream.cuda_stream)
-                try:
-                    for t in cuda_tensors:
-                        ptr = ctypes.c_void_p(t.data_ptr())
-                        result = self._lib.ncclBroadcast(
-                            ptr,
-                            ptr,
-                            t.numel(),
-                            _TORCH_TO_NCCL_DTYPE[t.dtype],
-                            0,
-                            self._comm,
-                            stream_ptr,
-                        )
-                        self._wait_collective(result, futs, deadline)
-                    self._wait_collective(0, futs, deadline, stream)
-                    for future in futs:
-                        future.result(timeout=max(0, deadline - time.monotonic()))
-                except BaseException:
-                    self._abort_after_failure()
-                    raise
+    def _broadcast_update(self, update_info: dict, buffers: list[torch.Tensor]) -> None:
+        clients = self._clients
+        deadline = time.monotonic() + self.timeout
+        payloads = [{"update_info": update_info} for _ in clients]
+        with self._receiver_posts.post(
+            clients, "/update_weights", payloads, deadline
+        ) as futs:
+            stream = Worker.torch_platform.current_stream(self.device_index)
+            stream_ptr = ctypes.c_void_p(stream.cuda_stream)
+            try:
+                for t in buffers:
+                    ptr = ctypes.c_void_p(t.data_ptr())
+                    result = self._lib.ncclBroadcast(
+                        ptr,
+                        ptr,
+                        t.numel(),
+                        _NCCL_UINT8,
+                        0,
+                        self._comm,
+                        stream_ptr,
+                    )
+                    self._wait_collective(result, futs, deadline)
+                self._wait_collective(0, futs, deadline, stream)
+                for future in futs:
+                    future.result(timeout=max(0, deadline - time.monotonic()))
+            except BaseException:
+                self._abort_after_failure()
+                raise

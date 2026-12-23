@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from collections.abc import Callable
 from contextlib import ExitStack
 from typing import TYPE_CHECKING
@@ -26,7 +27,7 @@ import torch.distributed as dist
 from torch.distributed.tensor import DTensor
 
 from rlinf.hybrid_engines.weight_syncer import BucketWeightSyncer
-from rlinf.scheduler import WorkerAddress
+from rlinf.scheduler import Worker, WorkerAddress
 from rlinf.scheduler.manager import ConnectionManager
 from rlinf.utils.logging import get_logger
 from rlinf.utils.precision import torch_dtype_from_precision
@@ -35,40 +36,36 @@ from rlinf.workers.rollout.vllm.wte.cuda_ipc import validate_cuda_device
 from rlinf.workers.rollout.vllm.wte.nccl_sender import NcclWteSender
 
 if TYPE_CHECKING:
-    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+    from rlinf.utils.placement import ModelParallelComponentPlacement
 
 
 def bind_weight_sync(
-    actor: FSDPActor,
-) -> tuple[Callable[..., None], Callable[[], None]]:
+    group_name: str,
+    placement: ModelParallelComponentPlacement,
+    rank: int,
+    device: int,
+    bucket_size: int,
+    sync_precision: int | str | None,
+) -> tuple[Callable[[dict, list[str], int | None], None], Callable[[], None]]:
     """Keep the WTE group alive across steps and close it when the actor exits."""
-    placement = actor._component_placement
-    device = actor.device
     validate_cuda_device(device)
     syncer = BucketWeightSyncer(
-        bucket_size=actor.bucket_capacity,
-        bucket_dtype=torch_dtype_from_precision(actor._cfg.get("sync_precision")),
-        bucket_device=torch.device(actor.torch_device_type, device),
-        is_agent=True,
+        bucket_size=bucket_size,
+        bucket_dtype=torch_dtype_from_precision(sync_precision),
+        bucket_device=torch.device(Worker.torch_device_type, device),
     )
-    # Every FSDP rank gathers. Only rank zero joins the disaggregated WTE group.
+    # Only rank zero broadcasts. IPC placement pairs one instance per actor rank.
     if placement.is_disaggregated:
-        ranks = (
-            [
-                placement.rollout_model_instance_entry_process_rank(i)
-                for i in range(placement.rollout_num_model_instances)
-            ]
-            if actor._rank == 0
-            else []
-        )
+        instances = range(placement.rollout_num_model_instances) if rank == 0 else ()
     else:
-        ranks = [actor._weight_dst_rank_in_rollout[0]]
+        instances = (rank,)
 
     manager = ConnectionManager.get_proxy()
     with ExitStack() as resources:
         clients = []
-        for receiver in ranks:
-            name = WorkerAddress(actor._rollout_group_name, receiver).get_name()
+        for instance in instances:
+            receiver = placement.rollout_model_instance_entry_process_rank(instance)
+            name = WorkerAddress(group_name, receiver).get_name()
             url = manager.get_http_endpoint(name)
             if not url:
                 raise RuntimeError(f"No vLLM endpoint registered for {name}")
@@ -89,7 +86,7 @@ def bind_weight_sync(
         elif clients:
             clients[0].init_weight_transfer_engine()
 
-        def sync(state_dict: dict, *, version: int) -> None:
+        def sync(state_dict: dict, names: list[str], version: int | None) -> None:
             if version is None:
                 raise ValueError("Expected the target rollout version")
             asyncio.run(
@@ -97,7 +94,7 @@ def bind_weight_sync(
                     clients,
                     syncer,
                     state_dict,
-                    actor.param_names_need_sync,
+                    names,
                     version,
                     broadcast=broadcast,
                 )
@@ -110,6 +107,7 @@ def _check_bucket_plan(
     state_dict: dict[str, torch.Tensor],
     names: list[str],
     syncer: BucketWeightSyncer,
+    version: int,
 ) -> None:
     # Every rank must enter full_tensor() collectives and bucket boundaries in order.
     layout = []
@@ -122,10 +120,16 @@ def _check_bucket_plan(
         placements = value.placements if isinstance(value, DTensor) else None
         layout.append((name, value.shape, value.dtype, placements))
     if dist.get_world_size() > 1:
-        plan = (syncer.bucket_size, syncer.bucket_dtype, layout, missing)
-        plans = [None] * dist.get_world_size()
-        dist.all_gather_object(plans, plan)
-        if any(other != plan for other in plans):
+        # Exchange fixed-size fingerprints before gathering tensors. A changed
+        # shape or missing key on any rank must still stop every sender.
+        plan = (version, syncer.bucket_size, syncer.bucket_dtype, layout, missing)
+        digest = hashlib.sha256(repr(plan).encode()).digest()
+        local = torch.tensor(
+            list(digest), dtype=torch.uint8, device=syncer.bucket_device
+        )
+        plans = local.new_empty((dist.get_world_size(), local.numel()))
+        dist.all_gather_into_tensor(plans.view(-1), local)
+        if not torch.equal(plans, local.expand_as(plans)):
             raise ValueError("FSDP ranks disagree on the vLLM weight bucket plan")
     if missing:
         raise ValueError(f"Missing FSDP tensors for vLLM: {missing!r}")
@@ -146,7 +150,7 @@ async def sync_fsdp_buckets(
         if syncer.sender_initialized()
         else sorted(param_names)
     )
-    _check_bucket_plan(state_dict, names, syncer)
+    _check_bucket_plan(state_dict, names, syncer, version)
     loop = asyncio.get_running_loop()
     pending = None
 
@@ -207,5 +211,11 @@ async def sync_fsdp_buckets(
                 get_logger().exception("Failed to drain the pending vLLM weight send")
         raise
     await wait_for_send()
-    for client in clients:
-        client.finish_weight_update(weight_version=str(version))
+
+    def finish() -> None:
+        for client in clients:
+            client.finish_weight_update(weight_version=str(version))
+
+    # A failed commit must also fail ranks with no local receiver.
+    pending = loop.run_in_executor(None, finish)
+    await wait_for_send()

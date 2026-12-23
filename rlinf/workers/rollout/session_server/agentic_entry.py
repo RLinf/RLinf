@@ -1154,6 +1154,8 @@ class AgenticEntry:
                 )
                 return None, (500, f"backend generation failed: {exc!r}")
 
+            if isinstance(result, tuple):
+                return None, result
             meta_info = result.get("meta_info") or {}
             output_ids = result.get("output_ids")
             if not isinstance(output_ids, list):
@@ -1351,7 +1353,7 @@ class AgenticEntry:
 
     async def _forward_generate(
         self, body: dict, routing_key: int, task_name: str, version_start: int
-    ) -> dict:
+    ) -> dict | tuple[int, str]:
         """POST one backend request, retrying connection failures.
 
         Only ``ClientConnectorError`` is retried: the connection was never
@@ -1389,7 +1391,7 @@ class AgenticEntry:
         routing_key: int,
         timeout_s: float,
         version_start: int,
-    ) -> dict:
+    ) -> dict | tuple[int, str]:
         """One generation POST, with the forward-time metrics accounted."""
         started = asyncio.get_running_loop().time()
         client = self._select_backend_client(routing_key)

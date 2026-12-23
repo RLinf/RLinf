@@ -25,10 +25,37 @@ if TYPE_CHECKING:
     from rlinf.utils.http_client import InferenceHTTPClient
 
 
+# Session field names map directly to the OpenAI completion request.
+_SAMPLING_FIELDS = {
+    "temperature": "temperature",
+    "top_k": "top_k",
+    "top_p": "top_p",
+    "min_p": "min_p",
+    "repetition_penalty": "repetition_penalty",
+    "logit_bias": "logit_bias",
+    "presence_penalty": "presence_penalty",
+    "frequency_penalty": "frequency_penalty",
+    "seed": "seed",
+    "stop": "stop",
+    "stop_token_ids": "stop_token_ids",
+    "ignore_eos": "ignore_eos",
+    "skip_special_tokens": "skip_special_tokens",
+    "spaces_between_special_tokens": "spaces_between_special_tokens",
+    "max_new_tokens": "max_tokens",
+    "min_new_tokens": "min_tokens",
+    "no_stop_trim": "include_stop_str_in_output",
+}
+
+
 def validate_session_config(cfg: DictConfig) -> None:
     """Require direct text sessions and the actor that implements WTE."""
     if cfg.actor.training_backend != "fsdp":
         raise ValueError("vLLM server training requires actor.training_backend='fsdp'.")
+    if cfg.algorithm.get("kl_beta") != 0:
+        raise ValueError(
+            "vLLM server training requires algorithm.kl_beta=0 because async FSDP "
+            "does not compute reference policy logprobs for the KL penalty."
+        )
     if OmegaConf.select(cfg, "rollout.router.enable", default=False):
         raise ValueError(
             "vLLM sessions use direct server URLs and require rollout.router.enable=false."
@@ -53,7 +80,9 @@ def validate_session_config(cfg: DictConfig) -> None:
             raise ValueError(
                 "vLLM rollout logprobs require a policy temperature in [0.01, 2]."
             )
-    error = _validate_policy_sampling(cfg, default_sampling_params(cfg))
+    error = _validate_sampling(
+        cfg, default_sampling_params(cfg), require_max_tokens=False
+    )
     if error:
         raise ValueError(error)
     if cfg.session_server.topk_log_probs:
@@ -67,7 +96,7 @@ def default_sampling_params(cfg: DictConfig) -> dict:
     """Resolve the sampling defaults used by session forwarding and verification."""
     sampling = cfg.rollout.get("sampling_params") or cfg.algorithm.sampling_params
     params = OmegaConf.to_container(sampling, resolve=True)
-    if params.pop("do_sample"):
+    if params.pop("do_sample", True):
         params.setdefault("temperature", cfg.algorithm.sampling_params.temperature)
     else:
         params["temperature"] = 0
@@ -89,32 +118,27 @@ def validate_turn(
         return "vLLM sampling_params must be an object"
     if any(type(t) is not int or t < 0 for t in input_ids):
         return "input_ids must contain non-negative integer token IDs"
-    supported = {
-        "temperature",
-        "top_k",
-        "top_p",
-        "min_p",
-        "repetition_penalty",
-        "logit_bias",
-        "presence_penalty",
-        "frequency_penalty",
-        "seed",
-        "stop",
-        "stop_token_ids",
-        "ignore_eos",
-        "skip_special_tokens",
-        "spaces_between_special_tokens",
-        "max_new_tokens",
-        "min_new_tokens",
-        "no_stop_trim",
-    }
-    unsupported = params.keys() - supported
+    return _validate_sampling(cfg, params, require_max_tokens=True)
+
+
+def _validate_sampling(
+    cfg: DictConfig, params: dict, *, require_max_tokens: bool
+) -> str | None:
+    unsupported = params.keys() - _SAMPLING_FIELDS.keys()
     if unsupported:
         return f"Unsupported vLLM sampling parameters: {sorted(unsupported)}"
-    return _validate_policy_sampling(cfg, params)
-
-
-def _validate_policy_sampling(cfg: DictConfig, params: dict) -> str | None:
+    max_tokens = params.get("max_new_tokens")
+    min_tokens = params.get("min_new_tokens", 0)
+    # An agent can supply the limit per turn instead of setting a default.
+    if require_max_tokens or "max_new_tokens" in params:
+        if type(max_tokens) is not int or max_tokens <= 0:
+            return "vLLM max_new_tokens must be a positive integer"
+    if (
+        type(min_tokens) is not int
+        or min_tokens < 0
+        or (max_tokens is not None and min_tokens > max_tokens)
+    ):
+        return "vLLM min_new_tokens must be an integer in [0, max_new_tokens]"
     # At unit temperature vLLM can return the unmodified model distribution
     # independently of sampling. Otherwise only processed logprobs include
     # temperature, and other transformations would change the PPO denominator.
@@ -152,12 +176,14 @@ async def generate(
     forwarded: dict,
     version: int,
     timeout_s: float,
-) -> dict:
-    """Send one token-ID completion using the session's existing HTTP client."""
-    request = dict(forwarded["sampling_params"])
-    request["max_tokens"] = request.pop("max_new_tokens")
-    request["min_tokens"] = request.pop("min_new_tokens", 0)
-    request["include_stop_str_in_output"] = request.pop("no_stop_trim", False)
+) -> dict | tuple[int, str]:
+    """Return a token-ID completion or the backend's request rejection status."""
+    from rlinf.utils.http_client import HTTPStatusError
+
+    request = {
+        _SAMPLING_FIELDS[key]: value
+        for key, value in forwarded["sampling_params"].items()
+    }
     request.update(
         model=cfg.rollout.model.model_path,
         prompt=forwarded["input_ids"],
@@ -167,7 +193,14 @@ async def generate(
     )
     if forwarded["return_logprob"]:
         request["logprobs"] = 0
-    response = await client.async_post("/v1/completions", request, timeout_s=timeout_s)
+    try:
+        response = await client.async_post(
+            "/v1/completions", request, timeout_s=timeout_s
+        )
+    except HTTPStatusError as exc:
+        if exc.status is not None and 400 <= exc.status < 500:
+            return exc.status, "vLLM rejected the completion request"
+        raise RuntimeError(f"vLLM completion failed with HTTP {exc.status}") from exc
     return _parse_response(response, forwarded["input_ids"], version)
 
 

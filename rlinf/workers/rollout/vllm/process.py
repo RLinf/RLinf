@@ -23,11 +23,48 @@ import socket
 import threading
 import time
 from ipaddress import ip_address
+from typing import TYPE_CHECKING
 
 import psutil
 import requests
 
+from rlinf.hybrid_engines.sglang.common.peer_whitelist import PeerWhitelistMiddleware
 from rlinf.utils.http_client import no_proxy_env
+
+if TYPE_CHECKING:
+    from starlette.types import ASGIApp, Receive, Scope, Send
+
+
+class _WtePeerWhitelist:
+    """Limit remote updates to the node hosting actor rank zero."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._local = app
+        inference = {"/v1/completions"}
+        self._inference = PeerWhitelistMiddleware(app, allowed_paths=inference)
+        self._sender = PeerWhitelistMiddleware(
+            app,
+            allowed_paths=inference
+            | {
+                "/init_weight_transfer_engine",
+                "/start_weight_update",
+                "/update_weights",
+                "/finish_weight_update",
+                "/shutdown_weight_transfer_engine",
+            },
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        handler = self._inference
+        client = scope.get("client")
+        if scope["type"] == "http" and client:
+            args = scope["app"].state.args
+            if client[0] == args.host:
+                # The owner uses its bound node address for pause and version reads.
+                handler = self._local
+            elif client[0] == args.rlinf_wte_sender_ip:
+                handler = self._sender
+        await handler(scope, receive, send)
 
 
 def _watch_parent(parent_pid: int) -> None:
@@ -82,7 +119,8 @@ def _run_vllm_server(
         args = parser.parse_args([])
         configure_logging_from_args(args)
         validate_parsed_serve_args(args)
-        uvloop.run(run_server(args))
+        # Only the TCP peer may identify a control request.
+        uvloop.run(run_server(args, proxy_headers=False))
 
 
 class VLLMServerProcess:
@@ -114,6 +152,9 @@ class VLLMServerProcess:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind((self._server_args["host"], self._server_args["port"]))
             probe.listen(1)
+        # vLLM starts its own ready timer after frontend setup. Allow that
+        # full window (600s by default) plus time to spawn and serve HTTP.
+        timeout_s = int(os.environ.get("VLLM_ENGINE_READY_TIMEOUT_S", "600")) + 300
         proc = mp.get_context("spawn").Process(
             target=_run_vllm_server,
             args=(self._server_args, os.getpid(), self._engine_keep_alive_s),
@@ -122,7 +163,7 @@ class VLLMServerProcess:
         proc.start()
         self._proc = proc
         try:
-            deadline = time.monotonic() + 300
+            deadline = time.monotonic() + timeout_s
             while time.monotonic() < deadline:
                 if not proc.is_alive():
                     raise RuntimeError(
@@ -131,7 +172,9 @@ class VLLMServerProcess:
                 if self.is_alive():
                     return
                 time.sleep(1)
-            raise TimeoutError(f"vLLM at {self.base_url} was not ready after 300s")
+            raise TimeoutError(
+                f"vLLM at {self.base_url} was not ready after {timeout_s}s"
+            )
         except BaseException:
             self.stop()
             raise

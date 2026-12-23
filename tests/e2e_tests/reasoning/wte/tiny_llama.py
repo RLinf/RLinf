@@ -75,7 +75,7 @@ def make_model(path):
         num_hidden_layers=1,
         num_attention_heads=2,
         num_key_value_heads=2,
-        max_position_embeddings=128,
+        max_position_embeddings=512,
         tie_word_embeddings=False,
     )
     cfg.architectures = ["LlamaForCausalLM"]
@@ -96,6 +96,10 @@ def make_model(path):
 
 
 class WeightProbe:
+    def trained_head_weight(self):
+        # The rewarded token has a zero row in the initial checkpoint.
+        return self.model_runner.get_model().lm_head.weight[TOKENS[1], 0].item()
+
     def verify_wte_shards(self, version):
         import vllm
         from vllm.distributed import (

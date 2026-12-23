@@ -77,11 +77,15 @@ For a single-node 8-GPU run without multi-node Ray setup, use ``examples/agent/s
      rollout.model.model_path=./Qwen2.5-3B-Instruct \
      tools.search.server_addr=localhost:8000
 
-For **vLLM**, use ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml``. It sets ``rollout.rollout_backend: vllm`` and pairs each FSDP rank with one server on the same GPU. Keep ``agentloop.agentic_tokenizer`` unset or use ``default``. This single-node example uses CUDA IPC. On separate GPUs, actor rank 0 broadcasts the buckets over NCCL. Each vLLM instance must fit on one node.
+For **vLLM**, use ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml``. It sets ``rollout.rollout_backend: vllm`` and pairs each FSDP rank with one server on the same GPU. Keep ``agentloop.agentic_tokenizer`` unset or use ``default``. The example disables the KL penalty (``algorithm.kl_beta: 0.0``) and uses CUDA IPC. On separate GPUs, actor rank 0 broadcasts the buckets over NCCL. Each vLLM instance must fit on one node.
 
 For vLLM rollout logprobs, a policy temperature of 1 allows per-turn sampling overrides. For other supported values (0.01 to 2), match the policy temperature and disable truncation, penalties and token masks so the scores agree with FSDP.
 
-Run vLLM on a trusted, isolated network. Weight transfer enables development endpoints, and CUDA IPC accepts serialized Python objects.
+.. warning::
+
+   Use trusted hosts on an isolated network. Weight transfer enables vLLM development endpoints, and CUDA IPC accepts serialized Python objects. The single-node server listens on loopback.
+
+   For multi-node NCCL, the server listens on its Ray node IP. Remote inference uses ``/v1/completions``. Only the node hosting actor rank 0 can send remote weight updates. The server checks the TCP peer address, so every process on a trusted node shares that node's access.
 
 How It Works
 ------------

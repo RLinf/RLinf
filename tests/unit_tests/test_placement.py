@@ -2436,6 +2436,7 @@ class TestSearchr1AsyncAdmissionCfg:
                 "rollout.model": {"model_type": "qwen2.5", "model_path": "/model"},
                 "rollout.rollout_backend": "vllm",
                 "rollout.vllm": {"backend_type": "server"},
+                "algorithm.kl_beta": 0.0,
                 "algorithm.sampling_params": {"do_sample": True, "temperature": 1.0},
                 "session_server.enable": True,
             }
@@ -2491,6 +2492,8 @@ class TestSearchr1AsyncAdmissionCfg:
             ("rollout.pause_mode", "drain", "pause_mode"),
             ("rollout.vllm.backend_type", "unknown", "backend_type"),
             ("actor.training_backend", "megatron", "fsdp"),
+            ("algorithm.kl_beta", 0.001, "kl_beta=0.*reference policy"),
+            ("algorithm.kl_beta", None, "kl_beta=0"),
             ("session_server.enable", False, "session_server.enable"),
             ("session_server.topk_log_probs", 3, "topk_log_probs"),
             ("session_server.engine_keep_alive_s", 4, "engine_keep_alive_s"),
@@ -2514,6 +2517,30 @@ class TestSearchr1AsyncAdmissionCfg:
         cfg.algorithm.sampling_params.temperature = temperature
         with pytest.raises(ValueError, match="temperature"):
             self._validate_vllm(cfg)
+
+    @pytest.mark.parametrize(
+        ("params", "error"),
+        [
+            ({"unknown": 1}, "Unsupported vLLM sampling"),
+            ({"max_new_tokens": 0}, "max_new_tokens"),
+            ({"max_new_tokens": None}, "max_new_tokens"),
+            ({"max_new_tokens": True}, "max_new_tokens"),
+            ({"min_new_tokens": -1}, "min_new_tokens"),
+            ({"min_new_tokens": 1.5}, "min_new_tokens"),
+            ({"min_new_tokens": 3, "max_new_tokens": 2}, "min_new_tokens"),
+        ],
+    )
+    def test_vllm_rejects_invalid_sampling_defaults(self, params, error):
+        cfg = self._vllm_config()
+        cfg.algorithm.sampling_params.update(params)
+        with pytest.raises(ValueError, match=error):
+            self._validate_vllm(cfg)
+
+    def test_vllm_rollout_defaults_allow_per_turn_limit(self):
+        cfg = self._vllm_config()
+        cfg.algorithm.sampling_params.max_new_tokens = 0
+        cfg.rollout.sampling_params = {"min_new_tokens": 2}
+        self._validate_vllm(cfg)
 
     def test_vllm_checks_sampling_temperature_without_rollout_logprobs(self):
         cfg = self._vllm_config()

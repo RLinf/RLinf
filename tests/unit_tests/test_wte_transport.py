@@ -52,7 +52,7 @@ from rlinf.hybrid_engines.weight_syncer import BucketWeightSyncer
 from rlinf.scheduler import AcceleratorType, Cluster, Worker, WorkerAddress
 from rlinf.scheduler.manager import ConnectionManager
 from rlinf.workers.rollout.utils import bind_rollout_weight_sync
-from rlinf.workers.rollout.vllm import process
+from rlinf.workers.rollout.vllm import process, server_worker
 from rlinf.workers.rollout.vllm.server_worker import VLLMServerWorker
 from rlinf.workers.rollout.vllm.wte.client import WteHttpClient
 from rlinf.workers.rollout.vllm.wte.cuda_ipc import _encode_cuda_ipc_handles
@@ -72,14 +72,29 @@ def cuda_trainer(monkeypatch):
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
 
 
-def test_nccl_bucket_reaches_all_receivers(cuda_trainer):
+@pytest.mark.parametrize(
+    ("dtype", "split"),
+    [
+        (torch.float32, True),
+        (torch.int64, True),
+        (torch.bfloat16, False),
+        (torch.bool, False),
+        (torch.int16, False),
+    ],
+)
+def test_nccl_bucket_reaches_all_receivers(cuda_trainer, dtype, split):
     clients = [WteHttpClient(f"http://peer{i}") for i in range(2)]
-    tensor = torch.ones(2)
+    weights = {
+        "a": torch.ones(1, dtype=torch.bfloat16),
+        "b": torch.ones(2, dtype=dtype),
+        "c": torch.ones(1, dtype=torch.bfloat16),
+    }
+    groups = [["a"], ["b", "c"]] if split else [["a", "b", "c"]]
     with (
         patch("ctypes.CDLL") as cdll,
         patch("torch.cuda.device"),
         patch("torch.cuda.current_stream", return_value=MagicMock(cuda_stream=2048)),
-        patch.object(torch.Tensor, "to", return_value=tensor),
+        patch.object(torch.Tensor, "to", lambda self, **kwargs: self),
         patch.object(clients[0], "post_collective", return_value={}) as first,
         patch.object(clients[1], "post_collective", return_value={}) as second,
     ):
@@ -90,10 +105,25 @@ def test_nccl_bucket_reaches_all_receivers(cuda_trainer):
         cdll.return_value.ncclBroadcast.return_value = 0
         cdll.return_value.ncclCommAbort.return_value = 0
         try:
-            sender.broadcast_tensors({"w": tensor})
-            for call in (first, second):
-                assert call.call_args.args[0] == "/update_weights"
-                assert call.call_args.args[1]["update_info"]["names"] == ["w"]
+            sender.broadcast_tensors(weights)
+            for peer in (first, second):
+                for call, names in zip(peer.call_args_list, groups, strict=True):
+                    assert call.args[0] == "/update_weights"
+                    info = call.args[1]["update_info"]
+                    assert info["names"] == names
+                    assert info["dtype_names"] == [
+                        str(weights[name].dtype).removeprefix("torch.")
+                        for name in names
+                    ]
+                    assert info["shapes"] == [
+                        list(weights[name].shape) for name in names
+                    ]
+            broadcasts = cdll.return_value.ncclBroadcast.call_args_list
+            for call, names in zip(broadcasts, groups, strict=True):
+                assert call.args[2:4] == (
+                    sum(weights[name].nbytes for name in names),
+                    1,
+                )
         finally:
             sender.destroy()
     for call in (first, second):
@@ -401,13 +431,14 @@ def test_rejected_ipc_bucket_propagates_to_sender():
     post.assert_called_once_with("/update_weights", {"update_info": {"names": ["w"]}})
 
 
-def test_nccl_invalid_dtype_fails_before_broadcast():
+def test_nccl_invalid_layout_fails_before_broadcast(cuda_trainer):
     client = WteHttpClient("http://receiver")
     sender = object.__new__(NcclWteSender)
     sender._comm = ctypes.c_void_p(1)
     sender._clients = (client,)
-    with pytest.raises(ValueError, match="Unsupported NCCL dtype"):
-        sender.broadcast_tensors({"w": torch.ones(1, dtype=torch.complex64)})
+    sender.device_index = 0
+    with patch("torch.cuda.device"), pytest.raises(ValueError, match="dense"):
+        sender.broadcast_tensors({"w": torch.ones(1).to_sparse()})
 
 
 def _send(connection, gpu_uuid, pair, senders_ready):
@@ -540,21 +571,34 @@ def test_missing_nccl_library(tmp_path, monkeypatch):
 def test_packed_bucket_keeps_wire_order_and_checks_layout(monkeypatch):
     from rlinf.workers.rollout.vllm.wte import nccl_sender
 
+    def requests_for(tensors):
+        return [buffers for _, buffers in nccl_sender._pack_bucket(tensors)]
+
     a = torch.arange(2, dtype=torch.bfloat16)
     b = torch.tensor(1.5)
-    (buf,) = nccl_sender._pack_bucket([a, b])
+    [[buf]] = requests_for([a, b])
     assert buf.dtype == torch.uint8
     assert torch.equal(buf[:4].view(a.dtype), a)
     assert torch.equal(buf[4:].view(b.dtype).reshape(()), b)
-    with pytest.raises(ValueError, match="Unaligned"):
-        nccl_sender._pack_bucket([a[:1], b])
+    mask = torch.tensor([True, False])
+    ids = torch.tensor([-2, 257], dtype=torch.int16)
+    [[packed]] = requests_for([mask, ids])
+    assert torch.equal(packed[:2].view(torch.bool), mask)
+    assert torch.equal(packed[2:].view(torch.int16), ids)
+    [[left], [right]] = requests_for([mask[:1], ids])
+    assert torch.equal(left.view(torch.bool), mask[:1])
+    assert torch.equal(right.view(torch.int16), ids)
     monkeypatch.setattr(nccl_sender, "_PACKED_BUFFER_BYTES", 4)
     # At 4 bytes the pack remains open, then b takes it past the threshold.
     large = torch.arange(8, dtype=torch.float32)
-    first, second, third = nccl_sender._pack_bucket([a, b, large, a])
+    [[first, second, third]] = requests_for([a, b, large, a])
     assert torch.equal(first, buf)
     assert torch.equal(second.view(large.dtype), large)
     assert torch.equal(third.view(a.dtype), a)
+    # Crossing the threshold already resets the offset, even at six bytes.
+    [[first, second]] = requests_for([a, a[:1], b])
+    assert first.nbytes == 6
+    assert torch.equal(second.view(b.dtype).reshape(()), b)
 
 
 class Receiver(BaseHTTPRequestHandler):
@@ -673,6 +717,84 @@ def test_disaggregated_server_preserves_pipeline_ranks(server):
     assert args["pipeline_parallel_size"] == 2
 
 
+@pytest.mark.parametrize("num_nodes", [1, 2])
+def test_nccl_listener_uses_discovered_nodes(server, num_nodes):
+    cfg = server._cfg
+    cfg.cluster = {"num_nodes": 0}
+    cfg.actor = {"group_name": "actor"}
+    receiver = VLLMServerWorker(cfg, SimpleNamespace(is_disaggregated=True))
+    receiver._worker_address = server.worker_address
+    receiver._worker_info = SimpleNamespace(node_ip="10.0.0.1")
+    with (
+        patch.object(
+            server_worker, "Cluster", return_value=SimpleNamespace(num_nodes=num_nodes)
+        ),
+        patch.object(server_worker.WorkerManager, "get_proxy") as manager,
+        patch.object(server_worker, "VLLMServerProcess") as launch,
+    ):
+        sender = manager.return_value.get_worker_info
+        sender.return_value = SimpleNamespace(node_ip="10.0.0.2")
+        receiver.init_worker()
+        try:
+            args = launch.call_args.args[0]
+            if num_nodes == 1:
+                assert launch.call_args.kwargs["host"] == "127.0.0.1"
+                assert "middleware" not in args
+                sender.assert_not_called()
+            else:
+                assert launch.call_args.kwargs["host"] == "10.0.0.1"
+                assert args["rlinf_wte_sender_ip"] == "10.0.0.2"
+                assert args["middleware"] == [
+                    "rlinf.workers.rollout.vllm.process._WtePeerWhitelist"
+                ]
+                sender.assert_called_once_with(WorkerAddress("actor", 0))
+        finally:
+            receiver.stop()
+
+
+def test_multinode_control_paths_require_the_registered_peer():
+    owner, actor, other = "10.0.0.1", "10.0.0.2", "10.0.0.3"
+    args = SimpleNamespace(host=owner, rlinf_wte_sender_ip=actor)
+    app = SimpleNamespace(state=SimpleNamespace(args=args))
+
+    async def handler(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200})
+
+    middleware = process._WtePeerWhitelist(handler)
+
+    def status(peer, path):
+        messages = []
+
+        async def send(message):
+            messages.append(message)
+
+        scope = {
+            "app": app,
+            "type": "http",
+            "client": (peer, 1234) if peer else None,
+            "path": path,
+            "headers": [(b"x-forwarded-for", b"127.0.0.1")],
+        }
+        asyncio.run(middleware(scope, None, send))
+        return messages[0]["status"]
+
+    for path in ("/pause", "/resume", "/weight_info", "/health", "/collective_rpc"):
+        assert status(owner, path) == 200
+        assert status("127.0.0.1", path) == 200
+        assert status(actor, path) == status(other, path) == 403
+    for path in (
+        "/init_weight_transfer_engine",
+        "/start_weight_update",
+        "/update_weights",
+        "/finish_weight_update",
+        "/shutdown_weight_transfer_engine",
+    ):
+        assert status(actor, path) == 200
+        assert status(other, path) == status(None, path) == 403
+    assert status(actor, "/update_weights/") == 403
+    assert status(other, "/v1/completions") == 200
+
+
 def test_server_and_actor_use_one_initialized_receiver(server, tmp_path):
     worker = server
     assert not worker.is_healthy()
@@ -686,32 +808,37 @@ def test_server_and_actor_use_one_initialized_receiver(server, tmp_path):
     manager = ConnectionManager.get_proxy()
     name = worker.worker_address.get_name()
     assert manager.get_http_endpoint(name) == worker.get_server_url()
-    actor = SimpleNamespace(
-        cfg=worker._cfg,
-        _cfg={},
-        _rollout_group_name="rollout",
-        _component_placement=SimpleNamespace(is_disaggregated=False),
-        _weight_dst_rank_in_rollout=(0, 0),
-        torch_device_type="cpu",
-        device=0,
-        bucket_capacity=32,
-        param_names_need_sync=["weight"],
+    worker._cfg.rollout.group_name = "rollout"
+    placement = SimpleNamespace(
+        is_disaggregated=False,
+        rollout_model_instance_entry_process_rank=lambda instance: instance,
     )
-    payload = {"names": ["weight"]}
+    weights = {
+        "model.language_model.embed_tokens.weight": torch.ones(2),
+        "model.visual.patch_embed.proj.weight": torch.ones(2),
+    }
     with (
         ExitStack() as resources,
         patch("rlinf.workers.rollout.vllm.wte.fsdp.validate_cuda_device"),
+        patch.object(Worker, "torch_device_type", "cpu"),
         patch.object(dist, "get_world_size", return_value=1),
         patch(
             "rlinf.workers.rollout.vllm.wte.client._encode_cuda_ipc_handles",
-            return_value=(payload, []),
+            side_effect=lambda tensors, device_index: ({"names": list(tensors)}, []),
         ),
     ):
-        sync, close = bind_rollout_weight_sync(actor)
+        sync, close = bind_rollout_weight_sync(
+            worker._cfg.rollout,
+            placement,
+            rank=0,
+            device=0,
+            bucket_size=32,
+            sync_precision=None,
+        )
         resources.callback(close)
         for version in (0, 7):
             worker.pause_generation()
-            sync({"weight": torch.ones(2)}, version=version)
+            sync(weights, list(weights), version)
             worker.sync_model_from_actor(version=version)
             with pytest.raises(RuntimeError, match=f"Expected version {version + 1}"):
                 worker.sync_model_from_actor(version=version + 1)
@@ -726,7 +853,7 @@ def test_server_and_actor_use_one_initialized_receiver(server, tmp_path):
             [
                 ["/pause?mode=keep&clear_cache=true", {}],
                 ["/start_weight_update", {}],
-                ["/update_weights", {"update_info": payload}],
+                ["/update_weights", {"update_info": {"names": list(weights)}}],
                 ["/finish_weight_update", {"weight_version": str(version)}],
                 ["/resume", {}],
             ]
@@ -780,6 +907,29 @@ def test_server_owns_ipv6_listener(monkeypatch):
         assert launcher.is_alive()
     finally:
         launcher.stop()
+
+
+@pytest.mark.parametrize("engine_timeout", [None, 1200])
+def test_launcher_allows_vllm_ready_window_but_bounds_startup(
+    monkeypatch, engine_timeout
+):
+    if engine_timeout is None:
+        monkeypatch.delenv("VLLM_ENGINE_READY_TIMEOUT_S", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ENGINE_READY_TIMEOUT_S", str(engine_timeout))
+    launcher = process.VLLMServerProcess({}, 0, engine_keep_alive_s=37)
+    with (
+        patch.object(process, "time") as clock,
+        patch.object(process.mp, "get_context"),
+        patch.object(launcher, "is_alive", return_value=False) as health,
+        patch.object(launcher, "stop") as stop,
+    ):
+        # The HTTP server must still get a health check at the engine deadline.
+        clock.monotonic.side_effect = [0, engine_timeout or 600, 10000]
+        with pytest.raises(TimeoutError, match="was not ready"):
+            launcher.start()
+        health.assert_called_once()
+        stop.assert_called_once()
 
 
 def test_launcher_rejects_foreign_listener_before_spawn():
@@ -960,6 +1110,28 @@ def _run_sender(rank: int, rendezvous: Path) -> None:
                     assert sent == ([] if rank else ["a", "b", "c"])
             fail_on = None
 
+            # Rank zero owns all the receivers in a disaggregated deployment.
+            with (
+                patch.object(
+                    client,
+                    "finish_weight_update",
+                    side_effect=RuntimeError("commit failed"),
+                ),
+                pytest.raises(
+                    RuntimeError, match="Another FSDP rank" if rank else "commit failed"
+                ),
+            ):
+                asyncio.run(
+                    sync_fsdp_buckets(
+                        [client] if rank == 0 else [],
+                        syncer,
+                        state,
+                        names,
+                        21,
+                        broadcast=broadcast if rank == 0 else None,
+                    )
+                )
+
             # The first send must already be running during the next gather.
             started, gathered = Event(), Event()
 
@@ -987,6 +1159,10 @@ def _run_sender(rank: int, rendezvous: Path) -> None:
             assert sent == ["a", "b", "c"]
 
             sent.clear()
+            with pytest.raises(ValueError, match="bucket plan"):
+                asyncio.run(
+                    sync_fsdp_buckets([client], syncer, state, names, 22 + rank)
+                )
             if rank:
                 del state["b"]
             with pytest.raises(ValueError, match="bucket plan"):

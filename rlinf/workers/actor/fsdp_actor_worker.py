@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import time
+from collections.abc import Callable
 from functools import partial
 from typing import Any, Optional
 
@@ -118,7 +119,8 @@ class FSDPActor(FSDPModelManager, Worker):
     policy updates, and syncs updated weights to rollout workers.
     """
 
-    _close_rollout_sync = None
+    _rollout_sender: Callable[[dict, list[str], int | None], None] | None = None
+    _close_rollout_sync: Callable[[], None] | None = None
 
     def __init__(
         self,
@@ -227,10 +229,16 @@ class FSDPActor(FSDPModelManager, Worker):
         if self.enable_offload and not self.is_disaggregated:
             self.offload_param_and_grad()
             self.offload_optimizer()
-        self._setup_rollout_weight_dst_ranks()
-        self._sync_rollout_weights, self._close_rollout_sync = bind_rollout_weight_sync(
-            self
+        self._rollout_sender, self._close_rollout_sync = bind_rollout_weight_sync(
+            self.cfg.rollout,
+            self._component_placement,
+            self._rank,
+            self.device,
+            self.bucket_capacity,
+            self._cfg.get("sync_precision"),
         )
+        if self._rollout_sender is None:
+            self._setup_rollout_weight_dst_ranks()
 
     def _shutdown(self, unregister: bool = True) -> None:
         try:
@@ -303,28 +311,6 @@ class FSDPActor(FSDPModelManager, Worker):
 
         torch.distributed.barrier()
 
-    def _sync_rollout_weights(
-        self, rollout_state_dict: dict, *, version: int | None
-    ) -> None:
-        """Send via RLinf. The rollout receiver publishes the version."""
-        rollout_dtype = None
-        if self._cfg.get("sync_precision", None) is not None:
-            rollout_dtype = torch_dtype_from_precision(self._cfg.sync_precision)
-
-        targets = (
-            self._weight_dst_rank_in_rollout
-            if self.is_disaggregated
-            else [self._weight_dst_rank_in_rollout]
-        )
-        self.send_hf_weights(
-            rollout_state_dict,
-            self._rollout_group_name,
-            targets,
-            use_cuda_ipc=not self.is_disaggregated,
-            dtype=rollout_dtype,
-            rename_vlm_keys=True,
-        )
-
     @Worker.timer("actor/sync_model_to_rollout")
     def sync_model_to_rollout(self, *, version: int | None = None) -> None:
         """
@@ -337,10 +323,31 @@ class FSDPActor(FSDPModelManager, Worker):
             if self.is_weight_offloaded:
                 self.load_param_and_grad(self.device, False)
 
+        rollout_dtype = None
+        if self._cfg.get("sync_precision", None) is not None:
+            rollout_dtype = torch_dtype_from_precision(self._cfg.sync_precision)
+
         rollout_state_dict = self.get_model_state_dict(
             cpu_offload=False, full_state_dict=False
         )
-        self._sync_rollout_weights(rollout_state_dict, version=version)
+        if self._rollout_sender is not None:
+            self._rollout_sender(
+                rollout_state_dict, self.param_names_need_sync, version
+            )
+        else:
+            targets = (
+                self._weight_dst_rank_in_rollout
+                if self.is_disaggregated
+                else [self._weight_dst_rank_in_rollout]
+            )
+            self.send_hf_weights(
+                rollout_state_dict,
+                self._rollout_group_name,
+                targets,
+                use_cuda_ipc=not self.is_disaggregated,
+                dtype=rollout_dtype,
+                rename_vlm_keys=True,
+            )
 
         if self.enable_offload:
             assert not self.is_weight_offloaded, (

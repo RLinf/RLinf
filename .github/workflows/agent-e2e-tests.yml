@@ -10,6 +10,43 @@ on:
         default: '{"all":"true"}'
 
 jobs:
+  vllm-wte-test:
+    runs-on: reason
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Check WTE handoff on CUDA 13
+        timeout-minutes: 45
+        run: |
+          # The reason pool also serves CUDA 12 jobs. Match the driver's
+          # advertised CUDA version used by the agentic installer.
+          cuda=$(nvidia-smi | grep -oE 'CUDA Version: [0-9]+' | head -1)
+          if [ "${cuda##* }" -lt 13 ]; then
+            echo "::notice::Skipping vLLM 0.34.0 WTE on this runner ($cuda, requires CUDA 13)."
+            exit 0
+          fi
+          unset UV_DEFAULT_INDEX PYTHONPATH
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export MEGATRON_PATH=/workspace/dataset/Megatron-LM
+          pip install -U --pre rlinf-cli
+          rlinf install agentic --venv .venv-wte --engine vllm --vllm 0.34.0
+          source .venv-wte/bin/activate
+          export PYTHONPATH="$(pwd):$(pwd)/tests/e2e_tests/reasoning/wte:$PYTHONPATH"
+          export WTE_TEST_CONFIG=tests/e2e_tests/reasoning/wte/tiny_llama.yaml
+          for transport in ipc nccl; do
+            WTE_TEST_TRANSPORT=$transport python -m pytest -s tests/e2e_tests/reasoning/wte/test_rollout.py
+            ray stop
+          done
+
+      - name: Clean up
+        if: always()
+        run: |
+          if [ -x .venv-wte/bin/ray ]; then .venv-wte/bin/ray stop || true; fi
+          rm -rf .venv-wte
+
   reason-qwen-grpo-test:
     if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).fsdp == 'true' || fromJSON(inputs.filters).vllm == 'true' || fromJSON(inputs.filters).reasoning == 'true' || fromJSON(inputs.filters).session_unit == 'true' }}
     runs-on: reason
@@ -29,7 +66,6 @@ jobs:
           pip install -U --pre rlinf-cli
           rlinf install agentic --engine sglang
           rlinf install agentic --venv .venv-vllm --engine vllm
-          rlinf install agentic --venv .venv-wte --engine vllm --vllm 0.34.0
 
       - name: Session server integration test
         # These files skip their cases that need fastapi or SGLang in the
@@ -47,18 +83,6 @@ jobs:
           pytest tests/unit_tests/test_session_server.py tests/unit_tests/test_agentic_tokenizer.py tests/unit_tests/test_peer_whitelist.py || status=$?
           ray stop
           exit $status
-
-      - name: Check WTE handoff in the vLLM rollout environment
-        timeout-minutes: 15
-        run: |
-          export PYTHONPATH="$(pwd):$(pwd)/tests/e2e_tests/reasoning/wte"
-          export WTE_TEST_CONFIG=tests/e2e_tests/reasoning/wte/tiny_llama.yaml
-          for transport in ipc nccl; do
-            status=0
-            WTE_TEST_TRANSPORT=$transport .venv-wte/bin/python -m pytest -s tests/e2e_tests/reasoning/wte/test_rollout.py || status=$?
-            .venv-wte/bin/ray stop
-            if [ "$status" -ne 0 ]; then exit "$status"; fi
-          done
 
       - name: Megatron SGLang Collocated mode
         timeout-minutes: 20
@@ -103,7 +127,7 @@ jobs:
       - name: Clean up
         if: always()
         run: |
-          rm -rf .venv .venv-vllm .venv-wte ../results
+          rm -rf .venv .venv-vllm ../results
           find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
                -prune -exec rm -rf {} + 2>/dev/null || true
 

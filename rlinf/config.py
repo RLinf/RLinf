@@ -3784,7 +3784,7 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
                 "and a remainder would leave groups behind in "
                 "rollout_channel to be picked up by the next step."
             )
-    if cfg.rollout.pause_mode == "in_place":
+    if cfg.rollout.pause_mode == "in_place" and rollout_backend == "sglang":
         logging.warning(
             "rollout.pause_mode=in_place keeps the prefix cache across "
             "weight syncs, so later requests reuse prefix KV computed "

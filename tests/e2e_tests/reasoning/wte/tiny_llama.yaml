@@ -7,7 +7,7 @@ runner:
   task_type: reasoning
   async_mode: true
   max_epochs: 1
-  seq_length: 64
+  seq_length: 512
   resume_dir: null
   logger:
     log_path: ../results/tiny_llama
@@ -21,6 +21,8 @@ algorithm:
   logprob_forward_micro_batch_size: 1
   recompute_logprobs: false
   adv_type: grpo_dynamic
+  entropy_op_type: torch
+  normalize_advantages: false
   loss_type: actor
   loss_agg_func: token-mean
   kl_beta: 0.0
@@ -34,6 +36,8 @@ algorithm:
     max_new_tokens: 1
     top_k: -1
     top_p: 1.0
+    stop: ["</search>", "</answer>", "<|im_end|>"]
+    no_stop_trim: true
 data:
   max_prompt_length: 32
   rollout_batch_size: 1
@@ -68,8 +72,8 @@ actor:
     model_type: ${rollout.model.model_type}
     model_path: ${rollout.model.model_path}
     precision: fp32
-    seq_length: 64
-    encoder_seq_length: 64
+    seq_length: 512
+    encoder_seq_length: 512
   optim:
     optimizer: adam
     lr: 1.0e-6

@@ -4544,11 +4544,19 @@ def test_agentic_entry_pure_python_lifecycle_without_fastapi():
 @pytest.mark.parametrize("return_logprobs", [True, False])
 def test_vllm_session_keeps_version_spans_across_retract(tmp_path, return_logprobs):
     """A turn queued during a weight update uses the new policy and exact token IDs."""
+    from pathlib import Path
+
     from aiohttp import web
     from aiohttp.test_utils import TestServer
+    from hydra import compose, initialize_config_dir
 
     from rlinf.utils.http_client import InferenceHTTPClient
 
+    # Compose the recipe so inherited SGLang stop variants cannot slip back in.
+    config_dir = Path(__file__).resolve().parents[2] / "examples/agent/searchr1/config"
+    with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        recipe = compose(config_name="train_qwen2.5_fsdp_async_vllm")
+    sampling = recipe.algorithm.sampling_params
     cfg = OmegaConf.create(
         {
             "runner": {"task_type": "reasoning", "seq_length": 64},
@@ -4558,6 +4566,8 @@ def test_vllm_session_keeps_version_spans_across_retract(tmp_path, return_logpro
                     "do_sample": False,
                     "temperature": 1.0,
                     "max_new_tokens": 8,
+                    "stop": sampling.stop,
+                    "no_stop_trim": sampling.no_stop_trim,
                 },
             },
             "rollout": {
@@ -4590,6 +4600,10 @@ def test_vllm_session_keeps_version_spans_across_retract(tmp_path, return_logpro
 
         async def complete(request):
             body = await request.json()
+            if body["prompt"] == [999]:
+                return web.json_response(
+                    {"error": "private backend detail"}, status=422
+                )
             sent.append(body)
             arrived.set()
             await release.wait()
@@ -4650,7 +4664,6 @@ def test_vllm_session_keeps_version_spans_across_retract(tmp_path, return_logpro
                     "min_new_tokens": 1,
                     "stop_token_ids": [11],
                     "logit_bias": {"12": -100.0},
-                    "no_stop_trim": True,
                 },
             }
             assert (await entry.generate(sid, body)).status_code == 500
@@ -4659,6 +4672,10 @@ def test_vllm_session_keeps_version_spans_across_retract(tmp_path, return_logpro
                 {"sampling_params": []},
                 {"sampling_params": {"unknown": 1}},
                 {"sampling_params": {"temperature": 3}},
+                {"sampling_params": {"max_new_tokens": 0}},
+                {"sampling_params": {"min_new_tokens": -1}},
+                {"sampling_params": {"min_new_tokens": 9}},
+                {"sampling_params": {"max_new_tokens": True}},
                 {"input_ids": [-1]},
                 {"image_data": []},
             ):
@@ -4666,6 +4683,9 @@ def test_vllm_session_keeps_version_spans_across_retract(tmp_path, return_logpro
                     await entry.generate(sid, {**body, **invalid})
                 ).status_code == 400
             assert not sent
+            rejected = await entry.generate(sid, {**body, "input_ids": [999]})
+            assert rejected.status_code == 422
+            assert "private backend detail" not in rejected.content["error"]
             first = asyncio.create_task(entry.generate(sid, body))
             await arrived.wait()
             version = 2
@@ -4689,6 +4709,7 @@ def test_vllm_session_keeps_version_spans_across_retract(tmp_path, return_logpro
             assert sent[0]["temperature"] == 0
             assert sent[0]["max_tokens"] == 2 and sent[0]["stop_token_ids"] == [11]
             assert sent[0]["min_tokens"] == 1
+            assert sent[0]["stop"] == ["</search>", "</answer>", "<|im_end|>"]
             assert sent[0]["include_stop_str_in_output"] is True
             assert sent[0]["logit_bias"] == {"12": -100.0}
             assert sent[0].get("logprobs") == (0 if return_logprobs else None)

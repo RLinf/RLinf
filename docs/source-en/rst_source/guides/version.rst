@@ -6,8 +6,8 @@ reinforcement-learning pipeline. Both **SGLang and vLLM** are supported;
 
 .. note::
 
-   RLinf is compatible with **SGLang 0.4.4 -> 0.5.22** and **vLLM 0.8.5 ->
-   0.23.x**. No manual patching is required - the framework detects the
+   RLinf supports **SGLang 0.4.4 -> 0.5.22**. The vLLM ``engine`` backend supports
+   ``0.8.5 <= vLLM < 0.9.0`` and ``0.22.0 <= vLLM < 0.24.0``. RLinf detects the
    installed version and loads the matching shim automatically.
 
 Supported engine builds
@@ -27,6 +27,7 @@ SGLang        0.5.12.post1    cu12,cu13  2.11.0   ``agentic`` default
 SGLang        0.5.4           cu12       2.8.0    ``agentic`` / ``embodied`` Qwen3-VL
 SGLang        0.5.2           cu12       2.8.0    ``agentic``
 SGLang        0.4.6.post5     cu12       2.6.0    ``agentic``
+vLLM          0.34.0          cu13       2.14.0   ``--engine vllm --vllm 0.34.0`` (server only)
 vLLM          0.23.0          cu12,cu13  2.11.0   ``agentic --engine vllm`` default
 vLLM          0.8.5           cu12       2.6.0    ``agentic --engine vllm``
 ============  ==============  =========  =======  =================================================

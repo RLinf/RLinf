@@ -36,8 +36,6 @@ from rlinf.utils.placement import (
 if typing.TYPE_CHECKING:
     from vllm.outputs import RequestOutput
 
-    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
-
 
 COLOR_END = "\033[0m"
 
@@ -319,18 +317,27 @@ EMBODIED_ROLLOUT_TASK_TYPES = EMBODIED_SESSION_TASK_TYPES
 
 
 def bind_rollout_weight_sync(
-    actor: "FSDPActor",
-) -> tuple[typing.Callable[..., None], typing.Callable[[], None] | None]:
-    """Select the actor sender once, retaining native RLinf sends by default."""
-    rollout = actor.cfg.rollout
+    rollout: DictConfig,
+    placement: ModelParallelComponentPlacement,
+    rank: int,
+    device: int,
+    bucket_size: int,
+    sync_precision: int | str | None,
+) -> tuple[
+    typing.Callable[[dict, list[str], int | None], None] | None,
+    typing.Callable[[], None] | None,
+]:
+    """Bind an external sender and its cleanup, or retain native RLinf sends."""
     if (
         rollout.get("rollout_backend") == "vllm"
         and rollout.vllm.get("backend_type") == "server"
     ):
         from rlinf.workers.rollout.vllm.wte.fsdp import bind_weight_sync
 
-        return bind_weight_sync(actor)
-    return actor._sync_rollout_weights, None
+        return bind_weight_sync(
+            rollout.group_name, placement, rank, device, bucket_size, sync_precision
+        )
+    return None, None
 
 
 def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:

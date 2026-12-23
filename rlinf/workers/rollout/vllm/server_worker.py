@@ -18,8 +18,8 @@ from __future__ import annotations
 
 from omegaconf import DictConfig, OmegaConf
 
-from rlinf.scheduler import Worker, WorkerGroup
-from rlinf.scheduler.manager import ConnectionManager
+from rlinf.scheduler import Cluster, Worker, WorkerGroup
+from rlinf.scheduler.manager import ConnectionManager, WorkerAddress, WorkerManager
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.utils.precision import torch_dtype_from_precision
 from rlinf.workers.rollout.vllm.process import VLLMServerProcess
@@ -83,10 +83,20 @@ class VLLMServerWorker(Worker):
         if self._process is not None:
             raise RuntimeError("vLLM is already running")
         host = "127.0.0.1"
-        if self._transport == "nccl" and self._cfg.cluster.num_nodes > 1:
+        args = self._build_server_args()
+        if self._transport == "nccl" and Cluster().num_nodes > 1:
+            # Worker groups register at launch, before model initialization.
+            sender = WorkerAddress(self._cfg.actor.group_name, 0)
+            info = WorkerManager.get_proxy().get_worker_info(sender)
+            if info is None:
+                raise RuntimeError(f"No WTE sender registered for {sender.get_name()}")
             host = self.worker_info.node_ip
+            args["rlinf_wte_sender_ip"] = info.node_ip
+            args["middleware"] = [
+                "rlinf.workers.rollout.vllm.process._WtePeerWhitelist"
+            ]
         self._process = VLLMServerProcess(
-            self._build_server_args(),
+            args,
             self.acquire_free_port(),
             host=host,
             engine_keep_alive_s=self._cfg.session_server.engine_keep_alive_s,
