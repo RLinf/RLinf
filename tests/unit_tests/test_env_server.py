@@ -11403,6 +11403,9 @@ class _UnserializableReturnEnv(Env):
     def bad_return(self) -> Any:
         return (i for i in range(3))
 
+    def echo(self, value: Any) -> Any:
+        return value
+
 
 def test_physical_attr_setsid_timeout_workdir_local_close_container_worker_and_cfg(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -11468,7 +11471,9 @@ def test_physical_attr_setsid_timeout_workdir_local_close_container_worker_and_c
     ns_cfg = SimpleNamespace(wm_env_type="robotwin")
     wm_actions = WorldModelEnv.prepare_actions(
         np.ones((1, 2, 7), dtype=np.float32),
-        ActionContext(env_cfg=ns_cfg),
+        ActionContext(
+            model_type="openpi", num_action_chunks=2, action_dim=7, env_cfg=ns_cfg
+        ),
     )
     assert wm_actions.shape == (1, 2, 7)
 
@@ -11555,23 +11560,11 @@ def test_physical_attr_setsid_timeout_workdir_local_close_container_worker_and_c
 
     asyncio.run(_run_async())
 
-    # F8: Single non-contiguous GPU tensor IPC transfer preserves values cleanly on CUDA hosts.
+    # F8: Single non-contiguous GPU tensor IPC transfer across processes preserves values cleanly.
     if torch.cuda.is_available():
-        ca, cb = LocalConnection.pair()
-        try:
-            src = torch.arange(24, device="cuda", dtype=torch.float32).reshape(4, 6).T
-            assert not src.is_contiguous()
-            received: list[Any] = []
-
-            def _recv_gpu() -> None:
-                received.append(cb.recv())
-
-            tr = threading.Thread(target=_recv_gpu, daemon=True)
-            tr.start()
-            ca.send(src)
-            tr.join(timeout=5.0)
-            assert len(received) == 1
-            assert torch.equal(received[0], src.contiguous())
-        finally:
-            ca.close()
-            cb.close()
+        src = torch.arange(24, device="cuda", dtype=torch.float32).reshape(4, 6).T
+        assert not src.is_contiguous()
+        with ProcessEnv(_UnserializableReturnEnv) as gpu_penv:
+            echoed = gpu_penv.echo(src)
+            assert echoed.device.type == "cuda"
+            assert torch.equal(echoed, src.contiguous())
