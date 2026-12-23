@@ -60,10 +60,10 @@ algorithm:
       clip_grad: .inf
   replay_buffer:
     enable_cache: true
-    cache_size: 256
-    sample_window_size: 1000000000
+    cache_size: 15000
+    sample_window_size: 15000
     min_buffer_size: 1
-    auto_save: true
+    auto_save: false
     prefetch_size: 1
   target_update_freq: 1
   target_update_type: all
