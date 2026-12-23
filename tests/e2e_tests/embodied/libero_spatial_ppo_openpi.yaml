@@ -74,6 +74,8 @@ algorithm:
   filter_rewards: False
   rewards_lower_bound: 0.1
   rewards_upper_bound: 0.9
+  recompute_logprobs: True
+  max_recompute_logprob_gap: 1.0e-5
 env:
   group_name: "EnvGroup"
 
@@ -125,6 +127,7 @@ actor:
     openpi:
       task: rl
       detach_critic_input: True
+      batch_invariant_ops: True
 
   optim:
     lr: 5.0e-6

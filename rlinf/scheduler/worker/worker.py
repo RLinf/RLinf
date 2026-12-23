@@ -1372,7 +1372,7 @@ class Worker(metaclass=WorkerMeta):
         previous_client = self._http_clients.pop(key, None)
         if previous_client is not None:
             try:
-                previous_client._close_sync()
+                previous_client.close_sync()
             except Exception:
                 self.log_warning(
                     f"Failed to close replaced HTTPClient {key!r}:\n{traceback.format_exc()}"
@@ -2651,7 +2651,7 @@ class Worker(metaclass=WorkerMeta):
         for client_name, client in list(self._http_clients.items()):
             self._http_clients.pop(client_name, None)
             try:
-                client._close_sync()
+                client.close_sync()
             except Exception:
                 self.log_warning(
                     f"Failed to close HTTPClient {client_name!r} during shutdown:\n{traceback.format_exc()}"

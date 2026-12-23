@@ -659,7 +659,6 @@ class MultiStepRolloutWorker(Worker):
             SupportedModel.DREAMZERO,
             SupportedModel.OPENWAM,
             SupportedModel.CNN_POLICY,
-            SupportedModel.CFG_MODEL,
             SupportedModel.MOLMOACT2,
             SupportedModel.COSMOS3,
             SupportedModel.PSI0,
