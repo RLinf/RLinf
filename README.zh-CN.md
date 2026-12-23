@@ -47,6 +47,7 @@ rlinf train maniskill_ppo_mlp
 
 ## 最新动态
 
+- [2026/12] 🔥 RLinf 支持在 [RMBench](https://rmbench.github.io/) 上使用 π₀.₅ 与 Short Memory 做 SFT 和闭环评测。文档：[RMBench 训练](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/rmbench.html)、[RMBench 评测](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/evaluations/guides/rmbench.html)。
 - [2026/12] 🔥 RLinf 支持在 RoboTwin 上用 GRPO 训练 LingbotVLA 2.0。文档：[LingbotVLA 2.0](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/lingbotvlav2.html)。
 - [2026/12] 🔥 RLinf 支持在 SO-101 上做在线 HG-DAgger：从 OpenPI π₀.₅ SFT 权重起跑，策略在真机上运行时可随时用 leader 臂（Space）接管演示纠正，支持仅用操作员动作的训练窗口，并同时归档策略动作与人工动作。文档：[SO-101 HG-DAgger](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/so101.html)。
 - [2026/12] 🔥 RLinf 支持天数智芯（Iluvatar CoreX）GPU。支持的模型与环境组合见[硬件支持矩阵](#硬件支持)，PR：[天数智芯 GPU 支持（#1966）](https://github.com/RLinf/RLinf/pull/1966)。
@@ -353,6 +354,7 @@ RLinf 支持监督微调（SFT）、仿真强化学习和真机强化学习。�
           <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/libero.html#zh-liberopro-plus-benchmark">LIBERO-Pro &amp; LIBERO-Plus</a> ✅</li>
           <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/libero.html#zh-libero-mem-benchmark">LIBERO-Mem</a> ✅</li>
           <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/robotwin.html">RoboTwin</a> ✅</li>
+          <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/rmbench.html">RMBench</a> ✅</li>
           <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/roboverse.html">RoboVerse</a> ✅</li>
           <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/behavior.html">BEHAVIOR</a> ✅</li>
           <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/metaworld.html">MetaWorld</a> ✅</li>
