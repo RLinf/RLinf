@@ -47,17 +47,16 @@ jobs:
           ray stop
           exit $status
 
-      - name: Check WTE handoff to a separate vLLM process
+      - name: Check WTE handoff in the vLLM rollout environment
         timeout-minutes: 15
         run: |
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
-          # Keep the WTE receiver independent of RLinf's in-process vLLM pins.
+          # Run RLinf and its spawned server with the same Python interpreter.
           uv venv --python 3.12 .venv-wte
-          uv pip install --no-config --python .venv-wte/bin/python --torch-backend=cu130 vllm==0.34.0
+          uv pip install --no-config --python .venv-wte/bin/python --torch-backend=cu130 -e '.[agentic]' vllm==0.34.0
           export PYTHONPATH="$(pwd):$(pwd)/tests/e2e_tests/reasoning/wte"
-          export WTE_SERVER_BIN="$(pwd)/.venv-wte/bin/vllm"
           export WTE_TEST_CONFIG=tests/e2e_tests/reasoning/wte/tiny_llama.yaml
-          .venv/bin/python -m pytest -s tests/e2e_tests/reasoning/wte/test_rollout.py
+          .venv-wte/bin/python -m pytest -s tests/e2e_tests/reasoning/wte/test_rollout.py
 
       - name: Megatron SGLang Collocated mode
         timeout-minutes: 20

@@ -456,9 +456,10 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
             openpi:
               torch_compile: False
 
-   **LoRA 与 FSDP 分片**
+   **梯度检查点与 FSDP 分片**
 
-   - 对 VLM 做 LoRA 微调时，设置 ``actor.model.is_lora: True`` 与 ``actor.model.lora_rank: 8``。RL 配方保持 ``gradient_checkpointing: False``\ （SFT 与在线 DAgger 支持 ``gradient_checkpointing: True`` 配合 ``gradient_checkpointing_use_reentrant: False``，见 :doc:`sft_openpi`）。
+   - RL 配方保持 ``gradient_checkpointing: False``；SFT、CFG 与在线 DAgger 支持开启梯度检查点并配合 ``gradient_checkpointing_use_reentrant: False``\ （见 :doc:`sft_openpi`）。
+   - RLinf 原生 PyTorch ``Pi0`` 主干暂不支持 PEFT LoRA；如需冻结 VLM，请设置 ``actor.model.openpi.train_expert_only: True``。
    - OpenPI 支持 FSDP1 的 ``no_shard``、``shard_grad_op`` 和 ``full_shard``。设置 ``actor.fsdp_config.sharding_strategy: full_shard`` 与 ``actor.fsdp_config.use_orig_params: true`` 可在 actor 各 rank 间分片训练状态，同时保留配方原有的混合精度配置。
 
    **最小测试配置与 OOM 排查**
@@ -478,6 +479,42 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
    **独立子任务评测脚本**
 
    需要输出与官方 ``openpi`` 一致的子任务成功率，或评测 MetaWorld（暂不支持 ``env.eval.auto_reset=True``）时，可使用 `toolkits/standalone_eval_scripts/openpi/README.md <https://github.com/RLinf/RLinf/blob/main/toolkits/standalone_eval_scripts/openpi/README.md>`__ 中的独立脚本。
+
+.. _openpi-batch-invariant:
+
+.. dropdown:: 用 Batch-Invariant 算子对齐 rollout 与 actor 的 log-prob（可选）
+
+   rollout 与 actor replay 的 batch size 或注意力路径不一致时，同一动作算出的 log-prob 可能存在偏差。开启 ``batch_invariant_ops`` 后，OpenPI 的图像 patch 投影、线性投影、FFN、RMSNorm 方差归约与注意力算子会在不同 batch size 下保持一致的前向计算路径，同时 SigLIP 注意力直接走显式 memory-efficient SDPA，自动绕开 ``nn.MultiheadAttention`` 推理专用 fast path。
+
+   前置条件：
+
+   - NVIDIA Ampere（SM80+）及以上 GPU。
+   - PyTorch 2.6 及以上版本与 Triton。
+
+   **开启 batch-invariant 算子**
+
+   在 OpenPI 训练 YAML 中开启 ``actor.model.openpi.batch_invariant_ops: True``\ （或通过 Hydra 命令行传入 ``actor.model.openpi.batch_invariant_ops=true``）：
+
+   .. code-block:: yaml
+
+      actor:
+        model:
+          openpi:
+            batch_invariant_ops: True
+
+   Hugging Face rollout 默认继承 actor 的设置，也可在 ``rollout.model.openpi`` 下单独覆盖（基础配置不含 ``rollout.model.openpi``，命令行覆盖时键名前需加 ``+``，如 ``+rollout.model.openpi.batch_invariant_ops=false``）。省略该项或设为 ``False`` 时使用标准 PyTorch 算子。
+
+   **覆盖范围与边界**
+
+   - **使用 batch-invariant 算子的层**：SigLIP 图像 patch 投影、编码器投影与 MLP，PaliGemma 与 action expert 的注意力投影、FFN、RMSNorm 方差归约与 adaRMS 调制层，以及动作/状态/时间 MLP、value head 与 ``flow_noise`` 噪声头均运行在固定累加顺序的 Triton 算子上（FP32 线性层采用 TF32x3 计算、FP32 累加）；SigLIP 与 Gemma 注意力使用 PyTorch 的 memory-efficient SDPA 后端，Gemma RoPE 保持 eager 执行，GELU-GLU 与 gated residual 使用独立的动态形状编译路径。
+   - **保留标准 PyTorch 算子与互斥项**：短记忆时序注意力（``short_memory: True``）、PEFT LoRA adapter（``is_lora: True``）、RLT token transformer（``use_rlt: True``）与 DSRL SAC head（``task: dsrl``）仍使用标准 PyTorch 算子。``batch_invariant_ops: True`` 不可与 ``pytorch_numerics: True`` 同时启用。
+
+   **验证数值一致与性能开销**
+
+   - 验证前确保 rollout 与 actor 的权重、注意力实现和前向精度一致（使用 FP32 master weights 搭配 BF16 FSDP 时，参见 :ref:`对齐 rollout 与 actor 的 FSDP 混合精度 <openpi-rollout-precision>`）。
+   - 在 YAML 中加入 ``algorithm.recompute_logprobs: True``\ （因 ``algorithm/ppo.yaml`` 未声明该键，命令行需写作 ``+algorithm.recompute_logprobs=True``），观察首次优化器更新前的 ``train/actor/rollout_train_joint_logprob_gap_max``。
+   - 需要自动卡控数值漂移时，可在 YAML 中设置 ``algorithm.max_recompute_logprob_gap``\ （命令行写作 ``+algorithm.max_recompute_logprob_gap=...``）。
+   - 在常用 batch size 下检查每步耗时与峰值显存：固定 tile 的主要开销集中在小 batch rollout 延迟，actor 训练耗时与峰值显存与基线接近。
 
 .. _openpi-rollout-precision:
 

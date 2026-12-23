@@ -21,7 +21,6 @@ import os
 import ssl
 import time
 import uuid
-from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Optional
 from urllib.parse import urlsplit
 
@@ -85,13 +84,6 @@ class WteHttpClient:
         self._tls_context: Optional[ssl.SSLContext] = None
         self._wte_initialized = False
         self._nccl_sender: Any = None
-
-    @classmethod
-    def for_initialized_ipc(cls, base_url: str, device_index: int) -> WteHttpClient:
-        """Attach an actor to IPC already initialized by its server worker."""
-        client = cls(base_url, device_index=device_index)
-        client._wte_initialized = True
-        return client
 
     def close(self) -> None:
         """Release the trainer communicator and pooled HTTP connections."""
@@ -217,15 +209,6 @@ class WteHttpClient:
             if exc.response is None or exc.response.status_code != 404:
                 raise
             return self._get("/get_weight_version", timeout=10.0)
-
-    def sleep(self, level: int = 1) -> dict[str, Any]:
-        """Release receiver resources according to the requested sleep level."""
-        return self._post(f"/sleep?level={level}")
-
-    def wake_up(self, tags: Optional[list[str]] = None) -> dict[str, Any]:
-        """Restore all receiver resources or just the specified tags."""
-        q = "?" + "&".join(f"tags={t}" for t in tags) if tags else ""
-        return self._post(f"/wake_up{q}")
 
     def pause(self, mode: str = "wait", clear_cache: bool = True) -> dict[str, Any]:
         """Pause inference and clear cached prefixes by default."""
@@ -532,27 +515,7 @@ class WteHttpClient:
             validate_nccl_dtypes(tensors)
         # Snapshot the chunk order before opening the receiver session.
         items = list(tensors.items())
-        return self.sync_buckets(
-            (dict(items[i : i + chunk_size]) for i in range(0, len(items), chunk_size)),
-            weight_version,
-        )
-
-    def sync_buckets(
-        self,
-        buckets: Iterable[dict[str, torch.Tensor]],
-        weight_version: Optional[str] = None,
-    ) -> dict[str, Any]:
-        """Publish a nonempty, prevalidated stream while inference is paused.
-
-        The caller owns distributed gather order and metadata validation.
-        A failed stream can leave partial weights. Keep the receiver paused
-        until a consistent checkpoint has been restored.
-        """
         validate_cuda_device(self.device_index)
-        stream = iter(buckets)
-        first = next(stream, None)
-        if not first:
-            raise ValueError("Expected a nonempty first weight bucket")
         update_id = uuid.uuid4().hex
         start = self.start_weight_update(
             weight_version=weight_version, update_id=update_id
@@ -560,13 +523,8 @@ class WteHttpClient:
         if start.get("outcome") == "COMMITTED":
             return start
         try:
-            self.update_weights(first)
-            del first
-            for bucket in stream:
-                if not bucket:
-                    raise ValueError("Unexpected empty weight bucket")
-                self.update_weights(bucket)
-                del bucket
+            for i in range(0, len(items), chunk_size):
+                self.update_weights(dict(items[i : i + chunk_size]))
             return self.finish_weight_update(
                 weight_version=weight_version, update_id=update_id
             )

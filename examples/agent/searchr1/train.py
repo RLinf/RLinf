@@ -66,7 +66,7 @@ def main(cfg) -> None:
     component_placement = ModelParallelComponentPlacement(cfg, cluster)
 
     # Generator group
-    rollout_worker_cls = get_rollout_backend_worker(cfg)
+    rollout_worker_cls = get_rollout_backend_worker(cfg, supports_session_server=True)
     rollout_placement_strategy = component_placement.get_strategy("rollout")
     rollout_group = rollout_worker_cls.create_group(cfg, component_placement).launch(
         cluster,
@@ -91,7 +91,7 @@ def main(cfg) -> None:
         placement_strategy=agentloop_placement_strategy,
     )
 
-    # The session group uses either direct server URLs or an SGLang router.
+    # Launch the unified multi-rank SessionServerGroup and router when enabled.
     session_server, session_router = launch_session_server(
         cfg, cluster, rollout_placement_strategy
     )

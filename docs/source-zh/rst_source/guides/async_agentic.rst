@@ -6,9 +6,9 @@
 如何开启
 --------
 
-本页使用 SGLang server 后端。将 actor 和 rollout 部署在不同的 GPU 上，让训练和生成并行。单机文本训练也可以让 FSDP actor 与 vLLM 共用 GPU，详见 :ref:`同卡部署的 vLLM 服务 <session-server-vllm>`。
+设置 ``runner.async_mode: true``，并将 ``rollout.rollout_backend`` 设为 ``sglang`` 或 ``vllm``。两种后端共用多轮 agent loop 和 rollout buffer。使用 vLLM 训练文本 Agent 时，可直接参考 ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml``。该配置启用 :doc:`session server <session_server>`，在单机上让每个 FSDP rank 与一个 vLLM 实例共用一张 GPU。
 
-在 Search-R1 的同步配置中修改以下几项，即可开启 SGLang 异步训练。
+使用 SGLang 时，在 agentic 配置上打开异步，只需要一个 runner 开关，外加两条部署要求：actor 和 rollout 必须放在不同的 GPU 上，因为两者同时运行；rollout 必须使用 SGLang server 后端，因为权重同步要通过 server 的 HTTP 接口暂停和恢复生成。以同步的 Search-R1 配置为基础，需要改的是下面几行：
 
 .. code-block:: yaml
 
@@ -124,9 +124,11 @@ Staleness
 
 - ``retract`` 是默认模式：把正在生成的请求退回引擎队列，再同步权重。已经生成的 token 保留；KV cache 随旧权重一起清空，恢复后重新计算，所以每个被退回的请求要多做一次 re-prefill。
 - ``in_place`` 暂停引擎的事件循环：正在运行的请求保留原有 KV cache，同步完成后用新权重继续解码。
-- ``drain`` 等所有正在生成的请求结束，再同步权重，之后才接收新请求。SGLang 仅在关闭 session server 后支持此模式。
+- ``drain`` 等所有正在生成的请求结束，再同步权重，之后才接收新请求。
 
 默认使用 ``retract``，原因与多轮 rollout 有关。``in_place`` 模式下，引擎在有请求运行时无法清空 cache，同步前开始、同步后继续的请求会拿旧版本的前缀 KV cache 配新权重继续生成，而调度器完全看不到这部分数据有多旧。``retract`` 让每个请求多做一次 re-prefill，换来的是每个请求都有明确的版本边界。
+
+启用 session server 时，两种后端都支持 ``retract`` 和 ``in_place``。vLLM 在 ``retract`` 模式下保留请求并清空 KV 缓存。一次生成可能跨越多个版本，因此会话分别记录请求开始时的版本和最后一个输出 token 的版本。
 
 异步解决不了什么
 ----------------
@@ -136,4 +138,4 @@ Staleness
 限制
 ----
 
-本页的 SGLang 配置需要 Megatron 或 FSDP actor 和多轮 agent loop，actor 与 rollout 必须使用不同的 GPU。训练时不做 off-policy 修正，rollout 返回的 logprob 直接作为 PPO 的 old logprob，因此要靠前面介绍的 staleness 上界，让训练数据与当前 policy 保持接近。
+异步 Agent RL 使用多轮 agent loop。SGLang 支持 Megatron 或 FSDP actor，vLLM 支持开启 session server 的 FSDP 文本训练。训练时不做 off-policy 修正，rollout 返回的 logprob 直接作为 PPO 的 old logprob，因此要靠前面介绍的 staleness 上界，让训练数据与当前 policy 保持接近。

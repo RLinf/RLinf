@@ -20,7 +20,6 @@ import os
 from contextlib import ExitStack
 from pathlib import Path
 
-import pytest
 import requests
 from omegaconf import OmegaConf
 from tiny_llama import TOKENS, checkpoint, make_model
@@ -53,8 +52,6 @@ async def _generate(proxy, version, group_size):
 
 def test_rollout(tmp_path: Path, monkeypatch):
     """Verify each FSDP update on the engine and through a live agent session."""
-    if not os.environ.get("WTE_SERVER_BIN"):
-        pytest.skip("Set WTE_SERVER_BIN to the isolated vLLM executable")
     model_path = tmp_path / "model"
     make_model(model_path)
     cfg = OmegaConf.load(
@@ -64,13 +61,6 @@ def test_rollout(tmp_path: Path, monkeypatch):
     SupportedModel.register("tiny_llama")
     cfg.runner.logger.log_path = str(tmp_path)
     cfg.rollout.model.model_path = str(model_path)
-    cfg.rollout.vllm.update(
-        {
-            "server_bin": str(Path(os.environ["WTE_SERVER_BIN"]).absolute()),
-            "log_path": str(tmp_path / "vllm.log"),
-            "env": {"PYTHONPATH": str(Path(__file__).resolve().parent)},
-        }
-    )
     cfg = validate_cfg(cfg)
     cluster = Cluster(cluster_cfg=cfg.cluster)
     placement = ModelParallelComponentPlacement(cfg, cluster)
@@ -85,7 +75,10 @@ def test_rollout(tmp_path: Path, monkeypatch):
 
         strategy = placement.get_strategy("rollout")
         rollout = launch(
-            get_rollout_backend_worker(cfg), cfg.rollout.group_name, strategy, placement
+            get_rollout_backend_worker(cfg, supports_session_server=True),
+            cfg.rollout.group_name,
+            strategy,
+            placement,
         )
         actor = launch(
             MAFSDPActor,
@@ -133,6 +126,10 @@ def test_rollout(tmp_path: Path, monkeypatch):
                     checkpoint(version), cpu_offload=False, full_state_dict=True
                 ).wait()
             runner._sync_weights_for_instances(version=version)
+            runner.rollout_buffer.set_loaded_versions(
+                runner._rollout_loaded_versions
+            ).wait()
+            runner._push_loaded_versions_to_session_servers()
             runner.timer.consume_durations()
             assert rollout.get_weight_version().wait() == [version] * len(urls)
             assert session.min_loaded_version().wait() == [version]

@@ -99,10 +99,12 @@ actor:
 rollout:
   group_name: RolloutGroup
   rollout_backend: vllm
-  pause_mode: drain
+  pause_mode: retract
   tensor_parallel_size: 1
   pipeline_parallel_size: 1
   max_running_requests: 4
+  enforce_eager: true
+  gpu_memory_utilization: 0.15
   return_logprobs: true
   detokenize: true
   model:
@@ -112,19 +114,6 @@ rollout:
     trust_remote_code: false
   vllm:
     backend_type: server
-    args:
-      - --dtype
-      - bfloat16
-      - --enforce-eager
-      - --attention-backend
-      - FLASH_ATTN
-      - --max-model-len
-      - "64"
-      - --max-num-seqs
-      - "4"
-      - --gpu-memory-utilization
-      - "0.15"
-      - --kv-cache-memory-bytes
-      - "268435456"
-      - --worker-extension-cls
-      - tiny_llama.WeightProbe
+    attention_backend: FLASH_ATTN
+    kv_cache_memory_bytes: 268435456
+    worker_extension_cls: tiny_llama.WeightProbe

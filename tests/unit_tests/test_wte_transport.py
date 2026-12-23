@@ -33,10 +33,6 @@ import requests
 import torch
 from torch.multiprocessing.reductions import rebuild_cuda_tensor
 
-from rlinf.workers.rollout.vllm.process import (
-    ManagedServerConfig,
-    VLLMServerProcess,
-)
 from rlinf.workers.rollout.vllm.wte.client import (
     WteHttpClient,
     _encode_safetensors_b64,
@@ -89,7 +85,9 @@ def test_wte_http_client_full_lifecycle_and_abort_on_error(receiver) -> None:
     def fake_post(url: str, json: dict | None = None, timeout: float | None = None):
         path = url.replace("http://127.0.0.1:8200", "")
         calls.append((path, json or {}))
-        if path == "/start_weight_update" and receiver != "vllm":
+        if path == "/start_weight_update":
+            if receiver == "vllm":
+                return _mock_json_response({"ok": True, "path": path})
             if receiver == "omni":
                 status["active_update_id"] = json["update_id"]
             return _mock_json_response({"update_id": json["update_id"]})
@@ -414,46 +412,6 @@ def test_nccl_update_options():
         broadcast.assert_called_once_with(tensors)
 
 
-def test_launcher_closes_log_on_spawn_failure(tmp_path):
-    launcher = VLLMServerProcess(
-        ManagedServerConfig(
-            command=[str(tmp_path / "missing")],
-            port=0,
-            log_path=str(tmp_path / "server.log"),
-        )
-    )
-    with (
-        open(tmp_path / "server.log", "ab") as log,
-        patch("builtins.open", return_value=log),
-    ):
-        with pytest.raises(FileNotFoundError):
-            launcher.start()
-        assert log.closed
-        assert launcher._log_file is None
-
-
-def test_managed_launcher_env_isolation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "5")
-    monkeypatch.setenv("MASTER_PORT", "12345")
-    monkeypatch.setenv("RANK", "3")
-    monkeypatch.setenv("WORLD_SIZE", "8")
-
-    cfg = ManagedServerConfig(
-        command=["echo", "ok"],
-        port=8205,
-        env={"VLLM_SERVER_DEV_MODE": "0"},
-    )
-    launcher = VLLMServerProcess(cfg)
-    env = launcher._build_env()
-    assert "MASTER_PORT" not in env
-    assert env["CUDA_VISIBLE_DEVICES"] == "5"
-    assert env["VLLM_SERVER_DEV_MODE"] == "0"
-    assert "RANK" not in env
-    assert "WORLD_SIZE" not in env
-
-
 @pytest.mark.usefixtures("cuda_trainer")
 def test_nccl_wte_sender_path_resolution_and_mocked_init(
     monkeypatch: pytest.MonkeyPatch, tmp_path
@@ -606,39 +564,6 @@ def test_lost_start_ack(backend, supports_abort, response_status):
             assert len(calls) == 2
 
 
-def test_launcher_stops_workers_after_leader_exit(tmp_path):
-    import socket
-    import sys
-
-    address = str(tmp_path / "worker.sock")
-    worker = (
-        "import signal,socket,sys; s=socket.socket(socket.AF_UNIX); "
-        "s.bind(sys.argv[1]); s.listen(); signal.pause()"
-    )
-    command = [sys.executable, "-c", worker, address]
-    leader = [sys.executable, "-c", f"import subprocess; subprocess.Popen({command!r})"]
-    launcher = VLLMServerProcess(ManagedServerConfig(command=leader))
-    launcher.start(wait_ready=False)
-    try:
-        launcher._proc.wait(timeout=5)
-        import time
-        from pathlib import Path
-
-        deadline = time.monotonic() + 5
-        while not Path(address).exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        with socket.socket(socket.AF_UNIX) as check:
-            check.connect(address)
-        launcher.stop()
-        with (
-            socket.socket(socket.AF_UNIX) as check,
-            pytest.raises(ConnectionRefusedError),
-        ):
-            check.connect(address)
-    finally:
-        launcher.stop()
-
-
 def test_collective_http_deadline_cancels_slow_body():
     import threading
     import time
@@ -773,106 +698,6 @@ def test_pause_clears_prefix_cache_by_default():
         "http://receiver/pause?mode=wait&clear_cache=true",
         "http://receiver/pause?mode=wait&clear_cache=false",
     ]
-
-
-def test_launcher_rejects_foreign_listener_before_spawn():
-    import socket
-    import sys
-
-    with socket.socket() as other:
-        other.bind(("127.0.0.1", 0))
-        other.listen()
-        launcher = VLLMServerProcess(
-            ManagedServerConfig(
-                command=[sys.executable, "-c", "pass"], port=other.getsockname()[1]
-            )
-        )
-        with pytest.raises(OSError), patch("subprocess.Popen") as spawn:
-            launcher.start()
-        spawn.assert_not_called()
-
-
-def test_launcher_checks_listener_identity_after_spawn():
-    import socket
-    import sys
-    import threading
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            self.send_response(200)
-            self.end_headers()
-
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    launcher = VLLMServerProcess(
-        ManagedServerConfig(
-            command=[sys.executable, "-c", "import time; time.sleep(30)"],
-            port=port,
-            startup_timeout_s=0.1,
-        )
-    )
-    launcher.start(wait_ready=False)
-    try:
-        with ThreadingHTTPServer(("127.0.0.1", port), Handler) as other:
-            thread = threading.Thread(target=other.serve_forever)
-            thread.start()
-            try:
-                assert launcher.client.is_healthy()
-                assert not launcher.is_alive()
-                with pytest.raises(TimeoutError):
-                    launcher.wait_ready()
-            finally:
-                other.shutdown()
-                thread.join()
-    finally:
-        launcher.stop()
-
-
-@pytest.mark.parametrize("ipv6_peer", [False, True])
-def test_launcher_accepts_child_owned_listener(ipv6_peer):
-    import socket
-    import sys
-
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    worker = """
-from http.server import BaseHTTPRequestHandler, HTTPServer
-import sys
-class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
-"""
-    child = [sys.executable, "-c", worker, str(port)]
-    launcher = VLLMServerProcess(
-        ManagedServerConfig(
-            command=[
-                sys.executable,
-                "-c",
-                f"import subprocess; subprocess.run({child!r}, check=True)",
-            ],
-            port=port,
-            startup_timeout_s=8,
-        )
-    )
-    from contextlib import ExitStack
-
-    with ExitStack() as stack:
-        if ipv6_peer:
-            try:
-                foreign = stack.enter_context(socket.socket(socket.AF_INET6))
-                foreign.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-                foreign.bind(("::", port))
-                foreign.listen()
-            except OSError as exc:
-                pytest.skip(f"IPv6-only listener unavailable: {exc}")
-        stack.callback(launcher.stop)
-        launcher.start()
-        assert launcher.is_alive()
 
 
 @pytest.mark.parametrize("backend", ["ipc", "nccl"])
@@ -1086,15 +911,19 @@ def test_packed_bucket_keeps_wire_order_and_checks_layout(monkeypatch):
 
     a = torch.arange(2, dtype=torch.bfloat16)
     b = torch.tensor(1.5)
-    buf = nccl_sender._pack_bucket([a, b])
+    (buf,) = nccl_sender._pack_bucket([a, b])
     assert buf.dtype == torch.uint8
     assert torch.equal(buf[:4].view(a.dtype), a)
     assert torch.equal(buf[4:].view(b.dtype).reshape(()), b)
     with pytest.raises(ValueError, match="Unaligned"):
         nccl_sender._pack_bucket([a[:1], b])
     monkeypatch.setattr(nccl_sender, "_PACKED_BUFFER_BYTES", 4)
-    with pytest.raises(ValueError, match="exceeds"):
-        nccl_sender._pack_bucket([a, b])
+    # At 4 bytes the pack remains open, then b takes it past the threshold.
+    large = torch.arange(8, dtype=torch.float32)
+    first, second, third = nccl_sender._pack_bucket([a, b, large, a])
+    assert torch.equal(first, buf)
+    assert torch.equal(second.view(large.dtype), large)
+    assert torch.equal(third.view(a.dtype), a)
 
 
 def test_legacy_named_session_uses_default_finish_id():
@@ -1112,59 +941,3 @@ def test_legacy_named_session_uses_default_finish_id():
         client.start_weight_update()
         client.abort_weight_update()
         post.assert_called_with("/abort_weight_update", {})
-
-
-def test_watchdog_stops_service_after_worker_death(tmp_path):
-    import signal
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    import psutil
-
-    from rlinf.workers.rollout.vllm import _watchdog
-
-    marker = tmp_path / "pid"
-    server = (
-        "import os, time, pathlib; "
-        f"pathlib.Path({str(marker)!r}).write_text(str(os.getpid())); "
-        "time.sleep(60)"
-    )
-    command = [
-        sys.executable,
-        "-S",
-        str(Path(_watchdog.__file__)),
-        "PARENT",
-        sys.executable,
-        "-S",
-        "-c",
-        server,
-    ]
-    # Use a short-lived parent independent of the test runner.
-    parent_code = (
-        f"import os, subprocess, time; args={command!r}; "
-        "args[3]=str(os.getpid()); "
-        "p=subprocess.Popen(args, start_new_session=True, stdout=subprocess.DEVNULL); "
-        "print(p.pid, flush=True); time.sleep(60)"
-    )
-    with subprocess.Popen(
-        [sys.executable, "-S", "-c", parent_code], stdout=subprocess.PIPE
-    ) as parent:
-        pgid = int(parent.stdout.readline())
-        try:
-            deadline = time.monotonic() + 8
-            while not marker.exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            service = psutil.Process(int(marker.read_text()))
-            parent.kill()
-            parent.wait(timeout=5)
-            while service.is_running() and service.status() != psutil.STATUS_ZOMBIE:
-                if time.monotonic() > deadline:
-                    pytest.fail("Service survived the death of its owner")
-                time.sleep(0.05)
-        finally:
-            parent.kill()
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass

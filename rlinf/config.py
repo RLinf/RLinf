@@ -129,7 +129,6 @@ SupportedModel.LINGBOTVLA = SupportedModel.register("lingbotvla", force=True)
 SupportedModel.LINGBOTVLAV2 = SupportedModel.register("lingbotvlav2", force=True)
 SupportedModel.ABOT_M0 = SupportedModel.register("abot_m0", force=True)
 SupportedModel.RESNET_REWARD = SupportedModel.register("resnet", force=True)
-SupportedModel.CFG_MODEL = SupportedModel.register("cfg_model", force=True)
 SupportedModel.RECAP_VALUE_MODEL = SupportedModel.register(
     "recap_value_model", force=True
 )
@@ -193,7 +192,6 @@ EMBODIED_MODEL = set(
         SupportedModel.RESNET_REWARD,
         SupportedModel.GR00T_N1D6,
         SupportedModel.GR00T_N1D7,
-        SupportedModel.CFG_MODEL,
         SupportedModel.RECAP_VALUE_MODEL,
         SupportedModel.STEAM_VALUE_MODEL,
         SupportedModel.EVO1,
@@ -348,14 +346,6 @@ def _validate_megatron_mtp_cfg(cfg: DictConfig) -> None:
     ), f"mtp_loss_scaling_factor must be a finite number, got {scale!r}."
 
 
-def is_vllm_server(cfg: DictConfig) -> bool:
-    """Return whether the rollout group serves vLLM over HTTP."""
-    return (
-        OmegaConf.select(cfg, "rollout.rollout_backend") == "vllm"
-        and OmegaConf.select(cfg, "rollout.vllm.backend_type") == "server"
-    )
-
-
 def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
     """Normalize rollout options using the actor's already validated model options."""
     SupportedModel(cfg.model.model_type)  # To validate model_type is supported
@@ -416,48 +406,6 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
                 "rollout.vllm.backend_type must be 'engine' or 'server', "
                 f"found {cfg.backend_type!r}."
             )
-        if cfg.backend_type == "server":
-            server_bin = cfg.get("server_bin")
-            if not isinstance(server_bin, str) or not server_bin.strip():
-                raise ValueError(
-                    "rollout.vllm.server_bin must name the vLLM executable, "
-                    f"found {server_bin!r}."
-                )
-            args = cfg.get("args", [])
-            if not isinstance(args, (ListConfig, list)) or not all(
-                isinstance(arg, str) for arg in args
-            ):
-                raise ValueError(
-                    f"rollout.vllm.args must be a list of strings, found {args!r}."
-                )
-            # RLinf owns placement, the loopback listener and the IPC endpoint.
-            managed = {
-                "--host",
-                "--port",
-                "--model",
-                "--served-model-name",
-                "--weight-transfer-config",
-                "--tensor-parallel-size",
-                "-tp",
-                "--pipeline-parallel-size",
-                "-pp",
-                "--data-parallel-size",
-                "-dp",
-                "--api-server-count",
-                "-asc",
-            }
-            for arg in args:
-                option = arg.partition("=")[0].replace("_", "-")
-                if option in managed:
-                    raise ValueError(
-                        f"rollout.vllm.args cannot override the managed option {arg!r}."
-                    )
-            env = cfg.get("env", {})
-            if not isinstance(env, Mapping) or not all(
-                isinstance(k, str) and k and isinstance(v, str) for k, v in env.items()
-            ):
-                raise ValueError("rollout.vllm.env must map variable names to strings.")
-            return cfg
         cfg.attention_backend = cfg.get("attention_backend", "FLASH_ATTN")
         cfg.enable_chunked_prefill = cfg.get("enable_chunked_prefill", True)
         cfg.enable_prefix_caching = cfg.get("enable_prefix_caching", True)
@@ -2127,6 +2075,13 @@ def validate_embodied_cfg(cfg):
         validate_openwam_eval_cfg(cfg)
 
     _validate_rollout_precision_cfg(cfg, model_type, only_eval)
+    if not only_eval and (
+        algorithm_cfg.get("kl_clip_target") is not None
+        or algorithm_cfg.get("kl_stop") is not None
+    ):
+        from rlinf.models import validate_model_kl_cfg
+
+        validate_model_kl_cfg(cfg, model_type, only_eval=only_eval)
     validate_env_policy_fields(cfg, model_cfg)
     validate_model_envs(cfg, model_cfg)
     for index, adapter in enumerate(model_cfg.get("merged_loras", None) or []):
@@ -2230,97 +2185,6 @@ def validate_embodied_cfg(cfg):
                 "false for LingBot-VLA V2, which keeps its SDE samples in fp32."
             )
 
-    if not only_eval:
-        raw_kl_stop = algorithm_cfg.get("kl_stop")
-        if raw_kl_stop is not None and not isinstance(raw_kl_stop, Mapping):
-            raise ValueError(
-                f"Expected mapping for algorithm.kl_stop, got {raw_kl_stop!r}."
-            )
-        kl_stop = raw_kl_stop or {}
-        unknown_keys = sorted(
-            set(kl_stop.keys()) - {"enabled", "target_kl", "cache_prefix"}
-        )
-        if unknown_keys:
-            raise ValueError(
-                "Unexpected keys in algorithm.kl_stop: "
-                f"{unknown_keys}; expected only "
-                "['cache_prefix', 'enabled', 'target_kl']."
-            )
-        kl_stop_enabled = kl_stop.get("enabled", False)
-        if not isinstance(kl_stop_enabled, bool):
-            raise ValueError(
-                f"Expected boolean algorithm.kl_stop.enabled, got {kl_stop_enabled!r}."
-            )
-        if kl_stop_enabled:
-            cache_prefix = kl_stop.get("cache_prefix", False)
-            if not isinstance(cache_prefix, bool):
-                raise ValueError(
-                    "Expected boolean algorithm.kl_stop.cache_prefix, "
-                    f"got {cache_prefix!r}."
-                )
-            target_kl = kl_stop.get("target_kl")
-            if type(target_kl) not in (int, float) or not 0 < target_kl < float("inf"):
-                raise ValueError(
-                    "Expected a finite positive algorithm.kl_stop.target_kl, "
-                    f"got {target_kl!r}."
-                )
-            raw_algorithm_envs = algorithm_cfg.get("envs")
-            if raw_algorithm_envs is not None and not isinstance(
-                raw_algorithm_envs, Mapping
-            ):
-                raise ValueError(
-                    f"Expected mapping for algorithm.envs, got {raw_algorithm_envs!r}."
-                )
-            env_algo_cfgs = [algorithm_cfg]
-            for env_name, env_overrides in (raw_algorithm_envs or {}).items():
-                if not isinstance(env_overrides, Mapping):
-                    raise ValueError(
-                        f"Expected mapping for algorithm.envs.{env_name}, "
-                        f"got {env_overrides!r}."
-                    )
-                env_algo_cfgs.append(env_overrides)
-            openpi_cfg = model_cfg.get("openpi")
-            has_openpi_cfg = isinstance(openpi_cfg, Mapping)
-            noise_level = openpi_cfg.get("noise_level", 0) if has_openpi_cfg else None
-            update_epoch = algorithm_cfg.get("update_epoch", 1)
-            task = openpi_cfg.get("task") if has_openpi_cfg else None
-            algo_modes_valid = all(
-                env_cfg.get("loss_type", algorithm_cfg.get("loss_type"))
-                in ("actor", "actor_critic")
-                and env_cfg.get("logprob_type", algorithm_cfg.get("logprob_type"))
-                == "chunk_level"
-                and env_cfg.get("reward_type", algorithm_cfg.get("reward_type"))
-                == "chunk_level"
-                for env_cfg in env_algo_cfgs
-            )
-            if not (
-                model_type == SupportedModel.OPENPI
-                and has_openpi_cfg
-                and isinstance(task, str)
-                and task.lower() == "rl"
-                and not openpi_cfg.get("is_nft", False)
-                and openpi_cfg.get("noise_method") == "flow_sde"
-                and type(noise_level) in (int, float)
-                and 0 < noise_level < float("inf")
-                and not openpi_cfg.get("joint_logprob", False)
-                and algo_modes_valid
-                and type(update_epoch) is int
-                and update_epoch >= 1
-                and not cfg.runner.get("use_training_pipeline", False)
-                and cfg.actor.training_backend == "fsdp"
-            ):
-                raise ValueError(
-                    "algorithm.kl_stop requires synchronous FSDP OpenPI "
-                    "PPO or GRPO (is_nft=False) with chunk-level rewards and "
-                    "logprobs, at least one update epoch, and single-step "
-                    "flow_sde with positive noise."
-                )
-            if cache_prefix and not openpi_cfg.get("train_expert_only", False):
-                raise ValueError(
-                    "algorithm.kl_stop.cache_prefix requires "
-                    "actor.model.openpi.train_expert_only=True."
-                )
-
     if not only_eval and algorithm_cfg.get("recompute_logprobs", False):
         # The actor-side recompute reshapes flat logprobs by ``action_dim`` for
         # the OpenVLA family and LingBot-VLA V2. OpenPI already returns the
@@ -2421,6 +2285,11 @@ def validate_embodied_cfg(cfg):
             f"got {model_cfg.model_type!r}."
         )
         openpi_cfg = model_cfg.get("openpi", {})
+        openpi_task = str(openpi_cfg.get("task", "sft") or "sft").lower()
+        assert openpi_task != "cfg", (
+            "rollout_backend='phyai' does not support OpenPI CFG guidance "
+            "(openpi.task='cfg'); use rollout_backend='huggingface'."
+        )
         assert model_cfg.get("pi05", True), (
             "Expected model.pi05=True for rollout_backend='phyai', "
             f"got {model_cfg.get('pi05')!r}."
@@ -3547,7 +3416,10 @@ def _validate_agentic_tokenizer_cfg(cfg: DictConfig) -> None:
     )
     if agentic_tokenizer is None or agentic_tokenizer == "default":
         return
-    if is_vllm_server(cfg):
+    if (
+        OmegaConf.select(cfg, "rollout.rollout_backend") == "vllm"
+        and OmegaConf.select(cfg, "rollout.vllm.backend_type") == "server"
+    ):
         raise ValueError(
             "vLLM text sessions require the default agentloop.agentic_tokenizer, "
             f"found {agentic_tokenizer!r}."
@@ -3693,16 +3565,27 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
 
 def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
     """Validate generic async agentic training settings and fill rollout_buffer defaults."""
-    vllm_server = is_vllm_server(cfg)
-    if vllm_server and not (
-        cfg.runner.get("task_type") == "reasoning"
-        and cfg.runner.get("async_mode", False)
-        and OmegaConf.select(cfg, "session_server.enable")
-    ):
-        raise ValueError(
-            "vLLM server training requires runner.task_type='reasoning', "
-            "runner.async_mode=true and session_server.enable=true."
-        )
+    # Deliberately no setdefault for backend_type: this runs after
+    # validate_sglang_cfg, and filling a default here would bypass its
+    # mutual-exclusion check between serving_mode and the server backend.
+    rollout_backend = OmegaConf.select(cfg, "rollout.rollout_backend")
+    backend_type = OmegaConf.select(
+        cfg, f"rollout.{rollout_backend}.backend_type", default="engine"
+    )
+    training_backend = OmegaConf.select(cfg, "actor.training_backend", default=None)
+    if rollout_backend == "vllm" and backend_type == "server":
+        if not cfg.runner.get("async_mode", False) or not OmegaConf.select(
+            cfg, "session_server.enable"
+        ):
+            raise ValueError(
+                "vLLM server training requires runner.async_mode=true "
+                "and session_server.enable=true."
+            )
+        if training_backend != "fsdp":
+            raise ValueError(
+                "vLLM server training requires actor.training_backend='fsdp'."
+            )
+
     if not cfg.runner.get("async_mode", False):
         return cfg
     if (
@@ -3711,7 +3594,6 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
     ):
         return cfg
 
-    training_backend = OmegaConf.select(cfg, "actor.training_backend", default=None)
     if training_backend is not None and training_backend not in ("megatron", "fsdp"):
         raise ValueError(
             "Async agent training supports only actor.training_backend "
@@ -3727,45 +3609,30 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
 
     cluster = Cluster()
     component_placement = ModelParallelComponentPlacement(cfg, cluster)
-    if vllm_server:
-        # Each FSDP rank sends CUDA IPC handles to the server on its own GPU.
-        if training_backend != "fsdp":
-            raise ValueError(
-                "vLLM server training requires actor.training_backend='fsdp', "
-                f"found {training_backend!r}."
-            )
-        if (
-            cluster.num_nodes != 1
-            or not component_placement.is_collocated
-            or component_placement.rollout_num_model_instances
-            != component_placement.actor_world_size
-        ):
-            raise ValueError(
-                "vLLM IPC requires one node, collocated actor and rollout GPUs "
-                "and one server per actor rank (rollout TP=PP=1), found "
-                f"{cluster.num_nodes} nodes, {component_placement.placement_mode.name}, "
-                f"{component_placement.rollout_num_model_instances} servers and "
-                f"{component_placement.actor_world_size} actor ranks."
-            )
-    else:
-        if not component_placement.is_disaggregated:
-            raise ValueError(
-                "Async agent training requires the actor and the rollout "
-                "to be deployed on separate GPUs (disaggregated placement); "
-                "the current placement mode is "
-                f"{component_placement.placement_mode.name}."
-            )
-        rollout_backend = cfg.rollout.get("rollout_backend")
-        backend_type = OmegaConf.select(
-            cfg, "rollout.sglang.backend_type", default="engine"
+    if rollout_backend == "vllm" and backend_type == "server":
+        if component_placement.is_collocated:
+            if (
+                cluster.num_nodes != 1
+                or component_placement.rollout_num_model_instances
+                != component_placement.actor_world_size
+            ):
+                raise ValueError(
+                    "vLLM IPC requires one node and one server per actor rank (TP=PP=1)."
+                )
+        elif not component_placement.is_disaggregated:
+            raise ValueError("vLLM requires collocated or disaggregated placement.")
+    elif not component_placement.is_disaggregated:
+        raise ValueError(
+            "Async agent training requires the actor and the rollout "
+            "to be deployed on separate GPUs (disaggregated placement); "
+            "the current placement mode is "
+            f"{component_placement.placement_mode.name}."
         )
-        if rollout_backend != "sglang" or backend_type != "server":
-            raise ValueError(
-                "Disaggregated async agent training requires "
-                "rollout.rollout_backend: sglang with "
-                "rollout.sglang.backend_type: server, found "
-                f"{rollout_backend!r} and {backend_type!r}."
-            )
+    if rollout_backend not in ("sglang", "vllm") or backend_type != "server":
+        raise ValueError(
+            "Async agent training requires an SGLang or vLLM server "
+            f"(backend_type: server), found {rollout_backend!r} in {backend_type!r} mode."
+        )
     if cfg.algorithm.get("staleness_threshold", None) is not None:
         raise ValueError(
             f"algorithm.staleness_threshold is the embodied async "
@@ -3798,7 +3665,7 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
     # buffer read the fields without further fallbacks.
     with open_dict(cfg):
         if cfg.rollout.get("pause_mode", None) is None:
-            cfg.rollout.pause_mode = "drain" if vllm_server else "retract"
+            cfg.rollout.pause_mode = "retract"
         rollout_batch_size = cfg.data.get("rollout_batch_size", None)
         max_running_requests = cfg.rollout.get("max_running_requests", None)
         if cfg.get("rollout_buffer", None) is None:
@@ -4146,12 +4013,15 @@ def _validate_agentic_session_server_cfg(cfg: DictConfig, *, only_eval: bool) ->
             f"'megatron' or 'fsdp' (the session payload is assembled by "
             f"MAMegatronActor or MAFSDPActor), found {cfg.actor.training_backend!r}."
         )
-    if is_vllm_server(cfg):
-        if cfg.rollout.get("pause_mode", "drain") != "drain":
-            raise ValueError(
-                "vLLM server training requires rollout.pause_mode='drain', "
-                f"found {cfg.rollout.pause_mode!r}."
-            )
+    if cfg.rollout.get("pause_mode", None) == "drain":
+        raise ValueError(
+            "session_server.enable does not support rollout.pause_mode "
+            "'drain': drain is implemented by the rollout_serverless "
+            "dispatch gate, which is not on the data plane of the session "
+            "path. Use 'retract' (default) or 'in_place'."
+        )
+
+    if cfg.rollout.get("rollout_backend") == "vllm":
         if OmegaConf.select(cfg, "rollout.router.enable", default=False):
             raise ValueError(
                 "vLLM sessions use direct server URLs and require "
@@ -4163,13 +4033,6 @@ def _validate_agentic_session_server_cfg(cfg: DictConfig, *, only_eval: bool) ->
                 f"found {cfg.session_server.topk_log_probs}."
             )
         return
-    if cfg.rollout.get("pause_mode", None) == "drain":
-        raise ValueError(
-            "session_server.enable does not support rollout.pause_mode "
-            "'drain': drain is implemented by the rollout_serverless "
-            "dispatch gate, which is not on the data plane of the session "
-            "path. Use 'retract' (default) or 'in_place'."
-        )
 
     # Router defaults: the values validated below are also the ones the
     # session path runs with when the user sets nothing.
@@ -4363,6 +4226,20 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             512 * 1024 * 1024,
             path="session_server",
         )
+        merge_turns = session_cfg.get("merge_continuous_turns", "auto")
+        if merge_turns != "auto" and type(merge_turns) is not bool:
+            raise ValueError(
+                "session_server.merge_continuous_turns must be 'auto' or a bool, "
+                f"found {merge_turns!r}."
+            )
+        session_cfg.merge_continuous_turns = merge_turns
+        suppress_visual = session_cfg.get("suppress_visual_special_tokens", False)
+        if type(suppress_visual) is not bool:
+            raise ValueError(
+                "session_server.suppress_visual_special_tokens must be a bool, "
+                f"found {suppress_visual!r}."
+            )
+        session_cfg.suppress_visual_special_tokens = suppress_visual
         session_cfg.generate_timeout_s = _coerce_cfg_float(
             session_cfg, "generate_timeout_s", 600.0, path="session_server"
         )
@@ -4427,6 +4304,16 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
                 session_cfg,
                 "max_media_store_bytes",
                 8 * 1024**3,
+                path="session_server",
+            )
+        default_image_cache_bytes = 2 * 1024**3
+        if "max_image_cache_bytes" not in session_cfg:
+            session_cfg.max_image_cache_bytes = default_image_cache_bytes
+        elif session_cfg.max_image_cache_bytes is not None:
+            session_cfg.max_image_cache_bytes = _coerce_cfg_int(
+                session_cfg,
+                "max_image_cache_bytes",
+                default_image_cache_bytes,
                 path="session_server",
             )
         # Checked before the conversion: dict() of anything else raises a
@@ -4523,6 +4410,23 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             f"or None, found {cfg.session_server.max_media_store_bytes!r}."
         )
     if (
+        cfg.session_server.max_image_cache_bytes is not None
+        and cfg.session_server.max_image_cache_bytes < 0
+    ):
+        raise ValueError(
+            "session_server.max_image_cache_bytes must be a non-negative int "
+            f"or None, found {cfg.session_server.max_image_cache_bytes!r}."
+        )
+    if (
+        cfg.session_server.verify_assembly
+        and cfg.session_server.suppress_visual_special_tokens
+    ):
+        raise ValueError(
+            "session_server.verify_assembly=True cannot be combined with "
+            "session_server.suppress_visual_special_tokens=True: visual token "
+            "suppression injects logit_bias into forwarded sampling_params."
+        )
+    if (
         cfg.session_server.max_concurrent_requests is not None
         and cfg.session_server.max_concurrent_requests < 1
     ):
@@ -4550,11 +4454,17 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             "and a value of 1 or less leaves them no keepalive window."
         )
 
-    session_task_type = resolve_session_task_type(cfg)
-    if session_task_type == "agentic" and is_vllm_server(cfg):
+    rollout_backend = OmegaConf.select(cfg, "rollout.rollout_backend", default=None)
+    if rollout_backend == "vllm":
+        if OmegaConf.select(cfg, "rollout.vllm.backend_type") != "server":
+            raise ValueError(
+                "session_server.enable requires rollout.vllm.backend_type 'server'."
+            )
+        if resolve_session_task_type(cfg) != "agentic":
+            raise ValueError("vLLM sessions require an agentic task.")
         _validate_agentic_session_server_cfg(cfg, only_eval=only_eval)
         return cfg
-    rollout_backend = OmegaConf.select(cfg, "rollout.rollout_backend", default=None)
+
     if rollout_backend is not None and rollout_backend != "sglang":
         raise ValueError(
             f"session_server.enable requires rollout.rollout_backend 'sglang', "
@@ -4579,6 +4489,7 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             "session_server.engine_keep_alive_s instead."
         )
 
+    session_task_type = resolve_session_task_type(cfg)
     if session_task_type == "agentic":
         _validate_agentic_session_server_cfg(cfg, only_eval=only_eval)
     elif session_task_type == "embodied":
@@ -4748,11 +4659,24 @@ def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
             "algorithm.score_centering=True requires "
             f"session_server.topk_log_probs > 0, found {topk_log_probs!r}."
         )
+    if bool(
+        OmegaConf.select(
+            cfg, "session_server.suppress_visual_special_tokens", default=False
+        )
+    ):
+        raise ValueError(
+            "algorithm.score_centering=True requires full-support sampling "
+            "and cannot be combined with "
+            "session_server.suppress_visual_special_tokens=True."
+        )
     return cfg
 
 
 def validate_reasoning_eval_cfg(cfg: DictConfig) -> DictConfig:
-    if is_vllm_server(cfg):
+    if (
+        OmegaConf.select(cfg, "rollout.rollout_backend") == "vllm"
+        and OmegaConf.select(cfg, "rollout.vllm.backend_type") == "server"
+    ):
         raise ValueError(
             "Reasoning evaluation requires rollout.vllm.backend_type='engine'."
         )
@@ -5083,6 +5007,23 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         distributed_log_dir=cfg.runner.per_worker_log_path,
     )
 
+    only_eval = cfg.runner.get("only_eval", False) or cfg.runner.task_type in {
+        "embodied_eval",
+        "reasoning_eval",
+    }
+    algorithm_cfg = cfg.get("algorithm", None) or {}
+    if not only_eval and cfg.runner.task_type != "embodied":
+        if algorithm_cfg.get("kl_clip_target") is not None:
+            raise ValueError(
+                "algorithm.kl_clip_target is only supported for runner.task_type='embodied', "
+                f"got {cfg.runner.task_type!r}."
+            )
+        raw_kl_stop = algorithm_cfg.get("kl_stop")
+        if isinstance(raw_kl_stop, Mapping) and raw_kl_stop.get("enabled", False):
+            raise ValueError(
+                "algorithm.kl_stop is only supported for runner.task_type='embodied', "
+                f"got {cfg.runner.task_type!r}."
+            )
     _validate_lm_head_chunk_size(cfg)
     if cfg.runner.task_type not in ("embodied", "embodied_eval", "offline"):
         if _parse_rollout_match_actor_precision(cfg):
@@ -5112,7 +5053,6 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         )
         _resolve_megatron_model_type(cfg.actor.model, actor_hf_config)
         _validate_megatron_mtp_cfg(cfg.actor)
-
     if cfg.runner.task_type == "embodied":
         cfg = validate_embodied_cfg(cfg)
     elif cfg.runner.task_type == "embodied_eval":

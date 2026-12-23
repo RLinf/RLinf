@@ -1,9 +1,7 @@
 Session Server
 ==============
 
-The session server keeps multi-turn trajectories on the rollout nodes. The buffer worker on node 0 receives group metadata, and the actor fetches each turn’s inputs, responses, and logprobs to build training sequences. In the SGLang setup described here, the session server forwards requests through a shared router and exposes an OpenAI-compatible ``/v1/chat/completions`` endpoint.
-
-For single-node text training with FSDP and direct requests to vLLM, see :ref:`Colocated vLLM Servers <session-server-vllm>`.
+The session server keeps multi-turn trajectories on the rollout nodes. The buffer worker on node 0 receives group metadata, and the actor fetches each turn’s inputs, responses, and logprobs to build training sequences. Text agents call ``SessionProxy.generate`` with ``input_ids`` on both SGLang and vLLM. The session server forwards requests through the SGLang router or directly to vLLM. On SGLang, with ``agentloop.agentic_tokenizer`` configured, the session server also exposes the OpenAI-compatible ``/v1/chat/completions`` endpoint.
 
 For multi-turn image tasks, see :ref:`Send Images from a Custom Agent <session-server-images>`. For background, see :doc:`Session Server Architecture <../concepts/session_server_architecture>` and :doc:`Async Agentic RL <async_agentic>`. For embodied SGLang evaluation and RL (which run over ``session_server.transport: channel``), see :doc:`Embodied Rollout Model (SGLang) <../extending/sglang_embodied_model>`.
 
@@ -19,9 +17,9 @@ When to Use It
    * - **When to enable**
      - Trajectories share long prefixes, groups have large payloads (for example long contexts or large group sizes), node 0 memory is tight, or your agents call the OpenAI chat completions API.
    * - **Keep default when**
-     - For SGLang agents, keep the session server off if you use a synchronous or evaluation runner, need ``pause_mode: drain``, or run small jobs that do not need extra server processes. Embodied SGLang training and evaluation enable the session server automatically over ``transport: channel``.
+     - For SGLang agentic tasks: you use a synchronous or evaluation runner, need ``pause_mode: drain``, or run small jobs that do not need extra server processes. Embodied SGLang training and evaluation enable the session server automatically over ``transport: channel``. Asynchronous vLLM training requires the session server.
    * - **What starts**
-     - For agentic tasks: HTTP session servers on rollout nodes, per-server payload channels, and one shared SGLang router. For embodied SGLang tasks: channel-based session servers (``transport: channel``, no HTTP server) with an optional SGLang router.
+     - Agentic tasks use HTTP session servers on rollout nodes and per-server payload channels. SGLang also starts a shared router. For embodied SGLang tasks: channel-based session servers (``transport: channel``, no HTTP server) with an optional SGLang router.
 
 Enable and Launch
 -----------------
@@ -33,7 +31,7 @@ The setup below applies to **agentic** tasks (embodied SGLang runs enable the se
    session_server:
      enable: true
 
-The following startup requirements apply to agentic tasks with SGLang.
+Startup config validation for agentic tasks requires:
 
 .. list-table::
    :header-rows: 1
@@ -42,19 +40,19 @@ The following startup requirements apply to agentic tasks with SGLang.
    * - Setting / Package
      - Requirement
    * - ``runner.async_mode`` & Actor
-     - ``True`` with a Megatron or FSDP actor
+     - ``True`` with Megatron or FSDP for SGLang, FSDP for vLLM
    * - ``session_server.transport``
      - ``http`` (required for agentic tasks; embodied tasks require ``channel``)
    * - ``rollout.router.enable``
-     - ``True`` (default for agentic tasks)
-   * - ``rollout.sglang.backend_type``
+     - SGLang requires ``True`` (default). For vLLM, omit the setting or use ``False``.
+   * - ``rollout.sglang.backend_type`` or ``rollout.vllm.backend_type``
      - ``server``
    * - ``rollout.pause_mode``
      - ``retract`` or ``in_place`` (not ``drain``)
    * - ``cluster.auto_scheduler``
      - ``False``
-   * - Python package
-     - ``sglang_router`` installed
+   * - Runtime
+     - Install ``sglang_router`` for SGLang. For vLLM, install vLLM 0.34.0 in the rollout worker’s Python environment.
 
 Example: Search-R1
 ~~~~~~~~~~~~~~~~~~
@@ -79,6 +77,10 @@ For a single-node 8-GPU run without multi-node Ray setup, use ``examples/agent/s
      rollout.model.model_path=./Qwen2.5-3B-Instruct \
      tools.search.server_addr=localhost:8000
 
+For **vLLM**, use ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml``. It sets ``rollout.rollout_backend: vllm`` and pairs each FSDP rank with one server on the same GPU. Keep ``agentloop.agentic_tokenizer`` unset or use ``default``. This single-node example uses CUDA IPC. On separate GPUs, actor rank 0 broadcasts the buckets over NCCL. Each vLLM instance must fit on one node.
+
+Run vLLM on a trusted, isolated network. Weight transfer enables development endpoints, and CUDA IPC accepts serialized Python objects.
+
 How It Works
 ------------
 
@@ -96,34 +98,34 @@ The session server splits scheduling (**control plane**) from trajectory storage
      - Buffer worker (admission, dropping, hand-off) & runner (training, weight sync)
    * - **Data**
      - Generate requests and recorded turn payloads
-     - Session server, SGLang router, rollout engines, and payload channels (until the actor fetches them)
+     - Session server, rollout engines, the router (SGLang only), and payload channels (until the actor fetches them)
 
 Each group flows through four steps:
 
 1. **Open:** The agent loop opens one session per trajectory, pinning all sessions of a group to the same session server.
 
-2. **Generate:** The session server forwards each turn through the router, records tokens, logprobs, and weight version, replies to the agent first, and writes to the payload channel in the background.
+2. **Generate:** The session server forwards each turn to the selected rollout backend, records tokens, logprobs, and weight version, replies to the agent first, and writes to the payload channel in the background.
 
 3. **Close:** The agent loop closes each trajectory, reports rewards, and records kept token lengths (for example, Search-R1 cuts at ``</search>``).
 
 4. **Deliver:** Once the group completes, metadata goes to the buffer worker; at hand-off, the actor fetches the payloads and assembles training sequences.
 
-Weight sync and control calls still go straight from each rollout worker to its engine.
+On SGLang, weight sync and control calls go straight from each rollout worker to its engine. On vLLM, the FSDP actor sends weight buckets directly through WTE. Rollout workers pause and resume generation.
 
 .. note::
 
-   **Failure semantics:** Only connection failures to the router are retried (before reaching an engine). An isolated payload write failure or timeout voids and drops that single group; a generate timeout, engine abort, or crashed payload channel stops the run.
+   **Failure semantics:** Only connection failures to the router or direct server are retried (before reaching an engine). An isolated payload write failure or timeout voids and drops that single group; a generate timeout, engine abort, or crashed payload channel stops the run.
 
 .. _session-server-images:
 
 Send Images from a Custom Agent
 -------------------------------
 
-With an FSDP or Megatron-Bridge Qwen3-VL / Qwen3.5-VL actor and an HTTP session server, call ``generate_multimodal`` from the first turn, even if it contains only text. Send only the new ``text`` and any new ``image_data`` each turn. The server retains previous images and replies. Leave ``session_server.verify_assembly=false``.
+With SGLang, an FSDP or Megatron-Bridge Qwen3-VL / Qwen3.5-VL actor and an HTTP session server, call ``generate_multimodal`` from the first turn, even if it contains only text. Send only the new ``text`` and any new ``image_data`` each turn. The server retains previous images and replies. Leave ``session_server.verify_assembly=false``.
 
 For multi-turn training, we recommend SGLang 0.5.22 and passing the new text's ``input_ids`` on every turn. This lets the server reuse the exact token IDs the model sampled. Include one placeholder per image and leave expansion to the processor.
 
-Agents without a tokenizer can set ``rollout.detokenize=true`` and omit ``input_ids`` on every turn. The engine then tokenizes the accumulated text again, which can change earlier token IDs. Use the same mode throughout the session.
+Agents without a tokenizer can omit ``input_ids`` and send ``text`` alone. The session server encodes each turn's text delta and appends it to earlier rollout token IDs, preserving earlier sampled tokens. Set ``rollout.detokenize=true`` if your agent reads decoded text instead of ``output_ids``. For black-box OpenAI agents sending base64 ``image_url`` messages, see :doc:`Black-Box Agent </rst_source/extending/openai_agent>`.
 
 This example sends a Base64-encoded image (``image_b64``) in ``run_session_trajectory``, then asks about the object's color. Render ``first_text`` with the chat template, including the question and ``<|vision_start|><|image_pad|><|vision_end|>``. Choose the follow-up text based on whether the first reply already ends with a stop token.
 
@@ -162,7 +164,7 @@ The runner closes the session and reports the reward. All turns form a single tr
 Choose a Routing Policy
 -----------------------
 
-Set ``rollout.router.policy`` to control how the router assigns requests to rollout servers. ``cache_aware`` routing does not always balance load well: when tasks share a long system or instruction prefix (such as Search-R1), prefix matching keeps sending new groups to whichever server cached that prefix first, creating a severe hotspot while other servers sit nearly idle.
+For SGLang, set ``rollout.router.policy`` to control how the router assigns requests to rollout servers. ``cache_aware`` routing does not always balance load well: when tasks share a long system or instruction prefix (such as Search-R1), prefix matching keeps sending new groups to whichever server cached that prefix first, creating a severe hotspot while other servers sit nearly idle.
 
 - ``manual`` (default): picks the least-loaded server for a group's first request and pins later turns of that group to the same server. **Keep this default whenever prompts share a common prefix.**
 - ``cache_aware``: picks the server whose KV cache best matches the prefix. Use it only when prompts have diverse prefixes across groups.
@@ -179,7 +181,7 @@ With a single rollout instance, the router still works and logs a warning becaus
 Multi-Node Deployment
 ---------------------
 
-- **Network scope:** Rollout engines listen on ``0.0.0.0`` so the router can reach remote nodes. Off-host requests are limited to ``/generate``, ``/health``, ``/server_info``, and ``/model_info``; other control endpoints return HTTP 403 remotely (loopback stays unrestricted).
+- **Network scope:** SGLang rollout engines listen on ``0.0.0.0`` so the router can reach remote nodes. Off-host requests are limited to ``/generate``, ``/health``, ``/server_info``, and ``/model_info``; other control endpoints return HTTP 403 remotely (loopback stays unrestricted).
 
 - **Idle connections:** Clients must close idle HTTP connections before servers do. Config validation enforces this via ``keep_alive_s`` and ``engine_keep_alive_s``; keep the defaults unless needed.
 
@@ -283,7 +285,7 @@ Configuration and Limits
         - Field-by-field assembly check against the direct-channel path (text-only agents using ``generate``).
       * - ``topk_log_probs``
         - ``0``
-        - Per-token top-K candidate logprobs collected from the engine for agentic score centering (``0`` disables collection).
+        - Per-token top-K candidate logprobs collected from the engine for agentic score centering (``0`` disables collection and is required for vLLM).
       * - ``chat_template_kwargs``
         - ``{}``
         - Fixed chat template kwargs for ``/v1/chat/completions`` (for example ``clear_thinking``).
@@ -293,6 +295,15 @@ Configuration and Limits
       * - ``max_media_store_bytes``
         - 8 GiB
         - Memory cap in bytes for cached ``/media/<sha256>`` image blobs (positive integer or ``null`` for unbounded). Requests that would exceed this cap return HTTP 503.
+      * - ``max_image_cache_bytes``
+        - 2 GiB
+        - Per-actor-rank CPU memory cap in bytes for the read-side multimodal image preprocessing LRU cache (``0`` disables caching, ``null`` removes the byte cap). Set ``data.pixel_dtype`` (for example, ``bf16`` or ``fp16``) to halve cached and transferred pixel tensor memory.
+      * - ``merge_continuous_turns``
+        - ``"auto"``
+        - Merge consecutive turns that extend the previous prefix into one training sequence: ``"auto"`` merges multimodal trajectories only, ``True`` merges all continuous turns, and ``False`` trains each turn separately.
+      * - ``suppress_visual_special_tokens``
+        - ``False``
+        - Apply ``-100.0`` logit bias to visual special tokens during sampling (incompatible with ``algorithm.score_centering: true`` and ``session_server.verify_assembly: true``).
 
    ``rollout.router`` (separate from ``router_server_args`` in :doc:`SGLang Server & Routing <sglang_server>`):
 
@@ -305,7 +316,7 @@ Configuration and Limits
         - Description
       * - ``enable``
         - ``True`` (agentic) / ``False`` (embodied)
-        - Launch the shared SGLang router. Keep this set to ``True`` for agentic SGLang sessions. Embodied tasks need a router build with embodied routes when enabled.
+        - Launch the shared SGLang router (required for SGLang agents, disabled for vLLM; embodied tasks require a router build with embodied routes when enabled).
       * - ``type``
         - ``sglang``
         - Router backend type (must be ``sglang``).
@@ -340,7 +351,7 @@ Configuration and Limits
       * - Area
         - Limitation
       * - Runner & backend
-        - Agentic tasks with SGLang require the async runner and a Megatron or FSDP actor (embodied SGLang tasks use ``transport: channel`` in synchronous RL and standalone evaluation). To wire another runner, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
+        - Agentic tasks require the async runner with SGLang or vLLM (embodied SGLang tasks use ``transport: channel`` in synchronous RL and standalone evaluation). To wire another runner, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
       * - Multimodal actor
         - Built-in multimodal session server training supports FSDP actors and Megatron-Bridge Qwen3-VL / Qwen3.5-VL actors (set ``actor.optim.overlap_grad_reduce: False`` when vision modules are unfrozen); other Megatron models fail fast on multimodal payloads.
       * - Chat streaming

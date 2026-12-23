@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from .errors import TransportError
     from .ring import RingBufferLease, StagingRingBuffer
     from .shm import SHMBufferPool, SHMTensorRef
+    from .slab import DeviceIpcSlabSession, SlabCodec
     from .transport import Transport
 
 _EXPORTS: dict[str, str] = {
@@ -52,6 +53,7 @@ _EXPORTS: dict[str, str] = {
     "CPUTensorChannel": ".cpu_plane",
     "CPUTensorGroup": ".cpu_plane",
     "CompressionCodec": ".codec",
+    "DeviceIpcSlabSession": ".slab",
     "EncodedFrame": ".codec",
     "LZ4CodecProvider": ".compression",
     "LZ4CompressionConfig": ".compression",
@@ -59,6 +61,7 @@ _EXPORTS: dict[str, str] = {
     "RingBufferLease": ".ring",
     "SHMBufferPool": ".shm",
     "SHMTensorRef": ".shm",
+    "SlabCodec": ".slab",
     "SocketDistWork": ".cpu_plane",
     "SocketStreamIO": ".cpu_plane",
     "StagingRingBuffer": ".ring",
@@ -80,6 +83,7 @@ __all__ = [
     "CPUTensorChannel",
     "CPUTensorGroup",
     "CompressionCodec",
+    "DeviceIpcSlabSession",
     "EncodedFrame",
     "LZ4CodecProvider",
     "LZ4CompressionConfig",
@@ -87,6 +91,7 @@ __all__ = [
     "RingBufferLease",
     "SHMBufferPool",
     "SHMTensorRef",
+    "SlabCodec",
     "SocketDistWork",
     "SocketStreamIO",
     "StagingRingBuffer",

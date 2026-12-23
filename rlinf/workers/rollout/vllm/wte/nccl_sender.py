@@ -51,16 +51,23 @@ _NCCL_SUM = 0
 _PACKED_BUFFER_BYTES = 1 << 30
 
 
-def _pack_bucket(tensors: list[torch.Tensor]) -> torch.Tensor:
-    """Produce one vLLM packed broadcast. The receiver views slices without padding."""
+def _pack_bucket(tensors: list[torch.Tensor]) -> list[torch.Tensor]:
+    """Match the broadcast boundaries of vLLM's packed NCCL consumer."""
+    buffers = []
+    parts = []
     offset = 0
-    for tensor in tensors:
+    for index, tensor in enumerate(tensors):
         if offset % tensor.element_size():
             raise ValueError("Unaligned packed tensor offset. Use unpacked NCCL.")
+        parts.append(tensor.view(-1).view(torch.uint8))
         offset += tensor.nbytes
-    if offset > _PACKED_BUFFER_BYTES:
-        raise ValueError("Packed NCCL bucket exceeds 1 GiB. Reduce the bucket size.")
-    return torch.cat([tensor.view(-1).view(torch.uint8) for tensor in tensors])
+        # The receiver includes the whole tensor that crosses the threshold.
+        # An exact fit stays open until the next tensor or the end of the bucket.
+        if offset > _PACKED_BUFFER_BYTES or index == len(tensors) - 1:
+            buffers.append(parts[0] if len(parts) == 1 else torch.cat(parts))
+            parts = []
+            offset = 0
+    return buffers
 
 
 def validate_nccl_dtypes(tensors: dict[str, torch.Tensor]) -> None:
@@ -305,7 +312,7 @@ class NcclWteSender:
         Each HTTP endpoint defaults to one rank. Pass its WTE participant count
         (e.g. two for a TP2 service) to allocate contiguous rank ranges.
         Opt into packed mode only on receivers supporting vLLM 0.34 packed
-        NCCL. Each bucket must fit in 1 GiB with naturally aligned tensors.
+        NCCL. The receiver views each tensor at its natural alignment.
         """
         sizes = (
             [1] * len(clients) if receiver_world_sizes is None else receiver_world_sizes
@@ -422,7 +429,7 @@ class NcclWteSender:
                 cuda_tensors.append(t)
 
             if self._packed:
-                cuda_tensors = [_pack_bucket(cuda_tensors)]
+                cuda_tensors = _pack_bucket(cuda_tensors)
 
             update_info = {
                 "names": names,

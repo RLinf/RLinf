@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import asyncio
 import time
+from contextlib import ExitStack
 from functools import partial
-from typing import TYPE_CHECKING, Any, Optional
+from typing import Any, Optional
 
 import torch
 from omegaconf import DictConfig
@@ -27,7 +27,7 @@ from rlinf.algorithms.utils import (
     build_policy_loss_kwargs,
     kl_penalty,
 )
-from rlinf.config import is_vllm_server, torch_dtype_from_precision
+from rlinf.config import torch_dtype_from_precision
 from rlinf.data.schema.actor_batch import DynamicActorBatch, TokenRows
 from rlinf.data.schema.reasoning_results import BatchResizingIterator, RolloutResult
 from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
@@ -78,11 +78,9 @@ from rlinf.utils.utils import (
 )
 from rlinf.workers.rollout.utils import (
     RankMapper,
+    bind_rollout_weight_sync,
     instance_ids_to_entry_process_ranks,
 )
-
-if TYPE_CHECKING:
-    from rlinf.workers.rollout.vllm.wte.client import WteHttpClient
 
 
 def compute_rollout_train_kl(
@@ -121,7 +119,7 @@ class FSDPActor(FSDPModelManager, Worker):
     policy updates, and syncs updated weights to rollout workers.
     """
 
-    _wte_client: Optional["WteHttpClient"] = None
+    _sync_rollout_weights = None
 
     def __init__(
         self,
@@ -160,6 +158,7 @@ class FSDPActor(FSDPModelManager, Worker):
         )
 
         self._rollout_group_name = cfg.rollout.group_name
+        self._sync_resources = ExitStack()
         self._component_placement = placement
         self.is_disaggregated = self._component_placement.is_disaggregated
         self.is_pipeline = self._use_streaming_pipeline()
@@ -210,21 +209,14 @@ class FSDPActor(FSDPModelManager, Worker):
         """Whether this actor streams rollout chunks through the base pipeline path."""
         return self.is_disaggregated
 
-    def init_worker(self, *, server_urls: list[str] | None = None) -> None:
-        """Initialize the model, optimizer, reference policy and rollout sender.
-
-        Args:
-            server_urls: Initialized vLLM IPC endpoints in colocated actor rank order.
+    def init_worker(self) -> None:
         """
-        if is_vllm_server(self.cfg):
-            if not server_urls or len(server_urls) != self._world_size:
-                raise ValueError(
-                    f"Expected one vLLM URL per actor rank ({self._world_size}), "
-                    f"got {server_urls!r}"
-                )
-        elif server_urls is not None:
-            raise ValueError("server_urls requires the vLLM server backend")
-
+        Initialize the actor worker. build the model and use corresponding training backend
+        (FSDP/FSDP2) to wrap it. If needed, offload model parameters and optimizer states to CPU.
+        If kl_beta > 0, retrieve the reference policy model state dict to CPU.
+        If mode is disaggregated, setup which inference ranks it needs to sync weights to by
+        doing a handshake with inference workers.
+        """
         self.setup_model_and_optimizer()
         if (
             self.kl_beta > 0 or self.reinpp_kl_beta > 0
@@ -237,30 +229,14 @@ class FSDPActor(FSDPModelManager, Worker):
         if self.enable_offload and not self.is_disaggregated:
             self.offload_param_and_grad()
             self.offload_optimizer()
-        if server_urls is None:
-            self._setup_rollout_weight_dst_ranks()
-        else:
-            from rlinf.hybrid_engines.weight_syncer import BucketWeightSyncer
-            from rlinf.workers.rollout.vllm.wte.client import WteHttpClient
-            from rlinf.workers.rollout.vllm.wte.cuda_ipc import validate_cuda_device
-
-            validate_cuda_device(self.device)
-            self._wte_syncer = BucketWeightSyncer(
-                bucket_size=self.bucket_capacity,
-                bucket_dtype=torch_dtype_from_precision(
-                    self._cfg.get("sync_precision")
-                ),
-                bucket_device=torch.device(self.torch_device_type, self.device),
-            )
-            self._wte_client = WteHttpClient.for_initialized_ipc(
-                server_urls[self._rank], device_index=self.device
-            )
+        self._setup_rollout_weight_dst_ranks()
+        self._sync_rollout_weights = bind_rollout_weight_sync(
+            self, self._sync_resources
+        )
 
     def _shutdown(self, unregister: bool = True) -> None:
         try:
-            if self._wte_client is not None:
-                self._wte_client.close()
-                self._wte_client = None
+            self._sync_resources.close()
         finally:
             super()._shutdown(unregister=unregister)
 
@@ -329,8 +305,10 @@ class FSDPActor(FSDPModelManager, Worker):
         torch.distributed.barrier()
 
     @Worker.timer("actor/sync_model_to_rollout")
-    def sync_model_to_rollout(self) -> None:
-        """Send the policy to rollout and wait for the last bucket."""
+    def sync_model_to_rollout(self, *, version: int | None = None) -> None:
+        """
+        Sync the model's full state dict to the rollout worker.
+        """
         if self.enable_offload:
             if not self.is_optimizer_offloaded:
                 self.offload_optimizer()
@@ -338,21 +316,15 @@ class FSDPActor(FSDPModelManager, Worker):
             if self.is_weight_offloaded:
                 self.load_param_and_grad(self.device, False)
 
+        rollout_dtype = None
+        if self._cfg.get("sync_precision", None) is not None:
+            rollout_dtype = torch_dtype_from_precision(self._cfg.sync_precision)
+
         rollout_state_dict = self.get_model_state_dict(
             cpu_offload=False, full_state_dict=False
         )
-        if self._wte_client is not None:
-            from rlinf.workers.rollout.vllm.wte.fsdp import sync_fsdp_buckets
-
-            asyncio.run(
-                sync_fsdp_buckets(
-                    self._wte_client,
-                    self._wte_syncer,
-                    rollout_state_dict,
-                    self.param_names_need_sync,
-                    version=self.optimizer_steps,
-                )
-            )
+        if self._sync_rollout_weights is not None:
+            self._sync_rollout_weights(rollout_state_dict, version=version)
         else:
             targets = (
                 self._weight_dst_rank_in_rollout
@@ -364,7 +336,7 @@ class FSDPActor(FSDPModelManager, Worker):
                 self._rollout_group_name,
                 targets,
                 use_cuda_ipc=not self.is_disaggregated,
-                dtype=torch_dtype_from_precision(self._cfg.get("sync_precision")),
+                dtype=rollout_dtype,
                 rename_vlm_keys=True,
             )
 

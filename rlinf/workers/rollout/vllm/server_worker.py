@@ -12,64 +12,78 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Manage one colocated vLLM HTTP server and its weight update lifecycle."""
+"""Manage a vLLM HTTP server and publish its endpoint through RLinf."""
 
 from __future__ import annotations
 
 from omegaconf import DictConfig
 
 from rlinf.scheduler import Worker
+from rlinf.scheduler.manager import ConnectionManager
 from rlinf.utils.placement import ModelParallelComponentPlacement
-from rlinf.workers.rollout.vllm.process import ManagedServerConfig, VLLMServerProcess
+from rlinf.utils.precision import torch_dtype_from_precision
+from rlinf.workers.rollout.vllm.process import VLLMServerProcess
 
 
 class VLLMServerWorker(Worker):
-    """Own one local server. The colocated actor sends weights directly to it."""
+    """Own one vLLM instance and control generation during weight updates."""
 
     def __init__(
         self, cfg: DictConfig, placement: ModelParallelComponentPlacement | None = None
     ) -> None:
         super().__init__()
-        if placement is not None and not placement.is_collocated:
-            raise ValueError("vLLM IPC requires colocated actor and server workers")
-        self._cfg = cfg.rollout
+        self._transport = "nccl" if placement and placement.is_disaggregated else "ipc"
+        self._cfg = cfg
         self._process: VLLMServerProcess | None = None
 
+    def init_worker(self) -> None:
+        self.init_server()
+
+    def _build_server_args(self) -> dict:
+        rollout = self._cfg.rollout
+        cfg = rollout.vllm
+        dtype = torch_dtype_from_precision(rollout.model.precision)
+        args = {
+            "model": rollout.model.model_path,
+            "trust_remote_code": rollout.model.trust_remote_code,
+            "dtype": str(dtype).removeprefix("torch.") if dtype else "auto",
+            "tensor_parallel_size": rollout.tensor_parallel_size,
+            "pipeline_parallel_size": rollout.get("pipeline_parallel_size", 1),
+            "gpu_memory_utilization": rollout.gpu_memory_utilization,
+            "enforce_eager": rollout.get("enforce_eager", False),
+            "max_model_len": self._cfg.runner.seq_length,
+            "max_num_seqs": rollout.max_running_requests,
+            "enable_chunked_prefill": cfg.enable_chunked_prefill,
+            "enable_prefix_caching": cfg.enable_prefix_caching,
+            "attention_backend": cfg.attention_backend,
+            "weight_transfer_config": {"backend": self._transport},
+        }
+        for name in (
+            "max_num_batched_tokens",
+            "kv_cache_memory_bytes",
+            "worker_extension_cls",
+        ):
+            if cfg.get(name) is not None:
+                args[name] = cfg[name]
+        return args
+
     def init_server(self) -> None:
-        """Start the server and initialize IPC before exposing its loopback URL."""
+        """Register the endpoint only after the server is ready."""
         if self._process is not None:
             raise RuntimeError("vLLM is already running")
-        cfg = self._cfg.vllm
-        env = cfg.get("env", {})
-        if "CUDA_VISIBLE_DEVICES" in env:
-            raise ValueError("Only worker placement may set CUDA_VISIBLE_DEVICES")
-        port = self.acquire_free_port()
+        host = "127.0.0.1"
+        if self._transport == "nccl" and self._cfg.cluster.num_nodes > 1:
+            host = self.worker_info.node_ip
         self._process = VLLMServerProcess(
-            ManagedServerConfig(
-                command=[
-                    cfg.server_bin,
-                    "serve",
-                    self._cfg.model.model_path,
-                    *cfg.get("args", []),
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    str(port),
-                    "--weight-transfer-config",
-                    '{"backend":"ipc"}',
-                ],
-                port=port,
-                log_path=cfg.get("log_path"),
-                env={
-                    **env,
-                    "VLLM_SERVER_DEV_MODE": "1",
-                    "VLLM_ALLOW_INSECURE_SERIALIZATION": "1",
-                },
-            )
+            self._build_server_args(),
+            self.acquire_free_port(),
+            host=host,
         )
         try:
-            client = self._process.start()
-            client.ensure_wte_initialized()
+            self._process.start()
+            ConnectionManager.get_proxy().register_http_endpoint(
+                self.worker_address.get_name(), self.get_server_url()
+            )
         except BaseException:
             try:
                 self.stop()
@@ -91,23 +105,17 @@ class VLLMServerWorker(Worker):
         """Check the managed process and its HTTP listener."""
         return self._process is not None and self._process.is_alive()
 
-    def pause_generation(self, mode: str = "drain") -> None:
-        """Drain inference requests and invalidate prefix caches."""
-        if mode != "drain":
-            raise ValueError(f"Expected pause mode 'drain', got {mode!r}")
-        self._server.client.pause(mode="wait", clear_cache=True)
-
-    def start_weight_update(self) -> None:
-        """Open an update after all servers have paused inference."""
-        self._server.client.start_weight_update()
-
-    def finish_weight_update(self, version: int) -> None:
-        """Publish the runner's version once all actors have finished sending."""
-        self._server.client.finish_weight_update(weight_version=str(version))
+    def pause_generation(self, mode: str = "retract") -> None:
+        """Freeze active requests and discard stale KV unless explicitly retained."""
+        if mode not in ("retract", "in_place"):
+            raise ValueError(f"Expected retract or in_place, got {mode!r}")
+        self._server.control(
+            "/pause", mode="keep", clear_cache="true" if mode == "retract" else "false"
+        )
 
     def get_weight_version(self) -> int:
         """Read the committed version from the serving engine."""
-        info = self._server.client.get_weight_version()
+        info = self._server.weight_info()
         version = info.get("weight_version") if isinstance(info, dict) else None
         if type(version) is int or (isinstance(version, str) and version.isdecimal()):
             return int(version)
@@ -115,13 +123,18 @@ class VLLMServerWorker(Worker):
 
     def continue_generation(self) -> None:
         """Resume inference after the runner verifies every server's version."""
-        self._server.client.resume()
+        self._server.control("/resume")
 
     def stop(self) -> None:
         """Release the process group, including any partially updated receiver."""
         if self._process is not None:
-            self._process.stop()
-            self._process = None
+            process, self._process = self._process, None
+            try:
+                ConnectionManager.get_proxy().unregister_http_endpoint(
+                    self.worker_address.get_name(), expected_url=process.base_url
+                )
+            finally:
+                process.stop()
 
     def _shutdown(self, unregister: bool = True) -> None:
         try:

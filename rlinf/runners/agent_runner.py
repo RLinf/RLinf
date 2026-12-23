@@ -21,7 +21,6 @@ from omegaconf.dictconfig import DictConfig
 from torch.utils.data import Dataset
 from tqdm import tqdm
 
-from rlinf.config import is_vllm_server
 from rlinf.runners.reasoning_runner import ReasoningRunner
 from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
@@ -38,7 +37,6 @@ if typing.TYPE_CHECKING:
     from rlinf.workers.inference.megatron_inference_worker import MegatronInference
     from rlinf.workers.rollout.session_server.proxy import SessionProxy
     from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
-    from rlinf.workers.rollout.vllm.server_worker import VLLMServerWorker
     from rlinf.workers.rollout.vllm.vllm_worker import VLLMWorker
 
 logging.getLogger().setLevel(logging.INFO)
@@ -53,7 +51,7 @@ class AgentRunner(ReasoningRunner):
         placement: ModelParallelComponentPlacement,
         train_dataset: Dataset,
         val_dataset: Optional[Dataset],
-        rollout: Union["SGLangWorker", "VLLMWorker", "VLLMServerWorker"],
+        rollout: Union["SGLangWorker", "VLLMWorker"],
         inference: Optional["MegatronInference"],
         actor: Union["MegatronActor", "FSDPActor"],
         reward: Optional[RewardWorker],
@@ -126,11 +124,7 @@ class AgentRunner(ReasoningRunner):
 
     def init_rollout_workers(self):
         """init rollout workers, tool workers and agent loop worker."""
-        rollout_handles = [
-            self.rollout.init_server()
-            if is_vllm_server(self.cfg)
-            else self.rollout.init_worker()
-        ]
+        rollout_handles = [self.rollout.init_worker()]
         for solid_rollout in self.solid_rollouts.values():
             rollout_handle = solid_rollout.init_worker()
             rollout_handles.append(rollout_handle)

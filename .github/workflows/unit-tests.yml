@@ -39,10 +39,10 @@ jobs:
           source .venv/bin/activate
           no_ray_files=()
           ray_files=()
-          # Pure-CPU suites run on unit-tests-cpu; test_scaling.py and test_scheduler_spec.py run only their GPU subsets below.
+          # Pure-CPU suites run on unit-tests-cpu; test_scaling.py, test_scheduler_spec.py, and test_utils.py run only their GPU subsets below.
           for file in tests/unit_tests/test_*.py; do
               case "$(basename "$file")" in
-                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_world_model_env.py)
+                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_utils.py|test_world_model_env.py)
                       continue
                       ;;
               esac
@@ -53,14 +53,15 @@ jobs:
               fi
           done
           if [ ${#no_ray_files[@]} -gt 0 ]; then
-              pytest "${no_ray_files[@]}"
+              pytest "${no_ray_files[@]}" -m "not cpu_only"
           fi
           for file in "${ray_files[@]}"; do
               code=0
-              pytest "$file" || code=$?
+              pytest "$file" -m "not cpu_only" || code=$?
               ray stop --force
               [ $code -eq 0 ] || exit $code
           done
+          pytest tests/unit_tests/test_utils.py -k "pinned_offload or graph_manager_restores or reinforce_policy_loss"
           code=0
           pytest tests/unit_tests/test_scaling.py -k "gpu" || code=$?
           ray stop --force
@@ -171,10 +172,10 @@ jobs:
           source .venv/bin/activate
           no_ray_files=()
           ray_files=()
-          # Pure-CPU suites run on unit-tests-cpu; test_scaling.py and test_scheduler_spec.py run only their GPU subsets below.
+          # Pure-CPU suites run on unit-tests-cpu; test_scaling.py, test_scheduler_spec.py, and test_utils.py run only their GPU subsets below.
           for file in tests/unit_tests/test_*.py; do
               case "$(basename "$file")" in
-                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_world_model_env.py)
+                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_utils.py|test_world_model_env.py)
                       continue
                       ;;
               esac
@@ -185,14 +186,15 @@ jobs:
               fi
           done
           if [ ${#no_ray_files[@]} -gt 0 ]; then
-              pytest "${no_ray_files[@]}"
+              pytest "${no_ray_files[@]}" -m "not cpu_only"
           fi
           for file in "${ray_files[@]}"; do
               code=0
-              pytest "$file" || code=$?
+              pytest "$file" -m "not cpu_only" || code=$?
               ray stop --force
               [ $code -eq 0 ] || exit $code
           done
+          pytest tests/unit_tests/test_utils.py -k "pinned_offload or graph_manager_restores or reinforce_policy_loss"
           code=0
           pytest tests/unit_tests/test_scaling.py -k "gpu" || code=$?
           ray stop --force
@@ -223,7 +225,7 @@ jobs:
           uv pip install "transformers<=5.9.0" qdrant-client fastapi uvicorn
 
       - name: Run unit tests
-        timeout-minutes: 90
+        timeout-minutes: 60
         run: |
           cd "$ASCEND_WORK_DIR"
           export PYTHONPATH=$(pwd):$(pwd)/tests/unit_tests:$PYTHONPATH
@@ -234,10 +236,10 @@ jobs:
           source .venv/bin/activate
           no_ray_files=()
           ray_files=()
-          # Pure-CPU suites run on unit-tests-cpu; test_scaling.py and test_scheduler_spec.py's GPU cases are skipped on Ascend.
+          # Pure-CPU suites run on unit-tests-cpu; CUDA-only subsets in test_scaling.py, test_scheduler_spec.py, test_supermimic.py, and test_utils.py are skipped on Ascend.
           for file in tests/unit_tests/test_*.py; do
               case "$(basename "$file")" in
-                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_world_model_env.py)
+                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_env_server.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_supermimic.py|test_utils.py|test_world_model_env.py)
                       continue
                       ;;
               esac
@@ -248,13 +250,13 @@ jobs:
               fi
           done
           if [ ${#no_ray_files[@]} -gt 0 ]; then
-              pytest "${no_ray_files[@]}"
+              pytest "${no_ray_files[@]}" -m "not cpu_only"
           fi
           for file in "${ray_files[@]}"; do
               code=0
-              # One head per file; tests attach to it instead of starting their own.
-              ray start --head > /dev/null || { ray stop --force > /dev/null; ray start --head > /dev/null; }
-              pytest "$file" || code=$?
+              # One head per file; cap CPUs so 192-core hosts do not pre-spawn 40+ idle Ray workers.
+              ray start --head --num-cpus=16 --disable-usage-stats > /dev/null || { ray stop --force > /dev/null; ray start --head --num-cpus=16 --disable-usage-stats > /dev/null; }
+              pytest "$file" -m "not cpu_only" || code=$?
               ray stop --force
               [ $code -eq 0 ] || exit $code
           done
@@ -297,10 +299,10 @@ jobs:
           target_files=()
           no_ray_files=()
           ray_files=()
-          # Pure-CPU suites run on unit-tests-cpu; test_scaling.py and test_scheduler_spec.py's GPU cases are skipped on MUSA.
+          # Pure-CPU suites run on unit-tests-cpu; CUDA-only subsets in test_scaling.py, test_scheduler_spec.py, test_supermimic.py, and test_utils.py are skipped on MUSA.
           for file in tests/unit_tests/test_*.py; do
               case "$(basename "$file")" in
-                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_world_model_env.py)
+                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_env_server.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_supermimic.py|test_utils.py|test_world_model_env.py)
                       continue
                       ;;
               esac
@@ -312,11 +314,11 @@ jobs:
               fi
           done
           if [ ${#no_ray_files[@]} -gt 0 ]; then
-              pytest "${no_ray_files[@]}" -m "not placement"
+              pytest "${no_ray_files[@]}" -m "not placement and not cpu_only"
           fi
           for file in "${ray_files[@]}"; do
               code=0
-              pytest "$file" -m "not placement" || code=$?
+              pytest "$file" -m "not placement and not cpu_only" || code=$?
               ray stop --force
               [ $code -eq 0 ] || exit $code
           done
@@ -325,7 +327,7 @@ jobs:
           # parts over and over in one process leaves it unable to allocate
           # thread-local storage for the next worker, and the run dies rather
           # than reporting a test. Give each of them a fresh process.
-          placement_tests=$(pytest --collect-only -qq -m placement "${target_files[@]}" | grep '::' || true)
+          placement_tests=$(pytest --collect-only -qq -m "placement and not cpu_only" "${target_files[@]}" | grep '::' || true)
           for test in $placement_tests; do
               code=0
               pytest "tests/unit_tests/$test" || code=$?

@@ -2423,7 +2423,7 @@ class TestSearchr1AsyncAdmissionCfg:
     )
     def test_engine_backends_are_rejected(self, key, value):
         """An async runner needs a server to pause and resume generation."""
-        with pytest.raises(ValueError, match="requires.{0,20}rollout_backend: sglang"):
+        with pytest.raises(ValueError, match="requires an SGLang or vLLM server"):
             self._validate(self._make_cfg(**{key: value}))
 
     @classmethod
@@ -2435,7 +2435,7 @@ class TestSearchr1AsyncAdmissionCfg:
                 "actor.model": {},
                 "rollout.model": {"model_type": "qwen2.5", "model_path": "/model"},
                 "rollout.rollout_backend": "vllm",
-                "rollout.vllm": {"backend_type": "server", "server_bin": "vllm"},
+                "rollout.vllm": {"backend_type": "server"},
                 "session_server.enable": True,
             }
         )
@@ -2467,9 +2467,14 @@ class TestSearchr1AsyncAdmissionCfg:
 
         cfg = self._vllm_config()
         self._validate_vllm(cfg)
-        assert cfg.rollout.pause_mode == "drain"
+        assert cfg.rollout.pause_mode == "retract"
         assert "router" not in cfg.rollout
-        assert get_rollout_backend_worker(cfg) is VLLMServerWorker
+        with pytest.raises(ValueError, match="entrypoint"):
+            get_rollout_backend_worker(cfg)
+        assert (
+            get_rollout_backend_worker(cfg, supports_session_server=True)
+            is VLLMServerWorker
+        )
         cluster = create_fake_cluster(num_nodes=1, accelerators_per_node=2)
         placement = ModelParallelComponentPlacement(cfg, cluster)
         with mock.patch.object(SessionServerWorker, "create_group") as create:
@@ -2485,17 +2490,10 @@ class TestSearchr1AsyncAdmissionCfg:
     @pytest.mark.parametrize(
         ("key", "value", "error"),
         [
-            (
-                "cluster.component_placement",
-                {"actor": "0-1", "rollout,reward": "2-3"},
-                "collocated",
-            ),
             ("cluster.num_nodes", 2, "one node"),
             ("rollout.tensor_parallel_size", 2, "one server per actor rank"),
-            ("rollout.pause_mode", "retract", "pause_mode"),
+            ("rollout.pause_mode", "drain", "pause_mode"),
             ("rollout.vllm.backend_type", "unknown", "backend_type"),
-            ("rollout.vllm.server_bin", "", "server_bin"),
-            ("rollout.vllm.args", ["--tensor-parallel-size=2"], "managed option"),
             ("actor.training_backend", "megatron", "fsdp"),
             ("session_server.enable", False, "session_server.enable"),
             ("session_server.topk_log_probs", 3, "topk_log_probs"),
@@ -2510,13 +2508,40 @@ class TestSearchr1AsyncAdmissionCfg:
         with pytest.raises(ValueError, match=error):
             self._validate_vllm(cfg)
 
+    def test_vllm_async_validation_uses_agentloop_for_other_task_types(self):
+        # Check the shared validator in isolation from task-specific actor constraints.
+        cfg = self._vllm_config()
+        cfg.runner.task_type = "coding_online_rl"
+        self._validate(cfg)
+        assert cfg.rollout_buffer.max_inflight_groups > 0
+
+    def test_vllm_server_rejects_sync_without_sessions(self):
+        cfg = self._vllm_config()
+        cfg.runner.async_mode = False
+        del cfg.session_server
+        with pytest.raises(ValueError, match="session_server.enable"):
+            self._validate_vllm(cfg)
+
+    def test_vllm_server_requires_fsdp_even_without_agentloop(self):
+        cfg = self._vllm_config()
+        cfg.runner.task_type = "coding_online_rl"
+        cfg.actor.training_backend = "megatron"
+        del cfg.agentloop
+        with pytest.raises(ValueError, match="fsdp"):
+            self._validate(cfg)
+
+    def test_vllm_disaggregated_placement_uses_server(self):
+        cfg = self._vllm_config()
+        cfg.cluster.component_placement = {"actor": "0-1", "rollout,reward": "2-3"}
+        self._validate_vllm(cfg)
+        assert cfg.rollout.pause_mode == "retract"
+
     def test_vllm_defaults_to_native_engine(self):
-        from rlinf.config import is_vllm_server, validate_rollout_cfg
+        from rlinf.config import validate_rollout_cfg
 
         cfg = self._vllm_config()
         cfg.rollout.vllm = {}
         validate_rollout_cfg(cfg.rollout, cfg.algorithm, cfg.actor)
-        assert not is_vllm_server(cfg)
         assert cfg.rollout.vllm.backend_type == "engine"
         assert cfg.rollout.vllm.enable_chunked_prefill
 

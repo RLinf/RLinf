@@ -17,7 +17,7 @@ import json
 import os
 import time
 import typing
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 
 from omegaconf import DictConfig
@@ -25,7 +25,6 @@ from omegaconf import DictConfig
 from rlinf.config import (
     AGENTIC_SESSION_TASK_TYPES,
     EMBODIED_SESSION_TASK_TYPES,
-    is_vllm_server,
 )
 from rlinf.data.schema.reasoning_requests import SeqGroupInfo
 from rlinf.scheduler.worker.worker import Worker
@@ -36,6 +35,8 @@ from rlinf.utils.placement import (
 
 if typing.TYPE_CHECKING:
     from vllm.outputs import RequestOutput
+
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
 
 
 COLOR_END = "\033[0m"
@@ -317,11 +318,31 @@ LLM_ROLLOUT_TASK_TYPES = (*AGENTIC_SESSION_TASK_TYPES, "reasoning_eval")
 EMBODIED_ROLLOUT_TASK_TYPES = EMBODIED_SESSION_TASK_TYPES
 
 
-def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
+def bind_rollout_weight_sync(
+    actor: "FSDPActor", resources: ExitStack
+) -> typing.Callable[..., None] | None:
+    """Bind an external sender only when the rollout cannot receive RLinf sends."""
+    rollout = actor.cfg.rollout
+    if (
+        rollout.get("rollout_backend") == "vllm"
+        and (rollout.get("vllm") or {}).get("backend_type") == "server"
+    ):
+        from rlinf.utils.precision import torch_dtype_from_precision
+        from rlinf.workers.rollout.vllm.wte.fsdp import bind_weight_sync
+
+        dtype = torch_dtype_from_precision(actor._cfg.get("sync_precision"))
+        return resources.enter_context(bind_weight_sync(actor, dtype))
+    return None
+
+
+def get_rollout_backend_worker(
+    cfg: DictConfig, *, supports_session_server: bool = False
+) -> type[Worker]:
     """Select the rollout worker class for the configured task and backend.
 
     All returned rollout workers accept ``(cfg, component_placement)`` (RTC
-    evaluation also requires ``RTCEnvWorker``).
+    evaluation also requires ``RTCEnvWorker``). Only entrypoints that launch
+    a session server and drive its weight updates can use a server-only worker.
 
     Raises:
         ValueError: The task type, rollout backend, serving mode, or execution
@@ -342,7 +363,11 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
                 f"rollout_backend {rollout_backend} is not supported. Support {', '.join(SUPPORTED_LLM_ROLLOUT_BACKENDS)}."
             )
         if rollout_backend == "vllm":
-            if is_vllm_server(cfg):
+            if (rollout_cfg.get("vllm") or {}).get("backend_type") == "server":
+                if not supports_session_server:
+                    raise ValueError(
+                        "vLLM server mode requires an entrypoint that launches a session server."
+                    )
                 from rlinf.workers.rollout.vllm.server_worker import VLLMServerWorker
 
                 return VLLMServerWorker
@@ -456,24 +481,6 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
 
 def launch_session_server(cfg: DictConfig, cluster, rollout_placement):
     """Launch the unified session server group and optional router when required."""
-    if is_vllm_server(cfg):
-        from rlinf.scheduler import NodePlacementStrategy
-        from rlinf.workers.rollout.session_server.server_worker import (
-            SessionServerWorker,
-        )
-
-        # CUDA IPC colocates all actors and servers on the same node. The
-        # CPU session workers reach those servers directly over loopback.
-        session = cfg.session_server
-        return SessionServerWorker.create_group(cfg).launch(
-            cluster=cluster,
-            name=session.group_name,
-            placement_strategy=NodePlacementStrategy(
-                [0] * session.num_servers, node_group_label=session.node_group
-            ),
-        ), None
-    if cfg.rollout.get("rollout_backend") != "sglang":
-        return None, None
     from omegaconf import OmegaConf
 
     from rlinf.config import resolve_session_task_type
@@ -483,9 +490,25 @@ def launch_session_server(cfg: DictConfig, cluster, rollout_placement):
         cfg, "session_server.enable", default=False
     ):
         return None, None
-    from rlinf.workers.rollout.sglang.launcher import launch_sglang_session_server
+    backend = cfg.rollout.get("rollout_backend")
+    if backend == "sglang":
+        from rlinf.workers.rollout.sglang.launcher import (
+            launch_sglang_session_server,
+        )
 
-    return launch_sglang_session_server(cfg, cluster, rollout_placement)
+        return launch_sglang_session_server(cfg, cluster, rollout_placement)
+    elif (
+        backend == "vllm"
+        and OmegaConf.select(cfg, "rollout.vllm.backend_type") == "server"
+    ):
+        from rlinf.workers.rollout.session_server.server_worker import (
+            launch_session_server_group,
+        )
+
+        session_server, _ = launch_session_server_group(cfg, cluster, rollout_placement)
+        return session_server, None
+    else:
+        return None, None
 
 
 class RunningStatusManager:

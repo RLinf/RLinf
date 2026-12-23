@@ -1,9 +1,12 @@
-model_type: "cfg_model"
+model_type: "openpi"
 
 # Model path - should be set in specific config files
 model_path: "/path/to/model/openpi"
 
-precision: null # for OpenPI-backed CFG, precision is null, please do not change this value
+# FP32 master weights for optimizer updates; forward activations and FSDP MP
+# are configured via openpi.embed_dtype and hybrid_engines/openpi_fsdp.
+precision: fp32
+pi05: True
 
 # Action and chunk settings
 num_action_chunks: 10
@@ -20,15 +23,22 @@ add_value_head: False
 
 # openpi specific parameters
 openpi:
+  embed_dtype: bf16
+  task: "cfg"
   config_name: "pi05_libero"
   num_images_in_input: 2
-  noise_level: 0.5
-  action_chunk: ${actor.model.num_action_chunks}
-  num_steps: ${actor.model.num_steps}
-  train_expert_only: True
-  action_env_dim: ${actor.model.action_dim}
-  noise_method: "flow_sde"
-  add_value_head: ${actor.model.add_value_head}
-  value_after_vlm: False
-  value_vlm_mode: "mean_token"
-  detach_critic_input: null
+  action_chunk: ${..num_action_chunks}
+  num_steps: ${..num_steps}
+  train_expert_only: False
+  action_env_dim: ${..action_dim}
+  model_action_dim: 32
+  paligemma_variant: "gemma_2b"
+  action_expert_variant: "gemma_300m"
+  max_token_len: 200
+  torch_compile: True
+
+  # CFG specific parameters
+  cfgrl_guidance_scale: 1.0
+  unconditional_prob: 0.1
+  guidance_type: "positive"
+  positive_only_conditional: True

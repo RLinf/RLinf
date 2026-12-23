@@ -12,13 +12,19 @@ needs changing and you want to know which one and why.
 Turning It On
 -------------
 
-This guide uses the SGLang server backend. Place the actor and rollout on
-separate GPUs so training and generation can overlap. For single-node text
-training with FSDP and vLLM sharing each GPU, see
-:ref:`Colocated vLLM Servers <session-server-vllm>`.
+Set ``runner.async_mode: true`` and choose ``sglang`` or ``vllm`` as
+``rollout.rollout_backend``. Both use the same multi-turn agent loop and
+rollout buffer. For vLLM text training, start with
+``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml``.
+It enables the :doc:`session server <session_server>` and places each FSDP
+rank and its vLLM server on the same GPU on a single node.
 
-To enable asynchronous training with SGLang, apply these settings to a
-synchronous Search-R1 configuration.
+For SGLang, asynchronous training is a runner switch on top of an agentic configuration,
+plus two requirements on how the job is deployed. The actor and the rollout
+must sit on separate GPUs, because both run at the same time, and the rollout
+must use the SGLang server backend, because the weight sync pauses and resumes
+generation through the server's HTTP routes. Starting from a synchronous
+Search-R1 configuration, these are the lines that change:
 
 .. code-block:: yaml
 
@@ -237,7 +243,7 @@ requests that are mid-generation during the sync:
 - ``in_place`` pauses the engine's event loop: the running requests keep their
   KV cache and resume decoding with the new weights once the sync completes.
 - ``drain`` waits for all in-flight requests to finish, then syncs, then lets
-  new requests in. With SGLang, this mode requires the session server to be disabled.
+  new requests in.
 
 The default is ``retract`` for a reason specific to multi-turn rollout. With
 ``in_place`` the engine cannot flush its cache while requests are running, so a
@@ -245,6 +251,11 @@ request that started before the sync and continues afterwards reuses its
 old-version prefix KV cache against the new weights, and that staleness is
 invisible to the scheduler. ``retract`` pays a re-prefill per request and in
 exchange gives every request a clear version boundary.
+
+With the session server, both backends support ``retract`` and ``in_place``.
+For vLLM, ``retract`` keeps requests queued during the update and clears
+the KV cache. A turn can span versions, so the session records the version
+at admission and the version of the final output token.
 
 What Asynchrony Cannot Fix
 --------------------------
@@ -260,7 +271,8 @@ rollout, giving the rollout more capacity or generating with a smaller model.
 Limitations
 -----------
 
-This SGLang setup requires a Megatron or FSDP actor, the multi-turn agent
-loop, and separate GPUs for the actor and rollout. There is no off-policy
+Asynchronous agentic RL uses a multi-turn agent loop. SGLang supports
+Megatron and FSDP actors. vLLM supports FSDP text training
+with the session server. There is no off-policy
 correction: the rollout logprob is used directly as the PPO old logprob, so
 the staleness bounds above keep the training data close to the current policy.

@@ -12,50 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Managed subprocess launcher for external vLLM / vLLM-Omni HTTP servers."""
+"""Spawn the vLLM HTTP frontend in the rollout worker's environment."""
 
 from __future__ import annotations
 
+import multiprocessing as mp
 import os
-import shutil
 import signal
 import socket
-import subprocess
-import sys
+import threading
 import time
-from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any, Optional
 
 import psutil
+import requests
 
 from rlinf.utils.http_client import no_proxy_env
-from rlinf.utils.logging import get_logger
-from rlinf.workers.rollout.vllm.wte.client import WteHttpClient
 
 
-@dataclass
-class ManagedServerConfig:
-    """Configuration for auto-launching an external vLLM or vLLM-Omni HTTP server.
-
-    Accelerators are assigned to the parent Worker by Cluster placement.
-    Use ``env`` to enable the development endpoints on a trusted vLLM server
-    (``VLLM_SERVER_DEV_MODE=1``). CUDA IPC with pickled handles also requires
-    ``VLLM_ALLOW_INSECURE_SERIALIZATION=1`` on the receiver.
-    """
-
-    command: list[str]
-    host: str = "127.0.0.1"
-    port: int = 8100
-    env: dict[str, str] = field(default_factory=dict)
-    log_path: Optional[str] = None
-    startup_timeout_s: float = 300.0
+def _watch_parent(parent_pid: int) -> None:
+    # Ray can kill the owning worker without running its shutdown hook.
+    while os.getppid() == parent_pid:
+        time.sleep(1)
+    os.killpg(os.getpgrp(), signal.SIGKILL)
 
 
-class VLLMServerProcess:
-    """Lifecycle & fault-tolerance manager for an external vLLM / vLLM-Omni server."""
-
-    _ISOLATED_DIST_ENV_KEYS = (
+def _configure_server_env(backend: str) -> None:
+    # The frontend creates its own distributed group on the assigned GPU.
+    for key in (
         "MASTER_ADDR",
         "MASTER_PORT",
         "RANK",
@@ -63,151 +46,137 @@ class VLLMServerProcess:
         "WORLD_SIZE",
         "LOCAL_WORLD_SIZE",
         "GROUP_RANK",
-    )
+    ):
+        os.environ.pop(key, None)
+    os.environ["VLLM_SERVER_DEV_MODE"] = "1"
+    if backend == "ipc":
+        os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
+    else:
+        os.environ.pop("VLLM_ALLOW_INSECURE_SERIALIZATION", None)
 
-    def __init__(self, cfg: ManagedServerConfig) -> None:
-        self.cfg = cfg
-        host = f"[{cfg.host}]" if ":" in cfg.host else cfg.host
-        self.base_url = f"http://{host}:{cfg.port}"
-        self.client = WteHttpClient(self.base_url)
-        self._proc: Optional[subprocess.Popen] = None
-        self._log_file: Optional[Any] = None
 
-    def _build_env(self) -> dict[str, str]:
-        with no_proxy_env():
-            env = os.environ.copy()
-        for key in (*self._ISOLATED_DIST_ENV_KEYS, "PYTHONPATH", "VIRTUAL_ENV"):
-            env.pop(key, None)
-        env.update(self.cfg.env)
-        return env
+def _run_vllm_server(server_args: dict, parent_pid: int) -> None:
+    os.setpgrp()
+    threading.Thread(target=_watch_parent, args=(parent_pid,), daemon=True).start()
+    _configure_server_env(server_args["weight_transfer_config"]["backend"])
+    with no_proxy_env():
+        import uvloop
+        from vllm.entrypoints.common.cli_args import (
+            make_arg_parser,
+            validate_parsed_serve_args,
+        )
+        from vllm.entrypoints.common.startup import cli_env_setup
+        from vllm.entrypoints.launchers.api_server.entry import run_server
+        from vllm.logger import configure_logging_from_args
+        from vllm.utils.argparse_utils import FlexibleArgumentParser
 
-    def _addresses(self) -> list[tuple]:
-        return socket.getaddrinfo(self.cfg.host, self.cfg.port, type=socket.SOCK_STREAM)
+        cli_env_setup()
+        parser = make_arg_parser(FlexibleArgumentParser())
+        parser.set_defaults(**server_args)
+        args = parser.parse_args([])
+        configure_logging_from_args(args)
+        validate_parsed_serve_args(args)
+        uvloop.run(run_server(args))
 
-    def _check_port_available(self) -> None:
-        for family, _, _, _, address in self._addresses():
-            with socket.socket(family, socket.SOCK_STREAM) as probe:
-                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                probe.bind(address)
-                probe.listen(1)
 
-    def _owns_listener(self) -> bool:
-        if self._proc is None or self._proc.poll() is not None:
-            return False
-        addresses = {(family, addr[0]) for family, _, _, _, addr in self._addresses()}
-        sockets = [
-            conn
-            for conn in psutil.net_connections(kind="tcp")
-            if conn.status == psutil.CONN_LISTEN and conn.laddr.port == self.cfg.port
-        ]
-        listeners = []
-        for family, host in addresses:
-            wildcard = "0.0.0.0" if family == socket.AF_INET else "::"
-            matches = [
-                conn
-                for conn in sockets
-                if conn.family == family and conn.laddr.ip in {host, wildcard}
-            ]
-            if not matches and family == socket.AF_INET:
-                # A dual-stack IPv6 listener can also serve IPv4 health checks.
-                matches = [conn for conn in sockets if conn.laddr.ip == "::"]
-            listeners.extend(matches)
-        try:
-            return bool(listeners) and all(
-                conn.pid is not None and os.getpgid(conn.pid) == self._proc.pid
-                for conn in listeners
-            )
-        except (ProcessLookupError, PermissionError):
-            return False
+class VLLMServerProcess:
+    """Own the local frontend, its engine processes and its control client."""
 
-    def start(self, wait_ready: bool = True) -> WteHttpClient:
-        """Launch the managed process and optionally wait for its own listener."""
+    def __init__(
+        self,
+        server_args: dict,
+        port: int,
+        *,
+        host: str = "127.0.0.1",
+    ):
+        self._server_args = dict(server_args, host=host, port=port)
+        self.base_url = f"http://{host}:{port}"
+        self._http = requests.Session()
+        self._http.trust_env = False
+        self._proc: mp.Process | None = None
+
+    def start(self) -> None:
+        """Spawn a server and wait until its own HTTP endpoint is healthy."""
         if self._proc is not None:
-            if self._proc.poll() is None:
-                if wait_ready:
-                    self.wait_ready()
-                return self.client
-            self.stop()
-
-        self._check_port_available()
-        stdout_target: Any = subprocess.DEVNULL
-        if self.cfg.log_path:
-            os.makedirs(os.path.dirname(self.cfg.log_path) or ".", exist_ok=True)
-            self._log_file = open(self.cfg.log_path, "ab")
-            stdout_target = self._log_file
-
-        get_logger().info("Starting vLLM at %s", self.base_url)
+            raise RuntimeError(f"vLLM already started at {self.base_url}")
+        with socket.socket() as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind((self._server_args["host"], self._server_args["port"]))
+            probe.listen(1)
+        proc = mp.get_context("spawn").Process(
+            target=_run_vllm_server,
+            args=(self._server_args, os.getpid()),
+            daemon=False,
+        )
+        proc.start()
+        self._proc = proc
         try:
-            env = self._build_env()
-            if not shutil.which(self.cfg.command[0], path=env.get("PATH")):
-                raise FileNotFoundError(self.cfg.command[0])
-            self._proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-S",
-                    str(Path(__file__).with_name("_watchdog.py")),
-                    str(os.getpid()),
-                    *self.cfg.command,
-                ],
-                env=env,
-                stdout=stdout_target,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-            if wait_ready:
-                self.wait_ready()
+            deadline = time.monotonic() + 300
+            while time.monotonic() < deadline:
+                if not proc.is_alive():
+                    raise RuntimeError(
+                        f"vLLM at {self.base_url} exited during startup (code {proc.exitcode})"
+                    )
+                if self.is_alive():
+                    return
+                time.sleep(1)
+            raise TimeoutError(f"vLLM at {self.base_url} was not ready after 300s")
         except BaseException:
             self.stop()
             raise
-        return self.client
-
-    def wait_ready(self) -> None:
-        """Poll the health endpoint until ready or raise TimeoutError."""
-        deadline = time.monotonic() + self.cfg.startup_timeout_s
-        while time.monotonic() < deadline:
-            if self._proc is not None and self._proc.poll() is not None:
-                raise RuntimeError(
-                    f"Managed server at {self.base_url} exited prematurely with code "
-                    f"{self._proc.returncode} (log: {self.cfg.log_path})"
-                )
-            if self.is_alive():
-                return
-            time.sleep(1.0)
-        raise TimeoutError(
-            f"Managed server at {self.base_url} failed to become ready within "
-            f"{self.cfg.startup_timeout_s}s"
-        )
 
     def is_alive(self) -> bool:
-        """Check that the managed process is running and serving requests."""
-        return (
-            self._proc is not None
-            and self._proc.poll() is None
-            and self.client.is_healthy(timeout=2.0)
-            and self._owns_listener()
-        )
+        """Require the listening socket to belong to our own process group."""
+        proc = self._proc
+        if proc is None or not proc.is_alive():
+            return False
+        try:
+            if self._http.get(f"{self.base_url}/health", timeout=2).status_code != 200:
+                return False
+        except requests.RequestException:
+            return False
+        # Never send IPC handles to a different process that won the port race.
+        for conn in psutil.net_connections(kind="tcp4"):
+            if (
+                conn.status == psutil.CONN_LISTEN
+                and conn.laddr == (self._server_args["host"], self._server_args["port"])
+                and conn.pid is not None
+            ):
+                try:
+                    return os.getpgid(conn.pid) == proc.pid
+                except (ProcessLookupError, PermissionError):
+                    return False
+        return False
+
+    def control(self, path: str, **params: str) -> None:
+        """Pause or resume the local generation scheduler."""
+        self._http.post(
+            self.base_url + path, params=params, timeout=120
+        ).raise_for_status()
+
+    def weight_info(self) -> dict:
+        """Read the version actually loaded on this server."""
+        response = self._http.get(f"{self.base_url}/weight_info", timeout=10)
+        response.raise_for_status()
+        return response.json()
 
     def stop(self) -> None:
-        """Terminate the managed process group and close its log file."""
-        proc = self._proc
+        """Stop the entire server group even if its leader already exited."""
+        proc, self._proc = self._proc, None
         try:
             if proc is not None:
-                # start_new_session makes the child PID the process group ID.
-                # Workers can outlive the server process that spawned them.
                 try:
                     os.killpg(proc.pid, signal.SIGTERM)
-                    deadline = time.monotonic() + 10
-                    while time.monotonic() < deadline:
-                        proc.poll()  # Reap the leader so an empty group disappears.
-                        os.killpg(proc.pid, 0)
-                        time.sleep(0.05)
+                except ProcessLookupError:
+                    # The child may still be starting, before os.setpgrp().
+                    if proc.is_alive():
+                        proc.terminate()
+                proc.join(timeout=10)
+                try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
-                    pass
-                proc.wait(timeout=5)
-                self._proc = None
+                    if proc.is_alive():
+                        proc.kill()
+                proc.join(timeout=5)
         finally:
-            if self._log_file is not None:
-                self._log_file.close()
-                self._log_file = None
-            self.client.close()
+            self._http.close()

@@ -114,60 +114,13 @@ def launch_sglang_session_server(
     """
     from rlinf.config import resolve_session_task_type
     from rlinf.workers.rollout.session_server.server_worker import (
-        SessionServerWorker,
+        launch_session_server_group,
     )
 
     task_type = resolve_session_task_type(cfg)
-    rollout_placements = rollout_placement.get_placement(cluster)
-    rollout_node_ranks = list(
-        dict.fromkeys(placement.cluster_node_rank for placement in rollout_placements)
-    ) or [0]
-
-    raw_num_servers = OmegaConf.select(cfg, "session_server.num_servers", default=None)
-    num_session_servers = (
-        len(rollout_node_ranks) if raw_num_servers is None else int(raw_num_servers)
+    session_server, rollout_node_ranks = launch_session_server_group(
+        cfg, cluster, rollout_placement
     )
-    if num_session_servers < 1:
-        raise ValueError(
-            f"Expected session_server.num_servers >= 1, got {num_session_servers}"
-        )
-
-    session_node_group = OmegaConf.select(
-        cfg, "session_server.node_group", default=None
-    )
-    if session_node_group is not None:
-        labels = (
-            [session_node_group]
-            if isinstance(session_node_group, str)
-            else [str(label) for label in session_node_group]
-        )
-        group_nodes = 0
-        for label in labels:
-            node_group = cluster.get_node_group(label)
-            if node_group is None:
-                raise ValueError(f"Unknown session_server.node_group label {label!r}.")
-            group_nodes += len(node_group.node_ranks)
-        num_nodes = max(1, group_nodes)
-        session_node_ranks = [idx % num_nodes for idx in range(num_session_servers)]
-    else:
-        session_node_ranks = [
-            rollout_node_ranks[idx % len(rollout_node_ranks)]
-            for idx in range(num_session_servers)
-        ]
-
-    session_group_name = str(
-        OmegaConf.select(cfg, "session_server.group_name", default="SessionServer")
-        or "SessionServer"
-    )
-    session_server = SessionServerWorker.create_group(cfg).launch(
-        cluster=cluster,
-        name=session_group_name,
-        placement_strategy=NodePlacementStrategy(
-            node_ranks=session_node_ranks,
-            node_group_label=session_node_group,
-        ),
-    )
-
     session_router = None
     default_router_enable = task_type == "agentic"
     router_enabled = bool(

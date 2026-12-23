@@ -87,7 +87,7 @@ TEMPLATE = """\
 
 <what it tries to do, what happens instead, and why it matters, in 1-3 plain sentences>
 
-Suggested fix: <one sentence, then a code block when code changes>
+Suggested fix: <one direct sentence; add a short code block or suggestion only when it helps>
 
 Evidence: <one line: command and result, or trace; for unresolved, what settles it>
 """

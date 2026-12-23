@@ -34,8 +34,9 @@ from typing import Any, Optional, Sequence
 
 from omegaconf import DictConfig, OmegaConf
 
-from rlinf.config import is_vllm_server, resolve_session_task_type
-from rlinf.scheduler import Channel, Cluster, Worker
+from rlinf.config import resolve_session_task_type
+from rlinf.scheduler import Channel, Cluster, NodePlacementStrategy, Worker
+from rlinf.scheduler.placement import PlacementStrategy
 from rlinf.scheduler.worker.worker_group import WorkerGroup
 from rlinf.utils.http_client import InferenceHTTPClient
 from rlinf.workers.rollout.session_server.agentic_entry import AgenticEntry
@@ -60,6 +61,62 @@ class SessionServerGroup(WorkerGroup):
         """Collect endpoint specs from every rank and build a serializable SessionProxy."""
         endpoints = self.get_endpoint_spec().wait()
         return build_session_proxy(endpoints)
+
+
+def launch_session_server_group(
+    cfg: DictConfig, cluster: Cluster, rollout_placement: PlacementStrategy
+) -> tuple[SessionServerGroup, list[int]]:
+    """Place session servers and return the rollout nodes for router placement."""
+    rollout_placements = rollout_placement.get_placement(cluster)
+    rollout_node_ranks = list(
+        dict.fromkeys(placement.cluster_node_rank for placement in rollout_placements)
+    ) or [0]
+
+    raw_num_servers = OmegaConf.select(cfg, "session_server.num_servers", default=None)
+    num_session_servers = (
+        len(rollout_node_ranks) if raw_num_servers is None else int(raw_num_servers)
+    )
+    if num_session_servers < 1:
+        raise ValueError(
+            f"Expected session_server.num_servers >= 1, got {num_session_servers}"
+        )
+
+    session_node_group = OmegaConf.select(
+        cfg, "session_server.node_group", default=None
+    )
+    if session_node_group is not None:
+        labels = (
+            [session_node_group]
+            if isinstance(session_node_group, str)
+            else [str(label) for label in session_node_group]
+        )
+        group_nodes = 0
+        for label in labels:
+            node_group = cluster.get_node_group(label)
+            if node_group is None:
+                raise ValueError(f"Unknown session_server.node_group label {label!r}.")
+            group_nodes += len(node_group.node_ranks)
+        num_nodes = max(1, group_nodes)
+        session_node_ranks = [idx % num_nodes for idx in range(num_session_servers)]
+    else:
+        session_node_ranks = [
+            rollout_node_ranks[idx % len(rollout_node_ranks)]
+            for idx in range(num_session_servers)
+        ]
+
+    session_group_name = str(
+        OmegaConf.select(cfg, "session_server.group_name", default="SessionServer")
+        or "SessionServer"
+    )
+    session_server = SessionServerWorker.create_group(cfg).launch(
+        cluster=cluster,
+        name=session_group_name,
+        placement_strategy=NodePlacementStrategy(
+            node_ranks=session_node_ranks,
+            node_group_label=session_node_group,
+        ),
+    )
+    return session_server, rollout_node_ranks
 
 
 class SessionServerWorker(Worker):
@@ -166,8 +223,6 @@ class SessionServerWorker(Worker):
         keepalive_timeout: float = 4.0,
     ) -> None:
         """Bind this session server to a router URL or direct server URLs."""
-        if router_url and is_vllm_server(self._cfg):
-            raise ValueError("vLLM sessions require direct server_urls, got router_url")
         await self._close_backend_clients()
         if router_url:
             self._router_client = InferenceHTTPClient(
@@ -230,21 +285,6 @@ class SessionServerWorker(Worker):
     async def set_loaded_versions(self, versions: dict[int, int]) -> None:
         """Record the weight versions every serving instance has loaded."""
         self._loaded_versions = [int(version) for version in versions.values()]
-
-    async def pause_sampling(self) -> None:
-        """Wait for all admitted agentic turns and block new ones until resumed."""
-        if self._agentic_entry is None:
-            raise RuntimeError("pause_sampling requires an initialized agentic entry")
-        await asyncio.wait_for(
-            self._agentic_entry.pause_sampling(),
-            timeout=self._client_request_timeout_s(),
-        )
-
-    async def resume_sampling(self) -> None:
-        """Release waiting agentic turns after version publication."""
-        if self._agentic_entry is None:
-            raise RuntimeError("resume_sampling requires an initialized agentic entry")
-        self._agentic_entry.resume_sampling()
 
     def min_loaded_version(self) -> Optional[int]:
         """Return the lowest loaded weight version across serving instances."""
@@ -361,12 +401,9 @@ class SessionServerWorker(Worker):
             generate_timeouts = [self._generate_timeout_s] + [
                 float(settings.generate_timeout_s) for settings in per_task.values()
             ]
-            # A vLLM request can wait for a weight update before its generation
-            # and payload write timeouts start.
-            admission = self._generate_timeout_s if is_vllm_server(self._cfg) else 0.0
-            return (
-                admission + max(generate_timeouts) + self._payload_put_timeout_s + 30.0
-            )
+            # Cover the longest engine generate plus payload write backpressure
+            # plus local server overhead between router response and HTTP return.
+            return max(generate_timeouts) + self._payload_put_timeout_s + 30.0
         if self._only_eval:
             if self._embodied_entry is None:
                 raise RuntimeError(
@@ -774,8 +811,6 @@ class SessionServerWorker(Worker):
     async def stop(self) -> None:
         """Stop all serving loops, payload writers, and backend clients with error isolation."""
         self._stopping = True
-        if self._agentic_entry is not None:
-            self._agentic_entry.stop_sampling()
         first_error: Optional[BaseException] = None
 
         if self._channel_server_task is not None:
