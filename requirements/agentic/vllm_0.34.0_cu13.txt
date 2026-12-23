@@ -1,0 +1,2 @@
+# vLLM server with native weight transfer on CUDA 13.
+vllm==0.34.0

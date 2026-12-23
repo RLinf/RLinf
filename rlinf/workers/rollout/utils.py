@@ -320,8 +320,8 @@ EMBODIED_ROLLOUT_TASK_TYPES = EMBODIED_SESSION_TASK_TYPES
 
 def bind_rollout_weight_sync(
     actor: "FSDPActor",
-) -> tuple[typing.Callable[..., None] | None, typing.Callable[[], None] | None]:
-    """Return send and close callbacks for rollouts that cannot receive RLinf sends."""
+) -> tuple[typing.Callable[..., None], typing.Callable[[], None] | None]:
+    """Select the actor sender once, retaining native RLinf sends by default."""
     rollout = actor.cfg.rollout
     if (
         rollout.get("rollout_backend") == "vllm"
@@ -330,7 +330,7 @@ def bind_rollout_weight_sync(
         from rlinf.workers.rollout.vllm.wte.fsdp import bind_weight_sync
 
         return bind_weight_sync(actor)
-    return None, None
+    return actor._sync_rollout_weights, None
 
 
 def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:

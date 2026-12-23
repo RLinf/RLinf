@@ -19,376 +19,88 @@ GPU cases skip when the required CUDA devices are unavailable.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import ctypes
+import json
 import multiprocessing
 import os
 import pickle
+import socket
+import subprocess
+import sys
 import threading
 import time
 from contextlib import ExitStack
+from datetime import timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import requests
 import torch
+import torch.distributed as dist
+from omegaconf import OmegaConf
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Shard
 from torch.multiprocessing.reductions import rebuild_cuda_tensor
 
-from rlinf.workers.rollout.vllm.wte.client import (
-    WteHttpClient,
-    _encode_safetensors_b64,
-)
+from rlinf.hybrid_engines.weight_syncer import BucketWeightSyncer
+from rlinf.scheduler import AcceleratorType, Cluster, Worker, WorkerAddress
+from rlinf.scheduler.manager import ConnectionManager
+from rlinf.workers.rollout.utils import bind_rollout_weight_sync
+from rlinf.workers.rollout.vllm import process
+from rlinf.workers.rollout.vllm.server_worker import VLLMServerWorker
+from rlinf.workers.rollout.vllm.wte.client import WteHttpClient
 from rlinf.workers.rollout.vllm.wte.cuda_ipc import _encode_cuda_ipc_handles
+from rlinf.workers.rollout.vllm.wte.fsdp import sync_fsdp_buckets
 from rlinf.workers.rollout.vllm.wte.nccl_sender import (
     NcclWteSender,
     _resolve_nccl_lib_path,
 )
 
 
-def _mock_json_response(payload: dict, status_code: int = 200) -> MagicMock:
-    resp = MagicMock()
-    resp.status_code = status_code
-    resp.content = b"{}" if payload is not None else b""
-    resp.json.return_value = payload
-    resp.raise_for_status.return_value = None
-    return resp
-
-
 @pytest.fixture
 def cuda_trainer(monkeypatch):
     """Expose a single CUDA device for protocol tests without a GPU."""
-    monkeypatch.setattr(torch.version, "cuda", "12.6")
+    monkeypatch.setattr(Worker, "accelerator_type", AcceleratorType.NV_GPU)
+    monkeypatch.setattr(Worker, "torch_platform", torch.cuda)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
 
 
-def test_encode_safetensors_b64_roundtrip() -> None:
-    from safetensors.torch import load as safetensors_load
-
-    tensors = {
-        "lora_A": torch.randn(4, 8, dtype=torch.float32),
-        "lora_B": torch.randn(8, 4, dtype=torch.bfloat16),
-    }
-    b64 = _encode_safetensors_b64(tensors)
-    recovered = safetensors_load(base64.b64decode(b64))
-    assert set(recovered.keys()) == {"lora_A", "lora_B"}
-    assert torch.allclose(recovered["lora_A"], tensors["lora_A"])
-    assert torch.equal(recovered["lora_B"], tensors["lora_B"])
-
-
-@pytest.mark.parametrize("receiver", ["omni", "legacy_omni", "vllm"])
-@pytest.mark.usefixtures("cuda_trainer")
-def test_wte_http_client_full_lifecycle_and_abort_on_error(receiver) -> None:
-    cli = WteHttpClient("http://127.0.0.1:8200", timeout=2.0)
-    calls: list[tuple[str, dict]] = []
-    status = {"weight_version": "6"}
-
-    def fake_post(url: str, json: dict | None = None, timeout: float | None = None):
-        path = url.replace("http://127.0.0.1:8200", "")
-        calls.append((path, json or {}))
-        if path == "/start_weight_update":
-            if receiver == "vllm":
-                return _mock_json_response({"ok": True, "path": path})
-            if receiver == "omni":
-                status["active_update_id"] = json["update_id"]
-            return _mock_json_response({"update_id": json["update_id"]})
-        return _mock_json_response({"ok": True, "path": path})
-
-    cli._session.post = fake_post  # type: ignore[method-assign]
-    cli._session.get = MagicMock(return_value=_mock_json_response(status))
-
-    with patch(
-        "rlinf.workers.rollout.vllm.wte.client._encode_cuda_ipc_handles",
-        return_value=(
-            {
-                "names": ["w"],
-                "dtype_names": ["float32"],
-                "shapes": [[2]],
-                "ipc_handles_pickled": "AA==",
-            },
-            [],
-        ),
-    ):
-        res = cli.sync_full_weights(
-            {"w": torch.zeros(2), "b": torch.ones(2)}, weight_version="7", chunk_size=1
-        )
-    assert res["ok"] is True
-    assert [c[0] for c in calls] == [
-        "/init_weight_transfer_engine",
-        "/start_weight_update",
-        "/update_weights",
-        "/update_weights",
-        "/finish_weight_update",
-    ]
-    assert calls[1][1]["weight_version"] == "7"
-    update_id = calls[1][1]["update_id"]
-    if receiver == "vllm":
-        cli._session.get.assert_not_called()
-    else:
-        cli._session.get.assert_called_once_with(
-            f"{cli.base_url}/get_weight_version", timeout=2.0
-        )
-    for _, body in calls[2:4]:
-        if receiver == "omni":
-            assert body["update_info"]["update_id"] == update_id
-        else:
-            assert "update_id" not in body["update_info"]
-    assert calls[4][1] == {"weight_version": "7", "update_id": update_id}
-
-    # Abort path when /update_weights fails
-    calls.clear()
-    with patch.object(cli, "update_weights", side_effect=RuntimeError("boom")):
-        with pytest.raises(RuntimeError, match="boom"):
-            cli.sync_full_weights({"w": torch.zeros(2)}, weight_version="8")
-    assert [path for path, _ in calls] == [
-        "/start_weight_update",
-        "/abort_weight_update",
-    ]
-
-
-@pytest.mark.parametrize("legacy", [False, True])
-def test_version_query_uses_backend_route(legacy):
-    client = WteHttpClient("http://receiver")
-    response = requests.Response()
-    response.status_code = 404
-    error = requests.HTTPError(response=response)
-    version = _mock_json_response({"weight_version": "v2"})
-    replies = [error, version] if legacy else [version]
-    with patch.object(client._session, "get", side_effect=replies) as get:
-        assert client.get_weight_version() == {"weight_version": "v2"}
-    paths = [call.args[0] for call in get.call_args_list]
-    expected = ["http://receiver/weight_info"]
-    if legacy:
-        expected.append("http://receiver/get_weight_version")
-    assert paths == expected
-
-
-@pytest.mark.usefixtures("cuda_trainer")
-def test_unsupported_abort_never_commits_partial_weights():
-    client = WteHttpClient("http://receiver")
-    paths = []
-
-    def post(url, **kwargs):
-        path = url.removeprefix(client.base_url)
-        paths.append(path)
-        if path in {"/update_weights", "/abort_weight_update"}:
-            raise requests.HTTPError(path)
-        return _mock_json_response({})
-
-    with (
-        patch.object(client._session, "post", side_effect=post),
-        patch(
-            "rlinf.workers.rollout.vllm.wte.client._encode_cuda_ipc_handles",
-            return_value=({}, []),
-        ),
-    ):
-        with pytest.raises(requests.HTTPError, match="/update_weights"):
-            client.sync_full_weights({"w": torch.zeros(2)})
-    assert paths == [
-        "/init_weight_transfer_engine",
-        "/start_weight_update",
-        "/update_weights",
-        "/abort_weight_update",
-    ]
-
-
-def test_wte_http_client_lora_http() -> None:
-    cli = WteHttpClient("http://127.0.0.1:8200")
-    calls: list[tuple[str, dict]] = []
-    status = {"weight_version": "v1"}
-
-    def fake_post(url: str, json: dict | None = None, timeout: float | None = None):
-        path = url.replace("http://127.0.0.1:8200", "")
-        calls.append((path, json or {}))
-        if path == "/start_weight_update":
-            status["active_update_id"] = json["update_id"]
-            return _mock_json_response({"update_id": json["update_id"]})
-        return _mock_json_response({"status": "ok"})
-
-    cli._session.post = fake_post  # type: ignore[method-assign]
-    cli._session.get = MagicMock(return_value=_mock_json_response(status))
-
-    specs = [{"lora_name": "task_a", "lora_int_id": 1, "lora_rank": 8}]
-    tensors = {"task_a": {"q_proj.lora_A.weight": torch.ones(2, 2)}}
-    out = cli.sync_lora_adapters(
-        specs, tensors, mode="http", weight_version="v2", reset_prefix_cache=True
-    )
-    assert "task_a" in out["adapters"]
-    assert calls[0][0] == "/start_weight_update"
-    assert calls[0][1]["lora_adapter"]["lora_name"] == "task_a"
-    assert "safetensors_b64" in calls[1][1]["update_info"]
-    assert calls[1][1]["update_info"]["update_id"] == calls[0][1]["update_id"]
-    assert calls[2][1]["reset_prefix_cache"] is True
-
-
-@pytest.mark.usefixtures("cuda_trainer")
-def test_ipc_lora_initializes_before_start_and_aborts_failed_transfer():
-    client = WteHttpClient("http://receiver")
-    paths = []
-    status = {"weight_version": "0"}
-
-    def post(url, **kwargs):
-        path = url.removeprefix(client.base_url)
-        paths.append(path)
-        if path == "/start_weight_update":
-            status["active_update_id"] = kwargs["json"]["update_id"]
-            return _mock_json_response({"update_id": kwargs["json"]["update_id"]})
-        if path == "/update_weights":
-            raise requests.HTTPError("injected transfer failure")
-        return _mock_json_response({})
-
-    with (
-        patch.object(client._session, "post", side_effect=post) as send,
-        patch.object(client._session, "get", return_value=_mock_json_response(status)),
-        patch(
-            "rlinf.workers.rollout.vllm.wte.client._encode_cuda_ipc_handles",
-            return_value=({}, []),
-        ),
-    ):
-        with pytest.raises(requests.HTTPError, match="transfer failure"):
-            client.sync_lora_adapters(
-                [{"lora_name": "a", "peft_config": {"r": 1}}],
-                {"a": {"w": torch.ones(1)}},
-                mode="ipc",
-            )
-    assert paths == [
-        "/init_weight_transfer_engine",
-        "/start_weight_update",
-        "/update_weights",
-        "/abort_weight_update",
-    ]
-    _, start, chunk, abort = [call.kwargs["json"] for call in send.call_args_list]
-    assert chunk["update_info"]["update_id"] == start["update_id"] == abort["update_id"]
-
-
-@pytest.mark.parametrize("abort", [False, True])
-def test_named_update_followed_by_anonymous_update(abort):
-    client = WteHttpClient("http://receiver")
-    status = {"weight_version": "0", "active_update_id": "first"}
-    with (
-        patch.object(client._session, "post") as send,
-        patch.object(
-            client._session, "get", return_value=_mock_json_response(status)
-        ) as get,
-    ):
-        send.return_value = _mock_json_response({"update_id": "first"})
-        client.start_weight_update(update_id="first")
-        client.update_lora_weights_http({"w": torch.ones(1)})
-        first = send.call_args.kwargs["json"]["update_info"]
-        client.finish_weight_update(update_id="first", abort=abort)
-        send.return_value = _mock_json_response({"update_id": "__unnamed__"})
-        client.start_weight_update()
-        client.update_lora_weights_http({"w": torch.ones(1)})
-        get.assert_called_once()
-        assert "update_id" not in send.call_args.kwargs["json"]["update_info"]
-        assert first["update_id"] == "first"
-
-
-def test_retry_after_lost_finish_returns_committed_version():
-    client = WteHttpClient("http://receiver")
-    committed = {"outcome": "COMMITTED", "weight_version": "7", "update_id": "u"}
-    with (
-        patch.object(client._session, "post") as post,
-        patch.object(client._session, "get") as get,
-    ):
-        post.return_value = _mock_json_response(committed)
-        get.return_value = _mock_json_response(
-            {"weight_version": "7", "active_update_id": None}
-        )
-        assert client.start_weight_update(update_id="u") == committed
-    get.assert_not_called()
-    assert [call.args[0] for call in post.call_args_list] == [
-        f"{client.base_url}/init_weight_transfer_engine",
-        f"{client.base_url}/start_weight_update",
-    ]
-
-
-@pytest.mark.parametrize("reply", [{"update_id": "other"}, {"update_id": None}, []])
-def test_invalid_start_reply_aborts_only_the_requested_session(reply):
-    client = WteHttpClient("http://receiver")
-    with patch.object(client._session, "post") as send:
-        send.return_value = _mock_json_response(reply)
-        with pytest.raises(requests.RequestException, match="Expected"):
-            client.start_weight_update(update_id="ours")
-    assert send.call_args.args[0].endswith("/abort_weight_update")
-    assert send.call_args.kwargs["json"] == {"update_id": "ours"}
-
-
-@pytest.mark.parametrize("failure", ["mismatch", "invalid", "http_error", "timeout"])
-def test_failed_session_check_aborts_before_sending_chunks(failure):
-    client = WteHttpClient("http://receiver")
-    with (
-        patch.object(client._session, "post") as send,
-        patch.object(client._session, "get") as get,
-    ):
-        send.return_value = _mock_json_response({"update_id": "ours"})
-        if failure == "timeout":
-            get.side_effect = requests.Timeout("status timed out")
-        elif failure == "http_error":
-            response = requests.Response()
-            response.status_code = 404
-            get.return_value = response
-        elif failure == "invalid":
-            get.return_value = _mock_json_response({})
-        else:
-            get.return_value = _mock_json_response(
-                {"weight_version": "0", "active_update_id": "other"}
-            )
-        with pytest.raises(requests.RequestException):
-            client.start_weight_update(update_id="ours")
-    assert send.call_args.args[0].endswith("/abort_weight_update")
-    assert send.call_args.kwargs["json"] == {"update_id": "ours"}
-
-
-@pytest.mark.parametrize("echo_id", [True, False], ids=["legacy_omni", "vllm"])
-def test_nccl_chunk_id_is_receiver_specific(echo_id):
-    omni = WteHttpClient("http://omni", wte_backend="nccl")
-    peer = WteHttpClient("http://peer", wte_backend="nccl")
-    clients = [omni, peer]
-    status = {"weight_version": "0", "active_update_id": "u"}
+def test_nccl_bucket_reaches_all_receivers(cuda_trainer):
+    clients = [WteHttpClient(f"http://peer{i}") for i in range(2)]
     tensor = torch.ones(2)
     with (
         patch("ctypes.CDLL") as cdll,
         patch("torch.cuda.device"),
         patch("torch.cuda.current_stream", return_value=MagicMock(cuda_stream=2048)),
         patch.object(torch.Tensor, "to", return_value=tensor),
-        patch.object(
-            omni._session, "post", return_value=_mock_json_response({"update_id": "u"})
-        ),
-        patch.object(omni._session, "get", return_value=_mock_json_response(status)),
-        patch.object(
-            peer._session,
-            "post",
-            return_value=_mock_json_response({"update_id": "u"} if echo_id else {}),
-        ),
-        patch.object(
-            peer._session,
-            "get",
-            return_value=_mock_json_response({"weight_version": "0"}),
-        ),
-        patch.object(omni, "post_collective", return_value={}) as send_omni,
-        patch.object(peer, "post_collective", return_value={}) as send_peer,
+        patch.object(clients[0], "post_collective", return_value={}) as first,
+        patch.object(clients[1], "post_collective", return_value={}) as second,
     ):
         sender = NcclWteSender()
         sender._comm = ctypes.c_void_p(123)
         sender._clients = tuple(clients)
         cdll.return_value.ncclCommGetAsyncError.return_value = 0
         cdll.return_value.ncclBroadcast.return_value = 0
-        for client in clients:
-            client._wte_initialized = True
-            client.start_weight_update(update_id="u")
-        sender.broadcast_tensors({"w": tensor}, clients)
-        info = send_peer.call_args.args[1]["update_info"]
-        assert info["names"] == ["w"] and "update_id" not in info
-        assert send_omni.call_args.args[1]["update_info"] == {**info, "update_id": "u"}
         cdll.return_value.ncclCommAbort.return_value = 0
-        sender.destroy()
-    for post in (send_peer, send_omni):
-        assert post.call_args.args[:2] == ("/shutdown_weight_transfer_engine", {})
+        try:
+            sender.broadcast_tensors({"w": tensor})
+            for call in (first, second):
+                assert call.call_args.args[0] == "/update_weights"
+                assert call.call_args.args[1]["update_info"]["names"] == ["w"]
+        finally:
+            sender.destroy()
+    for call in (first, second):
+        assert call.call_args.args[:2] == ("/shutdown_weight_transfer_engine", {})
 
 
-@pytest.mark.parametrize("abort", [True, False])
-def test_nccl_shutdown_releases_peers_and_local_rank_together(abort):
+def test_nccl_shutdown_releases_peers_and_local_rank_together(cuda_trainer):
     local = threading.Event()
     remote = threading.Event()
 
@@ -405,26 +117,37 @@ def test_nccl_shutdown_releases_peers_and_local_rank_together(abort):
         remote.set()
         return {}
 
-    client = WteHttpClient("http://receiver", wte_backend="nccl")
+    client = WteHttpClient("http://receiver")
     with patch("ctypes.CDLL") as cdll, patch("torch.cuda.device") as device:
         sender = NcclWteSender(device_index=1)
         sender._comm = ctypes.c_void_p(123)
         sender._clients = (client,)
-        client._wte_initialized = True
-        fn = (
-            cdll.return_value.ncclCommAbort
-            if abort
-            else cdll.return_value.ncclCommDestroy
-        )
+        fn = cdll.return_value.ncclCommAbort
         fn.side_effect = release
         with patch.object(client, "post_collective", side_effect=shutdown) as post:
-            sender.destroy(abort=abort)
+            sender.destroy()
             sender.destroy()
             post.assert_awaited_once()
         device.assert_called_once_with(1)
         fn.assert_called_once()
-        assert not client._wte_initialized and not sender.is_initialized
+        assert not sender.is_initialized
         assert sender._http is None
+
+
+def test_actor_shutdown_releases_only_local_nccl_after_rollout_stops(cuda_trainer):
+    client = WteHttpClient("http://receiver")
+    with (
+        patch("ctypes.CDLL") as cdll,
+        patch("torch.cuda.device"),
+        patch.object(client, "post_collective") as post,
+    ):
+        sender = NcclWteSender()
+        sender._comm = ctypes.c_void_p(123)
+        sender._clients = (client,)
+        cdll.return_value.ncclCommAbort.return_value = 0
+        sender.destroy(shutdown_receivers=False)
+        cdll.return_value.ncclCommAbort.assert_called_once()
+        post.assert_not_called()
 
 
 @pytest.mark.usefixtures("cuda_trainer")
@@ -437,58 +160,28 @@ def test_nccl_shutdown_timeout_invalidates_sender():
         done.set()
         return 0
 
-    client = WteHttpClient("http://receiver", wte_backend="nccl")
+    client = WteHttpClient("http://receiver")
     with (
         patch("ctypes.CDLL") as cdll,
         patch("torch.cuda.device"),
         patch.object(client, "post_collective", side_effect=requests.ConnectionError()),
-        patch.object(client, "_receiver_world_size", return_value=1),
     ):
         cdll.return_value.ncclCommAbort.side_effect = stuck
         sender = NcclWteSender(timeout=0.2)
-        client._nccl_sender = sender
         sender._comm = ctypes.c_void_p(123)
         sender._clients = (client,)
         try:
             with pytest.raises(TimeoutError, match="ncclCommAbort"):
-                client.close()
+                sender.destroy()
             assert not done.is_set()
-            assert not sender.is_initialized and not client._wte_initialized
+            assert not sender.is_initialized
             with pytest.raises(RuntimeError, match="Cannot reuse"):
-                client.ensure_wte_initialized()
+                sender.init_group([client], 1)
             client.close()
             cdll.return_value.ncclCommAbort.assert_called_once()
         finally:
             unblock.set()
             assert done.wait(2)
-
-
-def test_nccl_http_client_discovers_tp_size():
-    client = WteHttpClient("http://receiver", wte_backend="nccl")
-    with (
-        patch.object(
-            client._session, "get", return_value=_mock_json_response({"world_size": 2})
-        ) as get,
-        patch("rlinf.workers.rollout.vllm.wte.nccl_sender.NcclWteSender") as sender,
-    ):
-        client.ensure_wte_initialized()
-    assert get.call_args.args[0] == "http://receiver/get_world_size"
-    sender.return_value.init_group.assert_called_once_with(
-        [client], packed=False, receiver_world_sizes=[2]
-    )
-
-
-def test_nccl_update_options():
-    client = WteHttpClient("http://receiver", wte_backend="nccl", device_index=2)
-    tensors = {"w": torch.ones(1)}
-    with patch.object(client, "update_weights_nccl") as broadcast:
-        with pytest.raises(ValueError, match="lora_adapter"):
-            client.update_weights(tensors, lora_name="adapter")
-        with pytest.raises(ValueError, match="device_index=2"):
-            client.update_weights(tensors, device_index=0)
-        broadcast.assert_not_called()
-        client.update_weights(tensors, device_index=2)
-        broadcast.assert_called_once_with(tensors)
 
 
 @pytest.mark.usefixtures("cuda_trainer")
@@ -515,7 +208,6 @@ def test_nccl_wte_sender_path_resolution_and_mocked_init(
         )
     )
     mock_cdll.ncclAllReduce.return_value = 0
-    mock_cdll.ncclCommDestroy.return_value = 0
     mock_cdll.ncclCommAbort.return_value = 0
 
     with (
@@ -528,31 +220,27 @@ def test_nccl_wte_sender_path_resolution_and_mocked_init(
         sender = NcclWteSender(device_index=0, nccl_lib_path=str(fake_lib))
         fake_cli = MagicMock()
         fake_cli.post_collective = AsyncMock(return_value={"ok": True})
-        out = sender.init_group([fake_cli], packed=False)
-        assert out["world_size"] == 2
-        assert sender.is_initialized is True
-        init_payload = fake_cli.post_collective.call_args.args[1]["init_info"]
-        assert init_payload["rank_offset"] == 1
-        assert init_payload["world_size"] == 2
-        assert "nccl_unique_id_b64" in init_payload
-        # Re-init uses non-blocking ncclCommAbort (#367)
-        sender.init_group([fake_cli], packed=False)
-        mock_cdll.ncclCommAbort.assert_called_once()
         second = MagicMock()
         second.post_collective = AsyncMock(return_value={})
-        result = sender.init_group([fake_cli, second], receiver_world_sizes=[2, 1])
-        assert result["world_size"] == 4
-        assert second.post_collective.call_args.args[1]["init_info"]["rank_offset"] == 3
-        with pytest.raises(ValueError, match="Receivers differ"):
-            sender.broadcast_tensors({}, [second])
         with pytest.raises(ValueError, match="positive worker count"):
-            sender.init_group([fake_cli], receiver_world_sizes=[0])
+            sender.init_group([fake_cli], 0)
+        sender.init_group([fake_cli, second], 2)
+        assert sender.is_initialized
+        init_payload = fake_cli.post_collective.call_args.args[1]["init_info"]
+        assert init_payload["rank_offset"] == 1
+        assert init_payload["world_size"] == 5
+        assert init_payload["packed"]
+        assert "nccl_unique_id_b64" in init_payload
+        assert second.post_collective.call_args.args[1]["init_info"]["rank_offset"] == 3
+        with pytest.raises(RuntimeError, match="Cannot reuse"):
+            sender.init_group([fake_cli], 1)
         sender.destroy()
+        sender = NcclWteSender(device_index=0, nccl_lib_path=str(fake_lib))
         fake_cli.post_collective.reset_mock()
         second.post_collective.reset_mock()
         second.post_collective.side_effect = init_error
         with pytest.raises(type(init_error), match=str(init_error)):
-            sender.init_group([fake_cli, second])
+            sender.init_group([fake_cli, second], 1)
         assert [call.args[0] for call in fake_cli.post_collective.await_args_list] == [
             "/init_weight_transfer_engine",
             "/shutdown_weight_transfer_engine",
@@ -562,7 +250,7 @@ def test_nccl_wte_sender_path_resolution_and_mocked_init(
         sender.destroy()
         assert sender.is_initialized is False
         with pytest.raises(RuntimeError, match="Cannot reuse"):
-            sender.init_group([fake_cli, second])
+            sender.init_group([fake_cli, second], 1)
 
 
 @pytest.mark.parametrize("operation", ["init", "broadcast"])
@@ -590,7 +278,7 @@ def test_nccl_cleanup_preserves_original_failure(operation, caplog):
             with pytest.raises(
                 RuntimeError, match=r"collective failed \(rc=3\): unknown error"
             ):
-                sender.init_group([client])
+                sender.init_group([client], 1)
         else:
             sender._comm = ctypes.c_void_p(123)
             sender._clients = (client,)
@@ -599,62 +287,9 @@ def test_nccl_cleanup_preserves_original_failure(operation, caplog):
                 RuntimeError,
                 match=r"ncclCommGetAsyncError failed \(rc=3\): unknown error",
             ):
-                sender.broadcast_tensors({}, [client])
+                sender.broadcast_tensors({})
         assert not sender.is_initialized
-        assert not client._wte_initialized
         assert "ncclCommAbort failed (rc=2)" in caplog.text
-
-
-@pytest.mark.parametrize("backend", ["full", "lora", "nccl"])
-@pytest.mark.parametrize("supports_abort", [True, False])
-@pytest.mark.parametrize("response_status", [None, 408])
-@pytest.mark.usefixtures("cuda_trainer")
-def test_lost_start_ack(backend, supports_abort, response_status):
-    client = WteHttpClient("http://receiver")
-    client._wte_initialized = True
-    calls = []
-
-    def post(path, body):
-        calls.append((path, body))
-        if path == "/start_weight_update":
-            if response_status is not None:
-                response = requests.Response()
-                response.status_code = response_status
-                raise requests.HTTPError("gateway timeout", response=response)
-            raise requests.ConnectionError("lost start response")
-        assert path == "/abort_weight_update"
-        if not supports_abort:
-            raise requests.HTTPError("endpoint unavailable")
-        return {}
-
-    def sync():
-        if backend == "full":
-            client.sync_full_weights({"w": torch.ones(1)})
-        elif backend == "lora":
-            client.sync_lora_adapters(
-                [{"lora_name": "a"}], {"a": {"w": torch.ones(1)}}, mode="http"
-            )
-        else:
-            sender = object.__new__(NcclWteSender)
-            sender._comm = ctypes.c_void_p(1)
-            sender._clients = (client,)
-            sender.device_index = 0
-            sender.sync_weights({"w": torch.ones(1)}, [client])
-
-    with patch.object(client, "_post", side_effect=post):
-        with pytest.raises(
-            requests.RequestException if supports_abort else RuntimeError
-        ):
-            sync()
-        assert calls[0][0] == "/start_weight_update"
-        assert calls[1] == (
-            "/abort_weight_update",
-            {"update_id": calls[0][1]["update_id"]},
-        )
-        if not supports_abort:
-            with pytest.raises(RuntimeError, match="restore the receiver"):
-                sync()
-            assert len(calls) == 2
 
 
 def test_collective_http_deadline_cancels_slow_body():
@@ -692,167 +327,87 @@ def test_collective_http_deadline_cancels_slow_body():
             ):
                 futures[0].result(timeout=2)
             assert time.monotonic() - start < 1
-            assert not client._wte_initialized
         finally:
             pool.close()
             server.shutdown()
             thread.join()
 
 
-def test_collective_and_control_requests_trust_same_private_ca(tmp_path, monkeypatch):
-    import asyncio
-    import ssl
-    import subprocess
-    import threading
-    import time
+def test_collective_posts_reach_every_rank_without_a_proxy(monkeypatch):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-    key = tmp_path / "key.pem"
-    cert = tmp_path / "ca.pem"
-    subprocess.run(
-        [
-            "openssl",
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-keyout",
-            str(key),
-            "-out",
-            str(cert),
-            "-days",
-            "1",
-            "-subj",
-            "/CN=localhost",
-            "-addext",
-            "subjectAltName=IP:127.0.0.1",
-        ],
-        check=True,
-        capture_output=True,
-    )
-    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(cert))
-    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    from rlinf.workers.rollout.vllm.wte.nccl_sender import _ReceiverPosts
+
+    # Each receiver waits for every peer to enter, like NCCL group initialization.
+    peers = 101
+    ready = threading.Barrier(peers, timeout=10)
+    for key in ("HTTP_PROXY", "http_proxy"):
+        monkeypatch.setenv(key, "http://127.0.0.1:1")
+    for key in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(key, raising=False)
+
+    class Server(ThreadingHTTPServer):
+        request_queue_size = peers
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             self.rfile.read(int(self.headers["Content-Length"]))
-            body = b'{"ok":true}'
+            if self.path == "/init_weight_transfer_engine":
+                ready.wait()
             self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(cert, key)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+    with Server(("127.0.0.1", 0), Handler) as server, ExitStack() as stack:
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
-        try:
-            client = WteHttpClient(f"https://127.0.0.1:{server.server_port}")
-            assert client._post("/control", {}) == {"ok": True}
-            import aiohttp
+        stack.callback(thread.join)
+        stack.callback(server.shutdown)
+        clients = [
+            WteHttpClient(f"http://127.0.0.1:{server.server_port}")
+            for _ in range(peers)
+        ]
+        for client in clients:
+            stack.callback(client.close)
+        clients[0].start_weight_update()
+        pool = _ReceiverPosts()
+        stack.callback(pool.close)
+        with pool.post(
+            clients, "/init_weight_transfer_engine", [{}] * peers, time.monotonic() + 15
+        ) as replies:
+            for reply in replies:
+                reply.result(timeout=16)
 
-            async def verify():
-                async with aiohttp.ClientSession() as session:
-                    return await client.post_collective(
-                        "/collective", {}, time.monotonic() + 5, session=session
-                    )
 
-            assert asyncio.run(verify()) == {"ok": True}
-        finally:
-            server.shutdown()
-            thread.join()
-
-
-@pytest.mark.parametrize("tensors", [{}, {"w": torch.ones(1)}])
-def test_sync_rejects_wrong_group_before_any_request(tensors):
-    receiver = MagicMock()
+def test_broadcast_requires_initialized_group():
     sender = object.__new__(NcclWteSender)
     sender._comm = ctypes.c_void_p()
     with pytest.raises(RuntimeError, match="init_group"):
-        sender.sync_weights(tensors, [receiver])
-    sender._comm = ctypes.c_void_p(1)
-    sender._clients = (MagicMock(),)
-    with pytest.raises(ValueError, match="Receivers differ"):
-        sender.sync_weights(tensors, [receiver])
-    assert receiver.method_calls == []
+        sender.broadcast_tensors({"w": torch.ones(1)})
 
 
-def test_pause_clears_prefix_cache_by_default():
+def test_rejected_ipc_bucket_propagates_to_sender():
     client = WteHttpClient("http://receiver")
-    with patch.object(
-        client._session, "post", return_value=_mock_json_response({})
-    ) as post:
-        client.pause()
-        client.pause(clear_cache=False)
-    assert [call.args[0] for call in post.call_args_list] == [
-        "http://receiver/pause?mode=wait&clear_cache=true",
-        "http://receiver/pause?mode=wait&clear_cache=false",
-    ]
-
-
-@pytest.mark.parametrize("backend", ["ipc", "nccl"])
-def test_full_update_preflight_has_no_remote_side_effects(
-    backend, cuda_trainer, monkeypatch
-):
-    client = WteHttpClient("http://receiver", wte_backend=backend, device_index=1)
-    with patch.object(client._session, "request") as request:
-        with pytest.raises(ValueError, match="at least one"):
-            client.sync_full_weights({})
-        with pytest.raises(ValueError, match="device index"):
-            client.sync_full_weights({"w": torch.ones(1)})
-        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-        with pytest.raises(RuntimeError, match="NVIDIA CUDA"):
-            client.sync_full_weights({"w": torch.ones(1)})
-        request.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    "weights", [{}, {"w": torch.ones(1), "bad": torch.tensor(True)}]
-)
-def test_nccl_rejects_invalid_update_before_first_chunk(weights, cuda_trainer):
-    client = WteHttpClient("http://receiver", wte_backend="nccl")
-    with patch("ctypes.CDLL"), patch.object(client._session, "request") as request:
-        sender = NcclWteSender()
-        sender._comm = ctypes.c_void_p(1)
-        sender._clients = (client,)
-        for sync in (
-            client.sync_full_weights,
-            lambda weights, **kw: sender.sync_weights(weights, [client], **kw),
-        ):
-            with pytest.raises(
-                ValueError,
-                match="Unsupported NCCL dtype for bad" if weights else "at least one",
-            ):
-                sync(weights, chunk_size=1)
-        request.assert_not_called()
-
-
-def test_lora_preflight_checks_all_adapters_before_start():
-    client = WteHttpClient("http://receiver", wte_backend="nccl")
-    adapters = [{"lora_name": "a"}, {"lora_name": "b"}]
-    weights = {"a": {"w": torch.ones(1)}, "b": {}}
-    with patch.object(client._session, "request") as request:
-        with pytest.raises(ValueError, match="IPC LoRA"):
-            client.sync_lora_adapters(adapters, weights)
-        with pytest.raises(ValueError, match="adapter 'b'"):
-            client.sync_lora_adapters(adapters, weights, mode="http")
-        request.assert_not_called()
-
-
-def test_direct_updates_reject_incompatible_transports():
-    tensors = {"w": torch.ones(1)}
-    for backend, method in (
-        ("ipc", "update_weights_nccl"),
-        ("nccl", "update_weights_ipc"),
+    with (
+        patch.object(
+            client, "_post", side_effect=requests.HTTPError("rejected")
+        ) as post,
+        patch(
+            "rlinf.workers.rollout.vllm.wte.client._encode_cuda_ipc_handles",
+            return_value=({"names": ["w"]}, []),
+        ),
     ):
-        client = WteHttpClient("http://receiver", wte_backend=backend)
-        with patch.object(client._session, "request") as request:
-            with pytest.raises(ValueError, match="wte_backend"):
-                getattr(client, method)(tensors)
-            request.assert_not_called()
+        with pytest.raises(requests.HTTPError, match="rejected"):
+            client.update_weights({"w": torch.ones(1)})
+    post.assert_called_once_with("/update_weights", {"update_info": {"names": ["w"]}})
+
+
+def test_nccl_invalid_dtype_fails_before_broadcast():
+    client = WteHttpClient("http://receiver")
+    sender = object.__new__(NcclWteSender)
+    sender._comm = ctypes.c_void_p(1)
+    sender._clients = (client,)
+    with pytest.raises(ValueError, match="Unsupported NCCL dtype"):
+        sender.broadcast_tensors({"w": torch.ones(1, dtype=torch.complex64)})
 
 
 def _send(connection, gpu_uuid, pair, senders_ready):
@@ -913,7 +468,11 @@ def _receive(connection, gpu_uuid, pair):
 
 @pytest.mark.parametrize("pairs", [1, 2], ids=["one-pair", "two-independent-pairs"])
 def test_cuda_ipc_rank_pairs(pairs):
-    if not torch.version.cuda or torch.cuda.device_count() < pairs:
+    if (
+        Worker.accelerator_type != AcceleratorType.NV_GPU
+        or not Worker.torch_platform.is_available()
+        or Worker.torch_platform.device_count() < pairs
+    ):
         pytest.skip(f"CUDA IPC requires {pairs} visible NVIDIA GPU(s)")
     context = multiprocessing.get_context("spawn")
     senders_ready = context.Barrier(pairs)
@@ -948,7 +507,11 @@ def _stop_process(process):
 
 
 def test_nccl_init_failure_restores_trainer_device():
-    if not torch.version.cuda or torch.cuda.device_count() < 2:
+    if (
+        Worker.accelerator_type != AcceleratorType.NV_GPU
+        or not Worker.torch_platform.is_available()
+        or Worker.torch_platform.device_count() < 2
+    ):
         pytest.skip("Device restoration requires two visible NVIDIA GPUs")
     original = torch.cuda.current_device()
     target = (original + 1) % torch.cuda.device_count()
@@ -961,33 +524,8 @@ def test_nccl_init_failure_restores_trainer_device():
         library.return_value.ncclGetUniqueId.side_effect = fail_on_sender_device
         sender = NcclWteSender(device_index=target)
         with pytest.raises(RuntimeError, match="injected NCCL"):
-            sender.init_group([object()])
+            sender.init_group([object()], 1)
     assert torch.cuda.current_device() == original
-
-
-@pytest.mark.parametrize("method", ["finish_weight_update", "abort_weight_update"])
-def test_default_end_binds_and_clears_named_session(method):
-    client = WteHttpClient("http://receiver")
-    client._active_update_id = client._chunk_update_id = "named"
-    with patch.object(
-        client._session, "post", return_value=_mock_json_response({})
-    ) as send:
-        getattr(client, method)()
-    assert send.call_args.kwargs["json"] == {"update_id": "named"}
-    assert client.weight_update_payload({}) == {"update_info": {}}
-
-
-def test_failed_abort_blocks_reuse():
-    client = WteHttpClient("http://receiver")
-    client._active_update_id = client._chunk_update_id = "named"
-    with patch.object(client._session, "post", side_effect=requests.Timeout):
-        with pytest.raises(ValueError, match="active update"):
-            client.abort_weight_update("other")
-        with pytest.raises(requests.Timeout):
-            client.abort_weight_update()
-    assert client._chunk_update_id is None
-    with pytest.raises(RuntimeError, match="restore"):
-        client.weight_update_payload({})
 
 
 def test_missing_nccl_library(tmp_path, monkeypatch):
@@ -1019,18 +557,474 @@ def test_packed_bucket_keeps_wire_order_and_checks_layout(monkeypatch):
     assert torch.equal(third.view(a.dtype), a)
 
 
-def test_legacy_named_session_uses_default_finish_id():
-    client = WteHttpClient("http://legacy")
+class Receiver(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        if self.path == "/weight_info":
+            self.wfile.write(
+                json.dumps({"weight_version": self.server.version}).encode()
+            )
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
+        with open(os.environ["TEST_LOG"], "a") as log:
+            print(json.dumps([self.path, body]), file=log)
+        if self.path == "/finish_weight_update":
+            self.server.version = body["weight_version"]
+        self.send_response(500 if self.path == os.environ.get("TEST_FAILURE") else 200)
+        self.end_headers()
+
+
+def _serve_test_model(args, parent_pid, engine_keep_alive_s):
+    os.setpgrp()
+    process._configure_server_env(
+        args["weight_transfer_config"]["backend"], engine_keep_alive_s
+    )
+    assert os.environ["VLLM_HTTP_TIMEOUT_KEEP_ALIVE"] == "37"
+    assert args["model"] == "test-model"
+    assert args["host"] == "127.0.0.1"
+    assert args["weight_transfer_config"] == {"backend": "ipc"}
+    assert args["pipeline_parallel_size"] == 1
+    assert args["dtype"] == "bfloat16"
+    assert args["max_num_seqs"] == 4
+    assert args["logprobs_mode"] == "raw_logprobs"
+    assert args["enable_prompt_tokens_details"]
+    assert args["max_model_len"] == 64
+    assert args["gpu_memory_utilization"] == 0.15
+    assert args["enable_prefix_caching"] is False
+    assert os.environ["VLLM_SERVER_DEV_MODE"] == "1"
+    assert os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"] == "1"
+    assert sys.executable == os.environ["TEST_PYTHON"]
+    assert "MASTER_PORT" not in os.environ
+    assert os.getppid() == parent_pid
+    with HTTPServer((args["host"], args["port"]), Receiver) as server:
+        server.version = None
+        server.serve_forever()
+
+
+@pytest.fixture
+def server(tmp_path, monkeypatch):
+    from rlinf.config import validate_rollout_cfg
+
+    monkeypatch.setenv("TEST_LOG", str(tmp_path / "requests"))
+    monkeypatch.setenv("TEST_PYTHON", sys.executable)
+    monkeypatch.setenv("MASTER_PORT", "12345")
+    monkeypatch.setattr(process, "_run_vllm_server", _serve_test_model)
+    cfg = OmegaConf.create(
+        {
+            "runner": {"seq_length": 64},
+            "session_server": {"engine_keep_alive_s": 37},
+            "rollout": {
+                "rollout_backend": "vllm",
+                "return_logprobs": True,
+                "model": {
+                    "model_path": "test-model",
+                    "model_type": "qwen2.5",
+                    "precision": "bf16",
+                },
+                "max_running_requests": 4,
+                "tensor_parallel_size": 1,
+                "gpu_memory_utilization": 0.15,
+                "vllm": {
+                    "backend_type": "server",
+                    "enable_prefix_caching": False,
+                },
+            },
+        }
+    )
+    validate_rollout_cfg(cfg.rollout, OmegaConf.create({}))
+    # Run the real process manager without a Ray cluster or port lock.
+    monkeypatch.setattr(Worker, "__init__", lambda self: None)
+    monkeypatch.setattr(
+        Worker, "acquire_free_port", lambda self: Cluster.find_free_port()
+    )
+    manager = ConnectionManager()
+    monkeypatch.setattr(ConnectionManager, "get_proxy", lambda: manager)
+    worker = VLLMServerWorker(cfg)
+    worker._worker_address = WorkerAddress("rollout", 0)
+    try:
+        yield worker
+    finally:
+        worker.stop()
+
+
+def test_in_place_keeps_private_kv_and_uses_server_capacity_default(server):
+    cfg = server._cfg
+    cfg.rollout.vllm.enable_prefix_caching = True
+    cfg.rollout.pause_mode = "in_place"
+    del cfg.rollout.max_running_requests
+    cfg.algorithm = {"sampling_params": {"temperature": 0.7}}
+    args = server._build_server_args()
+    assert not args["enable_prefix_caching"]
+    assert "max_num_seqs" not in args
+    assert args["logprobs_mode"] == "processed_logprobs"
+    assert args["generation_config"] == "vllm"
+
+
+def test_disaggregated_server_preserves_pipeline_ranks(server):
+    worker = server
+    cfg = worker._cfg
+    cfg.rollout.pipeline_parallel_size = 2
+    receiver = VLLMServerWorker(cfg, SimpleNamespace(is_disaggregated=True))
+    args = receiver._build_server_args()
+    assert args["weight_transfer_config"] == {"backend": "nccl"}
+    assert args["tensor_parallel_size"] == 1
+    assert args["pipeline_parallel_size"] == 2
+
+
+def test_server_and_actor_use_one_initialized_receiver(server, tmp_path):
+    worker = server
+    assert not worker.is_healthy()
+    worker.init_worker()
+    assert worker.is_healthy()
+    assert os.environ["MASTER_PORT"] == "12345"
+    with pytest.raises(ValueError, match="weight_version"):
+        worker.sync_model_from_actor(version=0)
+    with pytest.raises(ValueError, match="retract"):
+        worker.pause_generation("abort")
+    manager = ConnectionManager.get_proxy()
+    name = worker.worker_address.get_name()
+    assert manager.get_http_endpoint(name) == worker.get_server_url()
+    actor = SimpleNamespace(
+        cfg=worker._cfg,
+        _cfg={},
+        _rollout_group_name="rollout",
+        _component_placement=SimpleNamespace(is_disaggregated=False),
+        _weight_dst_rank_in_rollout=(0, 0),
+        torch_device_type="cpu",
+        device=0,
+        bucket_capacity=32,
+        param_names_need_sync=["weight"],
+    )
+    payload = {"names": ["weight"]}
     with (
-        patch.object(client, "_get", return_value={"weight_version": "1"}),
-        patch.object(client, "_post", return_value={"update_id": "ours"}) as post,
+        ExitStack() as resources,
+        patch("rlinf.workers.rollout.vllm.wte.fsdp.validate_cuda_device"),
+        patch.object(dist, "get_world_size", return_value=1),
+        patch(
+            "rlinf.workers.rollout.vllm.wte.client._encode_cuda_ipc_handles",
+            return_value=(payload, []),
+        ),
     ):
-        client.start_weight_update(update_id="ours")
-        assert client.weight_update_payload({}) == {"update_info": {}}
-        with pytest.raises(ValueError, match="Already updating"):
-            client.start_weight_update(update_id="other")
-        client.finish_weight_update()
-        post.assert_called_with("/finish_weight_update", {"update_id": "ours"})
-        client.start_weight_update()
-        client.abort_weight_update()
-        post.assert_called_with("/abort_weight_update", {})
+        sync, close = bind_rollout_weight_sync(actor)
+        resources.callback(close)
+        for version in (0, 7):
+            worker.pause_generation()
+            sync({"weight": torch.ones(2)}, version=version)
+            worker.sync_model_from_actor(version=version)
+            with pytest.raises(RuntimeError, match=f"Expected version {version + 1}"):
+                worker.sync_model_from_actor(version=version + 1)
+            worker.continue_generation()
+    worker.stop()
+    assert not worker.is_healthy()
+    assert manager.get_http_endpoint(name) is None
+    records = (tmp_path / "requests").read_text().splitlines()
+    expected = [["/init_weight_transfer_engine", {"init_info": {}}]]
+    for version in (0, 7):
+        expected.extend(
+            [
+                ["/pause?mode=keep&clear_cache=true", {}],
+                ["/start_weight_update", {}],
+                ["/update_weights", {"update_info": payload}],
+                ["/finish_weight_update", {"weight_version": str(version)}],
+                ["/resume", {}],
+            ]
+        )
+    assert [json.loads(line) for line in records] == expected
+
+
+def test_failed_server_init_releases_receiver(server, tmp_path, monkeypatch):
+    worker = server
+    monkeypatch.setenv("TEST_FAILURE", "/init_weight_transfer_engine")
+    worker.init_worker()
+    assert worker.is_healthy()
+    worker.pause_generation("in_place")
+    client = WteHttpClient(worker.get_server_url(), device_index=0)
+    try:
+        with pytest.raises(requests.HTTPError):
+            client.init_weight_transfer_engine()
+    finally:
+        client.close()
+        worker.stop()
+    assert not worker.is_healthy()
+    with pytest.raises(RuntimeError, match="init_worker"):
+        worker.get_server_url()
+    assert "clear_cache=false" in (tmp_path / "requests").read_text()
+    assert "/resume" not in (tmp_path / "requests").read_text()
+
+
+class _IPv6Receiver(HTTPServer):
+    address_family = socket.AF_INET6
+
+
+def _serve_ipv6(args, parent_pid, engine_keep_alive_s):
+    os.setpgrp()
+    with _IPv6Receiver((args["host"], args["port"]), Receiver) as server:
+        server.serve_forever()
+
+
+@pytest.mark.skipif(not socket.has_ipv6, reason="IPv6 unavailable")
+def test_server_owns_ipv6_listener(monkeypatch):
+    with socket.socket(socket.AF_INET6) as probe:
+        try:
+            probe.bind(("::1", 0))
+        except OSError:
+            pytest.skip("IPv6 loopback unavailable")
+        port = probe.getsockname()[1]
+    monkeypatch.setattr(process, "_run_vllm_server", _serve_ipv6)
+    launcher = process.VLLMServerProcess({}, port, host="::1", engine_keep_alive_s=37)
+    try:
+        assert launcher.base_url == f"http://[::1]:{port}"
+        launcher.start()
+        assert launcher.is_alive()
+    finally:
+        launcher.stop()
+
+
+def test_launcher_rejects_foreign_listener_before_spawn():
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", 0))
+        other.listen()
+        launcher = process.VLLMServerProcess(
+            {}, other.getsockname()[1], engine_keep_alive_s=37
+        )
+        with pytest.raises(OSError):
+            launcher.start()
+        assert launcher._proc is None
+        launcher.stop()
+
+
+def test_launcher_rejects_foreign_listener_after_spawn():
+    from threading import Thread
+
+    with HTTPServer(("127.0.0.1", 0), Receiver) as other:
+        thread = Thread(target=other.serve_forever)
+        thread.start()
+        launcher = process.VLLMServerProcess(
+            {}, other.server_port, engine_keep_alive_s=37
+        )
+        try:
+            launcher._proc = process.mp.get_context("spawn").Process(
+                target=time.sleep, args=(30,)
+            )
+            launcher._proc.start()
+            assert requests.get(launcher.base_url + "/health", timeout=3).ok
+            assert not launcher.is_alive()
+        finally:
+            launcher.stop()
+            other.shutdown()
+            thread.join()
+
+
+def _leave_child_running(args, parent_pid, engine_keep_alive_s):
+    os.setpgrp()
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    Path(os.environ["TEST_PID"]).write_text(str(child.pid))
+
+
+def test_launcher_stops_workers_after_leader_exit(monkeypatch, tmp_path):
+    import psutil
+
+    monkeypatch.setattr(process, "_run_vllm_server", _leave_child_running)
+    marker = tmp_path / "pid"
+    monkeypatch.setenv("TEST_PID", str(marker))
+    launcher = process.VLLMServerProcess(
+        {}, Cluster.find_free_port(), engine_keep_alive_s=37
+    )
+    with pytest.raises(RuntimeError, match="exited during startup"):
+        launcher.start()
+    assert launcher._proc is None
+    pid = int(marker.read_text())
+    deadline = time.monotonic() + 5
+    while psutil.pid_exists(pid):
+        try:
+            if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+                break
+        except psutil.NoSuchProcess:
+            break
+        if time.monotonic() > deadline:
+            pytest.fail("Engine survived the exit of the server process")
+        time.sleep(0.05)
+
+
+def test_watchdog_stops_service_after_worker_death():
+    import psutil
+
+    service = (
+        "import os,sys; "
+        "from rlinf.workers.rollout.vllm.process import _watch_parent; "
+        "_watch_parent(int(sys.argv[1]))"
+    )
+    parent_code = (
+        "import os, subprocess, sys, time; "
+        f"p=subprocess.Popen([sys.executable, '-c', {service!r}, str(os.getpid())], start_new_session=True); "
+        "print(p.pid, flush=True); time.sleep(60)"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", parent_code], stdout=subprocess.PIPE
+    ) as parent:
+        child = psutil.Process(int(parent.stdout.readline()))
+        parent.kill()
+        parent.wait(timeout=5)
+        try:
+            deadline = time.monotonic() + 20
+            while child.is_running() and child.status() != psutil.STATUS_ZOMBIE:
+                if time.monotonic() > deadline:
+                    pytest.fail("Service survived the death of its owner")
+                time.sleep(0.05)
+        finally:
+            if child.is_running():
+                child.kill()
+
+
+def _run_sender(rank: int, rendezvous: Path) -> None:
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=rendezvous.as_uri(),
+        timeout=timedelta(seconds=30),
+    )
+    client = WteHttpClient("http://127.0.0.1", device_index=rank)
+    try:
+        mesh = init_device_mesh("cpu", (2,))
+        syncer = BucketWeightSyncer(
+            bucket_size=4, bucket_dtype="bf16", bucket_device="cpu"
+        )
+        names = ["a", "b", "c"]
+        if rank:
+            names.reverse()
+        state = {
+            name: DTensor.from_local(torch.tensor([float(rank)]), mesh, [Shard(0)])
+            for name in names
+        }
+        sent = []
+        fail_on = None
+
+        def update(tensors):
+            (name,) = tensors
+            sent.append(name)
+            torch.testing.assert_close(
+                tensors[name], torch.tensor([0, 1], dtype=torch.bfloat16)
+            )
+            if rank == 1 and name == fail_on:
+                raise RuntimeError("receiver rejected weights")
+
+        def sync():
+            asyncio.run(sync_fsdp_buckets([client], syncer, state, names, version=19))
+
+        with (
+            patch.object(client, "update_weights", update),
+            patch.object(client, "_post", return_value={}) as post,
+        ):
+            sync()
+            assert sent == ["a", "b", "c"]
+
+            # A failure on either the first or last send must reach both ranks.
+            for fail_on, expected in (("a", ["a"]), ("c", ["a", "b", "c"])):
+                sent.clear()
+                error = "receiver rejected" if rank else "Another FSDP rank"
+                with pytest.raises(RuntimeError, match=error):
+                    sync()
+                assert sent == expected
+
+            assert [call.args[0] for call in post.call_args_list].count(
+                "/finish_weight_update"
+            ) == 1
+
+            # Disaggregated ranks gather together, but only rank zero broadcasts.
+            def broadcast(bucket):
+                if fail_on:
+                    raise RuntimeError("broadcast failed")
+                update(bucket)
+
+            for fail_on in (None, "a"):
+                sent.clear()
+                transfer = sync_fsdp_buckets(
+                    [client] if rank == 0 else [],
+                    syncer,
+                    state,
+                    names,
+                    20,
+                    broadcast=broadcast if rank == 0 else None,
+                )
+                if fail_on:
+                    with pytest.raises(
+                        RuntimeError,
+                        match="Another FSDP rank" if rank else "broadcast failed",
+                    ):
+                        asyncio.run(transfer)
+                else:
+                    asyncio.run(transfer)
+                    assert sent == ([] if rank else ["a", "b", "c"])
+            fail_on = None
+
+            # The first send must already be running during the next gather.
+            started, gathered = Event(), Event()
+
+            class OverlappedGather(BucketWeightSyncer):
+                def iter_buckets(self, state_dict, version):
+                    for i, bucket in enumerate(
+                        super().iter_buckets(state_dict, version)
+                    ):
+                        if i == 1:
+                            assert started.wait(timeout=5)
+                            gathered.set()
+                        yield bucket
+
+            def slow_update(tensors):
+                started.set()
+                assert gathered.wait(timeout=5)
+                update(tensors)
+
+            sent.clear()
+            syncer = OverlappedGather(
+                bucket_size=4, bucket_dtype="bf16", bucket_device="cpu"
+            )
+            with patch.object(client, "update_weights", slow_update):
+                sync()
+            assert sent == ["a", "b", "c"]
+
+            sent.clear()
+            if rank:
+                del state["b"]
+            with pytest.raises(ValueError, match="bucket plan"):
+                sync()
+            assert not sent
+
+            # A rank that fails between gathers cannot join a bucket-level
+            # all_reduce. Its worker must unwind and disconnect the other rank.
+            state["b"] = state["a"]
+            syncer = BucketWeightSyncer(
+                bucket_size=32, bucket_dtype="bf16", bucket_device="cpu"
+            )
+            full_tensor = DTensor.full_tensor
+
+            def fail_after_first_gather(tensor):
+                value = full_tensor(tensor)
+                if rank == 1:
+                    raise ValueError("staging failed")
+                return value
+
+            with (
+                patch.object(DTensor, "full_tensor", fail_after_first_gather),
+                patch.object(
+                    dist,
+                    "all_reduce",
+                    side_effect=AssertionError("unexpected collective"),
+                ),
+                pytest.raises(
+                    ValueError if rank else RuntimeError,
+                    match="staging failed" if rank else "closed|reset",
+                ),
+            ):
+                sync()
+            assert not sent
+    finally:
+        client.close()
+        dist.destroy_process_group()
+
+
+def test_fsdp_ranks_gather_and_stop_together(tmp_path):
+    torch.multiprocessing.spawn(_run_sender, args=(tmp_path / "group",), nprocs=2)

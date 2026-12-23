@@ -22,6 +22,7 @@ import signal
 import socket
 import threading
 import time
+from ipaddress import ip_address
 
 import psutil
 import requests
@@ -36,7 +37,7 @@ def _watch_parent(parent_pid: int) -> None:
     os.killpg(os.getpgrp(), signal.SIGKILL)
 
 
-def _configure_server_env(backend: str) -> None:
+def _configure_server_env(backend: str, engine_keep_alive_s: int) -> None:
     # The frontend creates its own distributed group on the assigned GPU.
     for key in (
         "MASTER_ADDR",
@@ -48,6 +49,7 @@ def _configure_server_env(backend: str) -> None:
         "GROUP_RANK",
     ):
         os.environ.pop(key, None)
+    os.environ["VLLM_HTTP_TIMEOUT_KEEP_ALIVE"] = str(engine_keep_alive_s)
     os.environ["VLLM_SERVER_DEV_MODE"] = "1"
     if backend == "ipc":
         os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
@@ -55,10 +57,14 @@ def _configure_server_env(backend: str) -> None:
         os.environ.pop("VLLM_ALLOW_INSECURE_SERIALIZATION", None)
 
 
-def _run_vllm_server(server_args: dict, parent_pid: int) -> None:
+def _run_vllm_server(
+    server_args: dict, parent_pid: int, engine_keep_alive_s: int
+) -> None:
     os.setpgrp()
     threading.Thread(target=_watch_parent, args=(parent_pid,), daemon=True).start()
-    _configure_server_env(server_args["weight_transfer_config"]["backend"])
+    _configure_server_env(
+        server_args["weight_transfer_config"]["backend"], engine_keep_alive_s
+    )
     with no_proxy_env():
         import uvloop
         from vllm.entrypoints.common.cli_args import (
@@ -87,10 +93,15 @@ class VLLMServerProcess:
         server_args: dict,
         port: int,
         *,
+        engine_keep_alive_s: int,
         host: str = "127.0.0.1",
     ):
-        self._server_args = dict(server_args, host=host, port=port)
-        self.base_url = f"http://{host}:{port}"
+        address = ip_address(host)
+        self._server_args = dict(server_args, host=str(address), port=port)
+        self._engine_keep_alive_s = engine_keep_alive_s
+        self._family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
+        authority = f"[{address}]" if address.version == 6 else str(address)
+        self.base_url = f"http://{authority}:{port}"
         self._http = requests.Session()
         self._http.trust_env = False
         self._proc: mp.Process | None = None
@@ -99,13 +110,13 @@ class VLLMServerProcess:
         """Spawn a server and wait until its own HTTP endpoint is healthy."""
         if self._proc is not None:
             raise RuntimeError(f"vLLM already started at {self.base_url}")
-        with socket.socket() as probe:
+        with socket.socket(self._family) as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind((self._server_args["host"], self._server_args["port"]))
             probe.listen(1)
         proc = mp.get_context("spawn").Process(
             target=_run_vllm_server,
-            args=(self._server_args, os.getpid()),
+            args=(self._server_args, os.getpid(), self._engine_keep_alive_s),
             daemon=False,
         )
         proc.start()
@@ -136,7 +147,7 @@ class VLLMServerProcess:
         except requests.RequestException:
             return False
         # Never send IPC handles to a different process that won the port race.
-        for conn in psutil.net_connections(kind="tcp4"):
+        for conn in psutil.net_connections(kind="tcp"):
             if (
                 conn.status == psutil.CONN_LISTEN
                 and conn.laddr == (self._server_args["host"], self._server_args["port"])

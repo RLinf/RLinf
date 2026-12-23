@@ -52,7 +52,7 @@ Agentic 任务启动校验要求满足以下条件：
    * - ``cluster.auto_scheduler``
      - ``False``
    * - 运行环境
-     - SGLang 需要安装 ``sglang_router``。使用 vLLM 时，在 rollout worker 的 Python 环境中安装 vLLM 0.34.0。
+     - SGLang 需要安装 ``sglang_router``。在 CUDA 13 上使用 vLLM Server 时，运行 ``rlinf install agentic --engine vllm --vllm 0.34.0``。
 
 示例：Search-R1
 ~~~~~~~~~~~~~~~
@@ -78,6 +78,8 @@ Agentic 任务启动校验要求满足以下条件：
      tools.search.server_addr=localhost:8000
 
 使用 **vLLM** 时，参考 ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml``。该配置设置 ``rollout.rollout_backend: vllm``，在单机上让每个 FSDP rank 与一个 vLLM 实例共用一张 GPU。可省略 ``agentloop.agentic_tokenizer`` 或将其设为 ``default``。示例使用 CUDA IPC 同步权重。若 Actor 和 Rollout 使用不同的 GPU，则由 Actor rank 0 通过 NCCL 广播各桶。每个 vLLM 实例必须放在单个节点内。
+
+使用 vLLM 返回 rollout logprob 时，策略温度为 1 可以逐轮调整采样参数。策略温度支持 0.01 到 2，取值不为 1 时，请保持采样温度与策略一致，并关闭采样截断、惩罚和 token 屏蔽，确保与 FSDP 计算的概率一致。
 
 权重更新会开启 vLLM 开发接口，CUDA IPC 还会接收序列化的 Python 对象。请仅在可信的隔离网络中运行。
 

@@ -182,23 +182,17 @@ class AsyncAgentRunner(AgentRunner):
                     self.pause_mode
                 ).wait()
         with self.timer("sync/transfer"):
+            # RLinf sends need a concurrent receiver. WTE completes the push
+            # before the rollout can verify its committed version.
             if self._rollout_backend == "sglang":
                 self.actor.sync_model_to_rollout()
-                self._rollout_target(instance_ids).sync_model_from_actor(
-                    version=version
-                ).wait()
-                self.actor.del_reshard_state_dict().wait()
             elif self._rollout_backend == "vllm":
-                from rlinf.workers.rollout.vllm.server_worker import (
-                    verify_weight_versions,
-                )
-
                 self.actor.sync_model_to_rollout(version=version).wait()
-                verify_weight_versions(
-                    self.rollout,
-                    version,
-                    self.component_placement.rollout_num_model_instances,
-                )
+            self._rollout_target(instance_ids).sync_model_from_actor(
+                version=version
+            ).wait()
+            if self._rollout_backend == "sglang":
+                self.actor.del_reshard_state_dict().wait()
         if pause_generation:
             with self.timer("sync/continue"):
                 self._rollout_target(instance_ids).continue_generation().wait()

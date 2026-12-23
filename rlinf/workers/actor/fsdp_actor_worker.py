@@ -118,7 +118,6 @@ class FSDPActor(FSDPModelManager, Worker):
     policy updates, and syncs updated weights to rollout workers.
     """
 
-    _sync_rollout_weights = None
     _close_rollout_sync = None
 
     def __init__(
@@ -304,6 +303,28 @@ class FSDPActor(FSDPModelManager, Worker):
 
         torch.distributed.barrier()
 
+    def _sync_rollout_weights(
+        self, rollout_state_dict: dict, *, version: int | None
+    ) -> None:
+        """Send via RLinf. The rollout receiver publishes the version."""
+        rollout_dtype = None
+        if self._cfg.get("sync_precision", None) is not None:
+            rollout_dtype = torch_dtype_from_precision(self._cfg.sync_precision)
+
+        targets = (
+            self._weight_dst_rank_in_rollout
+            if self.is_disaggregated
+            else [self._weight_dst_rank_in_rollout]
+        )
+        self.send_hf_weights(
+            rollout_state_dict,
+            self._rollout_group_name,
+            targets,
+            use_cuda_ipc=not self.is_disaggregated,
+            dtype=rollout_dtype,
+            rename_vlm_keys=True,
+        )
+
     @Worker.timer("actor/sync_model_to_rollout")
     def sync_model_to_rollout(self, *, version: int | None = None) -> None:
         """
@@ -319,26 +340,7 @@ class FSDPActor(FSDPModelManager, Worker):
         rollout_state_dict = self.get_model_state_dict(
             cpu_offload=False, full_state_dict=False
         )
-        if self._sync_rollout_weights is not None:
-            self._sync_rollout_weights(rollout_state_dict, version=version)
-        else:
-            rollout_dtype = None
-            if self._cfg.get("sync_precision", None) is not None:
-                rollout_dtype = torch_dtype_from_precision(self._cfg.sync_precision)
-
-            targets = (
-                self._weight_dst_rank_in_rollout
-                if self.is_disaggregated
-                else [self._weight_dst_rank_in_rollout]
-            )
-            self.send_hf_weights(
-                rollout_state_dict,
-                self._rollout_group_name,
-                targets,
-                use_cuda_ipc=not self.is_disaggregated,
-                dtype=rollout_dtype,
-                rename_vlm_keys=True,
-            )
+        self._sync_rollout_weights(rollout_state_dict, version=version)
 
         if self.enable_offload:
             assert not self.is_weight_offloaded, (

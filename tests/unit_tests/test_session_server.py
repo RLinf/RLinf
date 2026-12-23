@@ -4554,10 +4554,15 @@ def test_vllm_session_keeps_version_spans_across_retract(tmp_path, return_logpro
             "runner": {"task_type": "reasoning", "seq_length": 64},
             "algorithm": {
                 "group_size": 1,
-                "sampling_params": {"do_sample": False, "max_new_tokens": 8},
+                "sampling_params": {
+                    "do_sample": False,
+                    "temperature": 1.0,
+                    "max_new_tokens": 8,
+                },
             },
             "rollout": {
                 "rollout_backend": "vllm",
+                "router": {"enable": False, "max_idle_secs": None},
                 "pause_mode": "retract",
                 "vllm": {"backend_type": "server"},
                 "model": {"model_path": str(tmp_path)},
@@ -4612,6 +4617,7 @@ def test_vllm_session_keeps_version_spans_across_retract(tmp_path, return_logpro
                 record_forward=lambda elapsed, count: None,
                 fail_serving=lambda ctx, exc: pytest.fail(f"{ctx}: {exc}"),
                 metrics={},
+                generate_timeout_s=5,
             )
             payloads = _MemoryChannel()
             writer = PayloadWriter(
@@ -4652,6 +4658,7 @@ def test_vllm_session_keeps_version_spans_across_retract(tmp_path, return_logpro
             for invalid in (
                 {"sampling_params": []},
                 {"sampling_params": {"unknown": 1}},
+                {"sampling_params": {"temperature": 3}},
                 {"input_ids": [-1]},
                 {"image_data": []},
             ):
@@ -4723,6 +4730,11 @@ def test_vllm_session_keeps_version_spans_across_retract(tmp_path, return_logpro
                 assert part.input_ids == [4, 5] and part.output_ids == [10, 11]
                 assert part.logprobs == ([-0.1, -0.2] if return_logprobs else None)
 
+            # A search may finish well after a short model request timeout.
+            await entry.note_write_failure(1)
+            entry._groups[1].discarded_at -= 120
+            entry.expire_discard_records()
+            assert (await entry.generate(sid, body)).status_code == 410
             await writer.aclose()
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))

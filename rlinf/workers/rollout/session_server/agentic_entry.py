@@ -327,12 +327,11 @@ class AgenticEntry:
         self._visual_placeholder_ids = _visual_placeholder_ids(
             model.get("model_path") if model else None
         )
-        if backend == "sglang":
-            self._discard_record_ttl_s = float(cfg.rollout.router.max_idle_secs)
-        else:
-            self._discard_record_ttl_s = max(
-                [self._generate_timeout_s, *self._per_task_generate_timeout_s.values()]
-            )
+        # Use the router's default idle window for direct sessions too.
+        # A tool call can outlive an individual generation timeout.
+        self._discard_record_ttl_s = (
+            float(cfg.rollout.router.max_idle_secs) if backend == "sglang" else 600.0
+        )
         self._verify_assembly = bool(session_server_cfg.verify_assembly)
         self._use_media_urls = bool(session_server_cfg.get("use_media_urls", True))
         max_media_store_bytes = (
@@ -622,11 +621,8 @@ class AgenticEntry:
     def expire_discard_records(self) -> None:
         """Drop discard records older than their TTL.
 
-        The sweep piggybacks on the runner's metrics polling. For SGLang,
-        the TTL matches the router's routing-key idle timeout: past it the
-        group's prefix affinity is gone anyway, and any straggler is
-        older than any request the run will ever send for it. Direct requests
-        use the longest generation timeout.
+        The sweep piggybacks on the runner's metrics polling. Direct
+        sessions use the same idle window as routed sessions.
         """
         now = time.monotonic()
         expired = [
@@ -1031,6 +1027,7 @@ class AgenticEntry:
             from rlinf.workers.rollout.vllm.agentic_adapter import validate_turn
 
             error = validate_turn(
+                self._cfg,
                 input_ids,
                 entry,
                 body_fields,

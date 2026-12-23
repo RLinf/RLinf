@@ -254,7 +254,9 @@ exchange gives every request a clear version boundary.
 
 With the session server, both backends support ``retract`` and ``in_place``.
 For vLLM, ``retract`` keeps requests queued during the update and clears
-the KV cache. A turn can span versions, so the session records the version
+the KV cache. With ``in_place``, running requests keep their KV cache, but
+vLLM disables prefix sharing across requests to avoid reusing stale entries.
+A turn can span versions, so the session records the version
 at admission and the version of the final output token.
 
 What Asynchrony Cannot Fix

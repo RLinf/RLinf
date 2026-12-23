@@ -30,7 +30,8 @@ def checkpoint(version):
     embedding = torch.zeros(VOCAB, HIDDEN, dtype=torch.bfloat16)
     embedding[:, 0] = 1
     head = torch.zeros_like(embedding)
-    head[TOKENS[version], 0] = 2 + version
+    # Keep the first distribution broad enough to distinguish policy scores.
+    head[TOKENS[version], 0] = 0.5 if version == 0 else 2 + version
     norm = torch.full((HIDDEN,), float(version + 1), dtype=torch.float32)
     q = torch.arange(HIDDEN, dtype=torch.bfloat16).expand(HIDDEN, -1).T
     return {
@@ -79,6 +80,8 @@ def make_model(path):
     )
     cfg.architectures = ["LlamaForCausalLM"]
     cfg.save_pretrained(path)
+    # A checkpoint's default truncation must not alter the training policy.
+    (path / "generation_config.json").write_text('{"do_sample": true, "top_k": 1}')
     tokens = ["<unk>", "<s>", "</s>"] + [f"t{i}" for i in range(3, VOCAB)]
     tk = Tokenizer(models.WordLevel(dict(zip(tokens, range(VOCAB))), unk_token="<unk>"))
     tk.pre_tokenizer = pre_tokenizers.Whitespace()

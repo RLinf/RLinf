@@ -128,7 +128,7 @@ Staleness
 
 默认使用 ``retract``，原因与多轮 rollout 有关。``in_place`` 模式下，引擎在有请求运行时无法清空 cache，同步前开始、同步后继续的请求会拿旧版本的前缀 KV cache 配新权重继续生成，而调度器完全看不到这部分数据有多旧。``retract`` 让每个请求多做一次 re-prefill，换来的是每个请求都有明确的版本边界。
 
-启用 session server 时，两种后端都支持 ``retract`` 和 ``in_place``。vLLM 在 ``retract`` 模式下保留请求并清空 KV 缓存。一次生成可能跨越多个版本，因此会话分别记录请求开始时的版本和最后一个输出 token 的版本。
+启用 session server 时，两种后端都支持 ``retract`` 和 ``in_place``。vLLM 在 ``retract`` 模式下保留请求并清空 KV 缓存。在 ``in_place`` 模式下，vLLM 保留运行中请求的 KV 缓存，关闭跨请求前缀复用，避免新请求读到旧权重的缓存。一次生成可能跨越多个版本，因此会话分别记录请求开始时的版本和最后一个输出 token 的版本。
 
 异步解决不了什么
 ----------------

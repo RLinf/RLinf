@@ -703,7 +703,6 @@ class TestVllmServerWeightSync:
         urls = groups.servers.get_server_url.return_value.wait.return_value
         groups.session.set_backend_endpoints.assert_called_once_with(server_urls=urls)
         groups.actor.init_worker.assert_called_once_with()
-        groups.servers.get_weight_version.return_value.wait.return_value = [3, 3]
         groups.reset_mock()
         runner.global_steps = 3
         runner.max_steps = 4
@@ -718,14 +717,14 @@ class TestVllmServerWeightSync:
         assert [call[0] for call in groups.mock_calls if call[0].endswith(".wait")] == [
             "servers.pause_generation().wait",
             "actor.sync_model_to_rollout().wait",
-            "servers.get_weight_version().wait",
+            "servers.sync_model_from_actor().wait",
             "servers.continue_generation().wait",
             "buffer.set_loaded_versions().wait",
             "session.set_loaded_versions().wait",
         ]
         groups.servers.pause_generation.assert_called_once_with("retract")
         groups.actor.sync_model_to_rollout.assert_called_once_with(version=3)
-        groups.servers.sync_model_from_actor.assert_not_called()
+        groups.servers.sync_model_from_actor.assert_called_once_with(version=3)
         groups.actor.del_reshard_state_dict.assert_not_called()
         groups.servers.finish_weight_update.assert_not_called()
         groups.servers.start_weight_update.assert_not_called()
@@ -749,33 +748,19 @@ class TestVllmServerWeightSync:
             runner.init_workers()
         groups.actor.init_worker.assert_not_called()
 
-    @pytest.mark.parametrize("versions", [None, [], [1], [1, None], [1, 0], [1, 1, 1]])
-    def test_incomplete_readback_keeps_inference_closed(self, runner, versions):
-        runner, groups = runner
-        groups.servers.get_weight_version.return_value.wait.return_value = versions
-        runner.global_steps = 1
-        runner.max_steps = 2
-        with pytest.raises(RuntimeError, match="Expected version 1"):
-            runner.run()
-        groups.servers.continue_generation.assert_not_called()
-        groups.buffer.set_loaded_versions.assert_not_called()
-        groups.session.set_loaded_versions.assert_not_called()
-
     @pytest.mark.parametrize(
         "stage", ["pause", "transfer", "readback", "resume", "buffer", "publish"]
     )
     def test_failed_update_preserves_error_and_stops_publication(self, runner, stage):
         runner, groups = runner
         runner.init_workers()
-        groups.servers.get_weight_version.return_value.wait.return_value = [0, 0]
         runner._sync_weights_for_instances(0)
         runner.timer.consume_durations()
         groups.reset_mock()
-        groups.servers.get_weight_version.return_value.wait.return_value = [1, 1]
         failure = {
             "pause": groups.servers.pause_generation,
             "transfer": groups.actor.sync_model_to_rollout,
-            "readback": groups.servers.get_weight_version,
+            "readback": groups.servers.sync_model_from_actor,
             "resume": groups.servers.continue_generation,
             "buffer": groups.buffer.set_loaded_versions,
             "publish": groups.session.set_loaded_versions,

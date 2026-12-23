@@ -20,12 +20,17 @@ from typing import Any, Optional
 
 import torch
 
+from rlinf.scheduler import AcceleratorType, Worker
+
 
 def validate_cuda_device(device_index: int) -> None:
     """Reject unsupported trainers before opening a remote update session."""
-    if not torch.version.cuda or not torch.cuda.is_available():
+    if (
+        Worker.accelerator_type != AcceleratorType.NV_GPU
+        or not Worker.torch_platform.is_available()
+    ):
         raise RuntimeError("WTE IPC and NCCL require an available NVIDIA CUDA device")
-    count = torch.cuda.device_count()
+    count = Worker.torch_platform.device_count()
     if not 0 <= device_index < count:
         raise ValueError(
             f"Expected a CUDA device index in [0, {count}), got {device_index}"
@@ -57,17 +62,17 @@ def _encode_cuda_ipc_handles(
         if target_device is not None:
             t = t.to(device=target_device)
         elif not t.is_cuda:
-            t = t.cuda()
+            t = t.to(Worker.torch_platform.current_device())
         t = t.contiguous()
         live_tensors.append(t)
-        dev_uuid = str(torch.cuda.get_device_properties(t.device).uuid)
+        dev_uuid = str(Worker.torch_platform.get_device_properties(t.device).uuid)
         _, args = reduce_tensor(t)
         names.append(name)
         dtype_names.append(str(t.dtype).replace("torch.", ""))
         shapes.append(list(t.shape))
         handle_dicts.append({dev_uuid: args})
 
-    torch.cuda.synchronize(target_device)
+    Worker.torch_platform.synchronize(target_device)
     payload = {
         "names": names,
         "dtype_names": dtype_names,

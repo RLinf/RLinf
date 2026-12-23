@@ -1633,12 +1633,8 @@ AGENTIC_DEFAULT_ENGINE="sglang"
 AGENTIC_DEFAULT_SGLANG_VERSION="0.5.12.post1"
 EMBODIED_SGLANG_VERSION="0.5.19"
 
-agentic_latest_version() {
-    ls "$SCRIPT_DIR/agentic/" 2>/dev/null \
-        | sed -nE "s/^$1_(.*)_(cu1[23])\.txt\$/\1/p" \
-        | sort -Vu \
-        | tail -n1
-}
+# Newer server releases do not include a supported in-process executor.
+AGENTIC_DEFAULT_VLLM_VERSION="0.23.0"
 
 effective_engine() {
     printf '%s\n' "${ENGINE:-$AGENTIC_DEFAULT_ENGINE}"
@@ -1649,7 +1645,7 @@ effective_engine_version() {
     engine=$(effective_engine)
     case "$engine" in
         sglang) printf '%s\n' "${SGLANG_VERSION:-$AGENTIC_DEFAULT_SGLANG_VERSION}" ;;
-        vllm)   printf '%s\n' "${VLLM_VERSION:-$(agentic_latest_version vllm)}" ;;
+        vllm)   printf '%s\n' "${VLLM_VERSION:-$AGENTIC_DEFAULT_VLLM_VERSION}" ;;
     esac
 }
 
@@ -1668,6 +1664,7 @@ agentic_torch_for_engine() {
     case "$(effective_engine):$(effective_engine_version)" in
         sglang:*)   sglang_torch_version "$(effective_engine_version)" ;;
         vllm:0.8.5) echo "2.6.0" ;;
+        vllm:0.34.0) echo "2.14.0" ;;
         *)          echo "-" ;;
     esac
 }
@@ -1675,7 +1672,7 @@ agentic_torch_for_engine() {
 engine_uses_mcore018_stack() {
     local torch_ver
     torch_ver=$(agentic_torch_for_engine)
-    [ "$torch_ver" = "-" ] || [ "$torch_ver" = "2.14.1" ]
+    [ "$torch_ver" = "-" ] || [ "$torch_ver" = "2.14.0" ] || [ "$torch_ver" = "2.14.1" ]
 }
 
 agentic_cuda_line() {

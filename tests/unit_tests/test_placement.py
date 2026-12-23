@@ -2436,6 +2436,7 @@ class TestSearchr1AsyncAdmissionCfg:
                 "rollout.model": {"model_type": "qwen2.5", "model_path": "/model"},
                 "rollout.rollout_backend": "vllm",
                 "rollout.vllm": {"backend_type": "server"},
+                "algorithm.sampling_params": {"do_sample": True, "temperature": 1.0},
                 "session_server.enable": True,
             }
         )
@@ -2492,6 +2493,7 @@ class TestSearchr1AsyncAdmissionCfg:
             ("actor.training_backend", "megatron", "fsdp"),
             ("session_server.enable", False, "session_server.enable"),
             ("session_server.topk_log_probs", 3, "topk_log_probs"),
+            ("session_server.engine_keep_alive_s", 4, "engine_keep_alive_s"),
             ("agentloop.agentic_tokenizer", "qwen", "agentic_tokenizer"),
             ("rollout.router.enable", True, "rollout.router.enable"),
             ("runner.async_mode", False, "async_mode"),
@@ -2502,6 +2504,38 @@ class TestSearchr1AsyncAdmissionCfg:
         OmegaConf.update(cfg, key, value, merge=False)
         with pytest.raises(ValueError, match=error):
             self._validate_vllm(cfg)
+
+    @pytest.mark.parametrize(
+        "temperature", [None, 0, 0.001, 2.1, float("nan"), float("inf")]
+    )
+    def test_vllm_rejects_invalid_policy_temperature(self, temperature):
+        cfg = self._vllm_config()
+        cfg.rollout.return_logprobs = True
+        cfg.algorithm.sampling_params.temperature = temperature
+        with pytest.raises(ValueError, match="temperature"):
+            self._validate_vllm(cfg)
+
+    def test_vllm_checks_sampling_temperature_without_rollout_logprobs(self):
+        cfg = self._vllm_config()
+        cfg.rollout.return_logprobs = False
+        cfg.algorithm.sampling_params.temperature = 3.0
+        with pytest.raises(ValueError, match="sampling temperature"):
+            self._validate_vllm(cfg)
+        cfg.algorithm.sampling_params.do_sample = False
+        self._validate_vllm(cfg)
+
+    def test_vllm_policy_logprobs_require_matching_temperature(self):
+        cfg = self._vllm_config()
+        cfg.rollout.return_logprobs = True
+        cfg.algorithm.sampling_params = {
+            "temperature": 0.7,
+            "do_sample": True,
+            "top_k": 1,
+        }
+        with pytest.raises(ValueError, match="full vocabulary"):
+            self._validate_vllm(cfg)
+        cfg.algorithm.sampling_params.top_k = -1
+        self._validate_vllm(cfg)
 
     def test_vllm_async_validation_uses_agentloop_for_other_task_types(self):
         # Check the shared validator in isolation from task-specific actor constraints.

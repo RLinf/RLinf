@@ -52,7 +52,7 @@ Startup config validation for agentic tasks requires:
    * - ``cluster.auto_scheduler``
      - ``False``
    * - Runtime
-     - Install ``sglang_router`` for SGLang. For vLLM, install vLLM 0.34.0 in the rollout worker’s Python environment.
+     - Install ``sglang_router`` for SGLang. For vLLM servers on CUDA 13, run ``rlinf install agentic --engine vllm --vllm 0.34.0``.
 
 Example: Search-R1
 ~~~~~~~~~~~~~~~~~~
@@ -78,6 +78,8 @@ For a single-node 8-GPU run without multi-node Ray setup, use ``examples/agent/s
      tools.search.server_addr=localhost:8000
 
 For **vLLM**, use ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml``. It sets ``rollout.rollout_backend: vllm`` and pairs each FSDP rank with one server on the same GPU. Keep ``agentloop.agentic_tokenizer`` unset or use ``default``. This single-node example uses CUDA IPC. On separate GPUs, actor rank 0 broadcasts the buckets over NCCL. Each vLLM instance must fit on one node.
+
+For vLLM rollout logprobs, a policy temperature of 1 allows per-turn sampling overrides. For other supported values (0.01 to 2), match the policy temperature and disable truncation, penalties and token masks so the scores agree with FSDP.
 
 Run vLLM on a trusted, isolated network. Weight transfer enables development endpoints, and CUDA IPC accepts serialized Python objects.
 

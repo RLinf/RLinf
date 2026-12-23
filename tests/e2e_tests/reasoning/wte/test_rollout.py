@@ -22,7 +22,7 @@ from pathlib import Path
 
 import requests
 from omegaconf import OmegaConf
-from tiny_llama import TOKENS, checkpoint, make_model
+from tiny_llama import HIDDEN, TOKENS, VOCAB, checkpoint, make_model
 
 from rlinf.config import SupportedModel, validate_cfg
 from rlinf.runners.async_agent_runner import AsyncAgentRunner
@@ -37,14 +37,12 @@ from rlinf.workers.rollout.utils import (
 from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBufferWorker
 
 
-async def _generate(proxy, version, group_size):
+async def _generate(proxy, group_id, group_size):
     try:
-        sid = await proxy.create_session(version, 0, group_size, "tiny")
-        output = await proxy.generate(
-            version, sid, [4, 5, 6], {"max_new_tokens": 1, "temperature": 0.0}
-        )
+        sid = await proxy.create_session(group_id, 0, group_size, "tiny")
+        output = await proxy.generate(group_id, sid, [4, 5, 6], {"max_new_tokens": 1})
         # This test has no reward or training consumer.
-        await proxy.abort(version, reason="finished generation probe")
+        await proxy.abort(group_id, reason="finished generation probe")
         return output
     finally:
         await proxy.aclose()
@@ -57,10 +55,17 @@ def test_rollout(tmp_path: Path, monkeypatch):
     cfg = OmegaConf.load(
         os.environ.get("WTE_TEST_CONFIG", Path(__file__).with_name("tiny_llama.yaml"))
     )
+    if os.environ.get("WTE_TEST_TRANSPORT") == "nccl":
+        cfg.cluster.component_placement = {"actor,reward": "0", "rollout": "1"}
     monkeypatch.setattr(SupportedModel, "models", SupportedModel.models.copy())
     SupportedModel.register("tiny_llama")
     cfg.runner.logger.log_path = str(tmp_path)
     cfg.rollout.model.model_path = str(model_path)
+    if cfg.cluster.component_placement.get("rollout") is not None:
+        # Exercise the processed policy distribution and omitted request defaults.
+        cfg.algorithm.sampling_params.temperature = 0.75
+        cfg.rollout.sampling_params = {"do_sample": True, "max_new_tokens": 1}
+    temperature = cfg.algorithm.sampling_params.temperature
     cfg = validate_cfg(cfg)
     cluster = Cluster(cluster_cfg=cfg.cluster)
     placement = ModelParallelComponentPlacement(cfg, cluster)
@@ -118,7 +123,7 @@ def test_rollout(tmp_path: Path, monkeypatch):
         runner.init_workers()
         stack.callback(runner._stop_rollouts)
         urls = rollout.get_server_url().wait()
-        assert len(urls) == placement.actor_world_size
+        assert len(urls) == placement.rollout_num_model_instances
         for version, target in enumerate(TOKENS):
             if version:
                 # Replace only the optimizer step with a deterministic checkpoint.
@@ -141,16 +146,27 @@ def test_rollout(tmp_path: Path, monkeypatch):
                     timeout=30,
                 )
                 proof.raise_for_status()
-                (verification,) = proof.json()["results"]
-                assert verification["parameters_matched"] == 9
-                devices.add(verification["gpu_uuid"])
-                print(f"version={version} verification={verification}")
-            assert len(devices) == len(urls)
+                workers = proof.json()["results"]
+                assert len(workers) == cfg.rollout.tensor_parallel_size
+                for verification in workers:
+                    assert verification["parameters_matched"] == 9
+                    devices.add(verification["gpu_uuid"])
+                    print(f"version={version} verification={verification}")
+            assert len(devices) == len(urls) * cfg.rollout.tensor_parallel_size
             output = asyncio.run(
                 _generate(session.get_proxy(), version, cfg.algorithm.group_size)
             )
             assert int(output["weight_version"]) == version
-            assert output["output_ids"] == [target]
+            (token,) = output["output_ids"]
             (logprob,) = output["logprobs"]
+            if temperature == 1:
+                assert token == target
+            # The first checkpoint has one nonzero logit. Check the score of
+            # the sampled token, regardless of which token the RNG selected.
+            if version == 0:
+                target_logit = 0.5 * math.sqrt(HIDDEN) / temperature
+                normalizer = math.log(math.exp(target_logit) + VOCAB - 1)
+                expected = (target_logit if token == target else 0) - normalizer
+                assert math.isclose(logprob, expected, abs_tol=0.02)
             assert math.isfinite(logprob)
-            print(f"version={version} token={target} logprob={logprob}")
+            print(f"version={version} token={token} logprob={logprob}")

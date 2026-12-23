@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from contextlib import ExitStack
-from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -76,23 +75,19 @@ def bind_weight_sync(
             client = WteHttpClient(
                 url,
                 device_index=device,
-                wte_backend="nccl" if placement.is_disaggregated else "ipc",
             )
             resources.callback(client.close)
             clients.append(client)
         broadcast = None
         if placement.is_disaggregated and clients:
             sender = NcclWteSender(device_index=device)
-            resources.callback(sender.destroy)
-            sender.init_group(
-                clients,
-                packed=True,
-                receiver_world_sizes=[placement.rollout_gpus_per_process]
-                * len(clients),
-            )
-            broadcast = partial(sender.broadcast_tensors, clients=clients)
+            # On normal exit RLinf stops the server processes before actors.
+            # Failed collectives abort both ends immediately in the sender.
+            resources.callback(sender.destroy, shutdown_receivers=False)
+            sender.init_group(clients, placement.rollout_gpus_per_process)
+            broadcast = sender.broadcast_tensors
         elif clients:
-            clients[0].ensure_wte_initialized()
+            clients[0].init_weight_transfer_engine()
 
         def sync(state_dict: dict, *, version: int) -> None:
             if version is None:
@@ -161,7 +156,7 @@ async def sync_fsdp_buckets(
         elif clients:
             clients[0].update_weights(bucket)
 
-    async def wait_for_send(*, gather_failed: bool = False) -> None:
+    async def wait_for_send() -> None:
         nonlocal pending
         previous, pending = pending, None
         error = None
@@ -170,9 +165,9 @@ async def sync_fsdp_buckets(
         except Exception as exc:
             error = exc
 
-        # Stop together at the bucket boundary if gathering or sending failed.
+        # Stop together at the bucket boundary if sending failed.
         if dist.get_world_size() > 1:
-            local_error = gather_failed or error is not None
+            local_error = error is not None
             failed = torch.tensor(int(local_error), device=syncer.bucket_device)
             dist.all_reduce(failed, op=dist.ReduceOp.MAX)
             if failed.item() and not local_error:
@@ -202,10 +197,12 @@ async def sync_fsdp_buckets(
     try:
         await syncer.sync(state_dict, send=send, version=version)
     except BaseException:
-        # A gather failure can leave the previous bucket in flight.
+        # A local staging failure can interrupt a bucket between two gathers.
+        # Drain only our outstanding send and let the worker report the failure.
+        # A new collective here could race the next full_tensor() on other ranks.
         if pending is not None:
             try:
-                await wait_for_send(gather_failed=True)
+                await pending
             except Exception:
                 get_logger().exception("Failed to drain the pending vLLM weight send")
         raise

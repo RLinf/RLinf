@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from rlinf.scheduler import Worker, WorkerGroup
 from rlinf.scheduler.manager import ConnectionManager
@@ -40,6 +40,10 @@ class VLLMServerWorker(Worker):
         rollout = self._cfg.rollout
         cfg = rollout.vllm
         dtype = torch_dtype_from_precision(rollout.model.precision)
+        # FSDP scores the full vocabulary at the policy temperature.
+        temperature = OmegaConf.select(
+            self._cfg, "algorithm.sampling_params.temperature", default=1.0
+        )
         args = {
             "model": rollout.model.model_path,
             "trust_remote_code": rollout.model.trust_remote_code,
@@ -49,12 +53,22 @@ class VLLMServerWorker(Worker):
             "gpu_memory_utilization": rollout.gpu_memory_utilization,
             "enforce_eager": rollout.get("enforce_eager", False),
             "max_model_len": self._cfg.runner.seq_length,
-            "max_num_seqs": rollout.max_running_requests,
+            # Do not inherit sampling transforms from generation_config.json.
+            "generation_config": "vllm",
+            "logprobs_mode": "raw_logprobs"
+            if temperature == 1
+            else "processed_logprobs",
+            "enable_prompt_tokens_details": True,
             "enable_chunked_prefill": cfg.enable_chunked_prefill,
-            "enable_prefix_caching": cfg.enable_prefix_caching,
+            # In-place updates retain live KV. Queued turns can start before
+            # the session learns the new version, so never share their prefixes.
+            "enable_prefix_caching": cfg.enable_prefix_caching
+            and rollout.get("pause_mode") != "in_place",
             "attention_backend": cfg.attention_backend,
             "weight_transfer_config": {"backend": self._transport},
         }
+        if rollout.get("max_running_requests") is not None:
+            args["max_num_seqs"] = rollout.max_running_requests
         for name in (
             "max_num_batched_tokens",
             "kv_cache_memory_bytes",
@@ -75,6 +89,7 @@ class VLLMServerWorker(Worker):
             self._build_server_args(),
             self.acquire_free_port(),
             host=host,
+            engine_keep_alive_s=self._cfg.session_server.engine_keep_alive_s,
         )
         try:
             self._process.start()
@@ -109,6 +124,14 @@ class VLLMServerWorker(Worker):
         self._server.control(
             "/pause", mode="keep", clear_cache="true" if mode == "retract" else "false"
         )
+
+    def sync_model_from_actor(self, *, version: int) -> None:
+        """WTE pushes directly to the engine. Verify its commit before resuming."""
+        loaded = self.get_weight_version()
+        if loaded != version:
+            raise RuntimeError(
+                f"Expected version {version} on {self.get_server_url()}, found {loaded}."
+            )
 
     def get_weight_version(self) -> int:
         """Read the committed version from the serving engine."""
@@ -150,14 +173,3 @@ def connect_session_server(
             f"Expected one distinct vLLM URL per instance ({num_instances}), received {urls!r}."
         )
     session.set_backend_endpoints(server_urls=urls).wait()
-
-
-def verify_weight_versions(
-    rollout: WorkerGroup, version: int, num_instances: int
-) -> None:
-    """Check all receivers before resuming any of them."""
-    versions = rollout.get_weight_version().wait()
-    if versions != [version] * num_instances:
-        raise RuntimeError(
-            f"Expected version {version} on all {num_instances} vLLM servers, received {versions!r}."
-        )

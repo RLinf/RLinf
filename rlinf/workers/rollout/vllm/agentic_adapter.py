@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 from omegaconf import DictConfig, OmegaConf
@@ -32,6 +33,29 @@ def validate_session_config(cfg: DictConfig) -> None:
         raise ValueError(
             "vLLM sessions use direct server URLs and require rollout.router.enable=false."
         )
+    if cfg.session_server.engine_keep_alive_s <= 4:
+        raise ValueError(
+            "session_server.engine_keep_alive_s must exceed the direct HTTP client's "
+            f"4s idle timeout, found {cfg.session_server.engine_keep_alive_s}."
+        )
+    temperature = OmegaConf.select(cfg, "algorithm.sampling_params.temperature")
+    if (
+        type(temperature) not in (float, int)
+        or not math.isfinite(temperature)
+        or temperature <= 0
+    ):
+        raise ValueError(
+            "FSDP requires a finite positive algorithm.sampling_params.temperature."
+        )
+    if cfg.rollout.get("return_logprobs"):
+        # vLLM raises smaller sampling temperatures to 0.01 and rejects values above 2.
+        if not 0.01 <= temperature <= 2:
+            raise ValueError(
+                "vLLM rollout logprobs require a policy temperature in [0.01, 2]."
+            )
+    error = _validate_policy_sampling(cfg, default_sampling_params(cfg))
+    if error:
+        raise ValueError(error)
     if cfg.session_server.topk_log_probs:
         raise ValueError(
             "vLLM text sessions require session_server.topk_log_probs=0, "
@@ -43,12 +67,15 @@ def default_sampling_params(cfg: DictConfig) -> dict:
     """Resolve the sampling defaults used by session forwarding and verification."""
     sampling = cfg.rollout.get("sampling_params") or cfg.algorithm.sampling_params
     params = OmegaConf.to_container(sampling, resolve=True)
-    if not params.pop("do_sample"):
+    if params.pop("do_sample"):
+        params.setdefault("temperature", cfg.algorithm.sampling_params.temperature)
+    else:
         params["temperature"] = 0
     return params
 
 
 def validate_turn(
+    cfg: DictConfig,
     input_ids: list[int],
     entry: str,
     body_fields: dict | None,
@@ -84,6 +111,38 @@ def validate_turn(
     unsupported = params.keys() - supported
     if unsupported:
         return f"Unsupported vLLM sampling parameters: {sorted(unsupported)}"
+    return _validate_policy_sampling(cfg, params)
+
+
+def _validate_policy_sampling(cfg: DictConfig, params: dict) -> str | None:
+    # At unit temperature vLLM can return the unmodified model distribution
+    # independently of sampling. Otherwise only processed logprobs include
+    # temperature, and other transformations would change the PPO denominator.
+    sampling_temperature = params.get("temperature")
+    if (
+        type(sampling_temperature) not in (int, float)
+        or not 0 <= sampling_temperature <= 2
+    ):
+        return "vLLM sampling temperature must be in [0, 2]."
+    temperature = cfg.algorithm.sampling_params.temperature
+    if temperature == 1 or not cfg.rollout.get("return_logprobs"):
+        return None
+    if (
+        sampling_temperature != temperature
+        or params.get("top_k", -1) not in (-1, 0)
+        or params.get("top_p", 1) != 1
+        or params.get("min_p", 0)
+        or params.get("repetition_penalty", 1) != 1
+        or params.get("frequency_penalty", 0)
+        or params.get("presence_penalty", 0)
+        or params.get("logit_bias")
+        or params.get("min_new_tokens", 0)
+    ):
+        return (
+            f"FSDP scores the full vocabulary at temperature={temperature}. "
+            "Use that temperature without truncation, penalties or token masks "
+            "for vLLM rollout logprobs, or use policy temperature=1."
+        )
     return None
 
 

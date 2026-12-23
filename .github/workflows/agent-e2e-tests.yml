@@ -29,6 +29,7 @@ jobs:
           pip install -U --pre rlinf-cli
           rlinf install agentic --engine sglang
           rlinf install agentic --venv .venv-vllm --engine vllm
+          rlinf install agentic --venv .venv-wte --engine vllm --vllm 0.34.0
 
       - name: Session server integration test
         # These files skip their cases that need fastapi or SGLang in the
@@ -50,13 +51,14 @@ jobs:
       - name: Check WTE handoff in the vLLM rollout environment
         timeout-minutes: 15
         run: |
-          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
-          # Run RLinf and its spawned server with the same Python interpreter.
-          uv venv --python 3.12 .venv-wte
-          uv pip install --no-config --python .venv-wte/bin/python --torch-backend=cu130 -e '.[agentic]' vllm==0.34.0
           export PYTHONPATH="$(pwd):$(pwd)/tests/e2e_tests/reasoning/wte"
           export WTE_TEST_CONFIG=tests/e2e_tests/reasoning/wte/tiny_llama.yaml
-          .venv-wte/bin/python -m pytest -s tests/e2e_tests/reasoning/wte/test_rollout.py
+          for transport in ipc nccl; do
+            status=0
+            WTE_TEST_TRANSPORT=$transport .venv-wte/bin/python -m pytest -s tests/e2e_tests/reasoning/wte/test_rollout.py || status=$?
+            .venv-wte/bin/ray stop
+            if [ "$status" -ne 0 ]; then exit "$status"; fi
+          done
 
       - name: Megatron SGLang Collocated mode
         timeout-minutes: 20

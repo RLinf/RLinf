@@ -30,7 +30,7 @@ algorithm:
   calculate_entropy: false
   sampling_params:
     do_sample: false
-    temperature: 0.0
+    temperature: 1.0
     max_new_tokens: 1
     top_k: -1
     top_p: 1.0
