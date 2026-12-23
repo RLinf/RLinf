@@ -2116,6 +2116,33 @@ def test_rollout_request_completes_only_after_weights_are_applied() -> None:
     asyncio.run(run_test())
 
 
+def test_rollout_request_retries_after_failed_receive() -> None:
+    async def run_test() -> None:
+        worker, _ = _make_async_rollout_worker([])
+        attempts = 0
+
+        async def recv_and_apply() -> int:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("receive failed")
+            worker.version = 2
+            return worker.version
+
+        worker._recv_and_apply_actor_sync = recv_and_apply
+        with pytest.raises(RuntimeError, match="receive failed"):
+            await _request_actor_sync_model(worker)
+        assert worker._weight_sync_apply_total == 0
+        assert worker._weight_sync_work is None
+
+        assert await _request_actor_sync_model(worker) == 2
+        assert attempts == 2
+        assert worker._weight_sync_apply_total == 1
+        assert worker._weight_sync_work is None
+
+    asyncio.run(run_test())
+
+
 def test_rollout_requests_coalesce_without_reordering_apply() -> None:
     async def run_test() -> None:
         first_apply_gate = asyncio.Event()
@@ -2178,25 +2205,33 @@ def test_blocking_weight_sync_waits_for_both_sides(runner_cls) -> None:
 
 @pytest.mark.parametrize("runner_cls", RUNNER_CLASSES)
 @pytest.mark.parametrize("failure", ["version", "rollout", "actor"])
-def test_nonblocking_weight_sync_retries_after_failure(runner_cls, failure):
+@pytest.mark.parametrize("drain", [False, True])
+def test_nonblocking_weight_sync_retries_after_failure(runner_cls, failure, drain):
+    # Only the failed side finishes when its peer is stuck in send or recv.
     first_rollout = _Handle(
-        done=True, result=[1, 0] if failure == "version" else [1, 1]
+        done=failure != "actor", result=[1, 0] if failure == "version" else [1, 1]
     )
-    first_actor = _Handle(done=True)
+    first_actor = _Handle(done=failure != "rollout")
     error = "Expected weight version 1 from all 2"
     if failure != "version":
         handle = first_rollout if failure == "rollout" else first_actor
         error = f"{failure} failed"
         handle.wait = MagicMock(side_effect=RuntimeError(error))
 
-    rollout = _Rollout([], [first_rollout, _Handle(result=[2, 2])])
+    rollout = _Rollout([], [first_rollout, _Handle(done=True, result=[2, 2])])
     rollout.worker_info_list = [0, 1]
-    actor = _Actor([first_actor, _Handle()])
+    actor = _Actor([first_actor, _Handle(done=True)])
     runner = _make_runner(runner_cls, actor, rollout, no_wait=True)
 
     runner.update_rollout_weights(no_wait=True)
     with pytest.raises(RuntimeError, match=error):
-        runner.update_rollout_weights(no_wait=True)
+        if drain:
+            runner.drain_pending_rollout_weight_sync()
+        else:
+            runner.update_rollout_weights(no_wait=True)
+    if failure != "version":
+        peer = first_actor if failure == "rollout" else first_rollout
+        assert peer.wait_calls == 0
     assert actor.published_versions == [1]
     runner.drain_pending_rollout_weight_sync()
 
@@ -2232,17 +2267,19 @@ def test_nonblocking_weight_sync_does_not_wait(runner_cls) -> None:
     assert actor.published_versions == [1]
     assert actor_handle.wait_calls == 0
     assert rollout_handle.wait_calls == 0
+    actor_handle.is_done = rollout_handle.is_done = True
     runner.drain_pending_rollout_weight_sync()
     assert actor_handle.wait_calls == rollout_handle.wait_calls == 1
 
 
 @pytest.mark.parametrize("runner_cls", RUNNER_CLASSES)
+@pytest.mark.parametrize("actor_first", [False, True])
 def test_nonblocking_weight_sync_coalesces_until_previous_sync_finishes(
-    runner_cls,
+    runner_cls, actor_first
 ) -> None:
-    first_actor_handle = _Handle()
-    first_rollout_handle = _Handle(done=True, result=[1])
-    second_actor_handle = _Handle()
+    first_actor_handle = _Handle(done=actor_first)
+    first_rollout_handle = _Handle(done=not actor_first, result=[1])
+    second_actor_handle = _Handle(done=True)
     second_rollout_handle = _Handle(done=True, result=[2])
     actor = _Actor([first_actor_handle, second_actor_handle])
     rollout = _Rollout([], [first_rollout_handle, second_rollout_handle])
@@ -2255,12 +2292,12 @@ def test_nonblocking_weight_sync_coalesces_until_previous_sync_finishes(
     assert actor.sync_calls == 1
     assert actor.published_versions == [1]
     assert rollout.background_calls == 1
-    assert first_actor_handle.wait_calls == 0
-    assert first_rollout_handle.wait_calls == 0
+    assert first_actor_handle.wait_calls == int(actor_first)
+    assert first_rollout_handle.wait_calls == int(not actor_first)
     assert runner._weight_sync_coalesced_total == 1
     assert runner._weight_sync_request_total == 2
 
-    first_actor_handle.is_done = True
+    first_actor_handle.is_done = first_rollout_handle.is_done = True
     runner.update_rollout_weights(no_wait=True)
 
     assert first_actor_handle.wait_calls == 1
@@ -2276,8 +2313,8 @@ def test_nonblocking_weight_sync_coalesces_until_previous_sync_finishes(
 
 @pytest.mark.parametrize("runner_cls", RUNNER_CLASSES)
 def test_blocking_weight_sync_drains_an_inflight_background_sync(runner_cls) -> None:
-    pending_actor_handle = _Handle()
-    pending_rollout_handle = _Handle(result=[1])
+    pending_actor_handle = _Handle(done=True)
+    pending_rollout_handle = _Handle(done=True, result=[1])
     blocking_actor_handle = _Handle()
     blocking_rollout_handle = _Handle()
     actor = _Actor([pending_actor_handle, blocking_actor_handle])
@@ -2296,8 +2333,9 @@ def test_blocking_weight_sync_drains_an_inflight_background_sync(runner_cls) -> 
 
 @pytest.mark.parametrize("runner_cls", RUNNER_CLASSES)
 def test_teardown_drains_an_inflight_background_sync(runner_cls) -> None:
-    actor_handle = _Handle()
+    actor_handle = _Handle(done=True)
     rollout_handle = _Handle(result=[1])
+    rollout_handle.done = MagicMock(side_effect=[False, True])
     runner = _make_runner(
         runner_cls, _Actor([actor_handle]), _Rollout([], [rollout_handle])
     )

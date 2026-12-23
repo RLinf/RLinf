@@ -122,7 +122,13 @@ class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
         Both the poll loop and an outstanding request can await the same task,
         so only the caller that still sees it as the active one retires it.
         """
-        applied_version = await work
+        try:
+            applied_version = await work
+        except BaseException:
+            if self._weight_sync_work is work:
+                self._weight_sync_work = None
+            raise
+
         if self._weight_sync_work is work:
             self._weight_sync_work = None
             self._weight_sync_apply_total += 1

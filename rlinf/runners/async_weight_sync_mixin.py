@@ -14,6 +14,7 @@
 
 """Non-blocking actor-to-rollout weight synchronization for async runners."""
 
+import time
 from dataclasses import dataclass
 
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
@@ -22,9 +23,20 @@ from rlinf.utils.runner_utils import validate_rollout_versions
 
 @dataclass
 class _PendingWeightSync:
-    rollout: Handle
-    actor: Handle
+    rollout: Handle | None
+    actor: Handle | None
     publication_version: int
+
+    def poll(self, num_workers: int) -> bool:
+        """Check each ready handle once, even if its peer is still blocked."""
+        if self.rollout is not None and self.rollout.done():
+            versions = self.rollout.wait()
+            validate_rollout_versions(versions, self.publication_version, num_workers)
+            self.rollout = None
+        if self.actor is not None and self.actor.done():
+            self.actor.wait()
+            self.actor = None
+        return self.rollout is None and self.actor is None
 
 
 class AsyncWeightSyncMixin:
@@ -78,23 +90,18 @@ class AsyncWeightSyncMixin:
         if pending is None:
             return True
 
-        if no_wait and (not pending.rollout.done() or not pending.actor.done()):
-            return False
-
-        # request_actor_sync_model keeps its RPC alive until the rollout worker
-        # has applied the weights, not merely acknowledged the request.
+        keep_pending = False
         try:
-            versions = pending.rollout.wait()
-            pending.actor.wait()
-            validate_rollout_versions(
-                versions,
-                pending.publication_version,
-                len(self.rollout.worker_info_list),
-            )
+            while not pending.poll(len(self.rollout.worker_info_list)):
+                if no_wait:
+                    keep_pending = True
+                    return False
+                time.sleep(0.05)
+            return True
         finally:
-            # A failed publication consumes its version, too.
-            self._pending_rollout_weight_sync = None
-        return True
+            # Only a healthy, unfinished transfer can be coalesced.
+            if not keep_pending:
+                self._pending_rollout_weight_sync = None
 
     def update_rollout_weights(self, no_wait: bool = False) -> None:
         """Synchronize actor weights to the rollout workers.
