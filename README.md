@@ -48,6 +48,8 @@ That launches ManiSkill3 PPO MLP training on one GPU — `rlinf` detects `.venv`
 
 ## What's NEW!
 
+- [2026/12] 🔥 RLinf supports π₀.₅ SFT with Short Memory and closed-loop evaluation on [RMBench](https://rmbench.github.io/). Docs: [RMBench Training](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/rmbench.html), [RMBench Evaluation](https://rlinf.readthedocs.io/en/latest/rst_source/evaluations/guides/rmbench.html).
+- [2026/12] 🔥 RLinf supports GRPO on LingbotVLA 2.0 in RoboTwin. Doc: [LingbotVLA 2.0](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/lingbotvlav2.html).
 - [2026/12] 🔥 RLinf supports online HG-DAgger on SO-101: start from an OpenPI π₀.₅ SFT checkpoint, let the policy run on the robot, and take over with the leader arm (Space) to demonstrate corrections, with expert-only training windows and both policy and operator actions archived. Doc: [SO-101 HG-DAgger](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/so101.html).
 - [2026/12] 🔥 RLinf supports Iluvatar (CoreX) GPUs. See the [hardware support matrix](#hardware-support) and PR: [Iluvatar GPU support (#1966)](https://github.com/RLinf/RLinf/pull/1966).
 - [2026/12] 🔥 RLinf supports Diffusion-NFT RL training on Cosmos3-Edge with the SGLang rollout backend, reaching 98.0% held-out LIBERO-Spatial success (up from 83.4% SFT) at 1.71× rollout throughput over Hugging Face. Docs: [Cosmos3 Diffusion-NFT](https://rlinf.readthedocs.io/en/latest/rst_source/examples/diffusion_nft.html#diffusion-nft-cosmos3), [Cosmos3 SFT](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/sft_cosmos3.html), [Cosmos3 SGLang Evaluation](https://rlinf.readthedocs.io/en/latest/rst_source/evaluations/guides/cosmos3_sglang.html).
@@ -352,6 +354,7 @@ The components below cover simulators, real-world environments, and training alg
           <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/libero.html#liberopro-plus-benchmark">LIBERO-Pro &amp; LIBERO-Plus</a> ✅</li>
           <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/libero.html#libero-mem-benchmark">LIBERO-Mem</a> ✅</li>
           <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/robotwin.html">RoboTwin</a> ✅</li>
+          <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/rmbench.html">RMBench</a> ✅</li>
           <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/roboverse.html">RoboVerse</a> ✅</li>
           <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/behavior.html">BEHAVIOR</a> ✅</li>
           <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/metaworld.html">MetaWorld</a> ✅</li>
