@@ -469,31 +469,42 @@ class ProcessConfig:
         num_workers: int,
         total_local_workers: int,
     ) -> tuple[tuple[int, ...], ...]:
-        """Assign contiguous, non-overlapping NUMA-local CPU spans to each worker."""
-        num_nodes = len(numa_cpus)
-        node_buckets: list[list[int]] = [[] for _ in range(num_nodes)]
-        for g in range(total_local_workers):
-            node_idx = (g * num_nodes) // total_local_workers
-            node_buckets[node_idx].append(g)
+        """Assign NUMA-local CPU spans weighted by each node's available core count.
+
+        Gives each worker a contiguous disjoint span when its NUMA node has at
+        least one core per assigned worker, and shares the node's local core set
+        when workers outnumber the node's cores.
+        """
+        weights = [len(cores) for cores in numa_cpus]
+        total_cores = sum(weights)
+        raw_quotas = [total_local_workers * w / total_cores for w in weights]
+        counts = [int(q) for q in raw_quotas]
+        remainder = total_local_workers - sum(counts)
+        for idx in sorted(
+            range(len(numa_cpus)),
+            key=lambda i: (raw_quotas[i] - counts[i], weights[i], -i),
+            reverse=True,
+        )[:remainder]:
+            counts[idx] += 1
+
+        worker_slot: list[tuple[int, int, int]] = [(0, 0, 1)] * total_local_workers
+        cursor = 0
+        for node_idx, count in enumerate(counts):
+            for pos in range(count):
+                worker_slot[cursor + pos] = (node_idx, pos, count)
+            cursor += count
 
         affinities: list[tuple[int, ...]] = []
         for local_idx in range(num_workers):
             g = (worker_offset + local_idx) % total_local_workers
-            node_idx = (g * num_nodes) // total_local_workers
-            bucket = node_buckets[node_idx]
-            pos = bucket.index(g)
+            node_idx, pos, bucket_size = worker_slot[g]
             node_cores = numa_cpus[node_idx]
-            span = max(1, len(node_cores) // len(bucket))
-            if len(node_cores) >= len(bucket) * span:
+            if len(node_cores) < bucket_size:
+                affinities.append(node_cores)
+            else:
+                span = len(node_cores) // bucket_size
                 start = pos * span
                 affinities.append(node_cores[start : start + span])
-            else:
-                start = (pos * span) % len(node_cores)
-                affinities.append(
-                    tuple(
-                        node_cores[(start + k) % len(node_cores)] for k in range(span)
-                    )
-                )
         return tuple(affinities)
 
     @classmethod

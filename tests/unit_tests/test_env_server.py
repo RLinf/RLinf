@@ -4493,6 +4493,33 @@ def test_process_config_resolve_pool_numa_threads_and_software_render(
     for span in spans:
         assert len({core // 24 for core in span}) == 1
 
+    # Asymmetric container cpuset (14 cores on node 0, 42 on node 1) allocates
+    # 16 + 48 workers proportionally and shares each node's local cores when
+    # workers outnumber cores on a node.
+    asym_host = HostCapabilities(
+        os_name="Linux",
+        arch="x86_64",
+        kernel="6.8.0",
+        cpu_count=56,
+        available_cpus=tuple(range(14)) + tuple(range(32, 74)),
+        numa_cpus=(tuple(range(14)), tuple(range(32, 74))),
+        total_memory_mb=131072,
+        has_kvm_rw=False,
+        render_nodes=(),
+        has_hardware_graphics=True,
+        software_vulkan_icd=None,
+        has_osmesa=True,
+        default_shader_cache_dir=str(tmp_path / "asym_cache"),
+    )
+    asym_cfgs = ProcessConfig.resolve_pool(
+        num_workers=64,
+        total_local_workers=64,
+        host=asym_host,
+    )
+    node0_workers = [c for c in asym_cfgs if c.cpu_affinity == tuple(range(14))]
+    node1_workers = [c for c in asym_cfgs if c.cpu_affinity == tuple(range(32, 74))]
+    assert len(node0_workers) == 16 and len(node1_workers) == 48
+
     # Explicit user overrides win over automatic defaults.
     custom = ProcessConfig.resolve_pool(
         ProcessConfig(
