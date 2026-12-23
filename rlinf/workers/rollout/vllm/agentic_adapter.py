@@ -14,129 +14,153 @@
 
 """Translate token-ID turns to vLLM completions and validate version spans."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from omegaconf import DictConfig, OmegaConf
 
+if TYPE_CHECKING:
+    from rlinf.utils.http_client import InferenceHTTPClient
 
-class VLLMRequestAdapter:
-    """Use vLLM's token-ID completions API for text sessions."""
 
-    path = "/v1/completions"
-
-    @staticmethod
-    def default_sampling_params(cfg: DictConfig) -> dict:
-        sampling = cfg.rollout.get("sampling_params") or cfg.algorithm.sampling_params
-        params = OmegaConf.to_container(sampling, resolve=True)
-        if not params.pop("do_sample"):
-            params["temperature"] = 0
-        return params
-
-    @staticmethod
-    def validate_turn(input_ids, entry, body_fields, sampling_overrides) -> None:
-        if entry != "generate" or body_fields:
-            raise ValueError(
-                "vLLM text sessions accept input_ids and sampling_params only"
-            )
-        if sampling_overrides is not None and not isinstance(sampling_overrides, dict):
-            raise ValueError("vLLM sampling_params must be an object")
-        if isinstance(input_ids, list) and any(
-            type(t) is not int or t < 0 for t in input_ids
-        ):
-            raise ValueError("input_ids must contain non-negative integer token IDs")
-
-    @staticmethod
-    def build_request(cfg: DictConfig, forwarded: dict) -> dict:
-        """Build one non-streaming completion from the agent's exact prompt IDs."""
-        params = forwarded["sampling_params"]
-        supported = {
-            "temperature",
-            "top_k",
-            "top_p",
-            "min_p",
-            "repetition_penalty",
-            "presence_penalty",
-            "frequency_penalty",
-            "seed",
-            "stop",
-            "stop_token_ids",
-            "ignore_eos",
-            "skip_special_tokens",
-            "spaces_between_special_tokens",
-            "max_new_tokens",
-            "min_new_tokens",
-            "no_stop_trim",
-        }
-        unsupported = params.keys() - supported
-        if unsupported:
-            raise ValueError(
-                f"Unsupported vLLM sampling parameters: {sorted(unsupported)}"
-            )
-        request = dict(params)
-        request["max_tokens"] = request.pop("max_new_tokens")
-        request["min_tokens"] = request.pop("min_new_tokens", 0)
-        request["include_stop_str_in_output"] = request.pop("no_stop_trim", False)
-        request.update(
-            model=cfg.rollout.model.model_path,
-            prompt=forwarded["input_ids"],
-            add_special_tokens=False,
-            return_token_ids=True,
-            return_weight_versions=True,
+def validate_session_config(cfg: DictConfig) -> None:
+    """Require direct text sessions and the actor that implements WTE."""
+    if cfg.actor.training_backend != "fsdp":
+        raise ValueError("vLLM server training requires actor.training_backend='fsdp'.")
+    if OmegaConf.select(cfg, "rollout.router.enable", default=False):
+        raise ValueError(
+            "vLLM sessions use direct server URLs and require rollout.router.enable=false."
         )
-        if forwarded["return_logprob"]:
-            request["logprobs"] = 0
-        return request
+    if cfg.session_server.topk_log_probs:
+        raise ValueError(
+            "vLLM text sessions require session_server.topk_log_probs=0, "
+            f"found {cfg.session_server.topk_log_probs}."
+        )
 
-    @staticmethod
-    def parse_response(response: dict, input_ids: list[int], version: int) -> dict:
-        """Normalize vLLM's single completion for the shared turn and payload checks."""
-        (choice,) = response["choices"]
-        reason = choice["finish_reason"]
-        if reason == "abort":
-            return {"output_ids": [], "meta_info": {"finish_reason": {"type": "abort"}}}
-        if reason not in ("stop", "length"):
-            raise ValueError(f"Unexpected vLLM finish reason {reason!r}")
-        if choice.get("prompt_token_ids") != input_ids:
-            raise ValueError(
-                "vLLM prompt_token_ids differ from the submitted input_ids"
-            )
-        output_ids = choice["token_ids"]
-        # A retracted turn can resume under newer weights. Spans must cover
-        # the output in order; the session keeps its admission version separately.
-        spans = choice.get("weight_versions")
-        end, last_version = 0, version
-        if not isinstance(spans, list) or not spans:
-            raise ValueError(f"Missing vLLM weight_versions: {spans!r}")
-        for span in spans:
-            value = span["version"]
-            if (
-                not isinstance(value, str)
-                or not value.isdecimal()
-                or int(value) < last_version
-                or span["start"] != end
-                or type(span["end"]) is not int
-                or span["end"] <= end
-            ):
-                raise ValueError(f"Invalid vLLM weight_versions: {spans!r}")
-            end, last_version = span["end"], int(value)
-        if end != len(output_ids):
-            raise ValueError(
-                f"vLLM weight_versions cover {end} of {len(output_ids)} tokens"
-            )
-        usage = response["usage"]
-        finish_reason = {"type": reason}
-        if choice.get("stop_reason") is not None:
-            finish_reason["matched"] = choice["stop_reason"]
-        return {
-            "text": choice["text"],
-            "output_ids": output_ids,
-            "meta_info": {
-                "finish_reason": finish_reason,
-                "weight_version": str(last_version),
-                "prompt_tokens": usage["prompt_tokens"],
-                "cached_tokens": (usage.get("prompt_tokens_details") or {}).get(
-                    "cached_tokens", 0
-                ),
-                "output_token_logprobs": (choice.get("logprobs") or {}).get(
-                    "token_logprobs"
-                ),
-            },
-        }
+
+def default_sampling_params(cfg: DictConfig) -> dict:
+    """Resolve the sampling defaults used by session forwarding and verification."""
+    sampling = cfg.rollout.get("sampling_params") or cfg.algorithm.sampling_params
+    params = OmegaConf.to_container(sampling, resolve=True)
+    if not params.pop("do_sample"):
+        params["temperature"] = 0
+    return params
+
+
+def validate_turn(
+    input_ids: list[int],
+    entry: str,
+    body_fields: dict | None,
+    sampling_overrides: object,
+    params: dict,
+) -> str | None:
+    """Return a client error before the session acquires media or sends a request."""
+    if entry != "generate" or body_fields:
+        return "vLLM text sessions accept input_ids and sampling_params only"
+    if sampling_overrides is not None and not isinstance(sampling_overrides, dict):
+        return "vLLM sampling_params must be an object"
+    if any(type(t) is not int or t < 0 for t in input_ids):
+        return "input_ids must contain non-negative integer token IDs"
+    supported = {
+        "temperature",
+        "top_k",
+        "top_p",
+        "min_p",
+        "repetition_penalty",
+        "logit_bias",
+        "presence_penalty",
+        "frequency_penalty",
+        "seed",
+        "stop",
+        "stop_token_ids",
+        "ignore_eos",
+        "skip_special_tokens",
+        "spaces_between_special_tokens",
+        "max_new_tokens",
+        "min_new_tokens",
+        "no_stop_trim",
+    }
+    unsupported = params.keys() - supported
+    if unsupported:
+        return f"Unsupported vLLM sampling parameters: {sorted(unsupported)}"
+    return None
+
+
+async def generate(
+    client: InferenceHTTPClient,
+    cfg: DictConfig,
+    forwarded: dict,
+    version: int,
+    timeout_s: float,
+) -> dict:
+    """Send one token-ID completion using the session's existing HTTP client."""
+    request = dict(forwarded["sampling_params"])
+    request["max_tokens"] = request.pop("max_new_tokens")
+    request["min_tokens"] = request.pop("min_new_tokens", 0)
+    request["include_stop_str_in_output"] = request.pop("no_stop_trim", False)
+    request.update(
+        model=cfg.rollout.model.model_path,
+        prompt=forwarded["input_ids"],
+        add_special_tokens=False,
+        return_token_ids=True,
+        return_weight_versions=True,
+    )
+    if forwarded["return_logprob"]:
+        request["logprobs"] = 0
+    response = await client.async_post("/v1/completions", request, timeout_s=timeout_s)
+    return _parse_response(response, forwarded["input_ids"], version)
+
+
+def _parse_response(response: dict, input_ids: list[int], version: int) -> dict:
+    """Normalize vLLM's single completion for the shared turn and payload checks."""
+    (choice,) = response["choices"]
+    reason = choice["finish_reason"]
+    if reason == "abort":
+        return {"output_ids": [], "meta_info": {"finish_reason": {"type": "abort"}}}
+    if reason not in ("stop", "length"):
+        raise ValueError(f"Unexpected vLLM finish reason {reason!r}")
+    if choice.get("prompt_token_ids") != input_ids:
+        raise ValueError("vLLM prompt_token_ids differ from the submitted input_ids")
+    output_ids = choice["token_ids"]
+    # A retracted turn can resume under newer weights. Spans must cover
+    # the output in order; the session keeps its admission version separately.
+    spans = choice.get("weight_versions")
+    end, last_version = 0, version
+    if not isinstance(spans, list) or not spans:
+        raise ValueError(f"Missing vLLM weight_versions: {spans!r}")
+    for span in spans:
+        value = span["version"]
+        if (
+            not isinstance(value, str)
+            or not value.isdecimal()
+            or int(value) < last_version
+            or span["start"] != end
+            or type(span["end"]) is not int
+            or span["end"] <= end
+        ):
+            raise ValueError(f"Invalid vLLM weight_versions: {spans!r}")
+        end, last_version = span["end"], int(value)
+    if end != len(output_ids):
+        raise ValueError(
+            f"vLLM weight_versions cover {end} of {len(output_ids)} tokens"
+        )
+    usage = response["usage"]
+    finish_reason = {"type": reason}
+    if choice.get("stop_reason") is not None:
+        finish_reason["matched"] = choice["stop_reason"]
+    return {
+        "text": choice["text"],
+        "output_ids": output_ids,
+        "meta_info": {
+            "finish_reason": finish_reason,
+            "weight_version": str(last_version),
+            "prompt_tokens": usage["prompt_tokens"],
+            "cached_tokens": (usage.get("prompt_tokens_details") or {}).get(
+                "cached_tokens", 0
+            ),
+            "output_token_logprobs": (choice.get("logprobs") or {}).get(
+                "token_logprobs"
+            ),
+        },
+    }

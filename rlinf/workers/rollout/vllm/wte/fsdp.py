@@ -17,8 +17,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable
+from contextlib import ExitStack
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -30,6 +30,7 @@ from rlinf.hybrid_engines.weight_syncer import BucketWeightSyncer
 from rlinf.scheduler import WorkerAddress
 from rlinf.scheduler.manager import ConnectionManager
 from rlinf.utils.logging import get_logger
+from rlinf.utils.precision import torch_dtype_from_precision
 from rlinf.workers.rollout.vllm.wte.client import WteHttpClient
 from rlinf.workers.rollout.vllm.wte.cuda_ipc import validate_cuda_device
 from rlinf.workers.rollout.vllm.wte.nccl_sender import NcclWteSender
@@ -38,15 +39,16 @@ if TYPE_CHECKING:
     from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
 
 
-@contextmanager
-def bind_weight_sync(actor: FSDPActor, dtype: torch.dtype | None) -> Iterator[Callable]:
-    """Bind the actor's bucket sender to its managed vLLM receivers."""
+def bind_weight_sync(
+    actor: FSDPActor,
+) -> tuple[Callable[..., None], Callable[[], None]]:
+    """Keep the WTE group alive across steps and close it when the actor exits."""
     placement = actor._component_placement
     device = actor.device
     validate_cuda_device(device)
     syncer = BucketWeightSyncer(
         bucket_size=actor.bucket_capacity,
-        bucket_dtype=dtype,
+        bucket_dtype=torch_dtype_from_precision(actor._cfg.get("sync_precision")),
         bucket_device=torch.device(actor.torch_device_type, device),
         is_agent=True,
     )
@@ -106,7 +108,7 @@ def bind_weight_sync(actor: FSDPActor, dtype: torch.dtype | None) -> Iterator[Ca
                 )
             )
 
-        yield sync
+        return sync, resources.pop_all().close
 
 
 def _check_bucket_plan(

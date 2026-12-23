@@ -2469,12 +2469,7 @@ class TestSearchr1AsyncAdmissionCfg:
         self._validate_vllm(cfg)
         assert cfg.rollout.pause_mode == "retract"
         assert "router" not in cfg.rollout
-        with pytest.raises(ValueError, match="entrypoint"):
-            get_rollout_backend_worker(cfg)
-        assert (
-            get_rollout_backend_worker(cfg, supports_session_server=True)
-            is VLLMServerWorker
-        )
+        assert get_rollout_backend_worker(cfg) is VLLMServerWorker
         cluster = create_fake_cluster(num_nodes=1, accelerators_per_node=2)
         placement = ModelParallelComponentPlacement(cfg, cluster)
         with mock.patch.object(SessionServerWorker, "create_group") as create:
@@ -2528,7 +2523,7 @@ class TestSearchr1AsyncAdmissionCfg:
         cfg.actor.training_backend = "megatron"
         del cfg.agentloop
         with pytest.raises(ValueError, match="fsdp"):
-            self._validate(cfg)
+            self._validate_vllm(cfg)
 
     def test_vllm_disaggregated_placement_uses_server(self):
         cfg = self._vllm_config()
@@ -2542,7 +2537,7 @@ class TestSearchr1AsyncAdmissionCfg:
         cfg = self._vllm_config()
         cfg.rollout.vllm = {}
         validate_rollout_cfg(cfg.rollout, cfg.algorithm, cfg.actor)
-        assert cfg.rollout.vllm.backend_type == "engine"
+        assert "backend_type" not in cfg.rollout.vllm
         assert cfg.rollout.vllm.enable_chunked_prefill
 
     def test_defaults_are_derived(self):

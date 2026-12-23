@@ -4643,11 +4643,22 @@ def test_vllm_session_keeps_version_spans_across_retract(tmp_path, return_logpro
                     "max_new_tokens": 2,
                     "min_new_tokens": 1,
                     "stop_token_ids": [11],
+                    "logit_bias": {"12": -100.0},
                     "no_stop_trim": True,
                 },
             }
             assert (await entry.generate(sid, body)).status_code == 500
             version = 1
+            for invalid in (
+                {"sampling_params": []},
+                {"sampling_params": {"unknown": 1}},
+                {"input_ids": [-1]},
+                {"image_data": []},
+            ):
+                assert (
+                    await entry.generate(sid, {**body, **invalid})
+                ).status_code == 400
+            assert not sent
             first = asyncio.create_task(entry.generate(sid, body))
             await arrived.wait()
             version = 2
@@ -4672,6 +4683,7 @@ def test_vllm_session_keeps_version_spans_across_retract(tmp_path, return_logpro
             assert sent[0]["max_tokens"] == 2 and sent[0]["stop_token_ids"] == [11]
             assert sent[0]["min_tokens"] == 1
             assert sent[0]["include_stop_str_in_output"] is True
+            assert sent[0]["logit_bias"] == {"12": -100.0}
             assert sent[0].get("logprobs") == (0 if return_logprobs else None)
 
             choice["weight_versions"] = [{"version": "2", "start": 0, "end": 2}]

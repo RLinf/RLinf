@@ -181,7 +181,8 @@ def test_server_and_actor_use_one_initialized_receiver(server, tmp_path):
             return_value=(payload, []),
         ),
     ):
-        sync = bind_rollout_weight_sync(actor, resources)
+        sync, close = bind_rollout_weight_sync(actor)
+        resources.callback(close)
         for version in (0, 7):
             worker.pause_generation()
             sync({"weight": torch.ones(2)}, version=version)
@@ -208,7 +209,7 @@ def test_server_and_actor_use_one_initialized_receiver(server, tmp_path):
 def test_failed_server_init_releases_receiver(server, tmp_path, monkeypatch):
     worker = server
     monkeypatch.setenv("TEST_FAILURE", "/init_weight_transfer_engine")
-    worker.init_server()
+    worker.init_worker()
     assert worker.is_healthy()
     worker.pause_generation("in_place")
     client = WteHttpClient(worker.get_server_url(), device_index=0)
@@ -219,7 +220,7 @@ def test_failed_server_init_releases_receiver(server, tmp_path, monkeypatch):
         client.close()
         worker.stop()
     assert not worker.is_healthy()
-    with pytest.raises(RuntimeError, match="init_server"):
+    with pytest.raises(RuntimeError, match="init_worker"):
         worker.get_server_url()
     assert "clear_cache=false" in (tmp_path / "requests").read_text()
     assert "/resume" not in (tmp_path / "requests").read_text()

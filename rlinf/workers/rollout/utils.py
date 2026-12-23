@@ -17,7 +17,7 @@ import json
 import os
 import time
 import typing
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from omegaconf import DictConfig
@@ -319,30 +319,25 @@ EMBODIED_ROLLOUT_TASK_TYPES = EMBODIED_SESSION_TASK_TYPES
 
 
 def bind_rollout_weight_sync(
-    actor: "FSDPActor", resources: ExitStack
-) -> typing.Callable[..., None] | None:
-    """Bind an external sender only when the rollout cannot receive RLinf sends."""
+    actor: "FSDPActor",
+) -> tuple[typing.Callable[..., None] | None, typing.Callable[[], None] | None]:
+    """Return send and close callbacks for rollouts that cannot receive RLinf sends."""
     rollout = actor.cfg.rollout
     if (
         rollout.get("rollout_backend") == "vllm"
-        and (rollout.get("vllm") or {}).get("backend_type") == "server"
+        and rollout.vllm.get("backend_type") == "server"
     ):
-        from rlinf.utils.precision import torch_dtype_from_precision
         from rlinf.workers.rollout.vllm.wte.fsdp import bind_weight_sync
 
-        dtype = torch_dtype_from_precision(actor._cfg.get("sync_precision"))
-        return resources.enter_context(bind_weight_sync(actor, dtype))
-    return None
+        return bind_weight_sync(actor)
+    return None, None
 
 
-def get_rollout_backend_worker(
-    cfg: DictConfig, *, supports_session_server: bool = False
-) -> type[Worker]:
+def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
     """Select the rollout worker class for the configured task and backend.
 
     All returned rollout workers accept ``(cfg, component_placement)`` (RTC
-    evaluation also requires ``RTCEnvWorker``). Only entrypoints that launch
-    a session server and drive its weight updates can use a server-only worker.
+    evaluation also requires ``RTCEnvWorker``).
 
     Raises:
         ValueError: The task type, rollout backend, serving mode, or execution
@@ -364,10 +359,6 @@ def get_rollout_backend_worker(
             )
         if rollout_backend == "vllm":
             if (rollout_cfg.get("vllm") or {}).get("backend_type") == "server":
-                if not supports_session_server:
-                    raise ValueError(
-                        "vLLM server mode requires an entrypoint that launches a session server."
-                    )
                 from rlinf.workers.rollout.vllm.server_worker import VLLMServerWorker
 
                 return VLLMServerWorker
@@ -497,7 +488,7 @@ def launch_session_server(cfg: DictConfig, cluster, rollout_placement):
         )
 
         return launch_sglang_session_server(cfg, cluster, rollout_placement)
-    elif (
+    if (
         backend == "vllm"
         and OmegaConf.select(cfg, "rollout.vllm.backend_type") == "server"
     ):
@@ -507,8 +498,7 @@ def launch_session_server(cfg: DictConfig, cluster, rollout_placement):
 
         session_server, _ = launch_session_server_group(cfg, cluster, rollout_placement)
         return session_server, None
-    else:
-        return None, None
+    return None, None
 
 
 class RunningStatusManager:

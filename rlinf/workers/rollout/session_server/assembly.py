@@ -722,9 +722,9 @@ def verify_group_assembly(result: DynamicRolloutResult, verify: dict, cfg) -> No
             f"assembled {actual!r}, reference {expected!r}"
         )
     if cfg.rollout.get("rollout_backend") == "vllm":
-        from rlinf.workers.rollout.vllm.agentic_adapter import VLLMRequestAdapter
+        from rlinf.workers.rollout.vllm.agentic_adapter import default_sampling_params
 
-        defaults = VLLMRequestAdapter.default_sampling_params(cfg)
+        defaults = default_sampling_params(cfg)
     else:
         from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
 

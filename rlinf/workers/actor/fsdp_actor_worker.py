@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import time
-from contextlib import ExitStack
 from functools import partial
 from typing import Any, Optional
 
@@ -120,6 +119,7 @@ class FSDPActor(FSDPModelManager, Worker):
     """
 
     _sync_rollout_weights = None
+    _close_rollout_sync = None
 
     def __init__(
         self,
@@ -158,7 +158,6 @@ class FSDPActor(FSDPModelManager, Worker):
         )
 
         self._rollout_group_name = cfg.rollout.group_name
-        self._sync_resources = ExitStack()
         self._component_placement = placement
         self.is_disaggregated = self._component_placement.is_disaggregated
         self.is_pipeline = self._use_streaming_pipeline()
@@ -230,13 +229,14 @@ class FSDPActor(FSDPModelManager, Worker):
             self.offload_param_and_grad()
             self.offload_optimizer()
         self._setup_rollout_weight_dst_ranks()
-        self._sync_rollout_weights = bind_rollout_weight_sync(
-            self, self._sync_resources
+        self._sync_rollout_weights, self._close_rollout_sync = bind_rollout_weight_sync(
+            self
         )
 
     def _shutdown(self, unregister: bool = True) -> None:
         try:
-            self._sync_resources.close()
+            if self._close_rollout_sync is not None:
+                self._close_rollout_sync()
         finally:
             super()._shutdown(unregister=unregister)
 
@@ -316,16 +316,16 @@ class FSDPActor(FSDPModelManager, Worker):
             if self.is_weight_offloaded:
                 self.load_param_and_grad(self.device, False)
 
-        rollout_dtype = None
-        if self._cfg.get("sync_precision", None) is not None:
-            rollout_dtype = torch_dtype_from_precision(self._cfg.sync_precision)
-
         rollout_state_dict = self.get_model_state_dict(
             cpu_offload=False, full_state_dict=False
         )
         if self._sync_rollout_weights is not None:
             self._sync_rollout_weights(rollout_state_dict, version=version)
         else:
+            rollout_dtype = None
+            if self._cfg.get("sync_precision", None) is not None:
+                rollout_dtype = torch_dtype_from_precision(self._cfg.sync_precision)
+
             targets = (
                 self._weight_dst_rank_in_rollout
                 if self.is_disaggregated

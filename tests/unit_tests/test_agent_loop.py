@@ -672,14 +672,6 @@ class TestVllmServerWeightSync:
             actor_world_size=2,
         )
         groups = mock.MagicMock()
-        for group in (
-            groups.servers,
-            groups.actor,
-            groups.session,
-            groups.buffer,
-            groups.agent_loop,
-        ):
-            group.on_error.return_value = group
         groups.servers.get_server_url.return_value.wait.return_value = [
             "http://localhost:1",
             "http://localhost:2",
@@ -705,8 +697,6 @@ class TestVllmServerWeightSync:
             yield runner, groups
 
     def test_only_sessions_receive_urls_and_actor_receives_version(self, runner):
-        from rlinf.scheduler import ErrorPolicy
-
         runner, groups = runner
         runner.init_workers()
         groups.servers.init_worker.return_value.wait.assert_called_once()
@@ -741,20 +731,15 @@ class TestVllmServerWeightSync:
         groups.servers.start_weight_update.assert_not_called()
         groups.session.set_loaded_versions.assert_called_once_with({0: 3, 1: 3})
         groups.buffer.set_loaded_versions.assert_called_once_with({0: 3, 1: 3})
-        groups.buffer.on_error.assert_called_once_with(ErrorPolicy.RAISE)
 
-    def test_handshake_failure_stops_servers_and_restores_actor(self, runner):
-        from rlinf.scheduler import ErrorPolicy
-
+    def test_handshake_failure_prevents_publication(self, runner):
         runner, groups = runner
-        init_actor = mock.MagicMock()
-        groups.actor.on_error.return_value = init_actor
-        init_actor.init_worker.return_value.wait.side_effect = RuntimeError("handshake")
+        groups.actor.init_worker.return_value.wait.side_effect = RuntimeError(
+            "handshake"
+        )
         with pytest.raises(RuntimeError, match="handshake"):
             runner.init_workers()
-        groups.actor.on_error.assert_called_once_with(ErrorPolicy.RAISE)
-        groups.servers.stop.return_value.wait.assert_called_once()
-        assert runner.actor is groups.actor
+        groups.session.set_loaded_versions.assert_not_called()
 
     @pytest.mark.parametrize("urls", [[], ["one"], ["one", "one"], ["one", None]])
     def test_invalid_server_map_stops_before_actor_init(self, runner, urls):
@@ -763,7 +748,6 @@ class TestVllmServerWeightSync:
         with pytest.raises(RuntimeError, match="one distinct vLLM URL"):
             runner.init_workers()
         groups.actor.init_worker.assert_not_called()
-        groups.servers.stop.return_value.wait.assert_called_once()
 
     @pytest.mark.parametrize("versions", [None, [], [1], [1, None], [1, 0], [1, 1, 1]])
     def test_incomplete_readback_keeps_inference_closed(self, runner, versions):
@@ -776,12 +760,11 @@ class TestVllmServerWeightSync:
         groups.servers.continue_generation.assert_not_called()
         groups.buffer.set_loaded_versions.assert_not_called()
         groups.session.set_loaded_versions.assert_not_called()
-        groups.servers.stop.return_value.wait.assert_called_once()
 
     @pytest.mark.parametrize(
         "stage", ["pause", "transfer", "readback", "resume", "buffer", "publish"]
     )
-    def test_failed_update_stops_servers_and_preserves_error(self, runner, stage):
+    def test_failed_update_preserves_error_and_stops_publication(self, runner, stage):
         runner, groups = runner
         runner.init_workers()
         groups.servers.get_weight_version.return_value.wait.return_value = [0, 0]
@@ -798,21 +781,19 @@ class TestVllmServerWeightSync:
             "publish": groups.session.set_loaded_versions,
         }[stage]
         failure.return_value.wait.side_effect = RuntimeError("injected failure")
-        groups.servers.stop.return_value.wait.side_effect = RuntimeError(
-            "cleanup failure"
-        )
         runner.global_steps = 1
         runner.max_steps = 2
         with pytest.raises(RuntimeError, match="injected failure"):
             runner.run()
-        if stage == "transfer":
-            groups.servers.finish_weight_update.assert_not_called()
+        if stage in ("pause", "transfer", "readback"):
+            groups.servers.continue_generation.assert_not_called()
+        if stage not in ("buffer", "publish"):
+            groups.buffer.set_loaded_versions.assert_not_called()
         if stage != "publish":
             groups.session.set_loaded_versions.assert_not_called()
         # As on main, local state records the version loaded by the engines.
         loaded = 1 if stage in ("buffer", "publish") else 0
         assert runner._rollout_loaded_versions == {0: loaded, 1: loaded}
-        groups.servers.stop.return_value.wait.assert_called_once()
 
 
 def _single_turn_output(

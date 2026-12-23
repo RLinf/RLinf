@@ -66,7 +66,7 @@ def main(cfg) -> None:
     component_placement = ModelParallelComponentPlacement(cfg, cluster)
 
     # Generator group
-    rollout_worker_cls = get_rollout_backend_worker(cfg, supports_session_server=True)
+    rollout_worker_cls = get_rollout_backend_worker(cfg)
     rollout_placement_strategy = component_placement.get_strategy("rollout")
     rollout_group = rollout_worker_cls.create_group(cfg, component_placement).launch(
         cluster,

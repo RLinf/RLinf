@@ -400,11 +400,11 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
         assert cfg is not None, (
             "vllm config must be specified if rollout_backend is vllm."
         )
-        cfg.backend_type = cfg.get("backend_type", "engine")
-        if cfg.backend_type not in ("engine", "server"):
+        backend_type = cfg.get("backend_type", "engine")
+        if backend_type not in ("engine", "server"):
             raise ValueError(
                 "rollout.vllm.backend_type must be 'engine' or 'server', "
-                f"found {cfg.backend_type!r}."
+                f"found {backend_type!r}."
             )
         cfg.attention_backend = cfg.get("attention_backend", "FLASH_ATTN")
         cfg.enable_chunked_prefill = cfg.get("enable_chunked_prefill", True)
@@ -3565,27 +3565,6 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
 
 def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
     """Validate generic async agentic training settings and fill rollout_buffer defaults."""
-    # Deliberately no setdefault for backend_type: this runs after
-    # validate_sglang_cfg, and filling a default here would bypass its
-    # mutual-exclusion check between serving_mode and the server backend.
-    rollout_backend = OmegaConf.select(cfg, "rollout.rollout_backend")
-    backend_type = OmegaConf.select(
-        cfg, f"rollout.{rollout_backend}.backend_type", default="engine"
-    )
-    training_backend = OmegaConf.select(cfg, "actor.training_backend", default=None)
-    if rollout_backend == "vllm" and backend_type == "server":
-        if not cfg.runner.get("async_mode", False) or not OmegaConf.select(
-            cfg, "session_server.enable"
-        ):
-            raise ValueError(
-                "vLLM server training requires runner.async_mode=true "
-                "and session_server.enable=true."
-            )
-        if training_backend != "fsdp":
-            raise ValueError(
-                "vLLM server training requires actor.training_backend='fsdp'."
-            )
-
     if not cfg.runner.get("async_mode", False):
         return cfg
     if (
@@ -3594,6 +3573,7 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
     ):
         return cfg
 
+    training_backend = OmegaConf.select(cfg, "actor.training_backend", default=None)
     if training_backend is not None and training_backend not in ("megatron", "fsdp"):
         raise ValueError(
             "Async agent training supports only actor.training_backend "
@@ -3609,18 +3589,16 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
 
     cluster = Cluster()
     component_placement = ModelParallelComponentPlacement(cfg, cluster)
-    if rollout_backend == "vllm" and backend_type == "server":
-        if component_placement.is_collocated:
-            if (
-                cluster.num_nodes != 1
-                or component_placement.rollout_num_model_instances
-                != component_placement.actor_world_size
-            ):
-                raise ValueError(
-                    "vLLM IPC requires one node and one server per actor rank (TP=PP=1)."
-                )
-        elif not component_placement.is_disaggregated:
-            raise ValueError("vLLM requires collocated or disaggregated placement.")
+    rollout_backend = cfg.rollout.get("rollout_backend", None)
+    if rollout_backend == "vllm" and component_placement.is_collocated:
+        if (
+            cluster.num_nodes != 1
+            or component_placement.rollout_num_model_instances
+            != component_placement.actor_world_size
+        ):
+            raise ValueError(
+                "vLLM IPC requires one node and one server per actor rank (TP=PP=1)."
+            )
     elif not component_placement.is_disaggregated:
         raise ValueError(
             "Async agent training requires the actor and the rollout "
@@ -3628,6 +3606,12 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
             "the current placement mode is "
             f"{component_placement.placement_mode.name}."
         )
+    # Deliberately no setdefault for backend_type: this runs after
+    # validate_sglang_cfg, and filling a default here would bypass its
+    # mutual-exclusion check between serving_mode and the server backend.
+    backend_type = OmegaConf.select(
+        cfg, f"rollout.{rollout_backend}.backend_type", default="engine"
+    )
     if rollout_backend not in ("sglang", "vllm") or backend_type != "server":
         raise ValueError(
             "Async agent training requires an SGLang or vLLM server "
@@ -4022,16 +4006,9 @@ def _validate_agentic_session_server_cfg(cfg: DictConfig, *, only_eval: bool) ->
         )
 
     if cfg.rollout.get("rollout_backend") == "vllm":
-        if OmegaConf.select(cfg, "rollout.router.enable", default=False):
-            raise ValueError(
-                "vLLM sessions use direct server URLs and require "
-                "rollout.router.enable=false."
-            )
-        if cfg.session_server.topk_log_probs:
-            raise ValueError(
-                "vLLM text sessions require session_server.topk_log_probs=0, "
-                f"found {cfg.session_server.topk_log_probs}."
-            )
+        from rlinf.workers.rollout.vllm.agentic_adapter import validate_session_config
+
+        validate_session_config(cfg)
         return
 
     # Router defaults: the values validated below are also the ones the
@@ -4174,11 +4151,16 @@ def _validate_agentic_session_server_cfg(cfg: DictConfig, *, only_eval: bool) ->
 def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
     """Fill the session_server defaults and check the enabled path.
 
-    Configs without a ``session_server`` block return unchanged: every
-    default below and every check is conditioned on the block (the
-    enabled path additionally on ``enable``), so existing yamls never see
-    new keys or new failures.
+    vLLM server mode requires sessions. Other configurations without a
+    ``session_server`` block return unchanged.
     """
+    rollout_backend = OmegaConf.select(cfg, "rollout.rollout_backend", default=None)
+    if (
+        rollout_backend == "vllm"
+        and OmegaConf.select(cfg, "rollout.vllm.backend_type") == "server"
+        and not OmegaConf.select(cfg, "session_server.enable")
+    ):
+        raise ValueError("vLLM server training requires session_server.enable=true.")
     if cfg.get("session_server", None) is None:
         return cfg
 
@@ -4454,13 +4436,12 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             "and a value of 1 or less leaves them no keepalive window."
         )
 
-    rollout_backend = OmegaConf.select(cfg, "rollout.rollout_backend", default=None)
     if rollout_backend == "vllm":
         if OmegaConf.select(cfg, "rollout.vllm.backend_type") != "server":
             raise ValueError(
                 "session_server.enable requires rollout.vllm.backend_type 'server'."
             )
-        if resolve_session_task_type(cfg) != "agentic":
+        if default_task_type != "agentic":
             raise ValueError("vLLM sessions require an agentic task.")
         _validate_agentic_session_server_cfg(cfg, only_eval=only_eval)
         return cfg

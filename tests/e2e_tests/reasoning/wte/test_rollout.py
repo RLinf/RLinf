@@ -75,7 +75,7 @@ def test_rollout(tmp_path: Path, monkeypatch):
 
         strategy = placement.get_strategy("rollout")
         rollout = launch(
-            get_rollout_backend_worker(cfg, supports_session_server=True),
+            get_rollout_backend_worker(cfg),
             cfg.rollout.group_name,
             strategy,
             placement,

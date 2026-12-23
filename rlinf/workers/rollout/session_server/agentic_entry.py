@@ -307,15 +307,15 @@ class AgenticEntry:
             for task_name, settings in session_server_cfg.per_task.items()
         }
         self._expected_group_size = int(cfg.algorithm.group_size)
-        self._adapter = None
-        if cfg.rollout.get("rollout_backend") == "vllm":
-            from rlinf.workers.rollout.vllm.agentic_adapter import VLLMRequestAdapter
-
-            self._adapter = VLLMRequestAdapter
+        backend = cfg.rollout.get("rollout_backend", "sglang")
         if sampling_params is not None:
             self._sampling_params = copy.deepcopy(sampling_params)
-        elif self._adapter is not None:
-            self._sampling_params = self._adapter.default_sampling_params(cfg)
+        elif backend == "vllm":
+            from rlinf.workers.rollout.vllm.agentic_adapter import (
+                default_sampling_params,
+            )
+
+            self._sampling_params = default_sampling_params(cfg)
         else:
             from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
 
@@ -327,7 +327,7 @@ class AgenticEntry:
         self._visual_placeholder_ids = _visual_placeholder_ids(
             model.get("model_path") if model else None
         )
-        if self._adapter is None:
+        if backend == "sglang":
             self._discard_record_ttl_s = float(cfg.rollout.router.max_idle_secs)
         else:
             self._discard_record_ttl_s = max(
@@ -1004,13 +1004,6 @@ class AgenticEntry:
         :meth:`_turn_refusal` that the trajectory may take a turn, before
         changing any session state.
         """
-        if self._adapter is not None:
-            try:
-                self._adapter.validate_turn(
-                    input_ids, entry, body_fields, sampling_overrides
-                )
-            except ValueError as exc:
-                return None, (400, str(exc))
         if session.entry is not None and session.entry != entry:
             return None, (
                 400,
@@ -1034,6 +1027,18 @@ class AgenticEntry:
         group = self._groups[session.group_id]
         forwarded = dict(body_fields or {})
         forwarded["sampling_params"] = self._merged_sampling_params(sampling_overrides)
+        if self._cfg.rollout.get("rollout_backend") == "vllm":
+            from rlinf.workers.rollout.vllm.agentic_adapter import validate_turn
+
+            error = validate_turn(
+                input_ids,
+                entry,
+                body_fields,
+                sampling_overrides,
+                forwarded["sampling_params"],
+            )
+            if error:
+                return None, (400, error)
         routing_key = routing_key_for(session.group_id)
         owner = self._media_owner_key(session)
         added_digests: set[str] = set()
@@ -1134,12 +1139,6 @@ class AgenticEntry:
         forwarded["return_logprob"] = self._return_logprob or need_topk
         if need_topk:
             forwarded["top_logprobs_num"] = topk_num
-        request = forwarded
-        if self._adapter is not None:
-            try:
-                request = self._adapter.build_request(self._cfg, forwarded)
-            except ValueError as exc:
-                return None, (400, str(exc))
 
         turn_committed = False
         try:
@@ -1147,12 +1146,8 @@ class AgenticEntry:
                 return None, (410, f"group {session.group_id} was discarded")
             try:
                 result = await self._forward_generate(
-                    request, routing_key, group.task_name
+                    forwarded, routing_key, group.task_name, version_start
                 )
-                if self._adapter is not None:
-                    result = self._adapter.parse_response(
-                        result, input_ids, version_start
-                    )
             except Exception as exc:
                 logger.error(
                     "Session server generate forward failed (group %d, traj %d): %r",
@@ -1358,7 +1353,7 @@ class AgenticEntry:
         return params
 
     async def _forward_generate(
-        self, body: dict, routing_key: int, task_name: str
+        self, body: dict, routing_key: int, task_name: str, version_start: int
     ) -> dict:
         """POST one backend request, retrying connection failures.
 
@@ -1374,13 +1369,12 @@ class AgenticEntry:
         timeout_s = self._per_task_generate_timeout_s.get(
             task_name, self._generate_timeout_s
         )
-        headers = (
-            {"X-SMG-Routing-Key": str(routing_key)} if self._adapter is None else {}
-        )
         max_retries = 3
         for attempt in range(max_retries):
             try:
-                return await self._post_generate(body, headers, routing_key, timeout_s)
+                return await self._post_generate(
+                    body, routing_key, timeout_s, version_start
+                )
             except aiohttp.ClientConnectorError as exc:
                 logger.warning(
                     "Backend connection error on generate attempt %d/%d (%s: %s), retrying",
@@ -1390,22 +1384,27 @@ class AgenticEntry:
                     exc,
                 )
                 await asyncio.sleep(0.5 * (attempt + 1))
-        return await self._post_generate(body, headers, routing_key, timeout_s)
+        return await self._post_generate(body, routing_key, timeout_s, version_start)
 
     async def _post_generate(
         self,
         body: dict,
-        headers: dict[str, str],
         routing_key: int,
         timeout_s: float,
+        version_start: int,
     ) -> dict:
         """One generation POST, with the forward-time metrics accounted."""
         started = asyncio.get_running_loop().time()
         client = self._select_backend_client(routing_key)
-        path = "/generate" if self._adapter is None else self._adapter.path
-        result = await client.async_post(
-            path, body, headers=headers, timeout_s=timeout_s
-        )
+        if self._cfg.rollout.get("rollout_backend") == "vllm":
+            from rlinf.workers.rollout.vllm.agentic_adapter import generate
+
+            result = await generate(client, self._cfg, body, version_start, timeout_s)
+        else:
+            headers = {"X-SMG-Routing-Key": str(routing_key)}
+            result = await client.async_post(
+                "/generate", body, headers=headers, timeout_s=timeout_s
+            )
         elapsed = asyncio.get_running_loop().time() - started
         self._record_forward(elapsed, 1)
         return result

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from omegaconf import DictConfig
 
-from rlinf.scheduler import Worker
+from rlinf.scheduler import Worker, WorkerGroup
 from rlinf.scheduler.manager import ConnectionManager
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.utils.precision import torch_dtype_from_precision
@@ -35,9 +35,6 @@ class VLLMServerWorker(Worker):
         self._transport = "nccl" if placement and placement.is_disaggregated else "ipc"
         self._cfg = cfg
         self._process: VLLMServerProcess | None = None
-
-    def init_worker(self) -> None:
-        self.init_server()
 
     def _build_server_args(self) -> dict:
         rollout = self._cfg.rollout
@@ -67,7 +64,7 @@ class VLLMServerWorker(Worker):
                 args[name] = cfg[name]
         return args
 
-    def init_server(self) -> None:
+    def init_worker(self) -> None:
         """Register the endpoint only after the server is ready."""
         if self._process is not None:
             raise RuntimeError("vLLM is already running")
@@ -94,7 +91,7 @@ class VLLMServerWorker(Worker):
     @property
     def _server(self) -> VLLMServerProcess:
         if self._process is None:
-            raise RuntimeError("Call init_server() before accessing the vLLM server")
+            raise RuntimeError("Call init_worker() before accessing the vLLM server")
         return self._process
 
     def get_server_url(self) -> str:
@@ -141,3 +138,26 @@ class VLLMServerWorker(Worker):
             self.stop()
         finally:
             super()._shutdown(unregister=unregister)
+
+
+def connect_session_server(
+    session: WorkerGroup, rollout: WorkerGroup, num_instances: int
+) -> None:
+    """Bind each session server directly to the vLLM instances."""
+    urls = rollout.get_server_url().wait()
+    if len(urls) != num_instances or not all(urls) or len(set(urls)) != num_instances:
+        raise RuntimeError(
+            f"Expected one distinct vLLM URL per instance ({num_instances}), received {urls!r}."
+        )
+    session.set_backend_endpoints(server_urls=urls).wait()
+
+
+def verify_weight_versions(
+    rollout: WorkerGroup, version: int, num_instances: int
+) -> None:
+    """Check all receivers before resuming any of them."""
+    versions = rollout.get_weight_version().wait()
+    if versions != [version] * num_instances:
+        raise RuntimeError(
+            f"Expected version {version} on all {num_instances} vLLM servers, received {versions!r}."
+        )
