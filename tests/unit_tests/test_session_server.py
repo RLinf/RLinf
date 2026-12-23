@@ -3577,7 +3577,6 @@ def test_embodied_entry_train_emits_parts_and_runs_bootstrap_only_when_required(
         emitted = [item for _, item in actor_channel.items]
         assert isinstance(emitted[0], PolicyPart)
         assert emitted[0].output.versions.unique().tolist() == [7.0]
-        assert emitted[0].output.publication_versions.unique().tolist() == [7]
         assert isinstance(emitted[1], EnvPart)
         assert emitted[1].final_prev_values is None
         assert isinstance(emitted[2], EnvPart)

@@ -282,7 +282,6 @@ class PrefixReplayService:
             "prev_logprobs",
             "prev_values",
             "versions",
-            "publication_versions",
         )
         replay_trajectories = []
         completed_episodes = 0

@@ -493,7 +493,6 @@ class RLTACReplayMixin:
             "prev_logprobs",
             "prev_values",
             "versions",
-            "publication_versions",
         )
         dict_fields = ("forward_inputs",)
         replay_trajectories = []

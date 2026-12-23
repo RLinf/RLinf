@@ -373,10 +373,8 @@ class PolicyOutput:
     prev_values: torch.Tensor | None = None
     # Model-side intervention mask, bool [B, C] before action-slot expansion.
     intervene_flags: torch.Tensor | None = None
-    # Policy metadata for staleness checks, shaped like prev_logprobs.
+    # Actor weight version per log-probability slot; shape matches prev_logprobs.
     versions: torch.Tensor | None = None
-    # Published weight version per action chunk, int64 [B, 1].
-    publication_versions: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         """Move inference outputs to contiguous CPU storage for transport."""
@@ -393,7 +391,6 @@ class PolicyOutput:
             "prev_values",
             "intervene_flags",
             "versions",
-            "publication_versions",
         ):
             value = getattr(self, field_name)
             if value is not None:
@@ -690,7 +687,7 @@ class TrajectoryStep:
     forward_inputs: dict[str, Any] = field(default_factory=dict)
     # Diagnostics retained for tracing, never passed to model forward.
     trajectory_infos: dict[str, Any] = field(default_factory=dict)
-    # Policy metadata for staleness checks, shaped like prev_logprobs.
+    # Actor weight version for each policy statistic; shape matches prev_logprobs.
     versions: torch.Tensor | None = None
     # Current transition observation; leaves start with [B, ...].
     curr_obs: dict[str, Any] = field(default_factory=dict)
@@ -704,7 +701,6 @@ class TrajectoryStep:
     initial_terminations: torch.Tensor | None = None
     # Terminal value appended after the last chunk, usually [B, 1] or [B, C].
     final_prev_values: torch.Tensor | None = None
-    publication_versions: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         """Normalize all retained training data to contiguous CPU storage."""
@@ -718,7 +714,6 @@ class TrajectoryStep:
             "truncations",
             "rewards",
             "versions",
-            "publication_versions",
             "initial_dones",
             "initial_truncations",
             "initial_terminations",
@@ -777,7 +772,6 @@ class TrajectoryStep:
                 **(env.transition.trajectory_infos or {}),
             },
             versions=output.versions,
-            publication_versions=output.publication_versions,
             initial_dones=initial.dones if initial is not None else None,
             initial_truncations=(initial.truncations if initial is not None else None),
             initial_terminations=(
@@ -933,8 +927,6 @@ class Trajectory:
     next_obs: dict[str, Any] = field(default_factory=dict)
     # Diagnostics retained for tracing, never passed to model forward.
     trajectory_infos: dict[str, Any] = field(default_factory=dict)
-    # Published weight versions in action order, int64 [T, B, 1].
-    publication_versions: torch.Tensor | None = None
 
     @classmethod
     def from_steps(
@@ -961,7 +953,6 @@ class Trajectory:
             "rewards",
             "prev_logprobs",
             "versions",
-            "publication_versions",
         ):
             setattr(trajectory, name, stack_step_field(name))
 
@@ -1004,12 +995,10 @@ class Trajectory:
                     put_tensor_device(stack_list_of_dict_tensor(values), "cpu"),
                 )
 
-        # Older trajectories only carry the policy step.
-        versions = trajectory.publication_versions
-        if versions is None:
-            versions = trajectory.versions
         trajectory.model_weights_id = get_model_weights_id(
-            versions if versions is not None else torch.zeros(1, dtype=torch.float32)
+            trajectory.versions
+            if trajectory.versions is not None
+            else torch.zeros(1, dtype=torch.float32)
         )
         return trajectory
 
@@ -1161,8 +1150,6 @@ class Trajectory:
                     dones=dones,
                     prev_logprobs=prev_logprobs,
                     prev_values=prev_values,
-                    versions=apply_mask(self.versions, i),
-                    publication_versions=apply_mask(self.publication_versions, i),
                     forward_inputs=forward_inputs,
                     trajectory_infos=apply_mask_to_dict(self.trajectory_infos, i),
                     curr_obs=curr_obs,

@@ -67,7 +67,6 @@ from rlinf.data.schema.embodied_types import (
     TrajectoryKey,
     TrajectorySource,
     TrajectoryStep,
-    get_model_weights_id,
     merge_batch_values,
     merge_episode_data,
     split_batch_value,
@@ -294,7 +293,6 @@ def test_rlt_transition_replay_files_each_step_under_its_env():
                 actions=torch.zeros(2, 1, 1),
                 rewards=torch.ones(2, 1, 1),
                 dones=torch.ones(3, 1, 1, dtype=torch.bool),
-                publication_versions=torch.tensor([[[1]], [[4]]]),
                 forward_inputs={
                     "record_transition": torch.ones(2, 1, 1, dtype=torch.bool)
                 },
@@ -303,9 +301,6 @@ def test_rlt_transition_replay_files_each_step_under_its_env():
             )
             transitions, _ = worker._transition_replay_trajectories(trajectory)
             assert [transition.env_name for transition in transitions] == [name] * steps
-            assert [t.publication_versions.item() for t in transitions] == [1, 4][
-                :steps
-            ]
             worker.replay_buffer.add_trajectories(transitions)
 
         stats = worker.replay_buffer.get_stats()
@@ -2006,7 +2001,6 @@ def test_policy_part_owns_routed_fragment_split_and_merge():
         output=PolicyOutput(
             forward_inputs={"action": actions},
             prev_values=torch.arange(4).reshape(4, 1),
-            publication_versions=torch.tensor([[2], [3], [3], [3]]),
         ),
     )
 
@@ -2017,9 +2011,6 @@ def test_policy_part_owns_routed_fragment_split_and_merge():
     assert fragments[1].sources == [TrajectorySource(key, 3, offset=1)]
     assert torch.equal(fragments[0].output.forward_inputs["action"], actions[:1])
     assert torch.equal(merged.obs["states"], part.obs["states"])
-    assert torch.equal(
-        merged.output.publication_versions, part.output.publication_versions
-    )
 
 
 def test_trajectory_step_owns_intervention_and_transition_conversion():
@@ -2118,66 +2109,6 @@ def test_trajectory_step_preserves_gate_features_with_executed_action_mask(
     torch.testing.assert_close(policy.output.prev_logprobs, logprobs)
 
 
-@pytest.mark.parametrize("collect_prev_infos", [True, False])
-def test_trajectory_distinguishes_publications_at_the_same_step(collect_prev_infos):
-    from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
-    from rlinf.workers.rollout.phyai.phyai_rollout_worker import PhyAIRolloutWorker
-
-    sources = [TrajectorySource(TrajectoryKey(0, 0, 0, 0, 0), 2)]
-    env = EnvPart(
-        sources=sources,
-        transition=EnvTransition(rewards=torch.ones(2, 1)),
-    )
-    for worker_cls in (MultiStepRolloutWorker, PhyAIRolloutWorker):
-        worker = worker_cls.__new__(worker_cls)
-        worker.collect_prev_infos = collect_prev_infos
-        worker.enable_dagger = False
-        worker.policy_step = 18
-        ids = []
-        for version in (1, 2):
-            worker.version = version
-            actions = torch.ones(2, 3)
-            result = {
-                "prev_logprobs": torch.zeros_like(actions),
-                "prev_values": None,
-                "forward_inputs": {"action": actions},
-            }
-            if worker_cls is MultiStepRolloutWorker:
-                output = worker._build_policy_output(actions, result)
-            else:
-                output = worker._build_policy_output(result)
-            step = TrajectoryStep.from_parts(
-                PolicyPart(sources=sources, obs={}, output=output),
-                env,
-                rewards=env.transition.rewards,
-                collect_prev_infos=collect_prev_infos,
-                collect_transitions=False,
-                enable_prefix=False,
-                include_final_value=False,
-            )
-            trajectory = Trajectory.from_steps([step])
-            batch = Trajectory.to_batch(trajectory.split(2))
-            assert batch["publication_versions"].tolist() == [[[version], [version]]]
-            if collect_prev_infos:
-                assert batch["versions"].unique().tolist() == [18.0]
-            else:
-                assert trajectory.versions is None
-            ids.append(trajectory.model_weights_id)
-        assert ids[0] != ids[1]
-
-
-def test_intervention_keeps_the_publication_of_the_selected_step():
-    trajectory = Trajectory(
-        actions=torch.ones(2, 1, 2),
-        intervene_flags=torch.tensor([[[False]], [[True]]]),
-        versions=torch.full((2, 1, 2), 18.0),
-        publication_versions=torch.tensor([[[1]], [[4]]]),
-    )
-    (selected,) = trajectory.extract_intervene_traj()
-    assert selected.publication_versions.item() == 4
-    assert selected.versions.tolist() == [[[18.0, 18.0]]]
-
-
 def test_trajectory_owns_step_materialization_splitting_and_batching():
     steps = [
         TrajectoryStep(
@@ -2202,7 +2133,6 @@ def test_trajectory_owns_step_materialization_splitting_and_batching():
     shards = trajectory.split(2)
     batch = Trajectory.to_batch(shards)
 
-    assert trajectory.model_weights_id == get_model_weights_id(trajectory.versions)
     assert trajectory.actions.shape == (2, 2, 1)
     assert trajectory.dones.shape == (3, 2, 1)
     assert [shard.actions.shape for shard in shards] == [(2, 1, 1)] * 2
