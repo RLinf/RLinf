@@ -866,7 +866,8 @@ class MAFSDPActor(FSDPActor):
             dp_group=torch.distributed.group.WORLD,
             dp_world_size=torch.distributed.get_world_size(),
             rollout_batch_size=self.cfg.data.rollout_batch_size,
-            kl_beta=self.cfg.algorithm.get("reinpp_kl_beta", 0.0),
+            sequence_length=self.cfg.actor.model.encoder_seq_length,
+            kl_beta=self.reinpp_kl_beta,
             kl_penalty_type=self.kl_penalty_type,
             loss_scale_fns=self.loss_scale_fns,
             pack_traj=self.pack_traj,
@@ -910,7 +911,8 @@ class MAFSDPActor(FSDPActor):
 
         return rollout_metrics, training_metrics_list
 
-    # Advantages and returns
+    # Advantages and returns (kept in Stage 1 for direct unit-test compatibility;
+    # run_training delegates to prepare_actor_step_batch).
     def compute_advantages_and_returns(
         self, batch: DynamicActorBatch
     ) -> DynamicActorBatch:
@@ -921,7 +923,7 @@ class MAFSDPActor(FSDPActor):
         """
         with self.worker_timer():
             if batch.get("advantages", None) is None:
-                advantages, _ = calculate_adv_and_returns(
+                advantages, returns = calculate_adv_and_returns(
                     **build_dynamic_advantage_kwargs(
                         batch,
                         self.cfg.algorithm,
@@ -929,8 +931,11 @@ class MAFSDPActor(FSDPActor):
                         device=self.torch_platform.current_device(),
                         kl_beta=self.reinpp_kl_beta,
                         kl_penalty_type=self.kl_penalty_type,
+                        sequence_length=self.cfg.actor.model.encoder_seq_length,
                     )
                 )
-                batch["advantages"] = [row.cpu() for row in advantages]
+                batch["advantages"] = [row.detach().cpu() for row in advantages]
+                if returns is not None:
+                    batch["returns"] = [row.detach().cpu() for row in returns]
 
         return batch

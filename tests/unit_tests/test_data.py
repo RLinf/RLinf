@@ -9703,3 +9703,149 @@ def test_unified_advantage_estimators_token_rows_match_dense():
     )
     torch.testing.assert_close(unnorm_reinpp[0], torch.tensor([0.0, 1.0, 1.0]))
     torch.testing.assert_close(unnorm_reinpp[1], torch.tensor([0.0, 1.0]))
+
+    # 6. GAE TokenRows supports normalize_returns and validates reward count.
+    _, norm_gae_ret = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="gae",
+        rewards=torch.tensor([1.0, 1.0]),
+        values=mt_values,
+        loss_mask=mt_mask,
+        idx_to_traj=[0, 0],
+        prompt_lengths=torch.tensor([1, 3]),
+        gamma=0.9,
+        gae_lambda=0.95,
+        normalize_advantages=False,
+        normalize_returns=True,
+    )
+    valid_norm_ret = torch.cat([row[m] for row, m in zip(norm_gae_ret, mt_mask)])
+    torch.testing.assert_close(
+        valid_norm_ret.mean(), torch.tensor(0.0), atol=1e-6, rtol=0
+    )
+    torch.testing.assert_close(
+        valid_norm_ret.var(unbiased=False), torch.tensor(1.0), atol=1e-5, rtol=0
+    )
+    with pytest.raises(ValueError, match="Rewards size mismatch"):
+        calculate_adv_and_returns(
+            task_type="reasoning",
+            adv_type="gae",
+            rewards=torch.tensor([1.0]),
+            values=mt_values,
+            loss_mask=mt_mask,
+            idx_to_traj=[0, 0],
+            prompt_lengths=torch.tensor([1, 3]),
+        )
+
+    # 7. Unified grpo defaults advantage_mode to "turn" (matching grpo_dynamic),
+    # while explicit "trajectory" equal-weights trajectories regardless of turn count.
+    unbal_masks = [
+        torch.tensor([False, True]),
+        torch.tensor([False, True]),
+        torch.tensor([False, True]),
+        torch.tensor([False, True]),
+    ]
+    unbal_rewards = torch.tensor([1.0, 1.0, 1.0, 0.0])
+    unbal_traj = [0, 0, 0, 1]
+    grpo_default, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="grpo",
+        rewards=unbal_rewards,
+        loss_mask=unbal_masks,
+        group_size=2,
+        idx_to_traj=unbal_traj,
+    )
+    grpo_dyn_default, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="grpo_dynamic",
+        rewards=unbal_rewards,
+        loss_mask=unbal_masks,
+        group_size=2,
+        idx_to_traj=unbal_traj,
+    )
+    grpo_traj_mode, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="grpo",
+        rewards=unbal_rewards,
+        loss_mask=unbal_masks,
+        group_size=2,
+        idx_to_traj=unbal_traj,
+        advantage_mode="trajectory",
+    )
+    for a, b in zip(grpo_default, grpo_dyn_default):
+        torch.testing.assert_close(a, b)
+    assert not torch.allclose(grpo_default[0], grpo_traj_mode[0])
+
+    # 8. reinpp remaps non-zero-based/gapped idx_to_traj without phantom trajectories
+    # and accumulates KL across turns when kl_beta > 0 on multi-turn trajectories.
+    gapped_reinpp, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="reinpp",
+        rewards=torch.tensor([1.0, 1.0, 3.0, 3.0]),
+        loss_mask=unbal_masks,
+        group_size=2,
+        use_reinpp_baseline=True,
+        idx_to_traj=[2, 2, 5, 5],
+        normalize_advantages=False,
+    )
+    contiguous_reinpp, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="reinpp",
+        rewards=torch.tensor([1.0, 1.0, 3.0, 3.0]),
+        loss_mask=unbal_masks,
+        group_size=2,
+        use_reinpp_baseline=True,
+        idx_to_traj=[0, 0, 1, 1],
+        normalize_advantages=False,
+    )
+    for a, b in zip(gapped_reinpp, contiguous_reinpp):
+        torch.testing.assert_close(a, b)
+    with pytest.raises(ValueError, match="nonnegative trajectory indices"):
+        calculate_adv_and_returns(
+            task_type="reasoning",
+            adv_type="reinpp",
+            rewards=torch.tensor([1.0, 2.0]),
+            loss_mask=mt_mask,
+            group_size=2,
+            idx_to_traj=[-1, 0],
+        )
+
+    mt_lp = [
+        torch.tensor([0.0, -0.2, -0.5]),
+        torch.tensor([0.0, 0.0, 0.0, -0.8]),
+    ]
+    mt_ref_lp = [
+        torch.tensor([0.0, -0.1, -0.1]),
+        torch.tensor([0.0, 0.0, 0.0, -0.2]),
+    ]
+    mt_reinpp, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="reinpp",
+        rewards=torch.tensor([1.0, 1.0]),
+        loss_mask=mt_mask,
+        group_size=1,
+        kl_beta=0.5,
+        logprob=mt_lp,
+        ref_logprob=mt_ref_lp,
+        kl_penalty_type="kl",
+        idx_to_traj=[3, 3],
+        prompt_lengths=torch.tensor([1, 3]),
+        normalize_advantages=False,
+    )
+    # Action KLs: [-0.1, -0.4, -0.6]; -kl_beta * kld = [0.05, 0.20, 0.30];
+    # episode rewards = [0.05, 0.20, 1.30] => reverse cumsum = [1.55, 1.50, 1.30].
+    torch.testing.assert_close(mt_reinpp[0], torch.tensor([0.0, 1.55, 1.50]))
+    torch.testing.assert_close(mt_reinpp[1], torch.tensor([0.0, 0.0, 0.0, 1.30]))
+    with pytest.raises(ValueError, match="prompt_lengths"):
+        calculate_adv_and_returns(
+            task_type="reasoning",
+            adv_type="reinpp",
+            rewards=torch.tensor([1.0, 1.0]),
+            loss_mask=mt_mask,
+            group_size=1,
+            kl_beta=0.5,
+            logprob=mt_lp,
+            ref_logprob=mt_ref_lp,
+            kl_penalty_type="kl",
+            idx_to_traj=[0, 0],
+            normalize_advantages=False,
+        )

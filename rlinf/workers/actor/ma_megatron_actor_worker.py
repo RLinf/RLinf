@@ -32,9 +32,7 @@ from rlinf.algorithms.utils import (
     build_policy_loss_kwargs,
     kl_penalty,
 )
-from rlinf.data.schema.actor_batch import (
-    DynamicActorBatch,
-)
+from rlinf.data.schema.actor_batch import DynamicActorBatch
 from rlinf.data.schema.reasoning_results import (
     DynamicRolloutResult,
     RolloutResult,
@@ -497,15 +495,12 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             offset = end
         self.scheduler_offload_sync()
 
-    # Advantages and returns
+    # Advantages and returns (kept in Stage 1 for direct unit-test compatibility;
+    # run_training delegates to prepare_actor_step_batch).
     def compute_advantages_and_returns(
         self, batch: DynamicActorBatch
     ) -> DynamicActorBatch:
-        """Compute the advantages and returns.
-
-        Args:
-            batch: Real-length token rows and per-sequence metadata.
-        """
+        """Compute advantages and returns for a dynamic ragged actor batch."""
         if self._uses_critic_model():
             assert batch.get("advantages") is not None, (
                 "Critic-owned PPO advantages are missing from the actor batch."
@@ -513,7 +508,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             return batch
         with self.worker_timer():
             if batch.get("advantages") is None:
-                advantages, _ = calculate_adv_and_returns(
+                advantages, returns = calculate_adv_and_returns(
                     **build_dynamic_advantage_kwargs(
                         batch,
                         self.cfg.algorithm,
@@ -524,5 +519,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                         sequence_length=self.cfg.actor.model.encoder_seq_length,
                     )
                 )
-                batch["advantages"] = [row.cpu() for row in advantages]
+                batch["advantages"] = [row.detach().cpu() for row in advantages]
+                if returns is not None:
+                    batch["returns"] = [row.detach().cpu() for row in returns]
         return batch

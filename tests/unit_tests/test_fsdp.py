@@ -2253,6 +2253,7 @@ def _multi_turn_actor(dynamic):
     actor._payload_channels = None
     actor._mm_image_cache = {}
     actor.torch_platform = torch.cpu
+    actor.reinpp_kl_beta = 0.0
     actor.enable_dynamic_batch_size = dynamic
     actor.max_tokens_per_mbs = 20
     actor.tokenizer = SimpleNamespace(eos_token_id=0)

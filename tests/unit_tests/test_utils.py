@@ -7712,13 +7712,13 @@ def _worker_normalize_and_metrics(rank: int, world_size: int, init_file: str):
             )
             torch.testing.assert_close(adv_out, expected_row, atol=1e-5, rtol=1e-5)
 
-        # Case 2: rank 1 has zero rows; collectives must succeed with no NaN.
+        # Case 2: rank 1 has zero rows AND omits "values" while rank 0 carries
+        # "values"; collectives must stay symmetric with no deadlock or NaN.
         if rank == 1:
             empty_batch = {
                 "input_ids": [],
                 "response_mask": [],
                 "advantages": [],
-                "values": [],
                 "prompt_lengths": torch.empty(0, dtype=torch.int32),
                 "response_lengths": torch.empty(0, dtype=torch.int32),
                 "rewards": torch.empty(0, dtype=torch.float32),
@@ -7745,6 +7745,7 @@ def _worker_normalize_and_metrics(rank: int, world_size: int, init_file: str):
         assert empty_metrics["total_num_sequence"] == 2.0
         assert empty_metrics["min_response_length"] == 2
         assert empty_metrics["values_max"] == pytest.approx(0.8)
+        assert empty_metrics["values_min"] == pytest.approx(0.2)
 
         # Case 3: multi-rank REINFORCE++ via prepare_actor_step_batch with a
         # constant-reward rank preserves cross-DP relative signal (does not zero
@@ -8139,6 +8140,98 @@ def _worker_balance_ragged_samples(rank: int, world_size: int, init_file: str):
             eff_row = (adv_row * scale_row)[mask_row]
             expected_val = 1.5 if int(mask_row.sum().item()) == 4 else 0.75
             torch.testing.assert_close(eff_row, torch.full_like(eff_row, expected_val))
+
+        # Combining prior cross-rank group DP balancing (extra:source_dp) with
+        # dp_balance_mode="sample" + group_level must fail fast instead of
+        # distorting loss weights.
+        conflict_batch = {
+            "input_ids": [torch.tensor([1, 2, 3]), torch.tensor([4, 5, 6])],
+            "response_mask": [
+                torch.tensor([False, True, True]),
+                torch.tensor([False, True, True]),
+            ],
+            "advantages": [
+                torch.tensor([0.0, 1.0, 1.0]),
+                torch.tensor([0.0, 1.0, 1.0]),
+            ],
+            "prompt_lengths": torch.tensor([1, 1], dtype=torch.int32),
+            "response_lengths": torch.tensor([2, 2], dtype=torch.int32),
+            "rewards": torch.ones(2, dtype=torch.float32),
+            "is_end": torch.tensor([True, True]),
+            "idx_to_traj": [0, 1],
+            "extra:source_dp": torch.tensor([1 - rank, 1 - rank], dtype=torch.long),
+        }
+        with pytest.raises(ValueError, match="extra:source_dp"):
+            prepare_actor_step_batch(
+                conflict_batch,
+                algorithm_cfg=gl_cfg,
+                task_type="reasoning",
+                device="cpu",
+                dp_group=pg,
+                dp_world_size=2,
+                rollout_batch_size=2,
+                loss_scale_fns=get_loss_scales(["group_level"]),
+                dp_balance_mode="sample",
+            )
+
+        # Cross-rank non-multimodal schema mismatch in balance_ragged_samples raises.
+        mismatch_batch = {
+            "input_ids": [torch.tensor([1, 2, 3])],
+            "response_mask": [torch.tensor([False, True, True])],
+            "advantages": [torch.tensor([0.0, 1.0, 1.0])],
+        }
+        if rank == 0:
+            mismatch_batch["returns"] = [torch.tensor([0.0, 2.0, 2.0])]
+        with pytest.raises(ValueError, match="Cross-rank schema mismatch"):
+            balance_ragged_samples(mismatch_batch, pg)
+
+        # Empty rank with critic-backed adv_type="gae" initializes returns=[].
+        if rank == 0:
+            gae_empty_rank_batch = {
+                "input_ids": [torch.tensor([1, 2, 3])],
+                "response_mask": [torch.tensor([False, True, True])],
+                "values": [torch.tensor([0.0, 0.2, 0.3])],
+                "prompt_lengths": torch.tensor([1], dtype=torch.int32),
+                "response_lengths": torch.tensor([2], dtype=torch.int32),
+                "rewards": torch.tensor([1.0]),
+                "is_end": torch.tensor([True]),
+                "idx_to_traj": [0],
+            }
+        else:
+            gae_empty_rank_batch = {
+                "input_ids": [],
+                "response_mask": [],
+                "values": [],
+                "prompt_lengths": torch.empty(0, dtype=torch.int32),
+                "response_lengths": torch.empty(0, dtype=torch.int32),
+                "rewards": torch.empty(0, dtype=torch.float32),
+                "is_end": torch.empty(0, dtype=torch.bool),
+                "idx_to_traj": [],
+            }
+        gae_cfg = OmegaConf.create(
+            {
+                "adv_type": "gae",
+                "group_size": 1,
+                "n_minibatches": 1,
+                "gamma": 0.99,
+                "gae_lambda": 0.95,
+                "normalize_advantages": False,
+                "use_valid_token_scale": False,
+            }
+        )
+        gae_prepared, _ = prepare_actor_step_batch(
+            gae_empty_rank_batch,
+            algorithm_cfg=gae_cfg,
+            task_type="reasoning",
+            device="cpu",
+            dp_group=pg,
+            dp_world_size=2,
+            rollout_batch_size=1,
+            dp_balance_mode="none",
+        )
+        assert "returns" in gae_prepared
+        if rank == 1:
+            assert gae_prepared["returns"] == []
     finally:
         batch_ops_mod._exchange_chunked_all_to_all = orig_exchange
         torch.distributed.destroy_process_group()

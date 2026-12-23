@@ -22,7 +22,11 @@ from typing import Any, Callable, ContextManager, Iterator, Optional, Sequence, 
 import torch
 
 from rlinf.algorithms.loss_scales import restore_source_dp_normalization
-from rlinf.algorithms.registry import calculate_adv_and_returns
+from rlinf.algorithms.registry import (
+    ADV_REGISTRY,
+    calculate_adv_and_returns,
+    get_advantage_spec,
+)
 from rlinf.algorithms.utils import build_dynamic_advantage_kwargs
 from rlinf.data.schema.actor_batch import DynamicActorBatch, TokenRows
 from rlinf.data.schema.reasoning_results import DynamicRolloutResult, RolloutResult
@@ -365,6 +369,19 @@ def balance_ragged_samples(
     )
 
     all_rank_costs: list[list[int]] = [item[0] for item in gathered_meta]
+    non_empty_schemas = [
+        {key: is_list for key, is_list in schema.items() if key != "multi_modal_inputs"}
+        for costs, schema in gathered_meta
+        if costs
+    ]
+    if non_empty_schemas:
+        ref_schema = non_empty_schemas[0]
+        for schema in non_empty_schemas[1:]:
+            if schema != ref_schema:
+                raise ValueError(
+                    "Cross-rank schema mismatch in balance_ragged_samples: "
+                    f"expected columns {sorted(ref_schema)}, got {sorted(schema)}."
+                )
     column_is_list: dict[str, bool] = {}
     for _, schema in gathered_meta:
         for key, is_list in schema.items():
@@ -431,7 +448,10 @@ def balance_ragged_samples(
                 balanced[key] = mm_values
             continue
         if not all(key in row for row in ordered_rows):
-            continue
+            raise ValueError(
+                f"Cross-rank schema mismatch in balance_ragged_samples: "
+                f"column {key!r} is missing from some transferred rows."
+            )
         if is_list:
             balanced[key] = [row[key] for row in ordered_rows]
         else:
@@ -497,6 +517,13 @@ def prepare_actor_step_batch(
     elif batch.get("advantages") is None:
         if not batch["input_ids"]:
             batch["advantages"] = []
+            adv_type = algorithm_cfg.get("adv_type")
+            if (
+                isinstance(adv_type, str)
+                and adv_type.lower() in ADV_REGISTRY
+                and get_advantage_spec(adv_type).requires_critic
+            ):
+                batch["returns"] = []
         else:
             adv_timer = (
                 timer_ctx("compute_advantages_and_returns")
@@ -622,6 +649,20 @@ def prepare_actor_step_batch(
             ]
     if dp_group is not None:
         restore_source_dp_normalization(batch, scale_context, dp_group, reduce_device)
+
+    prior_source_dp = batch.get("extra:source_dp")
+    if (
+        dp_balance_mode == "sample"
+        and dp_group is not None
+        and "group_level" in scale_context["folding_scale"]
+        and prior_source_dp is not None
+        and prior_source_dp.numel() > 0
+        and bool((prior_source_dp != torch.distributed.get_rank(dp_group)).any())
+    ):
+        raise ValueError(
+            "dp_balance_mode='sample' with group_level loss scaling cannot be "
+            "combined with prior cross-rank group DP balancing (extra:source_dp)."
+        )
 
     for key in list(batch.keys()):
         if key == "idx_to_traj" or key.startswith("extra:"):

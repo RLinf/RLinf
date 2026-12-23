@@ -395,6 +395,34 @@ def compute_unified_rollout_metrics(
         valid_adv.to(torch.float64).sum().detach().item() if n_valid_token > 0 else 0.0
     )
 
+    has_values_local = float(
+        "values" in rollout_batch and rollout_batch["values"] is not None
+    )
+    if has_values_local > 0.0:
+        raw_values = (
+            torch.cat(rollout_batch["values"]).float().to(device=device)
+            if rollout_batch["values"]
+            else torch.empty(0, dtype=torch.float32, device=device)
+        )
+        valid_values = torch.masked_select(raw_values, mask)
+        n_values_local = valid_values.numel()
+        sum_values_local = (
+            valid_values.to(torch.float64).sum().detach().item()
+            if n_values_local > 0
+            else 0.0
+        )
+        if n_values_local > 0:
+            max_value = torch.max(valid_values).detach().item()
+            neg_min_value = -torch.min(valid_values).detach().item()
+        else:
+            max_value = float("-inf")
+            neg_min_value = float("-inf")
+    else:
+        n_values_local = 0
+        sum_values_local = 0.0
+        max_value = float("-inf")
+        neg_min_value = float("-inf")
+
     reduce_metrics = torch.as_tensor(
         [
             sum_plen,
@@ -406,6 +434,9 @@ def compute_unified_rollout_metrics(
             num_seq_local,
             n_valid_token,
             num_trajectories_local,
+            has_values_local,
+            sum_values_local,
+            n_values_local,
         ],
         device=device,
         dtype=torch.float64,
@@ -424,6 +455,9 @@ def compute_unified_rollout_metrics(
         num_seq,
         n_valid_token,
         num_trajectories,
+        has_values,
+        total_values_sum,
+        total_values_count,
     ) = reduce_metrics.tolist()
 
     if valid_adv.numel() > 0:
@@ -433,13 +467,15 @@ def compute_unified_rollout_metrics(
         adv_max = float("-inf")
         neg_adv_min = float("-inf")
     reduce_adv_bounds = torch.as_tensor(
-        [neg_adv_min, adv_max], device=device, dtype=torch.float32
+        [neg_adv_min, adv_max, neg_min_value, max_value],
+        device=device,
+        dtype=torch.float32,
     )
     if distributed:
         torch.distributed.all_reduce(
             reduce_adv_bounds, torch.distributed.ReduceOp.MAX, group=data_parallel_group
         )
-    neg_adv_min, adv_max = reduce_adv_bounds.tolist()
+    neg_adv_min, adv_max, neg_min_value, max_value = reduce_adv_bounds.tolist()
     if n_valid_token > 0:
         adv_min = -neg_adv_min
     else:
@@ -505,48 +541,10 @@ def compute_unified_rollout_metrics(
         "advantages_min": adv_min,
     }
 
-    if "values" in rollout_batch and rollout_batch["values"] is not None:
-        raw_values = (
-            torch.cat(rollout_batch["values"]).float().to(device=device)
-            if rollout_batch["values"]
-            else torch.empty(0, dtype=torch.float32, device=device)
-        )
-        valid_values = torch.masked_select(raw_values, mask)
-        n_values = valid_values.numel()
-        sum_values = (
-            valid_values.to(torch.float64).sum().detach().item()
-            if n_values > 0
-            else 0.0
-        )
-        reduce_value_sum = torch.as_tensor(
-            [sum_values, n_values], device=device, dtype=torch.float64
-        )
-        if distributed:
-            torch.distributed.all_reduce(
-                reduce_value_sum,
-                op=torch.distributed.ReduceOp.SUM,
-                group=data_parallel_group,
-            )
-        total_values_sum, total_values_count = reduce_value_sum.tolist()
+    if has_values > 0:
         mean_value = (
             total_values_sum / total_values_count if total_values_count > 0 else 0.0
         )
-        if n_values > 0:
-            max_value = torch.max(valid_values).detach().item()
-            neg_min_value = -torch.min(valid_values).detach().item()
-        else:
-            max_value = float("-inf")
-            neg_min_value = float("-inf")
-        reduce_value_bounds = torch.as_tensor(
-            [neg_min_value, max_value], device=device, dtype=torch.float32
-        )
-        if distributed:
-            torch.distributed.all_reduce(
-                reduce_value_bounds,
-                op=torch.distributed.ReduceOp.MAX,
-                group=data_parallel_group,
-            )
-        neg_min_value, max_value = reduce_value_bounds.tolist()
         if total_values_count > 0:
             min_value = -neg_min_value
         else:

@@ -36,6 +36,7 @@ def _compute_gae_token_rows(
     gamma: float = 1.0,
     gae_lambda: float = 1.0,
     normalize_advantages: bool = True,
+    normalize_returns: bool = False,
 ) -> tuple[TokenRows, TokenRows]:
     """Compute GAE across complete single-turn or multi-turn ``TokenRows`` episodes."""
     if not loss_mask:
@@ -56,7 +57,11 @@ def _compute_gae_token_rows(
             f"divisible by a positive group_size ({group_size})."
         )
 
-    rewards_flat = rewards.reshape(-1)
+    rewards_flat = rewards.reshape(-1).to(device=device, dtype=torch.float32)
+    if rewards_flat.numel() != len(loss_mask):
+        raise ValueError(
+            f"Rewards size mismatch: {rewards_flat.numel()} != {len(loss_mask)}"
+        )
     max_len = int(lengths.max())
     num_trajs = len(lengths)
     episode_mask = torch.arange(max_len, device=device)[:, None] < lengths
@@ -65,7 +70,7 @@ def _compute_gae_token_rows(
     )
     episode_rewards[lengths - 1, torch.arange(num_trajs, device=device)] = rewards_flat[
         last_turns
-    ].float()
+    ]
     dones = torch.zeros((max_len + 1, num_trajs), dtype=torch.bool, device=device)
     dones[lengths, torch.arange(num_trajs, device=device)] = True
 
@@ -94,6 +99,10 @@ def _compute_gae_token_rows(
         advantages = (advantages - mean.float()) / variance.sqrt().clamp_min(
             1e-8
         ).float()
+    if normalize_returns:
+        valid_returns = returns[episode_mask].double()
+        ret_mean, ret_var = valid_returns.mean(), valid_returns.var(unbiased=False)
+        returns = (returns - ret_mean.float()) / ret_var.sqrt().clamp_min(1e-8).float()
 
     template_rows = values if values is not None else loss_mask
     turn_advantages = [
@@ -139,7 +148,7 @@ def compute_gae_advantages_and_returns(
         gamma: Discount factor. Defaults to 1.0.
         gae_lambda: GAE smoothing factor. Defaults to 1.0.
         normalize_advantages: Whether to normalize advantages. Defaults to True.
-        normalize_returns: Whether to normalize returns (dense mode). Defaults to False.
+        normalize_returns: Whether to normalize returns. Defaults to False.
         loss_mask: Action mask tensor or ``TokenRows``.
 
     Returns:
@@ -156,6 +165,7 @@ def compute_gae_advantages_and_returns(
             gamma=gamma,
             gae_lambda=gae_lambda,
             normalize_advantages=normalize_advantages,
+            normalize_returns=normalize_returns,
         )
 
     T = rewards.shape[0]
@@ -285,6 +295,7 @@ def compute_gae_dynamic_advantages_and_returns(
         gamma=gamma,
         gae_lambda=gae_lambda,
         normalize_advantages=normalize_advantages,
+        normalize_returns=kwargs.get("normalize_returns", False),
     )
 
 
@@ -304,6 +315,14 @@ def compute_grpo_advantages(
         rewards: Reward or score values.
         loss_mask: Dense loss mask tensor or ``TokenRows``.
         group_size: Group size for advantage computation.
+        **kwargs: Optional ``TokenRows`` metadata including ``idx_to_traj`` and
+            ``advantage_mode`` (defaults to ``"turn"`` to match ``grpo_dynamic``).
+            In ``"turn"`` mode, all turn rewards within each question group are
+            normalized together (turns from longer trajectories contribute more
+            samples to the group mean/std); in ``"trajectory"`` mode, turn
+            rewards are first aggregated per trajectory so each trajectory has
+            equal weight before broadcasting back to its turns. Both modes are
+            mathematically identical for single-turn batches.
 
     Returns:
         Tuple of ``(advantages, None)``.
@@ -314,7 +333,7 @@ def compute_grpo_advantages(
         idx_to_traj = kwargs.get("idx_to_traj")
         if idx_to_traj is None:
             idx_to_traj = list(range(len(loss_mask)))
-        advantage_mode = kwargs.get("advantage_mode", "trajectory")
+        advantage_mode = kwargs.get("advantage_mode", "turn")
         turn_advantages = compute_grpo_turn_advantages(
             rewards, group_size, idx_to_traj, advantage_mode
         )
@@ -540,22 +559,42 @@ def _compute_reinpp_token_rows(
     ref_logprob: Optional[TokenRows] = None,
     kl_penalty_type: str = "",
     idx_to_traj: Optional[list[int]] = None,
+    prompt_lengths: Optional[torch.Tensor] = None,
     normalize_advantages: bool = True,
 ) -> tuple[TokenRows, None]:
     """Compute REINFORCE++ advantages on real-length ``TokenRows``."""
     if not loss_mask:
         return [], None
+    bool_masks = [mask.bool() for mask in loss_mask]
     rewards_flat = rewards.reshape(-1).float()
-    num_sequence = len(loss_mask)
+    num_sequence = len(bool_masks)
     if rewards_flat.numel() != num_sequence:
         raise ValueError(
             f"Rewards size mismatch: {rewards_flat.numel()} != {num_sequence}"
         )
 
+    if idx_to_traj is None:
+        canonical_traj = list(range(num_sequence))
+    else:
+        if len(idx_to_traj) != num_sequence:
+            raise ValueError(
+                f"idx_to_traj length mismatch: {len(idx_to_traj)} != {num_sequence}"
+            )
+        traj_slot_map: dict[int, int] = {}
+        canonical_traj = []
+        for traj_id in idx_to_traj:
+            if traj_id < 0:
+                raise ValueError(
+                    f"REINFORCE++ requires nonnegative trajectory indices, got {traj_id}."
+                )
+            slot = traj_slot_map.get(traj_id)
+            if slot is None:
+                slot = len(traj_slot_map)
+                traj_slot_map[traj_id] = slot
+            canonical_traj.append(slot)
+    num_trajectories = max(canonical_traj) + 1
+
     if use_reinpp_baseline:
-        if idx_to_traj is None:
-            idx_to_traj = list(range(num_sequence))
-        num_trajectories = max(idx_to_traj) + 1
         if group_size <= 0 or num_trajectories % group_size != 0:
             raise ValueError(
                 f"REINFORCE++ baseline requires num_trajectories ({num_trajectories}) "
@@ -567,7 +606,7 @@ def _compute_reinpp_token_rows(
         traj_counts = torch.zeros(
             num_trajectories, dtype=torch.long, device=rewards_flat.device
         )
-        for turn_idx, traj_idx in enumerate(idx_to_traj):
+        for turn_idx, traj_idx in enumerate(canonical_traj):
             traj_rewards[traj_idx] += rewards_flat[turn_idx]
             traj_counts[traj_idx] += 1
         traj_rewards = traj_rewards / traj_counts.clamp(min=1).float()
@@ -576,46 +615,90 @@ def _compute_reinpp_token_rows(
         rewards_flat = torch.stack(
             [
                 rewards_flat[i] - group_means[traj_idx]
-                for i, traj_idx in enumerate(idx_to_traj)
+                for i, traj_idx in enumerate(canonical_traj)
             ]
         )
 
-    ret_rows: TokenRows = []
-    for i, mask in enumerate(loss_mask):
-        bool_mask = mask.bool()
-        r_row = torch.zeros(
-            bool_mask.numel(), dtype=torch.float32, device=bool_mask.device
+    has_multi_turn = num_trajectories < num_sequence
+    if kl_beta > 0 and has_multi_turn:
+        if logprob is None or ref_logprob is None:
+            raise ValueError(
+                "REINFORCE++ with kl_beta > 0 requires logprob and ref_logprob."
+            )
+        if prompt_lengths is None:
+            raise ValueError(
+                "Multi-turn REINFORCE++ with kl_beta > 0 requires prompt_lengths."
+            )
+        device = bool_masks[0].device
+        times, trajectories, lengths, last_turns = _episode_action_indices(
+            bool_masks, canonical_traj, prompt_lengths
         )
-        valid_positions = bool_mask.nonzero(as_tuple=False).flatten()
-        if valid_positions.numel() > 0:
-            r_row[valid_positions[-1]] = rewards_flat[i].to(device=bool_mask.device)
-            if kl_beta > 0:
-                if logprob is None or ref_logprob is None:
-                    raise ValueError(
-                        "REINFORCE++ with kl_beta > 0 requires logprob and ref_logprob."
+        max_len = int(lengths.max())
+        episode_rewards = torch.zeros(
+            (max_len, num_trajectories), dtype=torch.float32, device=device
+        )
+        turn_klds = [
+            kl_penalty(
+                lp.float().to(device=device),
+                rlp.float().to(device=device),
+                kl_penalty=kl_penalty_type,
+            )[mask.to(device=device)]
+            for lp, rlp, mask in zip(logprob, ref_logprob, bool_masks)
+        ]
+        episode_rewards[times, trajectories] = -kl_beta * torch.cat(turn_klds)
+        episode_rewards[lengths - 1, torch.arange(num_trajectories, device=device)] += (
+            rewards_flat.to(device=device)[last_turns]
+        )
+        episode_returns = torch.cumsum(episode_rewards.flip(dims=[0]), dim=0).flip(
+            dims=[0]
+        )
+        ret_rows: TokenRows = [
+            torch.zeros(mask.shape, dtype=torch.float32, device=mask.device)
+            for mask in bool_masks
+        ]
+        offset = 0
+        for ret_row, mask in zip(ret_rows, bool_masks):
+            end = offset + int(mask.sum())
+            ret_row[mask] = episode_returns[
+                times[offset:end], trajectories[offset:end]
+            ].to(device=mask.device)
+            offset = end
+    else:
+        ret_rows = []
+        for i, bool_mask in enumerate(bool_masks):
+            r_row = torch.zeros(
+                bool_mask.numel(), dtype=torch.float32, device=bool_mask.device
+            )
+            valid_positions = bool_mask.nonzero(as_tuple=False).flatten()
+            if valid_positions.numel() > 0:
+                r_row[valid_positions[-1]] = rewards_flat[i].to(device=bool_mask.device)
+                if kl_beta > 0:
+                    if logprob is None or ref_logprob is None:
+                        raise ValueError(
+                            "REINFORCE++ with kl_beta > 0 requires logprob and ref_logprob."
+                        )
+                    kld = kl_penalty(
+                        logprob[i].float().to(device=bool_mask.device),
+                        ref_logprob[i].float().to(device=bool_mask.device),
+                        kl_penalty=kl_penalty_type,
                     )
-                kld = kl_penalty(
-                    logprob[i].float(),
-                    ref_logprob[i].float(),
-                    kl_penalty=kl_penalty_type,
-                )
-                r_row = r_row - kl_beta * kld * bool_mask.float()
-            ret_row = torch.cumsum(r_row.flip(dims=[0]), dim=0).flip(dims=[0])
-        else:
-            ret_row = r_row
-        ret_rows.append(ret_row)
+                    r_row = r_row - kl_beta * kld * bool_mask.float()
+                ret_row = torch.cumsum(r_row.flip(dims=[0]), dim=0).flip(dims=[0])
+            else:
+                ret_row = r_row
+            ret_rows.append(ret_row)
 
     if not normalize_advantages:
         return [
-            torch.where(mask.bool(), ret_row, torch.zeros_like(ret_row))
-            for ret_row, mask in zip(ret_rows, loss_mask)
+            torch.where(mask, ret_row, torch.zeros_like(ret_row))
+            for ret_row, mask in zip(ret_rows, bool_masks)
         ], None
 
-    valid_chunks = [ret_row[mask.bool()] for ret_row, mask in zip(ret_rows, loss_mask)]
+    valid_chunks = [ret_row[mask] for ret_row, mask in zip(ret_rows, bool_masks)]
     valid_all = (
         torch.cat(valid_chunks)
         if valid_chunks
-        else torch.empty(0, dtype=torch.float32, device=loss_mask[0].device)
+        else torch.empty(0, dtype=torch.float32, device=bool_masks[0].device)
     )
     if valid_all.numel() == 0:
         return [torch.zeros_like(ret_row) for ret_row in ret_rows], None
@@ -625,11 +708,11 @@ def _compute_reinpp_token_rows(
     rstd = var.clamp(min=1e-8).rsqrt()
     adv_rows = [
         torch.where(
-            mask.bool(),
+            mask,
             (ret_row - mean) * rstd,
             torch.zeros_like(ret_row),
         )
-        for ret_row, mask in zip(ret_rows, loss_mask)
+        for ret_row, mask in zip(ret_rows, bool_masks)
     ]
     return adv_rows, None
 
@@ -679,6 +762,7 @@ def compute_reinpp_advantages(
             ref_logprob=ref_logprob,
             kl_penalty_type=kl_penalty_type,
             idx_to_traj=kwargs.get("idx_to_traj"),
+            prompt_lengths=kwargs.get("prompt_lengths"),
             normalize_advantages=normalize_advantages,
         )
 
