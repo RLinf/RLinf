@@ -193,6 +193,15 @@ def get_model(cfg: DictConfig, torch_dtype=None):
         )
     checkpoint_format = str(cfg.get("checkpoint_format", "native")).lower()
 
+    task = cfg.get("task")
+    if task not in (None, "sft", "nft", "eval", "dagger"):
+        raise ValueError(
+            f"Expected Cosmos3 task sft, nft, eval or dagger, got {task!r}"
+        )
+    action_mode = cfg.get("action_mode", "policy")
+    if action_mode != "policy":
+        raise ValueError(f"Expected Cosmos3 action_mode policy, got {action_mode!r}")
+
     _guard_flash_attn_namespace()
     import cosmos_framework.model.generator.omni_mot_model as omni_mot_model
     from cosmos_framework.utils import distributed as cosmos_distributed
