@@ -343,6 +343,19 @@ class ProcessGroupMixin:
         return stop_evt
 
     @staticmethod
+    def _pgid_alive(pgid: int) -> bool:
+        """Return whether any process still belongs to process group ``pgid``."""
+        if os.name != "posix" or pgid <= 0:
+            return False
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    @staticmethod
     async def run_subprocess_exec(
         argv: Sequence[str],
         *,
@@ -350,6 +363,7 @@ class ProcessGroupMixin:
         env: dict[str, str],
         timeout_s: float | None = None,
         active_procs: set[asyncio.subprocess.Process] | None = None,
+        spawned_pgids: set[int] | None = None,
     ) -> ExecResult:
         """Run ``argv`` in a new session so timeouts and cancellations kill the whole tree."""
         loop = asyncio.get_running_loop()
@@ -364,6 +378,8 @@ class ProcessGroupMixin:
         )
         if active_procs is not None:
             active_procs.add(proc)
+        if spawned_pgids is not None and proc.pid:
+            spawned_pgids.add(proc.pid)
         timed_out = False
         try:
             if timeout_s is not None:
@@ -385,6 +401,12 @@ class ProcessGroupMixin:
         finally:
             if active_procs is not None:
                 active_procs.discard(proc)
+            if (
+                spawned_pgids is not None
+                and proc.pid
+                and not ProcessGroupMixin._pgid_alive(proc.pid)
+            ):
+                spawned_pgids.discard(proc.pid)
         duration_s = loop.time() - start
         return ExecResult(
             exit_code=exit_code,
@@ -398,15 +420,25 @@ class ProcessGroupMixin:
     async def terminate_active_procs(
         active_procs: set[asyncio.subprocess.Process],
         *,
+        spawned_pgids: set[int] | None = None,
         wait_timeout_s: float = 5.0,
     ) -> int:
         """Kill all tracked command process groups and await exit; return count signalled."""
         procs = list(active_procs)
         signalled = 0
+        killed_pgids: set[int] = set()
         for proc in procs:
             if proc.returncode is None:
                 ProcessGroupMixin.terminate_pgid(proc.pid)
+                if proc.pid:
+                    killed_pgids.add(proc.pid)
                 signalled += 1
+        if spawned_pgids is not None:
+            for pgid in list(spawned_pgids):
+                if pgid not in killed_pgids and ProcessGroupMixin._pgid_alive(pgid):
+                    ProcessGroupMixin.terminate_pgid(pgid)
+                    signalled += 1
+            spawned_pgids.clear()
         for proc in procs:
             if proc.returncode is None:
                 with contextlib.suppress(Exception):
@@ -727,6 +759,25 @@ class LocalWorkspaceSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         self._runtime_env: dict[str, str] = {}
         self._owns_workdir: bool = False
         self._active_procs: set[asyncio.subprocess.Process] = set()
+        self._spawned_pgids: set[int] = set()
+
+    async def _exec_tracked(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: Path,
+        env: dict[str, str],
+        timeout_s: float | None = None,
+    ) -> ExecResult:
+        """Execute ``argv`` while tracking both foreground and lingering session process groups."""
+        return await self.run_subprocess_exec(
+            argv,
+            cwd=cwd,
+            env=env,
+            timeout_s=timeout_s,
+            active_procs=self._active_procs,
+            spawned_pgids=self._spawned_pgids,
+        )
 
     async def start(
         self: _LocalWorkspaceSelfT,
@@ -782,12 +833,11 @@ class LocalWorkspaceSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         merged_env = dict(self._runtime_env)
         if env:
             merged_env.update(env)
-        return await self.run_subprocess_exec(
+        return await self._exec_tracked(
             argv,
             cwd=run_cwd,
             env=merged_env,
             timeout_s=timeout_s,
-            active_procs=self._active_procs,
         )
 
     async def put_file(self, rel_path: str, content: bytes) -> None:
@@ -807,7 +857,10 @@ class LocalWorkspaceSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         return self._alive and self.workdir is not None and self.workdir.is_dir()
 
     async def terminate_active_execs(self) -> None:
-        await self.terminate_active_procs(self._active_procs)
+        await self.terminate_active_procs(
+            self._active_procs,
+            spawned_pgids=self._spawned_pgids,
+        )
 
     async def reset(self) -> None:
         self._require_alive()

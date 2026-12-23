@@ -370,6 +370,12 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
                )
                if done_ids.numel() > 0:
                    info["final_observation"] = {k: v.clone() for k, v in obs.items()}
+                   info["final_info"] = {
+                       "episode": {
+                           "success_once": terminated.clone(),
+                           "episode_len": self.elapsed_steps.clone(),
+                       }
+                   }
                    obs, _ = self.reset(env_ids=done_ids)
            return obs, reward, terminated, truncated, info
 
@@ -484,13 +490,14 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
 
 - 导出 ``RLINF_EXT_MODULE=my_pkg.rlinf_ext``，指向包含 ``register()`` 函数的模块。
 - 在项目的 ``pyproject.toml`` 中声明 ``[project.entry-points."rlinf.envs"]``。
-- 在项目目录中添加 ``manifest.yaml``，并用 ``rlinf env install ./my_env --dir ./.rlinf`` 安装到隔离环境：
+- 在项目目录中添加 ``manifest.yaml``\ （在 ``deps`` 中包含你的环境包，以便隔离虚拟环境导入），并用 ``rlinf env install ./my_env --dir ./.rlinf`` 安装：
 
   .. code-block:: yaml
 
      name: grid_goal
      loader: "my_pkg.grid_env:GridGoalEnv"
      deps:
+       - "./my_env"
        - "numpy>=1.26"
      verify_import: "my_pkg.grid_env"
 

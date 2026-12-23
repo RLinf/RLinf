@@ -10024,6 +10024,12 @@ class _DocPointReachEnv(VectorEnv):
             done_ids = torch.nonzero(terminated | truncated, as_tuple=False).squeeze(-1)
             if done_ids.numel() > 0:
                 info["final_observation"] = {k: v.clone() for k, v in obs.items()}
+                info["final_info"] = {
+                    "episode": {
+                        "success_once": terminated.clone(),
+                        "episode_len": self.elapsed_steps.clone(),
+                    }
+                }
                 obs, _ = self.reset(env_ids=done_ids)
         return obs, reward, terminated, truncated, info
 
@@ -10089,6 +10095,11 @@ def test_review_r7_concurrency_sandbox_kill_daemon_fork_cwd_health_and_point_rea
         )
         assert bool(trunc1.all())
         assert "final_observation" in info1
+        assert "final_info" in info1 and "episode" in info1["final_info"]
+        assert torch.equal(
+            info1["final_info"]["episode"]["episode_len"],
+            torch.tensor([1, 1], dtype=torch.long),
+        )
         assert torch.allclose(
             info1["final_observation"]["states"][:, :2],
             torch.tensor([[0.1, 0.0], [0.1, 0.0]]),
@@ -10112,6 +10123,14 @@ def test_review_r7_concurrency_sandbox_kill_daemon_fork_cwd_health_and_point_rea
         assert len(chunk_obs) == 2 and len(chunk_info) == 2
         assert chunk_rew.shape == (2, 2)
         assert chunk_term.shape == (2, 2) and chunk_trunc.shape == (2, 2)
+        assert (
+            "final_info" in chunk_info[-1] and "episode" in chunk_info[-1]["final_info"]
+        )
+        chunk_dones = torch.logical_or(chunk_term, chunk_trunc)
+        assert chunk_dones.any()
+        assert "intervene_action" not in chunk_info[-1]["final_info"]
+        for key, val in chunk_info[-1]["final_info"]["episode"].items():
+            assert val[chunk_dones[:, -1]].cpu().shape == (2,), key
         assert pr_client.update_reset_state_ids() is None
 
     # Indexed reset(env_ids=[0]) preserves scene 1 position, target, and elapsed_steps.
@@ -10957,3 +10976,376 @@ def test_subprocess_hosts_reject_physical_and_coop_stop_without_killing_env(
         assert obs == {"action": [1, 2]}
     for p in inproc_logs:
         assert p.read_text(encoding="utf-8").splitlines() == ["init", "close"]
+
+
+def test_installer_verify_uses_host_slot_venv_for_non_local_sandbox(
+    tmp_path: Path,
+) -> None:
+    """EnvInstaller.verify() imports verify_import in the installed slot venv even for non-LocalWorkspaceSandbox backends."""
+    from rlinf.envs.install.installer import EnvInstaller
+    from rlinf.envs.sandbox import (
+        ExecResult,
+        IsolationLevel,
+        Sandbox,
+        SandboxCapabilities,
+        SandboxRegistry,
+    )
+
+    exec_commands: list[Any] = []
+
+    class _RecordingExternalSandbox(Sandbox):
+        name = "test_external_exec_sb"
+
+        @classmethod
+        def probe(cls) -> SandboxCapabilities:
+            return SandboxCapabilities(
+                isolation=IsolationLevel.CONTAINER,
+                supports_exec=True,
+                available=True,
+            )
+
+        async def start(self, manifest=None, lease=None):
+            del manifest, lease
+            return self
+
+        async def exec(self, command, *, cwd=None, env=None, timeout_s=None):
+            del cwd, env, timeout_s
+            exec_commands.append(command)
+            if "importlib" in str(command):
+                return ExecResult(
+                    exit_code=1,
+                    stdout="",
+                    stderr="should not run verify_import inside external exec when slot venv exists",
+                    duration_s=0.0,
+                )
+            return ExecResult(
+                exit_code=0, stdout="rlinf-env-ok\n", stderr="", duration_s=0.0
+            )
+
+        async def health(self) -> bool:
+            return True
+
+        async def close(self) -> None:
+            return None
+
+    SandboxRegistry.register(_RecordingExternalSandbox.name, _RecordingExternalSandbox)
+    try:
+        env_dir = tmp_path / "env_root"
+        slot_bin = env_dir / "envs" / "demo_ext" / "bin"
+        slot_bin.mkdir(parents=True)
+        py_link = slot_bin / "python"
+        py_link.symlink_to(sys.executable)
+
+        installer = EnvInstaller(env_dir)
+
+        ok_manifest = EnvManifest(
+            name="demo_ext",
+            loader="rlinf.envs.shell:ShellEnv",
+            sandbox=_RecordingExternalSandbox.name,
+            verify_import="json",
+        )
+        ok_report = asyncio.run(
+            installer.verify(ok_manifest.name, manifest=ok_manifest)
+        )
+        assert ok_report.passed, ok_report.detail
+        assert exec_commands == ["echo rlinf-env-ok"]
+
+        exec_commands.clear()
+        bad_manifest = EnvManifest(
+            name="demo_ext",
+            loader="rlinf.envs.shell:ShellEnv",
+            sandbox=_RecordingExternalSandbox.name,
+            verify_import="_rlinf_nonexistent_verify_pkg_xyz",
+        )
+        bad_report = asyncio.run(
+            installer.verify(bad_manifest.name, manifest=bad_manifest)
+        )
+        assert not bad_report.passed
+        assert "exit=1" in bad_report.detail
+        assert exec_commands == []
+    finally:
+        SandboxRegistry.unregister(_RecordingExternalSandbox.name)
+
+
+def test_realworld_env_request_stop_interrupts_chunk_step() -> None:
+    """RealWorldEnv.request_stop() stops chunk_step() between actions even when the wrapped task has no request_stop()."""
+    import gymnasium as gym
+
+    from rlinf.envs.real.env import RealWorldEnv
+
+    entered_step0 = threading.Event()
+    release_step0 = threading.Event()
+    events: list[str] = []
+
+    class _BlockingNoStopTask(gym.Env):
+        task_description = "dummy real task"
+
+        def __init__(self) -> None:
+            self.observation_space = gym.spaces.Dict(
+                {
+                    "state": gym.spaces.Dict(
+                        {
+                            "pos": gym.spaces.Box(
+                                -10.0, 10.0, shape=(2,), dtype=np.float32
+                            )
+                        }
+                    ),
+                    "frames": gym.spaces.Dict(
+                        {
+                            "main": gym.spaces.Box(
+                                0, 255, shape=(2, 2, 3), dtype=np.uint8
+                            )
+                        }
+                    ),
+                }
+            )
+            self.action_space = gym.spaces.Box(-1.0, 1.0, shape=(2,), dtype=np.float32)
+
+        def _obs(self) -> dict[str, Any]:
+            return {
+                "state": {"pos": np.zeros(2, dtype=np.float32)},
+                "frames": {"main": np.zeros((2, 2, 3), dtype=np.uint8)},
+            }
+
+        def reset(self, *, seed=None, options=None):
+            del seed, options
+            events.append("reset")
+            return self._obs(), {}
+
+        def step(self, action):
+            del action
+            events.append("step")
+            if len([e for e in events if e == "step"]) == 1:
+                entered_step0.set()
+                release_step0.wait(timeout=3.0)
+            return self._obs(), 0.0, False, False, {}
+
+        def close(self) -> None:
+            events.append("close")
+
+    class _TestRealWorldEnv(RealWorldEnv):
+        @classmethod
+        def _ensure_realworld_setup(cls) -> None:
+            return None
+
+        def _create_env(self, env_idx: int) -> gym.Env:
+            del env_idx
+            return _BlockingNoStopTask()
+
+    cfg = OmegaConf.create(
+        {
+            "seed": 0,
+            "video_cfg": {},
+            "use_fixed_reset_state_ids": False,
+            "auto_reset": False,
+            "ignore_terminations": False,
+            "group_size": 1,
+            "main_image_key": "main",
+            "max_episode_steps": 10,
+            "override_cfg": {},
+        }
+    )
+
+    env = _TestRealWorldEnv(
+        cfg, num_envs=1, seed_offset=0, total_num_processes=1, worker_info=None
+    )
+    try:
+        assert env.supports_cooperative_stop is False
+        env.reset()
+
+        chunk_error: list[BaseException] = []
+
+        def _run_chunk() -> None:
+            try:
+                env.chunk_step(np.zeros((1, 5, 2), dtype=np.float32))
+            except BaseException as exc:
+                chunk_error.append(exc)
+
+        t = threading.Thread(target=_run_chunk, daemon=True)
+        t.start()
+        assert entered_step0.wait(timeout=3.0)
+        env.request_stop()
+        release_step0.set()
+        t.join(timeout=3.0)
+        assert not t.is_alive()
+        assert len(chunk_error) == 1 and isinstance(chunk_error[0], KeyboardInterrupt)
+        assert events.count("step") == 1
+
+        # Subsequent explicit reset clears the stop flag so the env can step again.
+        env.reset()
+        env.step(np.zeros((1, 2), dtype=np.float32))
+        assert events.count("step") == 2
+    finally:
+        env.close()
+    assert "close" in events
+
+
+def test_local_sandbox_reaps_lingering_background_processes(tmp_path: Path) -> None:
+    """LocalSandbox.reset() and close() kill lingering background processes spawned by prior exec() calls."""
+    import contextlib
+    import signal
+
+    from rlinf.envs.sandbox import LeaseSpec, LocalSandbox
+
+    def _pid_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        if sys.platform == "linux":
+            try:
+                stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                if stat_text.rsplit(")", 1)[1].strip().split()[0] in {"Z", "X"}:
+                    return False
+            except OSError:
+                return False
+        return True
+
+    async def _run() -> None:
+        sb = LocalSandbox()
+        spawned_pids: list[int] = []
+        try:
+            await sb.start(
+                lease=LeaseSpec(lease_id="bg-reap-test", workdir=tmp_path / "ws")
+            )
+            res1 = await sb.exec(["sh", "-c", "sleep 60 >/dev/null 2>&1 & echo $!"])
+            assert res1.exit_code == 0, res1.stderr
+            pid1 = int(res1.stdout.strip())
+            spawned_pids.append(pid1)
+            assert _pid_alive(pid1)
+
+            await sb.reset()
+            deadline = time.monotonic() + 2.0
+            while _pid_alive(pid1) and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            assert not _pid_alive(pid1)
+
+            res2 = await sb.exec(["sh", "-c", "sleep 60 >/dev/null 2>&1 & echo $!"])
+            assert res2.exit_code == 0, res2.stderr
+            pid2 = int(res2.stdout.strip())
+            spawned_pids.append(pid2)
+            assert _pid_alive(pid2)
+
+            await sb.close()
+            deadline = time.monotonic() + 2.0
+            while _pid_alive(pid2) and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            assert not _pid_alive(pid2)
+        finally:
+            for pid in spawned_pids:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+            with contextlib.suppress(Exception):
+                await sb.close()
+
+    asyncio.run(_run())
+
+
+def test_busy_coop_stop_env_interrupted_on_release() -> None:
+    """Releasing a lease while a non-physical cooperative-stop env is blocked triggers request_stop() promptly."""
+    entered = threading.Event()
+    events: list[str] = []
+
+    class _BlockingCoopEnv(Env):
+        physical = False
+
+        def __init__(self) -> None:
+            self._stop = threading.Event()
+
+        def reset(self, *, seed=None, options=None):
+            del seed, options
+            self._stop.clear()
+            return {"ok": True}, {}
+
+        def step(self, action: Any):
+            del action
+            entered.set()
+            if self._stop.wait(timeout=10.0):
+                raise KeyboardInterrupt("stopped")
+            return {"ok": True}, 0.0, False, False, {}
+
+        def request_stop(self) -> None:
+            events.append("request_stop")
+            self._stop.set()
+
+        def close(self) -> None:
+            events.append("close")
+
+    async def _run() -> None:
+        async with EnvServer(_BlockingCoopEnv, num_envs=1) as server:
+            client = EnvClient(server.url)
+            await client.reset()
+
+            step_task = asyncio.create_task(client.step(0))
+            await asyncio.to_thread(entered.wait, 3.0)
+            assert entered.is_set()
+
+            t0 = time.monotonic()
+            await client.close()
+            elapsed = time.monotonic() - t0
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(step_task, timeout=3.0)
+
+            assert elapsed < 3.0, (
+                f"release took {elapsed:.2f}s (expected prompt cooperative stop)"
+            )
+            assert events == ["request_stop", "close"]
+
+            # Slot is cleanly available for the next client.
+            async with EnvClient(server.url) as next_client:
+                obs, _ = await next_client.reset()
+                assert obs == {"ok": True}
+
+    import contextlib
+
+    asyncio.run(_run())
+
+
+def test_fork_rejects_physical_environment() -> None:
+    """EnvServer rejects fork() on physical=True environments (both class attribute and manifest flag) with HTTP 400."""
+
+    class _ClassPhysicalEnv(Env):
+        physical = True
+
+        def reset(self, *, seed=None, options=None):
+            del seed, options
+            return {"v": 1}, {}
+
+        def step(self, action: Any):
+            return {"v": action}, 0.0, False, False, {}
+
+    class _PlainEnv(Env):
+        def reset(self, *, seed=None, options=None):
+            del seed, options
+            return {"v": 1}, {}
+
+        def step(self, action: Any):
+            return {"v": action}, 0.0, False, False, {}
+
+    EnvRegistry.register(
+        EnvManifest(name="test_manifest_phys_fork", loader=_PlainEnv, physical=True)
+    )
+
+    async def _run() -> None:
+        for label, server in (
+            ("class_physical", EnvServer(_ClassPhysicalEnv, num_envs=2)),
+            (
+                "manifest_physical",
+                EnvServer.from_name("test_manifest_phys_fork", num_envs=2),
+            ),
+        ):
+            async with server:
+                async with EnvClient(server.url) as client:
+                    await client.reset()
+                    with pytest.raises(
+                        Exception, match="Cannot fork physical environment"
+                    ):
+                        await client.fork(1)
+                    # Original physical lease remains usable after rejected fork.
+                    obs, _, _, _, _ = await client.step(42)
+                    assert obs == {"v": 42}, label
+
+    try:
+        asyncio.run(_run())
+    finally:
+        EnvRegistry.unregister("test_manifest_phys_fork")

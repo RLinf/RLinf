@@ -370,6 +370,12 @@ The example below implements a complete 2D point-reaching simulator on CPU using
                )
                if done_ids.numel() > 0:
                    info["final_observation"] = {k: v.clone() for k, v in obs.items()}
+                   info["final_info"] = {
+                       "episode": {
+                           "success_once": terminated.clone(),
+                           "episode_len": self.elapsed_steps.clone(),
+                       }
+                   }
                    obs, _ = self.reset(env_ids=done_ids)
            return obs, reward, terminated, truncated, info
 
@@ -484,13 +490,14 @@ Because Ray workers run in separate processes, make your environment discoverabl
 
 - Export ``RLINF_EXT_MODULE=my_pkg.rlinf_ext`` pointing to a module with a ``register()`` function.
 - Declare ``[project.entry-points."rlinf.envs"]`` in your package's ``pyproject.toml``.
-- Add a ``manifest.yaml`` in your project directory and install it into an isolated environment with ``rlinf env install ./my_env --dir ./.rlinf``:
+- Add a ``manifest.yaml`` in your project directory (include your env package in ``deps`` so the isolated venv can import it) and install it with ``rlinf env install ./my_env --dir ./.rlinf``:
 
   .. code-block:: yaml
 
      name: grid_goal
      loader: "my_pkg.grid_env:GridGoalEnv"
      deps:
+       - "./my_env"
        - "numpy>=1.26"
      verify_import: "my_pkg.grid_env"
 

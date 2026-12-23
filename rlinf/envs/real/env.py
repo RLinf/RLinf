@@ -52,6 +52,7 @@ ChunkStepResult = tuple[list[Observation], Tensor, Tensor, Tensor, list[EnvInfos
 class RealWorldEnv(gym.Env):
     _realworld_setup_lock: ClassVar[threading.Lock] = threading.Lock()
     _realworld_setup_done: ClassVar[bool] = False
+    _stop_requested: bool = False
 
     def __init__(
         self,
@@ -91,6 +92,7 @@ class RealWorldEnv(gym.Env):
 
         self._is_start = True
         self._closed = False
+        self._stop_requested = False
         self._init_metrics()
         self._elapsed_steps = np.zeros(self.num_envs, dtype=np.int32)
         self._init_reset_state_ids()
@@ -178,10 +180,15 @@ class RealWorldEnv(gym.Env):
 
     def request_stop(self) -> None:
         """Request cooperative interruption before closing robot resources."""
+        self._stop_requested = True
         for env in self.env.envs:
             request_stop = getattr(env.unwrapped, "request_stop", None)
             if request_stop is not None:
                 request_stop()
+
+    def _check_stop_requested(self) -> None:
+        if self._stop_requested:
+            raise KeyboardInterrupt("RealWorldEnv stop requested.")
 
     def close(self) -> None:
         """Close the vector env and its physical robot/camera resources."""
@@ -316,6 +323,7 @@ class RealWorldEnv(gym.Env):
         env_idx: Optional[np.ndarray] = None,
     ) -> tuple[Observation, EnvInfos]:
         # TODO(agent): Honor reset_state_ids for partial real-environment resets.
+        self._stop_requested = False
         raw_obs, infos = self.env.reset(seed=seed, options=options)
 
         extracted_obs = self._wrap_obs(raw_obs)
@@ -367,6 +375,7 @@ class RealWorldEnv(gym.Env):
         actions: Optional[Union[np.ndarray, torch.Tensor]] = None,
         auto_reset: bool = True,
     ) -> StepResult:
+        self._check_stop_requested()
         if isinstance(actions, torch.Tensor):
             actions = actions.detach().cpu().numpy()
 
@@ -419,6 +428,7 @@ class RealWorldEnv(gym.Env):
 
         dones = terminations | truncations
         _auto_reset = auto_reset and self.auto_reset
+        self._check_stop_requested()
         if dones.any() and _auto_reset:
             obs, infos = self._handle_auto_reset(dones, obs, infos)
         return (
@@ -455,8 +465,10 @@ class RealWorldEnv(gym.Env):
         raw_chunk_intervene_flag = []
         raw_chunk_rlt_switch_flags = []
         executed_steps = None
+        self._check_stop_requested()
         self._notify_action_chunk_begin()
         for i in range(chunk_size):
+            self._check_stop_requested()
             actions = chunk_actions[:, i]
             extracted_obs, step_reward, terminations, truncations, infos = self.step(
                 actions, auto_reset=False
@@ -525,6 +537,7 @@ class RealWorldEnv(gym.Env):
             )
             infos_list[-1] = infos_last
 
+        self._check_stop_requested()
         if past_dones.any() and self.auto_reset:
             obs_list[-1], infos_list[-1] = self._handle_auto_reset(
                 past_dones.cpu().numpy(), obs_list[-1], infos_list[-1]

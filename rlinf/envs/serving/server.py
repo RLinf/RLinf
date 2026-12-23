@@ -1719,11 +1719,22 @@ class EnvServer(Generic[EnvT]):
             or _EnvInspector.is_physical(entry.env, layers=entry.env_layers)
         )
         # Retire on lease end whenever the instance cannot safely stay warm:
-        # exec sandboxes, forked branches, physical hardware, or unhealthy ProcessEnvs.
+        # exec sandboxes, forked branches, physical hardware, busy cooperative-stop
+        # instances (so Phase 1 interrupts them cleanly), or unhealthy ProcessEnvs.
+        has_busy_stop = (
+            entry.is_busy
+            and entry.env is not None
+            and callable(
+                _EnvInspector.resolve_method(
+                    entry.env, "request_stop", layers=entry.env_layers
+                )
+            )
+        )
         should_close_env = (
             entry.exec_sandbox is not None
             or entry.is_forked
             or is_physical
+            or has_busy_stop
             or (proc_env is not None and not proc_env.is_healthy)
         )
         td = self._detach_env_locked(
@@ -2748,6 +2759,13 @@ class EnvServer(Generic[EnvT]):
                             "reset/initialization has not completed yet.",
                         )
                     parent_env_layers = parent_entry.env_layers
+                    if self._manifest.physical or _EnvInspector.is_physical(
+                        parent_env, layers=parent_env_layers
+                    ):
+                        raise RPCError(
+                            400,
+                            f"Cannot fork physical environment {self.name!r}.",
+                        )
                     parent_sb = parent_entry.sandbox
                     parent_exec_sb = parent_entry.exec_sandbox
                     parent_sb_caps = parent_entry.sandbox_caps

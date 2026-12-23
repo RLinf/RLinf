@@ -46,7 +46,6 @@ from ..registry import EnvRegistry
 from ..sandbox import (
     ArtifactRef,
     LeaseSpec,
-    LocalWorkspaceSandbox,
     Sandbox,
     SandboxCapabilities,
     SandboxRegistry,
@@ -577,7 +576,7 @@ class EnvInstaller:
                 py_candidate = (
                     self.env_dir / "envs" / resolved_manifest.name / "bin" / "python"
                 )
-                if isinstance(inst, LocalWorkspaceSandbox) and py_candidate.is_file():
+                if py_candidate.is_file():
                     host_proc = await asyncio.to_thread(
                         subprocess.run,
                         [
