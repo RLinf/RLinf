@@ -12,32 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Concrete command-execution ``Env`` backed by an injected :class:`Sandbox`."""
+"""Built-in shell environment executing commands inside an injected :class:`Sandbox`."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .env import Env
-from .registry import register_env
-from .sandbox.base import ExecResult, Sandbox
+from ..env import SandboxedEnv
+from ..registry import register_env
+from ..sandbox.base import ExecResult
 
 
 @register_env("shell", sandbox="nono", network=False)
-class ShellEnv(Env):
-    """Minimal shell-command environment executing actions inside a :class:`Sandbox`.
-
-    Demonstrates the injected-sandbox pattern: ``EnvServer`` starts a workspace
-    or container sandbox per instance and passes it to ``__init__(sandbox=...)``.
-    """
-
-    def __init__(self, sandbox: Sandbox) -> None:
-        if not isinstance(sandbox, Sandbox):
-            raise TypeError(
-                f"Expected Sandbox instance for ShellEnv, got {type(sandbox).__name__}."
-            )
-        self.sandbox = sandbox
+class ShellEnv(SandboxedEnv):
+    """Minimal shell-command environment executing actions inside an injected :class:`Sandbox`."""
 
     async def reset(
         self,
@@ -96,3 +85,6 @@ class ShellEnv(Env):
 
     def load_state(self, state: bytes) -> None:
         del state
+
+
+__all__ = ["ShellEnv"]

@@ -54,9 +54,9 @@ Interfaces to Implement
    * - ``step(action)``
      - Yes
      - Advance one step and return ``(obs, reward, terminated, truncated, info)``.
-   * - ``__init__(sandbox: Sandbox)``
+   * - ``SandboxedEnv``
      - Optional
-     - Declare a ``sandbox`` parameter when the environment needs an injected command/file sandbox for untrusted code.
+     - Subclass ``SandboxedEnv`` instead of ``Env`` when the environment needs an injected command/file sandbox (``self.sandbox`` is bound automatically before ``__init__``).
    * - ``evaluate(sample)``
      - Optional
      - Grade an episode and return a float or ``EvalResult``.
@@ -103,7 +103,7 @@ Subclass ``Env``, implement ``reset`` and ``step``, and add any helper methods (
            hit = self.pos >= self.goal
            return EvalResult(reward=1.0 if hit else 0.0, success=hit)
 
-Because this environment does not declare a ``sandbox`` parameter, ``EnvServer`` runs it in-process by default. To isolate each instance in its own OS child process (for thread-unsafe C++ or OpenGL engines, CPU thread limits, or core pinning) without modifying the environment class, attach ``ProcessSandbox`` at launch time:
+Because this environment subclasses ``Env`` directly (hosted mode), ``EnvServer`` runs it in-process by default. To isolate each instance in its own OS child process (for thread-unsafe C++ or OpenGL engines, CPU thread limits, or core pinning) without modifying the environment class, attach ``ProcessSandbox`` at launch time:
 
 .. code-block:: python
 
@@ -118,16 +118,15 @@ Because this environment does not declare a ``sandbox`` parameter, ``EnvServer``
 Running Inside a Sandbox (Injected Sandbox)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-When an agent runs untrusted shell commands or modifies files (for example a coding benchmark or SWE-bench), declare ``sandbox: Sandbox`` on ``__init__``. The server starts an isolated sandbox (such as ``NonoSandbox``, ``BwrapSandbox``, or ``ContainerSandbox``) per active instance and injects it into your environment. Your grading logic and hidden test suites stay outside the sandbox on the trusted server side, so untrusted agent commands cannot tamper with them:
+When an agent runs untrusted shell commands or modifies files (for example a coding benchmark or SWE-bench), subclass ``SandboxedEnv``. The server starts an isolated sandbox (such as ``NonoSandbox``, ``BwrapSandbox``, or ``ContainerSandbox``) per active instance and binds ``self.sandbox`` automatically before initialization. Your grading logic and hidden test suites stay outside the sandbox on the trusted server side, so untrusted agent commands cannot tamper with them:
 
 .. code-block:: python
 
-   from rlinf.envs import Env, EvalResult, Sandbox
+   from rlinf.envs import EvalResult, SandboxedEnv
 
 
-   class CodeCheckEnv(Env):
-       def __init__(self, sandbox: Sandbox) -> None:
-           self.sandbox = sandbox
+   class CodeCheckEnv(SandboxedEnv):
+       def __init__(self) -> None:
            self.expected = "42"
 
        async def reset(self, *, seed=None, options=None):
@@ -601,17 +600,16 @@ Verify your environment locally on CPU before launching a Ray job:
 
    .. tab-item:: Injected Sandbox Env
 
-      Verify an ``Env(sandbox=...)`` coding task with workspace file writes, command execution, grading, and branching without GPU, PyTorch, or Ray. This quick local check uses ``LocalSandbox`` for trusted commands only; use ``NonoSandbox``, ``BwrapSandbox``, or ``ContainerSandbox`` for untrusted code:
+      Verify a ``SandboxedEnv`` coding task with workspace file writes, command execution, grading, and branching without GPU, PyTorch, or Ray. This quick local check uses ``LocalSandbox`` for trusted commands only; use ``NonoSandbox``, ``BwrapSandbox``, or ``ContainerSandbox`` for untrusted code:
 
       .. code-block:: bash
 
          python3 -c '
          import asyncio
-         from rlinf.envs import Env, EnvServer, EvalResult, LocalSandbox, Sandbox
+         from rlinf.envs import EnvServer, EvalResult, LocalSandbox, SandboxedEnv
 
-         class CodeCheckEnv(Env):
-             def __init__(self, sandbox: Sandbox):
-                 self.sandbox = sandbox
+         class CodeCheckEnv(SandboxedEnv):
+             def __init__(self):
                  self.expected = "42"
              async def reset(self, *, seed=None, options=None):
                  await self.sandbox.reset()

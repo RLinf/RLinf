@@ -340,7 +340,7 @@ class LocalConnection:
             return raw[:nbytes]
 
     def _ensure_send_shm(self, min_bytes: int) -> SHMBufferPool | None:
-        aligned = SHMBufferPool._align_up(min_bytes)
+        aligned = SHMBufferPool.align_up(min_bytes)
         if aligned > self._MAX_SHM_POOL_BYTES:
             return None
         with self._lock:

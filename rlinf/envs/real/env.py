@@ -90,6 +90,7 @@ class RealWorldEnv(gym.Env):
         self._init_env()
 
         self._is_start = True
+        self._closed = False
         self._init_metrics()
         self._elapsed_steps = np.zeros(self.num_envs, dtype=np.int32)
         self._init_reset_state_ids()
@@ -184,7 +185,7 @@ class RealWorldEnv(gym.Env):
 
     def close(self) -> None:
         """Close the vector env and its physical robot/camera resources."""
-        if getattr(self, "_closed", False):
+        if self._closed:
             return
         self.env.close()
         self._closed = True

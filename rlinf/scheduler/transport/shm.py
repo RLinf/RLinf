@@ -178,7 +178,8 @@ class SHMBufferPool:
     ALIGNMENT: ClassVar[int] = 64
 
     @classmethod
-    def _align_up(cls, size: int) -> int:
+    def align_up(cls, size: int) -> int:
+        """Round ``size`` up to the pool's byte alignment boundary."""
         if size <= 0:
             return 0
         return ((size + cls.ALIGNMENT - 1) // cls.ALIGNMENT) * cls.ALIGNMENT
@@ -294,7 +295,7 @@ class SHMBufferPool:
             )
         if nbytes <= 0:
             raise ValueError(f"Expected positive SHM slot size, got {nbytes}.")
-        aligned_size = self._align_up(nbytes)
+        aligned_size = self.align_up(nbytes)
         with self._lock:
             self._require_open()
             offset = self._alloc(aligned_size)
@@ -420,7 +421,7 @@ class SHMBufferPool:
                 dtype=dtype_name,
                 shape=shape_tuple,
             )
-        aligned_size = self._align_up(total_bytes)
+        aligned_size = self.align_up(total_bytes)
         with self._lock:
             _, buf = self._require_open()
             offset = self._alloc(aligned_size)

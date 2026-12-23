@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -57,6 +58,7 @@ from rlinf.envs import (
     ProcessSandbox,
     ResourceSpec,
     SandboxCapabilities,
+    SandboxedEnv,
     SandboxRegistry,
     ShardConfig,
     ShellEnv,
@@ -182,11 +184,10 @@ class StoppableEvalEnv(VectorEnv):
             raise RuntimeError("robot park timeout")
 
 
-class StatefulSandboxEnv(Env):
+class StatefulSandboxEnv(SandboxedEnv):
     """Python Env paired with a non-venv sandbox supporting get_state/load_state."""
 
-    def __init__(self, sandbox: Any = None) -> None:
-        self.sandbox = sandbox
+    def __init__(self) -> None:
         self.counter = 0
 
     def reset(self, *, seed: int | None = None, options: dict[str, Any] | None = None):
@@ -491,7 +492,7 @@ def test_env_server_client_and_sandboxes_run_without_torch_or_ray(tmp_path: Path
         env_dir = Path({str(tmp_path / "inst")!r})
         installer = EnvInstaller(env_dir=env_dir)
         mfile = Path({str(tmp_path / "manifest.yaml")!r})
-        mfile.write_text("name: pure_py_env\\nloader: rlinf.envs.shell_env:ShellEnv\\nsandbox: local\\n", encoding="utf-8")
+        mfile.write_text("name: pure_py_env\\nloader: rlinf.envs.shell:ShellEnv\\nsandbox: local\\n", encoding="utf-8")
         plan = installer.resolve_plan(mfile)
         rec, rep = installer.install(plan)
         assert rep is not None and rep.passed
@@ -1814,10 +1815,7 @@ def test_register_env_decorator_fork_guard_phase_cache_and_config_contracts(
 
     # 4. fork() rejects Python Env + Sandbox without get_state/load_state with HTTP 400 (F11),
     #    and /phase uses cached sandbox caps + preserves global phase on single-slot calls (F12).
-    class UnforkableSandboxEnv(Env):
-        def __init__(self, *, sandbox=None) -> None:
-            self.sandbox = sandbox
-
+    class UnforkableSandboxEnv(SandboxedEnv):
         def reset(self, *, seed=None, options=None):
             del seed, options
             return {"ready": True}, {}
@@ -1875,7 +1873,7 @@ def test_register_env_decorator_fork_guard_phase_cache_and_config_contracts(
         manifest_dir = tmp_path / "async_manifest"
         manifest_dir.mkdir()
         (manifest_dir / "manifest.yaml").write_text(
-            "name: async_loop_env\nloader: rlinf.envs.shell_env:ShellEnv\nsandbox: local\n",
+            "name: async_loop_env\nloader: rlinf.envs.shell:ShellEnv\nsandbox: local\n",
             encoding="utf-8",
         )
         installer = EnvInstaller(env_dir=env_dir)
@@ -3936,9 +3934,6 @@ def test_phase2_review_regressions_process_group_sandbox_server_and_batch_vec():
         # Worker 0 received 10 and was drained; worker 1 was never sent the lock.
         assert group.add_pair(0, per_env([1, 2])) == [11, 12]
 
-    # F5: onload() exposes no dead `force` knob on BatchVectorEnv.
-    assert "force" not in inspect.signature(BatchVectorEnv.onload).parameters
-
     # F7: EnvServer.from_manifest honors a custom manifest reusing a built-in name.
     custom_manifest = EnvManifest(name="libero", batched=True, loader=VectorSimEnv)
 
@@ -3957,6 +3952,8 @@ def test_phase2_review_regressions_process_group_sandbox_server_and_batch_vec():
         [functools.partial(_StatefulProcessEnv, 3)],
         offload="process_respawn",
     ) as group:
+        # F5: onload() exposes no dead `force` knob on BatchVectorEnv.
+        assert "force" not in inspect.signature(group.onload).parameters
         large_cpu = group[0].make_large_payload()
         assert not large_cpu["tensor"].is_shared()
         peer_pool = group._pool._conns[0]._peer_pool_name
@@ -6450,8 +6447,8 @@ def test_hosted_sandbox_ownership_install_validation_and_env_hygiene(
         finally:
             EnvRegistry.unregister("bad_host_combo")
 
-        # F3: Isolated subprocess env preserves repo_root first in PYTHONPATH and
-        #     never leaks sandbox.env_vars into the EnvServer host process.
+        # F3: Isolated subprocess env activates the target venv and preserves
+        #     manifest_env_vars without injecting host PYTHONPATH or sandbox.env_vars.
         fake_py = tmp_path / "iso_venv" / "bin" / "python"
         fake_py.parent.mkdir(parents=True)
         fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -6459,10 +6456,135 @@ def test_hosted_sandbox_ownership_install_validation_and_env_hygiene(
             fake_py,
             manifest_env_vars={"PYTHONPATH": "/custom/pkg", "MF_VAR": "ok"},
         )
-        pp_entries = iso_env["PYTHONPATH"].split(os.pathsep)
-        assert pp_entries[0] == str(REPO_ROOT)
-        assert "/custom/pkg" in pp_entries[1:]
+        assert iso_env["PYTHONPATH"] == "/custom/pkg"
         assert iso_env["MF_VAR"] == "ok"
+
+        # EnvInstaller resolves --no-deps rlinf install args from PEP 610 / package metadata.
+        import importlib.metadata as _imeta
+
+        class _FakeDist:
+            def __init__(self, version: str, direct_url: dict[str, Any] | None) -> None:
+                self.version = version
+                self._direct = (
+                    json.dumps(direct_url) if direct_url is not None else None
+                )
+
+            def read_text(self, filename: str) -> str | None:
+                return self._direct if filename == "direct_url.json" else None
+
+        with monkeypatch.context() as mp_meta:
+            mp_meta.setattr(
+                _imeta,
+                "distribution",
+                lambda name: _FakeDist(
+                    "0.5.0",
+                    {"url": "file:///workspace/RLinf", "dir_info": {"editable": True}},
+                ),
+            )
+            assert EnvInstaller._resolve_rlinf_install_args() == [
+                "-e",
+                "/workspace/RLinf",
+            ]
+            mp_meta.setattr(
+                _imeta,
+                "distribution",
+                lambda name: _FakeDist(
+                    "0.5.0",
+                    {
+                        "url": "https://github.com/RLinf/RLinf.git",
+                        "vcs_info": {"vcs": "git", "commit_id": "abc1234"},
+                    },
+                ),
+            )
+            assert EnvInstaller._resolve_rlinf_install_args() == [
+                "git+https://github.com/RLinf/RLinf.git@abc1234"
+            ]
+            mp_meta.setattr(
+                _imeta,
+                "distribution",
+                lambda name: _FakeDist("0.5.0", None),
+            )
+            assert EnvInstaller._resolve_rlinf_install_args() == ["rlinf==0.5.0"]
+
+            def _missing_dist(name: str) -> Any:
+                raise _imeta.PackageNotFoundError(name)
+
+            mp_meta.setattr(_imeta, "distribution", _missing_dist)
+            assert EnvInstaller._resolve_rlinf_install_args() is None
+
+        # EnvCLI._maybe_delegate_to_venv works outside any git checkout (installed package mode).
+        from rlinf.cli.env import EnvCLI
+
+        standalone_dir = tmp_path / "standalone_pkg_cwd"
+        standalone_dir.mkdir()
+        standalone_venv = standalone_dir / "custom_venv"
+        standalone_py = standalone_venv / "bin" / "python"
+        standalone_py.parent.mkdir(parents=True)
+        standalone_py.write_text("#!/bin/sh\n", encoding="utf-8")
+        standalone_py.chmod(0o755)
+        captured_delegated: list[tuple[list[str], dict[str, str]]] = []
+        with monkeypatch.context() as mp_cli:
+            mp_cli.delenv("_RLINF_ENV_CLI_DELEGATED", raising=False)
+            mp_cli.delenv("REPO_PATH", raising=False)
+            mp_cli.delenv("RLINF_REPO_PATH", raising=False)
+            mp_cli.delenv("PYTHONPATH", raising=False)
+            mp_cli.chdir(standalone_dir)
+            mp_cli.setattr(
+                subprocess,
+                "run",
+                lambda cmd, **kw: (
+                    captured_delegated.append((list(cmd), dict(kw["env"]))),
+                    subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+                )[1],
+            )
+            no_venv_args = type(
+                "Args",
+                (),
+                {
+                    "env_command": "serve",
+                    "venv": None,
+                    "env_dir": None,
+                    "cluster": False,
+                },
+            )()
+            assert (
+                EnvCLI._maybe_delegate_to_venv(
+                    no_venv_args,
+                    raw_env_args=["serve", "shell"],
+                    repo_root=standalone_dir,
+                    stream=io.StringIO(),
+                    err_stream=io.StringIO(),
+                )
+                is None
+            )
+            with_venv_args = type(
+                "Args",
+                (),
+                {
+                    "env_command": "serve",
+                    "venv": standalone_venv,
+                    "env_dir": None,
+                    "cluster": False,
+                },
+            )()
+            rc_pkg = EnvCLI._maybe_delegate_to_venv(
+                with_venv_args,
+                raw_env_args=["serve", "shell"],
+                repo_root=standalone_dir,
+                stream=io.StringIO(),
+                err_stream=io.StringIO(),
+            )
+            assert rc_pkg == 0
+            assert len(captured_delegated) == 1
+            del_cmd, del_env = captured_delegated[0]
+            assert del_cmd[:4] == [
+                str(standalone_py.resolve()),
+                "-m",
+                "rlinf.cli",
+                "env",
+            ]
+            assert "PYTHONPATH" not in del_env
+            assert "REPO_PATH" not in del_env
 
         sb_env_manifest = EnvManifest(
             name="sb_leak_check",
@@ -6592,7 +6714,7 @@ def test_serving_config_batch_lease_phase_reinstall_and_writable_actions(
         installer = EnvInstaller(env_dir=inst_root)
         sb_manifest_file = tmp_path / "reinst_sb.yaml"
         sb_manifest_file.write_text(
-            "name: reinst_demo\nloader: rlinf.envs.shell_env:ShellEnv\nsandbox: local\n",
+            "name: reinst_demo\nloader: rlinf.envs.shell:ShellEnv\nsandbox: local\n",
             encoding="utf-8",
         )
         _, rep_sb = await installer.ainstall(
@@ -6649,7 +6771,7 @@ def test_launch_spec_sandbox_inheritance_phase_rollback_start_close_race_and_con
 ) -> None:
     """Verify Round 2 serving, sandbox, and lifecycle invariants."""
     from rlinf.envs.process import OffloadMode
-    from rlinf.envs.sandbox import Sandbox, SandboxMode
+    from rlinf.envs.sandbox import SandboxMode
     from rlinf.envs.serving.process import IsolatedVenvProcess
 
     # 1. _build_launch_spec preserves default sandbox inheritance so isolated venvs
@@ -6765,10 +6887,7 @@ def test_launch_spec_sandbox_inheritance_phase_rollback_start_close_race_and_con
                 await release_start.wait()
                 return self
 
-        class _InjectedEnv(Env):
-            def __init__(self, sandbox: Sandbox) -> None:
-                self.sandbox = sandbox
-
+        class _InjectedEnv(SandboxedEnv):
             def reset(self, *, seed=None, options=None):
                 del seed, options
                 return {"ok": True}, {}
@@ -7585,7 +7704,18 @@ def test_env_registry_discovery_is_import_order_invariant() -> None:
         import rlinf.envs.sim.maniskill
         from rlinf.envs import Env, EnvRegistry, register_env
 
-        @register_env("maniskill")
+        try:
+            @register_env("maniskill")
+            class _ShouldFail(Env):
+                def reset(self, *, seed=None, options=None):
+                    return {}, {}
+                def step(self, action):
+                    return {}, 0.0, False, False, {}
+            raise AssertionError("Expected duplicate registration without override=True to fail")
+        except ValueError:
+            pass
+
+        @register_env("maniskill", override=True)
         class UserManiskill(Env):
             def reset(self, *, seed=None, options=None):
                 return {}, {}
@@ -7611,7 +7741,18 @@ def test_env_registry_discovery_is_import_order_invariant() -> None:
         """
         from rlinf.envs import Env, EnvManifest, EnvRegistry, ShellEnv, register_env
 
-        @register_env("maniskill")
+        try:
+            @register_env("maniskill")
+            class _ShouldFailEarly(Env):
+                def reset(self, *, seed=None, options=None):
+                    return {}, {}
+                def step(self, action):
+                    return {}, 0.0, False, False, {}
+            raise AssertionError("Expected duplicate registration without override=True to fail")
+        except ValueError:
+            pass
+
+        @register_env("maniskill", override=True)
         class EarlyUserManiskill(Env):
             def reset(self, *, seed=None, options=None):
                 return {}, {}
@@ -7623,7 +7764,7 @@ def test_env_registry_discovery_is_import_order_invariant() -> None:
         assert "libero" in EnvRegistry.list_envs()
         assert EnvRegistry.get("maniskill").resolve_env_cls() is EarlyUserManiskill
 
-        # Reusing ShellEnv via EnvRegistry.register stays in user layer and unregisters cleanly.
+        # Reusing ShellEnv via EnvRegistry.register registers and unregisters cleanly.
         EnvRegistry.register(EnvManifest(name="custom_shell_alias", loader=ShellEnv))
         assert "custom_shell_alias" in EnvRegistry.list_envs()
         EnvRegistry.unregister("custom_shell_alias")
@@ -7835,12 +7976,11 @@ def test_physical_hold_paused_state_partial_factory_and_caller_registration(
     tmp_path: Path,
 ) -> None:
     """Verify physical hold(), paused_envs accuracy, partial factory inspection, and caller registration."""
-    import contextlib
     import functools
 
     from rlinf.envs.process import OffloadMode
     from rlinf.envs.serving.inspector import _EnvInspector
-    from rlinf.envs.shell_env import ShellEnv
+    from rlinf.envs.shell import ShellEnv
 
     # 1. NF4: functools.partial (including nested partial) preserves supports_state_offload.
     nested_partial = functools.partial(functools.partial(_StatefulRespawnEnv))
@@ -7849,21 +7989,22 @@ def test_physical_hold_paused_state_partial_factory_and_caller_registration(
         functools.partial(_PartialSpecEnv, scale=3)
     ) == {"kind": "partial_spec"}
 
-    # 2. NF5: register_env classifies built-in vs user by caller module, not target.__module__.
+    # 2. Unified single-table registration requires explicit override=True for replacing built-ins.
+    orig_shell_manifest = EnvRegistry.get("shell")
     try:
         register_env("user_shell_alias", sandbox="local")(ShellEnv)
         assert EnvRegistry.get("user_shell_alias").sandbox == "local"
         EnvRegistry.unregister("user_shell_alias")
         assert "user_shell_alias" not in EnvRegistry.list_envs()
 
-        register_env("shell", sandbox="local")(ShellEnv)
+        with pytest.raises(ValueError, match="already registered"):
+            register_env("shell", sandbox="local")(ShellEnv)
+        register_env("shell", sandbox="local", override=True)(ShellEnv)
         assert EnvRegistry.get("shell").sandbox == "local"
-        EnvRegistry.unregister("shell")
-        assert EnvRegistry.get("shell").sandbox == "nono"
     finally:
-        for name in ("user_shell_alias", "shell"):
-            with contextlib.suppress(KeyError):
-                EnvRegistry.unregister(name)
+        EnvRegistry.unregister("user_shell_alias")
+        EnvRegistry.register(orig_shell_manifest, override=True)
+    assert EnvRegistry.get("shell").sandbox == "nono"
 
     async def _run() -> None:
         # 3. NF1: physical env retires via close() for lambda factory, from_manifest(physical=False),
@@ -8065,7 +8206,7 @@ def test_clean_review_f1_to_f11_regressions(
         IsolationLevel,
         Sandbox,
     )
-    from rlinf.envs.shell_env import ShellEnv
+    from rlinf.envs.shell import ShellEnv
     from rlinf.envs.wrappers.insert_delay import InsertDelay
     from rlinf.scheduler.connection.http import TransportError
 
@@ -8455,7 +8596,7 @@ def test_round2_design_fixes_leases_torchfree_device_pause_registry_and_snapshot
     from rlinf.envs import ActionContext
     from rlinf.envs.install import EnvInstaller
     from rlinf.envs.sandbox import ContainerSandbox
-    from rlinf.envs.shell_env import ShellEnv
+    from rlinf.envs.shell import ShellEnv
 
     # R2-F4: Installing an out-of-tree plugin with a sandbox override persists it cleanly as single source of truth.
     @register_env("unit_r2_plugin_env", sandbox="nono", override=True)
@@ -8893,7 +9034,7 @@ def test_round2_design_fixes_leases_torchfree_device_pause_registry_and_snapshot
             "import asyncio, json, pathlib\n"
             "from rlinf.envs.sandbox import LocalSandbox\n"
             "from rlinf.envs.serving.server import EnvServer\n"
-            "from rlinf.envs.shell_env import ShellEnv\n"
+            "from rlinf.envs.shell import ShellEnv\n"
             "async def main():\n"
             f"    srv = EnvServer(ShellEnv, num_envs=1, sandbox=LocalSandbox(), python={str(wrapper_py)!r})\n"
             "    await srv.start()\n"
@@ -10298,10 +10439,7 @@ def test_review_r8_fork_preclaim_double_cancel_pause_race_deferred_close_and_fau
                     await close_release.wait()
                 await super().close()
 
-        class _DoubleCancelForkEnv(Env):
-            def __init__(self, sandbox: Any) -> None:
-                self.sandbox = sandbox
-
+        class _DoubleCancelForkEnv(SandboxedEnv):
             def reset(self, *, seed=None, options=None):
                 del seed, options
                 return {"ok": True}, {}
@@ -10483,10 +10621,7 @@ def test_review_r8_fork_preclaim_double_cancel_pause_race_deferred_close_and_fau
         workdir_when_resumed: list[bool] = []
         env_closed: list[bool] = []
 
-        class _StuckThreadSandboxEnv(Env):
-            def __init__(self, sandbox: Any) -> None:
-                self.sandbox = sandbox
-
+        class _StuckThreadSandboxEnv(SandboxedEnv):
             def reset(self, *, seed=None, options=None):
                 del seed, options
                 return {"ok": True}, {}
@@ -10556,10 +10691,7 @@ def test_review_r8_fork_preclaim_double_cancel_pause_race_deferred_close_and_fau
                 self.closed_flag = True
                 await super().close()
 
-        class _SlowDisplacedResetEnv(Env):
-            def __init__(self, sandbox: Any) -> None:
-                self.sandbox = sandbox
-
+        class _SlowDisplacedResetEnv(SandboxedEnv):
             def reset(self, *, seed=None, options=None):
                 del seed, options
                 return {"ok": True}, {}

@@ -268,6 +268,41 @@ class EnvInstaller:
             finally:
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
+    @staticmethod
+    def _resolve_rlinf_install_args() -> list[str] | None:
+        """Resolve ``uv pip install --no-deps`` args for ``rlinf`` via standard package metadata."""
+        import importlib.metadata
+        from urllib.parse import unquote, urlsplit
+
+        try:
+            dist = importlib.metadata.distribution("rlinf")
+        except importlib.metadata.PackageNotFoundError:
+            return None
+
+        raw_direct = dist.read_text("direct_url.json")
+        if raw_direct:
+            direct = json.loads(raw_direct)
+            url = direct.get("url")
+            if isinstance(url, str) and url:
+                dir_info = direct.get("dir_info")
+                if isinstance(dir_info, dict):
+                    parsed = urlsplit(url)
+                    local_path = (
+                        unquote(parsed.path) if parsed.scheme == "file" else url
+                    )
+                    return (
+                        ["-e", local_path] if dir_info.get("editable") else [local_path]
+                    )
+                vcs_info = direct.get("vcs_info")
+                if isinstance(vcs_info, dict) and vcs_info.get("vcs"):
+                    vcs = str(vcs_info["vcs"])
+                    rev = vcs_info.get("commit_id") or vcs_info.get(
+                        "requested_revision"
+                    )
+                    return [f"{vcs}+{url}@{rev}" if rev else f"{vcs}+{url}"]
+                return [url]
+        return [f"rlinf=={dist.version}"]
+
     def _provision_slot(
         self, plan: EnvInstallPlan, now: float
     ) -> tuple[InstalledEnvRecord, ArtifactRef]:
@@ -283,12 +318,13 @@ class EnvInstaller:
                 venv_cmd.extend(["--python", plan.manifest.python])
             subprocess.run(venv_cmd, check=True)
 
+            slot_python = str(plan.slot_dir / "bin" / "python")
             pip_cmd = [
                 uv_bin,
                 "pip",
                 "install",
                 "--python",
-                str(plan.slot_dir / "bin" / "python"),
+                slot_python,
             ]
             if plan.use_mirror:
                 pip_cmd.extend(["--default-index", self.CN_PYPI_MIRROR])
@@ -302,6 +338,22 @@ class EnvInstaller:
             ]
             pip_cmd.extend([*runtime_deps, *plan.manifest.deps])
             subprocess.run(pip_cmd, check=True)
+
+            if "rlinf" not in declared_pkgs:
+                rlinf_args = self._resolve_rlinf_install_args()
+                if rlinf_args is not None:
+                    rlinf_cmd = [
+                        uv_bin,
+                        "pip",
+                        "install",
+                        "--no-deps",
+                        "--python",
+                        slot_python,
+                    ]
+                    if plan.use_mirror:
+                        rlinf_cmd.extend(["--default-index", self.CN_PYPI_MIRROR])
+                    rlinf_cmd.extend(rlinf_args)
+                    subprocess.run(rlinf_cmd, check=True)
         else:
             plan.slot_dir.mkdir(parents=True, exist_ok=True)
 

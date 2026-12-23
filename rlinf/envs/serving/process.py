@@ -93,7 +93,13 @@ class IsolatedVenvProcess:
         *,
         manifest_env_vars: Mapping[str, str] | None = None,
     ) -> dict[str, str]:
-        """Build the environment dict for launching an :class:`EnvServer` in an isolated interpreter."""
+        """Build the environment dict for launching an :class:`EnvServer` in an isolated interpreter.
+
+        Activates the target virtual environment when ``target_python`` belongs
+        to one and applies ``manifest_env_vars`` without modifying ``PYTHONPATH``
+        so the target interpreter resolves ``rlinf`` and third-party packages
+        from its own environment.
+        """
         if target_python is not None:
             venv_root = VenvResolver.python_env_identity(target_python)
             if (venv_root / "pyvenv.cfg").is_file():
@@ -104,16 +110,6 @@ class IsolatedVenvProcess:
             child_env = dict(os.environ)
         if manifest_env_vars:
             child_env.update(manifest_env_vars)
-        # Prepend repo_root after manifest env_vars so isolated venvs (which do not
-        # install rlinf) can always import rlinf.envs.serving.process while keeping
-        # any manifest PYTHONPATH entries intact.
-        repo_root = str(Path(__file__).resolve().parents[3])
-        existing_pp = child_env.get("PYTHONPATH", "")
-        existing_entries = [p for p in existing_pp.split(os.pathsep) if p]
-        if not existing_entries or existing_entries[0] != repo_root:
-            child_env["PYTHONPATH"] = (
-                f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
-            )
         return child_env
 
     def _drain_output(self, stream: Any) -> None:

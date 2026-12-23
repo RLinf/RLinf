@@ -25,7 +25,7 @@ import yaml
 from rlinf.scheduler.connection.http import HTTPClient
 
 from ..manifest import EnvManifest
-from ..shell_env import ShellEnv
+from ..shell import ShellEnv
 
 
 @dataclass(frozen=True)

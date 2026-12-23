@@ -16,12 +16,36 @@
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
+import inspect
+from abc import ABC, ABCMeta, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, ClassVar
+from enum import Enum
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
+
+if TYPE_CHECKING:
+    from .sandbox.base import Sandbox, SandboxCapabilities
 
 EnvConfigValidator = Callable[..., None]
+_FnT = TypeVar("_FnT")
+
+
+def local_only(fn: _FnT) -> _FnT:
+    """Mark a public method as host-local so proxies and ``EnvServer`` never expose it."""
+    raw = fn.__func__ if isinstance(fn, (classmethod, staticmethod)) else fn
+    setattr(raw, "_rlinf_local_only", True)
+    return fn
+
+
+class SandboxMode(str, Enum):
+    """How :class:`EnvServer` pairs a :class:`Sandbox` with an environment."""
+
+    NONE = "none"
+    HOST = "host"
+    INJECT = "inject"
+
+    def __str__(self) -> str:
+        return self.value
 
 
 @dataclass(frozen=True)
@@ -152,7 +176,60 @@ class EvalResult:
         )
 
 
-class Env(ABC):
+class EnvMeta(ABCMeta):
+    """Consume ``sandbox`` before ``__init__`` so subclasses never plumb it manually.
+
+    Python forwards ``__new__`` keyword arguments straight into ``__init__``, so
+    stripping and binding ``sandbox`` happens in ``__call__``.
+    """
+
+    @property
+    def __signature__(cls) -> inspect.Signature:
+        """Expose the subclass ``__init__`` signature (plus ``sandbox`` for ``SandboxedEnv``)."""
+        if cls.__init__ is object.__init__:
+            params: list[inspect.Parameter] = []
+        else:
+            params = list(inspect.signature(cls.__init__).parameters.values())[1:]
+        env_cls: Any = cls
+        if env_cls.sandbox_mode is SandboxMode.INJECT and not any(
+            p.name == "sandbox" for p in params
+        ):
+            sandbox_param = inspect.Parameter("sandbox", inspect.Parameter.KEYWORD_ONLY)
+            var_kw = [p for p in params if p.kind is inspect.Parameter.VAR_KEYWORD]
+            rest = [p for p in params if p.kind is not inspect.Parameter.VAR_KEYWORD]
+            params = [*rest, sandbox_param, *var_kw]
+        return inspect.Signature(params)
+
+    def __call__(cls, *args: Any, **kwargs: Any) -> Any:
+        sandbox = kwargs.pop("sandbox", None)
+        env_cls: Any = cls
+        mode: SandboxMode = env_cls.sandbox_mode
+        if mode is SandboxMode.INJECT:
+            if sandbox is None:
+                raise TypeError(
+                    f"{cls.__name__} requires a Sandbox instance (pass sandbox=...)."
+                )
+            from .sandbox.base import Sandbox
+
+            if not isinstance(sandbox, Sandbox):
+                raise TypeError(
+                    f"Expected Sandbox instance for {cls.__name__}, "
+                    f"got {type(sandbox).__name__}."
+                )
+        elif sandbox is not None:
+            raise TypeError(
+                f"{cls.__name__} does not accept an injected sandbox "
+                f"(sandbox_mode={mode.value!r}); subclass SandboxedEnv for "
+                "injected mode or host it via ProcessSandbox."
+            )
+        instance: Any = cls.__new__(cls, *args, **kwargs)
+        if isinstance(instance, cls):
+            instance._sandbox = sandbox
+            instance.__init__(*args, **kwargs)
+        return instance
+
+
+class Env(ABC, metaclass=EnvMeta):
     """Single-instance environment contract hosted by :class:`EnvServer`.
 
     Subclasses implement :meth:`reset` and :meth:`step`. Set ``physical = True``
@@ -164,6 +241,8 @@ class Env(ABC):
 
     physical: ClassVar[bool] = False
     supports_state_offload: ClassVar[bool] = True
+    sandbox_mode: ClassVar[SandboxMode] = SandboxMode.HOST
+    _sandbox: Sandbox | None = None
 
     @abstractmethod
     def reset(
@@ -188,11 +267,79 @@ class Env(ABC):
         return context.to_numpy(raw_chunk_actions)
 
     @classmethod
+    @local_only
     def static_spec(cls, cfg: Any = None) -> dict[str, Any]:
         """Return pre-instantiation metadata advertised on ``GET /health``."""
         del cfg
         return {}
 
+    @classmethod
+    @local_only
+    def resolve_sandbox_mode(
+        cls,
+        sandbox: Sandbox | None,
+        caps: SandboxCapabilities | None = None,
+        *,
+        env_name: str | None = None,
+    ) -> SandboxMode:
+        """Validate ``sandbox`` against this class's contract and return its :class:`SandboxMode`."""
+        label = env_name or cls.__name__
+        if cls.sandbox_mode is SandboxMode.NONE:
+            if sandbox is not None:
+                raise ValueError(
+                    f"Environment {label!r} declares sandbox_mode=SandboxMode.NONE "
+                    f"and cannot be paired with sandbox {sandbox.sandbox_name!r}."
+                )
+            return SandboxMode.NONE
+
+        if cls.sandbox_mode is SandboxMode.INJECT:
+            if sandbox is None:
+                raise ValueError(
+                    f"Environment {label!r} subclasses SandboxedEnv and requires an "
+                    "injected sandbox; pass sandbox=... (e.g. LocalSandbox() or NonoSandbox())."
+                )
+            resolved_caps = caps or type(sandbox).probe()
+            if not resolved_caps.supports_exec:
+                raise ValueError(
+                    f"Environment {label!r} requires an exec-capable sandbox "
+                    f"(injected mode), but sandbox {sandbox.sandbox_name!r} does not "
+                    "support command/file execution (supports_exec=False)."
+                )
+            return SandboxMode.INJECT
+
+        if sandbox is None:
+            return SandboxMode.NONE
+        resolved_caps = caps or type(sandbox).probe()
+        if not resolved_caps.supports_env_host:
+            raise ValueError(
+                f"Environment {label!r} uses hosted mode, and sandbox "
+                f"{sandbox.sandbox_name!r} does not support host_env() "
+                "(supports_env_host=False). Subclass SandboxedEnv for injected mode, "
+                "or use ProcessSandbox (type: process)."
+            )
+        return SandboxMode.HOST
+
     def close(self) -> None | Awaitable[None]:
         """Release any resources owned by this environment instance."""
         return None
+
+
+class SandboxedEnv(Env):
+    """Environment executing actions inside an injected :class:`Sandbox`.
+
+    :class:`EnvMeta` binds :attr:`sandbox` before ``__init__`` runs, so
+    subclasses access ``self.sandbox`` directly without declaring or validating
+    a ``sandbox`` constructor parameter.
+    """
+
+    sandbox_mode: ClassVar[SandboxMode] = SandboxMode.INJECT
+
+    @property
+    def sandbox(self) -> Sandbox:
+        """Active sandbox bound to this environment instance."""
+        if self._sandbox is None:
+            raise RuntimeError(
+                f"{type(self).__name__}.sandbox is not initialized; "
+                "pass sandbox=... when constructing this environment."
+            )
+        return self._sandbox

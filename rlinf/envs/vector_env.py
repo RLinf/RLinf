@@ -25,7 +25,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, overload
 
-from .env import ActionContext
+from .env import ActionContext, local_only
 
 if TYPE_CHECKING:
     from .process.config import OffloadMode, ProcessConfig, StartMethod
@@ -58,26 +58,31 @@ class VectorEnv(ABC):
     @staticmethod
     def _stack_chunk_values(values: list[Any]) -> Any:
         first = values[0]
-        if type(first).__module__.startswith("torch"):
-            import torch
-
-            return torch.stack(values, dim=1)
-        if type(first).__module__.startswith("numpy"):
-            import numpy as np
-
-            return np.stack(values, axis=1)
+        if "torch" in sys.modules:
+            torch: Any = sys.modules["torch"]
+            if isinstance(first, torch.Tensor):
+                return torch.stack(values, dim=1)
+        if "numpy" in sys.modules:
+            np: Any = sys.modules["numpy"]
+            if isinstance(first, np.ndarray):
+                return np.stack(values, axis=1)
         if isinstance(first, (list, tuple)):
             return [
                 [values[t][i] for t in range(len(values))] for i in range(len(first))
             ]
         return values
 
+    @staticmethod
+    def _is_chunk_array(value: Any) -> bool:
+        if "torch" in sys.modules and isinstance(value, sys.modules["torch"].Tensor):
+            return True
+        if "numpy" in sys.modules and isinstance(value, sys.modules["numpy"].ndarray):
+            return True
+        return False
+
     def chunk_step(self, chunk_actions: Any) -> Any:
         """Step an action chunk shaped ``[num_envs, chunk_len, ...]`` via ``step()``."""
-        if (
-            type(chunk_actions).__module__.startswith(("torch", "numpy"))
-            and chunk_actions.ndim >= 2
-        ):
+        if self._is_chunk_array(chunk_actions) and chunk_actions.ndim >= 2:
             chunk_len = int(chunk_actions.shape[1])
             step_slices = [chunk_actions[:, t] for t in range(chunk_len)]
         elif (
@@ -142,6 +147,7 @@ class VectorEnv(ABC):
         return context.to_numpy(raw_chunk_actions)
 
     @classmethod
+    @local_only
     def static_spec(cls, cfg: Any = None) -> dict[str, Any]:
         """Return pre-instantiation metadata advertised on ``GET /health``."""
         del cfg
@@ -317,6 +323,9 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
         )
         self.num_envs = len(self._pool)
         self.physical = self._pool.is_physical
+        if self._pool.supports_offload:
+            self.offload = self._offload
+            self.onload = self._onload
 
     def __len__(self) -> int:
         return len(self._pool)
@@ -356,6 +365,7 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
         """Resolved :class:`ProcessConfig` applied to worker subprocesses."""
         return self._pool.process_config
 
+    @local_only
     def normalize_indices(
         self, ids: int | numbers.Integral | Iterable[int] | None
     ) -> list[int]:
@@ -365,15 +375,19 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
     if TYPE_CHECKING:
 
         def __getitem__(self, index: int) -> EnvT: ...
+        def offload(self, *, keep_state: bool = True) -> None: ...
+        def onload(self) -> bool: ...
     else:
 
         def __getitem__(self, index: int) -> _WorkerProxy[EnvT]:
             return _WorkerProxy(self._pool, self._pool.normalize_index(index))
 
+    @local_only
     def on(self, ids: int | numbers.Integral | Iterable[int]) -> _BatchSubset[EnvT]:
         """Return a view targeting only the worker indices in ``ids``."""
         return _BatchSubset(self._pool, self._pool.normalize_indices(ids))
 
+    @local_only
     def call(self, method_name: str, *args: Any, **kwargs: Any) -> list[Any]:
         """Invoke ``method_name`` across all workers in parallel and return raw per-worker outputs."""
         all_ids = list(range(len(self._pool)))
@@ -557,11 +571,11 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
         ]
         return obs_list, per_env_rewards, per_env_terms, per_env_truncs, infos_list
 
-    def offload(self, *, keep_state: bool = True) -> None:
+    def _offload(self, *, keep_state: bool = True) -> None:
         """Offload worker processes when configured with :attr:`OffloadMode.PROCESS_RESPAWN`."""
         self._pool.offload(keep_state=keep_state)
 
-    def onload(self) -> bool:
+    def _onload(self) -> bool:
         """Respawn worker processes and restore saved states if available."""
         restored = self._pool.onload()
         self.physical = self._pool.is_physical

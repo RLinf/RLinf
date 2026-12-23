@@ -31,7 +31,10 @@ if TYPE_CHECKING:
         Env,
         EnvConfigPolicy,
         EvalResult,
+        SandboxedEnv,
+        SandboxMode,
         ShardConfig,
+        local_only,
     )
     from .install import EnvInstaller
     from .manifest import EnvManifest, LazyEnvLoader, ResourceSpec
@@ -54,7 +57,6 @@ if TYPE_CHECKING:
         ProcessSandbox,
         Sandbox,
         SandboxCapabilities,
-        SandboxMode,
         SandboxRegistry,
     )
     from .serving import (
@@ -63,7 +65,7 @@ if TYPE_CHECKING:
         OpenEnvAdapter,
         SyncEnvClient,
     )
-    from .shell_env import ShellEnv
+    from .shell import ShellEnv
     from .vector_env import BatchVectorEnv, VectorEnv
     from .wrappers import (
         WrapperContext,
@@ -79,9 +81,12 @@ _LAZY_EXPORTS: dict[str, str] = {
     "Env": ".env",
     "EnvConfigPolicy": ".env",
     "EvalResult": ".env",
+    "SandboxedEnv": ".env",
+    "SandboxMode": ".env",
     "ShardConfig": ".env",
-    "ShellEnv": ".shell_env",
+    "ShellEnv": ".shell",
     "VectorEnv": ".vector_env",
+    "local_only": ".env",
     # manifest & registry
     "EnvManifest": ".manifest",
     "EnvRegistry": ".registry",
@@ -112,7 +117,6 @@ _LAZY_EXPORTS: dict[str, str] = {
     "ProcessSandbox": ".sandbox",
     "Sandbox": ".sandbox",
     "SandboxCapabilities": ".sandbox",
-    "SandboxMode": ".sandbox",
     "SandboxRegistry": ".sandbox",
     # wrappers
     "WrapperContext": ".wrappers",
@@ -149,6 +153,7 @@ __all__ = [
     "SandboxCapabilities",
     "SandboxMode",
     "SandboxRegistry",
+    "SandboxedEnv",
     "ShardConfig",
     "ShellEnv",
     "StartMethod",
@@ -157,6 +162,7 @@ __all__ = [
     "WrapperContext",
     "WrapperSpec",
     "build_wrappers_from_cfg",
+    "local_only",
     "per_env",
     "register_env",
 ]

@@ -34,6 +34,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, ClassVar, TypeVar
 
+from ..env import SandboxMode as SandboxMode
 from ..manifest import EnvManifest, ResourceSpec
 
 
@@ -45,17 +46,6 @@ class IsolationLevel(str, Enum):
     CONTAINER = "container"
     VM = "vm"
     REMOTE = "remote"
-
-    def __str__(self) -> str:
-        return self.value
-
-
-class SandboxMode(str, Enum):
-    """How :class:`EnvServer` pairs a :class:`Sandbox` with an environment."""
-
-    NONE = "none"
-    HOST = "host"
-    INJECT = "inject"
 
     def __str__(self) -> str:
         return self.value

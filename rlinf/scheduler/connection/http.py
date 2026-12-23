@@ -382,7 +382,7 @@ class HTTPServer:
     _tcpstore_supports_use_libuv: ClassVar[bool] = True
 
     @staticmethod
-    def _has_torch() -> bool:
+    def has_torch() -> bool:
         """Return ``True`` when PyTorch is importable in this process."""
         return _torch is not None
 
@@ -746,7 +746,7 @@ class HTTPServer:
 
     def _get_host_id(self) -> str:
         if self._host_id is None:
-            if self._has_torch():
+            if self.has_torch():
                 from ..transport.cpu_plane import SocketStreamIO
 
                 self._host_id = SocketStreamIO.get_host_id()
@@ -848,7 +848,7 @@ class HTTPServer:
         return f"http://{display_host}:{self.port}"
 
     def _resolve_local_device(self) -> torch.device | None:
-        if not self._has_torch():
+        if not self.has_torch():
             return None
         if self._explicit_device is not None:
             return self._explicit_device
@@ -905,7 +905,7 @@ class HTTPServer:
         parsed = urlsplit(f"//{request.host}")
         if parsed.hostname:
             return parsed.hostname
-        if self._has_torch():
+        if self.has_torch():
             from ..transport.cpu_plane import SocketStreamIO
 
             return SocketStreamIO.resolve_local_ip("127.0.0.1")
@@ -915,7 +915,7 @@ class HTTPServer:
         """Return server transport capability metadata for discovery and diagnostics."""
         protocols = (
             ["connection", "ws-stream", "http-frame", "http-msgpack", "http-json"]
-            if self._has_torch()
+            if self.has_torch()
             else ["ws-stream", "http-frame", "http-msgpack", "http-json"]
         )
         return {
@@ -1016,7 +1016,7 @@ class HTTPServer:
             return web.json_response(self.transport_capabilities())
 
         async def _handshake(request: web.Request) -> web.Response:
-            if not self._has_torch():
+            if not self.has_torch():
                 return web.json_response(
                     {
                         "error": (
@@ -2714,7 +2714,7 @@ class HTTPClient:
         return SocketStreamIO.resolve_local_ip("::1" if host == "::1" else "127.0.0.1")
 
     def _resolve_local_device(self) -> torch.device | None:
-        if not HTTPServer._has_torch():
+        if not HTTPServer.has_torch():
             return None
         if self._explicit_device is not None:
             return self._explicit_device
@@ -3064,7 +3064,7 @@ class HTTPClient:
                 raise RuntimeError("HTTPClient has been closed.")
             if self._negotiated_transport is not None:
                 return self._negotiated_transport
-            if HTTPServer._has_torch():
+            if HTTPServer.has_torch():
                 try:
                     async with _acquire_lock(conn_lock, deadline, timeout_msg):
                         rem = _remaining_or_timeout(deadline, timeout_msg)
@@ -3978,7 +3978,7 @@ class HTTPClient:
         return self._sync_loop
 
     def _run_sync(self, coro: Coroutine[Any, Any, _T]) -> _T:
-        if HTTPServer._has_torch() and self._explicit_device is None:
+        if HTTPServer.has_torch() and self._explicit_device is None:
             from ..transport.accel_plane import AccelPlane
 
             cur = AccelPlane.current_device(init_if_needed=False)

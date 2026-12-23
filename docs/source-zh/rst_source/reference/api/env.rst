@@ -10,6 +10,11 @@ Env 接口
    :members:
    :member-order: bysource
 
+.. autoclass:: rlinf.envs.env.SandboxedEnv
+   :show-inheritance:
+   :members:
+   :member-order: bysource
+
 .. autoclass:: rlinf.envs.env.ActionContext
    :members:
    :member-order: bysource
@@ -31,7 +36,7 @@ Env 接口
    :members:
    :member-order: bysource
 
-.. autoclass:: rlinf.envs.shell_env.ShellEnv
+.. autoclass:: rlinf.envs.shell.ShellEnv
    :show-inheritance:
    :members:
    :member-order: bysource
@@ -136,7 +141,7 @@ Env 接口
    :members:
    :member-order: bysource
 
-.. autoclass:: rlinf.envs.sandbox.base.SandboxMode
+.. autoclass:: rlinf.envs.env.SandboxMode
    :members:
    :member-order: bysource
 

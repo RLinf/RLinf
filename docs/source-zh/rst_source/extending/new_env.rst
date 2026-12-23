@@ -54,9 +54,9 @@
    * - ``step(action)``
      - 是
      - 执行一步交互，返回 ``(obs, reward, terminated, truncated, info)``。
-   * - ``__init__(sandbox: Sandbox)``
+   * - ``SandboxedEnv``
      - 可选
-     - 需要沙箱执行不可信命令或读写工作区文件时声明 ``sandbox`` 参数。
+     - 需要沙箱执行不可信命令或读写工作区文件时改继承 ``SandboxedEnv``，``self.sandbox`` 会在 ``__init__`` 前自动绑定。
    * - ``evaluate(sample)``
      - 可选
      - 评测当前轨迹结果，返回浮点数或 ``EvalResult``。
@@ -103,7 +103,7 @@
            hit = self.pos >= self.goal
            return EvalResult(reward=1.0 if hit else 0.0, success=hit)
 
-由于该环境未声明 ``sandbox`` 参数，``EnvServer`` 默认在进程内直接运行它。若需要将每个实例放进独立子进程（应对线程不安全的 C++/OpenGL 引擎、限制 CPU 线程数或绑定核心），无需修改环境类，启动时挂载 ``ProcessSandbox`` 即可：
+由于该环境直接继承 ``Env``\ （托管模式），``EnvServer`` 默认在进程内直接运行它。若需要将每个实例放进独立子进程（应对线程不安全的 C++/OpenGL 引擎、限制 CPU 线程数或绑定核心），无需修改环境类，启动时挂载 ``ProcessSandbox`` 即可：
 
 .. code-block:: python
 
@@ -118,16 +118,15 @@
 结合沙箱运行不可信代码（注入模式）
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-bench），在 ``__init__`` 中声明 ``sandbox: Sandbox``。服务端会为每个活跃实例启动隔离沙箱（例如 ``NonoSandbox``、``BwrapSandbox`` 或 ``ContainerSandbox``）并注入构造函数。评测逻辑与隐藏测试集保留在可信的服务端侧，沙箱内的命令无法访问或篡改它们：
+Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-bench），继承 ``SandboxedEnv`` 即可。服务端会为每个活跃实例启动隔离沙箱（例如 ``NonoSandbox``、``BwrapSandbox`` 或 ``ContainerSandbox``），并在初始化前自动绑定 ``self.sandbox``。评测逻辑与隐藏测试集保留在可信的服务端侧，沙箱内的命令无法访问或篡改它们：
 
 .. code-block:: python
 
-   from rlinf.envs import Env, EvalResult, Sandbox
+   from rlinf.envs import EvalResult, SandboxedEnv
 
 
-   class CodeCheckEnv(Env):
-       def __init__(self, sandbox: Sandbox) -> None:
-           self.sandbox = sandbox
+   class CodeCheckEnv(SandboxedEnv):
+       def __init__(self) -> None:
            self.expected = "42"
 
        async def reset(self, *, seed=None, options=None):
@@ -601,17 +600,16 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
 
    .. tab-item:: 注入沙箱 Env
 
-      无需 GPU、PyTorch 或 Ray，验证 ``Env(sandbox=...)`` 的工作区文件写入、命令执行、评测与分叉。此本地快速验证使用 ``LocalSandbox`` 仅运行可信命令；不可信代码请改用 ``NonoSandbox``、``BwrapSandbox`` 或 ``ContainerSandbox``：
+      无需 GPU、PyTorch 或 Ray，验证 ``SandboxedEnv`` 的工作区文件写入、命令执行、评测与分叉。此本地快速验证使用 ``LocalSandbox`` 仅运行可信命令；不可信代码请改用 ``NonoSandbox``、``BwrapSandbox`` 或 ``ContainerSandbox``：
 
       .. code-block:: bash
 
          python3 -c '
          import asyncio
-         from rlinf.envs import Env, EnvServer, EvalResult, LocalSandbox, Sandbox
+         from rlinf.envs import EnvServer, EvalResult, LocalSandbox, SandboxedEnv
 
-         class CodeCheckEnv(Env):
-             def __init__(self, sandbox: Sandbox):
-                 self.sandbox = sandbox
+         class CodeCheckEnv(SandboxedEnv):
+             def __init__(self):
                  self.expected = "42"
              async def reset(self, *, seed=None, options=None):
                  await self.sandbox.reset()

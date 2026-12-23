@@ -23,6 +23,7 @@ import os
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from dataclasses import fields as dataclass_fields
 from enum import Enum
 from typing import Any, ClassVar
 
@@ -101,18 +102,6 @@ class ProcessConfig:
         "OPENBLAS_NUM_THREADS",
         "NUMEXPR_NUM_THREADS",
         "VECLIB_MAXIMUM_THREADS",
-    )
-    _ALLOWED_DICT_KEYS: ClassVar[frozenset[str]] = frozenset(
-        {
-            "start_method",
-            "offload",
-            "rpc_timeout_s",
-            "num_threads",
-            "cpu_affinity",
-            "env_vars",
-            "cwd",
-            "daemon",
-        }
     )
 
     start_method: StartMethod = StartMethod.SPAWN
@@ -237,11 +226,12 @@ class ProcessConfig:
         """Construct a :class:`ProcessConfig` from a dict or OmegaConf mapping."""
         if not isinstance(data, Mapping):
             raise TypeError(f"Expected mapping for {path}, got {type(data).__name__}.")
-        unknown = sorted(str(k) for k in data if str(k) not in cls._ALLOWED_DICT_KEYS)
+        allowed_keys = frozenset(f.name for f in dataclass_fields(cls))
+        unknown = sorted(str(k) for k in data if str(k) not in allowed_keys)
         if unknown:
             raise ValueError(
                 f"Unknown field(s) in {path}: {unknown}; allowed: "
-                f"{sorted(cls._ALLOWED_DICT_KEYS)}."
+                f"{sorted(allowed_keys)}."
             )
         raw_aff: Any = data.get("cpu_affinity")
         raw_env: Any = data.get("env_vars")

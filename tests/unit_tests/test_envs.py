@@ -182,7 +182,7 @@ def test_unified_env_registry_builtins_actions_and_hooks():
             "-c",
             (
                 "import json, sys, tempfile; from pathlib import Path; "
-                "import rlinf.envs.shell_env; "
+                "import rlinf.envs.shell; "
                 "import rlinf.envs.sim.libero; "
                 "from rlinf.envs import EnvRegistry; "
                 "names = EnvRegistry.list_envs(); "

@@ -27,75 +27,68 @@ import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any
 
 import yaml
 
-from ..env import Env
+from ..env import Env, SandboxMode
 from ..manifest import cfg_get as _spec_cfg_get
 from ..manifest import to_plain_data as _spec_to_plain_data
-from ..sandbox import Sandbox, SandboxCapabilities, SandboxMode
-from ..vector_env import BatchVectorEnv, VectorEnv
+from ..sandbox import Sandbox, SandboxCapabilities
+from ..vector_env import VectorEnv
 
 # HTTP status used when a cooperative-stop env raises KeyboardInterrupt so the
 # server event loop stays alive and EnvClient can re-raise KeyboardInterrupt.
 STOPPED_HTTP_STATUS: int = 499
 
-# Names belonging to EnvClient's own control/data contract; never forwarded via /rpc.
-RESERVED_CLIENT_NAMES: frozenset[str] = frozenset(
-    {
-        "async_client",
-        "cancel_group",
-        "chunk_step",
-        "close",
-        "close_env",
-        "connect",
-        "device",
-        "env_index",
-        "envs",
-        "evaluate",
-        "exec",
-        "fork",
-        "get_file",
-        "health",
-        "launch",
-        "lease_id",
-        "methods",
-        "num_envs",
-        "pause",
-        "prefetch",
-        "prepare_actions",
-        "put_file",
-        "release",
-        "reset",
-        "resume",
-        "spec",
-        "step",
-        "stop",
-        "supports_cooperative_stop",
-        "sync",
-        "url",
-        "wrappers",
-    }
-)
-
-# Gymnasium in-process wrapper introspection methods return or mutate live Python
-# objects and must never be exposed over the zero-pickle RPC boundary.
-_GYM_WRAPPER_INTROSPECTION_METHODS: frozenset[str] = frozenset(
-    {"get_wrapper_attr", "has_wrapper_attr", "set_wrapper_attr"}
-)
-
 
 class _EnvInspector:
     """Stateless helpers for env MRO inspection, wrapping, device normalization, and serialization."""
 
-    EXCLUDED_RPC_METHODS: ClassVar[frozenset[str]] = (
-        RESERVED_CLIENT_NAMES | _GYM_WRAPPER_INTROSPECTION_METHODS | {"static_spec"}
-    )
-    # Local Python scatter/gather helpers on BatchVectorEnv; never exposed over /rpc.
-    EXCLUDED_BATCH_METHODS: ClassVar[frozenset[str]] = frozenset(
-        {"call", "on", "normalize_indices"}
-    )
+    @staticmethod
+    @functools.lru_cache(maxsize=1)
+    def client_reserved_names() -> frozenset[str]:
+        """Derive names belonging to ``EnvClient`` / ``SyncEnvClient`` directly from their MROs."""
+        from .client import EnvClient, SyncEnvClient
+
+        return frozenset(
+            name
+            for client_cls in (EnvClient, SyncEnvClient)
+            for base in client_cls.__mro__
+            if base is not object
+            for name in vars(base)
+            if not name.startswith("_")
+        )
+
+    @staticmethod
+    def _loaded_gym_bases() -> tuple[type[Any], ...]:
+        """Return currently imported ``gymnasium``/``gym`` base ``Wrapper`` and ``Env`` classes."""
+        bases: list[type[Any]] = []
+        for mod_name in ("gymnasium", "gym"):
+            mod = sys.modules.get(mod_name)
+            if mod is None:
+                continue
+            for attr_name in ("Wrapper", "Env"):
+                base_cls = getattr(mod, attr_name, None)
+                if isinstance(base_cls, type):
+                    bases.append(base_cls)
+        return tuple(bases)
+
+    @staticmethod
+    def _loaded_gym_wrapper_bases() -> tuple[type[Any], ...]:
+        """Return currently imported ``gymnasium.Wrapper`` / ``gym.Wrapper`` base classes."""
+        bases: list[type[Any]] = []
+        for mod_name in ("gymnasium", "gym"):
+            mod = sys.modules.get(mod_name)
+            wrapper_cls = getattr(mod, "Wrapper", None) if mod is not None else None
+            if isinstance(wrapper_cls, type):
+                bases.append(wrapper_cls)
+        return tuple(bases)
+
+    @staticmethod
+    def _is_local_only(attr: Any) -> bool:
+        raw = attr.__func__ if isinstance(attr, (classmethod, staticmethod)) else attr
+        return bool(getattr(raw, "_rlinf_local_only", False))
 
     @staticmethod
     def sanitize_env_name(raw: str | None) -> str:
@@ -125,15 +118,11 @@ class _EnvInspector:
                 return True, attr
         return False, None
 
-    @staticmethod
-    def _is_wrapper(obj: Any) -> bool:
+    @classmethod
+    def _is_wrapper(cls, obj: Any) -> bool:
         """Return True iff ``obj`` is a gymnasium/gym Wrapper delegating to ``.env``."""
-        for mod_name in ("gymnasium", "gym"):
-            mod = sys.modules.get(mod_name)
-            wrapper_cls = getattr(mod, "Wrapper", None) if mod is not None else None
-            if isinstance(wrapper_cls, type) and isinstance(obj, wrapper_cls):
-                return True
-        return False
+        bases = cls._loaded_gym_wrapper_bases()
+        return bool(bases) and isinstance(obj, bases)
 
     @classmethod
     def walk_chain(cls, obj: Any, layers: Sequence[Any] | None = None):
@@ -214,20 +203,118 @@ class _EnvInspector:
                 set_dev(dev_index)
 
     @classmethod
-    def collect_class_methods(cls, cls_obj: type[Any]) -> set[str]:
-        """Collect public callable method names declared on ``cls_obj`` and its bases."""
+    def collect_public_methods(
+        cls,
+        obj_or_cls: Any,
+        *,
+        layers: Sequence[Any] | None = None,
+    ) -> set[str]:
+        """Collect public callable method names (excluding ``_`` private and ``@local_only``)."""
+        gym_bases = cls._loaded_gym_bases()
         methods: set[str] = set()
-        for base in cls_obj.__mro__:
-            if base is object:
-                continue
-            for name, attr in vars(base).items():
-                if name.startswith("_") or name in cls.EXCLUDED_RPC_METHODS:
+        targets = (
+            (obj_or_cls,)
+            if isinstance(obj_or_cls, type)
+            else cls.walk_chain(obj_or_cls, layers=layers)
+        )
+        for target in targets:
+            target_cls = target if isinstance(target, type) else type(target)
+            local_only_names = {
+                name
+                for base in target_cls.__mro__
+                if base is not object and base not in gym_bases
+                for name, attr in vars(base).items()
+                if cls._is_local_only(attr)
+            }
+            for base in target_cls.__mro__:
+                if base is object or base in gym_bases:
                     continue
-                if isinstance(attr, property):
-                    continue
-                if isinstance(attr, (classmethod, staticmethod)) or callable(attr):
-                    methods.add(name)
+                for name, attr in vars(base).items():
+                    if (
+                        name.startswith("_")
+                        or name in local_only_names
+                        or isinstance(attr, property)
+                    ):
+                        continue
+                    raw = (
+                        attr.__func__
+                        if isinstance(attr, (classmethod, staticmethod))
+                        else attr
+                    )
+                    if callable(raw):
+                        methods.add(name)
+            if not isinstance(target, type):
+                try:
+                    target_dict = object.__getattribute__(target, "__dict__")
+                except AttributeError:
+                    target_dict = {}
+                for name, val in target_dict.items():
+                    if (
+                        name.startswith("_")
+                        or name in local_only_names
+                        or cls._is_local_only(val)
+                    ):
+                        continue
+                    if callable(val):
+                        methods.add(name)
         return methods
+
+    @classmethod
+    def collect_class_methods(cls, cls_obj: type[Any]) -> set[str]:
+        """Collect public RPC-exportable method names declared on ``cls_obj`` and its bases."""
+        return cls.collect_public_methods(cls_obj) - cls.client_reserved_names()
+
+    @classmethod
+    def collect_public_attrs(cls, env_obj: Any) -> dict[str, Any]:
+        """Snapshot plain scalar and small JSON-like public attributes of ``env_obj``."""
+        gym_bases = cls._loaded_gym_bases()
+        attrs: dict[str, Any] = {}
+
+        def _is_plain_value(val: Any) -> bool:
+            if type(val) in (bool, int, float, str):
+                return True
+            if isinstance(val, dict) and len(val) <= 32:
+                return all(
+                    isinstance(k, str)
+                    and (
+                        v is None
+                        or type(v) in (bool, int, float, str)
+                        or (
+                            isinstance(v, (list, tuple))
+                            and len(v) <= 32
+                            and all(
+                                x is None or type(x) in (bool, int, float, str)
+                                for x in v
+                            )
+                        )
+                    )
+                    for k, v in val.items()
+                )
+            return False
+
+        try:
+            obj_dict = object.__getattribute__(env_obj, "__dict__")
+        except AttributeError:
+            obj_dict = {}
+        for name, val in obj_dict.items():
+            if name.startswith("_") or callable(val):
+                continue
+            if _is_plain_value(val):
+                attrs[name] = copy.deepcopy(val) if isinstance(val, dict) else val
+
+        for base in type(env_obj).__mro__:
+            if base is object or base in gym_bases:
+                continue
+            for name, val in vars(base).items():
+                if name in attrs or name.startswith("_"):
+                    continue
+                if isinstance(val, (property, classmethod, staticmethod)) or callable(
+                    val
+                ):
+                    continue
+                if _is_plain_value(val):
+                    attrs[name] = copy.deepcopy(val) if isinstance(val, dict) else val
+        return attrs
 
     @staticmethod
     def _is_process_env(obj: Any) -> bool:
@@ -245,25 +332,6 @@ class _EnvInspector:
                 return target
         return None
 
-    @staticmethod
-    def accepts_sandbox_arg(factory: Callable[..., Any]) -> bool:
-        """Return whether ``factory`` explicitly declares a ``sandbox`` parameter."""
-        try:
-            sig = inspect.signature(factory)
-        except (TypeError, ValueError):
-            return False
-        return "sandbox" in sig.parameters
-
-    @staticmethod
-    def requires_sandbox_arg(factory: Callable[..., Any]) -> bool:
-        """Return whether ``factory`` declares a required ``sandbox`` parameter."""
-        try:
-            sig = inspect.signature(factory)
-        except (TypeError, ValueError):
-            return False
-        param = sig.parameters.get("sandbox")
-        return param is not None and param.default is inspect.Parameter.empty
-
     @classmethod
     def resolve_sandbox_mode(
         cls,
@@ -273,33 +341,9 @@ class _EnvInspector:
         caps: SandboxCapabilities | None = None,
     ) -> SandboxMode:
         """Validate ``factory`` against ``sandbox`` and return its :class:`SandboxMode`."""
-        if sandbox is None:
-            if cls.requires_sandbox_arg(factory):
-                raise ValueError(
-                    f"Environment {env_name!r} requires an injected sandbox "
-                    "(declares a required 'sandbox' parameter); pass sandbox=... "
-                    "(e.g. LocalSandbox() or NonoSandbox())."
-                )
-            return SandboxMode.NONE
-
-        resolved_caps = caps or type(sandbox).probe()
-        if cls.accepts_sandbox_arg(factory):
-            if not resolved_caps.supports_exec:
-                raise ValueError(
-                    f"Environment {env_name!r} declares a 'sandbox' parameter "
-                    f"(injected mode), but sandbox {sandbox.sandbox_name!r} does not support "
-                    "command/file execution (supports_exec=False)."
-                )
-            return SandboxMode.INJECT
-
-        if not resolved_caps.supports_env_host:
-            raise ValueError(
-                f"Environment {env_name!r} does not declare a 'sandbox' "
-                f"parameter (hosted mode), and sandbox {sandbox.sandbox_name!r} does not "
-                "support host_env() (supports_env_host=False). Accept 'sandbox' in "
-                "__init__ for injected mode, or use ProcessSandbox (type: process)."
-            )
-        return SandboxMode.HOST
+        target = cls.unwrap_factory(factory)
+        owner = target if isinstance(target, type) and issubclass(target, Env) else Env
+        return owner.resolve_sandbox_mode(sandbox, caps, env_name=env_name)
 
     @staticmethod
     def unwrap_factory(factory: Any) -> Any:
@@ -327,28 +371,11 @@ class _EnvInspector:
     def collect_methods(
         cls, env_obj: Any, *, layers: Sequence[Any] | None = None
     ) -> set[str]:
-        """Collect public callable method names along ``env_obj`` and its wrapper chain."""
-        methods: set[str] = set()
-        for target in cls.walk_chain(env_obj, layers=layers):
-            if cls._is_process_env(target):
-                methods.update(target.remote_methods)
-                break
-            target_methods = cls.collect_class_methods(type(target))
-            if isinstance(target, BatchVectorEnv):
-                target_methods.difference_update(cls.EXCLUDED_BATCH_METHODS)
-                if not target.supports_offload:
-                    target_methods.difference_update({"offload", "onload"})
-            methods.update(target_methods)
-            try:
-                target_dict = object.__getattribute__(target, "__dict__")
-            except AttributeError:
-                target_dict = {}
-            for name, val in target_dict.items():
-                if name.startswith("_") or name in cls.EXCLUDED_RPC_METHODS:
-                    continue
-                if callable(val):
-                    methods.add(name)
-        return methods
+        """Collect public RPC-exportable method names along ``env_obj`` and its wrapper chain."""
+        return (
+            cls.collect_public_methods(env_obj, layers=layers)
+            - cls.client_reserved_names()
+        )
 
     @classmethod
     def resolve_method(
@@ -359,29 +386,22 @@ class _EnvInspector:
         layers: Sequence[Any] | None = None,
     ) -> Callable[..., Any] | None:
         """Resolve the outermost callable ``method_name`` along ``env_obj``'s chain."""
+        gym_bases = cls._loaded_gym_bases()
         for target in cls.walk_chain(env_obj, layers=layers):
-            if cls._is_process_env(target):
-                if method_name in ("reset", "step", "close"):
-                    return getattr(target, method_name)
-                if method_name in target._SERVER_HOOKS:
-                    return (
-                        getattr(target, method_name)
-                        if target.supports_hook(method_name)
-                        else None
-                    )
-                if method_name in target.remote_methods:
-                    return getattr(target, method_name)
-                return None
-            if isinstance(target, BatchVectorEnv):
-                if method_name in cls.EXCLUDED_BATCH_METHODS:
-                    return None
-                if method_name in ("offload", "onload") and not target.supports_offload:
-                    return None
-            for base in type(target).__mro__:
-                if base is object:
+            target_cls = type(target)
+            if any(
+                method_name in vars(base)
+                and cls._is_local_only(vars(base)[method_name])
+                for base in target_cls.__mro__
+                if base is not object and base not in gym_bases
+            ):
+                continue
+            for base in target_cls.__mro__:
+                if base is object or base in gym_bases:
                     continue
                 if method_name in vars(base):
-                    if isinstance(vars(base)[method_name], property):
+                    raw_attr = vars(base)[method_name]
+                    if isinstance(raw_attr, property):
                         break
                     attr = getattr(target, method_name, None)
                     if callable(attr):
@@ -393,7 +413,7 @@ class _EnvInspector:
                 target_dict = {}
             if method_name in target_dict:
                 val = target_dict[method_name]
-                if callable(val):
+                if callable(val) and not cls._is_local_only(val):
                     return val
         return None
 
@@ -466,7 +486,7 @@ class _EnvInspector:
         if proc_env is not None:
             meta = dict(proc_env.remote_meta)
             meta.setdefault("num_envs", default_num_envs)
-            if factory is not None and not proc_env.supports_hook("instance_spec"):
+            if factory is not None and cls.resolve_method(proc_env, "spec") is None:
                 factory_spec = cls.extract_factory_spec(factory, env_cfg)
                 if factory_spec:
                     meta["spec"] = factory_spec
@@ -565,7 +585,7 @@ class _EnvInspector:
         try:
             sig = inspect.signature(factory)
         except (TypeError, ValueError):
-            return factory()
+            return factory(sandbox=sandbox) if sandbox is not None else factory()
 
         params = sig.parameters
         has_var_kw = any(
@@ -577,12 +597,11 @@ class _EnvInspector:
             "seed_offset": seed_offset,
             "total_num_processes": total_num_processes,
             "worker_info": worker_info,
-            "sandbox": sandbox,
         }
         var_kw_keys = (
             ("cfg", "num_envs", "seed_offset", "total_num_processes", "worker_info")
             if batched
-            else ("sandbox",)
+            else ()
         )
         kwargs: dict[str, Any] = {}
         for key, val in all_args.items():
@@ -594,6 +613,8 @@ class _EnvInspector:
                     kwargs[key] = val
             elif has_var_kw and key in var_kw_keys and val is not None:
                 kwargs[key] = val
+        if sandbox is not None:
+            kwargs["sandbox"] = sandbox
         return factory(**kwargs)
 
     cfg_get = staticmethod(_spec_cfg_get)
@@ -677,13 +698,10 @@ class _YamlConfigLoader:
         from rlinf.cli.catalog import RecipeCatalog
 
         repo_root: Path | None = None
-        for parent in (yaml_path.parent, *yaml_path.parents):
-            if (parent / "rlinf").is_dir() and (parent / "examples").is_dir():
-                repo_root = parent
-                break
-        if repo_root is None:
+        for candidate in (yaml_path.parent, None):
             with contextlib.suppress(FileNotFoundError):
-                repo_root = RecipeCatalog.find_repo_root(None)
+                repo_root = RecipeCatalog.find_repo_root(candidate)
+                break
 
         defaults: dict[str, str] = {}
         if repo_root is not None:

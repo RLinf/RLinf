@@ -34,7 +34,7 @@ Install and Verify Environments
 Configure Venvs and Sandboxes in YAML
 -------------------------------------
 
-Under the train or eval environment block, set ``python`` or ``dir`` to run the server in another Python virtual environment.
+Under the train or eval environment block, set ``python`` or ``dir`` to run the server in another Python virtual environment. That environment must have ``rlinf`` installed (environments created by ``rlinf env install`` add it automatically without pulling duplicate dependencies).
 
 To attach a sandbox—either hosting an entire simulator in a child-process sandbox or injecting a workspace or container sandbox into an agent environment—define named sandboxes under top-level ``sandboxes`` and reference one with ``sandbox`` (for mixing multiple isolated environments in one run, see :doc:`hetero_envs`):
 

@@ -14,8 +14,13 @@
 
 """Simulated environments.
 
-One subpackage per simulator or benchmark. Nothing is imported here: a node
-needs only the simulator it actually runs, and several of these pull in heavy
-optional dependencies. ``rlinf.envs.EnvRegistry`` imports only the simulator
-named by the ``env_type`` a worker hosts, and nothing else.
+One subpackage per simulator or benchmark. Importing this package registers
+every simulator's lightweight lazy loader without importing optional simulator
+dependencies.
 """
+
+from __future__ import annotations
+
+from rlinf.envs.registry import EnvRegistry
+
+EnvRegistry.discover_subpackages(__path__, __name__)

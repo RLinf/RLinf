@@ -362,16 +362,10 @@ class _ProcessWorker:
                 )
                 reset_params = list(sig.parameters.keys())
 
-        attrs: dict[str, Any] = {}
-        found_seed, seed_val = _EnvInspector._own_attr(self._env, "seed")
-        if found_seed and isinstance(seed_val, int) and not isinstance(seed_val, bool):
-            attrs["seed"] = int(seed_val)
-        found_rce, rce_val = _EnvInspector._own_attr(self._env, "rewards_at_chunk_end")
-        if found_rce and isinstance(rce_val, bool):
-            attrs["rewards_at_chunk_end"] = rce_val
-        found_md, md_val = _EnvInspector._own_attr(self._env, "metadata")
+        attrs = _EnvInspector.collect_public_attrs(self._env)
+        raw_metadata = attrs.pop("metadata", None)
         metadata_attr: dict[str, Any] | None = (
-            dict(md_val) if found_md and isinstance(md_val, dict) else None
+            dict(raw_metadata) if isinstance(raw_metadata, dict) else None
         )
 
         _, cfg_val = _EnvInspector._own_attr(self._env, "cfg")
@@ -380,26 +374,10 @@ class _ProcessWorker:
             default_num_envs=self._default_num_envs,
             env_cfg=cfg_val,
         )
-        hook_names = (
-            "chunk_step",
-            "evaluate",
-            "prepare_actions",
-            "get_state",
-            "load_state",
-            "offload",
-            "onload",
-            "spec",
-        )
-        hooks = [
-            name
-            for name in hook_names
-            if callable(_EnvInspector.resolve_method(self._env, name))
-        ]
 
         return {
-            "methods": sorted(_EnvInspector.collect_methods(self._env)),
+            "methods": sorted(_EnvInspector.collect_public_methods(self._env)),
             "meta": meta,
-            "hooks": hooks,
             "reset_has_var_kw": reset_has_var_kw,
             "reset_params": reset_params,
             "attrs": attrs,

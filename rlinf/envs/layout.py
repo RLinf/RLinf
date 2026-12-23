@@ -183,7 +183,7 @@ class EnvLayout:
         self._world_size = world_size
         self._mode_fields: dict[str, Any] = {}
         if not self.is_heterogeneous(mode_cfg):
-            self._reject_removed_interpreter(mode_cfg, path)
+            self.reject_removed_interpreter(mode_cfg, path)
             self._specs = (EnvSpec(None, mode_cfg, range(world_size)),)
             return
 
@@ -364,7 +364,7 @@ class EnvLayout:
                 raise ValueError(
                     f"{path}.envs.{name} must be an env config with env_type."
                 )
-            self._reject_removed_interpreter(env_cfg, f"{path}.{self.ENVS_KEY}.{name}")
+            self.reject_removed_interpreter(env_cfg, f"{path}.{self.ENVS_KEY}.{name}")
             total_num_envs = env_cfg.get("total_num_envs")
             if not isinstance(total_num_envs, int) or total_num_envs <= 0:
                 raise ValueError(
@@ -374,7 +374,7 @@ class EnvLayout:
         return dict(envs.items())
 
     @staticmethod
-    def _reject_removed_interpreter(env_cfg: Any, path: str) -> None:
+    def reject_removed_interpreter(env_cfg: Any, path: str) -> None:
         if (
             isinstance(env_cfg, (dict, DictConfig))
             and env_cfg.get("python_interpreter_path") is not None

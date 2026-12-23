@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
 
 from rlinf.scheduler.connection import LocalConnection
 
+from ..env import local_only
 from ..sandbox.base import ProcessGroupMixin
 from .config import OffloadMode, ProcessConfig, StartMethod
 from .worker import _CloudpickleBox, _ProcessWorker
@@ -34,6 +35,18 @@ if TYPE_CHECKING:
     from multiprocessing.process import BaseProcess
 
 EnvT = TypeVar("EnvT")
+
+
+class _RemoteEnvMethod:
+    """Bound proxy forwarding one public child-env method over IPC."""
+
+    def __init__(self, host: ProcessEnv[Any], name: str) -> None:
+        self._host = host
+        self._name = name
+        self.__name__ = name
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._host.call(self._name, *args, **kwargs)
 
 
 class ProcessEnv(Generic[EnvT]):
@@ -46,12 +59,6 @@ class ProcessEnv(Generic[EnvT]):
     """
 
     physical: ClassVar[bool] = False
-    _CAPABILITY_HOOKS: ClassVar[frozenset[str]] = frozenset(
-        {"chunk_step", "evaluate", "prepare_actions", "get_state", "load_state"}
-    )
-    _SERVER_HOOKS: ClassVar[frozenset[str]] = _CAPABILITY_HOOKS | frozenset(
-        {"offload", "onload"}
-    )
 
     def __init__(
         self,
@@ -114,14 +121,14 @@ class ProcessEnv(Generic[EnvT]):
             exitpriority=0,
         )
 
-        self._remote_methods: frozenset[str] = frozenset()
+        self._child_methods: frozenset[str] = frozenset()
+        self._attached_methods: set[str] = set()
         self._remote_meta: dict[str, Any] = {
             "num_envs": self._default_num_envs,
             "device": None,
             "supports_cooperative_stop": False,
             "spec": {},
         }
-        self._remote_hooks: frozenset[str] = frozenset()
         self._reset_has_var_kw: bool = True
         self._reset_params: frozenset[str] = frozenset()
         self._remote_attrs: dict[str, Any] = {}
@@ -172,7 +179,7 @@ class ProcessEnv(Generic[EnvT]):
     @property
     def supports_offload(self) -> bool:
         """Whether this host supports ``offload()``."""
-        return self.supports_hook("offload")
+        return "offload" in self._attached_methods
 
     @property
     def is_offloaded(self) -> bool:
@@ -218,32 +225,33 @@ class ProcessEnv(Generic[EnvT]):
             )
 
     @property
-    def remote_methods(self) -> frozenset[str]:
-        """Public RPC method names exported by the child environment."""
-        methods = set(self._remote_methods)
-        if self._process_cfg.offload == OffloadMode.PROCESS_RESPAWN:
-            methods.update(("offload", "onload"))
-        return frozenset(methods)
-
-    @property
     def remote_meta(self) -> dict[str, Any]:
         """Static metadata captured from the child environment on startup."""
         return dict(self._remote_meta)
 
-    def supports_hook(self, name: str) -> bool:
-        """Return whether the child environment defines an optional server hook."""
-        if name in ("offload", "onload"):
-            return (
-                self._process_cfg.offload == OffloadMode.PROCESS_RESPAWN
-                or name in self._remote_hooks
-            )
-        if name == "state_api":
-            return (
-                "get_state" in self._remote_hooks and "load_state" in self._remote_hooks
-            )
-        if name == "instance_spec":
-            return "spec" in self._remote_hooks
-        return name in self._remote_hooks
+    def _attach_remote_methods(self) -> None:
+        """Bind supported remote/respawn methods onto this instance like ``WorkerGroup``."""
+        for old_name in self._attached_methods:
+            self.__dict__.pop(old_name, None)
+        self._attached_methods.clear()
+
+        own_public = {
+            name
+            for base in type(self).__mro__
+            if base is not object
+            for name in vars(base)
+            if not name.startswith("_")
+        }
+        if self._process_cfg.offload == OffloadMode.PROCESS_RESPAWN:
+            self.offload = self._respawn_offload
+            self.onload = self._respawn_onload
+            self._attached_methods.update(("offload", "onload"))
+
+        for name in self._child_methods:
+            if name in own_public or name in self._attached_methods:
+                continue
+            setattr(self, name, _RemoteEnvMethod(self, name))
+            self._attached_methods.add(name)
 
     @property
     def reset_signature_info(self) -> tuple[bool, frozenset[str]]:
@@ -347,13 +355,13 @@ class ProcessEnv(Generic[EnvT]):
             if isinstance(payload, dict):
                 if isinstance(payload.get("meta"), dict):
                     self._remote_meta = dict(payload["meta"])
-                self._remote_methods = frozenset(payload.get("methods") or ())
-                self._remote_hooks = frozenset(payload.get("hooks") or ())
+                self._child_methods = frozenset(payload.get("methods") or ())
                 self._reset_has_var_kw = bool(payload.get("reset_has_var_kw", True))
                 self._reset_params = frozenset(payload.get("reset_params") or ())
                 self._remote_attrs = dict(payload.get("attrs") or {})
                 if isinstance(payload.get("metadata"), dict):
                     self._metadata = dict(payload["metadata"])
+                self._attach_remote_methods()
         except BaseException:
             self._terminate(graceful=False, from_rpc_thread=True)
             raise
@@ -531,6 +539,7 @@ class ProcessEnv(Generic[EnvT]):
                 self._onload_locked()
             return self._send_op_locked(op, payload, method_name=method_name)
 
+    @local_only
     def call(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
         """Invoke ``method_name(*args, **kwargs)`` on the child environment."""
         return self._send_op(
@@ -554,20 +563,10 @@ class ProcessEnv(Generic[EnvT]):
         """Forward ``step()`` to the child environment."""
         return self.call("step", *args, **kwargs)
 
-    def offload(self, *args: Any, keep_state: bool | None = None, **kwargs: Any) -> Any:
-        """Snapshot state (optional) and terminate the child process to release memory.
-
-        When ``offload='none'`` and the child environment implements its own
-        ``offload()`` method, forwards all arguments to the child instead.
-        """
-        if self._process_cfg.offload != OffloadMode.PROCESS_RESPAWN:
-            if "offload" in self._remote_hooks:
-                if keep_state is not None:
-                    kwargs["keep_state"] = keep_state
-                return self.call("offload", *args, **kwargs)
-            raise ValueError(
-                f"offload() requires offload='process_respawn', got {self._process_cfg.offload!r}."
-            )
+    def _respawn_offload(
+        self, *args: Any, keep_state: bool | None = None, **kwargs: Any
+    ) -> None:
+        """Snapshot state (optional) and terminate the child process to release memory."""
         if args or kwargs:
             raise TypeError(
                 "ProcessEnv.offload() under offload='process_respawn' only accepts "
@@ -617,20 +616,10 @@ class ProcessEnv(Generic[EnvT]):
             self._terminate(graceful=True, from_rpc_thread=True)
             return None
 
-    def onload(self, *args: Any, force: bool | None = None, **kwargs: Any) -> Any:
-        """Respawn an offloaded child process and restore buffered state if present.
-
-        Returns ``True`` if state was restored via ``load_state(bytes)``, ``False``
-        if the child started fresh or was already running. When offloaded without
-        saved state (``keep_state=False`` or before the first ``reset()``), call
-        ``reset()`` explicitly before stepping.
-        """
-        if self._process_cfg.offload != OffloadMode.PROCESS_RESPAWN:
-            if "onload" in self._remote_hooks:
-                if force is not None:
-                    kwargs["force"] = force
-                return self.call("onload", *args, **kwargs)
-            return False
+    def _respawn_onload(
+        self, *args: Any, force: bool | None = None, **kwargs: Any
+    ) -> bool:
+        """Respawn an offloaded child process and restore buffered state if present."""
         if args or kwargs or force is not None:
             raise TypeError(
                 "ProcessEnv.onload() under offload='process_respawn' does not accept arguments."
@@ -645,17 +634,6 @@ class ProcessEnv(Generic[EnvT]):
             )
         if name in self._remote_attrs:
             return self._remote_attrs[name]
-        if name in self._remote_methods or name in self._CAPABILITY_HOOKS:
-            if name in self._CAPABILITY_HOOKS and name not in self._remote_hooks:
-                raise AttributeError(
-                    f"'{type(self).__name__}' object has no attribute '{name}'"
-                )
-
-            def _forward(*args: Any, **kwargs: Any) -> Any:
-                return self.call(name, *args, **kwargs)
-
-            _forward.__name__ = name
-            return _forward
         raise AttributeError(
             f"'{type(self).__name__}' object has no attribute '{name}'"
         )

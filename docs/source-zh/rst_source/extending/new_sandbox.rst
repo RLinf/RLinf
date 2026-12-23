@@ -85,7 +85,7 @@
 --------
 
 1. 启动任何环境实例前，RLinf 先调用 ``probe()`` 确认宿主机支持情况并校验运行模式是否匹配。
-2. 对于注入式环境（如 ``ShellEnv`` 或自定义 ``Env(sandbox=...)``），``EnvServer`` 通过 ``start(manifest, lease)`` 启动预热或独占沙箱，并将其传入 ``__init__(sandbox=...)``。
+2. 对于注入式环境（如 ``ShellEnv`` 或自定义 ``SandboxedEnv`` 子类），``EnvServer`` 通过 ``start(manifest, lease)`` 启动预热或独占沙箱，并在实例化环境时自动绑定 ``self.sandbox``。
 3. 对于整环境托管型沙箱（如 ``ProcessSandbox``），``EnvServer`` 调用 ``host_env(env_fn, ...)`` 在沙箱内运行整个 ``Env`` 或 ``VectorEnv``。
 4. 会话结束或服务关闭时，``EnvServer`` 会将健康且可复用的沙箱重置后放回预热池，否则直接关闭释放。
 

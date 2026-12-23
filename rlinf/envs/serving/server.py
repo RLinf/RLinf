@@ -1115,7 +1115,8 @@ class EnvServer(Generic[EnvT]):
             or self._sandbox_requires_task_start
         ):
             return False
-        return _EnvInspector.accepts_sandbox_arg(self._resolve_factory())
+        _, mode, _ = self._resolve_sandbox_mode(self._resolve_factory())
+        return mode is SandboxMode.INJECT
 
     async def _create_sandbox_instance(
         self,
@@ -1568,7 +1569,7 @@ class EnvServer(Generic[EnvT]):
                     self._num_envs = sum(self._env_sizes)
                     fallback_device = (
                         str(self._device)
-                        if self._device is not None and HTTPServer._has_torch()
+                        if self._device is not None and HTTPServer.has_torch()
                         else None
                     )
                     self._meta = {
@@ -3100,7 +3101,7 @@ class EnvServer(Generic[EnvT]):
                 f"Private method {method_name!r} cannot be invoked over EnvServer /rpc.",
             )
         if (
-            method_name in _EnvInspector.EXCLUDED_RPC_METHODS
+            method_name in _EnvInspector.client_reserved_names()
             or method_name not in self._allowed_methods
         ):
             raise RPCError(
@@ -3575,7 +3576,7 @@ class EnvServer(Generic[EnvT]):
         if self._closed:
             raise asyncio.CancelledError
 
-        http_device = self._device if HTTPServer._has_torch() else None
+        http_device = self._device if HTTPServer.has_torch() else None
         if http_device is None and self._device is not None:
             if self._meta.get("device") == str(self._device):
                 self._meta["device"] = None

@@ -2857,7 +2857,7 @@ def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
         else:
             blocks.append((f"env.{mode}", sub))
     for path, block in blocks:
-        EnvLayout._reject_removed_interpreter(block, path)
+        EnvLayout.reject_removed_interpreter(block, path)
         python_exec = block.get("python", None)
         if python_exec is not None and (
             not isinstance(python_exec, str) or not python_exec.strip()

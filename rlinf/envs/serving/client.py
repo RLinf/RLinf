@@ -53,7 +53,7 @@ from rlinf.scheduler.transport.codec import CompressionCodec
 from ..env import ActionContext, EvalResult, ShardConfig
 from ..sandbox import ExecResult, Sandbox
 from ..wrappers.spec import WrapperLike
-from .inspector import RESERVED_CLIENT_NAMES, STOPPED_HTTP_STATUS, _EnvInspector
+from .inspector import STOPPED_HTTP_STATUS, _EnvInspector
 from .server import EnvServer
 
 if TYPE_CHECKING:
@@ -601,7 +601,7 @@ class EnvClient(Generic[EnvT]):
                     normalized,
                     transport=self._transport,
                     compression=self._compression,
-                    device=self._device if HTTPServer._has_torch() else None,
+                    device=self._device if HTTPServer.has_torch() else None,
                     timeout_s=self._timeout_s,
                 )
             self._shared_clients[normalized] = client
@@ -1328,7 +1328,7 @@ class EnvClient(Generic[EnvT]):
                 self._detach_from_parent()
 
     def __getattr__(self, name: str) -> Any:
-        if name.startswith("_") or name in RESERVED_CLIENT_NAMES:
+        if name.startswith("_") or name in _EnvInspector.client_reserved_names():
             raise AttributeError(
                 f"{type(self).__name__!r} object has no attribute {name!r}"
             )
@@ -1749,7 +1749,7 @@ class SyncEnvClient(Generic[EnvT]):
                 self._runner.close()
 
     def __getattr__(self, name: str) -> Any:
-        if name.startswith("_") or name in RESERVED_CLIENT_NAMES:
+        if name.startswith("_") or name in _EnvInspector.client_reserved_names():
             raise AttributeError(
                 f"{type(self).__name__!r} object has no attribute {name!r}"
             )

@@ -253,7 +253,10 @@ class EnvCLI:
             except ImportError:
                 pass
 
-        resolved_root = RecipeCatalog.find_repo_root(repo_root)
+        try:
+            resolved_root: Path | None = RecipeCatalog.find_repo_root(repo_root)
+        except FileNotFoundError:
+            resolved_root = None
 
         def _resolve_default_venv() -> tuple[Path, Path | None]:
             candidate_venv: Path | None = None
@@ -262,19 +265,27 @@ class EnvCLI:
                 dir_venv = Path(raw_dir).expanduser() / "venv"
                 if VenvResolver.venv_python_path(dir_venv).is_file():
                     candidate_venv = dir_venv
+            if resolved_root is None:
+                if candidate_venv is None:
+                    return Path(sys.executable), None
+                target_py_str, res_venv = VenvResolver.resolve_python(
+                    Path.cwd(), venv=candidate_venv
+                )
+                return Path(target_py_str), res_venv
             target_py_str, res_venv = VenvResolver.resolve_python(
                 resolved_root, venv=candidate_venv
             )
             return Path(target_py_str), res_venv
 
         if explicit_venv is not None:
+            base_dir = resolved_root if resolved_root is not None else Path.cwd()
             target_python_str, resolved_venv = VenvResolver.resolve_python(
-                resolved_root, venv=explicit_venv
+                base_dir, venv=explicit_venv
             )
             target_python = Path(target_python_str)
         elif args.env_command == "serve":
             target_python, resolved_venv = _resolve_default_venv()
-            if cls._current_python_is(target_python):
+            if cls._current_python_is(target_python) and resolved_root is not None:
                 try:
                     import aiohttp  # noqa: F401
                     import hydra  # noqa: F401
@@ -305,13 +316,9 @@ class EnvCLI:
             else dict(os.environ)
         )
         env["_RLINF_ENV_CLI_DELEGATED"] = "1"
-        env["REPO_PATH"] = str(resolved_root)
-        env["RLINF_REPO_PATH"] = str(resolved_root)
-        existing_pp = env.get("PYTHONPATH", "")
-        root_str = str(resolved_root)
-        env["PYTHONPATH"] = (
-            f"{root_str}{os.pathsep}{existing_pp}" if existing_pp else root_str
-        )
+        if resolved_root is not None:
+            env["REPO_PATH"] = str(resolved_root)
+            env["RLINF_REPO_PATH"] = str(resolved_root)
         cmd = [str(target_python), "-m", "rlinf.cli", "env", *raw_env_args]
         custom_streams = stream is not sys.stdout or err_stream is not sys.stderr
         if custom_streams:

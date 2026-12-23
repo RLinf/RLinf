@@ -234,13 +234,21 @@ class ProcessSandbox(Sandbox):
 
     async def pause(self) -> None:
         self._require_alive()
-        if self._hosted_env is not None and self._hosted_env.supports_hook("offload"):
-            await asyncio.to_thread(self._hosted_env.offload)
+        if self._hosted_env is not None:
+            from ..serving.inspector import _EnvInspector
+
+            offload_fn = _EnvInspector.resolve_method(self._hosted_env, "offload")
+            if offload_fn is not None:
+                await asyncio.to_thread(offload_fn)
 
     async def resume(self) -> None:
         self._require_alive()
-        if self._hosted_env is not None and self._hosted_env.supports_hook("onload"):
-            await asyncio.to_thread(self._hosted_env.onload)
+        if self._hosted_env is not None:
+            from ..serving.inspector import _EnvInspector
+
+            onload_fn = _EnvInspector.resolve_method(self._hosted_env, "onload")
+            if onload_fn is not None:
+                await asyncio.to_thread(onload_fn)
 
     async def close(self) -> None:
         self._alive = False

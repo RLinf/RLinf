@@ -471,6 +471,50 @@ def _scan_added_attr_probes(
     return probes
 
 
+def _scan_brittle_hacks(
+    repo_root: Path, diff_start: str, head: str, py_files: list[str]
+) -> list[dict[str, object]]:
+    """Run shared encapsulation and brittle-hack AST checks on added rlinf/ lines."""
+    skills_code_dir = str(Path(__file__).resolve().parents[1] / "code")
+    if skills_code_dir not in sys.path:
+        sys.path.insert(0, skills_code_dir)
+    import check as code_check  # type: ignore[import-not-found]
+
+    findings: list[dict[str, object]] = []
+    for path in sorted(py_files):
+        if not path.startswith("rlinf/") or not path.endswith(".py"):
+            continue
+        source = _git(repo_root, "show", f"{head}:{path}", check=False)
+        if not source.strip():
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+        diff = _git(
+            repo_root, "diff", "-U0", f"{diff_start}..{head}", "--", path, check=False
+        )
+        added_lines: set[int] = set()
+        for hunk in HUNK_HEADER_RE.finditer(diff):
+            start, count = int(hunk[1]), int(hunk[2] or 1)
+            added_lines.update(range(start, start + count))
+        if not added_lines:
+            continue
+        for sev, rule, lineno, msg in code_check.scan_brittle_hacks(
+            source, tree, added_lines
+        ):
+            findings.append(
+                {
+                    "path": path,
+                    "line": lineno,
+                    "severity": sev,
+                    "rule": rule,
+                    "message": msg,
+                }
+            )
+    return findings
+
+
 def _scan_tooling_signals(
     repo_root: Path, merge_base: str, head: str, changed_files: set[str]
 ) -> dict[str, object]:
@@ -859,6 +903,7 @@ def build_brief(
     design_signals = _scan_design_structure(repo_root, head, changed_py)
     churn_hotspots = _scan_churn_hotspots(repo_root, merge_base, head, pr_files)
     added_attr_probes = _scan_added_attr_probes(repo_root, diff_start, head, changed_py)
+    brittle_hacks = _scan_brittle_hacks(repo_root, diff_start, head, changed_py)
     tooling_signals = _scan_tooling_signals(repo_root, diff_start, head, changed_files)
     docs_signals = _scan_docs_signals(repo_root, head, changed_files)
     cli_bypass_signals = _scan_cli_bypass_signals(
@@ -885,6 +930,7 @@ def build_brief(
         "design_signals": design_signals,
         "churn_hotspots": churn_hotspots,
         "added_attr_probes": added_attr_probes,
+        "brittle_hacks": brittle_hacks,
         "tooling_signals": tooling_signals,
         "docs_signals": docs_signals,
         "cli_bypass_signals": cli_bypass_signals,
@@ -953,6 +999,19 @@ def _render_text(brief: dict[str, object]) -> str:
             lines.append(f"  - {item['path']}:{item['line']}{tag}: `{item['snippet']}`")
         if len(added_attr_probes) > 20:
             lines.append(f"  - ... (+{len(added_attr_probes) - 20} more)")
+
+    brittle_hacks: list[dict[str, object]] = brief.get("brittle_hacks", [])  # type: ignore[assignment]
+    if brittle_hacks:
+        lines.append("")
+        lines.append(
+            f"Encapsulation & brittle-hack signals in rlinf/ ({len(brittle_hacks)} — prefer OOP/dynamic derivation over heuristics):"
+        )
+        for item in brittle_hacks[:25]:
+            lines.append(
+                f"  - {item['path']}:{item['line']} [{item['rule']}] {item['message']}"
+            )
+        if len(brittle_hacks) > 25:
+            lines.append(f"  - ... (+{len(brittle_hacks) - 25} more)")
 
     tooling_signals: dict[str, object] = brief["tooling_signals"]  # type: ignore[assignment]
     if tooling_signals:

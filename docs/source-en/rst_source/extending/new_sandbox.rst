@@ -85,7 +85,7 @@ Call Flow
 ---------
 
 1. Before starting any environment instance, RLinf calls ``probe()`` to confirm host support and check mode compatibility.
-2. For injected-sandbox environments (such as ``ShellEnv`` or custom ``Env(sandbox=...)`` tasks), ``EnvServer`` starts standby or per-session sandboxes via ``start(manifest, lease)`` and passes the instance to ``__init__(sandbox=...)``.
+2. For injected-sandbox environments (such as ``ShellEnv`` or custom ``SandboxedEnv`` subclasses), ``EnvServer`` starts standby or per-session sandboxes via ``start(manifest, lease)`` and binds ``self.sandbox`` automatically when instantiating the environment.
 3. For environment-hosting sandboxes (such as ``ProcessSandbox``), ``EnvServer`` calls ``host_env(env_fn, ...)`` to run the whole ``Env`` or ``VectorEnv`` inside the sandbox.
 4. When a session ends or the server exits, ``EnvServer`` resets healthy recyclable sandboxes back to the warm pool or closes them.
 
