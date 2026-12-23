@@ -512,10 +512,7 @@ class RobocasaEnv(gym.Env):
 
     @staticmethod
     def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> np.ndarray:
-        """Prepare actions for RoboCasa and RoboCasa365 mobile-manipulation envs."""
-        from collections.abc import Mapping
-
-        from rlinf.envs.serving.inspector import _EnvInspector
+        """Prepare actions for legacy RoboCasa mobile-manipulation envs."""
         from rlinf.envs.sim.robocasa.utils import (
             ROBOCASA_ALL_ACTION_DIM,
             ROBOCASA_DEFAULT_ACTION,
@@ -524,55 +521,6 @@ class RobocasaEnv(gym.Env):
         )
 
         raw = context.to_numpy(raw_chunk_actions)
-        action_space_cfg = _EnvInspector.cfg_get(context.env_cfg, "action_space")
-        if action_space_cfg is not None and (
-            not isinstance(action_space_cfg, Mapping) or bool(action_space_cfg)
-        ):
-            env_action_dim = _EnvInspector.cfg_get(
-                action_space_cfg, "env_action_dim", context.action_dim
-            )
-            openpi_valid_action_slice = _EnvInspector.cfg_get(
-                action_space_cfg, "openpi_valid_action_slice", [0, env_action_dim]
-            )
-            disable_base_control = _EnvInspector.cfg_get(
-                action_space_cfg, "disable_base_control", False
-            )
-            base_mode_index = _EnvInspector.cfg_get(
-                action_space_cfg, "base_mode_index", env_action_dim - 1
-            )
-            binarize_gripper_control = _EnvInspector.cfg_get(
-                action_space_cfg, "binarize_gripper_control", True
-            )
-
-            if context.is_openpi:
-                start_idx, end_idx = openpi_valid_action_slice
-                actions_env = raw[..., start_idx:end_idx].copy().astype(np.float32)
-                if actions_env.shape[-1] != env_action_dim:
-                    raise ValueError(
-                        f"RoboCasa365 OpenPI expects {env_action_dim}D action, "
-                        f"but got {actions_env.shape[-1]}D from slice "
-                        f"{openpi_valid_action_slice}. raw shape={raw.shape}"
-                    )
-                if binarize_gripper_control and env_action_dim >= 12:
-                    actions_env[..., 6] = np.where(actions_env[..., 6] < 0.5, -1.0, 1.0)
-                    actions_env[..., 11] = np.where(
-                        actions_env[..., 11] < 0.5, -1.0, 1.0
-                    )
-                if disable_base_control and env_action_dim >= 12:
-                    actions_env[..., 7:10] = 0.0
-                    actions_env[..., 10] = 0.0
-                    if 0 <= base_mode_index < env_action_dim:
-                        actions_env[..., base_mode_index] = -1.0
-                return actions_env
-
-            chunk_actions = raw[..., :env_action_dim].copy()
-            if disable_base_control and env_action_dim >= 12:
-                chunk_actions[..., 7:10] = 0.0
-                chunk_actions[..., 10] = 0.0
-                if 0 <= base_mode_index < env_action_dim:
-                    chunk_actions[..., base_mode_index] = -1.0
-            return chunk_actions
-
         assert context.action_dim <= ROBOCASA_ALL_ACTION_DIM, (
             f"Requested action_dim ({context.action_dim}) exceeds max dimension "
             f"({ROBOCASA_ALL_ACTION_DIM})."

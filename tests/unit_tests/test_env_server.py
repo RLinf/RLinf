@@ -11467,7 +11467,11 @@ def test_physical_attr_setsid_timeout_workdir_local_close_container_worker_and_c
         assert penv.is_healthy is True
         assert penv.step(7)[0] == {"action": 7}
 
-    # F9: prepare_actions / load_isaaclab accept both Mapping and attribute-based cfg objects.
+    # F9: prepare_actions / load_isaaclab accept both Mapping and attribute-based cfg objects,
+    # while legacy RoboCasa string action_space ("12d"/"7d") stays on the legacy mapping path.
+    from rlinf.envs.sim.robocasa.robocasa_env import RobocasaEnv
+    from rlinf.envs.sim.robocasa365.robocasa365_env import Robocasa365Env
+
     ns_cfg = SimpleNamespace(wm_env_type="robotwin")
     wm_actions = WorldModelEnv.prepare_actions(
         np.ones((1, 2, 7), dtype=np.float32),
@@ -11476,6 +11480,49 @@ def test_physical_attr_setsid_timeout_workdir_local_close_container_worker_and_c
         ),
     )
     assert wm_actions.shape == (1, 2, 7)
+
+    raw_12d = np.full((2, 4, 12), 0.25, dtype=np.float32)
+    rc_12d = RobocasaEnv.prepare_actions(
+        raw_12d,
+        ActionContext(
+            model_type="openpi",
+            num_action_chunks=4,
+            action_dim=12,
+            policy="12d",
+            env_cfg={"action_space": "12d"},
+        ),
+    )
+    assert rc_12d.shape == (2, 4, 12)
+    assert np.allclose(rc_12d, raw_12d)
+
+    raw_7d = np.full((2, 4, 7), 0.3, dtype=np.float32)
+    rc_7d = RobocasaEnv.prepare_actions(
+        raw_7d,
+        ActionContext(
+            model_type="openpi",
+            num_action_chunks=4,
+            action_dim=7,
+            policy="7d",
+            env_cfg={"action_space": "7d"},
+        ),
+    )
+    assert rc_7d.shape == (2, 4, 12)
+
+    rc365_ns = Robocasa365Env.prepare_actions(
+        raw_12d,
+        ActionContext(
+            model_type="openpi",
+            num_action_chunks=4,
+            action_dim=12,
+            env_cfg=SimpleNamespace(
+                action_space=SimpleNamespace(
+                    env_action_dim=12, binarize_gripper_control=True
+                )
+            ),
+        ),
+    )
+    assert rc365_ns.shape == (2, 4, 12)
+    assert np.all(rc365_ns[..., 6] == -1.0) and np.all(rc365_ns[..., 11] == -1.0)
 
     # F2 & F5: setsid grandchild timeout drain + ContainerSandbox empty stdout / non-zero cleanup.
     async def _run_async() -> None:
