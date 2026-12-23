@@ -107,10 +107,11 @@ class RMBenchEnv:
         else:
             env.pop("VIRTUAL_ENV", None)
         env["PYTHONUTF8"] = "1"
-        repo_path = str(Path(__file__).resolve().parents[4])
-        env["PYTHONPATH"] = os.pathsep.join(
-            filter(None, (repo_path, env.get("PYTHONPATH")))
-        )
+        repo_path = Path(__file__).resolve().parents[4]
+        if repo_path.name not in ("site-packages", "dist-packages"):
+            env["PYTHONPATH"] = os.pathsep.join(
+                filter(None, (str(repo_path), env.get("PYTHONPATH")))
+            )
         try:
             self._process = subprocess.Popen(
                 [
@@ -167,10 +168,15 @@ class RMBenchEnv:
         """Reset to the next scene accepted by the RMBench expert."""
         return tree_map_only(np.ndarray, torch.from_numpy, self._request("reset")), {}
 
-    def chunk_step(self, chunk_actions: np.ndarray) -> tuple:
+    def chunk_step(self, chunk_actions: np.ndarray | torch.Tensor) -> tuple:
         """Execute a chunk of Aloha joint and gripper targets."""
+        actions = chunk_actions[0]
+        if isinstance(actions, torch.Tensor):
+            actions = actions.detach().cpu().numpy()
+        else:
+            actions = np.asarray(actions)
         observations, reward, terminated, truncated, info = self._request(
-            "chunk_step", chunk_actions[0]
+            "chunk_step", actions
         )
         return (
             tree_map_only(np.ndarray, torch.from_numpy, observations),
@@ -181,7 +187,7 @@ class RMBenchEnv:
             + [tree_map_only(np.ndarray, torch.from_numpy, info)],
         )
 
-    def step(self, actions: np.ndarray) -> tuple:
+    def step(self, actions: np.ndarray | torch.Tensor) -> tuple:
         """Execute one joint target per environment."""
         observations, rewards, terminations, truncations, infos = self.chunk_step(
             actions[:, None, :]

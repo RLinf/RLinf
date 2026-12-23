@@ -118,7 +118,7 @@ class RMBenchSimulator:
         descriptions = self._generate_descriptions(
             self.task_name, [expert_info["info"]], self.episodes
         )
-        self.instruction = str(np.random.choice(descriptions[0][self.instruction_type]))
+        self.instruction = str(random.choice(descriptions[0][self.instruction_type]))
         self.task.set_instruction(instruction=self.instruction)
         self.episode += 1
         get_logger().info("RMBench episode %d, seed %d", self.episode, seed)

@@ -60,6 +60,108 @@ def _hetero_mode(**envs: dict):
     return OmegaConf.create({"envs": envs})
 
 
+class _FakeRMBenchTask:
+    step_lim = 5
+    max_reward = 0.0
+
+    def __init__(
+        self,
+        *,
+        success: bool = False,
+        unstable_seeds: set[int] = frozenset(),
+        fail_plan_seeds: set[int] = frozenset(),
+        unstable_replay_seeds: set[int] = frozenset(),
+        always_fail: bool = False,
+    ):
+        self._success = success
+        self._unstable_seeds = unstable_seeds
+        self._fail_plan_seeds = fail_plan_seeds
+        self._unstable_replay_seeds = set(unstable_replay_seeds)
+        self._always_fail = always_fail
+        self.eval_success = False
+        self.plan_success = True
+        self.take_action_cnt = 0
+        self.observation_calls = 0
+        self.setup_seeds: list[int] = []
+        self.close_clear_cache: list[bool] = []
+
+    def setup_demo(self, *, seed, **kwargs):
+        del kwargs
+        is_replay = seed in self.setup_seeds
+        self.setup_seeds.append(seed)
+        self.take_action_cnt = 0
+        self.eval_success = False
+        self.plan_success = not self._always_fail and seed not in self._fail_plan_seeds
+        if is_replay and seed in self._unstable_replay_seeds:
+            self._unstable_replay_seeds.remove(seed)
+            raise RuntimeError("unstable replay")
+
+    def play_once(self):
+        if self.setup_seeds[-1] in self._unstable_seeds:
+            raise RuntimeError("unstable scene")
+        return {"info": {"seed": self.setup_seeds[-1]}}
+
+    def check_success(self):
+        return self.plan_success
+
+    def close_env(self, clear_cache=False):
+        self.close_clear_cache.append(clear_cache)
+
+    def set_instruction(self, instruction):
+        self.instruction = instruction
+
+    def get_obs(self):
+        self.observation_calls += 1
+        tick = self.take_action_cnt
+        return {
+            "observation": {
+                name: {"rgb": np.full((2, 2, 3), tick + offset, dtype=np.uint8)}
+                for name, offset in (
+                    ("head_camera", 1),
+                    ("left_camera", 21),
+                    ("right_camera", 41),
+                )
+            },
+            "joint_action": {"vector": np.full(14, tick)},
+        }
+
+    def take_action(self, action, action_type):
+        del action
+        assert action_type == "qpos"
+        self.take_action_cnt += 1
+        self.eval_success = self._success and self.take_action_cnt == self.step_lim
+
+
+def _make_rmbench_simulator(
+    monkeypatch, task: _FakeRMBenchTask, *, descriptions_fn=None, **cfg_overrides
+):
+    monkeypatch.setitem(
+        sys.modules,
+        "scripts.eval_policy_xpolicylab",
+        SimpleNamespace(
+            UnStableError=RuntimeError,
+            class_decorator=lambda _name: task,
+            load_task_args=lambda _args: (
+                {"data_type": {}, "clear_cache_freq": 2},
+                None,
+            ),
+            generate_episode_descriptions=descriptions_fn
+            or (lambda _name, info, _episodes: [{"seen": [f"seed {info[0]['seed']}"]}]),
+        ),
+    )
+    cfg = {
+        "task_name": "observe_and_pickup",
+        "instruction_type": "seen",
+        "seed": 0,
+        "episodes": 1,
+        "max_episode_steps": 5,
+        "record_video": False,
+        "short_memory": None,
+        **cfg_overrides,
+    }
+    return rmbench.RMBenchSimulator(cfg)
+
+
 @pytest.mark.parametrize(
     "use_history, record_video, success",
     [(False, False, False), (True, False, False), (False, True, True)],
@@ -67,87 +169,16 @@ def _hetero_mode(**envs: dict):
 def test_rmbench_screens_seeds_and_steps_episode(
     monkeypatch, use_history, record_video, success
 ):
-    class Task:
-        step_lim = 5
-        eval_success = False
-        max_reward = 0.0
-        observation_calls = 0
-
-        def __init__(self):
-            self.setup_seeds = []
-            self.close_clear_cache = []
-
-        def setup_demo(self, *, seed, **kwargs):
-            self.setup_seeds.append(seed)
-            self.take_action_cnt = 0
-            self.eval_success = False
-            self.plan_success = seed != 100001
-
-        def play_once(self):
-            if self.setup_seeds[-1] == 100000:
-                raise RuntimeError("unstable scene")
-            return {"info": {"seed": self.setup_seeds[-1]}}
-
-        def check_success(self):
-            return self.plan_success
-
-        def close_env(self, clear_cache=False):
-            self.close_clear_cache.append(clear_cache)
-
-        def set_instruction(self, instruction):
-            self.instruction = instruction
-
-        def get_obs(self):
-            self.observation_calls += 1
-            tick = self.take_action_cnt
-            return {
-                "observation": {
-                    name: {"rgb": np.full((2, 2, 3), tick + offset, dtype=np.uint8)}
-                    for name, offset in (
-                        ("head_camera", 1),
-                        ("left_camera", 21),
-                        ("right_camera", 41),
-                    )
-                },
-                "joint_action": {"vector": np.full(14, tick)},
-            }
-
-        def take_action(self, action, action_type):
-            assert action_type == "qpos"
-            self.take_action_cnt += 1
-            self.eval_success = success and self.take_action_cnt == 5
-
-    task = Task()
-    monkeypatch.setitem(
-        sys.modules,
-        "scripts.eval_policy_xpolicylab",
-        SimpleNamespace(
-            UnStableError=RuntimeError,
-            class_decorator=lambda name: task,
-            load_task_args=lambda args: (
-                {"data_type": {}, "clear_cache_freq": 2},
-                None,
-            ),
-            generate_episode_descriptions=lambda name, info, episodes: [
-                {"seen": [f"seed {info[0]['seed']}"]}
-            ],
-        ),
+    task = _FakeRMBenchTask(
+        success=success, unstable_seeds={100000}, fail_plan_seeds={100001}
     )
-    with monkeypatch.context() as patch:
-        patch.setattr(rmbench.random, "seed", lambda seed: None)
-        simulator = rmbench.RMBenchSimulator(
-            {
-                "task_name": "observe_and_pickup",
-                "instruction_type": "seen",
-                "seed": 0,
-                "episodes": 2,
-                "max_episode_steps": 5,
-                "record_video": record_video,
-                "short_memory": {"num_frames": 3, "stride": 2, "fps": 2}
-                if use_history
-                else None,
-            }
-        )
+    simulator = _make_rmbench_simulator(
+        monkeypatch,
+        task,
+        episodes=2,
+        record_video=record_video,
+        short_memory={"num_frames": 3, "stride": 2, "fps": 2} if use_history else None,
+    )
     assert simulator.reset()["task_descriptions"] == ["seed 100002"]
     assert task.setup_seeds == [100000, 100001, 100002, 100002]
 
@@ -200,143 +231,39 @@ def test_rmbench_screens_seeds_and_steps_episode(
     assert task.close_clear_cache == [False, False, False, False, False, True]
 
 
-def test_rmbench_simulator_raises_when_seed_screening_exhausted(monkeypatch):
-    class _AlwaysFailTask:
-        def __init__(self):
-            self.attempts = 0
-            self.closes = 0
-
-        def setup_demo(self, *, seed, **kwargs):
-            self.attempts += 1
-            self.plan_success = False
-
-        def play_once(self):
-            if self.attempts == 1:
-                raise RuntimeError("unstable")
-            return {"info": {}}
-
-        def check_success(self):
-            return False
-
-        def close_env(self, clear_cache=False):
-            self.closes += 1
-
-    task = _AlwaysFailTask()
-    monkeypatch.setitem(
-        sys.modules,
-        "scripts.eval_policy_xpolicylab",
-        SimpleNamespace(
-            UnStableError=RuntimeError,
-            class_decorator=lambda name: task,
-            load_task_args=lambda args: (
-                {"data_type": {}, "clear_cache_freq": 2},
-                None,
-            ),
-            generate_episode_descriptions=lambda name, info, episodes: [{"seen": [""]}],
-        ),
+def test_rmbench_simulator_screening_replay_and_rng_determinism(monkeypatch):
+    # Exhausting seed screening attempts raises and closes every attempt.
+    fail_task = _FakeRMBenchTask(unstable_seeds={100000}, always_fail=True)
+    fail_sim = _make_rmbench_simulator(
+        monkeypatch, fail_task, max_seed_screen_attempts=3
     )
-    with monkeypatch.context() as patch:
-        patch.setattr(rmbench.random, "seed", lambda seed: None)
-        simulator = rmbench.RMBenchSimulator(
-            {
-                "task_name": "observe_and_pickup",
-                "instruction_type": "seen",
-                "seed": 0,
-                "episodes": 1,
-                "max_episode_steps": 5,
-                "max_seed_screen_attempts": 3,
-                "record_video": False,
-                "short_memory": None,
-            }
-        )
     with pytest.raises(RuntimeError, match="after 3 attempts"):
-        simulator.reset()
-    assert task.attempts == 3
-    assert task.closes == 3
+        fail_sim.reset()
+    assert len(fail_task.setup_seeds) == 3 and len(fail_task.close_clear_cache) == 3
 
-
-def test_rmbench_simulator_retries_unstable_eval_replay(monkeypatch):
-    class _UnstableReplayTask:
-        step_lim = 5
-        eval_success = False
-        max_reward = 0.0
-
-        def __init__(self):
-            self.setup_seeds = []
-            self.closes = 0
-            self._replay_failed_once = False
-
-        def setup_demo(self, *, seed, **kwargs):
-            is_replay = seed in self.setup_seeds
-            self.setup_seeds.append(seed)
-            self.take_action_cnt = 0
-            self.plan_success = True
-            if is_replay and seed == 100000 and not self._replay_failed_once:
-                self._replay_failed_once = True
-                raise RuntimeError("unstable replay")
-
-        def play_once(self):
-            return {"info": {"seed": self.setup_seeds[-1]}}
-
-        def check_success(self):
-            return True
-
-        def close_env(self, clear_cache=False):
-            del clear_cache
-            self.closes += 1
-
-        def set_instruction(self, instruction):
-            self.instruction = instruction
-
-        def get_obs(self):
-            rgb = np.zeros((2, 2, 3), dtype=np.uint8)
-            return {
-                "observation": {
-                    "head_camera": {"rgb": rgb},
-                    "left_camera": {"rgb": rgb},
-                    "right_camera": {"rgb": rgb},
-                },
-                "joint_action": {"vector": np.zeros(14, dtype=np.float32)},
-            }
-
-    task = _UnstableReplayTask()
-    monkeypatch.setitem(
-        sys.modules,
-        "scripts.eval_policy_xpolicylab",
-        SimpleNamespace(
-            UnStableError=RuntimeError,
-            class_decorator=lambda name: task,
-            load_task_args=lambda args: (
-                {"data_type": {}, "clear_cache_freq": 2},
-                None,
-            ),
-            generate_episode_descriptions=lambda name, info, episodes: [
-                {"seen": [f"seed {info[0]['seed']}"]}
-            ],
-        ),
-    )
-    with monkeypatch.context() as patch:
-        patch.setattr(rmbench.random, "seed", lambda seed: None)
-        simulator = rmbench.RMBenchSimulator(
-            {
-                "task_name": "observe_and_pickup",
-                "instruction_type": "seen",
-                "seed": 0,
-                "episodes": 1,
-                "max_episode_steps": 5,
-                "record_video": False,
-                "short_memory": None,
-            }
-        )
-    obs = simulator.reset()
+    # An UnStableError during eval replay retries with the next seed cleanly.
+    replay_task = _FakeRMBenchTask(unstable_replay_seeds={100000})
+    replay_sim = _make_rmbench_simulator(monkeypatch, replay_task)
+    obs = replay_sim.reset()
     assert obs["task_descriptions"] == ["seed 100001"]
-    assert task.setup_seeds == [100000, 100000, 100001, 100001]
-    assert simulator.active is True
-    # Closes: seed 100000 expert check + failed replay + seed 100001 expert check.
-    assert task.closes == 3
-    simulator.close()
-    assert simulator.active is False
-    assert task.closes == 4
+    assert replay_task.setup_seeds == [100000, 100000, 100001, 100001]
+    assert replay_sim.active and len(replay_task.close_clear_cache) == 3
+    replay_sim.close()
+    assert not replay_sim.active and len(replay_task.close_clear_cache) == 4
+
+    # Instruction sampling uses random.seed(self.seed) and ignores NumPy's RNG state.
+    candidates = [f"instr-{i}" for i in range(8)]
+    picks = []
+    for np_seed in (1, 999):
+        np.random.seed(np_seed)
+        sim = _make_rmbench_simulator(
+            monkeypatch,
+            _FakeRMBenchTask(),
+            descriptions_fn=lambda *_: [{"seen": candidates}],
+        )
+        picks.append(sim.reset()["task_descriptions"][0])
+        sim.close()
+    assert picks[0] == picks[1] and picks[0] in candidates
 
 
 def test_homogeneous_mode_is_hosted_unchanged_by_every_worker():
@@ -1136,14 +1063,19 @@ def test_config_needs_grpo_envs_to_stop_trajectories_at_their_first_done():
         validate_env_training_cfg(cfg, layout, stage_num=1, actor_world_size=2)
 
 
-def _make_fake_rmbench_checkout(root: Path) -> Path:
+def _make_fake_rmbench_checkout(
+    root: Path, *, crash_exit_code: int | None = None
+) -> Path:
     (root / "assets" / "embodiments" / "aloha-agilex").mkdir(parents=True)
     (root / "assets" / "objects").mkdir(parents=True)
     scripts_dir = root / "scripts"
     scripts_dir.mkdir(parents=True)
     (scripts_dir / "__init__.py").write_text("")
+    setup_crash = (
+        f"        os._exit({crash_exit_code})\n" if crash_exit_code is not None else ""
+    )
     (scripts_dir / "eval_policy_xpolicylab.py").write_text(
-        """
+        f"""
 import json
 import os
 import numpy as np
@@ -1164,12 +1096,12 @@ class _FakeTask:
         self.instruction = ""
 
     def setup_demo(self, *, seed, **kwargs):
-        self.take_action_cnt = 0
+{setup_crash}        self.take_action_cnt = 0
         self.eval_success = False
         self.plan_success = True
 
     def play_once(self):
-        return {"info": {"seed": 0}}
+        return {{"info": {{"seed": 0}}}}
 
     def check_success(self):
         return self.plan_success
@@ -1182,14 +1114,14 @@ class _FakeTask:
 
     def get_obs(self):
         tick = self.take_action_cnt
-        return {
-            "observation": {
-                "head_camera": {"rgb": np.full((4, 4, 3), tick + 1, dtype=np.uint8)},
-                "left_camera": {"rgb": np.full((4, 4, 3), tick + 11, dtype=np.uint8)},
-                "right_camera": {"rgb": np.full((4, 4, 3), tick + 21, dtype=np.uint8)},
-            },
-            "joint_action": {"vector": np.full(14, tick, dtype=np.float32)},
-        }
+        return {{
+            "observation": {{
+                "head_camera": {{"rgb": np.full((4, 4, 3), tick + 1, dtype=np.uint8)}},
+                "left_camera": {{"rgb": np.full((4, 4, 3), tick + 11, dtype=np.uint8)}},
+                "right_camera": {{"rgb": np.full((4, 4, 3), tick + 21, dtype=np.uint8)}},
+            }},
+            "joint_action": {{"vector": np.full(14, tick, dtype=np.float32)}},
+        }}
 
     def take_action(self, action, action_type):
         assert action_type == "qpos"
@@ -1201,19 +1133,19 @@ def class_decorator(name):
 
 
 def load_task_args(args):
-    return {"data_type": {}, "clear_cache_freq": 5}, None
+    return {{"data_type": {{}}, "clear_cache_freq": 5}}, None
 
 
 def generate_episode_descriptions(name, info, episodes):
     payload = json.dumps(
-        {
+        {{
             "path": os.environ.get("PATH", ""),
             "virtual_env": os.environ.get("VIRTUAL_ENV"),
             "pythonutf8": os.environ.get("PYTHONUTF8"),
             "cwd": os.getcwd(),
-        }
+        }}
     )
-    return [{"seen": [payload]}]
+    return [{{"seen": [payload]}}]
 """.lstrip()
     )
     return root
@@ -1268,94 +1200,77 @@ def test_get_env_cls_returns_rmbench_env():
     assert get_env_cls("rmbench") is RMBenchEnv
 
 
-def test_rmbench_env_validates_config_and_assets(tmp_path):
+@pytest.mark.parametrize(
+    ("cfg_patch", "ctor_kwargs", "match"),
+    [
+        ({}, {"num_envs": 2}, "one environment and one worker"),
+        ({}, {"total_num_processes": 2}, "one environment and one worker"),
+        ({"auto_reset": True}, {}, "auto_reset=false and ignore_terminations=false"),
+        (
+            {"ignore_terminations": True},
+            {},
+            "auto_reset=false and ignore_terminations=false",
+        ),
+        ({"max_episode_steps": 0}, {}, "max_episode_steps > 0"),
+        ({"max_episode_steps": -5}, {}, "max_episode_steps > 0"),
+        (
+            {"max_episode_steps": 600, "max_steps_per_rollout_epoch": 256},
+            {},
+            "max_steps_per_rollout_epoch >= max_episode_steps",
+        ),
+        (
+            {"short_memory": {"num_frames": 0, "stride": 1, "fps": 15.0}},
+            {},
+            "short_memory requires",
+        ),
+        (
+            {"short_memory": {"num_frames": 2, "stride": 0, "fps": 15.0}},
+            {},
+            "short_memory requires",
+        ),
+        (
+            {"short_memory": {"num_frames": 2, "stride": 1, "fps": 0.0}},
+            {},
+            "short_memory requires",
+        ),
+    ],
+)
+def test_rmbench_env_validates_config(tmp_path, cfg_patch, ctor_kwargs, match):
     from rlinf.envs.sim.rmbench.rmbench_env import RMBenchEnv
 
     rmbench_dir = tmp_path / "RMBench"
     rmbench_dir.mkdir()
-    sim_python = tmp_path / "python"
-    cfg = _rmbench_env_cfg(rmbench_dir, sim_python)
+    cfg = OmegaConf.merge(_rmbench_env_cfg(rmbench_dir, tmp_path / "python"), cfg_patch)
+    kwargs = {
+        "num_envs": 1,
+        "seed_offset": 0,
+        "total_num_processes": 1,
+        "worker_info": None,
+    }
+    kwargs.update(ctor_kwargs)
+    with pytest.raises(ValueError, match=match):
+        RMBenchEnv(cfg, **kwargs)
 
-    with pytest.raises(ValueError, match="one environment and one worker"):
-        RMBenchEnv(
-            cfg, num_envs=2, seed_offset=0, total_num_processes=1, worker_info=None
-        )
-    with pytest.raises(ValueError, match="one environment and one worker"):
-        RMBenchEnv(
-            cfg, num_envs=1, seed_offset=0, total_num_processes=2, worker_info=None
-        )
 
-    bad_reset = OmegaConf.merge(cfg, {"auto_reset": True})
-    with pytest.raises(
-        ValueError, match="auto_reset=false and ignore_terminations=false"
-    ):
-        RMBenchEnv(
-            bad_reset,
-            num_envs=1,
-            seed_offset=0,
-            total_num_processes=1,
-            worker_info=None,
-        )
+def test_rmbench_env_validates_assets(tmp_path):
+    from rlinf.envs.sim.rmbench.rmbench_env import RMBenchEnv
 
-    bad_ignore = OmegaConf.merge(cfg, {"ignore_terminations": True})
-    with pytest.raises(
-        ValueError, match="auto_reset=false and ignore_terminations=false"
-    ):
-        RMBenchEnv(
-            bad_ignore,
-            num_envs=1,
-            seed_offset=0,
-            total_num_processes=1,
-            worker_info=None,
-        )
-
-    for bad_steps in (0, -5):
-        with pytest.raises(ValueError, match="max_episode_steps > 0"):
+    rmbench_dir = tmp_path / "RMBench"
+    rmbench_dir.mkdir()
+    cfg = _rmbench_env_cfg(rmbench_dir, tmp_path / "python")
+    for mkdir_first in (False, True):
+        if mkdir_first:
+            (rmbench_dir / "assets" / "embodiments" / "aloha-agilex").mkdir(
+                parents=True
+            )
+        with pytest.raises(FileNotFoundError, match="Missing RMBench assets"):
             RMBenchEnv(
-                OmegaConf.merge(cfg, {"max_episode_steps": bad_steps}),
+                cfg,
                 num_envs=1,
                 seed_offset=0,
                 total_num_processes=1,
                 worker_info=None,
             )
-
-    with pytest.raises(
-        ValueError, match="max_steps_per_rollout_epoch >= max_episode_steps"
-    ):
-        RMBenchEnv(
-            OmegaConf.merge(
-                cfg, {"max_episode_steps": 600, "max_steps_per_rollout_epoch": 256}
-            ),
-            num_envs=1,
-            seed_offset=0,
-            total_num_processes=1,
-            worker_info=None,
-        )
-
-    for bad_sm in (
-        {"num_frames": 0, "stride": 1, "fps": 15.0},
-        {"num_frames": 2, "stride": 0, "fps": 15.0},
-        {"num_frames": 2, "stride": 1, "fps": 0.0},
-    ):
-        with pytest.raises(ValueError, match="short_memory requires"):
-            RMBenchEnv(
-                OmegaConf.merge(cfg, {"short_memory": bad_sm}),
-                num_envs=1,
-                seed_offset=0,
-                total_num_processes=1,
-                worker_info=None,
-            )
-
-    with pytest.raises(FileNotFoundError, match="Missing RMBench assets"):
-        RMBenchEnv(
-            cfg, num_envs=1, seed_offset=0, total_num_processes=1, worker_info=None
-        )
-
-    (rmbench_dir / "assets" / "embodiments" / "aloha-agilex").mkdir(parents=True)
-    with pytest.raises(FileNotFoundError, match="Missing RMBench assets"):
-        RMBenchEnv(
-            cfg, num_envs=1, seed_offset=0, total_num_processes=1, worker_info=None
-        )
 
 
 @pytest.mark.parametrize("has_pyvenv", [True, False])
@@ -1398,25 +1313,20 @@ def test_rmbench_env_sanitizes_sim_env_and_runs_pipe_ipc(
         assert child_env["path"].split(os.pathsep)[0] == str(sim_python.parent)
         assert child_env["pythonutf8"] == "1"
         assert Path(child_env["cwd"]) == rmbench_dir.resolve()
-        if has_pyvenv:
-            assert child_env["virtual_env"] == str(sim_venv)
-        else:
-            assert child_env["virtual_env"] is None
+        assert child_env["virtual_env"] == (str(sim_venv) if has_pyvenv else None)
 
+        # Accepts both torch.Tensor and np.ndarray actions across the Pipe boundary.
         step_obs, reward, terminated, truncated, step_info = env.step(
-            np.zeros((1, 14), dtype=np.float32)
+            torch.zeros((1, 14), dtype=torch.float32)
         )
         assert step_obs["states"].shape == (1, 14)
         assert torch.equal(reward, torch.zeros(1))
-        assert not terminated.item()
-        assert not truncated.item()
-        assert step_info == {}
+        assert not terminated.item() and not truncated.item() and step_info == {}
 
         obs_list, rewards, terminations, truncations, infos = env.chunk_step(
             np.zeros((1, 3, 14), dtype=np.float32)
         )
-        assert len(obs_list) == 1
-        assert rewards.shape == (1, 3)
+        assert len(obs_list) == 1 and rewards.shape == (1, 3)
         assert not terminations.any()
         assert truncations.tolist() == [[False, False, True]]
         assert infos[-1]["episode"]["episode_len"].item() == 4
@@ -1505,35 +1415,8 @@ def test_rmbench_env_reports_exit_code_on_startup_and_request_crash(tmp_path):
         )
 
     # 2. Crash during reset() reaps the worker and surfaces its exit code.
-    crash_dir = _make_fake_rmbench_checkout(tmp_path / "RMBenchCrash")
-    (crash_dir / "scripts" / "eval_policy_xpolicylab.py").write_text(
-        """
-import os
-
-
-class UnStableError(RuntimeError):
-    pass
-
-
-class _CrashingTask:
-    def setup_demo(self, *, seed, **kwargs):
-        os._exit(17)
-
-    def close_env(self, clear_cache=False):
-        pass
-
-
-def class_decorator(name):
-    return _CrashingTask()
-
-
-def load_task_args(args):
-    return {"data_type": {}, "clear_cache_freq": 5}, None
-
-
-def generate_episode_descriptions(name, info, episodes):
-    return [{"seen": ["unused"]}]
-""".lstrip()
+    crash_dir = _make_fake_rmbench_checkout(
+        tmp_path / "RMBenchCrash", crash_exit_code=17
     )
     sim_python = _make_fake_sim_python(tmp_path / "sim_venv", with_pyvenv_cfg=True)
     env = RMBenchEnv(

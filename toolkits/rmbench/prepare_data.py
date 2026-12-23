@@ -73,7 +73,10 @@ def _rgb_image(data: bytes, image_format: Literal["jpeg", "png"] = "jpeg") -> by
                 continue
             if marker in (0xDA, 0xD9):
                 break
-            end = offset + 2 + int.from_bytes(data[offset + 2 : offset + 4], "big")
+            seg_len = int.from_bytes(data[offset + 2 : offset + 4], "big")
+            if seg_len < 2:
+                break
+            end = offset + 2 + seg_len
             if marker == 0xFE and data[offset + 4 : end] == b"XPL-RGB1":
                 return data
             offset = end
@@ -182,7 +185,13 @@ def prepare_data(
                         f"Expected aligned, nonempty {ACTION_DIM}D states and actions "
                         f"in {path}, got {states.shape} and {actions.shape}."
                     )
-                prompt = json.loads(episode["instructions"][()])[0]
+                instructions = json.loads(episode["instructions"][()])
+                if not isinstance(instructions, list) or not instructions:
+                    raise ValueError(
+                        "Expected a non-empty instructions list in "
+                        f"{path}, got {instructions!r}."
+                    )
+                prompt = instructions[0]
                 images = {
                     f"observation.images.{camera}": [
                         _rgb_image(bits, image_format=image_format)
