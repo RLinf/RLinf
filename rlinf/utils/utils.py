@@ -349,6 +349,7 @@ def materialize_tensors(
 ) -> list[torch.Tensor | None]: ...
 
 
+@torch.no_grad()
 def materialize_tensors(
     tensors: Sequence[torch.Tensor | DTensor],
     *,
@@ -411,7 +412,9 @@ def materialize_tensors(
         if not isinstance(tensor, DTensor):
             if not discard_output:
                 results[idx] = (
-                    tensor.to(out_dtype) if tensor.dtype != out_dtype else tensor
+                    tensor.to(out_dtype)
+                    if tensor.dtype != out_dtype
+                    else (tensor.detach() if tensor.requires_grad else tensor)
                 )
             continue
 
@@ -445,7 +448,9 @@ def materialize_tensors(
                 )
             if not discard_output:
                 results[idx] = (
-                    local.to(out_dtype) if local.dtype != out_dtype else local
+                    local.to(out_dtype)
+                    if local.dtype != out_dtype
+                    else (local.detach() if local.requires_grad else local)
                 )
             continue
 
@@ -517,17 +522,18 @@ def materialize_tensors(
         )
 
     # Phase 2: Materialize Shard DTensors with pre-gather dtype casting.
-    with torch.no_grad():
-        _gather_direct_shard0(direct_entries, results, discard_output=discard_output)
-        _gather_coalesced_shards(
-            coalesced_groups, results, discard_output=discard_output
-        )
+    _gather_direct_shard0(direct_entries, results, discard_output=discard_output)
+    _gather_coalesced_shards(coalesced_groups, results, discard_output=discard_output)
 
     # Phase 3: Fall back to PyTorch's full_tensor() for unsupported placements.
     for idx, tensor, out_dtype in fallback_entries:
         full = tensor.full_tensor()
         if not discard_output:
-            results[idx] = full.to(out_dtype) if full.dtype != out_dtype else full
+            results[idx] = (
+                full.to(out_dtype)
+                if full.dtype != out_dtype
+                else (full.detach() if full.requires_grad else full)
+            )
 
     return results
 

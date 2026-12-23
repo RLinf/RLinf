@@ -7285,6 +7285,23 @@ def _materialize_tensors_gloo_worker(rank: int, world_size: int, store_path: str
         assert torch.equal(bucketed["int_d0"], src_int_d0)
         assert torch.equal(bucketed["repl"], src_repl.to(torch.float16))
 
+        # Verify requires_grad=True inputs return detached tensors across all 3 phases.
+        grad_plain_same = torch.randn(3, 3, dtype=torch.float32, requires_grad=True)
+        grad_plain_cast = torch.randn(3, 3, dtype=torch.float32, requires_grad=True)
+        grad_repl = torch.nn.Parameter(dt_repl.detach().clone(), requires_grad=True)
+        grad_shard = torch.nn.Parameter(dt_even_d0.detach().clone(), requires_grad=True)
+        grad_partial = torch.nn.Parameter(
+            dt_partial.detach().clone(), requires_grad=True
+        )
+        grad_outputs = materialize_tensors(
+            [grad_plain_same, grad_plain_cast, grad_repl, grad_shard, grad_partial],
+            dtypes=[None, torch.float16, torch.float16, torch.float16, torch.float16],
+        )
+        for idx, out in enumerate(grad_outputs):
+            assert not out.requires_grad and out.grad_fn is None, (
+                f"Expected detached output at index {idx}, got requires_grad={out.requires_grad}, grad_fn={out.grad_fn}"
+            )
+
         # Non-tensor input raises TypeError before accessing tensor attributes.
         with pytest.raises(TypeError, match="Expected torch.Tensor or DTensor"):
             materialize_tensors([None])  # type: ignore[list-item]
