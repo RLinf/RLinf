@@ -7,7 +7,7 @@ Qwen-VL SFT
 
    Qwen2.5-VL supervised fine-tuning on the Robo2VLM visual-QA dataset.
 
-Run supervised fine-tuning for vision-language models with RLinf: **full-parameter** SFT and evaluation for Qwen2.5-VL, Qwen3-VL, and Qwen3-VL-MoE on Robo2VLM visual QA, or **full-parameter and LoRA** SFT for Qwen3.8-27B on multi-turn RPent planner data, then export the trained checkpoint to HuggingFace format.
+Run full-parameter SFT and evaluation on the Robo2VLM visual question answering dataset with Qwen2.5-VL, Qwen3-VL, or Qwen3-VL-MoE. For multi-turn planning on RPent, fine-tune Qwen3.8-27B with full-parameter SFT or LoRA and export its checkpoint to HuggingFace format.
 
 Overview
 --------
@@ -37,7 +37,7 @@ Both workflows run FSDP supervised fine-tuning through ``rlinf train``; select a
 
       1–2 nodes · GPUs
 
-| **You'll do:** install the environment → prepare weights and data (Robo2VLM or RPent JSONL) → launch ``rlinf train`` → monitor loss/eval metrics and export to HuggingFace.
+| **You'll do:** install the environment → prepare weights and data → launch ``rlinf train`` → monitor training and evaluate the model.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · Qwen-VL or Qwen3.8-27B weights · Robo2VLM or RPent dataset.
 
 Setup and Run
@@ -239,7 +239,9 @@ Setup and Run
 
 .. dropdown:: Checkpoint conversion (FSDP to HuggingFace)
 
-   FSDP SFT saves full weights to ``full_weights.pt``. Run the converter from the repository root with the run's saved ``config.yaml``:
+   Of the models on this page, ``convert_pt_to_hf`` supports only Qwen3.8-27B (``qwen3_5``). The Qwen2.5-VL, Qwen3-VL, and Qwen3-VL-MoE examples cover training and evaluation only.
+
+   FSDP SFT saves full weights to ``full_weights.pt``. Run the converter from the repository root with the saved training config (``config.yaml``).
 
    .. code-block:: bash
 
@@ -271,7 +273,11 @@ Setup and Run
 Visualization and Results
 -------------------------
 
-A healthy run shows the **loss** decreasing and the **eval accuracy** climbing. Visualize ``logs/<timestamp>`` with TensorBoard (``tensorboard --logdir ./logs --port 6006``). For every logged metric, see :doc:`Training metrics <../../reference/metrics>`.
+Run ``tensorboard --logdir ./logs --port 6006`` to track training loss and validation accuracy. See :doc:`Training metrics <../../reference/metrics>`.
+
+The RPent example skips validation by default. To validate every 10 steps, point ``data.val_data_paths`` to the validation set and set ``runner.val_check_interval=10``.
+
+For RPent, ``eval/eval_accuracy`` measures the fraction of replies that match the full target, including tool calls and their arguments. RoboTwin measures task success separately.
 
 Reference runs across model scales:
 

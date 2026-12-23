@@ -23,7 +23,6 @@ from omegaconf import DictConfig
 from rlinf.config import SupportedModel
 from rlinf.hybrid_engines.fsdp.utils import generate_with_kv_cache
 from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
-from rlinf.workers.sft.utils import vlm_extract_answer, vlm_normalize_text
 
 
 class FSDPVlmSftWorker(FSDPSftWorker):
@@ -190,22 +189,16 @@ class FSDPVlmSftWorker(FSDPSftWorker):
                 multi_modal_inputs=multi_modal_inputs,
             )
 
-        # encode the generated text
-        for i in range(len(answers)):
-            new_token_ids = generate_ids[i, input_ids.shape[1] :]
-            full_pred_text = self.tokenizer.decode(
-                new_token_ids.tolist(), skip_special_tokens=False
+        dataset = self.eval_data_loader.dataset
+        for i, reference in enumerate(answers):
+            prediction = self.tokenizer.decode(
+                generate_ids[i, input_ids.shape[1] :].tolist(),
+                skip_special_tokens=False,
+                clean_up_tokenization_spaces=False,
             )
-
-            pred_text = vlm_extract_answer(
-                full_pred_text, self.cfg.actor.model.model_type
-            )
-            gold_text = answers[i]
-
-            if vlm_normalize_text(pred_text) == vlm_normalize_text(gold_text):
+            if dataset.matches_answer(prediction, reference):
                 correct += 1
 
-        # eval model return the correct number of answers
         return correct
 
     def get_train_model_output(

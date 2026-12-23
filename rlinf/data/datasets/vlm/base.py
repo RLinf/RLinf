@@ -81,6 +81,13 @@ class VLMBaseDataset(Dataset):
     def __len__(self) -> int:
         return len(self._indices) if self.lazy_loading else len(self._records)
 
+    def matches_answer(self, prediction: str, reference: str) -> bool:
+        """Compare the extracted QA answer with the reference."""
+        from rlinf.workers.sft.utils import vlm_extract_answer, vlm_normalize_text
+
+        answer = vlm_extract_answer(prediction, self.cfg.actor.model.model_type)
+        return vlm_normalize_text(answer) == vlm_normalize_text(reference)
+
     def __getitem__(self, idx: int) -> DatasetItem:
         if self.lazy_loading:
             path, fmt, key = self._indices[idx]

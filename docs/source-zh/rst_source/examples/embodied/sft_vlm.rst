@@ -7,7 +7,7 @@ Qwen-VL 监督微调
 
    Qwen2.5-VL 在 Robo2VLM 视觉问答数据集上的监督微调。
 
-使用 RLinf 微调视觉语言模型：在 Robo2VLM 视觉问答数据上对 Qwen2.5-VL、Qwen3-VL 和 Qwen3-VL-MoE 做\ **全量 SFT** 与评估，或在 RPent 多轮规划数据上对 Qwen3.8-27B 做\ **全量与 LoRA** SFT，并将训练后的 checkpoint 导出为 HuggingFace 格式。
+在 Robo2VLM 视觉问答数据上全量微调并评估 Qwen2.5-VL、Qwen3-VL 或 Qwen3-VL-MoE。在 RPent 多轮规划数据上，可以对 Qwen3.8-27B 做全量或 LoRA 微调，再将权重导出为 HuggingFace 格式。
 
 概览
 ----------------------------------------
@@ -37,7 +37,7 @@ Qwen-VL 监督微调
 
       1–2 节点 · GPU
 
-| **你将完成：**\ 安装环境 → 准备模型权重与数据（Robo2VLM 或 RPent JSONL）→ 启动 ``rlinf train`` → 观察 loss 与指标并导出 HuggingFace 权重。
+| **你将完成：**\ 安装环境 → 准备模型权重与数据 → 启动 ``rlinf train`` → 查看训练指标并评估模型。
 | **前置条件：**\ :doc:`安装 </rst_source/start/installation>` · Qwen-VL 或 Qwen3.8-27B 权重 · Robo2VLM 或 RPent 数据集。
 
 安装与运行
@@ -239,7 +239,9 @@ Qwen-VL 监督微调
 
 .. dropdown:: 检查点转换（FSDP 转 HuggingFace）
 
-   FSDP SFT 默认将完整权重保存为 ``full_weights.pt``。在仓库根目录传入本次训练保存的 ``config.yaml``，即可导出 HuggingFace 权重：
+   本页介绍的模型中，``convert_pt_to_hf`` 仅支持导出 Qwen3.8-27B（``qwen3_5``）的权重。Qwen2.5-VL、Qwen3-VL 和 Qwen3-VL-MoE 示例仅支持训练和评估。
+
+   FSDP SFT 默认将完整权重保存为 ``full_weights.pt``。在仓库根目录运行以下命令，传入本次训练保存的 ``config.yaml``。
 
    .. code-block:: bash
 
@@ -271,7 +273,11 @@ Qwen-VL 监督微调
 可视化与结果
 ----------------------------------------
 
-正常训练中 **loss** 下降、**评估准确率** 上升。运行 ``tensorboard --logdir ./logs --port 6006`` 查看 ``logs/<timestamp>`` 中的曲线，指标含义见 :doc:`训练指标 <../../reference/metrics>`。
+运行 ``tensorboard --logdir ./logs --port 6006`` 查看训练 loss 和验证准确率，指标含义见 :doc:`训练指标 <../../reference/metrics>`。
+
+RPent 示例默认关闭验证。如需每 10 步验证一次，将 ``data.val_data_paths`` 设为验证集路径，并设置 ``runner.val_check_interval=10``。
+
+在 RPent 上，``eval/eval_accuracy`` 表示整轮回复与目标回复匹配的比例，工具调用及其参数也要匹配。任务成功率在 RoboTwin 中单独评测。
 
 不同规模模型的参考结果：
 

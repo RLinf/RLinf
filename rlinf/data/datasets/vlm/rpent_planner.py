@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -62,10 +63,17 @@ class RPentPlannerSFTDataset(VLMBaseDataset):
         eval_dataset: bool = False,
     ) -> None:
         self.model_path = config.actor.model.model_path
+        self.tokenizer = tokenizer
         self.max_prompt_length = config.data.max_prompt_length
         self.eval_dataset = eval_dataset
         self._processor = None
         self._load_data_files(data_paths, config.data.get("lazy_loading", False))
+
+    def matches_answer(self, prediction: str, reference: str) -> bool:
+        """Match the full planner reply, preserving tool names and argument values."""
+        reply = prediction.partition(self.tokenizer.eos_token)[0]
+        reply = re.sub(r"^\s*<think>.*?</think>", "", reply, flags=re.DOTALL)
+        return reply.strip() == reference.strip()
 
     def _expand_data_paths(self, inputs: list[str]) -> list[str]:
         """Collect only JSONL files from directories, ignoring metadata like report.json."""

@@ -6508,6 +6508,39 @@ def test_rpent_planner_reads_each_chat_with_its_own_images(
         assert item.answer == "50,51"
 
 
+def test_vlm_sft_matches_planner_turns_and_qa_answers():
+    from hydra import compose, initialize_config_dir
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import PreTrainedTokenizerFast
+
+    from rlinf.data.datasets.vlm import Robo2VLMSFTDataset, RPentPlannerSFTDataset
+
+    config_dir = Path(__file__).resolve().parents[2] / "examples/sft/config"
+    with initialize_config_dir(config_dir=str(config_dir), version_base="1.1"):
+        cfg = compose(config_name="qwen3_8_27b_rpent_sft_vlm")
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel({"<|im_end|>": 0})),
+        eos_token="<|im_end|>",
+    )
+    planner = RPentPlannerSFTDataset([], cfg, tokenizer, eval_dataset=True)
+    qa = Robo2VLMSFTDataset([], cfg, tokenizer, eval_dataset=True)
+
+    text = "Picking up the cup."
+    call = (
+        "<tool_call>\n<function=look>\n"
+        "<parameter=view>\nLeft\n</parameter>\n"
+        "</function>\n</tool_call>"
+    )
+    for reply in (text, call, f"{text}\n\n{call}"):
+        assert planner.matches_answer(f"{reply}<|im_end|><|endoftext|>", reply)
+    assert planner.matches_answer(f"<think>plan</think>\n{text}", text)
+    assert not planner.matches_answer(text.rstrip("."), text)
+    assert not planner.matches_answer(call.replace("Left", "left"), call)
+    assert not planner.matches_answer(f"{text}\n\n{call}", call)
+    assert qa.matches_answer("Final answer is: A. Left.<|im_end|>", "A. left")
+
+
 @pytest.mark.parametrize("use_chat_template", [False, True])
 def test_vlm_trend_sft_uses_inference_prefix_without_trailing_assistant(
     use_chat_template,
