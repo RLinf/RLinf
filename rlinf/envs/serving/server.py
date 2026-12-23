@@ -1749,7 +1749,7 @@ class EnvServer(Generic[EnvT]):
                         await self._invoke_env_hook(
                             entry, env_to_close, "close", layers=env_layers
                         )
-                    except BaseException as exc:
+                    except Exception as exc:
                         logger.error(
                             "EnvServer(%s) env[%d] deferred close() failed: %s",
                             self.name,
@@ -1760,7 +1760,7 @@ class EnvServer(Generic[EnvT]):
                 for sb in sbs_to_close:
                     try:
                         await sb.close()
-                    except BaseException as exc:
+                    except Exception as exc:
                         logger.error(
                             "EnvServer(%s) env[%d] deferred sandbox close() failed: %s",
                             self.name,
@@ -1795,7 +1795,7 @@ class EnvServer(Generic[EnvT]):
                     self.name,
                     td.entry.env_index,
                     exc,
-                    exc_info=True,
+                    exc_info=exc,
                 )
 
         keep_releasing_until_idle = False
@@ -2022,7 +2022,7 @@ class EnvServer(Generic[EnvT]):
                 self.name,
                 lease_id,
                 err,
-                exc_info=True,
+                exc_info=err,
             )
         is_cooperative_stop = isinstance(cause, KeyboardInterrupt) or (
             isinstance(cause, RPCError) and cause.status == STOPPED_HTTP_STATUS

@@ -11736,7 +11736,7 @@ def test_physical_first_rpc_rollback_and_close_env_drain(
             assert srv1._envs[0].state.value == "free"
             assert srv1._envs[0].env is None
 
-        # Case 2: first-RPC non-stop failure + rollback close() failure -> root error raised & close logged.
+        # Case 2: first-RPC non-stop failure + rollback close() failure -> root error raised & err traceback logged.
         with caplog.at_level(logging.ERROR, logger="rlinf.envs.serving.server"):
             async with EnvServer(
                 _ResetAndCloseFailEnv, host="127.0.0.1", port=0
@@ -11744,7 +11744,13 @@ def test_physical_first_rpc_rollback_and_close_env_drain(
                 async with EnvClient(srv2.url) as client2:
                     with pytest.raises(RuntimeError, match="sensor init failed"):
                         await client2.reset()
-        assert any("rollback close failed" in rec.message for rec in caplog.records)
+        rb_recs = [
+            rec for rec in caplog.records if "rollback close failed" in rec.message
+        ]
+        assert len(rb_recs) == 1
+        assert rb_recs[0].exc_info is not None
+        assert isinstance(rb_recs[0].exc_info[1], RuntimeError)
+        assert "rollback close failed" in str(rb_recs[0].exc_info[1])
 
         # Case 3a: explicit /close_env on physical env waits with timeout_s=None and propagates close() error.
         async with EnvServer(
@@ -11810,5 +11816,66 @@ def test_physical_first_rpc_rollback_and_close_env_drain(
                 with contextlib.suppress(Exception):
                     await step_task
                 assert release_timeouts == [5.0]
+
+        # Case 4: EnvWorker.close_eval_envs() surfaces first-RPC rollback close() error from pending _eval_future.
+        from rlinf.workers.env.env_worker import EnvWorker
+
+        entered_reset.clear()
+        stop_event.clear()
+        close_calls.clear()
+        sync_root = await asyncio.to_thread(
+            lambda: EnvClient.launch(_ParkingFailOnStopEnv, num_envs=1).sync()
+        )
+        try:
+            await asyncio.to_thread(sync_root.connect)
+            sync_env = sync_root[0]
+            worker = object.__new__(EnvWorker)
+            worker.eval_env_list = [sync_env]
+            worker.should_stop = False
+            worker._active_proxy_eval_tasks = {}
+            worker.log_info = lambda *_a, **_kw: None
+            worker._eval_future = asyncio.get_running_loop().run_in_executor(
+                None, sync_env.reset
+            )
+            assert await asyncio.to_thread(entered_reset.wait, 3.0)
+            with pytest.raises(
+                RPCError, match="Environment close failed: arm parking failed"
+            ):
+                await worker.close_eval_envs()
+        finally:
+            await asyncio.to_thread(sync_root.close)
+
+        # Case 5: Cancelling _schedule_deferred_release() propagates CancelledError without running subsequent sb.close().
+        from rlinf.envs.serving.server import _EnvState
+
+        close_started = asyncio.Event()
+        never_release = asyncio.Event()
+        sb_events: list[str] = []
+
+        class _HangingAsyncCloseEnv:
+            async def close(self) -> None:
+                close_started.set()
+                await never_release.wait()
+
+        class _RecordingSandbox:
+            async def close(self) -> None:
+                sb_events.append("sb_closed")
+
+        async with EnvServer(_ResetAndCloseFailEnv, host="127.0.0.1", port=0) as srv6:
+            entry6 = srv6._envs[0]
+            entry6.state = _EnvState.RELEASING
+            srv6._schedule_deferred_release(
+                entry6,
+                env_to_close=_HangingAsyncCloseEnv(),
+                env_layers=(),
+                sandboxes=(_RecordingSandbox(),),
+            )
+            deferred_task = next(iter(srv6._deferred_releases))
+            await asyncio.wait_for(close_started.wait(), timeout=3.0)
+            deferred_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await deferred_task
+            assert sb_events == []
+            assert entry6.state is _EnvState.FREE
 
     asyncio.run(_run())
