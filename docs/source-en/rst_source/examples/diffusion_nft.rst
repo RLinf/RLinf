@@ -297,7 +297,7 @@ In the Cosmos3 LIBERO environment, install a PhyAI revision that implements ``co
 .. code-block:: bash
 
    rlinf train libero_spatial_nft_cosmos3_super_phyai \
-     actor.model.lora_path=/path/to/adapter_weights.pt
+     actor.model.lora_path=./checkpoints/cosmos3-super/adapter_weights.pt
 
 Omit ``actor.model.lora_path`` to initialize a new adapter.
 

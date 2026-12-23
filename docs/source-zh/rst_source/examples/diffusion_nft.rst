@@ -260,7 +260,7 @@ Scalar 定义与 logger 目录结构见 :doc:`训练指标 </rst_source/referenc
 .. code-block:: bash
 
    rlinf train libero_spatial_nft_cosmos3_super_phyai \
-     actor.model.lora_path=/path/to/adapter_weights.pt
+     actor.model.lora_path=./checkpoints/cosmos3-super/adapter_weights.pt
 
 从头训练 LoRA 时省略 ``actor.model.lora_path``。
 
