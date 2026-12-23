@@ -43,7 +43,7 @@ Coding agents repeat a small set of mistakes in RLinf, and reviewers send them b
 | Comments that narrate the code, repeat the signature, or tell the history of a fix | State the contract, the invariant, or the non-obvious reason, in one sentence | AGENTS.md § Comments and docstrings |
 | Core hot paths (send/recv, codec loops, handshakes, IPC/barriers) with no stage comments | Add brief phase comments stating what each block does, routing conditions, and invariants | AGENTS.md § Comments and docstrings |
 | Module docstrings focused on what a file does not import or internal mechanics | Describe the module's responsibility directly in 1–3 sentences | AGENTS.md § Comments and docstrings |
-| A public function without type hints or a Google-style docstring | Add them | AGENTS.md § Ruff scopes |
+| A public function without type hints or a Google-style docstring, or using `Any` where a concrete class, `Literal`, `Protocol`, `TypedDict`, `NamedTuple`, `TypeVar`, or `@overload` applies | Add concrete type annotations (importing heavy/optional/cyclic types and mirroring lazy `__getattr__` exports under `if TYPE_CHECKING:`) and Google-style docstrings so Pylance/Pyright infers callers accurately | AGENTS.md § Ruff scopes, § Type annotations |
 | A new file without `# Copyright <year> The RLinf Authors.`, or a new directory under `rlinf/` without `__init__.py` | Add them; the code check reports both | AGENTS.md § Package layout |
 
 ## Accuracy
