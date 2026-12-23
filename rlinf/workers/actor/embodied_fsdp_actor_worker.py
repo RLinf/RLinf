@@ -1101,15 +1101,18 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         ):
             return self.model(forward_inputs=forward_inputs, denoise_probe="score")
 
+    def _ensure_training_state_loaded(self) -> None:
+        if self.is_weight_offloaded:
+            self.load_param_and_grad(self.device)
+        if self.is_optimizer_offloaded:
+            self.load_optimizer(self.device)
+
     @Worker.timer("run_training")
     def run_training(self) -> None:
         """
         Run the training process using the received rollout batch.
         """
-        if self.is_weight_offloaded:
-            self.load_param_and_grad(self.device)
-        if self.is_optimizer_offloaded:
-            self.load_optimizer(self.device)
+        self._ensure_training_state_loaded()
 
         self.model.train()
         self._order_training_batch()

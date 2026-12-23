@@ -440,7 +440,7 @@ def test_nft_recompute_v_old_cached_ref_model_mixed_precision(
     import torch.nn as nn
 
     import rlinf.hybrid_engines.fsdp.mixed_precision as mp_mod
-    import rlinf.workers.actor.fsdp_diffusion_policy_worker as diffusion_worker_mod
+    import rlinf.workers.actor.fsdp_nft_policy_worker as nft_worker_mod
     from rlinf.workers.actor.fsdp_nft_policy_worker import EmbodiedNFTFSDPPolicy
 
     class TinyNFTModel(nn.Module):
@@ -461,7 +461,7 @@ def test_nft_recompute_v_old_cached_ref_model_mixed_precision(
             h = self.backbone(x)
             return {"v_theta": self.head(h)}
 
-    monkeypatch.setattr(diffusion_worker_mod, "clear_memory", lambda sync=True: None)
+    monkeypatch.setattr(nft_worker_mod, "clear_memory", lambda sync=True: None)
     seen_requires_grad: list[list[bool]] = []
     orig_apply_mixed_precision = mp_mod.apply_mixed_precision
 
@@ -511,6 +511,7 @@ def test_nft_recompute_v_old_cached_ref_model_mixed_precision(
     worker.model = source_model
     worker.is_weight_offloaded = True
     worker._cached_ref_model = None
+    worker._rollout_ema = None
     worker.model_provider_func = lambda: TinyNFTModel()
     ref_state = {k: v.detach().clone() for k, v in source_model.state_dict().items()}
 
@@ -732,9 +733,7 @@ def test_replay_velocities_multi_step_executed_only_reference_amp_and_rollback(
     monkeypatch,
 ):
     from rlinf.scheduler.worker.worker import Worker
-    from rlinf.workers.actor.fsdp_diffusion_policy_worker import (
-        EmbodiedDiffusionFSDPPolicy,
-    )
+    from rlinf.workers.actor.fsdp_nft_policy_worker import EmbodiedNFTFSDPPolicy
 
     platform = _cpu_worker_platform()
     monkeypatch.setattr(Worker, "torch_platform", platform)
@@ -750,13 +749,14 @@ def test_replay_velocities_multi_step_executed_only_reference_amp_and_rollback(
             return None
 
     amp_ctx = _TrackingAmp()
-    actor = object.__new__(EmbodiedDiffusionFSDPPolicy)
+    actor = object.__new__(EmbodiedNFTFSDPPolicy)
     actor.cfg = OmegaConf.create({"actor": {"micro_batch_size": 2}})
     actor.device = torch.device("cpu")
     actor.torch_platform = platform
     actor.amp_context = amp_ctx
     actor.is_weight_offloaded = False
     actor._cached_ref_model = None
+    actor._rollout_ema = None
     actor.model = _TinyDiffusionVelocityPolicy(scale=2.0)
     actor.model.train()
 
@@ -807,6 +807,18 @@ def test_replay_velocities_multi_step_executed_only_reference_amp_and_rollback(
         for call in actor.model.calls
     )
     assert amp_ctx.entries == 4
+
+    # Single-step online replay squeezes the timestep axis and matches step 0.
+    online_single = actor.replay_velocities(
+        cond,
+        states_multi[:, 0],
+        timesteps_multi[:, 0],
+        executed_only=True,
+        compute_values=True,
+        env_name="env_a",
+    )
+    assert online_single.shape == (3, 2, 3)
+    torch.testing.assert_close(online_single, online[:, 0])
 
     # Reference replay uses eval() + amp_context and matches online replay for same weights.
     amp_ctx.entries = 0
@@ -955,6 +967,8 @@ def test_nft_worker_run_training_updates_ema_and_clears_rollout_batches(monkeypa
     before_ema = ema.state_dict["scale"].detach().clone()
     metrics = inspect.unwrap(EmbodiedNFTFSDPPolicy.run_training)(actor)
     assert metrics["actor/nft_tau"] == pytest.approx(0.5)
+    assert actor.model.calls
+    assert all(call["executed_only"] is False for call in actor.model.calls)
     assert not torch.equal(actor.model.scale, before_scale)
     torch.testing.assert_close(
         ema.state_dict["scale"], 0.5 * before_ema + 0.5 * actor.model.scale.detach()

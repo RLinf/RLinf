@@ -14,7 +14,11 @@
 
 from omegaconf import DictConfig
 
+from rlinf.config import AGENTIC_SESSION_TASK_TYPES
 from rlinf.scheduler.worker.worker import Worker
+
+LLM_ACTOR_TASK_TYPES = (None, *AGENTIC_SESSION_TASK_TYPES)
+SYNC_ACTOR_TASK_TYPES = (*LLM_ACTOR_TASK_TYPES, "embodied")
 
 
 def get_actor_worker(cfg: DictConfig) -> type[Worker]:
@@ -23,7 +27,7 @@ def get_actor_worker(cfg: DictConfig) -> type[Worker]:
     algorithm_cfg = cfg.get("algorithm") or {}
 
     task_type = runner_cfg.get("task_type", None)
-    if task_type not in (None, "reasoning", "coding_online_rl", "embodied"):
+    if task_type not in SYNC_ACTOR_TASK_TYPES:
         raise ValueError(
             "get_actor_worker supports synchronous 'embodied', 'reasoning', "
             f"and 'coding_online_rl' tasks, got runner.task_type={task_type!r}."
@@ -33,7 +37,7 @@ def get_actor_worker(cfg: DictConfig) -> type[Worker]:
     if training_backend not in ("fsdp", "megatron"):
         raise ValueError(f"Unsupported training backend: {training_backend}")
 
-    if task_type in (None, "reasoning", "coding_online_rl"):
+    if task_type in LLM_ACTOR_TASK_TYPES:
         if training_backend == "megatron":
             from rlinf.workers.actor.megatron_actor_worker import MegatronActor
 

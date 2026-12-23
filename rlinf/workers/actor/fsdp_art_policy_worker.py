@@ -30,6 +30,11 @@ from rlinf.algorithms.diffusion.art import (
     prompt_disjoint_windows,
     select_art_training_timesteps,
 )
+from rlinf.algorithms.diffusion.velocity import (
+    filter_velocity_condition_inputs,
+    forward_velocity,
+    replay_velocities,
+)
 from rlinf.config import DIFFUSION_MODELS, SupportedModel
 from rlinf.scheduler.worker.worker import Worker
 from rlinf.utils.distributed import all_reduce_dict
@@ -45,9 +50,7 @@ from rlinf.utils.nested_dict_process import (
     split_dict_to_chunk,
 )
 from rlinf.utils.utils import clear_memory
-from rlinf.workers.actor.fsdp_diffusion_policy_worker import (
-    EmbodiedDiffusionFSDPPolicy,
-)
+from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
 
 
 def _art_mask_count_metrics(counts: torch.Tensor, prefix: str) -> dict[str, float]:
@@ -121,7 +124,7 @@ def _art_cluster_metrics(
     return metrics
 
 
-class EmbodiedARTFSDPPolicy(EmbodiedDiffusionFSDPPolicy):
+class EmbodiedARTFSDPPolicy(EmbodiedFSDPActor):
     """FSDP policy worker for DiffusionART with complete-group covariance guidance."""
 
     @Worker.timer("actor/compute_adv")
@@ -228,7 +231,7 @@ class EmbodiedARTFSDPPolicy(EmbodiedDiffusionFSDPPolicy):
             for idx, micro_batch in enumerate(micro_batches):
                 forward_inputs = micro_batch["forward_inputs"]
                 model_inputs = put_tensor_device(
-                    self._filter_condition_inputs(forward_inputs), self.device
+                    filter_velocity_condition_inputs(forward_inputs), self.device
                 )
                 guidance_direction = forward_inputs["art_guidance_direction"].to(
                     self.device
@@ -263,7 +266,13 @@ class EmbodiedARTFSDPPolicy(EmbodiedDiffusionFSDPPolicy):
                         :, timestep_index
                     ].to(self.device)
 
-                    velocity = self.forward_velocity(model_inputs, states, sigmas)
+                    velocity = forward_velocity(
+                        self.model,
+                        model_inputs,
+                        states,
+                        sigmas,
+                        amp_context=self.amp_context,
+                    )
                     if coordinate_mask is not None:
                         chunk, dims = guidance_direction.shape[1:]
                         velocity = velocity[:, :chunk, :dims]
@@ -332,14 +341,25 @@ class EmbodiedARTFSDPPolicy(EmbodiedDiffusionFSDPPolicy):
         mean_metrics.update(_art_mask_count_metrics(mask_counts, "actor"))
         return mean_metrics
 
+    @torch.no_grad()
     def _precompute_old_velocities(self) -> None:
         """Replay frozen pre-update velocities on the actor so numerics match."""
         forward_inputs = self.rollout_batch["forward_inputs"]
-        forward_inputs["art_old_velocity"] = self.replay_velocities(
-            forward_inputs,
-            forward_inputs["art_states"],
-            forward_inputs["art_sigmas"],
-        )
+        was_training = self.model.training
+        self.model.eval()
+        try:
+            forward_inputs["art_old_velocity"] = replay_velocities(
+                self.model,
+                forward_inputs,
+                forward_inputs["art_states"],
+                forward_inputs["art_sigmas"],
+                micro_batch_size=int(self.cfg.actor.micro_batch_size),
+                device=self.device,
+                amp_context=self.amp_context,
+            )
+        finally:
+            self.model.train(was_training)
+            self.torch_platform.empty_cache()
 
     def _window_loss_scale(self, window_batch: dict[str, Any]) -> float | None:
         """Scale trajectory windows by active chunk count; skip all-masked windows."""

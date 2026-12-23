@@ -352,9 +352,11 @@ def test_art_trajectory_preparation_preserves_episode_windows_and_timesteps():
     torch.testing.assert_close(inputs["art_sigmas"], 1 - selected / 4)
     torch.testing.assert_close(inputs["art_sigmas_next"], 0.75 - selected / 4)
     assert selected.shape == (rows, 2)
+    from rlinf.algorithms.diffusion.velocity import filter_velocity_condition_inputs
+
     for window in windows:
         batch = select_nested_rows(worker.rollout_batch, window)
-        replay = worker._filter_condition_inputs(batch["forward_inputs"])
+        replay = filter_velocity_condition_inputs(batch["forward_inputs"])
         # Flattened rows are decision-major, so the episode is the row modulo 4.
         assert replay["observation/state"][:, 0].tolist() == (window % 4).tolist()
         assert not any(key.startswith("art_") for key in replay)
@@ -1153,6 +1155,17 @@ def test_openpi_art_and_nft_share_velocity_but_keep_distinct_horizons(
             velocity_inputs=state_inputs,
         )["v_theta"]
         model.rl_cfg = replace(model.rl_cfg, rl_mode="default", is_nft=True)
+        default_nft_velocity = model(
+            forward_type=ForwardType.VELOCITY,
+            forward_inputs=forward_inputs,
+            velocity_inputs=state_inputs,
+        )["v_theta"]
+        full_nft_velocity = model(
+            forward_type=ForwardType.VELOCITY,
+            forward_inputs=forward_inputs,
+            velocity_inputs=state_inputs,
+            executed_only=False,
+        )["v_theta"]
         executed_velocity = model(
             forward_type=ForwardType.VELOCITY,
             forward_inputs=forward_inputs,
@@ -1160,7 +1173,11 @@ def test_openpi_art_and_nft_share_velocity_but_keep_distinct_horizons(
             executed_only=True,
         )["v_theta"]
     assert full_velocity.shape == (2, 4, 4)
+    assert default_nft_velocity.shape == (2, 2, 4)
+    assert full_nft_velocity.shape == (2, 4, 4)
     assert executed_velocity.shape == (2, 2, 4)
+    torch.testing.assert_close(full_velocity[:, :2], default_nft_velocity)
+    torch.testing.assert_close(full_velocity, full_nft_velocity)
     torch.testing.assert_close(full_velocity[:, :2], executed_velocity)
 
     model.rl_cfg = replace(model.rl_cfg, rl_mode="art", is_nft=False)

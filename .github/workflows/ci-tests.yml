@@ -398,7 +398,6 @@ jobs:
               - 'rlinf/algorithms/diffusion/**'
               - 'rlinf/algorithms/refl_scorers.py'
               - 'rlinf/workers/actor/fsdp_art_policy_worker.py'
-              - 'rlinf/workers/actor/fsdp_diffusion_policy_worker.py'
               - 'rlinf/workers/actor/fsdp_nft_policy_worker.py'
               - 'rlinf/workers/actor/fsdp_refl_policy_worker.py'
               - 'rlinf/workers/rollout/apxinf/**'

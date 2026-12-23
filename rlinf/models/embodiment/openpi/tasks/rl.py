@@ -798,12 +798,16 @@ class Pi0RL(EnvIO, Pi0, BasePolicy):
         forward_inputs: dict[str, torch.Tensor],
         velocity_inputs: dict[str, torch.Tensor],
         *,
-        executed_only: bool = False,
+        executed_only: bool | None = None,
         compute_values: bool = False,
         env_name: str | None = None,
         **kwargs,
     ) -> dict[str, Any]:
-        """Predict velocities over the full denoising state or the executed chunk."""
+        """Predict velocities over the full denoising state or the executed chunk.
+
+        When ``executed_only`` is omitted, NFT slices to the executed action
+        chunk (``self.rl_cfg.is_nft``) and other modes keep the full horizon.
+        """
         del kwargs
         result = self._velocity_forward(
             forward_inputs,
@@ -811,6 +815,8 @@ class Pi0RL(EnvIO, Pi0, BasePolicy):
             compute_values,
             env_name=env_name,
         )
+        if executed_only is None:
+            executed_only = bool(self.rl_cfg.is_nft)
         if executed_only:
             result["v_theta"] = result["v_theta"][:, : self.action_chunk, :]
         return result

@@ -22,7 +22,7 @@ from typing import Any
 
 import numpy as np
 import torch
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from rlinf.algorithms.diffusion.nft import (
     build_nft_schedule,
@@ -33,15 +33,40 @@ from rlinf.algorithms.diffusion.nft import (
     resample_nft_inputs,
     update_nft_ema,
 )
+from rlinf.algorithms.diffusion.velocity import (
+    filter_velocity_condition_inputs,
+    forward_velocity,
+)
+from rlinf.algorithms.diffusion.velocity import (
+    replay_velocities as replay_model_velocities,
+)
+from rlinf.hybrid_engines.fsdp import mixed_precision as fsdp_mp
 from rlinf.scheduler.worker.worker import Worker
 from rlinf.utils.distributed import all_reduce_dict
 from rlinf.utils.metric_utils import append_to_dict
 from rlinf.utils.nested_dict_process import put_tensor_device, split_dict_to_chunk
 from rlinf.utils.pinned_offload import pinned_offload_context
+from rlinf.utils.precision import torch_dtype_from_precision
 from rlinf.utils.utils import clear_memory
-from rlinf.workers.actor.fsdp_diffusion_policy_worker import (
-    EmbodiedDiffusionFSDPPolicy,
-)
+from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+
+
+def _should_apply_ref_mixed_precision(actor_cfg: Any) -> bool:
+    """Return whether the unsharded reference model should mirror FSDP1 mixed precision."""
+    fsdp_cfg = actor_cfg.get("fsdp_config")
+    if not fsdp_cfg:
+        return False
+    if fsdp_mp.normalize_fsdp_strategy(fsdp_cfg) != "fsdp":
+        return False
+    if OmegaConf.select(fsdp_cfg, "amp_autocast.enabled", default=False):
+        return False
+    mp_cfg = fsdp_cfg.get("mixed_precision") or {}
+    if fsdp_mp.has_root_forward_input_cast(mp_cfg):
+        return False
+    has_rules = bool(fsdp_cfg.get("mixed_precision_rules") or {})
+    root_param_dtype = torch_dtype_from_precision(mp_cfg.get("param_dtype", None))
+    root_buffer_dtype = torch_dtype_from_precision(mp_cfg.get("buffer_dtype", None))
+    return has_rules or root_param_dtype is not None or root_buffer_dtype is not None
 
 
 class _RolloutEMA:
@@ -187,17 +212,14 @@ class _RolloutEMA:
                     self.state_dict[key] = state[key]
 
 
-class EmbodiedNFTFSDPPolicy(EmbodiedDiffusionFSDPPolicy):
+class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
     """FSDP policy worker for Diffusion-NFT with optional lagged rollout EMA."""
-
-    version: int = 0
-    enable_sft_co_train: bool = False
-    _rollout_ema: _RolloutEMA | None = None
 
     def __init__(self, cfg: DictConfig) -> None:
         super().__init__(cfg)
+        self._cached_ref_model: torch.nn.Module | None = None
         tau_cfg = self.cfg.algorithm.get("nft_tau", 1.0)
-        self._rollout_ema = (
+        self._rollout_ema: _RolloutEMA | None = (
             _RolloutEMA(
                 tau_cfg,
                 use_fp32=bool(self.cfg.algorithm.get("nft_ema_fp32", False)),
@@ -266,6 +288,73 @@ class EmbodiedNFTFSDPPolicy(EmbodiedDiffusionFSDPPolicy):
             return self._rollout_ema.state_dict
         return super().get_rollout_state_dict()
 
+    @torch.no_grad()
+    def replay_velocities(
+        self,
+        condition_inputs: dict[str, Any],
+        states: torch.Tensor,
+        timesteps: torch.Tensor,
+        *,
+        reference_state_dict: dict[str, Any] | None = None,
+        env_name: str | None = None,
+        **velocity_kwargs: Any,
+    ) -> torch.Tensor:
+        """Evaluate frozen velocities on the online actor or cached reference model.
+
+        Uses the online actor in eval mode when ``reference_state_dict`` is
+        ``None``; otherwise offloads online actor weights and evaluates
+        ``reference_state_dict`` in a cached non-FSDP reference model. Always
+        restores model training mode and weight residency on exit.
+        """
+        use_reference = reference_state_dict is not None
+        training_was_on_device = False
+        was_training = self.model.training
+        try:
+            if use_reference:
+                if not self.is_weight_offloaded:
+                    self.offload_param_and_grad()
+                    training_was_on_device = True
+                    clear_memory()
+                if self._cached_ref_model is None:
+                    ref_model = self.model_provider_func()
+                    if _should_apply_ref_mixed_precision(self.cfg.actor):
+                        fsdp_mp.apply_mixed_precision(ref_model, self.cfg.actor)
+                    ref_model.requires_grad_(False)
+                    ref_model.eval()
+                    ref_model.prepare_reference_model()
+                    self._cached_ref_model = ref_model
+                self._cached_ref_model.load_state_dict(
+                    reference_state_dict, strict=False
+                )
+                self._cached_ref_model.to(self.device)
+                active_model = self._cached_ref_model
+            else:
+                self.model.eval()
+                active_model = self.model
+
+            return replay_model_velocities(
+                active_model,
+                condition_inputs,
+                states,
+                timesteps,
+                micro_batch_size=int(self.cfg.actor.micro_batch_size),
+                device=self.device,
+                amp_context=self.amp_context,
+                env_name=env_name,
+                **velocity_kwargs,
+            )
+        finally:
+            if use_reference:
+                if self._cached_ref_model is not None:
+                    with pinned_offload_context():
+                        self._cached_ref_model.to("cpu")
+                clear_memory()
+                if training_was_on_device:
+                    self.load_param_and_grad(self.device)
+            else:
+                self.model.train(was_training)
+                self.torch_platform.empty_cache()
+
     def _precompute_training_inputs(
         self,
         *,
@@ -297,7 +386,6 @@ class EmbodiedNFTFSDPPolicy(EmbodiedDiffusionFSDPPolicy):
                 xcur,
                 timesteps,
                 reference_state_dict=reference_state_dict,
-                executed_only=True,
                 env_name=env_name,
             )
 
@@ -378,11 +466,12 @@ class EmbodiedNFTFSDPPolicy(EmbodiedDiffusionFSDPPolicy):
                         x_t.dtype,
                         num_steps=num_steps,
                     )
-                    v_theta = self.forward_velocity(
-                        self._filter_condition_inputs(forward_inputs),
+                    v_theta = forward_velocity(
+                        self.model,
+                        filter_velocity_condition_inputs(forward_inputs),
                         x_t,
                         timesteps,
-                        executed_only=True,
+                        amp_context=self.amp_context,
                         env_name=env_name,
                     )
                     loss, step_metrics = compute_nft_loss(
