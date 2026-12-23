@@ -171,14 +171,12 @@ Multi-turn image trajectories or large per-token tensors can fill rollout-node m
      disk_offload:
        dir: /mnt/shared/rlinf_offload
 
-While queued and in-flight payloads stay below ``session_server.disk_offload.max_memory_bytes`` (per server), turns remain in memory on the payload channel. Above that limit, the session server writes large images, top-K logprob tables, and tensor blobs of at least ``session_server.disk_offload.min_offload_bytes`` asynchronously to per-group files, including for groups already in progress. Once actor training frees enough memory, later turns return to memory.
+While queued and in-flight payloads stay below ``session_server.disk_offload.max_memory_bytes`` (per server), turns remain in memory on the payload channel. Above that limit, the session server writes large images, top-K logprob tables, and tensor blobs of at least ``session_server.disk_offload.min_offload_bytes`` asynchronously to per-group temporary files, including for groups already in progress. Once actor training frees enough memory, later turns return to memory.
 
 Choose the storage mode that matches your cluster filesystem:
 
-- **Shared filesystem** (``shared_storage: true``, default): Mount the same directory on rollout, actor, and driver (buffer) nodes, such as Lustre or GPFS. Actors read blobs directly from disk and delete each file after reading; the buffer worker deletes dropped groups directly.
+- **Shared filesystem** (``shared_storage: true``, default): Mount the same directory on rollout, actor, and buffer worker nodes, such as Lustre or GPFS. Actors read blobs directly from disk and delete each file after reading; the buffer worker deletes dropped groups directly.
 - **Local disk** (``shared_storage: false``): Write to node-local storage such as NVMe on rollout nodes. Actors fetch offloaded blobs from the rollout node's session server and delete them on read; the buffer worker deletes dropped groups over HTTP.
-
-To retain completed ready groups across restarts, set ``disk_offload.persist_ready_groups`` to ``true`` on a shared filesystem. The session server writes self-contained per-group archives and the buffer worker records lightweight metadata indexes, reloading unconsumed groups automatically on resume.
 
 Set ``disk_offload.compression`` to ``"lz4"`` or ``"zstd"`` to reduce disk usage, and set ``disk_offload.max_disk_bytes`` to cap active offload space per server with backpressure. See the configuration reference below and :ref:`session-server-metrics` to monitor disk usage.
 
@@ -331,13 +329,10 @@ Configuration and Limits
         - Apply ``-100.0`` logit bias to visual special tokens during sampling (incompatible with ``algorithm.score_centering: true`` and ``session_server.verify_assembly: true``).
       * - ``disk_offload.dir``
         - ``null``
-        - Root directory for per-group offload files (agentic HTTP session servers only; ``null`` disables disk offload).
+        - Directory for per-group temporary offload files (agentic HTTP session servers only; ``null`` disables disk offload).
       * - ``disk_offload.shared_storage``
         - ``True``
-        - Read and delete offloaded files directly on a shared filesystem mounted across rollout, actor, and driver nodes (``True``), or fetch and delete local-disk files over the session server HTTP port (``False``).
-      * - ``disk_offload.persist_ready_groups``
-        - ``False``
-        - Persist self-contained per-group archives and ready-group metadata under ``disk_offload.dir`` so buffered ready groups reload on restart (requires ``session_server.enable: true``, ``disk_offload.dir``, and ``disk_offload.shared_storage: true``).
+        - Read and delete offloaded files directly on a shared filesystem mounted across rollout, actor, and buffer worker nodes (``True``), or fetch and delete local-disk files over the session server HTTP port (``False``).
       * - ``disk_offload.max_memory_bytes``
         - 4 GiB
         - Per-server in-memory byte watermark (queued plus in-flight) before disk offload begins (``0`` offloads every eligible blob immediately).
@@ -349,7 +344,7 @@ Configuration and Limits
         - Per-server disk cap for active offload files, in bytes (``0`` disables the cap); writes wait for space to free before timing out.
       * - ``disk_offload.io_threads``
         - ``4``
-        - Background worker threads per server for disk offload writes and reads (``>= 1``).
+        - Background worker threads per pool (write and read/control) per server for disk offload (``>= 1``).
       * - ``disk_offload.compression``
         - ``"none"``
         - Blob compression codec: ``"none"``, ``"lz4"``, or ``"zstd"`` (incompressible blobs fall back to raw storage).
@@ -414,7 +409,7 @@ Configuration and Limits
       * - Fault tolerance
         - If a session server exits, the run terminates without automatic restart.
       * - Payload disk offload
-        - ``session_server.disk_offload.dir`` supports agentic HTTP session servers only. Files are removed on shutdown by default; enable ``disk_offload.persist_ready_groups: true`` with shared storage to retain sealed ready groups across restarts.
+        - ``session_server.disk_offload.dir`` supports agentic HTTP session servers only; offloaded files are temporary and removed on shutdown.
 
 Related Extensions
 ------------------

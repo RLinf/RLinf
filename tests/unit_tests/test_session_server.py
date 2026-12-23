@@ -11817,7 +11817,6 @@ class TestTieredPayloadOffload:
         )
         assert cfg.session_server.disk_offload.dir is None
         assert cfg.session_server.disk_offload.shared_storage is True
-        assert cfg.session_server.disk_offload.persist_ready_groups is False
         assert cfg.session_server.disk_offload.max_memory_bytes == 4 * 1024**3
         assert cfg.session_server.disk_offload.min_offload_bytes == 64 * 1024
         assert cfg.session_server.disk_offload.max_disk_bytes == 0
@@ -11832,7 +11831,6 @@ class TestTieredPayloadOffload:
                     "disk_offload": {
                         "dir": f"  {tmp_path}  ",
                         "shared_storage": False,
-                        "persist_ready_groups": False,
                         "max_memory_bytes": 0,
                         "min_offload_bytes": 1024,
                         "max_disk_bytes": 10 * 1024**2,
@@ -11850,7 +11848,6 @@ class TestTieredPayloadOffload:
         assert parsed is not None
         assert parsed.offload_dir == str(tmp_path)
         assert parsed.shared_storage is False
-        assert parsed.persist_ready_groups is False
         assert parsed.compression == "lz4"
 
         # Whitespace-only offload.dir normalizes to disabled (None).
@@ -11861,22 +11858,6 @@ class TestTieredPayloadOffload:
             validate_session_server_cfg(ws_cfg).session_server.disk_offload.dir is None
         )
         assert SessionServerWorker._parse_disk_offload_config(ws_cfg) is None
-
-        # Non-session-server ready-group persistence is rejected fast.
-        with pytest.raises(ValueError, match="requires session_server.enable=True"):
-            validate_session_server_cfg(
-                OmegaConf.create(
-                    {
-                        "session_server": {
-                            "enable": False,
-                            "disk_offload": {
-                                "dir": str(tmp_path),
-                                "persist_ready_groups": True,
-                            },
-                        }
-                    }
-                )
-            )
 
         # Unknown keys and non-int/non-bool values fail identically in both entrypoints.
         for bad_block, pattern in (
@@ -11893,7 +11874,7 @@ class TestTieredPayloadOffload:
             with pytest.raises(ValueError, match=pattern):
                 SessionServerWorker._parse_disk_offload_config(bad_cfg)
 
-        # Range, task-type, and persistence gating checks.
+        # Range and task-type gating checks.
         bad_cases = [
             ("reasoning", "not_a_mapping", "must be a mapping"),
             ("reasoning", {"max_memory_bytes": -1}, "max_memory_bytes must be >= 0"),
@@ -11901,25 +11882,6 @@ class TestTieredPayloadOffload:
             ("reasoning", {"max_disk_bytes": -1}, "max_disk_bytes must be >= 0"),
             ("reasoning", {"io_threads": 0}, "io_threads must be >= 1"),
             ("reasoning", {"compression": "gzip"}, "compression must be"),
-            (
-                "reasoning",
-                {"persist_ready_groups": "yes"},
-                "persist_ready_groups must be a bool",
-            ),
-            (
-                "reasoning",
-                {"persist_ready_groups": True},
-                "requires session_server.disk_offload.dir",
-            ),
-            (
-                "reasoning",
-                {
-                    "dir": str(tmp_path),
-                    "shared_storage": False,
-                    "persist_ready_groups": True,
-                },
-                "requires session_server.disk_offload.shared_storage=True",
-            ),
             ("embodied", {"dir": str(tmp_path)}, "supported only for agentic"),
         ]
         for task_type, bad_offload, pattern in bad_cases:
@@ -11966,6 +11928,8 @@ class TestTieredPayloadOffload:
     def test_shared_storage_end_to_end_bytes_tensors_topk_and_slice_read(
         self, tmp_path
     ):
+        import math
+
         from rlinf.workers.rollout.session_server.payload import payload_key_for
         from rlinf.workers.rollout.session_server.payload_disk_store import (
             PayloadBlobClientPool,
@@ -11979,8 +11943,8 @@ class TestTieredPayloadOffload:
         experts = torch.arange(64 * 4 * 2, dtype=torch.uint8).reshape(64, 4, 2)
         bf16_tensor = torch.linspace(-3.0, 3.0, 48, dtype=torch.bfloat16).reshape(6, 8)
         empty_tensor = torch.empty((0, 4), dtype=torch.int32)
-        topk_ids = [[4, 10, 11, 12], [5, 20, 21, 22]]
-        topk_lps = [[-0.1, -1.0, -2.0, -3.0], [-0.2, -1.5, -2.5, -3.5]]
+        topk_ids = [[4, 10, 11, 2**31 + 7], [5, 20, 21, 22]]
+        topk_lps = [[-0.1, -1.0, -2.0, -math.inf], [-0.2, -1.5, -2.5, -3.5]]
 
         async def _run():
             ch = self._make_async_payload_channel(
@@ -12035,7 +11999,19 @@ class TestTieredPayloadOffload:
                 assert os.path.isfile(blob_path)
 
                 fin = self._make_finalize_part(
-                    10, blob_locator=blob_locator, blob_shared=blob_shared
+                    10,
+                    verdicts={
+                        0: {
+                            "kept_lens": {0: 2},
+                            "continues_prev": [False],
+                            "is_end": {0: True},
+                            "not_training": {},
+                            "extra_fields_train": {},
+                            "fold_trajectory": False,
+                        }
+                    },
+                    blob_locator=blob_locator,
+                    blob_shared=blob_shared,
                 )
                 assert await writer.put(
                     0, 10, fin, await_completion=True, weight=inline_bytes
@@ -12055,6 +12031,7 @@ class TestTieredPayloadOffload:
                     "topk_ids:0:0",
                     "topk_logprobs:0:0",
                 }
+                assert gp.offloaded_blobs.entries["topk_ids:0:0"].dtype == "i64"
                 step0 = await store.collect_metrics()
                 assert step0["offloaded_blobs_count"] == 5
                 assert step0["offloaded_bytes"] > 0
@@ -12086,10 +12063,22 @@ class TestTieredPayloadOffload:
                     assert loaded.extra_blobs["empty_t"].shape == (0, 4)
                     turn = next(p for p in loaded.parts if not p.last)
                     assert turn.topk_ids == topk_ids
+                    assert turn.topk_logprobs is not None
+                    assert turn.topk_logprobs[0][3] == -math.inf
                     assert torch.allclose(
                         torch.tensor(turn.topk_logprobs, dtype=torch.float32),
                         torch.tensor(topk_lps, dtype=torch.float32),
+                        equal_nan=False,
                     )
+                    assembled = assemble_group_payload(
+                        loaded,
+                        return_logprobs=True,
+                        expect_topk=True,
+                        merge_continuous_turns=False,
+                    )
+                    assert assembled.rollout_topk_ids == [topk_ids]
+                    assert assembled.rollout_topk_logprobs is not None
+                    assert assembled.rollout_topk_logprobs[0][0][3] == -math.inf
                     assert not os.path.exists(blob_path)
                     step1 = await store.collect_metrics()
                     assert step1["offloaded_blobs_count"] == 0
@@ -12450,7 +12439,6 @@ class TestTieredPayloadOffload:
             worker = RolloutBufferWorker.__new__(RolloutBufferWorker)
             worker._payload_channels = [ch]
             worker._blob_cleaner = AsyncPayloadBlobCleaner(timeout_s=10.0)
-            worker._persisted_files = {}
 
             shared_store = PayloadDiskStore(
                 PayloadDiskOffloadConfig(
@@ -12502,6 +12490,23 @@ class TestTieredPayloadOffload:
                     await worker._release_payload(meta)
                     assert os.listdir(store.root_dir) == []
                 assert local_store.stats()["offloaded_disk_bytes"] == 0
+
+                # Releasing a file:// under an unmounted/missing directory logs a warning.
+                from rlinf.workers.rollout.session_server import (
+                    payload_disk_store as pds_mod,
+                )
+
+                warnings_logged: list[str] = []
+                orig_warn = pds_mod.logger.warning
+                pds_mod.logger.warning = lambda msg, *a, **kw: warnings_logged.append(
+                    str(msg)
+                )
+                try:
+                    missing_uri = (tmp_path / "unmounted_dir" / "g_999.rblob").as_uri()
+                    await worker._blob_cleaner.release_locator(missing_uri)
+                finally:
+                    pds_mod.logger.warning = orig_warn
+                assert any("not visible on this node" in msg for msg in warnings_logged)
             finally:
                 await worker._blob_cleaner.aclose()
                 await server.close()
@@ -12520,6 +12525,17 @@ class TestTieredPayloadOffload:
             parse_file_locator,
             unlink_offload_file,
         )
+
+        def _hook_quota_wait(store: PayloadDiskStore) -> threading.Event:
+            entered = threading.Event()
+            orig_wait = store._quota_cond.wait
+
+            def _signaling_wait(timeout=None):
+                entered.set()
+                return orig_wait(timeout=timeout)
+
+            store._quota_cond.wait = _signaling_wait  # type: ignore[method-assign]
+            return entered
 
         # 1. Sync quota fail, shared-FS lazy refresh, and transient backpressure wait.
         quota_store = PayloadDiskStore(
@@ -12541,8 +12557,10 @@ class TestTieredPayloadOffload:
                 quota_store.write_blobs_sync(2, {"img:b": b"B" * 2000})
 
             # Backpressure wait succeeds once another consumer frees space.
+            wait_entered = _hook_quota_wait(quota_store)
+
             def _free_later() -> None:
-                time.sleep(0.08)
+                assert wait_entered.wait(timeout=5.0)
                 unlink_offload_file(parse_file_locator(sealed1[0]))
 
             freer = threading.Thread(target=_free_later)
@@ -12553,20 +12571,25 @@ class TestTieredPayloadOffload:
             freer.join(timeout=2.0)
             assert refs2 is not None and "img:b" in refs2
             quota_store.abort_group_sync(2)
+
+            # Late oversized write on an already-aborted group returns None (no OSError).
+            assert quota_store.write_blobs_sync(2, {"img:huge": b"H" * 10000}) is None
         finally:
             quota_store.close()
 
-        # 2. Oversized write fails fast via PayloadWriter.on_write_failure and zeroes pending_bytes.
+        # 2. Oversized write & timeout proactively abort in store and zero pending_bytes.
         async def _run_oversized_writer() -> None:
             store_os = PayloadDiskStore(
                 PayloadDiskOffloadConfig(
                     offload_dir=str(tmp_path / "oversized"),
-                    shared_storage=True,
+                    shared_storage=False,
                     max_memory_bytes=0,
                     min_offload_bytes=0,
                     max_disk_bytes=4096,
+                    io_threads=1,
                 ),
                 server_index=0,
+                get_base_url=lambda: "http://127.0.0.1:1",
             )
             ch = self._make_async_payload_channel(
                 f"test-oversized-{uuid.uuid4().hex[:8]}"
@@ -12579,7 +12602,7 @@ class TestTieredPayloadOffload:
             writer = PayloadWriter(
                 [ch],
                 max_pending_bytes=64 * 1024,
-                put_timeout_s=5.0,
+                put_timeout_s=0.25,
                 on_write_failure=_on_fail,
                 on_peer_failure=failed_keys.append,
                 disk_store=store_os,
@@ -12594,9 +12617,27 @@ class TestTieredPayloadOffload:
                     await task
                 assert len(failed_keys) == 1
                 assert writer.pending_bytes == 0
+                assert store_os.is_group_aborted(99)
+
+                # Fill quota so group 100 times out inside write_blobs; _offload_and_put
+                # must proactively abort group 100 even though _on_fail does not.
+                assert await store_os.write_blobs(98, {"img:fill": b"F" * 4000})
+                _, task_to = await writer.emit_part(
+                    0,
+                    self._make_part(100, new_images={"wait": b"W" * 1000}),
+                    in_flight_inline_bytes=0,
+                )
+                if task_to is not None:
+                    await task_to
+                assert len(failed_keys) == 2
+                assert writer.pending_bytes == 0
+                assert store_os.is_group_aborted(100)
             finally:
                 await writer.aclose()
                 await store_os.aclose()
+            # Closing a local-disk store zeroes live disk bytes cleanly.
+            assert store_os.stats()["offloaded_disk_bytes"] == 0
+            assert store_os.stats()["offloaded_groups_active"] == 0
 
         asyncio.run(_run_oversized_writer())
 
@@ -12662,6 +12703,166 @@ class TestTieredPayloadOffload:
                 resume_event.set()
                 monkeypatch.setattr(_BlobCodecHelper, "pwrite_all", orig_pwrite)
                 store_conc.close()
+
+        # 4. Async backpressure must never deadlock HTTP consume/delete, seal,
+        #    abort, or collect_metrics even when io_threads=1 is saturated by writers.
+        async def _run_pool_isolation_checks() -> None:
+            # 4a. Local-disk mode: saturated writer unblocked by handle_http_get
+            #     and handle_http_delete on the control pool.
+            local_store = PayloadDiskStore(
+                PayloadDiskOffloadConfig(
+                    offload_dir=str(tmp_path / "bp_local"),
+                    shared_storage=False,
+                    max_disk_bytes=5000,
+                    io_threads=1,
+                ),
+                server_index=0,
+                get_base_url=lambda: "http://127.0.0.1:1",
+            )
+            try:
+                assert (
+                    await local_store.write_blobs(1, {"img:a": b"A" * 4000}) is not None
+                )
+                sealed1 = await local_store.seal_group(1)
+                assert sealed1 is not None
+                token1 = sealed1[0].rsplit("/", 1)[-1]
+
+                w2_entered = _hook_quota_wait(local_store)
+                blocked_w2 = asyncio.create_task(
+                    local_store.write_blobs(
+                        2, {"img:b": b"B" * 2000}, wait_timeout_s=5.0
+                    )
+                )
+                assert await asyncio.to_thread(w2_entered.wait, 5.0)
+                assert not blocked_w2.done()
+                fetched = await asyncio.wait_for(
+                    local_store.handle_http_get(token1, consume=True), timeout=2.0
+                )
+                assert fetched["group_id"] == 1
+                refs2 = await asyncio.wait_for(blocked_w2, timeout=2.0)
+                assert refs2 is not None and "img:b" in refs2
+
+                sealed2 = await local_store.seal_group(2)
+                assert sealed2 is not None
+                token2 = sealed2[0].rsplit("/", 1)[-1]
+                w3_entered = _hook_quota_wait(local_store)
+                blocked_w3 = asyncio.create_task(
+                    local_store.write_blobs(
+                        3, {"img:c": b"C" * 4000}, wait_timeout_s=5.0
+                    )
+                )
+                assert await asyncio.to_thread(w3_entered.wait, 5.0)
+                assert not blocked_w3.done()
+                assert (
+                    await asyncio.wait_for(
+                        local_store.handle_http_delete(token2), timeout=2.0
+                    )
+                    is True
+                )
+                refs3 = await asyncio.wait_for(blocked_w3, timeout=2.0)
+                assert refs3 is not None and "img:c" in refs3
+
+                # Aborting a group currently waiting on quota wakes it immediately.
+                w4_entered = _hook_quota_wait(local_store)
+                blocked_w4 = asyncio.create_task(
+                    local_store.write_blobs(
+                        4, {"img:d": b"D" * 2000}, wait_timeout_s=5.0
+                    )
+                )
+                assert await asyncio.to_thread(w4_entered.wait, 5.0)
+                assert not blocked_w4.done()
+                await asyncio.wait_for(local_store.abort_group(4), timeout=2.0)
+                assert await asyncio.wait_for(blocked_w4, timeout=2.0) is None
+            finally:
+                await local_store.aclose()
+
+            # 4b. Shared-storage mode: saturated writer does not starve
+            #     seal_group, collect_metrics, or abort_group.
+            shared_store = PayloadDiskStore(
+                PayloadDiskOffloadConfig(
+                    offload_dir=str(tmp_path / "bp_shared"),
+                    shared_storage=True,
+                    max_disk_bytes=5000,
+                    io_threads=1,
+                ),
+                server_index=0,
+            )
+            try:
+                assert (
+                    await shared_store.write_blobs(10, {"img:a": b"A" * 4000})
+                    is not None
+                )
+                w11_entered = _hook_quota_wait(shared_store)
+                blocked_w11 = asyncio.create_task(
+                    shared_store.write_blobs(
+                        11, {"img:b": b"B" * 2000}, wait_timeout_s=5.0
+                    )
+                )
+                assert await asyncio.to_thread(w11_entered.wait, 5.0)
+                assert not blocked_w11.done()
+                sealed10 = await asyncio.wait_for(
+                    shared_store.seal_group(10), timeout=2.0
+                )
+                assert sealed10 is not None
+                metrics = await asyncio.wait_for(
+                    shared_store.collect_metrics(), timeout=2.0
+                )
+                assert metrics["offloaded_disk_bytes"] == 4000
+                await asyncio.wait_for(shared_store.abort_group(10), timeout=2.0)
+                refs11 = await asyncio.wait_for(blocked_w11, timeout=2.0)
+                assert refs11 is not None and "img:b" in refs11
+            finally:
+                await shared_store.aclose()
+
+        asyncio.run(_run_pool_isolation_checks())
+
+        # 5. Concurrent shared-usage reconcile during abort must never
+        #    double-subtract _approx_disk_bytes below another live group's bytes.
+        store_race = PayloadDiskStore(
+            PayloadDiskOffloadConfig(
+                offload_dir=str(tmp_path / "double_sub"),
+                shared_storage=True,
+                max_disk_bytes=5000,
+            ),
+            server_index=0,
+        )
+        try:
+            assert store_race.write_blobs_sync(1, {"img:a": b"A" * 3000}) is not None
+            assert store_race.write_blobs_sync(2, {"img:b": b"B" * 2000}) is not None
+            orig_close_unlink = store_race._close_and_unlink_active
+
+            def _reconciling_unlink(state):
+                unlinked = orig_close_unlink(state)
+                store_race._refresh_shared_usage_sync()
+                return unlinked
+
+            store_race._close_and_unlink_active = _reconciling_unlink  # type: ignore[method-assign]
+            store_race.abort_group_sync(1)
+            assert store_race._approx_disk_bytes == 2000
+            with pytest.raises(OSError, match="quota exceeded"):
+                store_race.write_blobs_sync(3, {"img:c": b"C" * 3500})
+
+            # Same check for sealed shared_path unlinked while a reconcile runs.
+            assert store_race.seal_group_sync(2) is not None
+            assert store_race.write_blobs_sync(4, {"img:d": b"D" * 1500}) is not None
+            from rlinf.workers.rollout.session_server import (
+                payload_disk_store as pds_mod,
+            )
+
+            orig_unlink_fn = pds_mod.unlink_offload_file
+
+            def _reconciling_shared_unlink(path):
+                res = orig_unlink_fn(path)
+                store_race._refresh_shared_usage_sync()
+                return res
+
+            monkeypatch.setattr(
+                pds_mod, "unlink_offload_file", _reconciling_shared_unlink
+            )
+            store_race.abort_group_sync(2)
+            assert store_race._approx_disk_bytes == 1500
+        finally:
+            store_race.close()
 
     def test_compression_codecs_roundtrip_and_slice_read(self, tmp_path):
         from rlinf.scheduler.transport.compression import TensorCodec
@@ -13083,6 +13284,13 @@ class TestTieredPayloadOffload:
                     slices={"extra:typo": (0, 1)},
                     consume=False,
                 )
+            with pytest.raises(KeyError, match="Slice key"):
+                pool.read_manifest(
+                    manifest,
+                    keys=[],
+                    slices={"extra:typo": (0, 1)},
+                    consume=True,
+                )
             assert os.path.isfile(parse_file_locator(locator))
 
             restored = pool.read_manifest(manifest, consume=True)
@@ -13090,12 +13298,22 @@ class TestTieredPayloadOffload:
             assert torch.equal(restored["extra:neg"], torch.tensor([-1.0, -2.0, -3.0]))
             assert restored["img:sha"] == b"TAIL"
             assert not os.path.exists(parse_file_locator(locator))
+
+            # Empty-key consume=True still deletes the backing file cleanly.
+            refs_empty = store_special.write_blobs_sync(2, {"img:e": b"EMPTY"})
+            sealed_empty = store_special.seal_group_sync(2)
+            assert refs_empty is not None and sealed_empty is not None
+            empty_manifest = OffloadedBlobManifest(
+                group_id=2, locator=sealed_empty[0], shared=True, entries=refs_empty
+            )
+            assert pool.read_manifest(empty_manifest, keys=[], consume=True) == {}
+            assert not os.path.exists(parse_file_locator(sealed_empty[0]))
         finally:
             pool.close()
             store_special.close()
         assert not os.path.exists(parent_run_dir)
 
-        # 2. Partial multi-blob dtype error accounts written bytes cleanly on abort.
+        # 2. Partial multi-blob dtype error accounts written bytes both before and after abort.
         store_err = PayloadDiskStore(
             PayloadDiskOffloadConfig(
                 offload_dir=str(tmp_path / "err"), shared_storage=False
@@ -13113,7 +13331,248 @@ class TestTieredPayloadOffload:
                         "extra:bad": torch.empty(2, dtype=torch.uint16),
                     },
                 )
+            assert store_err.stats()["offloaded_disk_bytes"] == 3000
             store_err.abort_group_sync(11)
             assert store_err.stats()["offloaded_disk_bytes"] == 1000
         finally:
             store_err.close()
+
+        # 3. Finalizing groups stay counted in _in_flight_inline_bytes() until
+        #    finalize_part settles on the payload channel.
+        async def _run_finalizing_bytes_check() -> None:
+            cfg = OmegaConf.create(
+                {
+                    "runner": {"seq_length": 128},
+                    "algorithm": {"group_size": 1, "recompute_logprobs": False},
+                    "rollout": {
+                        "return_logprobs": True,
+                        "detokenize": False,
+                        "router": {"max_idle_secs": 60.0},
+                    },
+                    "session_server": {
+                        "per_task": {},
+                        "verify_assembly": False,
+                        "chat_template_kwargs": {},
+                        "use_media_urls": False,
+                        "merge_continuous_turns": "auto",
+                    },
+                }
+            )
+
+            class _SimpleBackend:
+                async def async_post(self, path, body, headers=None, timeout_s=None):
+                    del path, body, headers, timeout_s
+                    return {
+                        "output_ids": [40, 2],
+                        "meta_info": {
+                            "finish_reason": {"type": "stop", "matched": 2},
+                            "weight_version": 1,
+                            "prompt_tokens": 2,
+                            "output_token_logprobs": [[-0.1, 40], [-0.2, 2]],
+                            "cached_tokens": 0,
+                        },
+                    }
+
+            entry = AgenticEntry(
+                cfg,
+                rank=0,
+                select_backend_client=lambda idx: _SimpleBackend(),
+                get_min_loaded_version=lambda: 1,
+                record_forward=lambda dt, n=1: None,
+                fail_serving=lambda ctx, exc: None,
+                metrics={"session_server/payload_write_failed": 0},
+                sampling_params={"max_new_tokens": 4},
+            )
+            ch_pl = self._make_async_payload_channel(
+                f"test-fin-pl-{uuid.uuid4().hex[:8]}"
+            )
+            ch_out = self._make_async_simple_channel(
+                f"test-fin-out-{uuid.uuid4().hex[:8]}"
+            )
+            writer = PayloadWriter(
+                [ch_pl],
+                max_pending_bytes=64 * 1024,
+                put_timeout_s=5.0,
+                on_write_failure=entry.note_write_failure,
+                on_peer_failure=lambda exc: None,
+            )
+            entry.bind_runtime(agent_output_channel=ch_out, payload_writer=writer)
+            seen_in_flight_during_seal: list[int] = []
+            seen_in_flight_after_put: list[int] = []
+            orig_seal = writer.seal_group
+            orig_put = writer.put
+
+            async def _spy_seal(gid):
+                seen_in_flight_during_seal.append(entry._in_flight_inline_bytes())
+                return await orig_seal(gid)
+
+            async def _spy_put(*args, **kwargs):
+                res = await orig_put(*args, **kwargs)
+                seen_in_flight_after_put.append(entry._in_flight_inline_bytes())
+                return res
+
+            writer.seal_group = _spy_seal
+            writer.put = _spy_put
+            try:
+                sid = (
+                    await entry.create_session(
+                        {
+                            "group_id": 701,
+                            "traj_index": 0,
+                            "group_size": 1,
+                            "task_name": "t",
+                        }
+                    )
+                ).content["session_id"]
+                assert (
+                    await entry.generate(
+                        sid,
+                        {
+                            "input_ids": [1, 2],
+                            "sampling_params": {"max_new_tokens": 4},
+                        },
+                    )
+                ).status_code == 200
+                expected_bytes = entry._groups[701].payload_bytes
+                assert expected_bytes > 0
+                assert (
+                    await entry.close_session(sid, {"kept_lens": {"0": 2}})
+                ).status_code == 200
+                assert (await entry.reward(sid, {"reward": 1.0})).status_code == 200
+                assert seen_in_flight_during_seal == [expected_bytes]
+                assert seen_in_flight_after_put == [expected_bytes]
+                assert entry._in_flight_inline_bytes() == 0
+            finally:
+                await writer.aclose()
+
+        asyncio.run(_run_finalizing_bytes_check())
+
+        # 4. collect_metrics() handles control executor shutdown race cleanly.
+        async def _run_collect_race() -> None:
+            store_race = PayloadDiskStore(
+                PayloadDiskOffloadConfig(
+                    offload_dir=str(tmp_path / "collect_race"),
+                    shared_storage=True,
+                ),
+                server_index=0,
+            )
+            store_race.write_blobs_sync(1, {"img:r": b"R" * 128})
+            store_race._ctrl_executor.shutdown(wait=True)
+            loop = asyncio.get_running_loop()
+            orig_run_in_exec = loop.run_in_executor
+
+            def _closing_run_in_exec(executor, fn, *args):
+                store_race._closed = True
+                return orig_run_in_exec(executor, fn, *args)
+
+            loop.run_in_executor = _closing_run_in_exec
+            try:
+                metrics = await store_race.collect_metrics()
+            finally:
+                loop.run_in_executor = orig_run_in_exec
+            assert metrics["offloaded_bytes"] == 128
+            assert metrics["offloaded_blobs_count"] == 1
+            assert metrics["offloaded_disk_bytes"] == 0
+            assert metrics["offloaded_groups_active"] == 0
+            store_race._closed = False
+            store_race.close()
+
+        asyncio.run(_run_collect_race())
+
+    def test_async_agent_runner_teardown_on_abnormal_and_normal_exit(self):
+        """AsyncAgentRunner.run() cleans up rollouts on failure without double-stopping."""
+        pytest.importorskip("pandas", exc_type=ImportError)
+        import contextlib
+        from collections import defaultdict
+        from types import SimpleNamespace
+
+        from rlinf.runners.async_agent_runner import AsyncAgentRunner
+
+        class _NoopTimer:
+            def __call__(self, _name):
+                return contextlib.nullcontext()
+
+            def consume_durations(self):
+                return {}
+
+        for fail_in_stop_rollouts in (False, True):
+            events: list[str] = []
+            runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
+            runner.global_steps = 0
+            runner.max_steps = 1
+            runner.run_timer = SimpleNamespace(
+                start_time=lambda: None, is_finished=lambda: False
+            )
+            runner.timer = _NoopTimer()
+            runner._rollout_loaded_versions = {0: 0}
+            runner._session_server = None
+            runner._session_payload_channels = []
+            runner.solid_rollouts = {}
+            runner.tool_workers = []
+            runner.generate_input_channel = None
+            runner.generate_output_channel = None
+            runner.dataloader_channel = None
+            runner.agent_output_channel = None
+            runner.agent_metric_channel = None
+            runner.rollout_channel = None
+            runner.metric_logger = SimpleNamespace(
+                log=lambda *a, **kw: None, finish=lambda: None
+            )
+            runner._sync_weights_for_instances = lambda **kw: None
+            runner._push_loaded_versions_to_session_servers = lambda: None
+            runner.rollout = SimpleNamespace(
+                rollout_serverless=lambda *a, **kw: "rollout_h"
+            )
+            runner._stop_resident_workers = lambda a, b: events.append("stop_residents")
+
+            def _stop_rollouts_spy(raise_err=fail_in_stop_rollouts, log=events):
+                log.append("stop_rollouts")
+                if raise_err:
+                    raise RuntimeError("teardown_err")
+
+            runner._stop_rollouts = _stop_rollouts_spy
+
+            if fail_in_stop_rollouts:
+                runner.cfg = OmegaConf.create(
+                    {
+                        "runner": {"val_check_interval": -1, "save_interval": -1},
+                        "algorithm": {"n_minibatches": 1},
+                    }
+                )
+                runner.rollout_buffer = SimpleNamespace(
+                    set_loaded_versions=lambda v: SimpleNamespace(wait=lambda: None),
+                    run_continuously=lambda **kw: "buf_h",
+                    release_batch=lambda version: SimpleNamespace(wait=lambda: None),
+                    get_metrics=lambda: SimpleNamespace(
+                        wait=lambda: [defaultdict(int)]
+                    ),
+                )
+                runner.actor = SimpleNamespace(
+                    run_training=lambda **kw: SimpleNamespace(
+                        consume_duration=lambda: 0.0
+                    )
+                )
+                runner._wait_actor = lambda *a, **kw: [({}, [{}])]
+                runner.agent_loop = SimpleNamespace(
+                    run_agentloop_rollout_continuously=lambda **kw: "agent_h",
+                    pop_idle_stats=lambda: SimpleNamespace(wait=lambda: []),
+                    num_inflight_groups=lambda: SimpleNamespace(wait=lambda: [0]),
+                )
+                runner.get_agent_metrics = lambda: {}
+                with pytest.raises(RuntimeError, match="teardown_err"):
+                    runner.run()
+                assert events == ["stop_residents", "stop_rollouts"]
+            else:
+                runner.rollout_buffer = SimpleNamespace(
+                    set_loaded_versions=lambda v: SimpleNamespace(wait=lambda: None),
+                    run_continuously=lambda **kw: "buf_h",
+                    release_batch=lambda version: (_ for _ in ()).throw(
+                        RuntimeError("boom")
+                    ),
+                )
+                runner.agent_loop = SimpleNamespace(
+                    run_agentloop_rollout_continuously=lambda **kw: "agent_h"
+                )
+                with pytest.raises(RuntimeError, match="boom"):
+                    runner.run()
+                assert events == ["stop_residents", "stop_rollouts"]

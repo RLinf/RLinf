@@ -171,14 +171,12 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
      disk_offload:
        dir: /mnt/shared/rlinf_offload
 
-单 server 排队与在途数据低于 ``session_server.disk_offload.max_memory_bytes`` 时，轨迹留在 payload channel 内存中；超过上限后，session server 会在后台将不小于 ``session_server.disk_offload.min_offload_bytes`` 的图像、top-K 概率表与张量写入按组隔离的文件，运行中的组跨过上限时也能中途切换。Actor 消费释放足够内存后，后续轮次自动回到内存路径。
+单 server 排队与在途数据低于 ``session_server.disk_offload.max_memory_bytes`` 时，轨迹留在 payload channel 内存中；超过上限后，session server 会在后台将不小于 ``session_server.disk_offload.min_offload_bytes`` 的图像、top-K logprob 表与张量写入按组隔离的临时文件，运行中的组跨过上限时也能中途切换。Actor 消费释放足够内存后，后续轮次自动回到内存路径。
 
 按集群存储条件选择对应模式：
 
-- **共享文件系统**\ （``shared_storage: true``\ ，默认）：rollout、Actor 与 Driver（Buffer）节点挂载同一目录（如 Lustre 或 GPFS）。Actor 直接读盘并在消费后删除，Buffer Worker 直接删除丢弃的组。
+- **共享文件系统**\ （``shared_storage: true``\ ，默认）：rollout、Actor 与 Buffer Worker 所在节点挂载同一目录（如 Lustre 或 GPFS）。Actor 直接读盘并在消费后删除，Buffer Worker 直接删除丢弃的组。
 - **本地盘**\ （``shared_storage: false``）：写入 rollout 节点本地盘（如 NVMe）。Actor 从 rollout 侧 session server 拉取数据并在读取后删除，Buffer Worker 通过 HTTP 删除丢弃的组。
-
-在共享文件系统上启用 ``disk_offload.persist_ready_groups: true`` 后，session server 会写入自包含的整组归档文件，Buffer Worker 同步记录轻量元数据索引，重启后自动恢复尚未消费的就绪组并清理孤儿文件。
 
 设置 ``disk_offload.compression`` 为 ``"lz4"`` 或 ``"zstd"`` 可压缩落盘体积，设置 ``disk_offload.max_disk_bytes`` 可按单 server 限制实时磁盘占用并施加反压。完整配置见下文参考，磁盘占用监控见 :ref:`session-server-metrics`。
 
@@ -331,13 +329,10 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
         - 采样时对视觉特殊 token 施加 ``-100.0`` logit bias（与 ``algorithm.score_centering: true`` 及 ``session_server.verify_assembly: true`` 不兼容）。
       * - ``disk_offload.dir``
         - ``null``
-        - 按组落盘文件的根目录（仅限 Agentic HTTP session server；设为 ``null`` 关闭落盘）。
+        - 按组临时落盘文件的根目录（仅限 Agentic HTTP session server；设为 ``null`` 关闭落盘）。
       * - ``disk_offload.shared_storage``
         - ``True``
-        - 设为 ``True`` 时在 rollout、Actor 与 Driver 节点共同挂载的共享文件系统上直接读写并删除；设为 ``False`` 时写入本地盘，通过 session server HTTP 端口拉取并删除。
-      * - ``disk_offload.persist_ready_groups``
-        - ``False``
-        - 在 ``disk_offload.dir`` 下写入自包含整组归档与就绪组元数据索引，支持重启后自动恢复（须同时开启 ``session_server.enable: true``、设置 ``disk_offload.dir`` 并保持 ``disk_offload.shared_storage: true``）。
+        - 设为 ``True`` 时在 rollout、Actor 与 Buffer Worker 所在节点共同挂载的共享文件系统上直接读写并删除；设为 ``False`` 时写入本地盘，通过 session server HTTP 端口拉取并删除。
       * - ``disk_offload.max_memory_bytes``
         - 4 GiB
         - 单个 server 触发落盘的内存水位线，单位字节（计入排队与在途数据；设为 ``0`` 时所有达到大小阈值的数据块立即落盘）。
@@ -349,7 +344,7 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
         - 单个 server 的实时落盘磁盘占用上限，单位字节（``0`` 表示不限制）；满盘时写入反压等待空间释放，超时后报错。
       * - ``disk_offload.io_threads``
         - ``4``
-        - 单个 server 用于后台落盘读写的线程数（``>= 1``）。
+        - 单个 server 后台落盘写池与读控池各自使用的线程数（``>= 1``）。
       * - ``disk_offload.compression``
         - ``"none"``
         - 压缩算法：``"none"``、``"lz4"`` 或 ``"zstd"``\ （压缩后未变小时自动按原始字节存储）。
@@ -414,7 +409,7 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
       * - 容错
         - 任一 session server 异常退出时训练直接结束，不自动重启。
       * - payload 落盘
-        - ``session_server.disk_offload.dir`` 仅支持 Agentic HTTP session server。默认模式下落盘文件在退出时清理；开启 ``disk_offload.persist_ready_groups: true`` 并使用共享存储时，已完成的就绪组会保留用于重启恢复。
+        - ``session_server.disk_offload.dir`` 仅支持 Agentic HTTP session server；落盘文件为临时数据，停止服务后自动清理。
 
 相关扩展
 --------

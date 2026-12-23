@@ -601,10 +601,10 @@ class AsyncAgentRunner(AgentRunner):
 
             # Normal exit: stop the buffer worker and the agent loop,
             # confirm both have exited, then stop the rollout engines.
-            self._stop_resident_workers(agent_handle, buffer_handle)
             stopped_residents = True
-            self._stop_rollouts()
+            self._stop_resident_workers(agent_handle, buffer_handle)
             stopped_rollouts = True
+            self._stop_rollouts()
         finally:
             # Failure path: stop any resident workers and rollout/session
             # servers not yet torn down so disk-offload stores release

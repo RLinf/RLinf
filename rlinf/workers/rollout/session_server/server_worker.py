@@ -185,7 +185,6 @@ class SessionServerWorker(Worker):
             max_disk_bytes=normalized["max_disk_bytes"],
             io_threads=normalized["io_threads"],
             compression=normalized["compression"],
-            persist_ready_groups=normalized["persist_ready_groups"],
         )
 
     async def set_backend_endpoints(

@@ -4222,14 +4222,12 @@ def normalize_disk_offload_cfg(
         "max_disk_bytes",
         "max_memory_bytes",
         "min_offload_bytes",
-        "persist_ready_groups",
         "shared_storage",
     )
     if raw_disk_offload is None:
         normalized: dict[str, Any] = {
             "dir": None,
             "shared_storage": True,
-            "persist_ready_groups": False,
             "max_memory_bytes": 4 * 1024**3,
             "min_offload_bytes": 64 * 1024,
             "max_disk_bytes": 0,
@@ -4264,21 +4262,10 @@ def normalize_disk_offload_cfg(
             )
         else:
             resolved_shared = raw_shared
-        raw_persist = raw_disk_offload.get("persist_ready_groups", False)
-        if raw_persist is None:
-            resolved_persist = False
-        elif type(raw_persist) is not bool:
-            raise ValueError(
-                "session_server.disk_offload.persist_ready_groups must be a bool, "
-                f"found {raw_persist!r}."
-            )
-        else:
-            resolved_persist = raw_persist
         raw_compression = raw_disk_offload.get("compression", "none")
         normalized = {
             "dir": raw_offload_dir.strip() or None if raw_offload_dir else None,
             "shared_storage": resolved_shared,
-            "persist_ready_groups": resolved_persist,
             "max_memory_bytes": _coerce_cfg_int(
                 raw_disk_offload,
                 "max_memory_bytes",
@@ -4309,18 +4296,6 @@ def normalize_disk_offload_cfg(
         }
 
     if validate_ranges:
-        if normalized["persist_ready_groups"]:
-            if normalized["dir"] is None:
-                raise ValueError(
-                    "session_server.disk_offload.persist_ready_groups=True requires "
-                    "session_server.disk_offload.dir to be set."
-                )
-            if not normalized["shared_storage"]:
-                raise ValueError(
-                    "session_server.disk_offload.persist_ready_groups=True requires "
-                    "session_server.disk_offload.shared_storage=True so ready groups "
-                    "can be restored across restarts."
-                )
         if normalized["max_memory_bytes"] < 0:
             raise ValueError(
                 "session_server.disk_offload.max_memory_bytes must be >= 0, "
@@ -4510,12 +4485,6 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             validate_ranges=False,
         )
     if not cfg.session_server.enable:
-        if cfg.session_server.disk_offload.persist_ready_groups:
-            raise ValueError(
-                "session_server.disk_offload.persist_ready_groups=True requires "
-                "session_server.enable=True; non-session-server ready-group "
-                "persistence is not supported."
-            )
         return cfg
 
     if cfg.session_server.transport not in ("channel", "http"):

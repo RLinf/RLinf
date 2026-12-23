@@ -13,11 +13,8 @@
 # limitations under the License.
 
 import asyncio
-import json
 import os
 import time
-from dataclasses import replace
-from pathlib import Path
 from typing import Any, Optional
 
 import torch
@@ -31,7 +28,6 @@ from rlinf.data.schema.reasoning_results import (
     DiscardedGroup,
     GroupDelivery,
     GroupMetadata,
-    PayloadRef,
 )
 from rlinf.scheduler import Channel, Worker
 from rlinf.utils.down_sampling import rewards_all_equal
@@ -39,15 +35,7 @@ from rlinf.utils.runner_utils import local_mkdir_safe
 from rlinf.workers.rollout.session_server.payload import payload_channel_for
 from rlinf.workers.rollout.session_server.payload_disk_store import (
     AsyncPayloadBlobCleaner,
-    parse_file_locator,
-    persist_groups_dir,
-    persist_meta_dir,
-    unlink_offload_file,
 )
-
-_PERSIST_META_FORMAT_VERSION = 1
-_PERSIST_META_PREFIX = "meta_"
-_PERSIST_META_SUFFIX = ".json"
 
 
 class RolloutBuffer:
@@ -126,12 +114,6 @@ class RolloutBuffer:
         # Version of the release request waiting for a full batch.
         self.pending_release_version: Optional[int] = None
         self.next_group_id = 0
-        # Groups restored from persisted archives on startup were not fetched
-        # from this process's dataloader; track them separately so checkpoint
-        # skip accounting stays exact.
-        self._restored_group_ids: set[int] = set()
-        self._restored_released = 0
-        self._restored_dropped = 0
         self._build_dataloader(cfg, train_dataset)
 
     def _task(self, task_name: Optional[str]) -> dict[str, Any]:
@@ -345,27 +327,6 @@ class RolloutBuffer:
         self._admission_event.set()
         return group_id
 
-    def restore_group(
-        self, result: Any, metadata: GroupMetadata, task_name: Optional[str]
-    ) -> int:
-        """Insert a ready group reloaded from disk with a fresh local group id.
-
-        Assigns the next local group id so restored groups never collide with
-        newly issued prompts and preserves FIFO release order before new work.
-        """
-        group_id = self.next_group_id
-        self.next_group_id += 1
-        updated_metadata = replace(metadata, group_id=group_id)
-        if result is not None:
-            result.group_id = group_id
-        task = self._task(task_name)
-        task["num_issued_groups"] += 1
-        task["num_finished_groups"] += 1
-        task["buffer"][group_id] = (updated_metadata, result)
-        self._restored_group_ids.add(group_id)
-        self._admission_event.set()
-        return group_id
-
     def drop_group(
         self,
         group_id: int,
@@ -397,9 +358,6 @@ class RolloutBuffer:
         task = self._task(task_name)
         if already_buffered:
             task["buffer"].pop(group_id, None)
-            if group_id in self._restored_group_ids:
-                self._restored_group_ids.discard(group_id)
-                self._restored_dropped += 1
         else:
             task["num_finished_groups"] += 1
         num_dropped = task["num_dropped_groups"]
@@ -469,9 +427,6 @@ class RolloutBuffer:
             entries.append(task["buffer"].pop(group_id))
             task["group_sample_indices"].pop(group_id, None)
             issue_versions.append(task["issue_versions"].pop(group_id, None))
-            if group_id in self._restored_group_ids:
-                self._restored_group_ids.discard(group_id)
-                self._restored_released += 1
         known = [version for version in issue_versions if version is not None]
         if known:
             self._step_batch_issue_versions = len(set(known))
@@ -609,233 +564,6 @@ class RolloutBufferWorker(Worker):
         self._blob_cleaner = AsyncPayloadBlobCleaner()
         self._pending_fetch: Optional[asyncio.Future] = None
 
-        from rlinf.config import normalize_disk_offload_cfg
-
-        session_enabled = bool(
-            OmegaConf.select(cfg, "session_server.enable", default=False)
-        )
-        disk_offload = normalize_disk_offload_cfg(
-            OmegaConf.select(cfg, "session_server.disk_offload", default=None),
-            validate_ranges=False,
-        )
-        self._persist_offload_dir: Optional[str] = (
-            os.path.abspath(disk_offload["dir"])
-            if session_enabled
-            and disk_offload["persist_ready_groups"]
-            and disk_offload["dir"]
-            else None
-        )
-        self._persist_seq = 0
-        self._persisted_files: dict[int, str] = {}
-        self._restoring = False
-
-    @staticmethod
-    def _write_meta_atomic(path: str, record: dict[str, Any]) -> None:
-        tmp_path = f"{path}.tmp"
-        try:
-            with open(tmp_path, "w", encoding="utf-8") as handle:
-                json.dump(record, handle, separators=(",", ":"))
-            os.replace(tmp_path, path)
-        except BaseException:
-            unlink_offload_file(tmp_path)
-            raise
-
-    @staticmethod
-    def _read_meta_file(path: str) -> Any:
-        with open(path, encoding="utf-8") as handle:
-            return json.load(handle)
-
-    async def _remove_file(self, path: str) -> None:
-        await asyncio.to_thread(unlink_offload_file, path)
-
-    async def _persist_metadata_index(
-        self,
-        result: Any,
-        metadata: GroupMetadata,
-        task_name: Optional[str],
-    ) -> Optional[str]:
-        """Persist lightweight session-server group metadata for restart recovery."""
-        assert self._persist_offload_dir is not None
-        ref = metadata.payload_ref
-        if (
-            result is not None
-            or ref is None
-            or not ref.blob_locator
-            or not ref.blob_locator.startswith("file://")
-        ):
-            return None
-        archive_path = parse_file_locator(ref.blob_locator)
-        meta_dir = persist_meta_dir(self._persist_offload_dir)
-        local_mkdir_safe(meta_dir)
-        self._persist_seq += 1
-        file_path = os.path.join(
-            meta_dir,
-            f"{_PERSIST_META_PREFIX}{time.time_ns():020d}_"
-            f"{self._persist_seq:08d}{_PERSIST_META_SUFFIX}",
-        )
-        record = {
-            "format_version": _PERSIST_META_FORMAT_VERSION,
-            "task_name": task_name,
-            "archive_path": archive_path,
-            "metadata": {
-                "task_name": metadata.task_name,
-                "rewards": (
-                    list(metadata.rewards) if metadata.rewards is not None else None
-                ),
-                "earliest_version": metadata.earliest_version,
-                "completion_version": metadata.completion_version,
-                "num_gen_tokens": int(metadata.num_gen_tokens),
-                "num_generate_calls": int(metadata.num_generate_calls),
-            },
-        }
-        await asyncio.to_thread(self._write_meta_atomic, file_path, record)
-        return file_path
-
-    async def _restore_persisted_groups(self) -> None:
-        """Reload ready groups left under ``session_server.disk_offload.dir``."""
-        if self._persist_offload_dir is None:
-            return
-        meta_dir = persist_meta_dir(self._persist_offload_dir)
-        groups_dir = persist_groups_dir(self._persist_offload_dir)
-        candidate_files: list[str] = []
-        if os.path.isdir(meta_dir):
-            entries = sorted(await asyncio.to_thread(os.listdir, meta_dir))
-            for name in entries:
-                full_path = os.path.join(meta_dir, name)
-                if name.endswith(".tmp"):
-                    await self._remove_file(full_path)
-                elif name.startswith(_PERSIST_META_PREFIX) and name.endswith(
-                    _PERSIST_META_SUFFIX
-                ):
-                    candidate_files.append(full_path)
-
-        restored = 0
-        skipped_stale = 0
-        skipped_equal_reward = 0
-        skipped_invalid = 0
-        referenced_archive_paths: set[str] = set()
-        current_version = self.buffer.min_loaded_version()
-
-        for file_path in candidate_files:
-            try:
-                record = await asyncio.to_thread(self._read_meta_file, file_path)
-            except (OSError, ValueError) as exc:
-                self.log_warning(
-                    f"Skipping unreadable persisted rollout buffer metadata "
-                    f"{file_path}: {exc}"
-                )
-                await self._remove_file(file_path)
-                skipped_invalid += 1
-                continue
-
-            if (
-                not isinstance(record, dict)
-                or record.get("format_version") != _PERSIST_META_FORMAT_VERSION
-                or not isinstance(record.get("metadata"), dict)
-                or not isinstance(record.get("archive_path"), str)
-                or not os.path.isabs(record["archive_path"])
-            ):
-                self.log_warning(
-                    f"Skipping persisted rollout buffer metadata with unsupported "
-                    f"format: {file_path}"
-                )
-                await self._remove_file(file_path)
-                skipped_invalid += 1
-                continue
-
-            raw_meta = record["metadata"]
-            archive_path = os.path.abspath(record["archive_path"])
-            try:
-                raw_rewards = raw_meta.get("rewards")
-                if raw_rewards is not None and not isinstance(raw_rewards, list):
-                    raise TypeError("rewards must be a list or None")
-                metadata = GroupMetadata(
-                    group_id=None,
-                    task_name=raw_meta.get("task_name"),
-                    rewards=raw_rewards,
-                    earliest_version=raw_meta.get("earliest_version"),
-                    completion_version=raw_meta.get("completion_version"),
-                    num_gen_tokens=int(raw_meta["num_gen_tokens"]),
-                    num_generate_calls=int(raw_meta["num_generate_calls"]),
-                    payload_ref=None,
-                )
-            except (KeyError, TypeError, ValueError) as exc:
-                self.log_warning(
-                    f"Skipping malformed persisted rollout buffer metadata "
-                    f"{file_path}: {exc}"
-                )
-                await self._remove_file(file_path)
-                await self._remove_file(archive_path)
-                skipped_invalid += 1
-                continue
-
-            task_name = record.get("task_name", metadata.task_name)
-
-            if (
-                self.reject_equal_reward
-                and metadata.rewards is not None
-                and rewards_all_equal(metadata.rewards)
-            ):
-                await self._remove_file(file_path)
-                await self._remove_file(archive_path)
-                skipped_equal_reward += 1
-                continue
-
-            if (
-                self.max_actor_accept_staleness is not None
-                and current_version is not None
-                and metadata.earliest_version is not None
-                and abs(current_version - metadata.earliest_version)
-                > self.max_actor_accept_staleness
-            ):
-                await self._remove_file(file_path)
-                await self._remove_file(archive_path)
-                skipped_stale += 1
-                continue
-
-            if not os.path.exists(archive_path):
-                self.log_warning(
-                    f"Skipping persisted metadata whose group archive is missing: "
-                    f"{archive_path!r}"
-                )
-                await self._remove_file(file_path)
-                skipped_invalid += 1
-                continue
-
-            archive_uri = Path(archive_path).as_uri()
-            metadata = replace(
-                metadata,
-                payload_ref=PayloadRef(
-                    locator=archive_uri,
-                    key=0,
-                    blob_locator=archive_uri,
-                ),
-            )
-            referenced_archive_paths.add(archive_path)
-            group_id = self.buffer.restore_group(None, metadata, task_name=task_name)
-            self._persisted_files[group_id] = file_path
-            restored += 1
-
-        # Restore runs before admission issues any new prompt for this process,
-        # so any unreferenced file in groups_dir is an orphan or incomplete
-        # .rgrp.tmp from a prior run.
-        pruned_orphans = 0
-        if os.path.isdir(groups_dir):
-            group_entries = await asyncio.to_thread(os.listdir, groups_dir)
-            for name in group_entries:
-                full_path = os.path.abspath(os.path.join(groups_dir, name))
-                if full_path not in referenced_archive_paths:
-                    await self._remove_file(full_path)
-                    pruned_orphans += 1
-
-        self.log_info(
-            f"RolloutBuffer restored {restored} ready group(s) from "
-            f"{self._persist_offload_dir} (skipped {skipped_stale} stale, "
-            f"{skipped_equal_reward} equal_reward, {skipped_invalid} invalid, "
-            f"pruned {pruned_orphans} orphan group archive(s); "
-            f"buffered={self.buffer._buffered_groups()}/{self.buffer.rollout_batch_size})."
-        )
-
     async def run_continuously(
         self,
         agent_output_channel: Channel,
@@ -858,34 +586,20 @@ class RolloutBufferWorker(Worker):
         self._resident_task = asyncio.current_task()
         self._rollout_channel = rollout_channel
         self._payload_channels = list(payload_channels or [])
-        admission: Optional[asyncio.Task] = None
-        receive: Optional[asyncio.Task] = None
+        admission = asyncio.create_task(self._run_admission(dataloader_channel))
+        receive = asyncio.create_task(
+            self._run_receive(agent_output_channel, rollout_channel)
+        )
         try:
-            self._restoring = True
-            try:
-                await self._restore_persisted_groups()
-            finally:
-                self._restoring = False
-            if (
-                self.buffer.pending_release_version is not None
-                and self.buffer.can_release()
-            ):
-                await self._dispatch_release(rollout_channel)
-            admission = asyncio.create_task(self._run_admission(dataloader_channel))
-            receive = asyncio.create_task(
-                self._run_receive(agent_output_channel, rollout_channel)
-            )
             await asyncio.gather(admission, receive)
         except asyncio.CancelledError:
             # stop(): in-flight prompts are dropped, the run is ending.
             return
         finally:
             self._resident_task = None
-            tasks = [task for task in (admission, receive) if task is not None]
-            for task in tasks:
+            for task in (admission, receive):
                 task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(admission, receive, return_exceptions=True)
             await self._blob_cleaner.aclose()
 
     async def _next_batch(self) -> Any:
@@ -1000,17 +714,6 @@ class RolloutBufferWorker(Worker):
                     already_buffered=False,
                 )
                 continue
-            if (
-                self._persist_offload_dir is not None
-                and metadata.group_id is not None
-                and metadata.group_id in self.buffer.group_tasks
-            ):
-                task_name = self.buffer.group_tasks[metadata.group_id]
-                persisted_path = await self._persist_metadata_index(
-                    result, metadata, task_name
-                )
-                if persisted_path is not None:
-                    self._persisted_files[metadata.group_id] = persisted_path
             self.buffer.record_result(result, metadata)
             if (
                 self.buffer.pending_release_version is not None
@@ -1048,9 +751,6 @@ class RolloutBufferWorker(Worker):
             self.buffer.pending_release_version = version
             return
         for metadata, result in self.buffer.release_groups():
-            persisted_path = self._persisted_files.pop(metadata.group_id, None)
-            if persisted_path is not None:
-                await self._remove_file(persisted_path)
             if result is None:
                 delivery = GroupDelivery(
                     group_id=metadata.group_id,
@@ -1062,26 +762,21 @@ class RolloutBufferWorker(Worker):
                 await rollout_channel.put(result, async_op=True).async_wait()
 
     async def _release_payload(self, metadata: GroupMetadata) -> None:
-        """Drop a discarded group's payload from its channel and/or disk store.
+        """Drop a discarded group's payload from its channel.
 
-        The actor fetches payloads by key (or ``file://`` archive locator for
-        groups restored across restarts), so a group dropped here would never
-        be fetched and its queue or disk file would leak. Metadata without a
-        payload ref (the channel path) owns nothing to release. A failed
-        remove_key propagates: nothing else would ever detect the leak.
+        The actor fetches payloads by key, so a group dropped here would
+        never be fetched and its queue would hold the container forever.
+        Metadata without a payload ref (the channel path) owns nothing to
+        release. A failed remove_key propagates: nothing else would ever
+        detect the leak.
         """
-        persisted_path = self._persisted_files.pop(metadata.group_id, None)
         ref = metadata.payload_ref
-        if ref is not None:
-            if ref.locator.startswith("file://"):
-                await self._blob_cleaner.release_locator(ref.locator)
-            else:
-                channel = payload_channel_for(ref.locator, self._payload_channels)
-                await channel.remove_key(key=ref.key, async_op=True).async_wait()
-                if ref.blob_locator:
-                    await self._blob_cleaner.release_locator(ref.blob_locator)
-        if persisted_path is not None:
-            await self._remove_file(persisted_path)
+        if ref is None:
+            return
+        channel = payload_channel_for(ref.locator, self._payload_channels)
+        await channel.remove_key(key=ref.key, async_op=True).async_wait()
+        if ref.blob_locator:
+            await self._blob_cleaner.release_locator(ref.blob_locator)
 
     async def release_batch(self, version: int):
         """Request a training batch of the oldest buffered groups.
@@ -1100,7 +795,7 @@ class RolloutBufferWorker(Worker):
             "rollout channel."
         )
         self.buffer.pending_release_version = version
-        if not self._restoring and self.buffer.can_release():
+        if self.buffer.can_release():
             await self._dispatch_release(self._rollout_channel)
 
     async def set_loaded_versions(self, versions: dict[int, int]):
@@ -1126,13 +821,8 @@ class RolloutBufferWorker(Worker):
         # weight checkpoint, so everything this process took beyond the
         # released groups is skipped (in flight, buffered, or fetched
         # but not yet issued). Dropped groups are subtracted: their
-        # prompts are never re-issued, resume or not. Groups restored
-        # from disk were not fetched by this process's dataloader.
-        skipped = (
-            self.buffer.num_samples_fetched
-            - (released - self.buffer._restored_released)
-            - (dropped - self.buffer._restored_dropped)
-        )
+        # prompts are never re-issued, resume or not.
+        skipped = self.buffer.num_samples_fetched - released - dropped
         self.log_info(
             f"RolloutBuffer checkpoint: fetched "
             f"{self.buffer.num_samples_fetched} samples, {released} "
