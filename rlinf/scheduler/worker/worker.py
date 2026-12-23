@@ -35,8 +35,10 @@ from typing import (
     Callable,
     Collection,
     Coroutine,
+    Literal,
     Optional,
     TypeVar,
+    overload,
 )
 
 import ray
@@ -54,18 +56,23 @@ from ..manager import WorkerAddress
 from .routing import split_channel_message
 
 if TYPE_CHECKING:
+    from ..channel.channel import Channel
     from ..connection import (
+        AsyncFuncWork,
         ClusterRendezvous,
         Connection,
         ConnectionOptions,
         HTTPClient,
         HTTPServer,
+        TransportMode,
     )
     from ..manager import CommandManager, WorkerInfo
+    from ..transport.codec import CompressionCodec
     from ..transport.compression import TensorCodecProvider
     from .worker_group import WorkerGroup
 
 WorkerClsType = TypeVar("WorkerClsType")
+_T = TypeVar("_T")
 
 
 class _TrackedRLock:
@@ -715,6 +722,39 @@ class Worker(metaclass=WorkerMeta):
         del rank, world_size, args, kwargs
         return None
 
+    @overload
+    def send(
+        self,
+        object: torch.Tensor | list[torch.Tensor] | dict[str, torch.Tensor] | Any,
+        dst_group_name: str,
+        dst_rank: int | list[int],
+        async_op: Literal[True],
+        options: Optional["ConnectionOptions"] = None,
+        piggyback_payload: Optional[Any] = None,
+    ) -> "AsyncFuncWork": ...
+
+    @overload
+    def send(
+        self,
+        object: torch.Tensor | list[torch.Tensor] | dict[str, torch.Tensor] | Any,
+        dst_group_name: str,
+        dst_rank: int | list[int],
+        async_op: Literal[False] = False,
+        options: Optional["ConnectionOptions"] = None,
+        piggyback_payload: Optional[Any] = None,
+    ) -> None: ...
+
+    @overload
+    def send(
+        self,
+        object: torch.Tensor | list[torch.Tensor] | dict[str, torch.Tensor] | Any,
+        dst_group_name: str,
+        dst_rank: int | list[int],
+        async_op: bool,
+        options: Optional["ConnectionOptions"] = None,
+        piggyback_payload: Optional[Any] = None,
+    ) -> Optional["AsyncFuncWork"]: ...
+
     def send(
         self,
         object: torch.Tensor | list[torch.Tensor] | dict[str, torch.Tensor] | Any,
@@ -723,7 +763,7 @@ class Worker(metaclass=WorkerMeta):
         async_op: bool = False,
         options: Optional["ConnectionOptions"] = None,
         piggyback_payload: Optional[Any] = None,
-    ):
+    ) -> Optional["AsyncFuncWork"]:
         """Send an object to a specific worker address.
 
         Supports bare tensors, tensor containers, dataclasses, and arbitrary
@@ -766,13 +806,40 @@ class Worker(metaclass=WorkerMeta):
             ),
         )
 
+    @overload
+    def recv(
+        self,
+        src_group_name: str,
+        src_rank: int | list[int],
+        async_op: Literal[True],
+        options: Optional["ConnectionOptions"] = None,
+    ) -> "AsyncFuncWork": ...
+
+    @overload
+    def recv(
+        self,
+        src_group_name: str,
+        src_rank: int | list[int],
+        async_op: Literal[False] = False,
+        options: Optional["ConnectionOptions"] = None,
+    ) -> Any: ...
+
+    @overload
+    def recv(
+        self,
+        src_group_name: str,
+        src_rank: int | list[int],
+        async_op: bool,
+        options: Optional["ConnectionOptions"] = None,
+    ) -> Any: ...
+
     def recv(
         self,
         src_group_name: str,
         src_rank: int | list[int],
         async_op: bool = False,
         options: Optional["ConnectionOptions"] = None,
-    ):
+    ) -> Any:
         """Out-of-place receive of an object from a specific worker address.
 
         .. note::
@@ -804,6 +871,36 @@ class Worker(metaclass=WorkerMeta):
             ),
         )
 
+    @overload
+    def send_tensor(
+        self,
+        tensor: torch.Tensor,
+        dst_group_name: str,
+        dst_rank: int | list[int],
+        async_op: Literal[True],
+        options: Optional["ConnectionOptions"] = None,
+    ) -> "AsyncFuncWork": ...
+
+    @overload
+    def send_tensor(
+        self,
+        tensor: torch.Tensor,
+        dst_group_name: str,
+        dst_rank: int | list[int],
+        async_op: Literal[False] = False,
+        options: Optional["ConnectionOptions"] = None,
+    ) -> None: ...
+
+    @overload
+    def send_tensor(
+        self,
+        tensor: torch.Tensor,
+        dst_group_name: str,
+        dst_rank: int | list[int],
+        async_op: bool,
+        options: Optional["ConnectionOptions"] = None,
+    ) -> Optional["AsyncFuncWork"]: ...
+
     def send_tensor(
         self,
         tensor: torch.Tensor,
@@ -811,7 +908,7 @@ class Worker(metaclass=WorkerMeta):
         dst_rank: int | list[int],
         async_op: bool = False,
         options: Optional["ConnectionOptions"] = None,
-    ):
+    ) -> Optional["AsyncFuncWork"]:
         """Send a single contiguous tensor directly without metadata overhead.
 
         .. note::
@@ -842,6 +939,36 @@ class Worker(metaclass=WorkerMeta):
             ),
         )
 
+    @overload
+    def recv_tensor(
+        self,
+        tensor: torch.Tensor,
+        src_group_name: str,
+        src_rank: int | list[int],
+        async_op: Literal[True],
+        options: Optional["ConnectionOptions"] = None,
+    ) -> "AsyncFuncWork": ...
+
+    @overload
+    def recv_tensor(
+        self,
+        tensor: torch.Tensor,
+        src_group_name: str,
+        src_rank: int | list[int],
+        async_op: Literal[False] = False,
+        options: Optional["ConnectionOptions"] = None,
+    ) -> None: ...
+
+    @overload
+    def recv_tensor(
+        self,
+        tensor: torch.Tensor,
+        src_group_name: str,
+        src_rank: int | list[int],
+        async_op: bool,
+        options: Optional["ConnectionOptions"] = None,
+    ) -> Optional["AsyncFuncWork"]: ...
+
     def recv_tensor(
         self,
         tensor: torch.Tensor,
@@ -849,7 +976,7 @@ class Worker(metaclass=WorkerMeta):
         src_rank: int | list[int],
         async_op: bool = False,
         options: Optional["ConnectionOptions"] = None,
-    ):
+    ) -> Optional["AsyncFuncWork"]:
         """In-place receive of a single preallocated contiguous tensor.
 
         .. note::
@@ -880,6 +1007,44 @@ class Worker(metaclass=WorkerMeta):
             ),
         )
 
+    @overload
+    def broadcast(
+        self,
+        object: Optional[Any] = None,
+        groups: Optional[
+            list[tuple[str, list[int] | list[tuple[int]] | tuple[int] | int]]
+        ] = None,
+        src: Optional[tuple[str, tuple[int] | int]] = None,
+        async_op: Literal[False] = False,
+        options: Optional["ConnectionOptions"] = None,
+    ) -> Any: ...
+
+    @overload
+    def broadcast(
+        self,
+        object: Optional[Any] = None,
+        groups: Optional[
+            list[tuple[str, list[int] | list[tuple[int]] | tuple[int] | int]]
+        ] = None,
+        src: Optional[tuple[str, tuple[int] | int]] = None,
+        *,
+        async_op: Literal[True],
+        options: Optional["ConnectionOptions"] = None,
+    ) -> "AsyncFuncWork": ...
+
+    @overload
+    def broadcast(
+        self,
+        object: Optional[Any],
+        groups: Optional[
+            list[tuple[str, list[int] | list[tuple[int]] | tuple[int] | int]]
+        ],
+        src: Optional[tuple[str, tuple[int] | int]],
+        async_op: Literal[True],
+        options: Optional["ConnectionOptions"] = None,
+    ) -> "AsyncFuncWork": ...
+
+    @overload
     def broadcast(
         self,
         object: Optional[Any] = None,
@@ -889,7 +1054,18 @@ class Worker(metaclass=WorkerMeta):
         src: Optional[tuple[str, tuple[int] | int]] = None,
         async_op: bool = False,
         options: Optional["ConnectionOptions"] = None,
-    ):
+    ) -> Any: ...
+
+    def broadcast(
+        self,
+        object: Optional[Any] = None,
+        groups: Optional[
+            list[tuple[str, list[int] | list[tuple[int]] | tuple[int] | int]]
+        ] = None,
+        src: Optional[tuple[str, tuple[int] | int]] = None,
+        async_op: bool = False,
+        options: Optional["ConnectionOptions"] = None,
+    ) -> Any:
         """Broadcast an object across workers in one or more groups.
 
         The source is the first worker address in the expanded group list.
@@ -1017,7 +1193,7 @@ class Worker(metaclass=WorkerMeta):
             auto_recovery=auto_recovery,
         )
 
-    def connect_channel(self, channel_name: str):
+    def connect_channel(self, channel_name: str) -> "Channel":
         """Connect to an existing channel.
 
         Args:
@@ -1053,7 +1229,7 @@ class Worker(metaclass=WorkerMeta):
         *,
         host: Optional[str] = None,
         port: int = 0,
-        compression: str = "none",
+        compression: "CompressionCodec" = "none",
         timeout_s: float = 60.0,
         register: bool = False,
     ) -> "HTTPServer":
@@ -1131,7 +1307,7 @@ class Worker(metaclass=WorkerMeta):
         server = HTTPServer(
             host=bind_host,
             port=port,
-            compression=compression,  # type: ignore[arg-type]
+            compression=compression,
             device=local_device,
             timeout_s=timeout_s,
         )
@@ -1158,8 +1334,8 @@ class Worker(metaclass=WorkerMeta):
         url_or_name: str,
         *,
         name: Optional[str] = None,
-        transport: str = "auto",
-        compression: str = "none",
+        transport: "TransportMode" = "auto",
+        compression: "CompressionCodec" = "none",
         timeout_s: float = 60.0,
         headers: Optional[dict[str, str]] = None,
     ) -> "HTTPClient":
@@ -1196,7 +1372,7 @@ class Worker(metaclass=WorkerMeta):
         previous_client = self._http_clients.pop(key, None)
         if previous_client is not None:
             try:
-                previous_client._close_sync()
+                previous_client.close_sync()
             except Exception:
                 self.log_warning(
                     f"Failed to close replaced HTTPClient {key!r}:\n{traceback.format_exc()}"
@@ -1204,8 +1380,8 @@ class Worker(metaclass=WorkerMeta):
         local_device = self._resolve_http_local_device()
         client = HTTPClient(
             resolved_url,
-            transport=transport,  # type: ignore[arg-type]
-            compression=compression,  # type: ignore[arg-type]
+            transport=transport,
+            compression=compression,
             device=local_device,
             timeout_s=timeout_s,
             headers=headers,
@@ -2475,7 +2651,7 @@ class Worker(metaclass=WorkerMeta):
         for client_name, client in list(self._http_clients.items()):
             self._http_clients.pop(client_name, None)
             try:
-                client._close_sync()
+                client.close_sync()
             except Exception:
                 self.log_warning(
                     f"Failed to close HTTPClient {client_name!r} during shutdown:\n{traceback.format_exc()}"
@@ -2815,10 +2991,10 @@ class Worker(metaclass=WorkerMeta):
     def _run_connection_op_with_retry(
         self,
         worker_addresses: list[WorkerAddress],
-        operation: Callable[[], Any],
+        operation: Callable[[], _T],
         retry_on_peer_death: bool = False,
         conn_name: Optional[str] = None,
-    ) -> Any:
+    ) -> _T:
         """Run a connection op, retrying only while peers are recoverable or alive.
 
         When a peer dies and does not have auto-recovery enabled (and

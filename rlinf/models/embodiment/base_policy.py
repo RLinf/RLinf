@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 class ForwardType(Enum):
     DEFAULT = "default"
     SFT = "sft"
+    CFG = "cfg"
     SAC = "sac"
     SAC_Q = "sac_q"
     CROSSQ = "crossq"

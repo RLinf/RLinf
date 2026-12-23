@@ -121,7 +121,7 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
 
 多轮训练建议使用 SGLang 0.5.22，每轮同时传入新增文本的 ``input_ids``。这样 Session Server 可以直接复用模型生成的 token ID。每张图只放一个图片占位符，无需自行展开。
 
-如果 Agent 没有分词器，可设置 ``rollout.detokenize=true``，每轮都省略 ``input_ids``。此时推理端会对历史文本重新分词，得到的 token ID 可能与模型生成时不同。同一会话中不能切换这两种方式。
+如果 Agent 没有分词器，可以省略 ``input_ids``，只传本轮新增的 ``text``。Session Server 会编码新增文本并拼接到历史生成 token ID 之后，保留前几轮回复的原始 token ID。需要读取解码后的回复文本时，开启 ``rollout.detokenize=true``。黑盒 OpenAI Agent 发送 Base64 ``image_url`` 消息时，参见 :doc:`黑盒 Agent </rst_source/extending/openai_agent>`。
 
 下例在 ``run_session_trajectory`` 中发送一张 Base64 编码的图片 ``image_b64``，再追问图片中物体的颜色。首轮文本 ``first_text`` 已套用对话模板，包含问题和图片标记 ``<|vision_start|><|image_pad|><|vision_end|>``。追问时根据首轮回复是否已有结束符选择分隔方式，避免重复添加结束符。
 
@@ -291,6 +291,15 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
       * - ``max_media_store_bytes``
         - 8 GiB
         - 内容寻址 ``/media/<sha256>`` 图像缓存的内存上限（正整数，单位字节；设为 ``null`` 不限制）。新增图像超出上限时返回 HTTP 503。
+      * - ``max_image_cache_bytes``
+        - 2 GiB
+        - 每个 Actor 进程读侧多模态图像预处理 CPU LRU 缓存的字节上限（设为 ``0`` 禁用缓存，设为 ``null`` 不限制字节数）。可配置 ``data.pixel_dtype``\ （如 ``bf16`` 或 ``fp16``）将缓存与传输中的像素张量体积减半。
+      * - ``merge_continuous_turns``
+        - ``"auto"``
+        - 将连续扩展前缀的多轮对话合并为一条训练序列：``"auto"`` 仅合并多模态轨迹，``True`` 合并所有连续轮次，``False`` 按轮次拆分训练。
+      * - ``suppress_visual_special_tokens``
+        - ``False``
+        - 采样时对视觉特殊 token 施加 ``-100.0`` logit bias（与 ``algorithm.score_centering: true`` 及 ``session_server.verify_assembly: true`` 不兼容）。
 
    ``rollout.router``\ （与 :doc:`SGLang 服务与路由 <sglang_server>` 中的 ``router_server_args`` 相互独立）：
 
