@@ -49,6 +49,9 @@
    * - OpenWAM
      - ``openwam``
      - ``libero_spatial_openwam_eval``、``libero_object_openwam_eval``、``libero_goal_openwam_eval``、``libero_10_openwam_eval``
+   * - GR00T-N1.7
+     - ``gr00t_n1d7``
+     - ``libero_spatial_gr00t_n1d7_eval``
 
 推理后端
 --------
