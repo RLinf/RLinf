@@ -15,12 +15,14 @@
 import numbers
 import os
 import warnings
+from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Optional
 
 import gymnasium as gym
 import imageio
 import numpy as np
+from omegaconf import OmegaConf
 
 try:
     import torch
@@ -78,6 +80,8 @@ class RecordVideo(gym.Wrapper):
         if not hasattr(env, "seed"):
             raise AttributeError("Environment must have 'seed' attribute")
 
+        if isinstance(video_cfg, Mapping) and not OmegaConf.is_config(video_cfg):
+            video_cfg = OmegaConf.create(dict(video_cfg))
         self.video_cfg = video_cfg
         self._video_sub_dir = video_sub_dir
         self._closed = False
@@ -91,6 +95,18 @@ class RecordVideo(gym.Wrapper):
             self._fps = fps
         else:
             self._fps = self._get_fps_from_env(env)
+
+    @classmethod
+    def from_cfg(
+        cls,
+        env: gym.Env,
+        video_cfg: Any,
+        *,
+        fps: Optional[int] = None,
+        video_sub_dir: Optional[str] = None,
+    ) -> "RecordVideo":
+        """Construct :class:`RecordVideo` from a Hydra or plain-dict ``video_cfg`` block."""
+        return cls(env, video_cfg, fps=fps, video_sub_dir=video_sub_dir)
 
     @property
     def is_start(self):

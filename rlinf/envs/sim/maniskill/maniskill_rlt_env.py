@@ -87,6 +87,9 @@ def _extract_termination_from_info(info, num_envs, device, fallback=None):
 class ManiskillRLTEnv(ManiskillEnv):
     """ManiSkill env with peg-insertion RLT policy switching."""
 
+    # RLT-specific routing and episode state is not serialized by ManiskillEnv.get_state().
+    supports_state_offload = False
+
     _RLT_REQUIRED_INFO_KEYS = (
         "consecutive_grasp_current",
         "success_current",
@@ -170,6 +173,9 @@ class ManiskillRLTEnv(ManiskillEnv):
         env_args = patch_rlt_openpi_joint_env_args(
             env_args, wrap_obs_mode=wrap_obs_mode
         )
+        from rlinf.envs.sim.maniskill import import_all_tasks
+
+        import_all_tasks()
         allow_pci_render_backend()
         self._eef_action_normalizer = None
         stats_path = cfg.get("normalized_actions_stats_path")

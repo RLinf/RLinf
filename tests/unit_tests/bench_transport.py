@@ -71,9 +71,11 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import torch
 
 from rlinf.scheduler import (
@@ -699,9 +701,315 @@ def _print_table(results: list[BenchResult], title: str) -> None:
         print("-" * len(header))
 
 
+@dataclass
+class _BenchPayloadPart:
+    group_id: int
+    traj_index: int
+    turn_index: int
+    input_ids: list[int]
+    output_ids: list[int]
+    logprobs: list[float] | None
+    finish_reason: dict[str, Any]
+    image_hashes: list[str] | None = None
+
+
+@dataclass
+class _BenchGroupPayload:
+    group_id: int
+    parts: list[_BenchPayloadPart]
+    image_blobs: dict[str, bytes]
+
+
+@dataclass
+class _BenchEmbodiedStep:
+    step_id: int
+    done: bool
+    reward: float
+    rgb: torch.Tensor
+    depth: torch.Tensor
+    proprio: torch.Tensor
+
+
+@dataclass
+class _BenchEmbodiedRollout:
+    episode_id: int
+    task_name: str
+    steps: list[_BenchEmbodiedStep]
+
+
+def _build_rlinf_workload(name: str) -> tuple[Any, int]:
+    """Construct one of the 5 canonical RLinf regression benchmark payloads."""
+    if name == "json-rpc-1kb":
+        payload = {
+            "session_id": "sess_0123456789abcdef",
+            "group_id": 42,
+            "traj_index": 3,
+            "task_name": "osworld_chrome_bookmarks",
+            "sampling_params": {
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "max_new_tokens": 512,
+                "stop_token_ids": [151645, 151643],
+            },
+            "meta": {f"k{i}": f"value_{i:04d}_padding" for i in range(24)},
+        }
+        return payload, len(json.dumps(payload).encode("utf-8"))
+
+    if name == "state-dict-512":
+        sd: OrderedDict[str, torch.Tensor] = OrderedDict()
+        total = 0
+        for i in range(512):
+            shape = (256, 256) if i % 16 == 0 else (64, 64)
+            t = torch.arange(math.prod(shape), dtype=torch.bfloat16).reshape(shape)
+            sd[f"layers.{i // 8}.param_{i % 8}"] = t
+            total += t.numel() * t.element_size()
+        return sd, total
+
+    if name == "embodied-rollout":
+        steps = []
+        total = 0
+        for s in range(16):
+            rgb = torch.randint(0, 255, (224, 224, 3), dtype=torch.uint8)
+            depth = torch.randn((224, 224), dtype=torch.float32)
+            proprio = torch.randn((32,), dtype=torch.float32)
+            total += (
+                rgb.numel() * rgb.element_size()
+                + depth.numel() * depth.element_size()
+                + proprio.numel() * proprio.element_size()
+            )
+            steps.append(
+                _BenchEmbodiedStep(
+                    step_id=s,
+                    done=(s == 15),
+                    reward=float(s == 15),
+                    rgb=rgb,
+                    depth=depth,
+                    proprio=proprio,
+                )
+            )
+        return _BenchEmbodiedRollout(
+            episode_id=7, task_name="pick_cube", steps=steps
+        ), total
+
+    if name == "agentic-group-payload":
+        # 160 parts (~508k ints + ~15k floats) + 60 realistic 320 KiB PNG-like blobs (~19 MiB).
+        blobs: dict[str, bytes] = {}
+        hashes: list[str] = []
+        total = 0
+        base_pattern = bytes(range(256)) * 1280  # 320 KiB
+        for idx in range(60):
+            h = f"{idx:064x}"
+            blob = idx.to_bytes(4, "little") + base_pattern[4:]
+            blobs[h] = blob
+            hashes.append(h)
+            total += len(blob)
+        parts: list[_BenchPayloadPart] = []
+        for traj in range(8):
+            for turn in range(20):
+                prompt_len = 800 + turn * 250
+                out_len = 96
+                parts.append(
+                    _BenchPayloadPart(
+                        group_id=42,
+                        traj_index=traj,
+                        turn_index=turn,
+                        input_ids=list(range(prompt_len)),
+                        output_ids=list(range(1000, 1000 + out_len)),
+                        logprobs=[-0.25] * out_len,
+                        finish_reason={"type": "stop", "matched": 151645},
+                        image_hashes=[
+                            hashes[(traj * 7 + t) % 60] for t in range(min(turn + 1, 6))
+                        ],
+                    )
+                )
+        return _BenchGroupPayload(group_id=42, parts=parts, image_blobs=blobs), total
+
+    if name == "numpy-cross-proc":
+        arrs = {
+            f"obs_{i}": np.arange(512 * 512, dtype=np.float32).reshape(512, 512)
+            for i in range(16)
+        }
+        total = sum(a.nbytes for a in arrs.values())
+        return {"step": 100, "arrays": arrs, "meta": {"env": "sim"}}, total
+
+    raise ValueError(f"Unknown RLinf workload {name!r}.")
+
+
+def _run_rlinf_workloads_suite(*, warmup: int, iters: int) -> None:
+    """Run all 5 canonical RLinf workloads comparing Connection vs Gloo+pickle."""
+    workloads = (
+        "json-rpc-1kb",
+        "state-dict-512",
+        "embodied-rollout",
+        "agentic-group-payload",
+        "numpy-cross-proc",
+    )
+    worker_src = r"""
+import json, os, pickle, sys, time
+from datetime import timedelta
+import torch
+import torch.distributed as dist
+
+cfg = json.loads(os.environ["BENCH_WL_CFG"])
+sys.path.insert(0, cfg["bench_dir"])
+import bench_transport as bt
+
+role = cfg["role"]
+backend = cfg["backend"]
+wl = cfg["workload"]
+port = int(cfg["port"])
+warmup = int(cfg["warmup"])
+iters = int(cfg["iters"])
+rank = 0 if role == "sender" else 1
+peer = 1 - rank
+
+payload, nbytes = bt._build_rlinf_workload(wl) if role == "sender" else (None, 0)
+store = dist.TCPStore("127.0.0.1", port, 2, is_master=(rank == 0), timeout=timedelta(seconds=60))
+
+if backend == "gloo-pickle":
+    pg = dist.ProcessGroupGloo(store, rank, 2, timeout=timedelta(seconds=60))
+    ack = torch.tensor([1], dtype=torch.int32)
+    ts = []
+    for step in range(warmup + iters):
+        tag = 1000 + step * 10
+        if role == "sender":
+            t0 = time.perf_counter()
+            raw = pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
+            sz = torch.tensor([len(raw)], dtype=torch.int64)
+            pg.send([sz], peer, tag).wait()
+            if raw:
+                pg.send([torch.frombuffer(bytearray(raw), dtype=torch.uint8)], peer, tag + 1).wait()
+            ack_buf = torch.empty((1,), dtype=torch.int32)
+            pg.recv([ack_buf], peer, tag + 2).wait()
+            dt = (time.perf_counter() - t0) * 1000.0
+            if step >= warmup:
+                ts.append(dt)
+        else:
+            sz = torch.empty((1,), dtype=torch.int64)
+            pg.recv([sz], peer, tag).wait()
+            n = int(sz.item())
+            buf = torch.empty((n,), dtype=torch.uint8)
+            if n:
+                pg.recv([buf], peer, tag + 1).wait()
+            _ = pickle.loads(buf.numpy().tobytes())
+            pg.send([ack], peer, tag + 2).wait()
+    if role == "sender":
+        print("WL_JSON:" + json.dumps({"nbytes": nbytes, "ts": ts}))
+else:
+    from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec
+    from rlinf.scheduler.hardware import AcceleratorType
+    from rlinf.scheduler.transport import SocketStreamIO
+    host_id = SocketStreamIO.get_host_id()
+    spec = ConnectionSpec(
+        name=f"bench_wl_{wl}_{port}",
+        master_addr="127.0.0.1",
+        master_port=port,
+        peers=(
+            PeerSpec(rank=0, name="s", ip="127.0.0.1", host_id=host_id, accelerator_type=AcceleratorType.NO_ACCEL),
+            PeerSpec(rank=1, name="r", ip="127.0.0.1", host_id=host_id, accelerator_type=AcceleratorType.NO_ACCEL),
+        ),
+    )
+    conn = Connection(spec, rank=rank, store=store, start_work_queues=False, local_device=None)
+    try:
+        ts = []
+        for step in range(warmup + iters):
+            if role == "sender":
+                t0 = time.perf_counter()
+                conn.send(payload)
+                _ = conn.recv()
+                dt = (time.perf_counter() - t0) * 1000.0
+                if step >= warmup:
+                    ts.append(dt)
+            else:
+                _ = conn.recv()
+                conn.send(1)
+        if role == "sender":
+            print("WL_JSON:" + json.dumps({"nbytes": nbytes, "ts": ts}))
+    finally:
+        conn.close()
+"""
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    bench_dir = os.path.dirname(os.path.abspath(__file__))
+    env_base = dict(os.environ, CUDA_VISIBLE_DEVICES="")
+    env_base["PYTHONPATH"] = f"{repo_root}:{env_base.get('PYTHONPATH', '')}".rstrip(":")
+
+    print(
+        "\n=== RLinf 5-Workload Performance Invariant Suite (Connection vs Gloo+pickle, intra-node) ==="
+    )
+    header = (
+        f"{'Workload':<22} | {'Size':>8} | {'gloo-pickle p50':>15} | "
+        f"{'Connection p50':>15} | {'Speedup':>9}"
+    )
+    print(header)
+    print("-" * len(header))
+    for wl in workloads:
+        eff_iters = iters if wl == "json-rpc-1kb" else min(iters, 15)
+        scores: dict[str, tuple[int, float]] = {}
+        for backend in ("gloo-pickle", "connection"):
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+            common = {
+                "backend": backend,
+                "workload": wl,
+                "port": port,
+                "warmup": min(warmup, 3),
+                "iters": eff_iters,
+                "bench_dir": bench_dir,
+            }
+            p_s = subprocess.Popen(
+                [sys.executable, "-c", worker_src],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=dict(
+                    env_base, BENCH_WL_CFG=json.dumps({**common, "role": "sender"})
+                ),
+            )
+            p_r = subprocess.Popen(
+                [sys.executable, "-c", worker_src],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=dict(
+                    env_base, BENCH_WL_CFG=json.dumps({**common, "role": "receiver"})
+                ),
+            )
+            out_s, err_s = p_s.communicate(timeout=180)
+            _, err_r = p_r.communicate(timeout=180)
+            if p_s.returncode != 0 or p_r.returncode != 0:
+                raise RuntimeError(
+                    f"Workload {wl} ({backend}) failed:\nsender: {err_s}\nreceiver: {err_r}"
+                )
+            parsed = next(
+                json.loads(line[len("WL_JSON:") :])
+                for line in out_s.splitlines()
+                if line.startswith("WL_JSON:")
+            )
+            scores[backend] = (parsed["nbytes"], statistics.median(parsed["ts"]))
+        nbytes, gloo_p50 = scores["gloo-pickle"]
+        _, conn_p50 = scores["connection"]
+        sz_str = (
+            f"{nbytes / (1024**2):.1f}MB"
+            if nbytes >= 1024**2
+            else f"{nbytes / 1024:.1f}KB"
+        )
+        print(
+            f"{wl:<22} | {sz_str:>8} | {gloo_p50:>12.2f} ms | "
+            f"{conn_p50:>12.2f} ms | {gloo_p50 / conn_p50:>8.2f}x"
+        )
+    print("-" * len(header))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Benchmark RLinf transport layers (intra-node & cross-host)."
+    )
+    parser.add_argument(
+        "--suite",
+        choices=("tiers", "rlinf-workloads"),
+        default="tiers",
+        help="tiers: sweep payload sizes across transport tiers; rlinf-workloads: 5 canonical RLinf workloads vs Gloo+pickle.",
     )
     parser.add_argument(
         "--role",
@@ -743,6 +1051,10 @@ def main() -> None:
         help=f"Comma-separated transports to run (choices: {','.join(_ALL_TRANSPORTS)}).",
     )
     args = parser.parse_args()
+
+    if args.suite == "rlinf-workloads":
+        _run_rlinf_workloads_suite(warmup=args.warmup, iters=args.iters)
+        return
 
     sizes = [parse_size(s) for s in args.sizes.split(",") if s.strip()]
     selected = {t.strip() for t in args.transports.split(",") if t.strip()}
