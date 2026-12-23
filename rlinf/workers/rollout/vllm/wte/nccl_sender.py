@@ -24,7 +24,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator
-from concurrent.futures import Future
+from concurrent.futures import Future, wait
 from contextlib import contextmanager
 from itertools import accumulate
 from typing import Any, Optional
@@ -124,14 +124,17 @@ class _ReceiverPosts:
             path, payload, deadline, session=self.session
         )
 
+    def submit(self, client: Any, path: str, payload: dict, deadline: float) -> Future:
+        return asyncio.run_coroutine_threadsafe(
+            self._send(client, path, payload, deadline), self.loop
+        )
+
     @contextmanager
     def post(
         self, clients: list[Any], path: str, payloads: list[dict], deadline: float
     ) -> Iterator[list[Future]]:
         futures = [
-            asyncio.run_coroutine_threadsafe(
-                self._send(client, path, payload, deadline), self.loop
-            )
+            self.submit(client, path, payload, deadline)
             for client, payload in zip(clients, payloads, strict=True)
         ]
         try:
@@ -174,6 +177,7 @@ class NcclWteSender:
         self.lib_path = _resolve_nccl_lib_path(nccl_lib_path)
         self._lib = ctypes.CDLL(self.lib_path)
         self._comm = ctypes.c_void_p(None)
+        self._shutdown_incomplete = False
         self._clients = ()
         self._packed = False
         self._http: Optional[_ReceiverPosts] = None
@@ -239,31 +243,68 @@ class NcclWteSender:
         """Return whether this sender owns a live NCCL communicator."""
         return bool(self._comm.value)
 
-    def _receiver_posts(
-        self, clients: list[Any], path: str, payloads: list[dict], deadline: float
-    ):
+    @property
+    def _receiver_posts(self) -> _ReceiverPosts:
         if self._http is None:
             self._http = _ReceiverPosts()
-        return self._http.post(clients, path, payloads, deadline)
+        return self._http
 
     def destroy(self, abort: bool = True) -> None:
-        """Release the communicator and invalidate all receiver bindings."""
-        if self._http is not None:
-            http, self._http = self._http, None
-            try:
-                http.close()
-            except Exception:
-                get_logger().exception("Could not close NCCL HTTP connections")
-        if self._comm.value:
-            try:
-                fn = self._lib.ncclCommAbort if abort else self._lib.ncclCommDestroy
-                op = "ncclCommAbort" if abort else "ncclCommDestroy"
-                self._check(fn(self._comm), op)
-            finally:
-                self._comm = ctypes.c_void_p(None)
-                for client in self._clients:
-                    client._wte_initialized = False
-                self._clients = ()
+        """Release both ends of the WTE group without stopping inference."""
+        try:
+            if not self._comm.value and not self._clients:
+                return
+            self._shutdown_incomplete = True
+            comm, device = self._comm, self.device_index
+            op = "ncclCommAbort" if abort else "ncclCommDestroy"
+            release = getattr(self._lib, op)
+            closed = Future()
+
+            # P2P/IPC can block even in ncclCommAbort while a peer holds the
+            # connection. Keep the native call off the worker's shutdown thread.
+            def close_local() -> None:
+                try:
+                    with torch.cuda.device(device):
+                        result = release(comm)
+                    closed.set_result(result)
+                except BaseException as exc:
+                    closed.set_exception(exc)
+
+            deadline = time.monotonic() + min(self.timeout, 5.0)
+            # Let the pool cancel and drain pending tasks on its own loop.
+            peers = [
+                self._receiver_posts.submit(
+                    client, "/shutdown_weight_transfer_engine", {}, deadline
+                )
+                for client in self._clients
+            ]
+            if comm.value:
+                threading.Thread(target=close_local, daemon=True).start()
+            else:
+                closed.set_result(0)
+            wait([closed, *peers], timeout=max(0, deadline - time.monotonic()))
+            if not closed.done():
+                raise TimeoutError(f"{op} timed out. Terminate the sender process.")
+            self._check(closed.result(), op)
+            # A stopped server may already be gone. Do not reconnect this
+            # sender if a previous shutdown might still reach the receiver.
+            self._shutdown_incomplete = any(
+                not peer.done() or peer.cancelled() or peer.exception() is not None
+                for peer in peers
+            )
+            if self._shutdown_incomplete:
+                get_logger().warning("Could not confirm WTE receiver shutdown")
+        finally:
+            self._comm = ctypes.c_void_p(None)
+            for client in self._clients:
+                client._wte_initialized = False
+            self._clients = ()
+            if self._http is not None:
+                http, self._http = self._http, None
+                try:
+                    http.close()
+                except Exception:
+                    get_logger().exception("Could not close NCCL HTTP connections")
 
     def _abort_after_failure(self) -> None:
         try:
@@ -326,6 +367,8 @@ class NcclWteSender:
         validate_cuda_device(self.device_index)
         if self.is_initialized:
             self.destroy(abort=True)
+        if self._shutdown_incomplete:
+            raise RuntimeError("Cannot reuse an NCCL sender after incomplete shutdown")
 
         with torch.cuda.device(self.device_index):
             uid = _NcclUniqueId()
@@ -354,7 +397,7 @@ class NcclWteSender:
             deadline = time.monotonic() + self.timeout
             for client in clients:
                 client._wte_initialized = False
-            with self._receiver_posts(
+            with self._receiver_posts.post(
                 clients, "/init_weight_transfer_engine", payloads, deadline
             ) as futs:
                 try:
@@ -390,7 +433,20 @@ class NcclWteSender:
                         for future in futs
                     ]
                 except BaseException:
+                    # An init request can fail because the server already belongs
+                    # to another group. Only close peers that accepted this one.
+                    self._clients = tuple(
+                        client
+                        for client, request in zip(clients, futs, strict=True)
+                        if request.done()
+                        and not request.cancelled()
+                        and request.exception() is None
+                    )
+                    unconfirmed = len(self._clients) != len(clients)
                     self._abort_after_failure()
+                    # A missing acknowledgement can hide a live remote rank.
+                    if unconfirmed:
+                        self._shutdown_incomplete = True
                     raise
             for client in clients:
                 client._wte_initialized = True
@@ -440,7 +496,7 @@ class NcclWteSender:
 
             deadline = time.monotonic() + self.timeout
             payloads = [client.weight_update_payload(update_info) for client in clients]
-            with self._receiver_posts(
+            with self._receiver_posts.post(
                 clients, "/update_weights", payloads, deadline
             ) as futs:
                 stream = torch.cuda.current_stream(self.device_index)

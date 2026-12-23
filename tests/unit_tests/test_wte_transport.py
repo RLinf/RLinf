@@ -24,6 +24,7 @@ import ctypes
 import multiprocessing
 import os
 import pickle
+import threading
 import time
 from contextlib import ExitStack
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -377,11 +378,89 @@ def test_nccl_chunk_id_is_receiver_specific(echo_id):
             client._wte_initialized = True
             client.start_weight_update(update_id="u")
         sender.broadcast_tensors({"w": tensor}, clients)
+        info = send_peer.call_args.args[1]["update_info"]
+        assert info["names"] == ["w"] and "update_id" not in info
+        assert send_omni.call_args.args[1]["update_info"] == {**info, "update_id": "u"}
         cdll.return_value.ncclCommAbort.return_value = 0
         sender.destroy()
-    info = send_peer.call_args.args[1]["update_info"]
-    assert info["names"] == ["w"] and "update_id" not in info
-    assert send_omni.call_args.args[1]["update_info"] == {**info, "update_id": "u"}
+    for post in (send_peer, send_omni):
+        assert post.call_args.args[:2] == ("/shutdown_weight_transfer_engine", {})
+
+
+@pytest.mark.parametrize("abort", [True, False])
+def test_nccl_shutdown_releases_peers_and_local_rank_together(abort):
+    local = threading.Event()
+    remote = threading.Event()
+
+    def release(comm):
+        assert comm.value == 123
+        local.set()
+        assert remote.wait(2)
+        return 0
+
+    async def shutdown(path, payload, deadline, *, session):
+        assert path == "/shutdown_weight_transfer_engine"
+        assert payload == {}
+        assert local.wait(2)
+        remote.set()
+        return {}
+
+    client = WteHttpClient("http://receiver", wte_backend="nccl")
+    with patch("ctypes.CDLL") as cdll, patch("torch.cuda.device") as device:
+        sender = NcclWteSender(device_index=1)
+        sender._comm = ctypes.c_void_p(123)
+        sender._clients = (client,)
+        client._wte_initialized = True
+        fn = (
+            cdll.return_value.ncclCommAbort
+            if abort
+            else cdll.return_value.ncclCommDestroy
+        )
+        fn.side_effect = release
+        with patch.object(client, "post_collective", side_effect=shutdown) as post:
+            sender.destroy(abort=abort)
+            sender.destroy()
+            post.assert_awaited_once()
+        device.assert_called_once_with(1)
+        fn.assert_called_once()
+        assert not client._wte_initialized and not sender.is_initialized
+        assert sender._http is None
+
+
+@pytest.mark.usefixtures("cuda_trainer")
+def test_nccl_shutdown_timeout_invalidates_sender():
+    unblock = threading.Event()
+    done = threading.Event()
+
+    def stuck(comm):
+        unblock.wait(5)
+        done.set()
+        return 0
+
+    client = WteHttpClient("http://receiver", wte_backend="nccl")
+    with (
+        patch("ctypes.CDLL") as cdll,
+        patch("torch.cuda.device"),
+        patch.object(client, "post_collective", side_effect=requests.ConnectionError()),
+        patch.object(client, "_receiver_world_size", return_value=1),
+    ):
+        cdll.return_value.ncclCommAbort.side_effect = stuck
+        sender = NcclWteSender(timeout=0.2)
+        client._nccl_sender = sender
+        sender._comm = ctypes.c_void_p(123)
+        sender._clients = (client,)
+        try:
+            with pytest.raises(TimeoutError, match="ncclCommAbort"):
+                client.close()
+            assert not done.is_set()
+            assert not sender.is_initialized and not client._wte_initialized
+            with pytest.raises(RuntimeError, match="Cannot reuse"):
+                client.ensure_wte_initialized()
+            client.close()
+            cdll.return_value.ncclCommAbort.assert_called_once()
+        finally:
+            unblock.set()
+            assert done.wait(2)
 
 
 def test_nccl_http_client_discovers_tp_size():
@@ -413,8 +492,12 @@ def test_nccl_update_options():
 
 
 @pytest.mark.usefixtures("cuda_trainer")
+@pytest.mark.parametrize(
+    "init_error",
+    [RuntimeError("receiver refused"), requests.Timeout("lost init response")],
+)
 def test_nccl_wte_sender_path_resolution_and_mocked_init(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
+    monkeypatch: pytest.MonkeyPatch, tmp_path, init_error
 ) -> None:
     fake_lib = tmp_path / "libnccl.so.2"
     fake_lib.write_bytes(b"")
@@ -464,12 +547,22 @@ def test_nccl_wte_sender_path_resolution_and_mocked_init(
             sender.broadcast_tensors({}, [second])
         with pytest.raises(ValueError, match="positive worker count"):
             sender.init_group([fake_cli], receiver_world_sizes=[0])
-        fake_cli.post_collective.side_effect = RuntimeError("receiver refused")
-        with pytest.raises(RuntimeError, match="receiver refused"):
-            sender.init_group([fake_cli])
+        sender.destroy()
+        fake_cli.post_collective.reset_mock()
+        second.post_collective.reset_mock()
+        second.post_collective.side_effect = init_error
+        with pytest.raises(type(init_error), match=str(init_error)):
+            sender.init_group([fake_cli, second])
+        assert [call.args[0] for call in fake_cli.post_collective.await_args_list] == [
+            "/init_weight_transfer_engine",
+            "/shutdown_weight_transfer_engine",
+        ]
+        second.post_collective.assert_awaited_once()
         assert not sender.is_initialized
         sender.destroy()
         assert sender.is_initialized is False
+        with pytest.raises(RuntimeError, match="Cannot reuse"):
+            sender.init_group([fake_cli, second])
 
 
 @pytest.mark.parametrize("operation", ["init", "broadcast"])

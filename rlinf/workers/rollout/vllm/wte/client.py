@@ -91,7 +91,7 @@ class WteHttpClient:
             if self._nccl_sender is not None:
                 self._nccl_sender.destroy()
         finally:
-            self._nccl_sender = None
+            # Keep the sender's reuse guard if native shutdown timed out.
             self._wte_initialized = False
             self._session.close()
 
