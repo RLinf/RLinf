@@ -2355,6 +2355,12 @@ def test_preinsert_prefix_config_composes_and_builds_expo_ft(eef_stats, monkeypa
     for model in (cfg.actor.model, cfg.rollout.model):
         assert model.actor_head.norm_stats_path == eef_stats
         assert model.critic_head.norm_stats_path == eef_stats
+    assert dict(cfg.cluster.component_placement) == {
+        "actor": "0-0",
+        "env": "1-1",
+        "rollout": "1-1",
+    }
+    cfg.cluster.component_placement = {"actor,env,rollout": "0"}
     from rlinf.config import validate_embodied_cfg
 
     validate_embodied_cfg(cfg)

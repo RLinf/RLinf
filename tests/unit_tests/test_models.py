@@ -13603,6 +13603,12 @@ def test_prefix_expo_ft_config_builds_native_components(monkeypatch):
         "examples/embodiment/config",
         "maniskill_prefix_expo_ft_openpi_pi05_async",
     )
+    assert dict(cfg.cluster.component_placement) == {
+        "actor": "0-0",
+        "env": "1-1",
+        "rollout": "1-1",
+    }
+    cfg.cluster.component_placement = {"actor,env,rollout": "0"}
     validate_embodied_cfg(cfg)
     algorithm = build_prefix_off_policy_algorithm(cfg)
     policy = get_prefix_model(cfg.actor.model)

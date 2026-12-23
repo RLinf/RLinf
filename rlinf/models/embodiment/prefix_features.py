@@ -21,10 +21,11 @@ architecture: OpenPI, LingBot-VLA, and a pooled MLP all produce the same
 consumes instead of raw images.
 """
 
-from typing import Any, Literal, NotRequired, Protocol, TypedDict, runtime_checkable
+from typing import Any, Literal, Protocol, TypedDict, runtime_checkable
 
 import torch
 from omegaconf import OmegaConf
+from typing_extensions import NotRequired
 
 PREFIX_OBS_KEYS = ("z_rl", "proprio", "ref_chunk")
 PREFIX_OPTIONAL_OBS_KEYS = ("candidates",)
