@@ -181,8 +181,7 @@ async def sync_fsdp_buckets(
 
     async def send(bucket: dict[str, torch.Tensor]) -> None:
         nonlocal pending
-        bucket.pop(BucketWeightSyncer._TOTAL_BUCKETS_KEY, None)
-        bucket.pop(BucketWeightSyncer._SYNCER_VERSION_KEY, None)
+        syncer.strip_metadata(bucket)
         await wait_for_send()
         # Submit immediately so the next gather overlaps this HTTP request. The
         # executor and IPC encoder keep the tensors live through the response.

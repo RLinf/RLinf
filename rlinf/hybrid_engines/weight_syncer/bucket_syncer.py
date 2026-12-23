@@ -159,6 +159,12 @@ class BucketWeightSyncer(WeightSyncer):
         self.is_agent = is_agent
         self.load_instant = load_instant
 
+    @classmethod
+    def strip_metadata(cls, bucket: dict[str, torch.Tensor]) -> None:
+        """Remove the bucket count and version in place when present."""
+        bucket.pop(cls._TOTAL_BUCKETS_KEY, None)
+        bucket.pop(cls._SYNCER_VERSION_KEY, None)
+
     def _bucket_key(self, key: str, has_visual: bool) -> str | None:
         """
         Handle special cases for parameter names when syncing weights.

@@ -1547,6 +1547,27 @@ def test_bucket_weight_syncer_metadata_dtypes_are_nccl_safe():
     assert buckets[0]["syncer_version"].dtype == torch.int32
 
 
+def test_bucket_weight_syncer_strips_metadata_in_place():
+    weights = {
+        name: torch.ones(1, dtype=torch.float32) for name in ("weight", "bias", "scale")
+    }
+    first, second = iter_named_tensor_buckets(
+        weights.items(), version=13, bucket_size=8, bucket_device="cpu"
+    )
+    assert first["total_buckets"].item() == 2
+    assert first["syncer_version"].item() == 13
+    assert list(second) == ["scale"]
+
+    BucketWeightSyncer.strip_metadata(first)
+    BucketWeightSyncer.strip_metadata(second)
+
+    assert list(first) == ["weight", "bias"]
+    assert list(second) == ["scale"]
+    for bucket in (first, second):
+        for name, tensor in bucket.items():
+            assert tensor is weights[name]
+
+
 def test_bucket_weight_syncer_skips_frozen_params_but_syncs_persistent_buffers():
     sender_model = _make_model()
     receiver_model = copy.deepcopy(sender_model)
