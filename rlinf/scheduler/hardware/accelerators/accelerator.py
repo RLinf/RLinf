@@ -411,6 +411,19 @@ class AcceleratorManager:
         """
         return profiling_cfg.check()
 
+    # ------------------------------------------------------------------
+    # Worker runtime hooks — no-op defaults, overridden per accelerator.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def get_worker_env_vars(env_vars: dict[str, str]) -> dict[str, str]:
+        """Return pre-init accelerator environment overrides for a worker."""
+        return {}
+
+    @staticmethod
+    def verify_worker_runtime() -> None:
+        """Verify accelerator runtime setup on the current worker. No-op by default."""
+
 
 @Hardware.register(is_default_hw=True)
 class Accelerator(Hardware):
@@ -715,3 +728,22 @@ class AcceleratorUtil:
                 accelerator_type
             ].profiling_range(label, color=color, domain=domain)
         return contextlib.nullcontext()
+
+    @staticmethod
+    def get_worker_env_vars(
+        accelerator_type: AcceleratorType, env_vars: dict[str, str]
+    ) -> dict[str, str]:
+        """Return pre-init accelerator environment overrides for the given accelerator."""
+        if accelerator_type in AcceleratorManager.manager_register:
+            return AcceleratorManager.manager_register[
+                accelerator_type
+            ].get_worker_env_vars(env_vars)
+        return {}
+
+    @staticmethod
+    def verify_worker_runtime(accelerator_type: AcceleratorType) -> None:
+        """Verify accelerator runtime setup for the given accelerator."""
+        if accelerator_type in AcceleratorManager.manager_register:
+            AcceleratorManager.manager_register[
+                accelerator_type
+            ].verify_worker_runtime()

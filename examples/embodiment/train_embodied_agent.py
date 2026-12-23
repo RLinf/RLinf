@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+from pathlib import Path
 
 import hydra
 import torch.multiprocessing as mp
@@ -39,6 +40,10 @@ _REWARD_SERVER_COMPONENT_NAME = "reward_server"
     version_base="1.1", config_path="config", config_name="maniskill_ppo_openvlaoft"
 )
 def main(cfg) -> None:
+    if (cfg.get("mps") or {}).get("enabled", False) is True:
+        from toolkits.auto_mps_tuning.tuning import launch_config
+
+        raise SystemExit(launch_config(cfg, Path(__file__)))
     cfg = validate_cfg(cfg)
     print(json.dumps(OmegaConf.to_container(cfg, resolve=True), indent=2))
 
@@ -233,6 +238,19 @@ def main(cfg) -> None:
     if session_server is not None or session_router is not None:
         runner_kwargs["session_server"] = session_server
         runner_kwargs["session_router"] = session_router
+
+    mps_cfg = cfg.get("mps") or {}
+    if mps_cfg.get("trial", False) or mps_cfg.get("managed", False):
+        from toolkits.auto_mps_tuning.measurement import run_mps
+
+        return run_mps(
+            cfg=cfg,
+            cluster=cluster,
+            runner_cls=runner_cls,
+            runner_kwargs=runner_kwargs,
+            aux_groups=(reward_group, router_group, server_group),
+        )
+
     runner = runner_cls(**runner_kwargs)
 
     runner.init_workers()

@@ -36,6 +36,12 @@ Start with profiling to see whether time goes to simulator stepping, policy roll
 
       Overlap action chunk execution with next-chunk inference to hide deployment latency.
 
+   .. grid-item-card:: MPS GPU Sharing & Auto-Tuning
+      :link: ../mps_tuning
+      :link-type: doc
+
+      Share NVIDIA GPUs concurrently across colocated env and rollout workers with tuned SM quotas.
+
    .. grid-item-card:: FUSCO Communication
       :link: ../../examples/system/fusco
       :link-type: doc
@@ -50,4 +56,5 @@ Start with profiling to see whether time goes to simulator stepping, policy roll
    Decoupled Env Execution <../env_decoupled_mode>
    Observation Compression <../obs_compression>
    Real-Time Control (RTC) <../rtc>
+   MPS GPU Sharing and Auto-Tuning <../mps_tuning>
    FUSCO Communication <../../examples/system/fusco>

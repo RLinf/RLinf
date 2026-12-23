@@ -2313,6 +2313,10 @@ class Worker(metaclass=WorkerMeta):
         """Close the current profiling capture window on this worker."""
         AcceleratorUtil.stop_profiling(self._accelerator_type)
 
+    def verify_accelerator_runtime(self) -> None:
+        """Verify accelerator runtime setup on this worker after initialization."""
+        AcceleratorUtil.verify_worker_runtime(self._accelerator_type)
+
     @staticmethod
     def _check_worker_alive_via_gcs(worker_name: str) -> bool:
         """Check actor liveness directly via GCS named-actor lookup and state table."""

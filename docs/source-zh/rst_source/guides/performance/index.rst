@@ -36,6 +36,12 @@
 
       让当前动作块执行与下一动作块推理重叠，隐藏部署与评测延迟。
 
+   .. grid-item-card:: MPS GPU 共享与自动调优
+      :link: ../mps_tuning
+      :link-type: doc
+
+      让同卡 env 与 rollout worker 通过 NVIDIA MPS 并发共享 GPU，并自动校准 SM 配额。
+
    .. grid-item-card:: FUSCO 集合通信加速
       :link: ../../examples/system/fusco
       :link-type: doc
@@ -50,4 +56,5 @@
    Env 解耦执行 <../env_decoupled_mode>
    观测数据压缩 <../obs_compression>
    实时控制（RTC） <../rtc>
+   MPS GPU 共享与自动调优 <../mps_tuning>
    FUSCO 集合通信加速 <../../examples/system/fusco>
