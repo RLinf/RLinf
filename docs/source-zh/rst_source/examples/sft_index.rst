@@ -44,7 +44,7 @@ SFT 与模仿学习
       :link: embodied/sft_lingbotvlav2
       :link-type: doc
 
-      从 Foundation Base 出发，在 RoboTwin 上做全参数 SFT。
+      从 Foundation Base 出发，在 RoboTwin 与 Robbyant R2 上做全参数 SFT。
 
    .. grid-item-card:: OpenWAM 监督微调
       :img-top: https://raw.githubusercontent.com/OpenWAM-Official/OpenWAM/main/assets/repo_images/teaser.jpg

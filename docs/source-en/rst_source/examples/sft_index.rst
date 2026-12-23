@@ -44,7 +44,7 @@ Pick this section to cold-start a VLA, WAM, or VLM checkpoint with supervised fi
       :link: embodied/sft_lingbotvlav2
       :link-type: doc
 
-      Run full-parameter RoboTwin SFT from the Foundation Base.
+      Run full-parameter SFT on RoboTwin and Robbyant R2 from the Foundation Base.
 
    .. grid-item-card:: OpenWAM SFT
       :img-top: https://raw.githubusercontent.com/OpenWAM-Official/OpenWAM/main/assets/repo_images/teaser.jpg

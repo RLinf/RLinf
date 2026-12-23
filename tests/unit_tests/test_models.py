@@ -7152,11 +7152,76 @@ def test_lingbotvlav2_sft_config_validation(monkeypatch):
     assert real_cfg.actor.model.enable_expert_lr_multiplier is False
     assert real_cfg.actor.model.lingbotvlav2.data_name == "r2"
     assert (
-        real_cfg.actor.model.lingbotvlav2.robot_config_root == "/path/to/robot_configs"
+        real_cfg.actor.model.lingbotvlav2.training_config_path
+        == "examples/sft/config/lingbotvlav2_r2_real.yaml"
     )
+    assert (
+        real_cfg.actor.model.lingbotvlav2.robot_config_root
+        == "/path/to/r2_robot_configs"
+    )
+    from rlinf.models.embodiment.lingbotvlav2.utils import load_training_config
+
+    r2_train_cfg = load_training_config(
+        root / real_cfg.actor.model.lingbotvlav2.training_config_path
+    )
+    assert r2_train_cfg["train"]["enable_full_shard"] is True
+    assert r2_train_cfg["train"]["use_compile"] is False
     validate_sft_cfg(real_cfg)
     validate_fsdp_cfg(real_cfg.actor)
     assert real_cfg.actor.model.is_sft is True
+
+
+def test_lingbotvlav2_realworld_r2_eval_config_composes(monkeypatch):
+    from hydra import compose, initialize_config_dir
+
+    import rlinf.config as config_module
+    from rlinf.config import validate_embodied_cfg
+    from rlinf.scheduler.cluster.node import NodeGroupInfo, NodeInfo
+    from rlinf.scheduler.hardware import Accelerator, HardwareInfo, HardwareResource
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
+    node = NodeInfo(
+        node_labels=[],
+        node_rank=0,
+        ray_id="test-r2-node",
+        node_ip="127.0.0.1",
+        num_cpus=16,
+        python_interpreter_path=sys.executable,
+        default_env_vars={},
+        env_vars={},
+        hardware_resources=[
+            HardwareResource(
+                type=Accelerator.HW_TYPE,
+                infos=[HardwareInfo(type=Accelerator.HW_TYPE, model="NV_GPU:Mock")],
+            ),
+            HardwareResource(
+                type="R2",
+                infos=[HardwareInfo(type="R2", model="R2")],
+            ),
+        ],
+    )
+    r2_group = NodeGroupInfo(label="r2", nodes=[node], hardware_type="R2")
+    default_group = NodeGroupInfo(label=NodeGroupInfo.DEFAULT_GROUP_LABEL, nodes=[node])
+    cluster = SimpleNamespace(
+        get_node_group=lambda label=None: r2_group if label == "r2" else default_group,
+        get_node_info=lambda rank: node,
+    )
+    monkeypatch.setattr(config_module, "Cluster", lambda *args, **kwargs: cluster)
+
+    with initialize_config_dir(
+        config_dir=str(root / "evaluations/realworld"), version_base="1.1"
+    ):
+        cfg = compose(config_name="realworld_r2_lingbotvlav2_eval")
+    OmegaConf.resolve(cfg)
+    assert cfg.env.eval.execute_steps == 15
+    assert cfg.rollout.model.action_dim == 19
+    assert cfg.rollout.model.enable_alignment_heads is False
+    assert cfg.rollout.model.lingbotvlav2.env_state_dim == 34
+    assert cfg.rollout.model.lingbotvlav2.pad_action_dim == 3
+    assert (root / cfg.rollout.model.lingbotvlav2.training_config_path).is_file()
+    assert (root / cfg.rollout.model.lingbotvlav2.robot_config_path).is_file()
+    validate_embodied_cfg(cfg)
 
 
 def test_lingbotvlav2_action_model_real_robot_observations_and_padding():

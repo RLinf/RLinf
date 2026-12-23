@@ -1805,9 +1805,18 @@ def validate_eval_env_cfg(
             "env.eval.total_num_envs // env_world_size // rollout.pipeline_stage_num "
             f"must be divisible by {env_path}.group_size"
         )
-        assert eval_env_cfg.max_steps_per_rollout_epoch % num_action_chunks == 0, (
+        execute_steps = eval_env_cfg.get("execute_steps", None)
+        if execute_steps is not None:
+            assert 1 <= execute_steps <= num_action_chunks, (
+                f"{env_path}.execute_steps must be in [1, "
+                f"actor.model.num_action_chunks ({num_action_chunks})], "
+                f"got {execute_steps}."
+            )
+        epoch_chunk_steps = execute_steps or num_action_chunks
+        assert eval_env_cfg.max_steps_per_rollout_epoch % epoch_chunk_steps == 0, (
             f"{env_path}.max_steps_per_rollout_epoch must be divisible by "
-            f"actor.model.num_action_chunks ({num_action_chunks}), got "
+            f"{env_path}.execute_steps, or by actor.model.num_action_chunks "
+            f"({num_action_chunks}) when it is unset, got "
             f"{eval_env_cfg.max_steps_per_rollout_epoch}."
         )
     return eval_envs_per_stage

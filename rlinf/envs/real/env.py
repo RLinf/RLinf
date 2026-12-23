@@ -422,7 +422,14 @@ class RealWorldEnv(gym.Env):
 
     def chunk_step(self, chunk_actions: np.ndarray) -> ChunkStepResult:
         # Shape: [num_envs, chunk_steps, action_dim].
-        chunk_size = chunk_actions.shape[1]
+        # ``execute_steps`` runs only the head of each chunk, so the policy
+        # replans before its later steps drift from the observed state.
+        execute_steps = self.cfg.get("execute_steps", None)
+        chunk_size = (
+            chunk_actions.shape[1]
+            if execute_steps is None
+            else min(int(execute_steps), chunk_actions.shape[1])
+        )
         obs_list = []
         infos_list = []
 

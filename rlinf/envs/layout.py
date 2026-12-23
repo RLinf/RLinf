@@ -97,8 +97,13 @@ class EnvSpec:
         return _scope_metrics(self.name, metrics)
 
     def chunk_steps(self, num_action_chunks: int) -> int:
-        """Return the number of action chunks in one rollout epoch."""
-        return self.cfg.max_steps_per_rollout_epoch // num_action_chunks
+        """Return the number of action chunks in one rollout epoch.
+
+        An env that sets ``execute_steps`` runs only that many steps of each
+        chunk, so a rollout epoch holds more chunks.
+        """
+        executed = self.cfg.get("execute_steps", None) or num_action_chunks
+        return self.cfg.max_steps_per_rollout_epoch // executed
 
     def algorithm_cfg(self, algorithm_cfg: DictConfig) -> DictConfig:
         """Return ``algorithm_cfg`` as it applies to this env's data.

@@ -1,0 +1,101 @@
+# Closed-loop LingBot-VLA 2.0 evaluation on a Robbyant R2.
+#
+# The policy predicts 50-step chunks of absolute joint targets for both arms
+# and grippers. override_cfg clips each step to policy_max_joint_step from the
+# measured joints and every target to policy_max_joint_offset around the pose
+# the episode began in, so an untuned checkpoint cannot swing the arms far;
+# the base velocity is always zero. Keep the emergency stop at hand.
+#
+# Run from the repository root, with the R2 runtime and venv active:
+#   source env.sh && source .venv/bin/activate
+#   # Triton's bundled ptxas predates sm_110 (Jetson Thor).
+#   export TRITON_PTXAS_BLACKWELL_PATH=/usr/local/cuda/bin/ptxas
+#   rlinf eval realworld_r2_lingbotvlav2_eval
+defaults:
+  - env/realworld_r2_joint@env.eval
+  - model/lingbotvlav2_r2@rollout.model
+  - override hydra/job_logging: stdout
+  - _self_
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    rollout:
+      node_group: r2
+      placement: 0
+    env:
+      node_group: r2
+      placement: 0
+  node_groups:
+    - label: r2
+      node_ranks: 0
+      hardware:
+        type: R2
+        configs:
+          - node_rank: 0
+            enable_base: true
+            end_effector_type: gripper
+            cameras: [head, wrist_left, wrist_right]
+
+runner:
+  task_type: embodied_eval
+  logger:
+    log_path: ../results
+    project_name: rlinf
+    experiment_name: r2_lingbotvlav2_eval
+    logger_backends: [tensorboard]
+  max_epochs: 10
+  max_steps: 10
+  only_eval: true
+  val_check_interval: -1
+
+env:
+  group_name: EnvGroup
+  enable_offload: false
+  eval:
+    total_num_envs: 1
+    rollout_epoch: 3
+    # Each 50-step chunk executes only its first 15 steps before the policy
+    # replans, so a rollout epoch of 300 steps makes 20 inferences.
+    execute_steps: 15
+    max_episode_steps: 300
+    max_steps_per_rollout_epoch: 300
+    teleop: none
+    video_cfg:
+      save_video: true
+    override_cfg:
+      task_description: "pick up the cube and place into the bowl"
+      # The training data was collected at 30 Hz.
+      step_frequency: 30.0
+      # Limits follow the collected demos: at most 0.05 rad per step, and up to
+      # 1.3 rad from the start pose (the demos reach 1.2 rad).
+      policy_max_joint_step: 0.05
+      policy_max_joint_offset: 1.3
+      max_num_steps: 300
+      manual_episode_control_only: false
+      # Same start pose as data collection (realworld_r2_collect_data_pico):
+      # every episode begins from it, and the robot returns to it afterwards.
+      reset_on_init: true
+      reset_on_episode: true
+      reset_joint_qpos: [-0.5864, 1.0891, 0.4922, -1.0769, -0.9303, 0.843, -0.6004,
+                         -0.6353, -1.2008, 0.4904, 1.0751, -1.124, 0.8674, 0.5986]
+      reset_neck_qpos: [0.007, -0.6824]
+      reset_gripper_position: 1.0
+      reset_duration: 3.0
+      truncate_on_fault_recovery: true
+
+rollout:
+  group_name: RolloutGroup
+  rollout_backend: huggingface
+  recompute_logprobs: false
+  enable_offload: false
+  pipeline_stage_num: 1
+  collect_transitions: false
+  collect_prev_infos: false

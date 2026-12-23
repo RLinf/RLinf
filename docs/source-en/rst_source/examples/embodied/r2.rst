@@ -53,6 +53,9 @@ Tasks
    * - Joint reach task
      - ``R2ReachEnv-v1``
      - Reach and hold ``target_joint_qpos`` on one or both arms under ``env_type: real``.
+   * - LingbotVLA 2.0 SFT & eval
+     - ``realworld_r2_sft_lingbotvlav2``, ``realworld_r2_lingbotvlav2_eval``
+     - Fine-tune LingbotVLA 2.0 on real-robot or simulation LeRobot demonstrations and run closed-loop R2 evaluation (:doc:`LingbotVLA 2.0 SFT <sft_lingbotvlav2>`).
 
 Observation and Action
 ~~~~~~~~~~~~~~~~~~~~~~

@@ -225,6 +225,18 @@ def mocked_sdks(*, extra: dict[str, Any] | None = None) -> Iterator[dict[str, An
     try:
         yield made
     finally:
+        # A connection loads the robot's own kinematics for the whole process;
+        # the next test starts from the nominal chains again.
+        r2_driver = sys.modules.get("rlinf.robotics.parts.arms.r2")
+        if r2_driver is not None:
+            r2_driver._KINEMATICS = r2_driver._compile_kinematics(
+                r2_driver._R2_WAIST_STEPS,
+                {
+                    "left": r2_driver._R2_LEFT_ARM_URDF_CHAIN,
+                    "right": r2_driver._R2_RIGHT_ARM_URDF_CHAIN,
+                },
+            )
+            r2_driver._KINEMATICS_LOADED = False
         for target, name, original in reversed(patches):
             if original is None:
                 delattr(target, name)

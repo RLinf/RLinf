@@ -141,7 +141,11 @@ R2_WAIST_JOINTS: tuple[str, ...] = (
 R2_LEFT_ARM_JOINTS: tuple[str, ...] = tuple(f"J_LeftArm{i}" for i in range(1, 8))
 R2_RIGHT_ARM_JOINTS: tuple[str, ...] = tuple(f"J_RightArm{i}" for i in range(1, 8))
 R2_NECK_JOINTS: tuple[str, ...] = ("J_NeckYaw", "J_NeckPitch")
-R2_GRIPPER_JOINTS: tuple[str, ...] = ("J_LeftGripper", "J_RightGripper")
+#: Names a gripper may carry in ``/robotic/joint_states``, left then right.
+R2_GRIPPER_JOINT_NAMES: tuple[tuple[str, ...], ...] = (
+    ("J_LeftGripper", "GripperL"),
+    ("J_RightGripper", "GripperR"),
+)
 R2_HAND_FINGER_ORDER: tuple[str, ...] = (
     "little",
     "ring",
@@ -271,17 +275,6 @@ _R2_RIGHT_ARM_URDF_CHAIN: tuple[tuple[str, np.ndarray, np.ndarray, np.ndarray], 
 )
 
 
-def _compile_waist_urdf_chain(
-    chain: tuple[tuple[np.ndarray, np.ndarray], ...],
-) -> tuple[tuple[np.ndarray, int, float], ...]:
-    compiled: list[tuple[np.ndarray, int, float]] = []
-    for xyz, axis in chain:
-        axis_idx = int(np.argmax(np.abs(axis)))
-        sign = float(axis[axis_idx])
-        compiled.append((np.asarray(xyz, dtype=np.float64), axis_idx, sign))
-    return tuple(compiled)
-
-
 def _compile_arm_urdf_chain(
     chain: tuple[tuple[str, np.ndarray, np.ndarray, np.ndarray], ...],
 ) -> tuple[
@@ -310,21 +303,57 @@ def _compile_arm_urdf_chain(
     return tuple(rev_steps), p_tip_off, R_tip_off
 
 
-_COMPILED_WAIST_CHAIN = _compile_waist_urdf_chain(_R2_WAIST_URDF_CHAIN)
-_WAIST_ZERO_OFFSET: np.ndarray = sum(
-    (xyz for xyz, _, _ in _COMPILED_WAIST_CHAIN), np.zeros(3, dtype=np.float64)
+#: Waist joints as chain steps; the nominal chain has no calibrated rpy.
+_R2_WAIST_STEPS = tuple(
+    ("rev", xyz, np.zeros(3), axis) for xyz, axis in _R2_WAIST_URDF_CHAIN
 )
-_COMPILED_ARM_CHAINS: dict[
-    str,
-    tuple[
-        tuple[tuple[np.ndarray, np.ndarray, bool, int, float], ...],
-        np.ndarray,
-        np.ndarray,
-    ],
-] = {
-    "left": _compile_arm_urdf_chain(_R2_LEFT_ARM_URDF_CHAIN),
-    "right": _compile_arm_urdf_chain(_R2_RIGHT_ARM_URDF_CHAIN),
-}
+
+#: Gripper-mount to TCP step, shared by both arms; the URDF defines it only
+#: for the right arm.
+_R2_TCP_STEP = (
+    "fixed",
+    np.array([0.0, 0.0, 0.122]),
+    np.array([0.0, 0.0, -1.57]),
+    np.zeros(3),
+)
+
+
+_R2UrdfStep = tuple[str, np.ndarray, np.ndarray, np.ndarray]
+_R2RevSteps = tuple[tuple[np.ndarray, np.ndarray, bool, int, float], ...]
+
+
+def _compile_kinematics(
+    waist: tuple[_R2UrdfStep, ...], arms: Mapping[str, tuple[_R2UrdfStep, ...]]
+) -> tuple[_R2RevSteps, dict[str, tuple[_R2RevSteps, np.ndarray, np.ndarray]]]:
+    """Compile ``(waist_steps, {side: arm_chain})`` for the FK helpers."""
+    waist_steps, _, _ = _compile_arm_urdf_chain(waist)
+    return waist_steps, {
+        side: _compile_arm_urdf_chain(chain) for side, chain in arms.items()
+    }
+
+
+_KINEMATICS = _compile_kinematics(
+    _R2_WAIST_STEPS,
+    {"left": _R2_LEFT_ARM_URDF_CHAIN, "right": _R2_RIGHT_ARM_URDF_CHAIN},
+)
+
+
+def load_r2_kinematics_from_urdf(urdf_xml: str) -> None:
+    """Use the waist and arm chains of ``urdf_xml`` for every FK and IK call.
+
+    A URDF that lacks a waist or arm joint the R2 chain needs is rejected and
+    the previous kinematics stay in effect.
+
+    Args:
+        urdf_xml: URDF text as published on ``/robot_description``.
+    """
+    from .r2_urdf import parse_r2_urdf_chains
+
+    global _KINEMATICS
+    waist, arms = parse_r2_urdf_chains(urdf_xml)
+    _KINEMATICS = _compile_kinematics(
+        waist, {side: (*chain, _R2_TCP_STEP) for side, chain in arms.items()}
+    )
 
 
 def _apply_cardinal_rot(R_mat: np.ndarray, axis_idx: int, angle: float) -> None:
@@ -405,20 +434,19 @@ def _compute_r2_waist_base_transform(
     q_waist: Optional[Sequence[float] | np.ndarray] = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return ``(p_waist, R_waist)`` at the top of the 5-DoF waist chain in ``base_link``."""
-    R_cur = np.eye(3, dtype=np.float64)
-    if q_waist is None:
-        return _WAIST_ZERO_OFFSET.copy(), R_cur
-    w = np.asarray(q_waist, dtype=np.float64).reshape(-1)
-    if not np.any(w):
-        return _WAIST_ZERO_OFFSET.copy(), R_cur
+    w = (
+        np.zeros(0, dtype=np.float64)
+        if q_waist is None
+        else np.asarray(q_waist, dtype=np.float64).reshape(-1)
+    )
     p_cur = np.zeros(3, dtype=np.float64)
-    w_n = w.size
-    for idx, (xyz, axis_idx, sign) in enumerate(_COMPILED_WAIST_CHAIN):
-        p_cur = p_cur + R_cur @ xyz
-        if idx < w_n:
-            val = float(w[idx])
-            if val != 0.0:
-                _apply_cardinal_rot(R_cur, axis_idx, sign * val)
+    R_cur = np.eye(3, dtype=np.float64)
+    for idx, (p_off, R_off, has_rot, axis_idx, sign) in enumerate(_KINEMATICS[0]):
+        p_cur = p_cur + R_cur @ p_off
+        if has_rot:
+            R_cur = R_cur @ R_off
+        if idx < w.size and w[idx] != 0.0:
+            _apply_cardinal_rot(R_cur, axis_idx, sign * float(w[idx]))
     return p_cur, R_cur
 
 
@@ -439,7 +467,7 @@ def _compute_r2_arm_fk_and_jacobian_matrix(
     else:
         p_cur, R_cur = _compute_r2_waist_base_transform(q_waist)
 
-    rev_steps, p_tip_off, R_tip_off = _COMPILED_ARM_CHAINS[side]
+    rev_steps, p_tip_off, R_tip_off = _KINEMATICS[1][side]
     origins = np.empty((3, 7), dtype=np.float64)
     J_rot = np.empty((3, 7), dtype=np.float64)
     for i, (p_off, R_off, has_rot, axis_idx, sign) in enumerate(rev_steps):
@@ -901,6 +929,56 @@ _SHARED_RFRAME_APP: Any = None
 _SHARED_RFRAME_LOCK = threading.Lock()
 
 
+_KINEMATICS_LOADED = False
+_KINEMATICS_LOCK = threading.Lock()
+
+
+def _preload_r2_kinematics(timeout: float = 15.0) -> None:
+    """Load the kinematics from ``/robot_description`` once per process.
+
+    Call it before :func:`_get_shared_rframe_app`: once RFrame has opened its
+    channels, discovery of this latched topic takes several seconds.
+
+    Raises:
+        RuntimeError: If no description arrives within ``timeout`` seconds.
+    """
+    global _KINEMATICS_LOADED
+    with _KINEMATICS_LOCK:
+        if _KINEMATICS_LOADED:
+            return
+        import rclpy
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+        from std_msgs.msg import String
+
+        if not rclpy.ok():
+            rclpy.init()
+        node = rclpy.create_node("rlinf_r2_robot_description")
+        received: list[str] = []
+        try:
+            node.create_subscription(
+                String,
+                "/robot_description",
+                lambda msg: received.append(msg.data),
+                QoSProfile(
+                    depth=1,
+                    reliability=ReliabilityPolicy.RELIABLE,
+                    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                ),
+            )
+            deadline = time.monotonic() + timeout
+            while not received and time.monotonic() < deadline:
+                rclpy.spin_once(node, timeout_sec=0.1)
+        finally:
+            node.destroy_node()
+        if not received:
+            raise RuntimeError(
+                f"R2 published no /robot_description within {timeout} s, so the "
+                "calibrated kinematics cannot be loaded."
+            )
+        load_r2_kinematics_from_urdf(received[0])
+        _KINEMATICS_LOADED = True
+
+
 def _get_shared_rframe_app(rframe_mod: Any) -> Any:
     """Return a process-wide initialized ``rframe.App`` singleton."""
     global _SHARED_RFRAME_APP
@@ -1073,7 +1151,7 @@ def infer_r2_hardware(
     end_effector_type: Optional[str] = None
     if any(j in name_set for j in R2_WAIST_JOINTS + R2_LEFT_ARM_JOINTS):
         body_dof = 21 if set(R2_NECK_JOINTS) <= name_set else 20
-        if any(j in name_set for j in R2_GRIPPER_JOINTS):
+        if any(j in name_set for names in R2_GRIPPER_JOINT_NAMES for j in names):
             end_effector_type = "gripper"
         elif any(j.startswith(("HandL_", "HandR_")) for j in name_set):
             end_effector_type = "hand"
@@ -1598,6 +1676,7 @@ class R2Connection(Connection):
                 detected["end_effector_type"] = ee
             ready.set()
 
+        _preload_r2_kinematics()
         _get_shared_rframe_app(rframe)
         channel = rframe.HybridChannel(
             rframe.ChannelConfig(
@@ -1749,7 +1828,7 @@ class R2Connection(Connection):
         import rframe
         from geometry_msgs.msg import Twist, WrenchStamped
         from navigation_msgs.msg import NaviState
-        from r2_motion_msgs.msg import TCP, ServoJ, ServoRYHandDual
+        from r2_motion_msgs.msg import TCP, ServoJ, ServoL, ServoRYHandDual
         from r2_motion_msgs.srv import GetSystemState, SwitchMode
         from rdiagnostic_msgs.msg import HealthState
         from sensor_msgs.msg import (
@@ -1761,6 +1840,11 @@ class R2Connection(Connection):
         )
         from std_srvs.srv import Trigger
 
+        _preload_r2_kinematics()
+        if not rclpy.ok():
+            rclpy.init()
+        self._rclpy = rclpy
+        self._rclpy_node = rclpy.create_node(self.node_name)
         self._rframe = rframe
         self._session = _get_shared_rframe_app(rframe)
         self._subscribe(
@@ -1772,6 +1856,7 @@ class R2Connection(Connection):
         discovery_started = time.monotonic()
         self._advertise("/robotic/servoj_data", ServoJ)
         self._advertise("/robotic/servo_ry_hand_data", ServoRYHandDual)
+        self._advertise("/robotic/servol_data", ServoL)
         if self.enable_base:
             self._advertise("/chassis/cmd_vel", Twist)
         self._subscribe("/robotic/tcp_data", TCP, self._on_tcp)
@@ -1844,10 +1929,6 @@ class R2Connection(Connection):
                     memory_size=8 * 1024 * 1024,
                 )
 
-        if not rclpy.ok():
-            rclpy.init()
-        self._rclpy = rclpy
-        self._rclpy_node = rclpy.create_node(self.node_name)
         self._client("/robotic/switch_mode_cmd", SwitchMode)
         self._client("/robotic/get_system_state_cmd", GetSystemState)
         self._client("/robotic/release_stop", Trigger)
@@ -1995,8 +2076,11 @@ class R2Connection(Connection):
             state.neck_positions = _joint_values(pos, R2_NECK_JOINTS)
             state.neck_velocities = _joint_values(vel, R2_NECK_JOINTS)
             # The controller reports closure; RLinf's grippers report opening.
-            for side, joint in zip(("left", "right"), R2_GRIPPER_JOINTS, strict=True):
-                if joint in pos:
+            for side, names in zip(
+                ("left", "right"), R2_GRIPPER_JOINT_NAMES, strict=True
+            ):
+                joint = next((n for n in names if n in pos), None)
+                if joint is not None:
                     opening = np.clip(1.0 - pos[joint], 0.0, 1.0)
                     setattr(
                         state,
@@ -2597,8 +2681,9 @@ class R2Connection(Connection):
     def switch_controller(self, mode: int) -> bool:
         """Switch the motion controller mode and make it the one to keep.
 
-        ServoJ is entered through AUTO, which the controller needs to accept a
-        new stream. Any other mode stops streaming first.
+        The streaming modes, ServoJ and remote (ServoL), are entered through
+        AUTO, which the controller needs to accept a new stream. Any mode other
+        than ServoJ stops the joint stream first.
         """
         if mode not in R2_CONTROLLER_MODES:
             raise ValueError(
@@ -2608,10 +2693,11 @@ class R2Connection(Connection):
         self.controller_mode = int(mode)
         if mode != R2_MODE_SERVOJ:
             self._stream.hold()
-            return self._switch_mode(mode)
+            if mode != R2_MODE_REMOTE:
+                return self._switch_mode(mode)
         self._switch_mode(R2_MODE_AUTO)
         time.sleep(0.15)
-        ok = self._switch_mode(R2_MODE_SERVOJ)
+        ok = self._switch_mode(mode)
         time.sleep(0.15)
         return ok
 
@@ -2659,6 +2745,45 @@ class R2Connection(Connection):
     def move_right_arm_joint(self, positions: np.ndarray) -> None:
         """Stream 7-DoF right arm joint targets."""
         self._command({"right_arm": positions})
+
+    def servo_tcp(
+        self,
+        left_pose: Sequence[float] | np.ndarray,
+        right_pose: Sequence[float] | np.ndarray,
+        *,
+        left_gripper: float = 1.0,
+        right_gripper: float = 1.0,
+        nullspace: Sequence[float] = (),
+    ) -> None:
+        """Stream both TCP targets to the controller's own inverse kinematics.
+
+        Valid in :data:`R2_MODE_REMOTE`, which :meth:`switch_controller`
+        enters. Each pose is ``[x, y, z, qx, qy, qz, qw]`` in the frame of
+        ``/robotic/tcp_data``; each gripper is an opening, ``1`` fully open.
+
+        Raises:
+            RuntimeError: If the controller is not in remote mode.
+        """
+        self._require_connected()
+        if self._active_mode != R2_MODE_REMOTE:
+            raise RuntimeError(
+                "servo_tcp needs the controller in remote mode "
+                f"({R2_MODE_REMOTE}), but it is in {self._active_mode}."
+            )
+        channel, msg_cls = self._writers["/robotic/servol_data"]
+        msg = msg_cls()
+        for pose, value in ((msg.pose_l, left_pose), (msg.pose_r, right_pose)):
+            v = np.asarray(value, dtype=np.float64).reshape(7)
+            pose.position.x, pose.position.y, pose.position.z = map(float, v[:3])
+            o = pose.orientation
+            o.x, o.y, o.z, o.w = map(float, v[3:])
+        msg.nullspace = [float(x) for x in nullspace]
+        msg.twist_l = [0.0] * 6
+        msg.twist_r = [0.0] * 6
+        # ServoL counts closure: 1 fully closed, the inverse of an opening.
+        msg.gripper_l = float(np.clip(1.0 - left_gripper, 0.0, 1.0))
+        msg.gripper_r = float(np.clip(1.0 - right_gripper, 0.0, 1.0))
+        channel.send(msg)
 
     def move_dual_arm_joint(
         self, left_positions: np.ndarray, right_positions: np.ndarray

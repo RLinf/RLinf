@@ -53,6 +53,9 @@ Robbyant R2 配置与强化学习
    * - 关节到达任务
      - ``R2ReachEnv-v1``
      - 在 ``env_type: real`` 下控制单臂或双臂到达并保持 ``target_joint_qpos``。
+   * - LingbotVLA 2.0 SFT 与评测
+     - ``realworld_r2_sft_lingbotvlav2``、``realworld_r2_lingbotvlav2_eval``
+     - 用真机或仿真 LeRobot 演示数据微调 LingbotVLA 2.0 并运行 R2 闭环评测（见 :doc:`LingbotVLA 2.0 监督微调 <sft_lingbotvlav2>`）。
 
 观测与动作
 ~~~~~~~~~~

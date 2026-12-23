@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -33,6 +34,8 @@ from rlinf.robotics.actions import ActionKind, ActionPart
 from rlinf.robotics.parts.arms.r2 import (
     R2_HAND_FINGER_ORDER,
     R2_LEFT_HOME_QPOS,
+    R2_NECK_LIMITS_HIGH,
+    R2_NECK_LIMITS_LOW,
     R2_RIGHT_HOME_QPOS,
     R2IKConfig,
     R2KinematicsAdapter,
@@ -73,6 +76,16 @@ class R2EnvConfig:
     )
     """Rest joint configuration in radians across active arms."""
 
+    reset_neck_qpos: Optional[list[float]] = None
+    """Neck ``[yaw, pitch]`` in radians a reset also moves to, or ``None`` to leave it.
+
+    The head camera follows the neck, so a fixed reset view keeps every
+    episode's main image framed the same way.
+    """
+
+    reset_gripper_position: Optional[float] = None
+    """Gripper opening in ``[0, 1]`` a reset also moves to, ``1`` fully open, or ``None``."""
+
     reset_duration: float = 2.0
     """Minimum reset trajectory duration in seconds."""
 
@@ -81,6 +94,15 @@ class R2EnvConfig:
 
     reset_on_init: bool = True
     """Whether construction moves the active arms to their reset pose."""
+
+    reset_on_episode: bool = True
+    """Whether each :meth:`R2Env.reset` moves the active arms to their reset pose."""
+
+    task_description: str = "reach a joint configuration"
+    """Language prompt passed to language-conditioned policies and written into episodes."""
+
+    manual_episode_control_only: bool = False
+    """Ignore the joint-target reward and the step limit, and let an operator end the episode."""
 
     joint_limit_low: np.ndarray = field(
         default_factory=lambda: np.tile(_DEFAULT_SINGLE_LIMIT_LOW, 2)
@@ -128,6 +150,24 @@ class R2EnvConfig:
         0.12,
     )
     """Maximum per-tick joint step in radians for each of the 7 arm joints during teleoperation."""
+
+    policy_max_joint_step: Optional[float] = None
+    """Largest move in radians one step may command each arm joint, or ``None``.
+
+    Set for a policy that outputs absolute joint targets, such as a VLA under
+    evaluation: each target is clipped to this distance from the joints the
+    previous step measured. Teleoperation bounds its own steps with
+    :pyattr:`joint_step_limits`.
+    """
+
+    policy_max_joint_offset: Optional[float] = None
+    """Largest distance in radians a policy may take each arm joint from where
+    the episode started, or ``None``.
+
+    Bounds the arms of an untrusted policy to a band around the pose the
+    episode began in; :pyattr:`policy_max_joint_step` bounds how fast they
+    move within it.
+    """
 
     teleop_max_joint_lead: float = 0.3
     """Largest gap in radians a teleoperation command may run ahead of the measured joints.
@@ -185,8 +225,40 @@ class R2EnvConfig:
                 f"got {self.joint_step_limits!r}."
             )
         self.joint_step_limits = step_limits
+        if self.reset_neck_qpos is not None:
+            neck = [float(x) for x in self.reset_neck_qpos]
+            if len(neck) != 2 or not all(np.isfinite(neck)):
+                raise ValueError(
+                    "reset_neck_qpos must be two finite radians [yaw, pitch], "
+                    f"got {self.reset_neck_qpos!r}."
+                )
+            self.reset_neck_qpos = neck
+        if self.reset_gripper_position is not None:
+            grip = float(self.reset_gripper_position)
+            if not 0.0 <= grip <= 1.0:
+                raise ValueError(
+                    f"reset_gripper_position must be in [0, 1], got {grip!r}."
+                )
+            self.reset_gripper_position = grip
+        for name in ("policy_max_joint_step", "policy_max_joint_offset"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            value = float(value)
+            if not np.isfinite(value) or value <= 0:
+                raise ValueError(
+                    f"{name} must be positive and finite, or null, got {value!r}."
+                )
+            setattr(self, name, value)
         if not isinstance(self.ik, R2IKConfig):
             self.ik = R2IKConfig(**dict(self.ik))
+        if not isinstance(self.reset_on_episode, bool):
+            raise TypeError("reset_on_episode must be a bool.")
+        if not isinstance(self.manual_episode_control_only, bool):
+            raise TypeError("manual_episode_control_only must be a bool.")
+        if not str(self.task_description).strip():
+            raise ValueError("task_description must be nonempty.")
+        self.task_description = str(self.task_description)
 
 
 class R2Env(gym.Env):
@@ -261,6 +333,7 @@ class R2Env(gym.Env):
         self._last_ee: Optional[np.ndarray] = None
         self._last_step_end: Optional[float] = None
         self._has_measured_state = False
+        self._policy_anchor: Optional[np.ndarray] = None
         self._joints = np.zeros(ARM_DOF * len(self._active_arms))
         self._waist_qpos: Optional[np.ndarray] = None
         self.robot: Optional[R2Robot] = None
@@ -471,8 +544,24 @@ class R2Env(gym.Env):
             ee_targets: list[np.ndarray] = []
             for idx, side in enumerate(self._active_arms):
                 q_slice = slice(idx * ARM_DOF, (idx + 1) * ARM_DOF)
+                q_target = action[offset : offset + ARM_DOF]
+                step = self.config.policy_max_joint_step
+                offset_limit = self.config.policy_max_joint_offset
+                if step is not None or offset_limit is not None:
+                    if not self._has_measured_state:
+                        self._get_observation()
+                    if self._policy_anchor is None:
+                        self._policy_anchor = self._joints.copy()
+                if offset_limit is not None:
+                    anchor = self._policy_anchor[q_slice]
+                    q_target = np.clip(
+                        q_target, anchor - offset_limit, anchor + offset_limit
+                    )
+                if step is not None:
+                    measured = self._joints[q_slice]
+                    q_target = np.clip(q_target, measured - step, measured + step)
                 q_target = np.clip(
-                    action[offset : offset + ARM_DOF],
+                    q_target,
                     self._joint_limit_low[q_slice],
                     self._joint_limit_high[q_slice],
                 ).astype(np.float32)
@@ -510,13 +599,17 @@ class R2Env(gym.Env):
 
         self._num_steps += 1
         observation = self._get_observation()
-        reward = self._calc_step_reward(observation, ee_moved)
-
-        terminated = (
-            reward >= 1.0
-            and self._success_hold_counter >= self.config.success_hold_steps
-        )
-        truncated = self._num_steps >= self.config.max_num_steps
+        if not self.config.manual_episode_control_only:
+            reward = self._calc_step_reward(observation, ee_moved)
+            terminated = (
+                reward >= 1.0
+                and self._success_hold_counter >= self.config.success_hold_steps
+            )
+            truncated = self._num_steps >= self.config.max_num_steps
+        else:
+            reward = 0.0
+            terminated = False
+            truncated = False
         info: dict[str, Any] = {}
         if not self.config.is_dummy and self.robot is not None:
             recovery_event = self.robot.consume_recovery_event()
@@ -554,6 +647,27 @@ class R2Env(gym.Env):
             np.zeros(self.action_space.shape, dtype=np.float32),
         ).copy()
 
+    def will_reset_to_configured_qpos(
+        self, options: Optional[Mapping[str, Any]] = None
+    ) -> bool:
+        """Return whether the next reset commands :pyattr:`R2EnvConfig.reset_joint_qpos`."""
+        chosen = dict(options or {})
+        if bool(chosen.get("reset_qpos", False)):
+            return True
+        if bool(chosen.get("skip_reset", False)):
+            return False
+        return bool(self.config.reset_on_episode)
+
+    def _stop_base(self) -> None:
+        """Zero the chassis velocity, ignoring a base that is not connected."""
+        if not self.hardware.enable_base or self.robot is None:
+            return
+        try:
+            arm = self.robot.child(self._active_arms[0]).child("arm")
+            arm.owner.stop_base()
+        except Exception:
+            self._logger.exception("Failed to stop the R2 base")
+
     @property
     def num_steps(self) -> int:
         """Steps taken in the current episode."""
@@ -570,11 +684,14 @@ class R2Env(gym.Env):
         self._success_hold_counter = 0
         self._last_ee = None
         self._last_step_end = None
+        # The next policy step re-anchors its offset band at the new pose.
+        self._policy_anchor = None
         if self.config.is_dummy:
             self._action_state = self._default_action_state()
             return self._get_observation(), {}
 
-        self.go_to_rest()
+        if self.will_reset_to_configured_qpos(options):
+            self.go_to_rest()
         if self.robot is not None:
             self.robot.consume_recovery_event()
         return self._get_observation(), {}
@@ -597,6 +714,26 @@ class R2Env(gym.Env):
                     rest[q_slice],
                     duration=self.config.reset_duration,
                     max_velocity=self.config.reset_joint_speed,
+                )
+            extras: dict[str, Any] = {}
+            if self.config.reset_neck_qpos is not None:
+                extras["neck"] = np.clip(
+                    np.asarray(self.config.reset_neck_qpos, dtype=np.float32),
+                    R2_NECK_LIMITS_LOW,
+                    R2_NECK_LIMITS_HIGH,
+                )
+            if (
+                self.config.reset_gripper_position is not None
+                and self._ee_type == "gripper"
+            ):
+                for side in self._active_arms:
+                    extras[f"{side}_gripper"] = self.config.reset_gripper_position
+            if extras:
+                host = self.robot.child(self._active_arms[0]).child("arm").owner
+                host.move_body_smooth(
+                    duration=self.config.reset_duration,
+                    max_velocity=self.config.reset_joint_speed,
+                    **extras,
                 )
         if not batch.ok:
             raise RuntimeError(
@@ -724,7 +861,8 @@ class R2Env(gym.Env):
         return frames
 
     def close(self) -> None:
-        """Release cameras and disconnect the R2 robot."""
+        """Stop the chassis, release cameras, and disconnect the R2 robot."""
+        self._stop_base()
         if hasattr(self, "_cameras"):
             self._close_cameras()
         if hasattr(self, "camera_player"):

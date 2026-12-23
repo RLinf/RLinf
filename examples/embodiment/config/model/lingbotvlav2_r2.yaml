@@ -1,0 +1,20 @@
+# LingBot-VLA 2.0 on a Robbyant R2 (dual 7-DoF arms, grippers, base).
+# The robot config maps the env's 34D state and decodes 16 arm and gripper
+# controls; the 3 base-velocity channels are appended as zeros.
+defaults:
+  - lingbotvlav2
+  - _self_
+
+model_path: /path/to/lingbot-vla-v2-6b
+tokenizer_path: /path/to/Qwen3-VL-4B-Instruct
+action_dim: 19
+add_value_head: false
+enable_alignment_heads: false
+lingbotvlav2:
+  training_config_path: examples/sft/config/lingbotvlav2_r2_real.yaml
+  sft_ckpt_path: /path/to/full_weights.pt
+  robot_config_path: examples/embodiment/config/model/lingbotvlav2_r2_robot.yaml
+  stats_path: /path/to/r2_norm_stats.json
+  attention_implementation: eager
+  env_state_dim: 34
+  pad_action_dim: 3

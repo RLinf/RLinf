@@ -3413,6 +3413,118 @@ def test_compute_lingbotvlav2_norm_stats_chunks_relative_and_floors_narrow_dims(
     assert norm_stats["action.effector.position"]["q99"] == pytest.approx([0.6])
 
 
+def test_replay_lingbotvlav2_supports_real_and_sim_robot_configs_and_writes_summary(
+    tmp_path,
+):
+    import io
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from PIL import Image
+
+    from toolkits.lerobot.replay_lingbotvlav2 import (
+        load_action_names,
+        load_episodes,
+        load_tasks,
+        parse_robot_schema,
+        run_replay,
+    )
+
+    root = Path(__file__).resolve().parents[2]
+    real_robot_cfg = (
+        root / "examples/embodiment/config/model/lingbotvlav2_r2_robot.yaml"
+    )
+    sim_robot_cfg = (
+        root / "examples/embodiment/config/model/lingbotvlav2_r2_sim_robot.yaml"
+    )
+    assert parse_robot_schema(real_robot_cfg) == (
+        "observation.state",
+        "action",
+        16,
+        (
+            "observation.images.cam_high",
+            "observation.images.cam_left_wrist",
+            "observation.images.cam_right_wrist",
+        ),
+    )
+    state_col, action_col, action_dim, cameras = parse_robot_schema(sim_robot_cfg)
+    assert (state_col, action_col, action_dim, cameras) == (
+        "state",
+        "actions",
+        16,
+        ("image", "extra_view_image-0", "extra_view_image-1"),
+    )
+
+    dataset_root = tmp_path / "sim_dataset"
+    (dataset_root / "data/chunk-000").mkdir(parents=True)
+    (dataset_root / "meta").mkdir(parents=True)
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), color=(64, 128, 192)).save(buf, format="PNG")
+    img_cell = {"bytes": buf.getvalue(), "path": "frame.png"}
+    pq.write_table(
+        pa.table({"task_index": [0], "task": ["twist top +90"]}),
+        dataset_root / "meta/tasks.parquet",
+    )
+    (dataset_root / "meta/info.json").write_text(
+        json.dumps(
+            {"features": {"actions": {"names": [f"J_{idx}" for idx in range(16)]}}}
+        ),
+        encoding="utf-8",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "episode_index": [0, 0, 0],
+                "frame_index": [2, 0, 1],
+                "task_index": [0, 0, 0],
+                "state": [[float(f)] * 16 for f in (2, 0, 1)],
+                "actions": [[float(f) + 1.0] * 16 for f in (2, 0, 1)],
+                "image": [img_cell] * 3,
+                "extra_view_image-0": [img_cell] * 3,
+                "extra_view_image-1": [img_cell] * 3,
+            }
+        ),
+        dataset_root / "data/chunk-000/file-000.parquet",
+    )
+
+    tasks = load_tasks(dataset_root)
+    episodes = load_episodes(dataset_root, [0], state_col, action_col, cameras)
+    joint_names = load_action_names(dataset_root, action_col, action_dim)
+    assert tasks == {0: "twist top +90"}
+    assert joint_names[0] == "J_0" and len(joint_names) == 16
+
+    class FakeModel:
+        def predict_action_batch(self, batch, mode="eval"):
+            # Return exact ground truth + 0.5 offset on the 16 controls plus 3 padded zeros.
+            t0 = float(batch["states"][0, 0].item())
+            steps = torch.arange(2, dtype=torch.float32).unsqueeze(-1) + t0 + 1.5
+            pred16 = steps.expand(2, 16)
+            padded = torch.nn.functional.pad(pred16, (0, 3)).unsqueeze(0)
+            return padded, {}
+
+    out_dir = tmp_path / "replay_out"
+    payload = run_replay(
+        FakeModel(),
+        OmegaConf.create({"num_action_chunks": 2}),
+        episodes,
+        tasks,
+        cameras,
+        action_dim,
+        joint_names,
+        stride=2,
+        prompt_override=None,
+        seed=0,
+        out_dir=out_dir,
+        save_plots=True,
+    )
+    assert payload["overall"]["episodes"] == 1
+    assert payload["overall"]["mae_all_steps"] == pytest.approx(0.5)
+    assert payload["overall"]["mae_step1"] == pytest.approx(0.5)
+    assert (out_dir / "summary.json").is_file()
+    assert (out_dir / "episode_000.npz").is_file()
+    assert (out_dir / "episode_000.png").is_file()
+
+
 @pytest.mark.parametrize(
     "align_params",
     [

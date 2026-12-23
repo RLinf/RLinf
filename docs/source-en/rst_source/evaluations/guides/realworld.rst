@@ -17,7 +17,7 @@ Evaluate and deploy VLA policies on Franka arms across bin-relocation (pick-and-
    .. grid-item-card:: Models
       :text-align: center
 
-      OpenPI π₀ / π₀.₅ · DreamZero
+      OpenPI π₀ / π₀.₅ · DreamZero · LingbotVLA 2.0
 
    .. grid-item-card:: Config Dir
       :text-align: center
@@ -160,6 +160,9 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
       * - ``realworld_ur5e_openpi_pi05_eval.yaml``
         - :doc:`UR5e <../../examples/embodied/ur5e>` (1 workstation)
         - π₀.₅
+      * - ``realworld_r2_lingbotvlav2_eval.yaml``
+        - :doc:`Robbyant R2 <../../examples/embodied/sft_lingbotvlav2>` (1–2 nodes)
+        - LingbotVLA 2.0
 
    Core fields to update in real-robot configs:
 

@@ -1,7 +1,7 @@
 LingbotVLA 2.0 监督微调
 ========================================
 
-使用 RLinf 从 LingbotVLA 2.0 Foundation Base 起步，在 RoboTwin 上做全参数监督微调（SFT）。
+使用 RLinf 从 LingbotVLA 2.0 Foundation Base 起步，在 RoboTwin 与 Robbyant R2 演示数据上做全参数监督微调（SFT）。
 
 概览
 --------
@@ -22,14 +22,14 @@ LingbotVLA 2.0 监督微调
    .. grid-item-card:: 数据
       :text-align: center
 
-      RoboTwin 多数据集清单
+      RoboTwin · Robbyant R2 LeRobot
 
    .. grid-item-card:: 硬件
       :text-align: center
 
       单机 8 卡（80 GB）
 
-**前置条件：** :doc:`安装说明 </rst_source/start/installation>` · LingbotVLA 2.0 环境（源码位于 ``./.venv/lingbot-vla-v2``）· Foundation Base、Qwen3-VL 与 MoGe-2 权重 · RoboTwin HDF5 演示数据 · 第 5 步评测所需的 RoboTwin 仓库与场景资产。
+**前置条件：** :doc:`安装说明 </rst_source/start/installation>` · LingbotVLA 2.0 环境（源码位于 ``./.venv/lingbot-vla-v2``）· Foundation Base 与 Qwen3-VL 权重（RoboTwin 蒸馏额外需要 MoGe-2）· RoboTwin HDF5 或 Robbyant R2 LeRobot 演示数据。
 
 安装与运行
 ---------------
@@ -160,6 +160,112 @@ LingbotVLA 2.0 监督微调
 
             如果在 ``./robotwin.yaml`` 中启用 ``data.image_augment``，请从训练开始就将 RLinf 的 ``data.num_workers`` 设为 ``0``，以保证续训可复现。
 
+   .. tab-item:: Robbyant R2
+
+      **1. 安装环境**
+
+      在 GPU 训练节点按 :doc:`安装说明 </rst_source/start/installation>` 和 :doc:`LingbotVLA 2.0 <lingbotvlav2>` 的安装步骤准备并激活 ``lingbotvlav2`` 环境。运行真机闭环评测前，按 :doc:`Robbyant R2 <r2>` 配置机器人控制节点环境。
+
+      **2. 下载模型**
+
+      下载 Foundation Base 与 Qwen3-VL tokenizer 权重：
+
+      .. code-block:: bash
+
+         hf download robbyant/lingbot-vla-v2-6b --local-dir ./lingbot-vla-v2-6b
+         hf download Qwen/Qwen3-VL-4B-Instruct --local-dir ./Qwen3-VL-4B-Instruct
+
+      R2 SFT 配置默认设置 ``actor.model.enable_alignment_heads: false``，直接优化 flow-matching 动作损失，无需下载深度与视频 teacher 权重。
+
+      **3. 准备数据**
+
+      RLinf 内置真机遥操作数据（:doc:`Robbyant R2 <r2>`）与仿真生成的 R2 LeRobot 数据两套字段映射模板。两套模板映射到相同的 14 维双臂相对关节增量与 2 维绝对夹爪通道，仿真数据训练出的 checkpoint 可以直接部署到 R2 真机：
+
+      .. list-table::
+         :header-rows: 1
+         :widths: 26 42 32
+
+         * - 数据来源
+           - 机器人映射模板
+           - 映射字段
+         * - 真机遥操作数据
+           - ``examples/embodiment/config/model/lingbotvlav2_r2_robot.yaml``
+           - 34 维 ``observation.state``、16 维 ``action``、``cam_high`` 与双腕相机
+         * - 仿真演示数据
+           - ``examples/embodiment/config/model/lingbotvlav2_r2_sim_robot.yaml``
+           - 16 维交错排列 ``state`` / ``actions``、``image`` 与 ``extra_view_image-{0,1}``
+
+      将对应模板复制为 ``./r2_robot_configs/r2.yaml``，按动作 chunk 窗口计算归一化统计量：
+
+      .. code-block:: bash
+
+         mkdir -p ./r2_robot_configs
+         cp examples/embodiment/config/model/lingbotvlav2_r2_sim_robot.yaml ./r2_robot_configs/r2.yaml
+         PYTHONPATH="$PWD" python toolkits/lerobot/compute_lingbotvlav2_norm_stats.py \
+           --dataset-root ./r2_dataset \
+           --robot-config ./r2_robot_configs/r2.yaml \
+           --output ./r2_robot_configs/r2_norm_stats.json
+
+      把 ``./r2_robot_configs/r2.yaml`` 中的 ``norm_stats`` 改为 ``./r2_robot_configs/r2_norm_stats.json`` 的绝对路径。使用真机遥操作数据时，改为复制 ``lingbotvlav2_r2_robot.yaml``。
+
+      **4. 训练**
+
+      使用 ``examples/sft/config/realworld_r2_sft_lingbotvlav2.yaml``\ （配套 ``examples/sft/config/lingbotvlav2_r2_real.yaml``，每卡 32 个样本，global batch 为 256，Muon，共 10,000 次更新）启动单机 8 卡全参数 SFT：
+
+      .. code-block:: bash
+
+         rlinf train realworld_r2_sft_lingbotvlav2 \
+           data.train_data_paths=./r2_dataset \
+           actor.model.model_path=./lingbot-vla-v2-6b \
+           actor.model.tokenizer_path=./Qwen3-VL-4B-Instruct \
+           actor.model.lingbotvlav2.config_path=./.venv/lingbot-vla-v2 \
+           actor.model.lingbotvlav2.robot_config_root=./r2_robot_configs
+
+      checkpoint 保存在 ``logs/<timestamp>-realworld_r2_sft_lingbotvlav2/realworld_r2_sft_lingbotvlav2/checkpoints/``。
+
+      **5. 评测**
+
+      在未见仿真或真机 LeRobot 轨迹上运行开环轨迹回放，导出 ``MAE(all)``、``MAE(step1)``、逐关节误差（``summary.json``）及轨迹对比图：
+
+      .. code-block:: bash
+
+         PYTHONPATH="$PWD" python toolkits/lerobot/replay_lingbotvlav2.py \
+           --dataset ./r2_dataset \
+           --ckpt ./logs/r2_sft/full_weights.pt \
+           --model-config examples/embodiment/config/model/lingbotvlav2_r2.yaml \
+           --model-path ./lingbot-vla-v2-6b \
+           --tokenizer-path ./Qwen3-VL-4B-Instruct \
+           --robot-config ./r2_robot_configs/r2.yaml \
+           --stats ./r2_robot_configs/r2_norm_stats.json \
+           --out ./r2_replay_out \
+           --plot
+
+      真机闭环运动前，先在实时观测上运行只读自检（未加 ``--execute`` 时不下发运动指令）：
+
+      .. code-block:: bash
+
+         python -m toolkits.realworld_check.test_r2_lingbotvlav2 \
+           --model-path ./lingbot-vla-v2-6b \
+           --tokenizer-path ./Qwen3-VL-4B-Instruct \
+           --ckpt ./logs/r2_sft/full_weights.pt \
+           --stats ./r2_robot_configs/r2_norm_stats.json \
+           --rounds 5
+
+      随后使用 ``evaluations/realworld/realworld_r2_lingbotvlav2_eval.yaml`` 启动 R2 真机闭环评测（每个 50 步 chunk 执行前 ``execute_steps: 15`` 步即重规划，并将单步关节变化限制在 ``policy_max_joint_step: 0.05`` rad 内）：
+
+      .. code-block:: bash
+
+         export TRITON_PTXAS_BLACKWELL_PATH=/usr/local/cuda/bin/ptxas  # 仅 Jetson Thor 需要
+         rlinf eval realworld_r2_lingbotvlav2_eval \
+           rollout.model.model_path=./lingbot-vla-v2-6b \
+           rollout.model.tokenizer_path=./Qwen3-VL-4B-Instruct \
+           rollout.model.lingbotvlav2.sft_ckpt_path=./logs/r2_sft/full_weights.pt \
+           rollout.model.lingbotvlav2.stats_path=./r2_robot_configs/r2_norm_stats.json
+
+      .. warning::
+
+         R2 真机闭环评测期间请全程守在物理急停开关旁，并将 ``evaluations/realworld/realworld_r2_lingbotvlav2_eval.yaml`` 中的 ``task_description`` 与 ``reset_joint_qpos`` 对齐数据采集时的初始姿态。
+
 可视化与结果
 ------------------
 
@@ -188,4 +294,23 @@ LingbotVLA 2.0 监督微调
 
    Click Alarmclock 动作损失（上）与总损失（下）。实线为最近 100 次更新的滑动均值，浅蓝色曲线为 RLinf 逐次更新的原始损失。纵轴范围为 0–0.15，早期超过 0.15 的数值不在图内显示。
 
-训练曲线用于观察优化过程，闭环任务成功率需按第 5 步使用对应任务评测。
+在 1,000 条 Robbyant R2 魔方 ``twist_top`` 演示数据（覆盖 8 类双臂指令，划分为 904 条训练轨迹与 96 条未见验证轨迹，8 × A800 80 GB GPU，global batch 为 256，训练 10,000 次更新，约 6.2–6.5 s/step）上，第 10,000 步 checkpoint 的 50 步开环轨迹回放误差如下：
+
+.. list-table:: Robbyant R2 SFT 与开环轨迹回放（第 10,000 步）
+   :header-rows: 1
+   :widths: 40 20 20 20
+
+   * - 数据集划分
+     - 轨迹数
+     - ``MAE(all)`` (rad)
+     - ``MAE(step1)`` (rad)
+   * - 训练集均衡抽样（每类任务 4 条）
+     - 32
+     - 0.0124
+     - 0.0124
+   * - 未见验证集（每类任务 12 条）
+     - 96
+     - 0.0142
+     - 0.0126
+
+离线损失与开环回放指标用于检验优化收敛和轨迹跟踪精度，闭环任务成功率需按第 5 步执行闭环评测。

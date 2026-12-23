@@ -49,8 +49,8 @@ actor:
     log_detailed_sft_metrics: false
     lingbotvlav2:
       config_path: /path/to/lingbot-vla-v2
-      training_config_path: /path/to/real_robot.yaml
-      robot_config_root: /path/to/robot_configs
+      training_config_path: examples/sft/config/lingbotvlav2_r2_real.yaml
+      robot_config_root: /path/to/r2_robot_configs
       data_name: r2
   micro_batch_size: 32
   global_batch_size: 256
