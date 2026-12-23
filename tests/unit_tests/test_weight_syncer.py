@@ -7180,7 +7180,15 @@ def _materialize_tensors_gloo_worker(rank: int, world_size: int, store_path: str
         # take direct path (gathering via raw uint8 views); remaining Shard tensors split across
         # bounded 48 B recv_buf sub-batches.
         src_fp8 = torch.randn(12, 4, dtype=torch.float32).to(torch.float8_e4m3fn)
-        dt_fp8 = distribute_tensor(src_fp8, mesh_1d, [Shard(0)])
+        # Construct via from_local because Gloo scatter itself rejects float8_e4m3fn;
+        # materialize_tensors succeeds because Phase 2a gathers raw uint8 views.
+        dt_fp8 = torch.distributed.tensor.DTensor.from_local(
+            src_fp8.chunk(world_size, dim=0)[rank].contiguous(),
+            mesh_1d,
+            [Shard(0)],
+            shape=src_fp8.shape,
+            stride=src_fp8.stride(),
+        )
         utils_mod._COALESCE_DIRECT_BYTES = 48
         utils_mod._COALESCE_MAX_RECV_BYTES = 48
         gather_calls = 0
