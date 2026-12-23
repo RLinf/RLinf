@@ -20,6 +20,7 @@ named tree from those parts. ``Connection.parts`` describes components backed
 by one session; ``RobotPart.children`` describes the public robot tree.
 """
 
+import threading
 import time
 from abc import ABC, ABCMeta, abstractmethod
 from collections.abc import Iterator, Mapping, Sequence
@@ -185,10 +186,14 @@ class Connection(ABC, metaclass=ConnectionMeta):
 
     #: Active vendor handle, or ``None`` while disconnected.
     _device: Any = None
-    _state_snapshot: "Optional[list[Any]]" = None
 
     #: Whether the metaclass should consume placement arguments.
     _TAKES_PLACEMENT: ClassVar[bool] = True
+
+    #: Calls a hosted connection's worker runs at once. Raise it only for a
+    #: thread-safe connection whose blocking calls, such as a reset, must not
+    #: hold up others, such as a stop.
+    HOSTED_MAX_CONCURRENCY: ClassVar[int] = 1
 
     #: Information needed to rebuild this connection on another node.
     _remote_info: Optional[RemoteInfo] = None
@@ -739,12 +744,17 @@ class Connection(ABC, metaclass=ConnectionMeta):
         it. Outside a snapshot every call reaches the hardware, so a caller
         that wants fresh state always gets it.
         """
-        if self._state_snapshot is None:
+        snapshot = self._state_snapshots().get(threading.get_ident())
+        if snapshot is None:
             return self._fetch_state_and_health()
-        if not self._state_snapshot:
+        if not snapshot:
             # First reader inside the snapshot pays for the hardware read.
-            self._state_snapshot.append(self._fetch_state_and_health())
-        return self._state_snapshot[0]
+            snapshot.append(self._fetch_state_and_health())
+        return snapshot[0]
+
+    def _state_snapshots(self) -> "dict[int, list[Any]]":
+        """Open snapshots by thread: a hosted part may serve reads at once."""
+        return self.__dict__.setdefault("_open_state_snapshots", {})
 
     def read_subtree(self, kind: str) -> dict[str, Any]:
         """Read this part and the riders it carries, in one pass.
@@ -765,17 +775,19 @@ class Connection(ABC, metaclass=ConnectionMeta):
         context manager cannot be held open across a process boundary. A
         remote part snapshots on its own node, inside :meth:`read_subtree`.
         """
-        if self._state_snapshot is not None or not hasattr(self, "get_state"):
+        snapshots = self._state_snapshots()
+        thread = threading.get_ident()
+        if thread in snapshots or getattr(type(self), "get_state", None) is None:
             # Already inside a snapshot, or nothing to snapshot.
             yield
             return
         # Opened empty and filled on first use, so a caller that only wants
         # metadata never reaches the hardware at all.
-        self._state_snapshot = []
+        snapshots[thread] = []
         try:
             yield
         finally:
-            self._state_snapshot = None
+            del snapshots[thread]
 
     @classmethod
     def require_sdk(cls, where: str = "this machine") -> None:

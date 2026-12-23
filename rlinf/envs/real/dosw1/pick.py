@@ -99,6 +99,9 @@ class PickEnv(DOSW1Env):
             self.task_success and not self.config.manual_episode_control_only
         ) or self.manual_done:
             terminated = True
+        # A reported flag overrides the reward, so it includes an automatic pick.
+        if self.task_success:
+            info["success"] = True
         return obs, reward, terminated, truncated, info
 
     def _calc_step_reward(self, obs: dict, gripper_changed: bool = False) -> float:

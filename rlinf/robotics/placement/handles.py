@@ -26,7 +26,11 @@ from uuid import uuid4
 
 from rlinf.scheduler import Cluster, NodePlacementStrategy, Worker
 from rlinf.scheduler.worker.worker import WorkerMeta
-from rlinf.scheduler.worker.worker_group import WorkerGroup
+from rlinf.scheduler.worker.worker_group import (
+    ErrorPolicy,
+    WorkerGroup,
+    WorkerGroupFuncExecutionError,
+)
 from rlinf.utils.logging import get_logger
 
 from ..parts.base import Connection, ConnectionMeta
@@ -52,8 +56,17 @@ _ATTRIBUTE_RPC = "attribute"
 
 
 def _first(result: Any) -> Any:
-    """Unwrap a one-worker result, rejecting groups sized for more."""
-    values = result.wait()
+    """Unwrap a one-worker result, rejecting groups sized for more.
+
+    A call that raised re-raises its own exception, as it would locally.
+    """
+    try:
+        values = result.wait()
+    except WorkerGroupFuncExecutionError as failure:
+        causes = list(failure.last_exceptions.values())
+        if not causes:
+            raise
+        raise causes[0] from failure
     if len(values) != 1:
         raise RuntimeError(
             f"A part must be hosted by exactly one worker, got {len(values)} results."
@@ -65,7 +78,10 @@ def _forwarding_method(name: str) -> Callable[..., Any]:
     """Create a method that forwards calls to the worker."""
 
     def call(self: Any, *args: Any, **kwargs: Any) -> Any:
-        return _first(getattr(self._group, name)(*args, **kwargs))
+        # A failed call raises to the caller, which may still need to stop the
+        # hardware; the default policy would kill the driver first.
+        group = self._group.on_error(ErrorPolicy.RAISE)
+        return _first(getattr(group, name)(*args, **kwargs))
 
     call.__name__ = name
     call.__qualname__ = name
@@ -77,7 +93,8 @@ def _forwarding_property(name: str) -> property:
     """Create a property that reads an attribute from the worker."""
 
     def read(self: Any) -> Any:
-        return _first(getattr(self._group, _ATTRIBUTE_RPC)(name))
+        group = self._group.on_error(ErrorPolicy.RAISE)
+        return _first(getattr(group, _ATTRIBUTE_RPC)(name))
 
     read.__name__ = name
     read.__doc__ = f"``{name}`` as the node holding this connection reports it."
@@ -234,6 +251,7 @@ class PartWorkerHost:
                 cluster=Cluster(),
                 placement_strategy=NodePlacementStrategy(node_ranks=[self.node_rank]),
                 name=self.worker_name,
+                max_concurrency=self.part_cls.HOSTED_MAX_CONCURRENCY,
             )
         )
 

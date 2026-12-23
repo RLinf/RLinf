@@ -44,6 +44,7 @@ _ROBOT_PACKAGES = (
     ".r2",
     ".so101",
     ".ur5e",
+    ".tianji",
     ".xsquare",
     ".yam",
 )

@@ -114,6 +114,13 @@ Compare what each robot guide covers before choosing a platform.
      - ✓
      - —
      - :doc:`UR5e Guide <embodied/ur5e>`
+   * - Tianji Marvin M6
+     - ✓
+     - —
+     - —
+     - —
+     - Env only (custom config)
+     - :doc:`Tianji Marvin M6 Guide <embodied/tianji>`
    * - XSquare Turtle2
      - ✓
      - —
@@ -210,6 +217,12 @@ Integrated bimanual and wheeled humanoid systems for whole-body teleoperation an
       :link-type: doc
 
       Run hardware checks, whole-body PICO VR teleoperation, and joint-reach RL on the Robbyant R2 wheeled humanoid.
+
+   .. grid-item-card:: Tianji Marvin M6
+      :link: embodied/tianji
+      :link-type: doc
+
+      Connect both 7-DoF arms over ROS 2 ``ros2_control``, run the hardware check, and configure dual-arm joint reach.
 
    .. grid-item-card:: XSquare Turtle2
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/xsquare_turtle2_arm_small.jpg

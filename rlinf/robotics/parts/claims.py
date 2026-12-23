@@ -26,6 +26,7 @@ Claims are advisory and cover only parts that take one: they are a diagnostic,
 not a permission system.
 """
 
+import hashlib
 import os
 from typing import Any, Optional
 
@@ -36,11 +37,19 @@ from rlinf.utils.logging import get_logger
 #: Where claim files live. One file per endpoint, holding the owner's identity.
 _CLAIM_DIR = "/tmp/rlinf-device-claims"
 
+#: Locks kept until the process exits; a dropped lock would release itself.
+_HELD_UNTIL_EXIT: list[FileLock] = []
+
 
 def _claim_path(key: str) -> str:
-    """Return the lock file backing one endpoint key."""
+    """Return the lock file backing one endpoint key.
+
+    The readable part folds characters together, so a hash of the exact key
+    keeps two different keys on different files.
+    """
     safe = "".join(c if c.isalnum() or c in ".-_" else "_" for c in key)
-    return os.path.join(_CLAIM_DIR, f"{safe}.lock")
+    digest = hashlib.sha256(key.encode()).hexdigest()[:16]
+    return os.path.join(_CLAIM_DIR, f"{safe[:128]}-{digest}.lock")
 
 
 class DeviceClaim:
@@ -66,7 +75,8 @@ class DeviceClaim:
         """
         os.makedirs(_CLAIM_DIR, exist_ok=True)
         path = _claim_path(self.key)
-        lock = FileLock(path)
+        # Held by the process: a hosted part may release it from another thread.
+        lock = FileLock(path, thread_local=False)
         try:
             lock.acquire(timeout=0)
         except Timeout:
@@ -93,6 +103,18 @@ class DeviceClaim:
             self._lock.release()
         finally:
             self._lock = None
+
+    def hold_until_exit(self) -> None:
+        """Keep the endpoint locked until this process exits.
+
+        For a part that lost track of its device, such as an arm whose motion
+        was not confirmed stopped: nothing else may open the endpoint, even
+        once this claim is gone. Holding a claim never taken does nothing.
+        """
+        if self._lock is None:
+            return
+        _HELD_UNTIL_EXIT.append(self._lock)
+        self._lock = None
 
     def __enter__(self) -> "DeviceClaim":
         """Take the claim for the duration of a block."""

@@ -84,14 +84,16 @@ class PicoEpisodeControlWrapper(gym.Wrapper):
         obs, reward, terminated, truncated, info = self.env.step(action)
         self._last_obs = obs
 
-        # Episode boundaries are owned by the Pico buttons, never by the base env.
+        # The Pico buttons own episode boundaries and success, never the base env.
         terminated = False
         truncated = False
+        info["success"] = False
         event: str | None = None
 
         for button in self._drain_presses():
             if button == self.success_button:
                 reward = 1.0
+                info["success"] = True
                 terminated = True
                 event = "end_success"
                 self._running = False
