@@ -7838,6 +7838,20 @@ def test_lingbotvlav2_replay_reproduces_the_sampled_sde_step():
     assert weight.grad is not None and torch.isfinite(weight.grad)
 
 
+def test_lingbotvlav2_eval_noise_is_independent_of_global_rng_and_advances():
+    from rlinf.models.embodiment.lingbotvlav2.utils import EvalNoiseSampler
+
+    first, second = EvalNoiseSampler(7), EvalNoiseSampler(7)
+    shape, device = (2, 50, 55), torch.device("cpu")
+    initial = first.sample(shape, device)
+    torch.randn(1000)
+    torch.testing.assert_close(initial, second.sample(shape, device), rtol=0, atol=0)
+    following = first.sample(shape, device)
+    assert not torch.equal(initial, following)
+    torch.testing.assert_close(following, second.sample(shape, device), rtol=0, atol=0)
+    assert not torch.equal(initial, EvalNoiseSampler(8).sample(shape, device))
+
+
 def test_lingbotvlav2_rl_trains_the_action_expert_but_not_its_routers():
     from rlinf.models.embodiment.lingbotvlav2.utils import is_rl_trainable
 
@@ -8691,14 +8705,94 @@ def test_lingbotvlav2_ppo_config_uses_shared_attention_and_static_paths(
     OmegaConf.resolve(cfg)
 
     assert cfg.actor.model.lingbotvlav2.attention_implementation == "eager"
-    assert cfg.actor.model.model_path == ""
-    assert cfg.actor.model.tokenizer_path == ""
-    assert cfg.actor.model.lingbotvlav2.training_config_path == ""
-    assert cfg.actor.model.lingbotvlav2.robot_config_path == ""
-    assert cfg.actor.model.lingbotvlav2.stats_path == ""
+    assert (
+        cfg.actor.model.model_path
+        == "/path/to/lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt"
+    )
+    assert cfg.actor.model.tokenizer_path == "/path/to/Qwen3-VL-4B-Instruct"
+    assert (
+        cfg.actor.model.lingbotvlav2.training_config_path
+        == "/path/to/lingbot-vla-v2-6b-robotwin/lingbotvla_cli.yaml"
+    )
+    assert (
+        cfg.actor.model.lingbotvlav2.robot_config_path
+        == "/path/to/lingbot-vla-v2/configs/robot_configs/robotwin.yaml"
+    )
+    assert (
+        cfg.actor.model.lingbotvlav2.stats_path
+        == "/path/to/lingbot-vla-v2/assets/norm_stats/robotwin.json"
+    )
     rollout_model_cfg = OmegaConf.merge(cfg.actor.model, cfg.rollout.model)
     assert rollout_model_cfg.model_path == cfg.actor.model.model_path
     assert rollout_model_cfg.lingbotvlav2.attention_implementation == "eager"
+
+
+@pytest.mark.parametrize(
+    ("config_dir", "config_name", "ranks", "static_paths"),
+    [
+        (
+            "examples/embodiment/config",
+            "robotwin_click_bell_grpo_lingbotvlav2",
+            4,
+            True,
+        ),
+        (
+            "examples/embodiment/config",
+            "robotwin_hanging_mug_grpo_lingbotvlav2",
+            4,
+            True,
+        ),
+        ("tests/e2e_tests/embodied", "robotwin_grpo_lingbotvlav2", 2, False),
+    ],
+)
+def test_lingbotvlav2_grpo_configs_compose(
+    monkeypatch, config_dir, config_name, ranks, static_paths
+):
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.envs.layout import EnvLayout
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+        validate_actor_fsdp,
+        validate_batch_shape,
+    )
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("REPO_PATH", str(root))
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
+    if static_paths:
+        for name in (
+            "ROBOTWIN_ASSETS_PATH",
+            "LINGBOT_VLA_V2_PATH",
+            "LINGBOT_VLA_V2_ROBOTWIN_ROOT",
+            "QWEN3VL_PATH",
+        ):
+            monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv("ROBOTWIN_ASSETS_PATH", "/explicit/asset")
+        monkeypatch.setenv("LINGBOT_VLA_V2_PATH", "/explicit/lingbot-vla-v2")
+
+    with initialize_config_dir(config_dir=str(root / config_dir), version_base="1.1"):
+        cfg = compose(config_name=config_name)
+    OmegaConf.resolve(cfg)
+
+    assert cfg.algorithm.adv_type == "grpo" and cfg.algorithm.loss_type == "actor"
+    assert not cfg.actor.model.add_value_head
+    assert cfg.rollout.rollout_backend == "huggingface"
+    assert cfg.rollout.model.model_path == cfg.actor.model.model_path
+    assert cfg.env.train.group_size == cfg.algorithm.group_size
+    if static_paths:
+        assert cfg.actor.model.model_path.startswith("/path/to/")
+        assert cfg.actor.model.tokenizer_path == "/path/to/Qwen3-VL-4B-Instruct"
+        assert cfg.env.train.assets_path == "/path/to/robotwin_assets"
+        assert cfg.env.eval.assets_path == "/path/to/robotwin_assets"
+    validate_actor_fsdp(cfg.actor)
+    validate_batch_shape(
+        cfg,
+        EnvLayout(cfg.env.train, ranks, "env.train"),
+        rollout_world_size=ranks,
+        actor_world_size=ranks,
+        stage_num=cfg.rollout.pipeline_stage_num,
+    )
 
 
 def test_lingbotvlav2_standalone_eval_uses_shared_attention(monkeypatch, tmp_path):
@@ -11161,6 +11255,156 @@ def test_prefix_eval_config_validates_without_actor(monkeypatch, config_name):
     del cfg.actor
     validate_embodied_cfg(cfg)
     assert isinstance(get_model(cfg.rollout.model), PrefixPolicy)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"actor.model.forward_micro_batch_size": 0}, "positive int"),
+        ({"actor.model.forward_micro_batch_size": 4}, "micro_batch_size"),
+        ({"rollout.model.forward_micro_batch_size": 1}, "rollout.model"),
+        (
+            {"actor.micro_batch_size": 3, "actor.model.forward_micro_batch_size": 3},
+            "envs per rollout worker",
+        ),
+        ({"env.train.total_num_envs": 5}, "positive multiple"),
+        ({"actor.micro_batch_size": 0}, "positive int for actor.micro_batch_size"),
+        ({"actor.micro_batch_size": True}, "positive int for actor.micro_batch_size"),
+        ({"actor.global_batch_size": 3}, "divisible by the 2 actor workers"),
+        ({"actor.micro_batch_size": 8}, "multiple of actor.micro_batch_size"),
+    ],
+)
+def test_lingbotvlav2_rejects_invalid_batch_shapes(overrides, message):
+    from rlinf.envs.layout import EnvLayout
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+        validate_batch_shape,
+    )
+
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "micro_batch_size": 2,
+                "global_batch_size": 4,
+                "model": {"forward_micro_batch_size": 2, "num_action_chunks": 50},
+            },
+            "rollout": {"model": {}},
+            "env": {
+                "train": {
+                    "total_num_envs": 4,
+                    "rollout_epoch": 1,
+                    "max_steps_per_rollout_epoch": 100,
+                }
+            },
+        }
+    )
+    for key, value in overrides.items():
+        OmegaConf.update(cfg, key, value)
+    with pytest.raises(ValueError, match=message):
+        validate_batch_shape(
+            cfg,
+            EnvLayout(cfg.env.train, 2, "env.train"),
+            rollout_world_size=2,
+            actor_world_size=2,
+            stage_num=1,
+        )
+
+
+@pytest.mark.parametrize(
+    ("envs", "mbs", "gbs", "mix_envs", "world_sizes", "message"),
+    [
+        (((4, 100), (4, 100)), 2, 8, True, (2, 2, 2), None),
+        (((2, 200), (2, 200)), 2, 8, True, (2, 2, 2), None),
+        (
+            ((4, 50), (4, 100)),
+            2,
+            4,
+            True,
+            (2, 2, 2),
+            "split evenly into the 3 global batches",
+        ),
+        (((8, 200), (4, 200)), 6, 24, True, (3, 3, 2), "recompute micro batch"),
+        (((4, 50), (4, 50)), 2, 8, False, (2, 2, 1), r"actor\.mix_envs=False"),
+    ],
+)
+def test_lingbotvlav2_batch_shape_heterogeneous_envs(
+    envs, mbs, gbs, mix_envs, world_sizes, message
+):
+    from rlinf.envs.layout import EnvLayout
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+        validate_batch_shape,
+    )
+
+    def env_cfg(total_num_envs, steps):
+        return {
+            "env_type": "robotwin",
+            "total_num_envs": total_num_envs,
+            "group_size": 1,
+            "rollout_epoch": 1,
+            "max_steps_per_rollout_epoch": steps,
+            "max_episode_steps": steps,
+            "auto_reset": False,
+            "ignore_terminations": False,
+        }
+
+    (n_a, steps_a), (n_b, steps_b) = envs
+    env_ws, rollout_ws, actor_ws = world_sizes
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "micro_batch_size": mbs,
+                "global_batch_size": gbs,
+                "mix_envs": mix_envs,
+                "model": {"forward_micro_batch_size": 2, "num_action_chunks": 50},
+            },
+            "rollout": {"model": {"forward_micro_batch_size": 2}},
+            "env": {
+                "train": {
+                    "total_num_envs": n_a + n_b,
+                    "envs": {
+                        "alpha": env_cfg(n_a, steps_a),
+                        "beta": env_cfg(n_b, steps_b),
+                    },
+                }
+            },
+        }
+    )
+    layout = EnvLayout(cfg.env.train, env_ws, "env.train")
+    if message is None:
+        validate_batch_shape(
+            cfg,
+            layout,
+            rollout_world_size=rollout_ws,
+            actor_world_size=actor_ws,
+            stage_num=1,
+        )
+    else:
+        with pytest.raises(ValueError, match=message):
+            validate_batch_shape(
+                cfg,
+                layout,
+                rollout_world_size=rollout_ws,
+                actor_world_size=actor_ws,
+                stage_num=1,
+            )
+
+
+def test_lingbotvlav2_names_the_placeholder_path_it_cannot_find(tmp_path):
+    from rlinf.models.embodiment.lingbotvlav2.utils import validate_model_config
+
+    required_paths = ("model_path", "tokenizer_path", "lingbotvlav2.stats_path")
+    config = OmegaConf.create(
+        {
+            "model_path": str(tmp_path),
+            "tokenizer_path": "/path/to/Qwen3-VL-4B-Instruct",
+            "is_lora": False,
+            "lingbotvlav2": {"stats_path": ""},
+        }
+    )
+    with pytest.raises(FileNotFoundError, match="model.tokenizer_path"):
+        validate_model_config(config, torch.bfloat16, required_paths)
+    config.tokenizer_path = str(tmp_path)
+    with pytest.raises(FileNotFoundError, match="model.lingbotvlav2.stats_path"):
+        validate_model_config(config, torch.bfloat16, required_paths)
 
 
 def test_lingbotvlav2_sft_muon_optimizer_groups(monkeypatch):
