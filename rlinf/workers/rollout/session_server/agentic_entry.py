@@ -1967,19 +1967,6 @@ class AgenticEntry:
             }
             for traj_index, session in group.sessions.items()
         }
-        try:
-            sealed_offload = await self._payload_writer.seal_group(group_id)
-        except asyncio.CancelledError:
-            raise
-        except BaseException as exc:
-            logger.error(
-                f"Failed to seal offloaded blobs for group {group_id} ({exc!r})."
-            )
-            group.write_failed = True
-            await self._void_group(group_id, _WRITE_FAILED)
-            return False
-        blob_locator = sealed_offload[0] if sealed_offload is not None else None
-        blob_shared = sealed_offload[1] if sealed_offload is not None else False
         finalize_part = PayloadPart(
             group_id=group_id,
             traj_index=-1,
@@ -1994,9 +1981,27 @@ class AgenticEntry:
             rewards=list(group.rewards),
             verdicts=verdicts,
             verify=verify,
-            blob_locator=blob_locator,
-            blob_shared=blob_shared,
         )
+        try:
+            if self._payload_writer.persists_ready_groups:
+                sealed_offload = await self._payload_writer.seal_group(
+                    group_id, finalize_part=finalize_part
+                )
+            else:
+                sealed_offload = await self._payload_writer.seal_group(group_id)
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            logger.error(
+                f"Failed to seal offloaded blobs for group {group_id} ({exc!r})."
+            )
+            group.write_failed = True
+            await self._void_group(group_id, _WRITE_FAILED)
+            return False
+        blob_locator = sealed_offload[0] if sealed_offload is not None else None
+        blob_shared = sealed_offload[1] if sealed_offload is not None else False
+        finalize_part.blob_locator = blob_locator
+        finalize_part.blob_shared = blob_shared
         if not await self._payload_writer.put(
             group.payload_shard,
             group_id,

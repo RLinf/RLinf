@@ -25,6 +25,7 @@ the writing side: the puts, their settlements, and the pending-byte budget.
 
 import asyncio
 import math
+import time
 from dataclasses import dataclass, fields, is_dataclass
 from typing import Any, Awaitable, Callable, Iterator, Optional
 
@@ -45,6 +46,7 @@ from rlinf.workers.rollout.session_server.payload_disk_store import (
     OffloadedBlobManifest,
     PayloadDiskStore,
     blob_nbytes,
+    encode_part_record,
 )
 
 logger = get_logger()
@@ -53,8 +55,11 @@ logger = get_logger()
 # used for the pending-bytes backpressure, which needs an estimate, not an
 # exact size.
 _BYTES_PER_LIST_ELEMENT = 8
+_TOPK_STORAGE_BYTES_PER_ELEMENT = 4
+_INT32_MAX = 2**31 - 1
 _MIN_LOGPROB = torch.finfo(torch.float32).min
 _PART_OVERHEAD_BYTES = 256
+_QUEUED_REFRESH_MIN_INTERVAL_S = 0.5
 
 __all__ = [
     "BlobRef",
@@ -255,7 +260,7 @@ class PayloadCollector(Collector):
                     offloaded_entries.update(part.offloaded_blobs)
                     part.offloaded_blobs = None
             manifest: Optional[OffloadedBlobManifest] = None
-            if offloaded_entries:
+            if offloaded_entries or item.blob_locator:
                 if not item.blob_locator:
                     raise ValueError(
                         f"Group {item.group_id} finalized with {len(offloaded_entries)} "
@@ -331,6 +336,8 @@ class PayloadWriter:
         self._size_fn = size_fn or estimate_payload_bytes
         self._disk_store = disk_store
         self._approx_queued_bytes = 0
+        self._last_refreshed_queued_bytes = 0
+        self._last_queued_refresh_at = -math.inf
         self._queued_refresh_task: Optional[
             asyncio.Task[tuple[Optional[int], Optional[BaseException]]]
         ] = None
@@ -342,6 +349,14 @@ class PayloadWriter:
     def disk_store(self) -> Optional[PayloadDiskStore]:
         """Return the attached :class:`PayloadDiskStore`, if configured."""
         return self._disk_store
+
+    @property
+    def persists_ready_groups(self) -> bool:
+        """Whether this writer persists complete per-group archives for restart recovery."""
+        return (
+            self._disk_store is not None
+            and self._disk_store.config.persist_ready_groups
+        )
 
     @property
     def num_shards(self) -> int:
@@ -441,6 +456,8 @@ class PayloadWriter:
                 logger.error(f"Payload queued_summary failed ({exc!r}).")
                 return None, exc
             self._approx_queued_bytes = queued_bytes
+            self._last_refreshed_queued_bytes = queued_bytes
+            self._last_queued_refresh_at = time.monotonic()
             return queued_bytes, None
 
         task: asyncio.Task[tuple[Optional[int], Optional[BaseException]]] = (
@@ -459,11 +476,38 @@ class PayloadWriter:
         return await asyncio.shield(task)
 
     @staticmethod
+    def _topk_keys_for(part: PayloadPart) -> tuple[str, str]:
+        return (
+            f"topk_ids:{part.traj_index}:{part.turn_index}",
+            f"topk_logprobs:{part.traj_index}:{part.turn_index}",
+        )
+
+    @staticmethod
+    def _convert_topk_tables_to_tensors(
+        pending_topk: dict[str, tuple[bool, list[list[int]] | list[list[float]]]],
+    ) -> dict[str, torch.Tensor]:
+        """Convert offloaded top-K Python nested lists into compact CPU tensors off-loop."""
+        converted: dict[str, torch.Tensor] = {}
+        for key, (is_ids, rows) in pending_topk.items():
+            if is_ids:
+                max_id = max((max(row) for row in rows if row), default=0)
+                dtype = torch.int32 if max_id <= _INT32_MAX else torch.int64
+                converted[key] = torch.tensor(rows, dtype=dtype)
+            else:
+                converted[key] = torch.tensor(rows, dtype=torch.float32)
+        return converted
+
+    @classmethod
     def _extract_offload_candidates(
-        part: PayloadPart, min_offload_bytes: int
-    ) -> tuple[dict[str, bytes | torch.Tensor], int]:
-        """Collect eligible bulk blobs from ``part`` without mutating ``part``."""
+        cls, part: PayloadPart, min_offload_bytes: int
+    ) -> tuple[
+        dict[str, bytes | torch.Tensor],
+        dict[str, tuple[bool, list[list[int]] | list[list[float]]]],
+        int,
+    ]:
+        """Collect eligible bulk blobs and top-K tables from ``part`` without mutating ``part``."""
         candidates: dict[str, bytes | torch.Tensor] = {}
+        pending_topk: dict[str, tuple[bool, list[list[int]] | list[list[float]]]] = {}
         candidate_bytes = 0
         if part.new_images:
             for digest, raw_bytes in part.new_images.items():
@@ -477,11 +521,27 @@ class PayloadWriter:
                 if size > 0 and size >= min_offload_bytes:
                     candidates[f"extra:{name}"] = value
                     candidate_bytes += size
-        return candidates, candidate_bytes
+        if part.topk_ids and part.topk_logprobs:
+            ids_elems = sum(len(row) for row in part.topk_ids)
+            lps_elems = sum(len(row) for row in part.topk_logprobs)
+            ids_bytes = ids_elems * _TOPK_STORAGE_BYTES_PER_ELEMENT
+            lps_bytes = lps_elems * _TOPK_STORAGE_BYTES_PER_ELEMENT
+            if (
+                ids_bytes > 0
+                and lps_bytes > 0
+                and max(ids_bytes, lps_bytes) >= min_offload_bytes
+            ):
+                ids_key, lps_key = cls._topk_keys_for(part)
+                pending_topk[ids_key] = (True, part.topk_ids)
+                pending_topk[lps_key] = (False, part.topk_logprobs)
+                candidate_bytes += ids_bytes + lps_bytes
+        return candidates, pending_topk, candidate_bytes
 
-    @staticmethod
-    def _detach_offloaded_fields(part: PayloadPart, candidate_keys: set[str]) -> None:
-        """Strip offloaded blobs from ``part`` in place before channel transport."""
+    @classmethod
+    def _detach_offloaded_fields(
+        cls, part: PayloadPart, candidate_keys: set[str]
+    ) -> None:
+        """Strip offloaded blobs and top-K tables from ``part`` in place before channel transport."""
         if part.new_images:
             remaining_images = {
                 digest: raw_bytes
@@ -496,6 +556,11 @@ class PayloadWriter:
                 if f"extra:{name}" not in candidate_keys
             }
             part.extra_blobs = remaining_extra or None
+        ids_key, lps_key = cls._topk_keys_for(part)
+        if ids_key in candidate_keys:
+            part.topk_ids = None
+        if lps_key in candidate_keys:
+            part.topk_logprobs = None
 
     async def _should_offload_part(
         self, candidate_bytes: int, in_flight_inline_bytes: int
@@ -519,6 +584,17 @@ class PayloadWriter:
             <= watermark
         ):
             return False
+        # Throttle steady-state shard polling when a recent refresh already
+        # confirmed queued inline bytes alone keep this turn above the watermark.
+        if (
+            time.monotonic() - self._last_queued_refresh_at
+            < _QUEUED_REFRESH_MIN_INTERVAL_S
+            and in_flight_inline_bytes
+            + self._last_refreshed_queued_bytes
+            + candidate_bytes
+            > watermark
+        ):
+            return True
         live_queued, refresh_error = await self._refresh_queued_bytes()
         if refresh_error is not None:
             if isinstance(refresh_error, TimeoutError):
@@ -527,15 +603,22 @@ class PayloadWriter:
         assert live_queued is not None
         return (in_flight_inline_bytes + live_queued + candidate_bytes) > watermark
 
+    def _quota_wait_timeout_s(self) -> float:
+        """Bound disk-quota backpressure inside ``_put_timeout_s``."""
+        return max(0.0, self._put_timeout_s * 0.8)
+
     async def _offload_and_put(
         self,
         shard: int,
         part: PayloadPart,
         candidates: dict[str, bytes | torch.Tensor],
+        pending_topk: dict[str, tuple[bool, list[list[int]] | list[list[float]]]],
         candidate_bytes: int,
         inline_bytes: int,
+        *,
+        persist_part_record: Optional[dict[str, Any]] = None,
     ) -> bool:
-        """Write blobs off-loop into the disk store, then put the slim part."""
+        """Write blobs (and optional persistent part frame) off-loop, then put the slim part."""
         store = self._disk_store
         assert store is not None
         group_id = part.group_id
@@ -543,10 +626,32 @@ class PayloadWriter:
         refs: Optional[dict[str, BlobRef]] = None
         offload_error: Optional[BaseException] = None
         try:
-            refs = await asyncio.wait_for(
-                store.write_blobs(group_id, candidates),
-                timeout=self._put_timeout_s,
-            )
+            all_blobs = dict(candidates)
+            if pending_topk:
+                converted_topk = await asyncio.to_thread(
+                    self._convert_topk_tables_to_tensors, pending_topk
+                )
+                all_blobs.update(converted_topk)
+            wait_timeout_s = self._quota_wait_timeout_s()
+            if persist_part_record is not None:
+                refs = await asyncio.wait_for(
+                    store.write_part(
+                        group_id,
+                        persist_part_record,
+                        all_blobs or None,
+                        wait_timeout_s=wait_timeout_s,
+                    ),
+                    timeout=self._put_timeout_s,
+                )
+            else:
+                refs = await asyncio.wait_for(
+                    store.write_blobs(
+                        group_id,
+                        all_blobs,
+                        wait_timeout_s=wait_timeout_s,
+                    ),
+                    timeout=self._put_timeout_s,
+                )
         except asyncio.CancelledError:
             self._pending_bytes -= candidate_bytes + inline_bytes
             raise
@@ -567,7 +672,8 @@ class PayloadWriter:
             self._pending_bytes -= candidate_bytes + inline_bytes
             return False
 
-        part.offloaded_blobs = refs
+        if refs:
+            part.offloaded_blobs = refs
         # Disk write succeeded; release the transient offloaded-blob RAM budget
         # while the lightweight channel put settles.
         self._pending_bytes -= candidate_bytes
@@ -599,10 +705,37 @@ class PayloadWriter:
         """Put one agentic :class:`PayloadPart` in the background, with disk offload & backpressure."""
         store = self._disk_store
         if store is not None:
-            candidates, candidate_bytes = self._extract_offload_candidates(
-                part, store.config.min_offload_bytes
+            candidates, pending_topk, candidate_bytes = (
+                self._extract_offload_candidates(part, store.config.min_offload_bytes)
             )
-            if candidates:
+            all_keys = set(candidates.keys()) | set(pending_topk.keys())
+            if store.config.persist_ready_groups:
+                if store.is_group_aborted(part.group_id):
+                    return 0, None
+                if all_keys:
+                    self._detach_offloaded_fields(part, all_keys)
+                part_record = encode_part_record(part)
+                inline_bytes = _estimate_part_bytes(part) + len(all_keys) * 192
+                total_transient = candidate_bytes + inline_bytes
+                self._pending_bytes += total_transient
+                task = asyncio.create_task(
+                    self._offload_and_put(
+                        shard,
+                        part,
+                        candidates,
+                        pending_topk,
+                        candidate_bytes,
+                        inline_bytes,
+                        persist_part_record=part_record,
+                    )
+                )
+                self._track(task)
+                if self._pending_bytes > self._max_pending_bytes:
+                    await task
+                    return inline_bytes, None
+                return inline_bytes, task
+
+            if all_keys:
                 should_offload = await self._should_offload_part(
                     candidate_bytes, in_flight_inline_bytes
                 )
@@ -612,13 +745,18 @@ class PayloadWriter:
                 if should_offload:
                     if store.is_group_aborted(part.group_id):
                         return 0, None
-                    self._detach_offloaded_fields(part, set(candidates.keys()))
-                    inline_bytes = _estimate_part_bytes(part) + len(candidates) * 192
+                    self._detach_offloaded_fields(part, all_keys)
+                    inline_bytes = _estimate_part_bytes(part) + len(all_keys) * 192
                     total_transient = candidate_bytes + inline_bytes
                     self._pending_bytes += total_transient
                     task = asyncio.create_task(
                         self._offload_and_put(
-                            shard, part, candidates, candidate_bytes, inline_bytes
+                            shard,
+                            part,
+                            candidates,
+                            pending_topk,
+                            candidate_bytes,
+                            inline_bytes,
                         )
                     )
                     self._track(task)
@@ -636,11 +774,16 @@ class PayloadWriter:
             nbytes=_estimate_part_bytes(part),
         )
 
-    async def seal_group(self, group_id: int) -> Optional[tuple[str, bool]]:
-        """Seal ``group_id``'s offloaded blob file, if any blobs were offloaded."""
+    async def seal_group(
+        self,
+        group_id: int,
+        *,
+        finalize_part: Optional[PayloadPart] = None,
+    ) -> Optional[tuple[str, bool]]:
+        """Seal ``group_id``'s offloaded blob or persistent group archive file."""
         if self._disk_store is None:
             return None
-        return await self._disk_store.seal_group(group_id)
+        return await self._disk_store.seal_group(group_id, finalize_part=finalize_part)
 
     async def abort_group(self, group_id: int) -> None:
         """Abort ``group_id`` in the disk store and unlink any partial/sealed file."""

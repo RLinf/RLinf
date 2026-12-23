@@ -185,6 +185,7 @@ class SessionServerWorker(Worker):
             max_disk_bytes=normalized["max_disk_bytes"],
             io_threads=normalized["io_threads"],
             compression=normalized["compression"],
+            persist_ready_groups=normalized["persist_ready_groups"],
         )
 
     async def set_backend_endpoints(
@@ -882,6 +883,16 @@ class SessionServerWorker(Worker):
 
         if first_error is not None:
             raise first_error
+
+    def _shutdown(self, unregister: bool = True):
+        """Close any remaining disk offload store when the worker actor terminates."""
+        try:
+            if self._disk_store is not None:
+                store = self._disk_store
+                self._disk_store = None
+                store.close()
+        finally:
+            super()._shutdown(unregister=unregister)
 
     def _resolve_advertised_host(self, *, fallback_loopback: bool = False) -> str:
         host = self._host

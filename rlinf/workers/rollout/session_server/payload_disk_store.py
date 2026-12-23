@@ -43,7 +43,9 @@ import contextlib
 import json
 import os
 import shutil
+import struct
 import threading
+import time
 import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -58,12 +60,21 @@ from rlinf.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from rlinf.scheduler.connection.http import HTTPClient, SyncHTTPClient
+    from rlinf.scheduler.transport.codec import BinaryFrameCodec
     from rlinf.scheduler.transport.compression import TensorCodecProvider
-    from rlinf.workers.rollout.session_server.payload import GroupPayload
+    from rlinf.workers.rollout.session_server.payload import GroupPayload, PayloadPart
 
 logger = get_logger()
 
+PERSIST_GROUPS_SUBDIR = "groups"
+PERSIST_META_SUBDIR = "meta"
+_ARCHIVE_MAGIC = b"RLGRP001"
+_ARCHIVE_FOOTER_STRUCT = struct.Struct("<8sQQ")
+_ARCHIVE_FORMAT_VERSION = 1
+
 __all__ = [
+    "PERSIST_GROUPS_SUBDIR",
+    "PERSIST_META_SUBDIR",
     "BlobRef",
     "OffloadedBlobManifest",
     "PayloadDiskOffloadConfig",
@@ -71,8 +82,12 @@ __all__ = [
     "PayloadBlobClientPool",
     "AsyncPayloadBlobCleaner",
     "blob_nbytes",
+    "encode_part_record",
+    "load_group_archive",
     "load_offloaded_blobs",
     "parse_file_locator",
+    "persist_groups_dir",
+    "persist_meta_dir",
     "unlink_offload_file",
 ]
 
@@ -132,6 +147,78 @@ class PayloadDiskOffloadConfig:
     max_disk_bytes: int = 0
     io_threads: int = 4
     compression: str = "none"
+    persist_ready_groups: bool = False
+
+
+def persist_groups_dir(offload_dir: str) -> str:
+    """Return the shared directory storing persistent per-group ``.rgrp`` archives."""
+    return os.path.join(os.path.abspath(offload_dir), PERSIST_GROUPS_SUBDIR)
+
+
+def persist_meta_dir(offload_dir: str) -> str:
+    """Return the shared directory storing ready-group metadata index files."""
+    return os.path.join(os.path.abspath(offload_dir), PERSIST_META_SUBDIR)
+
+
+def encode_part_record(part: PayloadPart) -> dict[str, Any]:
+    """Snapshot a :class:`PayloadPart` into a frame-codec-serializable dict.
+
+    Transient disk-offload descriptors (``offloaded_blobs``, ``blob_locator``,
+    ``blob_shared``) are omitted because the archive footer carries the group's
+    authoritative blob manifest.
+    """
+    return {
+        "group_id": part.group_id,
+        "traj_index": part.traj_index,
+        "turn_index": part.turn_index,
+        "input_ids": part.input_ids,
+        "output_ids": part.output_ids,
+        "logprobs": part.logprobs,
+        "version_start": part.version_start,
+        "weight_version": part.weight_version,
+        "finish_reason": part.finish_reason,
+        "prev_kept_len": part.prev_kept_len,
+        "last": part.last,
+        "rewards": part.rewards,
+        "verdicts": part.verdicts,
+        "verify": part.verify,
+        "topk_ids": part.topk_ids,
+        "topk_logprobs": part.topk_logprobs,
+        "prompt_tokens": part.prompt_tokens,
+        "image_hashes": part.image_hashes,
+        "new_images": part.new_images,
+        "prefix_len": part.prefix_len,
+        "extra_blobs": part.extra_blobs,
+    }
+
+
+def _decode_part_record(record: dict[str, Any]) -> PayloadPart:
+    """Reconstruct a :class:`PayloadPart` from a decoded archive part dict."""
+    from rlinf.workers.rollout.session_server.payload import PayloadPart
+
+    return PayloadPart(
+        group_id=record["group_id"],
+        traj_index=record["traj_index"],
+        turn_index=record["turn_index"],
+        input_ids=record["input_ids"],
+        output_ids=record["output_ids"],
+        logprobs=record["logprobs"],
+        version_start=record["version_start"],
+        weight_version=record["weight_version"],
+        finish_reason=record["finish_reason"],
+        prev_kept_len=record.get("prev_kept_len"),
+        last=bool(record.get("last", False)),
+        rewards=record.get("rewards"),
+        verdicts=record.get("verdicts"),
+        verify=record.get("verify"),
+        topk_ids=record.get("topk_ids"),
+        topk_logprobs=record.get("topk_logprobs"),
+        prompt_tokens=record.get("prompt_tokens"),
+        image_hashes=record.get("image_hashes"),
+        new_images=record.get("new_images"),
+        prefix_len=record.get("prefix_len"),
+        extra_blobs=record.get("extra_blobs"),
+    )
 
 
 def blob_nbytes(value: bytes | bytearray | memoryview | torch.Tensor) -> int:
@@ -192,6 +279,30 @@ def _split_http_locator(locator: str) -> tuple[str, str]:
 
 class _BlobCodecHelper:
     """Shared zero-copy dtype, file I/O, and compression helpers for offloaded blobs."""
+
+    _frame_codec: ClassVar[Optional[BinaryFrameCodec]] = None
+    _frame_codec_lock: ClassVar[threading.Lock] = threading.Lock()
+
+    @classmethod
+    def get_frame_codec(cls) -> BinaryFrameCodec:
+        codec = cls._frame_codec
+        if codec is None:
+            with cls._frame_codec_lock:
+                codec = cls._frame_codec
+                if codec is None:
+                    from rlinf.scheduler.transport.codec import BinaryFrameCodec
+
+                    codec = BinaryFrameCodec(compression="none")
+                    cls._frame_codec = codec
+        return codec
+
+    @classmethod
+    def encode_frame(cls, obj: Any) -> bytearray:
+        return cls.get_frame_codec().encode(obj)
+
+    @classmethod
+    def decode_frame(cls, data: bytearray | memoryview | bytes | torch.Tensor) -> Any:
+        return cls.get_frame_codec().decode(data)
 
     @classmethod
     def dtype_name(cls, dtype: torch.dtype) -> str:
@@ -484,17 +595,24 @@ class _BlobCodecHelper:
 
 @dataclass
 class _ActiveGroupFile:
-    """In-flight append state for one group's ``.rblob`` file."""
+    """In-flight append state for one group's ``.rblob`` or ``.rgrp`` file."""
 
     group_id: int
     path: str
+    tmp_path: Optional[str] = None
     lock: threading.Lock = field(default_factory=threading.Lock)
     fd: Optional[int] = None
     offset: int = 0
     accounted_bytes: int = 0
     entries: dict[str, BlobRef] = field(default_factory=dict)
+    part_spans: list[tuple[int, int]] = field(default_factory=list)
     sealed: bool = False
     aborted: bool = False
+
+    @property
+    def write_path(self) -> str:
+        """Filesystem path currently written to prior to atomic seal."""
+        return self.tmp_path if self.tmp_path is not None else self.path
 
 
 @dataclass
@@ -550,16 +668,24 @@ class PayloadDiskStore:
             raise ValueError(
                 f"PayloadDiskOffloadConfig.io_threads must be >= 1, got {config.io_threads}."
             )
+        if config.persist_ready_groups and not config.shared_storage:
+            raise ValueError(
+                "PayloadDiskOffloadConfig.persist_ready_groups=True requires "
+                "shared_storage=True."
+            )
 
         self._config = config
         self._server_index = int(server_index)
         self._run_id = run_id or uuid.uuid4().hex[:12]
         self._get_base_url = get_base_url
-        self._root_dir = os.path.join(
-            os.path.abspath(config.offload_dir),
-            self._run_id,
-            f"server_{self._server_index}",
-        )
+        if config.persist_ready_groups:
+            self._root_dir = persist_groups_dir(config.offload_dir)
+        else:
+            self._root_dir = os.path.join(
+                os.path.abspath(config.offload_dir),
+                self._run_id,
+                f"server_{self._server_index}",
+            )
         os.makedirs(self._root_dir, exist_ok=True)
 
         self._codec_provider = _BlobCodecHelper.create_codec_provider(
@@ -570,6 +696,7 @@ class PayloadDiskStore:
             thread_name_prefix=f"rlinf-disk-offload-{self._server_index}",
         )
         self._state_lock = threading.Lock()
+        self._quota_cond = threading.Condition(self._state_lock)
         self._active: dict[int, _ActiveGroupFile] = {}
         self._sealing: dict[int, _ActiveGroupFile] = {}
         self._aborted: OrderedDict[int, None] = OrderedDict()
@@ -614,11 +741,23 @@ class PayloadDiskStore:
                 return None
             state = self._active.get(group_id)
             if state is None:
-                filename = f"g_{group_id}_{uuid.uuid4().hex[:8]}.rblob"
-                state = _ActiveGroupFile(
-                    group_id=group_id,
-                    path=os.path.join(self._root_dir, filename),
-                )
+                if self._config.persist_ready_groups:
+                    filename = (
+                        f"g_{time.time_ns():020d}_s{self._server_index}_"
+                        f"g{group_id}_{uuid.uuid4().hex[:8]}.rgrp"
+                    )
+                    final_path = os.path.join(self._root_dir, filename)
+                    state = _ActiveGroupFile(
+                        group_id=group_id,
+                        path=final_path,
+                        tmp_path=f"{final_path}.tmp",
+                    )
+                else:
+                    filename = f"g_{group_id}_{uuid.uuid4().hex[:8]}.rblob"
+                    state = _ActiveGroupFile(
+                        group_id=group_id,
+                        path=os.path.join(self._root_dir, filename),
+                    )
                 self._active[group_id] = state
             return state
 
@@ -627,7 +766,7 @@ class PayloadDiskStore:
         try:
             with os.scandir(self._root_dir) as entries:
                 for entry in entries:
-                    if not entry.name.endswith(".rblob"):
+                    if not entry.name.endswith((".rblob", ".rgrp")):
                         continue
                     try:
                         sizes[entry.name] = entry.stat(follow_symlinks=False).st_size
@@ -685,50 +824,148 @@ class PayloadDiskStore:
         with self._state_lock:
             return self._reconcile_shared_usage_locked(scanned_sizes, known_shared)
 
-    def _reserve_disk_quota(self, incoming_bytes: int) -> int:
+    def _reserve_disk_quota(
+        self, incoming_bytes: int, *, wait_timeout_s: float = 0.0
+    ) -> int:
+        """Reserve ``incoming_bytes`` against ``max_disk_bytes``.
+
+        When ``wait_timeout_s > 0`` and disk space is transiently full, blocks
+        until consumption or abort frees space (or the deadline elapses) so
+        healthy groups experience backpressure instead of immediate voiding.
+        """
         max_disk = self._config.max_disk_bytes
         if max_disk <= 0 or incoming_bytes <= 0:
             return 0
-        with self._state_lock:
-            projected = (
-                self._approx_disk_bytes + self._reserved_disk_bytes + incoming_bytes
+        if incoming_bytes > max_disk:
+            raise OSError(
+                f"Payload disk offload quota exceeded on server "
+                f"{self._server_index}: single write of {incoming_bytes} bytes "
+                f"exceeds max_disk_bytes={max_disk}."
             )
-            if projected <= max_disk:
-                self._reserved_disk_bytes += incoming_bytes
-                return incoming_bytes
-            if not self._config.shared_storage:
-                raise OSError(
-                    f"Payload disk offload quota exceeded on server "
-                    f"{self._server_index}: {self._approx_disk_bytes} live + "
-                    f"{self._reserved_disk_bytes} reserved + {incoming_bytes} "
-                    f"incoming > max_disk_bytes={max_disk}."
+        deadline = time.monotonic() + max(0.0, float(wait_timeout_s))
+        while True:
+            with self._state_lock:
+                if self._closed:
+                    return 0
+                projected = (
+                    self._approx_disk_bytes + self._reserved_disk_bytes + incoming_bytes
                 )
-            known_shared = list(self._sealed_shared_paths.items())
-        # Shared storage: actors may have unlinked sealed files directly without
-        # notifying this server, so rescan sealed files while keeping active
-        # writes accounted via state.accounted_bytes + _reserved_disk_bytes.
-        scanned_sizes = self._scan_dir_usage()
-        with self._state_lock:
-            actual_bytes, _ = self._reconcile_shared_usage_locked(
-                scanned_sizes, known_shared
+                if projected <= max_disk:
+                    self._reserved_disk_bytes += incoming_bytes
+                    return incoming_bytes
+                if not self._config.shared_storage:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        raise OSError(
+                            f"Payload disk offload quota exceeded on server "
+                            f"{self._server_index}: {self._approx_disk_bytes} live + "
+                            f"{self._reserved_disk_bytes} reserved + {incoming_bytes} "
+                            f"incoming > max_disk_bytes={max_disk}."
+                        )
+                    self._quota_cond.wait(timeout=min(remaining, 0.25))
+                    continue
+                known_shared = list(self._sealed_shared_paths.items())
+
+            # Shared storage: actors may have unlinked sealed files directly
+            # without notifying this server, so rescan sealed files while
+            # keeping active writes accounted via state.accounted_bytes +
+            # _reserved_disk_bytes.
+            scanned_sizes = self._scan_dir_usage()
+            with self._state_lock:
+                if self._closed:
+                    return 0
+                actual_bytes, _ = self._reconcile_shared_usage_locked(
+                    scanned_sizes, known_shared
+                )
+                projected = actual_bytes + self._reserved_disk_bytes + incoming_bytes
+                if projected <= max_disk:
+                    self._reserved_disk_bytes += incoming_bytes
+                    return incoming_bytes
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise OSError(
+                        f"Payload disk offload quota exceeded on server "
+                        f"{self._server_index}: {actual_bytes} live + "
+                        f"{self._reserved_disk_bytes} reserved + {incoming_bytes} "
+                        f"incoming > max_disk_bytes={max_disk}."
+                    )
+                self._quota_cond.wait(timeout=min(remaining, 0.25))
+
+    def _write_blobs_locked(
+        self,
+        state: _ActiveGroupFile,
+        group_id: int,
+        blobs: dict[str, bytes | bytearray | memoryview | torch.Tensor],
+    ) -> tuple[dict[str, BlobRef], int, int]:
+        """Append ``blobs`` to an open ``state`` while holding ``state.lock``."""
+        assert state.fd is not None
+        refs: dict[str, BlobRef] = {}
+        written_total = 0
+        new_blob_count = 0
+        for key, value in blobs.items():
+            existing = state.entries.get(key)
+            if existing is not None:
+                if key.startswith("img:"):
+                    refs[key] = existing
+                    continue
+                raise ValueError(
+                    f"Duplicate offloaded blob key {key!r} in group {group_id}."
+                )
+
+            if isinstance(value, torch.Tensor):
+                if value.device.type != "cpu":
+                    raise ValueError(
+                        f"Offloaded tensor {key!r} must live on CPU, "
+                        f"got device {value.device}."
+                    )
+                dtype_name = _BlobCodecHelper.dtype_name(value.dtype)
+                shape = tuple(int(dim) for dim in value.shape)
+                raw_owner, raw_view = _BlobCodecHelper.tensor_to_byte_view(value)
+                kind: Literal["bytes", "tensor"] = "tensor"
+            else:
+                dtype_name = None
+                shape = None
+                raw_owner = None
+                mv = memoryview(value)
+                raw_view = mv.cast("B") if mv.c_contiguous else memoryview(mv.tobytes())
+                kind = "bytes"
+
+            write_view, codec_name, raw_nbytes, owner = _BlobCodecHelper.compress_view(
+                raw_view, self._codec_provider
             )
-            projected = actual_bytes + self._reserved_disk_bytes + incoming_bytes
-            if projected > max_disk:
-                raise OSError(
-                    f"Payload disk offload quota exceeded on server "
-                    f"{self._server_index}: {actual_bytes} live + "
-                    f"{self._reserved_disk_bytes} reserved + {incoming_bytes} "
-                    f"incoming > max_disk_bytes={max_disk}."
+            try:
+                start_offset = state.offset
+                stored_nbytes = len(write_view)
+                if stored_nbytes > 0:
+                    _BlobCodecHelper.pwrite_all(state.fd, start_offset, write_view)
+                state.offset += stored_nbytes
+                ref = BlobRef(
+                    key=key,
+                    offset=start_offset,
+                    nbytes=stored_nbytes,
+                    kind=kind,
+                    dtype=dtype_name,
+                    shape=shape,
+                    codec=codec_name,
+                    raw_nbytes=raw_nbytes,
                 )
-            self._reserved_disk_bytes += incoming_bytes
-            return incoming_bytes
+                state.entries[key] = ref
+                refs[key] = ref
+                written_total += stored_nbytes
+                new_blob_count += 1
+            finally:
+                del owner
+                del raw_owner
+        return refs, written_total, new_blob_count
 
     def write_blobs_sync(
         self,
         group_id: int,
         blobs: dict[str, bytes | bytearray | memoryview | torch.Tensor],
+        *,
+        wait_timeout_s: float = 0.0,
     ) -> Optional[dict[str, BlobRef]]:
-        """Synchronously append ``blobs`` to ``group_id``'s ``.rblob`` file.
+        """Synchronously append ``blobs`` to ``group_id``'s offload file.
 
         Returns ``None`` if the group was already aborted or the store is
         closed, allowing the caller to drop late writes cleanly.
@@ -736,7 +973,9 @@ class PayloadDiskStore:
         if not blobs:
             return {}
         incoming_bytes = sum(blob_nbytes(value) for value in blobs.values())
-        reserved = self._reserve_disk_quota(incoming_bytes)
+        reserved = self._reserve_disk_quota(
+            incoming_bytes, wait_timeout_s=wait_timeout_s
+        )
         try:
             state = self._get_or_create_active(group_id)
             if state is None:
@@ -751,75 +990,13 @@ class PayloadDiskStore:
                     return None
                 if state.fd is None:
                     state.fd = os.open(
-                        state.path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600
+                        state.write_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600
                     )
 
                 try:
-                    for key, value in blobs.items():
-                        existing = state.entries.get(key)
-                        if existing is not None:
-                            if key.startswith("img:"):
-                                refs[key] = existing
-                                continue
-                            raise ValueError(
-                                f"Duplicate offloaded blob key {key!r} in group "
-                                f"{group_id}."
-                            )
-
-                        if isinstance(value, torch.Tensor):
-                            if value.device.type != "cpu":
-                                raise ValueError(
-                                    f"Offloaded tensor {key!r} must live on CPU, "
-                                    f"got device {value.device}."
-                                )
-                            dtype_name = _BlobCodecHelper.dtype_name(value.dtype)
-                            shape = tuple(int(dim) for dim in value.shape)
-                            raw_owner, raw_view = _BlobCodecHelper.tensor_to_byte_view(
-                                value
-                            )
-                            kind: Literal["bytes", "tensor"] = "tensor"
-                        else:
-                            dtype_name = None
-                            shape = None
-                            raw_owner = None
-                            mv = memoryview(value)
-                            raw_view = (
-                                mv.cast("B")
-                                if mv.c_contiguous
-                                else memoryview(mv.tobytes())
-                            )
-                            kind = "bytes"
-
-                        write_view, codec_name, raw_nbytes, owner = (
-                            _BlobCodecHelper.compress_view(
-                                raw_view, self._codec_provider
-                            )
-                        )
-                        try:
-                            start_offset = state.offset
-                            stored_nbytes = len(write_view)
-                            if stored_nbytes > 0:
-                                _BlobCodecHelper.pwrite_all(
-                                    state.fd, start_offset, write_view
-                                )
-                            state.offset += stored_nbytes
-                            ref = BlobRef(
-                                key=key,
-                                offset=start_offset,
-                                nbytes=stored_nbytes,
-                                kind=kind,
-                                dtype=dtype_name,
-                                shape=shape,
-                                codec=codec_name,
-                                raw_nbytes=raw_nbytes,
-                            )
-                            state.entries[key] = ref
-                            refs[key] = ref
-                            written_total += stored_nbytes
-                            new_blob_count += 1
-                        finally:
-                            del owner
-                            del raw_owner
+                    refs, written_total, new_blob_count = self._write_blobs_locked(
+                        state, group_id, blobs
+                    )
                 finally:
                     if written_total > 0 or new_blob_count > 0:
                         with self._state_lock:
@@ -836,25 +1013,143 @@ class PayloadDiskStore:
                     self._reserved_disk_bytes = max(
                         0, self._reserved_disk_bytes - reserved
                     )
+                    self._quota_cond.notify_all()
 
     async def write_blobs(
         self,
         group_id: int,
         blobs: dict[str, bytes | bytearray | memoryview | torch.Tensor],
+        *,
+        wait_timeout_s: float = 0.0,
     ) -> Optional[dict[str, BlobRef]]:
         """Append ``blobs`` off the asyncio event loop."""
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
-            self._executor, self.write_blobs_sync, group_id, blobs
+            self._executor,
+            lambda: self.write_blobs_sync(
+                group_id, blobs, wait_timeout_s=wait_timeout_s
+            ),
         )
 
-    def seal_group_sync(self, group_id: int) -> Optional[tuple[str, bool]]:
+    def write_part_sync(
+        self,
+        group_id: int,
+        part_record: dict[str, Any],
+        blobs: Optional[
+            dict[str, bytes | bytearray | memoryview | torch.Tensor]
+        ] = None,
+        *,
+        wait_timeout_s: float = 0.0,
+    ) -> Optional[dict[str, BlobRef]]:
+        """Append ``blobs`` and one framed ``PayloadPart`` record to a persistent archive.
+
+        Used when ``persist_ready_groups=True`` so every turn lands in the
+        group's self-contained ``.rgrp.tmp`` file with O(1) memory retention on
+        the session server.
+        """
+        part_bytes = _BlobCodecHelper.encode_frame(part_record)
+        blob_total = sum(blob_nbytes(v) for v in blobs.values()) if blobs else 0
+        incoming_bytes = blob_total + len(part_bytes)
+        reserved = self._reserve_disk_quota(
+            incoming_bytes, wait_timeout_s=wait_timeout_s
+        )
+        try:
+            state = self._get_or_create_active(group_id)
+            if state is None:
+                return None
+
+            refs: dict[str, BlobRef] = {}
+            written_total = 0
+            new_blob_count = 0
+
+            with state.lock:
+                if state.aborted or state.sealed:
+                    return None
+                if state.fd is None:
+                    state.fd = os.open(
+                        state.write_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600
+                    )
+
+                try:
+                    if blobs:
+                        refs, written_total, new_blob_count = self._write_blobs_locked(
+                            state, group_id, blobs
+                        )
+                    part_offset = state.offset
+                    part_len = len(part_bytes)
+                    if part_len > 0:
+                        _BlobCodecHelper.pwrite_all(
+                            state.fd, part_offset, memoryview(part_bytes)
+                        )
+                    state.offset += part_len
+                    state.part_spans.append((part_offset, part_len))
+                    written_total += part_len
+                finally:
+                    if written_total > 0 or new_blob_count > 0:
+                        with self._state_lock:
+                            state.accounted_bytes += written_total
+                            self._approx_disk_bytes += written_total
+                            self._offloaded_bytes_total += written_total
+                            self._offloaded_blobs_count += new_blob_count
+                            self._step_offloaded_bytes += written_total
+                            self._step_offloaded_blobs += new_blob_count
+            return refs
+        finally:
+            if reserved > 0:
+                with self._state_lock:
+                    self._reserved_disk_bytes = max(
+                        0, self._reserved_disk_bytes - reserved
+                    )
+                    self._quota_cond.notify_all()
+
+    async def write_part(
+        self,
+        group_id: int,
+        part_record: dict[str, Any],
+        blobs: Optional[
+            dict[str, bytes | bytearray | memoryview | torch.Tensor]
+        ] = None,
+        *,
+        wait_timeout_s: float = 0.0,
+    ) -> Optional[dict[str, BlobRef]]:
+        """Append ``blobs`` and a ``PayloadPart`` record off the event loop."""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            self._executor,
+            lambda: self.write_part_sync(
+                group_id, part_record, blobs, wait_timeout_s=wait_timeout_s
+            ),
+        )
+
+    def seal_group_sync(
+        self,
+        group_id: int,
+        *,
+        finalize_part: Optional[PayloadPart] = None,
+    ) -> Optional[tuple[str, bool]]:
         """Flush and close ``group_id``'s file and return ``(locator, shared)``.
 
-        Returns ``None`` if no blobs were offloaded for ``group_id``.
+        When ``finalize_part`` is provided (``persist_ready_groups=True``),
+        appends the finalize part, archive manifest, and fixed magic footer,
+        then atomically renames ``.rgrp.tmp`` to ``.rgrp`` so interrupted
+        writes never look complete on restart. Returns ``None`` in ephemeral
+        mode when no blobs were offloaded for ``group_id``.
         """
         with self._state_lock:
             state = self._active.pop(group_id, None)
+            if state is None and finalize_part is not None:
+                if self._closed or group_id in self._aborted:
+                    return None
+                filename = (
+                    f"g_{time.time_ns():020d}_s{self._server_index}_"
+                    f"g{group_id}_{uuid.uuid4().hex[:8]}.rgrp"
+                )
+                final_path = os.path.join(self._root_dir, filename)
+                state = _ActiveGroupFile(
+                    group_id=group_id,
+                    path=final_path,
+                    tmp_path=f"{final_path}.tmp",
+                )
             if state is not None:
                 self._sealing[group_id] = state
         if state is None:
@@ -870,20 +1165,107 @@ class PayloadDiskStore:
                             self._approx_disk_bytes = max(
                                 0, self._approx_disk_bytes - freed
                             )
+                            self._quota_cond.notify_all()
                     return None
-                if state.fd is not None:
-                    os.close(state.fd)
-                    state.fd = None
-                state.sealed = True
-                if not state.entries:
-                    freed = self._close_and_unlink_active(state)
-                    with self._state_lock:
-                        self._sealing.pop(group_id, None)
-                        if freed > 0:
-                            self._approx_disk_bytes = max(
-                                0, self._approx_disk_bytes - freed
+
+                if finalize_part is not None:
+                    # Append finalize part + self-describing manifest + footer
+                    # into .rgrp.tmp, close, and atomically rename to .rgrp.
+                    if state.fd is None:
+                        state.fd = os.open(
+                            state.write_path,
+                            os.O_CREAT | os.O_WRONLY | os.O_TRUNC,
+                            0o600,
+                        )
+                    extra_written = 0
+                    try:
+                        fin_bytes = _BlobCodecHelper.encode_frame(
+                            encode_part_record(finalize_part)
+                        )
+                        fin_offset = state.offset
+                        if fin_bytes:
+                            _BlobCodecHelper.pwrite_all(
+                                state.fd, fin_offset, memoryview(fin_bytes)
                             )
-                    return None
+                        state.offset += len(fin_bytes)
+                        state.part_spans.append((fin_offset, len(fin_bytes)))
+                        extra_written += len(fin_bytes)
+
+                        manifest_dict = {
+                            "version": _ARCHIVE_FORMAT_VERSION,
+                            "group_id": int(group_id),
+                            "part_spans": [list(span) for span in state.part_spans],
+                            "entries": {
+                                key: {
+                                    "key": ref.key,
+                                    "offset": ref.offset,
+                                    "nbytes": ref.nbytes,
+                                    "kind": ref.kind,
+                                    "dtype": ref.dtype,
+                                    "shape": (
+                                        list(ref.shape)
+                                        if ref.shape is not None
+                                        else None
+                                    ),
+                                    "codec": ref.codec,
+                                    "raw_nbytes": ref.raw_nbytes,
+                                }
+                                for key, ref in state.entries.items()
+                            },
+                        }
+                        manifest_bytes = _BlobCodecHelper.encode_frame(manifest_dict)
+                        manifest_offset = state.offset
+                        _BlobCodecHelper.pwrite_all(
+                            state.fd, manifest_offset, memoryview(manifest_bytes)
+                        )
+                        state.offset += len(manifest_bytes)
+                        extra_written += len(manifest_bytes)
+
+                        footer = _ARCHIVE_FOOTER_STRUCT.pack(
+                            _ARCHIVE_MAGIC, manifest_offset, len(manifest_bytes)
+                        )
+                        _BlobCodecHelper.pwrite_all(
+                            state.fd, state.offset, memoryview(footer)
+                        )
+                        state.offset += len(footer)
+                        extra_written += len(footer)
+
+                        os.close(state.fd)
+                        state.fd = None
+                        os.replace(state.write_path, state.path)
+                        state.tmp_path = None
+                        state.sealed = True
+                    except BaseException:
+                        freed = self._close_and_unlink_active(state)
+                        with self._state_lock:
+                            self._sealing.pop(group_id, None)
+                            if freed > 0:
+                                self._approx_disk_bytes = max(
+                                    0, self._approx_disk_bytes - freed
+                                )
+                                self._quota_cond.notify_all()
+                        raise
+                    if extra_written > 0:
+                        with self._state_lock:
+                            state.accounted_bytes += extra_written
+                            self._approx_disk_bytes += extra_written
+                            self._offloaded_bytes_total += extra_written
+                            self._step_offloaded_bytes += extra_written
+                else:
+                    if state.fd is not None:
+                        os.close(state.fd)
+                        state.fd = None
+                    state.sealed = True
+                    if not state.entries:
+                        freed = self._close_and_unlink_active(state)
+                        with self._state_lock:
+                            self._sealing.pop(group_id, None)
+                            if freed > 0:
+                                self._approx_disk_bytes = max(
+                                    0, self._approx_disk_bytes - freed
+                                )
+                                self._quota_cond.notify_all()
+                        return None
 
                 total_nbytes = state.accounted_bytes
                 entries = dict(state.entries)
@@ -906,6 +1288,7 @@ class PayloadDiskStore:
                                 self._approx_disk_bytes = max(
                                     0, self._approx_disk_bytes - freed
                                 )
+                                self._quota_cond.notify_all()
                         raise
                     token = uuid.uuid4().hex
                     entry = _ServedGroupEntry(
@@ -947,17 +1330,24 @@ class PayloadDiskStore:
                             self._approx_disk_bytes = max(
                                 0, self._approx_disk_bytes - freed
                             )
+                            self._quota_cond.notify_all()
                     return None
         finally:
             with self._state_lock:
                 if self._sealing.get(group_id) is state:
                     self._sealing.pop(group_id, None)
 
-    async def seal_group(self, group_id: int) -> Optional[tuple[str, bool]]:
+    async def seal_group(
+        self,
+        group_id: int,
+        *,
+        finalize_part: Optional[PayloadPart] = None,
+    ) -> Optional[tuple[str, bool]]:
         """Seal ``group_id`` off the asyncio event loop."""
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
-            self._executor, self.seal_group_sync, group_id
+            self._executor,
+            lambda: self.seal_group_sync(group_id, finalize_part=finalize_part),
         )
 
     def _close_and_unlink_active(self, state: _ActiveGroupFile) -> int:
@@ -967,7 +1357,9 @@ class PayloadDiskStore:
             except OSError:
                 pass
             state.fd = None
-        removed = unlink_offload_file(state.path)
+        removed = unlink_offload_file(state.write_path)
+        if state.tmp_path is not None and state.write_path != state.path:
+            removed = unlink_offload_file(state.path) or removed
         if not removed:
             return 0
         freed = state.accounted_bytes
@@ -1012,6 +1404,7 @@ class PayloadDiskStore:
                     self._approx_disk_bytes = max(
                         0, self._approx_disk_bytes - freed_bytes
                     )
+                    self._quota_cond.notify_all()
 
     async def abort_group(self, group_id: int) -> None:
         """Abort ``group_id`` and unlink any offloaded file off the event loop."""
@@ -1075,6 +1468,7 @@ class PayloadDiskStore:
                         self._approx_disk_bytes = max(
                             0, self._approx_disk_bytes - entry.total_nbytes
                         )
+                        self._quota_cond.notify_all()
 
         return {"group_id": entry.group_id, "blobs": result_tensors}
 
@@ -1108,6 +1502,7 @@ class PayloadDiskStore:
                 self._approx_disk_bytes = max(
                     0, self._approx_disk_bytes - entry.total_nbytes
                 )
+                self._quota_cond.notify_all()
         return deleted
 
     async def handle_http_delete(self, token: str) -> bool:
@@ -1190,7 +1585,13 @@ class PayloadDiskStore:
         return self.collect_metrics_sync()
 
     def close(self) -> None:
-        """Close all open files, stop the I/O thread pool, and clean up offload dir."""
+        """Close all open files, stop the I/O thread pool, and clean up temporary files.
+
+        In ephemeral mode (``persist_ready_groups=False``), removes the server's
+        isolated offload directory. In persistent mode
+        (``persist_ready_groups=True``), removes only unsealed in-flight
+        ``.rgrp.tmp`` files so sealed ready-group archives survive restarts.
+        """
         with self._state_lock:
             if self._closed:
                 return
@@ -1201,15 +1602,17 @@ class PayloadDiskStore:
             self._served.clear()
             self._group_tokens.clear()
             self._sealed_shared_paths.clear()
+            self._quota_cond.notify_all()
 
         self._executor.shutdown(wait=True, cancel_futures=False)
         for state in active_states:
             with state.lock:
                 state.aborted = True
                 self._close_and_unlink_active(state)
-        shutil.rmtree(self._root_dir, ignore_errors=True)
-        with contextlib.suppress(OSError):
-            os.rmdir(os.path.dirname(self._root_dir))
+        if not self._config.persist_ready_groups:
+            shutil.rmtree(self._root_dir, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                os.rmdir(os.path.dirname(self._root_dir))
 
     async def aclose(self) -> None:
         """Asynchronously shut down the store without blocking the event loop."""
@@ -1408,9 +1811,19 @@ class AsyncPayloadBlobCleaner:
         if not blob_locator:
             return
         if blob_locator.startswith("file://"):
-            await asyncio.to_thread(
-                unlink_offload_file, parse_file_locator(blob_locator)
-            )
+            path = parse_file_locator(blob_locator)
+
+            def _unlink_with_visibility_check() -> None:
+                removed = unlink_offload_file(path)
+                if not removed and not os.path.isdir(os.path.dirname(path)):
+                    logger.warning(
+                        f"Shared offload directory {os.path.dirname(path)!r} is not "
+                        f"visible on this node while releasing {blob_locator!r}; "
+                        "mount session_server.disk_offload.dir on the driver/buffer "
+                        "node as well as rollout and actor nodes."
+                    )
+
+            await asyncio.to_thread(_unlink_with_visibility_check)
             return
         base_url, path = _split_http_locator(blob_locator)
         client = self._get_client(base_url)
@@ -1432,13 +1845,65 @@ class AsyncPayloadBlobCleaner:
                 )
 
 
+def _apply_restored_blobs(
+    payload: GroupPayload,
+    restored: dict[str, bytes | torch.Tensor],
+) -> GroupPayload:
+    """Attach restored blob values back onto ``payload`` and its ``PayloadPart``s."""
+    image_blobs = dict(payload.image_blobs) if payload.image_blobs else {}
+    extra_blobs = dict(payload.extra_blobs) if payload.extra_blobs else {}
+    parts_by_pos: Optional[dict[tuple[int, int], Any]] = None
+    for key, value in restored.items():
+        if key.startswith("img:"):
+            if not isinstance(value, bytes):
+                raise TypeError(
+                    f"Expected bytes for offloaded image {key!r}, "
+                    f"got {type(value).__name__}."
+                )
+            image_blobs[key[len("img:") :]] = value
+        elif key.startswith("topk_ids:") or key.startswith("topk_logprobs:"):
+            if not isinstance(value, torch.Tensor):
+                raise TypeError(
+                    f"Expected torch.Tensor for offloaded top-K table {key!r}, "
+                    f"got {type(value).__name__}."
+                )
+            field_name, pos_spec = key.split(":", 1)
+            traj_str, turn_str = pos_spec.split(":", 1)
+            pos = (int(traj_str), int(turn_str))
+            if parts_by_pos is None:
+                parts_by_pos = {
+                    (part.traj_index, part.turn_index): part
+                    for part in payload.parts
+                    if not part.last
+                }
+            target_part = parts_by_pos.get(pos)
+            if target_part is None:
+                raise KeyError(
+                    f"Offloaded {field_name} for trajectory {pos[0]} turn {pos[1]} "
+                    f"has no matching PayloadPart in group {payload.group_id}."
+                )
+            if field_name == "topk_ids":
+                target_part.topk_ids = value.tolist()
+            else:
+                target_part.topk_logprobs = value.tolist()
+        elif key.startswith("extra:"):
+            extra_blobs[key[len("extra:") :]] = value
+        else:
+            extra_blobs[key] = value
+
+    payload.image_blobs = image_blobs or None
+    payload.extra_blobs = extra_blobs or None
+    payload.offloaded_blobs = None
+    return payload
+
+
 def load_offloaded_blobs(
     payload: GroupPayload,
     *,
     client_pool: Optional[PayloadBlobClientPool] = None,
     consume: bool = True,
 ) -> GroupPayload:
-    """Restore any offloaded blobs in ``payload`` back into ``image_blobs`` / ``extra_blobs``.
+    """Restore any offloaded blobs in ``payload`` back into ``image_blobs``, ``extra_blobs``, and top-K tables.
 
     Hot payloads (``payload.offloaded_blobs is None``) return immediately with
     zero overhead.
@@ -1458,22 +1923,146 @@ def load_offloaded_blobs(
         if owned_pool is not None:
             owned_pool.close()
 
-    image_blobs = dict(payload.image_blobs) if payload.image_blobs else {}
-    extra_blobs = dict(payload.extra_blobs) if payload.extra_blobs else {}
-    for key, value in restored.items():
-        if key.startswith("img:"):
-            if not isinstance(value, bytes):
-                raise TypeError(
-                    f"Expected bytes for offloaded image {key!r}, "
-                    f"got {type(value).__name__}."
-                )
-            image_blobs[key[len("img:") :]] = value
-        elif key.startswith("extra:"):
-            extra_blobs[key[len("extra:") :]] = value
-        else:
-            extra_blobs[key] = value
+    return _apply_restored_blobs(payload, restored)
 
-    payload.image_blobs = image_blobs or None
-    payload.extra_blobs = extra_blobs or None
-    payload.offloaded_blobs = None
-    return payload
+
+def load_group_archive(
+    locator_or_path: str,
+    *,
+    client_pool: Optional[PayloadBlobClientPool] = None,
+    consume: bool = True,
+) -> GroupPayload:
+    """Read a self-contained ``.rgrp`` group archive directly from shared storage.
+
+    Used on actor consumption of groups restored across a process restart
+    (``persist_ready_groups=True``). Decodes all ``PayloadPart`` frames and
+    offloaded blobs from a single file descriptor without ``pickle``, then
+    unlinks the archive when ``consume=True``.
+    """
+    from rlinf.workers.rollout.session_server.payload import GroupPayload
+
+    path = (
+        parse_file_locator(locator_or_path)
+        if locator_or_path.startswith("file://")
+        else os.path.abspath(locator_or_path)
+    )
+    codec_cache = client_pool._codec_cache if client_pool is not None else {}
+    codec_cache_lock = (
+        client_pool._codec_cache_lock if client_pool is not None else threading.Lock()
+    )
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            file_size = os.fstat(fd).st_size
+            footer_size = _ARCHIVE_FOOTER_STRUCT.size
+            if file_size < footer_size:
+                raise ValueError(
+                    f"Group archive {path!r} is truncated ({file_size} bytes < "
+                    f"footer size {footer_size})."
+                )
+            footer_bytes = (
+                _BlobCodecHelper.pread_into_uint8(
+                    fd, file_size - footer_size, footer_size
+                )
+                .numpy()
+                .tobytes()
+            )
+            magic, manifest_offset, manifest_nbytes = _ARCHIVE_FOOTER_STRUCT.unpack(
+                footer_bytes
+            )
+            if magic != _ARCHIVE_MAGIC:
+                raise ValueError(
+                    f"Group archive {path!r} has invalid magic {magic!r}, "
+                    f"expected {_ARCHIVE_MAGIC!r}."
+                )
+            if (
+                manifest_nbytes == 0
+                or manifest_offset + manifest_nbytes > file_size - footer_size
+            ):
+                raise ValueError(
+                    f"Group archive {path!r} has out-of-range manifest "
+                    f"[{manifest_offset}:{manifest_offset + manifest_nbytes}] for "
+                    f"file size {file_size}."
+                )
+            manifest_raw = _BlobCodecHelper.pread_into_uint8(
+                fd, manifest_offset, manifest_nbytes
+            )
+            manifest = _BlobCodecHelper.decode_frame(manifest_raw)
+            if (
+                not isinstance(manifest, dict)
+                or manifest.get("version") != _ARCHIVE_FORMAT_VERSION
+            ):
+                raise ValueError(
+                    f"Group archive {path!r} has unsupported format version "
+                    f"{manifest.get('version') if isinstance(manifest, dict) else None!r}."
+                )
+
+            group_id = int(manifest["group_id"])
+            parts = []
+            image_blobs: dict[str, bytes] = {}
+            extra_blobs: dict[str, bytes | torch.Tensor] = {}
+            for span in manifest["part_spans"]:
+                part_offset, part_nbytes = int(span[0]), int(span[1])
+                if part_offset < 0 or part_offset + part_nbytes > manifest_offset:
+                    raise ValueError(
+                        f"Group archive {path!r} has invalid part span "
+                        f"[{part_offset}:{part_offset + part_nbytes}]."
+                    )
+                part_raw = _BlobCodecHelper.pread_into_uint8(
+                    fd, part_offset, part_nbytes
+                )
+                part = _decode_part_record(_BlobCodecHelper.decode_frame(part_raw))
+                if part.new_images:
+                    image_blobs.update(part.new_images)
+                    part.new_images = None
+                if part.extra_blobs:
+                    extra_blobs.update(part.extra_blobs)
+                    part.extra_blobs = None
+                parts.append(part)
+
+            restored: dict[str, bytes | torch.Tensor] = {}
+            for key, raw_ref in manifest["entries"].items():
+                shape_raw = raw_ref.get("shape")
+                ref = BlobRef(
+                    key=str(raw_ref["key"]),
+                    offset=int(raw_ref["offset"]),
+                    nbytes=int(raw_ref["nbytes"]),
+                    kind=raw_ref["kind"],
+                    dtype=raw_ref.get("dtype"),
+                    shape=(
+                        tuple(int(d) for d in shape_raw)
+                        if shape_raw is not None
+                        else None
+                    ),
+                    codec=str(raw_ref.get("codec", "raw")),
+                    raw_nbytes=(
+                        int(raw_ref["raw_nbytes"])
+                        if raw_ref.get("raw_nbytes") is not None
+                        else None
+                    ),
+                )
+                tensor = _BlobCodecHelper.read_ref_as_tensor(
+                    fd,
+                    ref,
+                    codec_cache=codec_cache,
+                    codec_cache_lock=codec_cache_lock,
+                )
+                if ref.kind == "bytes":
+                    restored[key] = (
+                        tensor.numpy().tobytes() if tensor.numel() > 0 else b""
+                    )
+                else:
+                    restored[key] = tensor
+        finally:
+            os.close(fd)
+    finally:
+        if consume:
+            unlink_offload_file(path)
+
+    payload = GroupPayload(
+        group_id=group_id,
+        parts=parts,
+        image_blobs=image_blobs or None,
+        extra_blobs=extra_blobs or None,
+    )
+    return _apply_restored_blobs(payload, restored)
