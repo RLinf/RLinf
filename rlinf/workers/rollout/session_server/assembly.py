@@ -40,6 +40,7 @@ from rlinf.workers.rollout.session_server.payload import (
     PayloadPart,
     payload_channel_for,
 )
+from rlinf.workers.rollout.utils import get_session_sampling_defaults
 
 __all__ = [
     "assemble_group_payload",
@@ -709,9 +710,8 @@ def verify_group_assembly(result: DynamicRolloutResult, verify: dict, cfg) -> No
             reference fields), ``caller_sampling_params`` and
             ``merged_sampling_params``, each mapping trajectory to the
             per-turn param dicts.
-        cfg: The run config; its sampling-params block, resolved the same
-            way a rollout worker resolves it, is merged over the caller's
-            overrides to build the expectation.
+        cfg: The run config that supplies the backend's sampling defaults.
+            Each caller override takes precedence over the corresponding default.
     """
     reference = verify["result"]
     for field in _COMPARED_FIELDS:
@@ -721,14 +721,7 @@ def verify_group_assembly(result: DynamicRolloutResult, verify: dict, cfg) -> No
             f"assembled {field} disagrees with the agent reference: "
             f"assembled {actual!r}, reference {expected!r}"
         )
-    if cfg.rollout.get("rollout_backend") == "vllm":
-        from rlinf.workers.rollout.vllm.agentic_adapter import default_sampling_params
-
-        defaults = default_sampling_params(cfg)
-    else:
-        from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
-
-        defaults = SGLangWorker.get_default_sampling_params(cfg)
+    defaults = get_session_sampling_defaults(cfg)
     caller = {
         int(traj): turns for traj, turns in verify["caller_sampling_params"].items()
     }

@@ -477,6 +477,18 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
     )
 
 
+def get_session_sampling_defaults(cfg: DictConfig) -> dict:
+    """Resolve the rollout backend's sampling defaults for agentic sessions."""
+    if cfg.rollout.get("rollout_backend", "sglang") == "vllm":
+        from rlinf.workers.rollout.vllm.agentic_adapter import default_sampling_params
+
+        return default_sampling_params(cfg)
+
+    from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+
+    return SGLangWorker.get_default_sampling_params(cfg)
+
+
 def launch_session_server(cfg: DictConfig, cluster, rollout_placement):
     """Launch the unified session server group and optional router when required."""
     from omegaconf import OmegaConf

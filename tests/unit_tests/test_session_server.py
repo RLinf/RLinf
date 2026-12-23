@@ -4541,6 +4541,20 @@ def test_agentic_entry_pure_python_lifecycle_without_fastapi():
     assert out_ch.items[0].payload_ref.locator == "channel://SessionPayload-0"
 
 
+def test_session_sampling_defaults_for_greedy_decoding():
+    from rlinf.workers.rollout.utils import get_session_sampling_defaults
+
+    sampling = {"do_sample": False, "max_new_tokens": 8, "stop": ["</answer>"]}
+    cfg = OmegaConf.create({"rollout": {}, "algorithm": {"sampling_params": sampling}})
+    greedy = {"temperature": 0, "max_new_tokens": 8}
+
+    assert get_session_sampling_defaults(cfg) == greedy
+    cfg.rollout.rollout_backend = "sglang"
+    assert get_session_sampling_defaults(cfg) == greedy
+    cfg.rollout.rollout_backend = "vllm"
+    assert get_session_sampling_defaults(cfg) == {**greedy, "stop": ["</answer>"]}
+
+
 @pytest.mark.parametrize("return_logprobs", [True, False])
 def test_vllm_session_keeps_version_spans_across_retract(tmp_path, return_logprobs):
     """A turn queued during a weight update uses the new policy and exact token IDs."""

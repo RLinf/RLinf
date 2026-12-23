@@ -76,6 +76,7 @@ from rlinf.workers.rollout.session_server.turns import (
     kept_len,
     new_turn_record,
 )
+from rlinf.workers.rollout.utils import get_session_sampling_defaults
 
 logger = get_logger()
 
@@ -307,19 +308,11 @@ class AgenticEntry:
             for task_name, settings in session_server_cfg.per_task.items()
         }
         self._expected_group_size = int(cfg.algorithm.group_size)
-        backend = cfg.rollout.get("rollout_backend", "sglang")
-        if sampling_params is not None:
-            self._sampling_params = copy.deepcopy(sampling_params)
-        elif backend == "vllm":
-            from rlinf.workers.rollout.vllm.agentic_adapter import (
-                default_sampling_params,
-            )
-
-            self._sampling_params = default_sampling_params(cfg)
-        else:
-            from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
-
-            self._sampling_params = SGLangWorker.get_default_sampling_params(cfg)
+        self._sampling_params = (
+            copy.deepcopy(sampling_params)
+            if sampling_params is not None
+            else get_session_sampling_defaults(cfg)
+        )
         self._return_logprob = bool(cfg.rollout.return_logprobs)
         self._topk_log_probs = int(session_server_cfg.get("topk_log_probs", 0))
         self._detokenize = bool(cfg.rollout.get("detokenize", True))
@@ -327,6 +320,7 @@ class AgenticEntry:
         self._visual_placeholder_ids = _visual_placeholder_ids(
             model.get("model_path") if model else None
         )
+        backend = cfg.rollout.get("rollout_backend", "sglang")
         # Use the router's default idle window for direct sessions too.
         # A tool call can outlive an individual generation timeout.
         self._discard_record_ttl_s = (
