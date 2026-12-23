@@ -11,3 +11,33 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+"""RMBench environment registration."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from rlinf.envs.registry import register_env
+
+if TYPE_CHECKING:
+    from rlinf.envs.sim.rmbench.rmbench_env import RMBenchEnv
+
+
+@register_env("rmbench", batched=True, lazy=True)
+def load_rmbench(_env_cfg: Any = None) -> type[Any]:
+    """Lazily import :class:`RMBenchEnv`."""
+    from rlinf.envs.sim.rmbench.rmbench_env import RMBenchEnv
+
+    return RMBenchEnv
+
+
+def __getattr__(name: str) -> Any:
+    if name == "RMBenchEnv":
+        value = load_rmbench()
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = ["RMBenchEnv", "load_rmbench"]

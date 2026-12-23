@@ -107,11 +107,6 @@ class RMBenchEnv:
         else:
             env.pop("VIRTUAL_ENV", None)
         env["PYTHONUTF8"] = "1"
-        repo_path = Path(__file__).resolve().parents[4]
-        if repo_path.name not in ("site-packages", "dist-packages"):
-            env["PYTHONPATH"] = os.pathsep.join(
-                filter(None, (str(repo_path), env.get("PYTHONPATH")))
-            )
         try:
             self._process = subprocess.Popen(
                 [
