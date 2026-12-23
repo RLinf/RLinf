@@ -70,8 +70,11 @@ class InMemoryArrowStore:
         self._fps = max(fps, 1)
         self._image_transforms = image_transforms
         keys = action_sequence_keys or []
+        enable_chunking = chunk_size > 1 or (
+            video_window_size is not None and chunk_size >= 1
+        )
         self._delta_indices: dict[str, list[int]] = (
-            {k: list(range(chunk_size)) for k in keys} if chunk_size > 1 else {}
+            {k: list(range(chunk_size)) for k in keys} if enable_chunking else {}
         )
         self._episode_datasets: deque[Any] = deque()
         self._ep_from: deque[int] = deque()

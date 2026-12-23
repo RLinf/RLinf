@@ -41,8 +41,11 @@ from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
 
 
 class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
+    _policy: BasePolicy | None = None
+
     def __init__(self, cfg: DictConfig):
         super().__init__(cfg)
+        self._policy = None
         self.replay_buffer = None
         self.update_step = 0
         self.enable_drq = bool(getattr(self.cfg.actor, "enable_drq", False))
@@ -85,6 +88,12 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         chunk_size = self.cfg.actor.model.num_action_chunks
         action_sequence_keys = ["actions"]
         if video_window is not None:
+            video_window = int(video_window)
+            if video_window < 2:
+                raise ValueError(
+                    "algorithm.dagger.online_lerobot.video_window_size must be >= 2, "
+                    f"got {video_window}."
+                )
             # A video with T frames has T-1 actions.
             chunk_size = video_window - 1
             action_sequence_keys.append("expert_executed")
@@ -130,7 +139,9 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                 self._next_lerobot_archive_id, shard_id + 1
             )
             shard_info = self.dataset.archived_shard_info(
-                child, video_window_size=self.dataset.video_window_size
+                child,
+                video_window_size=self.dataset.video_window_size,
+                chunk_size=self.dataset.chunk_size,
             )
             if shard_info is None:
                 self.log_warning(f"Skipping invalid LeRobot resume shard: {child}")

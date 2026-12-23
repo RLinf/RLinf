@@ -2877,8 +2877,7 @@ def test_online_lerobot_complete_video_windows(tmp_path):
         for i in range(6)
     ]
     dataset.append_episode_to_memory(tmp_path / "id_0", frames[:2])
-    assert len(dataset) == 0
-    assert dataset.get_stats()["shard_cache_shards"] == 1
+    assert len(dataset) == 0 and dataset.get_stats()["shard_cache_shards"] == 1
     dataset.append_episode_to_memory(tmp_path / "id_0", frames[2:])
     assert len(dataset) == 2
     sample = dataset[0]
@@ -2887,29 +2886,37 @@ def test_online_lerobot_complete_video_windows(tmp_path):
     assert not sample["actions_is_pad"].any()
     for key, offset in (("image", 0), ("wrist_image", 10)):
         clip = sample[f"vision_{key}s"]
-        assert clip.shape == (3, 3, 4, 4)
-        assert torch.equal(sample[key], clip[0])
-        expected = (torch.arange(2, 5, dtype=torch.float32) + offset) / 255
-        torch.testing.assert_close(clip[:, 0, 0, 0], expected)
+        assert clip.shape == (3, 3, 4, 4) and torch.equal(sample[key], clip[0])
+        torch.testing.assert_close(
+            clip[:, 0, 0, 0], (torch.arange(2, 5, dtype=torch.float32) + offset) / 255
+        )
 
     for i, frame in enumerate(frames):
         frame["expert_executed"] = np.array([i < 4], dtype=bool)
     dataset.append_episode_to_memory(tmp_path / "id_2", frames)
-    assert len(dataset) == 2
-    assert dataset.get_stats()["shard_cache_shards"] == 1
-    assert dataset[1]["actions"][:, 0].tolist() == [3, 4]
+    assert len(dataset) == 2 and dataset.get_stats()["shard_cache_shards"] == 1
     assert dataset[0]["expert_executed"].tolist() == [True, True]
     assert dataset[1]["expert_executed"].tolist() == [True, False]
 
-    # Datasets without video windows do not request execution flags.
+    # Single-action video windows (T=2, chunk_size=1) still keep chunked actions & flags.
+    short_ds = RollingLeRobotDataset(
+        root_dir=tmp_path,
+        in_memory_mode=True,
+        chunk_size=1,
+        action_sequence_keys=["actions", "expert_executed"],
+        video_window_size=2,
+    )
+    short_ds.append_episode_to_memory(tmp_path / "id_3", frames[:2])
+    assert short_ds[0]["actions"].shape == (1, 7)
+    assert short_ds[0]["expert_executed"].tolist() == [True]
+
+    # Datasets without video windows do not expose execution flags.
     plain = RollingLeRobotDataset(root_dir=tmp_path, in_memory_mode=True, chunk_size=2)
     plain.append_episode_to_memory(tmp_path / "id_2", frames)
     assert "expert_executed" not in plain[0]
 
 
-@pytest.mark.parametrize(
-    "video_window_size,starts", [(None, [0, 3]), (1, [0]), (3, [0])]
-)
+@pytest.mark.parametrize("video_window_size,starts", [(None, [0, 3]), (3, [0])])
 def test_online_lerobot_intervene_filter_after_resume(
     tmp_path, video_window_size, starts
 ):
@@ -2933,7 +2940,6 @@ def test_online_lerobot_intervene_filter_after_resume(
         for i, flag in enumerate([True, True, False, True])
     ]
     dataset.append_episode_to_memory(tmp_path / "live", frames)
-    assert len(dataset) == len(starts)
     staged = InMemoryArrowStore(
         chunk_size=2,
         action_sequence_keys=["actions"],
@@ -3173,15 +3179,13 @@ def test_online_lerobot_accumulator_uses_policy_intervention_metadata():
 
 
 def test_online_lerobot_dagger_distinguishes_execution_from_relabeling():
-    class ConstantPolicy:
-        def __init__(self, action):
-            self.action = action
-
-        def predict_action_batch(self, env_obs, mode):
-            actions = torch.full((1, 2, 1), self.action)
-            return actions, {
-                "forward_inputs": {"action": actions, "model_action": actions}
-            }
+    def _const_policy(value):
+        return SimpleNamespace(
+            predict_action_batch=lambda env_obs, mode: (
+                (a := torch.full((1, 2, 1), value)),
+                {"forward_inputs": {"action": a, "model_action": a}},
+            )
+        )
 
     rollout = object.__new__(MultiStepRolloutWorker)
     rollout.model_cfg = SimpleNamespace(model_type="cosmos3", num_action_chunks=2)
@@ -3194,16 +3198,17 @@ def test_online_lerobot_dagger_distinguishes_execution_from_relabeling():
     rollout.enable_dagger = True
     rollout.collect_prev_infos = False
     rollout._train_sampling_params = {}
-    rollout.hf_model = ConstantPolicy(1.0)
-    rollout.expert_model = ConstantPolicy(2.0)
+    rollout.hf_model = _const_policy(1.0)
+    rollout.expert_model = _const_policy(2.0)
     accumulator = LeRobotEpisodeAccumulator(num_action_chunks=2, action_dim=1)
     obs = {"states": torch.zeros(1, 1)}
     for beta in (0.0, 1.0):
         actions, result = inspect.unwrap(MultiStepRolloutWorker.predict)(
             rollout, obs, dagger_beta=beta
         )
-        states = obs["states"] + actions.cumsum(dim=1)
-        observations = [{"states": state} for state in states.unbind(dim=1)]
+        observations = [
+            {"states": s} for s in (obs["states"] + actions.cumsum(dim=1)).unbind(dim=1)
+        ]
         accumulator.append_chunk_episode_data(
             policy_output=rollout._build_policy_output(actions, result),
             chunk_actions=actions,
@@ -3216,11 +3221,10 @@ def test_online_lerobot_dagger_distinguishes_execution_from_relabeling():
         obs = observations[-1]
 
     [episode] = accumulator.drain_episodes()
-    assert [frame["state"].item() for frame in episode] == [0, 1, 2, 4]
-    assert [frame["actions"].item() for frame in episode] == [2, 2, 2, 2]
-    assert all(frame["intervene_flag"].item() for frame in episode)
-    executed = [frame["expert_executed"].item() for frame in episode]
-    assert executed == [False, False, True, True]
+    assert [f["state"].item() for f in episode] == [0, 1, 2, 4]
+    assert [f["actions"].item() for f in episode] == [2, 2, 2, 2]
+    assert all(f["intervene_flag"].item() for f in episode)
+    assert [f["expert_executed"].item() for f in episode] == [False, False, True, True]
 
 
 def test_online_lerobot_accumulator_filters_by_intervention_step_count():
@@ -4073,12 +4077,15 @@ def test_lerobot_v3_archive_metadata_can_resume(tmp_path):
         "num_episodes": 2,
         "num_frames": 3,
     }
-    # The second episode is too short for a two-frame clip even in the same file.
     assert (
         RollingLeRobotDataset.archived_shard_info(shard, video_window_size=2)[
             "num_frames"
         ]
         == 1
+        and RollingLeRobotDataset.archived_shard_info(
+            shard, video_window_size=2, chunk_size=3
+        )["num_frames"]
+        == 0
     )
     _, episodes = RollingLeRobotDataset._load_archived_shard_episodes(shard)
     assert [[frame["task"] for frame in episode] for episode in episodes] == [

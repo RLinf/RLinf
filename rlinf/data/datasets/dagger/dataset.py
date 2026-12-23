@@ -361,8 +361,11 @@ class RollingLeRobotDataset(Dataset):
             return 0
         n_evicted = 0
         for ds_idx, path in enumerate(self._sub_datasets):
-            # A short episode may leave the writable shard with no eligible starts.
-            if self.video_window_size and ds_idx == len(self._sub_datasets) - 1:
+            # Filtering may leave the active writable shard with no eligible starts yet.
+            if (
+                self._valid_physical_indices is not None
+                and ds_idx == len(self._sub_datasets) - 1
+            ):
                 break
             shard_end = self._cumulative_lengths[ds_idx + 1]
             if shard_end <= self._window_physical_start:
@@ -423,7 +426,10 @@ class RollingLeRobotDataset(Dataset):
 
     @staticmethod
     def archived_shard_info(
-        path: str | Path, *, video_window_size: int | None = None
+        path: str | Path,
+        *,
+        video_window_size: int | None = None,
+        chunk_size: int = 1,
     ) -> dict[str, Any] | None:
         """Return shard metadata, counting complete clips when a video window is set."""
         path = Path(path)
@@ -467,7 +473,7 @@ class RollingLeRobotDataset(Dataset):
                     frames_by_file.get(parquet_path, 0) + episode_frames
                 )
                 total_starts += RollingLeRobotDataset._num_episode_starts(
-                    episode_frames, video_window_size
+                    episode_frames, video_window_size, chunk_size
                 )
             except (
                 ArithmeticError,

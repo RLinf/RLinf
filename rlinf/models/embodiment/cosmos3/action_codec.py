@@ -293,18 +293,26 @@ class Cosmos3ActionCodec:
             if (
                 frames.is_floating_point()
                 and image_size is not None
+                and frames.numel() > 0
                 and frames.amax() <= 1
             ):
                 frames = frames * 255
             if frames.dtype != torch.uint8:
+                if frames.is_floating_point():
+                    frames = frames.round()
                 frames = frames.clamp(0, 255).to(torch.uint8)
             if image_size is not None and frames.shape[-2:] != (image_size, image_size):
-                frames = F.interpolate(
-                    frames.float(),
-                    size=(image_size, image_size),
-                    mode="bilinear",
-                    align_corners=False,
-                ).to(torch.uint8)
+                frames = (
+                    F.interpolate(
+                        frames.float(),
+                        size=(image_size, image_size),
+                        mode="bilinear",
+                        align_corners=False,
+                    )
+                    .round()
+                    .clamp(0, 255)
+                    .to(torch.uint8)
+                )
             return frames
 
         images = convert(main)
