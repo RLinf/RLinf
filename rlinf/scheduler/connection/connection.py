@@ -64,6 +64,7 @@ if TYPE_CHECKING:
 
     from ..transport.cpu_plane import _AbortFlag
     from ..worker import Worker, WorkerAddress
+    from .local import LocalConnection
     from .rendezvous import ClusterRendezvous
 
 
@@ -72,7 +73,7 @@ class _ActiveWorkContext(threading.local):
 
     def __init__(self) -> None:
         self.work: Optional[AsyncFuncWork] = None
-        self.pinned_transports: dict[int, Any] = {}
+        self.pinned_transports: Optional[dict[int, Any]] = None
 
 
 _ACTIVE_WORK_CTX = _ActiveWorkContext()
@@ -551,6 +552,19 @@ class Connection:
             self._bind_spec_and_transport(self._spec)
 
     @classmethod
+    def pair(cls) -> tuple[LocalConnection, LocalConnection]:
+        """Create a lightweight same-host peer connection pair for child processes.
+
+        Returns:
+            Tuple ``(parent_conn, child_conn)`` of connected
+            :class:`LocalConnection` endpoints backed by a Unix domain socket
+            pair, POSIX shared memory, and accelerator IPC handles.
+        """
+        from .local import LocalConnection
+
+        return LocalConnection.pair()
+
+    @classmethod
     def from_rendezvous(
         cls,
         *,
@@ -769,10 +783,17 @@ class Connection:
                 f"Connection {self._name!r} work was already settled before wire transfer."
             )
 
+    def _pin_active_transport(self, transport: Optional[Transport]) -> None:
+        """Record ``transport`` in the active scoped operation's pin map, if any."""
+        pinned_map = _ACTIVE_WORK_CTX.pinned_transports
+        if pinned_map is not None and transport is not None:
+            pinned_map[id(self)] = transport
+
     def _get_ready_transport(self) -> Transport:
         """Return the committed, un-aborted transport or raise retryable ``TransportError``."""
         self._raise_if_active_work_settled()
-        pinned = _ACTIVE_WORK_CTX.pinned_transports.get(id(self))
+        pinned_map = _ACTIVE_WORK_CTX.pinned_transports
+        pinned = pinned_map.get(id(self)) if pinned_map is not None else None
         with self._state_trace_lock:
             t = self._transport
             ready = (
@@ -863,7 +884,7 @@ class Connection:
         self._raise_if_active_work_settled()
         with self._lock:
             if self._is_transport_ready_locked():
-                _ACTIVE_WORK_CTX.pinned_transports[id(self)] = self._transport
+                self._pin_active_transport(self._transport)
                 return
 
         # Serialize local init across concurrent queue threads without holding
@@ -884,7 +905,7 @@ class Connection:
                         f"Connection {self._name!r} has been shut down."
                     )
                 if self._is_transport_ready_locked():
-                    _ACTIVE_WORK_CTX.pinned_transports[id(self)] = self._transport
+                    self._pin_active_transport(self._transport)
                     return
                 if self._worker is not None and self._worker._has_pending_death_handler(
                     self._worker_addresses
@@ -1056,7 +1077,7 @@ class Connection:
                 )
             with self._lock:
                 if self._is_transport_ready_locked():
-                    _ACTIVE_WORK_CTX.pinned_transports[id(self)] = self._transport
+                    self._pin_active_transport(self._transport)
                     return
             rendezvous = self._rendezvous
             if rendezvous is None:
@@ -1148,7 +1169,7 @@ class Connection:
                                 )
                     else:
                         self._initialized_epoch = barrier_epoch
-                        _ACTIVE_WORK_CTX.pinned_transports[id(self)] = transport
+                        self._pin_active_transport(transport)
                         if self._cur_worker_address is not None:
                             self._emit_trace(
                                 "pg_init_complete",
@@ -4028,7 +4049,11 @@ class Connection:
                     # Propagate the parent thread's active work and pinned
                     # transports so a timed-out fanout thread honors reset fences.
                     parent_work = _ACTIVE_WORK_CTX.work
-                    parent_pinned = dict(_ACTIVE_WORK_CTX.pinned_transports)
+                    parent_pinned = (
+                        dict(_ACTIVE_WORK_CTX.pinned_transports)
+                        if _ACTIVE_WORK_CTX.pinned_transports is not None
+                        else None
+                    )
                     same_err: list[Optional[BaseException]] = [None]
 
                     def _fanout_worker() -> None:

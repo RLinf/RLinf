@@ -5886,12 +5886,16 @@ def test_launch_sglang_session_server_agentic_enables_router_by_default(monkeypa
         port = runner.addresses[0][1]
 
         orig_sleep = asyncio.sleep
+        retry_task: asyncio.Task | None = None
 
-        async def _pause_retry(delay):
+        async def _pause_retry(delay, result=None):
+            if asyncio.current_task() is not retry_task:
+                return await orig_sleep(delay, result)
             events.append(f"sleep:{delay}")
             sleeping.set()
             await resume_retry.wait()
             await orig_sleep(0)
+            return result
 
         monkeypatch.setattr(asyncio, "sleep", _pause_retry)
         try:

@@ -21,10 +21,11 @@ import shutil
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from ..install.manifest import EnvManifest
+from ..manifest import EnvManifest
 from .base import (
     CoWWorkspaceMixin,
     ExecResult,
+    IsolationLevel,
     LeaseSpec,
     LocalWorkspaceSandbox,
     SandboxCapabilities,
@@ -104,12 +105,8 @@ class NonoSandbox(LocalWorkspaceSandbox):
             reasons.append(kernel_reason)
         available = nono_bin is not None and kernel_ok
         return SandboxCapabilities(
-            isolation="os",
-            supports_snapshot=False,
-            supports_fork=True,
+            isolation=IsolationLevel.OS,
             supports_pause=False,
-            supports_gpu=False,
-            supports_vectorized=False,
             available=available,
             reason=None if available else "; ".join(reasons),
         )
@@ -142,7 +139,7 @@ class NonoSandbox(LocalWorkspaceSandbox):
         self,
         command: str | Sequence[str],
         *,
-        timeout_s: float = 30.0,
+        timeout_s: float | None = None,
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
@@ -162,6 +159,9 @@ class NonoSandbox(LocalWorkspaceSandbox):
         merged_env = dict(self._runtime_env)
         if env:
             merged_env.update(env)
-        return await self.run_subprocess_exec(
-            argv, cwd=run_cwd, env=merged_env, timeout_s=timeout_s
+        return await self._exec_tracked(
+            argv,
+            cwd=run_cwd,
+            env=merged_env,
+            timeout_s=timeout_s,
         )

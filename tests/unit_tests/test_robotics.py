@@ -1710,11 +1710,12 @@ def test_env_packages_live_under_sim_or_real():
         not in {
             "sim",
             "real",
-            "venv",
             "wrappers",
             "install",
+            "process",
             "sandbox",
             "serving",
+            "shell",
             "__pycache__",
         }
         and any(path.rglob("*.py"))
@@ -1738,8 +1739,8 @@ def test_env_packages_live_under_sim_or_real():
             "    except ModuleNotFoundError:\n"
             "        continue\n"
             "    raise AssertionError(name + ' still resolves')\n"
-            # maniskill imports every task on import, so probe mani_skill
-            # itself: a RoboTwin venv has sapien without the maniskill extras.
+            # maniskill's task modules reach sapien when instantiated; guard on
+            # mani_skill itself since a RoboTwin venv has sapien without it.
             "import rlinf.envs.real, rlinf.envs.utils\n"
             "import importlib.util\n"
             "if importlib.util.find_spec('mani_skill') is not None:\n"
