@@ -136,10 +136,14 @@ class RollingLeRobotDataset(Dataset):
         self.require_all_intervene = bool(require_all_intervene)
         self.intervene_flag_key = intervene_flag_key
         self.window_size = window_size
+        # Retained shard metadata is rebased after eviction. This monotonic
+        # offset preserves archive-wide physical frame ids for resume metadata.
+        self._physical_base_offset: int = 0
         self._window_physical_start: int = 0
         self._window_valid_slice_lo: int = 0
         self._valid_physical_indices: list[int] | None = None
         self._valid_physical_set: set[int] | None = None
+        self._total_logical_samples_seen: int = 0
         if self.require_all_intervene:
             self._valid_physical_indices = []
             self._valid_physical_set = set()
@@ -195,7 +199,7 @@ class RollingLeRobotDataset(Dataset):
 
     def _num_physical_frames(self) -> int:
         """Total indexed frames (ignores intervene filter and window)."""
-        return int(self._cumulative_lengths[-1])
+        return self._physical_base_offset + int(self._cumulative_lengths[-1])
 
     def _logical_to_physical(self, logical_idx: int) -> int:
         if self._valid_physical_indices is None:
@@ -253,8 +257,11 @@ class RollingLeRobotDataset(Dataset):
         return item
 
     def _load_item_from_lerobot(self, idx: int) -> dict[str, Any]:
-        ds_idx = bisect.bisect_right(self._cumulative_lengths, idx) - 1
-        local_idx = idx - self._cumulative_lengths[ds_idx]
+        retained_idx = int(idx) - self._physical_base_offset
+        if retained_idx < 0 or retained_idx >= self._cumulative_lengths[-1]:
+            raise IndexError(f"Physical frame index is outside retained shards: {idx}")
+        ds_idx = bisect.bisect_right(self._cumulative_lengths, retained_idx) - 1
+        local_idx = retained_idx - self._cumulative_lengths[ds_idx]
 
         path = self._sub_datasets[ds_idx]
         store = self._in_memory_shards.get(path)
@@ -316,12 +323,16 @@ class RollingLeRobotDataset(Dataset):
                         "Can only append to the latest in-memory LeRobot shard."
                     )
                 store = self._in_memory_shards[path]
-                physical_base = self._cumulative_lengths[ds_idx]
+                physical_base = (
+                    self._physical_base_offset + self._cumulative_lengths[ds_idx]
+                )
             else:
                 self._in_memory_shards[path] = store
                 self._sub_datasets.append(path)
-                physical_base = self._cumulative_lengths[-1]
-                self._cumulative_lengths.append(physical_base)
+                physical_base = (
+                    self._physical_base_offset + self._cumulative_lengths[-1]
+                )
+                self._cumulative_lengths.append(self._cumulative_lengths[-1])
 
             old_len = int(prepared_episode["base"])
             added_frames = store._commit_prepared_episode(prepared_episode)
@@ -332,6 +343,7 @@ class RollingLeRobotDataset(Dataset):
             self._total_episodes += 1
             if self.require_all_intervene and self._valid_physical_indices is not None:
                 assert self._valid_physical_set is not None
+                valid_count = 0
                 ep_ds = prepared_episode["dataset"]
                 if self.intervene_flag_key not in ep_ds.column_names:
                     logger.warning(
@@ -357,6 +369,10 @@ class RollingLeRobotDataset(Dataset):
                     gidx = physical_base + int(local_i)
                     self._valid_physical_indices.append(gidx)
                     self._valid_physical_set.add(gidx)
+                    valid_count += 1
+                self._total_logical_samples_seen += valid_count
+            else:
+                self._total_logical_samples_seen += added_frames
 
             self._update_window_sampling_bounds()
             self._evict_stale_shards()
@@ -370,31 +386,58 @@ class RollingLeRobotDataset(Dataset):
             )
 
     def _evict_stale_shards(self) -> int:
-        """Remove shard stores from RAM whose frames are all before the window.
+        """Drop shard stores and index metadata that are before the window.
 
         Must be called under :attr:`_rolling_access_lock`, after
         :meth:`_update_window_sampling_bounds`.  Shards whose cumulative end
         frame index ``<= _window_physical_start`` lie fully outside the
-        sampling window and their Arrow tables are freed from RAM; the disk
-        copy remains as a transparent fallback.
+        sampling window. Their Arrow tables and prefix metadata are freed from
+        RAM, while ``_physical_base_offset`` preserves archive-wide ids.
 
         Returns:
             Number of shard stores evicted.
         """
-        if not self._in_memory_shards or not self._window_enabled():
+        if not self._window_enabled():
             return 0
+        drop_count = 0
+        for shard_end in self._cumulative_lengths[1:]:
+            if self._physical_base_offset + shard_end > self._window_physical_start:
+                break
+            drop_count += 1
         n_evicted = 0
-        for ds_idx, path in enumerate(self._sub_datasets):
-            shard_end = self._cumulative_lengths[ds_idx + 1]
-            if shard_end <= self._window_physical_start:
-                if self._in_memory_shards.pop(path, None) is not None:
-                    n_evicted += 1
+        if drop_count:
+            dropped_frames = self._cumulative_lengths[drop_count]
+            dropped_paths = self._sub_datasets[:drop_count]
+            n_evicted = sum(
+                self._in_memory_shards.pop(path, None) is not None
+                for path in dropped_paths
+            )
+            self._sub_datasets = self._sub_datasets[drop_count:]
+            self._cumulative_lengths = [
+                length - dropped_frames
+                for length in self._cumulative_lengths[drop_count:]
+            ]
+            self._physical_base_offset += dropped_frames
+
+        if self._valid_physical_indices is not None:
+            trim_count = bisect.bisect_left(
+                self._valid_physical_indices,
+                self._window_physical_start
+                if self._window_enabled()
+                else self._physical_base_offset,
+            )
+            if trim_count:
+                del self._valid_physical_indices[:trim_count]
+                assert self._valid_physical_set is not None
+                self._valid_physical_set = set(self._valid_physical_indices)
+        self._update_window_sampling_bounds()
         if n_evicted:
             logger.debug(
                 "[RollingLeRobotDataset] evicted %d shard(s) from shard cache "
-                "(window_physical_start=%d)",
+                "(window_physical_start=%d, physical_base_offset=%d)",
                 n_evicted,
                 self._window_physical_start,
+                self._physical_base_offset,
             )
         return n_evicted
 
@@ -574,7 +617,9 @@ class RollingLeRobotDataset(Dataset):
             self._sub_datasets = []
             self._in_memory_shards = {}
             self._cumulative_lengths = [0]
+            self._physical_base_offset = 0
             self._total_episodes = 0
+            self._total_logical_samples_seen = 0
             if self.require_all_intervene:
                 self._valid_physical_indices = []
                 self._valid_physical_set = set()
@@ -591,6 +636,11 @@ class RollingLeRobotDataset(Dataset):
                 self._total_episodes += int(store.num_episodes)
                 self._append_valid_indices_for_store(store, physical_base)
 
+            self._total_logical_samples_seen = (
+                len(self._valid_physical_indices)
+                if self._valid_physical_indices is not None
+                else self._num_physical_frames()
+            )
             self._update_window_sampling_bounds()
             self._evict_stale_shards()
 
@@ -638,9 +688,7 @@ class RollingLeRobotDataset(Dataset):
 
     def _total_logical_samples(self) -> int:
         """Total logical samples across all shards, ignoring ``window_size``."""
-        if self._valid_physical_indices is not None:
-            return len(self._valid_physical_indices)
-        return self._num_physical_frames()
+        return self._total_logical_samples_seen
 
     def get_stats(self) -> dict[str, Any]:
         stats: dict[str, Any] = {
@@ -665,7 +713,7 @@ class RollingLeRobotDataset(Dataset):
             if self._window_enabled():
                 return len(self._valid_physical_indices) - self._window_valid_slice_lo
             return len(self._valid_physical_indices)
-        n = int(self._cumulative_lengths[-1])
+        n = self._num_physical_frames()
         if self._window_enabled():
             return max(0, n - self._window_physical_start)
         return n
