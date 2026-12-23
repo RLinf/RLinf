@@ -38,6 +38,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
+import torch
 from omegaconf import DictConfig
 
 from rlinf.data.schema.reasoning_results import (
@@ -46,6 +47,7 @@ from rlinf.data.schema.reasoning_results import (
     PayloadRef,
 )
 from rlinf.scheduler import Channel
+from rlinf.utils.down_sampling import rewards_all_equal
 from rlinf.utils.logging import get_logger
 from rlinf.workers.rollout.session_server.chat_completions import (
     ChatCheckpoint,
@@ -72,8 +74,10 @@ from rlinf.workers.rollout.session_server.payload import (
 from rlinf.workers.rollout.session_server.turns import (
     TurnRecord,
     UnderreportedTruncation,
+    align_turn_rewards,
     classify_turns,
     kept_len,
+    merge_turns_enabled,
     new_turn_record,
 )
 
@@ -169,7 +173,7 @@ class _SessionState:
 
 @dataclass
 class _GroupState:
-    """Per-group state; the completion condition reads the two sets.
+    """Per-group state, complete when every session has closed and scored.
 
     ``discard_reason`` doubles as the invalidation record: once set, late
     generate responses, closes, and rewards are dropped. A group is discarded
@@ -197,8 +201,7 @@ class _GroupState:
     payload_shard: int = 0
     sessions: dict[int, _SessionState] = field(default_factory=dict)
     closed: set[int] = field(default_factory=set)
-    rewarded: set[int] = field(default_factory=set)
-    rewards: list[Optional[float]] = field(default_factory=list)
+    rewards: dict[int, float | list[float]] = field(default_factory=dict)
     discard_reason: Optional[str] = None
     discarded_at: Optional[float] = None
     earliest_version: Optional[int] = None
@@ -655,7 +658,6 @@ class AgenticEntry:
                 task_name=task_name,
                 group_size=group_size,
                 payload_shard=self._take_payload_shard(),
-                rewards=[None] * group_size,
             )
             self._groups[group_id] = group
         elif group.discard_reason is not None:
@@ -1829,8 +1831,7 @@ class AgenticEntry:
         self._release_session_media(session)
 
         group.closed.add(session.traj_index)
-        await self._maybe_finalize(group)
-        return self._json_response({})
+        return await self._maybe_finalize(group)
 
     async def reward(self, sid: str, body: dict) -> AgenticHttpResponse:
         if sid in self._reported_sessions:
@@ -1847,13 +1848,26 @@ class AgenticEntry:
                 return self._json_response({})
             return self._error(status, message)
 
-        reward = body.get("reward")
-        if isinstance(reward, bool) or not isinstance(reward, (int, float)):
-            return self._error(400, "reward must be a number")
-        group.rewarded.add(session.traj_index)
-        group.rewards[session.traj_index] = float(reward)
-        group_complete = await self._maybe_finalize(group)
-        return self._json_response({"group_complete": group_complete})
+        if not isinstance(body, dict) or ("reward" in body) == ("turn_rewards" in body):
+            return self._error(400, "provide exactly one of reward or turn_rewards")
+        per_turn = "turn_rewards" in body
+        values = body["turn_rewards"] if per_turn else [body["reward"]]
+        if not isinstance(values, list) or not values:
+            return self._error(400, "turn_rewards must be a non-empty list")
+        # The actor stores these scores in float32 even for JSON doubles.
+        max_reward = torch.finfo(torch.float32).max
+        if not all(
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and abs(value) <= max_reward
+            for value in values
+        ):
+            field = "turn_rewards entries" if per_turn else "reward"
+            return self._error(400, f"expected finite float32 numbers for {field}")
+        group.rewards[session.traj_index] = (
+            [float(value) for value in values] if per_turn else float(values[0])
+        )
+        return await self._maybe_finalize(group, report_completion=True)
 
     async def abort(self, group_id: int, body: dict) -> AgenticHttpResponse:
         reason = body.get("reason")
@@ -1894,12 +1908,79 @@ class AgenticEntry:
             not group.finalized
             and group.discard_reason is None
             and group.closed == set(group.sessions)
-            and group.rewarded == set(group.sessions)
+            and group.rewards.keys() == group.sessions.keys()
             and len(group.sessions) == group.group_size
         )
 
-    async def _maybe_finalize(self, group: _GroupState) -> bool:
-        """Finalize the group when close and reward both cover it, and report.
+    async def _maybe_finalize(
+        self, group: _GroupState, *, report_completion: bool = False
+    ) -> AgenticHttpResponse:
+        """Validate once both routes have arrived and all rollback decisions are final."""
+        if not self._complete(group):
+            return self._json_response(
+                {"group_complete": False} if report_completion else {}
+            )
+
+        merge = merge_turns_enabled(
+            self._cfg.session_server.get("merge_continuous_turns", "auto"),
+            multimodal=bool(group.seen_image_hashes)
+            or any(s.entry == "multimodal" for s in group.sessions.values()),
+            verify=self._verify_assembly,
+        )
+        turn_mode = self._cfg.algorithm.get("advantage_mode", "turn") == "turn"
+        actor = self._cfg.get("actor")
+        pack_text = (
+            actor is not None
+            and actor.get("pack_traj", True)
+            and not group.seen_image_hashes
+        )
+        metadata_rewards: list[Optional[float]] = []
+        for index in range(group.group_size):
+            score = group.rewards[index]
+            if not isinstance(score, list):
+                metadata_rewards.append(score)
+                continue
+            session = group.sessions[index]
+            trained_continues = [
+                turn.continues_prev is True
+                for i, turn in enumerate(session.turns)
+                if i not in session.not_training_turns
+            ]
+            try:
+                aligned = align_turn_rewards(
+                    score,
+                    trained_continues,
+                    merge=merge,
+                    group_id=group.group_id,
+                    traj_index=index,
+                )
+                # The text actor can pack nonadjacent rows across history rewrites.
+                # At close we only have continuity flags, not the full token rows.
+                if pack_text and any(value != aligned[0] for value in aligned[1:]):
+                    raise ValueError(
+                        f"turn_rewards differ across text sequences in trajectory {index} "
+                        f"of group {group.group_id}. Set actor.pack_traj=false to keep them separate."
+                    )
+            except ValueError as exc:
+                # Keep the completed turns for a corrected reward submission.
+                del group.rewards[index]
+                return self._error(400, str(exc))
+            # A mixed trajectory has no scalar in turn mode. The buffer keeps
+            # groups with an unknown scalar instead of filtering on equal means.
+            if turn_mode and not rewards_all_equal(aligned):
+                metadata_rewards.append(None)
+            else:
+                metadata_rewards.append(sum(aligned) / len(aligned))
+
+        complete = await self._finalize(group, metadata_rewards)
+        return self._json_response(
+            {"group_complete": complete} if report_completion else {}
+        )
+
+    async def _finalize(
+        self, group: _GroupState, metadata_rewards: list[Optional[float]]
+    ) -> bool:
+        """Write the final part and report the group to the buffer.
 
         Every put the group has issued is awaited first, and the group's
         write-failure flag consulted, so the metadata is sent only for a
@@ -1910,10 +1991,9 @@ class AgenticEntry:
         dropped. On success the group's state is dropped: the group is
         finished, and its sessions answer unknown from here on.
         """
-        if not self._complete(group):
-            return False
         group.finalized = True
         group_id = group.group_id
+        rewards = [group.rewards[i] for i in range(group.group_size)]
         # Wait for every put this group has issued. Same-key channel work is
         # serial, so this costs no reordering — but the last one's completion
         # only means the earlier ones ended, not that they succeeded, so the
@@ -1966,7 +2046,7 @@ class AgenticEntry:
             weight_version=group.completion_version,
             finish_reason={},
             last=True,
-            rewards=list(group.rewards),
+            rewards=rewards,
             verdicts=verdicts,
             verify=verify,
         )
@@ -1984,7 +2064,7 @@ class AgenticEntry:
         metadata = GroupMetadata(
             group_id=group_id,
             task_name=group.task_name,
-            rewards=list(group.rewards),
+            rewards=metadata_rewards,
             earliest_version=group.earliest_version,
             completion_version=group.completion_version,
             num_gen_tokens=group.num_gen_tokens,
@@ -2038,8 +2118,7 @@ class AgenticEntry:
         group.discard_reason = reason
         group.discarded_at = time.monotonic()
         group.closed.clear()
-        group.rewarded.clear()
-        group.rewards = []
+        group.rewards.clear()
         for session in group.sessions.values():
             session.turns.clear()
             session.last_input = None

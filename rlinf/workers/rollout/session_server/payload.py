@@ -97,7 +97,8 @@ class PayloadPart:
         prev_kept_len: Kept length the agent declared for the previous turn
             when it declares per turn, else None.
         last: True only on the finalize part.
-        rewards: Group rewards, on the finalize part only.
+        rewards: One scalar or list of trained-turn scores per trajectory,
+            on the finalize part only.
         verdicts: Verdicts indexed by traj_index, on the finalize part only:
             kept lengths, continuity flags, the agent's per-turn is_end flags,
             and each trajectory's slice of the training extra fields.
@@ -134,7 +135,7 @@ class PayloadPart:
     finish_reason: dict
     prev_kept_len: Optional[int] = None
     last: bool = False
-    rewards: Optional[list] = None
+    rewards: Optional[list[float | list[float]]] = None
     verdicts: Optional[dict] = None
     verify: Optional[dict] = None
     topk_ids: Optional[list[list[int]]] = None
