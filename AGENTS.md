@@ -58,7 +58,7 @@ python3 .agents/skills/docs/check.py
 - `rlinf/runners/` – training and evaluation loops, one per task family (embodied sync and async, reasoning, agent, SFT, offline RL).
 - `rlinf/algorithms/` – advantage, loss, and reward registries.
 - `rlinf/models/` – model builders (`register_model`, `get_model`); embodied policies live in `models/embodiment/`.
-- `rlinf/envs/` – simulators in `sim/<name>/`, real-world envs in `real/`, and `get_env_cls()` in `__init__.py`.
+- `rlinf/envs/` – `EnvRegistry` (`registry.py`), `EnvServer`/`EnvClient` (`serving/`), subprocess hosting & `BatchVectorEnv` (`process/`, `vector_env.py`), per-lease sandboxes (`sandbox/`), simulators in `sim/<name>/`, and real-world envs in `real/`.
 - `rlinf/robotics/` – robots, parts, and adapters behind the real-world envs.
 - `rlinf/hybrid_engines/` – FSDP, Megatron, SGLang, and vLLM integration and weight syncing.
 - `rlinf/config.py` – `build_config`, `validate_cfg`, and `SupportedModel`.
@@ -70,7 +70,7 @@ python3 .agents/skills/docs/check.py
 ## Rules CI and reviewers enforce
 
 - **Accelerators.** Unit tests run on CPU, NVIDIA, AMD, Ascend, and MUSA runners. In code that runs on an accelerator, call `self.torch_platform` in a worker (`Worker.torch_platform` elsewhere) rather than `torch.cuda`, and keep tests runnable without a GPU unless the behavior under test needs one. Vendor-specific behavior belongs in `rlinf/scheduler/hardware/accelerators/`.
-- **Optional dependencies.** Simulators, robot SDKs, and model-specific packages are not installed in every environment. Import them inside the function or branch that uses them, as `get_env_cls()` does.
+- **Optional dependencies.** Simulators, robot SDKs, and model-specific packages are not installed in every environment. Import them lazily inside the function or branch that uses them, or register with `@register_env(..., lazy=True)`.
 - **Registration is per process.** A registry entry made in the driver does not reach Ray workers. In-tree components register at module import; out-of-tree code registers through `RLINF_EXT_MODULE` (see `extending/new_model_fsdp.rst`).
 - **Package layout.** Every directory under `rlinf/` has an `__init__.py` (`tests/unit_tests/check_missing_init.py`), and every Python file starts with the Apache-2.0 header `# Copyright <year> The RLinf Authors.` (Ruff `CPY001`).
 - **Ruff scopes.** Docstring rules (`D`) apply only to `rlinf/scheduler/`, and annotation rules (`ANN`) only to `rlinf/robotics/` and `rlinf/envs/real/`. Public APIs everywhere still need Google-style docstrings and type hints.
@@ -92,7 +92,7 @@ Each extension point is a registry or an enum. Register the component, select it
 | Rule-based reward | `register_reward(name, cls)` in `rlinf/algorithms/rewards/__init__.py` | `reward.reward_type` | existing rewards in `rlinf/algorithms/rewards/` |
 | Model | `register_model(model_type, builder, category=...)` in `rlinf/models/__init__.py`; embodied policies subclass `BasePolicy` | `model.model_type` | `extending/new_model_fsdp.rst`, `extending/new_model_megatron.rst` |
 | Visual token estimator | `@register_image_token_estimator(*processor_types)` in `rlinf/utils/multimodal.py` | `preprocessor_config.json` `image_processor_type` / `processor_class` | `extending/openai_agent.rst` |
-| Simulator | a `SupportedEnvType` member and a lazy-import branch in `get_env_cls()`; code in `rlinf/envs/sim/<name>/`; action formatting in `prepare_actions()` in `rlinf/envs/action_utils.py` | `env.train.env_type`, `env.eval.env_type` | `extending/new_env.rst` |
+| Simulator | `@register_env(name, batched=True, lazy=True)` in `rlinf/envs/sim/<name>/__init__.py` (auto-discovered by `EnvRegistry`, same API as out-of-tree plugins); optional `prepare_actions(raw_chunk_actions, context)` on the env class | `env.train.env_type`, `env.eval.env_type` | `extending/new_env.rst` |
 | Robot or real-world task | `rlinf/robotics/` and `rlinf/envs/real/`, with fakes in `tests/robot_mocks/` | `env_type: real` | `extending/new_robot.rst`, `extending/new_task.rst` |
 | Task family | a runner in `rlinf/runners/` and an entry script in `examples/` | entry script | `concepts/execution_flow.rst` |
 

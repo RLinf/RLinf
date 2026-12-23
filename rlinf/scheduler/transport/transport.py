@@ -195,7 +195,14 @@ class Transport:
 
     @property
     def supports_native_tensor_ipc(self) -> bool:
-        """Return whether peers support native per-tensor device IPC handles."""
+        """Return whether same-device transfers use native per-tensor IPC handles.
+
+        Prefers a persistent :class:`DeviceIpcRuntime` slab runtime when the
+        accelerator exposes one, avoiding per-transfer handle export/import
+        overhead while keeping per-lane CPU-SHM fallback.
+        """
+        if AcceleratorUtil.get_device_ipc_runtime(self._accel_type) is not None:
+            return False
         return AcceleratorUtil.supports_tensor_ipc(self._accel_type)
 
     def _supports_cached_pinned_host_memory(self) -> bool:

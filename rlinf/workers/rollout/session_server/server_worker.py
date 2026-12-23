@@ -18,7 +18,7 @@ A single :class:`SessionServerWorker` class mediates between callers
 (``AgentLoopWorker``, ``EnvWorker``, or external clients) and inference backends
 (a shared :class:`SGLangRouterWorker` or direct SGLang and vLLM server URLs):
 
-- Transport is selectable per workflow: HTTP via lazy FastAPI + uvicorn
+- Transport is selectable per workflow: HTTP via :class:`~rlinf.scheduler.HTTPServer`
   (``http_server.py``) or RLinf channels (:class:`ChannelSessionProxy`).
 - Domain/protocol logic is delegated symmetrically to pure-Python plugins:
   :class:`AgenticEntry` (with :class:`ChatCompletions`) for agentic LLM
@@ -126,8 +126,8 @@ class SessionServerWorker(Worker):
 
     - **Agentic mode**: mounts :class:`AgenticEntry` (with optional
       :class:`ChatCompletions`) and serves ``/sessions/*``, ``/groups/*``, and
-      OpenAI ``/v1/chat/completions`` over FastAPI + uvicorn, emitting
-      :class:`PayloadPart` records through :class:`PayloadWriter`.
+      OpenAI ``/v1/chat/completions`` over :class:`~rlinf.scheduler.HTTPServer`,
+      emitting :class:`PayloadPart` records through :class:`PayloadWriter`.
     - **Embodied mode**: mounts :class:`EmbodiedEntry` + ``SGLangEmbodiedAdapter``
       and serves concurrent :class:`EmbodiedInferRequest` RPCs over channels,
       emitting ``PolicyPart`` and ``EnvPart`` records through
