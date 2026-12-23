@@ -148,7 +148,9 @@ algorithm
      - With ``algorithm.recompute_logprobs``, stop training when the summed
        log-probability of any sample differs between rollout and actor by more
        than this value. ``null`` (default) only logs the largest difference as
-       ``actor/rollout_train_joint_logprob_gap_max``.
+       ``actor/rollout_train_joint_logprob_gap_max``. For OpenPI batch-size
+       parity options, see :ref:`Align rollout and actor log-probabilities with
+       batch-invariant kernels <openpi-batch-invariant>`.
 
 ``algorithm.group_size`` (responses per prompt; always > 1 for GRPO) is shared and
 documented in :doc:`basic_config`.
@@ -423,6 +425,13 @@ actor
        **not** the network horizon: that comes from ``openpi.action_horizon``
        when set, otherwise the official OpenPI ``TrainConfig.model.action_horizon``
        for ``openpi.config_name``. See :doc:`../examples/embodied/pi0`.
+   * - ``actor.model.openpi.batch_invariant_ops``
+     - Use batch-invariant Triton kernels and memory-efficient SDPA for OpenPI's
+       patch embedding, linear layers, feed-forward layers, RMSNorm reductions,
+       and RL heads to reduce log-prob differences across batch sizes. Defaults
+       to ``False``; requires an NVIDIA Ampere (SM80+) or newer GPU, PyTorch
+       2.6+, and Triton. See :ref:`Align rollout and actor log-probabilities
+       with batch-invariant kernels <openpi-batch-invariant>`.
    * - ``actor.model.use_proprio``
      - Whether to feed proprioceptive state to the model.
    * - ``actor.model.use_film``

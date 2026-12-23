@@ -1252,6 +1252,7 @@ def _reset_cluster_singleton():
     )
 
 
+@pytest.mark.cpu_only
 def test_cluster_env_configs_applied_in_worker_launch():
     env_key = "RLINF_TEST_ENV_CONFIG_MARKER"
     env_value = "marker-value"
@@ -1309,6 +1310,7 @@ def test_cluster_env_configs_applied_in_worker_launch():
     assert pythonpath_values[0].split(os.pathsep)[0] == str(tests_root)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux-specific argv limit")
 @pytest.mark.skipif(
     AcceleratorUtil.get_accelerator_type() == AcceleratorType.NPU,
@@ -1342,6 +1344,7 @@ def test_worker_launch_with_large_inherited_environment(monkeypatch):
         _reset_cluster_singleton()
 
 
+@pytest.mark.cpu_only
 def test_cluster_env_configs_path_append_mode_in_worker_launch():
     path_env_key = path_merge_test_env_var()
     custom_path = "/tmp/rlinf-custom-path-append"
@@ -1391,6 +1394,7 @@ def test_cluster_env_configs_path_append_mode_in_worker_launch():
         assert any(entry in path_entries for entry in old_path.split(os.pathsep))
 
 
+@pytest.mark.cpu_only
 def test_cluster_env_configs_path_override_mode_in_worker_launch(monkeypatch):
     path_env_key = path_merge_test_env_var()
     custom_path = "/tmp/rlinf-custom-path-override"
@@ -1532,6 +1536,7 @@ def test_process_that_built_a_cluster_keeps_its_exit_code():
     assert result.returncode == 3, result.stderr
 
 
+@pytest.mark.cpu_only
 @pytest.mark.skipif(not hasattr(signal, "SIGSEGV"), reason="POSIX SIGSEGV required")
 @pytest.mark.parametrize(
     ("assertion_expr", "expected_rc", "expected_marker"),

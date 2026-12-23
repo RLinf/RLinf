@@ -423,7 +423,7 @@ class ChannelSessionProxy(SessionProxy):
 
 
 class HttpSessionProxy(SessionProxy):
-    """HTTP proxy with lazy per-endpoint ``InferenceHTTPClient`` connections."""
+    """HTTP proxy with lazy per-endpoint :class:`~rlinf.scheduler.HTTPClient` connections."""
 
     def __init__(self, endpoints: Sequence[SessionEndpointSpec]) -> None:
         super().__init__(endpoints)

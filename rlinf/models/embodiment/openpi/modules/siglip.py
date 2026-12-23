@@ -19,15 +19,19 @@ Implements the So400m/14 ViT variant with pool_type="none" used by Pi0.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import partial
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from .short_memory import factorized_space_time_attention, fixed_relative_time_encoding
 from .utils import _str_to_dtype
+
+PatchEmbedFn = Callable[[torch.Tensor, torch.Tensor, torch.Tensor | None], torch.Tensor]
+LinearFn = Callable[[torch.Tensor, torch.Tensor, torch.Tensor | None], torch.Tensor]
 
 
 def posemb_sincos_2d(
@@ -50,9 +54,35 @@ def posemb_sincos_2d(
 class Float32Conv2d(nn.Conv2d):
     """Run patch embedding in FP32 through the module's forward boundary."""
 
+    def __init__(self, *args, patch_embed_fn: PatchEmbedFn | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.patch_embed_fn = patch_embed_fn
+
+    @property
+    def patch_embed_fn(self) -> PatchEmbedFn | None:
+        return self._patch_embed_fn
+
+    @patch_embed_fn.setter
+    def patch_embed_fn(self, fn: PatchEmbedFn | None) -> None:
+        if fn is not None and (
+            self.stride != self.kernel_size
+            or self.padding != (0, 0)
+            or self.dilation != (1, 1)
+            or self.groups != 1
+        ):
+            raise ValueError(
+                "patch_embed_fn requires non-overlapping unpadded Conv2d "
+                "(stride == kernel_size, padding == (0, 0), dilation == (1, 1), groups == 1)."
+            )
+        self._patch_embed_fn = fn
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        image = x.float()
+        weight = self.weight.float()
         bias = None if self.bias is None else self.bias.float()
-        return self._conv_forward(x.float(), self.weight.float(), bias)
+        if self._patch_embed_fn is not None:
+            return self._patch_embed_fn(image, weight, bias)
+        return self._conv_forward(image, weight, bias)
 
 
 class MlpBlock(nn.Module):
@@ -93,9 +123,11 @@ class Encoder1DBlock(nn.Module):
         mlp_dim: int | None = None,
         dropout: float = 0.0,
         pytorch_numerics: bool = False,
+        linear_fn: LinearFn | None = None,
     ):
         super().__init__()
         self.pytorch_numerics = pytorch_numerics
+        self.linear_fn = linear_fn
         self.norm1 = nn.LayerNorm(dim, eps=1e-6)
         self.norm2 = nn.LayerNorm(dim, eps=1e-6)
         self.attn = nn.MultiheadAttention(
@@ -128,6 +160,26 @@ class Encoder1DBlock(nn.Module):
             y = factorized_space_time_attention(
                 self.attn, y.reshape(shape), frame_mask
             ).reshape_as(x)
+        elif self.linear_fn is not None:
+            batch, length, width = y.shape
+            heads = self.attn.num_heads
+            qkv = self.linear_fn(
+                y, self.attn.in_proj_weight, self.attn.in_proj_bias
+            ).reshape(batch, length, 3, heads, width // heads)
+            q, k, v = (part.transpose(1, 2) for part in qkv.unbind(dim=2))
+            dropout_p = self.attn.dropout if self.training else 0.0
+            with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+                y = F.scaled_dot_product_attention(q, k, v, dropout_p=dropout_p)
+            y = y.transpose(1, 2).reshape(batch, length, width)
+            out_proj = self.attn.out_proj
+            if type(out_proj) in (
+                nn.Linear,
+                nn.modules.linear.NonDynamicallyQuantizableLinear,
+            ):
+                y = self.linear_fn(y, out_proj.weight, out_proj.bias)
+            else:
+                # Preserve wrappers such as PEFT LoRA adapters on out_proj.
+                y = out_proj(y)
         elif self.pytorch_numerics:
             batch, length, width = y.shape
             heads = self.attn.num_heads

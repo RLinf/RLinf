@@ -534,6 +534,12 @@ class AccelPlane:
         }
 
     @classmethod
+    def supports_native_ipc(cls) -> bool:
+        """Return whether the host accelerator supports native tensor IPC handles."""
+        accel_type, _ = cls.detect_host_ccl()
+        return AcceleratorUtil.supports_tensor_ipc(accel_type)
+
+    @classmethod
     def _resolve_ipc_device(
         cls, target_device: torch.device | str | int
     ) -> torch.device:
@@ -694,6 +700,37 @@ class AccelPlane:
             else:
                 dest = remote_tensor.clone().detach().to(dev)
             return dest
+
+    @classmethod
+    def unpack_ipc_slab(
+        cls,
+        handle: IpcTensorHandle,
+        target_device: torch.device | str | int,
+        slices: Sequence[tuple[int, int, str, Sequence[int]]],
+    ) -> list[torch.Tensor]:
+        """Unpack a coalesced ``uint8`` IPC slab into independent owned tensors.
+
+        Maps the remote IPC handle once, copies each ``(offset, nbytes, dtype_name,
+        shape)`` slice directly into its own allocation on ``target_device``,
+        synchronizes the stream once, and releases the remote handle so returned
+        tensors share no backing storage.
+        """
+        dev = cls._resolve_ipc_device(target_device)
+        with cls.open_ipc_tensor(handle, dev) as remote_slab:
+            outputs: list[torch.Tensor] = []
+            for off, nbytes, dtype_name, shape in slices:
+                dtype = BinaryFrameCodec.wire_name_to_dtype(dtype_name)
+                shape_tuple = tuple(int(d) for d in shape)
+                if nbytes == 0:
+                    outputs.append(torch.empty(shape_tuple, dtype=dtype, device=dev))
+                    continue
+                dst = torch.empty(shape_tuple, dtype=dtype, device=dev)
+                dst.copy_(
+                    remote_slab[off : off + nbytes].view(dtype).reshape(shape_tuple),
+                    non_blocking=True,
+                )
+                outputs.append(dst)
+            return outputs
 
     def __init__(
         self,
