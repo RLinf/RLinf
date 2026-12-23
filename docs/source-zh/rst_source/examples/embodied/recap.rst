@@ -73,7 +73,7 @@ RECAP 流程需要以下预训练模型：
 
 - **SigLIP2-so400m**：视觉编码器，用于 Step 2 价值模型训练
 - **Gemma3-270M**：语言模型，用于 Step 2 价值模型训练
-- **pi0.5 base (PyTorch)**：策略模型，用于 Step 4 CFG 训练。参考 `openpi <https://github.com/Physical-Intelligence/openpi>`_ 获取模型权重并转换为 PyTorch 格式
+- **π₀.₅ base (PyTorch)**：策略模型，用于 Step 4 CFG 训练。同时支持 RLinf 原生 OpenPI PyTorch 权重（见 :doc:`OpenPI 监督微调 <sft_openpi>`）以及官方 `openpi <https://github.com/Physical-Intelligence/openpi>`_ PyTorch 权重（加载时自动在内存中映射键名）
 
 .. tab-set::
 
@@ -478,7 +478,7 @@ Step 4：CFG Training
 
 .. dropdown:: 进阶配置（可选）
 
-   仓库自带配置已设置 CFG 条件参数、batch size 与优化器默认值：
+   仓库自带配置已启用 ``hybrid_engines/openpi_fsdp`` 混合精度（FP32 主权重配 BF16 计算），并预设了 CFG 条件参数、batch size 与优化器默认值：
 
    .. code-block:: yaml
 
@@ -489,8 +489,13 @@ Step 4：CFG Training
         micro_batch_size: 32
         global_batch_size: 512
         model:
+          model_type: "openpi"
+          precision: fp32
           openpi:
+            embed_dtype: bf16
+            task: "cfg"
             config_name: "pi05_libero"
+            guidance_type: "positive"
             positive_only_conditional: true
             unconditional_prob: 0.1
             cfgrl_guidance_scale: 1.0
@@ -499,6 +504,15 @@ Step 4：CFG Training
           lr_scheduler: cosine
           lr_warmup_steps: 5000
           total_training_steps: 30000
+        fsdp_config:
+          sharding_strategy: "full_shard"
+          use_orig_params: true
+          gradient_checkpointing: true
+          gradient_checkpointing_use_reentrant: false
+          mixed_precision:
+            param_dtype: bf16
+            reduce_dtype: fp32
+            buffer_dtype: fp32
 
    .. list-table::
       :header-rows: 1
@@ -510,6 +524,12 @@ Step 4：CFG Training
       * - ``data.advantage_tag``
         - ``null``
         - 对应 Step 3 的 ``advantage.tag``，用于读取优势标签
+      * - ``actor.model.openpi.task``
+        - ``cfg``
+        - 在 ``model_type: openpi`` 下选择 CFG 任务封装（``Pi0CFG``）
+      * - ``actor.model.openpi.guidance_type``
+        - ``positive``
+        - 推理时的引导分支（``positive``、``negative`` 或 ``no_guide``）。选 ``negative`` 时需设 ``positive_only_conditional: false``
       * - ``actor.model.openpi.positive_only_conditional``
         - ``true``
         - 仅正样本做条件输入。``false`` 时正负样本均做条件输入
@@ -522,6 +542,9 @@ Step 4：CFG Training
       * - ``actor.model.openpi.config_name``
         - ``pi05_libero``
         - 数据变换配置。LIBERO 用 ``pi05_libero``，Franka 用 ``pi05_maniskill_sim_real_co_training``
+      * - ``actor.model.openpi_data.norm_stats_path``
+        - ``null``
+        - 可选显式 ``norm_stats.json`` 路径；当从不含归一化统计文件的 RLinf FSDP checkpoint 启动训练时建议指定
       * - ``data.balance_dataset_weights``
         - ``true``
         - 按数据集大小平衡采样权重
@@ -530,6 +553,33 @@ Step 4：CFG Training
 
 - ``train/actor/loss``：策略训练损失
 - ``train/actor/grad_norm``：梯度范数
+
+.. _recap-cfg-eval:
+
+**评测 CFG Checkpoint**
+
+标准 OpenPI 评测 YAML 默认采用无引导采样（``task: eval``），且未预声明 CFG 字段。若要直接加载 Step 4 保存的 ``full_weights.pt`` 并启用 CFG 引导，可复制一份评测配置（如 ``evaluations/libero/libero_10_openpi_pi05_eval.yaml``），设置 ``runner.type`` 并在 ``rollout.model`` 中填写带时间戳的训练输出 checkpoint 路径、引导参数与归一化统计路径：
+
+.. code-block:: yaml
+
+   runner:
+     type: embodied
+
+   rollout:
+     model:
+       model_path: "/path/to/logs/<YYYYMMDD-HH:MM:SS>-cfg_rl_openpi/cfg_sft/checkpoints/global_step_30000"
+       openpi:
+         task: "cfg"
+         guidance_type: "positive"     # 设为 "no_guide" 可对比无引导基线
+         cfgrl_guidance_scale: 1.5
+       openpi_data:
+         norm_stats_path: "/path/to/pi05_base/physical-intelligence/libero/norm_stats.json"
+
+随后启动评测：
+
+.. code-block:: bash
+
+   rlinf eval ./libero_10_openpi_pi05_cfg_eval.yaml
 
 .. dropdown:: 可视化优势分布（可选）
 

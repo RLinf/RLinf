@@ -2055,18 +2055,19 @@ def test_hetero_model_envs_config_validation(monkeypatch):
     with pytest.raises(AssertionError, match="NFT training requires"):
         validate_model_envs(nft_cfg, nft_cfg.actor.model)
 
-    # OpenPI eval task also supports model.envs.
-    eval_task_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
-    with open_dict(eval_task_cfg):
-        eval_task_cfg.actor.model.openpi.task = "eval"
-    validate_model_envs(eval_task_cfg, eval_task_cfg.actor.model)
+    # OpenPI eval and cfg tasks also support model.envs.
+    for ok_task in ("eval", "cfg"):
+        task_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+        with open_dict(task_cfg):
+            task_cfg.actor.model.openpi.task = ok_task
+        validate_model_envs(task_cfg, task_cfg.actor.model)
 
     # Unsupported OpenPI tasks, short_memory=True, and unknown keys fail fast.
     for bad_task in ("dagger", "dsrl", "sft", None):
         bad_task_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
         with open_dict(bad_task_cfg):
             bad_task_cfg.actor.model.openpi.task = bad_task
-        with pytest.raises(AssertionError, match="OpenPI task 'rl' or 'eval'"):
+        with pytest.raises(AssertionError, match="OpenPI task 'rl', 'eval', or 'cfg'"):
             validate_model_envs(bad_task_cfg, bad_task_cfg.actor.model)
 
     short_mem_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))

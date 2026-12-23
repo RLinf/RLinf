@@ -31,6 +31,15 @@ Policy and value optimization statistics logged every actor update (on-policy PP
    * - ``train/actor/clipped_ratio``
      - Mean clipped probability ratio.
      - Should remain close to ``1.0``.
+   * - ``train/actor/conditional_kl_mean``
+     - Mean per-chunk conditional KL from rollout to current policy when ``algorithm.kl_clip_target`` is enabled.
+     - Persistently far above ``kl_clip_target`` indicates aggressive updates; lower actor learning rate or tighten update epochs.
+   * - ``train/actor/kl_clip_tightened_fraction``
+     - Fraction of valid action chunks whose clip bounds were narrowed by ``algorithm.kl_clip_target``.
+     - Near ``1.0`` means most chunks exceed the target KL; near ``0.0`` means the target is rarely active.
+   * - ``train/actor/kl_clip_extra_fraction``
+     - Fraction of valid action chunks clipped only because of the KL-narrowed bounds.
+     - Typically stays bounded by ``clip_fraction`` and ``kl_clip_tightened_fraction``.
    * - ``train/actor/grad_norm``
      - Actor gradient norm before clipping.
      - Repeated spikes or ``NaN`` point to numerical instability or bad reward scaling.
