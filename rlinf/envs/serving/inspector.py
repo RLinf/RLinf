@@ -401,12 +401,37 @@ class _EnvInspector:
     def is_physical(cls, env_obj: Any, *, layers: Sequence[Any] | None = None) -> bool:
         """Return whether ``env_obj`` or any wrapped layer controls physical hardware."""
         for target in cls.walk_chain(env_obj, layers=layers):
+            if isinstance(target, type):
+                raw = getattr(target, "physical", False)
+                if not isinstance(raw, property) and bool(raw):
+                    return True
+                continue
             if cls._is_process_env(target):
                 return bool(target.physical)
             if isinstance(target, (Env, VectorEnv)) and target.physical:
                 return True
             found, val = cls._own_attr(target, "physical")
             if found and bool(val):
+                return True
+        return False
+
+    @classmethod
+    def has_cooperative_stop(
+        cls, env_obj: Any, *, layers: Sequence[Any] | None = None
+    ) -> bool:
+        """Return whether ``env_obj`` (class or instance) declares cooperative stop."""
+        for target in cls.walk_chain(env_obj, layers=layers):
+            if isinstance(target, type):
+                raw = getattr(target, "supports_cooperative_stop", False)
+                if not isinstance(raw, property) and bool(raw):
+                    return True
+                if callable(getattr(target, "request_stop", None)):
+                    return True
+                continue
+            found, val = cls._own_attr(target, "supports_cooperative_stop")
+            if found and bool(val):
+                return True
+            if callable(cls.resolve_method(target, "request_stop")):
                 return True
         return False
 

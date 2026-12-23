@@ -223,6 +223,45 @@ class _ProcessWorker:
                 proc.join(timeout=0.05)
         return proc.exitcode
 
+    @staticmethod
+    def _physical_rejection_message(host_label: str) -> str:
+        if host_label == "BatchVectorEnv":
+            return (
+                "Cannot host a physical environment (physical=True) in BatchVectorEnv "
+                "subprocesses: fault or busy teardown terminates worker processes "
+                "without running close(). Pass in_process=True to run physical "
+                "environments in-process."
+            )
+        return (
+            f"Cannot host a physical environment (physical=True) in {host_label}: "
+            "busy teardown terminates the child process without running close(). "
+            "Run physical environments in-process instead."
+        )
+
+    @staticmethod
+    def _cooperative_stop_rejection_message(host_label: str) -> str:
+        return (
+            f"Cannot host an environment with cooperative stop / request_stop() in "
+            f"{host_label}: subprocess workers serialize RPCs on one worker thread "
+            "and cannot deliver out-of-band request_stop() calls."
+        )
+
+    @classmethod
+    def validate_factory(
+        cls,
+        env_fn: Callable[[], Any],
+        *,
+        host_label: str,
+    ) -> None:
+        """Reject statically physical or cooperative-stop factories before spawning."""
+        from ..serving.inspector import _EnvInspector
+
+        target = _EnvInspector.unwrap_factory(env_fn)
+        if _EnvInspector.is_physical(target):
+            raise ValueError(cls._physical_rejection_message(host_label))
+        if _EnvInspector.has_cooperative_stop(target):
+            raise ValueError(cls._cooperative_stop_rejection_message(host_label))
+
     def __init__(
         self,
         child_conn: LocalConnection,
@@ -233,6 +272,7 @@ class _ProcessWorker:
         default_num_envs: int = 1,
         device: str | None = None,
         parent_pid: int | None = None,
+        host_label: str = "ProcessEnv",
     ) -> None:
         self._conn = child_conn
         self._env_fn_box = env_fn_box
@@ -241,6 +281,7 @@ class _ProcessWorker:
         self._default_num_envs = default_num_envs
         self._device = device
         self._parent_pid = parent_pid
+        self._host_label = host_label
         self._env: Any = None
         self._closed = False
         self._async_runner = _SyncAsyncRunner(owner="ProcessWorker")
@@ -255,6 +296,7 @@ class _ProcessWorker:
         default_num_envs: int = 1,
         device: str | None = None,
         parent_pid: int | None = None,
+        host_label: str = "ProcessEnv",
     ) -> None:
         """Multiprocessing target spawning a :class:`_ProcessWorker` event loop."""
         # Close parent-end sockets inherited across fork() so parent close/death
@@ -269,6 +311,7 @@ class _ProcessWorker:
             default_num_envs=default_num_envs,
             device=device,
             parent_pid=parent_pid,
+            host_label=host_label,
         ).serve()
 
     @staticmethod
@@ -356,15 +399,33 @@ class _ProcessWorker:
         return {
             "methods": sorted(_EnvInspector.collect_methods(self._env)),
             "meta": meta,
-            "has_cooperative_stop": bool(meta.get("supports_cooperative_stop", False))
-            or callable(_EnvInspector.resolve_method(self._env, "request_stop")),
-            "physical": _EnvInspector.is_physical(self._env),
             "hooks": hooks,
             "reset_has_var_kw": reset_has_var_kw,
             "reset_params": reset_params,
             "attrs": attrs,
             "metadata": metadata_attr,
         }
+
+    def _validate_hosted_env(self) -> None:
+        """Reject physical or cooperative-stop instances returned by opaque factories."""
+        from ..serving.inspector import _EnvInspector
+
+        if _EnvInspector.is_physical(self._env):
+            raise ValueError(self._physical_rejection_message(self._host_label))
+        if _EnvInspector.has_cooperative_stop(self._env):
+            raise ValueError(self._cooperative_stop_rejection_message(self._host_label))
+
+    def _close_hosted_env_once(self) -> None:
+        """Close and drop ``self._env`` at most once before reporting fatal exit."""
+        env = self._env
+        self._env = None
+        if env is not None and not self._closed:
+            self._closed = True
+            self.close_env(
+                env,
+                suppress_errors=True,
+                run_awaitable=self._async_runner.run,
+            )
 
     def serve(self) -> None:
         """Construct the hosted env and serve connection RPC requests until close or EOF."""
@@ -395,8 +456,8 @@ class _ProcessWorker:
 
         try:
             # Phase 1: apply process tuning (thread caps, CPU affinity, env vars),
-            # bind any requested accelerator device, construct the env on the
-            # child's main thread, and signal readiness.
+            # bind any requested accelerator device, construct and validate the env
+            # on the child's main thread, and signal readiness.
             if self._process_cfg is not None:
                 self._process_cfg.apply_in_child(before_init=True)
             if self._device is not None:
@@ -404,6 +465,7 @@ class _ProcessWorker:
 
                 _EnvInspector.set_thread_device(self._device)
             self._env = self._env_fn_box.unwrap()()
+            self._validate_hosted_env()
             if self._process_cfg is not None:
                 self._process_cfg.apply_in_child(before_init=False)
             # Re-register after simulator init in case native runtimes reset SIGUSR1.
@@ -441,6 +503,9 @@ class _ProcessWorker:
         except (KeyboardInterrupt, EOFError, BrokenPipeError, ConnectionResetError):
             pass
         except Exception as exc:
+            # Close any already-constructed env cleanly before notifying the parent
+            # so rejection or late init failure never loses close() to teardown.
+            self._close_hosted_env_once()
             with contextlib.suppress(Exception):
                 self._conn.send(
                     ("fatal", (type(exc).__name__, str(exc), traceback.format_exc()))
@@ -448,22 +513,16 @@ class _ProcessWorker:
         finally:
             if parent_watch is not None:
                 parent_watch.set()
-            if self._env is not None and not self._closed:
-                self.close_env(
-                    self._env,
-                    suppress_errors=True,
-                    run_awaitable=self._async_runner.run,
-                )
-            # Drop env references before closing so exported accelerator IPC
-            # storages can be reclaimed cleanly before process exit.
-            self._env = None
+            self._close_hosted_env_once()
             self._async_runner.close()
             with contextlib.suppress(Exception):
                 self._conn.close()
 
     def _handle_close(self) -> None:
+        env = self._env
+        self._env = None
         try:
-            self.close_env(self._env, run_awaitable=self._async_runner.run)
+            self.close_env(env, run_awaitable=self._async_runner.run)
         except Exception as exc:
             self._closed = True
             self._conn.send(
@@ -519,6 +578,8 @@ class _ProcessPool(Generic[EnvT]):
                 raise TypeError(
                     f"Expected callable factory at env_fns[{idx}], got {type(fn).__name__}."
                 )
+            if not in_process:
+                _ProcessWorker.validate_factory(fn, host_label="BatchVectorEnv")
 
         self._env_fns: tuple[Callable[[], EnvT], ...] = tuple(factories)
         self._in_process: bool = bool(in_process)
@@ -596,6 +657,14 @@ class _ProcessPool(Generic[EnvT]):
     @property
     def in_process(self) -> bool:
         return self._in_process
+
+    @property
+    def is_physical(self) -> bool:
+        if not self._in_process:
+            return False
+        from ..serving.inspector import _EnvInspector
+
+        return any(_EnvInspector.is_physical(env) for env in self._local_envs)
 
     @property
     def offload_mode(self) -> OffloadMode:
@@ -804,6 +873,7 @@ class _ProcessPool(Generic[EnvT]):
                         1,
                         None,
                         os.getpid(),
+                        "BatchVectorEnv",
                     ),
                     daemon=self._process_cfg.daemon,
                 )
@@ -838,13 +908,18 @@ class _ProcessPool(Generic[EnvT]):
             self._procs = procs
             self._live_handles[0] = conns
             self._live_handles[1] = procs
-        except BaseException:
+        except BaseException as exc:
             if not self._conns and conns:
                 self._conns = conns
                 self._procs = procs
                 self._live_handles[0] = conns
                 self._live_handles[1] = procs
-                self._shutdown_workers(graceful=False)
+                # Roll back gracefully on init errors/rejections so sibling workers
+                # finish env.close() cleanly before exiting; kill immediately on
+                # timeouts or interrupts.
+                self._shutdown_workers(
+                    graceful=not isinstance(exc, (TimeoutError, KeyboardInterrupt))
+                )
             raise
 
     def _fault_message(self, method_name: str) -> str:

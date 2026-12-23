@@ -162,6 +162,15 @@ class ProcessSandbox(Sandbox):
             available=True,
         )
 
+    @staticmethod
+    def _reject_physical_manifest(manifest: EnvManifest | None) -> None:
+        if manifest is not None and manifest.physical:
+            raise ValueError(
+                f"Cannot host physical environment {manifest.name!r} inside "
+                "ProcessSandbox: busy teardown terminates the child process without "
+                "running close(). Run physical environments in-process instead."
+            )
+
     def host_env(
         self,
         env_fn: Callable[[], Any],
@@ -183,6 +192,7 @@ class ProcessSandbox(Sandbox):
             raise RuntimeError(
                 f"Sandbox {self.instance_id!r} ({self.sandbox_name}) has already been closed."
             )
+        self._reject_physical_manifest(manifest)
         resolved = self._resolve_lease(manifest, lease)
         if self.instance_id is None:
             self.instance_id = resolved.lease_id
@@ -207,6 +217,7 @@ class ProcessSandbox(Sandbox):
         lease: LeaseSpec | None = None,
     ) -> _ProcessSandboxSelfT:
         self._require_unstarted()
+        self._reject_physical_manifest(manifest)
         resolved = self._resolve_lease(manifest, lease)
         self.instance_id = resolved.lease_id
         self._runtime_env = self._merge_env_vars(manifest, resolved)

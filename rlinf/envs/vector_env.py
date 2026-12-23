@@ -38,7 +38,7 @@ class VectorEnv(ABC):
     """Batched environment contract for GPU-parallel simulators and multi-env tasks."""
 
     num_envs: int
-    physical: ClassVar[bool] = False
+    physical: bool = False
     supports_state_offload: ClassVar[bool] = True
 
     @abstractmethod
@@ -316,6 +316,7 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
             process_cfg=resolved_cfg,
         )
         self.num_envs = len(self._pool)
+        self.physical = self._pool.is_physical
 
     def __len__(self) -> int:
         return len(self._pool)
@@ -562,7 +563,9 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
 
     def onload(self) -> bool:
         """Respawn worker processes and restore saved states if available."""
-        return self._pool.onload()
+        restored = self._pool.onload()
+        self.physical = self._pool.is_physical
+        return restored
 
     def close(self) -> None:
         """Close all underlying environment instances and worker processes."""

@@ -45,6 +45,7 @@ class ProcessEnv(Generic[EnvT]):
     :meth:`close`, and ``offload="process_respawn"`` GPU memory release.
     """
 
+    physical: ClassVar[bool] = False
     _CAPABILITY_HOOKS: ClassVar[frozenset[str]] = frozenset(
         {"chunk_step", "evaluate", "prepare_actions", "get_state", "load_state"}
     )
@@ -73,6 +74,7 @@ class ProcessEnv(Generic[EnvT]):
             raise TypeError(
                 f"Expected callable env_fn in ProcessEnv(), got {type(env_fn).__name__}."
             )
+        _ProcessWorker.validate_factory(env_fn, host_label="ProcessEnv")
         resolved_cfg = ProcessConfig.resolve(
             process,
             start_method=start_method,
@@ -228,11 +230,6 @@ class ProcessEnv(Generic[EnvT]):
         """Static metadata captured from the child environment on startup."""
         return dict(self._remote_meta)
 
-    @property
-    def physical(self) -> bool:
-        """Whether the child environment controls physical hardware (always ``False``)."""
-        return False
-
     def supports_hook(self, name: str) -> bool:
         """Return whether the child environment defines an optional server hook."""
         if name in ("offload", "onload"):
@@ -304,6 +301,7 @@ class ProcessEnv(Generic[EnvT]):
                 self._default_num_envs,
                 self._device,
                 os.getpid(),
+                "ProcessEnv",
             ),
             daemon=self._process_cfg.daemon,
         )
@@ -349,20 +347,6 @@ class ProcessEnv(Generic[EnvT]):
             if isinstance(payload, dict):
                 if isinstance(payload.get("meta"), dict):
                     self._remote_meta = dict(payload["meta"])
-                if payload.get("has_cooperative_stop", False) or self._remote_meta.get(
-                    "supports_cooperative_stop", False
-                ):
-                    raise ValueError(
-                        "Cannot host an environment with cooperative stop / request_stop() "
-                        "in ProcessEnv: ProcessEnv serializes RPCs on one worker thread "
-                        "and cannot deliver out-of-band request_stop() calls."
-                    )
-                if payload.get("physical", False):
-                    raise ValueError(
-                        "Cannot host a physical environment (physical=True) in ProcessEnv: "
-                        "busy teardown terminates the child process without running close(). "
-                        "Run physical environments in-process instead."
-                    )
                 self._remote_methods = frozenset(payload.get("methods") or ())
                 self._remote_hooks = frozenset(payload.get("hooks") or ())
                 self._reset_has_var_kw = bool(payload.get("reset_has_var_kw", True))
@@ -425,9 +409,16 @@ class ProcessEnv(Generic[EnvT]):
         if tag == "fatal":
             exc_name, msg, tb = payload
             if fault_on_error:
-                self._fault(f"child failed fatally during {method_name}()")
+                self._fault(
+                    f"child failed fatally during {method_name}()",
+                    wait_for_exit=True,
+                )
             else:
-                self._terminate(graceful=False, from_rpc_thread=True)
+                self._terminate(
+                    graceful=False,
+                    from_rpc_thread=True,
+                    wait_for_exit=True,
+                )
             raise _ProcessWorker.build_remote_error(
                 "ProcessEnv", method_name, exc_name, msg, tb
             )
@@ -669,13 +660,23 @@ class ProcessEnv(Generic[EnvT]):
             f"'{type(self).__name__}' object has no attribute '{name}'"
         )
 
-    def _fault(self, reason: str) -> None:
+    def _fault(self, reason: str, *, wait_for_exit: bool = False) -> None:
         with self._state_lock:
             if not self._closed:
                 self._faulted_reason = reason
-        self._terminate(graceful=False, from_rpc_thread=True)
+        self._terminate(
+            graceful=False,
+            from_rpc_thread=True,
+            wait_for_exit=wait_for_exit,
+        )
 
-    def _terminate(self, *, graceful: bool, from_rpc_thread: bool = False) -> None:
+    def _terminate(
+        self,
+        *,
+        graceful: bool,
+        from_rpc_thread: bool = False,
+        wait_for_exit: bool = False,
+    ) -> None:
         with self._state_lock:
             conn = self._conn
             proc = self._proc
@@ -713,6 +714,9 @@ class ProcessEnv(Generic[EnvT]):
                     self._rpc_lock.release()
 
         pid = proc.pid if proc is not None else None
+        if wait_for_exit and proc is not None and proc.is_alive():
+            with contextlib.suppress(Exception):
+                proc.join(timeout=2.0)
         if proc is not None and proc.is_alive():
             with contextlib.suppress(Exception):
                 proc.terminate()
@@ -725,7 +729,9 @@ class ProcessEnv(Generic[EnvT]):
                 proc.join(timeout=1.0)
         ProcessGroupMixin.terminate_pgid(pid)
         if conn is not None:
-            peer_dead = (not graceful) or (proc is not None and proc.exitcode != 0)
+            peer_dead = (not graceful and not wait_for_exit) or (
+                proc is not None and proc.exitcode != 0
+            )
             drained = False
             if not from_rpc_thread and not graceful_locked:
                 drained = self._rpc_lock.acquire(timeout=1.0)

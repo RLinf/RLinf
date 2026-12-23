@@ -1295,18 +1295,29 @@ class EnvServer(Generic[EnvT]):
         mode = _EnvInspector.resolve_sandbox_mode(
             self._manifest.name, factory, sb, caps
         )
+        unwrapped_factory = _EnvInspector.unwrap_factory(factory)
         is_physical = self._manifest.physical or _EnvInspector.is_physical(
-            _EnvInspector.unwrap_factory(factory)
+            unwrapped_factory
         )
-        if is_physical and mode is SandboxMode.HOST and isinstance(sb, ProcessSandbox):
-            raise ValueError(
-                f"Cannot host physical environment {self._manifest.name!r} inside "
-                "ProcessSandbox: busy teardown terminates the child process without "
-                "running close(). Run physical environments in-process instead."
-            )
+        has_coop_stop = _EnvInspector.has_cooperative_stop(unwrapped_factory)
+        if mode is SandboxMode.HOST and isinstance(sb, ProcessSandbox):
+            if is_physical:
+                raise ValueError(
+                    f"Cannot host physical environment {self._manifest.name!r} inside "
+                    "ProcessSandbox: busy teardown terminates the child process without "
+                    "running close(). Run physical environments in-process instead."
+                )
+            if has_coop_stop:
+                raise ValueError(
+                    f"Cannot host environment {self._manifest.name!r} with cooperative "
+                    "stop / request_stop() inside ProcessSandbox: subprocess workers "
+                    "serialize RPCs on one worker thread and cannot deliver out-of-band "
+                    "request_stop() calls."
+                )
         if sb is None:
             if (
                 not is_physical
+                and not has_coop_stop
                 and enable_offload
                 and _EnvInspector.supports_state_offload(factory)
             ):

@@ -6658,7 +6658,7 @@ def test_launch_spec_sandbox_inheritance_phase_rollback_start_close_race_and_con
         name="proc_default_vec",
         batched=True,
         sandbox="process",
-        loader="test_env_server:VectorSimEnv",
+        loader="test_env_server:_StateOffloadVectorEnv",
     )
     proc_cfg_dict = {
         "process": {
@@ -6682,7 +6682,7 @@ def test_launch_spec_sandbox_inheritance_phase_rollback_start_close_race_and_con
         env_cfg=default_spec["env_cfg"],
         dir=tmp_path,
     )
-    eff_sb, eff_mode, _ = rebuilt_default._resolve_sandbox_mode(VectorSimEnv)
+    eff_sb, eff_mode, _ = rebuilt_default._resolve_sandbox_mode(_StateOffloadVectorEnv)
     assert eff_mode is SandboxMode.HOST
     assert isinstance(eff_sb, ProcessSandbox)
     assert eff_sb.offload is OffloadMode.PROCESS_RESPAWN
@@ -6705,7 +6705,7 @@ def test_launch_spec_sandbox_inheritance_phase_rollback_start_close_race_and_con
         env_cfg=explicit_spec["env_cfg"],
         dir=tmp_path,
     )
-    exp_sb, exp_mode, _ = rebuilt_explicit._resolve_sandbox_mode(VectorSimEnv)
+    exp_sb, exp_mode, _ = rebuilt_explicit._resolve_sandbox_mode(_StateOffloadVectorEnv)
     assert exp_mode is SandboxMode.HOST
     assert isinstance(exp_sb, ProcessSandbox)
     assert exp_sb.offload is OffloadMode.NONE
@@ -8877,7 +8877,8 @@ def test_round2_design_fixes_leases_torchfree_device_pause_registry_and_snapshot
     # 2. On Linux, SIGKILL of the parent tears down the managed isolated EnvServer via PR_SET_PDEATHSIG.
     if sys.platform == "linux":
         import shlex
-        import urllib.request
+
+        from rlinf.scheduler.connection.http import SyncHTTPClient
 
         wrapper_py = tmp_path / "alt_python.sh"
         wrapper_py.write_text(
@@ -8927,10 +8928,11 @@ def test_round2_design_fixes_leases_torchfree_device_pause_registry_and_snapshot
             info = json.loads(parent_info_file.read_text(encoding="utf-8"))
             iso_child_pid = int(info["child_pid"])
             assert _pid_alive(iso_child_pid)
-            with urllib.request.urlopen(
-                f"{info['url'].rstrip('/')}/health", timeout=5.0
-            ) as resp:
-                assert resp.status == 200
+            with SyncHTTPClient(
+                info["url"], transport="http-json", timeout_s=5.0
+            ) as health_client:
+                health_payload = health_client.get("/health")
+                assert health_payload["status"] == "ok"
 
             os.kill(parent_proc.pid, signal.SIGKILL)
             parent_proc.wait(timeout=5.0)
@@ -10652,3 +10654,174 @@ def test_review_r8_fork_preclaim_double_cancel_pause_race_deferred_close_and_fau
                 stale_step_release.set()
 
     asyncio.run(_run_async())
+
+
+class _LoggedInitCloseEnv(Env):
+    """Test env recording init and close events to a file."""
+
+    def __init__(self, log_path: str, *, delay_s: float = 0.0) -> None:
+        self._log_path = Path(log_path)
+        if delay_s > 0.0:
+            time.sleep(delay_s)
+        self._append("init")
+
+    def _append(self, tag: str) -> None:
+        with self._log_path.open("a", encoding="utf-8") as fp:
+            fp.write(f"{tag}\n")
+
+    def reset(self, *, seed: int | None = None, options: Any = None):
+        del seed, options
+        return {"ok": True}, {}
+
+    def step(self, action: Any):
+        return {"action": action}, 0.0, False, False, {}
+
+    def close(self) -> None:
+        self._append("close")
+
+
+class _LoggedPhysicalEnv(_LoggedInitCloseEnv):
+    physical = True
+
+
+class _LoggedPhysicalSubEnv(_LoggedPhysicalEnv):
+    """Subclass inheriting physical=True without re-declaring it locally."""
+
+
+class _LoggedCoopStopEnv(_LoggedInitCloseEnv):
+    def request_stop(self) -> None:
+        self._append("stop")
+
+
+def test_subprocess_hosts_reject_physical_and_coop_stop_without_killing_env(
+    tmp_path: Path,
+) -> None:
+    """ProcessEnv, ProcessSandbox, and BatchVectorEnv reject physical/coop-stop envs before spawn or after graceful close()."""
+    from rlinf.envs.serving.inspector import _EnvInspector
+
+    # 1. Statically detectable physical / inherited-physical / cooperative-stop factories
+    #    are rejected BEFORE spawning any child process (so __init__ never runs).
+    for label, make_host in (
+        (
+            "process_env_partial",
+            lambda p: ProcessEnv(functools.partial(_LoggedPhysicalEnv, str(p))),
+        ),
+        (
+            "process_env_subclass",
+            lambda p: ProcessEnv(functools.partial(_LoggedPhysicalSubEnv, str(p))),
+        ),
+        (
+            "batch_single_physical",
+            lambda p: BatchVectorEnv(
+                functools.partial(_LoggedPhysicalEnv, str(p)), num_envs=2
+            ),
+        ),
+        (
+            "batch_subclass_physical",
+            lambda p: BatchVectorEnv(
+                functools.partial(_LoggedPhysicalSubEnv, str(p)), num_envs=2
+            ),
+        ),
+        (
+            "batch_mixed_physical",
+            lambda p: BatchVectorEnv(
+                [
+                    functools.partial(_LoggedInitCloseEnv, str(p)),
+                    functools.partial(_LoggedPhysicalEnv, str(p)),
+                ]
+            ),
+        ),
+    ):
+        log_file = tmp_path / f"static_{label}.log"
+        with pytest.raises(ValueError, match="Cannot host a physical environment"):
+            make_host(log_file)
+        assert not log_file.exists(), (
+            f"{label} unexpectedly constructed env before rejection"
+        )
+
+    for label, make_host in (
+        (
+            "process_env_coop",
+            lambda p: ProcessEnv(functools.partial(_LoggedCoopStopEnv, str(p))),
+        ),
+        (
+            "batch_coop",
+            lambda p: BatchVectorEnv(
+                functools.partial(_LoggedCoopStopEnv, str(p)), num_envs=2
+            ),
+        ),
+    ):
+        log_file = tmp_path / f"static_{label}.log"
+        with pytest.raises(ValueError, match="cooperative stop"):
+            make_host(log_file)
+        assert not log_file.exists(), (
+            f"{label} unexpectedly constructed env before rejection"
+        )
+
+    # 2. Direct ProcessSandbox.host_env() / start() reject physical manifests before spawning.
+    sb_log = tmp_path / "sb_manifest_phys.log"
+    phys_manifest = EnvManifest(name="direct_phys_manifest", physical=True)
+    with pytest.raises(ValueError, match="Cannot host physical environment"):
+        ProcessSandbox().host_env(
+            lambda: _LoggedInitCloseEnv(str(sb_log)),
+            manifest=phys_manifest,
+        )
+    assert not sb_log.exists()
+    with pytest.raises(ValueError, match="Cannot host physical environment"):
+        asyncio.run(ProcessSandbox().start(manifest=phys_manifest))
+
+    # 3. Opaque factories returning physical/coop-stop envs close cleanly inside the
+    #    child BEFORE rejection (never killed without running close()).
+    opaque_pe_log = tmp_path / "opaque_pe_phys.log"
+    with pytest.raises(ValueError, match="Cannot host a physical environment"):
+        ProcessEnv(lambda: _LoggedPhysicalEnv(str(opaque_pe_log)))
+    assert opaque_pe_log.read_text(encoding="utf-8").splitlines() == ["init", "close"]
+
+    opaque_coop_log = tmp_path / "opaque_pe_coop.log"
+    with pytest.raises(ValueError, match="cooperative stop"):
+        ProcessEnv(lambda: _LoggedCoopStopEnv(str(opaque_coop_log)))
+    assert opaque_coop_log.read_text(encoding="utf-8").splitlines() == ["init", "close"]
+
+    # 4. Opaque BatchVectorEnv factories (both all-physical with staggered init and
+    #    mixed normal + physical) close EVERY constructed worker cleanly on rejection.
+    b0_log = tmp_path / "opaque_batch_p0.log"
+    b1_log = tmp_path / "opaque_batch_p1.log"
+    with pytest.raises(ValueError, match="Cannot host a physical environment"):
+        BatchVectorEnv(
+            [
+                lambda: _LoggedPhysicalEnv(str(b0_log)),
+                lambda: _LoggedPhysicalEnv(str(b1_log), delay_s=0.15),
+            ]
+        )
+    assert b0_log.read_text(encoding="utf-8").splitlines() == ["init", "close"]
+    assert b1_log.read_text(encoding="utf-8").splitlines() == ["init", "close"]
+
+    m_norm_log = tmp_path / "opaque_batch_mixed_norm.log"
+    m_phys_log = tmp_path / "opaque_batch_mixed_phys.log"
+    with pytest.raises(ValueError, match="Cannot host a physical environment"):
+        BatchVectorEnv(
+            [
+                lambda: _LoggedInitCloseEnv(str(m_norm_log)),
+                lambda: _LoggedPhysicalEnv(str(m_phys_log), delay_s=0.1),
+            ]
+        )
+    assert m_norm_log.read_text(encoding="utf-8").splitlines() == ["init", "close"]
+    assert m_phys_log.read_text(encoding="utf-8").splitlines() == ["init", "close"]
+
+    # 5. BatchVectorEnv(in_process=True) hosts physical envs safely in-process, marks the
+    #    instance physical (without making the BatchVectorEnv class physical), and closes cleanly.
+    inproc_logs = [tmp_path / f"inproc_phys_{i}.log" for i in range(2)]
+    assert BatchVectorEnv.physical is False
+    assert _EnvInspector.is_physical(BatchVectorEnv) is False
+    with BatchVectorEnv(
+        [functools.partial(_LoggedPhysicalEnv, str(p)) for p in inproc_logs],
+        in_process=True,
+    ) as vec:
+        assert vec.physical is True
+        assert _EnvInspector.is_physical(vec) is True
+        obs, _ = vec.reset()
+        assert obs == {"ok": [True, True]}
+        obs, _, _, _, _ = vec.step([1, 2])
+        assert obs == {"action": [1, 2]}
+    for p in inproc_logs:
+        assert p.read_text(encoding="utf-8").splitlines() == ["init", "close"]
