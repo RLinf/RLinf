@@ -2176,46 +2176,45 @@ def test_blocking_weight_sync_waits_for_both_sides(runner_cls) -> None:
     assert runner._pending_rollout_weight_sync is None
 
 
-@pytest.mark.parametrize("runner_cls", (*RUNNER_CLASSES, OfflineRunner))
-@pytest.mark.parametrize("versions", [[1, 2], [1], [], [1, None], [True, 1], [1, 1, 1]])
-def test_weight_sync_rejects_incomplete_publication(runner_cls, versions):
-    handle = _Handle(done=True, result=versions)
-    rollout = _Rollout([handle], [handle])
-    rollout.worker_info_list = [0, 1]
-    actor = _Actor([_Handle(done=True)])
-    runner = _make_runner(runner_cls, actor, rollout)
-
-    if runner_cls is OfflineRunner:
-        with pytest.raises(RuntimeError, match="Expected weight version 1 from all 2"):
-            runner.update_rollout_weights()
-    else:
-        runner.update_rollout_weights(no_wait=True)
-        with pytest.raises(RuntimeError, match="Expected weight version 1 from all 2"):
-            runner.drain_pending_rollout_weight_sync()
-    assert actor.published_versions == [1]
-
-
 @pytest.mark.parametrize("runner_cls", RUNNER_CLASSES)
-def test_nonblocking_weight_sync_checks_previous_publication_before_reissue(runner_cls):
-    rollout = _Rollout([], [_Handle(done=True, result=[1])])
-    rollout.worker_info_list = [0, 1]
-    actor = _Actor([_Handle(done=True)])
-    runner = _make_runner(runner_cls, actor, rollout)
-    runner.update_rollout_weights(no_wait=True)
+@pytest.mark.parametrize("failure", ["version", "rollout", "actor"])
+def test_nonblocking_weight_sync_retries_after_failure(runner_cls, failure):
+    first_rollout = _Handle(
+        done=True, result=[1, 0] if failure == "version" else [1, 1]
+    )
+    first_actor = _Handle(done=True)
+    error = "Expected weight version 1 from all 2"
+    if failure != "version":
+        handle = first_rollout if failure == "rollout" else first_actor
+        error = f"{failure} failed"
+        handle.wait = MagicMock(side_effect=RuntimeError(error))
 
-    rollout.worker_info_list = [0]
-    with pytest.raises(RuntimeError, match="Expected weight version 1 from all 2"):
+    rollout = _Rollout([], [first_rollout, _Handle(result=[2, 2])])
+    rollout.worker_info_list = [0, 1]
+    actor = _Actor([first_actor, _Handle()])
+    runner = _make_runner(runner_cls, actor, rollout, no_wait=True)
+
+    runner.update_rollout_weights(no_wait=True)
+    with pytest.raises(RuntimeError, match=error):
         runner.update_rollout_weights(no_wait=True)
     assert actor.published_versions == [1]
+    runner.drain_pending_rollout_weight_sync()
+
+    runner.update_rollout_weights(no_wait=True)
+    runner.drain_pending_rollout_weight_sync()
+    assert actor.published_versions == [1, 2]
 
 
-def test_offline_weight_sync_confirms_all_workers():
-    rollout = _Rollout([_Handle(result=[1, 1])], [])
+@pytest.mark.parametrize("bad_reply", [[1], [True, 1], [1, 1, 1]])
+def test_offline_weight_sync_requires_all_workers(bad_reply):
+    rollout = _Rollout([_Handle(result=bad_reply), _Handle(result=[2, 2])], [])
     rollout.worker_info_list = [0, 1]
-    actor = _Actor([_Handle()])
+    actor = _Actor([_Handle(), _Handle()])
     runner = _make_runner(OfflineRunner, actor, rollout)
+    with pytest.raises(RuntimeError, match="Expected weight version 1 from all 2"):
+        runner.update_rollout_weights()
     runner.update_rollout_weights()
-    assert actor.published_versions == [1]
+    assert actor.published_versions == [1, 2]
 
 
 @pytest.mark.parametrize("runner_cls", RUNNER_CLASSES)

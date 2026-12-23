@@ -25,7 +25,6 @@ class _PendingWeightSync:
     rollout: Handle
     actor: Handle
     publication_version: int
-    num_workers: int
 
 
 class AsyncWeightSyncMixin:
@@ -84,12 +83,17 @@ class AsyncWeightSyncMixin:
 
         # request_actor_sync_model keeps its RPC alive until the rollout worker
         # has applied the weights, not merely acknowledged the request.
-        versions = pending.rollout.wait()
-        pending.actor.wait()
-        validate_rollout_versions(
-            versions, pending.publication_version, pending.num_workers
-        )
-        self._pending_rollout_weight_sync = None
+        try:
+            versions = pending.rollout.wait()
+            pending.actor.wait()
+            validate_rollout_versions(
+                versions,
+                pending.publication_version,
+                len(self.rollout.worker_info_list),
+            )
+        finally:
+            # A failed publication consumes its version, too.
+            self._pending_rollout_weight_sync = None
         return True
 
     def update_rollout_weights(self, no_wait: bool = False) -> None:
@@ -114,13 +118,12 @@ class AsyncWeightSyncMixin:
             return
 
         self.publication_version += 1
-        num_workers = len(self.rollout.worker_info_list)
         rollout_apply_handle: Handle = self.rollout.request_actor_sync_model()
         actor_handle: Handle = self.actor.sync_model_to_rollout(
             publication_version=self.publication_version
         )
         self._pending_rollout_weight_sync = _PendingWeightSync(
-            rollout_apply_handle, actor_handle, self.publication_version, num_workers
+            rollout_apply_handle, actor_handle, self.publication_version
         )
 
     def drain_pending_rollout_weight_sync(self) -> None:
