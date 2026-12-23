@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Optional
 from .accelerator import AcceleratorManager, AcceleratorType
 
 if TYPE_CHECKING:
-    from ...collective import CollectiveGroupOptions
+    from ...connection import ConnectionOptions
 
 
 @AcceleratorManager.register_manager(AcceleratorType.KUNLUN_XPU)
@@ -139,7 +139,7 @@ class KunlunXPUManager(AcceleratorManager):
         return "cuda"
 
     @staticmethod
-    def get_accel_pg_options(options: Optional["CollectiveGroupOptions"]):
+    def get_accel_pg_options(options: Optional["ConnectionOptions"]):
         """Get the accelerator CCL process group options."""
         from torch.distributed import ProcessGroupNCCL
 

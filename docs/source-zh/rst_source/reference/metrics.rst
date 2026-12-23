@@ -31,9 +31,36 @@ RLinf 通过 :doc:`MetricLogger <../guides/logger>` 在五个核心命名空间�
    * - ``train/actor/clipped_ratio``
      - 裁剪后概率比的均值。
      - 正常训练应保持在 ``1.0`` 附近。
+   * - ``train/actor/conditional_kl_mean``
+     - 开启 ``algorithm.kl_clip_target`` 后，rollout 与当前 policy 之间有效动作块的平均条件 KL。
+     - 持续远高于 ``kl_clip_target`` 说明更新步幅偏大，可调小 actor 学习率或减少更新轮数。
+   * - ``train/actor/kl_clip_tightened_fraction``
+     - 有效动作块中因超过 ``algorithm.kl_clip_target`` 而收紧 clip 范围的比例。
+     - 接近 ``1.0`` 表示绝大多数动作块都超过目标 KL；接近 ``0.0`` 说明该阈值基本未触发。
+   * - ``train/actor/kl_clip_extra_fraction``
+     - 有效动作块中仅因 KL 收紧 clip 范围而额外触发 PPO 裁剪的比例。
+     - 通常不超过 ``clip_fraction`` 与 ``kl_clip_tightened_fraction``。
    * - ``train/actor/grad_norm``
      - 裁剪前 actor 梯度范数。
      - 频繁尖峰或 ``NaN`` 提示数值不稳定或奖励尺度异常。
+   * - ``train/actor/kl_stop/first_kl``
+     - 开启 ``algorithm.kl_stop.enabled`` 后，本轮第一次 optimizer step 后在 probe batch 上的平均条件 KL。
+     - 第一步就超过 ``algorithm.kl_stop.target_kl`` 说明单步更新过大，应调小 actor 学习率或放宽 ``target_kl``。
+   * - ``train/actor/kl_stop/last_kl``
+     - 本轮最后一次 optimizer step 后在 probe batch 上的平均条件 KL。
+     - 与 ``first_kl`` 对照观察整轮更新中 policy 的累计变化幅度。
+   * - ``train/actor/kl_stop/probe_count``
+     - 所有 actor rank 上参与 KL 测量的有效含噪 action chunk 总数。
+     - 为 ``0`` 说明本轮没有可测量的有效 probe chunk，早停不会触发。
+   * - ``train/actor/kl_stop/steps_used``
+     - 本轮实际执行的 optimizer step 步数。
+     - 长期为 ``1`` 说明第一步就触发早停；始终等于预算上限说明早停未触发。
+   * - ``train/actor/kl_stop/stopped``
+     - 本轮 KL 是否达到 ``target_kl``\ （达到为 ``1``，否则为 ``0``）。
+     - 长期为 ``0`` 说明 ``target_kl`` 高于常规更新漂移。
+   * - ``train/actor/kl_stop/used_frac``
+     - 本轮实际执行步数占计划预算的比例（``steps_used / step_budget``）。
+     - 低于 ``1.0`` 表示早停跳过了剩余更新。
    * - ``train/actor/lr``
      - 当前 actor 学习率。
      - 核对 warmup 与衰减曲线是否符合配置。

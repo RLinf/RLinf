@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Optional
 from .accelerator import AcceleratorManager, AcceleratorType, ProfileConfig
 
 if TYPE_CHECKING:
-    from ...collective import CollectiveGroupOptions
+    from ...connection import ConnectionOptions
 
 _TO_OPTION_NAMES = ("non_blocking", "copy", "memory_format")
 
@@ -607,6 +607,11 @@ class IluvatarGPUManager(AcceleratorManager):
         return torch.cuda
 
     @staticmethod
+    def supports_tensor_ipc() -> bool:
+        """Return whether CUDA-compatible cross-process tensor IPC handles are supported."""
+        return True
+
+    @staticmethod
     def get_device_type() -> str:
         """Get the device type.
 
@@ -616,12 +621,12 @@ class IluvatarGPUManager(AcceleratorManager):
         return "cuda"
 
     @staticmethod
-    def get_accel_pg_options(options: Optional["CollectiveGroupOptions"]):
+    def get_accel_pg_options(options: Optional["ConnectionOptions"]):
         """Get the accelerator CCL process group options.
 
         Args:
-            options (Optional[CollectiveGroupOptions]): The options for the
-                collective group.
+            options (Optional[ConnectionOptions]): The options for the
+                connection.
 
         Returns:
             None: CoreX uses the default NCCL process group options.

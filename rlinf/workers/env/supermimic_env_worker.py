@@ -14,12 +14,11 @@
 
 """Env worker that steps the G1 motion-imitation env for SuperMimic training.
 
-Training talks to the rollout and actor workers of the same rank once per
-control step: the observation goes to the rollout worker, its action comes
-back, and the transition goes to the actor's replay. Both messages carry the
-merged moments of the step's encodings and goals, which both workers fold
-into their copies of the policy input norms. Evaluation uses
-:meth:`EnvWorker.evaluate`.
+Drives :class:`G1MimicEnv` through the standard :class:`EnvServer` /
+:class:`SyncEnvClient` contract over zero-copy CUDA IPC while keeping
+:class:`ReturnResetSampler` alongside ``dist.group.WORLD`` on the worker side
+and pushing refreshed reset bin probabilities every 20 steps via
+``env.set_reset_probs(...)``.
 """
 
 from __future__ import annotations
@@ -55,6 +54,7 @@ class SuperMimicEnvWorker(EnvWorker):
         super().__init__(cfg)
         self._actor_group_name = cfg.actor.group_name if not self.only_eval else None
         self._env_group: dist.ProcessGroup | None = None
+        self._reset_sampler: ReturnResetSampler | None = None
 
     def init_worker(self) -> None:
         # The reset statistics and the input moments are merged over every
@@ -72,30 +72,36 @@ class SuperMimicEnvWorker(EnvWorker):
         super().init_worker()
         self._env_group = dist.group.WORLD if distributed else None
         if self.enable_train:
-            for env in self.env_list:
-                env.set_reset_sampler(
-                    ReturnResetSampler(
-                        env.motion.ends,
-                        env.num_envs,
-                        env.device,
-                        group=self._env_group,
-                    )
-                )
             env = self.train_env
+            env_spec = env.spec
+            device = (
+                torch.device(env_spec["device"])
+                if env_spec.get("device") is not None
+                else env.device
+            )
+            motion_ends = torch.tensor(
+                env_spec["motion_ends"], dtype=torch.long, device=device
+            )
+            encoding_dim = int(env_spec["encoding_dim"])
+            state_dim = int(env_spec["state_dim"])
+            self._reset_sampler = ReturnResetSampler(
+                motion_ends,
+                env.num_envs,
+                device,
+                group=self._env_group,
+            )
+            for stage_env in self.env_list:
+                stage_env.set_reset_probs(self._reset_sampler.probs)
             self._obs_buf = FlatDictBuffer(
-                obs_packet_schema(env.num_envs, env.representation.encoding_dim),
-                env.device,
+                obs_packet_schema(env.num_envs, encoding_dim),
+                device,
             )
             self._action_buf = torch.empty(
-                (env.num_envs, ACTION_DIM), dtype=torch.float32, device=env.device
+                (env.num_envs, ACTION_DIM), dtype=torch.float32, device=device
             )
             self._trans_buf = FlatDictBuffer(
-                transition_packet_schema(
-                    env.num_envs,
-                    env.representation.state_dim,
-                    env.representation.encoding_dim,
-                ),
-                env.device,
+                transition_packet_schema(env.num_envs, state_dim, encoding_dim),
+                device,
             )
 
     @property
@@ -130,7 +136,19 @@ class SuperMimicEnvWorker(EnvWorker):
             self.recv_tensor(self._action_buf, rollout, rank)
             transition = env.step(self._action_buf)
             pd_target = transition.pop("pd_target")
-            transition.pop("reward", None)
+            reward = transition.pop("reward")
+            scored_frame = transition.pop("scored_frame")
+            clip_end = transition.pop("clip_end")
+            timed_out = transition.pop("timed_out")
+            if self._reset_sampler is not None:
+                if self._reset_sampler.record(
+                    scored_frame,
+                    reward,
+                    transition["terminated"],
+                    clip_end,
+                    timed_out,
+                ):
+                    env.set_reset_probs(self._reset_sampler.probs)
             transition["target_stats"] = merged_moments(pd_target, self._env_group)
             transition["enc_stats"] = enc_stats
             transition["goal_stats"] = goal_stats
@@ -140,12 +158,22 @@ class SuperMimicEnvWorker(EnvWorker):
 
     def consume_metrics(self) -> dict[str, float]:
         """Simulator and reset statistics of this rank since the last call."""
-        return self.train_env.consume_metrics()
+        metrics = dict(self.train_env.consume_metrics())
+        if self._reset_sampler is not None:
+            value = self._reset_sampler.value
+            metrics["reset/bin_value_mean"] = float(value.mean().item())
+            metrics["reset/bin_value_min"] = float(value.min().item())
+        return metrics
 
     def save_checkpoint(self, save_path: str) -> None:
         """Reset statistics and RNG of this rank; the simulator state is not saved."""
         os.makedirs(save_path, exist_ok=True)
-        state = {"env": self.train_env.state_dict(), "rng": get_rng_state()}
+        env_state = (
+            {"reset_sampler": self._reset_sampler.state_dict()}
+            if self._reset_sampler is not None
+            else self.train_env.state_dict()
+        )
+        state = {"env": env_state, "rng": get_rng_state()}
         torch.save(state, os.path.join(save_path, _STATE_FILE.format(rank=self._rank)))
 
     def load_checkpoint(self, load_path: str) -> None:
@@ -159,6 +187,12 @@ class SuperMimicEnvWorker(EnvWorker):
         if not own:
             path = os.path.join(load_path, _STATE_FILE.format(rank=0))
         state = torch.load(path, map_location="cpu", weights_only=False)
-        self.train_env.load_state_dict(state["env"])
+        env_state = state["env"]
+        if self._reset_sampler is not None and "reset_sampler" in env_state:
+            self._reset_sampler.load_state_dict(env_state["reset_sampler"])
+            for stage_env in self.env_list:
+                stage_env.set_reset_probs(self._reset_sampler.probs)
+        else:
+            self.train_env.load_state_dict(env_state)
         if own:
             set_rng_state(state["rng"])

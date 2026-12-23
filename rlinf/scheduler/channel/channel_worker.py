@@ -429,66 +429,67 @@ class ChannelWorker(Worker):
         *,
         force_local_reset: bool = False,
     ) -> None:
-        """Abort and reset stale, uninitialized, or fenced-recv P2P groups for ``src_addr``."""
-        if self._collective is None:
+        """Abort and reset stale, uninitialized, or fenced-recv P2P connections for ``src_addr``."""
+        if self._rendezvous is None:
             return
 
-        def _stale_peer(group) -> Any:
-            group_info = group._group_info
-            if group_info is None:
+        def _stale_peer(conn) -> Any:
+            spec = conn._spec
+            if spec is None:
                 return None
-            peer_info = next(
-                (w for w in group_info.workers if w.address == src_addr), None
+            peer_spec = next(
+                (p for p in spec.peers if p.address == src_addr),
+                None,
             )
             if (
-                peer_info is not None
-                and peer_info.generation > 0
-                and peer_info.generation < min_valid_generation
+                peer_spec is not None
+                and peer_spec.generation > 0
+                and peer_spec.generation < min_valid_generation
             ):
-                return peer_info
+                return peer_spec
             return None
 
         # Phase A (out-of-band): abort matching links so blocked threads exit
         # rendezvous / transport and release _comm_lock.
         phase_a_stale_peers: dict[str, Any] = {}
-        for group in list(self._collective._name_group_map.values()):
-            if not any(w == src_addr for w in group._worker_addresses):
+        for _, conn in self._rendezvous.snapshot_local_connections():
+            if not any(w == src_addr for w in conn._worker_addresses):
                 continue
-            stale_peer = _stale_peer(group)
-            if stale_peer is not None or group._group_info is None or force_local_reset:
+            stale_peer = _stale_peer(conn)
+            if stale_peer is not None or conn._spec is None or force_local_reset:
                 if stale_peer is not None:
-                    phase_a_stale_peers[group._group_name] = stale_peer
-                group.abort_local(
+                    phase_a_stale_peers[conn._name] = stale_peer
+                conn.abort_local(
                     reason=(
                         f"sender {src_addr.get_name()} fenced at gen "
                         f"{min_valid_generation}"
                     )
                 )
 
-        # Phase B (under _comm_lock): clean CollectiveManager state before local reset.
-        from ..manager import CollectiveManager
+        # Phase B (under _comm_lock): clean ConnectionManager state before local reset.
+        from ..manager import ConnectionManager
 
-        coll_manager = CollectiveManager.get_proxy()
+        conn_manager = ConnectionManager.get_proxy()
         with self._comm_lock:
-            for group in list(self._collective._name_group_map.values()):
-                if not any(w == src_addr for w in group._worker_addresses):
+            for _, conn in self._rendezvous.snapshot_local_connections():
+                if not any(w == src_addr for w in conn._worker_addresses):
                     continue
-                stale_peer = _stale_peer(group)
-                if stale_peer is None and group._group_info is None:
-                    stale_peer = phase_a_stale_peers.get(group._group_name)
+                stale_peer = _stale_peer(conn)
+                if stale_peer is None and conn._spec is None:
+                    stale_peer = phase_a_stale_peers.get(conn._name)
                 if stale_peer is not None:
                     if stale_peer.unique_id:
-                        coll_manager.unregister_collective_group_if_stale(
-                            group._group_name, src_addr, stale_peer.unique_id
+                        conn_manager.unregister_connection_if_stale(
+                            conn._name, src_addr, stale_peer.unique_id
                         )
                     else:
-                        coll_manager.unregister_collective_group(group._group_name)
-                    group.reset_on_failure(peer_dead=True)
+                        conn_manager.unregister_connection(conn._name)
+                    conn.reset_on_failure(peer_dead=True)
                 elif force_local_reset:
-                    coll_manager.advance_collective_group_epoch(group._group_name)
-                    group.reset_on_failure(peer_dead=True)
-                elif group._group_info is None:
-                    group.reset_on_failure(peer_dead=True)
+                    conn_manager.advance_connection_epoch(conn._name)
+                    conn.reset_on_failure(peer_dead=True)
+                elif conn._spec is None:
+                    conn.reset_on_failure(peer_dead=True)
 
     def _advance_sender_fence(
         self, src_addr: WorkerAddress, min_valid_generation: int
@@ -893,9 +894,9 @@ class ChannelWorker(Worker):
             item, (key, weight) = await recv_work.async_wait()
         except (StaleGenerationError, asyncio.CancelledError):
             raise
-        except BaseException as exc:
+        except Exception as exc:
             self.log_warning(f"Channel put recv from {src_addr} failed: {exc}")
-            return
+            raise
         finally:
             if tracked_entry is not None:
                 with self._generation_fence_lock:

@@ -27,7 +27,7 @@ from ..cluster import (
     resolve_group_names,
     resolve_worker_names,
 )
-from ..collective import (
+from ..connection import (
     AsyncChannelCommWork,
     AsyncChannelWork,
     AsyncWork,
@@ -795,27 +795,21 @@ class Channel:
             send_work = current_send_work[0]
             if send_work is None or send_work.done():
                 return
-            from ..collective.multi_channel_pg import MCProcessGroupError
+            from ..transport import TransportError
             from .channel_worker import StaleGenerationError
 
             send_err = (
                 err
-                if isinstance(err, (MCProcessGroupError, StaleGenerationError))
-                else MCProcessGroupError(
+                if isinstance(err, (TransportError, StaleGenerationError))
+                else TransportError(
                     f"channel put to {channel_addr.get_name()} failed: {err}"
                 )
             )
             send_work._fail_done(send_err)
-            collective = worker._collective
-            workers = sorted(
-                [worker.worker_address, channel_addr], key=lambda addr: addr.get_name()
+            worker.abort_peer_connection(
+                channel_addr,
+                reason=f"channel put to {channel_addr.get_name()} failed: {err}",
             )
-            group_name = collective._get_group_name(workers)
-            group = collective._name_group_map.get(group_name)
-            if group is not None:
-                group.abort_local(
-                    reason=f"channel put to {channel_addr.get_name()} failed: {err}"
-                )
 
         work.add_done_callback(_on_put_done)
 

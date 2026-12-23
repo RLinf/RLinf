@@ -20,8 +20,6 @@ from pathlib import Path
 from typing import Any, Optional
 
 import torch
-import uvicorn
-from fastapi import FastAPI, Request, Response
 from omegaconf import DictConfig
 from transformers import AutoTokenizer
 
@@ -192,48 +190,46 @@ class ServerRolloutWorker(Worker):
 
         # Output channel for continuous processing
 
-        # Setup FastAPI routes
+        self._http_server_name = "tracking_rollout"
+        self._http_server = None
+        self._server_started = False
         self._setup_routes()
-        self._server_task = None
 
     def _setup_routes(self):
-        """Setup FastAPI routes."""
-        app = FastAPI(title="OnlineRouterWorker", version="1.0.0")
-        app.add_route("/api/training/submit", self._handle_track, methods=["POST"])
-
-        # Init the HTTP server
-        self._server = uvicorn.Server(
-            uvicorn.Config(
-                app, host=self._server_host, port=self._server_port, log_level="info"
-            )
+        """Register HTTP routes on the worker's :class:`HTTPServer`."""
+        server = self.create_http_server(
+            self._http_server_name,
+            host=self._server_host,
+            port=self._server_port,
+            register=True,
         )
+        server.post("/api/training/submit", self._handle_track)
+        self._http_server = server
 
-    def server_start(self):
+    async def server_start(self):
         """Start service."""
-        assert self._server_task is None
-
-        # Start server in background task
-        self._server_task = asyncio.create_task(self._server.serve())
-
+        if self._server_started:
+            raise RuntimeError("ServerRolloutWorker HTTP server is already running.")
+        if self._http_server is None:
+            self._setup_routes()
+        await self._http_server.start()
+        self._server_port = self._http_server.port
+        self._server_started = True
         self.log_info(f"service started on {self._server_host}:{self._server_port}")
 
     async def server_stop(self):
         """Stop service."""
-        assert self._server_task is not None
-
-        # Stop the HTTP server
-        self._server.should_exit = True
-
-        # Wait the HTTP server to stop
-        await self._server_task
-
-        self._server_task = None
+        if not self._server_started and self._http_server is None:
+            return
+        await self.close_http_server(self._http_server_name)
+        self._http_server = None
+        self._server_started = False
         self.log_info("service stopped")
 
-    async def _handle_track(self, request: Request):
+    async def _handle_track(self, training_data: dict[str, Any]):
         """Handle training data submission from router's feedback_worker."""
-        # Parse incoming training data
-        training_data = await request.json()
+        if not isinstance(training_data, dict):
+            training_data = {}
 
         self.log_debug(
             f"Received training data: {training_data.get('metadata', {}).get('request_id', 'unknown')}"
@@ -251,17 +247,11 @@ class ServerRolloutWorker(Worker):
             # Put data into unified data source
             await self._data_source.put(training_data)
 
-        # Return response to router
-        response_data = {
+        return {
             "status": "submitted",
             "message": "Training data submitted successfully",
             "queue_position": self._data_source.qsize(),
         }
-
-        return Response(
-            content=json.dumps(response_data),
-            media_type="application/json",
-        )
 
     def _convert_training_data_to_rollout_result(
         self, training_data: dict[str, Any]

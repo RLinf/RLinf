@@ -529,6 +529,19 @@ class AsyncAgentRunner(AgentRunner):
                 rollout_metrics["rollout/buffer/repeatedly_dropped_prompts"] = (
                     buffer_metrics["repeatedly_dropped_prompts"]
                 )
+                for key in (
+                    "finished_groups",
+                    "finished_trajectories",
+                    "finished_trajectories_per_hour",
+                    "raw_gen_tokens",
+                    "raw_gen_tokens_per_s",
+                    "raw_generate_calls",
+                    "raw_rollout_reward_mean",
+                    "group_equal_reward_rate",
+                    "group_mixed_rate",
+                ):
+                    if key in buffer_metrics:
+                        rollout_metrics[f"rollout/buffer/{key}"] = buffer_metrics[key]
                 loaded_versions = list(self._rollout_loaded_versions.values())
                 rollout_metrics["rollout/loaded_version_min"] = min(loaded_versions)
                 rollout_metrics["rollout/loaded_version_max"] = max(loaded_versions)

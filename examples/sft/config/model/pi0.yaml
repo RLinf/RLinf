@@ -31,3 +31,4 @@ openpi:
   action_expert_variant: "gemma_300m"
   max_token_len: 48
   discrete_state_input: False
+  batch_invariant_ops: False

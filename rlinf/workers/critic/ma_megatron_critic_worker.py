@@ -23,10 +23,8 @@ from rlinf.algorithms.registry import calculate_adv_and_returns
 from rlinf.algorithms.utils import build_dynamic_advantage_kwargs
 from rlinf.data.schema.actor_batch import DynamicActorBatch
 from rlinf.data.schema.reasoning_results import DynamicRolloutResult
-from rlinf.hybrid_engines.megatron.utils import (
-    postprocess_ragged_seqs,
-    prepare_ragged_model_inputs,
-)
+from rlinf.hybrid_engines.megatron.multimodal_inputs import build_ragged_model_inputs
+from rlinf.hybrid_engines.megatron.utils import postprocess_ragged_seqs
 from rlinf.scheduler import Channel
 from rlinf.utils.data_iter_utils import (
     get_iterator_k_split,
@@ -78,18 +76,15 @@ class MAMegatronCritic(DynamicMegatronBatchMixin, MegatronCritic):
             batch = next(dataloader_iter)
             rows = [row.to(self.torch_device_type) for row in batch["input_ids"]]
             lengths = list(map(len, rows))
-            input_ids, attention_mask, position_ids, packed_params = (
-                prepare_ragged_model_inputs(rows, model)
-            )
+            module = unwrap_model(model)
+            model_inputs = build_ragged_model_inputs(batch, module, rows)
+            packed_params = model_inputs["packed_seq_params"]
             output = self.custom_forward(
                 model,
-                input_ids,
-                attention_mask,
-                position_ids,
+                **model_inputs,
                 sequence_parallel=self.transformer_config.sequence_parallel,
-                packed_seq_params=packed_params,
             )
-            if unwrap_model(model).post_process:
+            if module.post_process:
                 value_rows = [
                     torch.nn.functional.pad(row.squeeze(-1).float()[:-1], (1, 0))
                     for row in postprocess_ragged_seqs(output, packed_params, lengths)
@@ -102,13 +97,13 @@ class MAMegatronCritic(DynamicMegatronBatchMixin, MegatronCritic):
                     return output, lambda output, non_loss_data=True: values
                 width = self.role_cfg.model.encoder_seq_length
                 output = DynamicRolloutResult.materialize_actor_batch(
-                    {"values": value_rows}, width, 0, input_ids.device
+                    {"values": value_rows}, width, 0, rows[0].device
                 )["values"]
                 batch = DynamicRolloutResult.materialize_actor_batch(
                     {key: batch[key] for key in ("values", "returns", "response_mask")},
                     width,
                     0,
-                    input_ids.device,
+                    rows[0].device,
                 )
 
             if not self.return_loss:

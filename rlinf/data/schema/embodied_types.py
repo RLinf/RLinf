@@ -1377,9 +1377,9 @@ class LeRobotChunk:
         # A shortened chunk's last observation is the next pre-action state;
         # completion metadata carries its terminal outcome separately.
         has_final_observation = (
-            self.valid_action_mask is None
-            and isinstance(step_info, dict)
+            isinstance(step_info, dict)
             and "final_observation" in step_info
+            and "final_info" in step_info
         )
         if has_final_observation and done:
             info_without_reset = copy.deepcopy(step_info)
@@ -1664,11 +1664,13 @@ class LeRobotFrame:
     def _executed_action(
         action: np.ndarray, info: Any, action_dim: int
     ) -> tuple[np.ndarray, bool]:
-        """Apply an environment-recorded expert action when intervention is active."""
-        if not isinstance(info, dict) or not {
-            "intervene_action",
-            "intervene_flag",
-        }.issubset(info):
+        """Resolve the executed action and whether it came from an expert."""
+        if not isinstance(info, dict):
+            return action, False
+        executed_action = LeRobotChunk._to_numpy(info.get("executed_action"))
+        if executed_action is not None:
+            action = executed_action.reshape(-1)[:action_dim]
+        if not {"intervene_action", "intervene_flag"}.issubset(info):
             return action, False
 
         intervention_action = LeRobotChunk._to_numpy(info["intervene_action"])

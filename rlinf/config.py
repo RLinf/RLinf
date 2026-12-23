@@ -17,21 +17,21 @@ import importlib.util
 import logging
 import math
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional
 
 import torch
 import torch.nn.functional as F
-from omegaconf import OmegaConf, open_dict
+from omegaconf import ListConfig, OmegaConf, open_dict
 from omegaconf.dictconfig import DictConfig
 
 # Register built-in physical robots before parsing cluster hardware configs.
 import rlinf.robotics.robots  # noqa: F401
-from rlinf.envs import SupportedEnvType
-from rlinf.envs.layout import EnvLayout, EnvSpec, resolve_env_worker_interpreter
+from rlinf.envs.layout import EnvLayout, EnvSpec
 from rlinf.scheduler.cluster import Cluster, load_user_extension_module
+from rlinf.scheduler.placement import ComponentPlacement
 from rlinf.utils.fsdp_config import validate_fsdp_wrapper_config
 from rlinf.utils.placement import (
     EmbodiedComponentPlacement,
@@ -129,7 +129,6 @@ SupportedModel.LINGBOTVLA = SupportedModel.register("lingbotvla", force=True)
 SupportedModel.LINGBOTVLAV2 = SupportedModel.register("lingbotvlav2", force=True)
 SupportedModel.ABOT_M0 = SupportedModel.register("abot_m0", force=True)
 SupportedModel.RESNET_REWARD = SupportedModel.register("resnet", force=True)
-SupportedModel.CFG_MODEL = SupportedModel.register("cfg_model", force=True)
 SupportedModel.RECAP_VALUE_MODEL = SupportedModel.register(
     "recap_value_model", force=True
 )
@@ -193,7 +192,6 @@ EMBODIED_MODEL = set(
         SupportedModel.RESNET_REWARD,
         SupportedModel.GR00T_N1D6,
         SupportedModel.GR00T_N1D7,
-        SupportedModel.CFG_MODEL,
         SupportedModel.RECAP_VALUE_MODEL,
         SupportedModel.STEAM_VALUE_MODEL,
         SupportedModel.EVO1,
@@ -367,6 +365,10 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
             f"rollout.sglang.backend_type must be 'engine' or 'server', "
             f"but got {backend_type!r}."
         )
+        assert serving_mode in (None, "worker_http"), (
+            f"rollout.sglang.serving_mode must be None or 'worker_http' for "
+            f"LLM rollout, but got {serving_mode!r}."
+        )
         # For LLM rollout, only SGLangWorker (serving_mode unset) supports
         # backend_type='server'; serving_mode='worker_http' runs in-process.
         assert not (serving_mode is not None and backend_type == "server"), (
@@ -374,28 +376,6 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
             f"backend_type=server; the server backend is only implemented for "
             f"the default serving worker (leave serving_mode unset)."
         )
-        raw_env = cfg.get("env", None)
-        if raw_env is not None:
-            if not isinstance(raw_env, (dict, DictConfig)):
-                raise ValueError(
-                    f"rollout.sglang.env must be a mapping, found {raw_env!r}."
-                )
-            for key, value in raw_env.items():
-                if not isinstance(key, str) or not key:
-                    raise ValueError(
-                        "rollout.sglang.env keys must be non-empty strings, "
-                        f"found {key!r}."
-                    )
-                if not isinstance(value, str):
-                    raise ValueError(
-                        f"rollout.sglang.env[{key!r}] must be a string, "
-                        f"found {value!r}."
-                    )
-            if len(raw_env) > 0 and backend_type != "server":
-                raise ValueError(
-                    "rollout.sglang.env is only supported with "
-                    f"rollout.sglang.backend_type='server', found {backend_type!r}."
-                )
         return cfg
 
     def validate_vllm_cfg(cfg):
@@ -489,6 +469,15 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
                     for name, value in defaults.items():
                         if cfg.sglang.get(name) is None:
                             cfg.sglang[name] = value
+            from rlinf.workers.rollout.sglang.server_args import (
+                validate_sglang_config,
+            )
+
+            validate_sglang_config(
+                cfg.sglang,
+                sync_mtp=cfg.sync_mtp,
+                is_rl_training=actor_cfg is not None,
+            )
 
         else:
             if qwen_megatron and load_mtp:
@@ -1528,28 +1517,29 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
     if only_eval:
         return
 
-    # RoboTwin skips intermediate renders unless the config turns them back on.
-    # LIBERO and Behavior render every step unless the config skips them.
-    skip_intermediate_renders_default = {
-        SupportedEnvType.ROBOTWIN: True,
-        SupportedEnvType.LIBERO: False,
-        SupportedEnvType.BEHAVIOR: False,
-    }
+    from rlinf.envs import EnvRegistry
+
     train_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("train", None), "env.train")
+    env_dir = cfg.env.train.get("dir", None) or cfg.env.get("dir", None) or ".rlinf"
     for path, train_env in train_env_cfgs.items():
-        env_type = SupportedEnvType(train_env.env_type)
-        if env_type not in skip_intermediate_renders_default:
+        manifest = _get_env_manifest(
+            EnvRegistry,
+            train_env.env_type,
+            env_dir=train_env.get("dir", None) or env_dir,
+        )
+        policy = EnvRegistry.get_config_policy(manifest.name)
+        if policy.skip_intermediate_renders_default is None:
             continue
         skip_intermediate_renders = bool(
             train_env.get(
                 "skip_intermediate_renders",
-                skip_intermediate_renders_default[env_type],
+                policy.skip_intermediate_renders_default,
             )
         )
         assert not skip_intermediate_renders, (
             "algorithm.dagger.online_lerobot.enabled requires "
             f"{path}.skip_intermediate_renders=False for env_type "
-            f"{env_type.value!r}. Skipped intermediate renders drop the "
+            f"{manifest.name!r}. Skipped intermediate renders drop the "
             "observation for each action."
         )
 
@@ -2075,6 +2065,13 @@ def validate_embodied_cfg(cfg):
         validate_openwam_eval_cfg(cfg)
 
     _validate_rollout_precision_cfg(cfg, model_type, only_eval)
+    if not only_eval and (
+        algorithm_cfg.get("kl_clip_target") is not None
+        or algorithm_cfg.get("kl_stop") is not None
+    ):
+        from rlinf.models import validate_model_kl_cfg
+
+        validate_model_kl_cfg(cfg, model_type, only_eval=only_eval)
     validate_env_policy_fields(cfg, model_cfg)
     validate_model_envs(cfg, model_cfg)
     for index, adapter in enumerate(model_cfg.get("merged_loras", None) or []):
@@ -2278,6 +2275,11 @@ def validate_embodied_cfg(cfg):
             f"got {model_cfg.model_type!r}."
         )
         openpi_cfg = model_cfg.get("openpi", {})
+        openpi_task = str(openpi_cfg.get("task", "sft") or "sft").lower()
+        assert openpi_task != "cfg", (
+            "rollout_backend='phyai' does not support OpenPI CFG guidance "
+            "(openpi.task='cfg'); use rollout_backend='huggingface'."
+        )
         assert model_cfg.get("pi05", True), (
             "Expected model.pi05=True for rollout_backend='phyai', "
             f"got {model_cfg.get('pi05')!r}."
@@ -2756,8 +2758,6 @@ def validate_embodied_cfg(cfg):
             stage_num=stage_num,
             actor_world_size=component_placement.get_world_size("actor"),
         )
-    for rank in range(env_world_size):
-        resolve_env_worker_interpreter(cfg, rank, env_world_size)
     with open_dict(cfg):
         weight_sync_interval = cfg.runner.get("weight_sync_interval", 1)
         assert weight_sync_interval > 0, "weight_sync_interval must be greater than 0"
@@ -2773,51 +2773,41 @@ def validate_embodied_cfg(cfg):
             env_cfg.get("enable_offload", False) for env_cfg in train_env_cfgs.values()
         )
         eval_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("eval", None), "env.eval")
-        terminal_offload_envs = {
-            SupportedEnvType.ROBODOJO,
-            SupportedEnvType.ROBOLAB,
-        }
+        from rlinf.envs import EnvRegistry
+
+        env_root_dir = cfg.env.get("dir", None) or ".rlinf"
+        train_mode_dir = (
+            cfg.env.train.get("dir", None)
+            if cfg.env.get("train", None) is not None
+            else None
+        )
+        eval_mode_dir = (
+            cfg.env.eval.get("dir", None)
+            if cfg.env.get("eval", None) is not None
+            else None
+        )
+        policy_setup = model_cfg.get("policy_setup", None)
         for env_path, env_cfg in {**train_env_cfgs, **eval_env_cfgs}.items():
-            env_type = SupportedEnvType(env_cfg.env_type)
-            if env_type in terminal_offload_envs:
+            is_eval_env = env_path.startswith("env.eval")
+            mode_dir = eval_mode_dir if is_eval_env else train_mode_dir
+            manifest = _get_env_manifest(
+                EnvRegistry,
+                env_cfg.env_type,
+                env_dir=env_cfg.get("dir", None) or mode_dir or env_root_dir,
+            )
+            policy = EnvRegistry.get_config_policy(manifest.name)
+            if not policy.supports_offload:
                 assert not env_cfg.get("enable_offload", False), (
-                    f"{env_path}.enable_offload must be false for {env_type.value}; "
-                    "its Isaac simulator lifecycle does not support suspend/resume."
+                    f"{env_path}.enable_offload must be false for {manifest.name}; "
+                    "its simulator lifecycle does not support suspend/resume."
                 )
-        for env_cfg in eval_env_cfgs.values():
-            if SupportedEnvType(env_cfg.env_type) == SupportedEnvType.MANISKILL:
-                with open_dict(env_cfg):
-                    env_cfg._reconfigure_on_full_reset = (
-                        env_cfg.use_fixed_reset_state_ids
-                    )
-
-        def get_robot_control_mode(robot: str):
-            if robot == "panda-qpos":
-                return "pd_joint_delta_pos"
-            elif robot == "panda-ee-dpos":
-                return "pd_ee_delta_pos"
-            elif robot == "panda-ee-target-dpos":  # for GSEnv
-                return "pd_ee_target_delta_pose"
-            elif "google_robot_static" in robot:
-                return "arm_pd_ee_delta_pose_align_interpolate_by_planner_gripper_pd_joint_target_delta_pos_interpolate_by_planner"
-            elif "widowx" in robot:
-                return "arm_pd_ee_target_delta_pose_align2_gripper_pd_joint_pos"
-            elif "panda" in robot:
-                return "pd_ee_body_target_delta_pose_real_root_frame"
-            else:
-                raise NotImplementedError(f"Robot {robot} not supported")
-
-        env_cfgs = {**train_env_cfgs, **eval_env_cfgs}
-        for env_path, env_cfg in env_cfgs.items():
-            env_type = SupportedEnvType(env_cfg.env_type)
-            if env_type == SupportedEnvType.MANISKILL:
-                env_cfg.init_params.control_mode = get_robot_control_mode(
-                    model_cfg.policy_setup
-                )
-            elif env_type == SupportedEnvType.BEHAVIOR:
-                assert env_cfg.base_config_name == "r1pro_behavior", (
-                    f"Only r1pro_behavior is supported for omnigibson, got "
-                    f"{env_path}.base_config_name={env_cfg.base_config_name!r}"
+            if policy.validate is not None:
+                policy.validate(
+                    env_cfg,
+                    env_path=env_path,
+                    mode="eval" if is_eval_env else "train",
+                    policy_setup=policy_setup,
+                    strict=True,
                 )
 
     if model_type == SupportedModel.SUPERMIMIC:
@@ -2829,9 +2819,191 @@ def validate_embodied_cfg(cfg):
         validate_supermimic_cfg(cfg, only_eval=only_eval)
         if not only_eval:
             check_supermimic_placement(cfg, component_placement)
+    validate_env_sandbox_cfg(cfg)
     validate_online_lerobot_env_cfg(cfg)
     validate_weight_sync_overlap_cfg(cfg)
     return cfg
+
+
+def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
+    """Validate top-level ``sandboxes:`` plus env sandbox, endpoint, and compression settings."""
+    from typing import get_args
+
+    from rlinf.envs.process.config import ProcessConfig
+    from rlinf.envs.sandbox import SandboxRegistry
+    from rlinf.scheduler.transport.codec import CompressionCodec
+
+    sandboxes = SandboxRegistry.parse_named_configs(cfg.get("sandboxes", None))
+    env_root = cfg.get("env", None)
+    if env_root is None:
+        return
+    valid_compressions = get_args(CompressionCodec)
+    serving_keys = (
+        "dir",
+        "python",
+        "process",
+        "sandbox",
+        "endpoint",
+        "warm_size",
+        "transport_compression",
+    )
+    blocks: list[tuple[str, Any]] = [("env", env_root)]
+    for mode in ("train", "eval"):
+        sub = env_root.get(mode, None)
+        if sub is None:
+            continue
+        if EnvLayout.is_heterogeneous(sub):
+            for key in serving_keys:
+                if sub.get(key, None) is not None:
+                    raise ValueError(
+                        f"env.{mode} lists its envs under env.{mode}.{EnvLayout.ENVS_KEY}, "
+                        f"so env.{mode}.{key} cannot be set at mode level; set it on each "
+                        f"env under env.{mode}.{EnvLayout.ENVS_KEY} instead."
+                    )
+            for item_path, item in EnvLayout.env_cfgs(sub, f"env.{mode}").items():
+                if isinstance(item, (dict, DictConfig)):
+                    blocks.append((item_path, item))
+        else:
+            blocks.append((f"env.{mode}", sub))
+    for path, block in blocks:
+        EnvLayout.reject_removed_interpreter(block, path)
+        python_exec = block.get("python", None)
+        if python_exec is not None and (
+            not isinstance(python_exec, str) or not python_exec.strip()
+        ):
+            raise ValueError(
+                f"Expected non-empty string for {path}.python, got {python_exec!r}."
+            )
+        raw_process = block.get("process", None)
+        if raw_process is not None:
+            try:
+                ProcessConfig.parse(raw_process, path=f"{path}.process")
+            except TypeError as exc:
+                raise ValueError(str(exc)) from exc
+        SandboxRegistry.resolve_named_ref(
+            block.get("sandbox", None), sandboxes, path=path
+        )
+        comp = block.get("transport_compression", None)
+        if comp is not None and str(comp) not in valid_compressions:
+            raise ValueError(
+                f"Expected {path}.transport_compression in {valid_compressions}, got {comp!r}."
+            )
+        warm_size = block.get("warm_size", None)
+        if warm_size is not None and int(warm_size) < 0:
+            raise ValueError(f"Expected {path}.warm_size >= 0, got {warm_size!r}.")
+        endpoint = block.get("endpoint", None)
+        if endpoint is not None:
+            if isinstance(endpoint, str):
+                endpoints = [endpoint]
+            elif isinstance(endpoint, (list, tuple, ListConfig)):
+                endpoints = list(endpoint)
+                if not endpoints:
+                    raise ValueError(f"Expected non-empty list in {path}.endpoint.")
+            else:
+                raise ValueError(
+                    f"Expected HTTP/HTTPS string or list in {path}.endpoint, got {endpoint!r}."
+                )
+            for ep in endpoints:
+                ep_str = str(ep)
+                if not (ep_str.startswith("http://") or ep_str.startswith("https://")):
+                    raise ValueError(
+                        f"Expected HTTP/HTTPS URL in {path}.endpoint, got {ep!r}."
+                    )
+
+    top_endpoint = env_root.get("endpoint", None)
+    if top_endpoint is not None:
+        train_sub = env_root.get("train", None)
+        eval_sub = env_root.get("eval", None)
+        runner_cfg = cfg.get("runner", None)
+        eval_enabled = eval_sub is not None and (
+            runner_cfg is None
+            or runner_cfg.get("only_eval", False)
+            or int(runner_cfg.get("val_check_interval", 0)) > 0
+        )
+        train_enabled = train_sub is not None and (
+            runner_cfg is None or not runner_cfg.get("only_eval", False)
+        )
+
+        def _mode_has_explicit_endpoints(sub: Any, path: str) -> bool:
+            env_cfgs = EnvLayout.env_cfgs(sub, path)
+            return bool(env_cfgs) and all(
+                isinstance(item, (dict, DictConfig))
+                and item.get("endpoint", None) is not None
+                for item in env_cfgs.values()
+            )
+
+        if (
+            train_enabled
+            and eval_enabled
+            and (
+                not _mode_has_explicit_endpoints(train_sub, "env.train")
+                or not _mode_has_explicit_endpoints(eval_sub, "env.eval")
+            )
+        ):
+            raise ValueError(
+                "Top-level env.endpoint cannot be shared when both env.train and "
+                "env.eval are enabled; set env.train.endpoint and/or env.eval.endpoint separately."
+            )
+
+
+def resolve_robot_control_mode(robot: str) -> str:
+    """Derive ManiSkill ``control_mode`` from a model ``policy_setup`` string."""
+    if robot == "panda-qpos":
+        return "pd_joint_delta_pos"
+    elif robot == "panda-ee-dpos":
+        return "pd_ee_delta_pos"
+    elif robot == "panda-ee-target-dpos":  # for GSEnv
+        return "pd_ee_target_delta_pose"
+    elif "google_robot_static" in robot:
+        return "arm_pd_ee_delta_pose_align_interpolate_by_planner_gripper_pd_joint_target_delta_pos_interpolate_by_planner"
+    elif "widowx" in robot:
+        return "arm_pd_ee_target_delta_pose_align2_gripper_pd_joint_pos"
+    elif "panda" in robot:
+        return "pd_ee_body_target_delta_pose_real_root_frame"
+    else:
+        raise NotImplementedError(f"Robot {robot} not supported")
+
+
+def _get_env_manifest(env_registry: Any, env_type: Any, *, env_dir: Any = None) -> Any:
+    try:
+        return env_registry.get(env_type, env_dir=env_dir)
+    except KeyError as exc:
+        raise ValueError(
+            f"{env_type!r} is not a registered environment in EnvRegistry."
+        ) from exc
+
+
+def resolve_embodied_env_defaults(
+    env_type: str,
+    env_cfg: dict[str, Any],
+    full_cfg: dict[str, Any],
+    *,
+    mode: str = "train",
+    env_dir: Any = None,
+) -> None:
+    """Fill derived embodied env defaults from a full training YAML dict."""
+    from rlinf.envs import EnvRegistry
+
+    try:
+        manifest = EnvRegistry.get(env_type, env_dir=env_dir)
+    except KeyError:
+        return
+    policy = EnvRegistry.get_config_policy(manifest.name)
+    if policy.validate is None:
+        return
+    policy_setup = None
+    for section in ("actor", "rollout"):
+        model_block = (full_cfg.get(section) or {}).get("model")
+        if isinstance(model_block, dict) and model_block.get("policy_setup"):
+            policy_setup = str(model_block["policy_setup"])
+            break
+    policy.validate(
+        env_cfg,
+        env_path=f"env.{mode}",
+        mode=mode,
+        policy_setup=policy_setup,
+        strict=False,
+    )
 
 
 def validate_openpi_art_cfg(cfg: DictConfig) -> None:
@@ -2937,6 +3109,7 @@ def validate_offline_cfg(cfg: DictConfig) -> DictConfig:
         raise AssertionError("offline training requires algorithm.gamma")
     if actor_seed is None:
         raise AssertionError("offline training requires actor.seed")
+    validate_env_sandbox_cfg(cfg)
 
     actor_global_int = int(actor_global)
     actor_micro_int = int(actor_micro)
@@ -3104,6 +3277,90 @@ def _is_ma_fsdp_reinforce(cfg: DictConfig) -> bool:
     )
 
 
+def _ensure_searchr1_ppo_sglang_server_default(cfg: DictConfig) -> None:
+    """Default ``rollout.sglang.backend_type`` to ``'server'`` for sync SearchR1 PPO."""
+    if (
+        OmegaConf.select(cfg, "reward.reward_type", default=None) != "searchr1"
+        or not OmegaConf.select(cfg, "critic.use_critic_model", default=False)
+        or not OmegaConf.select(cfg, "runner.synchronous", default=False)
+        or OmegaConf.select(cfg, "actor.training_backend", default=None) != "megatron"
+        or OmegaConf.select(cfg, "critic.training_backend", default=None) != "megatron"
+        or OmegaConf.select(cfg, "rollout.rollout_backend", default="sglang")
+        != "sglang"
+    ):
+        return
+    with open_dict(cfg.rollout):
+        if cfg.rollout.get("sglang", None) is None:
+            cfg.rollout.sglang = {}
+        cfg.rollout.sglang.setdefault("backend_type", "server")
+
+
+def _component_physical_devices(
+    component_placement: ComponentPlacement,
+    cluster: Cluster,
+    component_name: str,
+) -> set[tuple[int, int]]:
+    """Return ``(cluster_node_rank, local_hardware_rank)`` pairs for a component."""
+    placements = component_placement.get_strategy(component_name).get_placement(cluster)
+    return {
+        (placement.cluster_node_rank, hw_rank)
+        for placement in placements
+        for hw_rank in placement.local_hardware_ranks
+    }
+
+
+def _validate_sglang_offload_speculative_cfg(cfg: DictConfig) -> None:
+    """Reject disabling draft CPU backup when placement offloads SGLang rollout."""
+    rollout_cfg = cfg.get("rollout", None)
+    if (
+        rollout_cfg is None
+        or rollout_cfg.get("rollout_backend", "sglang") != "sglang"
+        or rollout_cfg.get("sglang", None) is None
+    ):
+        return
+
+    from rlinf.workers.rollout.sglang.server_args import (
+        needs_offload_draft_backup_check,
+        validate_sglang_offload_speculative_config,
+    )
+
+    enforce_eager = bool(rollout_cfg.get("enforce_eager", False))
+    sync_mtp = bool(rollout_cfg.get("sync_mtp", False))
+    if not needs_offload_draft_backup_check(
+        rollout_cfg.sglang,
+        enforce_eager=enforce_eager,
+        sync_mtp=sync_mtp,
+    ):
+        return
+
+    cluster = Cluster()
+    component_placement = ComponentPlacement(cfg, cluster)
+    is_auto = (
+        bool(OmegaConf.select(cfg, "cluster.auto_scheduler", default=False))
+        and "critic" not in component_placement.components
+    )
+    will_offload = is_auto
+    if (
+        not will_offload
+        and "actor" in component_placement.components
+        and "rollout" in component_placement.components
+    ):
+        actor_devices = _component_physical_devices(
+            component_placement, cluster, "actor"
+        )
+        rollout_devices = _component_physical_devices(
+            component_placement, cluster, "rollout"
+        )
+        will_offload = not actor_devices.isdisjoint(rollout_devices)
+
+    validate_sglang_offload_speculative_config(
+        rollout_cfg.sglang,
+        enforce_eager=enforce_eager,
+        sync_mtp=sync_mtp,
+        will_offload=will_offload,
+    )
+
+
 def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
     assert (
         _is_ma_fsdp_reinforce(cfg)
@@ -3153,8 +3410,11 @@ def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
         )
         _validate_ppo_clip_cfg(cfg.algorithm)
 
+        _ensure_searchr1_ppo_sglang_server_default(cfg)
         cfg.rollout = validate_rollout_cfg(
-            cfg.rollout, cfg.algorithm, cfg.get("actor", None)
+            cfg.rollout,
+            cfg.algorithm,
+            cfg.get("actor", None),
         )
     return cfg
 
@@ -3262,9 +3522,7 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
             raise ValueError(
                 "SearchR1 PPO requires Megatron actor/critic and SGLang rollout."
             )
-        if "sglang" not in cfg.rollout:
-            cfg.rollout.sglang = {}
-        cfg.rollout.sglang.setdefault("backend_type", "server")
+        _ensure_searchr1_ppo_sglang_server_default(cfg)
         if cfg.algorithm.kl_beta != 0 or cfg.algorithm.get("reinpp_kl_beta", 0) != 0:
             raise ValueError("SearchR1 PPO requires zero KL reward/loss coefficients.")
         if cfg.algorithm.group_size != 1:
@@ -3945,6 +4203,20 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             512 * 1024 * 1024,
             path="session_server",
         )
+        merge_turns = session_cfg.get("merge_continuous_turns", "auto")
+        if merge_turns != "auto" and type(merge_turns) is not bool:
+            raise ValueError(
+                "session_server.merge_continuous_turns must be 'auto' or a bool, "
+                f"found {merge_turns!r}."
+            )
+        session_cfg.merge_continuous_turns = merge_turns
+        suppress_visual = session_cfg.get("suppress_visual_special_tokens", False)
+        if type(suppress_visual) is not bool:
+            raise ValueError(
+                "session_server.suppress_visual_special_tokens must be a bool, "
+                f"found {suppress_visual!r}."
+            )
+        session_cfg.suppress_visual_special_tokens = suppress_visual
         session_cfg.generate_timeout_s = _coerce_cfg_float(
             session_cfg, "generate_timeout_s", 600.0, path="session_server"
         )
@@ -4009,6 +4281,16 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
                 session_cfg,
                 "max_media_store_bytes",
                 8 * 1024**3,
+                path="session_server",
+            )
+        default_image_cache_bytes = 2 * 1024**3
+        if "max_image_cache_bytes" not in session_cfg:
+            session_cfg.max_image_cache_bytes = default_image_cache_bytes
+        elif session_cfg.max_image_cache_bytes is not None:
+            session_cfg.max_image_cache_bytes = _coerce_cfg_int(
+                session_cfg,
+                "max_image_cache_bytes",
+                default_image_cache_bytes,
                 path="session_server",
             )
         # Checked before the conversion: dict() of anything else raises a
@@ -4105,6 +4387,23 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             f"or None, found {cfg.session_server.max_media_store_bytes!r}."
         )
     if (
+        cfg.session_server.max_image_cache_bytes is not None
+        and cfg.session_server.max_image_cache_bytes < 0
+    ):
+        raise ValueError(
+            "session_server.max_image_cache_bytes must be a non-negative int "
+            f"or None, found {cfg.session_server.max_image_cache_bytes!r}."
+        )
+    if (
+        cfg.session_server.verify_assembly
+        and cfg.session_server.suppress_visual_special_tokens
+    ):
+        raise ValueError(
+            "session_server.verify_assembly=True cannot be combined with "
+            "session_server.suppress_visual_special_tokens=True: visual token "
+            "suppression injects logit_bias into forwarded sampling_params."
+        )
+    if (
         cfg.session_server.max_concurrent_requests is not None
         and cfg.session_server.max_concurrent_requests < 1
     ):
@@ -4147,14 +4446,14 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             f"'server', found {backend_type!r}: the session servers forward "
             "generates to the engines' HTTP frontends."
         )
-    sglang_env = OmegaConf.select(cfg, "rollout.sglang.env", default=None)
-    if isinstance(sglang_env, (dict, DictConfig)) and (
-        "SGLANG_TIMEOUT_KEEP_ALIVE" in sglang_env
-    ):
-        raise ValueError(
-            "rollout.sglang.env must not set 'SGLANG_TIMEOUT_KEEP_ALIVE' when "
-            "session_server.enable is true; configure "
-            "session_server.engine_keep_alive_s instead."
+    sglang_cfg = OmegaConf.select(cfg, "rollout.sglang", default=None)
+    if sglang_cfg is not None:
+        from rlinf.workers.rollout.sglang.server_args import validate_env
+
+        validate_env(
+            sglang_cfg.get("env", None),
+            backend_type=sglang_cfg.get("backend_type", "engine"),
+            session_server_enabled=True,
         )
 
     session_task_type = resolve_session_task_type(cfg)
@@ -4326,6 +4625,16 @@ def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
         raise ValueError(
             "algorithm.score_centering=True requires "
             f"session_server.topk_log_probs > 0, found {topk_log_probs!r}."
+        )
+    if bool(
+        OmegaConf.select(
+            cfg, "session_server.suppress_visual_special_tokens", default=False
+        )
+    ):
+        raise ValueError(
+            "algorithm.score_centering=True requires full-support sampling "
+            "and cannot be combined with "
+            "session_server.suppress_visual_special_tokens=True."
         )
     return cfg
 
@@ -4658,6 +4967,23 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         distributed_log_dir=cfg.runner.per_worker_log_path,
     )
 
+    only_eval = cfg.runner.get("only_eval", False) or cfg.runner.task_type in {
+        "embodied_eval",
+        "reasoning_eval",
+    }
+    algorithm_cfg = cfg.get("algorithm", None) or {}
+    if not only_eval and cfg.runner.task_type != "embodied":
+        if algorithm_cfg.get("kl_clip_target") is not None:
+            raise ValueError(
+                "algorithm.kl_clip_target is only supported for runner.task_type='embodied', "
+                f"got {cfg.runner.task_type!r}."
+            )
+        raw_kl_stop = algorithm_cfg.get("kl_stop")
+        if isinstance(raw_kl_stop, Mapping) and raw_kl_stop.get("enabled", False):
+            raise ValueError(
+                "algorithm.kl_stop is only supported for runner.task_type='embodied', "
+                f"got {cfg.runner.task_type!r}."
+            )
     _validate_lm_head_chunk_size(cfg)
     if cfg.runner.task_type not in ("embodied", "embodied_eval", "offline"):
         if _parse_rollout_match_actor_precision(cfg):
@@ -4687,7 +5013,6 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         )
         _resolve_megatron_model_type(cfg.actor.model, actor_hf_config)
         _validate_megatron_mtp_cfg(cfg.actor)
-
     if cfg.runner.task_type == "embodied":
         cfg = validate_embodied_cfg(cfg)
     elif cfg.runner.task_type == "embodied_eval":
@@ -4706,6 +5031,11 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         cfg = validate_sft_cfg(cfg)
     elif cfg.runner.task_type == "offline":
         cfg = validate_offline_cfg(cfg)
+
+    if cfg.runner.task_type in ("reasoning", "coding_online_rl") and not cfg.runner.get(
+        "only_eval", False
+    ):
+        _validate_sglang_offload_speculative_cfg(cfg)
 
     if cfg.runner.task_type != "sft" and not cfg.runner.get("only_eval", False):
         if adv_requires_group_baseline(
@@ -4961,6 +5291,16 @@ def build_transformer_config(cfg) -> "TransformerConfig":
         "enable_cuda_graph": cfg.get("enable_cuda_graph", False),
     }
 
+    if "attention_backend" in cfg and cfg.get("attention_backend") is not None:
+        raise ValueError(
+            "Configure Megatron attention_backend under "
+            "model.mcore_customization_config.attention_backend instead of "
+            "top-level model.attention_backend."
+        )
+
+    valid_transformer_fields = {
+        field.name for field in dataclasses.fields(TransformerConfig)
+    }
     # populate the transformer config dict
     for field in dataclasses.fields(TransformerConfig):
         # config mapping has second highest priority
@@ -4975,13 +5315,38 @@ def build_transformer_config(cfg) -> "TransformerConfig":
                 model_parallel_config, field.name
             )
 
+    # Apply TransformerConfig fields from mcore_customization_config before
+    # construction so __post_init__ checks run, while still allowing
+    # subclass/provider-specific fields (validated against provider on mbridge).
+    extra_custom_fields: dict[str, Any] = {}
+    mcore_customization_config_dict = cfg.get("mcore_customization_config", None)
+    if mcore_customization_config_dict is not None:
+        if not isinstance(mcore_customization_config_dict, (dict, DictConfig)):
+            raise ValueError(
+                "mcore_customization_config must be a mapping, "
+                f"got {type(mcore_customization_config_dict).__name__}."
+            )
+        for key, value in mcore_customization_config_dict.items():
+            if key in valid_transformer_fields:
+                transformer_config_dict[key] = value
+            else:
+                extra_custom_fields[key] = value
+
+    if isinstance(transformer_config_dict.get("attention_backend"), str):
+        from megatron.core.transformer.enums import AttnBackend
+
+        backend = transformer_config_dict["attention_backend"]
+        try:
+            transformer_config_dict["attention_backend"] = AttnBackend[backend]
+        except KeyError as error:
+            valid = ", ".join(AttnBackend.__members__)
+            raise ValueError(
+                f"Unknown Megatron attention backend {backend!r}; expected one of: {valid}."
+            ) from error
+
     transformer_config = TransformerConfig(**transformer_config_dict)
-
-    # pass mcore customization configs directly to mcore
-    mcore_customization_config_dict = cfg.get("mcore_customization_config", {})
-    for key, value in mcore_customization_config_dict.items():
+    for key, value in extra_custom_fields.items():
         setattr(transformer_config, key, value)
-
     return transformer_config
 
 

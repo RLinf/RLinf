@@ -33,10 +33,10 @@ from rlinf.config import torch_dtype_from_precision
 from rlinf.data.schema.reasoning_requests import RolloutRequest, SeqGroupInfo
 from rlinf.data.schema.reasoning_results import RolloutResult
 from rlinf.scheduler import Channel, Worker
-from rlinf.scheduler.dynamic_scheduler.manager import RolloutScalingScheduler
-from rlinf.scheduler.dynamic_scheduler.utils import get_scheduler_channel
 from rlinf.utils.data_process import process_image_data
 from rlinf.utils.placement import ModelParallelComponentPlacement
+from rlinf.workers.dynamic_scheduler.manager import RolloutScalingScheduler
+from rlinf.workers.dynamic_scheduler.utils import get_scheduler_channel
 from rlinf.workers.rollout.utils import RunningStatusManager, print_vllm_outputs
 
 from . import VLLM_WORKER_CLS, VLLMExecutor
@@ -108,6 +108,10 @@ class VLLMWorker(Worker):
         os.environ["VLLM_ATTENTION_BACKEND"] = self._cfg.rollout.vllm.attention_backend
         # set True to use AsyncMPClient, which uses async calls.
         os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "1"
+        # Reserve a node-unique, non-ephemeral port via RLinf's PortLock so
+        # concurrent VLLMWorker actors do not collide in vLLM's unlocked
+        # get_open_port() during MultiprocExecutor startup.
+        os.environ["VLLM_PORT"] = str(self.acquire_free_port())
         if self._cfg.rollout.vllm.torch_profiler_dir is not None:
             os.environ["VLLM_TORCH_PROFILER_DIR"] = (
                 self._cfg.rollout.vllm.torch_profiler_dir

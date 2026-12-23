@@ -403,11 +403,11 @@ class WorkerManager(Manager):
             if not watcher_alive:
                 # Watcher is itself mid-restart (or permanently gone).  We
                 # CANNOT drop the notification: if we do, the central
-                # ``CollectiveGroupInfo`` recording the dead peer's
+                # ``ConnectionSpec`` recording the dead peer's
                 # ``unique_id`` will never be torn down (only the handler on a
-                # live watcher calls ``unregister_collective_group[_if_stale]``),
+                # live watcher calls ``unregister_connection[_if_stale]``),
                 # and the watcher's replacement will later fetch that stale
-                # entry via ``CollectiveManager.get_collective_group`` and
+                # entry via ``ConnectionManager.get_connection`` and
                 # wedge on a never-matching epoch.  Buffer instead and flush
                 # when the watcher is reachable again.
                 deferred_watcher_addresses.append(watcher_address)
@@ -935,18 +935,18 @@ class WorkerManager(Manager):
                 import ray
 
                 if ray.is_initialized():
-                    from .coll_manager import CollectiveManager
                     from .command_manager import CommandManager
+                    from .connection_manager import ConnectionManager
 
                     try:
-                        CollectiveManager.get_proxy(
+                        ConnectionManager.get_proxy(
                             no_wait=True
-                        ).unregister_collective_groups_for_dead_worker(
+                        ).unregister_connections_for_dead_worker(
                             worker_address, dead_unique_id=dead_unique_id
                         )
                     except (ray.exceptions.RayError, ValueError, RuntimeError) as exc:
                         self._logger.debug(
-                            f"Failed to unregister collective groups for dead worker "
+                            f"Failed to unregister connections for dead worker "
                             f"{worker_address.get_name()}: {exc}"
                         )
                     try:

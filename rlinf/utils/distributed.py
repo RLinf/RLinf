@@ -65,23 +65,32 @@ parallel_state = _LazyParallelState()
 
 
 def balance_rollout_groups(
-    results: list["DynamicRolloutResult"], dp_group: ProcessGroup
+    results: list["DynamicRolloutResult"],
+    dp_group: ProcessGroup,
+    *,
+    chunk_bytes: int = 128 * 1024 * 1024,
 ) -> list["DynamicRolloutResult"]:
     """Redistribute complete, real-length question groups before model broadcast.
 
     Only group costs and byte counts are gathered. Local groups stay on their
-    owner; remote groups travel once in variable-sized all-to-all byte buffers.
+    owner; remote groups travel in bounded-size all-to-all byte buffers so large
+    multimodal payloads stay within GPU VRAM and host RAM limits.
 
     Args:
         results: Complete CPU question groups received by this DP data-I/O rank.
             Counts may differ by rank; the global count must be divisible by
             the DP world size and provide at least one group per rank.
         dp_group: Process group connecting the DP data-I/O ranks.
+        chunk_bytes: Maximum per-round staging buffer budget (in bytes) per
+            direction for ``all_to_all_single``.
 
     Returns:
         The complete groups assigned to this rank, in partition order.
     """
     from rlinf.utils.data_iter_utils import get_seqlen_balanced_partitions
+
+    if chunk_bytes <= 0:
+        raise ValueError(f"chunk_bytes must be positive, got {chunk_bytes!r}.")
 
     world_size = torch.distributed.get_world_size(dp_group)
     rank = torch.distributed.get_rank(dp_group)
@@ -112,28 +121,113 @@ def balance_rollout_groups(
         if torch.distributed.get_backend(dp_group) == "gloo"
         else Worker.torch_platform.current_device()
     )
+    is_cpu = device == "cpu"
+
+    # Gather the full world_size x world_size byte-count matrix in a single
+    # collective so every rank derives both its receive counts and an identical
+    # global chunk-round count with no extra synchronization.
     send_sizes = torch.tensor(
         [len(data) for data in payloads], dtype=torch.int64, device=device
     )
-    recv_sizes = torch.empty_like(send_sizes)
-    torch.distributed.all_to_all_single(recv_sizes, send_sizes, group=dp_group)
-    send_counts, recv_counts = send_sizes.cpu().tolist(), recv_sizes.cpu().tolist()
-    data = bytearray(b"".join(payloads))
-    send = (
-        torch.frombuffer(data, dtype=torch.uint8).to(device)
-        if data
-        else torch.empty(0, dtype=torch.uint8, device=device)
-    )
-    recv = torch.empty(sum(recv_counts), dtype=torch.uint8, device=device)
-    torch.distributed.all_to_all_single(
-        recv, send, recv_counts, send_counts, group=dp_group
-    )
-    received = recv.cpu().numpy().tobytes()
-    offset = 0
-    for size in recv_counts:
-        if size:
-            owned.update(pickle.loads(received[offset : offset + size]))
-        offset += size
+    gathered_sizes = [torch.empty_like(send_sizes) for _ in range(world_size)]
+    torch.distributed.all_gather(gathered_sizes, send_sizes, group=dp_group)
+    size_matrix = [row.cpu().tolist() for row in gathered_sizes]
+    send_counts = size_matrix[rank]
+    recv_counts = [size_matrix[src][rank] for src in range(world_size)]
+    global_max_bytes = max(max(row) for row in size_matrix)
+
+    if global_max_bytes == 0:
+        del payloads
+        return [owned[idx] for idx in partitions[rank]]
+
+    # Each rank keeps its own groups locally, so at most (world_size - 1) peers
+    # carry payload in any round.
+    per_peer_chunk = max(1, chunk_bytes // max(1, world_size - 1))
+    num_rounds = (global_max_bytes + per_peer_chunk - 1) // per_peer_chunk
+
+    def _pack_send_chunk(
+        src_payloads: list[bytes], counts: list[int], offset: int
+    ) -> torch.Tensor:
+        total_send = sum(counts)
+        if total_send <= 0:
+            return torch.empty(0, dtype=torch.uint8, device=device)
+        send_cpu = torch.empty(total_send, dtype=torch.uint8)
+        send_np = send_cpu.numpy()
+        pos = 0
+        for peer, chunk_len in enumerate(counts):
+            if chunk_len:
+                send_np[pos : pos + chunk_len] = np.frombuffer(
+                    src_payloads[peer],
+                    dtype=np.uint8,
+                    count=chunk_len,
+                    offset=offset,
+                )
+                pos += chunk_len
+        if is_cpu:
+            return send_cpu
+        send_tensor = send_cpu.to(device)
+        del send_cpu
+        return send_tensor
+
+    if num_rounds == 1:
+        send_tensor = _pack_send_chunk(payloads, send_counts, offset=0)
+        del payloads
+
+        recv_tensor = torch.empty(sum(recv_counts), dtype=torch.uint8, device=device)
+        torch.distributed.all_to_all_single(
+            recv_tensor, send_tensor, recv_counts, send_counts, group=dp_group
+        )
+        del send_tensor
+        recv_cpu = recv_tensor if is_cpu else recv_tensor.cpu()
+        del recv_tensor
+        recv_view = memoryview(recv_cpu.numpy())
+        offset = 0
+        for size in recv_counts:
+            if size:
+                owned.update(pickle.loads(recv_view[offset : offset + size]))
+            offset += size
+        del recv_view, recv_cpu
+        return [owned[idx] for idx in partitions[rank]]
+
+    recv_buffers: list[Optional[torch.Tensor]] = [
+        torch.empty(size, dtype=torch.uint8) if size else None for size in recv_counts
+    ]
+    for round_idx in range(num_rounds):
+        offset = round_idx * per_peer_chunk
+        chunk_send_counts = [
+            max(0, min(per_peer_chunk, total - offset)) for total in send_counts
+        ]
+        chunk_recv_counts = [
+            max(0, min(per_peer_chunk, total - offset)) for total in recv_counts
+        ]
+        send_tensor = _pack_send_chunk(payloads, chunk_send_counts, offset=offset)
+
+        total_recv = sum(chunk_recv_counts)
+        recv_tensor = torch.empty(total_recv, dtype=torch.uint8, device=device)
+        torch.distributed.all_to_all_single(
+            recv_tensor,
+            send_tensor,
+            chunk_recv_counts,
+            chunk_send_counts,
+            group=dp_group,
+        )
+        del send_tensor
+        if total_recv > 0:
+            recv_cpu = recv_tensor if is_cpu else recv_tensor.cpu()
+            pos = 0
+            for peer, chunk_len in enumerate(chunk_recv_counts):
+                if chunk_len:
+                    recv_buffers[peer][offset : offset + chunk_len].copy_(
+                        recv_cpu[pos : pos + chunk_len]
+                    )
+                    pos += chunk_len
+            del recv_cpu
+        del recv_tensor
+    del payloads
+    for peer, buf in enumerate(recv_buffers):
+        if buf is not None:
+            owned.update(pickle.loads(memoryview(buf.numpy())))
+            recv_buffers[peer] = None
     return [owned[idx] for idx in partitions[rank]]
 
 

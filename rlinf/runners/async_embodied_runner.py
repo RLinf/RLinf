@@ -129,172 +129,190 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
     def run(self):
         start_step = self.global_step
         start_time = time.time()
-        self.rollout.set_global_step(self.global_step).wait()
-        self.env.set_global_step(self.global_step).wait()
-        # Rollout must start from the actor's exact initial/resumed weights, so
-        # this first sync always blocks even when overlap is enabled.
-        self.update_rollout_weights()
+        env_handle: Handle | None = None
+        rollout_handle: Handle | None = None
+        reward_handle: Handle | None = None
+        actor_handle: Handle | None = None
+        stopped_normally = False
+        try:
+            self.rollout.set_global_step(self.global_step).wait()
+            self.env.set_global_step(self.global_step).wait()
+            # Rollout must start from the actor's exact initial/resumed weights, so
+            # this first sync always blocks even when overlap is enabled.
+            self.update_rollout_weights()
 
-        env_handle: Handle = self.env.interact(
-            input_channel=self.env_channel,
-            rollout_channel=self.rollout_channel,
-            reward_channel=self.reward_channel,
-            metric_channel=self.env_metric_channel,
-        )
-        rollout_handle: Handle = self.rollout.generate(
-            input_channel=self.rollout_channel,
-            output_channel=self.env_channel,
-            actor_channel=self.actor_channel,
-            metric_channel=self.rollout_metric_channel,
-        )
-        if self.reward is not None:
-            reward_handle: Handle = self.reward.compute_rewards_async(
-                input_channel=self.reward_channel,
+            env_handle = self.env.interact(
+                input_channel=self.env_channel,
+                rollout_channel=self.rollout_channel,
+                reward_channel=self.reward_channel,
+                metric_channel=self.env_metric_channel,
+            )
+            rollout_handle = self.rollout.generate(
+                input_channel=self.rollout_channel,
                 output_channel=self.env_channel,
+                actor_channel=self.actor_channel,
+                metric_channel=self.rollout_metric_channel,
             )
-        actor_handle: Handle = self.actor.recv_rollout_trajectories(
-            input_channel=self.actor_channel
-        )
-
-        while self.global_step < self.max_steps:
-            # Use the step we're ABOUT to run as the profiling key, mirroring
-            # ``EmbodiedRunner.run`` which gates before ``self.global_step += 1``.
-            profiled_step = (
-                self.global_step
-                if self._should_profile_step(self.global_step)
-                else None
+            if self.reward is not None:
+                reward_handle = self.reward.compute_rewards_async(
+                    input_channel=self.reward_channel,
+                    output_channel=self.env_channel,
+                )
+            actor_handle = self.actor.recv_rollout_trajectories(
+                input_channel=self.actor_channel
             )
-            if profiled_step is not None:
-                self._open_profiling_window(profiled_step)
-            skip_step = False
-            with self.timer("step"):
-                actor_training_handle: Handle = self.actor.run_training()
-                actor_result = actor_training_handle.wait()
-                if not actor_result[0]:
-                    skip_step = True
 
-                if not skip_step:
-                    self.global_step += 1
-                    if self.global_step % self.weight_sync_interval == 0:
-                        self.update_rollout_weights(no_wait=self.sync_weight_no_wait)
+            while self.global_step < self.max_steps:
+                # Use the step we're ABOUT to run as the profiling key, mirroring
+                # ``EmbodiedRunner.run`` which gates before ``self.global_step += 1``.
+                profiled_step = (
+                    self.global_step
+                    if self._should_profile_step(self.global_step)
+                    else None
+                )
+                if profiled_step is not None:
+                    self._open_profiling_window(profiled_step)
+                skip_step = False
+                with self.timer("step"):
+                    actor_training_handle: Handle = self.actor.run_training()
+                    actor_result = actor_training_handle.wait()
+                    if not actor_result[0]:
+                        skip_step = True
 
-                    training_metrics = {
-                        f"train/{k}": v
-                        for k, v in self._aggregate_numeric_metrics(
-                            actor_result
-                        ).items()
-                    }
+                    if not skip_step:
+                        self.global_step += 1
+                        if self.global_step % self.weight_sync_interval == 0:
+                            self.update_rollout_weights(
+                                no_wait=self.sync_weight_no_wait
+                            )
 
-                    run_val, save_model, _ = check_progress(
-                        self.global_step,
-                        self.max_steps,
-                        self.cfg.runner.val_check_interval,
-                        self.cfg.runner.save_interval,
-                        1.0,
-                        run_time_exceeded=False,
+                        training_metrics = {
+                            f"train/{k}": v
+                            for k, v in self._aggregate_numeric_metrics(
+                                actor_result
+                            ).items()
+                        }
+
+                        run_val, save_model, _ = check_progress(
+                            self.global_step,
+                            self.max_steps,
+                            self.cfg.runner.val_check_interval,
+                            self.cfg.runner.save_interval,
+                            1.0,
+                            run_time_exceeded=False,
+                        )
+                        if save_model:
+                            self._save_checkpoint()
+                        eval_metrics = {}
+                        if run_val:
+                            with self.timer("eval"):
+                                eval_metrics = self.evaluate()
+                                eval_metrics = {
+                                    f"eval/{k}": v for k, v in eval_metrics.items()
+                                }
+
+                if skip_step:
+                    self.timer.consume_durations()
+                    if profiled_step is not None:
+                        self._close_profiling_window(profiled_step)
+                    time.sleep(1.0)
+                    continue
+
+                time_metrics = self.timer.consume_durations()
+                time_metrics = {f"time/{k}": v for k, v in time_metrics.items()}
+                if self.actor_channel is not None:
+                    # Total outstanding across consumers, matching the pre-dispatcher
+                    # meaning of this series.
+                    training_metrics["train/replay_channel_qsize"] = (
+                        self.actor_channel.qsize()
                     )
-                    if save_model:
-                        self._save_checkpoint()
-                    eval_metrics = {}
-                    if run_val:
-                        with self.timer("eval"):
-                            eval_metrics = self.evaluate()
-                            eval_metrics = {
-                                f"eval/{k}": v for k, v in eval_metrics.items()
-                            }
+                actor_training_time_metrics, actor_time_metrics_per_rank = (
+                    actor_training_handle.consume_durations(return_per_rank=True)
+                )
+                actor_training_time_metrics = {
+                    f"time/actor/{k}": v for k, v in actor_training_time_metrics.items()
+                }
+                time_metrics.update(actor_training_time_metrics)
+                env_metrics, env_time_metrics_per_rank, env_metrics_per_rank = (
+                    self.get_env_metrics()
+                )
+                rollout_metrics, rollout_time_metrics_per_rank = (
+                    self.get_rollout_metrics()
+                )
 
-            if skip_step:
-                self.timer.consume_durations()
+                self.metric_logger.log(time_metrics, self.global_step)
+                self.metric_logger.log(env_metrics, self.global_step)
+                self.metric_logger.log(rollout_metrics, self.global_step)
+                self.metric_logger.log(training_metrics, self.global_step)
+                self.metric_logger.log(eval_metrics, self.global_step)
+                self._log_ranked_metrics(
+                    metrics_list=actor_result,
+                    step=self.global_step,
+                    prefix="train",
+                    worker_group_name=self.actor.worker_group_name,
+                )
+                self._log_ranked_metrics(
+                    metrics_list=actor_time_metrics_per_rank,
+                    step=self.global_step,
+                    prefix="time/actor",
+                    worker_group_name=self.actor.worker_group_name,
+                )
+                self._log_ranked_metrics(
+                    metrics_list=env_time_metrics_per_rank,
+                    step=self.global_step,
+                    prefix="time/env",
+                    worker_group_name=self.env.worker_group_name,
+                    add_prefix=False,
+                )
+                self._log_ranked_metrics(
+                    metrics_list=env_metrics_per_rank,
+                    step=self.global_step,
+                    prefix="env",
+                    worker_group_name=self.env.worker_group_name,
+                    add_prefix=False,
+                )
+                self._log_ranked_metrics(
+                    metrics_list=rollout_time_metrics_per_rank,
+                    step=self.global_step,
+                    prefix="time/rollout",
+                    worker_group_name=self.rollout.worker_group_name,
+                    add_prefix=False,
+                )
+
+                logging_metrics = time_metrics
+                logging_metrics.update(eval_metrics)
+                logging_metrics.update(env_metrics)
+                logging_metrics.update(rollout_metrics)
+                logging_metrics.update(training_metrics)
+
+                self.print_metrics_table_async(
+                    self.global_step - 1,
+                    self.max_steps,
+                    start_time,
+                    logging_metrics,
+                    start_step,
+                )
+
                 if profiled_step is not None:
                     self._close_profiling_window(profiled_step)
-                time.sleep(1.0)
-                continue
 
-            time_metrics = self.timer.consume_durations()
-            time_metrics = {f"time/{k}": v for k, v in time_metrics.items()}
-            if self.actor_channel is not None:
-                # Total outstanding across consumers, matching the pre-dispatcher
-                # meaning of this series.
-                training_metrics["train/replay_channel_qsize"] = (
-                    self.actor_channel.qsize()
-                )
-            actor_training_time_metrics, actor_time_metrics_per_rank = (
-                actor_training_handle.consume_durations(return_per_rank=True)
-            )
-            actor_training_time_metrics = {
-                f"time/actor/{k}": v for k, v in actor_training_time_metrics.items()
-            }
-            time_metrics.update(actor_training_time_metrics)
-            env_metrics, env_time_metrics_per_rank, env_metrics_per_rank = (
-                self.get_env_metrics()
-            )
-            rollout_metrics, rollout_time_metrics_per_rank = self.get_rollout_metrics()
+            # Let any in-flight non-blocking sync land before the workers go away.
+            self.drain_pending_rollout_weight_sync()
 
-            self.metric_logger.log(time_metrics, self.global_step)
-            self.metric_logger.log(env_metrics, self.global_step)
-            self.metric_logger.log(rollout_metrics, self.global_step)
-            self.metric_logger.log(training_metrics, self.global_step)
-            self.metric_logger.log(eval_metrics, self.global_step)
-            self._log_ranked_metrics(
-                metrics_list=actor_result,
-                step=self.global_step,
-                prefix="train",
-                worker_group_name=self.actor.worker_group_name,
-            )
-            self._log_ranked_metrics(
-                metrics_list=actor_time_metrics_per_rank,
-                step=self.global_step,
-                prefix="time/actor",
-                worker_group_name=self.actor.worker_group_name,
-            )
-            self._log_ranked_metrics(
-                metrics_list=env_time_metrics_per_rank,
-                step=self.global_step,
-                prefix="time/env",
-                worker_group_name=self.env.worker_group_name,
-                add_prefix=False,
-            )
-            self._log_ranked_metrics(
-                metrics_list=env_metrics_per_rank,
-                step=self.global_step,
-                prefix="env",
-                worker_group_name=self.env.worker_group_name,
-                add_prefix=False,
-            )
-            self._log_ranked_metrics(
-                metrics_list=rollout_time_metrics_per_rank,
-                step=self.global_step,
-                prefix="time/rollout",
-                worker_group_name=self.rollout.worker_group_name,
-                add_prefix=False,
-            )
-
-            logging_metrics = time_metrics
-            logging_metrics.update(eval_metrics)
-            logging_metrics.update(env_metrics)
-            logging_metrics.update(rollout_metrics)
-            logging_metrics.update(training_metrics)
-
-            self.print_metrics_table_async(
-                self.global_step - 1,
-                self.max_steps,
-                start_time,
-                logging_metrics,
-                start_step,
-            )
-
-            if profiled_step is not None:
-                self._close_profiling_window(profiled_step)
-
-        # Let any in-flight non-blocking sync land before the workers go away.
-        self.drain_pending_rollout_weight_sync()
-
-        self.env.stop().wait()
-        self.rollout.stop().wait()
-        self.actor.stop().wait()
-        if self.reward is not None:
-            self.reward.stop().wait()
-            reward_handle.wait()
-        env_handle.wait()
-        rollout_handle.wait()
-        actor_handle.wait()
+            self.env.stop().wait()
+            self.rollout.stop().wait()
+            self.actor.stop().wait()
+            if self.reward is not None:
+                self.reward.stop().wait()
+                reward_handle.wait()
+            env_handle.wait()
+            rollout_handle.wait()
+            actor_handle.wait()
+            stopped_normally = True
+        finally:
+            if not stopped_normally and env_handle is not None:
+                try:
+                    self.env.stop().wait()
+                except BaseException as exc:
+                    self.logger.warning(f"Teardown step env.stop failed: {exc!r}")
+            self._finish_run()
