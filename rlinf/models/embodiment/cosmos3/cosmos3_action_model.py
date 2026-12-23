@@ -23,7 +23,10 @@ import torch
 import torch.nn as nn
 
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
-from rlinf.models.embodiment.cosmos3.action_codec import shifted_timesteps
+from rlinf.models.embodiment.cosmos3.action_codec import (
+    build_policy_action_batch,
+    shifted_timesteps,
+)
 from rlinf.models.embodiment.cosmos3.cosmos3_policy import (
     Cosmos3Policy,
     decode_prompts,
@@ -55,6 +58,22 @@ def flow_sde_transition(
 class Cosmos3ActionModel(Cosmos3Policy, nn.Module, BasePolicy):
     """Train and sample the native OmniMoT action model."""
 
+    @property
+    def uses_native_lora(self) -> bool:
+        """Report adapters installed by Cosmos before FSDP wrapping."""
+        return bool(self.omni.config.lora_enabled)
+
+    def weight_sync_parameter_names(self) -> list[str]:
+        """Use the native state-dict names after activation-checkpoint hooks."""
+        from rlinf.models.embodiment.cosmos3.weight_mapping import (
+            strip_wrapper_prefixes,
+        )
+        from rlinf.utils.utils import collect_param_names_need_sync
+
+        return [
+            strip_wrapper_prefixes(name) for name in collect_param_names_need_sync(self)
+        ]
+
     _no_split_modules: list[str] = [
         "MoTDecoderLayer",
         "PackedAttentionMoT",
@@ -82,6 +101,44 @@ class Cosmos3ActionModel(Cosmos3Policy, nn.Module, BasePolicy):
             and model.config.ema.enabled
         )
         self._global_step = 0
+        self._frozen_cpu_weights = {}
+        if bool(self._option("is_lora", False)):
+            self._refresh_frozen_cpu_weights()
+
+    def _refresh_frozen_cpu_weights(self) -> None:
+        from torch.distributed.tensor import DTensor
+
+        for name, parameter in self.omni.net.named_parameters():
+            if parameter.requires_grad or isinstance(parameter, DTensor):
+                self._frozen_cpu_weights.pop(name, None)
+            elif parameter.device.type == "cpu":
+                self._frozen_cpu_weights[name] = parameter.detach()
+
+    def to(self, *args: Any, **kwargs: Any) -> "Cosmos3ActionModel":
+        """Use frozen CPU views for unsharded native-adapter offload."""
+        if self._frozen_cpu_weights:
+            from torch.distributed.tensor import DTensor
+
+            device, dtype, _, _ = torch._C._nn._parse_to(*args, **kwargs)
+            if dtype is not None:
+                self._frozen_cpu_weights = {
+                    name: value.to(dtype=dtype)
+                    for name, value in self._frozen_cpu_weights.items()
+                }
+            if device is not None and device.type == "cpu":
+                for name, parameter in self.omni.net.named_parameters():
+                    if (
+                        name in self._frozen_cpu_weights
+                        and not parameter.requires_grad
+                        and not isinstance(parameter, DTensor)
+                    ):
+                        parameter.data = self._frozen_cpu_weights[name].to(
+                            dtype=parameter.dtype
+                        )
+        result = super().to(*args, **kwargs)
+        if self._frozen_cpu_weights:
+            self._refresh_frozen_cpu_weights()
+        return result
 
     @property
     def device(self) -> torch.device:
@@ -132,7 +189,14 @@ class Cosmos3ActionModel(Cosmos3Policy, nn.Module, BasePolicy):
             if not self._ema_enabled and stripped.startswith("omni.net_ema."):
                 continue
             remapped[target_by_stripped.get(stripped, key)] = value
-        return super().load_state_dict(remapped, strict=strict, assign=assign)
+        result = super().load_state_dict(remapped, strict=strict, assign=assign)
+        if self._frozen_cpu_weights:
+            state_names = {strip_wrapper_prefixes(name) for name in state_dict}
+            for name, parameter in self.omni.net.named_parameters():
+                if f"omni.net.{strip_wrapper_prefixes(name)}" in state_names:
+                    if not parameter.requires_grad:
+                        self._frozen_cpu_weights[name] = parameter.detach().cpu()
+        return result
 
     def set_global_step(self, step: int) -> None:
         step = int(step)
@@ -331,7 +395,6 @@ class Cosmos3ActionModel(Cosmos3Policy, nn.Module, BasePolicy):
         *,
         device: torch.device | None = None,
     ) -> dict:
-        from cosmos_framework.inference.action import build_action_batch
         from cosmos_framework.inference.args import ModelMode
         from cosmos_framework.inference.inference import _merge_data_batches
 
@@ -342,12 +405,15 @@ class Cosmos3ActionModel(Cosmos3Policy, nn.Module, BasePolicy):
         batches = []
         for image, prompt in zip(images, decode_prompts(prompts), strict=True):
             batches.append(
-                build_action_batch(
+                build_policy_action_batch(
                     video=image.cpu().permute(2, 0, 1).unsqueeze(1).contiguous(),
                     action=torch.zeros(horizon, int(self.omni.config.max_action_dim)),
                     raw_action_dim=int(self._option("raw_action_dim", 10)),
                     prompt=prompt,
                     view_point=str(self._option("action_view_point", "ego_view")),
+                    additional_view_description=self._option(
+                        "action_view_description", None
+                    ),
                     domain_name=str(self._option("domain_name", "libero")),
                     action_chunk_size=horizon,
                     fps=int(self._option("fps", 20)),

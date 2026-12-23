@@ -64,9 +64,7 @@ def _promote_scalar_params_to_1d(model: nn.Module) -> None:
 
 
 def _apply_freeze(cosmos3_model: nn.Module, keys_to_select: list[str]) -> None:
-    """Freeze the understanding tower: any ``net.*`` param whose name contains
-    none of ``keys_to_select`` is frozen (mirrors cosmos's optimizer rule).
-    ``net_ema`` is a separate frozen copy, left untouched."""
+    """Train selected network parameters, including frozen native LoRA bases."""
     if not keys_to_select:
         return
     logger = get_logger()
@@ -75,8 +73,13 @@ def _apply_freeze(cosmos3_model: nn.Module, keys_to_select: list[str]) -> None:
         logger.warning("Cosmos3: cosmos3_model has no `net`; skipping freeze.")
         return
     for name, p in net.named_parameters():
-        if not any(k in name for k in keys_to_select):
-            p.requires_grad = False
+        selected = any(k in name for k in keys_to_select)
+        if not selected or cosmos3_model.config.lora_enabled:
+            p.requires_grad_(selected)
+    trainable = sum(p.numel() for p in net.parameters() if p.requires_grad)
+    logger.info(
+        "Cosmos3 trainable parameters: %d; selection=%s", trainable, keys_to_select
+    )
 
 
 def _initialize_rotary_buffers(net: nn.Module) -> None:
@@ -283,6 +286,13 @@ def get_model(cfg: DictConfig, torch_dtype=None):
         if net_ema is not None:
             _initialize_nonpersistent_buffers(net_ema)
 
+        if cosmos3_cfg.model.config.lora_enabled:
+            from cosmos_framework.utils.generator.lora import (
+                init_lora_weights_post_materialization,
+            )
+
+            init_lora_weights_post_materialization(cosmos3_model.net)
+
     # Native checkpoints warm-start from a base model; Diffusers packages load
     # the complete trained policy, including action heads, into the same native
     # model used by the actor and HF rollout worker.
@@ -291,7 +301,19 @@ def get_model(cfg: DictConfig, torch_dtype=None):
         model_path,
         checkpoint_format,
         list(cfg.get("keys_to_skip_loading", [])),
+        native_lora=bool(cosmos3_cfg.model.config.lora_enabled),
     )
+    if cosmos3_cfg.model.config.lora_enabled and cfg.get("lora_path"):
+        from rlinf.models.embodiment.cosmos3.checkpoint_loader import (
+            load_native_lora_weights,
+        )
+
+        load_native_lora_weights(
+            cosmos3_model.net,
+            str(cfg.lora_path),
+            rank=int(cfg.lora_rank),
+            alpha=int(cfg.lora_alpha),
+        )
     # Freeze the understanding tower (only keys_to_select train).
     _apply_freeze(cosmos3_model, list(cfg.get("keys_to_select", [])))
     # FSDP2 cannot shard 0-d params.

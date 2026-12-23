@@ -17,6 +17,7 @@ import os
 import numpy as np
 import torch
 from omegaconf import OmegaConf
+from torch.distributed.tensor import DTensor
 
 from rlinf.algorithms.diffusion.nft import (
     build_nft_schedule,
@@ -25,10 +26,11 @@ from rlinf.algorithms.diffusion.nft import (
     init_nft_ema_state,
     nft_requires_ema,
     resample_nft_inputs,
+    select_nft_mutable_state,
     update_nft_ema,
 )
 from rlinf.hybrid_engines.fsdp import mixed_precision as fsdp_mp
-from rlinf.models.embodiment.base_policy import ForwardType
+from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
 from rlinf.scheduler.worker.worker import Worker
 from rlinf.utils.distributed import all_reduce_dict
 from rlinf.utils.metric_utils import append_to_dict
@@ -62,6 +64,7 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
     """Embodied FSDP policy worker for NFT with off-policy support."""
 
     _nft_env_name: str | None = None
+    _cached_ref_is_sharded: bool = False
 
     # =======================================================================
     # Initialization & Rollout Model Management
@@ -71,6 +74,15 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
         """Initialize actor and rollout model state for off-policy support."""
         super().init_worker()
         self.init_rollout_model()
+        if (
+            self.rollout_model_state_dict
+            and self.enable_offload
+            and self.is_weight_offloaded
+        ):
+            # The parent offloads before this newly created EMA cache exists.
+            # Keep it on CPU along with the inactive actor parameters.
+            self.offload_param_and_grad()
+            clear_memory()
 
     def offload_param_and_grad(self, offload_grad: bool = False) -> None:
         """Override to also offload ``rollout_model_state_dict`` to CPU.
@@ -120,8 +132,9 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
         self.rollout_model_state_dict = {}
         self._rollout_state_dtypes = {}
         self._cached_ref_model = None  # lazy-init, reused across iterations
+        self._cached_ref_is_sharded = False
         if nft_requires_ema(self.cfg.algorithm.get("nft_tau", 1.0)):
-            src = self.get_model_state_dict(cpu_offload=False, full_state_dict=True)
+            src = self._get_nft_model_state()
             self._rollout_state_dtypes = {
                 key: value.dtype for key, value in src.items() if torch.is_tensor(value)
             }
@@ -130,6 +143,25 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
                 self.param_names_need_sync,
                 use_fp32=self.cfg.algorithm.get("nft_ema_fp32", False),
             )
+
+    def _get_nft_model_state(self) -> dict:
+        """Gather native adapters; the reference builder restores their frozen base."""
+        native_lora = isinstance(self.model, BasePolicy) and self.model.uses_native_lora
+        state = self.get_model_state_dict(
+            cpu_offload=False, full_state_dict=not native_lora
+        )
+        if not native_lora:
+            return state
+        state = select_nft_mutable_state(state, self.param_names_need_sync)
+        # Gather only mutable tensors, including when actor shards are offloaded.
+        gathered = {}
+        for name, value in state.items():
+            if isinstance(value, DTensor):
+                value = value.to(self.device).full_tensor()
+            elif torch.is_tensor(value):
+                value = value.to(self.device)
+            gathered[name] = value
+        return gathered
 
     def save_checkpoint(self, save_path: str, step: int = 0) -> None:
         """Save actor training state and the replicated NFT EMA weights."""
@@ -210,6 +242,8 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
         """Return EMA cache when tau<1, otherwise defer to the on-policy parent behavior."""
         if self._get_current_nft_tau() < 1.0:
             return self.rollout_model_state_dict
+        if isinstance(self.model, BasePolicy) and self.model.uses_native_lora:
+            return self._get_nft_model_state()
         return super().get_rollout_state_dict()
 
     def soft_update_rollout_model(self) -> None:
@@ -217,7 +251,7 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
         if not self.rollout_model_state_dict:
             return
         tau = self._get_current_nft_tau()
-        current = self.get_model_state_dict(cpu_offload=False, full_state_dict=True)
+        current = self._get_nft_model_state()
         update_nft_ema(self.rollout_model_state_dict, current, tau)
 
     # =======================================================================
@@ -370,6 +404,56 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
             )
             forward_inputs["nft_v"] = self._recompute_v_old(forward_inputs, xcur, t)
 
+    def _load_nft_reference(self) -> BasePolicy:
+        """Load the frozen reference with the current NFT EMA adapters."""
+        if self._cached_ref_model is None:
+            ref_model = self.model_provider_func()
+            ref_config = getattr(ref_model, "config", None)
+            # Compiling the reference model adds repeated compilation and cache overhead.
+            if hasattr(ref_config, "compile_transformer_forward"):
+                ref_config.compile_transformer_forward = False
+            if _should_apply_ref_mixed_precision(self.cfg.actor):
+                fsdp_mp.apply_mixed_precision(ref_model, self.cfg.actor)
+            ref_model.requires_grad_(False)
+            ref_model.eval()
+            prepare_reference = getattr(ref_model, "prepare_nft_reference_model", None)
+            if callable(prepare_reference):
+                prepare_reference()
+            self._cached_ref_is_sharded = (
+                self.cfg.actor.model.get("shard_nft_reference", False)
+                and isinstance(self.model, BasePolicy)
+                and self.model.uses_native_lora
+                and self.cfg.actor.fsdp_config.strategy == "fsdp2"
+            )
+            if self._cached_ref_is_sharded:
+                ref_model = self._strategy.wrap_model(ref_model, self._device_mesh)
+            self._cached_ref_model = ref_model
+        else:
+            ref_model = self._cached_ref_model
+
+        if self._cached_ref_is_sharded:
+            from rlinf.models.embodiment.cosmos3.native_reference import (
+                load_native_reference_state,
+            )
+
+            ref_model.to(self.device)
+            load_native_reference_state(ref_model, self.get_rollout_state_dict())
+        else:
+            ref_model.load_state_dict(self.get_rollout_state_dict(), strict=False)
+            ref_model.to(self.device)
+        return ref_model
+
+    def _offload_nft_reference(self) -> None:
+        """Release the cached reference's device storage between phases."""
+        if self._cached_ref_is_sharded:
+            # A Super shard can use tens of GiB of CPU storage per rank.
+            # Keep those weights pageable while the actor is also offloaded.
+            self._cached_ref_model.to("cpu")
+        else:
+            with pinned_offload_context():
+                self._cached_ref_model.to("cpu")
+        clear_memory()
+
     def _recompute_v_old(
         self,
         forward_inputs: dict,
@@ -395,27 +479,7 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
                 self.offload_param_and_grad()
                 clear_memory()
 
-            if self._cached_ref_model is None:
-                ref_model = self.model_provider_func()
-                ref_config = getattr(ref_model, "config", None)
-                # Compiling the reference model adds repeated compilation and cache overhead.
-                if hasattr(ref_config, "compile_transformer_forward"):
-                    ref_config.compile_transformer_forward = False
-                if _should_apply_ref_mixed_precision(self.cfg.actor):
-                    fsdp_mp.apply_mixed_precision(ref_model, self.cfg.actor)
-                ref_model.requires_grad_(False)
-                ref_model.eval()
-                prepare_reference = getattr(
-                    ref_model, "prepare_nft_reference_model", None
-                )
-                if callable(prepare_reference):
-                    prepare_reference()
-                self._cached_ref_model = ref_model
-            else:
-                ref_model = self._cached_ref_model
-
-            ref_model.load_state_dict(self.get_rollout_state_dict(), strict=False)
-            ref_model.to(self.device)
+            ref_model = self._load_nft_reference()
             cleanup_rollout_model = True
 
         env_kwargs = (
@@ -441,9 +505,7 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
                 v_old_buffer.append(out["v_theta"].detach().cpu())
 
         if cleanup_rollout_model:
-            with pinned_offload_context():
-                self._cached_ref_model.to("cpu")
-            clear_memory()
+            self._offload_nft_reference()
             if training_was_on_device:
                 self.load_param_and_grad(self.device)
 

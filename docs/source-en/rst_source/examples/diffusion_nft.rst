@@ -287,6 +287,20 @@ Open TensorBoard on the generated log directory. If media saving is enabled in
 For scalar definitions and logger layout, see
 :doc:`Training Metrics </rst_source/reference/metrics>`.
 
+Cosmos3-Super with PhyAI rollout
+--------------------------------
+
+Use ``libero_spatial_nft_cosmos3_super_phyai`` to train the four GEN attention projections in each layer with native LoRA (rank 16, alpha 32). Four FSDP2 actor ranks share their devices with one PhyAI rollout replica on logical device 0. Each rollout uses 30 denoising steps for a chunk of 16 actions. The actor replays the video and action endpoints and sends the updated adapter to PhyAI before the next rollout.
+
+In the Cosmos3 LIBERO environment, install a PhyAI revision that implements ``cosmos3_policy`` stochastic rollout and GEN LoRA weight updates. Set ``COSMOS3_SUPER_MODEL_PATH`` to an action-enabled Super checkpoint with Diffusers transformer shards and a text tokenizer, ``WAN_VAE_PATH`` to the Wan VAE weights, and ``COSMOS_FRAMEWORK_PATH`` to the cosmos-framework checkout containing the LIBERO normalization statistics.
+
+.. code-block:: bash
+
+   rlinf train libero_spatial_nft_cosmos3_super_phyai \
+     actor.model.lora_path=/path/to/adapter_weights.pt
+
+Omit ``actor.model.lora_path`` to initialize a new adapter.
+
 .. _diffusion-nft-cosmos3:
 
 Cosmos3-Edge on LIBERO-Spatial

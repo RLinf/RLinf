@@ -2243,7 +2243,30 @@ def validate_embodied_cfg(cfg):
         f"rollout.rollout_backend={rollout_backend!r}, got envs listed under "
         f"{listed}; only rollout_backend='huggingface' runs listed envs."
     )
-    if rollout_backend == "phyai":
+    if rollout_backend == "phyai" and model_type == SupportedModel.COSMOS3:
+        phyai_cfg = cfg.rollout.get("phyai", {})
+        serving_mode = phyai_cfg.get("serving_mode", "engine")
+        assert serving_mode == "engine", (
+            "Cosmos3 PhyAI rollout supports serving_mode='engine' only, "
+            f"got {serving_mode!r}."
+        )
+        assert not only_eval, "Cosmos3 PhyAI rollout requires training mode."
+        assert algorithm_cfg.get("loss_type") == "embodied_nft", (
+            "Cosmos3 PhyAI rollout requires algorithm.loss_type='embodied_nft', "
+            f"got {algorithm_cfg.get('loss_type')!r}."
+        )
+        assert str(model_cfg.get("model_variant", "nano")).lower() == "super", (
+            "Cosmos3 PhyAI rollout requires model_variant='super', "
+            f"got {model_cfg.get('model_variant')!r}."
+        )
+        assert bool(model_cfg.get("is_lora", False)), (
+            "Cosmos3 PhyAI rollout requires actor.model.is_lora=true."
+        )
+        assert cfg.weight_syncer.get("type") == "bucket", (
+            "Cosmos3 PhyAI rollout requires weight_syncer.type='bucket', "
+            f"got {cfg.weight_syncer.get('type')!r}."
+        )
+    elif rollout_backend == "phyai":
         assert model_type == SupportedModel.OPENPI, (
             "Expected model_type='openpi' for rollout_backend='phyai', "
             f"got {model_cfg.model_type!r}."

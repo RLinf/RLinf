@@ -250,6 +250,20 @@ Diffusion-NFT
 
 Scalar 定义与 logger 目录结构见 :doc:`训练指标 </rst_source/reference/metrics>`。
 
+使用 PhyAI 采样训练 Cosmos3-Super
+---------------------------------
+
+``libero_spatial_nft_cosmos3_super_phyai`` 配方用四张卡运行 FSDP2 actor，在逻辑卡 0 上共置一个 PhyAI 采样副本。PhyAI 每次去噪 30 步，生成 16 步动作，并把视频和动作的最终状态返回给 actor。actor 用 Diffusion-NFT 更新每层 GEN 注意力的 Q、K、V 和输出投影上的 LoRA 参数（rank 16，alpha 32），然后将这一版适配器同步给下一轮采样。
+
+在已有的 Cosmos3 LIBERO 环境中安装支持 ``cosmos3_policy`` 随机采样和 GEN LoRA 权重更新的 PhyAI 版本。将 ``COSMOS3_SUPER_MODEL_PATH`` 指向带动作头的 Super 权重目录，目录中需包含 Diffusers 格式的 transformer 分片和文本分词器。将 ``WAN_VAE_PATH`` 指向 Wan VAE 权重文件，``COSMOS_FRAMEWORK_PATH`` 指向包含 LIBERO 动作归一化统计量的 cosmos-framework 源码目录。
+
+.. code-block:: bash
+
+   rlinf train libero_spatial_nft_cosmos3_super_phyai \
+     actor.model.lora_path=/path/to/adapter_weights.pt
+
+从头训练 LoRA 时省略 ``actor.model.lora_path``。
+
 .. _diffusion-nft-cosmos3:
 
 LIBERO-Spatial（Cosmos3-Edge）
