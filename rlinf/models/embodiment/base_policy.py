@@ -131,6 +131,15 @@ class BasePolicy(ABC):
     def prepare_nft_reference_model(self) -> None:
         """Release state unused by NFT forward on a cached reference model."""
 
+    @property
+    def uses_native_lora(self) -> bool:
+        """Return whether the model builder already installed its LoRA adapters."""
+        return False
+
+    def weight_sync_parameter_names(self) -> list[str] | None:
+        """Override state-dict names for trainable parameters and persistent buffers."""
+        return None
+
     @abstractmethod
     def default_forward(self, **kwargs): ...
 

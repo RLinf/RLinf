@@ -13334,3 +13334,58 @@ def test_openpi_cfg_factory_checkpoint_and_offline_rl_configs(
     assert eval_validated.rollout.model.openpi.guidance_type == "positive"
     assert eval_validated.rollout.model.openpi.cfgrl_guidance_scale == 1.5
     assert eval_validated.env.eval.total_num_envs == 2
+
+
+def test_cosmos3_super_phyai_worker_and_bucket_names():
+    from rlinf.models.embodiment.cosmos3.weight_mapping import actor_to_sglang_key
+    from rlinf.workers.rollout.phyai.cosmos3_worker import Cosmos3PhyAIRolloutWorker
+    from rlinf.workers.rollout.utils import get_rollout_backend_worker
+
+    cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "embodied", "only_eval": False},
+            "rollout": {"rollout_backend": "phyai", "model": {"model_type": "cosmos3"}},
+        }
+    )
+    assert get_rollout_backend_worker(cfg) is Cosmos3PhyAIRolloutWorker
+    for native, exported in (
+        ("q_proj_moe_gen", "add_q_proj"),
+        ("k_proj_moe_gen", "add_k_proj"),
+        ("v_proj_moe_gen", "add_v_proj"),
+        ("o_proj_moe_gen", "to_add_out"),
+    ):
+        for leg in ("A", "B"):
+            name = f"omni.net.language_model.model.layers.0.self_attn.{native}.lora_{leg}.weight"
+            assert (
+                actor_to_sglang_key(name)
+                == f"layers.0.self_attn.{exported}.lora_{leg}.weight"
+            )
+
+
+def test_cosmos3_super_camera_caption_matches_native_formatter():
+    import json
+
+    pytest.importorskip("cosmos_framework")
+    from cosmos_framework.inference.args import ModelMode
+
+    from rlinf.models.embodiment.cosmos3.action_codec import build_policy_action_batch
+
+    camera_layout = "The left half shows the third-person view; the right half shows the wrist-mounted camera."
+    batch = build_policy_action_batch(
+        video=torch.zeros(3, 1, 256, 512, dtype=torch.uint8),
+        action=torch.zeros(16, 64),
+        raw_action_dim=10,
+        prompt="Move the cup",
+        view_point="concat_view",
+        domain_name="libero",
+        model_mode=ModelMode.POLICY,
+        action_chunk_size=16,
+        fps=20,
+        resolution="256",
+        input_video_key="video",
+        device="cpu",
+        additional_view_description=camera_layout,
+    )
+    caption = json.loads(batch["ai_caption"][0])
+    assert camera_layout in str(caption["cinematography"])
+    assert batch["prompt"] == ["Move the cup"]

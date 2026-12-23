@@ -43,7 +43,7 @@ def _configure_tokenizer(native_cfg: Any, model_cfg: DictConfig, variant: str) -
         and str(model_cfg.get("checkpoint_format", "")).lower() == "diffusers"
     ):
         tokenizer_path = Path(str(model_cfg.model_path))
-        if variant == "nano":
+        if variant in ("nano", "super"):
             tokenizer_path /= "text_tokenizer"
     if tokenizer_path is None:
         return
@@ -83,7 +83,7 @@ def _configure_tokenizer(native_cfg: Any, model_cfg: DictConfig, variant: str) -
             (tokenizer_path / name).is_file() for name in ("vocab.json", "merges.txt")
         ):
             raise FileNotFoundError(
-                f"Cosmos3 Nano tokenizer requires vocab.json and merges.txt: {tokenizer_path}"
+                f"Cosmos3 {variant} tokenizer requires vocab.json and merges.txt: {tokenizer_path}"
             )
         native_cfg.model.config.vlm_config.tokenizer.pretrained_model_name = str(
             tokenizer_path
@@ -105,9 +105,9 @@ def build_cosmos3_config(
     from cosmos_framework.utils.config_helper import override
 
     variant = str(model_cfg.get("model_variant", "nano")).lower()
-    if variant not in ("nano", "edge"):
+    if variant not in ("nano", "edge", "super"):
         raise ValueError(
-            f"Expected Cosmos3 model_variant nano or edge, got {variant!r}"
+            f"Expected Cosmos3 model_variant nano, edge or super, got {variant!r}"
         )
     if data_type not in DATA_EXPERIMENTS:
         raise ValueError(
@@ -148,6 +148,29 @@ def build_cosmos3_config(
         )
         native_cfg.model.config.vlm_config = VLMConfig(**vlm_config)
         native_cfg.model.config.resolution = EDGE_MODEL_CONFIG["resolution"]
+
+    if variant == "super":
+        from cosmos_framework.configs.base.defaults.reasoner import (
+            PretrainedWeightsConfig,
+            VLMConfig,
+        )
+        from cosmos_framework.configs.base.experiment.sft.models.super_model_config import (
+            SUPER_MODEL_CONFIG,
+        )
+
+        # Keep the LIBERO action architecture and replace the full VLM backbone.
+        vlm_config = copy.deepcopy(SUPER_MODEL_CONFIG["vlm_config"])
+        vlm_config["pretrained_weights"] = PretrainedWeightsConfig(
+            **vlm_config["pretrained_weights"]
+        )
+        native_cfg.model.config.vlm_config = VLMConfig(**vlm_config)
+        native_cfg.model.config.resolution = str(model_cfg.resolution)
+
+    if bool(model_cfg.get("is_lora", False)):
+        native_cfg.model.config.lora_enabled = True
+        native_cfg.model.config.lora_rank = int(model_cfg.lora_rank)
+        native_cfg.model.config.lora_alpha = int(model_cfg.lora_alpha)
+        native_cfg.model.config.lora_target_modules = str(model_cfg.lora_target_modules)
 
     _configure_tokenizer(native_cfg, model_cfg, variant)
     # Native override() resolves interpolations before the backbone is replaced.

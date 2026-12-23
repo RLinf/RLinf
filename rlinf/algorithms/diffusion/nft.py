@@ -53,6 +53,22 @@ def nft_requires_ema(tau: float | list[float] | tuple[float, ...] | ListConfig) 
     return float(tau) < 1.0
 
 
+def select_nft_mutable_state(
+    state: Mapping[str, Any], update_names: Collection[str]
+) -> dict[str, Any]:
+    """Select trainable parameters and persistent buffers before full gathering."""
+    names = {
+        name.replace("_checkpoint_wrapped_module.", "").replace("_orig_mod.", "")
+        for name in update_names
+    }
+    return {
+        name: value
+        for name, value in state.items()
+        if name.replace("_checkpoint_wrapped_module.", "").replace("_orig_mod.", "")
+        in names
+    }
+
+
 @torch.no_grad()
 def init_nft_ema_state(
     state: Mapping[str, Any],

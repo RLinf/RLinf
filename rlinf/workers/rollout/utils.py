@@ -403,6 +403,12 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
 
             return MultiStepRolloutWorker
         if rollout_backend == "phyai":
+            if (rollout_cfg.get("model") or {}).get("model_type") == "cosmos3":
+                from rlinf.workers.rollout.phyai.cosmos3_worker import (
+                    Cosmos3PhyAIRolloutWorker,
+                )
+
+                return Cosmos3PhyAIRolloutWorker
             serving_mode = (rollout_cfg.get("phyai") or {}).get(
                 "serving_mode", "engine"
             )

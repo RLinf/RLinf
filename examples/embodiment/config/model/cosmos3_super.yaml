@@ -1,0 +1,12 @@
+defaults:
+  - cosmos3
+  - _self_
+
+model_variant: super
+is_lora: true
+lora_rank: 16
+lora_alpha: 32
+lora_path: null
+lora_target_modules: q_proj_moe_gen,k_proj_moe_gen,v_proj_moe_gen,o_proj_moe_gen
+keys_to_select: ["lora_"]
+keys_to_skip_loading: ["net_ema.", "lora_"]

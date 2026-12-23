@@ -16,10 +16,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from pathlib import Path
 
+import torch
 import torch.distributed.checkpoint as dcp
 from torch import nn
 
@@ -76,6 +78,8 @@ def load_pretrained_checkpoint(
     model_path: str,
     checkpoint_format: str,
     keys_to_skip_loading: list[str],
+    *,
+    native_lora: bool = False,
 ) -> None:
     """Load a native DCP/VFM checkpoint or a complete Diffusers package.
 
@@ -85,7 +89,9 @@ def load_pretrained_checkpoint(
     """
     checkpoint_format = checkpoint_format.lower()
     if checkpoint_format == "diffusers":
-        _load_diffusers_checkpoint(model, Path(model_path).expanduser())
+        _load_diffusers_checkpoint(
+            model, Path(model_path).expanduser(), native_lora=native_lora
+        )
     elif checkpoint_format == "native":
         ema_loaded = _load_native_checkpoint(model, model_path, keys_to_skip_loading)
         if not ema_loaded:
@@ -99,7 +105,9 @@ def load_pretrained_checkpoint(
         )
 
 
-def _load_diffusers_checkpoint(model: nn.Module, checkpoint_path: Path) -> None:
+def _load_diffusers_checkpoint(
+    model: nn.Module, checkpoint_path: Path, *, native_lora: bool = False
+) -> None:
     """Use cosmos-framework's checked Diffusers → native tensor mapping."""
     from cosmos_framework.inference.model import (
         _diffusers_weight_map,
@@ -136,9 +144,35 @@ def _load_diffusers_checkpoint(model: nn.Module, checkpoint_path: Path) -> None:
     state_dict = net.state_dict()
     planner = _DiffusersLoadPlanner(checkpoint_path)
     target_state = planner._normalize_target_state_dict(state_dict)
-    remapped = planner._build_remapped_state_dict(target_state)
-    loaded_keys = remapped[1]
-    missing_keys = set(target_state) - loaded_keys
+    remapped, loaded_keys = planner._build_remapped_state_dict(target_state)
+    fresh_adapter_keys = set()
+    if native_lora:
+        from cosmos_framework.utils.generator.lora import LoraInjectedLinear
+
+        from rlinf.models.embodiment.cosmos3.weight_mapping import (
+            strip_wrapper_prefixes,
+        )
+
+        adapter_keys = {
+            f"{strip_wrapper_prefixes(name)}.{adapter}.weight"
+            for name, module in net.named_modules()
+            if isinstance(module, LoraInjectedLinear)
+            for adapter in ("lora_A", "lora_B")
+        }
+        if not adapter_keys:
+            raise ValueError("Native LoRA was requested but no Cosmos adapters exist")
+        if loaded_keys & adapter_keys and not adapter_keys <= loaded_keys:
+            raise ValueError(
+                "Cosmos checkpoint contains only part of the native LoRA adapters"
+            )
+        fresh_adapter_keys = adapter_keys - loaded_keys
+        # Fresh adapter tensors are initialized by the builder; base coverage stays strict.
+        state_dict = {
+            name: tensor
+            for name, tensor in state_dict.items()
+            if strip_wrapper_prefixes(name) not in fresh_adapter_keys
+        }
+    missing_keys = set(target_state) - loaded_keys - fresh_adapter_keys
     if missing_keys:
         raise ValueError(
             "Cosmos3 full checkpoint must cover every model tensor because random "
@@ -149,15 +183,104 @@ def _load_diffusers_checkpoint(model: nn.Module, checkpoint_path: Path) -> None:
     # Load directly into the native model already constructed for RLinf FSDP.
     # Each rank loads its local CPU replica before FSDP sharding, so no_dist
     # also avoids pickling the framework's regex-based custom load planner.
-    dcp.load(
-        state_dict=state_dict,
-        storage_reader=_DiffusersHuggingFaceStorageReader(checkpoint_path),
-        planner=planner,
-        no_dist=True,
-    )
+    if native_lora and all(
+        tensor.device.type == "cpu" for tensor in state_dict.values()
+    ):
+        _load_mapped_cpu_weights(
+            net, state_dict, remapped, planner.weight_map, checkpoint_path
+        )
+    else:
+        dcp.load(
+            state_dict=state_dict,
+            storage_reader=_DiffusersHuggingFaceStorageReader(checkpoint_path),
+            planner=planner,
+            no_dist=True,
+        )
     net_ema = getattr(model, "net_ema", None)
     if net_ema is not None:
-        net_ema.load_state_dict(state_dict)
+        net_ema.load_state_dict(net.state_dict())
+
+
+def _load_mapped_cpu_weights(
+    net: nn.Module,
+    state: dict,
+    remapped: dict,
+    weight_map: dict[str, str],
+    checkpoint_path: Path,
+) -> None:
+    """Assign CPU file views so frozen replicas share checkpoint pages."""
+    from safetensors import safe_open
+
+    target_names = {id(tensor): name for name, tensor in state.items()}
+    files: dict[str, list[str]] = {}
+    for source_name in remapped:
+        files.setdefault(weight_map[source_name], []).append(source_name)
+    aliases: dict[int, list[str]] = {}
+    for name, parameter in net.named_parameters(remove_duplicate=False):
+        aliases.setdefault(id(parameter), []).append(name)
+    mapped = {}
+    for filename, names in files.items():
+        with safe_open(
+            checkpoint_path / filename, framework="pt", device="cpu"
+        ) as reader:
+            for source_name in names:
+                target = remapped[source_name]
+                value = reader.get_tensor(source_name)
+                if value.shape != target.shape:
+                    raise ValueError(
+                        f"Cosmos tensor {source_name} has shape {tuple(value.shape)}, "
+                        f"expected {tuple(target.shape)}"
+                    )
+                mapped[target_names[id(target)]] = value.to(dtype=target.dtype)
+    net.load_state_dict(mapped, strict=False, assign=True)
+    # Assigning tensors must retain any weight ties in the native network.
+    for names in aliases.values():
+        if len(names) > 1:
+            parameter = net.get_parameter(names[-1])
+            for name in names[:-1]:
+                parent, _, child = name.rpartition(".")
+                setattr(net.get_submodule(parent), child, parameter)
+
+
+def load_native_lora_weights(
+    net: nn.Module, path: str, *, rank: int, alpha: int
+) -> None:
+    """Restore a complete native adapter state without replacing base weights."""
+    from rlinf.models.embodiment.cosmos3.weight_mapping import strip_wrapper_prefixes
+
+    checkpoint = Path(path).expanduser()
+    if checkpoint.is_dir():
+        config = json.loads((checkpoint / "adapter_config.json").read_text())
+        if config["lora_rank"] != rank or config["lora_alpha"] != alpha:
+            raise ValueError("Native LoRA checkpoint rank/alpha differs from the model")
+        checkpoint /= "adapter_weights.pt"
+    state = torch.load(checkpoint, map_location="cpu", mmap=True, weights_only=True)
+    expected = {
+        strip_wrapper_prefixes(name): name
+        for name, _ in net.named_parameters()
+        if name.endswith(("lora_A.weight", "lora_B.weight"))
+    }
+    adapters = {}
+    for raw_name, tensor in state.items():
+        name = (
+            strip_wrapper_prefixes(raw_name).removeprefix("omni.").removeprefix("net.")
+        )
+        if not name.endswith(("lora_A.weight", "lora_B.weight")):
+            continue
+        if name in adapters:
+            raise ValueError(f"Multiple native LoRA tensors normalize to {name}")
+        adapters[name] = tensor
+    if adapters.keys() != expected.keys():
+        raise ValueError("Native LoRA checkpoint must contain every adapter tensor")
+    target = dict(net.named_parameters())
+    for name, tensor in adapters.items():
+        if tensor.shape != target[expected[name]].shape:
+            raise ValueError(f"Native LoRA tensor {name} has an incompatible shape")
+    # load_state_dict hooks consume state-dict names rather than module-wrapper names.
+    state_names = {strip_wrapper_prefixes(name): name for name in net.state_dict()}
+    net.load_state_dict(
+        {state_names[name]: tensor for name, tensor in adapters.items()}, strict=False
+    )
 
 
 def _load_native_checkpoint(

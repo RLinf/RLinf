@@ -677,7 +677,11 @@ def get_model(cfg: DictConfig):
             model, resolve_model_path(adapter.path), adapter.get("scale", 1.0)
         )
 
-    if model_cfg.is_lora:
+    from rlinf.models.embodiment.base_policy import BasePolicy
+
+    if model_cfg.is_lora and not (
+        isinstance(model, BasePolicy) and model.uses_native_lora
+    ):
         from peft import (
             LoraConfig,
             PeftModel,

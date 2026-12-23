@@ -62,6 +62,43 @@ def decode_prompts(encoded: torch.Tensor) -> list[str]:
     return [bytes(row[row != 0].cpu().tolist()).decode("utf-8") for row in encoded]
 
 
+def build_policy_action_batch(
+    *,
+    prompt: str,
+    view_point: str,
+    input_video_key: str,
+    additional_view_description: str | None = None,
+    **kwargs: Any,
+) -> dict:
+    """Build one native input with the same camera description used for SFT."""
+    from cosmos_framework.inference.action import build_action_batch
+
+    batch = build_action_batch(
+        prompt=prompt, view_point=view_point, input_video_key=input_video_key, **kwargs
+    )
+    if additional_view_description:
+        from cosmos_framework.data.generator.action.json_formatter import (
+            ActionPromptJsonFormatter,
+        )
+
+        formatter = ActionPromptJsonFormatter()
+        caption = formatter(
+            {
+                "viewpoint": view_point,
+                "ai_caption": prompt.strip(),
+                "video": batch[input_video_key][0][0],
+                "action": batch["action"][0][0],
+                "conditioning_fps": batch["conditioning_fps"][0],
+                "image_size": batch["image_size"][0].cpu(),
+                "additional_view_description": additional_view_description,
+            }
+        )[formatter.caption_key]
+        batch["ai_caption"] = [
+            json.dumps(caption) if isinstance(caption, dict) else caption
+        ]
+    return batch
+
+
 class Cosmos3ActionCodec:
     """Observation preprocessing and action unnormalization shared by HF and SGLang."""
 
@@ -339,7 +376,19 @@ class Cosmos3ActionCodec:
         target_w: int,
         target_h: int,
     ) -> np.ndarray | None:
-        """Prepare camera pixels shared by local HF and SGLang inference."""
+        """Resize concatenated camera views to a transport canvas."""
+        images = cls.concatenate_images(env_obs, n)
+        if images is None:
+            return None
+        return np.stack(
+            [cls.resize_reflect_pad(image, target_w, target_h) for image in images]
+        )
+
+    @classmethod
+    def concatenate_images(
+        cls, env_obs: Mapping[str, Any], n: int
+    ) -> np.ndarray | None:
+        """Concatenate camera views while preserving their spatial dimensions."""
         main = cls._main_images(env_obs)
         if main is None:
             return None
@@ -347,9 +396,7 @@ class Cosmos3ActionCodec:
         concat = views.permute(0, 2, 3, 1).cpu().numpy()
         if concat.shape[0] != n:
             raise ValueError(f"Expected {n} Cosmos3 images, got {concat.shape[0]}")
-        return np.stack(
-            [cls.resize_reflect_pad(concat[i], target_w, target_h) for i in range(n)]
-        )
+        return concat
 
     @staticmethod
     def resize_reflect_pad(
