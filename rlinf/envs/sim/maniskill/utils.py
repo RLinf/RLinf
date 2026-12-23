@@ -14,8 +14,6 @@
 
 from __future__ import annotations
 
-import contextlib
-import os
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -47,17 +45,11 @@ def configure_software_render(
         total_num_processes=total_num_processes,
         worker_info=worker_info,
     )
-    soft_env = ProcessConfig.resolve_software_render_env(
+    soft_env = ProcessConfig.apply_software_render_env(
         "vulkan",
         total_local_workers=total_local_workers,
         host=caps,
     )
-    if soft_env:
-        os.environ.update(soft_env)
-        cache_dir = soft_env.get("MESA_SHADER_CACHE_DIR")
-        if cache_dir:
-            with contextlib.suppress(OSError):
-                os.makedirs(cache_dir, exist_ok=True)
 
     render_backend = str(env_args.get("render_backend") or "").lower()
     is_software = (
@@ -65,6 +57,15 @@ def configure_software_render(
         or render_backend in ("cpu", "sapien_cpu")
         or bool(soft_env)
     )
+    if (
+        is_software
+        and caps.software_vulkan_icd is not None
+        and not render_backend.startswith("pci:")
+        and render_backend != "none"
+    ):
+        # SAPIEN exposes Mesa lavapipe (llvmpipe) at pci:0000:00:00.0 and
+        # rejects "cpu", "sapien_cpu", and "gpu" when CUDA Vulkan is absent.
+        env_args["render_backend"] = "pci:0000:00:00.0"
     if is_software and not save_video:
         env_args["render_mode"] = None
     return soft_env

@@ -361,6 +361,21 @@ class RobocasaWorkerEnv:
     def __init__(self, env_fn: Callable[[], Any]) -> None:
         self.env = env_fn()
 
+    @staticmethod
+    def _unwrap_robosuite(env: Any) -> Any:
+        cur = env
+        while hasattr(cur, "env"):
+            cur = cur.env
+        return cur
+
+    def set_camera_rendering(self, enabled: bool) -> None:
+        observables = getattr(self._unwrap_robosuite(self.env), "_observables", None)
+        if observables is None:
+            return
+        for name, obs in observables.items():
+            if name.endswith(("_image", "_depth")):
+                obs._enabled = enabled
+
     def reset(self, **kwargs: Any) -> tuple[Any, dict[str, Any]]:
         retval = self.env.reset(**kwargs)
         if (

@@ -253,7 +253,7 @@ Call Flow
 Native Batched Simulator Env
 ----------------------------
 
-Use this path when a simulator already steps a batch of ``num_envs`` scenes at once, such as a GPU physics engine (ManiSkill or IsaacLab).
+Use this path when a simulator already steps a batch of ``num_envs`` scenes at once, such as a GPU physics engine (ManiSkill or IsaacLab), or manages its own simulator subprocesses (such as RoboTwin or RMBench). Before initializing OpenGL or Vulkan rendering on hosts that may lack hardware graphics, call ``ProcessConfig.apply_software_render_env("opengl" | "vulkan", ...)`` so OSMesa or Mesa lavapipe, shader caching, and ``LP_NUM_THREADS`` are configured automatically without overriding explicit user environment variables.
 
 Interfaces to Implement
 ~~~~~~~~~~~~~~~~~~~~~~~

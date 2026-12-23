@@ -21,7 +21,7 @@ import math
 import operator
 import os
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field, replace
 from dataclasses import fields as dataclass_fields
 from enum import Enum
@@ -460,6 +460,38 @@ class ProcessConfig:
             resolved["LP_NUM_THREADS"] = str(lp_threads)
 
         return resolved
+
+    @classmethod
+    def apply_software_render_env(
+        cls,
+        render_api: RenderAPI,
+        *,
+        total_local_workers: int = 1,
+        host: HostCapabilities | None = None,
+        explicit_env: Mapping[str, str] | None = None,
+        environ: MutableMapping[str, str] | None = None,
+    ) -> dict[str, str]:
+        """Resolve and apply software rendering env defaults to ``environ``.
+
+        Updates ``environ`` (defaulting to ``os.environ``) without overwriting
+        explicit user settings, creates ``MESA_SHADER_CACHE_DIR`` when set, and
+        returns the applied key-value pairs.
+        """
+        target: MutableMapping[str, str] = os.environ if environ is None else environ
+        soft_env = cls.resolve_software_render_env(
+            render_api,
+            total_local_workers=total_local_workers,
+            host=host,
+            explicit_env=explicit_env,
+            host_env=target,
+        )
+        if soft_env:
+            target.update(soft_env)
+            cache_dir = soft_env.get("MESA_SHADER_CACHE_DIR")
+            if cache_dir:
+                with contextlib.suppress(OSError):
+                    os.makedirs(cache_dir, exist_ok=True)
+        return soft_env
 
     @staticmethod
     def _partition_numa_affinity(

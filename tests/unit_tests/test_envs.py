@@ -2369,7 +2369,13 @@ def test_maniskill_configure_software_render_compute_only_vs_hardware_gpu(
     assert applied["LP_NUM_THREADS"] == "3"
     assert applied["MESA_SHADER_CACHE_DIR"] == str(cache_dir)
     assert cache_dir.is_dir()
+    assert soft_args["render_backend"] == "pci:0000:00:00.0"
     assert soft_args["render_mode"] is None
+
+    # Explicit pci:... or "none" render_backend is preserved.
+    explicit_pci = {"id": "PickCube-v1", "render_backend": "pci:0000:c1:00.0"}
+    configure_software_render(explicit_pci, save_video=False, host=soft_host)
+    assert explicit_pci["render_backend"] == "pci:0000:c1:00.0"
 
     # Keeping save_video=True preserves render_mode even under software rendering.
     video_args = {"id": "PickCube-v1", "render_mode": "rgb_array"}
@@ -2479,3 +2485,318 @@ def test_libero_configs_validate_with_updated_render_and_bootstrap_defaults(
 
     validate_embodied_cfg(cfg)
     assert bool(cfg.runner.overlap_env_bootstrap) is expected_overlap
+
+
+def test_apply_software_render_env_and_sim_policies(tmp_path, monkeypatch):
+    import os
+
+    from rlinf.envs import EnvRegistry
+    from rlinf.envs.host import HostCapabilities
+    from rlinf.envs.process import ProcessConfig
+
+    cache_dir = tmp_path / "mesa_cache"
+    soft_host = HostCapabilities(
+        os_name="Linux",
+        arch="x86_64",
+        kernel="6.8.0",
+        cpu_count=64,
+        available_cpus=tuple(range(64)),
+        numa_cpus=(tuple(range(32)), tuple(range(32, 64))),
+        total_memory_mb=131072,
+        has_kvm_rw=False,
+        render_nodes=(),
+        has_hardware_graphics=False,
+        software_vulkan_icd="/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
+        has_osmesa=True,
+        default_shader_cache_dir=str(cache_dir),
+    )
+
+    # Explicit target dict is populated without mutating parent os.environ.
+    monkeypatch.delenv("VK_ICD_FILENAMES", raising=False)
+    monkeypatch.delenv("MUJOCO_GL", raising=False)
+    child_env: dict[str, str] = {"PATH": "/usr/bin"}
+    applied = ProcessConfig.apply_software_render_env(
+        "vulkan",
+        total_local_workers=1,
+        host=soft_host,
+        environ=child_env,
+    )
+    assert applied["VK_ICD_FILENAMES"] == "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
+    assert (
+        child_env["VK_ICD_FILENAMES"] == "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
+    )
+    assert child_env["MESA_SHADER_CACHE_DIR"] == str(cache_dir)
+    assert cache_dir.is_dir()
+    assert "VK_ICD_FILENAMES" not in os.environ
+
+    # Explicit user vars in target dict are preserved.
+    gl_env: dict[str, str] = {"MUJOCO_GL": "egl"}
+    applied_gl = ProcessConfig.apply_software_render_env(
+        "opengl",
+        total_local_workers=8,
+        host=soft_host,
+        environ=gl_env,
+    )
+    assert "MUJOCO_GL" not in applied_gl
+    assert gl_env["MUJOCO_GL"] == "egl"
+    assert gl_env["PYOPENGL_PLATFORM"] == "osmesa"
+
+    # Updated EnvConfigPolicy defaults across adapted simulators.
+    for env_name in (
+        "libero",
+        "calvin",
+        "metaworld",
+        "robocasa",
+        "robocasa365",
+        "robotwin",
+    ):
+        policy = EnvRegistry.get_config_policy(env_name)
+        assert policy.supports_concurrent_reset is True, env_name
+        assert policy.skip_intermediate_renders_default is True, env_name
+    for env_name in ("dexjoco", "habitat", "d4rl"):
+        policy = EnvRegistry.get_config_policy(env_name)
+        assert policy.supports_concurrent_reset is True, env_name
+
+
+def test_robocasa_worker_and_chunk_step_skip_intermediate_renders():
+    from types import SimpleNamespace
+
+    from rlinf.envs.sim.robocasa.robocasa_env import RobocasaEnv
+    from rlinf.envs.sim.robocasa.utils import RobocasaWorkerEnv
+
+    # RobocasaWorkerEnv toggles only image/depth observables through nested .env wrappers.
+    class _Obs:
+        def __init__(self) -> None:
+            self._enabled = True
+
+    obs_map = {
+        "robot0_agentview_left_image": _Obs(),
+        "robot0_eye_in_hand_image": _Obs(),
+        "robot0_agentview_left_depth": _Obs(),
+        "robot0_eef_pos": _Obs(),
+    }
+    raw_robosuite = SimpleNamespace(_observables=obs_map)
+    wrapped = SimpleNamespace(env=raw_robosuite)
+    worker = RobocasaWorkerEnv(lambda: wrapped)
+
+    worker.set_camera_rendering(False)
+    assert obs_map["robot0_agentview_left_image"]._enabled is False
+    assert obs_map["robot0_eye_in_hand_image"]._enabled is False
+    assert obs_map["robot0_agentview_left_depth"]._enabled is False
+    assert obs_map["robot0_eef_pos"]._enabled is True
+
+    worker.set_camera_rendering(True)
+    assert all(o._enabled for o in obs_map.values())
+
+    # RobocasaEnv toggles set_camera_rendering and always re-enables in finally.
+    rc_events: list[tuple[str, Any]] = []
+
+    class _FakeRobocasaVec:
+        def __init__(self, fail_at: int | None = None) -> None:
+            self.fail_at = fail_at
+            self.step_count = 0
+
+        def set_camera_rendering(self, enabled: bool) -> None:
+            rc_events.append(("render", enabled))
+
+        def call(self, method: str, actions: Any):
+            self.step_count += 1
+            rc_events.append((method, self.step_count))
+            if self.fail_at is not None and self.step_count == self.fail_at:
+                raise RuntimeError("boom")
+            return [
+                (
+                    {
+                        "robot0_agentview_left_image": np.zeros(
+                            (4, 4, 3), dtype=np.uint8
+                        ),
+                        "robot0_base_to_eef_pos": np.zeros(3, dtype=np.float32),
+                    },
+                    0.0,
+                    False,
+                    {"success": False, "ep_meta": {"lang": "close"}},
+                )
+                for _ in range(len(actions.values))
+            ]
+
+    renv = object.__new__(RobocasaEnv)
+    renv.cfg = OmegaConf.create(
+        {
+            "max_episode_steps": 50,
+            "image_space": "2views",
+            "state_space": "16d",
+            "reward_coef": 1.0,
+        }
+    )
+    renv.num_envs = 2
+    renv._is_start = False
+    renv.auto_reset = False
+    renv.ignore_terminations = False
+    renv.use_rel_reward = False
+    renv.prev_step_reward = np.zeros(2)
+    renv.success_once = np.zeros(2, dtype=bool)
+    renv.returns = np.zeros(2)
+    renv._elapsed_steps = np.zeros(2, dtype=np.int32)
+    renv._wrap_obs = lambda raw, _infos: {"wrapped": len(raw)}
+    renv.env = _FakeRobocasaVec()
+    renv.skip_intermediate_renders = True
+
+    rc_obs, _, _, _, _ = renv.chunk_step(np.zeros((2, 3, 7), dtype=np.float32))
+    assert rc_events == [
+        ("render", False),
+        ("step", 1),
+        ("step", 2),
+        ("render", True),
+        ("step", 3),
+    ]
+    assert rc_obs == [None, None, {"wrapped": 2}]
+
+    rc_events.clear()
+    renv.env = _FakeRobocasaVec(fail_at=2)
+    with pytest.raises(RuntimeError, match="boom"):
+        renv.chunk_step(np.zeros((2, 3, 7), dtype=np.float32))
+    assert rc_events[-1] == ("render", True)
+
+
+def test_calvin_worker_and_chunk_step_skip_intermediate_renders():
+    pytest.importorskip("calvin_env")
+    from rlinf.envs.sim.calvin.calvin_gym_env import CalvinEnv, _CalvinWorkerEnv
+
+    calls: list[str] = []
+
+    class _FakeCalvin:
+        def get_camera_obs(self):
+            calls.append("render")
+            return {"rgb_static": np.zeros((4, 4, 3), dtype=np.uint8)}, {}
+
+        def step(self, _action):
+            rgb, depth = self.get_camera_obs()
+            return {"rgb_obs": rgb, "depth_obs": depth}, 0.0, False, {}
+
+        def close(self):
+            pass
+
+    calvin_worker = _CalvinWorkerEnv(_FakeCalvin)
+    calvin_worker.set_camera_rendering(False)
+    obs_off, _, _, _ = calvin_worker.step(np.zeros(7))
+    assert obs_off["rgb_obs"] == {}
+    assert calls == []
+
+    calvin_worker.set_camera_rendering(True)
+    obs_on, _, _, _ = calvin_worker.step(np.zeros(7))
+    assert "rgb_static" in obs_on["rgb_obs"]
+    assert calls == ["render"]
+
+    calvin_events: list[tuple[str, Any]] = []
+
+    class _FakeCalvinVec:
+        def set_camera_rendering(self, enabled: bool) -> None:
+            calvin_events.append(("render", enabled))
+
+        def call(self, method: str, actions: Any):
+            calvin_events.append((method, len(actions.values)))
+            return [
+                (
+                    {
+                        "rgb_obs": {
+                            "rgb_static": np.zeros((4, 4, 3), dtype=np.uint8),
+                            "rgb_gripper": np.zeros((4, 4, 3), dtype=np.uint8),
+                        },
+                        "robot_obs": np.zeros(15, dtype=np.float32),
+                    },
+                    0.0,
+                    False,
+                    {"scene_info": {}},
+                )
+                for _ in range(len(actions.values))
+            ]
+
+    cenv = object.__new__(CalvinEnv)
+    cenv.cfg = OmegaConf.create({"max_episode_steps": 50, "reward_coef": 1.0})
+    cenv.num_envs = 2
+    cenv.auto_reset = False
+    cenv.ignore_terminations = False
+    cenv.use_rel_reward = False
+    cenv.prev_step_reward = np.zeros(2)
+    cenv.success_once = np.zeros(2, dtype=bool)
+    cenv.returns = np.zeros(2)
+    cenv._elapsed_steps = np.zeros(2, dtype=np.int32)
+    cenv.current_task_idx = np.zeros(2, dtype=np.int32)
+    cenv.task_descriptions = ["push", "push"]
+    cenv._check_subtask_success = lambda _infos: np.zeros(2, dtype=bool)
+    cenv._reset_current_task = lambda _s, _infos: None
+    cenv.env = _FakeCalvinVec()
+    cenv.skip_intermediate_renders = True
+
+    obs_list, _, _, _, _ = cenv.chunk_step(np.zeros((2, 4, 7), dtype=np.float32))
+    assert calvin_events == [
+        ("render", False),
+        ("step", 2),
+        ("step", 2),
+        ("step", 2),
+        ("render", True),
+        ("step", 2),
+    ]
+    assert obs_list[:3] == [None, None, None]
+    assert obs_list[-1] is not None and obs_list[-1]["main_images"].shape == (
+        2,
+        4,
+        4,
+        3,
+    )
+
+
+def test_metaworld_chunk_step_skip_intermediate_renders():
+    pytest.importorskip("metaworld")
+    from rlinf.envs.sim.metaworld.metaworld_env import MetaWorldEnv
+
+    render_calls = 0
+
+    class _FakeVecEnv:
+        def call(self, method: str, actions: Any):
+            assert method == "step"
+            batch = len(actions.values)
+            return [
+                (np.zeros(39, dtype=np.float32), 0.0, False, False, {"success": 0.0})
+                for _ in range(batch)
+            ]
+
+        def render(self):
+            nonlocal render_calls
+            render_calls += 1
+            return [
+                np.zeros((8, 8, 3), dtype=np.uint8),
+                np.zeros((8, 8, 3), dtype=np.uint8),
+            ]
+
+    env = object.__new__(MetaWorldEnv)
+    env.cfg = OmegaConf.create({"max_episode_steps": 50, "reward_coef": 1.0})
+    env.num_envs = 2
+    env.use_async_vector_env = False
+    env.auto_reset = False
+    env.ignore_terminations = False
+    env.use_rel_reward = False
+    env.prev_step_reward = np.zeros(2)
+    env.success_once = np.zeros(2, dtype=bool)
+    env.returns = np.zeros(2)
+    env._elapsed_steps = np.zeros(2, dtype=np.int32)
+    env.task_descriptions = ["reach", "reach"]
+    env.env = _FakeVecEnv()
+    env.skip_intermediate_renders = True
+
+    actions = np.zeros((2, 5, 4), dtype=np.float32)
+    obs_list, _, _, _, _ = env.chunk_step(actions)
+    assert render_calls == 1
+    assert obs_list[:4] == [None, None, None, None]
+    assert obs_list[-1] is not None and obs_list[-1]["main_images"].shape == (
+        2,
+        8,
+        8,
+        3,
+    )
+
+    render_calls = 0
+    env.skip_intermediate_renders = False
+    obs_list_full, _, _, _, _ = env.chunk_step(actions)
+    assert render_calls == 5
+    assert all(o is not None for o in obs_list_full)

@@ -29,7 +29,10 @@ if TYPE_CHECKING:
     "robocasa",
     batched=True,
     lazy=True,
-    config_policy=EnvConfigPolicy(supports_concurrent_reset=True),
+    config_policy=EnvConfigPolicy(
+        supports_concurrent_reset=True,
+        skip_intermediate_renders_default=True,
+    ),
 )
 def load_robocasa(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`RobocasaEnv`."""

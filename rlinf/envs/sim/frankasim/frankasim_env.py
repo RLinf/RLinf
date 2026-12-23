@@ -22,6 +22,7 @@ import numpy as np
 import torch
 
 from rlinf.envs.env import ActionContext
+from rlinf.envs.process import ProcessConfig
 
 __all__ = ["FrankaSimEnv"]
 
@@ -166,7 +167,8 @@ class FrankaSimEnv(gym.Env):
         """
         super().__init__()
         env_seed = int(_cfg_get(cfg, "seed", 0))
-        self.seed = env_seed + int(seed_offset)
+        self.seed_offset = int(seed_offset)
+        self.seed = env_seed + self.seed_offset
 
         self.total_num_processes = int(total_num_processes)
         self.worker_info = worker_info
@@ -207,7 +209,7 @@ class FrankaSimEnv(gym.Env):
 
         self._device = torch.device("cpu")
 
-        self._configure_mujoco()
+        self._configure_mujoco(int(num_envs))
 
         self.env_id = str(_cfg_get(cfg, "gym_id", "PandaPickCube-v0"))
         self.envs = [self._make_env(i) for i in range(int(num_envs))]
@@ -270,9 +272,20 @@ class FrankaSimEnv(gym.Env):
         return [self.task_prompt] * self.num_envs
 
     # -------------------- init helpers --------------------
-    def _configure_mujoco(self) -> None:
+    def _configure_mujoco(self, num_envs: int = 1) -> None:
         if self.obs_mode != "rgb":
             self.video_cfg = None
+            return
+        _, total_local_workers = ProcessConfig.local_worker_layout(
+            num_envs,
+            seed_offset=self.seed_offset,
+            total_num_processes=self.total_num_processes,
+            worker_info=self.worker_info,
+        )
+        ProcessConfig.apply_software_render_env(
+            "opengl",
+            total_local_workers=total_local_workers,
+        )
 
     def _make_env(self, env_idx: int) -> gym.Env:
         kwargs = {}

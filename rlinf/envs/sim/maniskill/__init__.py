@@ -88,6 +88,9 @@ def configure_maniskill_env(
 )
 def load_maniskill(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`ManiskillEnv` and register custom ManiSkill tasks."""
+    from rlinf.envs.process import ProcessConfig
+
+    ProcessConfig.apply_software_render_env("vulkan")
     import_all_tasks()
     from rlinf.envs.sim.maniskill.maniskill_env import ManiskillEnv
 
@@ -102,6 +105,9 @@ def load_maniskill(_env_cfg: Any = None) -> type[Any]:
 )
 def load_maniskill_rlt(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`ManiskillRLTEnv` and register custom ManiSkill tasks."""
+    from rlinf.envs.process import ProcessConfig
+
+    ProcessConfig.apply_software_render_env("vulkan")
     import_all_tasks()
     from rlinf.envs.sim.maniskill.maniskill_rlt_env import ManiskillRLTEnv
 

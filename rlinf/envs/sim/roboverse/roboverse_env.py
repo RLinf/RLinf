@@ -22,6 +22,7 @@ from metasim.task.registry import get_task_class
 from metasim.utils.ik_solver import setup_ik_solver
 
 from rlinf.envs.env import ActionContext
+from rlinf.envs.process import ProcessConfig
 from rlinf.envs.sim.roboverse.utils import (
     apply_action_guard,
     build_policy_states,
@@ -92,6 +93,25 @@ class RoboVerseEnv(gym.Env):
             cameras=cameras,
         )
         self.scenario = scenario
+
+        sim_backend = str(simulator or "").lower()
+        if sim_backend == "mujoco":
+            render_api = "opengl"
+        elif sim_backend.startswith("sapien"):
+            render_api = "vulkan"
+        else:
+            render_api = None
+        if render_api is not None:
+            _, total_local_workers = ProcessConfig.local_worker_layout(
+                self.num_envs,
+                seed_offset=self.seed_offset,
+                total_num_processes=self.total_num_processes,
+                worker_info=self.worker_info,
+            )
+            ProcessConfig.apply_software_render_env(
+                render_api,
+                total_local_workers=total_local_workers,
+            )
 
         self.env = task_cls(scenario=scenario, device="cuda")
         self.reorder_idx = self.env.handler.get_joint_reindex(self.robot_name)

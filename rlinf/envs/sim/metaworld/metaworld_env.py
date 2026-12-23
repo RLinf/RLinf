@@ -113,6 +113,15 @@ class MetaWorldEnv(gym.Env):
         self._elapsed_steps = np.zeros(self.num_envs, dtype=np.int32)
 
         self.video_cfg = cfg.video_cfg
+        explicit_skip = cfg.get("skip_intermediate_renders", None)
+        save_video = (
+            bool(self.video_cfg.get("save_video", False))
+            if self.video_cfg is not None
+            else False
+        )
+        self.skip_intermediate_renders = (
+            bool(explicit_skip) if explicit_skip is not None else not save_video
+        )
 
     def _init_env(self):
         # metaworld task and prompt description
@@ -364,7 +373,7 @@ class MetaWorldEnv(gym.Env):
         infos = {}
         return obs, infos
 
-    def step(self, actions=None, auto_reset=True):
+    def step(self, actions=None, auto_reset=True, _skip_obs_wrap: bool = False):
         if isinstance(actions, torch.Tensor):
             actions = actions.detach().cpu().numpy()
 
@@ -379,7 +388,7 @@ class MetaWorldEnv(gym.Env):
             infos = list_of_dict_to_dict_of_list(info_lists)
         terminations = np.array(infos["success"]).astype(bool)
         truncations = self.elapsed_steps >= self.cfg.max_episode_steps
-        obs = self._wrap_obs(raw_obs)
+        obs = None if _skip_obs_wrap else self._wrap_obs(raw_obs)
 
         step_reward = self._calc_step_reward(terminations)
 
@@ -413,7 +422,9 @@ class MetaWorldEnv(gym.Env):
         for i in range(chunk_size):
             actions = chunk_actions[:, i]
             extracted_obs, step_reward, terminations, truncations, infos = self.step(
-                actions, auto_reset=False
+                actions,
+                auto_reset=False,
+                _skip_obs_wrap=self.skip_intermediate_renders and (i < chunk_size - 1),
             )
             obs_list.append(extracted_obs)
             infos_list.append(infos)

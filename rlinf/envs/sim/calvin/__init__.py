@@ -35,7 +35,10 @@ _LAZY_EXPORTS = {"CalvinBenchmark", "_get_calvin_tasks_and_reward", "make_env"}
     "calvin",
     batched=True,
     lazy=True,
-    config_policy=EnvConfigPolicy(supports_concurrent_reset=True),
+    config_policy=EnvConfigPolicy(
+        supports_concurrent_reset=True,
+        skip_intermediate_renders_default=True,
+    ),
 )
 def load_calvin(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`CalvinEnv`."""

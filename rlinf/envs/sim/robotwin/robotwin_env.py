@@ -25,6 +25,7 @@ import torch.multiprocessing as mp
 from omegaconf import OmegaConf
 from PIL import Image
 
+from rlinf.envs.process import ProcessConfig
 from rlinf.envs.utils import (
     center_crop_image,
     list_of_dict_to_dict_of_list,
@@ -150,6 +151,16 @@ class RoboTwinEnv(gym.Env):
     def _init_env(self):
         mp.set_start_method("spawn", force=True)
         os.environ["ASSETS_PATH"] = self.cfg.assets_path
+        _, total_local_workers = ProcessConfig.local_worker_layout(
+            self.num_envs,
+            seed_offset=self.seed_offset,
+            total_num_processes=self.total_num_processes,
+            worker_info=self.worker_info,
+        )
+        ProcessConfig.apply_software_render_env(
+            "vulkan",
+            total_local_workers=total_local_workers,
+        )
 
         from envs.camera import Camera
         from robotwin.envs.vector_env import VectorEnv

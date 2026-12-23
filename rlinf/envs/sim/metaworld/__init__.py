@@ -25,7 +25,10 @@ from rlinf.envs.sim.metaworld.utils import load_prompt_from_json
     "metaworld",
     batched=True,
     lazy=True,
-    config_policy=EnvConfigPolicy(supports_concurrent_reset=True),
+    config_policy=EnvConfigPolicy(
+        supports_concurrent_reset=True,
+        skip_intermediate_renders_default=True,
+    ),
 )
 def load_metaworld(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`MetaWorldEnv`."""
