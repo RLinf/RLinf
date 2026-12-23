@@ -11072,6 +11072,8 @@ def test_installer_verify_uses_host_slot_venv_for_non_local_sandbox(
 
 def test_realworld_env_request_stop_interrupts_chunk_step() -> None:
     """RealWorldEnv.request_stop() stops chunk_step() between actions even when the wrapped task has no request_stop()."""
+    from types import SimpleNamespace
+
     import gymnasium as gym
 
     from rlinf.envs.real.env import RealWorldEnv
@@ -11174,25 +11176,52 @@ def test_realworld_env_request_stop_interrupts_chunk_step() -> None:
         assert len(chunk_error) == 1 and isinstance(chunk_error[0], KeyboardInterrupt)
         assert events.count("step") == 1
 
-        # Subsequent explicit reset clears the stop flag so the env can step again.
-        env.reset()
-        env.step(np.zeros((1, 2), dtype=np.float32))
-        assert events.count("step") == 2
-
-        # Stop arriving during reset() raises KeyboardInterrupt before returning.
-        orig_inner_reset = env.env.reset
-
-        def _stop_mid_reset(*args: Any, **kwargs: Any):
-            res = orig_inner_reset(*args, **kwargs)
-            env.request_stop()
-            return res
-
-        env.env.reset = _stop_mid_reset
+        # Stop latch is monotonic (matching DualARX5Env): subsequent reset() must
+        # immediately raise KeyboardInterrupt without re-entering inner reset().
+        resets_before = events.count("reset")
         with pytest.raises(KeyboardInterrupt, match="RealWorldEnv stop requested"):
             env.reset()
+        assert events.count("reset") == resets_before
     finally:
         env.close()
     assert "close" in events
+
+    # Fresh RealWorldEnv: stop arriving mid-reset() or inside _handle_auto_reset()
+    # raises KeyboardInterrupt before completing reset, and partial-init close()
+    # works via class-level _closed = False.
+    env_mid = _TestRealWorldEnv(
+        cfg, num_envs=1, seed_offset=0, total_num_processes=1, worker_info=None
+    )
+    try:
+        orig_inner_reset = env_mid.env.reset
+
+        def _stop_mid_reset(*args: Any, **kwargs: Any):
+            res = orig_inner_reset(*args, **kwargs)
+            env_mid.request_stop()
+            return res
+
+        env_mid.env.reset = _stop_mid_reset
+        with pytest.raises(KeyboardInterrupt, match="RealWorldEnv stop requested"):
+            env_mid.reset()
+
+        # Once latched, _handle_auto_reset() also aborts before touching inner reset().
+        resets_after_latch = events.count("reset")
+        with pytest.raises(KeyboardInterrupt, match="RealWorldEnv stop requested"):
+            env_mid._handle_auto_reset(
+                np.array([True]),
+                {"states": torch.zeros((1, 2))},
+                {},
+            )
+        assert events.count("reset") == resets_after_latch
+    finally:
+        env_mid.close()
+
+    partial_closed: list[str] = []
+    partial_env = object.__new__(RealWorldEnv)
+    partial_env.env = SimpleNamespace(close=lambda: partial_closed.append("closed"))
+    partial_env.close()
+    partial_env.close()
+    assert partial_closed == ["closed"]
 
     # SandboxedEnv rejects declaring `sandbox` in __init__ at class definition time.
     with pytest.raises(TypeError, match="must not declare a 'sandbox' parameter"):
@@ -11615,3 +11644,171 @@ def test_physical_attr_setsid_timeout_workdir_local_close_container_worker_and_c
             echoed = gpu_penv.echo(src)
             assert echoed.device.type == "cuda"
             assert torch.equal(echoed, src.contiguous())
+
+
+def test_physical_first_rpc_rollback_and_close_env_drain(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """First-RPC rollback surfaces physical close() errors on stop and /close_env drains physical ops unboundedly."""
+    import contextlib
+    import logging
+
+    # 1. Cooperative stop during first RPC (created_lease=True) on a physical env
+    # must surface close() parking errors instead of swallowing them behind KeyboardInterrupt.
+    entered_reset = threading.Event()
+    stop_event = threading.Event()
+    close_calls: list[str] = []
+
+    class _ParkingFailOnStopEnv(Env):
+        physical = True
+
+        def reset(self, *, seed=None, options=None):
+            del seed, options
+            entered_reset.set()
+            stop_event.wait(timeout=3.0)
+            raise KeyboardInterrupt("robot stop requested")
+
+        def step(self, action):
+            del action
+            return {}, 0.0, False, False, {}
+
+        def request_stop(self) -> None:
+            stop_event.set()
+
+        def close(self) -> None:
+            close_calls.append("close")
+            raise RuntimeError("arm parking failed")
+
+    # 2. Non-stop failure during first RPC preserves the root exception and logs rollback close() error.
+    class _ResetAndCloseFailEnv(Env):
+        physical = True
+
+        def reset(self, *, seed=None, options=None):
+            del seed, options
+            raise ValueError("sensor init failed")
+
+        def step(self, action):
+            del action
+            return {}, 0.0, False, False, {}
+
+        def close(self) -> None:
+            raise RuntimeError("rollback close failed")
+
+    # 3. Explicit /close_env on a physical env passes timeout_s=None to wait_idle(),
+    # synchronously waits for the active op, and surfaces close() errors; /release stays bounded.
+    entered_step = threading.Event()
+    release_step = threading.Event()
+    step_done = threading.Event()
+
+    class _SlowPhysicalNoStopEnv(Env):
+        physical = True
+
+        def __init__(self, *, fail_close: bool = True) -> None:
+            self._fail_close = fail_close
+
+        def reset(self, *, seed=None, options=None):
+            del seed, options
+            return {"ok": True}, {}
+
+        def step(self, action):
+            del action
+            entered_step.set()
+            release_step.wait(timeout=3.0)
+            step_done.set()
+            return {"ok": True}, 0.0, False, False, {}
+
+        def close(self) -> None:
+            if self._fail_close:
+                raise RuntimeError("physical park error")
+
+    async def _run() -> None:
+        # Case 1: first-RPC cooperative stop + physical close() failure -> surfaced as RuntimeError.
+        async with EnvServer(_ParkingFailOnStopEnv, host="127.0.0.1", port=0) as srv1:
+            async with EnvClient(srv1.url) as client1:
+                reset_task = asyncio.create_task(client1.reset())
+                assert await asyncio.to_thread(entered_reset.wait, 3.0)
+                await client1.request_stop()
+                with pytest.raises(
+                    RuntimeError, match="Environment close failed: arm parking failed"
+                ):
+                    await reset_task
+            assert close_calls == ["close"]
+            assert srv1._envs[0].state.value == "free"
+            assert srv1._envs[0].env is None
+
+        # Case 2: first-RPC non-stop failure + rollback close() failure -> root error raised & close logged.
+        with caplog.at_level(logging.ERROR, logger="rlinf.envs.serving.server"):
+            async with EnvServer(
+                _ResetAndCloseFailEnv, host="127.0.0.1", port=0
+            ) as srv2:
+                async with EnvClient(srv2.url) as client2:
+                    with pytest.raises(RuntimeError, match="sensor init failed"):
+                        await client2.reset()
+        assert any("rollback close failed" in rec.message for rec in caplog.records)
+
+        # Case 3a: explicit /close_env on physical env waits with timeout_s=None and propagates close() error.
+        async with EnvServer(
+            lambda: _SlowPhysicalNoStopEnv(fail_close=True),
+            host="127.0.0.1",
+            port=0,
+        ) as srv3:
+            entry = srv3._envs[0]
+            recorded_timeouts: list[float | None] = []
+            orig_wait_idle = entry.wait_idle
+
+            async def _spy_wait_idle(timeout_s: float | None = None) -> bool:
+                recorded_timeouts.append(timeout_s)
+                return await orig_wait_idle(timeout_s=timeout_s)
+
+            entry.wait_idle = _spy_wait_idle  # type: ignore[method-assign]
+
+            async with EnvClient(srv3.url) as client3:
+                await client3.reset()
+                step_task = asyncio.create_task(client3.step(1))
+                assert await asyncio.to_thread(entered_step.wait, 3.0)
+
+                async def _unblock_soon() -> None:
+                    await asyncio.sleep(0.15)
+                    release_step.set()
+
+                unblock_task = asyncio.create_task(_unblock_soon())
+                with pytest.raises(
+                    RuntimeError, match="Environment close failed: physical park error"
+                ):
+                    await client3.close_env()
+                await unblock_task
+                with contextlib.suppress(Exception):
+                    await step_task
+                assert step_done.is_set()
+                assert recorded_timeouts == [None]
+
+        # Case 3b: ordinary /release keeps bounded 5.0s drain timeout even on a physical env.
+        entered_step.clear()
+        release_step.clear()
+        step_done.clear()
+        async with EnvServer(
+            lambda: _SlowPhysicalNoStopEnv(fail_close=False),
+            host="127.0.0.1",
+            port=0,
+        ) as srv4:
+            entry4 = srv4._envs[0]
+            release_timeouts: list[float | None] = []
+            orig_wait_idle4 = entry4.wait_idle
+
+            async def _spy_wait_idle4(timeout_s: float | None = None) -> bool:
+                release_timeouts.append(timeout_s)
+                return await orig_wait_idle4(timeout_s=timeout_s)
+
+            entry4.wait_idle = _spy_wait_idle4  # type: ignore[method-assign]
+
+            async with EnvClient(srv4.url) as client4:
+                await client4.reset()
+                step_task = asyncio.create_task(client4.step(1))
+                assert await asyncio.to_thread(entered_step.wait, 3.0)
+                release_step.set()
+                await client4.release()
+                with contextlib.suppress(Exception):
+                    await step_task
+                assert release_timeouts == [5.0]
+
+    asyncio.run(_run())
