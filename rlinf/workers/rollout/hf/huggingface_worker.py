@@ -812,6 +812,9 @@ class MultiStepRolloutWorker(Worker):
             intervene_flags=intervene_flags,
             forward_inputs=result["forward_inputs"],
             trajectory_infos=result.get("trajectory_infos", {}),
+            publication_versions=torch.full(
+                (actions.shape[0], 1), self.version, dtype=torch.int64, device="cpu"
+            ),
             versions=torch.full_like(
                 result["prev_logprobs"], float(self.policy_step), dtype=torch.float32
             )

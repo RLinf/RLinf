@@ -688,7 +688,7 @@ class EmbodiedSuperMimicFSDPPolicy(EmbodiedFSDPActor):
         self._reshard()
         if self._sync_packer is None:
             self._sync_packer = FlatTensorPacker(self.model, self.param_names_need_sync)
-        self._sync_packer.pack()
+        self._sync_packer.pack(publication_version)
         if self.torch_platform is not None and self.torch_platform.is_available():
             self.torch_platform.current_stream().synchronize()
         self.send_tensor(

@@ -841,6 +841,12 @@ class PhyAIRolloutWorker(Worker):
             prev_values=result["prev_values"] if self.collect_prev_infos else None,
             intervene_flags=None,
             forward_inputs=result["forward_inputs"],
+            publication_versions=torch.full(
+                (result["forward_inputs"]["action"].shape[0], 1),
+                self.version,
+                dtype=torch.int64,
+                device="cpu",
+            ),
             versions=torch.full_like(
                 result["prev_logprobs"], float(self.policy_step), dtype=torch.float32
             )

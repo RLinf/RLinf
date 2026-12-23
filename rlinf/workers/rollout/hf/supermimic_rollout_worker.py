@@ -82,9 +82,8 @@ class SuperMimicRolloutWorker(MultiStepRolloutWorker):
             src_group_name=self.actor_group_name,
             src_rank=self._rank,
         )
-        self._sync_packer.unpack()
-        self.version += 1
-        return int(self.version)
+        self.version = self._sync_packer.unpack()
+        return self.version
 
     @Worker.timer("serve")
     def serve(self, num_steps: int) -> None:

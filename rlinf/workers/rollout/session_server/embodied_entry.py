@@ -302,7 +302,7 @@ class EmbodiedEntry:
 
         reply_actions: Optional[torch.Tensor] = None
         if not policy_input.is_last:
-            version = float(self._get_min_loaded_version() or 0)
+            version = self._get_min_loaded_version() or 0
             output = None
             external_actions = None
             if policy_input.requires_inference:
@@ -319,6 +319,9 @@ class EmbodiedEntry:
                     prev_logprobs=logprobs,
                     prev_values=(
                         result.get("prev_values") if self._collect_prev_infos else None
+                    ),
+                    publication_versions=torch.full(
+                        (actions.shape[0], 1), version, dtype=torch.int64, device="cpu"
                     ),
                     versions=(
                         torch.full_like(logprobs, version, dtype=torch.float32)
