@@ -986,8 +986,6 @@ class EnvClient(Generic[EnvT]):
 
     async def stop(self) -> int:
         """Send an out-of-band cooperative ``request_stop()`` signal without blocking on data locks."""
-        import aiohttp
-
         target_url = self._bound_url or (
             self._seed_urls[0] if self._seed_urls else None
         )
@@ -996,16 +994,19 @@ class EnvClient(Generic[EnvT]):
         payload: dict[str, Any] = {"lease_id": self._lease_id}
         if self._local_slot_id is not None:
             payload["slot_id"] = self._local_slot_id
-        timeout = aiohttp.ClientTimeout(total=min(10.0, self._timeout_s))
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(f"{target_url}/stop", json=payload) as resp:
-                data = await resp.json()
-                if resp.status >= 400:
-                    raise RPCError(
-                        resp.status,
-                        str(data.get("error") or data),
-                    )
-                return int(data.get("stopped", 0))
+        async with HTTPClient(
+            target_url,
+            transport="http-json",
+            timeout_s=min(10.0, self._timeout_s),
+        ) as client:
+            resp = await client.request("POST", "/stop", json=payload)
+        data = resp.json()
+        if resp.status >= 400:
+            raise RPCError(
+                resp.status,
+                str(data.get("error") or data),
+            )
+        return int(data.get("stopped", 0))
 
     async def close_slot(self) -> None:
         """Close the remote slot's hosted environment and propagate any close error."""

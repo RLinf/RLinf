@@ -17,6 +17,16 @@
 from __future__ import annotations
 
 
+def _reconstruct_transport_error(
+    cls: type[TransportError],
+    message: str,
+    status: int | None,
+    body: str,
+) -> TransportError:
+    """Rebuild a pickled :class:`TransportError` with its HTTP metadata."""
+    return cls(message, status=status, body=body)
+
+
 class TransportError(RuntimeError):
     """Unified error raised when a CPU, accelerator, or HTTP transport operation fails."""
 
@@ -31,3 +41,16 @@ class TransportError(RuntimeError):
         super().__init__(message)
         self.status = status
         self.body = body
+
+    def __reduce__(
+        self,
+    ) -> tuple[
+        object,
+        tuple[type[TransportError], str, int | None, str],
+    ]:
+        """Preserve ``status`` and ``body`` when pickled across Ray workers."""
+        message = str(self.args[0]) if self.args else ""
+        return (
+            _reconstruct_transport_error,
+            (type(self), message, self.status, self.body),
+        )
