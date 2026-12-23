@@ -11388,3 +11388,190 @@ def test_fork_rejects_physical_environment() -> None:
         asyncio.run(_run())
     finally:
         EnvRegistry.unregister("test_manifest_phys_fork")
+
+
+class _UnserializableReturnEnv(Env):
+    """Test env returning an unpicklable generator from a custom RPC method."""
+
+    def reset(self, *, seed=None, options=None):
+        del seed, options
+        return {"ok": True}, {}
+
+    def step(self, action: Any):
+        return {"action": action}, 0.0, False, False, {}
+
+    def bad_return(self) -> Any:
+        return (i for i in range(3))
+
+
+def test_physical_attr_setsid_timeout_workdir_local_close_container_worker_and_cfg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify F1-F9: RealWorldEnv.physical, setsid timeout drain, explicit workdir resolve, LocalConnection.close wakeup, ContainerSandbox cleanup, worker serialization error survival, non-contiguous GPU IPC, and flexible cfg access."""
+    import contextlib
+    import signal
+    from types import SimpleNamespace
+
+    from rlinf.envs.env import ActionContext
+    from rlinf.envs.real.env import RealWorldEnv
+    from rlinf.envs.sandbox import ContainerSandbox, LeaseSpec, LocalSandbox
+    from rlinf.envs.sandbox.base import CoWWorkspaceMixin
+    from rlinf.envs.serving.inspector import _EnvInspector
+    from rlinf.envs.sim.world_model.env import WorldModelEnv
+    from rlinf.scheduler.connection.local import LocalConnection
+
+    # F1: RealWorldEnv declares physical = True directly on the class.
+    assert RealWorldEnv.physical is True
+    assert _EnvInspector.is_physical(RealWorldEnv) is True
+    with pytest.raises(ValueError, match="Cannot host a physical environment"):
+        ProcessEnv(RealWorldEnv)
+
+    # F3: CoWWorkspaceMixin.create_workspace resolves relative explicit_workdir.
+    rel_target = Path("rel_ws_f3_test")
+    monkeypatch.chdir(tmp_path)
+    resolved_ws = CoWWorkspaceMixin.create_workspace(
+        lease_id="rel-ws-test", explicit_workdir=rel_target
+    )
+    assert resolved_ws.is_absolute()
+    assert resolved_ws == (tmp_path / rel_target).resolve()
+
+    # F4: LocalConnection.close() wakes a thread blocked in recv().
+    conn_a, conn_b = LocalConnection.pair()
+    recv_errors: list[BaseException] = []
+
+    def _blocked_recv() -> None:
+        try:
+            conn_a.recv()
+        except BaseException as exc:
+            recv_errors.append(exc)
+
+    t_recv = threading.Thread(target=_blocked_recv, daemon=True)
+    t_recv.start()
+    time.sleep(0.1)
+    t0 = time.monotonic()
+    conn_a.close()
+    t_recv.join(timeout=2.0)
+    conn_b.close()
+    assert not t_recv.is_alive(), "LocalConnection.close() did not wake blocked recv()"
+    assert time.monotonic() - t0 < 2.0
+    assert len(recv_errors) == 1
+
+    # F7: Unserializable RPC return value raises on caller without faulting ProcessEnv worker.
+    with ProcessEnv(_UnserializableReturnEnv) as penv:
+        assert penv.reset()[0] == {"ok": True}
+        with pytest.raises(TypeError, match="generator"):
+            penv.bad_return()
+        assert penv.is_healthy is True
+        assert penv.step(7)[0] == {"action": 7}
+
+    # F9: prepare_actions / load_isaaclab accept both Mapping and attribute-based cfg objects.
+    ns_cfg = SimpleNamespace(wm_env_type="robotwin")
+    wm_actions = WorldModelEnv.prepare_actions(
+        np.ones((1, 2, 7), dtype=np.float32),
+        ActionContext(env_cfg=ns_cfg),
+    )
+    assert wm_actions.shape == (1, 2, 7)
+
+    # F2 & F5: setsid grandchild timeout drain + ContainerSandbox empty stdout / non-zero cleanup.
+    async def _run_async() -> None:
+        # F2: Command spawning a setsid grandchild that holds stdout open still returns promptly on timeout.
+        pid_file = tmp_path / "setsid_grandchild.pid"
+        sb = LocalSandbox()
+        grandchild_pid: int | None = None
+        try:
+            await sb.start(
+                lease=LeaseSpec(lease_id="setsid-to", workdir=tmp_path / "setsid_ws")
+            )
+            t_start = time.monotonic()
+            res = await sb.exec(
+                [
+                    "sh",
+                    "-c",
+                    f"setsid sh -c 'echo $$ > {pid_file}; sleep 30' & wait",
+                ],
+                timeout_s=0.3,
+            )
+            elapsed = time.monotonic() - t_start
+            assert res.timed_out is True
+            assert elapsed < 4.0, f"timeout drain hung for {elapsed:.2f}s"
+            if pid_file.is_file():
+                text = pid_file.read_text(encoding="utf-8").strip()
+                if text.isdigit():
+                    grandchild_pid = int(text)
+        finally:
+            await sb.close()
+            if grandchild_pid is not None:
+                with contextlib.suppress(OSError):
+                    os.kill(grandchild_pid, signal.SIGKILL)
+
+        # F5: Empty stdout on rc=0 and non-zero rc=126 both trigger rm -f cleanup.
+        monkeypatch.setattr(
+            ContainerSandbox,
+            "_detect_cli",
+            staticmethod(lambda: ("/usr/bin/docker", None)),
+        )
+        for label, cli_reply, expected_err in (
+            ("empty_stdout", (0, "   \n", ""), "returned no container ID"),
+            ("nonzero_126", (126, "", "exec failed"), "Failed to start container"),
+        ):
+            cmds: list[list[str]] = []
+
+            async def _fake_cli(self, argv, _reply=cli_reply, _cmds=cmds):
+                _cmds.append(list(argv))
+                if len(argv) >= 2 and argv[1] == "run":
+                    return _reply
+                return 0, "", ""
+
+            monkeypatch.setattr(ContainerSandbox, "_run_cli", _fake_cli)
+            sb_c = ContainerSandbox(image="python:3.11-slim")
+            with pytest.raises(RuntimeError, match=expected_err):
+                await sb_c.start(
+                    lease=LeaseSpec(
+                        lease_id=f"c-{label}", scratch_root=str(tmp_path / label)
+                    )
+                )
+            assert [c[1] for c in cmds] == ["run", "rm"], (label, cmds)
+
+        # F5 (cidfile written even on rc=125): cleans up exact created container ID.
+        cmds_cid: list[list[str]] = []
+
+        async def _cid_125_cli(self, argv):
+            cmds_cid.append(list(argv))
+            if len(argv) >= 2 and argv[1] == "run":
+                cid_idx = argv.index("--cidfile") + 1
+                Path(argv[cid_idx]).write_text("deadbeef1234\n", encoding="utf-8")
+                return 125, "", "port allocation failed after create"
+            return 0, "", ""
+
+        monkeypatch.setattr(ContainerSandbox, "_run_cli", _cid_125_cli)
+        sb_cid = ContainerSandbox(image="python:3.11-slim")
+        with pytest.raises(RuntimeError, match="Failed to start container"):
+            await sb_cid.start(
+                lease=LeaseSpec(
+                    lease_id="c-cid125", scratch_root=str(tmp_path / "cid125")
+                )
+            )
+        assert cmds_cid[1][1:] == ["rm", "-f", "deadbeef1234"]
+
+    asyncio.run(_run_async())
+
+    # F8: Single non-contiguous GPU tensor IPC transfer preserves values cleanly on CUDA hosts.
+    if torch.cuda.is_available():
+        ca, cb = LocalConnection.pair()
+        try:
+            src = torch.arange(24, device="cuda", dtype=torch.float32).reshape(4, 6).T
+            assert not src.is_contiguous()
+            received: list[Any] = []
+
+            def _recv_gpu() -> None:
+                received.append(cb.recv())
+
+            tr = threading.Thread(target=_recv_gpu, daemon=True)
+            tr.start()
+            ca.send(src)
+            tr.join(timeout=5.0)
+            assert len(received) == 1
+            assert torch.equal(received[0], src.contiguous())
+        finally:
+            ca.close()
+            cb.close()

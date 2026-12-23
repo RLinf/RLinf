@@ -50,6 +50,7 @@ ChunkStepResult = tuple[list[Observation], Tensor, Tensor, Tensor, list[EnvInfos
 
 
 class RealWorldEnv(gym.Env):
+    physical: ClassVar[bool] = True
     _realworld_setup_lock: ClassVar[threading.Lock] = threading.Lock()
     _realworld_setup_done: ClassVar[bool] = False
     _stop_requested: bool = False

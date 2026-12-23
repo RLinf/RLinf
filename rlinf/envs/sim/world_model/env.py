@@ -781,13 +781,9 @@ class WorldModelEnv:
     @staticmethod
     def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> np.ndarray:
         """Adapt actions according to the wrapped world-model task type."""
-        from collections.abc import Mapping
+        from rlinf.envs.serving.inspector import _EnvInspector
 
-        wm_env_type = (
-            context.env_cfg.get("wm_env_type")
-            if isinstance(context.env_cfg, Mapping)
-            else None
-        )
+        wm_env_type = _EnvInspector.cfg_get(context.env_cfg, "wm_env_type")
         if wm_env_type == "libero":
             from rlinf.envs.sim.libero.libero_env import LiberoEnv
 

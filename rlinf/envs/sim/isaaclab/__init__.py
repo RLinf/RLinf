@@ -36,12 +36,19 @@ def _get_registered_tasks() -> dict[str, type[Any]]:
 def load_isaaclab(env_cfg: Any = None) -> type[Any]:
     """Resolve an IsaacLab task class from ``env_cfg.init_params.id``."""
     tasks = __getattr__("REGISTER_ISAACLAB_ENVS")
+    from rlinf.envs.serving.inspector import _EnvInspector
+
     if env_cfg is None:
         raise ValueError(
             "env_cfg is required for isaaclab environment type. "
             "Please provide env_cfg.init_params.id to select the task."
         )
-    task_id = env_cfg.init_params.id
+    init_params = _EnvInspector.cfg_get(env_cfg, "init_params")
+    task_id = _EnvInspector.cfg_get(init_params, "id")
+    if not task_id:
+        raise ValueError(
+            "env_cfg.init_params.id is required for isaaclab environment type."
+        )
     assert task_id in tasks, (
         f"Task type {task_id} has not been registered! "
         f"Available tasks: {list(tasks.keys())}"

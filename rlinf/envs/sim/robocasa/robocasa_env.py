@@ -515,6 +515,7 @@ class RobocasaEnv(gym.Env):
         """Prepare actions for RoboCasa and RoboCasa365 mobile-manipulation envs."""
         from collections.abc import Mapping
 
+        from rlinf.envs.serving.inspector import _EnvInspector
         from rlinf.envs.sim.robocasa.utils import (
             ROBOCASA_ALL_ACTION_DIM,
             ROBOCASA_DEFAULT_ACTION,
@@ -523,23 +524,24 @@ class RobocasaEnv(gym.Env):
         )
 
         raw = context.to_numpy(raw_chunk_actions)
-        action_space_cfg: dict[str, Any] = {}
-        if isinstance(context.env_cfg, Mapping):
-            raw_action_space = context.env_cfg.get("action_space")
-            if isinstance(raw_action_space, Mapping):
-                action_space_cfg = dict(raw_action_space.items())
-
-        if action_space_cfg:
-            env_action_dim = action_space_cfg.get("env_action_dim", context.action_dim)
-            openpi_valid_action_slice = action_space_cfg.get(
-                "openpi_valid_action_slice", [0, env_action_dim]
+        action_space_cfg = _EnvInspector.cfg_get(context.env_cfg, "action_space")
+        if action_space_cfg is not None and (
+            not isinstance(action_space_cfg, Mapping) or bool(action_space_cfg)
+        ):
+            env_action_dim = _EnvInspector.cfg_get(
+                action_space_cfg, "env_action_dim", context.action_dim
             )
-            disable_base_control = action_space_cfg.get("disable_base_control", False)
-            base_mode_index = action_space_cfg.get(
-                "base_mode_index", env_action_dim - 1
+            openpi_valid_action_slice = _EnvInspector.cfg_get(
+                action_space_cfg, "openpi_valid_action_slice", [0, env_action_dim]
             )
-            binarize_gripper_control = action_space_cfg.get(
-                "binarize_gripper_control", True
+            disable_base_control = _EnvInspector.cfg_get(
+                action_space_cfg, "disable_base_control", False
+            )
+            base_mode_index = _EnvInspector.cfg_get(
+                action_space_cfg, "base_mode_index", env_action_dim - 1
+            )
+            binarize_gripper_control = _EnvInspector.cfg_get(
+                action_space_cfg, "binarize_gripper_control", True
             )
 
             if context.is_openpi:

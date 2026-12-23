@@ -471,7 +471,7 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
 
 .. code-block:: python
 
-   from rlinf.envs import register_env
+   from rlinf.envs import SandboxedEnv, register_env
 
 
    @register_env("grid_goal")
@@ -479,7 +479,7 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
        ...
 
    @register_env("code_check", sandbox="nono")
-   class CodeCheckEnv(Env):
+   class CodeCheckEnv(SandboxedEnv):
        ...
 
    @register_env("point_reach")

@@ -533,7 +533,14 @@ class _ProcessWorker:
                 ("error", (type(exc).__name__, str(exc), traceback.format_exc()))
             )
             return
-        self._conn.send(("ok", result))
+        try:
+            self._conn.send(("ok", result))
+        except (EOFError, BrokenPipeError, ConnectionResetError, OSError):
+            raise
+        except Exception as exc:
+            self._conn.send(
+                ("error", (type(exc).__name__, str(exc), traceback.format_exc()))
+            )
 
 
 class _ProcessPool(Generic[EnvT]):

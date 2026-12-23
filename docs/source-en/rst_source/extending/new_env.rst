@@ -471,7 +471,7 @@ To set a default sandbox (hosting or injected), pass ``sandbox="process"`` or an
 
 .. code-block:: python
 
-   from rlinf.envs import register_env
+   from rlinf.envs import SandboxedEnv, register_env
 
 
    @register_env("grid_goal")
@@ -479,7 +479,7 @@ To set a default sandbox (hosting or injected), pass ``sandbox="process"`` or an
        ...
 
    @register_env("code_check", sandbox="nono")
-   class CodeCheckEnv(Env):
+   class CodeCheckEnv(SandboxedEnv):
        ...
 
    @register_env("point_reach")

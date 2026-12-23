@@ -27,6 +27,7 @@ import os
 import shutil
 import string
 import subprocess
+import tempfile
 import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -162,6 +163,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         network: bool,
         env_vars: Mapping[str, str],
         container_name: str | None = None,
+        cidfile: Path | None = None,
     ) -> list[str]:
         """Assemble the ``docker``/``podman run`` command for a container lease."""
         resolved_name = container_name or f"rlinf-{lease.lease_id}"
@@ -172,17 +174,23 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
             "--rm",
             "--name",
             resolved_name,
-            "--cpus",
-            f"{lease.resources.cpu:g}",
-            "--memory",
-            f"{lease.resources.memory_mb}m",
-            "--pids-limit",
-            str(lease.resources.pids_limit),
-            "-v",
-            f"{workdir}:/workspace:rw",
-            "-w",
-            "/workspace",
         ]
+        if cidfile is not None:
+            argv.extend(["--cidfile", str(cidfile)])
+        argv.extend(
+            [
+                "--cpus",
+                f"{lease.resources.cpu:g}",
+                "--memory",
+                f"{lease.resources.memory_mb}m",
+                "--pids-limit",
+                str(lease.resources.pids_limit),
+                "-v",
+                f"{workdir}:/workspace:rw",
+                "-w",
+                "/workspace",
+            ]
+        )
         if not network:
             argv.extend(["--network", "none"])
         for key, value in sorted(env_vars.items()):
@@ -264,7 +272,11 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         )
         owns_workdir = resolved.workdir is None
         container_name = f"rlinf-{resolved.lease_id}-{uuid.uuid4().hex[:8]}"
-        run_failed_cleanly = False
+        cid_path = Path(tempfile.gettempdir()) / f"{container_name}.cid"
+        with contextlib.suppress(OSError):
+            cid_path.unlink()
+        created_id: str | None = None
+        run_rc: int | None = None
         try:
             network = self._resolve_network(manifest, resolved)
             merged_env: dict[str, str] = {}
@@ -281,28 +293,44 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
                 network=network,
                 env_vars=merged_env,
                 container_name=container_name,
+                cidfile=cid_path,
             )
             rc, stdout, stderr = await self._run_cli(argv)
+            run_rc = rc
+            if cid_path.is_file():
+                created_id = cid_path.read_text(encoding="utf-8").strip() or None
             if rc != 0:
-                run_failed_cleanly = True
                 raise RuntimeError(
                     f"Failed to start container ({image}) via {cli}: "
                     f"{(stderr or stdout).strip()}"
                 )
+            lines = stdout.strip().splitlines()
+            container_id = (lines[-1].strip() if lines else "") or (created_id or "")
+            if not container_id:
+                raise RuntimeError(
+                    f"Container startup via {cli} returned no container ID."
+                )
         except BaseException:
             try:
-                if not run_failed_cleanly:
+                cleanup_target = created_id or (
+                    container_name if run_rc != 125 else None
+                )
+                if cleanup_target is not None:
                     with contextlib.suppress(Exception):
                         await asyncio.shield(
-                            self._run_cli([cli, "rm", "-f", container_name])
+                            self._run_cli([cli, "rm", "-f", cleanup_target])
                         )
             finally:
+                with contextlib.suppress(OSError):
+                    cid_path.unlink()
                 if owns_workdir:
                     self.remove_workspace(workdir)
             raise
+        with contextlib.suppress(OSError):
+            cid_path.unlink()
 
         self._cli = cli
-        self.container_id = stdout.strip().splitlines()[-1].strip()
+        self.container_id = container_id
         self.instance_id = resolved.lease_id
         self.workdir = workdir
         self._owns_workdir = owns_workdir

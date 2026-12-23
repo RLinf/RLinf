@@ -209,7 +209,7 @@ class CoWWorkspaceMixin:
         """Create an isolated workspace directory, cloning ``base_workdir`` if set."""
         EnvManifest.validate_safe_name(lease_id, field_name="lease_id")
         if explicit_workdir is not None:
-            workdir = Path(explicit_workdir)
+            workdir = Path(explicit_workdir).expanduser().resolve()
             workdir.mkdir(parents=True, exist_ok=True)
         else:
             if scratch_root is not None:
@@ -390,7 +390,19 @@ class ProcessGroupMixin:
         except asyncio.TimeoutError:
             timed_out = True
             ProcessGroupMixin.terminate_pgid(proc.pid)
-            stdout_b, stderr_b = await proc.communicate()
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(
+                    proc.communicate(), timeout=2.0
+                )
+            except asyncio.TimeoutError:
+                # A detached setsid grandchild may still hold pipe write FDs open;
+                # close pipe transports so timeout enforcement never blocks indefinitely.
+                transport = getattr(proc, "_transport", None)
+                if transport is not None:
+                    transport.close()
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                stdout_b, stderr_b = b"", b""
             exit_code = -signal.SIGKILL
         except asyncio.CancelledError:
             ProcessGroupMixin.terminate_pgid(proc.pid)

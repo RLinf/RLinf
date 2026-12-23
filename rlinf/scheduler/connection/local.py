@@ -127,6 +127,7 @@ class LocalConnection:
         self._local_dev_uuids: dict[torch.device, str | None] = {}
         self._uuid_to_local_dev: dict[str, torch.device] | None = None
         self._lock = threading.Lock()
+        self._active_io = 0
         self._finalizer = weakref.finalize(
             self,
             self._cleanup_handles,
@@ -176,6 +177,8 @@ class LocalConnection:
         send_shm_box: list[SHMBufferPool | None],
         recv_shm_box: list[SHMBufferPool | None],
         recv_buf_cache: dict[int, list[np.ndarray]],
+        *,
+        shutdown_sock: bool = False,
     ) -> None:
         recv_buf_cache.clear()
         send_shm = send_shm_box[0]
@@ -189,6 +192,9 @@ class LocalConnection:
             with contextlib.suppress(Exception):
                 recv_shm.close()
         if sock is not None:
+            if shutdown_sock:
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
             with contextlib.suppress(OSError):
                 sock.close()
 
@@ -312,6 +318,19 @@ class LocalConnection:
             if sock is None or self._closed:
                 raise OSError("LocalConnection is closed.")
             return sock
+
+    @contextlib.contextmanager
+    def _io_socket(self) -> Iterator[socket.socket]:
+        with self._lock:
+            sock = self._sock
+            if sock is None or self._closed:
+                raise OSError("LocalConnection is closed.")
+            self._active_io += 1
+        try:
+            yield sock
+        finally:
+            with self._lock:
+                self._active_io -= 1
 
     def _alloc_recv_buffer(self, nbytes: int) -> bytearray | np.ndarray:
         """Allocate a writable receive buffer, reusing idle pre-faulted arrays for medium frames."""
@@ -670,6 +689,7 @@ class LocalConnection:
                 except RuntimeError:
                     pass
                 else:
+                    keepalive_slabs.append(tensor)
                     return ("ipc", dev_str, dev_uuid, handle, pos), True
             return ("cpu", dev_str, dev_uuid, tensor.cpu().contiguous(), pos), False
 
@@ -716,6 +736,32 @@ class LocalConnection:
                 return ("ipc_slab", dev_str, dev_uuid, handle, specs), True
         return ("cpu_slab", dev_str, dev_uuid, slab.cpu(), specs), False
 
+    def _pack_all_device_groups(
+        self,
+        accel_tensors: list[torch.Tensor],
+        *,
+        use_ipc: bool,
+        keepalive_slabs: list[torch.Tensor],
+    ) -> tuple[list[tuple[str, str, str | None, Any, Any]], set[torch.device]]:
+        """Group and pack accelerator tensors per device without retaining frame refs."""
+        by_device: dict[torch.device, list[tuple[int, torch.Tensor]]] = {}
+        for pos, tensor in enumerate(accel_tensors):
+            by_device.setdefault(tensor.device, []).append((pos, tensor))
+
+        accel_batches: list[tuple[str, str, str | None, Any, Any]] = []
+        used_ipc_devs: set[torch.device] = set()
+        for dev, group in by_device.items():
+            entry, dev_used_ipc = self._pack_device_group(
+                dev,
+                group,
+                use_ipc=use_ipc,
+                keepalive_slabs=keepalive_slabs,
+            )
+            accel_batches.append(entry)
+            if dev_used_ipc:
+                used_ipc_devs.add(dev)
+        return accel_batches, used_ipc_devs
+
     def _send_with_accel(
         self,
         sock: socket.socket,
@@ -732,7 +778,8 @@ class LocalConnection:
             small_accel_inline_bytes=0,
             require_contiguous=False,
         )
-        if not accel_tensors:
+        num_accel = len(accel_tensors)
+        if num_accel == 0:
             self._send_encoded_payload(
                 sock, obj, flags=self._FLAG_PLAIN, deadline=deadline
             )
@@ -742,25 +789,15 @@ class LocalConnection:
         # uint8 slab so N tensors on the same GPU pay only ONE IPC handle export
         # and ONE stream sync instead of N. Non-IPC accelerators route directly
         # to CPU SHM without pickling device storages.
-        by_device: dict[torch.device, list[tuple[int, torch.Tensor]]] = {}
-        for pos, tensor in enumerate(accel_tensors):
-            by_device.setdefault(tensor.device, []).append((pos, tensor))
-
-        use_ipc = AccelPlane.supports_native_ipc()
-        accel_batches: list[tuple[str, str, str | None, Any, Any]] = []
-        used_ipc_devs: set[torch.device] = set()
         keepalive_slabs: list[torch.Tensor] = []
-
-        for dev, group in by_device.items():
-            entry, dev_used_ipc = self._pack_device_group(
-                dev,
-                group,
-                use_ipc=use_ipc,
-                keepalive_slabs=keepalive_slabs,
-            )
-            accel_batches.append(entry)
-            if dev_used_ipc:
-                used_ipc_devs.add(dev)
+        accel_batches, used_ipc_devs = self._pack_all_device_groups(
+            accel_tensors,
+            use_ipc=AccelPlane.supports_native_ipc(),
+            keepalive_slabs=keepalive_slabs,
+        )
+        # Drop split_payload refs so keepalive_slabs is the sole owner of any
+        # temporary contiguous copies and ipc_collect() reclaims them immediately.
+        accel_tensors.clear()
 
         if used_ipc_devs:
             self._used_accel_ipc_devs.update(str(dev) for dev in used_ipc_devs)
@@ -771,7 +808,7 @@ class LocalConnection:
         try:
             self._send_encoded_payload(
                 sock,
-                (skeleton, cpu_tensors, len(accel_tensors), accel_batches),
+                (skeleton, cpu_tensors, num_accel, accel_batches),
                 flags=flags,
                 deadline=deadline,
             )
@@ -870,19 +907,19 @@ class LocalConnection:
             timeout: Optional end-to-end timeout in seconds (``> 0``), or
                 ``None`` to block.
         """
-        sock = self._require_socket()
         deadline = self._deadline_from_timeout(timeout, op="send")
-        try:
-            if BinaryFrameCodec.contains_accelerator_tensor(obj):
-                self._send_with_accel(sock, obj, deadline=deadline)
-            else:
-                self._send_encoded_payload(
-                    sock, obj, flags=self._FLAG_PLAIN, deadline=deadline
-                )
-        finally:
-            if timeout is not None and not self._closed:
-                with contextlib.suppress(OSError):
-                    sock.settimeout(None)
+        with self._io_socket() as sock:
+            try:
+                if BinaryFrameCodec.contains_accelerator_tensor(obj):
+                    self._send_with_accel(sock, obj, deadline=deadline)
+                else:
+                    self._send_encoded_payload(
+                        sock, obj, flags=self._FLAG_PLAIN, deadline=deadline
+                    )
+            finally:
+                if timeout is not None and not self._closed:
+                    with contextlib.suppress(OSError):
+                        sock.settimeout(None)
 
     def recv(self, *, timeout: float | None = None) -> Any:
         """Receive the next payload sent by the peer.
@@ -901,22 +938,22 @@ class LocalConnection:
         Raises:
             RuntimeError: If an unexpected wire control frame is received.
         """
-        sock = self._require_socket()
         deadline = self._deadline_from_timeout(timeout, op="recv")
-        if self._pending_recv:
-            return self._pending_recv.popleft()
-        try:
-            mode, payload = self._recv_next_frame(sock, deadline=deadline)
-            if mode == self._MODE_ACK:
-                self.close()
-                raise RuntimeError(
-                    f"Unexpected LocalConnection ACK kind {payload!r} during recv()."
-                )
-            return payload
-        finally:
-            if timeout is not None and not self._closed:
-                with contextlib.suppress(OSError):
-                    sock.settimeout(None)
+        with self._io_socket() as sock:
+            if self._pending_recv:
+                return self._pending_recv.popleft()
+            try:
+                mode, payload = self._recv_next_frame(sock, deadline=deadline)
+                if mode == self._MODE_ACK:
+                    self.close()
+                    raise RuntimeError(
+                        f"Unexpected LocalConnection ACK kind {payload!r} during recv()."
+                    )
+                return payload
+            finally:
+                if timeout is not None and not self._closed:
+                    with contextlib.suppress(OSError):
+                        sock.settimeout(None)
 
     def fileno(self) -> int:
         """Return the underlying socket file descriptor for ``select`` / ``poll``."""
@@ -993,6 +1030,7 @@ class LocalConnection:
         send_shm: SHMBufferPool | None = None
         recv_shm: SHMBufferPool | None = None
         ipc_devs: tuple[str, ...] = ()
+        shutdown_sock = False
         with self._lock:
             if peer_dead and self._is_owner_end and self._peer_pool_name is not None:
                 peer_pool_to_unlink = self._peer_pool_name
@@ -1000,6 +1038,7 @@ class LocalConnection:
             already_closed = self._closed
             if not already_closed:
                 self._closed = True
+                shutdown_sock = self._active_io > 0
                 sock = self._sock
                 self._sock = None
                 send_shm = self._send_shm_box[0]
@@ -1017,6 +1056,7 @@ class LocalConnection:
                 [send_shm],
                 [recv_shm],
                 {},
+                shutdown_sock=shutdown_sock,
             )
             if ipc_devs and sys.modules.get("torch") is not None:
                 import gc
