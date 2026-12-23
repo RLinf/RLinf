@@ -19,6 +19,7 @@ import gc
 import logging
 import os
 import socket
+import sys
 import time
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
@@ -74,11 +75,30 @@ def free_port() -> str:
         return str(probe.getsockname()[1])
 
 
+def _run_spawn_target(rank: int, fn, args) -> None:
+    """Invoke a spawned worker target and guard against NPU/Ray exit deadlocks."""
+    fn(rank, *args)
+    if "torch_npu" in sys.modules and "ray._raylet" in sys.modules:
+        ray_mod = sys.modules.get("ray")
+        if (
+            ray_mod is not None
+            and hasattr(ray_mod, "is_initialized")
+            and ray_mod.is_initialized()
+        ):
+            ray_mod.shutdown(_exiting_interpreter=True)
+        logging.shutdown()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
+
+
 def _spawn_with_timeout(
     fn, *, args=(), nprocs: int = 1, timeout_s: float = 120.0
 ) -> None:
     """Run ``torch.multiprocessing.spawn`` with a bounded wall-clock deadline."""
-    ctx = torch.multiprocessing.spawn(fn, args=args, nprocs=nprocs, join=False)
+    ctx = torch.multiprocessing.spawn(
+        _run_spawn_target, args=(fn, args), nprocs=nprocs, join=False
+    )
     deadline = time.monotonic() + timeout_s
     while True:
         remaining = deadline - time.monotonic()
@@ -502,6 +522,7 @@ def _check_fp32_master_fsdp2_checkpoint(
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("reshard_after_forward", [True, False])
 def test_fp32_master_adamw_fsdp2_checkpoint_on_two_cpu_ranks(
     tmp_path, reshard_after_forward
@@ -2122,6 +2143,7 @@ def _check_dagger_lerobot_ranks(rank, root):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_dagger_lerobot_distributed_metrics_and_checkpoint_failure(tmp_path):
     _spawn_with_timeout(_check_dagger_lerobot_ranks, args=(tmp_path,), nprocs=2)
 
@@ -2229,6 +2251,7 @@ def _multi_turn_actor(dynamic):
 
     actor = object.__new__(MAFSDPActor)
     actor._payload_channels = None
+    actor._mm_image_cache = {}
     actor.torch_platform = torch.cpu
     actor.enable_dynamic_batch_size = dynamic
     actor.max_tokens_per_mbs = 20
@@ -2387,6 +2410,7 @@ def _multi_turn_fsdp_uneven_inference(rank, dynamic, rendezvous):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_multi_turn_fsdp_inference_aligns_uneven_dp_forwards(tmp_path, dynamic):
     _spawn_with_timeout(
@@ -2868,6 +2892,7 @@ def _prefix_async_uneven_replay(rank, rendezvous):
         worker.replay_service.replay_buffer.close()
 
 
+@pytest.mark.cpu_only
 def test_prefix_async_replay_drains_without_rank_collectives(tmp_path):
     _spawn_with_timeout(
         _prefix_async_uneven_replay,
@@ -3100,6 +3125,7 @@ def _ema_reshard_worker(rank, world_size, rendezvous, ckpt_dir, mode, expected_w
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_fsdp_ema_checkpoint_reshard_across_world_sizes(tmp_path):
     ckpt_2_to_1 = str(tmp_path / "ema_reshard_2_to_1")
     # Save on 2 ranks (FSDP2 sharded DTensor), load on 1 rank (scale-down reshard).
@@ -5465,6 +5491,7 @@ def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_fsdp2_muon_dcp_checkpoint_reshard_and_offload_multi_rank(tmp_path):
     ckpt_dir = str(tmp_path / "muon_dcp_ckpt")
     _spawn_with_timeout(
@@ -8036,6 +8063,7 @@ def _check_fsdp_cross_dp_dynamic_batch_parity(rank: int, init_file: str, ref_pat
             dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_fsdp_actor_dynamic_batch_cross_dp_rank_parity(tmp_path, monkeypatch):
     from rlinf.data.schema.reasoning_results import DynamicRolloutResult
     from rlinf.workers.actor.fsdp_actor_worker import compute_rollout_train_kl
@@ -8695,11 +8723,21 @@ def test_ma_fsdp_forward_batch_multimodal_none_rows_and_mm_token_type_ids(dynami
     orig_model = actor.model
 
     class _CapturingModel(nn.Module):
-        def forward(self, input_ids, position_ids, attention_mask=None, **kwargs):
+        def forward(
+            self,
+            input_ids,
+            position_ids,
+            attention_mask=None,
+            mm_token_type_ids=None,
+            **kwargs,
+        ):
+            captured = dict(kwargs)
+            if mm_token_type_ids is not None:
+                captured["mm_token_type_ids"] = mm_token_type_ids
             captured_kwargs.append(
                 {
                     "input_ids_shape": tuple(input_ids.shape),
-                    "kwargs": dict(kwargs),
+                    "kwargs": captured,
                 }
             )
             return orig_model(
@@ -8763,7 +8801,7 @@ def test_ma_fsdp_forward_batch_multimodal_none_rows_and_mm_token_type_ids(dynami
 def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch, image_device):
     """MAFSDPActor._receive_rollout_result skips AutoProcessor on text payloads
     and lazily loads it once when a multimodal GroupDelivery arrives."""
-    import base64
+    import hashlib
     import io
 
     from PIL import Image
@@ -8773,20 +8811,20 @@ def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch, image_
 
     load_calls: list[tuple[str, bool]] = []
 
+    class _FakeImageProcessor:
+        merge_size = 2
+
+        def __call__(self, *, images, return_tensors="pt", device=None):
+            del return_tensors
+            assert device == image_device
+            return {
+                "pixel_values": torch.ones((len(images), 3), dtype=torch.float32),
+                "image_grid_thw": torch.tensor([[1, 2, 2]] * len(images)),
+            }
+
     class _FakeProcessor:
-        def __call__(
-            self, *, text, images=None, return_tensors="pt", padding=True, **kw
-        ):
-            if image_device is None:
-                assert "images_kwargs" not in kw
-            else:
-                assert kw["images_kwargs"] == {"device": image_device}
-            toks = [ord(ch) for ch in text[0]]
-            out = {"input_ids": torch.tensor([toks], dtype=torch.long)}
-            if images:
-                out["pixel_values"] = torch.ones((len(images), 3), dtype=torch.float32)
-                out["image_grid_thw"] = torch.tensor([[1, 2, 2]] * len(images))
-            return out
+        image_token_id = 65
+        image_processor = _FakeImageProcessor()
 
     fake_proc = _FakeProcessor()
     import transformers
@@ -8803,6 +8841,7 @@ def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch, image_
 
     actor = _multi_turn_actor(False)
     actor._mm_processor = None
+    actor._mm_image_cache = {}
     actor.cfg = OmegaConf.create(
         {
             "algorithm": {"recompute_logprobs": False},
@@ -8836,9 +8875,10 @@ def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch, image_
         def get(self):
             return self._item
 
-    def _make_group(group_id: int, **turn_kwargs) -> GroupPayload:
+    def _make_group(group_id: int, *, image_blobs=None, **turn_kwargs) -> GroupPayload:
         return GroupPayload(
             group_id=group_id,
+            image_blobs=image_blobs,
             parts=[
                 PayloadPart(
                     group_id=group_id,
@@ -8898,15 +8938,15 @@ def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch, image_
     # 2. Multimodal GroupDelivery lazily loads AutoProcessor once and applies cfg.data.pixel_dtype.
     buf = io.BytesIO()
     Image.new("RGB", (4, 4), color=(1, 2, 3)).save(buf, format="PNG")
-    img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    img_bytes = buf.getvalue()
+    img_hash = hashlib.sha256(img_bytes).hexdigest()
     mm_payload = _make_group(
         2,
-        input_ids=[],
+        image_blobs={img_hash: img_bytes},
+        input_ids=[65, 66],
         output_ids=[99],
         logprobs=[-0.2],
-        delta_text="AB",
-        image_data=[img_b64],
-        output_text="ok",
+        image_hashes=[img_hash],
         prompt_tokens=2,
     )
     actor._payload_channels = [_PayloadCh({2: mm_payload})]
@@ -9169,6 +9209,7 @@ def _ma_fsdp2_multimodal_visual_sync_worker(rank, dynamic, rendezvous):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_ma_fsdp2_multimodal_visual_sync_no_deadlock(tmp_path, dynamic):
     """Multi-rank FSDP2 VLM forward+backward succeeds when rank 0 runs an image
@@ -9287,6 +9328,29 @@ def test_ma_fsdp_multimodal_transformers_4x_without_mm_token_type_ids(dynamic):
         assert torch.equal(pos[1:, 0, : len(img_ids)][1], torch.arange(5) + 10)
     else:
         assert forward_calls[-1]["position_ids"] is None
+
+    # 1b. Read-side assembled rows carrying mm_token_type_ids (for example from
+    # expand_segment_multimodal_inputs) drop mm_token_type_ids before calling a
+    # Transformers 4.x model that does not accept it.
+    batch_with_mm_types = {
+        "input_ids": [img_ids, txt_ids],
+        "position_ids": [
+            torch.arange(img_ids.numel(), dtype=torch.long),
+            torch.arange(txt_ids.numel(), dtype=torch.long),
+        ],
+        "multi_modal_inputs": [
+            {
+                "pixel_values": torch.zeros((4, 96)),
+                "image_grid_thw": torch.tensor([[1, 2, 2]], dtype=torch.long),
+                "mm_token_type_ids": torch.tensor([0, 0, 1, 0, 0], dtype=torch.long),
+            },
+            None,
+        ],
+    }
+    with torch.no_grad():
+        out_with_types = actor.forward_batch(batch_with_mm_types)
+    assert [len(row) for row in out_with_types] == [len(img_ids), len(txt_ids)]
+    assert forward_calls[-1]["pixel_values"].shape == (4, 96)
 
     # 2. Dummy visual row omits mm_token_type_ids and includes vision_start_token_id.
     actor._dummy_visual_modalities = lambda *args, **kwargs: ("image",)
@@ -9484,6 +9548,7 @@ def _ma_fsdp2_mixed_image_video_sync_worker(rank, rendezvous):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_ma_fsdp2_multimodal_mixed_image_video_sync_no_deadlock(tmp_path):
     """FSDP2 visual sync matches collective counts when rank 0 has both image
     and video (2 visual calls) while rank 1 has image-only (1 visual call)."""

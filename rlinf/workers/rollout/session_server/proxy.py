@@ -177,6 +177,8 @@ class SessionProxy:
         session_id: str,
         input_ids: list[int],
         sampling_params: Optional[dict] = None,
+        *,
+        image_data: Optional[list[str]] = None,
     ) -> dict:
         """Run one agentic generate turn; returns the server's response dict."""
         raise NotImplementedError
@@ -421,7 +423,7 @@ class ChannelSessionProxy(SessionProxy):
 
 
 class HttpSessionProxy(SessionProxy):
-    """HTTP proxy with lazy per-endpoint ``InferenceHTTPClient`` connections."""
+    """HTTP proxy with lazy per-endpoint :class:`~rlinf.scheduler.HTTPClient` connections."""
 
     def __init__(self, endpoints: Sequence[SessionEndpointSpec]) -> None:
         super().__init__(endpoints)
@@ -492,11 +494,15 @@ class HttpSessionProxy(SessionProxy):
         session_id: str,
         input_ids: list[int],
         sampling_params: Optional[dict] = None,
+        *,
+        image_data: Optional[list[str]] = None,
     ) -> dict:
         endpoint = self.select_endpoint(group_id)
         body: dict[str, Any] = {"input_ids": input_ids}
+        if image_data is not None:
+            body["image_data"] = list(image_data)
         if sampling_params is not None:
-            body["sampling_params"] = sampling_params
+            body["sampling_params"] = dict(sampling_params)
         resp = await self._checked_post(
             group_id,
             f"/sessions/{session_id}/generate",
@@ -516,12 +522,13 @@ class HttpSessionProxy(SessionProxy):
         sampling_params: Optional[dict] = None,
         input_ids: Optional[list[int]] = None,
     ) -> dict:
-        """Run one multimodal / text generate call on a session.
+        """Run one incremental multimodal / text generate call on a session.
 
-        Send only this turn's text and new images. Pass the new text's
-        ``input_ids`` on every turn to preserve sampled IDs in the history.
-        With ``rollout.detokenize=True``, you can omit them on every turn to
-        forward accumulated text instead.
+        Send only this turn's incremental ``text`` and new ``image_data``. Pass
+        the new text's compact ``input_ids`` when available; otherwise the
+        session server encodes ``text`` with the model tokenizer so every turn
+        runs through the same Token-In-Token-Out (TITO) pipeline without
+        re-tokenizing earlier replies.
         """
         endpoint = self.select_endpoint(group_id)
         body: dict[str, Any] = {"text": text}

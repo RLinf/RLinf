@@ -18,7 +18,7 @@ RLinf is built from a small number of general abstractions, and everything else 
 
 ### Generalize; don't special-case
 
-Expect the change to extend an existing mechanism so that the new case falls out of it. RLinf's mechanisms are the registries (`register_model`, `register_advantage`, `register_policy_loss`, `register_reward`), the enums (`SupportedModel`, `SupportedEnvType`) with `get_env_cls()`, the policy hooks on `BasePolicy`, the accelerator classes behind `Worker.torch_platform`, and the config dataclasses built in `rlinf/config.py`.
+Expect the change to extend an existing mechanism so that the new case falls out of it. RLinf's mechanisms are the registries (`register_model`, `register_env`, `register_advantage`, `register_policy_loss`, `register_reward`), the `SupportedModel` enum, the policy hooks on `BasePolicy`, the accelerator classes behind `Worker.torch_platform`, and the config dataclasses built in `rlinf/config.py`.
 
 Flag:
 
@@ -43,7 +43,7 @@ Expect each component to live in its own place:
 | Install | its `install_<name>_model` or `install_<name>_env` function in `requirements/install.sh` |
 | Config | its own YAML under `examples/`, starting from the closest sibling |
 
-Shared files get only the touch points their extension point defines: a registration call, an enum member, a lazy-import branch in `get_env_cls()`, a CI path filter, a docs index entry.
+Shared files get only the touch points their extension point defines: a registration call (`@register_env` in `rlinf/envs/sim/<name>/__init__.py` for simulators), an enum member, a CI path filter, a docs index entry.
 
 Flag model-specific preprocessing in a generic worker, env-specific logic in a runner, new keys in shared config groups that only one model reads, and helpers named after one model or env in `rlinf/utils/`.
 
@@ -53,7 +53,10 @@ Expect:
 
 - One responsibility and one stable name per class or function, and one name per concept across code, config, and docs.
 - Minimal, intuitive public APIs: judge from a first-time caller's perspective—expose only caller-facing choices, keep internal buffer sizes, byte thresholds, and implementation tuning knobs private with sensible defaults, and unify one operation across payload types and sync/async handlers rather than splitting per-format methods.
-- Object-oriented code: a function that acts on a class's state is a method of that class, and one that does not use `self` is a `@staticmethod`. Module-level functions belong in utility modules.
+- Object-oriented encapsulation: a class owns its own lifecycle, constructor argument handling, and public surface. Use `metaclass.__call__` (like `ConnectionMeta` / `EnvMeta`), `__new__` (like `Worker.__new__`), subclass hierarchies, or `@` decorators (`@register_*`, `@local_only`) so class details never leak into external inspectors or parallel config plumbing. A function that acts on a class's state is a method of that class; one that does not use `self` is a `@staticmethod`. Module-level functions belong in utility modules.
+- Single source of truth via automatic discovery: derive sibling modules (`pkgutil.iter_modules`), public callable surfaces (`cls.__mro__` like `Worker.get_public_worker_methods`), client/proxy reserved names (`dir`/`vars` on the owning class like `WorkerGroup._attach_cls_func`), and dataclass fields (`dataclasses.fields`) dynamically instead of maintaining parallel hardcoded lists.
+- Honest proxy objects: a proxy or wrapper host (like `WorkerGroup`, `ProcessEnv`, or `BatchVectorEnv`) binds only the public methods it actually supports onto the instance and marks host-local helpers private or `@local_only`, rather than declaring unsupported methods on the class and patching callers with exclusion lists or `supports_hook` checks.
+- Package-install safe paths and sane timeout defaults: code works identically from a git checkout or an installed wheel (no `Path(__file__).parents[N]`, `PYTHONPATH` injection, or `site-packages` heuristics); default timeouts to `None` unless a protocol genuinely requires a bounded wait.
 - Callers that drive a component through its declared interface. If the interface cannot express what a caller needs, the interface is extended.
 - Explicit ownership and lifecycle: one owner per resource, a defined create, start, and stop order, idempotent cleanup, and rollback on partial failure.
 - Invalid states that the types rule out: an enum instead of a free string, a required constructor argument instead of an optional one checked later.
@@ -66,7 +69,9 @@ Flag:
 - Public constructors cluttered with internal tuning knobs (`*_bytes`, `*_threshold*`, `max_pending_*`) that require knowing internal mechanics to set, or fragmented per-format method sets (`add_frame_route`/`add_json_route`, `post_frame`/`post_json`) where one intuitive method can handle types automatically.
 - Dynamic machinery where a direct constructor or method works: string dispatch through `getattr`, `setattr` patching, `importlib` tricks, monkey-patches.
 - Mutable process-wide singletons or global monkey-patches on third-party classes where an instance-owned object works.
-- Reaching into private attributes (`obj._driver`, `obj._conn`) or extracting an owner's handle to bypass its interface.
+- Reaching into private attributes (`obj._driver`, `obj._conn`, `OtherClass._helper`) or inspecting another class's constructor signature (`inspect.signature` parameter-name sniffing) instead of exposing a public contract or encapsulating injection inside `metaclass.__call__`/`__new__`.
+- Parallel hardcoded lists of sibling modules, method names, hook names, reserved client names, or dataclass fields that drift whenever the authoritative class or package changes.
+- Call-frame hacks (`sys._getframe`), string-based type checks (`type(x).__module__.startswith(...)`), or repo-layout heuristics (`Path(__file__).parents[N]`, `PYTHONPATH` mutation, `site-packages` checks).
 
 ### Fix at the owning layer
 
