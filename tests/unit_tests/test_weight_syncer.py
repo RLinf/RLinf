@@ -7090,6 +7090,10 @@ def _materialize_tensors_gloo_worker(rank: int, world_size: int, store_path: str
         def _counting_all_gather(*args, **kwargs):
             nonlocal gather_calls
             gather_calls += 1
+            assert args[0].dtype == torch.uint8 and args[1].dtype == torch.uint8, (
+                f"Expected raw uint8 views for all_gather_into_tensor, got "
+                f"{args[0].dtype} and {args[1].dtype}"
+            )
             return orig_all_gather(*args, **kwargs)
 
         dist.all_gather_into_tensor = _counting_all_gather
@@ -7159,15 +7163,32 @@ def _materialize_tensors_gloo_worker(rank: int, world_size: int, store_path: str
 
         orig_direct = utils_mod._COALESCE_DIRECT_BYTES
         orig_max_recv = utils_mod._COALESCE_MAX_RECV_BYTES
-        # 48 B threshold: dt_even_d0 (48 B) and dt_huge (200 B, uneven 25/3) take direct path;
-        # remaining Shard tensors split across bounded 48 B recv_buf sub-batches.
+        # 48 B threshold: dt_even_d0 (48 B), dt_huge (200 B, uneven 25/3), and dt_fp8 (48 B)
+        # take direct path (gathering via raw uint8 views); remaining Shard tensors split across
+        # bounded 48 B recv_buf sub-batches.
+        src_fp8 = torch.randn(12, 4, dtype=torch.float32).to(torch.float8_e4m3fn)
+        dt_fp8 = distribute_tensor(src_fp8, mesh_1d, [Shard(0)])
         utils_mod._COALESCE_DIRECT_BYTES = 48
         utils_mod._COALESCE_MAX_RECV_BYTES = 48
         gather_calls = 0
         dist.all_gather_into_tensor = _counting_all_gather
         try:
-            mixed_inputs = [dt_even_d0, dt_huge, dt_uneven_d0, dt_tiny_d0, dt_even_d1]
-            mixed_dtypes = [torch.float16] * len(mixed_inputs)
+            mixed_inputs = [
+                dt_even_d0,
+                dt_huge,
+                dt_fp8,
+                dt_uneven_d0,
+                dt_tiny_d0,
+                dt_even_d1,
+            ]
+            mixed_dtypes = [
+                torch.float16,
+                torch.float16,
+                None,
+                torch.float16,
+                torch.float16,
+                torch.float16,
+            ]
             mixed_out = materialize_tensors(mixed_inputs, dtypes=mixed_dtypes)
             mixed_discard = materialize_tensors(
                 mixed_inputs, dtypes=mixed_dtypes, discard_output=True
@@ -7177,9 +7198,9 @@ def _materialize_tensors_gloo_worker(rank: int, world_size: int, store_path: str
             utils_mod._COALESCE_DIRECT_BYTES = orig_direct
             utils_mod._COALESCE_MAX_RECV_BYTES = orig_max_recv
 
-        # 2 direct gathers + >=2 bounded coalesced sub-batches (x2 for discard_output=True).
-        assert gather_calls >= 8, (
-            f"Expected direct + sub-batched gathers >= 8, got {gather_calls}"
+        # 3 direct gathers + >=2 bounded coalesced sub-batches (x2 for discard_output=True).
+        assert gather_calls >= 10, (
+            f"Expected direct + sub-batched gathers >= 10, got {gather_calls}"
         )
         assert mixed_discard == [None] * len(mixed_inputs)
         for idx, (got, exp) in enumerate(
@@ -7188,6 +7209,7 @@ def _materialize_tensors_gloo_worker(rank: int, world_size: int, store_path: str
                 [
                     src_even_d0.to(torch.float16),
                     src_huge.to(torch.float16),
+                    src_fp8,
                     src_uneven_d0.to(torch.float16),
                     src_tiny_d0.to(torch.float16),
                     src_even_d1.to(torch.float16),
@@ -7196,7 +7218,9 @@ def _materialize_tensors_gloo_worker(rank: int, world_size: int, store_path: str
         ):
             assert got.is_contiguous(), f"Direct/sub-batch output {idx} not contiguous"
             assert got.shape == exp.shape and got.dtype == exp.dtype
-            assert torch.equal(got, exp), f"Direct/sub-batch mismatch at index {idx}"
+            assert torch.equal(got.view(torch.uint8), exp.view(torch.uint8)), (
+                f"Direct/sub-batch mismatch at index {idx}"
+            )
 
         # Exercise BucketWeightSyncer's iter_named_tensor_buckets with real DTensors
         # including flush-before-overflow bucket isolation.
