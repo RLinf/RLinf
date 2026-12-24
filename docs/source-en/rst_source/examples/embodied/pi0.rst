@@ -45,7 +45,7 @@ RL-fine-tune π₀ / π₀.₅ on LIBERO, ManiSkill, MetaWorld, and CALVIN with 
    .. grid-item-card:: Hardware
       :text-align: center
 
-      NVIDIA CUDA · :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA <pi0-hardware>` (π₀ / π₀.₅, LIBERO · ManiSkill)
+      NVIDIA CUDA · :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA · Iluvatar CoreX <pi0-hardware>` (π₀ / π₀.₅, LIBERO · ManiSkill)
 
 | **You'll do:** install → download an SFT checkpoint → pick a config → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a π₀ / π₀.₅ SFT checkpoint (steps below).
@@ -107,7 +107,7 @@ Setup and Run
 
 .. include:: _setup_common.rst
 
-NVIDIA CUDA supports all four environments listed above (select **π₀** or **π₀.₅** below). AMD ROCm, Huawei Ascend CANN, and Moore Threads MUSA support OpenPI π₀ / π₀.₅ on LIBERO and ManiSkill through the shared platform installer and scheduler device API; ManiSkill uses CPU simulation on non-CUDA backends, and MUSA also requires vendor simulator packages.
+NVIDIA CUDA supports all four environments listed above (select **π₀** or **π₀.₅** below). AMD ROCm, Huawei Ascend CANN, Moore Threads MUSA, and Iluvatar CoreX support OpenPI π₀ / π₀.₅ on LIBERO and ManiSkill through the shared platform installer and scheduler device API; ManiSkill uses CPU simulation on non-CUDA backends, and MUSA also requires vendor simulator packages.
 
 .. tab-set::
 
@@ -442,6 +442,53 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
       .. code-block:: bash
 
          rlinf train maniskill_ppo_openpi_pi05
+
+   .. tab-item:: Iluvatar CoreX
+      :sync: iluvatar
+
+      Iluvatar CoreX reuses the vendor CoreX PyTorch preinstalled in the official CoreX container image. ``--platform iluvatar`` preserves that PyTorch build and configures Mesa lavapipe software rendering for ManiSkill.
+
+      **1. Install (LIBERO and ManiSkill)**
+
+      .. include:: _iluvatar_container.rst
+
+      Inside the container, create the OpenPI environment for both LIBERO and ManiSkill:
+
+      .. code-block:: bash
+
+         pip install rlinf-cli
+         rlinf install --platform iluvatar embodied --model openpi --env maniskill_libero
+
+      **2. Download**
+
+      Download the π₀.₅ LIBERO SFT checkpoint (or ``RLinf/RLinf-Pi05-ManiSkill-25Main-SFT`` for ManiSkill):
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-Pi05-LIBERO-SFT --local-dir ./RLinf-Pi05-LIBERO-SFT
+
+      **3. Launch LIBERO**
+
+      Enable OSMesa software rendering and launch LIBERO PPO with the downloaded checkpoint:
+
+      .. include:: _libero_osmesa.rst
+
+      .. code-block:: bash
+
+         rlinf train libero_10_ppo_openpi_pi05 \
+           actor.model.model_path=./RLinf-Pi05-LIBERO-SFT
+
+      **4. Launch ManiSkill**
+
+      Configure CPU simulation as described below, then launch ManiSkill PPO with the ManiSkill checkpoint:
+
+      .. include:: _maniskill_non_cuda.rst
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-Pi05-ManiSkill-25Main-SFT --local-dir ./RLinf-Pi05-ManiSkill-25Main-SFT
+         rlinf train maniskill_ppo_openpi_pi05 \
+           actor.model.model_path=./RLinf-Pi05-ManiSkill-25Main-SFT
 
 .. dropdown:: Advanced configuration (optional)
 

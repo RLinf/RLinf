@@ -42,7 +42,7 @@ OpenPI 强化学习
    .. grid-item-card:: 硬件
       :text-align: center
 
-      NVIDIA CUDA · :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <pi0-hardware>`\ （π₀ / π₀.₅，LIBERO · ManiSkill）
+      NVIDIA CUDA · :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA · 天数智芯 CoreX <pi0-hardware>`\ （π₀ / π₀.₅，LIBERO · ManiSkill）
 
 | **你将完成：** 安装 → 下载 SFT checkpoint → 选择配置 → 启动 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 一个 π₀ / π₀.₅ SFT checkpoint（见下文）。
@@ -104,7 +104,7 @@ OpenPI 强化学习
 
 .. include:: _setup_common.rst
 
-NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 或 **π₀.₅** 标签页）。AMD ROCm、华为昇腾 CANN 和摩尔线程 MUSA 通过共用平台安装器与 scheduler 设备 API 支持 OpenPI π₀ / π₀.₅ 在 LIBERO 和 ManiSkill 上运行；非 CUDA 后端上的 ManiSkill 使用 CPU simulation，MUSA 还需要厂商模拟器包。
+NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 或 **π₀.₅** 标签页）。AMD ROCm、华为昇腾 CANN、摩尔线程 MUSA 和天数智芯 CoreX 通过共用平台安装器与 scheduler 设备 API 支持 OpenPI π₀ / π₀.₅ 在 LIBERO 和 ManiSkill 上运行；非 CUDA 后端上的 ManiSkill 使用 CPU simulation，MUSA 还需要厂商模拟器包。
 
 .. tab-set::
 
@@ -439,6 +439,53 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
       .. code-block:: bash
 
          rlinf train maniskill_ppo_openpi_pi05
+
+   .. tab-item:: 天数智芯 CoreX
+      :sync: iluvatar
+
+      天数智芯 CoreX 复用官方 CoreX 容器镜像中预装的 PyTorch。``--platform iluvatar`` 会保留这份 PyTorch，并为 ManiSkill 自动配置 Mesa lavapipe 软件渲染。
+
+      **1. 安装环境（LIBERO 与 ManiSkill）**
+
+      .. include:: _iluvatar_container.rst
+
+      进入容器后，安装同时支持 LIBERO 与 ManiSkill 的 OpenPI 环境：
+
+      .. code-block:: bash
+
+         pip install rlinf-cli
+         rlinf install --platform iluvatar embodied --model openpi --env maniskill_libero
+
+      **2. 下载模型**
+
+      下载 π₀.₅ LIBERO SFT checkpoint（ManiSkill 训练使用 ``RLinf/RLinf-Pi05-ManiSkill-25Main-SFT``）：
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-Pi05-LIBERO-SFT --local-dir ./RLinf-Pi05-LIBERO-SFT
+
+      **3. 启动 LIBERO 训练**
+
+      启用 OSMesa 软件渲染，并传入下载好的模型路径启动 LIBERO PPO：
+
+      .. include:: _libero_osmesa.rst
+
+      .. code-block:: bash
+
+         rlinf train libero_10_ppo_openpi_pi05 \
+           actor.model.model_path=./RLinf-Pi05-LIBERO-SFT
+
+      **4. 启动 ManiSkill 训练**
+
+      按下方说明配置 CPU simulation，下载 ManiSkill 权重后启动训练：
+
+      .. include:: _maniskill_non_cuda.rst
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-Pi05-ManiSkill-25Main-SFT --local-dir ./RLinf-Pi05-ManiSkill-25Main-SFT
+         rlinf train maniskill_ppo_openpi_pi05 \
+           actor.model.model_path=./RLinf-Pi05-ManiSkill-25Main-SFT
 
 .. dropdown:: 进阶配置（可选）
 

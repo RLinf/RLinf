@@ -18,9 +18,10 @@ SFT cold-start, PPO training, evaluation, and visualization.
 .. note::
 
    RLinf supports GR00T-N1.5, GR00T-N1.6, and GR00T-N1.7. N1.6 introduced the Flow-Matching Action Head, FSDP-based training, and stronger cross-embodiment support. N1.7 further upgrades the official backbone to Cosmos-Reason2-2B / Qwen3-VL and expands the official universal state/action space. Version-specific differences are marked with **N1.5** / **N1.6** / **N1.7** labels.
+
    The AMD, Ascend, and MUSA instructions on this page cover N1.5 with LIBERO
-   or ManiSkill, and Ascend additionally runs N1.6 and N1.7; validate the rest
-   separately on those backends.
+   or ManiSkill, Iluvatar CoreX covers N1.5 with LIBERO, and Ascend additionally
+   runs N1.6 and N1.7; validate the rest separately on those backends.
 
 Overview
 --------
@@ -48,7 +49,7 @@ Fine-tune GR00T (N1.5 / N1.6 / N1.7) on LIBERO with PPO (actor-critic).
    .. grid-item-card:: Hardware
       :text-align: center
 
-      NVIDIA CUDA · :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA <gr00t-hardware>` (N1.5, LIBERO · ManiSkill)
+      NVIDIA CUDA · :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA · Iluvatar CoreX <gr00t-hardware>` (N1.5, LIBERO · ManiSkill)
 
 | **You'll do:** install the target GR00T version → download the SFT / task checkpoint → pick a config → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a GR00T LIBERO checkpoint (steps below).
@@ -108,7 +109,7 @@ Setup and Run
 
 .. include:: _setup_common.rst
 
-NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AMD ROCm, Huawei Ascend CANN, and Moore Threads MUSA support GR00T N1.5 on LIBERO and ManiSkill, and Ascend also supports N1.6 and N1.7 on LIBERO. N1.6 and N1.7 on AMD and MUSA, and IsaacLab on every non-NVIDIA backend, remain unvalidated.
+NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AMD ROCm, Huawei Ascend CANN, and Moore Threads MUSA support GR00T N1.5 on LIBERO and ManiSkill, Iluvatar CoreX supports GR00T N1.5 on LIBERO, and Ascend also supports N1.6 and N1.7 on LIBERO. N1.6 and N1.7 on AMD, MUSA, and Iluvatar, and IsaacLab on every non-NVIDIA backend, remain unvalidated.
 
 .. tab-set::
 
@@ -449,6 +450,41 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
              model_path: /path/to/maniskill-gr00t-checkpoint
              obs_converter_type: maniskill
              embodiment_tag: maniskill_widowx
+
+   .. tab-item:: Iluvatar CoreX
+      :sync: iluvatar
+
+      Iluvatar CoreX ships without ``flash-attn``, so RLinf loads GR00T N1.5's Eagle2 backbone with PyTorch SDPA automatically.
+
+      **1. Install (LIBERO)**
+
+      .. include:: _iluvatar_container.rst
+
+      Inside the container, install GR00T N1.5 and LIBERO:
+
+      .. code-block:: bash
+
+         pip install rlinf-cli
+         rlinf install --platform iluvatar embodied --model gr00t --env libero
+
+      **2. Download**
+
+      Download the LIBERO-Spatial SFT checkpoint:
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-Gr00t-SFT-Spatial --local-dir ./RLinf-Gr00t-SFT-Spatial
+
+      **3. Launch LIBERO**
+
+      Enable OSMesa software rendering and launch LIBERO-Spatial PPO:
+
+      .. include:: _libero_osmesa.rst
+
+      .. code-block:: bash
+
+         rlinf train libero_spatial_ppo_gr00t \
+           actor.model.model_path=./RLinf-Gr00t-SFT-Spatial
 
 Visualization and Results
 -------------------------

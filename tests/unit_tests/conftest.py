@@ -27,6 +27,7 @@ for _path in (Path(__file__).resolve().parents[2], Path(__file__).resolve().pare
         sys.path.insert(0, str(_path))
 
 _session_exitstatus: Optional[int] = None
+_RAY_TEARDOWN_TORCH_BACKENDS = ("torch_npu", "torch.corex")
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
@@ -37,10 +38,12 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
 
 @pytest.hookimpl(trylast=True)
 def pytest_unconfigure(config: pytest.Config) -> None:
-    """Exit with pytest's status before torch_npu and Ray C++ destructors race."""
+    """Exit with pytest's status before vendor torch and Ray C++ destructors race."""
     if _session_exitstatus is None:
         return
-    if "torch_npu" not in sys.modules or "ray._raylet" not in sys.modules:
+    if "ray._raylet" not in sys.modules or not any(
+        mod in sys.modules for mod in _RAY_TEARDOWN_TORCH_BACKENDS
+    ):
         return
     ray_mod = sys.modules.get("ray")
     if (

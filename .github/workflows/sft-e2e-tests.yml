@@ -146,6 +146,38 @@ jobs:
           find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
                -prune -exec rm -rf {} + 2>/dev/null || true
 
+  sft-robotwin-openpi-iluvatar-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).vla_common == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
+    runs-on: iluvatar
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Create Iluvatar OpenPI SFT environment
+        run: |
+          unset UV_DEFAULT_INDEX PYTHONPATH
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_LOCK_TIMEOUT=7200
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
+          pip install -U --pre rlinf-cli
+          rlinf install --platform iluvatar embodied --model openpi --env maniskill_libero
+
+      - name: SFT RoboTwin OpenPI Pi05 test
+        timeout-minutes: 30
+        run: |
+          unset PYTHONPATH
+          rlinf train tests/e2e_tests/sft/robotwin_sft_openpi_iluvatar.yaml
+          PATH="$PWD/.venv/bin:$PATH" ray stop
+
+      - name: Clean up
+        if: always()
+        run: |
+          rm -rf .venv ../results
+          find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
+               -prune -exec rm -rf {} + 2>/dev/null || true
+
   sft-fastwam-libero-test:
     if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).vla_common == 'true' || fromJSON(inputs.filters).fastwam == 'true' }}
     runs-on: embodied
