@@ -312,19 +312,191 @@ def test_rlt_transition_replay_files_each_step_under_its_env():
         worker.replay_buffer.close()
 
 
+@pytest.mark.parametrize("auto_reset", [False, True])
+@pytest.mark.parametrize("epochs", [1, 2])
+@pytest.mark.parametrize("initial_boundary", [False, True])
+@pytest.mark.parametrize("chunk_dones", [False, True])
+def test_prefix_chunk_replay_keeps_only_live_transitions(
+    auto_reset, epochs, initial_boundary, chunk_dones
+):
+    cfg = OmegaConf.create(
+        {
+            "algorithm": {"rlt_transition_replay": False},
+            "env": {
+                "train": {
+                    "envs": {
+                        "task": {
+                            "auto_reset": auto_reset,
+                            "rollout_epoch": 1 if initial_boundary else epochs,
+                        }
+                    }
+                }
+            },
+        }
+    )
+    ids = torch.arange(epochs * 12).reshape(epochs * 4, 3, 1).float()
+    terminations = torch.zeros(epochs, 4, 3, 2, dtype=torch.bool)
+    truncations = torch.zeros_like(terminations)
+    terminations[:, 1, 0, 0] = True
+    truncations[:, 2, 1, 1] = True
+
+    def boundaries(value):
+        if initial_boundary:
+            value = torch.cat((torch.zeros_like(value[:, :1]), value), dim=1)
+        return value.flatten(0, 1)
+
+    dones = terminations | truncations
+    trajectory = Trajectory(
+        max_episode_length=8,
+        model_weights_id="policy-version",
+        env_name="task",
+        actions=ids.expand(-1, -1, 4).clone(),
+        rewards=ids.expand(-1, -1, 2).clone(),
+        terminations=boundaries(terminations),
+        truncations=boundaries(truncations),
+        dones=boundaries(dones if chunk_dones else dones.any(-1)),
+        curr_obs={"z_rl": ids.clone()},
+        next_obs={"z_rl": ids + 100},
+        forward_inputs={"candidates": ids.unsqueeze(-1).expand(-1, -1, 2, 4)},
+        versions=ids.clone(),
+        intervene_flags=torch.ones_like(ids, dtype=torch.bool),
+    )
+    expected = [
+        epoch * 12 + step * 3 + env
+        for epoch in range(epochs)
+        for step in range(4)
+        for env in range(3)
+        if auto_reset or step <= (1, 2, 3)[env]
+    ]
+    buffer = EnvReplayBuffer(
+        {"task": TrajectoryReplayBuffer(sample_window_size=2)}, {"task": 1.0}
+    )
+    demos = EnvReplayBuffer(
+        {"task": TrajectoryReplayBuffer(sample_window_size=2)}, {"task": 1.0}
+    )
+    replay = PrefixReplayService(cfg)
+    replay.bind_buffers(buffer, demos)
+    try:
+        result = replay.ingest([trajectory])
+        assert result.transitions == len(expected) == buffer.total_samples
+        assert result.completed_episodes == epochs * 2
+        assert demos.total_samples == len(expected)
+        assert buffer.get_stats()["task/num_trajectories"] == 1
+        batch = buffer.sample(512)
+        sampled = batch["actions"][:, 0]
+        assert set(sampled.tolist()) == set(expected)
+        torch.testing.assert_close(batch["next_obs"]["z_rl"][:, 0], sampled + 100)
+        torch.testing.assert_close(batch["rewards"][:, 0], sampled)
+        torch.testing.assert_close(batch["versions"][:, 0], sampled)
+        torch.testing.assert_close(
+            batch["forward_inputs"]["candidates"][:, 0, 0], sampled
+        )
+        local_ids = sampled.long() % 12
+        assert torch.equal(batch["terminations"].any(-1), local_ids == 3)
+        assert torch.equal(batch["truncations"].any(-1), local_ids == 7)
+        # Timeout next observations remain intact and are not marked terminal.
+        assert not batch["terminations"][local_ids == 7].any()
+        assert trajectory.actions.shape == (epochs * 4, 3, 4)
+    finally:
+        buffer.close()
+        demos.close()
+
+
+@pytest.mark.parametrize("early_done", [False, True])
+def test_prefix_chunk_replay_aligns_bootstrap_values(early_done):
+    cfg = OmegaConf.create(
+        {"algorithm": {"rlt_transition_replay": False}, "env": {"train": {}}}
+    )
+    actions = torch.arange(8).reshape(4, 2, 1).float()
+    # Each epoch has two policy steps and a final bootstrap value.
+    prev_values = torch.full((2, 3, 2, 1), -1.0)
+    prev_values[:, :2] = actions.reshape(2, 2, 2, 1)
+    dones = torch.zeros(2, 3, 2, 1, dtype=torch.bool)
+    dones[:, 1, 0] = early_done
+    trajectory = Trajectory(
+        actions=actions,
+        rewards=torch.ones_like(actions),
+        dones=dones.flatten(0, 1),
+        prev_values=prev_values.flatten(0, 1),
+    )
+    buffer = TrajectoryReplayBuffer(sample_window_size=2)
+    replay = PrefixReplayService(cfg)
+    replay.bind_buffers(buffer, None)
+    try:
+        result = replay.ingest([trajectory])
+        assert result.transitions == (6 if early_done else 8)
+        batch = buffer.sample(64)
+        torch.testing.assert_close(batch["prev_values"], batch["actions"])
+    finally:
+        buffer.close()
+
+
+@pytest.mark.parametrize("epochs", [0, 2])
+def test_prefix_chunk_replay_rejects_invalid_epoch_boundaries(epochs):
+    cfg = OmegaConf.create(
+        {
+            "algorithm": {"rlt_transition_replay": False},
+            "env": {"train": {"rollout_epoch": epochs}},
+        }
+    )
+    reward = torch.ones(3, 2, 2)
+    trajectory = Trajectory(actions=reward, rewards=reward, dones=reward.bool())
+    buffer = TrajectoryReplayBuffer(sample_window_size=2)
+    replay = PrefixReplayService(cfg)
+    replay.bind_buffers(buffer, None)
+    try:
+        with pytest.raises(ValueError, match="Inconsistent replay boundaries"):
+            replay.ingest([trajectory])
+        assert buffer.total_samples == 0
+    finally:
+        buffer.close()
+
+
+def test_prefix_chunk_replay_handles_missing_rewards_or_dones():
+    cfg = OmegaConf.create(
+        {"algorithm": {"rlt_transition_replay": False}, "env": {"train": {}}}
+    )
+    actions = torch.ones(2, 1, 1)
+    no_rewards = Trajectory(
+        max_episode_length=2,
+        actions=actions,
+        prev_logprobs=torch.zeros_like(actions),
+        dones=torch.ones_like(actions, dtype=torch.bool),
+    )
+    no_dones = Trajectory(max_episode_length=2, actions=actions, rewards=actions)
+    buffer = TrajectoryReplayBuffer(sample_window_size=2)
+    replay = PrefixReplayService(cfg)
+    replay.bind_buffers(buffer, None)
+    try:
+        result = replay.ingest([no_rewards, no_dones])
+        assert result.transitions == buffer.total_samples == 2
+        assert result.completed_episodes == 0
+    finally:
+        buffer.close()
+
+
 def test_prefix_schedule_waits_for_every_env_buffer_before_training(
     monkeypatch, tmp_path
 ):
     from rlinf.algorithms.prefix_off_policy.schedule import PrefixUpdateSchedule
     from rlinf.scheduler import Worker
-    from rlinf.workers.actor.fsdp_prefix_off_policy_worker import PrefixOffPolicyRuntime
+    from rlinf.workers.actor.fsdp_prefix_off_policy_worker import (
+        AsyncPrefixOffPolicyFSDPPolicy,
+    )
 
     monkeypatch.setattr(
-        Worker, "torch_platform", SimpleNamespace(current_device=lambda: "cpu")
+        Worker,
+        "torch_platform",
+        SimpleNamespace(
+            current_device=lambda: "cpu",
+            synchronize=lambda: None,
+            empty_cache=lambda: None,
+        ),
     )
-    worker = object.__new__(PrefixOffPolicyRuntime)
+    worker = object.__new__(AsyncPrefixOffPolicyFSDPPolicy)
     worker.cfg = OmegaConf.create(
         {
+            "actor": {},
             "algorithm": {
                 "update_epoch": 2,
                 "replay_buffer": {"min_buffer_size": 1},
@@ -334,7 +506,7 @@ def test_prefix_schedule_waits_for_every_env_buffer_before_training(
                     "warmup_post_collect_updates": 2,
                     "train_every_transitions": 1,
                 },
-            }
+            },
         }
     )
     worker.update_schedule = PrefixUpdateSchedule(worker.cfg)
@@ -363,6 +535,7 @@ def test_prefix_schedule_waits_for_every_env_buffer_before_training(
         plan = worker._plan_updates()
         assert plan.updates == 0
         assert plan.metrics["prefix/skip_reason"] == 1.0
+        assert asyncio.run(worker.run_training()) == {}
 
         worker.update_schedule.schedule_cfg["warmup_min_size"] = 0
         assert worker._plan_updates().updates == 0
@@ -2631,6 +2804,7 @@ def test_history_reward_assignment_matches_main_across_chunks():
         ("rlt_td3", "td3"),
         ("prefix_off_policy", "ac"),
         ("prefix_off_policy", "td3"),
+        ("prefix_off_policy", "expo_ft"),
     ],
 )
 def test_rlt_and_prefix_outputs_preserve_transitions_and_interventions(
@@ -2676,10 +2850,25 @@ def test_rlt_and_prefix_outputs_preserve_transitions_and_interventions(
         initial_transition=EnvTransition(),
     )
 
+    if algorithm_name == "expo_ft":
+        current_candidates = torch.arange(6, dtype=torch.float32).reshape(1, 3, 1, 2)
+        next_candidates = current_candidates + 20
+        policy.output.forward_inputs["candidates"] = current_candidates
+        env.next_rlt_obs["candidates"] = next_candidates
+
     [(_, trajectory)] = _collect(collector, env, policy)
 
-    assert set(trajectory.curr_obs) == {"z_rl", "proprio", "ref_chunk"}
-    assert set(trajectory.next_obs) == {"z_rl", "proprio", "ref_chunk"}
+    keys = {"z_rl", "proprio", "ref_chunk"}
+    if algorithm_name == "expo_ft":
+        keys.add("candidates")
+        torch.testing.assert_close(
+            trajectory.curr_obs["candidates"][0], current_candidates
+        )
+        torch.testing.assert_close(
+            trajectory.next_obs["candidates"][0], next_candidates
+        )
+    assert set(trajectory.curr_obs) == keys
+    assert set(trajectory.next_obs) == keys
     assert torch.equal(trajectory.curr_obs["ref_chunk"][0], intervened_chunk)
     assert torch.equal(
         trajectory.next_obs["ref_chunk"][0], torch.tensor([[11.0, 12.0]])
@@ -7804,7 +7993,7 @@ def test_ragged_list_split_requires_divisible_rows(count):
         split_list(list(range(count)), 4)
 
 
-@pytest.mark.parametrize("adv_type", ["grpo", "reinpp", "raw"])
+@pytest.mark.parametrize("adv_type", ["grpo_video", "opd"])
 def test_multi_turn_batch_rejects_dense_only_advantages(adv_type):
     from rlinf.config import validate_searchr1_cfg
 
@@ -7819,15 +8008,26 @@ def test_multi_turn_batch_rejects_dense_only_advantages(adv_type):
 
 
 @pytest.mark.parametrize(
-    ("dynamic", "adv_type"),
-    [(True, "grpo_dynamic"), (False, "grpo"), (False, "reinpp"), (False, "raw")],
+    ("dynamic", "adv_type", "use_critic"),
+    [
+        (True, "grpo_dynamic", False),
+        (True, "grpo", False),
+        (True, "reinpp", False),
+        (True, "raw", False),
+        (True, "gae", True),
+        (True, "gae_dynamic", True),
+        (False, "grpo", False),
+        (False, "reinpp", False),
+        (False, "raw", False),
+    ],
 )
-def test_batch_validation_preserves_supported_advantages(dynamic, adv_type):
+def test_batch_validation_preserves_supported_advantages(dynamic, adv_type, use_critic):
     from rlinf.config import validate_searchr1_cfg
 
     cfg = OmegaConf.create(
         {
             "agentloop": {"is_dynamic_rollout_batch": dynamic},
+            "critic": {"use_critic_model": use_critic},
             "algorithm": {"adv_type": adv_type},
         }
     )
@@ -7843,7 +8043,7 @@ def test_multi_turn_batch_validation_survives_python_optimization(optimized):
         from omegaconf import OmegaConf
         from rlinf.config import validate_searchr1_cfg
 
-        for adv_type in ("grpo", "reinpp", "raw"):
+        for adv_type in ("grpo_video", "opd", "gae"):
             cfg = OmegaConf.create({
                 "agentloop": {"is_dynamic_rollout_batch": True},
                 "algorithm": {"adv_type": adv_type},
@@ -7856,8 +8056,9 @@ def test_multi_turn_batch_validation_survives_python_optimization(optimized):
             else:
                 raise RuntimeError(f"Expected ValueError for {adv_type!r}.")
 
-        cfg.algorithm.adv_type = "grpo_dynamic"
-        validate_searchr1_cfg(cfg)
+        for adv_type in ("grpo", "grpo_dynamic", "reinpp", "raw"):
+            cfg.algorithm.adv_type = adv_type
+            validate_searchr1_cfg(cfg)
         """
     )
     result = subprocess.run(
@@ -8060,7 +8261,7 @@ def test_custom_dynamic_advantage_spec_dispatch_and_validation():
         with pytest.raises(TypeError, match="expects a dense tensor"):
             calculate_adv_and_returns(
                 task_type="reasoning",
-                adv_type="grpo",
+                adv_type="grpo_video",
                 rewards=torch.tensor([1.0, 2.0]),
                 loss_mask=[torch.ones(3, dtype=torch.bool)],
                 group_size=2,
@@ -9973,3 +10174,554 @@ def test_dynamic_rollout_result_multimodal_merge_split_and_batch(monkeypatch):
         for t in padded_empty["response_mask"]
     )
     assert padded_empty["multi_modal_inputs"] == [None, None]
+
+
+def test_normalize_rollout_result_to_dynamic():
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult, RolloutResult
+    from rlinf.utils.actor_batch_ops import normalize_rollout_result_to_dynamic
+
+    result = RolloutResult(
+        num_sequence=2,
+        group_size=2,
+        prompt_lengths=[2, 3],
+        prompt_ids=[[10, 11], [20, 21, 22]],
+        response_lengths=[3, 2],
+        response_ids=[[12, 13, 14], [23, 24]],
+        is_end=[True, False],
+        rewards=torch.tensor([1.0, 0.0]),
+        response_mask=[[1, 0, 1], [1, 1]],
+        rollout_logprobs=[[-0.1, -0.2, -0.3], [-0.4, -0.5]],
+        recomputed_logprobs=torch.tensor(
+            [[-0.11, -0.21, -0.31, 99.0], [-0.41, -0.51, 99.0, 99.0]]
+        ),
+        ref_logprobs=torch.tensor(
+            [[-0.12, -0.22, -0.32, 0.0], [-0.42, -0.52, 0.0, 0.0]]
+        ),
+        values=torch.tensor([[0.5, 0.6, 0.7, 0.0], [0.1, 0.2, 0.0, 0.0]]),
+        returns=torch.tensor([[1.0, 1.0, 1.0, 0.0], [0.0, 0.0, 0.0, 0.0]]),
+        advantages=[0.75, -0.75],
+        multi_modal_inputs=[{"pixel_values": torch.ones(2, 3)}, None],
+        group_id=7,
+        task_name="math",
+    )
+
+    dynamic = normalize_rollout_result_to_dynamic(result)
+    assert isinstance(dynamic, DynamicRolloutResult)
+    assert normalize_rollout_result_to_dynamic(dynamic) is dynamic
+    assert dynamic.idx_to_traj == [0, 1]
+    assert dynamic.input_ids == [[10, 11, 12, 13, 14], [20, 21, 22, 23, 24]]
+    assert dynamic.response_mask == [
+        [False, False, True, False, True],
+        [False, False, False, True, True],
+    ]
+    assert dynamic.group_id == 7
+    assert dynamic.task_name == "math"
+
+    batch = dynamic.to_actor_batch()
+    assert [row.tolist() for row in batch["input_ids"]] == dynamic.input_ids
+    assert [row.tolist() for row in batch["response_mask"]] == dynamic.response_mask
+    torch.testing.assert_close(
+        batch["recomputed_logprobs"][0],
+        torch.tensor([0.0, 0.0, -0.11, -0.21, -0.31]),
+    )
+    torch.testing.assert_close(
+        batch["recomputed_logprobs"][1],
+        torch.tensor([0.0, 0.0, 0.0, -0.41, -0.51]),
+    )
+    torch.testing.assert_close(
+        batch["advantages"][0],
+        torch.tensor([0.0, 0.0, 0.75, 0.75, 0.75]),
+    )
+    torch.testing.assert_close(
+        batch["values"][1],
+        torch.tensor([0.0, 0.0, 0.0, 0.1, 0.2]),
+    )
+    assert batch["multi_modal_inputs"][0] is not None
+    assert batch["multi_modal_inputs"][1] is None
+
+    empty_result = RolloutResult(
+        num_sequence=0,
+        group_size=2,
+        prompt_lengths=[],
+        prompt_ids=[],
+        response_lengths=[],
+        response_ids=[],
+        is_end=[],
+        rewards=torch.empty(0, dtype=torch.float32),
+    )
+    empty_batch = normalize_rollout_result_to_dynamic(empty_result).to_actor_batch()
+    assert empty_batch["input_ids"] == []
+    assert empty_batch["rewards"].numel() == 0
+
+
+def test_pack_traj_batch_single_row_short_circuit():
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+
+    single_turn = DynamicRolloutResult(
+        num_sequence=3,
+        group_size=3,
+        idx_to_traj=[0, 1, 2],
+        input_ids=[[1, 2, 3], [4, 5, 6, 7], [8, 9]],
+        prompt_lengths=[1, 2, 1],
+        response_lengths=[2, 2, 1],
+        is_end=[True, True, True],
+        rewards=[1.0, 0.0, 1.0],
+    ).to_actor_batch()
+    assert DynamicRolloutResult.pack_traj_batch({}, single_turn) is single_turn
+
+
+def test_batch_resizing_iterator_ragged_dynamic_actor_batch():
+    from rlinf.data.schema.reasoning_results import (
+        BatchResizingIterator,
+        DynamicRolloutResult,
+    )
+
+    chunks = [
+        DynamicRolloutResult(
+            num_sequence=2,
+            group_size=2,
+            idx_to_traj=[0, 1],
+            input_ids=[[1, 2, 3], [4, 5, 6, 7]],
+            prompt_lengths=[1, 2],
+            response_lengths=[2, 2],
+            is_end=[True, False],
+            rewards=[1.0, 0.0],
+        ),
+        DynamicRolloutResult(
+            num_sequence=2,
+            group_size=2,
+            idx_to_traj=[0, 1],
+            input_ids=[[8, 9, 10, 11, 12], [13, 14, 15]],
+            prompt_lengths=[2, 1],
+            response_lengths=[3, 2],
+            is_end=[True, True],
+            rewards=[0.5, 1.5],
+        ),
+    ]
+    chunk_iter = iter((res.to_actor_batch(), res) for res in chunks)
+    cfg = OmegaConf.create(
+        {
+            "algorithm": {"shuffle_rollout": False},
+            "actor": {"seed": 42},
+        }
+    )
+    iterator = BatchResizingIterator(
+        cfg=cfg,
+        get_batch_fn=lambda: next(chunk_iter),
+        micro_batch_size=2,
+        total_batch_size=4,
+        num_global_batches=1,
+        forward_only=True,
+    )
+    assert not hasattr(iterator, "batches")
+    assert iterator.get_all_batches() == {}
+    iterator.register_global_batch_handler(lambda batch: batch)
+
+    prefetched = iterator.prefetch_one_batch()
+    assert len(prefetched["input_ids"]) == 2
+    first = next(iterator)
+    assert first is prefetched
+    assert not iterator.global_batch_done
+    second = next(iterator)
+    assert len(second["input_ids"]) == 2
+    assert iterator.global_batch_done
+    iterator.check_finished_global_batch()
+
+    merged = iterator.get_all_batches()
+    assert [row.tolist() for row in merged["input_ids"]] == [
+        [1, 2, 3],
+        [4, 5, 6, 7],
+        [8, 9, 10, 11, 12],
+        [13, 14, 15],
+    ]
+    assert merged["idx_to_traj"] == [0, 1, 2, 3]
+    torch.testing.assert_close(merged["rewards"], torch.tensor([1.0, 0.0, 0.5, 1.5]))
+
+    # Multi-global-batch streaming also offsets idx_to_traj cleanly across fetches
+    # so downstream metrics and GRPO never collide on trajectory IDs.
+    from rlinf.algorithms.registry import calculate_adv_and_returns
+    from rlinf.utils.distributed import compute_unified_rollout_metrics
+
+    multi_gb_iter = iter((res.to_actor_batch(), res) for res in chunks)
+    iterator_multi = BatchResizingIterator(
+        cfg=cfg,
+        get_batch_fn=lambda: next(multi_gb_iter),
+        micro_batch_size=1,
+        total_batch_size=4,
+        num_global_batches=2,
+        forward_only=True,
+    )
+    for _ in range(4):
+        next(iterator_multi)
+    merged_multi = iterator_multi.get_all_batches()
+    assert merged_multi["idx_to_traj"] == [0, 1, 2, 3]
+    adv, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="grpo",
+        rewards=merged_multi["rewards"],
+        loss_mask=merged_multi["response_mask"],
+        group_size=2,
+        idx_to_traj=merged_multi["idx_to_traj"],
+    )
+    merged_multi["advantages"] = adv
+    metrics, _, _ = compute_unified_rollout_metrics(merged_multi)
+    assert metrics["avg_turns_per_traj"] == pytest.approx(1.0)
+    assert metrics["reward_scores_traj"] == pytest.approx(0.75)
+
+
+def test_unified_advantage_estimators_token_rows_match_dense():
+    from rlinf.algorithms.registry import calculate_adv_and_returns
+
+    # 1. Single-turn grpo, reinpp, raw: exact match against dense tensors.
+    rewards = torch.tensor([1.0, 3.0, 2.0, 4.0])
+    dense_mask = torch.ones(4, 6, dtype=torch.bool)
+    prompt_pad = torch.tensor([False, False])
+    ragged_mask = [torch.cat((prompt_pad, dense_mask[i])) for i in range(4)]
+
+    for adv_type in ("grpo", "reinpp", "raw"):
+        dense_adv, dense_ret = calculate_adv_and_returns(
+            task_type="reasoning",
+            adv_type=adv_type,
+            rewards=rewards,
+            loss_mask=dense_mask,
+            group_size=2,
+            normalize_advantages=(adv_type in ("raw", "reinpp")),
+        )
+        ragged_adv, ragged_ret = calculate_adv_and_returns(
+            task_type="reasoning",
+            adv_type=adv_type,
+            rewards=rewards,
+            loss_mask=ragged_mask,
+            group_size=2,
+            normalize_advantages=(adv_type in ("raw", "reinpp")),
+        )
+        assert dense_ret is None and ragged_ret is None
+        for i in range(4):
+            torch.testing.assert_close(ragged_adv[i][:2], torch.zeros(2))
+            torch.testing.assert_close(ragged_adv[i][2:], dense_adv[i])
+
+    # 2. Variable-length reinpp with group baseline and KL penalty places reward
+    # at each sequence's exact final valid token.
+    var_masks = [
+        torch.tensor([False, False, True, True]),
+        torch.tensor([False, True, True, True, True]),
+    ]
+    logprobs = [
+        torch.tensor([0.0, 0.0, -0.5, -0.2]),
+        torch.tensor([0.0, -0.3, -0.4, -0.1, -0.6]),
+    ]
+    ref_logprobs = [
+        torch.tensor([0.0, 0.0, -0.4, -0.2]),
+        torch.tensor([0.0, -0.2, -0.4, -0.2, -0.5]),
+    ]
+    reinpp_adv, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="reinpp",
+        rewards=torch.tensor([1.0, 3.0]),
+        loss_mask=var_masks,
+        group_size=2,
+        use_reinpp_baseline=True,
+        kl_beta=0.1,
+        logprob=logprobs,
+        ref_logprob=ref_logprobs,
+        kl_penalty_type="kl",
+    )
+    assert [len(row) for row in reinpp_adv] == [4, 5]
+    torch.testing.assert_close(reinpp_adv[0][:2], torch.zeros(2))
+    torch.testing.assert_close(reinpp_adv[1][:1], torch.zeros(1))
+    valid_vals = torch.cat([row[m] for row, m in zip(reinpp_adv, var_masks)])
+    torch.testing.assert_close(valid_vals.mean(), torch.tensor(0.0), atol=1e-6, rtol=0)
+    torch.testing.assert_close(
+        valid_vals.var(unbiased=False), torch.tensor(1.0), atol=1e-5, rtol=0
+    )
+
+    # 3. Single-turn and multi-turn GAE via unified adv_type="gae".
+    values_dense = torch.tensor([[0.2, 0.4, 0.6], [0.1, 0.3, 0.5]])
+    dense_gae_mask = torch.ones(2, 3, dtype=torch.bool)
+    dense_gae_adv, dense_gae_ret = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="gae",
+        rewards=torch.tensor([1.0, -0.5]),
+        values=values_dense,
+        loss_mask=dense_gae_mask,
+        gamma=0.9,
+        gae_lambda=0.95,
+        normalize_advantages=False,
+    )
+    ragged_gae_adv, ragged_gae_ret = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="gae",
+        rewards=torch.tensor([1.0, -0.5]),
+        values=[torch.cat((torch.zeros(2), row)) for row in values_dense],
+        loss_mask=[
+            torch.cat((torch.zeros(2, dtype=torch.bool), row)) for row in dense_gae_mask
+        ],
+        gamma=0.9,
+        gae_lambda=0.95,
+        normalize_advantages=False,
+    )
+    for i in range(2):
+        torch.testing.assert_close(ragged_gae_adv[i][:2], torch.zeros(2))
+        torch.testing.assert_close(ragged_gae_adv[i][2:], dense_gae_adv[i])
+        torch.testing.assert_close(ragged_gae_ret[i][2:], dense_gae_ret[i])
+
+    # Multi-turn GAE through adv_type="gae" matches adv_type="gae_dynamic".
+    mt_mask = [
+        torch.tensor([False, True, True]),
+        torch.tensor([False, False, False, True]),
+    ]
+    mt_values = [
+        torch.tensor([0.0, 0.2, 0.3]),
+        torch.tensor([0.0, 0.0, 0.0, 0.5]),
+    ]
+    gae_adv, gae_ret = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="gae",
+        rewards=torch.tensor([1.0, 1.0]),
+        values=mt_values,
+        loss_mask=mt_mask,
+        idx_to_traj=[0, 0],
+        prompt_lengths=torch.tensor([1, 3]),
+        gamma=0.9,
+        gae_lambda=0.95,
+        normalize_advantages=True,
+    )
+    dyn_adv, dyn_ret = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="gae_dynamic",
+        rewards=torch.tensor([1.0, 1.0]),
+        values=mt_values,
+        loss_mask=mt_mask,
+        idx_to_traj=[0, 0],
+        prompt_lengths=torch.tensor([1, 3]),
+        gamma=0.9,
+        gae_lambda=0.95,
+        normalize_advantages=True,
+    )
+    for a, b, c, d in zip(gae_adv, dyn_adv, gae_ret, dyn_ret):
+        torch.testing.assert_close(a, b)
+        torch.testing.assert_close(c, d)
+
+    # Integer 0/1 loss_mask rows must match boolean masks for gae and gae_dynamic.
+    mt_int_mask = [row.to(torch.int64) for row in mt_mask]
+    int_gae_adv, int_gae_ret = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="gae",
+        rewards=torch.tensor([1.0, 1.0]),
+        values=mt_values,
+        loss_mask=mt_int_mask,
+        idx_to_traj=[0, 0],
+        prompt_lengths=torch.tensor([1, 3]),
+        gamma=0.9,
+        gae_lambda=0.95,
+        normalize_advantages=True,
+    )
+    int_dyn_adv, int_dyn_ret = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="gae_dynamic",
+        rewards=torch.tensor([1.0, 1.0]),
+        values=mt_values,
+        loss_mask=mt_int_mask,
+        idx_to_traj=[0, 0],
+        prompt_lengths=torch.tensor([1, 3]),
+        gamma=0.9,
+        gae_lambda=0.95,
+        normalize_advantages=True,
+    )
+    for a, b, c, d, e, f in zip(
+        gae_adv, int_gae_adv, int_dyn_adv, gae_ret, int_gae_ret, int_dyn_ret
+    ):
+        torch.testing.assert_close(a, b)
+        torch.testing.assert_close(a, c)
+        torch.testing.assert_close(d, e)
+        torch.testing.assert_close(d, f)
+
+    # 4. Single valid token under raw normalize_advantages=True must not produce NaN.
+    single_raw, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="raw",
+        rewards=torch.tensor([2.5]),
+        loss_mask=[torch.tensor([False, False, True])],
+        normalize_advantages=True,
+    )
+    assert torch.isfinite(single_raw[0]).all()
+    torch.testing.assert_close(single_raw[0], torch.zeros(3))
+    with pytest.raises(ValueError, match="Rewards size mismatch"):
+        calculate_adv_and_returns(
+            task_type="reasoning",
+            adv_type="raw",
+            rewards=torch.tensor([1.0, 2.0]),
+            loss_mask=[torch.tensor([False, True])],
+        )
+
+    # 5. reinpp with normalize_advantages=False keeps raw returns for global DP norm.
+    unnorm_reinpp, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="reinpp",
+        rewards=torch.tensor([1.0, 1.0]),
+        loss_mask=[torch.tensor([False, True, True]), torch.tensor([False, True])],
+        normalize_advantages=False,
+    )
+    torch.testing.assert_close(unnorm_reinpp[0], torch.tensor([0.0, 1.0, 1.0]))
+    torch.testing.assert_close(unnorm_reinpp[1], torch.tensor([0.0, 1.0]))
+
+    # 6. GAE TokenRows supports normalize_returns and validates reward count.
+    _, norm_gae_ret = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="gae",
+        rewards=torch.tensor([1.0, 1.0]),
+        values=mt_values,
+        loss_mask=mt_mask,
+        idx_to_traj=[0, 0],
+        prompt_lengths=torch.tensor([1, 3]),
+        gamma=0.9,
+        gae_lambda=0.95,
+        normalize_advantages=False,
+        normalize_returns=True,
+    )
+    valid_norm_ret = torch.cat([row[m] for row, m in zip(norm_gae_ret, mt_mask)])
+    torch.testing.assert_close(
+        valid_norm_ret.mean(), torch.tensor(0.0), atol=1e-6, rtol=0
+    )
+    torch.testing.assert_close(
+        valid_norm_ret.var(unbiased=False), torch.tensor(1.0), atol=1e-5, rtol=0
+    )
+    with pytest.raises(ValueError, match="Rewards size mismatch"):
+        calculate_adv_and_returns(
+            task_type="reasoning",
+            adv_type="gae",
+            rewards=torch.tensor([1.0]),
+            values=mt_values,
+            loss_mask=mt_mask,
+            idx_to_traj=[0, 0],
+            prompt_lengths=torch.tensor([1, 3]),
+        )
+
+    # 7. Unified grpo defaults advantage_mode to "turn" (matching grpo_dynamic),
+    # while explicit "trajectory" equal-weights trajectories regardless of turn count.
+    unbal_masks = [
+        torch.tensor([False, True]),
+        torch.tensor([False, True]),
+        torch.tensor([False, True]),
+        torch.tensor([False, True]),
+    ]
+    unbal_rewards = torch.tensor([1.0, 1.0, 1.0, 0.0])
+    unbal_traj = [0, 0, 0, 1]
+    grpo_default, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="grpo",
+        rewards=unbal_rewards,
+        loss_mask=unbal_masks,
+        group_size=2,
+        idx_to_traj=unbal_traj,
+    )
+    grpo_dyn_default, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="grpo_dynamic",
+        rewards=unbal_rewards,
+        loss_mask=unbal_masks,
+        group_size=2,
+        idx_to_traj=unbal_traj,
+    )
+    grpo_traj_mode, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="grpo",
+        rewards=unbal_rewards,
+        loss_mask=unbal_masks,
+        group_size=2,
+        idx_to_traj=unbal_traj,
+        advantage_mode="trajectory",
+    )
+    for a, b in zip(grpo_default, grpo_dyn_default):
+        torch.testing.assert_close(a, b)
+    assert not torch.allclose(grpo_default[0], grpo_traj_mode[0])
+
+    # 8. reinpp remaps non-zero-based/gapped idx_to_traj without phantom trajectories
+    # and accumulates KL across turns when kl_beta > 0 on multi-turn trajectories.
+    gapped_reinpp, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="reinpp",
+        rewards=torch.tensor([1.0, 1.0, 3.0, 3.0]),
+        loss_mask=unbal_masks,
+        group_size=2,
+        use_reinpp_baseline=True,
+        idx_to_traj=[2, 2, 5, 5],
+        normalize_advantages=False,
+    )
+    contiguous_reinpp, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="reinpp",
+        rewards=torch.tensor([1.0, 1.0, 3.0, 3.0]),
+        loss_mask=unbal_masks,
+        group_size=2,
+        use_reinpp_baseline=True,
+        idx_to_traj=[0, 0, 1, 1],
+        normalize_advantages=False,
+    )
+    for a, b in zip(gapped_reinpp, contiguous_reinpp):
+        torch.testing.assert_close(a, b)
+    with pytest.raises(ValueError, match="nonnegative trajectory indices"):
+        calculate_adv_and_returns(
+            task_type="reasoning",
+            adv_type="reinpp",
+            rewards=torch.tensor([1.0, 2.0]),
+            loss_mask=mt_mask,
+            group_size=2,
+            idx_to_traj=[-1, 0],
+        )
+
+    mt_lp = [
+        torch.tensor([0.0, -0.2, -0.5]),
+        torch.tensor([0.0, 0.0, 0.0, -0.8]),
+    ]
+    mt_ref_lp = [
+        torch.tensor([0.0, -0.1, -0.1]),
+        torch.tensor([0.0, 0.0, 0.0, -0.2]),
+    ]
+    mt_reinpp, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="reinpp",
+        rewards=torch.tensor([1.0, 1.0]),
+        loss_mask=mt_mask,
+        group_size=1,
+        kl_beta=0.5,
+        logprob=mt_lp,
+        ref_logprob=mt_ref_lp,
+        kl_penalty_type="kl",
+        idx_to_traj=[3, 3],
+        prompt_lengths=torch.tensor([1, 3]),
+        normalize_advantages=False,
+    )
+    # Action KLs: [-0.1, -0.4, -0.6]; -kl_beta * kld = [0.05, 0.20, 0.30];
+    # episode rewards = [0.05, 0.20, 1.30] => reverse cumsum = [1.55, 1.50, 1.30].
+    torch.testing.assert_close(mt_reinpp[0], torch.tensor([0.0, 1.55, 1.50]))
+    torch.testing.assert_close(mt_reinpp[1], torch.tensor([0.0, 0.0, 0.0, 1.30]))
+    with pytest.raises(ValueError, match="prompt_lengths"):
+        calculate_adv_and_returns(
+            task_type="reasoning",
+            adv_type="reinpp",
+            rewards=torch.tensor([1.0, 1.0]),
+            loss_mask=mt_mask,
+            group_size=1,
+            kl_beta=0.5,
+            logprob=mt_lp,
+            ref_logprob=mt_ref_lp,
+            kl_penalty_type="kl",
+            idx_to_traj=[0, 0],
+            normalize_advantages=False,
+        )
+
+    # 9. Out-of-order interleaved idx_to_traj preserves question-group boundaries
+    # under use_reinpp_baseline=True (sorted trajectory IDs, not first-seen order).
+    interleaved_reinpp, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="reinpp",
+        rewards=torch.tensor([1.0, 10.0, 1.0, 10.0]),
+        loss_mask=unbal_masks,
+        group_size=2,
+        use_reinpp_baseline=True,
+        idx_to_traj=[0, 2, 1, 3],
+        normalize_advantages=False,
+    )
+    for row in interleaved_reinpp:
+        torch.testing.assert_close(row, torch.zeros_like(row))
