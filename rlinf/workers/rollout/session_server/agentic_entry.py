@@ -146,6 +146,7 @@ class _SessionState:
     last_input: Optional[list[int]] = None
     last_output: Optional[list[int]] = None
     last_image_hashes: Optional[list[str]] = None
+    last_turn_index: Optional[int] = None
     sent_image_hashes: set[str] = field(default_factory=set)
     extra_fields_train: dict = field(default_factory=dict)
     not_training_turns: set = field(default_factory=set)
@@ -199,6 +200,7 @@ class _GroupState:
     closed: set[int] = field(default_factory=set)
     rewarded: set[int] = field(default_factory=set)
     rewards: list[Optional[float]] = field(default_factory=list)
+    task_rewards: list[Optional[float]] = field(default_factory=list)
     discard_reason: Optional[str] = None
     discarded_at: Optional[float] = None
     earliest_version: Optional[int] = None
@@ -656,6 +658,7 @@ class AgenticEntry:
                 group_size=group_size,
                 payload_shard=self._take_payload_shard(),
                 rewards=[None] * group_size,
+                task_rewards=[None] * group_size,
             )
             self._groups[group_id] = group
         elif group.discard_reason is not None:
@@ -1069,6 +1072,7 @@ class AgenticEntry:
             prev_kept_len,
             image_hashes=image_hashes,
             previous_image_hashes=session.last_image_hashes,
+            previous_turn_index=session.last_turn_index,
         )
 
         committed_turn_refs: list[tuple[str, str]] = []
@@ -1236,6 +1240,7 @@ class AgenticEntry:
             if use_delta:
                 assert turn.lcp is not None
                 part_prefix_len: Optional[int] = turn.lcp
+                part_prefix_turn_index: Optional[int] = session.last_turn_index
                 part_input_ids = list(input_ids[turn.lcp :])
                 prev_img_count = len(session.last_image_hashes or ())
                 part_image_hashes: Optional[list[str]] = (
@@ -1245,14 +1250,16 @@ class AgenticEntry:
                 )
             else:
                 part_prefix_len = None
+                part_prefix_turn_index = None
                 part_input_ids = list(input_ids)
                 part_image_hashes = (
                     list(image_hashes) if image_hashes is not None else None
                 )
+            turn_index = len(session.turns)
             part = PayloadPart(
                 group_id=session.group_id,
                 traj_index=session.traj_index,
-                turn_index=len(session.turns),
+                turn_index=turn_index,
                 input_ids=part_input_ids,
                 output_ids=list(output_ids),
                 logprobs=logprobs,
@@ -1266,6 +1273,7 @@ class AgenticEntry:
                 image_hashes=part_image_hashes,
                 new_images=new_images or None,
                 prefix_len=part_prefix_len,
+                prefix_turn_index=part_prefix_turn_index,
             )
             await self._emit_part(session, part)
             if group.discard_reason is not None:
@@ -1284,6 +1292,7 @@ class AgenticEntry:
                 self._metrics["session_server/prefix_rewritten"] += 1
             session.last_input = list(input_ids)
             session.last_image_hashes = list(image_hashes) if image_hashes else None
+            session.last_turn_index = turn_index
             if image_hashes:
                 session.sent_image_hashes.update(image_hashes)
             if entry == "multimodal" and committed_turn_refs:
@@ -1440,6 +1449,7 @@ class AgenticEntry:
                     prior_tokens,
                     messages,
                     tools,
+                    media_lookup=self._media_store.get,
                 )
                 est_prompt_len = self._estimate_chat_prompt_tokens(rendered_out)
                 prepared_out = None
@@ -1511,6 +1521,7 @@ class AgenticEntry:
                     if session.last_image_hashes
                     else None
                 ),
+                last_turn_index=session.last_turn_index,
             )
             result, error = await self._generate_core(
                 session,
@@ -1652,6 +1663,112 @@ class AgenticEntry:
             if checkpoint.last_image_hashes is None
             else list(checkpoint.last_image_hashes)
         )
+        session.last_turn_index = checkpoint.last_turn_index
+
+    @staticmethod
+    def _prepare_registered_media(
+        raw_data: Any, explicit_media_type: Any
+    ) -> tuple[str, bytes, str]:
+        """Decode and hash one registered image off the event loop."""
+        if isinstance(raw_data, (bytes, bytearray)):
+            if not raw_data:
+                raise ValueError("register_media image payload must be non-empty.")
+            raw_bytes = bytes(raw_data)
+            media_type = str(explicit_media_type or sniff_media_type(raw_bytes))
+        elif isinstance(raw_data, str) and raw_data:
+            raw_bytes, detected_mt = decode_base64_image(raw_data)
+            media_type = str(explicit_media_type or detected_mt)
+        else:
+            raise ValueError(
+                "register_media requires non-empty 'data' bytes or base64."
+            )
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        return digest, raw_bytes, media_type
+
+    async def register_media(self, sid: str, body: dict) -> AgenticHttpResponse:
+        """Store raw image bytes in ``SessionMediaStore`` and return a ``/media/<sha256>`` URL."""
+        session, error = self._session(sid)
+        if error is not None:
+            return self._error(*error)
+        refusal = self._turn_refusal(session)
+        if refusal is not None:
+            return self._error(*refusal)
+        raw_data = body.get("data")
+        explicit_media_type = body.get("media_type")
+        try:
+            digest, raw_bytes, media_type = await asyncio.to_thread(
+                self._prepare_registered_media, raw_data, explicit_media_type
+            )
+        except ValueError as exc:
+            return self._error(400, str(exc))
+        # Re-check after thread hop in case a sibling aborted or closed the session.
+        refusal = self._turn_refusal(session)
+        if refusal is not None:
+            return self._error(*refusal)
+        base_url = (
+            self._get_media_base_url()
+            if self._get_media_base_url_fn is not None
+            else ""
+        )
+        owner = self._media_owner_key(session)
+        try:
+            urls, _ = self._media_store.commit_prepared(
+                owner,
+                [(digest, raw_bytes, media_type)],
+                base_url=base_url,
+            )
+        except MediaStoreCapacityError as exc:
+            return self._error(503, str(exc))
+        url = urls[0] if base_url else f"/media/{digest}"
+        return self._json_response(
+            {"digest": digest, "url": url, "media_type": media_type}
+        )
+
+    async def abandon_turns(self, sid: str, body: dict) -> AgenticHttpResponse:
+        """Mark the most recent ``count`` committed turns as non-training."""
+        session, error = self._session(sid)
+        if error is not None:
+            return self._error(*error)
+        if session.inflight:
+            return self._error(409, _SESSION_BUSY)
+        refusal = self._turn_refusal(session)
+        if refusal is not None:
+            return self._error(*refusal)
+        raw_count = body.get("count", 1)
+        if (
+            isinstance(raw_count, bool)
+            or not isinstance(raw_count, int)
+            or raw_count < 0
+        ):
+            return self._error(
+                400, f"Expected non-negative int 'count', got {raw_count!r}."
+            )
+        if raw_count == 0 or not session.turns:
+            return self._json_response({"abandoned": 0})
+        if (
+            raw_count == 1
+            and session.chat is not None
+            and session.chat.checkpoint is not None
+            and (len(session.turns) - 1) not in session.not_training_turns
+        ):
+            self._roll_back_last_turn(session)
+            return self._json_response({"abandoned": 1})
+        abandoned = 0
+        for turn_idx in range(len(session.turns) - 1, -1, -1):
+            if abandoned >= raw_count:
+                break
+            if turn_idx not in session.not_training_turns:
+                session.not_training_turns.add(turn_idx)
+                abandoned += 1
+        if abandoned > 0:
+            # Clear stale prefix pointers so the next turn re-renders cleanly
+            # instead of emitting a delta against an abandoned turn.
+            session.last_input = None
+            session.last_output = None
+            session.last_image_hashes = None
+            session.last_turn_index = None
+            session.chat = None
+        return self._json_response({"abandoned": abandoned})
 
     async def _emit_part(self, session: _SessionState, part: PayloadPart) -> None:
         """Emit one turn's part and register its settlement on the group.
@@ -1715,6 +1832,25 @@ class AgenticEntry:
             return self._json_response({})
 
         turns = session.turns
+        close_masked: set[int] = set()
+        raw_masked = body.get("masked_turns")
+        if raw_masked is not None:
+            if not isinstance(raw_masked, list) or any(
+                isinstance(t, bool) or not isinstance(t, int) for t in raw_masked
+            ):
+                return self._error(
+                    400,
+                    f"masked_turns must be a list of int turn indices, got {raw_masked!r}",
+                )
+            for t_idx in raw_masked:
+                if t_idx < 0 or t_idx >= len(turns):
+                    return self._error(
+                        400,
+                        f"masked_turns index {t_idx} out of range [0, {len(turns)}) "
+                        f"for trajectory {session.traj_index} of group {session.group_id}",
+                    )
+                close_masked.add(t_idx)
+        effective_not_training = session.not_training_turns | close_masked
         verdict = body.get("verdict") or {}
         if not isinstance(verdict, dict):
             return self._error(400, f"verdict must be an object, got {verdict!r}")
@@ -1733,7 +1869,7 @@ class AgenticEntry:
                 f"verdict extra_fields_train must map a field name to a list, "
                 f"got {extra_fields_train!r}",
             )
-        trained_turn_count = len(turns) - len(session.not_training_turns)
+        trained_turn_count = len(turns) - len(effective_not_training)
         if trained_turn_count == 0:
             return self._error(
                 400,
@@ -1802,7 +1938,7 @@ class AgenticEntry:
             continues, counts = classify_turns(
                 turns,
                 kept,
-                session.not_training_turns,
+                effective_not_training,
                 session.entry,
                 session.traj_index,
                 session.group_id,
@@ -1818,6 +1954,7 @@ class AgenticEntry:
         # the checks above is retried and re-runs the full pass.
         self._metrics["session_server/prefix_continuous"] += counts.continuous
         self._metrics["session_server/prefix_rewritten"] += counts.rewritten
+        session.not_training_turns.update(close_masked)
         for turn_index, turn in enumerate(turns):
             turn.kept_len = kept[turn_index]
             turn.continues_prev = continues[turn_index]
@@ -1850,8 +1987,16 @@ class AgenticEntry:
         reward = body.get("reward")
         if isinstance(reward, bool) or not isinstance(reward, (int, float)):
             return self._error(400, "reward must be a number")
+        raw_task_reward = body.get("task_reward")
+        if raw_task_reward is not None and (
+            isinstance(raw_task_reward, bool)
+            or not isinstance(raw_task_reward, (int, float))
+        ):
+            return self._error(400, "task_reward must be a number when provided")
         group.rewarded.add(session.traj_index)
         group.rewards[session.traj_index] = float(reward)
+        if raw_task_reward is not None:
+            group.task_rewards[session.traj_index] = float(raw_task_reward)
         group_complete = await self._maybe_finalize(group)
         return self._json_response({"group_complete": group_complete})
 
@@ -1981,10 +2126,12 @@ class AgenticEntry:
             # and removed any container the part produced.
             return False
         payload_channel = self._payload_writer.channel_for(group.payload_shard)
+        has_task_rewards = any(r is not None for r in group.task_rewards)
         metadata = GroupMetadata(
             group_id=group_id,
             task_name=group.task_name,
             rewards=list(group.rewards),
+            task_rewards=list(group.task_rewards) if has_task_rewards else None,
             earliest_version=group.earliest_version,
             completion_version=group.completion_version,
             num_gen_tokens=group.num_gen_tokens,
@@ -2040,11 +2187,13 @@ class AgenticEntry:
         group.closed.clear()
         group.rewarded.clear()
         group.rewards = []
+        group.task_rewards = []
         for session in group.sessions.values():
             session.turns.clear()
             session.last_input = None
             session.last_output = None
             session.last_image_hashes = None
+            session.last_turn_index = None
             session.sent_image_hashes.clear()
             session.chat = None
             self._clear_history(session)

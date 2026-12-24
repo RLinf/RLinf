@@ -118,9 +118,12 @@ class PayloadPart:
         new_images: Raw image bytes first seen on this turn within the group,
             hoisted into :attr:`GroupPayload.image_blobs` by the collector.
         prefix_len: When not None, number of leading tokens shared with the
-            previous trained turn's ``input_ids + output_ids``; read-side
-            assembly reconstructs this turn's full prompt from that prefix
-            plus ``input_ids`` in O(L) total storage.
+            base turn's ``input_ids + output_ids``; read-side assembly
+            reconstructs this turn's full prompt from that prefix plus
+            ``input_ids`` in O(L) total storage.
+        prefix_turn_index: Turn index whose ``input_ids + output_ids`` and
+            ``image_hashes`` form the delta base when ``prefix_len`` is set,
+            or None for legacy payloads.
     """
 
     group_id: int
@@ -143,6 +146,7 @@ class PayloadPart:
     image_hashes: Optional[list[str]] = None
     new_images: Optional[dict[str, bytes]] = None
     prefix_len: Optional[int] = None
+    prefix_turn_index: Optional[int] = None
 
 
 @dataclass

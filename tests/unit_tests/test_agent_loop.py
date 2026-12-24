@@ -73,7 +73,7 @@ def _make_worker() -> AgentLoopWorker:
     return worker
 
 
-def _request(n_groups=1, group_size=2, group_ids=None, task_names=None):
+def _request(n_groups=1, group_size=2, group_ids=None, task_names=None, tasks=None):
     """A RolloutRequest double: n_groups (input_ids, answer) pairs."""
     return SimpleNamespace(
         input_ids=[[1, 2] for _ in range(n_groups)],
@@ -81,6 +81,7 @@ def _request(n_groups=1, group_size=2, group_ids=None, task_names=None):
         n=group_size,
         group_ids=group_ids,
         task_names=task_names,
+        tasks=tasks,
     )
 
 
@@ -907,6 +908,67 @@ class TestTaskNamePassthrough:
             worker.worker_timer = lambda: _NullContext()
             await worker.run_agentloop_rollout(in_channel, out_channel)
             assert seen == [(None, None), (None, None)]
+
+        asyncio.run(run())
+
+    def test_tasks_reach_group_in_continuous_and_sync_modes(self):
+        """RolloutRequest.tasks reaches run_agentloop_rollout_group in both modes."""
+
+        async def run():
+            tasks_in = [{"suite": "s", "id": 0}, {"suite": "s", "id": 1}]
+            sync_seen = []
+            worker = _make_group_worker()
+            in_channel = SimpleNamespace(
+                get=lambda key=None, async_op=False: _request(
+                    n_groups=2, tasks=tasks_in
+                )
+            )
+
+            async def _sync_group(
+                input_ids,
+                answer,
+                group_size,
+                output_channel,
+                group_id=None,
+                task_name=None,
+                task=None,
+            ):
+                sync_seen.append((answer, task))
+                return {}
+
+            worker.run_agentloop_rollout_group = _sync_group
+            worker.worker_timer = lambda: _NullContext()
+            await worker.run_agentloop_rollout(in_channel, _QueueChannel())
+            assert sync_seen == [("a0", tasks_in[0]), ("a1", tasks_in[1])]
+
+            cont_seen = []
+            c_worker = _make_worker()
+            c_in = _QueueChannel()
+
+            async def _cont_group(
+                input_ids,
+                answer,
+                group_size,
+                output_channel,
+                group_id,
+                task_name=None,
+                task=None,
+            ):
+                cont_seen.append((answer, task))
+                return {}
+
+            c_worker.run_agentloop_rollout_group = _cont_group
+            loop_task = asyncio.create_task(
+                c_worker.run_agentloop_rollout_continuously(
+                    c_in, _QueueChannel(), _QueueChannel()
+                )
+            )
+            c_in.put(_request(n_groups=2, tasks=tasks_in))
+            while len(cont_seen) < 2:
+                await asyncio.sleep(0.01)
+            c_worker.stop()
+            await asyncio.wait_for(loop_task, timeout=5)
+            assert cont_seen == [("a0", tasks_in[0]), ("a1", tasks_in[1])]
 
         asyncio.run(run())
 
