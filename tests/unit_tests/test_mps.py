@@ -701,9 +701,12 @@ def test_probe_ignores_visible_mask_and_long_paths(
         assert len(res["devices"]) == 2 and res["sm_by_percentage"][100] == 108
 
 
-@pytest.mark.parametrize("mode", ["auto", "native", "fixed_env", "trial_failure"])
+@pytest.mark.parametrize(
+    "mode",
+    ["auto", "native", "fixed_env", "trial_failure", "p1_faster", "p1_oom", "p1_error"],
+)
 def test_launcher_process_flow(config, fake_mps, fake_cuda, monkeypatch, mode):
-    """Exercise calibration orchestration, log_path reuse, and daemon lifetimes."""
+    """Exercise calibration orchestration, pipeline=1 validation, and daemon lifetimes."""
     monkeypatch.setenv("FAKE_TRAINING_MODE", mode)
     (fake_mps / "inherited").mkdir()
     monkeypatch.setenv("CUDA_MPS_PIPE_DIRECTORY", str(fake_mps / "inherited"))
@@ -733,15 +736,34 @@ if cfg.mps.get("trial", False):
     if mode == "trial_failure" and sess:
         sys.exit(9)
     full = cfg.env.train.max_steps_per_rollout_epoch == 20
-    q = sess["groups"]["Rollout"] if sess else 100
-    w = 10 + (q - (99 if full else 97)) ** 2 / 100 if sess else (9 if mode == "native" else 11)
+    if cfg.rollout.pipeline_stage_num == 1:
+        assert sess is None and full
+        if mode == "p1_oom":
+            print("torch.OutOfMemoryError: CUDA out of memory", file=sys.stderr)
+            sys.exit(1)
+        if mode == "p1_error":
+            print("unexpected error", file=sys.stderr)
+            sys.exit(9)
+        w = 8 if mode == "p1_faster" else 11
+    else:
+        q = sess["groups"]["Rollout"] if sess else 100
+        w = 10 + (q - (99 if full else 97)) ** 2 / 100 if sess else (9 if mode == "native" else 11)
     (Path(cfg.runner.logger.log_path) / "measurement.json").write_text(json.dumps({"window_s": w, "service_s": {"rollout": 2, "env": 5}}))
 else:
     assert not cfg.mps.enabled and cfg.mps.managed is (sess is not None)
-    Path(__file__).with_suffix(".json").write_text(json.dumps({"session": sess, "pipe": os.environ["CUDA_MPS_PIPE_DIRECTORY"], "env": OmegaConf.to_container(cfg.env)}))
+    Path(__file__).with_suffix(".json").write_text(
+        json.dumps(
+            {
+                "session": sess,
+                "pipe": os.environ["CUDA_MPS_PIPE_DIRECTORY"],
+                "env": OmegaConf.to_container(cfg.env),
+                "stage": cfg.rollout.pipeline_stage_num,
+            }
+        )
+    )
     sys.exit(7)
 """)
-    if mode == "trial_failure":
+    if mode in ("trial_failure", "p1_error"):
         with pytest.raises(RuntimeError, match="exited 9.*run.log"):
             launch_config(config, script)
         assert not script.with_suffix(".json").exists()
@@ -750,9 +772,12 @@ else:
         formal = json.loads(script.with_suffix(".json").read_text())
         want = {
             "auto": {"Env": 100, "Rollout": 99},
+            "p1_oom": {"Env": 100, "Rollout": 99},
             "fixed_env": {"Env": 80, "Rollout": 100},
         }.get(mode)
         assert (formal["session"]["groups"] if formal["session"] else None) == want
+        assert formal["stage"] == (1 if mode == "p1_faster" else 2)
+        assert config.rollout.pipeline_stage_num == 2
         assert not Path(formal["pipe"]).exists() and formal["env"] == original["env"]
     assert (
         dict(os.environ) == previous
@@ -764,7 +789,7 @@ else:
         root = log_dir / "mps_tuning"
         assert (root / "resource_probe/resources.json").exists() and len(
             list(root.glob("*/measurement.json"))
-        ) == 9
+        ) == 10
     if (fake_mps / "commands.log").exists():
         recs = [
             line.split()
@@ -1004,10 +1029,10 @@ else:
     scoped = OmegaConf.create(OmegaConf.to_container(config, resolve=False))
     scoped.cluster.component_placement = {"actor,env,rollout": 0}
     scoped.mps.env_percentage = 80
-    assert tune_before_training(scoped, tmp_path / "g0_prevolta", script) == {
-        "env": 80,
-        "rollout": 100,
-    }
+    assert tune_before_training(scoped, tmp_path / "g0_prevolta", script) == (
+        {"env": 80, "rollout": 100},
+        None,
+    )
 
     oob = OmegaConf.create(OmegaConf.to_container(config, resolve=False))
     oob.cluster.component_placement = {"actor,env,rollout": 2}

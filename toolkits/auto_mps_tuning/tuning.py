@@ -40,6 +40,27 @@ from toolkits.auto_mps_tuning.mps import (
 )
 
 FULL_CAPS = {"rollout": 100, "env": 100}
+_OOM_MARKERS = (
+    "out of memory",
+    "outofmemoryerror",
+    "cudaerrormemoryallocation",
+    "cublas_status_alloc_failed",
+)
+
+
+class _TrialOOMError(RuntimeError):
+    """Raised when an optional pipeline=1 validation trial fails due to OOM."""
+
+
+def _is_oom_log(log_path: Path) -> bool:
+    """Return True when a trial log indicates a CUDA or host OOM failure."""
+    try:
+        content = log_path.read_text(errors="ignore").lower()
+    except OSError:
+        return False
+    return any(marker in content for marker in _OOM_MARKERS)
+
+
 _UNSUPPORTED_AUTO_TUNING_LOSS_TYPES = frozenset(
     {
         "embodied_art",
@@ -229,9 +250,11 @@ def launch_config(cfg: DictConfig, training_script: Path) -> int:
     log_dir = Path(cfg.runner.logger.log_path).resolve()
     log_dir.mkdir(parents=True, exist_ok=True)
     with _handle_sigterm():
-        caps = tune_before_training(cfg, log_dir, training_script)
+        caps, pipeline_stage_num = tune_before_training(cfg, log_dir, training_script)
         with open_dict(cfg):
             cfg.mps = {"enabled": False, "managed": bool(caps)}
+            if pipeline_stage_num is not None:
+                cfg.rollout.pipeline_stage_num = pipeline_stage_num
             cfg.runner.logger.log_path = str(log_dir)
             cfg.hydra = {
                 "run": {"dir": str(log_dir)},
@@ -613,11 +636,15 @@ def validate_tuning(cfg: DictConfig) -> tuple[dict[str, int] | None, dict | None
     return None, settings
 
 
-def trial_config(cfg, directory: Path, settings: dict):
+def trial_config(
+    cfg, directory: Path, settings: dict, *, pipeline_stage_num: int | None = None
+):
     """Create a disposable, resolved calibration config without mutating training."""
     trial = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
     with open_dict(trial):
         trial.mps = {"enabled": False, "trial": True, "auto_tuning": settings}
+        if pipeline_stage_num is not None:
+            trial.rollout.pipeline_stage_num = pipeline_stage_num
         trial.cluster.profiling = None
         trial.cluster.tracer = {"enable": False}
         trial.runner.logger.log_path = str(directory)
@@ -645,14 +672,16 @@ def trial_config(cfg, directory: Path, settings: dict):
     return trial
 
 
-def tune_before_training(cfg, log_dir: Path, training_script: Path) -> dict | None:
-    """Return worker quotas, or None to train without MPS."""
+def tune_before_training(
+    cfg, log_dir: Path, training_script: Path
+) -> tuple[dict[str, int] | None, int | None]:
+    """Return (worker quotas or None, optional pipeline_stage_num override)."""
     caps, settings = validate_tuning(cfg)
     gpu_indices = _resolve_mps_gpu_indices(cfg)
     check_mps_prerequisites(gpu_indices)
     if settings is None:
         get_logger().info(f"Using configured MPS quotas {caps}; skipping calibration")
-        return caps
+        return caps, None
     num_action_chunks = _validate_int(
         "actor.model.num_action_chunks",
         ((cfg.get("actor") or {}).get("model") or {}).get("num_action_chunks", 1),
@@ -674,20 +703,36 @@ def tune_before_training(cfg, log_dir: Path, training_script: Path) -> dict | No
 
     index = 0
 
-    def measure(caps, *, phase="search", trial_settings=None, use_mps=True):
+    def measure(
+        caps,
+        *,
+        phase="search",
+        trial_settings=None,
+        use_mps=True,
+        pipeline_stage_num=None,
+    ):
         nonlocal index
         index += 1
         effective_sms = (
             {side: resources["sm_by_percentage"][cap] for side, cap in caps.items()}
-            if resources is not None
+            if resources is not None and use_mps
             else None
         )
-        label = "-".join(f"{side}{cap}" for side, cap in caps.items())
+        label = (
+            "p1"
+            if pipeline_stage_num == 1
+            else "-".join(f"{side}{cap}" for side, cap in caps.items())
+        )
         directory = root / f"{index:02d}-{phase}-{label}"
         if directory.exists():
             shutil.rmtree(directory)
         directory.mkdir(parents=True)
-        config = trial_config(cfg, directory, trial_settings or settings)
+        config = trial_config(
+            cfg,
+            directory,
+            trial_settings or settings,
+            pipeline_stage_num=pipeline_stage_num,
+        )
         OmegaConf.save(config, directory / "input.yaml")
         command = [
             sys.executable,
@@ -719,9 +764,16 @@ def tune_before_training(cfg, log_dir: Path, training_script: Path) -> dict | No
                     f"inspect {directory / 'run.log'}"
                 ) from error
             if returncode:
-                raise RuntimeError(
-                    f"MPS trial exited {returncode}; inspect {directory / 'run.log'}"
-                )
+                log_path = directory / "run.log"
+                if pipeline_stage_num == 1 and (
+                    returncode in (-signal.SIGKILL, 128 + signal.SIGKILL)
+                    or _is_oom_log(log_path)
+                ):
+                    raise _TrialOOMError(
+                        f"Pipeline=1 native validation OOMed (exit {returncode}); "
+                        f"inspect {log_path}"
+                    )
+                raise RuntimeError(f"MPS trial exited {returncode}; inspect {log_path}")
         measured = json.loads((directory / "measurement.json").read_text())
         _check_measurement(measured)
         get_logger().info(
@@ -739,7 +791,7 @@ def tune_before_training(cfg, log_dir: Path, training_script: Path) -> dict | No
             f"MPS 100/100 window {baseline['window_s']:.3f}s exceeds "
             f"native {native_baseline['window_s']:.3f}s; training without MPS."
         )
-        return None
+        return None, None
     resources = discover_resources(
         root / "resource_probe", settings["min_percentage"], gpu_indices=gpu_indices
     )
@@ -770,8 +822,34 @@ def tune_before_training(cfg, log_dir: Path, training_script: Path) -> dict | No
         ),
     )
     caps = validation["selected_caps"]
+    try:
+        native_p1 = measure(
+            FULL_CAPS.copy(),
+            phase="validation",
+            trial_settings=validation_settings,
+            use_mps=False,
+            pipeline_stage_num=1,
+        )
+    except _TrialOOMError as error:
+        get_logger().warning(
+            f"{error}; keeping MPS {caps} with "
+            f"rollout.pipeline_stage_num={cfg.rollout.pipeline_stage_num}."
+        )
+        native_p1 = None
+    if native_p1 is not None and native_p1["window_s"] < validation["window_s"]:
+        get_logger().info(
+            f"Pipeline=1 native window {native_p1['window_s']:.3f}s is faster than "
+            f"MPS {caps} ({validation['window_s']:.3f}s); training without MPS "
+            "and rollout.pipeline_stage_num=1."
+        )
+        return None, 1
+    p1_note = (
+        f", vs pipeline=1 native={native_p1['window_s']:.3f}s"
+        if native_p1 is not None
+        else ""
+    )
     get_logger().info(
         f"MPS calibration selected {caps}; window={validation['window_s']:.3f}s, "
-        f"gain vs MPS 100/100={validation['relative_window_gain']:.2%}"
+        f"gain vs MPS 100/100={validation['relative_window_gain']:.2%}{p1_note}"
     )
-    return caps
+    return caps, None

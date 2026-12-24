@@ -11,7 +11,10 @@ short calibration trials and validating the best candidates on full rollout
 epochs. Each trial launches fresh workers; with default settings, calibration
 runs up to about 30 trials before the first training step and can stop earlier.
 If MPS 100/100 is slower than the no-MPS baseline, RLinf disables MPS and trains
-normally.
+normally. After full-window MPS validation, RLinf also runs a full-window
+no-MPS trial with ``rollout.pipeline_stage_num: 1`` (skipping it on OOM) and
+falls back to ``pipeline_stage_num: 1`` without MPS if that is faster than the
+best MPS configuration.
 
 When to Use MPS
 ---------------

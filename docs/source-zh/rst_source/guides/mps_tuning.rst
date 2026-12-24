@@ -3,7 +3,7 @@ MPS GPU 共享与自动调优
 
 当环境仿真（``env``）与策略推理（``rollout``）在同一张 NVIDIA GPU 上跨流水阶段共享设备时，两者的 kernel 通常按时间片轮流执行。NVIDIA MPS（Multi-Process Service）支持两者并发执行，配额（quota）则限制每个 worker 组可使用的 GPU 计算单元（SM）上限。
 
-RLinf 可在训练前为 env 和 rollout worker 自动选择配额：先通过短测搜索候选配额，再用完整 rollout epoch 验证，最后以选定配额启动训练。每轮试验都会重新启动 worker；默认配置下，首次训练前最多运行约 30 轮试验，也可能提前结束。如果 MPS 100/100 比无 MPS 短测更慢，则关闭 MPS 直接训练。
+RLinf 可在训练前为 env 和 rollout worker 自动选择配额：先通过短测搜索候选配额，再用完整 rollout epoch 验证，最后以选定配额启动训练。每轮试验都会重新启动 worker；默认配置下，首次训练前最多运行约 30 轮试验，也可能提前结束。如果 MPS 100/100 比无 MPS 短测更慢，则关闭 MPS 直接训练。完成最优 MPS 配额的完整窗口验证后，还会补测一轮 ``rollout.pipeline_stage_num: 1`` 的无 MPS 完整窗口验证（若发生 OOM 则自动跳过）；如果 ``pipeline_stage_num: 1`` 更快，则自动关闭 MPS 并回退到 ``pipeline_stage_num: 1`` 启动训练。
 
 适用场景
 --------
