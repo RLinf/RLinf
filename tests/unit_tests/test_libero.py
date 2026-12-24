@@ -15,9 +15,10 @@
 """LIBERO observations, episode history, grouped resets, and ART features."""
 
 import importlib
+import os
 import sys
 from collections import deque
-from contextlib import closing, nullcontext
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
@@ -45,7 +46,7 @@ def test_libero_camera_orientation(extract_image, is_libero_mem):
 
 @pytest.fixture(params=[torch.uint8, torch.float32])
 def libero_history_env(request):
-    pytest.importorskip("gym")
+    pytest.importorskip("gymnasium")
     from rlinf.envs.sim.libero.libero_env import LiberoEnv
 
     env = LiberoEnv.__new__(LiberoEnv)
@@ -117,10 +118,27 @@ def test_libero_partial_reset_preserves_other_histories(libero_history_env):
         "robot0_gripper_qpos": np.zeros(2),
     }
     env.current_raw_obs = [raw_obs.copy(), raw_obs.copy()]
+    from rlinf.envs import BatchVectorEnv
+
+    class _StubLiberoWorker:
+        def seed(self, _seed):
+            return [_seed]
+
+        def reset(self):
+            return raw_obs
+
+        def set_init_state(self, _state):
+            return raw_obs
+
+        def step(self, _action):
+            return raw_obs, 0.0, False, {}
+
+        def reset_memory_progress(self):
+            return None
+
     env.task_suite = Mock()
     env.task_suite.get_task_init_states.return_value = [np.zeros(1), np.zeros(1)]
-    env.env = Mock()
-    env.env.step.return_value = ([raw_obs], [0.0], [False], [{}])
+    env.env = BatchVectorEnv([_StubLiberoWorker, _StubLiberoWorker], in_process=True)
 
     before = env._get_history_obs()
     obs, _ = env.reset(env_idx=[0], reset_state_ids=[0])
@@ -215,7 +233,7 @@ def test_libero_skips_egl_lookup(monkeypatch, switch, backend):
         monkeypatch.delenv("RLINF_LIBERO_EGL_LOCK", raising=False)
     else:
         monkeypatch.setenv("RLINF_LIBERO_EGL_LOCK", switch)
-    assert _egl_lock_uuid() is None
+    assert _egl_lock_uuid(os.environ) is None
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract sockets")
@@ -235,7 +253,8 @@ def test_libero_egl_reservations_are_per_gpu_and_release_on_error():
 @pytest.fixture
 def egl_simulator(monkeypatch, tmp_path):
     """Supply only the two simulator packages and the NVIDIA driver."""
-    pytest.importorskip("gym")
+    pytest.importorskip("gymnasium")
+    from rlinf.envs.sim.libero.libero_env import LiberoEnv
     from rlinf.scheduler.hardware.accelerators import nvidia_gpu
 
     gpu = uuid4()
@@ -254,6 +273,9 @@ def egl_simulator(monkeypatch, tmp_path):
     for package in ["robosuite", "robosuite/utils", "libero", "libero/libero"]:
         (tmp_path / package).mkdir()
         (tmp_path / package / "__init__.py").touch()
+    (tmp_path / "libero/libero/__init__.py").write_text(
+        "from pathlib import Path\ndef get_libero_path(name):\n    return str(Path(__file__).parent)\n"
+    )
     (tmp_path / "robosuite/utils/binding_utils.py").write_text(
         f"""
 import time
@@ -276,12 +298,12 @@ def GLContext(stall=False, fail=False):
 from robosuite.utils import binding_utils
 
 class OffScreenRenderEnv:
-    def __init__(self, stall=False):
-        self.initial = binding_utils.GLContext(stall=stall)
+    def __init__(self, **kwargs):
+        self.initial = binding_utils.GLContext()
 
-    def reset(self, hard=True, fail=False):
+    def reset(self, hard=True, fail=False, stall=False):
         try:
-            return [self.initial, binding_utils.GLContext(fail=fail) if hard else False]
+            return [self.initial, binding_utils.GLContext(fail=fail, stall=stall) if hard else False]
         except ValueError:
             # LIBERO can retry reset without propagating the renderer failure.
             return self.reset()
@@ -299,17 +321,29 @@ class OffScreenRenderEnv:
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.setenv("LIBERO_TYPE", "standard")
 
-    from rlinf.envs.sim.libero.venv import ReconfigureSubprocEnv
+    module_names = ("libero", "libero.libero", "libero.libero.envs")
+    for name in module_names:
+        monkeypatch.delitem(sys.modules, name, raising=False)
 
-    def create(stall=False):
-        def make():
-            from libero.libero.envs import OffScreenRenderEnv
+    def create(**process):
+        env = LiberoEnv.__new__(LiberoEnv)
+        env.cfg = OmegaConf.create(
+            {"task_suite_name": "libero_goal", "init_params": {}, "process": process}
+        )
+        env.num_envs = 1
+        env.seed = 42
+        env.is_libero_mem = False
+        env.task_ids = [0]
+        env.task_suite = Mock()
+        env.task_suite.get_task.return_value = SimpleNamespace(
+            problem_folder="goal", bddl_file="test.bddl", language="open the drawer"
+        )
+        env._init_env()
+        return env.env
 
-            return OffScreenRenderEnv(stall=stall)
-
-        return ReconfigureSubprocEnv([make])
-
-    return create, gpu.hex
+    yield create, gpu.hex
+    for name in module_names:
+        sys.modules.pop(name, None)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract sockets")
@@ -318,43 +352,59 @@ def test_libero_locks_each_context_creation(egl_simulator):
 
     create, gpu = egl_simulator
     with closing(create()) as vector:
-        np.testing.assert_array_equal(vector.reset(), [[True, True]])
-        np.testing.assert_array_equal(vector.reset(), [[True, True]])
-        vector.reconfigure_env_fns([{"seed": 42}])
-        np.testing.assert_array_equal(vector.reset(), [[True, True]])
+        assert vector.process_config.rpc_timeout_s == 120
+        np.testing.assert_array_equal(vector.on([0]).reset(), [[True, True]])
+        np.testing.assert_array_equal(vector.on([0]).reset(), [[True, True]])
+        vector.reconfigure({"seed": 42})
+        np.testing.assert_array_equal(vector.on([0]).reset(), [[True, True]])
         with _reserve_gpu(gpu, timeout=0):
-            np.testing.assert_array_equal(vector.reset(hard=False), [[True, False]])
-            vector.step(np.zeros((1, 7)))
+            np.testing.assert_array_equal(
+                vector.on([0]).reset(hard=False), [[True, False]]
+            )
+            vector.on([0]).step(np.zeros(7))
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract sockets")
 def test_libero_reports_egl_failure_even_if_reset_retries(egl_simulator):
+    from rlinf.envs.sim.libero.egl_lock import _reserve_gpu
+
     create, gpu = egl_simulator
     with closing(create()) as vector:
         with pytest.raises(RuntimeError, match=f"GPU={gpu}.*bad EGL configuration"):
-            vector.reset(fail=True)
-        assert not vector.workers[0].process.is_alive()
+            vector.on([0]).reset(fail=True)
+    with _reserve_gpu(gpu, timeout=0):
+        pass
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract sockets")
-@pytest.mark.parametrize("stage", ["waiting for EGL lock", "creating EGL context"])
-def test_libero_reports_egl_timeout_in_parent(monkeypatch, egl_simulator, stage):
-    from rlinf.envs.sim.libero import egl_lock
+def test_libero_uses_pool_timeout_for_stalled_egl(egl_simulator):
+    from rlinf.envs.sim.libero.egl_lock import _reserve_gpu
 
     create, gpu = egl_simulator
-    monkeypatch.setattr(egl_lock, "_TIMEOUT", 0.1)
-    stall = stage == "creating EGL context"
-    with closing(create(stall=stall)) as vector:
-        if not stall:
-            vector.reset()
-        with (
-            nullcontext() if stall else egl_lock._reserve_gpu(gpu),
-            pytest.raises(TimeoutError, match=f"pid=.*GPU={gpu}.*{stage}.*timed out"),
-        ):
-            vector.reset()
-        assert not vector.workers[0].process.is_alive()
-    with egl_lock._reserve_gpu(gpu, timeout=0):
+    # Avoid interpreter startup in the short deadline used for this test.
+    with closing(create(start_method="fork", rpc_timeout_s=3)) as vector:
+        assert vector.process_config.rpc_timeout_s == 3
+        with pytest.raises(TimeoutError, match="timed out"):
+            vector.on([0]).reset(stall=True)
+    with _reserve_gpu(gpu, timeout=0):
         pass
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux rendering")
+def test_libero_honors_worker_osmesa_override(egl_simulator):
+    create, _ = egl_simulator
+    with closing(
+        create(env_vars={"MUJOCO_GL": "osmesa", "PYOPENGL_PLATFORM": "osmesa"})
+    ) as vector:
+        assert vector.process_config.rpc_timeout_s is None
+        assert vector.on([0]).reset() == [[False, False]]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux rendering")
+def test_libero_rejects_worker_cuda_visibility_override(egl_simulator):
+    create, _ = egl_simulator
+    with pytest.raises(ValueError, match="CUDA_VISIBLE_DEVICES"):
+        create(env_vars={"CUDA_VISIBLE_DEVICES": "1"})
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux EGL rendering")
@@ -366,12 +416,12 @@ def test_libero_rejects_ambiguous_egl_device_before_spawn(monkeypatch):
     monkeypatch.delenv("MUJOCO_EGL_DEVICE_ID", raising=False)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
     with pytest.raises(ValueError, match="MUJOCO_EGL_DEVICE_ID"):
-        _egl_lock_uuid()
+        _egl_lock_uuid(os.environ)
 
 
 @pytest.fixture(scope="module")
 def libero_reset_env(tmp_path_factory):
-    pytest.importorskip("gym")
+    pytest.importorskip("gymnasium")
     # Only replace the external simulator and asset package. Physical modules
     # let spawned workers import the same fake; RLinf's vector path stays real.
     root = tmp_path_factory.mktemp("libero_vendor")
@@ -395,7 +445,7 @@ def libero_reset_env(tmp_path_factory):
     )
     (package / "envs.py").write_text(
         """
-import gym
+import gymnasium as gym
 import numpy as np
 
 class OffScreenRenderEnv(gym.Env):
@@ -420,13 +470,19 @@ class OffScreenRenderEnv(gym.Env):
         # Like LIBERO, restoring dynamic state leaves fixture poses alone.
         self.dynamic_state = np.array(state, copy=True)
         return self.dynamic_state.copy()
+
+    def get_sim_state(self):
+        return {
+            "reset_seed": self.reset_seed,
+            "fixture_pos": self.fixture_pos.copy(),
+            "dynamic_state": self.dynamic_state.copy(),
+        }
 """
     )
     module_names = (
         "libero",
         "rlinf.envs.sim.libero.libero_env",
         "rlinf.envs.sim.libero.utils",
-        "rlinf.envs.sim.libero.venv",
     )
     original_modules = set(sys.modules)
     with pytest.MonkeyPatch.context() as patch:
@@ -468,20 +524,22 @@ def test_art_grouped_reset_matches_static_fixtures(libero_reset_env):
     env.is_eval = False
     env._reconfigure(np.zeros(4, dtype=int), np.arange(4))
 
-    assert env.env.get_env_attr("reset_seed") == [168, 168, 170, 170]
-    fixtures = env.env.get_env_attr("fixture_pos")
+    sim_states = env.env.get_sim_state()
+    assert [s["reset_seed"] for s in sim_states] == [168, 168, 170, 170]
+    fixtures = [s["fixture_pos"] for s in sim_states]
     np.testing.assert_array_equal(fixtures[0], fixtures[1])
     np.testing.assert_array_equal(fixtures[2], fixtures[3])
     assert not np.array_equal(fixtures[0], fixtures[2])
-    for state in env.env.get_env_attr("dynamic_state"):
+    for state in [s["dynamic_state"] for s in sim_states]:
         np.testing.assert_array_equal(state, [0, 1])
 
     # Partial/reordered resets retain absolute environment group membership.
     env._reconfigure(np.array([1, 1]), np.array([3, 2]))
-    assert env.env.get_env_attr("reset_seed") == [84, 84, 86, 86]
-    fixtures = env.env.get_env_attr("fixture_pos")
+    sim_states = env.env.get_sim_state()
+    assert [s["reset_seed"] for s in sim_states] == [84, 84, 86, 86]
+    fixtures = [s["fixture_pos"] for s in sim_states]
     np.testing.assert_array_equal(fixtures[2], fixtures[3])
-    for state in env.env.get_env_attr("dynamic_state", id=[2, 3]):
+    for state in [s["dynamic_state"] for s in env.env.on([2, 3]).get_sim_state()]:
         np.testing.assert_array_equal(state, [2, 3])
 
 
@@ -494,12 +552,14 @@ def test_other_libero_modes_keep_independent_reset_seeds(
     env.is_eval = is_eval
     env._reconfigure(np.zeros(4, dtype=int), np.arange(4))
 
-    assert env.env.get_env_attr("reset_seed") == [168, 169, 170, 171]
-    fixtures = env.env.get_env_attr("fixture_pos")
+    sim_states = env.env.get_sim_state()
+    assert [s["reset_seed"] for s in sim_states] == [168, 169, 170, 171]
+    fixtures = [s["fixture_pos"] for s in sim_states]
     assert not np.array_equal(fixtures[0], fixtures[1])
 
     env._reconfigure(np.array([1, 1]), np.array([3, 2]))
-    assert env.env.get_env_attr("reset_seed") == [84, 85, 86, 87]
+    sim_states = env.env.get_sim_state()
+    assert [s["reset_seed"] for s in sim_states] == [84, 85, 86, 87]
 
 
 def test_art_cluster_features_measure_full_eef_and_object_rotations():
@@ -546,7 +606,7 @@ def test_art_cluster_features_measure_full_eef_and_object_rotations():
 
 
 def test_art_cluster_observations_carry_policy_owned_inputs():
-    pytest.importorskip("gym")
+    pytest.importorskip("gymnasium")
     from rlinf.envs.sim.libero.art_state import ART_PHASES
     from rlinf.envs.sim.libero.libero_env import LiberoEnv
 
@@ -560,7 +620,7 @@ def test_art_cluster_observations_carry_policy_owned_inputs():
     }
     env = LiberoEnv.__new__(LiberoEnv)
     env.env = Mock()
-    env.env.object_states.return_value = [state, state]
+    env.env.object_state.return_value = [state, state]
     env.cfg = OmegaConf.create({"max_episode_steps": 240})
     env._elapsed_steps = np.array([0, 25])
     env.task_ids = np.array([6, 7])
@@ -583,9 +643,9 @@ def test_art_cluster_observations_carry_policy_owned_inputs():
 def test_libero_eval_keeps_exhausted_slots_reset_without_recounting(
     monkeypatch, num_trials
 ):
-    gym = pytest.importorskip("gym")
+    gym = pytest.importorskip("gymnasium")
+    from rlinf.envs import BatchVectorEnv
     from rlinf.envs.sim.libero.libero_env import LiberoEnv
-    from rlinf.envs.venv.venv import DummyVectorEnv
 
     raw_obs = {
         "agentview_image": np.zeros((2, 2, 3), dtype=np.uint8),
@@ -642,7 +702,7 @@ def test_libero_eval_keeps_exhausted_slots_reset_without_recounting(
     env.prev_step_reward = np.zeros(2)
     env._elapsed_steps = np.zeros(2, dtype=np.int32)
     env._init_metrics()
-    env.env = DummyVectorEnv([Simulator, Simulator])
+    env.env = BatchVectorEnv([Simulator, Simulator], in_process=True)
 
     counts = []
     try:

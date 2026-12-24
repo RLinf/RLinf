@@ -20,27 +20,30 @@ import os
 import socket
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from multiprocessing import connection
-from multiprocessing.process import BaseProcess
+from typing import Any
 
-_TIMEOUT = 60.0
+from rlinf.utils.logging import get_logger
 
 
-def _egl_lock_uuid() -> str | None:
+def _egl_lock_uuid(env: Mapping[str, str]) -> str | None:
     """Resolve robosuite's rendering device once, before starting any workers."""
-    if sys.platform != "linux" or os.environ.get("RLINF_LIBERO_EGL_LOCK") != "1":
+    if sys.platform != "linux" or env.get("RLINF_LIBERO_EGL_LOCK") != "1":
         return None
-    if os.environ.get("MUJOCO_GL") in ("osmesa", "glx"):
+    if env.get("MUJOCO_GL") in ("osmesa", "glx"):
         return None
+
+    if env.get("CUDA_VISIBLE_DEVICES") != os.environ.get("CUDA_VISIBLE_DEVICES"):
+        raise ValueError(
+            "RLINF_LIBERO_EGL_LOCK=1 requires the same CUDA_VISIBLE_DEVICES in "
+            "the parent and workers. Remove the process.env_vars override."
+        )
 
     from rlinf.scheduler.hardware.accelerators.nvidia_gpu import NvidiaGPUManager
 
     # For a list, robosuite can select a different device per environment.
-    device = os.environ.get(
-        "MUJOCO_EGL_DEVICE_ID", os.environ.get("CUDA_VISIBLE_DEVICES", "")
-    )
+    device = env.get("MUJOCO_EGL_DEVICE_ID", env.get("CUDA_VISIBLE_DEVICES", ""))
     if not device.isdecimal():
         raise ValueError(
             "RLINF_LIBERO_EGL_LOCK=1 requires a single rendering device. "
@@ -50,7 +53,7 @@ def _egl_lock_uuid() -> str | None:
 
 
 @contextmanager
-def _reserve_gpu(uuid: str, timeout: float = _TIMEOUT) -> Iterator[None]:
+def _reserve_gpu(uuid: str, timeout: float = 60.0) -> Iterator[None]:
     # A Linux abstract socket is shared across users in one network namespace
     # and released by the kernel even when a worker dies in the driver.
     address = f"\0rlinf-libero-egl-{uuid}"
@@ -73,104 +76,37 @@ def _reserve_gpu(uuid: str, timeout: float = _TIMEOUT) -> Iterator[None]:
 
 
 @contextmanager
-def _guard_egl_contexts(uuid: str, progress: connection.Connection) -> Iterator[None]:
-    """Wrap only robosuite's context factory in the spawned simulator."""
-    from robosuite.utils import binding_utils
-
-    # robosuite chooses its backend when it imports the bindings.
-    if os.environ.get("MUJOCO_GL") != "egl":
+def _guard_egl_contexts(uuid: str | None) -> Iterator[None]:
+    """Guard the actual context factory only in the simulator subprocess."""
+    if uuid is None:
         yield
         return
-    original = binding_utils.GLContext
 
-    def create_context(*args, **kwargs):
-        # ControlEnv.reset can swallow exceptions. Report failures directly to
-        # the parent, including a deadline for a worker stuck in native code.
+    from robosuite.utils import binding_utils
+
+    original = binding_utils.GLContext
+    failure = None
+
+    def create_context(*args: Any, **kwargs: Any) -> Any:
+        nonlocal failure
         try:
-            progress.send(("waiting for EGL lock", time.monotonic()))
             with _reserve_gpu(uuid):
-                progress.send(("creating EGL context", time.monotonic()))
-                result = original(*args, **kwargs)
-        except TimeoutError as exc:
-            progress.send(TimeoutError(str(exc)))
-            raise
+                return original(*args, **kwargs)
         except Exception as exc:
-            progress.send(RuntimeError(f"{type(exc).__name__}: {exc}"))
+            # LIBERO's ControlEnv.reset can retry even after a renderer failure.
+            # Keep the first error if a subsequent attempt succeeds.
+            if failure is None:
+                failure = RuntimeError(
+                    f"LIBERO worker pid={os.getpid()} rank={os.environ.get('RANK', '?')} "
+                    f"GPU={uuid} failed during EGL setup: {exc}"
+                )
+                get_logger().error("%s", failure)
             raise
-        progress.send(None)
-        return result
 
     binding_utils.GLContext = create_context
     try:
         yield
+        if failure is not None:
+            raise failure
     finally:
         binding_utils.GLContext = original
-
-
-class _EGLWorkerConnection:
-    """Keep EGL progress separate from the vector environment's ready replies."""
-
-    def __init__(
-        self,
-        remote: connection.Connection,
-        progress: connection.Connection,
-        process: BaseProcess,
-        uuid: str,
-    ) -> None:
-        self._remote = remote
-        self._progress = progress
-        self._process = process
-        self._uuid = uuid
-        self.fileno = remote.fileno
-
-    def send(self, command: list) -> None:
-        """Send an environment command, preserving any startup error."""
-        if self._remote.closed:
-            raise BrokenPipeError("LIBERO worker has already stopped")
-        try:
-            self._remote.send(command)
-        except BrokenPipeError:
-            # The constructor can fail before the parent sends its first command.
-            self.recv()
-            raise
-
-    def recv(self) -> object:
-        """Wait for a reply, bounding only EGL acquisition and creation."""
-        timeout = None
-        stage = None
-        while True:
-            ready = connection.wait([self._remote, self._progress], timeout)
-            if not ready:
-                error = TimeoutError("timed out")
-                break
-            if self._progress not in ready:
-                return self._remote.recv()
-            try:
-                update = self._progress.recv()
-            except EOFError:
-                if stage:
-                    error = RuntimeError("worker exited")
-                    break
-                return self._remote.recv()
-            if isinstance(update, (RuntimeError, TimeoutError)):
-                error = update
-                break
-            stage = update
-            timeout = (
-                None
-                if stage is None
-                else max(0, stage[1] + _TIMEOUT - time.monotonic())
-            )
-
-        action, start = stage
-        elapsed = time.monotonic() - start
-        # Discard queued retries so close_env cannot mask the original error.
-        self._progress.close()
-        self._remote.close()
-        if self._process.is_alive():
-            self._process.kill()
-        self._process.join(timeout=1)
-        raise type(error)(
-            f"LIBERO worker pid={self._process.pid} rank={os.environ.get('RANK', '?')} "
-            f"GPU={self._uuid} failed while {action} after {elapsed:.2f}s: {error}"
-        )

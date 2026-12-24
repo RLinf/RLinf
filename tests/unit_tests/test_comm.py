@@ -1125,6 +1125,28 @@ def _close_worker_groups(*groups) -> None:
         group.shutdown()
 
 
+def _launch_groups_parallel(*launch_fns):
+    """Launch independent WorkerGroups concurrently and roll back on error."""
+    with ThreadPoolExecutor(max_workers=len(launch_fns)) as pool:
+        futures = [pool.submit(fn) for fn in launch_fns]
+        groups = []
+        first_exc = None
+        for fut in futures:
+            try:
+                groups.append(fut.result())
+            except Exception as exc:
+                if first_exc is None:
+                    first_exc = exc
+        if first_exc is not None:
+            for group in groups:
+                try:
+                    group.shutdown()
+                except Exception:
+                    pass
+            raise first_exc
+        return tuple(groups)
+
+
 @pytest.fixture(scope="class")
 def worker_groups(cluster: Cluster):
     """Creates and yields the sender and receiver worker groups."""
@@ -1139,22 +1161,21 @@ def worker_groups(cluster: Cluster):
         half = num_accels // 2
         sender_placement = PackedPlacementStrategy(0, half - 1)
         receiver_placement = PackedPlacementStrategy(half, num_accels - 1)
-        sender_group = SenderWorker.create_group().launch(
-            cluster=cluster, placement_strategy=sender_placement, name=SENDER_GROUP_NAME
-        )
-        receiver_group = ReceiverWorker.create_group().launch(
+    else:
+        sender_placement = NodePlacementStrategy([0] * 8)
+        receiver_placement = NodePlacementStrategy([0] * 8)
+    sender_group, receiver_group = _launch_groups_parallel(
+        lambda: SenderWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=sender_placement,
+            name=SENDER_GROUP_NAME,
+        ),
+        lambda: ReceiverWorker.create_group().launch(
             cluster=cluster,
             placement_strategy=receiver_placement,
             name=RECEIVER_GROUP_NAME,
-        )
-    else:
-        placement = NodePlacementStrategy([0] * 8)
-        sender_group = SenderWorker.create_group().launch(
-            cluster=cluster, placement_strategy=placement, name=SENDER_GROUP_NAME
-        )
-        receiver_group = ReceiverWorker.create_group().launch(
-            cluster=cluster, placement_strategy=placement, name=RECEIVER_GROUP_NAME
-        )
+        ),
+    )
     yield sender_group, receiver_group
     _close_worker_groups(sender_group, receiver_group)
 
@@ -1205,11 +1226,17 @@ def cross_collective_groups(cluster: Cluster):
         placement_a = NodePlacementStrategy([0] * group_a_size)
         placement_b = NodePlacementStrategy([0] * group_b_size)
 
-    group_a = CommCollectiveWorker.create_group().launch(
-        cluster=cluster, placement_strategy=placement_a, name="collective_group_a"
-    )
-    group_b = CommCollectiveWorker.create_group().launch(
-        cluster=cluster, placement_strategy=placement_b, name="collective_group_b"
+    group_a, group_b = _launch_groups_parallel(
+        lambda: CommCollectiveWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=placement_a,
+            name="collective_group_a",
+        ),
+        lambda: CommCollectiveWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=placement_b,
+            name="collective_group_b",
+        ),
     )
     yield group_a, group_b, group_a_size, group_b_size
     _close_worker_groups(group_a, group_b)
@@ -2303,6 +2330,7 @@ def _run_isolated(script: str, *args: str, timeout: float) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.cpu_only
 class TestTransportCreation:
     """Tests that comm-queue threads can create process groups concurrently."""
 
@@ -3423,21 +3451,21 @@ def create_worker_groups(ipc_cluster, sender_gpus, receiver_gpus):
     sender_placement = PackedPlacementStrategy(
         start_hardware_rank=sender_gpus[0], end_hardware_rank=sender_gpus[-1]
     )
-    sender_group = IpcSenderWorker.create_group().launch(
-        cluster=ipc_cluster,
-        name=IPC_SENDER_GROUP_NAME,
-        placement_strategy=sender_placement,
-    )
-
     receiver_placement = PackedPlacementStrategy(
         start_hardware_rank=receiver_gpus[0], end_hardware_rank=receiver_gpus[-1]
     )
-    receiver_group = IpcReceiverWorker.create_group().launch(
-        cluster=ipc_cluster,
-        name=IPC_RECEIVER_GROUP_NAME,
-        placement_strategy=receiver_placement,
+    return _launch_groups_parallel(
+        lambda: IpcSenderWorker.create_group().launch(
+            cluster=ipc_cluster,
+            name=IPC_SENDER_GROUP_NAME,
+            placement_strategy=sender_placement,
+        ),
+        lambda: IpcReceiverWorker.create_group().launch(
+            cluster=ipc_cluster,
+            name=IPC_RECEIVER_GROUP_NAME,
+            placement_strategy=receiver_placement,
+        ),
     )
-    return sender_group, receiver_group
 
 
 @pytest.fixture(scope="class")
@@ -3876,15 +3904,17 @@ def broadcast_cluster():
 def same_gpu_groups(broadcast_cluster):
     """Both worker groups pinned to GPU 0 – exercises the IPC (definitely-same) path."""
     placement = NodePlacementStrategy([0])
-    actor = _BroadcastWorker.create_group().launch(
-        cluster=broadcast_cluster,
-        placement_strategy=placement,
-        name=_ACTOR_SAME,
-    )
-    rollout = _BroadcastWorker.create_group().launch(
-        cluster=broadcast_cluster,
-        placement_strategy=placement,
-        name=_ROLLOUT_SAME,
+    actor, rollout = _launch_groups_parallel(
+        lambda: _BroadcastWorker.create_group().launch(
+            cluster=broadcast_cluster,
+            placement_strategy=placement,
+            name=_ACTOR_SAME,
+        ),
+        lambda: _BroadcastWorker.create_group().launch(
+            cluster=broadcast_cluster,
+            placement_strategy=placement,
+            name=_ROLLOUT_SAME,
+        ),
     )
     yield actor, rollout
     _close_worker_groups(actor, rollout)
@@ -3895,15 +3925,17 @@ def diff_gpu_groups(broadcast_cluster):
     """Actor on GPU 0, rollout on GPU 1 – exercises the NCCL sub-group (diff-device) path."""
     if accelerator_device_count() < 2:
         pytest.skip("Different-GPU broadcast test requires at least 2 GPUs.")
-    actor = _BroadcastWorker.create_group().launch(
-        cluster=broadcast_cluster,
-        placement_strategy=PackedPlacementStrategy(0, 0),
-        name=_ACTOR_DIFF,
-    )
-    rollout = _BroadcastWorker.create_group().launch(
-        cluster=broadcast_cluster,
-        placement_strategy=PackedPlacementStrategy(1, 1),
-        name=_ROLLOUT_DIFF,
+    actor, rollout = _launch_groups_parallel(
+        lambda: _BroadcastWorker.create_group().launch(
+            cluster=broadcast_cluster,
+            placement_strategy=PackedPlacementStrategy(0, 0),
+            name=_ACTOR_DIFF,
+        ),
+        lambda: _BroadcastWorker.create_group().launch(
+            cluster=broadcast_cluster,
+            placement_strategy=PackedPlacementStrategy(1, 1),
+            name=_ROLLOUT_DIFF,
+        ),
     )
     yield actor, rollout
     _close_worker_groups(actor, rollout)
@@ -3920,15 +3952,17 @@ def mixed_gpu_groups(broadcast_cluster):
     """
     if accelerator_device_count() < 2:
         pytest.skip("Mixed-GPU broadcast test requires at least 2 GPUs.")
-    actor = _BroadcastWorker.create_group().launch(
-        cluster=broadcast_cluster,
-        placement_strategy=PackedPlacementStrategy(0, 0),
-        name=_ACTOR_MIXED,
-    )
-    rollout = _BroadcastWorker.create_group().launch(
-        cluster=broadcast_cluster,
-        placement_strategy=PackedPlacementStrategy(0, 1),
-        name=_ROLLOUT_MIXED,
+    actor, rollout = _launch_groups_parallel(
+        lambda: _BroadcastWorker.create_group().launch(
+            cluster=broadcast_cluster,
+            placement_strategy=PackedPlacementStrategy(0, 0),
+            name=_ACTOR_MIXED,
+        ),
+        lambda: _BroadcastWorker.create_group().launch(
+            cluster=broadcast_cluster,
+            placement_strategy=PackedPlacementStrategy(0, 1),
+            name=_ROLLOUT_MIXED,
+        ),
     )
     yield actor, rollout
     _close_worker_groups(actor, rollout)
@@ -3952,20 +3986,22 @@ def shared_diff_gpu_groups(broadcast_cluster):
     """
     if accelerator_device_count() < 2:
         pytest.skip("Shared-device receiver broadcast test requires at least 2 GPUs.")
-    actor = _BroadcastWorker.create_group().launch(
-        cluster=broadcast_cluster,
-        placement_strategy=PackedPlacementStrategy(0, 0),
-        name=_ACTOR_SHARED,
-    )
-    rollout_a = _BroadcastWorker.create_group().launch(
-        cluster=broadcast_cluster,
-        placement_strategy=PackedPlacementStrategy(1, 1),
-        name=_ROLLOUT_SHARED_A,
-    )
-    rollout_b = _BroadcastWorker.create_group().launch(
-        cluster=broadcast_cluster,
-        placement_strategy=PackedPlacementStrategy(1, 1),
-        name=_ROLLOUT_SHARED_B,
+    actor, rollout_a, rollout_b = _launch_groups_parallel(
+        lambda: _BroadcastWorker.create_group().launch(
+            cluster=broadcast_cluster,
+            placement_strategy=PackedPlacementStrategy(0, 0),
+            name=_ACTOR_SHARED,
+        ),
+        lambda: _BroadcastWorker.create_group().launch(
+            cluster=broadcast_cluster,
+            placement_strategy=PackedPlacementStrategy(1, 1),
+            name=_ROLLOUT_SHARED_A,
+        ),
+        lambda: _BroadcastWorker.create_group().launch(
+            cluster=broadcast_cluster,
+            placement_strategy=PackedPlacementStrategy(1, 1),
+            name=_ROLLOUT_SHARED_B,
+        ),
     )
     yield actor, rollout_a, rollout_b
     _close_worker_groups(actor, rollout_a, rollout_b)
@@ -3985,25 +4021,27 @@ def split_diff_gpu_groups(broadcast_cluster):
         pytest.skip("3-accelerator broadcast test only runs on NVIDIA hardware.")
     if accelerator_device_count() < 3:
         pytest.skip("Split shared/distinct broadcast test requires at least 3 GPUs.")
-    actor = _BroadcastWorker.create_group().launch(
-        cluster=broadcast_cluster,
-        placement_strategy=PackedPlacementStrategy(0, 0),
-        name=_ACTOR_SPLIT,
-    )
-    rollout_a = _BroadcastWorker.create_group().launch(
-        cluster=broadcast_cluster,
-        placement_strategy=PackedPlacementStrategy(1, 1),
-        name=_ROLLOUT_SPLIT_A,
-    )
-    rollout_b = _BroadcastWorker.create_group().launch(
-        cluster=broadcast_cluster,
-        placement_strategy=PackedPlacementStrategy(1, 1),
-        name=_ROLLOUT_SPLIT_B,
-    )
-    rollout_c = _BroadcastWorker.create_group().launch(
-        cluster=broadcast_cluster,
-        placement_strategy=PackedPlacementStrategy(2, 2),
-        name=_ROLLOUT_SPLIT_C,
+    actor, rollout_a, rollout_b, rollout_c = _launch_groups_parallel(
+        lambda: _BroadcastWorker.create_group().launch(
+            cluster=broadcast_cluster,
+            placement_strategy=PackedPlacementStrategy(0, 0),
+            name=_ACTOR_SPLIT,
+        ),
+        lambda: _BroadcastWorker.create_group().launch(
+            cluster=broadcast_cluster,
+            placement_strategy=PackedPlacementStrategy(1, 1),
+            name=_ROLLOUT_SPLIT_A,
+        ),
+        lambda: _BroadcastWorker.create_group().launch(
+            cluster=broadcast_cluster,
+            placement_strategy=PackedPlacementStrategy(1, 1),
+            name=_ROLLOUT_SPLIT_B,
+        ),
+        lambda: _BroadcastWorker.create_group().launch(
+            cluster=broadcast_cluster,
+            placement_strategy=PackedPlacementStrategy(2, 2),
+            name=_ROLLOUT_SPLIT_C,
+        ),
     )
     yield actor, rollout_a, rollout_b, rollout_c
     _close_worker_groups(actor, rollout_a, rollout_b, rollout_c)

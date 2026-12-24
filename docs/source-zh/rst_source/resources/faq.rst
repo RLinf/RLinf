@@ -269,13 +269,13 @@ RLinf 会为每个 worker 指定渲染设备：向驱动查询该 worker 所分�
 LIBERO 启动或重置时卡住
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-在 Linux 上，如果共用同一块 NVIDIA GPU 的多个 LIBERO 进程卡在创建 EGL 上下文这一步，可以在启动任务前设置 ``RLINF_LIBERO_EGL_LOCK=1``\ 。这个开关默认关闭，对 OSMesa 和 GLX 无效。
+在 Linux 上，如果共用一块 NVIDIA GPU 的多个 LIBERO 进程在创建 EGL 上下文时卡住，可在启动任务前设置 ``RLINF_LIBERO_EGL_LOCK=1``\ 。这个开关默认关闭。启用后，同一网络命名空间内的进程会轮流在同一块 GPU 上创建上下文，硬重置或切换任务时也一样。环境步进仍可并行执行。
 
-在同一 Linux 网络命名空间内，启用锁的进程会轮流在同一块 GPU 上创建上下文，硬重置时也一样。环境步进仍可并行执行。
+如果 RLinf 无法确定 GPU 的 UUID，请检查 ``MUJOCO_EGL_DEVICE_ID`` 是否只指定了一个 CUDA 可见的 EGL 设备。
 
-如果 RLinf 无法确定 GPU 的 UUID，请检查 ``MUJOCO_EGL_DEVICE_ID`` 是否指向单个 CUDA 可见的 EGL 设备。
+每个进程最多等待 60 秒获取锁。启用锁后，进程池启动和每次调用的超时时间默认为 120 秒，可在环境配置中通过 ``process.rpc_timeout_s`` 调整。如果进程池超时，重启前请先查看子进程的调用栈。子进程退出时，内核会自动释放锁。
 
-如果子进程等待锁或创建上下文耗时达到 60 秒，父进程会终止该子进程，并报告 GPU、进程 ID 和超时阶段。子进程退出后，内核会自动释放锁。重启前，请检查这块 GPU 上是否有其他任务卡住。
+OSMesa 和 GLX 不使用这把锁。在昇腾服务器上，同时设置 ``MUJOCO_GL=osmesa`` 和 ``PYOPENGL_PLATFORM=osmesa``\ ，用 CPU 渲染。
 
 MUJOCO_EGL_DEVICE_ID 超出范围
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

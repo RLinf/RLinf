@@ -26,19 +26,22 @@ from typing import Any
 
 import numpy as np
 import torch
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from torch.utils._pytree import tree_map
 
 from rlinf.data.datasets.recap.cfg_model import (
     AdvantagePreservingDataset,
     CFGDataLoaderImpl,
     CfgMixtureDataset,
-    TokenizePromptWithGuidance,
 )
 from rlinf.data.datasets.recap.utils import (
     cast_image_features,
 )
 from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+from rlinf.models.embodiment.base_policy import ForwardType
+from rlinf.models.embodiment.openpi.tasks.cfg import (
+    replace_prompt_tokenizer_with_guidance,
+)
 from rlinf.scheduler import Cluster, Worker
 from rlinf.utils.distributed import all_reduce_dict
 from rlinf.utils.metric_utils import append_to_dict
@@ -141,11 +144,16 @@ class FSDPCfgWorker(FSDPSftWorker):
         import openpi.training.data_loader as openpi_data_loader
         import openpi.transforms as transforms
 
+        from rlinf.data.datasets.openpi.official_sft_data_loader import (
+            build_official_openpi_sft_config,
+        )
         from rlinf.data.storage.lerobot import resolve_lerobot_dataset_root
-        from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
+        from rlinf.models.embodiment.openpi.transforms.pipeline import (
+            norm_stats_path_from_data_kwargs,
+            select_openpi_norm_stats,
+        )
 
         data_cfg = self.cfg.get("data", {})
-        openpi_cfg = self.cfg.actor.model.openpi
         advantage_tag = data_cfg.get("advantage_tag", None)
 
         datasets_config = data_cfg.get("train_data_paths", [])
@@ -156,16 +164,25 @@ class FSDPCfgWorker(FSDPSftWorker):
             )
 
         first_path = datasets_config[0]["dataset_path"]
-        config = get_openpi_config(
-            openpi_cfg.config_name,
-            model_path=self.cfg.actor.model.model_path,
-            batch_size=self.cfg.actor.micro_batch_size * self._world_size,
-            repo_id=first_path,
+        config = build_official_openpi_sft_config(
+            self.cfg, self._world_size, first_path
         )
         data_config = config.data.create(config.assets_dirs, config.model)
 
         model_transforms = self._build_model_transforms(data_config)
-        norm_stats = data_config.norm_stats or {}
+        data_kwargs = OmegaConf.select(
+            self.cfg.actor.model, "openpi_data", default=None
+        )
+        if data_kwargs is not None:
+            data_kwargs = OmegaConf.to_container(data_kwargs, resolve=True)
+        norm_stats_path = norm_stats_path_from_data_kwargs(data_kwargs)
+        norm_stats = (
+            select_openpi_norm_stats(
+                data_config.norm_stats, norm_stats_path=norm_stats_path
+            )
+            if norm_stats_path
+            else data_config.norm_stats
+        )
 
         datasets_with_weights = []
         for ds_config in datasets_config:
@@ -256,28 +273,9 @@ class FSDPCfgWorker(FSDPSftWorker):
 
     def _build_model_transforms(self, data_config: Any) -> list:
         """Replace TokenizePrompt with TokenizePromptWithGuidance in model transforms."""
-        tokenizer = None
-        for t in data_config.model_transforms.inputs:
-            if hasattr(t, "tokenizer"):
-                tokenizer = t.tokenizer
-                break
-
-        if tokenizer is None:
-            raise ValueError("Cannot find tokenizer in model_transforms")
-
-        model_transforms = []
-        for t in data_config.model_transforms.inputs:
-            if type(t).__name__ == "TokenizePrompt":
-                model_transforms.append(
-                    TokenizePromptWithGuidance(
-                        tokenizer=tokenizer,
-                        discrete_state_input=getattr(t, "discrete_state_input", False),
-                    )
-                )
-            else:
-                model_transforms.append(t)
-
-        return model_transforms
+        return replace_prompt_tokenizer_with_guidance(
+            data_config.model_transforms.inputs
+        )
 
     def _fix_episode_data_index(self, dataset: Any, episodes: list) -> None:
         """Fix LeRobotDataset episode_data_index when using specific episodes.
@@ -354,8 +352,6 @@ class FSDPCfgWorker(FSDPSftWorker):
                     self.load_optimizer(self.device)
 
             self.model.train()
-            if hasattr(self.model, "gradient_checkpointing_disable"):
-                self.model.gradient_checkpointing_disable()
 
             assert (
                 self.cfg.actor.global_batch_size
@@ -403,6 +399,7 @@ class FSDPCfgWorker(FSDPSftWorker):
 
                 with self.amp_context:
                     loss, metrics_data = self.model(
+                        forward_type=ForwardType.CFG,
                         data={
                             "observation": observation,
                             "actions": actions,

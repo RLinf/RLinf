@@ -269,13 +269,13 @@ Set ``MUJOCO_EGL_DEVICE_ID`` yourself only to override that choice; an explicit 
 LIBERO Hangs During Startup or Reset
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-On Linux, if LIBERO processes sharing an NVIDIA GPU hang while creating EGL contexts, set ``RLINF_LIBERO_EGL_LOCK=1`` before launching the job. The lock is off by default. OSMesa and GLX ignore it.
+On Linux, if LIBERO workers sharing an NVIDIA GPU hang during EGL setup, set ``RLINF_LIBERO_EGL_LOCK=1`` before launching the job. The lock is off by default. Workers in the same network namespace then take turns creating contexts on each GPU, including during hard resets and task changes. Environment steps still run in parallel.
 
-Within the same Linux network namespace, processes that enable the lock take turns creating contexts on each GPU, including during hard resets. Ordinary environment steps still run in parallel.
+If RLinf cannot identify the GPU by UUID, check that ``MUJOCO_EGL_DEVICE_ID`` selects a single EGL device visible to CUDA.
 
-If RLinf cannot determine the GPU's UUID, check that ``MUJOCO_EGL_DEVICE_ID`` selects a single EGL device visible to CUDA.
+Workers wait up to 60 seconds for the lock. With locking enabled, the process pool allows 120 seconds for startup and each call by default. Set ``process.rpc_timeout_s`` in the environment config to change that timeout. If the pool times out, check the worker tracebacks before restarting. The kernel releases the lock when the worker exits.
 
-If a worker spends 60 seconds waiting for the lock or creating a context, the parent stops it and reports the GPU, process ID, and stage that timed out. The kernel releases the lock when the worker exits. Check for stalled jobs on that GPU before restarting.
+OSMesa and GLX skip the lock. On Huawei Ascend, set both ``MUJOCO_GL=osmesa`` and ``PYOPENGL_PLATFORM=osmesa`` to render on the CPU.
 
 EGL Device ID Out of Range (MUJOCO_EGL_DEVICE_ID)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
