@@ -29,12 +29,14 @@ from unittest import mock
 import pytest
 from omegaconf import OmegaConf
 
+from rlinf.agents.tool_call import ToolChannelResponse, ToolRequest, ToolResponse
 from rlinf.data.schema import DiscardedGroup
 from rlinf.workers.agent.agent_loop import (
     AgentLoopWorker,
     GroupDiscarded,
     MultiAgentLoopWorker,
 )
+from rlinf.workers.agent.tool_worker import ToolChannelInfo
 
 
 class _QueueChannel:
@@ -71,6 +73,113 @@ def _make_worker() -> AgentLoopWorker:
     worker._inflight_groups = set()
     worker.log_error = mock.MagicMock()
     return worker
+
+
+class TestToolResponse:
+    def test_image_only_tool_has_no_synthetic_text(self):
+        reply = ToolChannelResponse(True, images=[b"frame"]).to_tool_response()
+        assert reply.text == ""
+        assert reply.template_content == [{"type": "image"}]
+        assert ToolChannelResponse(True).to_tool_response() == ToolResponse(text="None")
+
+    def test_camera_frames_reach_only_the_next_turn_in_order(self):
+        from test_session_server import TestMultimodalSessionServer, _mm_b64, _mm_sha256
+
+        from rlinf.workers.rollout.session_server.http_server import build_http_server
+        from rlinf.workers.rollout.session_server.media_store import (
+            extract_content_hash_from_url,
+        )
+        from rlinf.workers.rollout.session_server.proxy import (
+            HttpSessionProxy,
+            SessionEndpointSpec,
+        )
+
+        frames = [b"\x89PNG\r\n\x1a\nfront", b"\xff\xd8\xffwrist"]
+        worker = _make_worker()
+        worker.tool_name_map = {"observe": "camera"}
+        worker.tool_channel_info_map = {
+            "camera": ToolChannelInfo(["observe"], False, _QueueChannel())
+        }
+        worker.tool_worker_output_channel = _QueueChannel()
+        worker.tool_worker_output_channel.put(
+            ToolChannelResponse(True, result={"step": 1}, images=frames)
+        )
+        worker.tool_worker_output_channel.put(
+            ToolChannelResponse(False, result="camera offline")
+        )
+
+        sent = []
+
+        async def forward(path, body, **kwargs):
+            sent.append(body["image_data"])
+            return {
+                "output_ids": [7],
+                "meta_info": {
+                    "weight_version": 1,
+                    "output_token_logprobs": [(-0.1, 7)],
+                },
+            }
+
+        entry, parts = TestMultimodalSessionServer._make_entry(
+            router_client=SimpleNamespace(async_post=forward)
+        )
+
+        async def run():
+            async with build_http_server(
+                entry, server_index=0, host="127.0.0.1", port=0, keep_alive_s=5
+            ) as server:
+                proxy = HttpSessionProxy(
+                    [SessionEndpointSpec(0, 0, "http", http_url=server.url)]
+                )
+                try:
+                    sid = await proxy.create_session(1, 0, 1, "robot")
+                    request = ToolRequest("observe", {})
+                    reply = await worker.tool_call(request)
+                    assert reply.images == frames
+                    assert reply.template_content == [
+                        {"type": "text", "text": '{"step": 1}'},
+                        {"type": "image"},
+                        {"type": "image"},
+                    ]
+                    await proxy.generate_multimodal(
+                        1,
+                        sid,
+                        text=reply.text + "<image><image>",
+                        input_ids=[1, 2, 2],
+                        image_data=reply.images,
+                    )
+                    offline = await worker.tool_call(request)
+                    assert offline == ToolResponse(text="camera offline")
+                    assert offline.template_content == "camera offline"
+                    await proxy.generate_multimodal(
+                        1,
+                        sid,
+                        text=offline.text,
+                        input_ids=[3],
+                        image_data=offline.images,
+                    )
+                    # Repeated frames share a media URL across bytes and Base64.
+                    await proxy.generate_multimodal(
+                        1,
+                        sid,
+                        text="<image><image>",
+                        input_ids=[2, 2],
+                        image_data=[frames[1], _mm_b64(frames[0])],
+                    )
+                    await proxy.close(1, sid, {})
+                finally:
+                    await proxy.aclose()
+
+        asyncio.run(run())
+        hashes = [_mm_sha256(frame) for frame in frames]
+        assert sent[0] == [_mm_b64(frame) for frame in frames]
+        assert [extract_content_hash_from_url(url) for url in sent[1]] == [
+            f"sha256:{digest}" for digest in hashes
+        ]
+        assert sent[2] == sent[1] + sent[1][::-1]
+        assert [part.image_hashes for part in parts] == [hashes, None, hashes[::-1]]
+        assert parts[0].new_images == dict(zip(hashes, frames, strict=True))
+        assert parts[1].new_images is None and parts[2].new_images is None
 
 
 def _request(n_groups=1, group_size=2, group_ids=None, task_names=None):
