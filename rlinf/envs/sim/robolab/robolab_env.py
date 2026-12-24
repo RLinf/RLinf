@@ -211,7 +211,7 @@ class RoboLabEnv:
         }
         info = {"episode": episode}
         executed_steps = result.get("executed_steps")
-        if executed_steps is not None and not self.cfg.get("is_eval", False):
+        if executed_steps is not None:
             info["valid_action_mask"] = valid_action_mask_from_counts(
                 np.array(executed_steps, copy=True), actions.shape[1]
             )

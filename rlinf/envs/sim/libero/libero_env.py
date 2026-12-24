@@ -1453,8 +1453,7 @@ class LiberoEnv(gym.Env):
             ).unsqueeze(1)
             chunk_terminations &= eval_count_mask
             chunk_truncations &= eval_count_mask
-        if not self.is_eval:
-            infos_list[-1]["valid_action_mask"] = valid_action_mask
+        infos_list[-1]["valid_action_mask"] = valid_action_mask
         if self.art_cluster_states:
             self._add_art_cluster_states(obs_list[-1])
         return (

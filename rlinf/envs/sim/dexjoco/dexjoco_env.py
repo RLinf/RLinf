@@ -458,10 +458,9 @@ class DexJoCoEnv(gym.Env):
                 past_dones.cpu().numpy(), obs_list[-1], infos_list[-1]
             )
 
-        if not self.cfg.is_eval:
-            infos_list[-1]["valid_action_mask"] = valid_action_mask_from_counts(
-                counts, chunk_size
-            )
+        infos_list[-1]["valid_action_mask"] = valid_action_mask_from_counts(
+            counts, chunk_size
+        )
         return (
             obs_list,
             chunk_rewards,

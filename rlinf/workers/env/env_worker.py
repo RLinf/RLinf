@@ -837,10 +837,14 @@ class EnvWorker(Worker):
                 need_prepared_actions=False,
             )
         )
+        extracted_obs = obs_list
+        infos = infos_list
         if isinstance(obs_list, (list, tuple)):
             extracted_obs = obs_list[-1] if obs_list else None
         if isinstance(infos_list, (list, tuple)):
             infos = infos_list[-1] if infos_list else None
+        if isinstance(infos, dict):
+            infos.pop("valid_action_mask", None)
         chunk_dones = torch.logical_or(chunk_terminations, chunk_truncations)
         final_obs = (
             self._build_chunk_final_obs(obs_list, infos_list)

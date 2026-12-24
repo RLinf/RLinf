@@ -571,7 +571,7 @@ class RoboTwinEnv(gym.Env):
             truncations.to(dtype=torch.bool), chunk_step, counts=placement_counts
         )
 
-        if placement_counts is not None and not self.cfg.get("is_eval", False):
+        if placement_counts is not None:
             infos_list[-1]["valid_action_mask"] = valid_action_mask_from_counts(
                 placement_counts, chunk_step
             )

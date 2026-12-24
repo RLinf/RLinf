@@ -901,3 +901,98 @@ def test_libero_chunk_step_aligns_rewards_dones_and_valid_action_mask():
         [True, True, False, False],
         [True, True, True, True],
     ]
+
+
+def test_libero_eval_collect_episode_respects_mid_chunk_done(tmp_path):
+    import pickle
+    from types import SimpleNamespace
+
+    from rlinf.envs.sim.libero.libero_env import LiberoEnv
+    from rlinf.envs.wrappers.collect_episode import CollectEpisode
+
+    env = LiberoEnv.__new__(LiberoEnv)
+    env.num_envs = 1
+    env.is_eval = True
+    env.auto_reset = True
+    env.ignore_terminations = False
+    env.skip_intermediate_renders = False
+    env.art_cluster_states = False
+    env.env = SimpleNamespace(close=lambda: None)
+
+    state = {"chunk": 0, "step": 0}
+
+    def fake_reset():
+        return {"states": torch.tensor([[0.0]])}, {}
+
+    def fake_step(
+        actions, auto_reset=False, _skip_obs_wrap=False, _include_history=True
+    ):
+        del auto_reset, _skip_obs_wrap, _include_history
+        state["step"] += 1
+        step_in_chunk = state["step"]
+        if state["chunk"] == 0:
+            done = step_in_chunk >= 2
+            obs_val = float(min(step_in_chunk, 3))
+        else:
+            done = step_in_chunk >= 4
+            obs_val = float(100 + step_in_chunk)
+        return (
+            {"states": torch.tensor([[obs_val]])},
+            torch.tensor([1.0 if done else 0.0]),
+            torch.tensor([done]),
+            torch.tensor([False]),
+            {"success": np.array([done])},
+        )
+
+    def fake_auto_reset(dones, obs, infos):
+        del dones, obs, infos
+        if state["chunk"] == 0:
+            final_obs = {"states": torch.tensor([[2.0]])}
+            reset_obs = {"states": torch.tensor([[99.0]])}
+        else:
+            final_obs = {"states": torch.tensor([[104.0]])}
+            reset_obs = {"states": torch.tensor([[199.0]])}
+        state["chunk"] += 1
+        state["step"] = 0
+        return (
+            reset_obs,
+            {
+                "final_observation": final_obs,
+                "final_info": {"success": np.array([True])},
+            },
+            np.array([True]),
+        )
+
+    env.reset = fake_reset
+    env.step = fake_step
+    env._handle_auto_reset = fake_auto_reset
+
+    collector = CollectEpisode(env, str(tmp_path), num_envs=1)
+    collector.reset()
+    chunk0 = np.array([[[1.0], [2.0], [3.0], [4.0]]], dtype=np.float32)
+    chunk1 = np.array([[[11.0], [12.0], [13.0], [14.0]]], dtype=np.float32)
+    _, _, _, _, infos0 = collector.chunk_step(chunk0)
+    assert infos0[-1]["valid_action_mask"].tolist() == [[True, True, False, False]]
+    collector.chunk_step(chunk1)
+    collector.close()
+
+    files = sorted(tmp_path.rglob("*_env_0_*.pkl"))
+    assert len(files) == 2
+    ep0 = pickle.loads(files[0].read_bytes())
+    ep1 = pickle.loads(files[1].read_bytes())
+
+    assert np.asarray(ep0["actions"]).ravel().tolist() == [1.0, 2.0]
+    assert [o["states"].item() for o in ep0["observations"]] == [0.0, 1.0, 2.0]
+    assert len(ep0["observations"]) == len(ep0["actions"]) + 1
+    assert ep0["terminated"] == [False, False, True]
+
+    assert np.asarray(ep1["actions"]).ravel().tolist() == [11.0, 12.0, 13.0, 14.0]
+    assert [o["states"].item() for o in ep1["observations"]] == [
+        99.0,
+        101.0,
+        102.0,
+        103.0,
+        104.0,
+    ]
+    assert len(ep1["observations"]) == len(ep1["actions"]) + 1
+    assert ep1["terminated"] == [False, False, False, False, True]

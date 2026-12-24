@@ -794,3 +794,73 @@ def test_robodojo_no_video_separates_natural_termination_from_timeout():
         assert trunc_b.tolist() == [[False, True, False, False]]
         assert env_both.elapsed_steps.tolist() == [2]
         assert infos_b[-1]["valid_action_mask"].tolist() == [[True, True, False, False]]
+
+
+def test_robodojo_eval_collect_episode_flushes_mid_chunk_done(tmp_path):
+    import pickle
+
+    from rlinf.envs.wrappers.collect_episode import CollectEpisode
+
+    env = object.__new__(RoboDojoEnv)
+    env.num_envs = 1
+    env.auto_reset = True
+    env.ignore_terminations = False
+    env.use_custom_reward = True
+    env.use_rel_reward = False
+    env.record_metrics = True
+    env._action_perm = None
+    env._state_perm = None
+    env.center_crop = False
+    env.cfg = OmegaConf.create(
+        {
+            "reward_coef": 1.0,
+            "max_episode_steps": 10,
+            "video_cfg": {"save_video": False},
+            "is_eval": True,
+        }
+    )
+    env._elapsed_steps = torch.zeros(1, dtype=torch.long)
+    env.prev_step_reward = torch.zeros(1)
+    env._done = torch.zeros(1, dtype=torch.bool)
+    env._init_metrics()
+
+    raw_term_obs = [
+        {
+            "full_image": np.full((4, 4, 3), 2, dtype=np.uint8),
+            "state": np.array([2.0], dtype=np.float32),
+            "instruction": "task",
+        }
+    ]
+    env.venv = SimpleNamespace(
+        step=lambda actions: (
+            raw_term_obs,
+            [1.0],
+            [True],
+            [False],
+            [{"success": True, "executed_steps": 2}],
+        ),
+        close=lambda *args, **kwargs: None,
+    )
+    env.reset = lambda: ({"states": torch.tensor([[0.0]])}, {})
+    env._auto_reset = lambda dones, final_obs, infos: (
+        {"states": torch.tensor([[99.0]])},
+        {
+            "final_observation": final_obs,
+            "final_info": {"episode": infos["episode"], "success": np.array([True])},
+        },
+    )
+
+    collector = CollectEpisode(env, str(tmp_path), num_envs=1)
+    collector.reset()
+    actions = np.array([[[1.0], [2.0], [3.0], [4.0]]], dtype=np.float32)
+    _, _, _, _, infos = collector.chunk_step(actions)
+    collector.close()
+
+    assert infos[-1]["valid_action_mask"].tolist() == [[True, True, False, False]]
+    files = sorted(tmp_path.rglob("*_env_0_*.pkl"))
+    assert len(files) == 1
+    ep = pickle.loads(files[0].read_bytes())
+    assert np.asarray(ep["actions"]).ravel().tolist() == [2.0]
+    assert [o["states"].item() for o in ep["observations"]] == [0.0, 2.0]
+    assert ep["terminated"] == [False, True]
+    assert ep["rewards"] == [0.0, 1.0]

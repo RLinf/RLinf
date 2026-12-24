@@ -771,7 +771,7 @@ class RoboDojoEnv(gym.Env):
             obs, infos = self._auto_reset(dones, final_obs, infos)
             if obs_list is not None:
                 obs_list[-1] = obs
-        if executed_action_count is not None and not self.cfg.get("is_eval", False):
+        if executed_action_count is not None:
             infos["valid_action_mask"] = valid_action_mask_from_counts(
                 executed_action_count, horizon
             )

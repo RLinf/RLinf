@@ -6263,6 +6263,46 @@ def test_env_interact_step_forwards_valid_action_mask_uniformly():
     assert torch.equal(out_het.transition.valid_action_mask, mask)
     assert torch.equal(step_het.valid_action_mask, mask)
 
+    # 4. env_evaluate_step strips valid_action_mask from eval env_infos after wrappers run.
+    eval_worker = object.__new__(EnvWorker)
+    eval_cfg = OmegaConf.create(
+        {
+            "env_type": "libero",
+            "auto_reset": True,
+            "ignore_terminations": False,
+        }
+    )
+    eval_worker.cfg = OmegaConf.create({"env": {"eval": eval_cfg}})
+    eval_worker.eval_assignment = SimpleNamespace(name=None, cfg=eval_cfg)
+    eval_worker.model_cfg = OmegaConf.create(
+        {"model_type": "openpi", "num_action_chunks": 4, "action_dim": 7}
+    )
+    eval_worker.use_external_reward_model = False
+    eval_worker.eval_env_list = [
+        SimpleNamespace(
+            chunk_step=lambda actions: (
+                [{"states": torch.zeros(2, 8)}],
+                torch.zeros(2, 4),
+                torch.tensor(
+                    [[False, True, False, False], [False, False, False, False]]
+                ),
+                torch.zeros(2, 4, dtype=torch.bool),
+                [
+                    {
+                        "valid_action_mask": mask,
+                        "final_observation": {"states": torch.ones(2, 8)},
+                        "final_info": {"episode": {"return": torch.tensor([1.0, 0.0])}},
+                    }
+                ],
+            )
+        )
+    ]
+    eval_out, eval_info = eval_worker.env_evaluate_step(
+        torch.zeros(2, 4, 7), stage_id=0
+    )
+    assert "valid_action_mask" not in eval_out.env_infos
+    assert eval_info["return"].tolist() == [1.0]
+
 
 def test_env_transition_and_trajectory_align_mid_chunk_bootstrap_and_valid_mask():
     # Mid-chunk termination (slot 1 of 4) and mid-chunk truncation (slot 2 of 4).
