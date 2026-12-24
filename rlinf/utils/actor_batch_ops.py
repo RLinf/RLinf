@@ -21,14 +21,21 @@ from typing import Any, Callable, ContextManager, Iterator, Optional, Sequence, 
 
 import torch
 
-from rlinf.algorithms.loss_scales import restore_source_dp_normalization
+from rlinf.algorithms.loss_scales import (
+    align_finalized_minibatch_scale,
+    restore_source_dp_normalization,
+)
 from rlinf.algorithms.registry import (
     ADV_REGISTRY,
     calculate_adv_and_returns,
     get_advantage_spec,
 )
 from rlinf.algorithms.utils import build_dynamic_advantage_kwargs
-from rlinf.data.schema.actor_batch import DynamicActorBatch, TokenRows
+from rlinf.data.schema.actor_batch import (
+    DynamicActorBatch,
+    TokenRows,
+    partition_group_minibatches,
+)
 from rlinf.data.schema.reasoning_results import DynamicRolloutResult, RolloutResult
 from rlinf.utils.data_iter_utils import (
     get_iterator_k_split,
@@ -461,7 +468,7 @@ def balance_ragged_samples(
     return balanced
 
 
-def prepare_actor_step_batch(
+def _prepare_actor_step_batch_core(
     batch: DynamicActorBatch,
     *,
     algorithm_cfg: Any,
@@ -486,23 +493,13 @@ def prepare_actor_step_batch(
     version: Optional[int] = None,
     group_size_override: Optional[int] = None,
     timer_ctx: Optional[Callable[[str], ContextManager]] = None,
-) -> tuple[DynamicActorBatch, Optional[dict[str, Any]]]:
-    """Run the shared step-level batch preparation pipeline for FSDP and Megatron actors.
-
-    Pipeline order:
-      1. Compute advantages/returns (unless pre-supplied by a critic worker).
-      2. Initialize per-token ``loss_scales`` from ``response_mask``.
-      3. Optionally apply global cross-DP advantage normalization.
-      4. Optionally compute canonical rollout metrics, FLOPs, and staleness metrics.
-      5. Apply ``loss_scales`` transforms, optional trajectory folding (``pack_traj``),
-         valid-token/critic scale reset, and source-DP normalization restoration.
-      6. Drop ``idx_to_traj`` and ``extra:*`` metadata columns.
-      7. Optionally run sample-level DP load balancing when
-         ``dp_balance_mode == "sample"``.
-
-    Returns:
-        Tuple of ``(prepared_batch, rollout_metrics)``.
-    """
+) -> tuple[
+    DynamicActorBatch,
+    Optional[dict[str, Any]],
+    dict[str, Any],
+    bool,
+    torch.device | str,
+]:
     if dp_balance_mode not in ("none", "group", "sample"):
         raise ValueError(
             "dp_balance_mode must be one of 'none', 'group', or 'sample', "
@@ -649,6 +646,18 @@ def prepare_actor_step_batch(
             batch["loss_scales"] = [
                 mask.to(dtype=torch.float32) for mask in batch["response_mask"]
             ]
+    return batch, rollout_metrics, scale_context, use_valid_token_scale, reduce_device
+
+
+def _finalize_actor_step_batch(
+    batch: DynamicActorBatch,
+    *,
+    scale_context: dict[str, Any],
+    dp_group: Optional[torch.distributed.ProcessGroup],
+    reduce_device: torch.device | str,
+    dp_balance_mode: str,
+    timer_ctx: Optional[Callable[[str], ContextManager]],
+) -> DynamicActorBatch:
     if dp_group is not None:
         restore_source_dp_normalization(batch, scale_context, dp_group, reduce_device)
 
@@ -700,7 +709,234 @@ def prepare_actor_step_batch(
                     row * ratio for row, ratio in zip(batch["advantages"], ratios)
                 ]
 
+    return batch
+
+
+def prepare_actor_step_batch(
+    batch: DynamicActorBatch,
+    *,
+    algorithm_cfg: Any,
+    task_type: str,
+    device: torch.device | str,
+    dp_group: Optional[torch.distributed.ProcessGroup] = None,
+    dp_world_size: int = 1,
+    rollout_batch_size: Optional[int] = None,
+    sequence_length: Optional[int] = None,
+    kl_beta: float = 0.0,
+    kl_penalty_type: str = "",
+    loss_scale_fns: Sequence[
+        Callable[[dict[str, Any], DynamicActorBatch], DynamicActorBatch]
+    ] = (),
+    pack_traj: bool = False,
+    dp_balance_mode: str = "none",
+    fixed_ppo_targets: bool = False,
+    compute_metrics: bool = False,
+    metrics_group: Optional[torch.distributed.ProcessGroup] = None,
+    flops_calculator: Any = None,
+    rollout_results: Optional[Sequence[DynamicRolloutResult]] = None,
+    version: Optional[int] = None,
+    group_size_override: Optional[int] = None,
+    timer_ctx: Optional[Callable[[str], ContextManager]] = None,
+) -> tuple[DynamicActorBatch, Optional[dict[str, Any]]]:
+    """Run the shared step-level batch preparation pipeline for FSDP and Megatron actors.
+
+    Pipeline order:
+      1. Compute advantages/returns (unless pre-supplied by a critic worker).
+      2. Initialize per-token ``loss_scales`` from ``response_mask``.
+      3. Optionally apply global cross-DP advantage normalization.
+      4. Optionally compute canonical rollout metrics, FLOPs, and staleness metrics.
+      5. Apply ``loss_scales`` transforms, optional trajectory folding (``pack_traj``),
+         valid-token/critic scale reset, and source-DP normalization restoration.
+      6. Drop ``idx_to_traj`` and ``extra:*`` metadata columns.
+      7. Optionally run sample-level DP load balancing when
+         ``dp_balance_mode == "sample"``.
+
+    Returns:
+        Tuple of ``(prepared_batch, rollout_metrics)``.
+    """
+    batch, rollout_metrics, scale_context, _, reduce_device = (
+        _prepare_actor_step_batch_core(
+            batch,
+            algorithm_cfg=algorithm_cfg,
+            task_type=task_type,
+            device=device,
+            dp_group=dp_group,
+            dp_world_size=dp_world_size,
+            rollout_batch_size=rollout_batch_size,
+            sequence_length=sequence_length,
+            kl_beta=kl_beta,
+            kl_penalty_type=kl_penalty_type,
+            loss_scale_fns=loss_scale_fns,
+            pack_traj=pack_traj,
+            dp_balance_mode=dp_balance_mode,
+            fixed_ppo_targets=fixed_ppo_targets,
+            compute_metrics=compute_metrics,
+            metrics_group=metrics_group,
+            flops_calculator=flops_calculator,
+            rollout_results=rollout_results,
+            version=version,
+            group_size_override=group_size_override,
+            timer_ctx=timer_ctx,
+        )
+    )
+    batch = _finalize_actor_step_batch(
+        batch,
+        scale_context=scale_context,
+        dp_group=dp_group,
+        reduce_device=reduce_device,
+        dp_balance_mode=dp_balance_mode,
+        timer_ctx=timer_ctx,
+    )
     return batch, rollout_metrics
+
+
+def prepare_actor_step_minibatches(
+    batch: DynamicActorBatch,
+    *,
+    num_splits: int,
+    micro_batch_size: int,
+    shuffle: bool,
+    shuffle_seed: int,
+    group_shuffle_seed: Optional[int] = None,
+    min_row_len: int = 1,
+    pad_fn: Optional[Callable[[DynamicActorBatch], DynamicActorBatch]] = None,
+    algorithm_cfg: Any,
+    task_type: str,
+    device: torch.device | str,
+    dp_group: Optional[torch.distributed.ProcessGroup] = None,
+    dp_world_size: int = 1,
+    rollout_batch_size: Optional[int] = None,
+    sequence_length: Optional[int] = None,
+    kl_beta: float = 0.0,
+    kl_penalty_type: str = "",
+    loss_scale_fns: Sequence[
+        Callable[[dict[str, Any], DynamicActorBatch], DynamicActorBatch]
+    ] = (),
+    pack_traj: bool = False,
+    dp_balance_mode: str = "none",
+    fixed_ppo_targets: bool = False,
+    compute_metrics: bool = False,
+    metrics_group: Optional[torch.distributed.ProcessGroup] = None,
+    flops_calculator: Any = None,
+    rollout_results: Optional[Sequence[DynamicRolloutResult]] = None,
+    version: Optional[int] = None,
+    group_size_override: Optional[int] = None,
+    timer_ctx: Optional[Callable[[str], ContextManager]] = None,
+) -> tuple[
+    list[DynamicActorBatch] | Iterator[DynamicActorBatch], Optional[dict[str, Any]]
+]:
+    """Prepare a step batch and partition it into minibatches, keeping GRPO groups intact.
+
+    When ``num_splits > 1`` and every DP rank has at least ``num_splits`` GRPO
+    groups (and ``dp_balance_mode != "sample"``), preserves ``idx_to_traj`` across
+    loss-scale folding, skips ``restore_source_dp_normalization()`` to avoid
+    double-rescaling, partitions by group via ``partition_group_minibatches()``,
+    and applies ``align_finalized_minibatch_scale()`` per minibatch. Otherwise
+    falls back to standard ``prepare_actor_step_batch()`` finalization, optional
+    ``pad_fn``, and ``get_iterator_k_split()``.
+    """
+    batch, rollout_metrics, scale_context, use_valid_token_scale, reduce_device = (
+        _prepare_actor_step_batch_core(
+            batch,
+            algorithm_cfg=algorithm_cfg,
+            task_type=task_type,
+            device=device,
+            dp_group=dp_group,
+            dp_world_size=dp_world_size,
+            rollout_batch_size=rollout_batch_size,
+            sequence_length=sequence_length,
+            kl_beta=kl_beta,
+            kl_penalty_type=kl_penalty_type,
+            loss_scale_fns=loss_scale_fns,
+            pack_traj=pack_traj,
+            dp_balance_mode=dp_balance_mode,
+            fixed_ppo_targets=fixed_ppo_targets,
+            compute_metrics=compute_metrics,
+            metrics_group=metrics_group,
+            flops_calculator=flops_calculator,
+            rollout_results=rollout_results,
+            version=version,
+            group_size_override=group_size_override,
+            timer_ctx=timer_ctx,
+        )
+    )
+
+    idx_to_traj = list(batch.get("idx_to_traj", []))
+    group_size = (
+        int(group_size_override)
+        if group_size_override is not None
+        else int(algorithm_cfg.get("group_size", 1))
+    )
+    use_group_split = (
+        dp_balance_mode != "sample"
+        and num_splits > 1
+        and len(idx_to_traj) == len(batch["input_ids"])
+        and len({int(t) // max(1, group_size) for t in idx_to_traj}) >= num_splits
+    )
+    if (
+        dp_group is not None
+        and torch.distributed.is_initialized()
+        and dp_world_size > 1
+    ):
+        agree = torch.tensor(
+            1 if use_group_split else 0,
+            dtype=torch.int32,
+            device=reduce_device,
+        )
+        torch.distributed.all_reduce(
+            agree, op=torch.distributed.ReduceOp.MIN, group=dp_group
+        )
+        use_group_split = bool(agree.item())
+
+    if use_group_split:
+        for key in list(batch.keys()):
+            if key == "idx_to_traj" or key.startswith("extra:"):
+                batch.pop(key, None)
+        global_batches, mb_traj_counts = partition_group_minibatches(
+            batch,
+            idx_to_traj=idx_to_traj,
+            group_size=group_size,
+            num_splits=num_splits,
+            shuffle=shuffle,
+            shuffle_seed=(
+                group_shuffle_seed if group_shuffle_seed is not None else shuffle_seed
+            ),
+            micro_batch_size=micro_batch_size,
+            dp_group=dp_group,
+            device=reduce_device,
+            min_row_len=min_row_len,
+            return_traj_counts=True,
+        )
+        if not (fixed_ppo_targets or use_valid_token_scale):
+            global_batches = [
+                align_finalized_minibatch_scale(
+                    gb,
+                    real_local_trajs=real_cnt,
+                    scale_context=scale_context,
+                    dp_group=dp_group,
+                    device=reduce_device,
+                )
+                for gb, real_cnt in zip(global_batches, mb_traj_counts, strict=True)
+            ]
+        return global_batches, rollout_metrics
+
+    batch = _finalize_actor_step_batch(
+        batch,
+        scale_context=scale_context,
+        dp_group=dp_group,
+        reduce_device=reduce_device,
+        dp_balance_mode=dp_balance_mode,
+        timer_ctx=timer_ctx,
+    )
+    if pad_fn is not None:
+        batch = pad_fn(batch)
+    global_batches = get_iterator_k_split(
+        batch,
+        num_splits=num_splits,
+        shuffle=shuffle,
+        shuffle_seed=shuffle_seed,
+    )
+    return global_batches, rollout_metrics
 
 
 def split_ragged_microbatches(

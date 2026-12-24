@@ -23,7 +23,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import megatron
 import torch
@@ -260,6 +260,53 @@ def _bridge_shared_embeddings():
         yield
     finally:
         MegatronModelBridge._broadcast_shared_embeddings = original
+
+
+def sync_overridden_lr_scheduler_param_groups(
+    optimizer: Any, lr_scheduler: Any
+) -> None:
+    """Propagate overridden scheduler ``min_lr``/``max_lr`` into optimizer param_groups.
+
+    Megatron's ``optimizer.load_state_dict`` restores checkpoint-era ``min_lr``
+    and ``max_lr`` on each param group even when ``override_opt_param_scheduler``
+    is enabled, shadowing the new scheduler config unless updated and stepped.
+    """
+    sched_min_lr = float(lr_scheduler.min_lr)
+    sched_max_lr = float(lr_scheduler.max_lr)
+
+    visited_opts: set[int] = set()
+    visited_pgs: set[int] = set()
+    all_opts: list[Any] = []
+    queue: list[Any] = [optimizer]
+    while queue:
+        opt = queue.pop(0)
+        if opt is None or id(opt) in visited_opts:
+            continue
+        visited_opts.add(id(opt))
+        all_opts.append(opt)
+        for pg in opt.param_groups or ():
+            if id(pg) in visited_pgs:
+                continue
+            visited_pgs.add(id(pg))
+            lr_mult = float(pg.get("lr_mult", 1.0))
+            if "min_lr" in pg:
+                pg["min_lr"] = sched_min_lr * lr_mult
+            if "max_lr" in pg:
+                pg["max_lr"] = sched_max_lr * lr_mult
+        for attr in ("chained_optimizers", "sub_optimizers", "cpu_optimizers"):
+            nested = getattr(opt, attr, None)
+            if nested:
+                queue.extend(nested)
+        for attr in ("optimizer", "gpu_optimizer"):
+            nested = getattr(opt, attr, None)
+            if nested is not None:
+                queue.append(nested)
+
+    lr_scheduler.step(increment=0)
+    for opt in all_opts:
+        sync_pg_fn = getattr(opt, "_sync_hdo_param_groups_to_sub_optimizers", None)
+        if callable(sync_pg_fn):
+            sync_pg_fn()
 
 
 @contextmanager
@@ -715,7 +762,9 @@ class MegatronModelManager:
             overlap_grad_reduce=self._cfg.optim.get("overlap_grad_reduce", False),
             overlap_param_gather=self._cfg.optim.get("overlap_param_gather", False),
             check_for_nan_in_grad=True,
-            grad_reduce_in_fp32=True,
+            grad_reduce_in_fp32=bool(
+                self._cfg.megatron.get("accumulate_allreduce_grads_in_fp32", True)
+            ),
         )
         ddp_config.finalize()
 
@@ -1065,6 +1114,14 @@ class MegatronModelManager:
                         self.optimizer,
                         self.lr_scheduler,
                         checkpointing_context=self.checkpoint_context,
+                    )
+                if (
+                    self._cfg.lr_sched.get("override_opt_param_scheduler", False)
+                    and self.optimizer is not None
+                    and self.lr_scheduler is not None
+                ):
+                    sync_overridden_lr_scheduler_param_groups(
+                        self.optimizer, self.lr_scheduler
                     )
             finally:
                 torch.load = original_torch_load

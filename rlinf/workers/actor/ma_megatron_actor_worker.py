@@ -45,10 +45,7 @@ from rlinf.hybrid_engines.megatron.utils import (
     preprocess_ragged_seqs,
 )
 from rlinf.scheduler import Channel
-from rlinf.utils.actor_batch_ops import prepare_actor_step_batch
-from rlinf.utils.data_iter_utils import (
-    get_iterator_k_split,
-)
+from rlinf.utils.actor_batch_ops import prepare_actor_step_minibatches
 from rlinf.utils.distributed import (
     vocab_parallel_entropy_and_log_probs,
     vocab_parallel_log_probs_from_logits,
@@ -82,6 +79,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
     ):
         super().__init__(cfg, placement)
         self._init_auto_scheduler(role)
+        self._train_step_counter = 0
         # Set by run_training for the duration of get_step_batch and read by
         # _receive_rollout_result.
         self._payload_channels: Optional[list[Channel]] = None
@@ -90,10 +88,6 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         self._blob_client_pool = PayloadBlobClientPool()
         self.is_dynamic_rollout_batch = self.cfg.agentloop.is_dynamic_rollout_batch
         assert self.is_dynamic_rollout_batch
-        if self.cfg.algorithm.get("importance_sampling_fix", False):
-            raise ValueError(
-                "importance_sampling_fix is not supported for dynamic rollout batch"
-            )
         self.placement = placement
 
         assert self.placement_mode in [
@@ -305,10 +299,21 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
 
                 advantages = batch["advantages"]
                 advantages *= batch["loss_scales"]
-                # Prefer recomputed_logprobs, fallback to rollout_logprobs
-                old_logprobs = batch.get("recomputed_logprobs")
-                if old_logprobs is None:
-                    old_logprobs = batch["rollout_logprobs"]
+                # Prefer recomputed_logprobs, fallback to rollout_logprobs.
+                recomputed_logprobs = batch.get("recomputed_logprobs")
+                rollout_logprobs = batch.get("rollout_logprobs")
+                if self.cfg.algorithm.get("importance_sampling_fix", False) and (
+                    recomputed_logprobs is None or rollout_logprobs is None
+                ):
+                    raise ValueError(
+                        "importance_sampling_fix=True requires both "
+                        "rollout_logprobs and recomputed_logprobs."
+                    )
+                old_logprobs = (
+                    recomputed_logprobs
+                    if recomputed_logprobs is not None
+                    else rollout_logprobs
+                )
                 ref_logprobs = None
                 if "ref_logprobs" in batch:
                     ref_logprobs = batch["ref_logprobs"]
@@ -369,6 +374,50 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
 
         return forward_output_and_loss_func
 
+    def _recompute_logprobs_inplace(self, batch: DynamicActorBatch) -> None:
+        """Recompute old-policy and/or reference logprobs in place with weights-only onload.
+
+        Running forward-only inference before loading gradients and optimizer
+        states keeps peak GPU memory bounded and avoids re-serializing
+        multimodal inputs over a separate inference RPC.
+        """
+        need_recompute = (
+            self.cfg.algorithm.get("recompute_logprobs", False)
+            and "recomputed_logprobs" not in batch
+        )
+        need_ref_logprobs = (
+            self.kl_beta > 0 or self.cfg.algorithm.get("reinpp_kl_beta", 0.0) > 0
+        ) and "ref_logprobs" not in batch
+        if not (need_recompute or need_ref_logprobs):
+            return
+        if self.is_running:
+            with self.device_lock:
+                self.onload_model_weights_and_grad(load_grad=False)
+        infer_keys = (
+            "input_ids",
+            "attention_mask",
+            "position_ids",
+            "response_mask",
+            "prompt_lengths",
+            "response_lengths",
+            "multi_modal_inputs",
+        )
+        infer_batch = {key: batch[key] for key in infer_keys if key in batch}
+        with self.worker_timer("run_training"):
+            if need_recompute:
+                batch["recomputed_logprobs"] = self.inference_step(infer_batch)
+            if need_ref_logprobs:
+                assert self.ref_policy_state_dict is not None, (
+                    "ref_policy_state_dict must be set to compute ref_logprobs"
+                )
+                with cpu_weight_swap(
+                    self.model[0],
+                    self.ref_policy_state_dict,
+                    self.offload_model_buffer,
+                ):
+                    batch["ref_logprobs"] = self.inference_step(infer_batch)
+        clear_memory()
+
     def run_training(
         self,
         input_channel: Channel,
@@ -391,6 +440,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             batch, rollout_results = self.get_step_batch(input_channel)
         finally:
             self._payload_channels = None
+        self._recompute_logprobs_inplace(batch)
         fixed_ppo_targets = self._uses_critic_model()
         assert "recomputed_logprobs" in batch or "rollout_logprobs" in batch
         rollout_metrics_group = self.get_rollout_metrics_group(batch)
@@ -399,8 +449,24 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             if self.cfg.actor.get("calculate_flops", False)
             else None
         )
-        batch, rollout_metrics = prepare_actor_step_batch(
+        dp_rank = (
+            parallel_state.get_data_parallel_rank() if self.num_train_steps > 1 else 0
+        )
+        step_seed = (
+            int(self.cfg.actor.seed)
+            + int(version if version is not None else self._train_step_counter) * 1009
+            + dp_rank
+        )
+        self._train_step_counter += 1
+        global_batches, rollout_metrics = prepare_actor_step_minibatches(
             batch,
+            num_splits=self.num_train_steps,
+            micro_batch_size=self.role_cfg.micro_batch_size,
+            shuffle=self.cfg.algorithm.get("shuffle_rollout", True),
+            shuffle_seed=self.cfg.actor.seed,
+            group_shuffle_seed=step_seed,
+            min_row_len=self._dummy_row_len() if self.num_train_steps > 1 else 1,
+            pad_fn=self._pad_ragged_rows,
             algorithm_cfg=self.cfg.algorithm,
             task_type=self.cfg.runner.task_type,
             device=self.torch_platform.current_device(),
@@ -427,15 +493,6 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         # Otherwise, loading model might cause OOM
         self._load_weight_and_optimizer()
         self._training_setup()
-
-        batch = self._pad_ragged_rows(batch)
-
-        global_batches = get_iterator_k_split(
-            batch,
-            num_splits=self.num_train_steps,
-            shuffle=self.cfg.algorithm.get("shuffle_rollout", True),
-            shuffle_seed=self.cfg.actor.seed,
-        )
 
         if self.use_profiler:
             self.profiler.init_fwd_bwd_schedule(self.cfg.algorithm.n_minibatches)
