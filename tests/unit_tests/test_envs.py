@@ -2382,6 +2382,29 @@ def test_maniskill_configure_software_render_compute_only_vs_hardware_gpu(
     configure_software_render(video_args, save_video=True, host=soft_host)
     assert video_args["render_mode"] == "rgb_array"
 
+    # Compute-only non-CUDA accelerators (e.g. AMD ROCm where torch.cuda reports
+    # available via HIP, or Ascend NPU) cannot run SAPIEN GPU PhysX and must
+    # select physx_cpu even when the config leaves sim_backend at auto/gpu.
+    monkeypatch.setattr(torch.version, "cuda", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    rocm_args = {"id": "PickCube-v1", "sim_backend": "auto"}
+    configure_software_render(rocm_args, save_video=False, host=soft_host)
+    assert rocm_args["sim_backend"] == "physx_cpu"
+
+    rocm_gpu_args = {"id": "PickCube-v1", "sim_backend": "physx_cuda"}
+    configure_software_render(rocm_gpu_args, save_video=False, host=soft_host)
+    assert rocm_gpu_args["sim_backend"] == "physx_cpu"
+
+    # NVIDIA CUDA hosts with explicit software render_backend keep GPU PhysX.
+    monkeypatch.setattr(torch.version, "cuda", "12.4")
+    nvidia_soft_args = {
+        "id": "PickCube-v1",
+        "render_backend": "cpu",
+        "sim_backend": "physx_cuda",
+    }
+    configure_software_render(nvidia_soft_args, save_video=False, host=hw_host)
+    assert nvidia_soft_args["sim_backend"] == "physx_cuda"
+
 
 def test_env_worker_bootstrap_step_concurrent_vs_serial_by_policy():
     import threading
@@ -2556,6 +2579,34 @@ def test_apply_software_render_env_and_sim_policies(tmp_path, monkeypatch):
     assert gl_env["MUJOCO_GL"] == "osmesa"
     assert gl_env["PYOPENGL_PLATFORM"] == "osmesa"
     assert applied_gl["LP_NUM_THREADS"] == "7"
+    assert "MESA_LOADER_DRIVER_OVERRIDE" not in applied_gl
+
+    # Compute-only GPU with /dev/dri/renderD* (e.g. AMD CDNA) also gets
+    # MESA_LOADER_DRIVER_OVERRIDE=kms_swrast so Mesa EGL uses llvmpipe.
+    cdna_host = HostCapabilities(
+        os_name="Linux",
+        arch="x86_64",
+        kernel="6.8.0",
+        cpu_count=64,
+        available_cpus=tuple(range(64)),
+        numa_cpus=(tuple(range(64)),),
+        total_memory_mb=131072,
+        has_kvm_rw=False,
+        render_nodes=("/dev/dri/renderD128",),
+        has_hardware_graphics=False,
+        software_vulkan_icd="/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
+        has_osmesa=True,
+        default_shader_cache_dir=str(tmp_path / "cdna_cache"),
+    )
+    cdna_gl_env: dict[str, str] = {}
+    applied_cdna = ProcessConfig.apply_software_render_env(
+        "opengl",
+        total_local_workers=8,
+        host=cdna_host,
+        environ=cdna_gl_env,
+    )
+    assert applied_cdna["MESA_LOADER_DRIVER_OVERRIDE"] == "kms_swrast"
+    assert cdna_gl_env["MESA_LOADER_DRIVER_OVERRIDE"] == "kms_swrast"
 
     pinned_gl_env: dict[str, str] = {}
     applied_pinned = ProcessConfig.apply_software_render_env(
@@ -2574,7 +2625,6 @@ def test_apply_software_render_env_and_sim_policies(tmp_path, monkeypatch):
         "metaworld",
         "robocasa",
         "robocasa365",
-        "robotwin",
     ):
         policy = EnvRegistry.get_config_policy(env_name)
         assert policy.supports_concurrent_reset is True, env_name
@@ -2582,10 +2632,10 @@ def test_apply_software_render_env_and_sim_policies(tmp_path, monkeypatch):
     for env_name in ("dexjoco", "habitat", "d4rl"):
         policy = EnvRegistry.get_config_policy(env_name)
         assert policy.supports_concurrent_reset is True, env_name
-    assert (
-        EnvRegistry.get_config_policy("maniskill").skip_intermediate_renders_default
-        is True
-    )
+    for env_name in ("maniskill", "robotwin"):
+        policy = EnvRegistry.get_config_policy(env_name)
+        assert policy.skip_intermediate_renders_default is True, env_name
+        assert policy.supports_concurrent_reset is False, env_name
 
 
 def test_robocasa_worker_and_chunk_step_skip_intermediate_renders():
@@ -2933,3 +2983,26 @@ def test_maniskill_chunk_step_skip_intermediate_renders():
     with pytest.raises(RuntimeError, match="step failed"):
         ms_env.chunk_step(actions)
     assert ms_env.env._obs_mode == "rgb+segmentation"
+
+
+def test_robotwin_install_software_shader_fallback():
+    from types import SimpleNamespace
+
+    from rlinf.envs.sim.robotwin.robotwin_env import install_software_shader_fallback
+
+    calls: list[str] = []
+
+    def _set_shader(shader_dir: str) -> None:
+        calls.append(shader_dir)
+
+    fake_sapien_render = SimpleNamespace(set_camera_shader_dir=_set_shader)
+    install_software_shader_fallback(fake_sapien_render)
+    # Installing twice is idempotent and does not double-wrap.
+    wrapped = fake_sapien_render.set_camera_shader_dir
+    install_software_shader_fallback(fake_sapien_render)
+    assert fake_sapien_render.set_camera_shader_dir is wrapped
+
+    fake_sapien_render.set_camera_shader_dir("rt")
+    fake_sapien_render.set_camera_shader_dir("default")
+    fake_sapien_render.set_camera_shader_dir("ibl")
+    assert calls == ["default", "default", "ibl"]

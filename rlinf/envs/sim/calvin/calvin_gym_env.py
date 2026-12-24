@@ -114,14 +114,8 @@ class CalvinEnv(gym.Env):
         self._elapsed_steps = np.zeros(self.num_envs, dtype=np.int32)
 
         self.video_cfg = cfg.video_cfg
-        explicit_skip = cfg.get("skip_intermediate_renders", None)
-        save_video = (
-            bool(self.video_cfg.get("save_video", False))
-            if self.video_cfg is not None
-            else False
-        )
-        self.skip_intermediate_renders = (
-            bool(explicit_skip) if explicit_skip is not None else not save_video
+        self.skip_intermediate_renders = bool(
+            cfg.get("skip_intermediate_renders", True)
         )
 
     def _init_env(self):

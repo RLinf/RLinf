@@ -66,6 +66,17 @@ def configure_software_render(
         # SAPIEN exposes Mesa lavapipe (llvmpipe) at pci:0000:00:00.0 and
         # rejects "cpu", "sapien_cpu", and "gpu" when CUDA Vulkan is absent.
         env_args["render_backend"] = "pci:0000:00:00.0"
+    if is_software:
+        import torch
+
+        sim_backend = str(env_args.get("sim_backend") or "auto").lower()
+        if (
+            torch.version.cuda is None or not torch.cuda.is_available()
+        ) and sim_backend not in ("cpu", "physx_cpu"):
+            # SAPIEN GPU PhysX requires NVIDIA CUDA; ROCm reports
+            # torch.cuda.is_available()=True via HIP, causing ManiSkill's
+            # "auto"/"gpu" backend to fail finding sapien.Device("cuda").
+            env_args["sim_backend"] = "physx_cpu"
     if is_software and not save_video:
         env_args["render_mode"] = None
     return soft_env

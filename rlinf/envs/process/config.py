@@ -431,19 +431,26 @@ class ProcessConfig:
             return key not in user_env and not parent_env.get(key)
 
         if use_soft:
-            if render_api == "opengl" and caps.has_osmesa:
-                # Launcher scripts and robosuite default MUJOCO_GL to "egl" in
-                # the parent environment; override stale EGL defaults to OSMesa
-                # on compute-only hosts unless the caller explicitly pinned
-                # process.env_vars.
-                if "MUJOCO_GL" not in user_env and (
-                    parent_env.get("MUJOCO_GL") or ""
-                ).lower() in ("", "egl"):
-                    resolved["MUJOCO_GL"] = "osmesa"
-                if "PYOPENGL_PLATFORM" not in user_env and (
-                    parent_env.get("PYOPENGL_PLATFORM") or ""
-                ).lower() in ("", "egl"):
-                    resolved["PYOPENGL_PLATFORM"] = "osmesa"
+            if render_api == "opengl":
+                if caps.has_osmesa:
+                    # Launcher scripts and robosuite default MUJOCO_GL to "egl" in
+                    # the parent environment; override stale EGL defaults to OSMesa
+                    # on compute-only hosts unless the caller explicitly pinned
+                    # process.env_vars.
+                    if "MUJOCO_GL" not in user_env and (
+                        parent_env.get("MUJOCO_GL") or ""
+                    ).lower() in ("", "egl"):
+                        resolved["MUJOCO_GL"] = "osmesa"
+                    if "PYOPENGL_PLATFORM" not in user_env and (
+                        parent_env.get("PYOPENGL_PLATFORM") or ""
+                    ).lower() in ("", "egl"):
+                        resolved["PYOPENGL_PLATFORM"] = "osmesa"
+                if caps.render_nodes and _is_unset("MESA_LOADER_DRIVER_OVERRIDE"):
+                    # Compute-only GPUs that still expose /dev/dri/renderD* (such as
+                    # AMD CDNA) make Mesa EGL's device-platform loader pick radeonsi
+                    # and abort ("can't create a graphics context on a compute chip").
+                    # Overriding the DRI loader to kms_swrast routes EGL to llvmpipe.
+                    resolved["MESA_LOADER_DRIVER_OVERRIDE"] = "kms_swrast"
             elif render_api == "vulkan" and caps.software_vulkan_icd is not None:
                 # ROCm venv activation often points VK_ICD_FILENAMES at radeon_icd,
                 # which fails on compute-only GPUs (e.g. AMD CDNA). Prefer lavapipe

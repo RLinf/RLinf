@@ -16,14 +16,16 @@ import copy
 import functools
 from typing import Any, Callable, Optional, Union
 
+# Import torch before habitat so accelerator extensions (e.g. torch_npu on
+# aarch64) initialize before habitat_sim/scipy C++ libraries consume glibc TLS.
+import torch  # isort: skip
 import gym
 import habitat
 import numpy as np
-import torch
+from habitat.config.default import get_config
 from habitat.core.embodied_task import SimulatorTaskAction
 from habitat.core.env import RLEnv
 from habitat.core.registry import registry
-from habitat_baselines.config.default import get_config
 from hydra.core.global_hydra import GlobalHydra
 
 from rlinf.envs.process import ProcessConfig, per_env
@@ -333,6 +335,16 @@ class HabitatEnv(gym.Env):
                 seed = p["seed"]
 
                 config = get_config(config_path)
+                # Magnum's WindowlessEglApplication maps non-negative gpu_device_id
+                # values to CUDA EGL devices and aborts on compute-only hosts.
+                # Setting -1 lets Magnum select the available Mesa software EGL device.
+                from habitat.config import read_write
+
+                from rlinf.envs.host import HostCapabilities
+
+                if not HostCapabilities.probe().has_hardware_graphics:
+                    with read_write(config):
+                        config.habitat.simulator.habitat_sim_v0.gpu_device_id = -1
 
                 dataset = habitat.datasets.make_dataset(
                     config.habitat.dataset.type,

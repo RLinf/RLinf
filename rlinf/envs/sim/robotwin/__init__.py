@@ -28,7 +28,6 @@ from rlinf.envs.registry import register_env
     lazy=True,
     config_policy=EnvConfigPolicy(
         skip_intermediate_renders_default=True,
-        supports_concurrent_reset=True,
     ),
 )
 def load_robotwin(_env_cfg: Any = None) -> type[Any]:

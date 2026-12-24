@@ -77,11 +77,8 @@ class ManiskillEnv(gym.Env):
         self.video_cfg = cfg.video_cfg
 
         self.cfg = cfg
-        explicit_skip = OmegaConf.select(cfg, "skip_intermediate_renders", default=None)
-        self.skip_intermediate_renders = (
-            bool(explicit_skip)
-            if explicit_skip is not None
-            else not bool(self.video_cfg.save_video)
+        self.skip_intermediate_renders = bool(
+            OmegaConf.select(cfg, "skip_intermediate_renders", default=True)
         )
 
         with open_dict(cfg):
