@@ -63,6 +63,8 @@ class RolloutRequest:
     # rollout buffer keys its per-task state by it. None in synchronous
     # training.
     task_names: Optional[list[str]] = None
+    # Opaque structured task dicts per entry of input_ids for black-box agents.
+    tasks: Optional[list[Optional[dict[str, Any]]]] = None
 
     def to_seq_group_infos(self) -> list["SeqGroupInfo"]:
         return [
@@ -97,29 +99,50 @@ def build_rollout_requests_from_batch(
     answers = batch["answer"]
     image_data = batch["image_data"]
     multi_modal_inputs = batch["multi_modal_inputs"]
+    meta_list = batch.get("meta")
+    tasks_list: Optional[list[Optional[dict[str, Any]]]] = None
+    if isinstance(meta_list, list) and any(
+        isinstance(m, dict) and "task" in m for m in meta_list
+    ):
+        tasks_list = [
+            dict(m["task"])
+            if isinstance(m, dict) and isinstance(m.get("task"), dict)
+            else None
+            for m in meta_list
+        ]
     prompt_ids = [ids[-pmp_len:] for ids, pmp_len in zip(prompt_ids, lengths)]
 
+    split_tasks = (
+        split_list(
+            tasks_list, split_size, enforce_divisible_batch=enforce_divisible_batch
+        )
+        if tasks_list is not None
+        else None
+    )
+
     requests = []
-    for (
+    for idx_split, (
         split_prompt_ids,
         split_answers,
         split_image_data,
         split_multi_modal_inputs,
-    ) in zip(
-        split_list(
-            prompt_ids, split_size, enforce_divisible_batch=enforce_divisible_batch
-        ),
-        split_list(
-            answers, split_size, enforce_divisible_batch=enforce_divisible_batch
-        ),
-        split_list(
-            image_data, split_size, enforce_divisible_batch=enforce_divisible_batch
-        ),
-        split_list(
-            multi_modal_inputs,
-            split_size,
-            enforce_divisible_batch=enforce_divisible_batch,
-        ),
+    ) in enumerate(
+        zip(
+            split_list(
+                prompt_ids, split_size, enforce_divisible_batch=enforce_divisible_batch
+            ),
+            split_list(
+                answers, split_size, enforce_divisible_batch=enforce_divisible_batch
+            ),
+            split_list(
+                image_data, split_size, enforce_divisible_batch=enforce_divisible_batch
+            ),
+            split_list(
+                multi_modal_inputs,
+                split_size,
+                enforce_divisible_batch=enforce_divisible_batch,
+            ),
+        )
     ):
         requests.append(
             RolloutRequest(
@@ -128,6 +151,7 @@ def build_rollout_requests_from_batch(
                 answers=split_answers,
                 image_data=split_image_data,
                 multi_modal_inputs=split_multi_modal_inputs,
+                tasks=split_tasks[idx_split] if split_tasks is not None else None,
             )
         )
     return requests
