@@ -14,6 +14,11 @@ Coding agents repeat a small set of mistakes in RLinf, and reviewers send them b
 | Wrappers, managers, and layers that only forward calls | Call the owner directly | § Keep the common path direct |
 | A fix at the call site that surfaced the bug, or repeated symptom patches stacked on a flawed design | Step back and fix the abstraction, ownership, or invariant at its owning layer | AGENTS.md § Design and review principles, § Fix at the owning layer |
 | Brittle string parsing, error-message matching, or magic-prefix heuristics | Use an explicit protocol field, enum, structured type, or existing authoritative parser | AGENTS.md § Design and review principles, § Fix at the owning layer |
+| Leaking class internals outside the class (`inspect.signature` parameter-name sniffing, cross-module `OtherClass._attr`, `isinstance` proxy branches in an inspector) | Encapsulate lifecycle/injection in `metaclass.__call__`, `__new__`, subclasses, or `@` decorators (`ConnectionMeta`/`EnvMeta`/`@local_only`) | § Small abstractions with one owner |
+| Hardcoded mirror lists of sibling modules, method/hook names, client reserved names, or dataclass fields | Derive dynamically via `pkgutil.iter_modules`, `__mro__` inspection (`Worker`/`WorkerGroup`), `dataclasses.fields`, or decorators | § Small abstractions with one owner |
+| Proxy classes declaring unsupported methods on the class and patching callers with exclusion lists or `supports_hook` | Bind only actually-supported public methods onto the instance (like `WorkerGroup._attach_cls_func`) and mark host-only helpers `@local_only` | § Small abstractions with one owner |
+| `Path(__file__).parents[N]`, `PYTHONPATH` injection, `site-packages` checks, `sys._getframe`, or `type(x).__module__.startswith(...)` | Use `importlib.metadata` (PEP 610), explicit venv contracts, explicit state flags, or `isinstance` via `sys.modules.get(...)` | § Small abstractions with one owner, § Fix at the owning layer |
+| Arbitrary small default timeouts on RPC/HTTP/sandbox operations | Default timeouts to `None` (caller-controlled) unless a protocol genuinely requires a bounded wait | § Small abstractions with one owner |
 | Code that writes a user-settable config field, or derives config outside `rlinf/config.py` | Treat user fields as read-only; derive values in `rlinf/config.py` | § Configuration |
 | A refactor that changes behavior on a backend, env, or task nobody compared | Compare every affected path with `main`; name, document, and test intended differences | § Preserve behavior |
 
@@ -43,7 +48,7 @@ Coding agents repeat a small set of mistakes in RLinf, and reviewers send them b
 | Comments that narrate the code, repeat the signature, or tell the history of a fix | State the contract, the invariant, or the non-obvious reason, in one sentence | AGENTS.md § Comments and docstrings |
 | Core hot paths (send/recv, codec loops, handshakes, IPC/barriers) with no stage comments | Add brief phase comments stating what each block does, routing conditions, and invariants | AGENTS.md § Comments and docstrings |
 | Module docstrings focused on what a file does not import or internal mechanics | Describe the module's responsibility directly in 1–3 sentences | AGENTS.md § Comments and docstrings |
-| A public function without type hints or a Google-style docstring | Add them | AGENTS.md § Ruff scopes |
+| A public function without type hints or a Google-style docstring, or using `Any` where a concrete class, `Literal`, `Protocol`, `TypedDict`, `NamedTuple`, `TypeVar`, or `@overload` applies | Add concrete type annotations (importing heavy/optional/cyclic types and mirroring lazy `__getattr__` exports under `if TYPE_CHECKING:`) and Google-style docstrings so Pylance/Pyright infers callers accurately | AGENTS.md § Ruff scopes, § Type annotations |
 | A new file without `# Copyright <year> The RLinf Authors.`, or a new directory under `rlinf/` without `__init__.py` | Add them; the code check reports both | AGENTS.md § Package layout |
 
 ## Accuracy

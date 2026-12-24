@@ -15,18 +15,25 @@
 import json
 import logging
 import re
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 import torch
 
-from rlinf.utils.registry import load_extension_module
+from rlinf.utils.registry import LazyClassRegistry
 
 logger = logging.getLogger(__name__)
 
-REWARD_PARSER_REGISTRY: dict[str, type] = {}
+_ClsT = TypeVar("_ClsT", bound=type)
+
+REWARD_PARSER_REGISTRY: LazyClassRegistry[Any] = LazyClassRegistry(
+    kind="RewardParser", case_insensitive=True
+)
 
 
-def register_reward_parser(name: str, *, force: bool = False) -> Callable[[type], type]:
+def register_reward_parser(
+    name: str, *, force: bool = False
+) -> Callable[[_ClsT], _ClsT]:
     """Register a VLM reward output parser class under ``name``.
 
     Args:
@@ -36,25 +43,7 @@ def register_reward_parser(name: str, *, force: bool = False) -> Callable[[type]
     Returns:
         Class decorator registering the decorated class.
     """
-    if not isinstance(name, str) or not name.strip():
-        raise ValueError("RewardParser name must be a non-empty string.")
-    name_lower = name.strip().lower()
-
-    def decorator(cls: type) -> type:
-        if not isinstance(cls, type):
-            raise TypeError(
-                f"RewardParser {name_lower!r} must be a class, "
-                f"got {type(cls).__name__}."
-            )
-        if not force and name_lower in REWARD_PARSER_REGISTRY:
-            raise ValueError(
-                f"RewardParser {name_lower!r} is already registered. "
-                "Set force=True to override it."
-            )
-        REWARD_PARSER_REGISTRY[name_lower] = cls
-        return cls
-
-    return decorator
+    return REWARD_PARSER_REGISTRY.decorator(name, force=force)
 
 
 def get_reward_parser(name: str) -> type:
@@ -62,16 +51,7 @@ def get_reward_parser(name: str) -> type:
 
     Loads ``RLINF_EXT_MODULE`` automatically on lookup when configured.
     """
-    if not isinstance(name, str) or not name.strip():
-        raise ValueError(f"RewardParser {name!r} not registered")
-    name_lower = name.strip().lower()
-    load_extension_module()
-    if name_lower not in REWARD_PARSER_REGISTRY:
-        raise ValueError(
-            f"RewardParser {name!r} not registered. "
-            f"Available: {sorted(REWARD_PARSER_REGISTRY)}"
-        )
-    return REWARD_PARSER_REGISTRY[name_lower]
+    return REWARD_PARSER_REGISTRY.resolve(name)
 
 
 @register_reward_parser("base_reward_parser")

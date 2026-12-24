@@ -218,6 +218,7 @@ class NVCompCompressor(PatchCompressor):
         cols_compressed, cols_dtype_code = self._compress_tensor(patch.cols)
         values_compressed, values_dtype_code = self._compress_tensor(patch.values)
         return CompressedWeightPatch(
+            policy_step=patch.policy_step,
             version=patch.version,
             ordinals=patch.ordinals,
             nnz_per_tensor=patch.nnz_per_tensor,
@@ -241,6 +242,7 @@ class NVCompCompressor(PatchCompressor):
             payload.values_compressed, payload.values_dtype_code
         )
         return WeightPatch(
+            policy_step=payload.policy_step,
             version=payload.version,
             ordinals=payload.ordinals,
             nnz_per_tensor=payload.nnz_per_tensor,

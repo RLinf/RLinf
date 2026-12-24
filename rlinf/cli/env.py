@@ -25,7 +25,6 @@ import asyncio
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -71,7 +70,7 @@ class EnvCLI:
         )
         p_install.add_argument(
             "--sandbox",
-            help="Explicit sandbox type override (venv, nono, bwrap, container).",
+            help="Explicit registered sandbox name override.",
         )
         p_install.add_argument(
             "--use-mirror",
@@ -163,16 +162,24 @@ class EnvCLI:
         # rlinf env serve
         p_serve = env_sub.add_parser(
             "serve",
-            help="Start a standalone or Ray-cluster EnvServer from YAML.",
+            help="Start a standalone, federated, or Ray-cluster EnvServer.",
         )
         p_serve.add_argument(
             "--config",
-            required=True,
+            default=None,
             help="Path to a training YAML or standalone env YAML.",
         )
         p_serve.add_argument(
+            "--backends",
+            nargs="+",
+            default=None,
+            help=(
+                "Aggregate one or more remote EnvServer HTTP URLs behind a single "
+                "head discovery endpoint (no Ray required)."
+            ),
+        )
+        p_serve.add_argument(
             "--split",
-            "--mode",
             dest="split",
             default="train",
             choices=("train", "eval"),
@@ -195,10 +202,25 @@ class EnvCLI:
             help="Launch EnvServer shards across the active Ray cluster with single-URL head discovery.",
         )
         p_serve.add_argument(
+            "--device",
+            default=None,
+            help=(
+                "Optional device or comma-separated device list assigned across "
+                "hosted instances (e.g. 'cuda:0' or 'cuda:0,cuda:1' with ProcessSandbox)."
+            ),
+        )
+        p_serve.add_argument(
             "--compression",
             default="none",
             choices=("none", "lz4", "zstd"),
             help="Binary frame compression codec (default: none).",
+        )
+        p_serve.add_argument(
+            "--lease-ttl",
+            dest="lease_ttl_s",
+            type=float,
+            default=None,
+            help="Optional idle lease expiry in seconds for automatic reclamation (default: unlimited).",
         )
         p_serve.add_argument(
             "--dir",
@@ -237,7 +259,21 @@ class EnvCLI:
         if os.environ.get("_RLINF_ENV_CLI_DELEGATED") == "1":
             return None
         explicit_venv: Path | None = args.venv
-        resolved_root = RecipeCatalog.find_repo_root(repo_root)
+
+        if explicit_venv is None and args.env_command != "serve":
+            try:
+                import aiohttp  # noqa: F401
+                import msgpack  # noqa: F401
+                import yaml  # noqa: F401
+
+                return None
+            except ImportError:
+                pass
+
+        try:
+            resolved_root: Path | None = RecipeCatalog.find_repo_root(repo_root)
+        except FileNotFoundError:
+            resolved_root = None
 
         def _resolve_default_venv() -> tuple[Path, Path | None]:
             candidate_venv: Path | None = None
@@ -246,25 +282,35 @@ class EnvCLI:
                 dir_venv = Path(raw_dir).expanduser() / "venv"
                 if VenvResolver.venv_python_path(dir_venv).is_file():
                     candidate_venv = dir_venv
+            if resolved_root is None:
+                if candidate_venv is None:
+                    return Path(sys.executable), None
+                target_py_str, res_venv = VenvResolver.resolve_python(
+                    Path.cwd(), venv=candidate_venv
+                )
+                return Path(target_py_str), res_venv
             target_py_str, res_venv = VenvResolver.resolve_python(
                 resolved_root, venv=candidate_venv
             )
             return Path(target_py_str), res_venv
 
         if explicit_venv is not None:
+            base_dir = resolved_root if resolved_root is not None else Path.cwd()
             target_python_str, resolved_venv = VenvResolver.resolve_python(
-                resolved_root, venv=explicit_venv
+                base_dir, venv=explicit_venv
             )
             target_python = Path(target_python_str)
         elif args.env_command == "serve":
             target_python, resolved_venv = _resolve_default_venv()
-            if cls._current_python_is(target_python):
+            if cls._current_python_is(target_python) and resolved_root is not None:
                 try:
                     import aiohttp  # noqa: F401
-                    import hydra  # noqa: F401
                     import msgpack  # noqa: F401
-                    import omegaconf  # noqa: F401
                     import yaml  # noqa: F401
+
+                    if args.config is not None:
+                        import hydra  # noqa: F401
+                        import omegaconf  # noqa: F401
 
                     if args.cluster:
                         import ray  # noqa: F401
@@ -278,14 +324,7 @@ class EnvCLI:
                             resolved_venv = fallback_venv.resolve()
                             break
         else:
-            try:
-                import aiohttp  # noqa: F401
-                import msgpack  # noqa: F401
-                import yaml  # noqa: F401
-
-                return None
-            except ImportError:
-                target_python, resolved_venv = _resolve_default_venv()
+            target_python, resolved_venv = _resolve_default_venv()
 
         if cls._current_python_is(target_python):
             return None
@@ -296,13 +335,9 @@ class EnvCLI:
             else dict(os.environ)
         )
         env["_RLINF_ENV_CLI_DELEGATED"] = "1"
-        env["REPO_PATH"] = str(resolved_root)
-        env["RLINF_REPO_PATH"] = str(resolved_root)
-        existing_pp = env.get("PYTHONPATH", "")
-        root_str = str(resolved_root)
-        env["PYTHONPATH"] = (
-            f"{root_str}{os.pathsep}{existing_pp}" if existing_pp else root_str
-        )
+        if resolved_root is not None:
+            env["REPO_PATH"] = str(resolved_root)
+            env["RLINF_REPO_PATH"] = str(resolved_root)
         cmd = [str(target_python), "-m", "rlinf.cli", "env", *raw_env_args]
         custom_streams = stream is not sys.stdout or err_stream is not sys.stderr
         if custom_streams:
@@ -338,17 +373,16 @@ class EnvCLI:
         err_stream: TextIO,
     ) -> int:
         """Dispatch ``rlinf env <install|doctor|list|remove|serve>``."""
-        delegated_rc = cls._maybe_delegate_to_venv(
-            args,
-            raw_env_args=raw_env_args,
-            repo_root=repo_root,
-            stream=stream,
-            err_stream=err_stream,
-        )
-        if delegated_rc is not None:
-            return delegated_rc
-
         try:
+            delegated_rc = cls._maybe_delegate_to_venv(
+                args,
+                raw_env_args=raw_env_args,
+                repo_root=repo_root,
+                stream=stream,
+                err_stream=err_stream,
+            )
+            if delegated_rc is not None:
+                return delegated_rc
             return cls._dispatch(
                 args,
                 raw_env_args=raw_env_args,
@@ -395,7 +429,7 @@ class EnvCLI:
             )
             stream.write(
                 f"Env install plan: {plan.manifest.name} "
-                f"(sandbox={plan.sandbox_name}, dir={plan.env_dir})\n"
+                f"(sandbox={plan.sandbox_name or 'none'}, dir={plan.env_dir})\n"
             )
             for step in plan.steps:
                 stream.write(f"  - {step}\n")
@@ -412,7 +446,7 @@ class EnvCLI:
             if report is not None:
                 status = "PASS" if report.passed else "FAIL"
                 stream.write(
-                    f"Verify [{status}] ({report.sandbox}, {report.duration_s:.2f}s): "
+                    f"Verify [{status}] ({report.sandbox or 'none'}, {report.duration_s:.2f}s): "
                     f"{report.detail}\n"
                 )
                 if not report.passed:
@@ -457,25 +491,62 @@ class EnvCLI:
             return 0
 
         if args.env_command == "serve":
+            has_config = bool(args.config)
+            has_backends = bool(args.backends)
+            if has_config == has_backends:
+                raise ValueError(
+                    "rlinf env serve requires exactly one of '--config' or '--backends'."
+                )
+            if has_backends and (
+                args.cluster
+                or args.device is not None
+                or args.lease_ttl_s is not None
+                or bool(args.overrides)
+            ):
+                raise ValueError(
+                    "'--backends' cannot be combined with '--cluster', '--device', "
+                    "'--lease-ttl', or positional overrides."
+                )
+            parsed_device: str | list[str] | None = None
+            if args.device is not None:
+                parts = [
+                    part.strip() for part in str(args.device).split(",") if part.strip()
+                ]
+                if not parts:
+                    raise ValueError(
+                        f"Expected non-empty '--device' specification, got {args.device!r}."
+                    )
+                parsed_device = parts if len(parts) > 1 else parts[0]
+
             from rlinf.envs import EnvServer
 
-            cluster_obj = None
-            if args.cluster:
-                from rlinf.scheduler import Cluster
+            if has_backends:
+                server = EnvServer.from_endpoints(
+                    args.backends,
+                    host=args.host,
+                    port=args.port,
+                    compression=args.compression,
+                )
+            else:
+                cluster_obj = None
+                if args.cluster:
+                    from rlinf.scheduler import Cluster
 
-                cluster_obj = Cluster()
+                    cluster_obj = Cluster()
 
-            server = EnvServer.from_yaml(
-                args.config,
-                split=args.split,
-                host=args.host,
-                port=args.port,
-                dir=args.env_dir,
-                cluster=cluster_obj,
-                compression=args.compression,
-                overrides=args.overrides,
-            )
-            if not args.cluster:
+                server = EnvServer.from_yaml(
+                    args.config,
+                    split=args.split,
+                    host=args.host,
+                    port=args.port,
+                    dir=args.env_dir,
+                    cluster=cluster_obj,
+                    compression=args.compression,
+                    device=parsed_device,
+                    lease_ttl_s=args.lease_ttl_s,
+                    overrides=args.overrides,
+                )
+            if not args.cluster and not has_backends:
                 target_py = server.target_python
                 if target_py is not None and not os.environ.get("RLINF_ENV_EXECV_DONE"):
                     spec_dir = Path(tempfile.mkdtemp(prefix="rlinf-env-serve-"))
@@ -504,25 +575,12 @@ class EnvCLI:
                         shutil.rmtree(spec_dir, ignore_errors=True)
                         raise
 
-            async def _serve_forever() -> int:
-                stop_event = asyncio.Event()
-                loop = asyncio.get_running_loop()
-                for sig in (signal.SIGINT, signal.SIGTERM):
-                    try:
-                        loop.add_signal_handler(sig, stop_event.set)
-                    except NotImplementedError:
-                        pass
-                async with server:
-                    stream.write(
-                        f"Serving env={server.name} (num_envs={server.num_envs}, "
-                        f"num_slots={server.num_slots}, warm={server.warm_count}) "
-                        f"at {server.url}\n"
-                    )
-                    stream.flush()
-                    await stop_event.wait()
-                return 0
+            def _announce(srv: object) -> None:
+                stream.write(f"{server.format_banner()}\n")
+                stream.flush()
 
-            return asyncio.run(_serve_forever())
+            asyncio.run(server.serve_forever(on_ready=_announce))
+            return 0
 
         err_stream.write(f"error: unknown env subcommand {args.env_command!r}\n")
         err_stream.flush()

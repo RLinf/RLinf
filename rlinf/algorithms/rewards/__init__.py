@@ -14,7 +14,9 @@
 
 """Rule-based reward registry for reasoning and agentic tasks."""
 
-from typing import TYPE_CHECKING, Any, Union
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
 
 from rlinf.utils.registry import (
     ClassLoader,
@@ -29,7 +31,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from rlinf.algorithms.rewards.searchr1 import SearchR1Reward
     from rlinf.algorithms.rewards.vqa import VQAReward
 
-RuleRewardLoader = ClassLoader
+RuleRewardLoader = ClassLoader[Any]
 
 __all__ = [
     "CodeRewardOffline",
@@ -56,12 +58,12 @@ _EXPORT_IMPORTS = {
     for module_name, class_name in _BUILTIN_REWARD_IMPORTS.values()
 }
 
-reward_registry = LazyClassRegistry(kind="rule-based reward")
+reward_registry: LazyClassRegistry[Any] = LazyClassRegistry(kind="rule-based reward")
 
 
 def register_reward(
     name: str,
-    reward_class: Union[type, RuleRewardLoader],
+    reward_class: type[Any] | RuleRewardLoader,
     *,
     force: bool = False,
 ) -> None:

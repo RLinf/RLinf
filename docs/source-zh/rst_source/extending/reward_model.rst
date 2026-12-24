@@ -41,7 +41,7 @@
 
 在外部扩展包（或主仓库 ``rlinf/models/embodiment/reward/`` 目录）下新建模块，实现训练前向 ``forward``\ （返回含 loss、accuracy 与 probabilities 的字典）以及无梯度推理 ``compute_reward``\ （返回形状为 ``[B]`` 或 ``[B, 1]`` 的张量）。
 
-使用 ``FSDPRewardWorker`` 和 ``RewardBinaryDataset`` 训练时，``forward`` 会接收形状为 (B, C, H, W) 的图像 batch 作为 ``input_data``；下方示例采用 ``state_dim`` 向量输入，方便无需图像数据即可在 CPU 上测试接口：
+使用 ``FSDPRewardWorker`` 训练时，``forward`` 会从 ``RewardBinaryDataset`` 接收形状为 ``(B, C, H, W)`` 的图像 batch；下方示例改用向量输入，无需图像数据即可在 CPU 上测试接口：
 
 .. code-block:: python
 
@@ -125,7 +125,7 @@
 在 YAML 中选择并验证
 ^^^^^^^^^^^^^^^^^^^^
 
-在线 RL 推理（``EmbodiedRewardWorker``\ ）在 ``reward.model.model_type`` 中指定注册名；Reward Model 训练（``FSDPRewardWorker``，通过 ``bash examples/reward/run_reward_training.sh`` 启动）在 ``actor.model.model_type`` 中指定注册名：
+在线 RL 推理（``EmbodiedRewardWorker``\ ）在 ``reward.model.model_type`` 中指定注册名；Reward Model 训练（``FSDPRewardWorker``，通过 ``rlinf train reward_training`` 启动）在 ``actor.model.model_type`` 中指定注册名：
 
 .. code-block:: yaml
 
@@ -173,8 +173,8 @@
 
 两类插件注册表查找时同样会自动加载 ``RLINF_EXT_MODULE``，并支持 ``force=True`` 覆盖：
 
-- 继承 ``rlinf.models.embodiment.reward.vlm_reward_utils.input_builder`` 中的 ``BaseInputBuilder``，用 ``@register_input_builder("<name>")`` 装饰，并在 YAML 中设置 ``reward.model.input_builder_name``。
-- 继承 ``rlinf.models.embodiment.reward.vlm_reward_utils.reward_parser`` 中的 ``BaseRewardParser``，用 ``@register_reward_parser("<name>")`` 装饰，并在 YAML 中设置 ``reward.model.reward_parser_name``。
+- 继承 ``BaseInputBuilder``\ （``"vlm"``）或 ``BufferedVLMInputBuilder``\ （buffered、shaped 与 API reward），用 ``@register_input_builder("<name>")`` 装饰，并在 YAML 中配置 ``reward.model.input_builder_name``。
+- 继承 ``BaseRewardParser``，用 ``@register_reward_parser("<name>")`` 装饰，并在 YAML 中配置 ``reward.model.reward_parser_name``；shaped VLM reward 的 success head 对应 ``success_input_builder_name`` 与 ``success_reward_parser_name``。
 - 外部仓库扩展只需在 ``RLINF_EXT_MODULE`` 的 ``register()`` 函数中导入定义插件的模块即可触发注册：
 
 .. code-block:: python

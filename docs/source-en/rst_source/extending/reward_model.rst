@@ -41,7 +41,7 @@ Implement the Reward Model Class
 
 Create a module in your own package (or under ``rlinf/models/embodiment/reward/`` for in-tree models) and implement two methods: ``forward`` (returning a dict with loss, accuracy, and probabilities) and ``compute_reward`` (no-gradient inference returning a ``[B]`` or ``[B, 1]`` tensor).
 
-When training with ``FSDPRewardWorker`` and ``RewardBinaryDataset``, ``forward`` receives image batches of shape (B, C, H, W) as ``input_data``; the compact vector example below uses ``state_dim`` inputs so you can test the interface on CPU without image assets:
+When training with ``FSDPRewardWorker``, ``forward`` receives ``(B, C, H, W)`` image batches from ``RewardBinaryDataset``; the compact vector example below uses flat state inputs so you can test the interface on CPU without image assets:
 
 .. code-block:: python
 
@@ -125,7 +125,7 @@ Register the Reward Model
 Select in YAML and Verify
 ^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Select the registered name under ``reward.model.model_type`` for online RL (``EmbodiedRewardWorker``) or under ``actor.model.model_type`` for reward training (``FSDPRewardWorker`` via ``bash examples/reward/run_reward_training.sh``):
+Select the registered name under ``reward.model.model_type`` for online RL (``EmbodiedRewardWorker``) or under ``actor.model.model_type`` for reward training (``FSDPRewardWorker`` via ``rlinf train reward_training``):
 
 .. code-block:: yaml
 
@@ -173,8 +173,8 @@ If your custom reward uses a VLM backbone and only changes prompt formatting or 
 
 Both plugin registries load ``RLINF_EXT_MODULE`` automatically on lookup and support ``force=True`` overrides:
 
-- Subclass ``BaseInputBuilder`` from ``rlinf.models.embodiment.reward.vlm_reward_utils.input_builder``, decorate it with ``@register_input_builder("<name>")``, and set ``reward.model.input_builder_name``.
-- Subclass ``BaseRewardParser`` from ``rlinf.models.embodiment.reward.vlm_reward_utils.reward_parser``, decorate it with ``@register_reward_parser("<name>")``, and set ``reward.model.reward_parser_name``.
+- Subclass ``BaseInputBuilder`` for ``"vlm"`` (or ``BufferedVLMInputBuilder`` for buffered, shaped, and API rewards), decorate with ``@register_input_builder("<name>")``, and configure ``reward.model.input_builder_name``.
+- Subclass ``BaseRewardParser``, decorate with ``@register_reward_parser("<name>")``, and configure ``reward.model.reward_parser_name``. For shaped VLM rewards, the separate success head uses ``success_input_builder_name`` and ``success_reward_parser_name``.
 - For out-of-tree plugins, import the plugin module inside your ``RLINF_EXT_MODULE`` ``register()`` hook so the decorators run:
 
 .. code-block:: python

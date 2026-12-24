@@ -26,8 +26,14 @@ except (ImportError, ModuleNotFoundError) as e:
 
 def preprocess_ragged_seqs(
     rows: list[torch.Tensor],
+    padding_seqlen: Optional[int] = None,
 ) -> tuple[torch.Tensor, PackedSeqParams]:
-    """Pack real-length rows with the same TP/CP boundaries as dense packing."""
+    """Pack real-length rows with the same TP/CP boundaries as dense packing.
+
+    When ``padding_seqlen`` is provided, the packed buffer is zero-padded at
+    the tail to ``padding_seqlen * len(rows) // cp`` tokens so fixed-shape
+    schedules (``variable_seq_lengths=False``) stay compatible with ragged rows.
+    """
     tp = parallel_state.get_tensor_model_parallel_world_size()
     cp = parallel_state.get_context_parallel_world_size()
     rank = parallel_state.get_context_parallel_rank()
@@ -36,7 +42,21 @@ def preprocess_ragged_seqs(
     offsets = [0]
     for length in lengths:
         offsets.append(offsets[-1] + length)
-    packed = rows[0].new_zeros((offsets[-1] // cp, *rows[0].shape[1:]))
+    if padding_seqlen is None:
+        total_tokens = offsets[-1]
+    else:
+        total_tokens = padding_seqlen * len(rows)
+        if total_tokens < offsets[-1]:
+            raise ValueError(
+                f"padding_seqlen * batch_size ({total_tokens}) is smaller than "
+                f"aligned packed token count ({offsets[-1]})."
+            )
+        if total_tokens % alignment != 0:
+            raise ValueError(
+                f"padding_seqlen * batch_size ({total_tokens}) must be divisible "
+                f"by alignment ({alignment})."
+            )
+    packed = rows[0].new_zeros((total_tokens // cp, *rows[0].shape[1:]))
     for row, start, length in zip(rows, offsets, lengths):
         if cp == 1:
             packed[start : start + len(row)] = row
@@ -229,7 +249,19 @@ def prepare_full_model_inputs(
     tokens = tokens.masked_fill(columns >= lengths[:, None], 0)
     mask = columns < aligned[:, None]
     if padding_seqlen is not None:
-        extra = padding_seqlen * input_ids.shape[0] - int(aligned.sum())
+        total_tokens = padding_seqlen * input_ids.shape[0]
+        aligned_total = int(aligned.sum())
+        extra = total_tokens - aligned_total
+        if extra < 0:
+            raise ValueError(
+                f"padding_seqlen * batch_size ({total_tokens}) is smaller than "
+                f"aligned packed token count ({aligned_total})."
+            )
+        if extra % alignment != 0:
+            raise ValueError(
+                f"padding_seqlen * batch_size ({total_tokens}) must be divisible "
+                f"by alignment ({alignment})."
+            )
         if extra > 0:
             width = max(tokens.shape[1], extra)
             tokens = torch.nn.functional.pad(tokens, (0, width - tokens.shape[1]))
@@ -242,7 +274,9 @@ def prepare_full_model_inputs(
 
 
 def prepare_ragged_model_inputs(
-    rows: list[torch.Tensor], model: torch.nn.Module
+    rows: list[torch.Tensor],
+    model: torch.nn.Module,
+    padding_seqlen: Optional[int] = None,
 ) -> tuple[
     torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], PackedSeqParams
 ]:
@@ -258,11 +292,14 @@ def prepare_ragged_model_inputs(
             torch.arange(tokens.shape[1], device=tokens.device)[None, :]
             < lengths[:, None]
         )
-        tokens, mask, params = prepare_full_model_inputs(tokens, mask)
+        tokens, mask, params = prepare_full_model_inputs(
+            tokens, mask, padding_seqlen=padding_seqlen
+        )
         return tokens, mask, None, params
-    tokens, params = preprocess_ragged_seqs(rows)
+    tokens, params = preprocess_ragged_seqs(rows, padding_seqlen=padding_seqlen)
     positions, _ = preprocess_ragged_seqs(
-        [torch.arange(len(row), device=row.device) for row in rows]
+        [torch.arange(len(row), device=row.device) for row in rows],
+        padding_seqlen=padding_seqlen,
     )
     return tokens, None, positions, params
 
