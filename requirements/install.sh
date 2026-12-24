@@ -1685,8 +1685,8 @@ engine_uses_mcore018_stack() {
 }
 
 # vLLM 0.34.0 server mode supports FSDP actors only and needs no Megatron stack.
-engine_supports_megatron() {
-    ! { [ "$(effective_engine)" = "vllm" ] && [ "$(effective_engine_version)" = "0.34.0" ]; }
+is_agentic_vllm_034() {
+    [ "$TARGET" = "agentic" ] && [ "$(effective_engine):$(effective_engine_version)" = "vllm:0.34.0" ]
 }
 
 agentic_cuda_line() {
@@ -1812,8 +1812,6 @@ derive_torchcodec_spec() {
         *)
             if [ "$tmin" -le 5 ] 2>/dev/null; then
                 echo "torchcodec==0.1"
-            elif [ "$tmin" -ge 14 ] 2>/dev/null; then
-                echo "torchcodec>=0.14"
             elif [ "$tmin" -ge 12 ] 2>/dev/null; then
                 echo "torchcodec>=0.12"
             else
@@ -1894,9 +1892,15 @@ apply_torch_override() {
     fi
     if torch_needs_setuptools77 "$_eff_torch" \
         && [[ ! " ${ENV_OVERRIDE_REPLACEMENTS[*]} " =~ " setuptools" ]]; then
-        # torch 2.14 requires setuptools>=77.0.3, nvidia-modelopt requires >=80,
-        # and vllm requires <81.0.0 (setuptools 82 removes pkg_resources).
-        ENV_OVERRIDE_REPLACEMENTS+=("setuptools>=80,<81.0.0")
+        if is_agentic_vllm_034; then
+            # vLLM needs torchcodec>=0.14 and setuptools<81. nvidia-modelopt needs setuptools>=80.
+            _torchcodec_spec="torchcodec>=0.14"
+            ENV_OVERRIDE_REPLACEMENTS+=("setuptools>=80,<81.0.0")
+        else
+            # torch 2.14 requires setuptools>=77.0.3, above the project-wide
+            # setuptools<75.9 override; setuptools 82 removes pkg_resources.
+            ENV_OVERRIDE_REPLACEMENTS+=("setuptools>=77.0.3,<82")
+        fi
     fi
     if [ -f "$PYPROJECT_FILE" ]; then
         _cur_torchcodec=$(sed -nE 's/.*"(torchcodec[<>=!][^"]*)".*/\1/p' "$PYPROJECT_FILE" | head -1)
@@ -2296,27 +2300,18 @@ print(f"{parts[0]}.{parts[1]}")
 EOF
 )
 
-    # Accelerator tag of the wheel: prefer torch's CUDA major so a cu13 torch
-    # on a cu12 toolkit image still fetches prebuilt cu13 wheels.
+    # Accelerator tag of the wheel: cu12 for CUDA 12.x, rocm7.2 for ROCm 7.2.
     local cu_tag
     if [ "$PLATFORM" = "amd" ]; then
         cu_tag="rocm${ROCM_VERSION}"
     else
         local cuda_mm cuda_major
-        cuda_major=$(python - <<'EOF' 2>/dev/null || true
-import torch
-v = (torch.version.cuda or "").split(".")
-print(v[0] if v and v[0] else "")
-EOF
-)
-        if [ -z "$cuda_major" ]; then
-            cuda_mm=$(detect_cuda_major_minor) || {
-                echo "[install.sh] Could not detect CUDA version; falling back to source build." >&2
-                FLASH_ATTENTION_FORCE_BUILD=TRUE uv pip install "flash-attn==${flash_ver}" --no-build-isolation
-                return 0
-            }
-            cuda_major="${cuda_mm%% *}"
-        fi
+        cuda_mm=$(detect_cuda_major_minor) || {
+            echo "[install.sh] Could not detect CUDA version; falling back to source build." >&2
+            FLASH_ATTENTION_FORCE_BUILD=TRUE uv pip install "flash-attn==${flash_ver}" --no-build-isolation
+            return 0
+        }
+        cuda_major="${cuda_mm%% *}"
         cu_tag="cu${cuda_major}"
     fi
     local torch_tag="torch${torch_mm}"        # e.g. torch2.6
@@ -5206,7 +5201,6 @@ install_agentic() {
     engine_ver=$(effective_engine_version)
     if engine_uses_mcore018_stack; then
         mcore018_stack=1
-        echo "[install.sh] ${engine} ${engine_ver} runs on torch ${TORCH_VERSION:-2.11}: using TE 2.17, mcore 0.18, megatron-bridge."
     fi
 
     local engine_req
@@ -5226,13 +5220,16 @@ install_agentic() {
         bash $SCRIPT_DIR/sys_deps.sh "$PLATFORM"
     fi
 
-    if engine_supports_megatron; then
+    if ! is_agentic_vllm_034; then
         # Megatron-LM
         # Use MEGATRON_PATH as the checkout location if set (shared, cloned on first use);
         # otherwise clone into the venv.
         local megatron_branch="core_r0.13.0"
         # megatron-bridge 0.5.0 needs mcore 0.18+.
-        [ "$mcore018_stack" -eq 1 ] && megatron_branch="core_r0.18.0"
+        if [ "$mcore018_stack" -eq 1 ]; then
+            echo "[install.sh] ${engine} ${engine_ver} runs on torch ${TORCH_VERSION:-2.11}: using TE 2.17, mcore 0.18, megatron-bridge."
+            megatron_branch="core_r0.18.0"
+        fi
         local megatron_dir
         megatron_dir=$(clone_or_reuse_repo MEGATRON_PATH "$VENV_DIR/Megatron-LM" https://github.com/NVIDIA/Megatron-LM.git -b "$megatron_branch")
 
