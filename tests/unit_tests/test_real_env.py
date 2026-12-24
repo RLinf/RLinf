@@ -5847,6 +5847,7 @@ class _FakeEnv:
     def __init__(self):
         self.unwrapped = self
         self.device = "cpu"
+        self.gpu_sim_enabled = True
         self.scene = _FakeScene()
         self._main_rng = "main_rng"
         self._batched_main_rng = _FakeBatchedRng()
@@ -6043,6 +6044,13 @@ def test_maniskill_state_returns_none_before_reset_and_excludes_video_counter(
     assert env.env.task_reset_states["obj_pose"] is orig_reset_tensor
 
     env.env._init_raw_obs = None
+    assert env.get_state() is None
+
+    # CPU PhysX backend (gpu_sim_enabled=False, no cuda_* buffers on scene.px)
+    # returns None cleanly instead of raising AttributeError.
+    env.env._init_raw_obs = {"obs": torch.tensor([1.0])}
+    env.env.gpu_sim_enabled = False
+    env.env.scene.px = object()
     assert env.get_state() is None
 
 
