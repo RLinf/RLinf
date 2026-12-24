@@ -47,6 +47,7 @@ rlinf train maniskill_ppo_mlp
 
 ## 最新动态
 
+- [2026/12] 🔥 RLinf 支持在 LIBERO-10 上用 DAgger 训练 Cosmos3-Edge：异步在策略循环，学生策略采集轨迹、专家策略在线重标注，并持续聚合为在线 LeRobot 数据集。文档：[DAgger](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/dagger.html)。
 - [2026/12] 🔥 RLinf 支持在 [RMBench](https://rmbench.github.io/) 上使用 π₀.₅ 与 Short Memory 做 SFT 和闭环评测。文档：[RMBench 训练](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/rmbench.html)、[RMBench 评测](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/evaluations/guides/rmbench.html)。
 - [2026/12] 🔥 RLinf 支持在 RoboTwin 上用 GRPO 训练 LingbotVLA 2.0。文档：[LingbotVLA 2.0](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/lingbotvlav2.html)。
 - [2026/12] 🔥 RLinf 支持在 SO-101 上做在线 HG-DAgger：从 OpenPI π₀.₅ SFT 权重起跑，策略在真机上运行时可随时用 leader 臂（Space）接管演示纠正，支持仅用操作员动作的训练窗口，并同时归档策略动作与人工动作。文档：[SO-101 HG-DAgger](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/so101.html)。
