@@ -293,5 +293,7 @@ class HostCapabilities:
     def _resolve_shader_cache_dir(env_dir: Path | None) -> str:
         if env_dir is not None:
             return str(env_dir / "cache" / "mesa_shader_cache")
-        user_tag = os.environ.get("USER") or "default"
+        user_tag = os.environ.get("USER") or (
+            str(os.getuid()) if os.name == "posix" else "default"
+        )
         return str(Path(tempfile.gettempdir()) / f"rlinf_mesa_shader_cache_{user_tag}")

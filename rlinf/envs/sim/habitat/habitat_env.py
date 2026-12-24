@@ -96,10 +96,13 @@ class NoOpAction(SimulatorTaskAction):
 
 
 class HabitatEnv(gym.Env):
-    def __init__(self, cfg, num_envs, seed_offset, total_num_processes):
+    def __init__(
+        self, cfg, num_envs, seed_offset, total_num_processes, worker_info=None
+    ):
         self.cfg = cfg
         self.seed_offset = seed_offset
         self.total_num_processes = total_num_processes
+        self.worker_info = worker_info
         self.seed = self.cfg.seed + seed_offset
         self._is_start = True
         self.start_idx = 0
@@ -310,7 +313,7 @@ class HabitatEnv(gym.Env):
             self.num_envs,
             seed_offset=self.seed_offset,
             total_num_processes=self.total_num_processes,
-            worker_info=None,
+            worker_info=self.worker_info,
         )
         self.env = BatchVectorEnv(
             [functools.partial(_HabitatWorkerEnv, fn) for fn in env_fns],

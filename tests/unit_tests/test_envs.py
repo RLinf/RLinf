@@ -3027,6 +3027,30 @@ def test_resolve_skip_intermediate_renders_and_per_step_obs_validation():
         resolve_skip_intermediate_renders({"skip_intermediate_renders": False}) is False
     )
 
+    # Eval video recording auto-disables skipping unless explicitly overridden.
+    eval_video_cfg = OmegaConf.create(
+        {"is_eval": True, "video_cfg": {"save_video": True}}
+    )
+    assert resolve_skip_intermediate_renders(eval_video_cfg) is False
+    assert (
+        resolve_skip_intermediate_renders(
+            OmegaConf.create({"is_eval": True, "video_cfg": {"save_video": False}})
+        )
+        is True
+    )
+    assert (
+        resolve_skip_intermediate_renders(
+            OmegaConf.create(
+                {
+                    "is_eval": True,
+                    "video_cfg": {"save_video": True},
+                    "skip_intermediate_renders": True,
+                }
+            )
+        )
+        is True
+    )
+
     # data_collection.enabled and short_memory automatically disable skipping when unset.
     dc_cfg = OmegaConf.create({"data_collection": {"enabled": True}})
     assert resolve_skip_intermediate_renders(dc_cfg) is False
@@ -3104,3 +3128,213 @@ def test_resolve_skip_intermediate_renders_and_per_step_obs_validation():
     )
     with pytest.raises(AssertionError, match=r"env\.train\.short_memory"):
         validate_env_per_step_obs_cfg(bad_sm_cfg)
+
+
+def test_record_video_aggregates_rewards_and_terminations_across_skipped_steps(
+    tmp_path,
+):
+    from rlinf.envs.wrappers.record_video import RecordVideo
+
+    class _DummyEnv:
+        num_envs = 2
+        seed = 0
+
+    recorder = RecordVideo(
+        _DummyEnv(),
+        video_cfg={
+            "save_video": True,
+            "video_base_dir": str(tmp_path),
+            "info_on_video": False,
+        },
+    )
+    captured: list[tuple[Any, Any]] = []
+
+    def _capture(obs, infos=None, rewards=None, terminations=None):
+        captured.append((rewards, terminations))
+
+    recorder.add_new_frames = _capture  # type: ignore[method-assign]
+    obs_end = {"main_images": np.zeros((2, 4, 4, 3), dtype=np.uint8)}
+    rewards = torch.tensor([[1.0, 2.0, 0.5, 0.0], [0.0, 0.0, 3.0, 1.0]])
+    terminations = torch.tensor(
+        [[False, True, False, False], [False, False, False, False]]
+    )
+    recorder.record_video_in_result(
+        (
+            [None, None, None, obs_end],
+            rewards,
+            terminations,
+            terminations,
+            [None, None, None, {}],
+        )
+    )
+    assert len(captured) == 1
+    agg_rewards, agg_terms = captured[0]
+    assert agg_rewards.shape == (2, 1)
+    assert torch.allclose(agg_rewards, torch.tensor([[3.5], [4.0]]))
+    assert agg_terms.tolist() == [[True], [False]]
+
+
+def test_local_worker_layout_stage_context_lp_recompute_and_numa_remainder(
+    tmp_path, monkeypatch
+):
+    import os
+
+    from rlinf.envs.host import HostCapabilities
+    from rlinf.envs.process import ProcessConfig
+    from rlinf.envs.sim.maniskill.utils import configure_software_render
+
+    # F2: stage_context fixes heterogeneous env splits and worker_info=None.
+    monkeypatch.setenv("NODE_LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setenv("NODE_LOCAL_RANK", "2")
+    with ProcessConfig.stage_context(stage_id=1, stages_per_worker=2):
+        offset, total = ProcessConfig.local_worker_layout(
+            8,
+            seed_offset=1,
+            total_num_processes=4,
+            worker_info=None,
+        )
+    assert (offset, total) == ((2 * 2 + 1) * 8, 4 * 2 * 8)
+
+    # F3: parent os.environ LP_NUM_THREADS applied by RLinf recomputes across splits,
+    # while explicit user values remain untouched.
+    soft_host = HostCapabilities(
+        os_name="Linux",
+        arch="x86_64",
+        kernel="6.8.0",
+        cpu_count=64,
+        available_cpus=tuple(range(64)),
+        numa_cpus=(tuple(range(64)),),
+        total_memory_mb=131072,
+        has_kvm_rw=False,
+        render_nodes=(),
+        has_hardware_graphics=False,
+        software_vulkan_icd="/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
+        has_osmesa=True,
+        default_shader_cache_dir=str(tmp_path / "cache"),
+    )
+    monkeypatch.delenv("LP_NUM_THREADS", raising=False)
+    monkeypatch.delenv("MUJOCO_GL", raising=False)
+    monkeypatch.delenv("PYOPENGL_PLATFORM", raising=False)
+    monkeypatch.delenv("MESA_SHADER_CACHE_DIR", raising=False)
+    applied_train = ProcessConfig.apply_software_render_env(
+        "opengl", total_local_workers=1, host=soft_host
+    )
+    assert applied_train["LP_NUM_THREADS"] == "8"
+    assert os.environ["LP_NUM_THREADS"] == "8"
+
+    eval_env = ProcessConfig.resolve_software_render_env(
+        "opengl", total_local_workers=64, host=soft_host
+    )
+    assert eval_env["LP_NUM_THREADS"] == "1"
+
+    monkeypatch.setenv("LP_NUM_THREADS", "4")
+    pinned_env = ProcessConfig.resolve_software_render_env(
+        "opengl", total_local_workers=64, host=soft_host
+    )
+    assert "LP_NUM_THREADS" not in pinned_env
+
+    # F8: pre-configured lavapipe env on a graphics host still selects pci:0000:00:00.0.
+    hw_host = HostCapabilities(
+        os_name="Linux",
+        arch="x86_64",
+        kernel="6.8.0",
+        cpu_count=32,
+        available_cpus=tuple(range(32)),
+        numa_cpus=(tuple(range(32)),),
+        total_memory_mb=131072,
+        has_kvm_rw=False,
+        render_nodes=("/dev/dri/renderD128",),
+        has_hardware_graphics=True,
+        software_vulkan_icd="/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
+        has_osmesa=True,
+        default_shader_cache_dir=str(tmp_path / "hw_cache"),
+    )
+    monkeypatch.setenv(
+        "VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
+    )
+    monkeypatch.setenv("VK_DRIVER_FILES", "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json")
+    monkeypatch.setenv("MESA_SHADER_CACHE_DIR", str(tmp_path / "hw_cache"))
+    monkeypatch.setenv("LP_NUM_THREADS", "4")
+    ms_args: dict[str, Any] = {"id": "PickCube-v1", "render_backend": "gpu"}
+    applied_hw = configure_software_render(ms_args, save_video=False, host=hw_host)
+    assert applied_hw == {}
+    assert ms_args["render_backend"] == "pci:0000:00:00.0"
+
+    # F9: unset USER falls back to POSIX UID instead of shared "default".
+    monkeypatch.delenv("USER", raising=False)
+    cache_path = HostCapabilities._resolve_shader_cache_dir(None)
+    assert cache_path.endswith(f"rlinf_mesa_shader_cache_{os.getuid()}")
+
+    # F10: NUMA partitioning distributes remainder cores instead of leaving them idle.
+    affinities = ProcessConfig._partition_numa_affinity(
+        (tuple(range(43)),),
+        worker_offset=0,
+        num_workers=16,
+        total_local_workers=16,
+    )
+    sizes = [len(a) for a in affinities]
+    assert sum(sizes) == 43
+    assert sizes == [3] * 11 + [2] * 5
+    flat = [c for a in affinities for c in a]
+    assert flat == list(range(43))
+
+
+def test_env_server_stage_context_and_concurrent_bootstrap_real_client(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    from rlinf.envs.process import ProcessConfig
+    from rlinf.envs.serving import EnvClient
+    from rlinf.workers.env.env_worker import EnvWorker
+
+    barrier = threading.Barrier(2)
+    seen_layouts: list[tuple[int, int]] = []
+
+    class _RealStageEnv:
+        def __init__(self, cfg, num_envs, seed_offset, total_num_processes):
+            self.seed_offset = seed_offset
+            seen_layouts.append(
+                ProcessConfig.local_worker_layout(
+                    num_envs,
+                    seed_offset=seed_offset,
+                    total_num_processes=total_num_processes,
+                    worker_info=None,
+                )
+            )
+
+        def update_reset_state_ids(self) -> None:
+            return None
+
+        def reset(self):
+            barrier.wait(timeout=5.0)
+            return {"stage": torch.tensor([self.seed_offset])}, {}
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setenv("NODE_LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setenv("NODE_LOCAL_RANK", "1")
+    with EnvClient.launch(
+        _RealStageEnv,
+        num_envs=[2, 2],
+        batched=True,
+    ).sync() as root:
+        # Real EnvServer propagates stage_context (stage_id=0,1; stages_per_worker=2)
+        # even when worker_info=None and total_num_processes=1.
+        assert seen_layouts == [(4, 16), (6, 16)]
+
+        worker = object.__new__(EnvWorker)
+        worker.stage_num = 2
+        worker.train_num_envs_per_stage = 2
+        worker.model_cfg = SimpleNamespace(num_action_chunks=2)
+        worker.train_assignment = SimpleNamespace(
+            cfg=OmegaConf.create({"env_type": "libero", "auto_reset": False})
+        )
+        worker.env_list = [root[0], root[1]]
+        worker.enable_offload = False
+        worker.train_enable_offload = False
+        worker._accelerator_type = EnvWorker.accelerator_type
+        worker._timer_metrics = {}
+
+        outputs = EnvWorker.bootstrap_step.__wrapped__(worker)
+        assert [int(out.obs["stage"].item()) for out in outputs] == [0, 1]

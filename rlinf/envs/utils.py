@@ -468,9 +468,10 @@ def resolve_skip_intermediate_renders(
     """Resolve ``skip_intermediate_renders`` for a chunk-stepped simulator.
 
     Defaults to ``False`` when per-step observations are required by
-    ``data_collection.enabled`` or ``short_memory``, and raises ``ValueError``
-    if ``skip_intermediate_renders`` is explicitly set to ``True`` alongside
-    either feature.
+    ``data_collection.enabled``, ``short_memory``, or eval video recording
+    (``is_eval=True`` with ``video_cfg.save_video=True``). Raises
+    ``ValueError`` if ``skip_intermediate_renders`` is explicitly set to
+    ``True`` alongside ``data_collection.enabled`` or ``short_memory``.
     """
     from omegaconf import OmegaConf
 
@@ -489,6 +490,8 @@ def resolve_skip_intermediate_renders(
     explicit = _select("skip_intermediate_renders")
     collect_enabled = bool(_select("data_collection.enabled") or False)
     short_memory = _select("short_memory")
+    is_eval = bool(_select("is_eval") or False)
+    save_video = bool(_select("video_cfg.save_video") or False)
     if explicit is not None:
         skip = bool(explicit)
         if skip and collect_enabled:
@@ -502,7 +505,7 @@ def resolve_skip_intermediate_renders(
                 "to record every control step."
             )
         return skip
-    if collect_enabled or short_memory is not None:
+    if collect_enabled or short_memory is not None or (is_eval and save_video):
         return False
     return bool(default)
 

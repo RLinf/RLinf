@@ -688,5 +688,39 @@ def test_libero_worker_seeded_hard_reset_and_settling_render_skip(monkeypatch):
             env.reset(reset_state_ids=np.array([0, 1]))
         assert all(obs._enabled for obs in robs[0]._observables.values())
         assert all(obs._enabled for obs in robs[1]._observables.values())
+
+        # Exception inside _reconfigure (after disable_render=True) also restores rendering.
+        robs[0].fail_on_step = None
+        env.task_suite.get_task_init_states.side_effect = RuntimeError(
+            "boom during reconfigure"
+        )
+        with pytest.raises(RuntimeError, match="boom during reconfigure"):
+            env.reset(reset_state_ids=np.array([0, 1]))
+        assert all(obs._enabled for obs in robs[0]._observables.values())
+        assert all(obs._enabled for obs in robs[1]._observables.values())
     finally:
         env.env.close()
+
+
+def test_libero_ordered_reset_state_ids_skips_task_affinity_permutation():
+    from rlinf.envs.sim.libero.libero_env import LiberoEnv
+
+    env = object.__new__(LiberoEnv)
+    env.is_eval = False
+    env.cfg = OmegaConf.create({"use_ordered_reset_state_ids": True})
+    env.num_envs = 2
+    env.num_group = 2
+    env.group_size = 1
+    env.task_ids = np.array([1, 0])
+    env.cumsum_trial_id_bins = np.array([5, 10])
+    env._get_ordered_reset_state_ids = lambda n: np.array([0, 5])[:n]
+
+    env.update_reset_state_ids()
+    # Ordered reset preserves exact slot-to-state ordering ([0, 5]) rather than
+    # permuting to [5, 0] to match prior task_ids [1, 0].
+    assert env.reset_state_ids.tolist() == [0, 5]
+
+    env.cfg = OmegaConf.create({"use_ordered_reset_state_ids": False})
+    env._get_random_reset_state_ids = lambda n: np.array([0, 5])[:n]
+    env.update_reset_state_ids()
+    assert env.reset_state_ids.tolist() == [5, 0]

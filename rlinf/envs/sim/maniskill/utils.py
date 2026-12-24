@@ -53,7 +53,7 @@ def configure_software_render(
 
     render_backend = str(env_args.get("render_backend") or "").lower()
     is_software = (
-        not caps.has_hardware_graphics
+        ProcessConfig.is_software_render_active("vulkan", host=caps)
         or render_backend in ("cpu", "sapien_cpu")
         or bool(soft_env)
     )

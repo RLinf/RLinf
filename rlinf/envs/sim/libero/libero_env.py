@@ -371,11 +371,6 @@ class LiberoEnv(gym.Env):
         parsed = parse_short_memory_config(self.short_memory)
         if parsed is not None:
             self.history_length, self.history_stride, self.history_fps = parsed
-            if self.skip_intermediate_renders:
-                raise ValueError(
-                    "short_memory requires skip_intermediate_renders=False "
-                    "to record every control step."
-                )
             capacity = short_memory_window_capacity(
                 self.history_length, self.history_stride
             )
@@ -780,7 +775,7 @@ class LiberoEnv(gym.Env):
             reset_state_ids = self._get_ordered_reset_state_ids(self.num_group)
         else:
             reset_state_ids = self._get_random_reset_state_ids(self.num_group)
-        if not self.is_eval:
+        if not self.is_eval and not self.cfg.use_ordered_reset_state_ids:
             reset_state_ids = self._match_task_affinity_groups(reset_state_ids)
         self.reset_state_ids = reset_state_ids.repeat(self.group_size)
 
@@ -1188,11 +1183,12 @@ class LiberoEnv(gym.Env):
         # only needs to be active on the final settling step.
         num_steps_wait = int(self.cfg.get("num_steps_wait", 15))
         skip_settling_renders = num_steps_wait > 0
-        self._reconfigure(
-            reset_state_ids, env_idx, disable_render=skip_settling_renders
-        )
-        rendering_disabled = skip_settling_renders
+        rendering_disabled = False
         try:
+            rendering_disabled = skip_settling_renders
+            self._reconfigure(
+                reset_state_ids, env_idx, disable_render=skip_settling_renders
+            )
             for step_i in range(num_steps_wait):
                 if rendering_disabled and step_i == num_steps_wait - 1:
                     self.env.on(env_idx).set_camera_rendering(True)

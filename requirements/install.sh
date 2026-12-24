@@ -2725,9 +2725,12 @@ EOF
     done
 
     echo "[install.sh] Building mplib==0.2.1 (with Pinocchio v2.6.21) from source on $(uname -m)..."
-    local pinocchio_dir pinocchio_prefix mplib_dir
+    local pinocchio_dir pinocchio_prefix mplib_dir mplib_build_src
     pinocchio_prefix="$(realpath "$VENV_DIR")/pinocchio-install"
-    pinocchio_dir=$(clone_or_reuse_repo PINOCCHIO_PATH "$VENV_DIR/pinocchio" https://github.com/stack-of-tasks/pinocchio.git -b v2.6.21 --depth 1)
+    pinocchio_dir=$(clone_or_reuse_repo PINOCCHIO_PATH "$VENV_DIR/pinocchio" https://github.com/stack-of-tasks/pinocchio.git -b v2.6.21 --depth 1 --recurse-submodules --shallow-submodules)
+    if [ ! -f "$pinocchio_dir/cmake/base.cmake" ] && [ -d "$pinocchio_dir/.git" ]; then
+        git -C "$pinocchio_dir" submodule update --init --recursive --depth 1
+    fi
     if [ ! -f "$pinocchio_prefix/lib/cmake/pinocchio/pinocchioConfig.cmake" ]; then
         local generator_args=()
         command -v ninja &>/dev/null && generator_args=(-G Ninja)
@@ -2742,11 +2745,19 @@ EOF
         cmake --install "$pinocchio_dir/build"
     fi
 
-    mplib_dir=$(clone_or_reuse_repo MPLIB_PATH "$VENV_DIR/mplib" https://github.com/haosulab/MPlib.git -b v0.2.1 --depth 1)
-    # Apply minimal aarch64 CMake adjustments inside the cloned MPlib tree:
+    mplib_dir=$(clone_or_reuse_repo MPLIB_PATH "$VENV_DIR/mplib" https://github.com/haosulab/MPlib.git -b v0.2.1 --depth 1 --recurse-submodules --shallow-submodules)
+    if [ ! -f "$mplib_dir/third_party/pybind11/CMakeLists.txt" ] && [ -d "$mplib_dir/.git" ]; then
+        git -C "$mplib_dir" submodule update --init --recursive --depth 1
+    fi
+    # Stage a scratch copy so caller-supplied MPLIB_PATH stays clean and free of
+    # venv-specific Pinocchio include paths.
+    mplib_build_src="$VENV_DIR/.mplib-build-src"
+    rm -rf "$mplib_build_src"
+    cp -a "$mplib_dir" "$mplib_build_src"
+    # Apply minimal aarch64 CMake adjustments in the scratch build tree:
     # extend Boost.MPL sequence limits for Pinocchio headers, drop -Werror for
     # newer GCC/Clang, and link the locally built Pinocchio C++ library.
-    python - "$mplib_dir/CMakeLists.txt" "$pinocchio_prefix" <<'PY'
+    python - "$mplib_build_src/CMakeLists.txt" "$pinocchio_prefix" <<'PY'
 import pathlib, sys
 cmake_path = pathlib.Path(sys.argv[1])
 prefix = sys.argv[2]
@@ -2769,7 +2780,8 @@ PY
     uv pip install "libclang>=18" "setuptools-git-versioning" "pybind11" "cmake" "ninja" "toppra" "transforms3d"
     CMAKE_PREFIX_PATH="$pinocchio_prefix${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}" \
     CMAKE_ARGS="-DCMAKE_PREFIX_PATH=$pinocchio_prefix -DCMAKE_INSTALL_RPATH=$pinocchio_prefix/lib -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON" \
-        uv pip install "$mplib_dir" --no-build-isolation
+        uv pip install "$mplib_build_src" --no-build-isolation
+    rm -rf "$mplib_build_src"
 
     if ! grep -q "pinocchio-install/lib" "$VENV_DIR/bin/activate" 2>/dev/null; then
         echo "export LD_LIBRARY_PATH=\"${pinocchio_prefix}/lib:\$LD_LIBRARY_PATH\"" >> "$VENV_DIR/bin/activate"
@@ -5065,7 +5077,11 @@ install_roboverse_env() {
     local roboverse_dir
     roboverse_dir=$(clone_or_reuse_repo ROBOVERSE_PATH "$VENV_DIR/roboverse" https://github.com/tiny-xie/roboverse.git)
     uv pip install -e "${roboverse_dir}[mujoco]"
-    uv pip install git+${GITHUB_PREFIX}https://github.com/facebookresearch/pytorch3d.git@v0.7.9 --no-build-isolation
+    if [ "$PLATFORM" = "nvidia" ]; then
+        uv pip install git+${GITHUB_PREFIX}https://github.com/facebookresearch/pytorch3d.git@v0.7.9 --no-build-isolation
+    else
+        echo "[install.sh] Skipping CUDA-only pytorch3d on platform=${PLATFORM}; RoboVerse uses metasim.utils.math."
+    fi
     uv pip install -e "${roboverse_dir}[sapien3]"
     uv pip install -e "${roboverse_dir}[genesis]"
     

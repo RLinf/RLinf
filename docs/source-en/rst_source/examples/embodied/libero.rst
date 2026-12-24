@@ -355,7 +355,7 @@ Setup and Run
 
 .. note::
 
-   LIBERO skips camera rendering on intermediate steps inside each action chunk by default (``skip_intermediate_renders: True``). Set it to ``False`` when every control step requires an image, such as with ``short_memory`` or ``online_lerobot``.
+   LIBERO skips intermediate camera renders inside each action chunk during training (``skip_intermediate_renders: True``) and turns skipping off automatically for ``short_memory``, data collection, or evaluation video recording. Set ``skip_intermediate_renders: False`` explicitly for ``online_lerobot`` or full-frame training videos.
 
    On hosts without hardware graphics (such as AMD CDNA or Huawei Ascend), RLinf configures OSMesa, Mesa shader caching, single-threaded numeric workers, and NUMA-local core affinity automatically. Set ``rollout.pipeline_stage_num=2`` to overlap simulation with policy inference, and keep ``runner.overlap_env_bootstrap=True`` to hide episode resets behind actor updates.
 

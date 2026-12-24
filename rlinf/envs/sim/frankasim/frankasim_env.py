@@ -209,7 +209,7 @@ class FrankaSimEnv(gym.Env):
 
         self._device = torch.device("cpu")
 
-        self._configure_mujoco(int(num_envs))
+        self._configure_mujoco()
 
         self.env_id = str(_cfg_get(cfg, "gym_id", "PandaPickCube-v0"))
         self.envs = [self._make_env(i) for i in range(int(num_envs))]
@@ -272,12 +272,14 @@ class FrankaSimEnv(gym.Env):
         return [self.task_prompt] * self.num_envs
 
     # -------------------- init helpers --------------------
-    def _configure_mujoco(self, num_envs: int = 1) -> None:
+    def _configure_mujoco(self) -> None:
         if self.obs_mode != "rgb":
             self.video_cfg = None
             return
+        # FrankaSimEnv steps self.envs serially inside one process, so pass 1
+        # local worker per process instead of num_envs.
         _, total_local_workers = ProcessConfig.local_worker_layout(
-            num_envs,
+            1,
             seed_offset=self.seed_offset,
             total_num_processes=self.total_num_processes,
             worker_info=self.worker_info,

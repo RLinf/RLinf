@@ -15,6 +15,7 @@
 import contextlib
 import copy
 import multiprocessing as mp
+import threading
 from typing import Any, Optional, Union
 
 import gym
@@ -42,6 +43,8 @@ from rlinf.envs.utils import (
     to_tensor,
 )
 from rlinf.utils.logging import get_logger
+
+_FORKSERVER_PATCH_LOCK = threading.Lock()
 
 
 class RoboVerseEnv(gym.Env):
@@ -116,11 +119,14 @@ class RoboVerseEnv(gym.Env):
                 total_local_workers=total_local_workers,
             )
 
-        from rlinf.envs.host import HostCapabilities
-
-        default_device = "cuda" if torch.cuda.is_available() else "cpu"
+        # MetaSim GPU backends (SAPIEN / IsaacSim) require NVIDIA CUDA; on AMD
+        # ROCm torch.cuda.is_available() is True via HIP while torch.version.cuda
+        # is None, which fails on sapien.Device("cuda").
+        has_nvidia_cuda = torch.version.cuda is not None and torch.cuda.is_available()
+        default_device = "cuda" if has_nvidia_cuda else "cpu"
         needs_soft_env = render_api is not None and (
-            bool(applied_soft_env) or not HostCapabilities.probe().has_hardware_graphics
+            bool(applied_soft_env)
+            or ProcessConfig.is_software_render_active(render_api)
         )
         with self._prefer_spawn_if_forkserver_stale(applied_soft_render=needs_soft_env):
             self.env = task_cls(scenario=scenario, device=default_device)
@@ -600,14 +606,15 @@ class RoboVerseEnv(gym.Env):
         if mp_forkserver._forkserver._forkserver_alive_fd is None:
             yield
             return
-        orig_get_all = mp.get_all_start_methods
-        mp.get_all_start_methods = lambda: [
-            m for m in orig_get_all() if m != "forkserver"
-        ]
-        try:
-            yield
-        finally:
-            mp.get_all_start_methods = orig_get_all
+        with _FORKSERVER_PATCH_LOCK:
+            orig_get_all = mp.get_all_start_methods
+            mp.get_all_start_methods = lambda: [
+                m for m in orig_get_all() if m != "forkserver"
+            ]
+            try:
+                yield
+            finally:
+                mp.get_all_start_methods = orig_get_all
 
     @property
     def device(self):

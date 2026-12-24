@@ -350,7 +350,7 @@ LIBERO 强化学习
 
 .. note::
 
-   LIBERO 默认跳过动作 chunk 内部中间步的相机渲染（\ ``skip_intermediate_renders: True``\ ）。每个控制步都需要图像时（如 ``short_memory`` 或 ``online_lerobot``\ ），将其设为 ``False``。
+   LIBERO 训练阶段默认跳过动作 chunk 内部中间步的相机渲染（\ ``skip_intermediate_renders: True``\ ），开启 ``short_memory``、数据采集或评测录视频时会自动关闭跳帧。使用 ``online_lerobot`` 或需要训练阶段逐控制步录视频时，显式设为 ``False``。
 
    在缺少硬件图形接口的主机（如 AMD CDNA 或华为昇腾）上，RLinf 自动配置 OSMesa、Mesa 着色器缓存、子进程单线程数值库与 NUMA 本地绑核。设置 ``rollout.pipeline_stage_num=2`` 可让仿真与推理并行，保持 ``runner.overlap_env_bootstrap=True`` 可将回合重置隐藏在 actor 更新阶段。
 

@@ -17,11 +17,13 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import math
 import operator
 import os
 import sys
-from collections.abc import Mapping, MutableMapping, Sequence
+import threading
+from collections.abc import Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field, replace
 from dataclasses import fields as dataclass_fields
 from enum import Enum
@@ -31,6 +33,12 @@ if TYPE_CHECKING:
     from ..host import HostCapabilities
 
 RenderAPI = Literal["opengl", "vulkan"]
+
+_STAGE_CONTEXT: contextvars.ContextVar[tuple[int, int] | None] = contextvars.ContextVar(
+    "rlinf_env_stage_context", default=None
+)
+_MANAGED_ENV_LOCK = threading.Lock()
+_MANAGED_OS_LP_THREADS: str | None = None
 
 
 class OffloadMode(str, Enum):
@@ -333,18 +341,33 @@ class ProcessConfig:
         return cls.parse(raw, path=path)
 
     @staticmethod
+    @contextlib.contextmanager
+    def stage_context(*, stage_id: int, stages_per_worker: int) -> Iterator[None]:
+        """Bind the active worker stage index and stage count for nested layout calls."""
+        token = _STAGE_CONTEXT.set(
+            (max(0, int(stage_id)), max(1, int(stages_per_worker)))
+        )
+        try:
+            yield
+        finally:
+            _STAGE_CONTEXT.reset(token)
+
+    @staticmethod
     def local_worker_layout(
         num_envs: int,
         *,
         seed_offset: int = 0,
         total_num_processes: int = 1,
         worker_info: Any = None,
+        stages_per_worker: int | None = None,
+        stage_id: int | None = None,
     ) -> tuple[int, int]:
         """Compute ``(worker_offset, total_local_workers)`` for this host node.
 
-        In multi-node Ray runs, uses ``NODE_LOCAL_RANK`` and
-        ``NODE_LOCAL_WORLD_SIZE`` so core partitioning and thread budgets reflect
-        processes sharing the local machine rather than the whole cluster.
+        In multi-node or heterogeneous Ray runs, uses ``NODE_LOCAL_RANK`` and
+        ``NODE_LOCAL_WORLD_SIZE`` together with the active stage context (or
+        ``worker_info`` fallback) so core partitioning and thread budgets
+        reflect processes sharing the local machine rather than the whole cluster.
         """
         per_proc = max(1, int(num_envs))
         total_procs = max(1, int(total_num_processes))
@@ -360,15 +383,26 @@ class ProcessConfig:
                 local_ws = -1
                 local_rank = -1
             if local_ws > 0 and 0 <= local_rank < local_ws:
-                group_ws = (
-                    int(worker_info.group_world_size)
-                    if worker_info is not None
-                    else total_procs
-                )
-                stages_per_worker = max(1, total_procs // max(1, group_ws))
-                stage_id = offset % stages_per_worker
-                local_procs = local_ws * stages_per_worker
-                local_proc_idx = local_rank * stages_per_worker + stage_id
+                ctx_stage = _STAGE_CONTEXT.get()
+                if stages_per_worker is not None:
+                    n_stages = max(1, int(stages_per_worker))
+                elif ctx_stage is not None:
+                    n_stages = ctx_stage[1]
+                else:
+                    group_ws = (
+                        int(worker_info.group_world_size)
+                        if worker_info is not None
+                        else total_procs
+                    )
+                    n_stages = max(1, total_procs // max(1, group_ws))
+                if stage_id is not None:
+                    resolved_stage_id = max(0, int(stage_id)) % n_stages
+                elif ctx_stage is not None:
+                    resolved_stage_id = ctx_stage[0] % n_stages
+                else:
+                    resolved_stage_id = offset % n_stages
+                local_procs = local_ws * n_stages
+                local_proc_idx = local_rank * n_stages + resolved_stage_id
                 return local_proc_idx * per_proc, local_procs * per_proc
 
         return offset * per_proc, total_procs * per_proc
@@ -397,6 +431,25 @@ class ProcessConfig:
             or ""
         )
         return "lvp_icd" in icd
+
+    @classmethod
+    def is_software_render_active(
+        cls,
+        render_api: RenderAPI,
+        *,
+        host: HostCapabilities | None = None,
+        explicit_env: Mapping[str, str] | None = None,
+        host_env: Mapping[str, str] | None = None,
+    ) -> bool:
+        """Return whether software rendering is active for ``render_api``."""
+        from ..host import HostCapabilities
+
+        caps = host if host is not None else HostCapabilities.probe()
+        user_env = explicit_env or {}
+        parent_env = os.environ if host_env is None else host_env
+        return (not caps.has_hardware_graphics) or cls._is_software_render_requested(
+            render_api, user_env, parent_env
+        )
 
     @classmethod
     def resolve_software_render_env(
@@ -429,6 +482,20 @@ class ProcessConfig:
 
         def _is_unset(key: str) -> bool:
             return key not in user_env and not parent_env.get(key)
+
+        def _is_lp_threads_unset() -> bool:
+            if "LP_NUM_THREADS" in user_env:
+                return False
+            current = parent_env.get("LP_NUM_THREADS")
+            if not current:
+                return True
+            if parent_env is os.environ:
+                with _MANAGED_ENV_LOCK:
+                    return (
+                        _MANAGED_OS_LP_THREADS is not None
+                        and current == _MANAGED_OS_LP_THREADS
+                    )
+            return False
 
         if use_soft:
             if render_api == "opengl":
@@ -466,7 +533,7 @@ class ProcessConfig:
             if _is_unset("MESA_SHADER_CACHE_DIR"):
                 resolved["MESA_SHADER_CACHE_DIR"] = caps.default_shader_cache_dir
 
-        if total_local_workers is not None and _is_unset("LP_NUM_THREADS"):
+        if total_local_workers is not None and _is_lp_threads_unset():
             workers = max(1, int(total_local_workers))
             cores_per_worker = max(1, len(caps.available_cpus) // workers)
             # Leave 1 core for Python/physics (2 for Vulkan lavapipe's internal queues).
@@ -496,6 +563,7 @@ class ProcessConfig:
         for pre-import calls so ``LP_NUM_THREADS`` is deferred until the worker
         pool size is known.
         """
+        global _MANAGED_OS_LP_THREADS
         target: MutableMapping[str, str] = os.environ if environ is None else environ
         soft_env = cls.resolve_software_render_env(
             render_api,
@@ -506,6 +574,9 @@ class ProcessConfig:
         )
         if soft_env:
             target.update(soft_env)
+            if target is os.environ and "LP_NUM_THREADS" in soft_env:
+                with _MANAGED_ENV_LOCK:
+                    _MANAGED_OS_LP_THREADS = soft_env["LP_NUM_THREADS"]
             cache_dir = soft_env.get("MESA_SHADER_CACHE_DIR")
             if cache_dir:
                 with contextlib.suppress(OSError):
@@ -553,9 +624,10 @@ class ProcessConfig:
             if len(node_cores) < bucket_size:
                 affinities.append(node_cores)
             else:
-                span = len(node_cores) // bucket_size
-                start = pos * span
-                affinities.append(node_cores[start : start + span])
+                span, rem = divmod(len(node_cores), bucket_size)
+                start = pos * span + min(pos, rem)
+                size = span + (1 if pos < rem else 0)
+                affinities.append(node_cores[start : start + size])
         return tuple(affinities)
 
     @classmethod
