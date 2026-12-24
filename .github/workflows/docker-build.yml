@@ -1309,6 +1309,7 @@ jobs:
           tags: rlinf:embodied-dexjoco
 
   build-embodied-bench2dex:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).bench2dex == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space

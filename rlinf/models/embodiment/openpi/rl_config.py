@@ -16,9 +16,12 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 from collections.abc import Sequence
 from typing import Any
+
+from omegaconf import DictConfig, OmegaConf
 
 
 @dataclasses.dataclass(frozen=True)
@@ -143,3 +146,148 @@ class Pi0RLConfig:
             return 0, max(num_steps - int(self.ignore_last), 1)
         start, end = self.stochastic_step_range
         return start, min(end, num_steps - int(self.ignore_last))
+
+
+_OPENPI_RL_PARITY_FIELDS = (
+    "stochastic_step_range",
+    "noise_method",
+    "noise_level",
+    "noise_logvar_range",
+    "joint_logprob",
+    "ignore_last",
+    "is_nft",
+    "train_expert_only",
+)
+
+
+def _openpi_task_name(openpi_cfg: Any) -> str:
+    task = openpi_cfg.get("task", "sft")
+    return str(task).lower() if task is not None else "sft"
+
+
+def _merge_openpi_rollout_cfg(
+    model_cfg: DictConfig, rollout_override: DictConfig
+) -> DictConfig:
+    """Merge rollout overrides onto actor.model without mutating actor.model.
+
+    Keeping ``actor.model`` intact on a deep copy of the root config prevents
+    self-referential interpolation cycles when ``rollout.model`` references
+    ``${actor.model.*}`` while preserving sibling/root interpolations.
+    """
+    base_data = (
+        OmegaConf.to_container(model_cfg, resolve=False)
+        if OmegaConf.is_config(model_cfg)
+        else copy.deepcopy(model_cfg)
+    )
+    override_data = (
+        OmegaConf.to_container(rollout_override, resolve=False)
+        if OmegaConf.is_config(rollout_override)
+        else copy.deepcopy(rollout_override)
+    )
+    if OmegaConf.is_config(model_cfg) and model_cfg._get_parent() is not None:
+        copied_root = copy.deepcopy(model_cfg._get_root())
+        if OmegaConf.is_dict(copied_root):
+            parent = copied_root
+            if (
+                "rollout" in copied_root
+                and not OmegaConf.is_interpolation(copied_root, "rollout")
+                and OmegaConf.is_dict(copied_root.get("rollout"))
+            ):
+                parent = copied_root.get("rollout")
+            OmegaConf.set_struct(parent, False)
+            key = "_validated_openpi_rollout_model"
+            parent[key] = base_data
+            rollout_cfg = parent[key]
+            OmegaConf.set_struct(rollout_cfg, False)
+            rollout_cfg.merge_with(override_data)
+            return rollout_cfg
+    rollout_cfg = OmegaConf.create(base_data)
+    OmegaConf.set_struct(rollout_cfg, False)
+    rollout_cfg.merge_with(override_data)
+    return rollout_cfg
+
+
+def validate_openpi_rl_cfg(
+    model_cfg: DictConfig, rollout_override: DictConfig | None = None
+) -> None:
+    """Validate OpenPI RL options and matching training-time rollout settings."""
+    from rlinf.models.embodiment.openpi import resolve_num_steps
+
+    actor_openpi = model_cfg.get("openpi")
+    if actor_openpi is None or _openpi_task_name(actor_openpi) != "rl":
+        return
+
+    raw_rollout_openpi = (
+        None if rollout_override is None else rollout_override.get("openpi", None)
+    )
+    actor_step_range = actor_openpi.get("stochastic_step_range")
+    has_rollout_openpi_override = raw_rollout_openpi is not None and bool(
+        OmegaConf.to_container(raw_rollout_openpi, resolve=False)
+        if OmegaConf.is_config(raw_rollout_openpi)
+        else raw_rollout_openpi
+    )
+    has_rollout_num_steps = (
+        rollout_override is not None and "num_steps" in rollout_override
+    )
+    if (
+        actor_step_range is None
+        and not has_rollout_openpi_override
+        and not has_rollout_num_steps
+    ):
+        return
+
+    rollout_cfg = (
+        _merge_openpi_rollout_cfg(model_cfg, rollout_override)
+        if rollout_override is not None
+        else None
+    )
+    rollout_openpi = None if rollout_cfg is None else rollout_cfg.get("openpi")
+
+    actor = Pi0RLConfig.from_model_config(model_cfg)
+    num_steps = resolve_num_steps(model_cfg)
+    actor.validate(num_steps)
+
+    if rollout_cfg is None:
+        return
+    if rollout_openpi is None:
+        raise ValueError(
+            "Expected matching actor/rollout OpenPI task='rl' and num_steps, "
+            "got rollout.model.openpi=None"
+        )
+
+    actor_keys = actor_openpi.get("image_keys")
+    rollout_keys = rollout_openpi.get("image_keys")
+    actor_norm = None if actor_keys is None else tuple(actor_keys)
+    rollout_norm = None if rollout_keys is None else tuple(rollout_keys)
+    if actor_norm != rollout_norm:
+        raise ValueError(
+            "Expected matching actor/rollout openpi.image_keys, "
+            f"got {actor_norm!r} and {rollout_norm!r}"
+        )
+
+    has_step_range = (
+        actor_step_range is not None
+        or rollout_openpi.get("stochastic_step_range") is not None
+    )
+    rollout_task = _openpi_task_name(rollout_openpi)
+    if not has_step_range and rollout_task != "rl":
+        return
+
+    rollout_steps = resolve_num_steps(rollout_cfg)
+    if rollout_task != "rl" or rollout_steps != num_steps:
+        raise ValueError(
+            "Expected matching actor/rollout OpenPI task='rl' and num_steps, "
+            f"got actor=({_openpi_task_name(actor_openpi)!r}, {num_steps}) "
+            f"and rollout=({rollout_task!r}, {rollout_steps})"
+        )
+
+    rollout = Pi0RLConfig.from_model_config(rollout_cfg)
+    rollout.validate(rollout_steps)
+    for field in _OPENPI_RL_PARITY_FIELDS:
+        actor_value = getattr(actor, field)
+        rollout_value = getattr(rollout, field)
+        if actor_value != rollout_value:
+            raise ValueError(
+                f"Expected matching actor/rollout openpi.{field}, "
+                f"got {actor_value!r} and {rollout_value!r}"
+            )

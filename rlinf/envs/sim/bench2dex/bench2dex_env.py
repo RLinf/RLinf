@@ -19,6 +19,7 @@ from __future__ import annotations
 import copy
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 import gymnasium as gym
 import numpy as np
@@ -539,3 +540,11 @@ class Bench2DexEnv(gym.Env):
         if self.env is not None and not self.env.is_closed:
             self.env.close()
         self.env = None
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: Any = None) -> Any:
+        """Keep absolute joint coordinates without gripper/EEF remapping."""
+        del context
+        if isinstance(raw_chunk_actions, np.ndarray):
+            return torch.from_numpy(raw_chunk_actions)
+        return raw_chunk_actions

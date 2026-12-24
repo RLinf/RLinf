@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import copy
 import dataclasses
 import importlib.util
 import logging
@@ -30,8 +29,7 @@ from omegaconf.dictconfig import DictConfig
 
 # Register built-in physical robots before parsing cluster hardware configs.
 import rlinf.robotics.robots  # noqa: F401
-from rlinf.envs import SupportedEnvType
-from rlinf.envs.layout import EnvLayout, EnvSpec, resolve_env_worker_interpreter
+from rlinf.envs.layout import EnvLayout, EnvSpec
 from rlinf.scheduler.cluster import Cluster, load_user_extension_module
 from rlinf.scheduler.placement import ComponentPlacement
 from rlinf.utils.fsdp_config import validate_fsdp_wrapper_config
@@ -1519,34 +1517,29 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
     if only_eval:
         return
 
-    # RoboTwin skips intermediate renders unless the config turns them back on.
-    # LIBERO and Behavior render every step unless the config skips them.
-    skip_intermediate_renders_default = {
-        SupportedEnvType.ROBOTWIN: True,
-        SupportedEnvType.LIBERO: False,
-        SupportedEnvType.BEHAVIOR: False,
-        SupportedEnvType.BENCH2DEX: False,
-    }
     from rlinf.envs import EnvRegistry
 
     train_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("train", None), "env.train")
     env_dir = cfg.env.train.get("dir", None) or cfg.env.get("dir", None) or ".rlinf"
     for path, train_env in train_env_cfgs.items():
-        env_type = EnvRegistry.resolve_supported_env_type(
-            train_env.env_type, env_dir=train_env.get("dir", None) or env_dir
+        manifest = _get_env_manifest(
+            EnvRegistry,
+            train_env.env_type,
+            env_dir=train_env.get("dir", None) or env_dir,
         )
-        if env_type is None or env_type not in skip_intermediate_renders_default:
+        policy = EnvRegistry.get_config_policy(manifest.name)
+        if policy.skip_intermediate_renders_default is None:
             continue
         skip_intermediate_renders = bool(
             train_env.get(
                 "skip_intermediate_renders",
-                skip_intermediate_renders_default[env_type],
+                policy.skip_intermediate_renders_default,
             )
         )
         assert not skip_intermediate_renders, (
             "algorithm.dagger.online_lerobot.enabled requires "
             f"{path}.skip_intermediate_renders=False for env_type "
-            f"{env_type.value!r}. Skipped intermediate renders drop the "
+            f"{manifest.name!r}. Skipped intermediate renders drop the "
             "observation for each action."
         )
 
@@ -1842,146 +1835,6 @@ def validate_refl_cfg(cfg: DictConfig) -> None:
             f"ReFL samples per step ({sample_count}) must be a positive "
             f"multiple of actor.global_batch_size ({batch_size})."
         )
-
-
-def _openpi_task_name(openpi_cfg: Any) -> str:
-    task = openpi_cfg.get("task", "sft")
-    return str(task).lower() if task is not None else "sft"
-
-
-def _merge_openpi_rollout_cfg(
-    model_cfg: DictConfig, rollout_override: DictConfig
-) -> DictConfig:
-    """Merge rollout overrides onto actor.model without mutating actor.model.
-
-    Keeping ``actor.model`` intact on a deep copy of the root config prevents
-    self-referential interpolation cycles when ``rollout.model`` references
-    ``${actor.model.*}`` while preserving sibling/root interpolations.
-    """
-    base_data = (
-        OmegaConf.to_container(model_cfg, resolve=False)
-        if OmegaConf.is_config(model_cfg)
-        else copy.deepcopy(model_cfg)
-    )
-    override_data = (
-        OmegaConf.to_container(rollout_override, resolve=False)
-        if OmegaConf.is_config(rollout_override)
-        else copy.deepcopy(rollout_override)
-    )
-    if OmegaConf.is_config(model_cfg) and model_cfg._get_parent() is not None:
-        copied_root = copy.deepcopy(model_cfg._get_root())
-        if OmegaConf.is_dict(copied_root):
-            parent = copied_root
-            if (
-                "rollout" in copied_root
-                and not OmegaConf.is_interpolation(copied_root, "rollout")
-                and OmegaConf.is_dict(copied_root.get("rollout"))
-            ):
-                parent = copied_root.get("rollout")
-            OmegaConf.set_struct(parent, False)
-            key = "_validated_openpi_rollout_model"
-            parent[key] = base_data
-            rollout_cfg = parent[key]
-            OmegaConf.set_struct(rollout_cfg, False)
-            rollout_cfg.merge_with(override_data)
-            return rollout_cfg
-    rollout_cfg = OmegaConf.create(base_data)
-    OmegaConf.set_struct(rollout_cfg, False)
-    rollout_cfg.merge_with(override_data)
-    return rollout_cfg
-
-
-def validate_openpi_rl_cfg(
-    model_cfg: DictConfig, rollout_override: Optional[DictConfig] = None
-) -> None:
-    """Validate OpenPI RL options and matching training-time rollout settings."""
-    from rlinf.models.embodiment.openpi import resolve_num_steps
-    from rlinf.models.embodiment.openpi.rl_config import Pi0RLConfig
-
-    actor_openpi = model_cfg.get("openpi")
-    if actor_openpi is None or _openpi_task_name(actor_openpi) != "rl":
-        return
-    raw_rollout_openpi = (
-        None if rollout_override is None else rollout_override.get("openpi", None)
-    )
-    has_rollout_image_keys = (
-        raw_rollout_openpi is not None and "image_keys" in raw_rollout_openpi
-    )
-    actor_step_range = actor_openpi.get("stochastic_step_range")
-    has_rollout_step_range = False
-    if raw_rollout_openpi is not None and "stochastic_step_range" in raw_rollout_openpi:
-        has_rollout_step_range = (
-            OmegaConf.is_config(raw_rollout_openpi)
-            and OmegaConf.is_interpolation(raw_rollout_openpi, "stochastic_step_range")
-        ) or raw_rollout_openpi.get("stochastic_step_range") is not None
-    if (
-        actor_step_range is None
-        and not has_rollout_step_range
-        and not has_rollout_image_keys
-    ):
-        return
-    rollout_cfg = (
-        _merge_openpi_rollout_cfg(model_cfg, rollout_override)
-        if rollout_override is not None
-        else None
-    )
-    rollout_openpi = None if rollout_cfg is None else rollout_cfg.get("openpi")
-    if rollout_openpi is not None:
-        actor_keys = actor_openpi.get("image_keys")
-        rollout_keys = rollout_openpi.get("image_keys")
-        actor_norm = None if actor_keys is None else tuple(actor_keys)
-        rollout_norm = None if rollout_keys is None else tuple(rollout_keys)
-        if actor_norm != rollout_norm:
-            raise ValueError(
-                "Expected matching actor/rollout openpi.image_keys, "
-                f"got {actor_norm!r} and {rollout_norm!r}"
-            )
-    if actor_step_range is None and not has_rollout_step_range:
-        return
-    if rollout_cfg is not None and rollout_openpi is None:
-        raise ValueError(
-            "Expected matching actor/rollout OpenPI task='rl' and num_steps "
-            "when stochastic_step_range is configured, got rollout.model.openpi=None"
-        )
-    for openpi_cfg in (actor_openpi, rollout_openpi):
-        if (
-            openpi_cfg is not None
-            and openpi_cfg.get("stochastic_step_range") is not None
-        ):
-            break
-    else:
-        return
-
-    actor = Pi0RLConfig.from_model_config(model_cfg)
-    num_steps = resolve_num_steps(model_cfg)
-    actor.validate(num_steps)
-    if rollout_cfg is None:
-        return
-    rollout_steps = resolve_num_steps(rollout_cfg)
-    if _openpi_task_name(rollout_openpi) != "rl" or rollout_steps != num_steps:
-        raise ValueError(
-            "Expected matching actor/rollout OpenPI task='rl' and num_steps "
-            "when stochastic_step_range is configured"
-        )
-    rollout = Pi0RLConfig.from_model_config(rollout_cfg)
-    rollout.validate(rollout_steps)
-    for field in (
-        "stochastic_step_range",
-        "noise_method",
-        "noise_level",
-        "noise_logvar_range",
-        "joint_logprob",
-        "ignore_last",
-        "is_nft",
-        "train_expert_only",
-    ):
-        actor_value = getattr(actor, field)
-        rollout_value = getattr(rollout, field)
-        if actor_value != rollout_value:
-            raise ValueError(
-                f"Expected matching actor/rollout openpi.{field}, "
-                f"got {actor_value!r} and {rollout_value!r}"
-            )
 
 
 _ROLLOUT_MATCH_ACTOR_PRECISION_MODELS = (SupportedModel.OPENPI,)
@@ -2290,28 +2143,11 @@ def validate_embodied_cfg(cfg):
                 "algorithm.reward_type=chunk_level, got "
                 f"{algorithm_cfg.reward_type!r}."
             )
-        fsdp_cfg = cfg.actor.fsdp_config
-        if fsdp_cfg.strategy != "fsdp2":
-            raise ValueError(
-                "Expected actor.fsdp_config.strategy=fsdp2 for LingBot-VLA V2, "
-                f"got {fsdp_cfg.strategy!r}."
-            )
-        param_dtype = fsdp_cfg.mixed_precision.get("param_dtype", None)
-        if (
-            torch_dtype_from_precision(model_cfg.precision) != torch.float32
-            or torch_dtype_from_precision(param_dtype) != torch.bfloat16
-        ):
-            raise ValueError(
-                "LingBot-VLA V2 PPO keeps trainable weights in fp32 and computes "
-                "in bf16; expected actor.model.precision=fp32 and "
-                "actor.fsdp_config.mixed_precision.param_dtype=bf16, got "
-                f"{model_cfg.precision!r} and {param_dtype!r}."
-            )
-        if fsdp_cfg.mixed_precision.get("cast_forward_inputs", True):
-            raise ValueError(
-                "Expected actor.fsdp_config.mixed_precision.cast_forward_inputs="
-                "false for LingBot-VLA V2, which keeps its SDE samples in fp32."
-            )
+        from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+            validate_actor_fsdp,
+        )
+
+        validate_actor_fsdp(cfg.actor)
 
     if not only_eval and cfg.get("algorithm", None) is not None:
         from rlinf.data.schema.embodied_types import resolve_bootstrap_type
@@ -2336,6 +2172,8 @@ def validate_embodied_cfg(cfg):
             or rollout_cfg.get("rollout_backend") == "phyai"
             else rollout_cfg.get("model", None)
         )
+        from rlinf.models.embodiment.openpi.rl_config import validate_openpi_rl_cfg
+
         validate_openpi_rl_cfg(model_cfg, rollout_override)
 
     if not only_eval and algorithm_cfg.get("recompute_logprobs", False):
@@ -2860,16 +2698,13 @@ def validate_embodied_cfg(cfg):
         path = f"env.{split}"
         mode_cfg = cfg.env.get(split)
         env_cfgs = EnvLayout.env_cfgs(mode_cfg, path)
-        if not any(
-            env_cfg.env_type == SupportedEnvType.BENCH2DEX.value
-            for env_cfg in env_cfgs.values()
-        ):
+        if not any(env_cfg.env_type == "bench2dex" for env_cfg in env_cfgs.values()):
             continue
 
         from rlinf.envs.sim.bench2dex.spec import validate_bench2dex_env_cfg
 
         for spec in EnvLayout(mode_cfg, env_world_size, path).specs:
-            if spec.cfg.env_type == SupportedEnvType.BENCH2DEX.value:
+            if spec.cfg.env_type == "bench2dex":
                 validate_bench2dex_env_cfg(
                     cfg,
                     spec.cfg,
@@ -2931,6 +2766,22 @@ def validate_embodied_cfg(cfg):
         assert cfg.env.train.total_num_envs // env_world_size // stage_num > 0, (
             "env.train.total_num_envs // env_world_size // rollout.pipeline_stage_num must be greater than 0"
         )
+        train_layout = EnvLayout(cfg.env.train, env_world_size, "env.train")
+        actor_world_size = component_placement.get_world_size("actor")
+        if model_type == SupportedModel.LINGBOTVLAV2 and algorithm_cfg.get(
+            "recompute_logprobs", False
+        ):
+            from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+                validate_batch_shape,
+            )
+
+            validate_batch_shape(
+                cfg,
+                train_layout,
+                rollout_world_size=component_placement.get_world_size("rollout"),
+                actor_world_size=actor_world_size,
+                stage_num=stage_num,
+            )
         train_envs_per_stage = (
             cfg.env.train.total_num_envs // env_world_size // stage_num
         )
@@ -2951,12 +2802,10 @@ def validate_embodied_cfg(cfg):
             )
         validate_env_training_cfg(
             cfg,
-            EnvLayout(cfg.env.train, env_world_size, "env.train"),
+            train_layout,
             stage_num=stage_num,
-            actor_world_size=component_placement.get_world_size("actor"),
+            actor_world_size=actor_world_size,
         )
-    for rank in range(env_world_size):
-        resolve_env_worker_interpreter(cfg, rank, env_world_size)
     with open_dict(cfg):
         weight_sync_interval = cfg.runner.get("weight_sync_interval", 1)
         assert weight_sync_interval > 0, "weight_sync_interval must be greater than 0"
@@ -2972,10 +2821,6 @@ def validate_embodied_cfg(cfg):
             env_cfg.get("enable_offload", False) for env_cfg in train_env_cfgs.values()
         )
         eval_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("eval", None), "env.eval")
-        terminal_offload_envs = {
-            SupportedEnvType.ROBODOJO,
-            SupportedEnvType.ROBOLAB,
-        }
         from rlinf.envs import EnvRegistry
 
         env_root_dir = cfg.env.get("dir", None) or ".rlinf"
@@ -2989,47 +2834,28 @@ def validate_embodied_cfg(cfg):
             if cfg.env.get("eval", None) is not None
             else None
         )
+        policy_setup = model_cfg.get("policy_setup", None)
         for env_path, env_cfg in {**train_env_cfgs, **eval_env_cfgs}.items():
-            mode_dir = (
-                train_mode_dir if env_path.startswith("env.train") else eval_mode_dir
-            )
-            env_type = EnvRegistry.resolve_supported_env_type(
+            is_eval_env = env_path.startswith("env.eval")
+            mode_dir = eval_mode_dir if is_eval_env else train_mode_dir
+            manifest = _get_env_manifest(
+                EnvRegistry,
                 env_cfg.env_type,
                 env_dir=env_cfg.get("dir", None) or mode_dir or env_root_dir,
             )
-            if env_type in terminal_offload_envs:
+            policy = EnvRegistry.get_config_policy(manifest.name)
+            if not policy.supports_offload:
                 assert not env_cfg.get("enable_offload", False), (
-                    f"{env_path}.enable_offload must be false for {env_type.value}; "
-                    "its Isaac simulator lifecycle does not support suspend/resume."
+                    f"{env_path}.enable_offload must be false for {manifest.name}; "
+                    "its simulator lifecycle does not support suspend/resume."
                 )
-        for env_cfg in eval_env_cfgs.values():
-            eval_env_type = EnvRegistry.resolve_supported_env_type(
-                env_cfg.env_type,
-                env_dir=env_cfg.get("dir", None) or eval_mode_dir or env_root_dir,
-            )
-            if eval_env_type == SupportedEnvType.MANISKILL:
-                with open_dict(env_cfg):
-                    env_cfg._reconfigure_on_full_reset = (
-                        env_cfg.use_fixed_reset_state_ids
-                    )
-
-        env_cfgs = {**train_env_cfgs, **eval_env_cfgs}
-        for env_path, env_cfg in env_cfgs.items():
-            mode_dir = (
-                train_mode_dir if env_path.startswith("env.train") else eval_mode_dir
-            )
-            env_type = EnvRegistry.resolve_supported_env_type(
-                env_cfg.env_type,
-                env_dir=env_cfg.get("dir", None) or mode_dir or env_root_dir,
-            )
-            if env_type == SupportedEnvType.MANISKILL:
-                env_cfg.init_params.control_mode = resolve_robot_control_mode(
-                    model_cfg.policy_setup
-                )
-            elif env_type == SupportedEnvType.BEHAVIOR:
-                assert env_cfg.base_config_name == "r1pro_behavior", (
-                    f"Only r1pro_behavior is supported for omnigibson, got "
-                    f"{env_path}.base_config_name={env_cfg.base_config_name!r}"
+            if policy.validate is not None:
+                policy.validate(
+                    env_cfg,
+                    env_path=env_path,
+                    mode="eval" if is_eval_env else "train",
+                    policy_setup=policy_setup,
+                    strict=True,
                 )
 
     if model_type == SupportedModel.SUPERMIMIC:
@@ -3047,75 +2873,28 @@ def validate_embodied_cfg(cfg):
     return cfg
 
 
-def parse_sandboxes_cfg(sandboxes_cfg: Any) -> dict[str, Any]:
-    """Validate top-level ``sandboxes:`` mapping and build typed :class:`Sandbox` blueprints."""
-    if sandboxes_cfg is None:
-        return {}
-    if not isinstance(sandboxes_cfg, (dict, DictConfig)):
-        raise ValueError(
-            "Expected top-level 'sandboxes' to be a mapping of name -> sandbox config, "
-            f"got {sandboxes_cfg!r}."
-        )
-    from rlinf.envs.sandbox import SandboxRegistry
-
-    resolved: dict[str, Any] = {}
-    for name, entry in sandboxes_cfg.items():
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError(
-                f"Expected non-empty sandbox name under 'sandboxes', got {name!r}."
-            )
-        clean_name = name.strip()
-        if clean_name in resolved:
-            raise ValueError(
-                f"Duplicate sandbox name {clean_name!r} under top-level 'sandboxes:'."
-            )
-        container = (
-            OmegaConf.to_container(entry, resolve=True)
-            if OmegaConf.is_config(entry)
-            else entry
-        )
-        resolved[clean_name] = SandboxRegistry.from_config(
-            container, path=f"sandboxes.{clean_name}"
-        )
-    return resolved
-
-
-def resolve_env_sandbox(
-    sandbox_ref: Any,
-    sandboxes: Mapping[str, Any],
-    *,
-    path: str = "env",
-) -> Any:
-    """Resolve an ``env.<split>.sandbox`` name against top-level ``sandboxes:``."""
-    if sandbox_ref is None:
-        return None
-    if not isinstance(sandbox_ref, str) or not sandbox_ref.strip():
-        raise ValueError(
-            f"Expected {path}.sandbox to be a sandbox name defined under top-level "
-            f"'sandboxes:', got {sandbox_ref!r}."
-        )
-    ref = sandbox_ref.strip()
-    if ref not in sandboxes:
-        known = sorted(sandboxes)
-        raise ValueError(
-            f"{path}.sandbox references unknown sandbox {ref!r}; declare it under "
-            f"top-level 'sandboxes:' (defined: {known})."
-        )
-    return sandboxes[ref].clone()
-
-
 def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
     """Validate top-level ``sandboxes:`` plus env sandbox, endpoint, and compression settings."""
     from typing import get_args
 
+    from rlinf.envs.process.config import ProcessConfig
+    from rlinf.envs.sandbox import SandboxRegistry
     from rlinf.scheduler.transport.codec import CompressionCodec
 
-    sandboxes = parse_sandboxes_cfg(cfg.get("sandboxes", None))
+    sandboxes = SandboxRegistry.parse_named_configs(cfg.get("sandboxes", None))
     env_root = cfg.get("env", None)
     if env_root is None:
         return
     valid_compressions = get_args(CompressionCodec)
-    serving_keys = ("dir", "sandbox", "endpoint", "warm_size", "transport_compression")
+    serving_keys = (
+        "dir",
+        "python",
+        "process",
+        "sandbox",
+        "endpoint",
+        "warm_size",
+        "transport_compression",
+    )
     blocks: list[tuple[str, Any]] = [("env", env_root)]
     for mode in ("train", "eval"):
         sub = env_root.get(mode, None)
@@ -3135,7 +2914,23 @@ def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
         else:
             blocks.append((f"env.{mode}", sub))
     for path, block in blocks:
-        resolve_env_sandbox(block.get("sandbox", None), sandboxes, path=path)
+        EnvLayout.reject_removed_interpreter(block, path)
+        python_exec = block.get("python", None)
+        if python_exec is not None and (
+            not isinstance(python_exec, str) or not python_exec.strip()
+        ):
+            raise ValueError(
+                f"Expected non-empty string for {path}.python, got {python_exec!r}."
+            )
+        raw_process = block.get("process", None)
+        if raw_process is not None:
+            try:
+                ProcessConfig.parse(raw_process, path=f"{path}.process")
+            except TypeError as exc:
+                raise ValueError(str(exc)) from exc
+        SandboxRegistry.resolve_named_ref(
+            block.get("sandbox", None), sandboxes, path=path
+        )
         comp = block.get("transport_compression", None)
         if comp is not None and str(comp) not in valid_compressions:
             raise ValueError(
@@ -3217,35 +3012,32 @@ def resolve_robot_control_mode(robot: str) -> str:
         raise NotImplementedError(f"Robot {robot} not supported")
 
 
+def _get_env_manifest(env_registry: Any, env_type: Any, *, env_dir: Any = None) -> Any:
+    try:
+        return env_registry.get(env_type, env_dir=env_dir)
+    except KeyError as exc:
+        raise ValueError(
+            f"{env_type!r} is not a registered environment in EnvRegistry."
+        ) from exc
+
+
 def resolve_embodied_env_defaults(
     env_type: str,
     env_cfg: dict[str, Any],
     full_cfg: dict[str, Any],
     *,
     mode: str = "train",
+    env_dir: Any = None,
 ) -> None:
     """Fill derived embodied env defaults from a full training YAML dict."""
+    from rlinf.envs import EnvRegistry
+
     try:
-        resolved_type = SupportedEnvType(env_type)
-    except ValueError:
+        manifest = EnvRegistry.get(env_type, env_dir=env_dir)
+    except KeyError:
         return
-    if resolved_type == SupportedEnvType.BEHAVIOR:
-        base_name = env_cfg.get("base_config_name")
-        if base_name is not None and base_name != "r1pro_behavior":
-            raise ValueError(
-                f"Only r1pro_behavior is supported for omnigibson, got base_config_name={base_name!r}."
-            )
-        return
-    if resolved_type != SupportedEnvType.MANISKILL:
-        return
-    if mode == "eval" and "use_fixed_reset_state_ids" in env_cfg:
-        env_cfg.setdefault(
-            "_reconfigure_on_full_reset", env_cfg["use_fixed_reset_state_ids"]
-        )
-    init_params = env_cfg.get("init_params")
-    if not isinstance(init_params, dict):
-        return
-    if init_params.get("control_mode") not in (None, "None", ""):
+    policy = EnvRegistry.get_config_policy(manifest.name)
+    if policy.validate is None:
         return
     policy_setup = None
     for section in ("actor", "rollout"):
@@ -3253,10 +3045,13 @@ def resolve_embodied_env_defaults(
         if isinstance(model_block, dict) and model_block.get("policy_setup"):
             policy_setup = str(model_block["policy_setup"])
             break
-    if not policy_setup:
-        init_params["control_mode"] = None
-        return
-    init_params["control_mode"] = resolve_robot_control_mode(policy_setup)
+    policy.validate(
+        env_cfg,
+        env_path=f"env.{mode}",
+        mode=mode,
+        policy_setup=policy_setup,
+        strict=False,
+    )
 
 
 def validate_openpi_art_cfg(cfg: DictConfig) -> None:

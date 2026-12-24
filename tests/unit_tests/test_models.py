@@ -43,7 +43,8 @@ from rlinf.algorithms.losses import compute_ppo_critic_loss
 from rlinf.algorithms.prefix_off_policy import build_prefix_off_policy_algorithm
 from rlinf.algorithms.refl_scorers import build_refl_scorer, register_refl_scorer
 from rlinf.config import SupportedModel, validate_embodied_cfg
-from rlinf.envs.action_utils import prepare_actions
+from rlinf.envs import ActionContext
+from rlinf.envs.sim.libero.libero_env import LiberoEnv
 from rlinf.hybrid_engines.fsdp.utils import get_fsdp_wrap_policy
 from rlinf.models import get_model, register_model
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
@@ -1217,8 +1218,9 @@ def test_openwam_libero_action_adapter(shape):
         ],
         shape,
     ).copy()
-    converted = prepare_actions(
-        action, "libero", "openwam", num_action_chunks=3, action_dim=10
+    converted = LiberoEnv.prepare_actions(
+        action,
+        ActionContext(model_type="openwam", num_action_chunks=3, action_dim=10),
     )
     expected = np.broadcast_to([0.25, -0.1, 1, 0, 0, angle, -0.75], shape[:-1] + (7,))
     np.testing.assert_allclose(converted, expected, atol=1e-7)
@@ -1229,8 +1231,9 @@ def test_openwam_libero_action_adapter(shape):
 def test_openwam_libero_action_adapter_rejects_nonfinite_values(value):
     invalid = np.array([[value, 0, 0, 1, 0, 0, 0, 1, 0, 1]], dtype=np.float32)
     with pytest.raises(ValueError, match="non-finite"):
-        prepare_actions(
-            invalid, "libero", "openwam", num_action_chunks=1, action_dim=10
+        LiberoEnv.prepare_actions(
+            invalid,
+            ActionContext(model_type="openwam", num_action_chunks=1, action_dim=10),
         )
 
 
@@ -1849,7 +1852,7 @@ def test_openpi_rl_factory_rejects_invalid_options_before_loading(
 def test_openpi_rl_config_preserves_resolution_and_rollout_overrides(
     actor_override, rollout_override, error
 ):
-    from rlinf.config import validate_openpi_rl_cfg
+    from rlinf.models.embodiment.openpi.rl_config import validate_openpi_rl_cfg
 
     model_cfg = OmegaConf.merge(
         {
@@ -1894,99 +1897,121 @@ def test_openpi_prefix_extraction_keeps_model_image_keys(monkeypatch):
         prefix.OpenPiPrefixMixin.extract_prefix_obs.__wrapped__(model, {})
 
 
+def _openpi_rl_actor_cfg(
+    *,
+    num_steps: int = 10,
+    stochastic_step_range=(0, 5),
+    extra_openpi: dict | None = None,
+):
+    openpi_fields = {
+        "task": "rl",
+        "noise_method": "flow_sde",
+        "noise_level": 0.3,
+        "noise_logvar_range": [0.08, 0.16],
+        "train_expert_only": True,
+    }
+    if stochastic_step_range is not None:
+        openpi_fields["stochastic_step_range"] = list(stochastic_step_range)
+    if extra_openpi:
+        openpi_fields.update(extra_openpi)
+    cfg = OmegaConf.create({"num_steps": num_steps, "openpi": openpi_fields})
+    OmegaConf.set_struct(cfg, True)
+    return cfg
+
+
 def test_openpi_rl_stochastic_options_resolve_identically_for_actor_and_rollout():
-    from rlinf.config import validate_openpi_rl_cfg
-    from rlinf.models.embodiment.openpi.rl_config import Pi0RLConfig
+    from rlinf.models.embodiment.openpi.rl_config import (
+        Pi0RLConfig,
+        validate_openpi_rl_cfg,
+    )
 
-    actor_cfg = OmegaConf.create(
+    actor_cfg = _openpi_rl_actor_cfg(
+        extra_openpi={
+            "joint_logprob": False,
+            "ignore_last": False,
+            "is_nft": False,
+        }
+    )
+    validate_openpi_rl_cfg(actor_cfg)
+    assert Pi0RLConfig.from_model_config(actor_cfg).stochastic_step_bounds(10) == (0, 5)
+
+
+@pytest.mark.parametrize(
+    ("rollout_override", "error_match"),
+    [
+        ({"openpi": None}, "rollout.model.openpi=None"),
+        (
+            {"openpi": {"noise_logvar_range": [0.05, 0.20]}},
+            r"openpi\.noise_logvar_range",
+        ),
+        ({"openpi": {"noise_method": "flow_noise"}}, r"openpi\.noise_method"),
+        (
+            {"openpi": {"task": "eval", "noise_method": "flow_ode"}},
+            "OpenPI task='rl' and num_steps",
+        ),
+        ({"num_steps": 8}, "OpenPI task='rl' and num_steps"),
+        (
+            {"openpi": {"image_keys": ["base_0_rgb", "left_wrist_0_rgb"]}},
+            r"openpi\.image_keys",
+        ),
+    ],
+)
+def test_validate_openpi_rl_cfg_rejects_mismatched_rollout_overrides(
+    rollout_override, error_match
+):
+    from rlinf.models.embodiment.openpi.rl_config import validate_openpi_rl_cfg
+
+    actor_cfg = _openpi_rl_actor_cfg(
+        extra_openpi={
+            "image_keys": [
+                "base_0_rgb",
+                "base_1_rgb",
+                "left_wrist_0_rgb",
+                "right_wrist_0_rgb",
+            ]
+        }
+    )
+    override_cfg = OmegaConf.create(rollout_override)
+    OmegaConf.set_struct(override_cfg, True)
+    with pytest.raises(ValueError, match=error_match):
+        validate_openpi_rl_cfg(actor_cfg, override_cfg)
+
+
+def test_validate_openpi_rl_cfg_checks_parity_even_without_stochastic_step_range():
+    from rlinf.models.embodiment.openpi.rl_config import validate_openpi_rl_cfg
+
+    actor_cfg = _openpi_rl_actor_cfg(
+        stochastic_step_range=None,
+        extra_openpi={"image_keys": ["base_0_rgb", "left_wrist_0_rgb"]},
+    )
+    # Matching override passes cleanly
+    matching = OmegaConf.create(
         {
-            "num_steps": 10,
             "openpi": {
-                "task": "rl",
-                "noise_method": "flow_sde",
+                "image_keys": ["base_0_rgb", "left_wrist_0_rgb"],
                 "noise_level": 0.3,
-                "stochastic_step_range": [1, 4],
-            },
+            }
         }
     )
-    rollout_cfg = OmegaConf.create({"precision": "bf16"})
-    validate_openpi_rl_cfg(actor_cfg, rollout_cfg)
-    actor = Pi0RLConfig.from_model_config(actor_cfg)
-    rollout = Pi0RLConfig.from_model_config(OmegaConf.merge(actor_cfg, rollout_cfg))
-    assert actor == rollout
-    assert actor.stochastic_step_bounds(10) == (1, 4)
+    validate_openpi_rl_cfg(actor_cfg, matching)
+    # Mismatched noise_level is now caught even when stochastic_step_range is unset
+    mismatched = OmegaConf.create({"openpi": {"noise_level": 0.5}})
+    with pytest.raises(ValueError, match=r"openpi\.noise_level"):
+        validate_openpi_rl_cfg(actor_cfg, mismatched)
 
 
-def test_openpi_rl_validation_compares_rollout_only_keys_under_struct_mode():
-    from rlinf.config import validate_openpi_rl_cfg
-
-    actor_cfg = OmegaConf.create(
-        {
-            "num_steps": 10,
-            "openpi": {"task": "rl", "noise_method": "flow_sde", "noise_level": 0.3},
-        }
-    )
-    OmegaConf.set_struct(actor_cfg, True)
-
-    unrelated = OmegaConf.create({"eval_batch_size": 8})
-    OmegaConf.set_struct(unrelated, True)
-    validate_openpi_rl_cfg(actor_cfg, unrelated)
-
-    mismatch = OmegaConf.create({"openpi": {"stochastic_step_range": [0, 4]}})
-    OmegaConf.set_struct(mismatch, True)
-    with pytest.raises(ValueError, match="openpi.stochastic_step_range"):
-        validate_openpi_rl_cfg(actor_cfg, mismatch)
-
-
-def test_openpi_rl_validation_preserves_root_interpolations_under_struct_mode():
-    from rlinf.config import validate_openpi_rl_cfg
+def test_openpi_rl_validation_interpolations_and_struct_mode():
+    from rlinf.models.embodiment.openpi.rl_config import validate_openpi_rl_cfg
 
     root_cfg = OmegaConf.create(
         {
+            "shared_steps": 10,
             "actor": {
                 "model": {
-                    "num_steps": 10,
-                    "model_path": "${oc.env:RLINF_UNSET_ENV_SHOULD_NOT_RESOLVE}",
-                    "openpi": {
-                        "task": "rl",
-                        "num_steps": "${actor.model.num_steps}",
-                        "noise_method": "flow_sde",
-                        "noise_level": 0.3,
-                        "stochastic_step_range": [0, 4],
-                        "train_expert_only": True,
-                    },
-                }
-            },
-            "rollout": {
-                "model": {
-                    "eval_batch_size": 8,
-                }
-            },
-        }
-    )
-    OmegaConf.set_struct(root_cfg, True)
-
-    validate_openpi_rl_cfg(root_cfg.actor.model, root_cfg.rollout.model)
-    assert "eval_batch_size" not in root_cfg.actor.model
-    assert OmegaConf.is_struct(root_cfg.actor.model)
-
-    mismatch_rollout = OmegaConf.create({"openpi": {"num_steps": 5}})
-    OmegaConf.set_struct(mismatch_rollout, True)
-    with pytest.raises(ValueError, match="num_steps"):
-        validate_openpi_rl_cfg(root_cfg.actor.model, mismatch_rollout)
-
-
-def test_openpi_rl_validation_handles_rollout_actor_interpolations_null_and_case():
-    from rlinf.config import validate_openpi_rl_cfg
-
-    root_cfg = OmegaConf.create(
-        {
-            "actor": {
-                "model": {
-                    "num_steps": 10,
+                    "num_steps": "${shared_steps}",
                     "openpi": {
                         "task": "RL",
-                        "noise_method": "flow_noise",
+                        "noise_method": "flow_sde",
                         "noise_level": 0.3,
                         "noise_logvar_range": [0.08, 0.16],
                         "stochastic_step_range": [0, 5],
@@ -2006,24 +2031,14 @@ def test_openpi_rl_validation_handles_rollout_actor_interpolations_null_and_case
         }
     )
     OmegaConf.set_struct(root_cfg, True)
-    # Self-referential ${actor.model.*} interpolations in rollout.model must
-    # resolve cleanly without cycles.
     validate_openpi_rl_cfg(root_cfg.actor.model, root_cfg.rollout.model)
 
-    null_openpi_rollout = OmegaConf.create({"openpi": None})
-    with pytest.raises(ValueError, match="rollout.model.openpi=None"):
-        validate_openpi_rl_cfg(root_cfg.actor.model, null_openpi_rollout)
-
-    logvar_mismatch = OmegaConf.create({"openpi": {"noise_logvar_range": [0.05, 0.20]}})
-    with pytest.raises(ValueError, match="openpi.noise_logvar_range"):
-        validate_openpi_rl_cfg(root_cfg.actor.model, logvar_mismatch)
-
-    # Task / num_steps parity must report mismatch before rollout.validate().
-    task_mismatch = OmegaConf.create(
-        {"openpi": {"task": "eval", "noise_method": "flow_ode"}}
-    )
-    with pytest.raises(ValueError, match="OpenPI task='rl' and num_steps"):
-        validate_openpi_rl_cfg(root_cfg.actor.model, task_mismatch)
+    # Struct-mode rollout-only keys compare cleanly without mutating actor.model
+    actor_cfg = _openpi_rl_actor_cfg(stochastic_step_range=None)
+    rollout_only = OmegaConf.create({"openpi": {"stochastic_step_range": [0, 4]}})
+    OmegaConf.set_struct(rollout_only, True)
+    with pytest.raises(ValueError, match=r"openpi\.stochastic_step_range"):
+        validate_openpi_rl_cfg(actor_cfg, rollout_only)
 
 
 def test_pi0_config_rejects_invalid_image_keys_and_resolve_num_steps():
@@ -2067,35 +2082,34 @@ def test_pi0_config_rejects_invalid_image_keys_and_resolve_num_steps():
         Pi0RLConfig.from_model_config(
             {"openpi": {"stochastic_step_range": b"\x00\x05"}}
         )
-    with pytest.raises(ValueError, match="integer bounds"):
-        Pi0RLConfig(noise_method="flow_sde", stochastic_step_range=5).validate(10)
-    with pytest.raises(ValueError, match="integer bounds"):
-        Pi0RLConfig(
-            noise_method="flow_sde", stochastic_step_range=b"\x00\x05"
-        ).validate(10)
+    for bad_bounds in (5, b"\x00\x05"):
+        with pytest.raises(ValueError, match="integer bounds"):
+            Pi0RLConfig(
+                noise_method="flow_sde", stochastic_step_range=bad_bounds
+            ).validate(10)
 
 
-def test_openpi_rl_validation_skips_deepcopy_when_stochastic_step_range_unset(
+def test_openpi_rl_validation_skips_deepcopy_when_no_openpi_rollout_override(
     monkeypatch,
 ):
-    import rlinf.config as rlinf_config
+    import rlinf.models.embodiment.openpi.rl_config as rl_config
 
     def fail_deepcopy(_obj):
-        raise AssertionError("deepcopy should not be called when step range is unset")
+        raise AssertionError(
+            "deepcopy should not be called when step range & rollout openpi are unset"
+        )
 
-    monkeypatch.setattr(rlinf_config.copy, "deepcopy", fail_deepcopy)
-    actor_cfg = OmegaConf.create(
-        {"num_steps": 10, "openpi": {"task": "rl", "noise_method": "flow_sde"}}
-    )
+    monkeypatch.setattr(rl_config.copy, "deepcopy", fail_deepcopy)
+    actor_cfg = _openpi_rl_actor_cfg(stochastic_step_range=None)
     rollout_cfg = OmegaConf.create({"precision": "bf16"})
-    OmegaConf.set_struct(actor_cfg, True)
     OmegaConf.set_struct(rollout_cfg, True)
-    rlinf_config.validate_openpi_rl_cfg(actor_cfg, rollout_cfg)
-    rlinf_config.validate_openpi_rl_cfg(actor_cfg, None)
+    rl_config.validate_openpi_rl_cfg(actor_cfg, rollout_cfg)
+    rl_config.validate_openpi_rl_cfg(actor_cfg, None)
 
 
 def test_validate_embodied_cfg_handles_missing_rollout_model_for_openpi(monkeypatch):
     import rlinf.config as rlinf_config
+    import rlinf.models.embodiment.openpi.rl_config as rl_config
 
     class _ReachedValidation(Exception):
         pass
@@ -2107,9 +2121,7 @@ def test_validate_embodied_cfg_handles_missing_rollout_model_for_openpi(monkeypa
         captured["rollout_override"] = rollout_override
         raise _ReachedValidation
 
-    monkeypatch.setattr(
-        rlinf_config, "validate_openpi_rl_cfg", spy_validate_openpi_rl_cfg
-    )
+    monkeypatch.setattr(rl_config, "validate_openpi_rl_cfg", spy_validate_openpi_rl_cfg)
     cfg = OmegaConf.create(
         {
             "runner": {"only_eval": False},
@@ -2129,45 +2141,6 @@ def test_validate_embodied_cfg_handles_missing_rollout_model_for_openpi(monkeypa
     with pytest.raises(_ReachedValidation):
         rlinf_config.validate_embodied_cfg(cfg)
     assert captured["rollout_override"] is None
-
-
-def test_validate_openpi_rl_cfg_rejects_mismatched_image_keys():
-    import rlinf.config as rlinf_config
-
-    actor_cfg = OmegaConf.create(
-        {
-            "num_steps": 10,
-            "openpi": {
-                "task": "rl",
-                "noise_method": "flow_sde",
-                "image_keys": [
-                    "base_0_rgb",
-                    "base_1_rgb",
-                    "left_wrist_0_rgb",
-                    "right_wrist_0_rgb",
-                ],
-            },
-        }
-    )
-    matching_override = OmegaConf.create(
-        {
-            "openpi": {
-                "image_keys": [
-                    "base_0_rgb",
-                    "base_1_rgb",
-                    "left_wrist_0_rgb",
-                    "right_wrist_0_rgb",
-                ]
-            }
-        }
-    )
-    rlinf_config.validate_openpi_rl_cfg(actor_cfg, matching_override)
-
-    mismatched_override = OmegaConf.create(
-        {"openpi": {"image_keys": ["base_0_rgb", "left_wrist_0_rgb"]}}
-    )
-    with pytest.raises(ValueError, match=r"openpi\.image_keys"):
-        rlinf_config.validate_openpi_rl_cfg(actor_cfg, mismatched_override)
 
 
 def test_bench2dex_policy_inputs_outputs_and_quantile_normalization(monkeypatch):
@@ -6471,6 +6444,131 @@ def test_phyai_gateway_auto_launch_config_validation(phyai_example_cfg):
     validate_embodied_cfg(phyai_example_cfg)
 
 
+def test_dagger_worker_uses_model_training_window_and_default_chunk(tmp_path):
+    from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
+    from rlinf.workers.actor.async_fsdp_dagger_policy_worker import (
+        AsyncEmbodiedDAGGERFSDPPolicy,
+    )
+
+    worker = object.__new__(AsyncEmbodiedDAGGERFSDPPolicy)
+    worker.cfg = OmegaConf.create(
+        {
+            "actor": {"model": {"num_action_chunks": 10, "num_frames": 17}},
+            "algorithm": {"dagger": {"online_lerobot": {"data_path": str(tmp_path)}}},
+        }
+    )
+    worker._build_lerobot_dataset()
+    assert type(worker.dataset) is RollingLeRobotDataset
+    assert (worker.dataset.chunk_size, worker.dataset.action_sequence_keys) == (
+        10,
+        ["actions"],
+    )
+
+    online_cfg = worker.cfg.algorithm.dagger.online_lerobot
+    online_cfg.video_window_size = "${actor.model.num_frames}"
+    worker._build_lerobot_dataset()
+    assert (
+        worker.dataset.chunk_size,
+        worker.dataset.video_window_size,
+        worker.dataset.action_sequence_keys,
+        worker.cfg.actor.model.num_action_chunks,
+    ) == (16, 17, ["actions", "expert_executed"], 10)
+
+    online_cfg.video_window_size = 1
+    with pytest.raises(ValueError, match="video_window_size must be >= 2"):
+        worker._build_lerobot_dataset()
+
+
+@pytest.mark.parametrize(("key", "value"), [("task", "dager"), ("action_mode", "wam")])
+def test_cosmos3_rejects_invalid_modes(key, value):
+    from rlinf.models.embodiment.cosmos3 import get_model as get_cosmos3_model
+
+    with pytest.raises(ValueError, match=rf"{key}.*{value}"):
+        get_cosmos3_model(OmegaConf.create({"task": "dagger", key: value}))
+
+
+@pytest.mark.parametrize("dual_view", [False, True])
+def test_cosmos3_dagger_joint_policy_round_trip(monkeypatch, dual_view):
+    """Exercise Cosmos3 DAgger batch preparation and rollout round-trip without weights."""
+    from rlinf.models.embodiment.cosmos3 import _guard_flash_attn_namespace
+    from rlinf.models.embodiment.cosmos3.cosmos3_action_model import Cosmos3ActionModel
+
+    if isinstance(sys.modules.get("imageio"), MagicMock):
+        monkeypatch.delitem(sys.modules, "imageio")
+    _guard_flash_attn_namespace()
+    pytest.importorskip("cosmos_framework")
+    from cosmos_framework.data.generator.action.action_processing import ActionProcessor
+
+    class StubOmni(torch.nn.Linear):
+        def _encode_vision_item(self, state):
+            return state
+
+    omni = StubOmni(1, 1)
+    omni.tensor_kwargs, omni.tensor_kwargs_fp32 = {}, {}
+    omni.config = SimpleNamespace(max_action_dim=64)
+    omni.input_video_key, omni.input_caption_key = "video", "ai_caption"
+    omni.vlm_tokenizer = MagicMock()
+    omni.vlm_tokenizer.apply_chat_template.return_value = [1, 2]
+    cfg = {
+        "task": "dagger",
+        "resolution": None,
+        "seed": 123,
+        "num_frames": 17,
+        "num_action_chunks": 10,
+        "shift": 7.0,
+        "sft_cfg_dropout_rate": 0.0,
+    }
+    model = Cosmos3ActionModel(omni, model_cfg=cfg, ema_enabled=False)
+
+    video = torch.zeros(1, 17, 3, 256, 256, dtype=torch.uint8)
+    actions = torch.zeros(1, 16, 7)
+    actions[..., 0], actions[..., 4], actions[..., 6] = 0.2, 0.1, 1.0
+    executed = torch.ones(3, 16, dtype=torch.bool)
+    executed[1, -1] = False
+    executed[2] = False
+    clips = video.expand(3, -1, -1, -1, -1)
+    batch = model.prepare_lerobot_sft_batch(
+        {
+            "task": ["open the drawer"] * 3,
+            "vision_images": clips,
+            **({"vision_wrist_images": clips} if dual_view else {}),
+            "actions": actions.expand(3, -1, -1),
+            "expert_executed": executed,
+        }
+    )
+    assert batch["mode"] == ["policy"] * 3
+    assert batch["text_token_ids"][0][0].tolist() == [1, 2]
+    assert [v.shape[1] for (v,) in batch["video"]] == [17, 1, 1]
+    assert batch["sequence_plan"][0].condition_frame_indexes_vision == [0]
+    assert batch["sequence_plan"][0].condition_frame_indexes_action == []
+    assert batch["action"][0][0].shape == (16, 64)
+    for (target,) in batch["action"][1:]:
+        torch.testing.assert_close(target, batch["action"][0][0])
+
+    def sample(inputs, **kwargs):
+        assert inputs["mode"] == ["policy"]
+        assert inputs["video"][0][0].shape[1] == 17
+        assert inputs["sequence_plan"][0].condition_frame_indexes_vision == [0]
+        messages = omni.vlm_tokenizer.apply_chat_template.call_args.args[0]
+        assert inputs["ai_caption"] == [messages[0]["content"]]
+        assert kwargs["shift"] == cfg["shift"] and kwargs["seed"] == [cfg["seed"]]
+        return {
+            "action": [
+                ActionProcessor.postprocess_action(
+                    batch["action"][0][0], inputs["action_processing_record"][0]
+                )
+            ]
+        }
+
+    omni.generate_samples_from_batch = sample
+    obs = {"main_images": video[:, 0], "task_descriptions": ["open the drawer"]}
+    if dual_view:
+        obs["wrist_images"] = video[:, 0]
+    predicted, info = model.predict_action_batch(obs, mode="train")
+    torch.testing.assert_close(predicted, actions[:, :10])
+    assert info["forward_inputs"]["model_action"].shape == (1, 16 * 64)
+
+
 def test_cosmos3_weight_mapping_matches_wrapped_trainable_parameters():
     from rlinf.models.embodiment.cosmos3.weight_mapping import actor_to_sglang_key
 
@@ -7335,7 +7433,10 @@ def test_openwam_libero_degenerate_rotation_keeps_orientation(bad_rotation):
     actions[..., 9] = 0.75
     actions[0, 0, 3:9] = [1, 0, 0, 0, 1, 0]
     actions[0, 1, 3:9] = bad_rotation
-    result = prepare_actions(actions, "libero", "openwam", 2, 10)
+    result = LiberoEnv.prepare_actions(
+        actions,
+        ActionContext(model_type="openwam", num_action_chunks=2, action_dim=10),
+    )
     expected = np.broadcast_to([0.1, -0.2, 0.3, 0, 0, 0, -0.75], (1, 2, 7))
     np.testing.assert_allclose(result, expected, atol=1e-6)
     assert np.isfinite(result).all()
@@ -8782,6 +8883,20 @@ def test_lingbotvlav2_replay_reproduces_the_sampled_sde_step():
     assert weight.grad is not None and torch.isfinite(weight.grad)
 
 
+def test_lingbotvlav2_eval_noise_is_independent_of_global_rng_and_advances():
+    from rlinf.models.embodiment.lingbotvlav2.utils import EvalNoiseSampler
+
+    first, second = EvalNoiseSampler(7), EvalNoiseSampler(7)
+    shape, device = (2, 50, 55), torch.device("cpu")
+    initial = first.sample(shape, device)
+    torch.randn(1000)
+    torch.testing.assert_close(initial, second.sample(shape, device), rtol=0, atol=0)
+    following = first.sample(shape, device)
+    assert not torch.equal(initial, following)
+    torch.testing.assert_close(following, second.sample(shape, device), rtol=0, atol=0)
+    assert not torch.equal(initial, EvalNoiseSampler(8).sample(shape, device))
+
+
 def test_lingbotvlav2_rl_trains_the_action_expert_but_not_its_routers():
     from rlinf.models.embodiment.lingbotvlav2.utils import is_rl_trainable
 
@@ -9635,14 +9750,94 @@ def test_lingbotvlav2_ppo_config_uses_shared_attention_and_static_paths(
     OmegaConf.resolve(cfg)
 
     assert cfg.actor.model.lingbotvlav2.attention_implementation == "eager"
-    assert cfg.actor.model.model_path == ""
-    assert cfg.actor.model.tokenizer_path == ""
-    assert cfg.actor.model.lingbotvlav2.training_config_path == ""
-    assert cfg.actor.model.lingbotvlav2.robot_config_path == ""
-    assert cfg.actor.model.lingbotvlav2.stats_path == ""
+    assert (
+        cfg.actor.model.model_path
+        == "/path/to/lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt"
+    )
+    assert cfg.actor.model.tokenizer_path == "/path/to/Qwen3-VL-4B-Instruct"
+    assert (
+        cfg.actor.model.lingbotvlav2.training_config_path
+        == "/path/to/lingbot-vla-v2-6b-robotwin/lingbotvla_cli.yaml"
+    )
+    assert (
+        cfg.actor.model.lingbotvlav2.robot_config_path
+        == "/path/to/lingbot-vla-v2/configs/robot_configs/robotwin.yaml"
+    )
+    assert (
+        cfg.actor.model.lingbotvlav2.stats_path
+        == "/path/to/lingbot-vla-v2/assets/norm_stats/robotwin.json"
+    )
     rollout_model_cfg = OmegaConf.merge(cfg.actor.model, cfg.rollout.model)
     assert rollout_model_cfg.model_path == cfg.actor.model.model_path
     assert rollout_model_cfg.lingbotvlav2.attention_implementation == "eager"
+
+
+@pytest.mark.parametrize(
+    ("config_dir", "config_name", "ranks", "static_paths"),
+    [
+        (
+            "examples/embodiment/config",
+            "robotwin_click_bell_grpo_lingbotvlav2",
+            4,
+            True,
+        ),
+        (
+            "examples/embodiment/config",
+            "robotwin_hanging_mug_grpo_lingbotvlav2",
+            4,
+            True,
+        ),
+        ("tests/e2e_tests/embodied", "robotwin_grpo_lingbotvlav2", 2, False),
+    ],
+)
+def test_lingbotvlav2_grpo_configs_compose(
+    monkeypatch, config_dir, config_name, ranks, static_paths
+):
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.envs.layout import EnvLayout
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+        validate_actor_fsdp,
+        validate_batch_shape,
+    )
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("REPO_PATH", str(root))
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
+    if static_paths:
+        for name in (
+            "ROBOTWIN_ASSETS_PATH",
+            "LINGBOT_VLA_V2_PATH",
+            "LINGBOT_VLA_V2_ROBOTWIN_ROOT",
+            "QWEN3VL_PATH",
+        ):
+            monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv("ROBOTWIN_ASSETS_PATH", "/explicit/asset")
+        monkeypatch.setenv("LINGBOT_VLA_V2_PATH", "/explicit/lingbot-vla-v2")
+
+    with initialize_config_dir(config_dir=str(root / config_dir), version_base="1.1"):
+        cfg = compose(config_name=config_name)
+    OmegaConf.resolve(cfg)
+
+    assert cfg.algorithm.adv_type == "grpo" and cfg.algorithm.loss_type == "actor"
+    assert not cfg.actor.model.add_value_head
+    assert cfg.rollout.rollout_backend == "huggingface"
+    assert cfg.rollout.model.model_path == cfg.actor.model.model_path
+    assert cfg.env.train.group_size == cfg.algorithm.group_size
+    if static_paths:
+        assert cfg.actor.model.model_path.startswith("/path/to/")
+        assert cfg.actor.model.tokenizer_path == "/path/to/Qwen3-VL-4B-Instruct"
+        assert cfg.env.train.assets_path == "/path/to/robotwin_assets"
+        assert cfg.env.eval.assets_path == "/path/to/robotwin_assets"
+    validate_actor_fsdp(cfg.actor)
+    validate_batch_shape(
+        cfg,
+        EnvLayout(cfg.env.train, ranks, "env.train"),
+        rollout_world_size=ranks,
+        actor_world_size=ranks,
+        stage_num=cfg.rollout.pipeline_stage_num,
+    )
 
 
 def test_lingbotvlav2_standalone_eval_uses_shared_attention(monkeypatch, tmp_path):
@@ -12098,13 +12293,171 @@ def test_stage2_pooling_respects_explicit_image_only_setting(image_only, expecte
     ],
 )
 def test_prefix_eval_config_validates_without_actor(monkeypatch, config_name):
+    from rlinf.algorithms.prefix_off_policy.rollout import PrefixRolloutRuntime
+
     cfg = _compose_prefix_config(monkeypatch, "examples/embodiment/config", config_name)
     OmegaConf.resolve(cfg)
     cfg.runner.only_eval = True
     cfg.cluster.component_placement = {"env,rollout": "0"}
     del cfg.actor
+    del cfg.algorithm.entropy_tuning
+    del cfg.algorithm.target_policy_noise
+    cfg.rollout.model.actor_head.noise_sigma = 0.27
     validate_embodied_cfg(cfg)
-    assert isinstance(get_model(cfg.rollout.model), PrefixPolicy)
+    model = get_model(cfg.rollout.model)
+    assert isinstance(model, PrefixPolicy)
+    runtime = PrefixRolloutRuntime(cfg, model, None)
+    assert runtime.algorithm.target_policy_noise == pytest.approx(0.27)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"actor.model.forward_micro_batch_size": 0}, "positive int"),
+        ({"actor.model.forward_micro_batch_size": 4}, "micro_batch_size"),
+        ({"rollout.model.forward_micro_batch_size": 1}, "rollout.model"),
+        (
+            {"actor.micro_batch_size": 3, "actor.model.forward_micro_batch_size": 3},
+            "envs per rollout worker",
+        ),
+        ({"env.train.total_num_envs": 5}, "positive multiple"),
+        ({"actor.micro_batch_size": 0}, "positive int for actor.micro_batch_size"),
+        ({"actor.micro_batch_size": True}, "positive int for actor.micro_batch_size"),
+        ({"actor.global_batch_size": 3}, "divisible by the 2 actor workers"),
+        ({"actor.micro_batch_size": 8}, "multiple of actor.micro_batch_size"),
+    ],
+)
+def test_lingbotvlav2_rejects_invalid_batch_shapes(overrides, message):
+    from rlinf.envs.layout import EnvLayout
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+        validate_batch_shape,
+    )
+
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "micro_batch_size": 2,
+                "global_batch_size": 4,
+                "model": {"forward_micro_batch_size": 2, "num_action_chunks": 50},
+            },
+            "rollout": {"model": {}},
+            "env": {
+                "train": {
+                    "total_num_envs": 4,
+                    "rollout_epoch": 1,
+                    "max_steps_per_rollout_epoch": 100,
+                }
+            },
+        }
+    )
+    for key, value in overrides.items():
+        OmegaConf.update(cfg, key, value)
+    with pytest.raises(ValueError, match=message):
+        validate_batch_shape(
+            cfg,
+            EnvLayout(cfg.env.train, 2, "env.train"),
+            rollout_world_size=2,
+            actor_world_size=2,
+            stage_num=1,
+        )
+
+
+@pytest.mark.parametrize(
+    ("envs", "mbs", "gbs", "mix_envs", "world_sizes", "message"),
+    [
+        (((4, 100), (4, 100)), 2, 8, True, (2, 2, 2), None),
+        (((2, 200), (2, 200)), 2, 8, True, (2, 2, 2), None),
+        (
+            ((4, 50), (4, 100)),
+            2,
+            4,
+            True,
+            (2, 2, 2),
+            "split evenly into the 3 global batches",
+        ),
+        (((8, 200), (4, 200)), 6, 24, True, (3, 3, 2), "recompute micro batch"),
+        (((4, 50), (4, 50)), 2, 8, False, (2, 2, 1), r"actor\.mix_envs=False"),
+    ],
+)
+def test_lingbotvlav2_batch_shape_heterogeneous_envs(
+    envs, mbs, gbs, mix_envs, world_sizes, message
+):
+    from rlinf.envs.layout import EnvLayout
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+        validate_batch_shape,
+    )
+
+    def env_cfg(total_num_envs, steps):
+        return {
+            "env_type": "robotwin",
+            "total_num_envs": total_num_envs,
+            "group_size": 1,
+            "rollout_epoch": 1,
+            "max_steps_per_rollout_epoch": steps,
+            "max_episode_steps": steps,
+            "auto_reset": False,
+            "ignore_terminations": False,
+        }
+
+    (n_a, steps_a), (n_b, steps_b) = envs
+    env_ws, rollout_ws, actor_ws = world_sizes
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "micro_batch_size": mbs,
+                "global_batch_size": gbs,
+                "mix_envs": mix_envs,
+                "model": {"forward_micro_batch_size": 2, "num_action_chunks": 50},
+            },
+            "rollout": {"model": {"forward_micro_batch_size": 2}},
+            "env": {
+                "train": {
+                    "total_num_envs": n_a + n_b,
+                    "envs": {
+                        "alpha": env_cfg(n_a, steps_a),
+                        "beta": env_cfg(n_b, steps_b),
+                    },
+                }
+            },
+        }
+    )
+    layout = EnvLayout(cfg.env.train, env_ws, "env.train")
+    if message is None:
+        validate_batch_shape(
+            cfg,
+            layout,
+            rollout_world_size=rollout_ws,
+            actor_world_size=actor_ws,
+            stage_num=1,
+        )
+    else:
+        with pytest.raises(ValueError, match=message):
+            validate_batch_shape(
+                cfg,
+                layout,
+                rollout_world_size=rollout_ws,
+                actor_world_size=actor_ws,
+                stage_num=1,
+            )
+
+
+def test_lingbotvlav2_names_the_placeholder_path_it_cannot_find(tmp_path):
+    from rlinf.models.embodiment.lingbotvlav2.utils import validate_model_config
+
+    required_paths = ("model_path", "tokenizer_path", "lingbotvlav2.stats_path")
+    config = OmegaConf.create(
+        {
+            "model_path": str(tmp_path),
+            "tokenizer_path": "/path/to/Qwen3-VL-4B-Instruct",
+            "is_lora": False,
+            "lingbotvlav2": {"stats_path": ""},
+        }
+    )
+    with pytest.raises(FileNotFoundError, match="model.tokenizer_path"):
+        validate_model_config(config, torch.bfloat16, required_paths)
+    config.tokenizer_path = str(tmp_path)
+    with pytest.raises(FileNotFoundError, match="model.lingbotvlav2.stats_path"):
+        validate_model_config(config, torch.bfloat16, required_paths)
 
 
 def test_lingbotvlav2_sft_muon_optimizer_groups(monkeypatch):
@@ -12288,6 +12641,22 @@ def test_cosmos3_action_codec_validation_and_1d_array():
     }
     with pytest.raises(ValueError, match="matching shapes"):
         Cosmos3ActionCodec.prepare_images(obs_mismatch, 1, 16, 16)
+
+    # Ordinary inference uses the first frame of each camera for each environment.
+    frames = np.arange(4, dtype=np.uint8).reshape(2, 2, 1, 1, 1)
+    main = np.tile(frames, (1, 1, 8, 8, 3))
+    obs = {"main_images": main, "wrist_images": main + 10}
+    images = Cosmos3ActionCodec.prepare_images(obs, 2, 16, 8)
+    np.testing.assert_array_equal(
+        images, np.concatenate([main[:, 0], main[:, 0] + 10], axis=2)
+    )
+
+    # Float [0, 1] frames from LeRobot round-trip back to exact uint8 pixel values.
+    ramp = (
+        torch.arange(256, dtype=torch.uint8).reshape(1, 1, 16, 16).expand(1, 3, 16, 16)
+    )
+    recovered = Cosmos3ActionCodec.camera_frames(ramp.float() / 255.0, image_size=16)
+    assert torch.equal(recovered, ramp)
 
 
 def test_cosmos3_action_model_load_state_dict_normalizes_wrapper_prefixes(monkeypatch):
@@ -13893,3 +14262,454 @@ def test_openpi_cfg_factory_checkpoint_and_offline_rl_configs(
     assert eval_validated.rollout.model.openpi.guidance_type == "positive"
     assert eval_validated.rollout.model.openpi.cfgrl_guidance_scale == 1.5
     assert eval_validated.env.eval.total_num_envs == 2
+
+
+def _make_prefix_expo_ft_case(num_candidates=3, num_edits=2):
+    from rlinf.models.embodiment.modules.entropy_tunning import EntropyTemperature
+
+    _, context, batch = _make_prefix_training_case("ac", "multi_q_mlp")
+    cfg = context.cfg
+    cfg.algorithm.name = "expo_ft"
+    cfg.algorithm.rlt_transition_replay = False
+    cfg.algorithm.reference_dropout_prob = 0.0
+    cfg.algorithm.pop("actor_weight_schedule")
+    cfg.algorithm.num_candidates = num_candidates
+    cfg.algorithm.num_edits = num_edits
+    cfg.algorithm.entropy_tuning = {"alpha_type": "exp", "initial_alpha": 1e-5}
+    cfg.actor.model.actor_head = {
+        "name": "residual_mlp",
+        "hidden_dims": [8, 8],
+        "edit_scale": 0.02,
+    }
+    cfg.actor.model.critic_head.num_q_heads = 4
+    context.model = PrefixPolicy(
+        prefix_dim=4,
+        proprio_dim=3,
+        action_dim=2,
+        num_action_chunks=2,
+        ref_num_action_chunks=3,
+        actor_head_cfg=cfg.actor.model.actor_head,
+        critic_head_cfg=cfg.actor.model.critic_head,
+    )
+    context.target_model = copy.deepcopy(context.model).requires_grad_(False)
+    context.entropy_temp = EntropyTemperature(1e-5, "exp")
+    context.critic_sample_generator = torch.Generator().manual_seed(7)
+    for name in ("curr_obs", "next_obs"):
+        batch[name]["candidates"] = torch.randn(3, num_candidates, 2, 2)
+    batch["truncations"] = torch.tensor([[False, True], [False, False], [False, False]])
+    batch["terminations"][2, -1] = True
+    return build_prefix_off_policy_algorithm(cfg), context, batch
+
+
+def test_prefix_expo_ft_actor_density_includes_tanh_and_edit_scale():
+    from torch.distributions import (
+        AffineTransform,
+        Normal,
+        TanhTransform,
+        TransformedDistribution,
+    )
+
+    _, context, batch = _make_prefix_expo_ft_case()
+    reference = batch["curr_obs"]["ref_chunk"][:, :2].flatten(1)
+    action, actual_logp, _ = context.model(
+        forward_type=ForwardType.SAC, obs=batch["curr_obs"]
+    )
+    edits = action - reference
+    assert (edits.abs() <= 0.02 + 1e-6).all()
+    distribution = TransformedDistribution(
+        Normal(torch.zeros_like(edits), torch.full_like(edits, math.exp(-1.5))),
+        [TanhTransform(), AffineTransform(0, 0.02)],
+    )
+    torch.testing.assert_close(
+        actual_logp, distribution.log_prob(edits), atol=3e-5, rtol=3e-5
+    )
+    mean, _, _ = context.model(
+        forward_type=ForwardType.SAC, obs=batch["curr_obs"], deterministic=True
+    )
+    torch.testing.assert_close(mean, reference)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_prefix_expo_ft_chunk_target_uses_independent_pair_and_bootstraps_timeout(
+    dtype,
+):
+    algorithm, context, batch = _make_prefix_expo_ft_case(num_edits=0)
+    context.model.to(dtype)
+    context.target_model.to(dtype)
+    batch["actions"] = batch["actions"].to(dtype)
+    for key in ("curr_obs", "next_obs"):
+        batch[key] = {name: value.to(dtype) for name, value in batch[key].items()}
+    biases = torch.tensor([1.0, 3.0, 10.0, 11.0])
+    with torch.no_grad():
+        for index, head in enumerate(context.target_model.q_head.q_head.qs):
+            for parameter in head.parameters():
+                parameter.zero_()
+            head.net[-1].bias.fill_(biases[index])
+    rng = torch.Generator().manual_seed(7)
+    select_value = biases[torch.randperm(4, generator=rng)[:2]].min()
+    backup_value = biases[torch.randperm(4, generator=rng)[:2]].min()
+    assert select_value != backup_value
+    target = batch["rewards"].sum(-1, keepdim=True)
+    target[:2] += 0.9 * backup_value
+    values = context.model(
+        forward_type=ForwardType.SAC_Q,
+        obs=batch["curr_obs"],
+        actions=batch["actions"],
+    )
+    loss, metrics = algorithm.critic_loss(context, batch)
+    torch.testing.assert_close(loss, (values - target).square().mean())
+    assert metrics["target_q"] == pytest.approx(target.mean().item())
+    loss.backward()
+    assert all(
+        parameter.grad is None for parameter in context.model.actor_head.parameters()
+    )
+    assert all(
+        parameter.grad is None for parameter in context.target_model.parameters()
+    )
+    assert all(
+        parameter.grad is not None for parameter in context.model.q_head.parameters()
+    )
+
+
+def test_prefix_expo_ft_actor_and_alpha_condition_on_executed_action():
+    algorithm, context, batch = _make_prefix_expo_ft_case()
+    references = []
+    handle = context.model.actor_head.register_forward_pre_hook(
+        lambda module, args: references.append(args[1].detach().clone())
+    )
+    loss, entropy, metrics = algorithm.actor_loss(context, batch)
+    loss.backward()
+    assert torch.isfinite(loss) and torch.isfinite(entropy)
+    assert "q_pi" in metrics
+    context.model.zero_grad(set_to_none=True)
+    alpha_loss = algorithm.alpha_loss(context, batch)
+    alpha_loss.backward()
+    handle.remove()
+    for reference in references:
+        torch.testing.assert_close(reference, batch["actions"])
+    assert len(references) == 2
+    assert all(parameter.grad is None for parameter in context.model.parameters())
+    torch.testing.assert_close(
+        context.entropy_temp.base_alpha.grad, alpha_loss.detach()
+    )
+    assert algorithm.target_entropy == pytest.approx(4 * (math.log(0.02) - 0.5))
+
+
+def test_prefix_expo_ft_weights_entropy_by_environment():
+    from rlinf.models.embodiment.modules.entropy_tunning import EntropyTemperature
+
+    algorithm, context, batch = _make_prefix_expo_ft_case()
+    batch["env_index"] = torch.tensor([1, 0, 1])
+    context.entropy_temp = EntropyTemperature(1.0, "exp", num_temperatures=2)
+    with torch.no_grad():
+        context.entropy_temp.base_alpha.copy_(torch.tensor([1.0, 2.0]).log())
+        rng = torch.get_rng_state()
+        obs = {**batch["curr_obs"], "ref_chunk": batch["actions"]}
+        _, log_prob, _ = context.model(forward_type=ForwardType.SAC, obs=obs)
+        log_prob = log_prob.sum(-1)
+
+    torch.set_rng_state(rng)
+    _, _, metrics = algorithm.actor_loss(context, batch)
+    weights = torch.tensor([2.0, 1.0, 2.0])
+    assert metrics["weighted_entropy"] == pytest.approx(
+        (weights * log_prob).mean().item()
+    )
+
+    torch.set_rng_state(rng)
+    loss = algorithm.alpha_loss(context, batch)
+    loss.backward()
+    per_sample = -weights * (log_prob + algorithm.target_entropy) / len(weights)
+    expected = torch.stack([per_sample[1], per_sample[0] + per_sample[2]])
+    torch.testing.assert_close(context.entropy_temp.base_alpha.grad, expected)
+
+
+def test_prefix_expo_ft_rollout_selection_matches_training_target_selection():
+    from rlinf.algorithms.prefix_off_policy.base import rollout_actor_target_critic
+
+    algorithm, context, batch = _make_prefix_expo_ft_case()
+    with torch.no_grad():
+        for parameter in context.target_model.q_head.parameters():
+            parameter.add_(0.1)
+    rollout = copy.deepcopy(context.model)
+    state = rollout_actor_target_critic(
+        context.model.state_dict(), context.target_model.state_dict()
+    )
+    rollout.load_state_dict(state)
+    for key, value in rollout.state_dict().items():
+        expected = (
+            context.target_model.state_dict()[key]
+            if key.startswith("q_head.")
+            else context.model.state_dict()[key]
+        )
+        torch.testing.assert_close(value, expected)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(123)
+        expected, indices = algorithm.select_actions(
+            context.model, context.target_model, batch["next_obs"]
+        )
+        torch.manual_seed(123)
+        action, result = algorithm.predict_action_batch(
+            rollout, batch["next_obs"], mode="eval"
+        )
+    torch.testing.assert_close(action.flatten(1), expected)
+    torch.testing.assert_close(
+        result["forward_inputs"]["expo_ft_selected_index"], indices
+    )
+
+
+@pytest.mark.parametrize(
+    "path,value,match",
+    [
+        ("algorithm.num_candidates", 0, "positive integer"),
+        ("algorithm.num_edits", 4, "num_edits"),
+        ("algorithm.backup_entropy", True, "backup_entropy"),
+        ("algorithm.rlt_transition_replay", True, "rlt_transition_replay"),
+        ("algorithm.actor_agg_q", "min", "actor_agg_q"),
+        ("actor.model.critic_head.name", "cross_q_mlp", "CrossQ"),
+        ("actor.model.actor_head.name", "fixed_std_mlp", "bounded residual"),
+        ("algorithm.entropy_tuning.target_entropy", 0.0, "target_entropy"),
+        ("actor.model.actor_head.edit_scale", 0.0, "strictly positive"),
+    ],
+)
+def test_prefix_expo_ft_rejects_incompatible_settings(path, value, match):
+    _, context, _ = _make_prefix_expo_ft_case()
+    OmegaConf.update(context.cfg, path, value)
+    with pytest.raises(ValueError, match=match):
+        build_prefix_off_policy_algorithm(context.cfg)
+
+
+def test_prefix_expo_ft_fsdp_cpu_losses_and_rollout_export(tmp_path):
+    import torch.distributed as dist
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
+    from rlinf.algorithms.prefix_off_policy.base import rollout_actor_target_critic
+
+    if not dist.is_available() or not dist.is_gloo_available() or dist.is_initialized():
+        pytest.skip("Requires an isolated CPU Gloo process group")
+    dist.init_process_group(
+        "gloo", init_method=(tmp_path / "expo_ft-store").as_uri(), rank=0, world_size=1
+    )
+    try:
+        algorithm, context, batch = _make_prefix_expo_ft_case()
+        context.model = FSDP(
+            context.model, device_id=torch.device("cpu"), use_orig_params=True
+        )
+        context.target_model = FSDP(
+            context.target_model, device_id=torch.device("cpu"), use_orig_params=True
+        )
+        loss, _ = algorithm.critic_loss(context, batch)
+        loss.backward()
+        context.model.zero_grad(set_to_none=True)
+        actor_loss, _, _ = algorithm.actor_loss(context, batch)
+        actor_loss.backward()
+        alpha_loss = algorithm.alpha_loss(context, batch)
+        alpha_loss.backward()
+        assert torch.isfinite(actor_loss) and torch.isfinite(alpha_loss)
+        state = rollout_actor_target_critic(
+            context.model.state_dict(), context.target_model.state_dict()
+        )
+        assert any(key.startswith("q_head.") for key in state)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_prefix_expo_ft_config_builds_native_components(monkeypatch):
+    from rlinf.models.embodiment.mlp_policy.prefix_mlp_policy import (
+        get_model as get_prefix_model,
+    )
+
+    cfg = _compose_prefix_config(
+        monkeypatch,
+        "examples/embodiment/config",
+        "maniskill_prefix_expo_ft_openpi_pi05_async",
+    )
+    assert dict(cfg.cluster.component_placement) == {
+        "actor": "0-0",
+        "env": "1-1",
+        "rollout": "1-1",
+    }
+    cfg.cluster.component_placement = {"actor,env,rollout": "0"}
+    validate_embodied_cfg(cfg)
+    algorithm = build_prefix_off_policy_algorithm(cfg)
+    policy = get_prefix_model(cfg.actor.model)
+    assert algorithm.num_candidates == algorithm.num_edits == 8
+    assert policy.flat_action_dim == 80
+    assert algorithm.target_entropy == pytest.approx(80 * (math.log(0.02) - 0.5))
+    assert cfg.rollout.prefix_feature_model.prefix.pool == "masked_mean"
+    assert not cfg.rollout.prefix_feature_model.openpi.use_rlt
+    assert cfg.rollout.policy_routing == "full_task"
+    assert not cfg.env.eval.use_fixed_reset_state_ids
+    assert cfg.env.eval.video_cfg.save_video
+
+
+def test_prefix_expo_ft_feature_runtime_preserves_candidate_horizon():
+    from rlinf.algorithms.prefix_off_policy.rollout import PrefixRolloutRuntime
+    from rlinf.algorithms.prefix_off_policy.transition import (
+        extract_prefix_obs_from_forward_inputs,
+    )
+    from rlinf.data.schema.embodied_types import PolicyInput
+
+    _, context, _ = _make_prefix_expo_ft_case()
+    context.cfg.env = {"train": {"env_type": "maniskill_rlt"}}
+    context.cfg.rollout = {"policy_routing": "full_task"}
+
+    class ExternalFeatureAdapter:
+        z_dim = 4
+
+        def extract_prefix_obs(self, obs, *, num_candidates=None):
+            batch = obs["states"].shape[0]
+            proposals = (
+                torch.arange(num_candidates, dtype=torch.float32)[None, :, None, None]
+                .expand(batch, -1, 3, 2)
+                .clone()
+            )
+            return {
+                "z_rl": torch.zeros(batch, 4),
+                "proprio": obs["states"],
+                "ref_chunk": proposals[:, 0],
+                "candidates": proposals,
+            }
+
+    runtime = PrefixRolloutRuntime(context.cfg, context.model, ExternalFeatureAdapter())
+    actions, result = runtime.predict(
+        PolicyInput(obs={"states": torch.zeros(2, 3)}), mode="eval"
+    )
+    assert actions.shape == (2, 2, 2)
+    obs = extract_prefix_obs_from_forward_inputs(
+        result["forward_inputs"], transition=True
+    )
+    assert obs["candidates"].shape == (2, 3, 2, 2)
+    torch.testing.assert_close(obs["candidates"][:, 0], obs["ref_chunk"][:, :2])
+
+
+@pytest.mark.parametrize(
+    "version,mode,active",
+    [(19, "train", False), (20, "train", True), (0, "eval", True)],
+)
+def test_prefix_expo_ft_full_task_route_respects_warmup(version, mode, active):
+    from rlinf.algorithms.prefix_off_policy.route import (
+        PrefixRouteContext,
+        build_prefix_route,
+    )
+
+    _, context, _ = _make_prefix_expo_ft_case()
+    context.cfg.algorithm.rlt_schedule = {
+        "enable": True,
+        "warmup_post_collect_updates": 20,
+    }
+    context.cfg.rollout = {"policy_routing": "full_task"}
+    route = build_prefix_route(context.cfg)
+    student = torch.ones(2, 2, 2)
+    output = route.route(
+        PrefixRouteContext(
+            env_obs={},
+            rlt_obs={"ref_chunk": torch.zeros(2, 3, 2)},
+            student_actions=student,
+            result={"forward_inputs": {}},
+            mode=mode,
+            version=version,
+        )
+    )
+    torch.testing.assert_close(
+        output.actions, student if active else torch.zeros_like(student)
+    )
+    torch.testing.assert_close(
+        output.result["forward_inputs"]["action"], output.actions.flatten(1)
+    )
+    assert output.result["forward_inputs"]["record_transition"].all()
+
+
+@pytest.mark.parametrize(
+    "rollout_config",
+    [{"routing_gate": {"enable": True}}, {"expert_model": {"model_type": "openpi"}}],
+)
+def test_prefix_full_task_route_rejects_competing_routes(rollout_config):
+    from rlinf.algorithms.prefix_off_policy.route import build_prefix_route
+
+    cfg = OmegaConf.create(
+        {"algorithm": {}, "rollout": {"policy_routing": "full_task", **rollout_config}}
+    )
+    with pytest.raises(ValueError, match="disabled routing gate"):
+        build_prefix_route(cfg)
+
+
+def test_prefix_expo_ft_eval_runtime_without_training_config():
+    from rlinf.algorithms.prefix_off_policy.rollout import PrefixRolloutRuntime
+
+    _, context, batch = _make_prefix_expo_ft_case()
+    cfg = context.cfg
+    cfg.runner = {"only_eval": True}
+    cfg.rollout = {"model": cfg.actor.model, "policy_routing": "full_task"}
+    del cfg.actor
+    del cfg.algorithm.entropy_tuning
+    OmegaConf.set_struct(cfg, True)
+    runtime = PrefixRolloutRuntime(cfg, context.model, None)
+    actions, _ = runtime.algorithm.predict_action_batch(
+        context.model, batch["curr_obs"], mode="eval"
+    )
+    assert actions.shape == (3, 2, 2)
+
+
+def test_prefix_eval_runtime_without_algorithm():
+    from rlinf.algorithms.prefix_off_policy.rollout import PrefixRolloutRuntime
+
+    cfg = OmegaConf.create(
+        {"runner": {"only_eval": True}, "rollout": {"policy_routing": "full_task"}}
+    )
+    OmegaConf.set_struct(cfg, True)
+    assert PrefixRolloutRuntime(cfg, None, None).algorithm is None
+
+
+@pytest.mark.parametrize("key", ["alpha_type", "initial_alpha"])
+def test_prefix_expo_ft_requires_explicit_training_temperature(key):
+    _, context, _ = _make_prefix_expo_ft_case()
+    del context.cfg.algorithm.entropy_tuning[key]
+    with pytest.raises(ValueError, match=key):
+        build_prefix_off_policy_algorithm(context.cfg)
+
+
+def test_prefix_expo_ft_exported_checkpoint_uses_target_critic(tmp_path):
+    from toolkits.rlt.export_expo_ft_checkpoint import export_expo_ft_checkpoint
+
+    online = {"actor_head.bias": torch.ones(2), "q_head.bias": torch.zeros(2)}
+    target = {"actor_head.bias": torch.zeros(2), "q_head.bias": torch.ones(2)}
+    (tmp_path / "model_state_dict").mkdir()
+    (tmp_path / "sac_components/target_model").mkdir(parents=True)
+    torch.save(online, tmp_path / "model_state_dict/full_weights.pt")
+    torch.save(target, tmp_path / "sac_components/target_model/checkpoint_rank_0.pt")
+    weights = torch.load(export_expo_ft_checkpoint(tmp_path), weights_only=True)
+    torch.testing.assert_close(weights["actor_head.bias"], online["actor_head.bias"])
+    torch.testing.assert_close(weights["q_head.bias"], target["q_head.bias"])
+
+
+@pytest.mark.parametrize("space", [None, "environment", "normalized_model"])
+@pytest.mark.parametrize("action_chunk", [None, 2])
+def test_openpi_prefix_action_coordinates(space, action_chunk):
+    from rlinf.models.embodiment.openpi.prefix import OpenPiPrefixMixin
+    from rlinf.models.embodiment.openpi.rlt_config import build_rlt_config
+
+    cfg = OmegaConf.create({"prefix": {"action_space": space}, "openpi": {}})
+    adapter = OpenPiPrefixMixin()
+    adapter.rlt_cfg = build_rlt_config(cfg.openpi, parent_cfg=cfg)
+    adapter.action_env_dim = 2
+    adapter.action_chunk = action_chunk
+    adapter.output_transform = lambda data: {
+        "actions": data["actions"][:, :action_chunk, :2] * 3 + 1
+    }
+    actions = torch.randn(3, 5, 32)
+    expected = actions[:, :action_chunk, :2]
+    if space != "normalized_model":
+        expected = expected * 3 + 1
+    torch.testing.assert_close(
+        adapter.prefix_action_chunk(actions, torch.zeros(3, 32)), expected
+    )
+
+
+def test_openpi_prefix_rejects_unknown_action_coordinates():
+    from rlinf.models.embodiment.openpi.rlt_config import build_rlt_config
+
+    cfg = OmegaConf.create(
+        {"prefix": {"action_space": "physical_meters"}, "openpi": {}}
+    )
+    with pytest.raises(ValueError, match="prefix.action_space"):
+        build_rlt_config(cfg.openpi, parent_cfg=cfg)

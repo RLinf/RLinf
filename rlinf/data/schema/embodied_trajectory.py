@@ -424,6 +424,9 @@ class AccumulatorOutput(TrajectoryOutput):
         self._pending_chunks: dict[
             CollectionScope, dict[SourceID, dict[tuple[int, int], JoinedChunk]]
         ] = {}
+        self._next_chunk_pos: dict[
+            CollectionScope, dict[SourceID, tuple[int, int]]
+        ] = {}
         self._collect_prev_infos = cfg.rollout.get("collect_prev_infos", True)
         self._collect_transitions = cfg.rollout.get("collect_transitions", False)
         self._enable_prefix = cfg.algorithm.get("loss_type") in {
@@ -458,11 +461,25 @@ class AccumulatorOutput(TrajectoryOutput):
                 ).cfg.max_episode_steps
             ),
         )
+        accumulator = accumulators[chunk.source]
         pending = self._pending_chunks.setdefault(scope, {}).setdefault(
             chunk.source, {}
         )
         pending[(chunk.key.epoch_id, chunk.key.chunk_id)] = chunk
         self._completed_keys.add(chunk.key)
+
+        # Drain any contiguous ready prefix immediately so normal in-order
+        # collection retains zero buffered raw chunks.
+        chunk_count = self._geometry.chunk_count(chunk.key.env_rank)
+        next_positions = self._next_chunk_pos.setdefault(scope, {})
+        next_epoch, next_chunk = next_positions.get(chunk.source, (0, 0))
+        while (next_epoch, next_chunk) in pending:
+            self._append_chunk(accumulator, pending.pop((next_epoch, next_chunk)))
+            next_chunk += 1
+            if next_chunk >= chunk_count:
+                next_epoch += 1
+                next_chunk = 0
+        next_positions[chunk.source] = (next_epoch, next_chunk)
 
         if self._scope_key_count(scope) != self._expected_key_count(scope):
             return
@@ -472,11 +489,12 @@ class AccumulatorOutput(TrajectoryOutput):
                 f"{len(accumulators)}."
             )
 
-        scope_chunks = self._pending_chunks.pop(scope)
+        scope_chunks = self._pending_chunks.pop(scope, {})
+        self._next_chunk_pos.pop(scope, None)
         for source, source_chunks in scope_chunks.items():
-            accumulator = accumulators[source]
+            src_accumulator = accumulators[source]
             for _, ordered_chunk in sorted(source_chunks.items()):
-                self._append_chunk(accumulator, ordered_chunk)
+                self._append_chunk(src_accumulator, ordered_chunk)
 
         outputs = list(self._flush(accumulators))
         del self._accumulators[scope]
@@ -491,7 +509,7 @@ class AccumulatorOutput(TrajectoryOutput):
         """Resolve and retain one joined chunk without inspecting its fields."""
         spec = self._geometry.spec(chunk.key.env_rank)
         bootstrap_type = resolve_bootstrap_type(
-            self._cfg.algorithm, auto_reset=spec.cfg.auto_reset
+            self._env_algorithm_cfgs[spec.name], auto_reset=spec.cfg.auto_reset
         )
         previous_dones = (
             None
@@ -1030,8 +1048,13 @@ class LeRobotEpisodeAccumulator:
             state.previous_observation = LeRobotChunk._slice_env(
                 initial_observation, env_index, self.num_envs
             )
+        expert_executed = (
+            policy_output.trajectory_infos.get("expert_executed")
+            if policy_output is not None
+            else None
+        )
         for step in self._converter.convert(chunk):
-            self._append_step(step)
+            self._append_step(step, expert_executed)
 
     def drain_episodes(self) -> list[list[dict[str, Any]]]:
         """Return completed episodes and clear only the output queue."""
@@ -1049,7 +1072,9 @@ class LeRobotEpisodeAccumulator:
         self._states = [LeRobotEpisodeState() for _ in range(self.num_envs)]
         self._episodes = []
 
-    def _append_step(self, step: LeRobotStep) -> None:
+    def _append_step(
+        self, step: LeRobotStep, expert_executed: torch.Tensor | None
+    ) -> None:
         """Apply recording controls and advance one environment state."""
         state = self._states[step.env_index]
         observation = state.previous_observation
@@ -1078,6 +1103,8 @@ class LeRobotEpisodeAccumulator:
                 action_dim=self.action_dim,
             )
             if frame is not None:
+                if expert_executed is not None:
+                    frame.expert_executed = bool(expert_executed[step.env_index])
                 state.append(frame)
         if not step.done:
             return

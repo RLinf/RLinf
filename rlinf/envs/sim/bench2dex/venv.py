@@ -27,14 +27,89 @@ from dataclasses import dataclass
 from multiprocessing.connection import Connection
 from typing import TYPE_CHECKING, Any, Callable
 
+import cloudpickle
 import numpy as np
 
-from rlinf.envs.venv import (
-    BaseVectorEnv,
-    CloudpickleWrapper,
-    EnvWorker,
-)
 from rlinf.utils.logging import get_logger
+
+
+class CloudpickleWrapper:
+    """Serialize worker factory callables across spawn multiprocessing pipes."""
+
+    def __init__(self, data: Any) -> None:
+        self.data = data
+
+    def __getstate__(self) -> bytes:
+        return cloudpickle.dumps(self.data)
+
+    def __setstate__(self, data: bytes) -> None:
+        self.data = cloudpickle.loads(data)
+
+
+class _Bench2DexWorkerBase:
+    """Minimal worker lifecycle base shared with Bench2DexVectorEnv."""
+
+    def __init__(self, env_fn: Callable[[], Any]) -> None:
+        self._env_fn = env_fn
+        self.is_closed = False
+        self._seed: int | None = None
+
+    def seed(self, seed: int | None = None) -> None:
+        self._seed = seed
+
+
+class _Bench2DexVectorBase:
+    """Minimal synchronous vector-env pool replacing removed rlinf.envs.venv.BaseVectorEnv."""
+
+    def __init__(
+        self,
+        env_fns: list[Callable[[], Any]],
+        worker_fn: Callable[[Callable[[], Any]], Any],
+    ) -> None:
+        self.worker_fn = worker_fn
+        self.workers = [worker_fn(fn) for fn in env_fns]
+        self.env_num = len(self.workers)
+        self.is_closed = False
+        self.is_async = False
+
+    def _assert_is_not_closed(self) -> None:
+        if self.is_closed:
+            raise ValueError("Cannot operate on a closed Bench2DexVectorEnv.")
+
+    def _wrap_id(self, env_id: Any = None) -> list[int]:
+        if env_id is None:
+            return list(range(self.env_num))
+        if np.isscalar(env_id):
+            return [int(env_id)]
+        return [int(i) for i in env_id]
+
+    def get_env_attr(self, key: str, id: Any = None) -> list[Any]:
+        self._assert_is_not_closed()
+        return [self.workers[i].get_env_attr(key) for i in self._wrap_id(id)]
+
+    def set_env_attr(self, key: str, value: Any, id: Any = None) -> None:
+        self._assert_is_not_closed()
+        for i in self._wrap_id(id):
+            self.workers[i].set_env_attr(key, value)
+
+    def reset(self, id: Any = None, **kwargs: Any) -> tuple:
+        self._assert_is_not_closed()
+        ids = self._wrap_id(id)
+        seed = kwargs.get("seed")
+        if isinstance(seed, list):
+            if len(seed) != len(ids):
+                raise ValueError(f"Expected {len(ids)} reset seeds, got {len(seed)}.")
+            reset_kwargs = [{**kwargs, "seed": s} for s in seed]
+        else:
+            reset_kwargs = [kwargs] * len(ids)
+        for env_id, env_kwargs in zip(ids, reset_kwargs, strict=True):
+            self.workers[env_id].send(None, **env_kwargs)
+        results = [self.workers[env_id].recv() for env_id in ids]
+        return (
+            np.array([result[0] for result in results], dtype=object),
+            [result[1] for result in results],
+        )
+
 
 if TYPE_CHECKING:
     from .runtime import Bench2DexRuntime
@@ -111,7 +186,7 @@ def _worker(remote: Connection, env_fn: CloudpickleWrapper) -> None:
             remote.close()
 
 
-class Bench2DexSubprocEnvWorker(EnvWorker):
+class Bench2DexSubprocEnvWorker(_Bench2DexWorkerBase):
     """Own one spawned simulator; reuse BaseVectorEnv's send-all/receive-all API.
 
     NumPy observations travel through the existing pipe protocol. Isaac imports
@@ -134,7 +209,7 @@ class Bench2DexSubprocEnvWorker(EnvWorker):
             raise
         self.child_remote.close()
         self.pending = True
-        EnvWorker.__init__(self, env_fn)
+        _Bench2DexWorkerBase.__init__(self, env_fn)
 
     def wait_ready(self) -> None:
         """Raise the child's initialization traceback, if any."""
@@ -155,7 +230,7 @@ class Bench2DexSubprocEnvWorker(EnvWorker):
     def send(self, action: Any, **kwargs: Any) -> None:
         if action is None:
             if "seed" in kwargs:
-                EnvWorker.seed(self, kwargs["seed"])
+                _Bench2DexWorkerBase.seed(self, kwargs["seed"])
             self._send(["reset", kwargs])
         else:
             raise NotImplementedError(
@@ -261,7 +336,7 @@ def _close_workers(workers: list[Bench2DexSubprocEnvWorker]) -> None:
         raise errors[0]
 
 
-class Bench2DexVectorEnv(BaseVectorEnv):
+class Bench2DexVectorEnv(_Bench2DexVectorBase):
     """Schedule scene chunks using the existing subprocess pool and lifecycle."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:

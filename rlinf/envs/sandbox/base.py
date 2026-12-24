@@ -23,17 +23,34 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
+import threading
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
-from typing import Any, ClassVar, Literal, TypeVar
+from typing import Any, ClassVar, TypeVar
 
-from ..install.manifest import EnvManifest, ResourceSpec
+from ..env import SandboxMode as SandboxMode
+from ..manifest import EnvManifest, ResourceSpec
 
-IsolationLevel = Literal["none", "os", "container", "vm", "remote"]
+
+class IsolationLevel(str, Enum):
+    """OS/container/VM isolation tier reported by a :class:`Sandbox`."""
+
+    NONE = "none"
+    OS = "os"
+    CONTAINER = "container"
+    VM = "vm"
+    REMOTE = "remote"
+
+    def __str__(self) -> str:
+        return self.value
+
+
 _SandboxSelfT = TypeVar("_SandboxSelfT", bound="Sandbox")
 
 
@@ -42,13 +59,15 @@ class SandboxCapabilities:
     """Host capability report produced by :meth:`Sandbox.probe`."""
 
     isolation: IsolationLevel
-    supports_snapshot: bool = False
-    supports_fork: bool = False
     supports_pause: bool = False
-    supports_gpu: bool = False
-    supports_vectorized: bool = False
+    supports_env_host: bool = False
+    supports_exec: bool = True
     available: bool = True
     reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.isolation, IsolationLevel):
+            object.__setattr__(self, "isolation", IsolationLevel(self.isolation))
 
 
 @dataclass(frozen=True)
@@ -190,7 +209,7 @@ class CoWWorkspaceMixin:
         """Create an isolated workspace directory, cloning ``base_workdir`` if set."""
         EnvManifest.validate_safe_name(lease_id, field_name="lease_id")
         if explicit_workdir is not None:
-            workdir = Path(explicit_workdir)
+            workdir = Path(explicit_workdir).expanduser().resolve()
             workdir.mkdir(parents=True, exist_ok=True)
         else:
             if scratch_root is not None:
@@ -255,12 +274,84 @@ class ProcessGroupMixin:
     """Helpers for launching and reaping process groups cleanly."""
 
     @staticmethod
-    def terminate_pgid(pgid: int) -> None:
+    def terminate_pgid(pgid: int | None) -> None:
         """Terminate an entire process group directly by ``pgid`` (idempotent)."""
-        try:
+        if pgid is None:
+            return
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(pgid, signal.SIGKILL)
+
+    @staticmethod
+    def _pid_dead(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
         except ProcessLookupError:
-            pass
+            return True
+        except PermissionError:
+            return False
+        if sys.platform == "linux":
+            try:
+                stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                if stat_text.rsplit(")", 1)[1].strip().split()[0] in {"Z", "X"}:
+                    return True
+            except OSError:
+                return True
+        return False
+
+    @classmethod
+    def watch_parent_death(
+        cls,
+        parent_pid: int,
+        *,
+        kill_group: bool = False,
+        expect_direct_parent: bool = True,
+        poll_interval_s: float = 0.2,
+    ) -> threading.Event | None:
+        """Watch ``parent_pid`` and terminate self (or own process group) if it exits.
+
+        Returns a stop event to set on normal exit, or ``None`` if ``parent_pid``
+        is already gone and the caller should exit immediately.
+        """
+        initial_ppid = os.getppid()
+
+        def _is_parent_dead() -> bool:
+            if expect_direct_parent:
+                return os.getppid() != parent_pid
+            return os.getppid() != initial_ppid or cls._pid_dead(parent_pid)
+
+        if _is_parent_dead():
+            return None
+
+        stop_evt = threading.Event()
+
+        def _watchdog() -> None:
+            while not stop_evt.wait(poll_interval_s):
+                if _is_parent_dead():
+                    if kill_group:
+                        if os.getpgrp() == os.getpid():
+                            cls.terminate_pgid(os.getpid())
+                        os._exit(1)
+                    with contextlib.suppress(OSError):
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    return
+
+        threading.Thread(
+            target=_watchdog,
+            name="rlinf-parent-watch",
+            daemon=True,
+        ).start()
+        return stop_evt
+
+    @staticmethod
+    def _pgid_alive(pgid: int) -> bool:
+        """Return whether any process owned by this user still belongs to ``pgid``."""
+        if os.name != "posix" or pgid <= 0:
+            return False
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except (ProcessLookupError, PermissionError):
+            return False
 
     @staticmethod
     async def run_subprocess_exec(
@@ -268,7 +359,9 @@ class ProcessGroupMixin:
         *,
         cwd: Path,
         env: dict[str, str],
-        timeout_s: float,
+        timeout_s: float | None = None,
+        active_procs: set[asyncio.subprocess.Process] | None = None,
+        spawned_pgids: set[int] | None = None,
     ) -> ExecResult:
         """Run ``argv`` in a new session so timeouts and cancellations kill the whole tree."""
         loop = asyncio.get_running_loop()
@@ -281,21 +374,47 @@ class ProcessGroupMixin:
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
         )
+        if active_procs is not None:
+            active_procs.add(proc)
+        if spawned_pgids is not None and proc.pid:
+            spawned_pgids.add(proc.pid)
         timed_out = False
         try:
-            stdout_b, stderr_b = await asyncio.wait_for(
-                proc.communicate(), timeout=timeout_s
-            )
+            if timeout_s is not None:
+                stdout_b, stderr_b = await asyncio.wait_for(
+                    proc.communicate(), timeout=timeout_s
+                )
+            else:
+                stdout_b, stderr_b = await proc.communicate()
             exit_code = int(proc.returncode if proc.returncode is not None else -1)
         except asyncio.TimeoutError:
             timed_out = True
             ProcessGroupMixin.terminate_pgid(proc.pid)
-            stdout_b, stderr_b = await proc.communicate()
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(
+                    proc.communicate(), timeout=2.0
+                )
+            except asyncio.TimeoutError:
+                # A detached setsid grandchild may still hold pipe write FDs open;
+                # close pipe transports so timeout enforcement never blocks indefinitely.
+                transport = getattr(proc, "_transport", None)
+                if transport is not None:
+                    transport.close()
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                stdout_b, stderr_b = b"", b""
             exit_code = -signal.SIGKILL
         except asyncio.CancelledError:
             ProcessGroupMixin.terminate_pgid(proc.pid)
             await proc.wait()
             raise
+        finally:
+            if active_procs is not None:
+                active_procs.discard(proc)
+            if spawned_pgids is not None:
+                for pgid in list(spawned_pgids):
+                    if not ProcessGroupMixin._pgid_alive(pgid):
+                        spawned_pgids.discard(pgid)
         duration_s = loop.time() - start
         return ExecResult(
             exit_code=exit_code,
@@ -305,11 +424,40 @@ class ProcessGroupMixin:
             duration_s=duration_s,
         )
 
+    @staticmethod
+    async def terminate_active_procs(
+        active_procs: set[asyncio.subprocess.Process],
+        *,
+        spawned_pgids: set[int] | None = None,
+        wait_timeout_s: float = 5.0,
+    ) -> int:
+        """Kill all tracked command process groups and await exit; return count signalled."""
+        procs = list(active_procs)
+        signalled = 0
+        killed_pgids: set[int] = set()
+        for proc in procs:
+            if proc.returncode is None:
+                ProcessGroupMixin.terminate_pgid(proc.pid)
+                if proc.pid:
+                    killed_pgids.add(proc.pid)
+                signalled += 1
+        if spawned_pgids is not None:
+            for pgid in list(spawned_pgids):
+                if pgid not in killed_pgids and ProcessGroupMixin._pgid_alive(pgid):
+                    ProcessGroupMixin.terminate_pgid(pgid)
+                    signalled += 1
+            spawned_pgids.clear()
+        for proc in procs:
+            if proc.returncode is None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=wait_timeout_s)
+        return signalled
+
 
 class Sandbox(ABC):
     """Unified typed sandbox contract serving as both blueprint and live instance.
 
-    Constructing a concrete subclass (e.g. :class:`VenvSandbox`, :class:`NonoSandbox`,
+    Constructing a concrete subclass (e.g. :class:`LocalSandbox`, :class:`NonoSandbox`,
     :class:`BwrapSandbox`, :class:`ContainerSandbox`) creates an unstarted blueprint
     that can be passed directly to :class:`EnvServer` or started standalone via
     ``async with sandbox:``.
@@ -328,8 +476,6 @@ class Sandbox(ABC):
         *,
         cpu: float | None = None,
         memory_mb: int | None = None,
-        gpu: float | None = None,
-        disk_mb: int | None = None,
         pids_limit: int | None = None,
         network: bool | None = None,
         env_vars: Mapping[str, str] | None = None,
@@ -345,12 +491,6 @@ class Sandbox(ABC):
                 or memory_mb <= 0
             ):
                 raise ValueError(f"Expected integer memory_mb > 0, got {memory_mb!r}.")
-        if gpu is not None:
-            if isinstance(gpu, bool) or not isinstance(gpu, (int, float)) or gpu < 0:
-                raise ValueError(f"Expected gpu >= 0, got {gpu!r}.")
-        if disk_mb is not None:
-            if isinstance(disk_mb, bool) or not isinstance(disk_mb, int) or disk_mb < 0:
-                raise ValueError(f"Expected integer disk_mb >= 0, got {disk_mb!r}.")
         if pids_limit is not None:
             if (
                 isinstance(pids_limit, bool)
@@ -374,8 +514,6 @@ class Sandbox(ABC):
 
         self.cpu: float | None = float(cpu) if cpu is not None else None
         self.memory_mb: int | None = int(memory_mb) if memory_mb is not None else None
-        self.gpu: float | None = float(gpu) if gpu is not None else None
-        self.disk_mb: int | None = int(disk_mb) if disk_mb is not None else None
         self.pids_limit: int | None = (
             int(pids_limit) if pids_limit is not None else None
         )
@@ -387,7 +525,6 @@ class Sandbox(ABC):
 
         self.instance_id: str | None = None
         self.workdir: Path | None = None
-        self.endpoints: dict[str, str] = {}
         self._started: bool = False
         self._alive: bool = False
 
@@ -400,6 +537,11 @@ class Sandbox(ABC):
     def is_started(self) -> bool:
         """Whether this instance has started."""
         return self._started
+
+    @property
+    def is_alive(self) -> bool:
+        """Whether this instance is currently running."""
+        return self._alive
 
     def _require_alive(self) -> None:
         if not self._alive:
@@ -417,9 +559,6 @@ class Sandbox(ABC):
         return ResourceSpec(
             cpu=self.cpu if self.cpu is not None else base.cpu,
             memory_mb=self.memory_mb if self.memory_mb is not None else base.memory_mb,
-            gpu=self.gpu if self.gpu is not None else base.gpu,
-            kvm=base.kvm,
-            disk_mb=self.disk_mb if self.disk_mb is not None else base.disk_mb,
             pids_limit=(
                 self.pids_limit if self.pids_limit is not None else base.pids_limit
             ),
@@ -467,10 +606,6 @@ class Sandbox(ABC):
             data["cpu"] = self.cpu
         if self.memory_mb is not None:
             data["memory_mb"] = self.memory_mb
-        if self.gpu is not None:
-            data["gpu"] = self.gpu
-        if self.disk_mb is not None:
-            data["disk_mb"] = self.disk_mb
         if self.pids_limit is not None:
             data["pids_limit"] = self.pids_limit
         if self.network is not None:
@@ -550,32 +685,63 @@ class Sandbox(ABC):
         del exc_type, exc, tb
         await self.close()
 
-    @abstractmethod
+    def host_env(
+        self,
+        env_fn: Any,
+        *,
+        manifest: EnvManifest | None = None,
+        lease: LeaseSpec | None = None,
+        default_num_envs: int = 1,
+        cfg: Any = None,
+        device: Any = None,
+    ) -> Any:
+        """Host a Python :class:`Env` or :class:`VectorEnv` inside this sandbox (optional)."""
+        del env_fn, manifest, lease, default_num_envs, cfg, device
+        raise NotImplementedError(
+            f"Sandbox {self.sandbox_name!r} does not support host_env()."
+        )
+
     async def exec(
         self,
         command: str | Sequence[str],
         *,
-        timeout_s: float = 30.0,
+        timeout_s: float | None = None,
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
         """Execute a shell string or argv sequence inside the sandbox."""
+        del command, timeout_s, cwd, env
+        raise NotImplementedError(
+            f"Sandbox {self.sandbox_name!r} does not support exec()."
+        )
 
-    @abstractmethod
     async def put_file(self, rel_path: str, content: bytes) -> None:
         """Write raw bytes to ``rel_path`` relative to the workspace root."""
+        del rel_path, content
+        raise NotImplementedError(
+            f"Sandbox {self.sandbox_name!r} does not support put_file()."
+        )
 
-    @abstractmethod
     async def get_file(self, rel_path: str) -> bytes:
         """Read raw bytes from ``rel_path`` relative to the workspace root."""
+        del rel_path
+        raise NotImplementedError(
+            f"Sandbox {self.sandbox_name!r} does not support get_file()."
+        )
 
     @abstractmethod
     async def health(self) -> bool:
-        """Return whether the sandbox is alive and accepting commands."""
+        """Return whether the sandbox is alive and accepting operations."""
 
-    @abstractmethod
+    async def terminate_active_execs(self) -> None:
+        """Terminate and reap any commands currently running inside this sandbox."""
+        return None
+
     async def reset(self) -> None:
         """Clear transient episode state so warm recycling never leaks data."""
+        raise NotImplementedError(
+            f"Sandbox {self.sandbox_name!r} does not support reset()."
+        )
 
     async def pause(self) -> None:
         """Suspend CPU/GPU usage while preserving sandbox state (optional)."""
@@ -590,13 +756,53 @@ class Sandbox(ABC):
         )
 
 
+_LocalWorkspaceSelfT = TypeVar("_LocalWorkspaceSelfT", bound="LocalWorkspaceSandbox")
+
+
 class LocalWorkspaceSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
-    """Shared base for local host-workspace sandboxes (``venv``, ``nono``, ``bwrap``)."""
+    """Shared base for local host-workspace sandboxes (``local``, ``nono``, ``bwrap``)."""
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._runtime_env: dict[str, str] = {}
         self._owns_workdir: bool = False
+        self._active_procs: set[asyncio.subprocess.Process] = set()
+        self._spawned_pgids: set[int] = set()
+
+    async def _exec_tracked(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: Path,
+        env: dict[str, str],
+        timeout_s: float | None = None,
+    ) -> ExecResult:
+        """Execute ``argv`` while tracking both foreground and lingering session process groups."""
+        return await self.run_subprocess_exec(
+            argv,
+            cwd=cwd,
+            env=env,
+            timeout_s=timeout_s,
+            active_procs=self._active_procs,
+            spawned_pgids=self._spawned_pgids,
+        )
+
+    async def start(
+        self: _LocalWorkspaceSelfT,
+        manifest: EnvManifest | None = None,
+        lease: LeaseSpec | None = None,
+    ) -> _LocalWorkspaceSelfT:
+        """Initialize the local workspace directory and mark the sandbox running."""
+        self._require_unstarted()
+        resolved = self._resolve_lease(manifest, lease)
+        workdir = self._init_local_workspace(resolved)
+        self._runtime_env = self.build_minimal_sandbox_env(
+            home_dir=str(workdir),
+            manifest_env=manifest.env_vars if manifest is not None else None,
+            sandbox_env=self.env_vars,
+            lease_env=resolved.env_vars,
+        )
+        return self
 
     def _init_local_workspace(self, lease: LeaseSpec) -> Path:
         workdir = self.create_workspace(
@@ -611,6 +817,36 @@ class LocalWorkspaceSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         self._started = True
         self._alive = True
         return workdir
+
+    async def exec(
+        self,
+        command: str | Sequence[str],
+        *,
+        timeout_s: float | None = None,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> ExecResult:
+        self._require_alive()
+        assert self.workdir is not None
+        argv = (
+            ["/bin/sh", "-c", command]
+            if isinstance(command, str)
+            else [str(arg) for arg in command]
+        )
+        run_cwd = (
+            CoWWorkspaceMixin.resolve_safe_path(self.workdir, cwd)
+            if cwd is not None
+            else self.workdir
+        )
+        merged_env = dict(self._runtime_env)
+        if env:
+            merged_env.update(env)
+        return await self._exec_tracked(
+            argv,
+            cwd=run_cwd,
+            env=merged_env,
+            timeout_s=timeout_s,
+        )
 
     async def put_file(self, rel_path: str, content: bytes) -> None:
         self._require_alive()
@@ -628,13 +864,21 @@ class LocalWorkspaceSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
     async def health(self) -> bool:
         return self._alive and self.workdir is not None and self.workdir.is_dir()
 
+    async def terminate_active_execs(self) -> None:
+        await self.terminate_active_procs(
+            self._active_procs,
+            spawned_pgids=self._spawned_pgids,
+        )
+
     async def reset(self) -> None:
         self._require_alive()
         assert self.workdir is not None
+        await self.terminate_active_execs()
         CoWWorkspaceMixin.clear_directory(self.workdir)
 
     async def close(self) -> None:
         self._alive = False
+        await self.terminate_active_execs()
         if self._owns_workdir and self.workdir is not None:
             self.remove_workspace(self.workdir)
         self._owns_workdir = False
