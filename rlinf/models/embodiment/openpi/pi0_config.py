@@ -44,12 +44,17 @@ class Pi0Config:
     # the current frame.
     short_memory_temporal_layers: tuple[int, ...] = (3, 7, 11, 15)
     short_memory_drop_history_layer: int = 15
+    batch_invariant_ops: bool = False
 
     def __post_init__(self):
         if self.pi05 and self.max_token_len == 48:
             object.__setattr__(self, "max_token_len", 200)
         if self.discrete_state_input is None:
             object.__setattr__(self, "discrete_state_input", self.pi05)
+        if self.batch_invariant_ops and self.pytorch_numerics:
+            raise ValueError(
+                "batch_invariant_ops=True cannot be combined with pytorch_numerics=True."
+            )
 
     def fake_obs(self, batch_size: int = 1) -> model.Observation:
         image = torch.ones(batch_size, *model.IMAGE_RESOLUTION, 3)

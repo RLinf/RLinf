@@ -263,6 +263,19 @@ def test_collect_param_names_need_sync_keeps_tied_aliases_and_persistent_buffers
     ]
 
 
+def test_collect_param_names_need_sync_removes_compile_and_checkpoint_wrappers():
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
+        checkpoint_wrapper,
+    )
+
+    model = torch.nn.Module()
+    layer = torch.nn.Linear(2, 1)
+    layer.bias.requires_grad_(False)
+    layer.register_buffer("scale", torch.ones(1))
+    model.block = checkpoint_wrapper(torch.compile(layer, backend="eager"))
+    assert collect_param_names_need_sync(model) == ["block.weight", "block.scale"]
+
+
 async def _init_patch_syncers(
     sender_syncer: PatchWeightSyncer,
     receiver_syncer: PatchWeightSyncer,
@@ -3321,31 +3334,45 @@ def test_prepare_sglang_patch_state_reshapes_promoted_scalars():
     assert prepared["weight"].shape == (2, 2)
 
 
-def test_sglang_server_process_health_uses_control_url(monkeypatch):
+def test_sglang_server_process_health_uses_control_url():
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
     from types import SimpleNamespace
 
     from rlinf.workers.rollout.sglang import process as process_mod
 
-    proc = process_mod.SGLangServerProcess(
-        server_args_kwargs={},
-        acquire_free_port=lambda *_: 0,
-        server_type="embodied",
-        bind_host="127.0.0.1",
-        advertise_host="10.0.0.5",
-        apply_rlinf_patch=False,
-    )
-    requested_urls: list[str] = []
-    monkeypatch.setattr(
-        process_mod.requests,
-        "get",
-        lambda url, **kwargs: (
-            requested_urls.append(url) or SimpleNamespace(status_code=200)
-        ),
-    )
-    proc._server_proc = SimpleNamespace(is_alive=lambda: True)
-    proc._server_port = 31234
-    assert proc.is_healthy()
-    assert requested_urls == ["http://127.0.0.1:31234/health"]
+    seen_requests: list[tuple[str, str]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen_requests.append((self.client_address[0], self.path))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        proc = process_mod.SGLangServerProcess(
+            server_args_kwargs={},
+            acquire_free_port=lambda *_: 0,
+            server_type="embodied",
+            bind_host="127.0.0.1",
+            advertise_host="10.0.0.5",
+            apply_rlinf_patch=False,
+        )
+        proc._server_proc = SimpleNamespace(is_alive=lambda: True)
+        proc._server_port = server.server_port
+        assert proc.get_control_url() == f"http://127.0.0.1:{server.server_port}"
+        assert proc.is_healthy()
+        assert seen_requests == [("127.0.0.1", "/health")]
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_validate_embodied_sglang_weight_sync_cfg():
@@ -3557,12 +3584,16 @@ def test_sglang_router_verify_routes_and_embodied_paths():
     thread.start()
     try:
         router = SGLangRouterWorker.__new__(SGLangRouterWorker)
+        router._proc = None
+        router._http_client = None
         router._router_url = f"http://127.0.0.1:{server.server_port}"
+        try:
+            router.verify_routes(["/v1/actions/generations", "/rollout/generate"])
 
-        router.verify_routes(["/v1/actions/generations", "/rollout/generate"])
-
-        with pytest.raises(RuntimeError, match=r"/missing_route.*HTTP 404"):
-            router.verify_routes(["/v1/actions/generations", "/missing_route"])
+            with pytest.raises(RuntimeError, match=r"/missing_route.*HTTP 404"):
+                router.verify_routes(["/v1/actions/generations", "/missing_route"])
+        finally:
+            router.stop()
     finally:
         server.shutdown()
         server.server_close()
@@ -4396,6 +4427,8 @@ def sglang_args_worker(monkeypatch):
         load_mtp=True,
         sglang_options=None,
         weight_reload="sync",
+        is_collocated=True,
+        is_auto=False,
     ):
         worker = object.__new__(SGLangWorker)
         worker._logger = logging.getLogger("sglang-args-test")
@@ -4403,6 +4436,10 @@ def sglang_args_worker(monkeypatch):
         worker._rank = 1
         # The port-lock service normally lives in the scheduler process.
         worker._port_lock = SimpleNamespace(acquire=lambda port: True)
+        worker._placement = SimpleNamespace(
+            is_collocated=is_collocated,
+            is_auto=is_auto,
+        )
         worker.weight_reload = weight_reload
         worker._cfg = OmegaConf.create(
             {
@@ -4932,6 +4969,8 @@ class TestMegatronSGLangWeightSync:
     def test_qwen35_server_args_preserve_vision_dp(
         self, vision_dp, load_mtp, sglang_args_worker
     ):
+        from sglang.srt.server_args import ServerArgs
+
         worker = sglang_args_worker(
             load_mtp=load_mtp,
             sglang_options={}
@@ -4939,9 +4978,10 @@ class TestMegatronSGLangWeightSync:
             else {"mm_enable_dp_encoder": vision_dp},
         )
         args = worker._build_server_args()
-        assert args["mm_enable_dp_encoder"] is (vision_dp is True)
-        assert args["speculative_algorithm"] == ("NEXTN" if load_mtp else None)
-        assert args["speculative_draft_model_path"] == (
+        actual = ServerArgs(**args)
+        assert actual.mm_enable_dp_encoder is (vision_dp is True)
+        assert actual.speculative_algorithm == ("NEXTN" if load_mtp else None)
+        assert actual.speculative_draft_model_path == (
             "/unused/checkpoint" if load_mtp else None
         )
 
@@ -4957,48 +4997,26 @@ class TestMegatronSGLangWeightSync:
         training_backend,
         weight_reload,
         sglang_args_worker,
-        caplog,
         monkeypatch,
         legacy_fields,
     ):
-        import dataclasses
+        import re
 
-        import sglang.srt.server_args as server_args_mod
         from sglang.srt.server_args import ServerArgs
 
         from rlinf.workers.rollout.sglang import sglang_worker
+        from rlinf.workers.rollout.sglang.server_args import get_server_args_fields
 
-        real_server_args = ServerArgs
-        passed_kwargs: dict = {}
-        if dataclasses.is_dataclass(real_server_args):
-            if legacy_fields:
-                fields = dict(real_server_args.__dataclass_fields__)
-                for name in ("mm_enable_dp_encoder", "mamba_scheduler_strategy"):
-                    fields.pop(name, None)
-                monkeypatch.setattr(real_server_args, "__dataclass_fields__", fields)
-            server_args_fields = sglang_worker._get_server_args_fields(real_server_args)
-        else:
-            all_fields = sglang_worker._get_server_args_fields(real_server_args)
-            dropped = (
-                {"mm_enable_dp_encoder", "mamba_scheduler_strategy"}
-                if legacy_fields
-                else set()
-            )
-
-            class _ServerArgsProxy:
-                __struct_fields__ = tuple(f for f in all_fields if f not in dropped)
-
-                def __new__(cls, **kwargs):
-                    passed_kwargs.update(kwargs)
-                    return real_server_args(**kwargs)
-
-            monkeypatch.setattr(server_args_mod, "ServerArgs", _ServerArgsProxy)
-            server_args_fields = sglang_worker._get_server_args_fields(_ServerArgsProxy)
-
-        options = {
+        all_fields = get_server_args_fields(ServerArgs)
+        mamba_strategy_key = (
+            "mamba_radix_cache_strategy"
+            if "mamba_radix_cache_strategy" in all_fields
+            else "mamba_scheduler_strategy"
+        )
+        candidate_options = {
             "mm_enable_dp_encoder": True,
             "disable_radix_cache": False,
-            "mamba_scheduler_strategy": "extra_buffer",
+            mamba_strategy_key: "extra_buffer",
             "mamba_track_interval": 128,
             "speculative_algorithm": "EAGLE",
             "speculative_draft_model_path": "/explicit/draft",
@@ -5008,23 +5026,55 @@ class TestMegatronSGLangWeightSync:
             "speculative_eagle_topk": 2,
         }
         if model_type == "qwen3_5" and training_backend == "megatron":
-            options["speculative_draft_model_path"] = "/unused/checkpoint"
+            candidate_options["speculative_draft_model_path"] = "/unused/checkpoint"
+        options = {
+            name: value
+            for name, value in candidate_options.items()
+            if name in all_fields
+        }
+        assert options
+
+        dropped_fields: list[str] = []
+        if legacy_fields:
+            dropped_fields = [
+                name
+                for name in ("mm_enable_dp_encoder", mamba_strategy_key)
+                if name in options
+            ]
+            for fallback in ("disable_radix_cache", "speculative_num_steps"):
+                if len(dropped_fields) >= 2:
+                    break
+                if fallback in options and fallback not in dropped_fields:
+                    dropped_fields.append(fallback)
+            dropped_fields.sort()
+            reduced_fields = set(all_fields) - set(dropped_fields)
+            monkeypatch.setattr(
+                sglang_worker,
+                "get_server_args_fields",
+                lambda _cls: reduced_fields,
+            )
+
         worker = sglang_args_worker(
             model_type,
             training_backend,
             sglang_options=options,
             weight_reload=weight_reload,
+            is_collocated="enable_draft_weights_cpu_backup" in all_fields,
         )
+        if legacy_fields:
+            assert dropped_fields
+            expected_pattern = r"Unknown SGLang ServerArgs field\(s\).*" + r".*".join(
+                re.escape(name) for name in dropped_fields
+            )
+            with pytest.raises(ValueError, match=expected_pattern):
+                worker._build_server_args()
+            return
         args = worker._build_server_args()
         for name, value in options.items():
-            if name in server_args_fields:
-                assert args[name] == value
-            else:
-                if dataclasses.is_dataclass(real_server_args):
-                    assert name not in args
-                else:
-                    assert name not in passed_kwargs
-                assert f"has no field {name!r}" in caplog.text
+            assert args[name] == value
+        actual = ServerArgs(**args)
+        for name, value in options.items():
+            assert getattr(actual, name) == value
 
     @pytest.mark.parametrize("load_mtp", [False, True])
     @pytest.mark.parametrize(
@@ -5127,6 +5177,40 @@ class TestMegatronSGLangWeightSync:
             scheduler.sync_hf_weight(SyncHFWeightInput())
         assert replies == []
         assert not any(event[0] == "flush" for event in events)
+
+    def test_sglang_sync_hf_weight_reuses_name_renamer_across_buckets(
+        self, weight_sync_receiver, monkeypatch
+    ):
+        from rlinf.hybrid_engines.sglang.common.io_struct import SyncHFWeightInput
+
+        expected = {
+            f"weight_{i}": torch.tensor([[float(i), float(i + 1)]]) for i in range(3)
+        }
+        scheduler, model, _, _ = weight_sync_receiver(
+            expected,
+            [{name: value} for name, value in expected.items()],
+            multimodal=False,
+            header=True,
+        )
+        orig_renamer = scheduler._hf_to_sglang_name
+        rename_calls = 0
+
+        def _counting_renamer(m):
+            nonlocal rename_calls
+            rename_calls += 1
+            return orig_renamer(m)
+
+        monkeypatch.setattr(scheduler, "_hf_to_sglang_name", _counting_renamer)
+        scheduler.sync_hf_weight(SyncHFWeightInput())
+        assert rename_calls == 1
+        for name, value in expected.items():
+            _assert_tensor_bits_equal(model.get_parameter(name), value)
+
+        # Direct batch_load_hf_weight(bucket) with rename=None still builds a renamer.
+        updated = torch.tensor([[9.0, 10.0]])
+        scheduler.batch_load_hf_weight({"weight_0": updated})
+        assert rename_calls == 2
+        _assert_tensor_bits_equal(model.get_parameter("weight_0"), updated)
 
     @pytest.mark.parametrize(
         "load_mtp,corrupt",
@@ -5248,24 +5332,42 @@ class TestMegatronSGLangWeightSync:
         assert replies == []
 
     @pytest.mark.parametrize(
-        "model_type,backend,load_mtp,algorithm,expected",
+        "model_type,backend,load_mtp,algorithm",
         [
-            ("qwen3_5", "fsdp", False, "NEXTN", "auto"),
-            ("deepseek_v3", "megatron", False, "NEXTN", "auto"),
-            ("glm4_moe_lite", "megatron", False, "NEXTN", "auto"),
+            ("qwen3_5", "fsdp", False, "NEXTN"),
+            ("deepseek_v3", "megatron", False, "NEXTN"),
+            ("glm4_moe_lite", "megatron", False, "NEXTN"),
         ],
     )
     @pytest.mark.parametrize("resume", [None, "/resumed/actor"])
+    @pytest.mark.parametrize("has_draft_load_format", [True, False])
     def test_independent_draft_loads_checkpoint(
         self,
         model_type,
         backend,
         load_mtp,
         algorithm,
-        expected,
         resume,
+        has_draft_load_format,
         sglang_args_worker,
+        monkeypatch,
     ):
+        from sglang.srt.server_args import ServerArgs
+
+        from rlinf.workers.rollout.sglang import sglang_worker
+        from rlinf.workers.rollout.sglang.server_args import get_server_args_fields
+
+        fields = set(get_server_args_fields(ServerArgs)) | {
+            "enable_draft_weights_cpu_backup",
+        }
+        if has_draft_load_format:
+            fields.add("speculative_draft_load_format")
+        else:
+            fields.discard("speculative_draft_load_format")
+        monkeypatch.setattr(
+            sglang_worker, "get_server_args_fields", lambda _cls: fields
+        )
+
         worker = sglang_args_worker(
             model_type=model_type,
             training_backend=backend,
@@ -5276,7 +5378,44 @@ class TestMegatronSGLangWeightSync:
             },
         )
         worker._cfg.runner.resume_dir = resume
-        assert worker._build_server_args()["load_format"] == expected
+        args = worker._build_server_args()
+        if has_draft_load_format:
+            assert args["load_format"] == "dummy"
+            assert args["speculative_draft_load_format"] == "auto"
+        else:
+            assert args["load_format"] == "auto"
+        assert args["enable_draft_weights_cpu_backup"] is True
+
+        if model_type == "qwen3_5" and resume is None and has_draft_load_format:
+            # Verify worker will_offload wiring (AUTO offloads, disaggregated
+            # does not) and real ServerArgs instantiation for stripped "NONE".
+            auto_args = sglang_args_worker(
+                model_type="qwen3_5",
+                training_backend="fsdp",
+                load_mtp=False,
+                is_collocated=False,
+                is_auto=True,
+                sglang_options={"speculative_algorithm": "NEXTN"},
+            )._build_server_args()
+            assert auto_args["enable_draft_weights_cpu_backup"] is True
+
+            disagg_args = sglang_args_worker(
+                model_type="qwen3_5",
+                training_backend="fsdp",
+                load_mtp=False,
+                is_collocated=False,
+                sglang_options={"speculative_algorithm": "NEXTN"},
+            )._build_server_args()
+            assert "enable_draft_weights_cpu_backup" not in disagg_args
+
+            disabled_args = sglang_args_worker(
+                model_type="qwen3_5",
+                training_backend="fsdp",
+                load_mtp=False,
+                sglang_options={"speculative_algorithm": "NONE"},
+            )._build_server_args()
+            assert "speculative_algorithm" not in disabled_args
+            assert ServerArgs(**disabled_args).speculative_algorithm is None
 
     def test_megatron_inference_sync_across_parallel_layouts(self, tmp_path):
         pytest.importorskip("megatron.training")
@@ -5393,9 +5532,17 @@ class TestMegatronSGLangWeightSync:
     ):
         from sglang.srt.server_args import ServerArgs
 
+        from rlinf.workers.rollout.sglang.server_args import get_server_args_fields
+
+        valid_fields = get_server_args_fields(ServerArgs)
+        mamba_strategy_key = (
+            "mamba_radix_cache_strategy"
+            if "mamba_radix_cache_strategy" in valid_fields
+            else "mamba_scheduler_strategy"
+        )
         options = dict.fromkeys(
             (
-                "mamba_scheduler_strategy",
+                mamba_strategy_key,
                 "mamba_full_memory_ratio",
                 "mm_enable_dp_encoder",
                 "disable_radix_cache",
@@ -5403,12 +5550,24 @@ class TestMegatronSGLangWeightSync:
                 "speculative_num_steps",
             )
         )
+        if not load_mtp:
+            options.update(
+                {
+                    "kv_cache_dtype": "fp8_e4m3",
+                    "log_level": "warning",
+                    "torch_compile_max_bs": 256,
+                    "attention_backend": None,
+                    "enable_ep_moe": True,
+                }
+            )
         worker = sglang_args_worker(load_mtp=load_mtp, sglang_options=options)
+        if not load_mtp:
+            worker._cfg_rollout.max_running_requests = 64
         args = worker._build_server_args()
         actual = ServerArgs(**args)
         defaults = ServerArgs(model_path="/unused/checkpoint")
         for name in (
-            "mamba_scheduler_strategy",
+            mamba_strategy_key,
             "mamba_full_memory_ratio",
             "mm_enable_dp_encoder",
         ):
@@ -5419,6 +5578,15 @@ class TestMegatronSGLangWeightSync:
             assert actual.speculative_num_steps == 1
         else:
             assert actual.speculative_algorithm is None
+            assert args["kv_cache_dtype"] == "fp8_e4m3"
+            assert args["log_level"] == "warning"
+            assert args["torch_compile_max_bs"] == 64
+            assert args["ep_size"] == 4
+            assert "attention_backend" not in args
+            assert "moe_a2a_backend" not in args
+            if "moe_a2a_backend" in valid_fields:
+                assert actual.moe_a2a_backend == defaults.moe_a2a_backend
+            assert actual.attention_backend == defaults.attention_backend
 
     def test_sglang_preserves_explicit_false_and_zero(self, sglang_args_worker):
         options = {
@@ -5429,6 +5597,99 @@ class TestMegatronSGLangWeightSync:
         args = sglang_args_worker(sglang_options=options)._build_server_args()
         for name, value in options.items():
             assert args[name] == value
+
+    def test_sglang_server_backend_forwards_worker_rollout_env(self, monkeypatch):
+        from omegaconf import OmegaConf
+
+        from rlinf.workers.rollout.backend import RlinfContext
+        from rlinf.workers.rollout.sglang import backends as backends_mod
+        from rlinf.workers.rollout.sglang import sglang_worker as worker_mod
+
+        captured: dict[str, object] = {}
+
+        class _FakeProcess:
+            def __init__(self, **kwargs):
+                captured["process_kwargs"] = kwargs
+
+            def start(self):
+                pass
+
+            def terminate(self):
+                pass
+
+            def get_control_url(self):
+                return "http://127.0.0.1:30000"
+
+            def get_server_url(self):
+                return "http://127.0.0.1:30000"
+
+        monkeypatch.setattr(backends_mod, "SGLangServerProcess", _FakeProcess)
+
+        async def _fake_frontend(self):
+            return None
+
+        monkeypatch.setattr(
+            backends_mod.SGLangServerBackend,
+            "_initialize_entry_frontend",
+            _fake_frontend,
+        )
+
+        # Secondary rollout group has its own env distinct from root cfg.rollout.sglang.
+        root_cfg = OmegaConf.create(
+            {
+                "rollout": {
+                    "sglang": {
+                        "backend_type": "server",
+                        "env": {"ROOT_ONLY": "root"},
+                    }
+                },
+            }
+        )
+        worker = object.__new__(worker_mod.SGLangWorker)
+        worker._cfg = root_cfg
+        worker._cfg_rollout = OmegaConf.create(
+            {
+                "sglang": {
+                    "backend_type": "server",
+                    "env": {"JUDGE_FLAG": "1"},
+                }
+            }
+        )
+        worker._server_type = "srt"
+        worker._backend_type = None
+        worker._session_server_enabled = False
+        worker._rank = 0
+        worker._use_auto_scheduler = False
+        worker.weight_reload = None
+        worker._worker_address = "addr-0"
+        worker._placement = SimpleNamespace(
+            rollout_model_instance_id=lambda _rank: 0,
+            rollout_nnodes_per_model_instance=1,
+            is_collocated=False,
+        )
+        worker._build_server_args = lambda: {
+            "model_path": "/unused",
+            "dtype": "bfloat16",
+        }
+        worker.acquire_free_port = lambda _p=None: 30000
+        worker.log_info = lambda _msg: None
+        worker.log_error = lambda _msg: None
+
+        asyncio.run(worker.init_worker())
+        assert captured["process_kwargs"]["extra_env"] == {"JUDGE_FLAG": "1"}
+        assert isinstance(worker._backend._rlinf_ctx, RlinfContext)
+
+        # Secondary rollout group without env must not inherit root cfg.rollout.sglang.env.
+        worker._cfg_rollout = OmegaConf.create({"sglang": {"backend_type": "server"}})
+        asyncio.run(worker.init_worker())
+        assert captured["process_kwargs"]["extra_env"] is None
+
+        # Secondary rollout group on engine mode must reject non-empty env.
+        worker._cfg_rollout = OmegaConf.create(
+            {"sglang": {"backend_type": "engine", "env": {"JUDGE_FLAG": "1"}}}
+        )
+        with pytest.raises(ValueError, match="backend_type='server'"):
+            asyncio.run(worker.init_worker())
 
 
 def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
@@ -6162,11 +6423,7 @@ class TestSGLang0522Compatibility:
         import dataclasses
 
         msgspec = pytest.importorskip("msgspec")
-        pytest.importorskip("sglang.srt.server_args")
-        from rlinf.workers.rollout.sglang.sglang_worker import (
-            _get_server_args_fields,
-            _server_args_to_dict,
-        )
+        from rlinf.workers.rollout.sglang.server_args import get_server_args_fields
 
         @dataclasses.dataclass
         class _LegacyArgs:
@@ -6177,26 +6434,16 @@ class TestSGLang0522Compatibility:
             model_path: str
             cuda_graph_max_bs_decode: int = 16
 
-        assert _get_server_args_fields(_LegacyArgs) == {
+        assert get_server_args_fields(_LegacyArgs) == {
             "model_path",
             "cuda_graph_max_bs",
         }
-        assert _get_server_args_fields(_ModernArgs) == {
+        assert get_server_args_fields(_ModernArgs) == {
             "model_path",
             "cuda_graph_max_bs_decode",
         }
-        assert _server_args_to_dict(_LegacyArgs(model_path="/m")) == {
-            "model_path": "/m",
-            "cuda_graph_max_bs": 8,
-        }
-        assert _server_args_to_dict(_ModernArgs(model_path="/m")) == {
-            "model_path": "/m",
-            "cuda_graph_max_bs_decode": 16,
-        }
         with pytest.raises(TypeError, match="Unsupported ServerArgs type"):
-            _get_server_args_fields(object)
-        with pytest.raises(TypeError, match="Unsupported ServerArgs type"):
-            _server_args_to_dict(object())
+            get_server_args_fields(object)
 
     @pytest.mark.parametrize("server_args_kind", ["dataclass", "struct"])
     def test_sglang_worker_server_args_passthrough_and_trust_mm_hashes(
@@ -6268,6 +6515,7 @@ class TestSGLang0522Compatibility:
         def _build(*, session_server: dict, sglang_extra: dict):
             worker = object.__new__(SGLangWorker)
             worker.weight_reload = None
+            worker._placement = SimpleNamespace(is_collocated=True, is_auto=False)
             worker.acquire_free_port = lambda: 18888
             worker.log_on_first_rank = lambda _msg: None
             worker.log_warning = lambda _msg: None
@@ -6318,6 +6566,9 @@ class TestSGLang0522Compatibility:
         assert built["disable_fast_image_processor"] is True
         assert built["max_mamba_cache_size"] == 512
         assert built["mamba_radix_cache_strategy"] == "extra_buffer"
+        actual = fake_sa_mod.ServerArgs(**built)
+        assert actual.cuda_graph_max_bs_decode == 8
+        assert actual.trust_mm_content_hashes is True
 
         # Unset (None), disabled (0), use_media_urls=False, or explicit False keeps it False.
         for ss, extra in (
@@ -6335,10 +6586,12 @@ class TestSGLang0522Compatibility:
                 {"mm_preprocess_cache_size_mb": 4096, "trust_mm_content_hashes": False},
             ),
         ):
-            assert (
-                _build(session_server=ss, sglang_extra=extra)["trust_mm_content_hashes"]
-                is False
-            )
+            case_args = _build(session_server=ss, sglang_extra=extra)
+            assert fake_sa_mod.ServerArgs(**case_args).trust_mm_content_hashes is False
+            if "trust_mm_content_hashes" in extra:
+                assert case_args["trust_mm_content_hashes"] is False
+            else:
+                assert "trust_mm_content_hashes" not in case_args
 
     def test_sglang_config_env_and_mamba_radix_cache_strategy(self):
         from omegaconf import OmegaConf
@@ -6505,71 +6758,84 @@ class TestSGLang0522Compatibility:
             _ = RewardVideoProcessor.__new__(RewardVideoProcessor).image_token_id
 
     def test_http_client_empty_and_whitespace_200_sync_and_async(self, monkeypatch):
+        import json
         import sys
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
 
-        from aiohttp import web
+        import msgpack
 
-        from rlinf.utils import http_client as http_client_mod
         from rlinf.utils.http_client import InferenceHTTPClient
 
-        sync_client = InferenceHTTPClient("http://127.0.0.1:12345")
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                if self.path in ("/empty", "/release_memory_occupation", "/bin"):
+                    body = b""
+                    content_type = "text/plain"
+                elif self.path == "/whitespace":
+                    body = b"  \r\n\t "
+                    content_type = "text/plain"
+                elif self.path == "/msgpack":
+                    body = msgpack.packb([{"ok": True}], use_bin_type=True)
+                    content_type = "application/msgpack"
+                else:
+                    body = json.dumps({"status": "ok"}).encode("utf-8")
+                    content_type = "application/json"
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
 
-        def _fake_resp(content: bytes, headers: dict, json_val=None):
-            return SimpleNamespace(
-                status_code=200,
-                ok=True,
-                content=content,
-                text=content.decode("utf-8", errors="ignore"),
-                headers=headers,
-                json=lambda: json_val
-                if json_val is not None
-                else (_ for _ in ()).throw(AssertionError("unexpected json()")),
-            )
+            def log_message(self, format, *args):
+                return
 
-        for body in (b"", b"  \r\n\t "):
-            monkeypatch.setattr(
-                http_client_mod.requests,
-                "post",
-                lambda *a, _b=body, **kw: _fake_resp(_b, {}),
-            )
-            assert sync_client.post("/release_memory_occupation", {}) == {}
-        with pytest.raises(RuntimeError, match="expected a msgpack response"):
-            sync_client.post("/bin", {}, msgpack=True)
-        # Validate content-type before lazily importing optional msgspec.
-        monkeypatch.setitem(sys.modules, "msgspec", None)
-        with pytest.raises(RuntimeError, match="Expected a msgpack rollout response"):
-            sync_client.post("/bin", {}, response_msgpack=True)
-
-        async def _run_async():
-            async def handle(request):
-                if request.path in ("/empty", "/release_memory_occupation"):
-                    return web.Response(status=200, body=b"")
-                if request.path == "/whitespace":
-                    return web.Response(status=200, body=b"  \n\t ")
-                return web.json_response({"status": "ok"})
-
-            app = web.Application()
-            app.router.add_post("/{path:.*}", handle)
-            runner = web.AppRunner(app)
-            await runner.setup()
-            await web.TCPSite(runner, "127.0.0.1", 0).start()
-            client = InferenceHTTPClient(f"http://127.0.0.1:{runner.addresses[0][1]}")
-            try:
-                assert await client.async_post("/empty", {}) == {}
-                assert await client.async_post("/whitespace", {}) == {}
-                assert await client.async_release_memory_occupation() == {}
-                assert await client.async_post("/json", {}) == {"status": "ok"}
+        server = HTTPServer(("127.0.0.1", 0), _Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        try:
+            # Plain msgpack decoding works without optional msgspec installed.
+            monkeypatch.setitem(sys.modules, "msgspec", None)
+            with InferenceHTTPClient(base_url) as sync_client:
+                assert sync_client.post("/empty", {}) == {}
+                assert sync_client.post("/whitespace", {}) == {}
+                assert sync_client.post("/release_memory_occupation", {}) == {}
+                assert sync_client.post("/json", {}) == {"status": "ok"}
+                assert sync_client.post("/msgpack", {}, response_msgpack=True) == [
+                    {"ok": True}
+                ]
                 with pytest.raises(RuntimeError, match="expected a msgpack response"):
-                    await client.async_post("/empty", {}, msgpack=True)
+                    sync_client.post("/bin", {}, msgpack=True)
                 with pytest.raises(
                     RuntimeError, match="Expected a msgpack rollout response"
                 ):
-                    await client.async_post("/empty", {}, response_msgpack=True)
-            finally:
-                await client.aclose()
-                await runner.cleanup()
+                    sync_client.post("/bin", {}, response_msgpack=True)
 
-        asyncio.run(_run_async())
+            async def _run_async():
+                async with InferenceHTTPClient(base_url) as client:
+                    assert await client.async_post("/empty", {}) == {}
+                    assert await client.async_post("/whitespace", {}) == {}
+                    assert await client.async_release_memory_occupation() == {}
+                    assert await client.async_post("/json", {}) == {"status": "ok"}
+                    assert await client.async_post(
+                        "/msgpack", {}, response_msgpack=True
+                    ) == [{"ok": True}]
+                    with pytest.raises(
+                        RuntimeError, match="expected a msgpack response"
+                    ):
+                        await client.async_post("/empty", {}, msgpack=True)
+                    with pytest.raises(
+                        RuntimeError, match="Expected a msgpack rollout response"
+                    ):
+                        await client.async_post("/empty", {}, response_msgpack=True)
+
+            asyncio.run(_run_async())
+        finally:
+            server.shutdown()
+            server.server_close()
 
     def test_embodied_scheduler_run_task_method_unpacks_io_struct(self, monkeypatch):
         stubs = _ensure_embodied_sglang_stubs(monkeypatch)
@@ -6773,5 +7039,452 @@ class TestSGLang0522Compatibility:
                 SGLangWorker.get_sampling_param_from_config(cfg_bad)
 
 
+def _materialize_tensors_gloo_worker(rank: int, world_size: int, store_path: str):
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import Partial, Replicate, Shard, distribute_tensor
+
+    from rlinf.utils.utils import materialize_tensors
+
+    store = dist.FileStore(store_path, world_size)
+    dist.init_process_group("gloo", store=store, rank=rank, world_size=world_size)
+    try:
+        mesh_1d = init_device_mesh("cpu", (world_size,))
+        mesh_no_shard = init_device_mesh("cpu", (world_size, 1))
+
+        torch.manual_seed(42)
+        src_even_d0 = torch.randn(6, 4, dtype=torch.float32)
+        src_uneven_d0 = torch.randn(5, 3, dtype=torch.float32)
+        src_tiny_d0 = torch.randn(2, 5, dtype=torch.float32)  # N < world_size=3
+        src_even_d1 = torch.randn(4, 6, dtype=torch.float32)
+        src_uneven_d1 = torch.randn(2, 5, dtype=torch.float32)
+        src_int_d0 = torch.arange(15, dtype=torch.int64).reshape(5, 3)
+        src_repl = torch.randn(4, 4, dtype=torch.float32)
+        src_no_shard = torch.randn(4, 3, dtype=torch.float32)
+        src_zero = torch.empty(0, 4, dtype=torch.float32)
+        src_plain = torch.randn(3, 3, dtype=torch.float32)
+        src_partial_local = torch.full((3, 3), float(rank + 1), dtype=torch.float32)
+
+        dt_even_d0 = distribute_tensor(src_even_d0, mesh_1d, [Shard(0)])
+        dt_uneven_d0 = distribute_tensor(src_uneven_d0, mesh_1d, [Shard(0)])
+        dt_tiny_d0 = distribute_tensor(src_tiny_d0, mesh_1d, [Shard(0)])
+        dt_even_d1 = distribute_tensor(src_even_d1, mesh_1d, [Shard(1)])
+        dt_uneven_d1 = distribute_tensor(src_uneven_d1, mesh_1d, [Shard(1)])
+        dt_int_d0 = distribute_tensor(src_int_d0, mesh_1d, [Shard(0)])
+        dt_repl = distribute_tensor(src_repl, mesh_1d, [Replicate()])
+        dt_no_shard = distribute_tensor(
+            src_no_shard, mesh_no_shard, [Replicate(), Shard(0)]
+        )
+        dt_zero = distribute_tensor(src_zero, mesh_1d, [Shard(0)])
+        dt_partial = torch.distributed.tensor.DTensor.from_local(
+            src_partial_local, mesh_1d, [Partial()]
+        )
+
+        inputs = [
+            dt_even_d0,
+            dt_uneven_d0,
+            dt_tiny_d0,
+            dt_even_d1,
+            dt_uneven_d1,
+            dt_int_d0,
+            dt_repl,
+            dt_no_shard,
+            dt_zero,
+            src_plain,
+            dt_partial,
+        ]
+        target_dtypes = [torch.float16] * len(inputs)
+
+        # Count coalesced all_gather_into_tensor invocations: all 6 single-dim
+        # Shard tensors on mesh_1d must coalesce into one collective call.
+        orig_all_gather = dist.all_gather_into_tensor
+        gather_calls = 0
+
+        def _counting_all_gather(*args, **kwargs):
+            nonlocal gather_calls
+            gather_calls += 1
+            assert args[0].dtype == torch.uint8 and args[1].dtype == torch.uint8, (
+                f"Expected raw uint8 views for all_gather_into_tensor, got "
+                f"{args[0].dtype} and {args[1].dtype}"
+            )
+            return orig_all_gather(*args, **kwargs)
+
+        dist.all_gather_into_tensor = _counting_all_gather
+        try:
+            outputs = materialize_tensors(inputs, dtypes=target_dtypes)
+        finally:
+            dist.all_gather_into_tensor = orig_all_gather
+
+        assert gather_calls == 1, f"Expected 1 coalesced all_gather, got {gather_calls}"
+
+        expected = [
+            src_even_d0.to(torch.float16),
+            src_uneven_d0.to(torch.float16),
+            src_tiny_d0.to(torch.float16),
+            src_even_d1.to(torch.float16),
+            src_uneven_d1.to(torch.float16),
+            src_int_d0,  # non-floating keeps int64
+            src_repl.to(torch.float16),
+            src_no_shard.to(torch.float16),
+            src_zero.to(torch.float16),
+            src_plain.to(torch.float16),
+            torch.full(
+                (3, 3), float(sum(range(1, world_size + 1))), dtype=torch.float16
+            ),
+        ]
+        assert len(outputs) == len(expected)
+        for idx, (got, exp) in enumerate(zip(outputs, expected)):
+            assert got.dtype == exp.dtype, f"Index {idx}: {got.dtype} != {exp.dtype}"
+            assert got.shape == exp.shape, f"Index {idx}: {got.shape} != {exp.shape}"
+            assert torch.equal(got, exp), f"Index {idx}: values differ"
+
+        # Non-sender discard_output=True must still complete collectives and return None entries.
+        discarded = materialize_tensors(
+            inputs, dtypes=target_dtypes, discard_output=True
+        )
+        assert discarded == [None] * len(inputs)
+
+        # Verify divide_model_to_bucket uses global target-dtype bytes without world_size overcounting.
+        from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+        mgr = FSDPModelManager.__new__(FSDPModelManager)
+        # 2 tensors x (6*4 elems * 2 bytes fp16 = 48 B) = 96 B -> fits in one 100 B bucket
+        # (old buggy formula counted 6*4*4*3 = 288 B per tensor -> 2 buckets).
+        mgr.bucket_capacity = 100
+        sd = {"w0": dt_even_d0, "w1": dt_even_d0}
+        buckets = mgr.divide_model_to_bucket(sd, dtype=torch.float16)
+        assert len(buckets) == 1, (
+            f"Expected 1 bucket at 100B capacity, got {len(buckets)}"
+        )
+        assert set(buckets[0].keys()) == {"w0", "w1"}
+
+        # Verify flush-before-overflow isolates an oversized tensor into its own bucket.
+        src_huge = torch.randn(25, 4, dtype=torch.float32)  # 200 B in fp16
+        dt_huge = distribute_tensor(src_huge, mesh_1d, [Shard(0)])
+        isolated = mgr.divide_model_to_bucket(
+            {"small0": dt_even_d0, "huge": dt_huge, "small1": dt_even_d0},
+            dtype=torch.float16,
+        )
+        assert [list(b.keys()) for b in isolated] == [
+            ["small0"],
+            ["huge"],
+            ["small1"],
+        ]
+
+        # Verify large Shard(0) direct path (even + uneven) and bounded recv_buf sub-chunking.
+        import rlinf.utils.utils as utils_mod
+
+        orig_direct = utils_mod._COALESCE_DIRECT_BYTES
+        orig_max_recv = utils_mod._COALESCE_MAX_RECV_BYTES
+        # 48 B threshold: dt_even_d0 (48 B), dt_huge (200 B, uneven 25/3), and dt_fp8 (48 B)
+        # take direct path (gathering via raw uint8 views); remaining Shard tensors split across
+        # bounded 48 B recv_buf sub-batches.
+        src_fp8 = torch.randn(12, 4, dtype=torch.float32).to(torch.float8_e4m3fn)
+        # Construct via from_local because Gloo scatter itself rejects float8_e4m3fn;
+        # materialize_tensors succeeds because Phase 2a gathers raw uint8 views.
+        dt_fp8 = torch.distributed.tensor.DTensor.from_local(
+            src_fp8.chunk(world_size, dim=0)[rank].contiguous(),
+            mesh_1d,
+            [Shard(0)],
+            shape=src_fp8.shape,
+            stride=src_fp8.stride(),
+        )
+        utils_mod._COALESCE_DIRECT_BYTES = 48
+        utils_mod._COALESCE_MAX_RECV_BYTES = 48
+        gather_calls = 0
+        dist.all_gather_into_tensor = _counting_all_gather
+        try:
+            mixed_inputs = [
+                dt_even_d0,
+                dt_huge,
+                dt_fp8,
+                dt_uneven_d0,
+                dt_tiny_d0,
+                dt_even_d1,
+            ]
+            mixed_dtypes = [
+                torch.float16,
+                torch.float16,
+                None,
+                torch.float16,
+                torch.float16,
+                torch.float16,
+            ]
+            mixed_out = materialize_tensors(mixed_inputs, dtypes=mixed_dtypes)
+            mixed_discard = materialize_tensors(
+                mixed_inputs, dtypes=mixed_dtypes, discard_output=True
+            )
+        finally:
+            dist.all_gather_into_tensor = orig_all_gather
+            utils_mod._COALESCE_DIRECT_BYTES = orig_direct
+            utils_mod._COALESCE_MAX_RECV_BYTES = orig_max_recv
+
+        # 3 direct gathers + >=2 bounded coalesced sub-batches (x2 for discard_output=True).
+        assert gather_calls >= 10, (
+            f"Expected direct + sub-batched gathers >= 10, got {gather_calls}"
+        )
+        assert mixed_discard == [None] * len(mixed_inputs)
+        for idx, (got, exp) in enumerate(
+            zip(
+                mixed_out,
+                [
+                    src_even_d0.to(torch.float16),
+                    src_huge.to(torch.float16),
+                    src_fp8,
+                    src_uneven_d0.to(torch.float16),
+                    src_tiny_d0.to(torch.float16),
+                    src_even_d1.to(torch.float16),
+                ],
+            )
+        ):
+            assert got.is_contiguous(), f"Direct/sub-batch output {idx} not contiguous"
+            assert got.shape == exp.shape and got.dtype == exp.dtype
+            assert torch.equal(got.view(torch.uint8), exp.view(torch.uint8)), (
+                f"Direct/sub-batch mismatch at index {idx}"
+            )
+
+        # Exercise BucketWeightSyncer's iter_named_tensor_buckets with real DTensors
+        # including flush-before-overflow bucket isolation.
+        bucketed = {}
+        dt_items = [
+            ("even_d0", dt_even_d0),
+            ("huge", dt_huge),
+            ("uneven_d0", dt_uneven_d0),
+            ("even_d1", dt_even_d1),
+            ("int_d0", dt_int_d0),
+            ("repl", dt_repl),
+        ]
+        yielded_key_groups = []
+        for b in iter_named_tensor_buckets(
+            dt_items,
+            version=7,
+            bucket_size=100,
+            bucket_device="cpu",
+            dtype_resolver=lambda _k, dt: (
+                torch.float16 if dt.is_floating_point else dt
+            ),
+        ):
+            payload_keys = [
+                k
+                for k in b
+                if k
+                not in (
+                    BucketWeightSyncer._TOTAL_BUCKETS_KEY,
+                    BucketWeightSyncer._SYNCER_VERSION_KEY,
+                )
+            ]
+            yielded_key_groups.append(payload_keys)
+            for k in payload_keys:
+                bucketed[k] = b[k]
+        assert yielded_key_groups[0] == ["even_d0"]
+        assert yielded_key_groups[1] == ["huge"]
+        assert torch.equal(bucketed["even_d0"], src_even_d0.to(torch.float16))
+        assert torch.equal(bucketed["huge"], src_huge.to(torch.float16))
+        assert torch.equal(bucketed["uneven_d0"], src_uneven_d0.to(torch.float16))
+        assert torch.equal(bucketed["even_d1"], src_even_d1.to(torch.float16))
+        assert torch.equal(bucketed["int_d0"], src_int_d0)
+        assert torch.equal(bucketed["repl"], src_repl.to(torch.float16))
+
+        # Verify requires_grad=True inputs return detached tensors across all 3 phases.
+        grad_plain_same = torch.randn(3, 3, dtype=torch.float32, requires_grad=True)
+        grad_plain_cast = torch.randn(3, 3, dtype=torch.float32, requires_grad=True)
+        grad_repl = torch.nn.Parameter(dt_repl.detach().clone(), requires_grad=True)
+        grad_shard = torch.nn.Parameter(dt_even_d0.detach().clone(), requires_grad=True)
+        grad_partial = torch.nn.Parameter(
+            dt_partial.detach().clone(), requires_grad=True
+        )
+        grad_outputs = materialize_tensors(
+            [grad_plain_same, grad_plain_cast, grad_repl, grad_shard, grad_partial],
+            dtypes=[None, torch.float16, torch.float16, torch.float16, torch.float16],
+        )
+        for idx, out in enumerate(grad_outputs):
+            assert not out.requires_grad and out.grad_fn is None, (
+                f"Expected detached output at index {idx}, got requires_grad={out.requires_grad}, grad_fn={out.grad_fn}"
+            )
+
+        # Non-tensor input raises TypeError before accessing tensor attributes.
+        with pytest.raises(TypeError, match="Expected torch.Tensor or DTensor"):
+            materialize_tensors([None])  # type: ignore[list-item]
+
+        # Mismatched local shard shape fails fast with ValueError instead of silent asymmetric fallback.
+        bad_dt = torch.distributed.tensor.DTensor.from_local(
+            torch.zeros(1, 4), mesh_1d, [Shard(0)], shape=(6, 4), stride=(4, 1)
+        )
+        with pytest.raises(ValueError, match="Sharded DTensor at index 0"):
+            materialize_tensors([bad_dt])
+    finally:
+        dist.destroy_process_group()
+
+
+def test_materialize_tensors_coalesced_dtensor_and_bucket_sizing(tmp_path):
+    """Real 3-rank Gloo DTensor test for coalesced all-gather and bucket byte sizing."""
+    import multiprocessing as mp
+
+    store_path = str(tmp_path / "filestore")
+    ctx = mp.get_context("spawn")
+    world_size = 3
+    procs = [
+        ctx.Process(
+            target=_materialize_tensors_gloo_worker,
+            args=(rank, world_size, store_path),
+        )
+        for rank in range(world_size)
+    ]
+    for proc in procs:
+        proc.start()
+    for proc in procs:
+        proc.join(timeout=60)
+        assert proc.exitcode == 0, f"Worker failed with exitcode={proc.exitcode}"
+
+
+def test_fsdp_actor_sync_model_to_rollout_clear_memory_policy(monkeypatch):
+    """Disaggregated non-offload and offload paths must skip redundant clear_memory."""
+    import inspect
+
+    import rlinf.workers.actor.fsdp_actor_worker as fsdp_actor_mod
+
+    clear_calls: list[bool] = []
+    offload_calls: list[int] = []
+    monkeypatch.setattr(
+        fsdp_actor_mod, "clear_memory", lambda sync=True: clear_calls.append(sync)
+    )
+    FSDPActor = fsdp_actor_mod.FSDPActor
+
+    def _make_worker(*, is_disaggregated: bool, enable_offload: bool):
+        worker = FSDPActor.__new__(FSDPActor)
+        worker._cfg = OmegaConf.create({})
+        worker._rollout_group_name = "RolloutGroup"
+        worker.enable_offload = enable_offload
+        worker.is_disaggregated = is_disaggregated
+        worker.is_optimizer_offloaded = True
+        worker.is_weight_offloaded = False
+        worker._weight_dst_rank_in_rollout = [(0, 0)] if is_disaggregated else (0, 0)
+        worker.get_model_state_dict = lambda **kwargs: {"w": torch.zeros(2)}
+        worker.send_hf_weights = lambda *args, **kwargs: None
+        worker.offload_param_and_grad = lambda: offload_calls.append(1)
+        return worker
+
+    # Disaggregated without offload: no clear_memory needed.
+    inspect.unwrap(FSDPActor.sync_model_to_rollout)(
+        _make_worker(is_disaggregated=True, enable_offload=False)
+    )
+    assert clear_calls == []
+    assert offload_calls == []
+
+    # Offload enabled: offload_param_and_grad owns cleanup; no duplicate clear_memory.
+    inspect.unwrap(FSDPActor.sync_model_to_rollout)(
+        _make_worker(is_disaggregated=False, enable_offload=True)
+    )
+    assert offload_calls == [1]
+    assert clear_calls == []
+
+    # Collocated without offload: still reclaims IPC handles and cached GPU blocks.
+    inspect.unwrap(FSDPActor.sync_model_to_rollout)(
+        _make_worker(is_disaggregated=False, enable_offload=False)
+    )
+    assert clear_calls == [False]
+
+
+def test_iter_named_tensor_buckets_releases_materialized_tensors_before_yield():
+    """iter_named_tensor_buckets must not retain gathered tensors across yield."""
+    import gc
+    import weakref
+
+    w1 = torch.randn(64, 64, dtype=torch.float32)
+    w2 = torch.randn(64, 64, dtype=torch.float32)
+    gen = iter_named_tensor_buckets(
+        [("w1", w1), ("w2", w2)],
+        version=1,
+        bucket_size=1024,
+        bucket_device="cpu",
+        dtype_resolver=lambda _k, _dt: torch.float16,
+    )
+    bucket0 = next(gen)
+    ref_w1 = weakref.ref(bucket0["w1"])
+    del bucket0
+    gc.collect()
+    assert ref_w1() is None, (
+        "iter_named_tensor_buckets retained materialized tensor across yield"
+    )
+    gen.close()
+
+
+def test_copy_tensors_batched_groups_by_dtype_pair(monkeypatch):
+    """_copy_tensors_batched must group mixed (dst, src) dtypes into homogeneous launches."""
+    from rlinf.utils.utils import _copy_tensors_batched
+
+    seen_dtype_pairs: list[set[tuple[torch.dtype, torch.dtype]]] = []
+    orig_foreach_copy = torch._foreach_copy_
+
+    def _recording_foreach_copy(dsts, srcs):
+        seen_dtype_pairs.append({(d.dtype, s.dtype) for d, s in zip(dsts, srcs)})
+        return orig_foreach_copy(dsts, srcs)
+
+    monkeypatch.setattr(torch, "_foreach_copy_", _recording_foreach_copy)
+
+    srcs = [
+        torch.randn(8, dtype=torch.float32),
+        torch.randn(8, dtype=torch.bfloat16),
+        torch.randn(12, dtype=torch.float32),
+        torch.arange(6, dtype=torch.int64),
+    ]
+    dsts = [
+        torch.empty(8, dtype=torch.float16),
+        torch.empty(8, dtype=torch.float16),
+        torch.empty(12, dtype=torch.float16),
+        torch.empty(6, dtype=torch.int64),
+    ]
+    _copy_tensors_batched(dsts, srcs)
+
+    # Only the 2-element (float16, float32) group launches _foreach_copy_; singletons copy directly.
+    assert seen_dtype_pairs == [{(torch.float16, torch.float32)}]
+    for dst, src in zip(dsts, srcs):
+        assert torch.equal(dst, src.to(dst.dtype))
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_prefix_expo_ft_patch_sync_publishes_online_editor_and_target_critics():
+    from rlinf.algorithms.prefix_off_policy.base import rollout_actor_target_critic
+    from rlinf.models.embodiment.mlp_policy.prefix_mlp_policy import PrefixPolicy
+
+    device = _get_cuda_device()
+    online = PrefixPolicy(
+        prefix_dim=2,
+        proprio_dim=1,
+        action_dim=2,
+        num_action_chunks=1,
+        ref_num_action_chunks=1,
+        actor_head_cfg={"name": "residual_mlp", "hidden_dims": [4], "edit_scale": 0.02},
+        critic_head_cfg={"name": "multi_q_mlp", "hidden_dims": [4], "num_q_heads": 2},
+    ).to(device)
+    target, receiver = copy.deepcopy(online), copy.deepcopy(online)
+    transport = _InMemoryDuplexTransport()
+    sender_syncer, receiver_syncer = [
+        PatchWeightSyncer(
+            snapshot_device="cpu",
+            transport_device="cpu",
+            delta_encoding=True,
+            compression_algorithm="none",
+        )
+        for _ in range(2)
+    ]
+
+    async def run():
+        await _init_patch_syncers(
+            sender_syncer, receiver_syncer, online, receiver, transport
+        )
+        with torch.no_grad():
+            for parameter in online.parameters():
+                parameter.add_(2)
+            for parameter in target.parameters():
+                parameter.sub_(3)
+        state = rollout_actor_target_critic(online.state_dict(), target.state_dict())
+        await sender_syncer.sync(state, transport.sender_send, version=12)
+        assert await receiver_syncer.apply(receiver, transport.receiver_recv) == 12
+        for name, value in receiver.state_dict().items():
+            torch.testing.assert_close(value, state[name])
+
+    asyncio.run(run())

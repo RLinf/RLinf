@@ -19,11 +19,14 @@ from __future__ import annotations
 import copy
 import importlib.util
 import inspect
+import logging
 import math
 import os
+import signal
 import subprocess
 import sys
 import textwrap
+import time
 from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
@@ -32,7 +35,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 from omegaconf import OmegaConf
 
 from rlinf.algorithms.registry import calculate_adv_and_returns, policy_loss
@@ -41,7 +43,17 @@ from rlinf.algorithms.utils import (
     compute_entropy_loss,
     safe_normalize,
 )
+from rlinf.config import SupportedModel, validate_cfg
 from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+from rlinf.models import validate_model_kl_cfg
+from rlinf.models.embodiment.openpi.kl import (
+    KL_CLIP_TRANSITION_MEAN,
+    KL_CLIP_TRANSITION_STD,
+    OpenPIKLController,
+    OpenPIUpdateKLProbe,
+    compute_kl_clip_scale,
+    gaussian_transition_kl,
+)
 from rlinf.runners.reasoning_runner import ReasoningRunner
 from rlinf.utils.distributed import balance_rollout_groups
 from rlinf.utils.metric_utils import (
@@ -54,7 +66,55 @@ from rlinf.utils.metric_utils import (
 from rlinf.utils.torch_functionals import batch_pad_to_fixed_len
 from rlinf.utils.utils import masked_mean
 from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
-from rlinf.workers.actor.update_kl_probe import UpdateKLProbe
+
+
+def _run_spawn_target(rank: int, fn, args) -> None:
+    """Invoke a spawned worker target and guard against NPU/Ray exit deadlocks."""
+    fn(rank, *args)
+    if "torch_npu" in sys.modules and "ray._raylet" in sys.modules:
+        ray_mod = sys.modules.get("ray")
+        if (
+            ray_mod is not None
+            and hasattr(ray_mod, "is_initialized")
+            and ray_mod.is_initialized()
+        ):
+            ray_mod.shutdown(_exiting_interpreter=True)
+        logging.shutdown()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
+
+
+def _spawn_with_timeout(
+    fn, *, args=(), nprocs: int = 1, timeout_s: float = 120.0
+) -> None:
+    """Run ``torch.multiprocessing.spawn`` with a bounded wall-clock deadline."""
+    ctx = torch.multiprocessing.spawn(
+        _run_spawn_target, args=(fn, args), nprocs=nprocs, join=False
+    )
+    deadline = time.monotonic() + timeout_s
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            alive = [
+                (i, p.pid, p.exitcode)
+                for i, p in enumerate(ctx.processes)
+                if p.is_alive()
+            ]
+            for p in ctx.processes:
+                if p.is_alive():
+                    p.terminate()
+            for p in ctx.processes:
+                p.join(timeout=5)
+                if p.is_alive():
+                    p.kill()
+                    p.join(timeout=5)
+            raise TimeoutError(
+                f"Spawned worker {fn.__name__} timed out after {timeout_s:.0f}s "
+                f"(still alive: {alive})."
+            )
+        if ctx.join(timeout=min(remaining, 1.0)):
+            return
 
 
 @pytest.mark.parametrize("left_pad", [False, True])
@@ -269,6 +329,7 @@ def _ppo_empty_rank_process(rank, counts, aggregation, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "aggregation", ["token-mean", "seq-mean-token-mean", "seq-mean-token-sum"]
 )
@@ -276,11 +337,10 @@ def _ppo_empty_rank_process(rank, counts, aggregation, init_file):
 def test_ppo_empty_rank_preserves_distributed_gradients_and_metrics(
     tmp_path, counts, aggregation
 ):
-    mp.spawn(
+    _spawn_with_timeout(
         _ppo_empty_rank_process,
         args=(counts, aggregation, str(tmp_path / "rendezvous")),
         nprocs=2,
-        join=True,
     )
 
 
@@ -862,6 +922,528 @@ def test_embodied_loss_is_unchanged_without_importance_sampling():
     assert "actor/importance_sampling_weight" not in metrics
 
 
+def _kl_ctrl_cfg(**overrides):
+    cfg = OmegaConf.create(
+        {
+            "runner": {
+                "task_type": "embodied",
+                "use_training_pipeline": False,
+                "only_eval": False,
+                "per_worker_log": False,
+                "logger": {"log_path": "/tmp", "experiment_name": "test"},
+            },
+            "cluster": {"num_nodes": 1},
+            "actor": {
+                "training_backend": "fsdp",
+                "model": {
+                    "model_type": "openpi",
+                    "num_steps": 5,
+                    "openpi": {
+                        "task": "rl",
+                        "noise_method": "flow_sde",
+                        "noise_level": 0.5,
+                        "joint_logprob": False,
+                        "is_nft": False,
+                        "num_steps": 5,
+                        "train_expert_only": True,
+                    },
+                },
+            },
+            "rollout": {"rollout_backend": "huggingface", "model": {}},
+            "algorithm": {
+                "kl_clip_target": 0.05,
+                "loss_type": "actor_critic",
+                "logprob_type": "chunk_level",
+                "reward_type": "chunk_level",
+                "recompute_logprobs": False,
+                "update_epoch": 2,
+            },
+        }
+    )
+    for key, value in overrides.items():
+        OmegaConf.update(cfg, key, value, merge=False, force_add=True)
+    return cfg
+
+
+def test_validate_openpi_kl_cfg_accepts_valid_and_derives_flag():
+    # Default actor_critic + omitted rollout_backend + case-insensitive task + kl_stop.
+    cfg = _kl_ctrl_cfg(
+        **{
+            "algorithm.loss_type": "actor",
+            "actor.model.openpi.task": "RL",
+            "algorithm.kl_stop": {
+                "enabled": True,
+                "target_kl": 0.05,
+                "cache_prefix": True,
+            },
+        }
+    )
+    del cfg.rollout["rollout_backend"]
+    validate_model_kl_cfg(cfg, SupportedModel.OPENPI, only_eval=False)
+    assert cfg.actor.model.openpi._collect_kl_stats is True
+
+    # Struct configs with new rollout.model.openpi keys keep struct=True and reject bad overrides.
+    struct_cfg = _kl_ctrl_cfg()
+    del struct_cfg.actor.model.openpi["joint_logprob"]
+    del struct_cfg.actor.model.openpi["is_nft"]
+    OmegaConf.update(struct_cfg, "rollout.model", {"openpi": {"ignore_last": True}})
+    OmegaConf.set_struct(struct_cfg, True)
+    OmegaConf.set_struct(struct_cfg.actor.model.openpi, True)
+    validate_model_kl_cfg(struct_cfg, SupportedModel.OPENPI, only_eval=False)
+    assert OmegaConf.is_struct(struct_cfg) is True
+    assert OmegaConf.is_struct(struct_cfg.actor.model.openpi) is True
+    assert struct_cfg.actor.model.openpi._collect_kl_stats is True
+
+    bad_struct_cfg = _kl_ctrl_cfg()
+    del bad_struct_cfg.actor.model.openpi["joint_logprob"]
+    OmegaConf.update(
+        bad_struct_cfg, "rollout.model", {"openpi": {"joint_logprob": True}}
+    )
+    OmegaConf.set_struct(bad_struct_cfg, True)
+    OmegaConf.set_struct(bad_struct_cfg.actor.model.openpi, True)
+    with pytest.raises(ValueError, match="rollout.model.openpi.joint_logprob=False"):
+        validate_model_kl_cfg(bad_struct_cfg, SupportedModel.OPENPI, only_eval=False)
+
+    # Disabled kl_stop is allowed on non-OpenPI models; only_eval skips checks entirely.
+    non_openpi_disabled = _kl_ctrl_cfg(
+        **{"algorithm.kl_clip_target": None, "algorithm.kl_stop": {"enabled": False}}
+    )
+    validate_model_kl_cfg(non_openpi_disabled, SupportedModel.OPENVLA, only_eval=False)
+    eval_cfg = _kl_ctrl_cfg(
+        **{"algorithm.kl_clip_target": 0.0, "algorithm.kl_stop": True}
+    )
+    validate_model_kl_cfg(eval_cfg, SupportedModel.OPENPI, only_eval=True)
+
+
+def test_validate_openpi_kl_cfg_rejects_invalid():
+    stop = {"enabled": True, "target_kl": 0.05}
+    cases = [
+        (
+            {"algorithm.kl_clip_target": True},
+            "finite positive algorithm.kl_clip_target",
+        ),
+        (
+            {"algorithm.kl_clip_target": float("nan")},
+            "finite positive algorithm.kl_clip_target",
+        ),
+        ({"algorithm.kl_stop": True}, "Expected mapping for algorithm.kl_stop"),
+        ({"algorithm.kl_stop": {**stop, "extra": 1}}, "Unexpected keys"),
+        (
+            {"algorithm.kl_stop": {"enabled": "yes"}},
+            "boolean algorithm.kl_stop.enabled",
+        ),
+        (
+            {"algorithm.kl_stop": {**stop, "cache_prefix": 1}},
+            "boolean algorithm.kl_stop.cache_prefix",
+        ),
+        (
+            {"algorithm.kl_stop": {**stop, "target_kl": 0.0}},
+            "finite positive algorithm.kl_stop.target_kl",
+        ),
+        (
+            {
+                "algorithm.kl_stop": {**stop, "cache_prefix": True},
+                "actor.model.openpi.train_expert_only": False,
+            },
+            "cache_prefix requires",
+        ),
+        ({"algorithm.kl_stop": stop, "algorithm.update_epoch": 0}, "update_epoch >= 1"),
+        ({"runner.use_training_pipeline": True}, "use_training_pipeline"),
+        ({"actor.training_backend": "megatron"}, "training_backend"),
+        ({"algorithm.loss_type": "embodied_refl"}, "loss_type"),
+        ({"algorithm.logprob_type": "token_level"}, "logprob_type"),
+        ({"algorithm.reward_type": "action_level"}, "reward_type"),
+        ({"algorithm.envs": "bad"}, "Expected mapping for algorithm.envs"),
+        (
+            {"algorithm.envs": {"libero": "bad"}},
+            "Expected mapping for algorithm.envs.libero",
+        ),
+        (
+            {"algorithm.envs": {"libero": {"reward_type": "action_level"}}},
+            "reward_type",
+        ),
+        ({"rollout.rollout_backend": "sglang"}, "rollout_backend"),
+        ({"algorithm.recompute_logprobs": True}, "recompute_logprobs"),
+        ({"actor.model.openpi": True}, "Expected mapping for actor.model.openpi"),
+        (
+            {"rollout.model": {"openpi": "bad"}},
+            "Expected mapping for rollout.model.openpi",
+        ),
+        ({"actor.model.openpi.task": "eval"}, "actor.model.openpi.task='rl'"),
+        (
+            {"rollout.model": {"openpi": {"task": "eval"}}},
+            "rollout.model.openpi.task='rl'",
+        ),
+        ({"actor.model.openpi.noise_method": "flow_ode"}, "noise_method"),
+        ({"actor.model.openpi.noise_level": 0.0}, "noise_level"),
+        ({"actor.model.openpi.joint_logprob": True}, "joint_logprob"),
+        ({"actor.model.openpi.is_nft": True}, "is_nft"),
+        ({"actor.model.openpi.num_steps": 0}, "num_steps"),
+        ({"actor.model.openpi.num_steps": True}, "integer actor num_steps"),
+        (
+            {"rollout.model": {"openpi": {"noise_level": 0.2}}},
+            "matching actor and rollout openpi.noise_level",
+        ),
+        (
+            {
+                "actor.model.openpi.num_steps": "${..num_steps}",
+                "rollout.model": {"num_steps": 10},
+            },
+            "matching actor and rollout denoise num_steps",
+        ),
+        (
+            {
+                "actor.model.num_action_chunks": 5,
+                "rollout.model": {"num_action_chunks": 10},
+            },
+            "matching actor and rollout action_chunk",
+        ),
+        (
+            {"actor.model.action_dim": 7, "rollout.model": {"action_dim": 14}},
+            "matching actor and rollout action_env_dim",
+        ),
+    ]
+    for overrides, pattern in cases:
+        with pytest.raises(ValueError, match=pattern):
+            validate_model_kl_cfg(
+                _kl_ctrl_cfg(**overrides), SupportedModel.OPENPI, only_eval=False
+            )
+
+    with pytest.raises(
+        ValueError, match="algorithm.kl_clip_target currently only supports openpi"
+    ):
+        validate_model_kl_cfg(_kl_ctrl_cfg(), SupportedModel.OPENVLA, only_eval=False)
+    with pytest.raises(
+        ValueError, match="algorithm.kl_stop currently only supports openpi"
+    ):
+        validate_model_kl_cfg(
+            _kl_ctrl_cfg(
+                **{"algorithm.kl_clip_target": None, "algorithm.kl_stop": stop}
+            ),
+            SupportedModel.OPENVLA,
+            only_eval=False,
+        )
+
+
+@pytest.mark.parametrize("task_type", ["reasoning", "sft"])
+def test_validate_cfg_kl_controls_reject_non_embodied_tasks(monkeypatch, task_type):
+    monkeypatch.setattr("rlinf.config.Cluster", lambda *args, **kwargs: None)
+    for extra in (
+        {},
+        {
+            "algorithm.kl_clip_target": None,
+            "algorithm.kl_stop": {"enabled": True, "target_kl": 0.05},
+        },
+    ):
+        with pytest.raises(ValueError, match="runner.task_type='embodied'"):
+            validate_cfg(_kl_ctrl_cfg(**{"runner.task_type": task_type, **extra}))
+
+
+def test_openpi_kl_math_and_clip_scaling():
+    # Differing std: 0.5 * ((1/1)^2 + (2/1)^2 - 1 - 2*ln(2)) = 2 - ln(2) per dim
+    old_mean = torch.tensor(
+        [[1.0, 1.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]
+    )
+    old_std = torch.tensor(
+        [[2.0, 2.0], [0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [-1.0, 1.0]]
+    )
+    new_mean = torch.tensor(
+        [[0.0, 0.0], [1.0, 2.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]
+    )
+    new_std = torch.tensor([[1.0, 1.0], [0.0, 0.0], [1.0, 1.0], [0.0, 1.0], [1.0, 1.0]])
+
+    kl = gaussian_transition_kl(old_mean, old_std, new_mean, new_std)
+    assert kl[0].item() == pytest.approx(2 * (2.0 - math.log(2.0)))
+    assert kl[1].item() == 0.0
+    assert torch.isinf(kl[2]) and torch.isinf(kl[3]) and torch.isnan(kl[4])
+
+    kl_bf16 = gaussian_transition_kl(
+        old_mean[:1].bfloat16(),
+        old_std[:1].bfloat16(),
+        new_mean[:1].bfloat16(),
+        new_std[:1].bfloat16(),
+    )
+    assert kl_bf16.dtype == torch.float32
+    assert kl_bf16[0].item() == pytest.approx(kl[0].item(), rel=1e-3)
+
+    for bad_args in (
+        (torch.zeros(2, 3), torch.ones(2, 3), torch.zeros(2, 4), torch.ones(2, 4)),
+        (torch.zeros(2), torch.ones(2), torch.zeros(2), torch.ones(2)),
+    ):
+        with pytest.raises(
+            ValueError, match="matching >=2D Gaussian transition shapes"
+        ):
+            gaussian_transition_kl(*bad_args)
+
+    # kl <= target keeps full bounds; kl > 16*target hits MIN_CLIP_SCALE=0.25; NaN -> 1.0; +inf -> 0.25.
+    sample_kls = torch.tensor([0.02, 0.05, 0.2, 1.0, float("nan"), float("inf")])
+    scale, detached_kl, _ = compute_kl_clip_scale(
+        sample_kls, torch.ones(6, dtype=torch.bool), target_kl=0.05
+    )
+    torch.testing.assert_close(detached_kl[:4], sample_kls[:4])
+    torch.testing.assert_close(scale, torch.tensor([1.0, 1.0, 0.5, 0.25, 1.0, 0.25]))
+    torch.testing.assert_close(
+        torch.tensor([1.5, 0.5, 1.5]).clamp(
+            min=1.0 - 0.2 * scale[:3], max=1.0 + 0.4 * scale[:3]
+        ),
+        torch.tensor([1.4, 0.8, 1.2]),
+    )
+
+    for args, pattern in (
+        ((torch.ones(2, 1), torch.ones(2, 1, dtype=torch.bool), 0.05), "1D per-chunk"),
+        ((torch.ones(2), torch.ones(3, dtype=torch.bool), 0.05), "loss_mask with 2"),
+        ((torch.ones(2), torch.ones(2, dtype=torch.bool), 0.0), "finite positive"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            compute_kl_clip_scale(*args)
+
+
+def test_openpi_kl_clip_policy_loss_and_weighted_reduction():
+    def _run_loss(
+        controller: OpenPIKLController,
+        kl_vals: list[float],
+        logprobs: torch.Tensor,
+        *,
+        advantages: torch.Tensor | None = None,
+        loss_mask: torch.Tensor | None = None,
+        loss_type: str = "actor",
+        **extra,
+    ):
+        n = len(kl_vals)
+        kl = torch.tensor(kl_vals, dtype=torch.float32)
+        is_inf = torch.isinf(kl)
+        loss_kwargs = {
+            "task_type": "embodied",
+            "loss_type": loss_type,
+            "logprob_type": "chunk_level",
+            "reward_type": "chunk_level",
+            "single_action_dim": 1,
+            "logprobs": logprobs,
+            "old_logprobs": torch.zeros_like(logprobs),
+            "advantages": torch.ones(n, 1) if advantages is None else advantages,
+            "loss_mask": (
+                torch.ones(n, 1, dtype=torch.bool) if loss_mask is None else loss_mask
+            ),
+            "loss_mask_ratio": torch.ones(n, 1),
+            "clip_ratio_low": 0.2,
+            "clip_ratio_high": 0.2,
+            **extra,
+        }
+        _, _, state = controller.before_forward(
+            {
+                KL_CLIP_TRANSITION_MEAN: torch.zeros(n, 1),
+                KL_CLIP_TRANSITION_STD: torch.where(is_inf, 0.0, 1.0).unsqueeze(1),
+            }
+        )
+        controller.after_forward(
+            {
+                "transition_stats": {
+                    "mean": torch.where(is_inf, 0.0, (2.0 * kl).sqrt()).unsqueeze(1),
+                    "std": torch.ones(n, 1),
+                }
+            },
+            loss_kwargs,
+            state,
+        )
+        return policy_loss(**loss_kwargs)
+
+    # 1. Tightened clipping, exact gradients, masked rows, and valid NaN/+inf KL rows.
+    ratios = torch.tensor([1.15, 1.05, 1.14, 1.15, 0.85, 1.25, 1.15, 1.15])
+    logprobs = ratios.log().reshape(-1, 1, 1).requires_grad_()
+    controller = OpenPIKLController(kl_clip_target=0.05)
+    loss, metrics = _run_loss(
+        controller,
+        [0.2, 0.2, float("nan"), 0.2, 0.2, 0.2, float("nan"), float("inf")],
+        logprobs,
+        advantages=torch.tensor(
+            [[1], [1], [1], [-1], [-1], [1], [1], [1]], dtype=torch.float32
+        ),
+        loss_mask=torch.tensor(
+            [[True], [True], [False], [True], [True], [True], [True], [True]]
+        ),
+    )
+    loss.backward()
+    metrics.update(controller.reduce_round_metrics(lambda d, op: d))
+    assert loss.item() == pytest.approx(
+        (-1.1 - 1.05 + 1.15 + 0.9 - 1.1 - 1.15 - 1.05) / 8
+    )
+    torch.testing.assert_close(
+        logprobs.grad.flatten(),
+        torch.tensor([0.0, -1.05, 0.0, 1.15, 0.0, 0.0, -1.15, 0.0]) / 8,
+    )
+    assert metrics["actor/conditional_kl_mean"] == pytest.approx(0.2)
+    assert metrics["actor/kl_clip_tightened_fraction"] == pytest.approx(6 / 7)
+    assert metrics["actor/kl_clip_extra_fraction"] == pytest.approx(3 / 7)
+
+    # 2. Dual-clip coexistence on negative-advantage rows.
+    dual_controller = OpenPIKLController(kl_clip_target=0.05)
+    _, dual_metrics = _run_loss(
+        dual_controller,
+        [0.2, 0.2],
+        torch.tensor([4.0, 0.85]).log().reshape(-1, 1, 1),
+        advantages=torch.tensor([[-1.0], [-1.0]]),
+        clip_ratio_c=3.0,
+    )
+    dual_metrics.update(dual_controller.reduce_round_metrics(lambda d, op: d))
+    assert dual_metrics["actor/dual_clip_fraction"] == pytest.approx(0.5)
+    assert dual_metrics["actor/kl_clip_extra_fraction"] == pytest.approx(0.5)
+
+    # 3. actor_critic with critic_warmup still emits KL-clip metrics without actor grads.
+    ac_lp = torch.tensor([1.15, 1.05]).log().reshape(-1, 1, 1).requires_grad_()
+    ac_vals = torch.tensor([[0.5], [0.2]], requires_grad=True)
+    ac_controller = OpenPIKLController(kl_clip_target=0.05)
+    ac_loss, ac_metrics = _run_loss(
+        ac_controller,
+        [0.2, 0.2],
+        ac_lp,
+        loss_type="actor_critic",
+        values=ac_vals,
+        prev_values=torch.zeros(2, 1),
+        returns=torch.ones(2, 1),
+        value_clip=0.2,
+        huber_delta=10.0,
+        critic_warmup=True,
+    )
+    ac_loss.backward()
+    assert torch.isfinite(ac_loss)
+    assert ac_lp.grad is None or torch.all(ac_lp.grad == 0)
+    assert ac_vals.grad is not None and torch.isfinite(ac_vals.grad).all()
+    ac_metrics.update(ac_controller.reduce_round_metrics(lambda d, op: d))
+    assert ac_metrics["actor/conditional_kl_mean"] == pytest.approx(0.2)
+    assert ac_metrics["actor/kl_clip_extra_fraction"] == pytest.approx(0.5)
+
+    # 4. Empty mask zeroes loss/metrics; unequal valid counts use sample-weighted SUM reduction.
+    empty_controller = OpenPIKLController(kl_clip_target=0.05)
+    empty_loss, _ = _run_loss(
+        empty_controller,
+        [0.2, 0.2],
+        torch.zeros(2, 1, 1, requires_grad=True),
+        loss_mask=torch.zeros(2, 1, dtype=torch.bool),
+    )
+    assert empty_loss.item() == 0.0
+    assert empty_controller.reduce_round_metrics(lambda d, op: d) == {
+        "actor/conditional_kl_mean": 0.0,
+        "actor/kl_clip_tightened_fraction": 0.0,
+        "actor/kl_clip_extra_fraction": 0.0,
+    }
+
+    agg_controller = OpenPIKLController(kl_clip_target=0.2)
+    for kl_vals, mask_vals in (
+        ([0.5, 9.0], [[True], [False]]),
+        ([0.1, 0.1, 0.1], [[True], [True], [True]]),
+        ([0.8], [[False]]),
+    ):
+        _run_loss(
+            agg_controller,
+            kl_vals,
+            torch.full((len(kl_vals), 1, 1), math.log(1.15)),
+            loss_mask=torch.tensor(mask_vals, dtype=torch.bool),
+        )
+    stats = agg_controller.reduce_round_metrics(lambda d, op: d)
+    # Weighted mean: (0.5 + 0.1*3) / 4 = 0.2 (unweighted microbatch mean would be 0.3).
+    assert stats["actor/conditional_kl_mean"] == pytest.approx(0.2)
+    assert stats["actor/kl_clip_tightened_fraction"] == pytest.approx(1 / 4)
+    assert stats["actor/kl_clip_extra_fraction"] == pytest.approx(1 / 4)
+
+    with pytest.raises(ValueError, match="requires rollout transition stats"):
+        controller.before_forward({"chains": torch.zeros(2, 2, 1)})
+
+
+def test_kl_clip_actor_multi_epoch_flow():
+    seen_actor_inputs: list[dict] = []
+
+    class _FakeActorModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = torch.nn.Parameter(torch.tensor(1.0))
+
+        def forward(self, forward_inputs, return_transition_stats=False, **kwargs):
+            seen_actor_inputs.append(
+                {
+                    "keys": set(forward_inputs.keys()),
+                    "return_transition_stats": return_transition_stats,
+                }
+            )
+            ratios = torch.tensor([1.15, 1.05]).reshape(2, 1, 1)
+            logprobs = ratios.log() * self.scale
+            out = {"logprobs": logprobs}
+            if return_transition_stats:
+                out["transition_stats"] = {
+                    "mean": torch.full((2, 1, 1), 0.25 + 0.4**0.5),
+                    "std": torch.ones(2, 1, 1),
+                }
+            return out
+
+    class _NoopScaler:
+        def scale(self, loss):
+            return loss
+
+    actor_worker = EmbodiedFSDPActor.__new__(EmbodiedFSDPActor)
+    actor_worker.model = _FakeActorModel()
+    actor_worker.device = torch.device("cpu")
+    actor_worker.gradient_accumulation = 1
+    actor_worker.amp_context = nullcontext()
+    actor_worker.grad_scaler = _NoopScaler()
+    actor_worker.enable_sft_co_train = False
+    actor_worker.optimizer_steps = 0
+    actor_worker.critic_warmup_steps = 0
+    actor_worker._kl_controller = OpenPIKLController(kl_clip_target=0.05)
+    actor_worker.before_micro_batch = lambda model, is_last_micro_batch: nullcontext()
+    actor_worker.cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "embodied"},
+            "actor": {"model": {"model_type": "openpi", "action_dim": 1}},
+            "algorithm": {
+                "adv_type": "grpo",
+                "loss_type": "actor",
+                "logprob_type": "chunk_level",
+                "reward_type": "chunk_level",
+                "clip_ratio_low": 0.2,
+                "clip_ratio_high": 0.2,
+                "entropy_bonus": 0.0,
+                "importance_sampling_fix": False,
+                "kl_clip_target": 0.05,
+            },
+        }
+    )
+
+    micro_batch = {
+        "advantages": torch.ones(2, 1),
+        "prev_logprobs": torch.zeros(2, 1, 1),
+        "loss_mask": torch.ones(2, 1, dtype=torch.bool),
+        "loss_mask_ratio": torch.ones(2, 1),
+        "forward_inputs": {
+            "chains": torch.zeros(2, 2, 1),
+            KL_CLIP_TRANSITION_MEAN: torch.full((2, 1, 1), 0.25),
+            KL_CLIP_TRANSITION_STD: torch.ones(2, 1, 1),
+        },
+    }
+    metrics: dict[str, list[float]] = {}
+    for _ in range(2):
+        actor_worker.train_micro_batch(
+            micro_batch=micro_batch, metrics=metrics, is_last=True
+        )
+
+    # Caller's forward_inputs retains KL-clip stats for later epochs while the model never sees them.
+    assert KL_CLIP_TRANSITION_MEAN in micro_batch["forward_inputs"]
+    assert KL_CLIP_TRANSITION_STD in micro_batch["forward_inputs"]
+    assert len(seen_actor_inputs) == 2
+    assert all(call["return_transition_stats"] for call in seen_actor_inputs)
+    assert all(
+        KL_CLIP_TRANSITION_MEAN not in call["keys"]
+        and KL_CLIP_TRANSITION_STD not in call["keys"]
+        for call in seen_actor_inputs
+    )
+
+    mean_metrics = {key: sum(val) / len(val) for key, val in metrics.items()}
+    mean_metrics.update(
+        actor_worker._kl_controller.reduce_round_metrics(lambda d, op: d)
+    )
+    assert mean_metrics["actor/conditional_kl_mean"] == pytest.approx(0.2)
+    assert mean_metrics["actor/kl_clip_tightened_fraction"] == 1.0
+    assert mean_metrics["actor/kl_clip_extra_fraction"] == pytest.approx(0.5)
+
+
 def _load_checkpoint_utils():
     module_path = (
         Path(__file__).resolve().parents[2] / "rlinf" / "utils" / "checkpoint.py"
@@ -1086,6 +1668,7 @@ def _run_redirected_entrypoint(tmp_path, outcome):
     )
 
 
+@pytest.mark.cpu_only
 def test_redirected_entrypoint_exits_zero_and_keeps_its_log(tmp_path):
     result = _run_redirected_entrypoint(tmp_path, "return")
 
@@ -1093,6 +1676,7 @@ def test_redirected_entrypoint_exits_zero_and_keeps_its_log(tmp_path):
     assert "entrypoint ran" in (tmp_path / "exp" / "log" / "main.log").read_text()
 
 
+@pytest.mark.cpu_only
 def test_redirected_entrypoint_failure_is_not_reported_as_success(tmp_path):
     # Hydra catches the exception and calls sys.exit(1) itself, so the failure
     # never reaches sys.excepthook.
@@ -1226,64 +1810,236 @@ def test_msgpack_codec_matches_the_gateway_wire_format():
 
 
 def test_msgpack_codec_rejects_unsupported_dtypes():
+    import msgpack
     import numpy as np
 
-    from rlinf.utils.msgpack_codec import pack_msgpack
+    from rlinf.utils.msgpack_codec import pack_msgpack, unpack_msgpack
 
     with pytest.raises(ValueError, match="Unsupported dtype"):
         pack_msgpack({"x": np.array([1 + 2j], dtype=np.complex64)})
 
+    # Non-string map keys decode cleanly without requiring msgspec.
+    raw = msgpack.packb([{1: b"blob", "ok": True}], use_bin_type=True)
+    assert unpack_msgpack(raw) == [{1: b"blob", "ok": True}]
+
+    # Case-insensitive header defaults do not overwrite lowercase caller headers.
+    from rlinf.utils.http_client import InferenceHTTPClient
+
+    req_headers, _, _ = InferenceHTTPClient._prepare_post_request(
+        {"a": 1},
+        headers={
+            "accept": "application/x-msgpack",
+            "content-type": "application/x-msgpack",
+        },
+        msgpack=True,
+    )
+    assert req_headers == {
+        "accept": "application/x-msgpack",
+        "content-type": "application/x-msgpack",
+    }
+
+
+def test_inference_http_client_concurrent_sync_init_shares_single_client():
+    import json
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from rlinf.utils.http_client import InferenceHTTPClient
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    before_loop_threads = {
+        t.ident for t in threading.enumerate() if t.name == "rlinf-http-client-loop"
+    }
+    try:
+        client = InferenceHTTPClient(f"http://127.0.0.1:{server.server_port}")
+        created: list[object] = []
+        orig_build = client._build_http_client
+
+        def _counting_build():
+            inst = orig_build()
+            created.append(inst)
+            return inst
+
+        client._build_http_client = _counting_build
+        barrier = threading.Barrier(8)
+
+        def _worker(idx: int) -> dict:
+            barrier.wait()
+            return client.post("/generate", {"idx": idx})
+
+        try:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                results = list(pool.map(_worker, range(8)))
+            assert results == [{"ok": True}] * 8
+            assert len(created) == 1
+        finally:
+            client.close()
+
+        after_loop_threads = {
+            t.ident for t in threading.enumerate() if t.name == "rlinf-http-client-loop"
+        }
+        assert after_loop_threads - before_loop_threads == set()
+
+        # Closing still tears down the second client if the first close raises.
+        client2 = InferenceHTTPClient(f"http://127.0.0.1:{server.server_port}")
+        assert client2.post("/generate", {"idx": 0}) == {"ok": True}
+        async_client = client2._get_async_client()
+        orig_sync_close = client2._sync_http.close
+
+        def _failing_sync_close():
+            orig_sync_close()
+            raise RuntimeError("boom")
+
+        client2._sync_http.close = _failing_sync_close
+        with pytest.raises(RuntimeError, match="boom"):
+            client2.close()
+        assert async_client.closed
+    finally:
+        server.shutdown()
+        server.server_close()
+
 
 def test_inference_http_client_msgpack_path_does_not_import_sglang(monkeypatch):
+    import asyncio
+    import json
     import sys
-    import types
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
 
+    import msgpack
     import numpy as np
 
     from rlinf.utils import http_client as http_client_module
-    from rlinf.utils.msgpack_codec import pack_msgpack
+    from rlinf.utils.msgpack_codec import pack_msgpack, unpack_msgpack
 
-    class BlockSglang:
+    class BlockOptionalModules:
         def find_spec(self, fullname, path=None, target=None):
-            if fullname == "sglang" or fullname.startswith("sglang."):
-                raise ImportError(f"blocked sglang import: {fullname}")
+            if fullname in ("sglang", "msgspec") or fullname.startswith(
+                ("sglang.", "msgspec.")
+            ):
+                raise ImportError(f"blocked optional import: {fullname}")
             return None
 
-    for name in [m for m in sys.modules if m == "sglang" or m.startswith("sglang.")]:
+    for name in [
+        m
+        for m in sys.modules
+        if m in ("sglang", "msgspec") or m.startswith(("sglang.", "msgspec."))
+    ]:
         monkeypatch.delitem(sys.modules, name, raising=False)
-    monkeypatch.setattr(sys, "meta_path", [BlockSglang(), *sys.meta_path])
+    monkeypatch.setattr(sys, "meta_path", [BlockOptionalModules(), *sys.meta_path])
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
 
-    captured = {}
+    seen_requests: list[tuple[str, str, bytes]] = []
     response_actions = np.zeros((2, 5, 7), dtype=np.float32)
 
-    def fake_post(url, **kwargs):
-        captured["url"] = url
-        captured["kwargs"] = kwargs
-        body = pack_msgpack({"actions": response_actions})
-        return types.SimpleNamespace(
-            ok=True,
-            status_code=200,
-            content=body,
-            headers={"content-type": "application/msgpack"},
-        )
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/health":
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.end_headers()
 
-    monkeypatch.setattr(http_client_module.requests, "post", fake_post)
-    client = http_client_module.InferenceHTTPClient("http://localhost:30000")
-    request_actions = np.zeros((2, 8), dtype=np.float32)
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            seen_requests.append((self.path, self.headers.get("Content-Type", ""), raw))
+            if self.path == "/v1/actions/generations":
+                req = unpack_msgpack(raw)
+                assert req["observation"]["states"].shape == (2, 8)
+                body = pack_msgpack({"actions": response_actions})
+            elif self.path == "/rollout/generate":
+                req = json.loads(raw.decode("utf-8"))
+                assert req == {"prompt": "pick cube"}
+                body = msgpack.packb(
+                    [{"step": 1, 0: b"raw-tensor-bytes"}], use_bin_type=True
+                )
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/msgpack")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
-    decoded = client.post(
-        "/v1/actions/generations",
-        {"observation": {"states": request_actions}},
-        msgpack=True,
-        timeout_s=5.0,
-        max_retries=0,
-    )
+        def log_message(self, format, *args):
+            return
 
-    assert captured["url"] == "http://localhost:30000/v1/actions/generations"
-    assert isinstance(captured["kwargs"]["data"], bytes)
-    assert captured["kwargs"]["headers"]["Content-Type"] == "application/msgpack"
-    assert captured["kwargs"]["timeout"] == 5.0
-    assert np.array_equal(decoded["actions"], response_actions)
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        request_actions = np.zeros((2, 8), dtype=np.float32)
+
+        with http_client_module.InferenceHTTPClient(base_url) as client:
+            assert client.health() is True
+            decoded = client.post(
+                "/v1/actions/generations",
+                {"observation": {"states": request_actions}},
+                msgpack=True,
+                timeout_s=5.0,
+                max_retries=0,
+            )
+            assert np.array_equal(decoded["actions"], response_actions)
+
+            rollout_decoded = client.post(
+                "/rollout/generate",
+                {"prompt": "pick cube"},
+                response_msgpack=True,
+                timeout_s=5.0,
+            )
+            assert rollout_decoded == [{"step": 1, 0: b"raw-tensor-bytes"}]
+
+        async def _run_async():
+            async with http_client_module.InferenceHTTPClient(base_url) as client:
+                assert await client.async_health() is True
+                async_decoded = await client.async_post(
+                    "/v1/actions/generations",
+                    {"observation": {"states": request_actions}},
+                    msgpack=True,
+                    timeout_s=5.0,
+                )
+                assert np.array_equal(async_decoded["actions"], response_actions)
+                async_rollout = await client.async_post(
+                    "/rollout/generate",
+                    {"prompt": "pick cube"},
+                    response_msgpack=True,
+                    timeout_s=5.0,
+                )
+                assert async_rollout == [{"step": 1, 0: b"raw-tensor-bytes"}]
+
+        asyncio.run(_run_async())
+
+        action_reqs = [r for r in seen_requests if r[0] == "/v1/actions/generations"]
+        assert len(action_reqs) == 2
+        assert all(ct == "application/msgpack" for _, ct, _ in action_reqs)
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_no_proxy_env_strips_http_and_grpc_proxies_and_restores_them(monkeypatch):
@@ -2134,6 +2890,7 @@ def _balance_groups_process(rank, counts, num_groups, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("counts", "num_groups"),
     [
@@ -2151,11 +2908,10 @@ def _balance_groups_process(rank, counts, num_groups, init_file):
     ],
 )
 def test_balance_complete_rollout_groups(tmp_path, counts, num_groups):
-    mp.spawn(
+    _spawn_with_timeout(
         _balance_groups_process,
         args=(counts, num_groups, str(tmp_path / "rendezvous")),
         nprocs=len(counts) * num_groups,
-        join=True,
     )
 
 
@@ -2223,6 +2979,7 @@ def _balance_groups_chunked_process(rank, counts, num_groups, chunk_bytes, init_
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("counts", "num_groups"),
     [
@@ -2233,11 +2990,10 @@ def _balance_groups_chunked_process(rank, counts, num_groups, chunk_bytes, init_
     ],
 )
 def test_balance_complete_rollout_groups_chunked(tmp_path, counts, num_groups):
-    mp.spawn(
+    _spawn_with_timeout(
         _balance_groups_chunked_process,
         args=(counts, num_groups, 128, str(tmp_path / "rendezvous")),
         nprocs=len(counts) * num_groups,
-        join=True,
     )
 
 
@@ -2378,13 +3134,13 @@ def _source_weights_process(rank, redistribute, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("redistribute", [False, True])
 def test_source_dp_loss_weights_survive_uneven_redistribution(tmp_path, redistribute):
-    mp.spawn(
+    _spawn_with_timeout(
         _source_weights_process,
         args=(redistribute, str(tmp_path / "rendezvous")),
         nprocs=2,
-        join=True,
     )
 
 
@@ -2536,7 +3292,7 @@ def test_source_dp_normalization_preserves_unredistributed_weights(
 
 def _empty_rollout_metrics_process(rank, empty_rank, init_file):
     from rlinf.scheduler import Worker
-    from rlinf.utils.distributed import compute_rollout_metrics_dynamic
+    from rlinf.utils.distributed import compute_unified_rollout_metrics
 
     dist.init_process_group(
         "gloo",
@@ -2557,8 +3313,8 @@ def _empty_rollout_metrics_process(rank, empty_rank, init_file):
             "is_end": torch.tensor([] if empty else [True], dtype=torch.bool),
             "idx_to_traj": [] if empty else [0],
         }
-        metrics, prompts, responses = compute_rollout_metrics_dynamic(
-            batch, 8, 8, dist.group.WORLD
+        metrics, prompts, responses = compute_unified_rollout_metrics(
+            batch, data_parallel_group=dist.group.WORLD
         )
         assert metrics["total_num_sequence"] == 1
         assert metrics["reward_scores_traj"] == 1.0
@@ -2572,13 +3328,13 @@ def _empty_rollout_metrics_process(rank, empty_rank, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("empty_rank", [0, 1])
 def test_dynamic_rollout_metrics_allow_empty_dp_rank(tmp_path, empty_rank):
-    mp.spawn(
+    _spawn_with_timeout(
         _empty_rollout_metrics_process,
         args=(empty_rank, str(tmp_path / "empty-metrics")),
         nprocs=2,
-        join=True,
     )
 
 
@@ -2675,13 +3431,13 @@ def _empty_static_rollout_metrics_process(rank, empty_rank, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("empty_rank", [0, 1])
 def test_rollout_metrics_allow_empty_dp_rank(tmp_path, empty_rank):
-    mp.spawn(
+    _spawn_with_timeout(
         _empty_static_rollout_metrics_process,
         args=(empty_rank, str(tmp_path / "empty-static-metrics")),
         nprocs=2,
-        join=True,
     )
 
 
@@ -2827,6 +3583,7 @@ class TestMegatronModelConfig:
                 validate_megatron_cfg(actor)
                 validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
 
+    @pytest.mark.cpu_only
     @pytest.mark.placement
     @pytest.mark.parametrize("backend", ["sglang", "vllm"])
     @pytest.mark.parametrize("actor_present", [False, True])
@@ -2882,6 +3639,7 @@ class TestMegatronModelConfig:
         if actor_present:
             assert OmegaConf.to_container(result.actor) == original_actor
 
+    @pytest.mark.cpu_only
     @pytest.mark.placement
     @pytest.mark.parametrize("task", ["sft", "reasoning"])
     @pytest.mark.parametrize("explicit_null", [False, True])
@@ -3025,6 +3783,7 @@ class TestMegatronModelConfig:
             assert result.model.model_type == model_type
             assert result.megatron.get("mbridge", False) is bool(mbridge)
 
+    @pytest.mark.cpu_only
     @pytest.mark.placement
     @pytest.mark.parametrize("explicit_type", [False, True])
     @pytest.mark.parametrize(
@@ -3272,8 +4031,8 @@ def _run_kl_probe(rank, init_file):
 
         def score(inputs):
             return {
-                "denoise_mean": inputs["delta"] * shift,
-                "denoise_std": inputs["std"],
+                "mean": inputs["delta"] * shift,
+                "std": inputs["std"],
                 "probe_inputs": inputs,
             }
 
@@ -3291,7 +4050,7 @@ def _run_kl_probe(rank, init_file):
             torch.tensor([[rank == 1], [False]]),
             torch.ones(2, 1, dtype=torch.bool),
         ]
-        probe = UpdateKLProbe(
+        probe = OpenPIUpdateKLProbe(
             score, target_kl=0.5, group=dist.group.WORLD, cache_prefix=True
         )
         probe.configure_capture(
@@ -3397,8 +4156,9 @@ def _run_kl_probe(rank, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_update_kl_probe_dp(tmp_path):
-    mp.spawn(
+    _spawn_with_timeout(
         _run_kl_probe,
         args=(tmp_path / "ppo-kl-probe",),
         nprocs=2,
@@ -3406,10 +4166,7 @@ def test_update_kl_probe_dp(tmp_path):
 
 
 def test_embodied_fsdp_actor_run_policy_updates_kl_stop(monkeypatch):
-    from contextlib import nullcontext
-    from types import SimpleNamespace
-
-    import rlinf.workers.actor.update_kl_probe as kl_probe_mod
+    import rlinf.models.embodiment.openpi.kl as kl_mod
 
     class _NoOpWork:
         def wait(self) -> None:
@@ -3418,7 +4175,7 @@ def test_embodied_fsdp_actor_run_policy_updates_kl_stop(monkeypatch):
     def _local_all_reduce(tensor, group=None, async_op=False):
         return _NoOpWork() if async_op else None
 
-    monkeypatch.setattr(kl_probe_mod.dist, "all_reduce", _local_all_reduce)
+    monkeypatch.setattr(kl_mod.dist, "all_reduce", _local_all_reduce)
 
     step = 0
     seen_probes: list[tuple[int, bool]] = []
@@ -3427,18 +4184,19 @@ def test_embodied_fsdp_actor_run_policy_updates_kl_stop(monkeypatch):
 
     def _score(inputs):
         return {
-            "denoise_mean": inputs["delta"] * float(step),
-            "denoise_std": inputs["std"],
+            "mean": inputs["delta"] * float(step),
+            "std": inputs["std"],
             "probe_inputs": inputs,
         }
 
-    probe = UpdateKLProbe(_score, target_kl=1.5, group=None)
+    probe = OpenPIUpdateKLProbe(_score, target_kl=1.5, group=None)
+    controller = OpenPIKLController(probe=probe)
 
     worker = object.__new__(EmbodiedFSDPActor)
     worker.cfg = OmegaConf.create({"actor": {"global_batch_size": 4}})
     worker._world_size = 1
     worker.update_epoch = 2
-    worker._update_kl_probe = probe
+    worker._kl_controller = controller
     worker._global_batch_plan = [[0], [1]]
     worker.torch_platform = SimpleNamespace(empty_cache=lambda: None)
     worker.worker_timer = lambda _name: nullcontext()
@@ -3477,7 +4235,7 @@ def test_embodied_fsdp_actor_run_policy_updates_kl_stop(monkeypatch):
 
     def _global_batch_entries():
         # First global batch has 3 microbatches (2 + 2 + 1 rows); the 3rd must
-        # receive kl_probe=None once the 4-sample probe quota is met.
+        # skip probe capture once the 4-sample probe quota is met.
         yield [
             (None, _make_micro_batch(2, 7)),
             (None, _make_micro_batch(2, 14)),
@@ -3494,14 +4252,16 @@ def test_embodied_fsdp_actor_run_policy_updates_kl_stop(monkeypatch):
         is_last,
         global_batch_rows=None,
         env_name=None,
-        kl_probe=None,
     ):
+        _, _, kl_state = controller.before_forward(None)
         seen_probes.append(
-            (micro_batch["prev_logprobs"].shape[0], kl_probe is not None)
+            (micro_batch["prev_logprobs"].shape[0], kl_state.captured_probe)
         )
-        if kl_probe is not None:
-            kl_probe.capture_reference(
-                _score(micro_batch["probe_inputs"]), micro_batch["loss_mask"]
+        if kl_state.captured_probe:
+            controller.after_forward(
+                {"denoise_probe": _score(micro_batch["probe_inputs"])},
+                {"loss_mask": micro_batch["loss_mask"]},
+                kl_state,
             )
 
     worker.train_micro_batch = _train_micro_batch
@@ -3536,11 +4296,13 @@ def test_embodied_fsdp_actor_run_policy_updates_kl_stop(monkeypatch):
         is_last,
         global_batch_rows=None,
         env_name=None,
-        kl_probe=None,
     ):
-        if kl_probe is not None:
-            kl_probe.capture_reference(
-                _score(micro_batch["probe_inputs"]), micro_batch["loss_mask"]
+        _, _, kl_state = controller.before_forward(None)
+        if kl_state.captured_probe:
+            controller.after_forward(
+                {"denoise_probe": _score(micro_batch["probe_inputs"])},
+                {"loss_mask": micro_batch["loss_mask"]},
+                kl_state,
             )
         raise RuntimeError("boom")
 
@@ -5642,13 +6404,13 @@ def _all_reduce_dict_gloo_avg_process(rank: int, init_file: str):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_all_reduce_dict_emulates_avg_on_gloo(tmp_path):
     # 2-rank Gloo: AVG is emulated via SUM / world_size without touching Worker.torch_platform.
-    mp.spawn(
+    _spawn_with_timeout(
         _all_reduce_dict_gloo_avg_process,
         args=(str(tmp_path / "gloo_avg_pg"),),
         nprocs=2,
-        join=True,
     )
 
 
@@ -6326,3 +7088,1452 @@ def test_validate_score_centering_cfg(monkeypatch):
                 ValueError, match="SearchR1 requires rollout.return_logprobs"
             ):
                 cfg_mod.validate_searchr1_cfg(_make_searchr1_cfg(**bad_kwargs))
+
+
+class TestSGLangServerArgsConfig:
+    """CPU-only tests for rollout.sglang validation, env resolution, and ServerArgs helpers."""
+
+    @pytest.mark.parametrize(
+        "sglang_options,with_actor,error_pattern",
+        [
+            ({"host": "0.0.0.0"}, False, "RLinf-managed field 'host'"),
+            ({"pp_size": 2}, False, "RLinf-managed field 'pp_size'"),
+            ({"api_key": "secret"}, False, "RLinf-managed field 'api_key'"),
+            ({"tp_size": 4}, False, "configure 'rollout.tensor_parallel_size' instead"),
+            (
+                {"cuda_graph_max_bs_decode": 64},
+                False,
+                "configure 'rollout.cuda_graph_max_bs' instead",
+            ),
+            (
+                {"backend_type": "engine", "env": {"SGLANG_MM_PRECOMPUTE_HASH": "1"}},
+                False,
+                "only supported with rollout.sglang.backend_type='server'",
+            ),
+            (
+                {"backend_type": "server", "env": {"SGLANG_MM_PRECOMPUTE_HASH": 1}},
+                False,
+                "must be a string",
+            ),
+            (
+                {"backend_type": "server", "env": {"CUDA_VISIBLE_DEVICES": "1"}},
+                False,
+                "scheduler-managed device visibility variable 'CUDA_VISIBLE_DEVICES'",
+            ),
+            (
+                {"backend_type": "server", "env": {"ASCEND_RT_VISIBLE_DEVICES": "0"}},
+                False,
+                "scheduler-managed device visibility variable 'ASCEND_RT_VISIBLE_DEVICES'",
+            ),
+            (
+                {
+                    "speculative_algorithm": "NEXTN",
+                    "speculative_accept_threshold_single": 0.9,
+                },
+                True,
+                "speculative_accept_threshold_single == 1.0",
+            ),
+            (
+                {
+                    "speculative_algorithm": "NEXTN",
+                    "speculative_accept_threshold_acc": 0.8,
+                },
+                True,
+                "speculative_accept_threshold_acc == 1.0",
+            ),
+            (
+                {
+                    "speculative_algorithm": "NEXTN",
+                    "speculative_accept_threshold_single": True,
+                },
+                True,
+                "speculative_accept_threshold_single == 1.0",
+            ),
+            (
+                {
+                    "speculative_algorithm": "NEXTN",
+                    "speculative_draft_load_format": "DUMMY",
+                },
+                True,
+                "speculative_draft_load_format='dummy'",
+            ),
+            ({"attn_cp_size": 2}, True, "attn_cp_size > 1 is not supported"),
+        ],
+    )
+    def test_validate_rollout_cfg_rejects_invalid_sglang_and_rl_options(
+        self, sglang_options, with_actor, error_pattern
+    ):
+        from omegaconf import OmegaConf
+
+        from rlinf.config import validate_rollout_cfg
+
+        actor = (
+            OmegaConf.create(
+                {"training_backend": "fsdp", "model": {"model_type": "qwen2.5"}}
+            )
+            if with_actor
+            else None
+        )
+        rollout = OmegaConf.create(
+            {
+                "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                "sglang": sglang_options,
+                "return_logprobs": True,
+            }
+        )
+        with pytest.raises(ValueError, match=error_pattern):
+            validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
+
+    def test_validate_rollout_cfg_accepts_passthrough_worker_http_eval_and_rejects_embodied(
+        self,
+    ):
+        from omegaconf import OmegaConf
+
+        from rlinf.config import validate_rollout_cfg
+
+        actor = OmegaConf.create(
+            {"training_backend": "fsdp", "model": {"model_type": "qwen2.5"}}
+        )
+        rollout = OmegaConf.create(
+            {
+                "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                "sglang": {
+                    "backend_type": "server",
+                    "kv_cache_dtype": "fp8_e4m3",
+                    "attn_cp_size": 1,
+                    "env": {"SGLANG_MM_PRECOMPUTE_HASH": "1"},
+                },
+                "return_logprobs": True,
+            }
+        )
+        result = validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
+        assert result.sglang.kv_cache_dtype == "fp8_e4m3"
+        assert result.sglang.env.SGLANG_MM_PRECOMPUTE_HASH == "1"
+
+        validate_rollout_cfg(
+            OmegaConf.create(
+                {
+                    "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                    "sglang": {
+                        "serving_mode": "worker_http",
+                        "backend_type": "engine",
+                    },
+                    "return_logprobs": True,
+                }
+            ),
+            OmegaConf.create({}),
+        )
+
+        with pytest.raises(AssertionError, match="serving_mode"):
+            validate_rollout_cfg(
+                OmegaConf.create(
+                    {
+                        "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                        "sglang": {"serving_mode": "embodied"},
+                        "return_logprobs": False,
+                    }
+                ),
+                OmegaConf.create({}),
+            )
+
+        validate_rollout_cfg(
+            OmegaConf.create(
+                {
+                    "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                    "sglang": {
+                        "speculative_algorithm": "NEXTN",
+                        "speculative_accept_threshold_single": 0.9,
+                        "attn_cp_size": 2,
+                    },
+                    "return_logprobs": False,
+                }
+            ),
+            OmegaConf.create({}),
+        )
+
+    def test_validate_reasoning_cfg_searchr1_ppo_defaults_server_before_env_check(
+        self,
+    ):
+        from omegaconf import OmegaConf
+
+        from rlinf.config import validate_reasoning_cfg
+
+        def _make_cfg(
+            *,
+            synchronous: bool = True,
+            actor_backend: str = "megatron",
+            critic_backend: str = "megatron",
+        ):
+            return OmegaConf.create(
+                {
+                    "runner": {"seq_length": 2048, "synchronous": synchronous},
+                    "data": {"rollout_batch_size": 4, "max_prompt_length": 512},
+                    "algorithm": {
+                        "group_size": 1,
+                        "recompute_logprobs": False,
+                    },
+                    "reward": {"reward_type": "searchr1"},
+                    "actor": {
+                        "training_backend": actor_backend,
+                        "model": {"model_type": "qwen2.5"},
+                    },
+                    "critic": {
+                        "use_critic_model": True,
+                        "training_backend": critic_backend,
+                    },
+                    "rollout": {
+                        "rollout_backend": "sglang",
+                        "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                        "sglang": {"env": {"SGLANG_MM_PRECOMPUTE_HASH": "1"}},
+                        "return_logprobs": True,
+                    },
+                }
+            )
+
+        validated = validate_reasoning_cfg(_make_cfg())
+        assert validated.rollout.sglang.backend_type == "server"
+        assert validated.rollout.sglang.env.SGLANG_MM_PRECOMPUTE_HASH == "1"
+
+        # Non-synchronous or non-Megatron critic configs must not silently
+        # rewrite backend_type to 'server'.
+        for overrides in (
+            {"synchronous": False},
+            {"critic_backend": "fsdp"},
+            {"actor_backend": "fsdp"},
+        ):
+            with pytest.raises(ValueError, match="backend_type='server'"):
+                validate_reasoning_cfg(_make_cfg(**overrides))
+
+    def test_validate_cfg_offload_draft_backup_uses_component_placement(
+        self, monkeypatch
+    ):
+        from omegaconf import OmegaConf
+        from test_placement import create_fake_cluster
+
+        import rlinf.config as cfg_mod
+
+        monkeypatch.setattr(cfg_mod, "validate_fsdp_cfg", lambda actor: actor)
+
+        def _make_cfg(
+            component_placement,
+            *,
+            auto_scheduler: bool = False,
+            enforce_eager: bool = False,
+            extra_sglang: dict | None = None,
+        ):
+            return OmegaConf.create(
+                {
+                    "runner": {
+                        "task_type": "reasoning",
+                        "seq_length": 2048,
+                        "logger": {
+                            "log_path": "/tmp/rlinf-test",
+                            "experiment_name": "sglang-spec-placement",
+                        },
+                    },
+                    "cluster": {
+                        "num_nodes": 1,
+                        "auto_scheduler": auto_scheduler,
+                        "component_placement": component_placement,
+                    },
+                    "data": {"rollout_batch_size": 8, "max_prompt_length": 512},
+                    "algorithm": {
+                        "adv_type": "grpo",
+                        "group_size": 2,
+                        "recompute_logprobs": False,
+                    },
+                    "actor": {
+                        "training_backend": "fsdp",
+                        "model": {"model_type": "qwen2.5"},
+                    },
+                    "rollout": {
+                        "rollout_backend": "sglang",
+                        "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                        "enforce_eager": enforce_eager,
+                        "sglang": {
+                            "backend_type": "server",
+                            "speculative_algorithm": "EAGLE3",
+                            "enable_draft_weights_cpu_backup": False,
+                            **(extra_sglang or {}),
+                        },
+                        "return_logprobs": True,
+                    },
+                }
+            )
+
+        cluster_8gpu = create_fake_cluster(num_nodes=1, accelerators_per_node=8)
+        monkeypatch.setattr(cfg_mod, "Cluster", lambda *a, **kw: cluster_8gpu)
+
+        # Equivalent collocated spellings ("0-3" vs "0,1,2,3"), AUTO mode, and
+        # multi-engine subset overlap all offload and must reject disabling
+        # enable_draft_weights_cpu_backup.
+        for placement, auto_scheduler in (
+            ({"actor": "0-3", "rollout": "0,1,2,3"}, False),
+            ({"actor": "0-3", "rollout": "4-7"}, True),
+            ({"actor": "0-7", "rollout": "0-3", "rollout_1": "4-7"}, False),
+        ):
+            with pytest.raises(
+                ValueError, match="cannot disable enable_draft_weights_cpu_backup"
+            ):
+                cfg_mod.validate_cfg(
+                    _make_cfg(placement, auto_scheduler=auto_scheduler)
+                )
+
+        # Disaggregated placement (including comma-merged component keys) does
+        # not offload and accepts explicit enable_draft_weights_cpu_backup=False.
+        cfg_mod.validate_cfg(_make_cfg({"actor": "0-3", "rollout,reward": "4-7"}))
+
+        # Collocated runs with enforce_eager=True or enable_weights_cpu_backup=True
+        # also accept enable_draft_weights_cpu_backup=False.
+        cfg_mod.validate_cfg(_make_cfg({"actor,rollout": "0-3"}, enforce_eager=True))
+        cfg_mod.validate_cfg(
+            _make_cfg(
+                {"actor,rollout": "0-3"},
+                extra_sglang={"enable_weights_cpu_backup": True},
+            )
+        )
+
+        # Disaggregated placement across separate node_groups (same local ranks
+        # 0-3 on different nodes) is physically disjoint and accepted.
+        cluster_2node = create_fake_cluster(
+            num_nodes=2,
+            accelerators_per_node=4,
+            extra_group_mapping={"train": [0], "gen": [1]},
+        )
+        monkeypatch.setattr(cfg_mod, "Cluster", lambda *a, **kw: cluster_2node)
+        cfg_mod.validate_cfg(
+            _make_cfg(
+                {
+                    "actor": {"node_group": "train", "placement": "0-3"},
+                    "rollout": {"node_group": "gen", "placement": "0-3"},
+                }
+            )
+        )
+
+    def test_resolve_extra_env_and_session_keep_alive_conflict(self):
+        from omegaconf import OmegaConf
+
+        from rlinf.workers.rollout.sglang.server_args import (
+            resolve_extra_env,
+            validate_env,
+        )
+
+        sglang_cfg = OmegaConf.create(
+            {
+                "backend_type": "server",
+                "env": {"SGLANG_MM_PRECOMPUTE_HASH": "1"},
+            }
+        )
+        assert resolve_extra_env(sglang_cfg) == {"SGLANG_MM_PRECOMPUTE_HASH": "1"}
+        assert resolve_extra_env(OmegaConf.create({"backend_type": "server"})) is None
+
+        # Explicit user REQUEST_TIMEOUT takes precedence over session_server default.
+        resolved = resolve_extra_env(
+            OmegaConf.create(
+                {
+                    "backend_type": "server",
+                    "env": {"REQUEST_TIMEOUT": "90"},
+                }
+            ),
+            server_type="srt",
+            session_server_enabled=True,
+            engine_keep_alive_s=120,
+            use_media_urls=True,
+        )
+        assert resolved["REQUEST_TIMEOUT"] == "90"
+        assert resolved["SGLANG_TIMEOUT_KEEP_ALIVE"] == "120"
+
+        with pytest.raises(ValueError, match="SGLANG_TIMEOUT_KEEP_ALIVE"):
+            validate_env(
+                {"SGLANG_TIMEOUT_KEEP_ALIVE": "90"},
+                backend_type="server",
+                session_server_enabled=True,
+            )
+
+        with pytest.raises(
+            ValueError,
+            match="scheduler-managed device visibility variable 'HIP_VISIBLE_DEVICES'",
+        ):
+            validate_env({"HIP_VISIBLE_DEVICES": "0"}, backend_type="server")
+
+    def test_build_server_args_edge_cases(self):
+        from rlinf.workers.rollout.sglang.server_args import build_server_args
+
+        fields = {
+            "model_path",
+            "dtype",
+            "load_format",
+            "cuda_graph_max_bs",
+            "enable_memory_saver",
+            "attn_cp_size",
+            "speculative_algorithm",
+            "speculative_draft_load_format",
+            "speculative_token_map",
+            "speculative_accept_threshold_single",
+            "enable_weights_cpu_backup",
+            "enable_draft_weights_cpu_backup",
+            "moe_a2a_backend",
+            "log_level",
+        }
+        logs: list[str] = []
+        base = {
+            "model_path": "/unused",
+            "dtype": "torch.bfloat16",
+            "load_format": "dummy",
+            "cuda_graph_max_bs": 32,
+            "enable_memory_saver": True,
+        }
+
+        with pytest.raises(ValueError, match="valid_fields must be non-empty"):
+            build_server_args(
+                derived_args=base,
+                sglang_cfg={},
+                valid_fields=set(),
+                sync_mtp=False,
+                is_rl_weight_sync=True,
+                will_offload=True,
+                log_info=logs.append,
+            )
+
+        # Precision=None omits dtype rather than passing dtype=None so SGLang
+        # keeps its native 'auto' default.
+        none_dtype = build_server_args(
+            derived_args={**base, "dtype": None},
+            sglang_cfg={},
+            valid_fields=fields,
+            sync_mtp=False,
+            is_rl_weight_sync=True,
+            will_offload=False,
+            log_info=logs.append,
+        )
+        assert "dtype" not in none_dtype
+
+        # Context parallelism (attn_cp_size > 1) and mixed-case dummy draft
+        # formats are rejected during RL weight sync, while eval permits
+        # approximate acceptance thresholds and attn_cp_size > 1.
+        with pytest.raises(ValueError, match="attn_cp_size > 1 is not supported"):
+            build_server_args(
+                derived_args=base,
+                sglang_cfg={"attn_cp_size": 2},
+                valid_fields=fields,
+                sync_mtp=False,
+                is_rl_weight_sync=True,
+                will_offload=False,
+                log_info=logs.append,
+            )
+        with pytest.raises(ValueError, match="speculative_draft_load_format='dummy'"):
+            build_server_args(
+                derived_args=base,
+                sglang_cfg={
+                    "speculative_algorithm": "NEXTN",
+                    "speculative_draft_load_format": "Dummy",
+                },
+                valid_fields=fields,
+                sync_mtp=False,
+                is_rl_weight_sync=True,
+                will_offload=False,
+                log_info=logs.append,
+            )
+        eval_args = build_server_args(
+            derived_args={**base, "load_format": "auto"},
+            sglang_cfg={
+                "attn_cp_size": 2,
+                "speculative_algorithm": "NEXTN",
+                "speculative_accept_threshold_single": 0.9,
+            },
+            valid_fields=fields,
+            sync_mtp=False,
+            is_rl_weight_sync=False,
+            will_offload=False,
+            log_info=logs.append,
+        )
+        assert eval_args["attn_cp_size"] == 2
+        assert eval_args["speculative_accept_threshold_single"] == 0.9
+
+        # EAGLE + speculative_token_map keeps load_format='auto' even when
+        # speculative_draft_load_format is explicitly configured.
+        for extra_opts in ({}, {"speculative_draft_load_format": "auto"}):
+            eagle_map = build_server_args(
+                derived_args=base,
+                sglang_cfg={
+                    "speculative_algorithm": "EAGLE",
+                    "speculative_token_map": "/unused/frspec.pt",
+                    **extra_opts,
+                },
+                valid_fields=fields,
+                sync_mtp=False,
+                is_rl_weight_sync=True,
+                will_offload=True,
+                log_info=logs.append,
+            )
+            assert eagle_map["load_format"] == "auto"
+            assert eagle_map["enable_draft_weights_cpu_backup"] is True
+            assert "moe_a2a_backend" not in eagle_map
+            assert eagle_map["dtype"] == "bfloat16"
+
+        # NGRAM has no draft weights; blank/"NONE" disables speculative decoding
+        # and strips the field so SGLang does not see a non-None sentinel string.
+        for alg in ("NGRAM", "", "  ", "NONE", "none"):
+            res = build_server_args(
+                derived_args=base,
+                sglang_cfg={"speculative_algorithm": alg},
+                valid_fields=fields,
+                sync_mtp=False,
+                is_rl_weight_sync=True,
+                will_offload=True,
+                log_info=logs.append,
+            )
+            assert res["load_format"] == "dummy"
+            if alg == "NGRAM":
+                assert res["speculative_algorithm"] == "NGRAM"
+            else:
+                assert "speculative_algorithm" not in res
+            assert "speculative_draft_load_format" not in res
+            assert "enable_draft_weights_cpu_backup" not in res
+
+        # Collocated weight_reload='cpu' still offloads and needs draft CPU backup;
+        # explicit enable_weights_cpu_backup=True satisfies draft preservation.
+        cpu_reload = build_server_args(
+            derived_args={**base, "load_format": "auto"},
+            sglang_cfg={"speculative_algorithm": "NEXTN"},
+            valid_fields=fields,
+            sync_mtp=False,
+            is_rl_weight_sync=False,
+            will_offload=True,
+            log_info=logs.append,
+        )
+        assert cpu_reload["enable_draft_weights_cpu_backup"] is True
+        weights_backup = build_server_args(
+            derived_args=base,
+            sglang_cfg={
+                "speculative_algorithm": "NEXTN",
+                "enable_weights_cpu_backup": True,
+                "enable_draft_weights_cpu_backup": False,
+            },
+            valid_fields=fields,
+            sync_mtp=False,
+            is_rl_weight_sync=True,
+            will_offload=True,
+            log_info=logs.append,
+        )
+        assert weights_backup["enable_weights_cpu_backup"] is True
+        assert weights_backup["enable_draft_weights_cpu_backup"] is False
+
+        # Missing enable_draft_weights_cpu_backup fails only when offloading.
+        legacy_fields = set(fields)
+        legacy_fields.discard("enable_draft_weights_cpu_backup")
+        disagg = build_server_args(
+            derived_args=base,
+            sglang_cfg={"speculative_algorithm": "NEXTN"},
+            valid_fields=legacy_fields,
+            sync_mtp=False,
+            is_rl_weight_sync=True,
+            will_offload=False,
+            log_info=logs.append,
+        )
+        assert disagg["speculative_draft_load_format"] == "auto"
+        assert "enable_draft_weights_cpu_backup" not in disagg
+        with pytest.raises(
+            ValueError, match="requires enable_draft_weights_cpu_backup"
+        ):
+            build_server_args(
+                derived_args=base,
+                sglang_cfg={"speculative_algorithm": "NEXTN"},
+                valid_fields=legacy_fields,
+                sync_mtp=False,
+                is_rl_weight_sync=True,
+                will_offload=True,
+                log_info=logs.append,
+            )
+
+    def test_run_sglang_server_extra_env_overrides_inherited_env(self, monkeypatch):
+        import os
+        import sys
+        import types
+
+        from rlinf.workers.rollout.sglang import process as process_mod
+
+        monkeypatch.setenv("SGLANG_MM_PRECOMPUTE_HASH", "0")
+        monkeypatch.setenv("SGLANG_TIMEOUT_KEEP_ALIVE", "5")
+        monkeypatch.setattr(process_mod.os, "setpgrp", lambda: None)
+        monkeypatch.setattr(process_mod, "_watch_parent", lambda _pid: None)
+
+        captured_env: dict[str, str] = {}
+
+        class _FakeServerArgs:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        def _fake_launch_server(server_args, pipe_finish_writer=None):
+            captured_env["SGLANG_MM_PRECOMPUTE_HASH"] = os.environ[
+                "SGLANG_MM_PRECOMPUTE_HASH"
+            ]
+            captured_env["SGLANG_TIMEOUT_KEEP_ALIVE"] = os.environ[
+                "SGLANG_TIMEOUT_KEEP_ALIVE"
+            ]
+            if pipe_finish_writer is not None:
+                pipe_finish_writer.send("ready")
+
+        fake_sglang = types.ModuleType("sglang")
+        fake_srt = types.ModuleType("sglang.srt")
+        fake_entrypoints = types.ModuleType("sglang.srt.entrypoints")
+        fake_http_server = types.ModuleType("sglang.srt.entrypoints.http_server")
+        fake_http_server.launch_server = _fake_launch_server
+        fake_http_server.app = SimpleNamespace(
+            state=SimpleNamespace(reward_video_support=True)
+        )
+        fake_server_args_mod = types.ModuleType("sglang.srt.server_args")
+        fake_server_args_mod.ServerArgs = _FakeServerArgs
+
+        for mod_name, mod_obj in (
+            ("sglang", fake_sglang),
+            ("sglang.srt", fake_srt),
+            ("sglang.srt.entrypoints", fake_entrypoints),
+            ("sglang.srt.entrypoints.http_server", fake_http_server),
+            ("sglang.srt.server_args", fake_server_args_mod),
+        ):
+            monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+
+        sent: list[object] = []
+
+        class _FakePipe:
+            def send(self, msg):
+                sent.append(msg)
+
+            def close(self):
+                pass
+
+        process_mod._run_sglang_server(
+            server_type="srt",
+            server_args_kwargs={"model_path": "/unused"},
+            dist_port=0,
+            ready_pipe=_FakePipe(),
+            apply_rlinf_patch=False,
+            dist_init_addr=None,
+            extra_env={
+                "SGLANG_MM_PRECOMPUTE_HASH": "1",
+                "SGLANG_TIMEOUT_KEEP_ALIVE": "120",
+            },
+            parent_pid=os.getpid(),
+        )
+        assert captured_env == {
+            "SGLANG_MM_PRECOMPUTE_HASH": "1",
+            "SGLANG_TIMEOUT_KEEP_ALIVE": "120",
+        }
+        assert sent == ["ready"]
+
+
+def _npu_ray_exit_bomb_worker(rank: int, marker_path: str) -> None:
+    import atexit
+    import types
+
+    sys.modules["torch_npu"] = types.ModuleType("torch_npu")
+    sys.modules["ray._raylet"] = types.ModuleType("ray._raylet")
+    atexit.register(lambda: os.kill(os.getpid(), signal.SIGSEGV))
+    Path(marker_path).write_text(f"rank-{rank}-ok", encoding="utf-8")
+
+
+def _failing_spawn_worker(rank: int) -> None:
+    raise ValueError(f"boom-{rank}")
+
+
+def _hanging_spawn_worker(rank: int) -> None:
+    del rank
+    time.sleep(60)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGSEGV"), reason="POSIX SIGSEGV required")
+def test_spawn_with_timeout_guards_npu_ray_exit_and_enforces_deadline(tmp_path: Path):
+    """_spawn_with_timeout skips NPU/Ray exit races, propagates errors, and enforces deadlines."""
+    marker = tmp_path / "ok.txt"
+    _spawn_with_timeout(_npu_ray_exit_bomb_worker, args=(str(marker),), nprocs=1)
+    assert marker.read_text(encoding="utf-8") == "rank-0-ok"
+
+    with pytest.raises(Exception, match="boom-0"):
+        _spawn_with_timeout(_failing_spawn_worker, nprocs=1, timeout_s=30.0)
+
+    with pytest.raises(TimeoutError, match="_hanging_spawn_worker"):
+        _spawn_with_timeout(_hanging_spawn_worker, nprocs=1, timeout_s=1.5)
+
+
+def _worker_normalize_and_metrics(rank: int, world_size: int, init_file: str):
+    from rlinf.utils.actor_batch_ops import normalize_ragged_advantages
+    from rlinf.utils.distributed import compute_unified_rollout_metrics
+
+    torch.distributed.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        pg = torch.distributed.group.WORLD
+        # Case 1: both ranks have multi-turn data with distinct traj vs turn rewards
+        if rank == 0:
+            batch = {
+                "input_ids": [
+                    torch.tensor([1, 2, 3, 4]),
+                    torch.tensor([1, 2, 3, 4, 5, 6]),
+                ],
+                "response_mask": [
+                    torch.tensor([False, False, True, True]),
+                    torch.tensor([False, False, False, False, True, True]),
+                ],
+                "advantages": [
+                    torch.tensor([9.0, 9.0, 1.0, 3.0]),
+                    torch.tensor([9.0, 9.0, 9.0, 9.0, 5.0, 7.0]),
+                ],
+                "values": [
+                    torch.tensor([0.0, 0.0, 0.2, 0.4]),
+                    torch.tensor([0.0, 0.0, 0.0, 0.0, 0.6, 0.8]),
+                ],
+                "prompt_lengths": torch.tensor([2, 4], dtype=torch.int32),
+                "response_lengths": torch.tensor([2, 2], dtype=torch.int32),
+                "rewards": torch.tensor([1.0, 1.0]),
+                "is_end": torch.tensor([False, True]),
+                "idx_to_traj": [0, 0],
+            }
+        else:
+            batch = {
+                "input_ids": [torch.tensor([7, 8, 9, 10, 11])],
+                "response_mask": [
+                    torch.tensor([False, True, True, True, True]),
+                ],
+                "advantages": [
+                    torch.tensor([-5.0, 2.0, 4.0, 6.0, 8.0]),
+                ],
+                "values": [
+                    torch.tensor([0.0, 0.1, 0.3, 0.5, 0.7]),
+                ],
+                "prompt_lengths": torch.tensor([1], dtype=torch.int32),
+                "response_lengths": torch.tensor([4], dtype=torch.int32),
+                "rewards": torch.tensor([0.0]),
+                "is_end": torch.tensor([True]),
+                "idx_to_traj": [0],
+            }
+
+        metrics, total_prompts, total_decodes = compute_unified_rollout_metrics(
+            batch, data_parallel_group=pg
+        )
+        assert total_prompts.tolist() == [2, 4, 1]
+        assert total_decodes.tolist() == [2, 2, 4]
+        assert metrics["total_num_sequence"] == 3.0
+        assert metrics["avg_turns_per_traj"] == pytest.approx(1.5)
+        assert metrics["reward_scores_traj"] == pytest.approx(0.5)
+        assert metrics["reward_scores_turn"] == pytest.approx(2.0 / 3.0)
+        assert metrics["max_prompt_length"] == 4
+        assert metrics["max_response_length"] == 4
+        assert metrics["min_response_length"] == 2
+        assert metrics["max_total_length"] == 6
+        assert metrics["var_response_length"] == pytest.approx(
+            torch.tensor([2.0, 2.0, 4.0]).var().item()
+        )
+        assert metrics["advantages_mean"] == pytest.approx(4.5)
+        assert metrics["advantages_max"] == pytest.approx(8.0)
+        assert metrics["advantages_min"] == pytest.approx(1.0)
+        assert metrics["values_mean"] == pytest.approx(0.45)
+        assert metrics["values_max"] == pytest.approx(0.8)
+        assert metrics["values_min"] == pytest.approx(0.1)
+
+        norm_adv = normalize_ragged_advantages(
+            batch["advantages"], batch["response_mask"], dp_group=pg, device="cpu"
+        )
+        global_valid = torch.tensor(
+            [1.0, 3.0, 5.0, 7.0, 2.0, 4.0, 6.0, 8.0], dtype=torch.float64
+        )
+        expected_mean = global_valid.mean()
+        expected_rstd = torch.rsqrt(global_valid.var(unbiased=False) + 1e-5)
+        for adv_in, mask, adv_out in zip(
+            batch["advantages"], batch["response_mask"], norm_adv
+        ):
+            expected_row = torch.where(
+                mask,
+                ((adv_in.double() - expected_mean) * expected_rstd).float(),
+                torch.zeros_like(adv_in),
+            )
+            torch.testing.assert_close(adv_out, expected_row, atol=1e-5, rtol=1e-5)
+
+        # Case 2: rank 1 has zero rows AND omits "values" while rank 0 carries
+        # "values"; collectives must stay symmetric with no deadlock or NaN.
+        if rank == 1:
+            empty_batch = {
+                "input_ids": [],
+                "response_mask": [],
+                "advantages": [],
+                "prompt_lengths": torch.empty(0, dtype=torch.int32),
+                "response_lengths": torch.empty(0, dtype=torch.int32),
+                "rewards": torch.empty(0, dtype=torch.float32),
+                "is_end": torch.empty(0, dtype=torch.bool),
+                "idx_to_traj": [],
+            }
+            empty_norm = normalize_ragged_advantages(
+                empty_batch["advantages"],
+                empty_batch["response_mask"],
+                dp_group=pg,
+                device="cpu",
+            )
+            assert empty_norm == []
+            empty_metrics, _, _ = compute_unified_rollout_metrics(
+                empty_batch, data_parallel_group=pg
+            )
+        else:
+            _ = normalize_ragged_advantages(
+                batch["advantages"], batch["response_mask"], dp_group=pg, device="cpu"
+            )
+            empty_metrics, _, _ = compute_unified_rollout_metrics(
+                batch, data_parallel_group=pg
+            )
+        assert empty_metrics["total_num_sequence"] == 2.0
+        assert empty_metrics["min_response_length"] == 2
+        assert empty_metrics["values_max"] == pytest.approx(0.8)
+        assert empty_metrics["values_min"] == pytest.approx(0.2)
+
+        # Case 3: multi-rank REINFORCE++ via prepare_actor_step_batch with a
+        # constant-reward rank preserves cross-DP relative signal (does not zero
+        # rank 0 before global normalization).
+        from rlinf.utils.actor_batch_ops import prepare_actor_step_batch
+
+        reinpp_batch = {
+            "input_ids": [torch.tensor([1, 2, 3]), torch.tensor([4, 5, 6])],
+            "response_mask": [
+                torch.tensor([False, True, True]),
+                torch.tensor([False, True, True]),
+            ],
+            "prompt_lengths": torch.tensor([1, 1], dtype=torch.int32),
+            "response_lengths": torch.tensor([2, 2], dtype=torch.int32),
+            "rewards": torch.tensor([1.0, 1.0] if rank == 0 else [0.0, 0.0]),
+            "is_end": torch.tensor([True, True]),
+            "idx_to_traj": [0, 1],
+        }
+        reinpp_cfg = OmegaConf.create(
+            {
+                "adv_type": "reinpp",
+                "group_size": 2,
+                "n_minibatches": 1,
+                "normalize_advantages": True,
+                "use_valid_token_scale": False,
+            }
+        )
+        reinpp_prepared, reinpp_metrics = prepare_actor_step_batch(
+            reinpp_batch,
+            algorithm_cfg=reinpp_cfg,
+            task_type="reasoning",
+            device="cpu",
+            dp_group=pg,
+            dp_world_size=2,
+            rollout_batch_size=2,
+            compute_metrics=(rank == 0),
+            metrics_group=None,
+        )
+        expected_sign = 1.0 if rank == 0 else -1.0
+        for adv_row in reinpp_prepared["advantages"]:
+            assert adv_row[0].item() == 0.0
+            assert adv_row[1].item() == pytest.approx(expected_sign, abs=1e-4)
+            assert adv_row[2].item() == pytest.approx(expected_sign, abs=1e-4)
+        # metrics_group=None computes local-only metrics even when distributed is initialized
+        # (so idle ranks skipping compute_metrics never deadlock).
+        if rank == 0:
+            assert reinpp_metrics is not None
+            assert reinpp_metrics["total_num_sequence"] == 2.0
+        else:
+            assert reinpp_metrics is None
+
+        # Case 4: non-zero-based and gapped idx_to_traj must count only present
+        # trajectories (not max(idx_to_traj) + 1).
+        if rank == 0:
+            gapped_batch = {
+                "input_ids": [torch.tensor([1, 2, 3]), torch.tensor([4, 5, 6])],
+                "response_mask": [
+                    torch.tensor([False, True, True]),
+                    torch.tensor([False, True, True]),
+                ],
+                "advantages": [
+                    torch.tensor([0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 1.0, 1.0]),
+                ],
+                "prompt_lengths": torch.tensor([1, 1], dtype=torch.int32),
+                "response_lengths": torch.tensor([2, 2], dtype=torch.int32),
+                "rewards": torch.tensor([0.8, 0.8]),
+                "is_end": torch.tensor([False, True]),
+                "idx_to_traj": [1, 1],
+            }
+        else:
+            gapped_batch = {
+                "input_ids": [
+                    torch.tensor([1, 2]),
+                    torch.tensor([3, 4, 5]),
+                    torch.tensor([6, 7, 8]),
+                ],
+                "response_mask": [
+                    torch.tensor([False, True]),
+                    torch.tensor([False, True, True]),
+                    torch.tensor([False, True, True]),
+                ],
+                "advantages": [
+                    torch.tensor([0.0, 2.0]),
+                    torch.tensor([0.0, 2.0, 2.0]),
+                    torch.tensor([0.0, 2.0, 2.0]),
+                ],
+                "prompt_lengths": torch.tensor([1, 1, 1], dtype=torch.int32),
+                "response_lengths": torch.tensor([1, 2, 2], dtype=torch.int32),
+                "rewards": torch.tensor([1.0, 0.4, 0.4]),
+                "is_end": torch.tensor([True, False, True]),
+                "idx_to_traj": [0, 2, 2],
+            }
+        gapped_metrics, _, _ = compute_unified_rollout_metrics(
+            gapped_batch, data_parallel_group=pg
+        )
+        assert gapped_metrics["total_num_sequence"] == 5.0
+        assert gapped_metrics["avg_turns_per_traj"] == pytest.approx(5.0 / 3.0)
+        assert gapped_metrics["reward_scores_traj"] == pytest.approx(2.2 / 3.0)
+        assert gapped_metrics["reward_scores_turn"] == pytest.approx(3.4 / 5.0)
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_actor_batch_ops_normalize_ragged_advantages_and_unified_metrics(tmp_path):
+    init_file = str(tmp_path / "dist_norm_metrics")
+    torch.multiprocessing.spawn(
+        _worker_normalize_and_metrics,
+        args=(2, init_file),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _worker_balance_ragged_samples(rank: int, world_size: int, init_file: str):
+    import rlinf.utils.actor_batch_ops as batch_ops_mod
+    from rlinf.utils.actor_batch_ops import balance_ragged_samples
+    from rlinf.utils.distributed import _exchange_chunked_all_to_all
+
+    torch.distributed.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+    orig_exchange = batch_ops_mod._exchange_chunked_all_to_all
+    try:
+        pg = torch.distributed.group.WORLD
+        # Skewed lengths on rank 0 vs rank 1, including multimodal, topk, and 2D extra tensor.
+        if rank == 0:
+            lengths = [20, 18]
+            batch = {
+                "input_ids": [torch.arange(n, dtype=torch.long) for n in lengths],
+                "response_mask": [torch.ones(n, dtype=torch.bool) for n in lengths],
+                "advantages": [torch.full((n,), float(n)) for n in lengths],
+                "prompt_lengths": torch.tensor([4, 4], dtype=torch.int32),
+                "response_lengths": torch.tensor([16, 14], dtype=torch.int32),
+                "rewards": torch.tensor([1.0, 2.0]),
+                "is_end": torch.tensor([True, False]),
+                "multi_modal_inputs": [{"pixel_values": torch.full((2, 3), 1.0)}, None],
+                "rollout_topk_ids": [
+                    torch.zeros((16, 2), dtype=torch.long),
+                    torch.ones((14, 2), dtype=torch.long),
+                ],
+                "rollout_topk_logprobs": [
+                    torch.full((16, 2), -0.5),
+                    torch.full((14, 2), -0.25),
+                ],
+                "extra:vec": torch.tensor([[1.0, 2.0], [3.0, 4.0]]),
+            }
+        else:
+            lengths = [4, 2]
+            batch = {
+                "input_ids": [
+                    torch.arange(100, 100 + n, dtype=torch.long) for n in lengths
+                ],
+                "response_mask": [torch.ones(n, dtype=torch.bool) for n in lengths],
+                "advantages": [torch.full((n,), float(n)) for n in lengths],
+                "prompt_lengths": torch.tensor([1, 1], dtype=torch.int32),
+                "response_lengths": torch.tensor([3, 1], dtype=torch.int32),
+                "rewards": torch.tensor([3.0, 4.0]),
+                "is_end": torch.tensor([True, True]),
+                "rollout_topk_ids": [
+                    torch.full((3, 2), 2, dtype=torch.long),
+                    torch.full((1, 2), 3, dtype=torch.long),
+                ],
+                "rollout_topk_logprobs": [
+                    torch.full((3, 2), -0.1),
+                    torch.full((1, 2), -0.2),
+                ],
+                "extra:vec": torch.tensor([[5.0, 6.0], [7.0, 8.0]]),
+            }
+
+        # Force tiny chunk_bytes via the shared internal exchange helper to
+        # exercise multi-round chunked all_to_all_single.
+        batch_ops_mod._exchange_chunked_all_to_all = (
+            lambda outgoing, group: _exchange_chunked_all_to_all(
+                outgoing, group, chunk_bytes=64
+            )
+        )
+        balanced = balance_ragged_samples(batch, pg)
+        local_lengths = [len(row) for row in balanced["input_ids"]]
+        assert len(local_lengths) == 2
+        assert sum(local_lengths) == 22  # {20, 2} and {18, 4}
+        assert balanced["extra:vec"].shape == (2, 2)
+        for row_ids, adv, topk_ids, resp_len in zip(
+            balanced["input_ids"],
+            balanced["advantages"],
+            balanced["rollout_topk_ids"],
+            balanced["response_lengths"].tolist(),
+        ):
+            assert adv[0].item() == float(len(row_ids))
+            assert topk_ids.shape == (resp_len, 2)
+
+        # Uneven total rows (3 rows across 2 ranks, with rank 1 starting empty).
+        if rank == 0:
+            uneven_batch = {
+                "input_ids": [
+                    torch.arange(10, dtype=torch.long),
+                    torch.arange(6, dtype=torch.long),
+                    torch.arange(4, dtype=torch.long),
+                ],
+                "response_mask": [torch.ones(n, dtype=torch.bool) for n in (10, 6, 4)],
+                "rewards": torch.tensor([1.0, 2.0, 3.0]),
+            }
+        else:
+            uneven_batch = {
+                "input_ids": [],
+                "response_mask": [],
+                "rewards": torch.empty(0, dtype=torch.float32),
+            }
+        batch_ops_mod._exchange_chunked_all_to_all = (
+            lambda outgoing, group: _exchange_chunked_all_to_all(
+                outgoing, group, chunk_bytes=32
+            )
+        )
+        balanced_uneven = balance_ragged_samples(uneven_batch, pg)
+        assert sum(len(row) for row in balanced_uneven["input_ids"]) == 10
+
+        # Single row total across 2 ranks: empty receiver must omit multi_modal_inputs.
+        if rank == 0:
+            single_mm_batch = {
+                "input_ids": [torch.arange(5, dtype=torch.long)],
+                "response_mask": [torch.ones(5, dtype=torch.bool)],
+                "rewards": torch.tensor([1.0]),
+                "multi_modal_inputs": [{"pixel_values": torch.ones(1, 3)}],
+            }
+        else:
+            single_mm_batch = {
+                "input_ids": [],
+                "response_mask": [],
+                "rewards": torch.empty(0, dtype=torch.float32),
+                "multi_modal_inputs": [],
+            }
+        balanced_single = balance_ragged_samples(single_mm_batch, pg)
+        if rank == 1:
+            assert balanced_single["input_ids"] == []
+            assert "multi_modal_inputs" not in balanced_single
+
+        # group_level + dp_balance_mode="sample" must preserve uniform 1/B_global
+        # effective row weights across DP ranks when pre-balance counts differ.
+        from rlinf.algorithms.registry import get_loss_scales
+        from rlinf.utils.actor_batch_ops import prepare_actor_step_batch
+
+        batch_ops_mod._exchange_chunked_all_to_all = orig_exchange
+        gl_cfg = OmegaConf.create(
+            {
+                "adv_type": "grpo",
+                "group_size": 2,
+                "n_minibatches": 1,
+                "normalize_advantages": False,
+                "use_valid_token_scale": False,
+            }
+        )
+        if rank == 0:
+            gl_lengths = [10, 8, 6, 6, 4, 4]
+            gl_batch = {
+                "input_ids": [torch.arange(n, dtype=torch.long) for n in gl_lengths],
+                "response_mask": [
+                    torch.tensor([False] + [True] * (n - 1), dtype=torch.bool)
+                    for n in gl_lengths
+                ],
+                "advantages": [
+                    torch.tensor([0.0] + [1.0] * (n - 1), dtype=torch.float32)
+                    for n in gl_lengths
+                ],
+                "prompt_lengths": torch.ones(6, dtype=torch.int32),
+                "response_lengths": torch.tensor(
+                    [n - 1 for n in gl_lengths], dtype=torch.int32
+                ),
+                "rewards": torch.ones(6, dtype=torch.float32),
+                "is_end": torch.ones(6, dtype=torch.bool),
+                "idx_to_traj": list(range(6)),
+            }
+        else:
+            gl_lengths = [12, 2]
+            gl_batch = {
+                "input_ids": [torch.arange(n, dtype=torch.long) for n in gl_lengths],
+                "response_mask": [
+                    torch.tensor([False] + [True] * (n - 1), dtype=torch.bool)
+                    for n in gl_lengths
+                ],
+                "advantages": [
+                    torch.tensor([0.0] + [1.0] * (n - 1), dtype=torch.float32)
+                    for n in gl_lengths
+                ],
+                "prompt_lengths": torch.ones(2, dtype=torch.int32),
+                "response_lengths": torch.tensor(
+                    [n - 1 for n in gl_lengths], dtype=torch.int32
+                ),
+                "rewards": torch.ones(2, dtype=torch.float32),
+                "is_end": torch.ones(2, dtype=torch.bool),
+                "idx_to_traj": [0, 1],
+            }
+        gl_prepared, _ = prepare_actor_step_batch(
+            gl_batch,
+            algorithm_cfg=gl_cfg,
+            task_type="reasoning",
+            device="cpu",
+            dp_group=pg,
+            dp_world_size=2,
+            rollout_batch_size=4,
+            loss_scale_fns=get_loss_scales(["group_level"]),
+            dp_balance_mode="sample",
+        )
+        assert len(gl_prepared["input_ids"]) == 4
+        assert not any(key.startswith("extra:") for key in gl_prepared)
+        # B_global = 4 * 2 = 8; dp_world_size = 2; post_n = 4 =>
+        # effective weight (1 / dp_world_size) * (1 / post_n) * adv = 1 / 8 => adv == 1.0.
+        for adv_row, mask_row, scale_row in zip(
+            gl_prepared["advantages"],
+            gl_prepared["response_mask"],
+            gl_prepared["loss_scales"],
+        ):
+            eff_row = (adv_row * scale_row)[mask_row]
+            torch.testing.assert_close(eff_row, torch.ones_like(eff_row))
+
+        # Same check with pack_traj=True folding 6 -> 4 rows on rank 0 vs 2 -> 2 on rank 1.
+        if rank == 0:
+            fold_batch = {
+                "input_ids": [
+                    torch.tensor([1, 2, 3]),
+                    torch.tensor([1, 2, 3, 4, 5, 6]),
+                    torch.tensor([10, 11, 12]),
+                    torch.tensor([10, 11, 12, 13, 14, 15]),
+                    torch.tensor([20, 21, 22]),
+                    torch.tensor([30, 31, 32]),
+                ],
+                "response_mask": [
+                    torch.tensor([False, True, True]),
+                    torch.tensor([False, False, False, False, True, True]),
+                    torch.tensor([False, True, True]),
+                    torch.tensor([False, False, False, False, True, True]),
+                    torch.tensor([False, True, True]),
+                    torch.tensor([False, True, True]),
+                ],
+                "advantages": [
+                    torch.tensor([0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 0.0, 0.0, 0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 0.0, 0.0, 0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 1.0, 1.0]),
+                ],
+                "prompt_lengths": torch.tensor([1, 4, 1, 4, 1, 1], dtype=torch.int32),
+                "response_lengths": torch.tensor([2, 2, 2, 2, 2, 2], dtype=torch.int32),
+                "rewards": torch.ones(6, dtype=torch.float32),
+                "is_end": torch.tensor([False, True, False, True, True, True]),
+                "idx_to_traj": [0, 0, 1, 1, 2, 3],
+            }
+        else:
+            fold_batch = {
+                "input_ids": [
+                    torch.tensor([40, 41, 42]),
+                    torch.tensor([50, 51, 52]),
+                ],
+                "response_mask": [
+                    torch.tensor([False, True, True]),
+                    torch.tensor([False, True, True]),
+                ],
+                "advantages": [
+                    torch.tensor([0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 1.0, 1.0]),
+                ],
+                "prompt_lengths": torch.tensor([1, 1], dtype=torch.int32),
+                "response_lengths": torch.tensor([2, 2], dtype=torch.int32),
+                "rewards": torch.ones(2, dtype=torch.float32),
+                "is_end": torch.tensor([True, True]),
+                "idx_to_traj": [0, 1],
+            }
+        fold_prepared, _ = prepare_actor_step_batch(
+            fold_batch,
+            algorithm_cfg=gl_cfg,
+            task_type="reasoning",
+            device="cpu",
+            dp_group=pg,
+            dp_world_size=2,
+            rollout_batch_size=4,
+            loss_scale_fns=get_loss_scales(["group_level"]),
+            pack_traj=True,
+            dp_balance_mode="sample",
+        )
+        assert len(fold_prepared["input_ids"]) == 3
+        # B_global = 8, dp_world_size = 2, post_n = 3 =>
+        # 1-turn row (2 valid tokens): adv * scale = 3 * 2 / 8 = 0.75 (weight 1/8);
+        # 2-turn folded row (4 valid tokens, 2 per turn): adv * scale = 1.5 (weight 2/8).
+        for adv_row, mask_row, scale_row in zip(
+            fold_prepared["advantages"],
+            fold_prepared["response_mask"],
+            fold_prepared["loss_scales"],
+        ):
+            eff_row = (adv_row * scale_row)[mask_row]
+            expected_val = 1.5 if int(mask_row.sum().item()) == 4 else 0.75
+            torch.testing.assert_close(eff_row, torch.full_like(eff_row, expected_val))
+
+        # Combining prior cross-rank group DP balancing (extra:source_dp) with
+        # dp_balance_mode="sample" + group_level must fail symmetrically across
+        # ALL ranks even when only rank 1 holds a remote row (no deadlock).
+        conflict_batch = {
+            "input_ids": [torch.tensor([1, 2, 3]), torch.tensor([4, 5, 6])],
+            "response_mask": [
+                torch.tensor([False, True, True]),
+                torch.tensor([False, True, True]),
+            ],
+            "advantages": [
+                torch.tensor([0.0, 1.0, 1.0]),
+                torch.tensor([0.0, 1.0, 1.0]),
+            ],
+            "prompt_lengths": torch.tensor([1, 1], dtype=torch.int32),
+            "response_lengths": torch.tensor([2, 2], dtype=torch.int32),
+            "rewards": torch.ones(2, dtype=torch.float32),
+            "is_end": torch.tensor([True, True]),
+            "idx_to_traj": [0, 1],
+            "extra:source_dp": torch.tensor(
+                [0, 0] if rank == 0 else [0, 1], dtype=torch.long
+            ),
+        }
+        with pytest.raises(ValueError, match="extra:source_dp"):
+            prepare_actor_step_batch(
+                conflict_batch,
+                algorithm_cfg=gl_cfg,
+                task_type="reasoning",
+                device="cpu",
+                dp_group=pg,
+                dp_world_size=2,
+                rollout_batch_size=2,
+                loss_scale_fns=get_loss_scales(["group_level"]),
+                dp_balance_mode="sample",
+            )
+
+        # Empty rank with an extra empty placeholder column must not inject that
+        # column into post-exchange schema or cause spurious schema mismatch errors.
+        if rank == 0:
+            empty_extra_col_batch = {
+                "input_ids": [torch.tensor([1, 2, 3]), torch.tensor([4, 5, 6, 7])],
+                "response_mask": [
+                    torch.tensor([False, True, True]),
+                    torch.tensor([False, True, True, True]),
+                ],
+                "advantages": [
+                    torch.tensor([0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 1.0, 1.0, 1.0]),
+                ],
+            }
+        else:
+            empty_extra_col_batch = {
+                "input_ids": [],
+                "response_mask": [],
+                "advantages": [],
+                "returns": [],
+            }
+        balanced_no_spurious = balance_ragged_samples(empty_extra_col_batch, pg)
+        assert len(balanced_no_spurious["input_ids"]) == 1
+        assert "returns" not in balanced_no_spurious
+
+        # Cross-rank non-multimodal schema mismatch in balance_ragged_samples raises.
+        mismatch_batch = {
+            "input_ids": [torch.tensor([1, 2, 3])],
+            "response_mask": [torch.tensor([False, True, True])],
+            "advantages": [torch.tensor([0.0, 1.0, 1.0])],
+        }
+        if rank == 0:
+            mismatch_batch["returns"] = [torch.tensor([0.0, 2.0, 2.0])]
+        with pytest.raises(ValueError, match="Cross-rank schema mismatch"):
+            balance_ragged_samples(mismatch_batch, pg)
+
+        # Empty rank with critic-backed adv_type="gae" initializes returns=[].
+        if rank == 0:
+            gae_empty_rank_batch = {
+                "input_ids": [torch.tensor([1, 2, 3])],
+                "response_mask": [torch.tensor([False, True, True])],
+                "values": [torch.tensor([0.0, 0.2, 0.3])],
+                "prompt_lengths": torch.tensor([1], dtype=torch.int32),
+                "response_lengths": torch.tensor([2], dtype=torch.int32),
+                "rewards": torch.tensor([1.0]),
+                "is_end": torch.tensor([True]),
+                "idx_to_traj": [0],
+            }
+        else:
+            gae_empty_rank_batch = {
+                "input_ids": [],
+                "response_mask": [],
+                "values": [],
+                "prompt_lengths": torch.empty(0, dtype=torch.int32),
+                "response_lengths": torch.empty(0, dtype=torch.int32),
+                "rewards": torch.empty(0, dtype=torch.float32),
+                "is_end": torch.empty(0, dtype=torch.bool),
+                "idx_to_traj": [],
+            }
+        gae_cfg = OmegaConf.create(
+            {
+                "adv_type": "gae",
+                "group_size": 1,
+                "n_minibatches": 1,
+                "gamma": 0.99,
+                "gae_lambda": 0.95,
+                "normalize_advantages": False,
+                "use_valid_token_scale": False,
+            }
+        )
+        gae_prepared, _ = prepare_actor_step_batch(
+            gae_empty_rank_batch,
+            algorithm_cfg=gae_cfg,
+            task_type="reasoning",
+            device="cpu",
+            dp_group=pg,
+            dp_world_size=2,
+            rollout_batch_size=1,
+            dp_balance_mode="none",
+        )
+        assert "returns" in gae_prepared
+        if rank == 1:
+            assert gae_prepared["returns"] == []
+    finally:
+        batch_ops_mod._exchange_chunked_all_to_all = orig_exchange
+        torch.distributed.destroy_process_group()
+
+
+def test_actor_batch_ops_balance_ragged_samples_chunked(tmp_path):
+    init_file = str(tmp_path / "dist_balance_samples")
+    torch.multiprocessing.spawn(
+        _worker_balance_ragged_samples,
+        args=(2, init_file),
+        nprocs=2,
+        join=True,
+    )
+
+
+def test_actor_batch_ops_receive_prepare_split_and_restore(tmp_path):
+    from rlinf.algorithms.registry import get_loss_scales
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult, RolloutResult
+    from rlinf.utils.actor_batch_ops import (
+        prepare_actor_step_batch,
+        receive_step_groups,
+        restore_ragged_order,
+        split_ragged_microbatches,
+    )
+
+    class _LocalChannel:
+        is_local = True
+
+        def __init__(self, items):
+            self._iter = iter(items)
+
+        def get(self):
+            return next(self._iter)
+
+    single_turn = RolloutResult(
+        num_sequence=2,
+        group_size=2,
+        prompt_lengths=[2, 2],
+        prompt_ids=[[1, 2], [3, 4]],
+        response_lengths=[2, 3],
+        response_ids=[[5, 6], [7, 8, 9]],
+        is_end=[True, True],
+        rewards=[1.0, 0.0],
+        rollout_logprobs=[[-0.2, -0.3], [-0.4, -0.5, -0.6]],
+    )
+    results = receive_step_groups(
+        _LocalChannel([single_turn]), count=1, dp_balance_mode="none"
+    )
+    assert len(results) == 1
+    assert isinstance(results[0], DynamicRolloutResult)
+    batch = results[0].to_actor_batch()
+
+    algo_cfg = OmegaConf.create(
+        {
+            "adv_type": "grpo",
+            "group_size": 2,
+            "n_minibatches": 1,
+            "normalize_advantages": True,
+            "use_valid_token_scale": False,
+        }
+    )
+    prepared, metrics = prepare_actor_step_batch(
+        batch,
+        algorithm_cfg=algo_cfg,
+        task_type="reasoning",
+        device="cpu",
+        dp_world_size=1,
+        rollout_batch_size=1,
+        loss_scale_fns=get_loss_scales(["group_level"]),
+        pack_traj=True,
+        dp_balance_mode="none",
+        compute_metrics=True,
+    )
+    assert "idx_to_traj" not in prepared
+    assert not any(key.startswith("extra:") for key in prepared)
+    assert metrics is not None
+    assert metrics["reward_scores_traj"] == pytest.approx(0.5)
+    assert metrics["avg_turns_per_traj"] == pytest.approx(1.0)
+    assert metrics["min_response_length"] == 2
+    assert metrics["max_response_length"] == 3
+
+    # Fixed split and dynamic batch size split + restore_ragged_order.
+    fixed_iter, total_seqlen, num_mbs, dbs_indices = split_ragged_microbatches(
+        prepared, enable_dynamic_batch_size=False, split_num=2
+    )
+    assert total_seqlen == 9
+    assert num_mbs == 2
+    assert dbs_indices is None
+    assert sum(len(mb["input_ids"]) for mb in fixed_iter) == 2
+
+    torch.distributed.init_process_group(
+        backend="gloo",
+        init_method=f"file://{tmp_path / 'single_rank_dbs'}",
+        rank=0,
+        world_size=1,
+    )
+    try:
+        dbs_iter, _, dbs_count, dbs_idx = split_ragged_microbatches(
+            prepared,
+            enable_dynamic_batch_size=True,
+            max_tokens_per_mbs=8,
+            alignment=2,
+        )
+        assert dbs_count >= 1
+        emitted = [row for mb in dbs_iter for row in mb["input_ids"]]
+        restored = restore_ragged_order(emitted, dbs_idx)
+        for got, expected in zip(restored, prepared["input_ids"]):
+            assert torch.equal(got, expected)
+    finally:
+        torch.distributed.destroy_process_group()
+
+    with pytest.raises(ValueError, match="dp_balance_mode"):
+        receive_step_groups(_LocalChannel([]), count=0, dp_balance_mode="invalid")
+
+    # Non-local channel without dp_group/dp_rank must not write source_dp=[None, ...].
+    class _RemoteChannel(_LocalChannel):
+        is_local = False
+
+    remote_results = receive_step_groups(
+        _RemoteChannel([single_turn]), count=1, dp_balance_mode="none"
+    )
+    assert "source_dp" not in remote_results[0].extra_fields_train
+    assert len(remote_results[0].to_actor_batch()["input_ids"]) == 2
+
+    with pytest.raises(ValueError, match="cfg is required"):
+        receive_step_groups(_LocalChannel([]), count=0, payload_channels=[])
+
+    with pytest.raises(ValueError, match="rollout_batch_size is required"):
+        prepare_actor_step_batch(
+            results[0].to_actor_batch(),
+            algorithm_cfg=algo_cfg,
+            task_type="reasoning",
+            device="cpu",
+            dp_world_size=1,
+            rollout_batch_size=None,
+            loss_scale_fns=get_loss_scales(["group_level"]),
+        )

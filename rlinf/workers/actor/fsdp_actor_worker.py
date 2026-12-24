@@ -323,13 +323,16 @@ class FSDPActor(FSDPModelManager, Worker):
             rename_vlm_keys=True,
         )
 
+        del rollout_state_dict
         if self.enable_offload:
             assert not self.is_weight_offloaded, (
                 "weight should be offloaded in sync_model_to_rollout"
             )
             self.offload_param_and_grad()
-
-        clear_memory(sync=False)
+        elif not self.is_disaggregated:
+            # Collocated without offload shares the GPU with rollout and exports
+            # CUDA IPC handles, so reclaim IPC handles and cached blocks.
+            clear_memory(sync=False)
 
     def get_batch(
         self, channel: Channel
