@@ -14,6 +14,13 @@
 
 """Heterogeneous env modes, and the observations env workers send the policy."""
 
+import json
+import math
+import os
+import shlex
+import sys
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -33,7 +40,10 @@ from rlinf.config import (
 from rlinf.data.schema.embodied_types import PolicyInput
 from rlinf.envs.layout import EnvLayout
 from rlinf.envs.policy_obs import PolicyObsSpec
+from rlinf.envs.sim.rmbench import sim_worker as rmbench
+from rlinf.models.embodiment.maniskill_eef import EEFNormalizer, decode_eef_actions
 from rlinf.utils.metric_utils import compute_evaluate_metrics
+from rlinf.utils.rot6d import canonicalize_rot6d, tensor_rot6d_to_matrix
 from rlinf.workers.env.env_worker import EnvWorker
 
 
@@ -54,6 +64,212 @@ def _env(env_type: str, total_num_envs: int, **fields) -> dict:
 
 def _hetero_mode(**envs: dict):
     return OmegaConf.create({"envs": envs})
+
+
+class _FakeRMBenchTask:
+    step_lim = 5
+    max_reward = 0.0
+
+    def __init__(
+        self,
+        *,
+        success: bool = False,
+        unstable_seeds: set[int] = frozenset(),
+        fail_plan_seeds: set[int] = frozenset(),
+        unstable_replay_seeds: set[int] = frozenset(),
+        always_fail: bool = False,
+    ):
+        self._success = success
+        self._unstable_seeds = unstable_seeds
+        self._fail_plan_seeds = fail_plan_seeds
+        self._unstable_replay_seeds = set(unstable_replay_seeds)
+        self._always_fail = always_fail
+        self.eval_success = False
+        self.plan_success = True
+        self.take_action_cnt = 0
+        self.observation_calls = 0
+        self.setup_seeds: list[int] = []
+        self.close_clear_cache: list[bool] = []
+
+    def setup_demo(self, *, seed, **kwargs):
+        del kwargs
+        is_replay = seed in self.setup_seeds
+        self.setup_seeds.append(seed)
+        self.take_action_cnt = 0
+        self.eval_success = False
+        self.plan_success = not self._always_fail and seed not in self._fail_plan_seeds
+        if is_replay and seed in self._unstable_replay_seeds:
+            self._unstable_replay_seeds.remove(seed)
+            raise RuntimeError("unstable replay")
+
+    def play_once(self):
+        if self.setup_seeds[-1] in self._unstable_seeds:
+            raise RuntimeError("unstable scene")
+        return {"info": {"seed": self.setup_seeds[-1]}}
+
+    def check_success(self):
+        return self.plan_success
+
+    def close_env(self, clear_cache=False):
+        self.close_clear_cache.append(clear_cache)
+
+    def set_instruction(self, instruction):
+        self.instruction = instruction
+
+    def get_obs(self):
+        self.observation_calls += 1
+        tick = self.take_action_cnt
+        return {
+            "observation": {
+                name: {"rgb": np.full((2, 2, 3), tick + offset, dtype=np.uint8)}
+                for name, offset in (
+                    ("head_camera", 1),
+                    ("left_camera", 21),
+                    ("right_camera", 41),
+                )
+            },
+            "joint_action": {"vector": np.full(14, tick)},
+        }
+
+    def take_action(self, action, action_type):
+        del action
+        assert action_type == "qpos"
+        self.take_action_cnt += 1
+        self.eval_success = self._success and self.take_action_cnt == self.step_lim
+
+
+def _make_rmbench_simulator(
+    monkeypatch, task: _FakeRMBenchTask, *, descriptions_fn=None, **cfg_overrides
+):
+    monkeypatch.setitem(
+        sys.modules,
+        "scripts.eval_policy_xpolicylab",
+        SimpleNamespace(
+            UnStableError=RuntimeError,
+            class_decorator=lambda _name: task,
+            load_task_args=lambda _args: (
+                {"data_type": {}, "clear_cache_freq": 2},
+                None,
+            ),
+            generate_episode_descriptions=descriptions_fn
+            or (lambda _name, info, _episodes: [{"seen": [f"seed {info[0]['seed']}"]}]),
+        ),
+    )
+    cfg = {
+        "task_name": "observe_and_pickup",
+        "instruction_type": "seen",
+        "seed": 0,
+        "episodes": 1,
+        "max_episode_steps": 5,
+        "record_video": False,
+        "short_memory": None,
+        **cfg_overrides,
+    }
+    return rmbench.RMBenchSimulator(cfg)
+
+
+@pytest.mark.parametrize(
+    "use_history, record_video, success",
+    [(False, False, False), (True, False, False), (False, True, True)],
+)
+def test_rmbench_screens_seeds_and_steps_episode(
+    monkeypatch, use_history, record_video, success
+):
+    task = _FakeRMBenchTask(
+        success=success, unstable_seeds={100000}, fail_plan_seeds={100001}
+    )
+    simulator = _make_rmbench_simulator(
+        monkeypatch,
+        task,
+        episodes=2,
+        record_video=record_video,
+        short_memory={"num_frames": 3, "stride": 2, "fps": 2} if use_history else None,
+    )
+    assert simulator.reset()["task_descriptions"] == ["seed 100002"]
+    assert task.setup_seeds == [100000, 100001, 100002, 100002]
+
+    observations, _, terminated, truncated, info = simulator.chunk_step(
+        np.zeros((3, 14))
+    )
+    obs = observations[-1]
+    assert not (terminated.any() or truncated.any() or info)
+    np.testing.assert_array_equal(obs["states"], np.full((1, 14), 3))
+    np.testing.assert_array_equal(obs["wrist_images"][0, :, 0, 0, 0], [24, 44])
+    if record_video:
+        assert [frame["main_images"].item(0) for frame in observations] == [2, 3, 4]
+    else:
+        assert len(observations) == 1
+    if use_history:
+        history = obs["history"]
+        np.testing.assert_array_equal(history["main_images"][0, :, 0, 0, 0], [0, 2, 4])
+        np.testing.assert_array_equal(history["frame_mask"], [[False, True, True]])
+        np.testing.assert_allclose(history["time_offsets"][0], [0.0, -1.0, 0.0])
+    else:
+        assert "history" not in obs
+    assert task.observation_calls == (4 if use_history or record_video else 2)
+
+    observations, _, terminated, truncated, info = simulator.chunk_step(
+        np.zeros((3, 14))
+    )
+    assert len(observations) == (2 if record_video else 1)
+    np.testing.assert_array_equal(terminated, [[False, success, False]])
+    np.testing.assert_array_equal(truncated, [[False, not success, False]])
+    assert info["episode"]["episode_len"].item() == 5
+    assert info["episode"]["success_once"].item() == success
+    assert task.take_action_cnt == 5
+
+    # Stepping after episode completion is a no-op until reset().
+    idle_obs, idle_rew, idle_term, idle_trunc, idle_info = simulator.chunk_step(
+        np.zeros((2, 14))
+    )
+    assert len(idle_obs) == 1
+    np.testing.assert_array_equal(idle_rew, np.zeros((1, 2), dtype=np.float32))
+    assert not (idle_term.any() or idle_trunc.any() or idle_info)
+    assert task.take_action_cnt == 5
+
+    obs = simulator.reset()
+    assert obs["task_descriptions"] == ["seed 100003"]
+    if use_history:
+        np.testing.assert_array_equal(
+            obs["history"]["frame_mask"], [[False, False, True]]
+        )
+    simulator.close()
+    assert task.close_clear_cache == [False, False, False, False, False, True]
+
+
+def test_rmbench_simulator_screening_replay_and_rng_determinism(monkeypatch):
+    # Exhausting seed screening attempts raises and closes every attempt.
+    fail_task = _FakeRMBenchTask(unstable_seeds={100000}, always_fail=True)
+    fail_sim = _make_rmbench_simulator(
+        monkeypatch, fail_task, max_seed_screen_attempts=3
+    )
+    with pytest.raises(RuntimeError, match="after 3 attempts"):
+        fail_sim.reset()
+    assert len(fail_task.setup_seeds) == 3 and len(fail_task.close_clear_cache) == 3
+
+    # An UnStableError during eval replay retries with the next seed cleanly.
+    replay_task = _FakeRMBenchTask(unstable_replay_seeds={100000})
+    replay_sim = _make_rmbench_simulator(monkeypatch, replay_task)
+    obs = replay_sim.reset()
+    assert obs["task_descriptions"] == ["seed 100001"]
+    assert replay_task.setup_seeds == [100000, 100000, 100001, 100001]
+    assert replay_sim.active and len(replay_task.close_clear_cache) == 3
+    replay_sim.close()
+    assert not replay_sim.active and len(replay_task.close_clear_cache) == 4
+
+    # Instruction sampling uses random.seed(self.seed) and ignores NumPy's RNG state.
+    candidates = [f"instr-{i}" for i in range(8)]
+    picks = []
+    for np_seed in (1, 999):
+        np.random.seed(np_seed)
+        sim = _make_rmbench_simulator(
+            monkeypatch,
+            _FakeRMBenchTask(),
+            descriptions_fn=lambda *_: [{"seen": candidates}],
+        )
+        picks.append(sim.reset()["task_descriptions"][0])
+        sim.close()
+    assert picks[0] == picks[1] and picks[0] in candidates
 
 
 def test_homogeneous_mode_is_hosted_unchanged_by_every_worker():
@@ -1082,6 +1298,489 @@ def test_config_needs_grpo_envs_to_stop_trajectories_at_their_first_done():
         validate_env_training_cfg(cfg, layout, stage_num=1, actor_world_size=2)
 
 
+def _make_fake_rmbench_checkout(
+    root: Path, *, crash_exit_code: int | None = None
+) -> Path:
+    (root / "assets" / "embodiments" / "aloha-agilex").mkdir(parents=True)
+    (root / "assets" / "objects").mkdir(parents=True)
+    scripts_dir = root / "scripts"
+    scripts_dir.mkdir(parents=True)
+    (scripts_dir / "__init__.py").write_text("")
+    setup_crash = (
+        f"        os._exit({crash_exit_code})\n" if crash_exit_code is not None else ""
+    )
+    (scripts_dir / "eval_policy_xpolicylab.py").write_text(
+        f"""
+import json
+import os
+import numpy as np
+
+
+class UnStableError(RuntimeError):
+    pass
+
+
+class _FakeTask:
+    step_lim = 4
+
+    def __init__(self):
+        self.eval_success = False
+        self.max_reward = 0.0
+        self.plan_success = True
+        self.take_action_cnt = 0
+        self.instruction = ""
+
+    def setup_demo(self, *, seed, **kwargs):
+{setup_crash}        self.take_action_cnt = 0
+        self.eval_success = False
+        self.plan_success = True
+
+    def play_once(self):
+        return {{"info": {{"seed": 0}}}}
+
+    def check_success(self):
+        return self.plan_success
+
+    def close_env(self, clear_cache=False):
+        pass
+
+    def set_instruction(self, instruction):
+        self.instruction = instruction
+
+    def get_obs(self):
+        tick = self.take_action_cnt
+        return {{
+            "observation": {{
+                "head_camera": {{"rgb": np.full((4, 4, 3), tick + 1, dtype=np.uint8)}},
+                "left_camera": {{"rgb": np.full((4, 4, 3), tick + 11, dtype=np.uint8)}},
+                "right_camera": {{"rgb": np.full((4, 4, 3), tick + 21, dtype=np.uint8)}},
+            }},
+            "joint_action": {{"vector": np.full(14, tick, dtype=np.float32)}},
+        }}
+
+    def take_action(self, action, action_type):
+        assert action_type == "qpos"
+        self.take_action_cnt += 1
+
+
+def class_decorator(name):
+    return _FakeTask()
+
+
+def load_task_args(args):
+    return {{"data_type": {{}}, "clear_cache_freq": 5}}, None
+
+
+def generate_episode_descriptions(name, info, episodes):
+    payload = json.dumps(
+        {{
+            "path": os.environ.get("PATH", ""),
+            "virtual_env": os.environ.get("VIRTUAL_ENV"),
+            "pythonutf8": os.environ.get("PYTHONUTF8"),
+            "cwd": os.getcwd(),
+        }}
+    )
+    return [{{"seen": [payload]}}]
+""".lstrip()
+    )
+    return root
+
+
+def _make_fake_sim_python(venv_dir: Path, *, with_pyvenv_cfg: bool) -> Path:
+    bin_dir = venv_dir / "bin"
+    bin_dir.mkdir(parents=True)
+    if with_pyvenv_cfg:
+        (venv_dir / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    python_path = bin_dir / "python"
+    python_path.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+    python_path.chmod(0o755)
+    return python_path
+
+
+def _rmbench_env_cfg(
+    rmbench_path: Path,
+    sim_python: Path,
+    *,
+    save_video: bool = False,
+    video_dir: Path | None = None,
+):
+    return OmegaConf.create(
+        {
+            "env_type": "rmbench",
+            "rollout_epoch": 1,
+            "max_episode_steps": 4,
+            "auto_reset": False,
+            "ignore_terminations": False,
+            "seed": 0,
+            "init_params": {
+                "rmbench_path": str(rmbench_path),
+                "sim_python": str(sim_python),
+                "task_name": "observe_and_pickup",
+                "instruction_type": "seen",
+            },
+            "short_memory": None,
+            "video_cfg": {
+                "save_video": save_video,
+                "video_base_dir": str(video_dir or rmbench_path / "videos"),
+                "fps": 4,
+            },
+        }
+    )
+
+
+def test_env_registry_resolves_rmbench_env():
+    from rlinf.envs import EnvRegistry
+    from rlinf.envs.sim.rmbench.rmbench_env import RMBenchEnv
+
+    manifest = EnvRegistry.get("rmbench")
+    assert manifest.batched is True
+    assert manifest.resolve_env_cls() is RMBenchEnv
+
+
+@pytest.mark.parametrize(
+    ("cfg_patch", "ctor_kwargs", "match"),
+    [
+        ({}, {"num_envs": 2}, "one environment and one worker"),
+        ({}, {"total_num_processes": 2}, "one environment and one worker"),
+        ({"auto_reset": True}, {}, "auto_reset=false and ignore_terminations=false"),
+        (
+            {"ignore_terminations": True},
+            {},
+            "auto_reset=false and ignore_terminations=false",
+        ),
+        ({"max_episode_steps": 0}, {}, "max_episode_steps > 0"),
+        ({"max_episode_steps": -5}, {}, "max_episode_steps > 0"),
+        (
+            {"max_episode_steps": 600, "max_steps_per_rollout_epoch": 256},
+            {},
+            "max_steps_per_rollout_epoch >= max_episode_steps",
+        ),
+        (
+            {"short_memory": {"num_frames": 0, "stride": 1, "fps": 15.0}},
+            {},
+            "short_memory requires",
+        ),
+        (
+            {"short_memory": {"num_frames": 2, "stride": 0, "fps": 15.0}},
+            {},
+            "short_memory requires",
+        ),
+        (
+            {"short_memory": {"num_frames": 2, "stride": 1, "fps": 0.0}},
+            {},
+            "short_memory requires",
+        ),
+    ],
+)
+def test_rmbench_env_validates_config(tmp_path, cfg_patch, ctor_kwargs, match):
+    from rlinf.envs.sim.rmbench.rmbench_env import RMBenchEnv
+
+    rmbench_dir = tmp_path / "RMBench"
+    rmbench_dir.mkdir()
+    cfg = OmegaConf.merge(_rmbench_env_cfg(rmbench_dir, tmp_path / "python"), cfg_patch)
+    kwargs = {
+        "num_envs": 1,
+        "seed_offset": 0,
+        "total_num_processes": 1,
+        "worker_info": None,
+    }
+    kwargs.update(ctor_kwargs)
+    with pytest.raises(ValueError, match=match):
+        RMBenchEnv(cfg, **kwargs)
+
+
+def test_rmbench_env_validates_assets(tmp_path):
+    from rlinf.envs.sim.rmbench.rmbench_env import RMBenchEnv
+
+    rmbench_dir = tmp_path / "RMBench"
+    rmbench_dir.mkdir()
+    cfg = _rmbench_env_cfg(rmbench_dir, tmp_path / "python")
+    for mkdir_first in (False, True):
+        if mkdir_first:
+            (rmbench_dir / "assets" / "embodiments" / "aloha-agilex").mkdir(
+                parents=True
+            )
+        with pytest.raises(FileNotFoundError, match="Missing RMBench assets"):
+            RMBenchEnv(
+                cfg,
+                num_envs=1,
+                seed_offset=0,
+                total_num_processes=1,
+                worker_info=None,
+            )
+
+
+@pytest.mark.parametrize("has_pyvenv", [True, False])
+def test_rmbench_env_sanitizes_sim_env_and_runs_pipe_ipc(
+    tmp_path, monkeypatch, has_pyvenv
+):
+    import json
+
+    from rlinf.envs.sim.rmbench.rmbench_env import RMBenchEnv
+
+    rmbench_dir = _make_fake_rmbench_checkout(tmp_path / "RMBench")
+    sim_venv = tmp_path / "sim_venv"
+    sim_python = _make_fake_sim_python(sim_venv, with_pyvenv_cfg=has_pyvenv)
+
+    monkeypatch.setenv("VIRTUAL_ENV", str(tmp_path / "openpi_venv"))
+    monkeypatch.setenv("PYTHONUTF8", "0")
+    monkeypatch.setenv(
+        "PATH",
+        os.pathsep.join(
+            [str(tmp_path / "openpi_venv" / "bin"), os.environ.get("PATH", "")]
+        ),
+    )
+
+    env = RMBenchEnv(
+        _rmbench_env_cfg(rmbench_dir, sim_python),
+        num_envs=1,
+        seed_offset=0,
+        total_num_processes=1,
+        worker_info=None,
+    )
+    try:
+        obs, info = env.reset()
+        assert info == {}
+        assert isinstance(obs["main_images"], torch.Tensor)
+        assert obs["main_images"].shape == (1, 4, 4, 3)
+        assert obs["wrist_images"].shape == (1, 2, 4, 4, 3)
+        assert obs["states"].shape == (1, 14)
+
+        child_env = json.loads(obs["task_descriptions"][0])
+        assert child_env["path"].split(os.pathsep)[0] == str(sim_python.parent)
+        assert child_env["pythonutf8"] == "1"
+        assert Path(child_env["cwd"]) == rmbench_dir.resolve()
+        assert child_env["virtual_env"] == (str(sim_venv) if has_pyvenv else None)
+
+        # Accepts both torch.Tensor and np.ndarray actions across the Pipe boundary.
+        step_obs, reward, terminated, truncated, step_info = env.step(
+            torch.zeros((1, 14), dtype=torch.float32)
+        )
+        assert step_obs["states"].shape == (1, 14)
+        assert torch.equal(reward, torch.zeros(1))
+        assert not terminated.item() and not truncated.item() and step_info == {}
+
+        obs_list, rewards, terminations, truncations, infos = env.chunk_step(
+            np.zeros((1, 3, 14), dtype=np.float32)
+        )
+        assert len(obs_list) == 1 and rewards.shape == (1, 3)
+        assert not terminations.any()
+        assert truncations.tolist() == [[False, False, True]]
+        assert infos[-1]["episode"]["episode_len"].item() == 4
+        assert not infos[-1]["episode"]["success_once"].item()
+    finally:
+        env.close()
+
+    assert env._process is None
+    env.close()
+
+
+def test_rmbench_env_works_with_record_video(tmp_path, monkeypatch):
+    from rlinf.envs.sim.rmbench.rmbench_env import RMBenchEnv
+    from rlinf.envs.wrappers import record_video as record_video_mod
+    from rlinf.envs.wrappers.record_video import RecordVideo
+
+    writers = []
+
+    class _FakeVideoWriter:
+        def __init__(self, path, fps):
+            self.path = Path(path)
+            self.fps = fps
+            self.frames = []
+            self.closed = False
+
+        def append_data(self, frame):
+            self.frames.append(frame)
+
+        def close(self):
+            self.closed = True
+            self.path.write_bytes(b"fake-mp4")
+
+    def _fake_get_writer(path, fps=30, **kwargs):
+        del kwargs
+        writer = _FakeVideoWriter(path, fps)
+        writers.append(writer)
+        return writer
+
+    monkeypatch.setattr(record_video_mod.imageio, "get_writer", _fake_get_writer)
+
+    rmbench_dir = _make_fake_rmbench_checkout(tmp_path / "RMBench")
+    sim_python = _make_fake_sim_python(tmp_path / "sim_venv", with_pyvenv_cfg=True)
+    video_dir = tmp_path / "videos"
+    cfg = _rmbench_env_cfg(
+        rmbench_dir, sim_python, save_video=True, video_dir=video_dir
+    )
+    env = RecordVideo(
+        RMBenchEnv(
+            cfg, num_envs=1, seed_offset=0, total_num_processes=1, worker_info=None
+        ),
+        cfg.video_cfg,
+    )
+    try:
+        env.reset()
+        env.chunk_step(np.zeros((1, 4, 14), dtype=np.float32))
+        env.flush_video()
+    finally:
+        env.close()
+
+    mp4_path = video_dir / "seed_0" / "0.mp4"
+    assert len(writers) == 1
+    assert writers[0].path == mp4_path
+    assert writers[0].fps == 4
+    assert len(writers[0].frames) == 5
+    assert writers[0].closed
+    assert mp4_path.is_file() and mp4_path.stat().st_size > 0
+
+
+def test_rmbench_env_reports_exit_code_on_startup_and_request_crash(tmp_path):
+    from rlinf.envs.sim.rmbench.rmbench_env import RMBenchEnv
+
+    rmbench_dir = _make_fake_rmbench_checkout(tmp_path / "RMBench")
+
+    # 1. Startup failure surfaces child exit code immediately in __init__.
+    broken_python = tmp_path / "broken_venv" / "bin" / "python"
+    broken_python.parent.mkdir(parents=True)
+    broken_python.write_text("#!/bin/sh\nexit 42\n")
+    broken_python.chmod(0o755)
+    with pytest.raises(RuntimeError, match="during startup .*exit code 42"):
+        RMBenchEnv(
+            _rmbench_env_cfg(rmbench_dir, broken_python),
+            num_envs=1,
+            seed_offset=0,
+            total_num_processes=1,
+            worker_info=None,
+        )
+
+    # 2. Crash during reset() reaps the worker and surfaces its exit code.
+    crash_dir = _make_fake_rmbench_checkout(
+        tmp_path / "RMBenchCrash", crash_exit_code=17
+    )
+    sim_python = _make_fake_sim_python(tmp_path / "sim_venv", with_pyvenv_cfg=True)
+    env = RMBenchEnv(
+        _rmbench_env_cfg(crash_dir, sim_python),
+        num_envs=1,
+        seed_offset=0,
+        total_num_processes=1,
+        worker_info=None,
+    )
+    with pytest.raises(RuntimeError, match="during 'reset' .*exit code 17"):
+        env.reset()
+    assert env._process is None
+
+
+@pytest.mark.parametrize("worker_exits_early", [False, True])
+def test_rmbench_env_close_terminates_process_group(
+    tmp_path, monkeypatch, worker_exits_early
+):
+    from rlinf.envs.sim.rmbench.rmbench_env import RMBenchEnv
+
+    rmbench_dir = _make_fake_rmbench_checkout(tmp_path / "RMBench")
+    pid_file = tmp_path / "grandchild.pid"
+    term_file = tmp_path / "grandchild.term"
+    pid_tmp = tmp_path / "grandchild.pid.tmp"
+    grandchild_code = (
+        "import os, signal, sys, time; "
+        f"signal.signal(signal.SIGTERM, lambda *_: (open({str(term_file)!r}, 'w').write('term'), sys.exit(0))); "
+        f"open({str(pid_tmp)!r}, 'w').write(str(os.getpid())); "
+        f"os.replace({str(pid_tmp)!r}, {str(pid_file)!r}); "
+        "time.sleep(30)"
+    )
+    worker_body = "conn.recv()" if worker_exits_early else "time.sleep(30)"
+    worker_script = tmp_path / "pg_worker.py"
+    worker_script.write_text(
+        f"""
+from multiprocessing.connection import Connection
+import os
+import subprocess
+import sys
+import time
+
+child = subprocess.Popen([sys.executable, "-c", {grandchild_code!r}])
+deadline = time.monotonic() + 5.0
+while not os.path.exists({str(pid_file)!r}) and time.monotonic() < deadline:
+    time.sleep(0.01)
+with Connection(int(sys.argv[3])) as conn:
+    conn.send("ready")
+    try:
+        {worker_body}
+    except EOFError:
+        pass
+""".lstrip()
+    )
+    fake_python = tmp_path / "pg_venv" / "bin" / "python"
+    fake_python.parent.mkdir(parents=True)
+    fake_python.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(worker_script))} "$@"\n'
+    )
+    fake_python.chmod(0o755)
+
+    monkeypatch.setattr(RMBenchEnv, "_CLOSE_WAIT_TIMEOUT", 0.2)
+    monkeypatch.setattr(RMBenchEnv, "_GROUP_CLEANUP_TIMEOUT", 0.5)
+    env = RMBenchEnv(
+        _rmbench_env_cfg(rmbench_dir, fake_python),
+        num_envs=1,
+        seed_offset=0,
+        total_num_processes=1,
+        worker_info=None,
+    )
+    grandchild_pid = int(pid_file.read_text().strip())
+    env.close()
+    assert env._process is None
+    assert term_file.read_text() == "term"
+    # On Linux containers whose PID 1 does not reap zombies immediately, a
+    # terminated reparented grandchild may briefly show State: Z in /proc.
+    try:
+        os.kill(grandchild_pid, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        status_path = Path(f"/proc/{grandchild_pid}/status")
+        assert status_path.is_file() and "State:\tZ" in status_path.read_text()
+
+
+def test_rmbench_training_and_eval_configs_compose(monkeypatch):
+    from hydra import compose, initialize_config_dir
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("REPO_PATH", str(root))
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/sft"))
+
+    with initialize_config_dir(
+        config_dir=str(root / "examples/sft/config"), version_base=None
+    ):
+        sft_cfg = compose(config_name="rmbench_sft_openpi_pi05")
+    OmegaConf.resolve(sft_cfg)
+    assert sft_cfg.runner.task_type == "sft"
+    assert sft_cfg.runner.max_steps == 11642
+    assert sft_cfg.runner.save_interval == 2329
+    assert sft_cfg.actor.model.openpi.config_name == "pi05_rmbench"
+    assert sft_cfg.actor.model.openpi.short_memory is True
+    assert sft_cfg.data.short_memory.num_frames == 8
+    assert sft_cfg.data.short_memory.stride == 53
+
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
+    with initialize_config_dir(
+        config_dir=str(root / "evaluations/rmbench"), version_base=None
+    ):
+        eval_cfg = compose(config_name="rmbench_openpi_pi05_eval")
+    OmegaConf.resolve(eval_cfg)
+    assert eval_cfg.runner.task_type == "embodied_eval"
+    assert eval_cfg.env.eval.env_type == "rmbench"
+    assert not eval_cfg.env.eval.auto_reset
+    assert not eval_cfg.env.eval.ignore_terminations
+    assert (
+        eval_cfg.env.eval.max_steps_per_rollout_epoch
+        >= eval_cfg.env.eval.max_episode_steps
+    )
+    assert (
+        eval_cfg.env.eval.max_steps_per_rollout_epoch
+        % eval_cfg.rollout.model.num_action_chunks
+        == 0
+    )
+    assert eval_cfg.rollout.model.openpi.config_name == "pi05_rmbench"
+    assert eval_cfg.rollout.model.model_path.endswith("global_step_11642")
+
+
 @pytest.mark.parametrize(
     ("recipe", "env_type", "chunk_size"),
     [
@@ -1570,3 +2269,377 @@ def test_robodojo_and_robolab_reject_enable_offload(monkeypatch, config_name, en
         AssertionError, match=f"enable_offload must be false for {env_type}"
     ):
         validate_embodied_cfg(eval_offload_cfg)
+
+
+@pytest.fixture
+def eef_stats(tmp_path):
+    path = tmp_path / "norm_stats.json"
+    path.write_text(
+        json.dumps(
+            {
+                "norm_stats": {
+                    key: {
+                        "q01": torch.linspace(-1.5, -0.5, 10).tolist(),
+                        "q99": torch.linspace(0.8, 2.0, 10).tolist(),
+                    }
+                    for key in ("state", "actions")
+                }
+            }
+        )
+    )
+    return str(path)
+
+
+def _raw_actions(batch=3, steps=2):
+    actions = torch.randn(batch, steps, 10) * 0.01
+    actions[..., 3] += 1
+    actions[..., 7] += 1
+    actions[..., 9] = -1
+    return actions
+
+
+@pytest.mark.parametrize("key", ["state", "actions"])
+def test_eef_network_input_preserves_bfloat16(eef_stats, key):
+    normalizer = EEFNormalizer(eef_stats)
+    value = torch.linspace(-1, 1, 20).reshape(2, 10).bfloat16()
+    expected = normalizer.network_input(value.float(), key).bfloat16()
+
+    torch.testing.assert_close(normalizer.network_input(value, key), expected)
+
+
+def test_eef_decoder_matches_dataset_output_and_normalization(eef_stats):
+    pytest.importorskip("openpi")
+    from rlinf.models.embodiment.openpi.policies.maniskill_policy import (
+        ManiSkillEEFRot6dOutputs,
+    )
+
+    raw = _raw_actions()
+    normalizer = EEFNormalizer(eef_stats)
+    normalized = normalizer.normalize(raw, "actions")
+    decoded = decode_eef_actions(normalizer.unnormalize(normalized, "actions"))
+    expected = ManiSkillEEFRot6dOutputs()({"actions": raw.numpy()})["actions"]
+    torch.testing.assert_close(decoded, torch.tensor(expected), atol=2e-6, rtol=2e-5)
+    torch.testing.assert_close(raw, normalizer.unnormalize(normalized, "actions"))
+
+
+@pytest.mark.parametrize("pitch", [-math.pi / 2, -0.1, 0.0, 0.1, math.pi / 2])
+def test_eef_decoder_intrinsic_xyz_round_trip(pitch):
+    rotation = pytest.importorskip("scipy.spatial.transform").Rotation
+    matrix = rotation.from_euler("XYZ", [0.08, pitch, -0.04]).as_matrix()
+    raw = torch.zeros(1, 10, dtype=torch.float64)
+    raw[:, 3:9] = torch.tensor(np.concatenate((matrix[:, 0], matrix[:, 1])))
+    command = decode_eef_actions(raw)
+    actual = rotation.from_euler("XYZ", command[0, 3:6].numpy() * -0.1).as_matrix()
+    np.testing.assert_allclose(actual, matrix, atol=1e-6)
+
+
+def test_eef_heads_ignore_redundant_rotation_coordinates(eef_stats):
+    from rlinf.models.embodiment.mlp_policy.prefix_mlp_policy import PrefixPolicy
+
+    cfg = {"hidden_dims": [16, 16], "norm_stats_path": eef_stats}
+    policy = PrefixPolicy(
+        prefix_dim=4,
+        proprio_dim=10,
+        action_dim=10,
+        num_action_chunks=2,
+        ref_num_action_chunks=2,
+        actor_head_cfg=OmegaConf.create(
+            {**cfg, "name": "eef_rot6d_residual_mlp", "edit_scale": 0.02}
+        ),
+        critic_head_cfg=OmegaConf.create(
+            {**cfg, "name": "eef_rot6d_multi_q_mlp", "num_q_heads": 4}
+        ),
+    )
+    # Exercise the learned conditioning path, beyond the zero-initialized editor.
+    torch.nn.init.normal_(policy.actor_head.editor[-1].weight, std=0.1)
+    normalizer = EEFNormalizer(eef_stats)
+    raw = _raw_actions()
+    equivalent = raw.clone()
+    equivalent[..., 3:6] *= 2
+    equivalent[..., 6:9] = 3 * raw[..., 6:9] + raw[..., 3:6]
+    a = normalizer.normalize(raw, "actions")
+    b = normalizer.normalize(equivalent, "actions")
+    visual = torch.randn(3, 4)
+    obs_a = {
+        "z_rl": visual,
+        "proprio": normalizer.normalize(raw[:, 0], "state"),
+        "ref_chunk": a,
+    }
+    obs_b = {
+        "z_rl": visual,
+        "proprio": normalizer.normalize(equivalent[:, 0], "state"),
+        "ref_chunk": b,
+    }
+    out_a, lp_a, _ = policy.sac_forward(obs_a, deterministic=True)
+    out_b, lp_b, _ = policy.sac_forward(obs_b, deterministic=True)
+    torch.testing.assert_close(
+        out_a - a.flatten(1), out_b - b.flatten(1), atol=1e-6, rtol=1e-4
+    )
+    torch.testing.assert_close(lp_a, lp_b, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(
+        policy.sac_q_forward(obs_a, a),
+        policy.sac_q_forward(obs_b, b),
+        atol=1e-6,
+        rtol=1e-5,
+    )
+    assert (out_a - a.flatten(1)).abs().max() <= 0.020001
+    loss = -policy.sac_q_forward(obs_a, out_a).mean()
+    loss.backward()
+    assert policy.actor_head.editor[-1].weight.grad.isfinite().all()
+    assert policy.actor_head.editor[-1].weight.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"gap_m": 0},
+        {"gap_m": -0.1},
+        {"lateral_jitter_m": float("nan")},
+        {"rotation_jitter_deg": 11},
+    ],
+)
+def test_preinsert_validates_initial_distribution(settings):
+    pytest.importorskip("mani_skill")
+    from rlinf.envs.sim.maniskill.peg_preinsert import PegPreinsertConfig
+
+    with pytest.raises(ValueError):
+        PegPreinsertConfig(**settings)
+
+
+def test_rot6d_degenerate_frames_have_finite_right_handed_rotations():
+    vectors = torch.tensor(
+        [[0.0, 0, 0, 0, 0, 0], [1.0, 0, 0, 2, 0, 0]], requires_grad=True
+    )
+    matrix = tensor_rot6d_to_matrix(vectors)
+    torch.testing.assert_close(
+        matrix.transpose(-1, -2) @ matrix, torch.eye(3).expand(2, -1, -1)
+    )
+    torch.testing.assert_close(torch.linalg.det(matrix), torch.ones(2))
+    canonicalize_rot6d(vectors).sum().backward()
+    assert vectors.grad.isfinite().all()
+
+
+def test_preinsert_prefix_config_composes_and_builds_expo_ft(eef_stats, monkeypatch):
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.algorithms.prefix_off_policy import build_prefix_off_policy_algorithm
+    from rlinf.models.embodiment.mlp_policy.prefix_mlp_policy import get_model
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
+    with initialize_config_dir(
+        config_dir=str(root / "examples/embodiment/config"), version_base="1.1"
+    ):
+        cfg = compose(
+            config_name="maniskill_prefix_expo_ft_openpi_pi05_eef_preinsert_async"
+        )
+    assert not cfg.env.eval.use_fixed_reset_state_ids
+    cfg.rollout.prefix_feature_model.openpi_data.norm_stats_path = eef_stats
+    for env in (cfg.env.train, cfg.env.eval):
+        assert env.normalized_actions_stats_path == eef_stats
+    for model in (cfg.actor.model, cfg.rollout.model):
+        assert model.actor_head.norm_stats_path == eef_stats
+        assert model.critic_head.norm_stats_path == eef_stats
+    assert dict(cfg.cluster.component_placement) == {
+        "actor": "0-0",
+        "env": "1-1",
+        "rollout": "1-1",
+    }
+    cfg.cluster.component_placement = {"actor,env,rollout": "0"}
+    from rlinf.config import validate_embodied_cfg
+
+    validate_embodied_cfg(cfg)
+    policy = get_model(cfg.actor.model)
+    algorithm = build_prefix_off_policy_algorithm(cfg)
+    assert cfg.env.train.init_params.preinsert.gap_m == 0.05
+    assert cfg.env.train.init_params.hole_clearance == 0.001
+    assert cfg.env.train.max_episode_steps == 100
+    assert cfg.env.train.reward_mode == "only_success"
+    assert cfg.env.eval.video_cfg.save_video
+    assert cfg.rollout.prefix_feature_model.prefix.action_space == "normalized_model"
+    assert policy.flat_action_dim == 100
+    assert algorithm.target_entropy == pytest.approx(100 * (math.log(0.02) - 0.5))
+    raw = _raw_actions(batch=2, steps=10)
+    normalizer = EEFNormalizer(eef_stats)
+    obs = {
+        "z_rl": torch.zeros(2, 2048),
+        "proprio": normalizer.normalize(raw[:, 0], "state"),
+        "ref_chunk": normalizer.normalize(raw, "actions"),
+    }
+    obs["candidates"] = obs["ref_chunk"][:, None].expand(-1, 8, -1, -1)
+    action, _ = algorithm.select_actions(policy, policy, obs)
+    assert action.shape == (2, 100)
+    assert torch.isfinite(action).all()
+
+
+@pytest.fixture
+def preinsert_gpu_cfg():
+    cfg = OmegaConf.load(
+        Path(__file__).resolve().parents[2]
+        / "examples/embodiment/config/env/maniskill_peg_preinsert.yaml"
+    )
+    if os.environ.get("RLINF_TEST_RENDER_BACKEND"):
+        cfg.init_params.render_backend = os.environ["RLINF_TEST_RENDER_BACKEND"]
+    cfg.video_cfg.save_video = False
+    return cfg
+
+
+@pytest.mark.skipif(
+    os.environ.get("RLINF_TEST_MANISKILL_GPU") != "1",
+    reason="Requires ManiSkill GPU physics, renderer, and GPU IK assets.",
+)
+def test_preinsert_joint_ik_follows_controller_reconfiguration(preinsert_gpu_cfg):
+    from rlinf.envs.sim.maniskill.maniskill_rlt_env import ManiskillRLTEnv
+    from rlinf.envs.sim.maniskill.peg_preinsert import preinsert_kinematics
+
+    preinsert_gpu_cfg.wrap_obs_mode = "rlt_openpi_joint"
+    preinsert_gpu_cfg.init_params.control_mode = "pd_joint_delta_pos"
+    env = ManiskillRLTEnv(preinsert_gpu_cfg, 1, 0, 1, None)
+    try:
+        task = env.env.unwrapped
+        solver = preinsert_kinematics(task)
+        assert preinsert_kinematics(task) is solver
+
+        env.reset(seed=41, options={"reconfigure": True})
+        new_solver = preinsert_kinematics(task)
+        assert new_solver is not solver
+        assert new_solver.articulation is task.agent.robot
+    finally:
+        env.env.close()
+
+
+@pytest.mark.skipif(
+    os.environ.get("RLINF_TEST_MANISKILL_GPU") != "1",
+    reason="Requires ManiSkill GPU physics, renderer, and GPU IK assets.",
+)
+def test_preinsert_jitter_uses_each_environment_seed(preinsert_gpu_cfg):
+    from rlinf.envs.sim.maniskill.maniskill_rlt_env import ManiskillRLTEnv
+
+    env = ManiskillRLTEnv(preinsert_gpu_cfg, 2, 0, 1, None)
+    try:
+        task = env.env.unwrapped
+
+        def offsets():
+            return (
+                task.box_hole_pose.inv() * task.peg_head_pose
+            ).to_transformation_matrix()
+
+        env.reset(seed=[41, 42])
+        initial = offsets()
+        env.reset(seed=[43, 42])
+        reseeded = offsets()
+        torch.testing.assert_close(initial[1], reseeded[1], atol=2e-6, rtol=0)
+        assert not torch.allclose(initial[0], reseeded[0])
+        env.reset()
+        assert not torch.allclose(reseeded[1], offsets()[1])
+    finally:
+        env.env.close()
+
+
+@pytest.mark.skipif(
+    os.environ.get("RLINF_TEST_MANISKILL_GPU") != "1",
+    reason="Requires ManiSkill GPU physics, renderer, and GPU IK assets.",
+)
+@pytest.mark.parametrize("seed", [420000, 420002])
+def test_preinsert_gpu_reset_normalized_execution_and_replay(
+    eef_stats, seed, preinsert_gpu_cfg
+):
+    from rlinf.envs.sim.maniskill.maniskill_rlt_env import ManiskillRLTEnv
+    from toolkits.lerobot.collect_maniskill_peg_preinsert import (
+        encode_action,
+        expert_action,
+    )
+
+    cfg = preinsert_gpu_cfg
+    cfg.normalized_actions_stats_path = eef_stats
+    env = ManiskillRLTEnv(cfg, 1, 0, 1, None)
+    normalizer = EEFNormalizer(eef_stats).to(env.device)
+    try:
+        task = env.env.unwrapped
+        obs, info = env.reset(seed=seed, options={"reconfigure": True})
+        initial = obs["states"].clone()
+        head = (task.box_hole_pose.inv() * task.peg_head_pose).p
+        torch.testing.assert_close(
+            -task.peg_half_sizes[:, 0] - head[:, 0],
+            torch.full((1,), 0.05, device=env.device),
+            atol=2e-6,
+            rtol=0,
+        )
+        assert head[:, 1:].abs().max() <= 0.030001
+        assert task.hole_clearance == 0.001
+        assert not info["success"].any()
+        assert obs["states"].shape == (1, 10)
+        assert "privileged_state" not in obs
+        commands = []
+        labels = []
+        for _ in range(100):
+            label = torch.tensor(
+                encode_action(task, expert_action(task)), device=env.device
+            )[None]
+            labels.append(label.cpu().numpy())
+            normalized = normalizer.normalize(label, "actions")
+            commands.append(normalized.clone())
+            result = env.chunk_step(normalized[:, None])
+            if result[2].any() or result[3].any():
+                break
+        success = bool(result[-1][-1]["success"].all())
+        if seed == 420000:
+            assert success
+        final = result[0][-1]["states"].clone()
+        obs, _ = env.reset(seed=seed, options={"reconfigure": True})
+        torch.testing.assert_close(obs["states"], initial, atol=2e-5, rtol=0)
+        for command in commands:
+            result = env.chunk_step(command[:, None])
+        assert bool(result[-1][-1]["success"].all()) == success
+        torch.testing.assert_close(result[0][-1]["states"], final, atol=0.002, rtol=0)
+    finally:
+        env.env.close()
+
+    from rlinf.models.embodiment.openpi.policies.maniskill_policy import (
+        ManiSkillEEFRot6dOutputs,
+    )
+
+    cfg.normalized_actions_stats_path = None
+    env = ManiskillRLTEnv(cfg, 1, 0, 1, None)
+    try:
+        obs, _ = env.reset(seed=seed, options={"reconfigure": True})
+        torch.testing.assert_close(obs["states"], initial, atol=2e-5, rtol=0)
+        decoder = ManiSkillEEFRot6dOutputs()
+        for label in labels:
+            command = torch.tensor(
+                decoder({"actions": label})["actions"], device=env.device
+            )
+            result = env.chunk_step(command[:, None])
+        assert bool(result[-1][-1]["success"].all()) == success
+        torch.testing.assert_close(result[0][-1]["states"], final, atol=0.002, rtol=0)
+    finally:
+        env.env.close()
+
+
+def test_preinsert_sft_config_matches_eef_data_contract(monkeypatch):
+    from hydra import compose, initialize_config_dir
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
+    with initialize_config_dir(
+        config_dir=str(root / "examples/sft/config"), version_base="1.1"
+    ):
+        cfg = compose(config_name="maniskill_peg_preinsert_eef_sft_openpi_pi05")
+    assert (
+        cfg.actor.fsdp_config.mixed_precision.param_dtype
+        == cfg.actor.model.openpi.embed_dtype
+    )
+    assert cfg.runner.max_steps == 2000
+    assert cfg.actor.global_batch_size == 256
+    assert cfg.actor.model.action_dim == cfg.actor.model.openpi.action_env_dim == 10
+    assert cfg.actor.model.openpi.config_name == "pi05_maniskill_eef_rot6d"
+    assert not cfg.actor.model.openpi.use_rlt
+    assert cfg.actor.model.prefix.pool == "masked_mean"
+    assert cfg.actor.optim.total_training_steps == 3000
+    assert cfg.actor.optim.lr_warmup_steps == 1000
+    pytest.importorskip("openpi")
+    from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
+
+    data = get_openpi_config(cfg.actor.model.openpi.config_name).data
+    assert data.eef_rot6d and data.output_action_dim == 10
+    assert not data.extra_delta_transform
