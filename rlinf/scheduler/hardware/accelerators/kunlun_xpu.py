@@ -223,7 +223,11 @@ class KunlunXPUManager(AcceleratorManager):
             try:
                 return xpuml.xpumlDeviceGetCount()
             finally:
-                xpuml.xpumlShutdown()
+                try:
+                    xpuml.xpumlShutdown()
+                except Exception:
+                    # Ignore shutdown errors so they do not mask the detected count.
+                    pass
         except Exception:
             return 0  # Failed to detect Kunlun XPU devices.
 

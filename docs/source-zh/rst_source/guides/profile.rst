@@ -373,7 +373,7 @@ RLinf 会自动从 ``output_dir`` 推导 ``ROCPROFSYS_OUTPUT_PATH`` 和 ``ROCPRO
 最小配置
 ~~~~~~~~
 
-运行前，确保每个 worker 均可通过 ``PATH`` 找到 ``xprofiler`` 可执行文件。在训练配置中启用 ``xprofiler``\ ：
+启动 Ray 与训练前，确保各节点的 ``PATH`` 中均包含 ``xprofiler`` 可执行文件。在训练配置中启用 ``xprofiler``\ ：
 
 .. code-block:: yaml
 
@@ -429,13 +429,13 @@ XProfiler 在 worker 的整个生命周期内采集设备活动。\ ``steps`` �
        - ``gzip`` 压缩输出文件。
    * - ``socket_dir``
      - ``/tmp``
-     - 指定 worker 的临时通信目录。RLinf 自动为每个 worker 创建独立子目录。建议使用较短的绝对路径，须短于 108 字节。
+     - 指定各 worker 临时通信子目录的父目录。RLinf 会为每个 worker 创建 ``xp.XXXXXX`` 子目录，最终路径 ``<socket_dir>/xp.XXXXXX/xprofiler.sock`` 须短于 108 字节（即 ``socket_dir`` 不超过 82 字节）。
    * - ``library_path``
      - ``null``
      - 指定 NVTX 兼容库 ``libxpuToolsExt.so`` 的绝对路径。
    * - ``env``
      - ``null``
-     - 为 worker 设置额外的环境变量，例如 ``PATH`` 和 ``LD_LIBRARY_PATH``\ 。
+     - 为目标 worker 设置额外的环境变量，例如 ``LD_LIBRARY_PATH``\ 。不要依赖 ``env`` 来定位 ``xprofiler``\ ：Ray 启动时，各节点的 ``PATH`` 中就必须已包含 ``xprofiler``\ 。
 
 RLinf 会自动管理 ``--socket-path`` 和内部 socket 环境变量。配置 socket 目录用 ``socket_dir``\ ，配置 NVTX 兼容库用 ``library_path``\ ，不要手动覆盖这些受管设置。
 
@@ -528,7 +528,7 @@ AMD 第一轮定位：
          worker_groups: [ActorGroup]
          steps: [3]
 
-- 运行前先确认 ``xprofiler`` 已经在每个 worker 环境的 ``PATH`` 中。通过 ``steps`` 参数设置需要排查的 step。
+- 启动 Ray 前，确认各节点的 ``PATH`` 中均已包含 ``xprofiler``\ 。通过 ``steps`` 参数设置需要排查的 step。
 - 运行结束后，查看 ``output_dir`` 下各 worker 的 ``.json`` 和 ``.csv`` 文件。
 
 

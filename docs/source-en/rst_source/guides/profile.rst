@@ -409,8 +409,9 @@ Kunlunxin: XProfiler (``backend: xprofiler``)
 Minimal Configuration
 ~~~~~~~~~~~~~~~~~~~~~
 
-Before training, ensure that the ``xprofiler`` executable is available on
-each worker's ``PATH``. Enable ``xprofiler`` in your training configuration:
+Before starting Ray and launching training, ensure that the ``xprofiler``
+executable is available on each node's ``PATH``. Enable ``xprofiler`` in your
+training configuration:
 
 .. code-block:: yaml
 
@@ -480,16 +481,18 @@ The following fields are specific to ``xprofiler``.
        - ``gzip`` compresses the output files.
    * - ``socket_dir``
      - ``/tmp``
-     - Set the temporary directory for worker communication. RLinf creates
-       a separate subdirectory for each worker. Use a short absolute path
-       of fewer than 108 bytes.
+     - Set the parent directory for per-worker temporary socket directories.
+       RLinf creates an ``xp.XXXXXX`` subdirectory for each worker, and
+       ``<socket_dir>/xp.XXXXXX/xprofiler.sock`` must be shorter than 108
+       bytes (at most 82 bytes for ``socket_dir``).
    * - ``library_path``
      - ``null``
      - Set the absolute path to the NVTX compatibility library ``libxpuToolsExt.so``.
    * - ``env``
      - ``null``
-     - Set extra environment variables for workers, such as ``PATH`` and
-       ``LD_LIBRARY_PATH``.
+     - Set extra environment variables for profiled workers, such as
+       ``LD_LIBRARY_PATH``. Do not rely on ``env`` to locate ``xprofiler``:
+       ``xprofiler`` must already be on each node's ``PATH`` when Ray starts.
 
 RLinf automatically manages ``--socket-path`` and the internal socket
 environment variables. Use ``socket_dir`` to set the socket directory and
@@ -589,8 +592,8 @@ Kunlunxin first pass:
          worker_groups: [ActorGroup]
          steps: [3]
 
-- Before training, check that every worker can find ``xprofiler`` on its
-  ``PATH``. Use ``steps`` to select the training steps to investigate.
+- Before starting Ray, check that ``xprofiler`` is on each node's ``PATH``.
+  Use ``steps`` to select the training steps to investigate.
 - After the run, check each worker's ``.json`` and ``.csv`` files in ``output_dir``.
 
 
