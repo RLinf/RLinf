@@ -8,7 +8,7 @@ hydra:
 
 runner:
   type: offline_rl/embodied
-  max_steps: 8
+  max_steps: -1
   max_epochs: 8
   local_update_steps: 2
   val_check_interval: 4

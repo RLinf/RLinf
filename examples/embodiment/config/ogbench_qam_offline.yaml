@@ -76,6 +76,8 @@ actor:
   use_fsdp_wrap: false
   fsdp_config:
     use_orig_params: true
+    wrap_policy:
+      module_classes_to_wrap: []
   seed: 10001
   global_batch_size: 256
   micro_batch_size: 256

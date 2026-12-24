@@ -26,7 +26,7 @@ import torch
 from omegaconf import OmegaConf
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
-from rlinf.envs import get_env_cls
+from rlinf.envs import EnvRegistry
 
 
 def test_ogbench_evaluation_contract():
@@ -41,7 +41,7 @@ def test_ogbench_evaluation_contract():
             "video_cfg": {"save_video": False},
         }
     )
-    env_cls = get_env_cls("ogbench", cfg)
+    env_cls = EnvRegistry.get("ogbench").resolve_env_cls(cfg)
     with pytest.raises(ValueError, match="num_envs >= 1"):
         env_cls(cfg, num_envs=0)
     early_stop = OmegaConf.merge(cfg, {"early_stop_on_done": True})
@@ -255,7 +255,7 @@ def test_ogbench_record_video_preserves_chunk_order(tmp_path, monkeypatch):
             },
         }
     )
-    env = get_env_cls("ogbench", cfg)(cfg, num_envs=2)
+    env = EnvRegistry.get("ogbench").resolve_env_cls(cfg)(cfg, num_envs=2)
     # Encode env index and actual substep as intensities, robust to MP4 compression.
     for i, child in enumerate(env.envs):
 

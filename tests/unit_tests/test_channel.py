@@ -19,6 +19,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields, is_dataclass
 from functools import partial
 from types import SimpleNamespace
@@ -479,12 +480,33 @@ def worker_groups(cluster):
     PRODUCER_GROUP_NAME = f"producer_group_{group_count}"
     CONSUMER_GROUP_NAME = f"consumer_group_{group_count}"
     TEST_CHANNEL_NAME = f"my_test_channel_{channel_count}"
-    producer = ProducerWorker.create_group().launch(
-        cluster, name=PRODUCER_GROUP_NAME, placement_strategy=placement
-    )
-    consumer = ConsumerWorker.create_group().launch(
-        cluster, name=CONSUMER_GROUP_NAME, placement_strategy=placement
-    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        producer_fut = pool.submit(
+            lambda: ProducerWorker.create_group().launch(
+                cluster, name=PRODUCER_GROUP_NAME, placement_strategy=placement
+            )
+        )
+        consumer_fut = pool.submit(
+            lambda: ConsumerWorker.create_group().launch(
+                cluster, name=CONSUMER_GROUP_NAME, placement_strategy=placement
+            )
+        )
+        launched = []
+        first_exc = None
+        for fut in (producer_fut, consumer_fut):
+            try:
+                launched.append(fut.result())
+            except Exception as exc:
+                if first_exc is None:
+                    first_exc = exc
+        if first_exc is not None:
+            for group in launched:
+                try:
+                    group.shutdown()
+                except Exception:
+                    pass
+            raise first_exc
+        producer, consumer = launched
     yield producer, consumer
     producer.shutdown()
     consumer.shutdown()

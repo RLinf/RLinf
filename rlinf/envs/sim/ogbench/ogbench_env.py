@@ -20,6 +20,8 @@ import gymnasium as gym
 import numpy as np
 import torch
 
+from rlinf.envs.env import ActionContext
+
 
 class OGBenchEnv(gym.Env):
     """Evaluate independent OGBench environments through the EnvWorker chunk API."""
@@ -112,6 +114,15 @@ class OGBenchEnv(gym.Env):
         finally:
             self._rng_states[index] = np.random.get_state()
             np.random.set_state(previous)
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> np.ndarray:
+        """Slice policy actions to the OGBench action dimension."""
+        raw = np.asarray(context.to_numpy(raw_chunk_actions), dtype=np.float32)
+        chunk_actions = raw[..., : context.action_dim].copy()
+        if context.is_openpi:
+            chunk_actions[..., -1] = np.clip(chunk_actions[..., -1], -1.0, 1.0)
+        return chunk_actions
 
     def step(
         self, actions: torch.Tensor | np.ndarray

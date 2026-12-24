@@ -33,8 +33,8 @@ from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
 class _TargetEMA:
     """Route online parameter slices to the ranks that own the matching targets."""
 
-    def __init__(self, pairs, mesh, device):
-        self.group = mesh.get_group()
+    def __init__(self, pairs, group, device):
+        self.group = group
         self.device = device
         rank = dist.get_rank(self.group)
         world_size = dist.get_world_size(self.group)
@@ -138,7 +138,6 @@ class QAMPolicyWorker(EmbodiedFSDPActor):
             )
 
         rank_seed = self.seed + self._rank
-        torch.manual_seed(rank_seed)
         np.random.seed(rank_seed)
         self.generator = torch.Generator(device=self.device).manual_seed(rank_seed)
 
@@ -182,7 +181,9 @@ class QAMPolicyWorker(EmbodiedFSDPActor):
                 f"do not match OGBench data ({obs_dim}, {action_dim})."
             )
 
+        torch.manual_seed(self.seed)
         module = get_model(model_cfg).to(self.device)
+        torch.manual_seed(rank_seed)
         self.param_names_need_sync = collect_param_names_need_sync(module)
         if self._use_fsdp_wrap:
             self.model = self._strategy.wrap_model(
@@ -199,7 +200,7 @@ class QAMPolicyWorker(EmbodiedFSDPActor):
                     source.parameters(), target.parameters(), strict=True
                 )
             ]
-            self._target_ema = _TargetEMA(pairs, self._device_mesh, self.device)
+            self._target_ema = _TargetEMA(pairs, self._dp_group, self.device)
         else:
             self.model = module
         self.optimizer = torch.optim.Adam(
@@ -278,9 +279,10 @@ class QAMPolicyWorker(EmbodiedFSDPActor):
     def run_training(self):
         stop = min(
             self.global_step + int(self.cfg.runner.local_update_steps),
-            int(self.cfg.runner.max_steps),
             int(self.cfg.runner.max_epochs),
         )
+        if (max_steps := int(self.cfg.runner.get("max_steps", -1))) >= 0:
+            stop = min(stop, max_steps)
         for interval in (
             self.cfg.runner.val_check_interval,
             self.cfg.runner.save_interval,
@@ -302,10 +304,7 @@ class QAMPolicyWorker(EmbodiedFSDPActor):
         return {**metrics, "__global_step": self.global_step}
 
     def set_global_step(self, step):
-        # ``OfflineRunner`` sends this synchronization call asynchronously.
-        # If a completed update reaches the worker first, do not roll the
-        # worker back to the stale step carried by that request.
-        self.global_step = max(self.global_step, int(step))
+        self.global_step = int(step)
 
     def get_rollout_sync_version(self):
         return self.global_step

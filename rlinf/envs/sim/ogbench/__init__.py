@@ -11,3 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+
+"""OGBench environment registration."""
+
+from rlinf.envs.registry import register_env
+
+
+@register_env("ogbench", batched=True, lazy=True)
+def load_ogbench(_env_cfg=None):
+    """Lazily import the batched OGBench environment."""
+    from rlinf.envs.sim.ogbench.ogbench_env import OGBenchEnv
+
+    return OGBenchEnv
