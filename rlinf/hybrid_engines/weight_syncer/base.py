@@ -32,6 +32,14 @@ class WeightSyncer(ABC):
         self._sender_initialized: bool = False
         self._receiver_initialized: bool = False
         self._comm_options: Optional[ConnectionOptions] = None
+        self._last_policy_step: Optional[int] = None
+
+    @property
+    def last_policy_step(self) -> int:
+        """Learner step carried by the most recently applied weight update."""
+        if self._last_policy_step is None:
+            raise RuntimeError("last_policy_step is unavailable before apply().")
+        return self._last_policy_step
 
     @property
     def comm_options(self) -> Optional[ConnectionOptions]:
@@ -47,6 +55,7 @@ class WeightSyncer(ABC):
         self,
         state_dict: dict[str, torch.Tensor | DTensor],
         send: SendFn,
+        policy_step: int | torch.Tensor,
         version: int | torch.Tensor,
     ) -> None: ...
 

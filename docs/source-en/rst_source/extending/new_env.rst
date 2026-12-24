@@ -54,6 +54,12 @@ Interfaces to Implement
    * - ``step(action)``
      - Yes
      - Advance one step and return ``(obs, reward, terminated, truncated, info)``.
+   * - ``chunk_step(actions)``
+     - Optional
+     - Execute a sequence or 1D+ array/tensor of actions in one round-trip, stopping early on termination or truncation (defaults to calling ``step`` in a loop).
+   * - ``on_release()``
+     - Optional
+     - Run lightweight per-episode cleanup when a client releases a warm instance without closing the environment (host-local; never exposed over RPC).
    * - ``SandboxedEnv``
      - Optional
      - Subclass ``SandboxedEnv`` instead of ``Env`` when the environment needs an injected command/file sandbox (``self.sandbox`` is bound automatically before ``__init__``).
@@ -65,7 +71,7 @@ Interfaces to Implement
      - Snapshot and restore episode state for branching (``fork``) or child-process respawn offload.
    * - ``static_spec(cfg)``
      - Optional
-     - Return static metadata (such as schemas) that clients read on connect, before the first ``reset``.
+     - Return static metadata (such as schemas or ``{"group_pinned": True}`` for deterministic ``group_id`` shard routing) that clients read on connect, before the first ``reset``.
    * - Custom public methods
      - Optional
      - Every public ``def`` or ``async def`` method is exposed automatically on ``EnvClient``.
@@ -161,7 +167,7 @@ Call Flow
 1. ``EnvServer`` hosts ``num_envs`` single-instance environments and exposes the class's public methods over HTTP.
 2. Depending on whether the class subclasses ``SandboxedEnv`` or plain ``Env``, the server either injects a command/file sandbox into ``self.sandbox`` or hosts the entire instance in a hosting sandbox (such as ``ProcessSandbox``).
 3. ``EnvClient`` connects, occupies an exclusive instance (or addresses one directly with ``client[i]``), and calls ``reset``, ``step``, ``evaluate``, and custom public methods directly.
-4. Closing the client releases the instance immediately so subsequent episodes can reuse it (and returns healthy recyclable sandboxes to the warm pool).
+4. Closing or releasing the client frees the instance immediately for subsequent episodes, runs ``on_release`` on warm instances (retiring the instance if cleanup fails, without respawning offloaded ``ProcessSandbox`` instances), and returns healthy recyclable sandboxes to the warm pool.
 
 Multi-Process CPU Env (BatchVectorEnv)
 --------------------------------------

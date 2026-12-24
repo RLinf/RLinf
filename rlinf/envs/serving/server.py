@@ -54,7 +54,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, overload
 
 from rlinf.cli.launcher import VenvResolver
-from rlinf.scheduler.connection.http import HTTPServer, RPCError, TransportMode
+from rlinf.scheduler.connection.http import (
+    HTTPClient,
+    HTTPServer,
+    RPCError,
+    TransportMode,
+)
 from rlinf.scheduler.transport.codec import CompressionCodec
 
 from ..env import ActionContext, EvalResult, ShardConfig
@@ -83,6 +88,7 @@ from .inspector import (
     _YamlConfigLoader,
 )
 from .process import IsolatedVenvProcess
+from .topology import ShardTopologyAggregator, merge_env_meta
 
 if TYPE_CHECKING:
     import torch
@@ -368,6 +374,8 @@ class _EnvTeardown:
     """Detached env resources awaiting async teardown outside ``_lease_lock``."""
 
     entry: _HostedEnv
+    env_to_release: Any | None = None
+    offloaded_proc_to_clear: Any | None = None
     env_to_close: Any | None = None
     env_layers: tuple[Any, ...] = ()
     sandbox: Sandbox | None = None
@@ -408,8 +416,73 @@ class _PendingFork:
     cancelled: bool = False
 
 
+class _ShardHeadAggregator:
+    """Aggregate ``GET /health`` across remote ``EnvServer`` shards behind one head URL.
+
+    Shared by both Ray-managed :class:`ClusterShardManager` heads and Ray-free
+    :meth:`EnvServer.from_endpoints` heads so topology stability, degraded shard
+    reporting, and ``free_envs`` / ``shards`` metadata stay identical.
+    """
+
+    def __init__(
+        self,
+        endpoints: Sequence[str],
+        *,
+        env_name: str | None = None,
+        batched: bool | None = None,
+        static_envs: Sequence[Mapping[str, Any]] | None = None,
+        methods: Sequence[str] = (),
+        wrappers: Sequence[str] = (),
+        meta: Mapping[str, Any] | None = None,
+        lease_ttl_s: float | None = None,
+        probe_timeout_s: float = 5.0,
+    ) -> None:
+        self._topology = ShardTopologyAggregator(
+            endpoints,
+            env_name=env_name,
+            batched=batched,
+            static_envs=static_envs,
+            methods=methods,
+            wrappers=wrappers,
+            meta=meta,
+            lease_ttl_s=lease_ttl_s,
+        )
+        self._probe_timeout_s: float = float(probe_timeout_s)
+
+    async def _probe(self, url: str) -> dict[str, Any] | None:
+        try:
+            async with HTTPClient(
+                url, transport="http-json", timeout_s=self._probe_timeout_s
+            ) as http:
+                data = await http.get("/health", timeout_s=self._probe_timeout_s)
+            if (
+                isinstance(data, Mapping)
+                and str(data.get("status") or "ok") != "unhealthy"
+            ):
+                return dict(data)
+        except Exception:
+            pass
+        return None
+
+    async def collect(
+        self, *, strict_consistency: bool = False
+    ) -> tuple[dict[str, Any], int]:
+        """Probe all shards concurrently and build the aggregated ``/health`` payload."""
+        endpoints = self._topology.endpoints
+        responses = await asyncio.gather(*(self._probe(u) for u in endpoints))
+        snapshot = self._topology.aggregate(
+            list(zip(endpoints, responses)),
+            strict_consistency=strict_consistency,
+            strict_batched=strict_consistency,
+        )
+        return snapshot.to_health_payload(), snapshot.healthy_endpoints
+
+
 class EnvServer(Generic[EnvT]):
     """Unified environment server hosting embodied simulators, Python envs, and sandboxes."""
+
+    _CANCELLED_GROUP_TTL_S: float = 60.0
+    _MAX_CANCELLED_GROUPS: int = 4096
 
     @overload
     def __init__(
@@ -428,7 +501,11 @@ class EnvServer(Generic[EnvT]):
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
         compression: CompressionCodec = "none",
-        device: str | torch.device | None = None,
+        device: str
+        | int
+        | torch.device
+        | Sequence[str | int | torch.device]
+        | None = None,
         lease_ttl_s: float | None = None,
         name: str | None = None,
         shard: ShardConfig | None = None,
@@ -452,7 +529,11 @@ class EnvServer(Generic[EnvT]):
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
         compression: CompressionCodec = "none",
-        device: str | torch.device | None = None,
+        device: str
+        | int
+        | torch.device
+        | Sequence[str | int | torch.device]
+        | None = None,
         lease_ttl_s: float | None = None,
         name: str | None = None,
         shard: ShardConfig | None = None,
@@ -475,7 +556,11 @@ class EnvServer(Generic[EnvT]):
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
         compression: CompressionCodec = "none",
-        device: str | torch.device | None = None,
+        device: str
+        | int
+        | torch.device
+        | Sequence[str | int | torch.device]
+        | None = None,
         lease_ttl_s: float | None = None,
         name: str | None = None,
         shard: ShardConfig | None = None,
@@ -562,10 +647,11 @@ class EnvServer(Generic[EnvT]):
         cluster: Cluster | None,
         placement: PlacementStrategy | None,
         compression: CompressionCodec,
-        device: str | torch.device | None,
+        device: str | int | torch.device | Sequence[str | int | torch.device] | None,
         lease_ttl_s: float | None,
         shard: ShardConfig | None,
         wrappers: Sequence[WrapperLike] | None = None,
+        federated_endpoints: Sequence[str] = (),
     ) -> None:
         env_sizes = self.normalize_env_sizes(manifest.batched, num_envs)
         if warm_size < 0:
@@ -580,6 +666,7 @@ class EnvServer(Generic[EnvT]):
                 )
             resolved_python = str(python).strip()
 
+        env_devices = _EnvInspector.normalize_device_list(device)
         shard_cfg = shard if shard is not None else ShardConfig()
         self._manifest = manifest
         self._env_factory: Callable[..., Any] | None = env_factory
@@ -593,7 +680,8 @@ class EnvServer(Generic[EnvT]):
         self._cluster = cluster
         self._placement = placement
         self._compression: CompressionCodec = compression
-        self._device = _EnvInspector.normalize_device(device)
+        self._env_devices: list[Any] = env_devices
+        self._device: Any = env_devices[0]
         self._lease_ttl_s: float | None = (
             float(lease_ttl_s) if lease_ttl_s is not None else None
         )
@@ -602,9 +690,10 @@ class EnvServer(Generic[EnvT]):
         self._worker_info = shard_cfg.worker_info
         self._rank: int = shard_cfg.rank
         self._wrappers: tuple[WrapperSpec, ...] = normalize_wrappers(wrappers)
+        self._federated_endpoints: tuple[str, ...] = tuple(federated_endpoints)
 
         self._explicit_sandbox_override: bool = sandbox is not None
-        if self._cluster is not None:
+        if self._cluster is not None or self._federated_endpoints:
             self._sandbox_blueprint = SandboxRegistry.resolve_blueprint(
                 manifest, override=sandbox
             )
@@ -613,6 +702,17 @@ class EnvServer(Generic[EnvT]):
             self._sandbox_blueprint, self._sandbox_caps = (
                 SandboxRegistry.resolve_with_caps(manifest, override=sandbox)
             )
+        if len(self._env_devices) > 1:
+            if self._cluster is not None:
+                raise ValueError(
+                    f"Multiple devices ({self._env_devices!r}) cannot be combined with "
+                    "cluster placement; assign per-shard GPUs via placement instead."
+                )
+            if not isinstance(self._sandbox_blueprint, ProcessSandbox):
+                raise ValueError(
+                    f"Multiple devices ({self._env_devices!r}) require "
+                    "ProcessSandbox (sandbox=ProcessSandbox())."
+                )
         self._warm_size = int(
             self._sandbox_blueprint.warm_size
             if (
@@ -623,7 +723,11 @@ class EnvServer(Generic[EnvT]):
             else warm_size
         )
 
-        if env_factory is None and manifest.loader is None:
+        if (
+            not self._federated_endpoints
+            and env_factory is None
+            and manifest.loader is None
+        ):
             raise ValueError(
                 f"Environment {manifest.name!r} must declare an Env or VectorEnv "
                 "loader/factory."
@@ -640,16 +744,31 @@ class EnvServer(Generic[EnvT]):
         self._external_warm_count: int = 0
         self._cluster_manager: Any = None
         self._cluster_envs: list[dict[str, Any]] | None = None
+        self._federated_envs: list[dict[str, Any]] | None = None
 
         self._envs: list[_HostedEnv] = []
         self._leases: dict[str, _LeaseRecord] = {}
+        self._cancelled_groups: dict[str, float] = {}
         self._pending_forks: dict[str, _PendingFork] = {}
         self._lease_gen: int = 0
         self._warm_sandboxes: list[Sandbox] = []
         self._allowed_methods: set[str] = set()
         self._meta: dict[str, Any] = {
             "num_envs": self._num_envs,
-            "device": str(self._device) if self._device is not None else None,
+            "device": (
+                None
+                if len(self._env_devices) > 1
+                else (str(self._device) if self._device is not None else None)
+            ),
+            **(
+                {
+                    "devices": [
+                        str(d) if d is not None else None for d in self._env_devices
+                    ]
+                }
+                if len(self._env_devices) > 1
+                else {}
+            ),
             "supports_cooperative_stop": False,
             "spec": {},
         }
@@ -731,7 +850,11 @@ class EnvServer(Generic[EnvT]):
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
         compression: CompressionCodec = "none",
-        device: str | torch.device | None = None,
+        device: str
+        | int
+        | torch.device
+        | Sequence[str | int | torch.device]
+        | None = None,
         lease_ttl_s: float | None = None,
         shard: ShardConfig | None = None,
         wrappers: Sequence[WrapperLike] | None = None,
@@ -760,6 +883,64 @@ class EnvServer(Generic[EnvT]):
         return inst
 
     @classmethod
+    def from_endpoints(
+        cls,
+        endpoints: Sequence[str],
+        *,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        compression: CompressionCodec = "none",
+        name: str | None = None,
+    ) -> EnvServer[Any]:
+        """Create a Ray-free head discovery :class:`EnvServer` aggregating remote shards.
+
+        Clients connect to this server's single URL to discover every backend's
+        live instance table and send ``reset``/``step``/``rpc`` traffic directly
+        to each backend shard without a data-plane proxy hop.
+        """
+        if isinstance(endpoints, str):
+            raise TypeError(
+                "EnvServer.from_endpoints() expects a sequence of endpoint URLs, "
+                f"got str {endpoints!r}."
+            )
+        normalized = tuple(
+            dict.fromkeys(
+                str(u).strip().rstrip("/") for u in endpoints if str(u).strip()
+            )
+        )
+        if not normalized:
+            raise ValueError(
+                "EnvServer.from_endpoints() requires at least one non-empty HTTP endpoint URL."
+            )
+        manifest = EnvManifest(
+            name=name or "federated_env",
+            batched=False,
+            sandbox=None,
+        )
+        inst: EnvServer[Any] = cls.__new__(cls)
+        inst._init_from_manifest(
+            manifest,
+            env_factory=None,
+            num_envs=1,
+            host=host,
+            port=port,
+            python=None,
+            sandbox=None,
+            dir=".rlinf",
+            warm_size=0,
+            env_cfg=None,
+            cluster=None,
+            placement=None,
+            compression=compression,
+            device=None,
+            lease_ttl_s=None,
+            shard=None,
+            wrappers=None,
+            federated_endpoints=normalized,
+        )
+        return inst
+
+    @classmethod
     def from_name(
         cls,
         name: str,
@@ -775,7 +956,11 @@ class EnvServer(Generic[EnvT]):
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
         compression: CompressionCodec = "none",
-        device: str | torch.device | None = None,
+        device: str
+        | int
+        | torch.device
+        | Sequence[str | int | torch.device]
+        | None = None,
         lease_ttl_s: float | None = None,
         shard: ShardConfig | None = None,
         wrappers: Sequence[WrapperLike] | None = None,
@@ -813,7 +998,11 @@ class EnvServer(Generic[EnvT]):
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
         compression: CompressionCodec = "none",
-        device: str | torch.device | None = None,
+        device: str
+        | int
+        | torch.device
+        | Sequence[str | int | torch.device]
+        | None = None,
         lease_ttl_s: float | None = None,
         overrides: Sequence[str] | None = None,
         wrappers: Sequence[WrapperLike] | None = None,
@@ -949,6 +1138,9 @@ class EnvServer(Generic[EnvT]):
             raise ValueError(
                 f"Expected positive lease_ttl_s, got {effective_lease_ttl!r}."
             )
+        resolved_device = (
+            device if device is not None else split_dict_mutable.get("device")
+        )
         split_env_cfg = _EnvInspector.to_cfg_obj(split_dict_mutable)
         return cls.from_name(
             env_name,
@@ -963,7 +1155,7 @@ class EnvServer(Generic[EnvT]):
             cluster=cluster,
             placement=resolved_placement,
             compression=compression,
-            device=device,
+            device=resolved_device,
             lease_ttl_s=effective_lease_ttl,
             shard=ShardConfig(
                 seed_offset=0,
@@ -1010,7 +1202,11 @@ class EnvServer(Generic[EnvT]):
     @property
     def warm_count(self) -> int:
         """Current number of warm standby sandboxes."""
-        if self._cluster_manager is not None or self._isolated_proc is not None:
+        if (
+            self._cluster_manager is not None
+            or self._isolated_proc is not None
+            or bool(self._federated_endpoints)
+        ):
             return self._external_warm_count
         return len(self._warm_sandboxes)
 
@@ -1056,6 +1252,8 @@ class EnvServer(Generic[EnvT]):
 
     def env_descriptors(self) -> list[dict[str, Any]]:
         """Return ordered environment discovery records exposed by this server."""
+        if self._federated_envs is not None:
+            return [dict(item) for item in self._federated_envs]
         if self._cluster_envs is not None:
             return list(self._cluster_envs)
         if self._external_envs is not None:
@@ -1067,6 +1265,7 @@ class EnvServer(Generic[EnvT]):
                 "num_envs": entry.num_envs,
                 "seed_offset": entry.seed_offset,
                 "total_num_processes": entry.total_num_processes,
+                **({"device": str(entry.device)} if entry.device is not None else {}),
             }
             for entry in self._envs
         ]
@@ -1081,12 +1280,13 @@ class EnvServer(Generic[EnvT]):
         """Return an :class:`EnvClient` connected directly to this server."""
         from .client import EnvClient
 
+        client_device = None if len(self._env_devices) > 1 else self._device
         return EnvClient(
             self.url,
             env_index=env_index,
             transport=transport,
             compression=self._compression,
-            device=self._device,
+            device=client_device,
             timeout_s=timeout_s,
         )
 
@@ -1219,10 +1419,16 @@ class EnvServer(Generic[EnvT]):
         *args: Any,
         out_of_band: bool = False,
         layers: Sequence[Any] | None = None,
+        include_local_only: bool = False,
         **kwargs: Any,
     ) -> Any:
         """Invoke a sync or async lifecycle hook on ``env_obj``."""
-        fn = _EnvInspector.resolve_method(env_obj, method_name, layers=layers)
+        fn = _EnvInspector.resolve_method(
+            env_obj,
+            method_name,
+            layers=layers,
+            include_local_only=include_local_only,
+        )
         if not callable(fn):
             return None
         return await entry.call(fn, *args, out_of_band=out_of_band, **kwargs)
@@ -1336,7 +1542,10 @@ class EnvServer(Generic[EnvT]):
             and proc_cfg is not None
             and not self._explicit_sandbox_override
         ):
-            sb = ProcessSandbox.from_process_config(proc_cfg)
+            sb = ProcessSandbox.from_process_config(
+                proc_cfg,
+                isolate_device=sb.isolate_device or proc_cfg.isolate_device,
+            )
         if (
             mode is SandboxMode.HOST
             and enable_offload
@@ -1560,15 +1769,38 @@ class EnvServer(Generic[EnvT]):
                     entry.num_envs = int(entry_meta["num_envs"])
                     self._env_sizes = tuple(e.num_envs for e in self._envs)
                     self._num_envs = sum(self._env_sizes)
-                    fallback_device = (
-                        str(self._device)
-                        if self._device is not None and HTTPServer.has_torch()
-                        else None
-                    )
+                    if len(self._env_devices) > 1:
+                        device_meta: dict[str, Any] = {
+                            "device": None,
+                            "devices": [
+                                str(d) if d is not None else None
+                                for d in self._env_devices
+                            ],
+                        }
+                    else:
+                        fallback_device = (
+                            str(self._device)
+                            if self._device is not None and HTTPServer.has_torch()
+                            else None
+                        )
+                        active_sb = sandbox if set_sandbox else entry.sandbox
+                        # An isolated child only sees its assigned GPU as logical cuda:0,
+                        # so keep the server's configured device over entry_meta["device"].
+                        is_isolated_proc = (
+                            isinstance(active_sb, ProcessSandbox)
+                            and active_sb.isolate_device
+                        )
+                        device_meta = {
+                            "device": (
+                                fallback_device
+                                if (is_isolated_proc and fallback_device is not None)
+                                else (entry_meta["device"] or fallback_device)
+                            ),
+                        }
                     self._meta = {
                         **entry_meta,
                         "num_envs": self._num_envs,
-                        "device": entry_meta["device"] or fallback_device,
+                        **device_meta,
                     }
         if set_sandbox:
             if entry.sandbox is not None and entry.sandbox is not sandbox:
@@ -1617,6 +1849,7 @@ class EnvServer(Generic[EnvT]):
         entry: _HostedEnv,
         *,
         close_env: bool,
+        release_env: bool = False,
         allow_recycle: bool,
     ) -> _EnvTeardown | None:
         """Detach ``entry`` ownership and resources synchronously under ``_lease_lock``.
@@ -1637,6 +1870,26 @@ class EnvServer(Generic[EnvT]):
         self._server_cancelled_tasks.update(tasks_to_cancel)
         env_layers = entry.env_layers
         env_to_close = entry.env if close_env else None
+        proc_env = (
+            _EnvInspector.find_process_env(entry.env, layers=env_layers)
+            if entry.env is not None
+            else None
+        )
+        is_offloaded_proc = proc_env is not None and proc_env.is_offloaded
+        offloaded_proc_to_clear = (
+            proc_env if (release_env and not close_env and is_offloaded_proc) else None
+        )
+        env_to_release = (
+            entry.env
+            if (
+                release_env
+                and not close_env
+                and not is_offloaded_proc
+                and entry.env is not None
+                and _EnvInspector.has_custom_on_release(entry.env, layers=env_layers)
+            )
+            else None
+        )
         if close_env:
             entry.env = None
             entry.env_layers = ()
@@ -1660,7 +1913,9 @@ class EnvServer(Generic[EnvT]):
             and not self._sandbox_requires_task_start
         )
         if (
-            env_to_close is None
+            env_to_release is None
+            and offloaded_proc_to_clear is None
+            and env_to_close is None
             and sb is None
             and not tasks_to_cancel
             and not entry.is_busy
@@ -1670,6 +1925,8 @@ class EnvServer(Generic[EnvT]):
         entry.state = _EnvState.RELEASING
         return _EnvTeardown(
             entry=entry,
+            env_to_release=env_to_release,
+            offloaded_proc_to_clear=offloaded_proc_to_clear,
             env_to_close=env_to_close,
             env_layers=env_layers,
             sandbox=sb,
@@ -1733,6 +1990,7 @@ class EnvServer(Generic[EnvT]):
         td = self._detach_env_locked(
             entry,
             close_env=should_close_env,
+            release_env=not should_close_env,
             allow_recycle=True,
         )
         return 1, ([td] if td is not None else [])
@@ -1752,13 +2010,29 @@ class EnvServer(Generic[EnvT]):
             try:
                 await entry.wait_idle(timeout_s=None)
                 if env_to_close is not None:
-                    with contextlib.suppress(Exception):
+                    try:
                         await self._invoke_env_hook(
                             entry, env_to_close, "close", layers=env_layers
                         )
+                    except Exception as exc:
+                        logger.error(
+                            "EnvServer(%s) env[%d] deferred close() failed: %s",
+                            self.name,
+                            entry.env_index,
+                            exc,
+                            exc_info=True,
+                        )
                 for sb in sbs_to_close:
-                    with contextlib.suppress(Exception):
+                    try:
                         await sb.close()
+                    except Exception as exc:
+                        logger.error(
+                            "EnvServer(%s) env[%d] deferred sandbox close() failed: %s",
+                            self.name,
+                            entry.env_index,
+                            exc,
+                            exc_info=True,
+                        )
             finally:
                 async with self._lease_lock:
                     if entry.state is _EnvState.RELEASING and not entry.is_busy:
@@ -1773,8 +2047,22 @@ class EnvServer(Generic[EnvT]):
         td: _EnvTeardown,
         *,
         collect_errors: list[BaseException] | None = None,
+        wait_for_physical_drain: bool = False,
     ) -> None:
         """Actively cancel/drain detached env work, close or recycle resources, then mark ``FREE``."""
+
+        def _record_close_error(exc: BaseException) -> None:
+            if collect_errors is not None:
+                collect_errors.append(exc)
+            else:
+                logger.error(
+                    "EnvServer(%s) env[%d] close() failed during teardown: %s",
+                    self.name,
+                    td.entry.env_index,
+                    exc,
+                    exc_info=exc,
+                )
+
         keep_releasing_until_idle = False
         try:
             # Phase 1: actively cancel async tasks, kill running sandbox commands, and
@@ -1801,8 +2089,7 @@ class EnvServer(Generic[EnvT]):
                             td.entry, proc_env, "close", out_of_band=True
                         )
                     except BaseException as exc:
-                        if collect_errors is not None:
-                            collect_errors.append(exc)
+                        _record_close_error(exc)
                     proc_env_closed = True
                 else:
                     stop_fn = _EnvInspector.resolve_method(
@@ -1813,7 +2100,14 @@ class EnvServer(Generic[EnvT]):
                             await td.entry.call(stop_fn, out_of_band=True)
 
             # Phase 2: wait for active tasks and OS worker threads to truly exit.
-            drained = await td.entry.wait_idle(timeout_s=5.0)
+            # Explicit /close_env on physical hardware waits for the active op to finish
+            # so close() runs synchronously and surfaces parking failures to the caller.
+            is_physical = self._manifest.physical or (
+                env_to_close is not None
+                and _EnvInspector.is_physical(env_to_close, layers=env_layers)
+            )
+            drain_timeout = None if (wait_for_physical_drain and is_physical) else 5.0
+            drained = await td.entry.wait_idle(timeout_s=drain_timeout)
             if not drained:
                 logger.warning(
                     "EnvServer(%s) env[%d] did not drain within 5.0s; retiring instance.",
@@ -1849,10 +2143,74 @@ class EnvServer(Generic[EnvT]):
                                 td.entry, proc_env, "close", out_of_band=True
                             )
                         except BaseException as exc:
-                            if collect_errors is not None:
-                                collect_errors.append(exc)
+                            _record_close_error(exc)
                         proc_env_closed = True
                         drained = await td.entry.wait_idle(timeout_s=2.0)
+
+            # Keep offloaded ProcessEnv slots offloaded on release by discarding
+            # buffered snapshot state instead of invoking on_release() and respawning.
+            offloaded_proc = td.offloaded_proc_to_clear
+            if (
+                drained
+                and env_to_close is None
+                and offloaded_proc is None
+                and td.env_to_release is not None
+            ):
+                rel_proc = _EnvInspector.find_process_env(
+                    td.env_to_release, layers=env_layers
+                )
+                if rel_proc is not None and rel_proc.is_offloaded:
+                    offloaded_proc = rel_proc
+            if drained and env_to_close is None and offloaded_proc is not None:
+                with contextlib.suppress(Exception):
+                    await self._invoke_env_hook(
+                        td.entry,
+                        offloaded_proc,
+                        "offload",
+                        keep_state=False,
+                        out_of_band=True,
+                    )
+            elif drained and env_to_close is None and td.env_to_release is not None:
+                # Run warm-instance episode cleanup once active calls have drained.
+                release_failed = False
+                try:
+                    await self._invoke_env_hook(
+                        td.entry,
+                        td.env_to_release,
+                        "on_release",
+                        layers=env_layers,
+                        include_local_only=True,
+                    )
+                except Exception as exc:
+                    release_failed = True
+                    logger.warning(
+                        "EnvServer(%s) env[%d] on_release() failed; retiring instance: %r",
+                        self.name,
+                        td.entry.env_index,
+                        exc,
+                    )
+                if release_failed or _EnvInspector.is_unhealthy_process_env(
+                    td.env_to_release, layers=env_layers
+                ):
+                    async with self._lease_lock:
+                        if td.entry.env is td.env_to_release:
+                            env_to_close = td.entry.env
+                            env_layers = td.entry.env_layers
+                            td.entry.env = None
+                            td.entry.env_layers = ()
+                            td.entry.paused = False
+                            if (
+                                td.entry.sandbox is not None
+                                and td.entry.sandbox_mode is SandboxMode.HOST
+                            ):
+                                retired_host_sb = td.entry.sandbox
+                                td.entry.sandbox = None
+                                td.entry.sandbox_mode = SandboxMode.NONE
+                                td.entry.sandbox_caps = None
+                    if env_to_close is not None:
+                        proc_env = _EnvInspector.find_process_env(
+                            env_to_close, layers=env_layers
+                        )
 
             # Phase 3: close retired/detached env and recycle or destroy sandbox.
             deferred_env: Any | None = None
@@ -1864,16 +2222,14 @@ class EnvServer(Generic[EnvT]):
                                 td.entry, proc_env, "close", out_of_band=True
                             )
                         except BaseException as exc:
-                            if collect_errors is not None:
-                                collect_errors.append(exc)
+                            _record_close_error(exc)
                 elif drained:
                     try:
                         await self._invoke_env_hook(
                             td.entry, env_to_close, "close", layers=env_layers
                         )
                     except BaseException as exc:
-                        if collect_errors is not None:
-                            collect_errors.append(exc)
+                        _record_close_error(exc)
                 else:
                     # OS worker thread is still running an uninterruptible call; keep
                     # RELEASING and close detached env/sandboxes once the thread exits.
@@ -1928,8 +2284,7 @@ class EnvServer(Generic[EnvT]):
                     try:
                         await td.sandbox.close()
                     except BaseException as exc:
-                        if collect_errors is not None:
-                            collect_errors.append(exc)
+                        _record_close_error(exc)
                     if td.can_recycle and not self._closed and self._warm_size > 0:
                         self._schedule_warm_refill()
         finally:
@@ -1943,21 +2298,69 @@ class EnvServer(Generic[EnvT]):
         td: _EnvTeardown,
         *,
         collect_errors: list[BaseException] | None = None,
+        wait_for_physical_drain: bool = False,
     ) -> asyncio.Task[None]:
         """Run ``_run_env_teardown`` in a tracked task shielded from caller cancellation."""
         task: asyncio.Task[None] = asyncio.create_task(
-            self._run_env_teardown(td, collect_errors=collect_errors)
+            self._run_env_teardown(
+                td,
+                collect_errors=collect_errors,
+                wait_for_physical_drain=wait_for_physical_drain,
+            )
         )
         self._pending_teardowns.add(task)
         task.add_done_callback(self._pending_teardowns.discard)
         return task
 
-    async def _finalize_detached_envs(self, work: list[_EnvTeardown]) -> None:
+    async def _finalize_detached_envs(
+        self,
+        work: list[_EnvTeardown],
+        *,
+        collect_errors: list[BaseException] | None = None,
+    ) -> None:
         """Complete async teardown for all detached envs concurrently outside ``_lease_lock``."""
         if not work:
             return
-        tasks = [self._spawn_teardown_task(td) for td in work]
+        tasks = [
+            self._spawn_teardown_task(td, collect_errors=collect_errors) for td in work
+        ]
         await asyncio.gather(*(asyncio.shield(t) for t in tasks))
+
+    async def _rollback_created_lease(
+        self,
+        lease_id: str,
+        lease_gen: int,
+        cause: BaseException,
+    ) -> None:
+        """Detach and finalize a lease created by a failed first RPC."""
+        rb_work: list[_EnvTeardown] = []
+        async with self._lease_lock:
+            cur = self._leases.get(lease_id)
+            if cur is not None and cur.generation == lease_gen:
+                _, rb_work = self._detach_lease_locked(lease_id)
+        if not rb_work:
+            return
+        rb_errors: list[BaseException] = []
+        await asyncio.shield(
+            self._finalize_detached_envs(rb_work, collect_errors=rb_errors)
+        )
+        if not rb_errors:
+            return
+        for err in rb_errors:
+            logger.error(
+                "EnvServer(%s) close() failed while rolling back lease %r: %s",
+                self.name,
+                lease_id,
+                err,
+                exc_info=err,
+            )
+        is_cooperative_stop = isinstance(cause, KeyboardInterrupt) or (
+            isinstance(cause, RPCError) and cause.status == STOPPED_HTTP_STATUS
+        )
+        if is_cooperative_stop:
+            raise RPCError(
+                500, f"Environment close failed: {rb_errors[0]}"
+            ) from rb_errors[0]
 
     async def _reap_expired_leases_loop(self) -> None:
         ttl = self._lease_ttl_s
@@ -2061,6 +2464,7 @@ class EnvServer(Generic[EnvT]):
         coro: Awaitable[_ResultT],
         *,
         lease_id: str | None = None,
+        cancelled_status: int = 409,
     ) -> _ResultT:
         """Run ``coro`` in a tracked child task so server teardown cancels only this op."""
         op_task: asyncio.Task[_ResultT] = asyncio.create_task(coro)  # type: ignore[arg-type]
@@ -2079,7 +2483,7 @@ class EnvServer(Generic[EnvT]):
                     if lease_id
                     else f"Environment index {entry.env_index} was released while operation was running."
                 )
-                raise RPCError(409, detail) from None
+                raise RPCError(cancelled_status, detail) from None
             raise
         finally:
             self._server_cancelled_tasks.discard(op_task)
@@ -2130,15 +2534,9 @@ class EnvServer(Generic[EnvT]):
                         exec_sandbox=entry.exec_sandbox,
                     )
                 return await self._await_tracked_op(entry, fn(snap), lease_id=lease_id)
-        except BaseException:
+        except BaseException as exc:
             if created_lease:
-                rb_work: list[_EnvTeardown] = []
-                async with self._lease_lock:
-                    cur = self._leases.get(lease_id)
-                    if cur is not None and cur.generation == lease_gen:
-                        _, rb_work = self._detach_lease_locked(lease_id)
-                if rb_work:
-                    await asyncio.shield(self._finalize_detached_envs(rb_work))
+                await self._rollback_created_lease(lease_id, lease_gen, exc)
             raise
 
     async def _call_env_reset(
@@ -2262,6 +2660,13 @@ class EnvServer(Generic[EnvT]):
             "env_sizes": list(self._env_sizes),
             "capacity": self._capacity,
             "active_envs": sum(1 for e in self._envs if e.is_active),
+            "free_envs": sum(1 for e in self._envs if e.is_free),
+            "unhealthy_envs": sum(
+                1
+                for e in self._envs
+                if e.env is not None
+                and _EnvInspector.is_unhealthy_process_env(e.env, layers=e.env_layers)
+            ),
             "warm_count": len(self._warm_sandboxes),
             "paused_envs": sum(1 for e in self._envs if e.paused),
             "envs": self.env_descriptors(),
@@ -2278,6 +2683,19 @@ class EnvServer(Generic[EnvT]):
         group_id = body.get("group_id")
         seed = body.get("seed")
         options = body.get("options") if "options" in body else body.get("task")
+        opt_group_id = options.get("group_id") if isinstance(options, Mapping) else None
+        if (
+            group_id is not None
+            and opt_group_id is not None
+            and str(group_id) != str(opt_group_id)
+        ):
+            raise RPCError(
+                400,
+                f"Conflicting group_id ({group_id!r}) and options['group_id'] "
+                f"({opt_group_id!r}) in /reset.",
+            )
+        if group_id is None and opt_group_id is not None:
+            group_id = opt_group_id
         env_ids = body.get("env_ids")
         is_start = body.get("is_start")
         extra_kwargs = dict(body.get("kwargs") or {})
@@ -2285,6 +2703,16 @@ class EnvServer(Generic[EnvT]):
 
         created_lease = False
         async with self._lease_lock:
+            if group_id is not None:
+                gid_str = str(group_id)
+                cancelled_at = self._cancelled_groups.get(gid_str)
+                if cancelled_at is not None:
+                    if time.monotonic() - cancelled_at < self._CANCELLED_GROUP_TTL_S:
+                        raise RPCError(
+                            410,
+                            f"Group {gid_str!r} was cancelled; rejecting late /reset.",
+                        )
+                    self._cancelled_groups.pop(gid_str, None)
             existing = self._leases.get(lease_id)
             if existing is not None:
                 if env_index is not None and existing.env_index != env_index:
@@ -2339,7 +2767,7 @@ class EnvServer(Generic[EnvT]):
                     or entry.owner_lease_id != lease_id
                 ):
                     raise RPCError(
-                        409,
+                        410,
                         f"Lease {lease_id!r} was cancelled or expired during reset.",
                     )
                 existing_env = entry.env
@@ -2438,14 +2866,33 @@ class EnvServer(Generic[EnvT]):
                         sandbox=prep.sandbox if prep.created_sandbox else None,
                     )
                     raise RPCError(
-                        409,
+                        410,
                         f"Lease {lease_id!r} was cancelled or expired during reset.",
                     )
+
+            reset_options = options
+            spec_meta = self._meta.get("spec")
+            if (
+                isinstance(spec_meta, Mapping)
+                and spec_meta.get("group_pinned")
+                and group_id is not None
+                and (
+                    reset_options is None
+                    or (
+                        isinstance(reset_options, Mapping)
+                        and reset_options.get("group_id") is None
+                    )
+                )
+            ):
+                reset_options = {
+                    **dict(reset_options or {}),
+                    "group_id": str(group_id),
+                }
 
             obs, info = await self._call_env_reset(
                 entry,
                 seed=seed,
-                options=options,
+                options=reset_options,
                 env_ids=env_ids,
                 is_start=is_start,
                 extra_kwargs=extra_kwargs,
@@ -2460,7 +2907,7 @@ class EnvServer(Generic[EnvT]):
                     or entry.owner_lease_id != lease_id
                 ):
                     raise RPCError(
-                        409,
+                        410,
                         f"Lease {lease_id!r} was cancelled or expired during reset.",
                     )
                 current.last_heartbeat = time.monotonic()
@@ -2469,17 +2916,14 @@ class EnvServer(Generic[EnvT]):
         try:
             async with entry.op_lock:
                 obs, info = await self._await_tracked_op(
-                    entry, _do_reset(), lease_id=lease_id
+                    entry,
+                    _do_reset(),
+                    lease_id=lease_id,
+                    cancelled_status=410,
                 )
-        except BaseException:
+        except BaseException as exc:
             if created_lease:
-                rb_work: list[_EnvTeardown] = []
-                async with self._lease_lock:
-                    cur = self._leases.get(lease_id)
-                    if cur is not None and cur.generation == lease_gen:
-                        _, rb_work = self._detach_lease_locked(lease_id)
-                if rb_work:
-                    await asyncio.shield(self._finalize_detached_envs(rb_work))
+                await self._rollback_created_lease(lease_id, lease_gen, exc)
             raise
 
         reply_meta = {
@@ -3219,7 +3663,13 @@ class EnvServer(Generic[EnvT]):
 
         errors: list[BaseException] = []
         for td in detached:
-            await asyncio.shield(self._spawn_teardown_task(td, collect_errors=errors))
+            await asyncio.shield(
+                self._spawn_teardown_task(
+                    td,
+                    collect_errors=errors,
+                    wait_for_physical_drain=True,
+                )
+            )
 
         if errors:
             raise RPCError(500, f"Environment close failed: {errors[0]}") from errors[0]
@@ -3357,10 +3807,27 @@ class EnvServer(Generic[EnvT]):
 
     async def _handle_cancel_group(self, payload: Any) -> dict[str, Any]:
         body = dict(payload) if isinstance(payload, Mapping) else {}
-        group_id = str(body.get("group_id") or "")
+        raw_gid = body.get("group_id")
+        if raw_gid is None or str(raw_gid) == "":
+            return {"cancelled": 0}
+        group_id = str(raw_gid)
         cancelled = 0
         cancel_work: list[_EnvTeardown] = []
         async with self._lease_lock:
+            now = time.monotonic()
+            self._cancelled_groups.pop(group_id, None)
+            self._cancelled_groups[group_id] = now
+            if len(self._cancelled_groups) > self._MAX_CANCELLED_GROUPS:
+                cutoff = now - self._CANCELLED_GROUP_TTL_S
+                while self._cancelled_groups:
+                    oldest_gid, oldest_ts = next(iter(self._cancelled_groups.items()))
+                    if (
+                        oldest_ts <= cutoff
+                        or len(self._cancelled_groups) > self._MAX_CANCELLED_GROUPS
+                    ):
+                        self._cancelled_groups.pop(oldest_gid, None)
+                    else:
+                        break
             matching = [
                 lid for lid, rec in self._leases.items() if rec.group_id == group_id
             ]
@@ -3401,6 +3868,7 @@ class EnvServer(Generic[EnvT]):
             and not self._closed
             and self._cluster is None
             and self._isolated_proc is None
+            and not self._federated_endpoints
             and http.is_on_current_loop()
         )
 
@@ -3427,7 +3895,11 @@ class EnvServer(Generic[EnvT]):
             "warm_size": self._warm_size,
             "env_cfg": _EnvInspector.to_plain_data(self._env_cfg),
             "compression": self._compression,
-            "device": str(self._device) if self._device is not None else None,
+            "device": (
+                [str(d) if d is not None else None for d in self._env_devices]
+                if len(self._env_devices) > 1
+                else (str(self._device) if self._device is not None else None)
+            ),
             "lease_ttl_s": self._lease_ttl_s,
             "seed_offset": self._seed_offset,
             "rank": self._rank,
@@ -3488,7 +3960,7 @@ class EnvServer(Generic[EnvT]):
         if isinstance(info.get("methods"), list):
             self._allowed_methods.update(str(m) for m in info["methods"])
         if isinstance(info.get("meta"), Mapping):
-            self._meta.update(dict(info["meta"]))
+            self._meta = merge_env_meta(self._meta, info["meta"])
         self._external_warm_count = int(info.get("warm_count", 0))
         return str(info["url"])
 
@@ -3519,7 +3991,70 @@ class EnvServer(Generic[EnvT]):
         self._external_warm_count = int(manager.warm_count)
         self._http_server = head_http
 
+    async def _start_federated_head(self) -> None:
+        """Start a Ray-free head discovery endpoint aggregating remote ``EnvServer`` shards."""
+        aggregator = _ShardHeadAggregator(
+            self._federated_endpoints,
+            env_name=None
+            if self._manifest.name == "federated_env"
+            else self._manifest.name,
+            batched=None,
+            probe_timeout_s=5.0,
+        )
+        initial_payload, healthy_on_start = await aggregator.collect(
+            strict_consistency=True
+        )
+        if healthy_on_start == 0:
+            raise RuntimeError(
+                f"Expected at least one reachable backend EnvServer among "
+                f"{list(self._federated_endpoints)!r}, found none."
+            )
+
+        def _sync_snapshot(payload: dict[str, Any]) -> None:
+            env_name = str(payload.get("env_name") or self._manifest.name)
+            batched = bool(payload.get("batched", self._manifest.batched))
+            if self._manifest.name != env_name or self._manifest.batched != batched:
+                self._manifest = replace(
+                    self._manifest,
+                    name=env_name,
+                    batched=batched,
+                )
+            self._federated_envs = [dict(item) for item in payload.get("envs", ())]
+            self._allowed_methods = set(payload.get("methods", ()))
+            self._meta = dict(payload.get("meta") or {})
+            sizes = tuple(int(s) for s in payload.get("env_sizes", ()))
+            self._env_sizes = sizes if sizes else (1,)
+            self._num_envs = int(payload.get("num_envs", 0))
+            self._capacity = int(payload.get("capacity", 0))
+            self._external_warm_count = int(payload.get("warm_count", 0))
+
+        _sync_snapshot(initial_payload)
+
+        head_http = HTTPServer(
+            host=self._host,
+            port=self._port,
+            compression=self._compression,
+            device=None,
+        )
+
+        async def _head_health() -> dict[str, Any]:
+            payload, healthy_n = await aggregator.collect(strict_consistency=False)
+            if healthy_n > 0:
+                _sync_snapshot(payload)
+            return payload
+
+        head_http.get("/health", _head_health)
+        await head_http.start()
+        self._http_server = head_http
+
     async def _start_impl(self) -> None:
+        if self._federated_endpoints:
+            await self._start_federated_head()
+            if self._closed:
+                raise asyncio.CancelledError
+            self._started = True
+            return
+
         if self._cluster is not None:
             await self._start_cluster_shards()
             if self._closed:
@@ -3541,7 +4076,7 @@ class EnvServer(Generic[EnvT]):
                 num_envs=size,
                 seed_offset=self._seed_offset + idx,
                 total_num_processes=self._total_num_processes,
-                device=self._device,
+                device=self._env_devices[idx % len(self._env_devices)],
             )
             for idx, size in enumerate(self._env_sizes)
         ]
@@ -3580,7 +4115,11 @@ class EnvServer(Generic[EnvT]):
         if self._closed:
             raise asyncio.CancelledError
 
-        http_device = self._device if HTTPServer.has_torch() else None
+        http_device = (
+            self._device
+            if (len(self._env_devices) == 1 and HTTPServer.has_torch())
+            else None
+        )
         if http_device is None and self._device is not None:
             if self._meta.get("device") == str(self._device):
                 self._meta["device"] = None

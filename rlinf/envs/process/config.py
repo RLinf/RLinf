@@ -107,6 +107,9 @@ class ProcessConfig:
             process before constructing the hosted environment.
         daemon: Whether worker subprocesses are spawned as daemon processes
             (defaults to ``False`` so hosted environments may spawn child workers).
+        isolate_device: Whether each child process isolates accelerator visibility
+            (such as ``CUDA_VISIBLE_DEVICES`` / ``MUJOCO_EGL_DEVICE_ID``) to its
+            assigned device (used by :class:`ProcessSandbox`).
     """
 
     _THREAD_ENV_KEYS: ClassVar[tuple[str, ...]] = (
@@ -125,6 +128,7 @@ class ProcessConfig:
     env_vars: dict[str, str] = field(default_factory=dict)
     cwd: str | None = None
     daemon: bool = False
+    isolate_device: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "start_method", StartMethod.parse(self.start_method))
@@ -212,6 +216,11 @@ class ProcessConfig:
             raise TypeError(
                 f"Expected bool for daemon, got {type(self.daemon).__name__} ({self.daemon!r})."
             )
+        if not isinstance(self.isolate_device, bool):
+            raise TypeError(
+                f"Expected bool for isolate_device, got "
+                f"{type(self.isolate_device).__name__} ({self.isolate_device!r})."
+            )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration fields to a JSON/YAML-compatible mapping."""
@@ -230,6 +239,8 @@ class ProcessConfig:
             data["env_vars"] = dict(self.env_vars)
         if self.cwd is not None:
             data["cwd"] = self.cwd
+        if self.isolate_device:
+            data["isolate_device"] = True
         return data
 
     @classmethod
@@ -257,6 +268,7 @@ class ProcessConfig:
             env_vars={} if raw_env is None else raw_env,
             cwd=data.get("cwd"),
             daemon=data.get("daemon", False),
+            isolate_device=data.get("isolate_device", False),
         )
 
     @classmethod
@@ -272,6 +284,7 @@ class ProcessConfig:
         env_vars: Mapping[str, str] | None = None,
         cwd: str | os.PathLike[str] | None = None,
         daemon: bool | None = None,
+        isolate_device: bool | None = None,
         path: str = "process",
     ) -> ProcessConfig:
         """Resolve an optional base ``process`` config plus explicit keyword overrides."""
@@ -300,6 +313,8 @@ class ProcessConfig:
             overrides["cwd"] = cwd
         if daemon is not None:
             overrides["daemon"] = daemon
+        if isolate_device is not None:
+            overrides["isolate_device"] = isolate_device
         return replace(base_cfg, **overrides) if overrides else base_cfg
 
     @classmethod

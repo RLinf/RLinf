@@ -377,6 +377,7 @@ class _ProcessWorker:
 
         return {
             "methods": sorted(_EnvInspector.collect_public_methods(self._env)),
+            "has_on_release": _EnvInspector.has_custom_on_release(self._env),
             "meta": meta,
             "reset_has_var_kw": reset_has_var_kw,
             "reset_params": reset_params,

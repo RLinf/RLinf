@@ -54,6 +54,12 @@
    * - ``step(action)``
      - 是
      - 执行一步交互，返回 ``(obs, reward, terminated, truncated, info)``。
+   * - ``chunk_step(actions)``
+     - 可选
+     - 在单次请求中连续执行动作序列（或至少一维的数组、张量），遇到终止或截断时提前结束（默认循环调用 ``step``）。
+   * - ``on_release()``
+     - 可选
+     - 客户端释放常驻实例但保留环境时，执行轻量轨迹清理（仅服务端本地调用，不通过 RPC 暴露）。
    * - ``SandboxedEnv``
      - 可选
      - 需要沙箱执行不可信命令或读写工作区文件时改继承 ``SandboxedEnv``，``self.sandbox`` 会在 ``__init__`` 前自动绑定。
@@ -65,7 +71,7 @@
      - 保存与恢复环境状态，用于分支采样（``fork``）或子进程重启显存卸载。
    * - ``static_spec(cfg)``
      - 可选
-     - 返回静态元信息（如接口 schema），供客户端在首次 ``reset`` 前读取。
+     - 返回静态元信息（如接口 schema，或用于按 ``group_id`` 固定分片路由的 ``{"group_pinned": True}``），供客户端在首次 ``reset`` 前读取。
    * - 自定义公开方法
      - 可选
      - 所有公开的 ``def`` 或 ``async def`` 方法都会自动暴露在 ``EnvClient`` 上。
@@ -161,7 +167,7 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
 1. ``EnvServer`` 托管 ``num_envs`` 个单实例环境，并通过 HTTP 暴露类上的公开方法。
 2. 服务端根据环境类继承 ``SandboxedEnv`` 还是普通 ``Env``，自动选择向 ``self.sandbox`` 注入隔离的工作区/容器沙箱，或将整个实例托管进 ``ProcessSandbox``。
 3. ``EnvClient`` 连接后独占一个实例（或用 ``client[i]`` 指定索引），直接调用 ``reset``、``step``、``evaluate`` 及自定义方法。
-4. 关闭客户端后会立即释放该实例以供后续轨迹复用（健康且可复用的沙箱会同步回收到预热池）。
+4. 关闭或释放客户端后，实例会立即归还供后续轨迹复用：常驻实例自动调用 ``on_release`` 清理状态（失败则淘汰该实例，已卸载的 ``ProcessSandbox`` 实例保持卸载不重启），健康且可复用的沙箱同步回收到预热池。
 
 多进程 CPU Env（BatchVectorEnv）
 --------------------------------
