@@ -580,18 +580,15 @@ def _compute_reinpp_token_rows(
             raise ValueError(
                 f"idx_to_traj length mismatch: {len(idx_to_traj)} != {num_sequence}"
             )
-        traj_slot_map: dict[int, int] = {}
-        canonical_traj = []
         for traj_id in idx_to_traj:
             if traj_id < 0:
                 raise ValueError(
                     f"REINFORCE++ requires nonnegative trajectory indices, got {traj_id}."
                 )
-            slot = traj_slot_map.get(traj_id)
-            if slot is None:
-                slot = len(traj_slot_map)
-                traj_slot_map[traj_id] = slot
-            canonical_traj.append(slot)
+        traj_slot_map = {
+            traj_id: slot for slot, traj_id in enumerate(sorted(set(idx_to_traj)))
+        }
+        canonical_traj = [traj_slot_map[traj_id] for traj_id in idx_to_traj]
     num_trajectories = max(canonical_traj) + 1
 
     if use_reinpp_baseline:

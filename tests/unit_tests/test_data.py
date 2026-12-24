@@ -10710,3 +10710,18 @@ def test_unified_advantage_estimators_token_rows_match_dense():
             idx_to_traj=[0, 0],
             normalize_advantages=False,
         )
+
+    # 9. Out-of-order interleaved idx_to_traj preserves question-group boundaries
+    # under use_reinpp_baseline=True (sorted trajectory IDs, not first-seen order).
+    interleaved_reinpp, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="reinpp",
+        rewards=torch.tensor([1.0, 10.0, 1.0, 10.0]),
+        loss_mask=unbal_masks,
+        group_size=2,
+        use_reinpp_baseline=True,
+        idx_to_traj=[0, 2, 1, 3],
+        normalize_advantages=False,
+    )
+    for row in interleaved_reinpp:
+        torch.testing.assert_close(row, torch.zeros_like(row))

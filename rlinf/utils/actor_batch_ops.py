@@ -383,7 +383,9 @@ def balance_ragged_samples(
                     f"expected columns {sorted(ref_schema)}, got {sorted(schema)}."
                 )
     column_is_list: dict[str, bool] = {}
-    for _, schema in gathered_meta:
+    for costs, schema in gathered_meta:
+        if not costs:
+            continue
         for key, is_list in schema.items():
             if key not in column_is_list:
                 column_is_list[key] = is_list
@@ -655,14 +657,23 @@ def prepare_actor_step_batch(
         dp_balance_mode == "sample"
         and dp_group is not None
         and "group_level" in scale_context["folding_scale"]
-        and prior_source_dp is not None
-        and prior_source_dp.numel() > 0
-        and bool((prior_source_dp != torch.distributed.get_rank(dp_group)).any())
     ):
-        raise ValueError(
-            "dp_balance_mode='sample' with group_level loss scaling cannot be "
-            "combined with prior cross-rank group DP balancing (extra:source_dp)."
+        local_has_remote = int(
+            prior_source_dp is not None
+            and prior_source_dp.numel() > 0
+            and bool((prior_source_dp != torch.distributed.get_rank(dp_group)).any())
         )
+        remote_flag = torch.tensor(
+            local_has_remote, dtype=torch.int32, device=reduce_device
+        )
+        torch.distributed.all_reduce(
+            remote_flag, op=torch.distributed.ReduceOp.MAX, group=dp_group
+        )
+        if int(remote_flag.item()) > 0:
+            raise ValueError(
+                "dp_balance_mode='sample' with group_level loss scaling cannot be "
+                "combined with prior cross-rank group DP balancing (extra:source_dp)."
+            )
 
     for key in list(batch.keys()):
         if key == "idx_to_traj" or key.startswith("extra:"):

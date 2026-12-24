@@ -8142,8 +8142,8 @@ def _worker_balance_ragged_samples(rank: int, world_size: int, init_file: str):
             torch.testing.assert_close(eff_row, torch.full_like(eff_row, expected_val))
 
         # Combining prior cross-rank group DP balancing (extra:source_dp) with
-        # dp_balance_mode="sample" + group_level must fail fast instead of
-        # distorting loss weights.
+        # dp_balance_mode="sample" + group_level must fail symmetrically across
+        # ALL ranks even when only rank 1 holds a remote row (no deadlock).
         conflict_batch = {
             "input_ids": [torch.tensor([1, 2, 3]), torch.tensor([4, 5, 6])],
             "response_mask": [
@@ -8159,7 +8159,9 @@ def _worker_balance_ragged_samples(rank: int, world_size: int, init_file: str):
             "rewards": torch.ones(2, dtype=torch.float32),
             "is_end": torch.tensor([True, True]),
             "idx_to_traj": [0, 1],
-            "extra:source_dp": torch.tensor([1 - rank, 1 - rank], dtype=torch.long),
+            "extra:source_dp": torch.tensor(
+                [0, 0] if rank == 0 else [0, 1], dtype=torch.long
+            ),
         }
         with pytest.raises(ValueError, match="extra:source_dp"):
             prepare_actor_step_batch(
@@ -8173,6 +8175,31 @@ def _worker_balance_ragged_samples(rank: int, world_size: int, init_file: str):
                 loss_scale_fns=get_loss_scales(["group_level"]),
                 dp_balance_mode="sample",
             )
+
+        # Empty rank with an extra empty placeholder column must not inject that
+        # column into post-exchange schema or cause spurious schema mismatch errors.
+        if rank == 0:
+            empty_extra_col_batch = {
+                "input_ids": [torch.tensor([1, 2, 3]), torch.tensor([4, 5, 6, 7])],
+                "response_mask": [
+                    torch.tensor([False, True, True]),
+                    torch.tensor([False, True, True, True]),
+                ],
+                "advantages": [
+                    torch.tensor([0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 1.0, 1.0, 1.0]),
+                ],
+            }
+        else:
+            empty_extra_col_batch = {
+                "input_ids": [],
+                "response_mask": [],
+                "advantages": [],
+                "returns": [],
+            }
+        balanced_no_spurious = balance_ragged_samples(empty_extra_col_batch, pg)
+        assert len(balanced_no_spurious["input_ids"]) == 1
+        assert "returns" not in balanced_no_spurious
 
         # Cross-rank non-multimodal schema mismatch in balance_ragged_samples raises.
         mismatch_batch = {
