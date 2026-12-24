@@ -86,8 +86,8 @@ Launch a standalone server from any training or evaluation YAML on one machine, 
    # Single-node resident server
    rlinf env serve --config examples/embodiment/config/maniskill_ppo_openvla.yaml --split train --port 8000
 
-   # Multi-GPU single-node server (requires a process sandbox)
-   rlinf env serve --config examples/embodiment/config/maniskill_ppo_openvla.yaml --split train --device cuda:0,cuda:1 --port 8000
+   # Multi-GPU single-node server (multi-instance YAML with a process sandbox, e.g. sandbox: sim_proc)
+   rlinf env serve --config my_config.yaml --split train --device cuda:0,cuda:1 --port 8000
 
    # Multi-node Ray cluster server (single head URL)
    rlinf env serve --config examples/embodiment/config/maniskill_ppo_openvla.yaml --split train --port 8000 --cluster

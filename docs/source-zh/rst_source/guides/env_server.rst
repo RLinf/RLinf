@@ -86,8 +86,8 @@
    # 单节点常驻服务
    rlinf env serve --config examples/embodiment/config/maniskill_ppo_openvla.yaml --split train --port 8000
 
-   # 单节点多 GPU 常驻服务（需搭配 process 沙箱）
-   rlinf env serve --config examples/embodiment/config/maniskill_ppo_openvla.yaml --split train --device cuda:0,cuda:1 --port 8000
+   # 单节点多 GPU 常驻服务（需使用配置了 process 沙箱的多实例 YAML，例如 sandbox: sim_proc）
+   rlinf env serve --config my_config.yaml --split train --device cuda:0,cuda:1 --port 8000
 
    # 多节点 Ray 集群常驻服务（统一头节点地址）
    rlinf env serve --config examples/embodiment/config/maniskill_ppo_openvla.yaml --split train --port 8000 --cluster

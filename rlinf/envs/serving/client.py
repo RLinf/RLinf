@@ -620,7 +620,20 @@ class EnvClient(Generic[EnvT]):
     @property
     def device(self) -> Any:
         """Cached device reported by the environment (zero network RPC)."""
-        dev = self._meta.get("device")
+        dev: Any = None
+        if self._local_env_index is not None:
+            if len(self._env_table) == 1:
+                dev = self._env_table[0].get("device")
+            elif self._bound_url is not None:
+                for entry in self._env_table:
+                    if (
+                        str(entry["url"]).rstrip("/") == self._bound_url
+                        and int(entry["env_index"]) == self._local_env_index
+                    ):
+                        dev = entry.get("device")
+                        break
+        if dev is None:
+            dev = self._meta.get("device")
         if dev is None or (
             isinstance(dev, Sequence) and not isinstance(dev, (str, bytes, bytearray))
         ):
@@ -1715,6 +1728,8 @@ class EnvClient(Generic[EnvT]):
                         timeout_s=15.0,
                     )
                 except BaseException as exc:
+                    if not _is_shard_unavailable_error(exc):
+                        self._maybe_leased_urls.add(url)
                     if first_error is None:
                         first_error = exc
                     continue

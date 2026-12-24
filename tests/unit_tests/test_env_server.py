@@ -2158,7 +2158,7 @@ def test_reset_fork_cancel_race_atomic_cleanup_and_fork_task_preservation():
                 gate_release.set()
                 with pytest.raises(RPCError) as err:
                     await reset_task
-                assert err.value.status == 409
+                assert err.value.status == 410
                 assert srv._envs[0].owner_lease_id is None
                 assert srv._envs[0].sandbox is None
                 assert len(created) == 1
@@ -12169,6 +12169,8 @@ def test_multi_device_process_sandbox_federated_head_and_load_aware_refresh():
                 assert h["meta"]["device"] is None
                 assert h["meta"]["devices"] == ["cpu", "cpu"]
                 assert root.device is None
+                assert str(root[0].device) == "cpu"
+                assert str(root[1].device) == "cpu"
                 assert [e["device"] for e in h["envs"]] == ["cpu", "cpu"]
                 assert [e["device"] for e in root.envs] == ["cpu", "cpu"]
                 assert "on_release" not in root.methods
@@ -12216,6 +12218,9 @@ def test_multi_device_process_sandbox_federated_head_and_load_aware_refresh():
                 device=["cuda:0", "cuda:1"],
             ) as gpu_iso_srv:
                 async with gpu_iso_srv.client() as gpu_root:
+                    assert gpu_root.device is None
+                    assert gpu_root[0].device == torch.device("cuda:0")
+                    assert gpu_root[1].device == torch.device("cuda:1")
                     _, ginfo0 = await gpu_root[0].reset(seed=0)
                     _, ginfo1 = await gpu_root[1].reset(seed=1)
                     assert ginfo0["cuda_visible_devices"] == expected_phys[0]
@@ -12785,5 +12790,104 @@ def test_pr2161_review_regressions(monkeypatch: pytest.MonkeyPatch):
         finally:
             await dm0.close()
             await dm1.close()
+
+        # 8a. Multi-device indexed child views (root[i]) and direct env_index clients
+        #     expose their bound instance's assigned device while root.device stays None.
+        async with EnvServer(
+            WarmSessionQueryEnv,
+            num_envs=2,
+            sandbox=ProcessSandbox(isolate_device=True),
+            device=["cuda:0", "cuda:1"],
+        ) as md_srv:
+            async with md_srv.client() as md_root:
+                assert md_root.device is None
+                assert md_root[0].device == torch.device("cuda:0")
+                assert md_root[1].device == torch.device("cuda:1")
+                await md_root[0].refresh()
+                assert md_root[0].device == torch.device("cuda:0")
+            async with md_srv.client(env_index=1) as md_direct:
+                assert md_direct.device == torch.device("cuda:1")
+
+        # 8b. Transient POST /release failure on an active bound URL retains the URL
+        #     in _maybe_leased_urls so subsequent close()/reset() retries release, while
+        #     shard-unavailable errors do not pin dead URLs.
+        async with EnvServer(WarmSessionQueryEnv, num_envs=1) as rel_srv:
+            rc = EnvClient(rel_srv.url, transport="http-json")
+            await rc.connect()
+            await rc.reset(seed=1)
+            assert rc._lease_active is True
+            assert rel_srv.url not in rc._maybe_leased_urls
+
+            http_rc = rc._get_http_client(rel_srv.url)
+            orig_post = http_rc.post
+            fail_once = {"release": True}
+
+            async def _flaky_release_post(path, payload=None, *, timeout_s=None):
+                if path == "/release" and fail_once["release"]:
+                    fail_once["release"] = False
+                    raise TimeoutError("transient release timeout")
+                return await orig_post(path, payload, timeout_s=timeout_s)
+
+            http_rc.post = _flaky_release_post  # type: ignore[method-assign]
+            with pytest.raises(TimeoutError, match="transient release timeout"):
+                await rc.release()
+            assert rc._lease_active is False
+            assert rc._bound_url is None
+            assert rel_srv.url in rc._maybe_leased_urls
+            assert (await rel_srv._handle_health())["active_envs"] == 1
+
+            # Subsequent close() retries releasing the retained URL cleanly.
+            await rc.close()
+            assert rel_srv.url not in rc._maybe_leased_urls
+            assert (await rel_srv._handle_health())["active_envs"] == 0
+
+            # Subsequent reset() also retries releasing a retained failed-release URL.
+            rc2 = EnvClient(rel_srv.url, transport="http-json")
+            try:
+                await rc2.connect()
+                await rc2.reset(seed=2)
+                http_rc2 = rc2._get_http_client(rel_srv.url)
+                orig_post2 = http_rc2.post
+                fail_once2 = {"release": True}
+
+                async def _flaky_release_post2(path, payload=None, *, timeout_s=None):
+                    if path == "/release" and fail_once2["release"]:
+                        fail_once2["release"] = False
+                        raise TimeoutError("transient release timeout")
+                    return await orig_post2(path, payload, timeout_s=timeout_s)
+
+                http_rc2.post = _flaky_release_post2  # type: ignore[method-assign]
+                with pytest.raises(TimeoutError, match="transient release timeout"):
+                    await rc2.release()
+                assert rel_srv.url in rc2._maybe_leased_urls
+                assert (await rel_srv._handle_health())["active_envs"] == 1
+
+                await rc2.reset(seed=3)
+                assert rc2._lease_active is True
+                assert rel_srv.url not in rc2._maybe_leased_urls
+                assert (await rel_srv._handle_health())["active_envs"] == 1
+            finally:
+                await rc2.close()
+            assert (await rel_srv._handle_health())["active_envs"] == 0
+
+            # Shard-unavailable release error does not add the dead URL to _maybe_leased_urls.
+            rc3 = EnvClient(rel_srv.url, transport="http-json")
+            try:
+                await rc3.connect()
+                await rc3.reset(seed=4)
+                http_rc3 = rc3._get_http_client(rel_srv.url)
+                orig_post3 = http_rc3.post
+
+                async def _down_release_post(path, payload=None, *, timeout_s=None):
+                    if path == "/release":
+                        raise ConnectionError("shard unreachable")
+                    return await orig_post3(path, payload, timeout_s=timeout_s)
+
+                http_rc3.post = _down_release_post  # type: ignore[method-assign]
+                with pytest.raises(ConnectionError, match="shard unreachable"):
+                    await rc3.release()
+                assert rel_srv.url not in rc3._maybe_leased_urls
+            finally:
+                await rc3.close()
 
     asyncio.run(_run())
