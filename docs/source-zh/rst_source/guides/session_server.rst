@@ -192,7 +192,7 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
 
 - **网络访问控制（SGLang）：** 推理引擎监听 ``0.0.0.0`` 供跨节点 Router 访问。非本机请求仅放行 ``/generate``、``/health``、``/server_info`` 与 ``/model_info``，其余控制接口直接返回 HTTP 403，回环地址不受限。
 
-- **网络访问控制（vLLM）：** 单机部署时只监听回环地址。多机 NCCL 部署下，服务监听本机 Ray 节点 IP 并按 TCP 对端 IP 过滤：远端节点仅可访问 ``/v1/completions``，只有 Actor rank 0 所在节点可访问权重更新接口，暂停、恢复与版本查询仅允许本机访问。
+- **网络访问控制（vLLM）：** 单机部署时只监听回环地址。多机 NCCL 部署时，各服务监听本机 Ray 节点 IP，按 TCP 对端 IP 控制访问。本机请求不受限。所有远端节点都可访问 ``/v1/completions``\ 。跨节点更新权重时，只有 Actor rank 0 所在节点能发起请求。只有本机能暂停或恢复生成、查询权重版本。
 
 - **空闲连接保活：** 客户端必须先于服务端关闭空闲连接；配置校验会检查 ``keep_alive_s`` 与 ``engine_keep_alive_s``，通常保持默认值即可。
 
@@ -292,7 +292,7 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
         - session server 空闲连接保活秒数（整数）。
       * - ``engine_keep_alive_s``
         - ``120``
-        - 推理服务空闲连接保活秒数（须大于 Router 的 50 秒连接池超时）。
+        - 推理服务的 HTTP 空闲连接保活时长（整数秒）。直连 vLLM 等推理服务时，须大于 4 秒。通过 SGLang Router 转发时，须大于 ``rollout.router.pool_idle_timeout_secs``\ （默认 50 秒）。
       * - ``verify_assembly``
         - ``False``
         - 逐项比对纯文本轨迹与直连 channel 的组装结果。

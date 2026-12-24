@@ -192,7 +192,7 @@ Multi-Node Deployment
 
 - **Network scope (SGLang):** Rollout engines listen on ``0.0.0.0`` so the router can reach remote nodes. Off-host requests are limited to ``/generate``, ``/health``, ``/server_info``, and ``/model_info``; other control endpoints return HTTP 403 remotely while loopback stays unrestricted.
 
-- **Network scope (vLLM):** Single-node servers listen on loopback. For multi-node NCCL runs, each server listens on its Ray node IP and filters requests by TCP peer IP: remote hosts may call ``/v1/completions``, only the host running actor rank 0 may call weight-transfer endpoints, and only the local node may call pause, resume, or version endpoints.
+- **Network scope (vLLM):** Single-node servers listen on loopback. In multi-node NCCL runs, each server listens on its Ray node IP and checks the TCP peer IP. Local requests are unrestricted. All remote hosts can call ``/v1/completions``. The server accepts remote weight updates only from the host running actor rank 0. Only the local node can pause or resume generation or query the weight version.
 
 - **Idle connections:** Clients must close idle HTTP connections before servers do. Config validation enforces this via ``keep_alive_s`` and ``engine_keep_alive_s``; keep the defaults unless needed.
 
@@ -292,7 +292,7 @@ Configuration and Limits
         - Idle HTTP keep-alive for the session server in whole seconds.
       * - ``engine_keep_alive_s``
         - ``120``
-        - Rollout server idle HTTP keep-alive in whole seconds (must exceed the router's 50 s pool timeout).
+        - Rollout server idle HTTP keep-alive in whole seconds. For direct connections (including vLLM), set it above 4 s. With the SGLang router, set it above ``rollout.router.pool_idle_timeout_secs`` (default 50 s).
       * - ``verify_assembly``
         - ``False``
         - Field-by-field assembly check against the direct-channel path (text-only agents using ``generate``).
