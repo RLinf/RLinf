@@ -596,8 +596,7 @@ class HttpSessionProxy(SessionProxy):
         resp = await self._checked_post(
             group_id,
             f"/sessions/{session_id}/abandon_turns",
-            {"count": int(count)},
-            retry_connect_errors=True,
+            {"count": count},
         )
         return int(resp.get("abandoned", 0))
 
@@ -616,7 +615,7 @@ class HttpSessionProxy(SessionProxy):
         if is_end:
             body["is_end"] = is_end
         if masked_turns:
-            body["masked_turns"] = [int(t) for t in masked_turns]
+            body["masked_turns"] = list(masked_turns)
         if extra_fields_train:
             body["verdict"] = {"extra_fields_train": extra_fields_train}
         if verify_result is not None:
@@ -638,7 +637,7 @@ class HttpSessionProxy(SessionProxy):
     ) -> bool:
         body: dict[str, Any] = {"reward": reward}
         if task_reward is not None:
-            body["task_reward"] = float(task_reward)
+            body["task_reward"] = task_reward
         resp = await self._checked_post(
             group_id,
             f"/sessions/{session_id}/reward",
@@ -665,9 +664,10 @@ class HttpSessionProxy(SessionProxy):
     ) -> dict:
         """POST to the group's server and turn a 410 into a discard.
 
-        Lifecycle calls (close, reward, abort) retry when a previously pooled
-        socket resets; create_session and generate never retry so they cannot
-        create duplicate sessions or sample a turn twice.
+        Idempotent calls (register_media, close, reward, abort) retry when a
+        previously pooled socket resets; create_session, generate, and
+        abandon_turns never retry so they cannot create duplicate sessions,
+        sample a turn twice, or abandon additional turns.
         """
         if not retry_connect_errors:
             return await self._post_once(group_id, path, body, timeout_s)

@@ -36,6 +36,7 @@ from rlinf.agents.tokenization.agentic_tokenizer import AgenticTokenizer
 from rlinf.utils.logging import get_logger
 from rlinf.workers.rollout.session_server.media_store import (
     decode_base64_image,
+    extract_media_digest,
     sniff_media_type,
 )
 
@@ -919,33 +920,33 @@ def _template_messages(messages: list[dict]) -> list[dict]:
     return converted
 
 
-_MEDIA_URL_DIGEST_RE = re.compile(
-    r"(?:^|/)media/([0-9a-fA-F]{64})(?:\.[A-Za-z0-9]+)?(?:[?#].*)?$"
-)
-
-
 def _decode_chat_image_payload(
     raw_url: Any,
     *,
     media_lookup: Optional[Callable[[str], Optional[tuple[bytes, str]]]] = None,
-) -> tuple[bytes, str]:
-    """Decode one base64, raw-bytes, or ``/media/<sha256>`` image payload."""
+) -> tuple[bytes, str, Optional[str]]:
+    """Decode one base64, raw-bytes, or ``/media/<sha256>`` image payload.
+
+    Returns ``(raw_bytes, media_type, verified_digest_or_none)``. When resolved
+    through ``media_lookup``, the already-verified SHA-256 digest is returned
+    so callers skip redundant hashing on repeated turns.
+    """
     if isinstance(raw_url, (bytes, bytearray)):
         if not raw_url:
             raise ValueError("Image payload bytes must be non-empty.")
         raw_bytes = bytes(raw_url)
-        return raw_bytes, sniff_media_type(raw_bytes)
+        return raw_bytes, sniff_media_type(raw_bytes), None
     if isinstance(raw_url, str) and media_lookup is not None:
-        match = _MEDIA_URL_DIGEST_RE.search(raw_url.strip())
-        if match is not None:
-            digest = match.group(1).lower()
+        digest = extract_media_digest(raw_url.strip())
+        if digest is not None:
             blob = media_lookup(digest)
             if blob is None:
                 raise ValueError(
                     f"Unknown session media digest {digest!r} referenced in image_url."
                 )
-            return blob
-    return decode_base64_image(raw_url)
+            return blob[0], blob[1], digest
+    raw_bytes, media_type = decode_base64_image(raw_url)
+    return raw_bytes, media_type, None
 
 
 def _extract_image_raw_value(part: dict) -> tuple[bool, Any]:
@@ -1010,10 +1011,14 @@ def _extract_and_normalize_messages(
                     )
                 is_image, raw_value = _extract_image_raw_value(part)
                 if is_image:
-                    raw_bytes, media_type = _decode_chat_image_payload(
+                    raw_bytes, media_type, verified_digest = _decode_chat_image_payload(
                         raw_value, media_lookup=media_lookup
                     )
-                    digest = hashlib.sha256(raw_bytes).hexdigest()
+                    digest = (
+                        verified_digest
+                        if verified_digest is not None
+                        else hashlib.sha256(raw_bytes).hexdigest()
+                    )
                     blobs_by_hash.setdefault(digest, raw_bytes)
                     media_types_by_hash.setdefault(digest, media_type)
                     msg_hashes.append(digest)
@@ -1086,7 +1091,7 @@ def _normalize_content_tokens(content: Any) -> list[tuple[str, str]]:
 
 def _extract_assistant_content_and_reasoning(
     message: dict,
-) -> tuple[list[tuple[str, str]], Optional[str], bool]:
+) -> tuple[list[tuple[str, str]], Optional[str]]:
     """Extract normalized content tokens and reasoning from an assistant message.
 
     Recognizes both explicit ``reasoning_content`` fields and leading
@@ -1094,20 +1099,20 @@ def _extract_assistant_content_and_reasoning(
     official ``QwenAgent``) prepend when echoing assistant history.
 
     Returns:
-        ``(content_tokens, reasoning_text_or_none, had_think_wrapper)``.
+        ``(content_tokens, reasoning_text_or_none)``.
     """
     tokens = _normalize_content_tokens(message.get("content"))
     reasoning = message.get("reasoning_content")
     if isinstance(reasoning, str) and reasoning:
-        return tokens, reasoning, False
+        return tokens, reasoning
     if len(tokens) == 1 and tokens[0][0] == "text":
         match = re.match(r"^\s*<think>(.*?)</think>\s*", tokens[0][1], re.DOTALL)
         if match is not None:
             inner_reasoning = match.group(1).strip()
             remainder = tokens[0][1][match.end() :]
             rem_tokens = [("text", remainder)] if remainder else []
-            return rem_tokens, (inner_reasoning or None), True
-    return tokens, (reasoning if reasoning else None), False
+            return rem_tokens, (inner_reasoning or None)
+    return tokens, (reasoning if reasoning else None)
 
 
 def _assistant_tokens_match(
@@ -1156,10 +1161,10 @@ def _match_prefix(request_messages: list[dict], stored: list[dict]) -> Optional[
         if not _tool_calls_equal(request.get("tool_calls"), saved.get("tool_calls")):
             return None
         if request.get("role") == "assistant":
-            req_tokens, req_reasoning, _ = _extract_assistant_content_and_reasoning(
+            req_tokens, req_reasoning = _extract_assistant_content_and_reasoning(
                 request
             )
-            saved_tokens, saved_reasoning, _ = _extract_assistant_content_and_reasoning(
+            saved_tokens, saved_reasoning = _extract_assistant_content_and_reasoning(
                 saved
             )
             if not _assistant_tokens_match(req_tokens, saved_tokens):

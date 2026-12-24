@@ -485,7 +485,13 @@ def aggregate_agent_metrics(metrics_list: list[dict]) -> dict:
             values = [
                 metric_dict[key] for metric_dict in metrics_list if key in metric_dict
             ]
-            if values:
+            if not values:
+                continue
+            if stat_key == "__mean__/":
+                denom = sum(i[1] for i in values)
+                if denom > 0:
+                    aggregated[real_key] = sum(i[0] for i in values) / denom
+            else:
                 aggregated[real_key] = stat_methods[stat_key](values)
 
     return aggregated
