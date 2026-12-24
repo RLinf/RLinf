@@ -371,7 +371,8 @@ class HTTPServer:
     RPC_ERROR_HEADER: ClassVar[str] = "X-RLinf-RPC-Error"
     MSGPACK_CONTENT_TYPE: ClassVar[str] = "application/msgpack"
 
-    _DEFAULT_CLIENT_MAX_SIZE: ClassVar[int] = 256 * 1024 * 1024
+    # 2 GiB - 1: fits aiohttp's Cython WebSocketReader 32-bit unsigned int limit.
+    _DEFAULT_CLIENT_MAX_SIZE: ClassVar[int] = 2 * 1024 * 1024 * 1024 - 1
     _DEFAULT_STAGING_RING_BYTES: ClassVar[int] = 4 * 1024 * 1024
     _DEFAULT_COALESCE_THRESHOLD_BYTES: ClassVar[int] = 256 * 1024
     _DEFAULT_DIRECT_THRESHOLD_BYTES: ClassVar[int] = 64 * 1024
@@ -381,7 +382,7 @@ class HTTPServer:
     _tcpstore_supports_use_libuv: ClassVar[bool] = True
 
     @staticmethod
-    def _has_torch() -> bool:
+    def has_torch() -> bool:
         """Return ``True`` when PyTorch is importable in this process."""
         return _torch is not None
 
@@ -641,7 +642,7 @@ class HTTPServer:
         *,
         compression: CompressionCodec = "none",
         device: torch.device | str | None = None,
-        timeout_s: float = 60.0,
+        timeout_s: float | None = None,
     ) -> None:
         """Initialize the HTTP server without binding a socket yet.
 
@@ -652,7 +653,8 @@ class HTTPServer:
                 or ``"zstd"``).
             device: Optional PyTorch device (e.g. ``"cuda:0"`` or ``"cpu"``) for
                 2-rank accelerator transfers. Requires PyTorch when specified.
-            timeout_s: Timeout in seconds for upgraded 2-rank connection I/O.
+            timeout_s: Optional timeout in seconds for upgraded 2-rank
+                connection I/O (``None`` disables request I/O timeout).
         """
         torch_mod = _torch
         if device is not None and torch_mod is None:
@@ -662,7 +664,10 @@ class HTTPServer:
         self._server_id = f"http-srv-{next(HTTPServer._server_counter)}"
         self._host = host
         self._port = port
-        self._codec = BinaryFrameCodec(compression=compression)
+        self._codec = BinaryFrameCodec(
+            compression=compression,
+            max_decompressed_bytes=self._DEFAULT_CLIENT_MAX_SIZE,
+        )
         self._send_ring: StagingRingBuffer | None = None
         self._coalesce_threshold_bytes = self._DEFAULT_COALESCE_THRESHOLD_BYTES
         self._direct_threshold_bytes = self._DEFAULT_DIRECT_THRESHOLD_BYTES
@@ -678,7 +683,9 @@ class HTTPServer:
                 from ..transport.accel_plane import AccelPlane
 
                 self._local_device = AccelPlane.current_device(init_if_needed=False)
-        self._connection_timeout_s = float(timeout_s)
+        self._connection_timeout_s: float | None = (
+            float(timeout_s) if timeout_s is not None else None
+        )
         self._max_pending_handshakes = self._DEFAULT_MAX_PENDING_HANDSHAKES
         self._handshake_sem: asyncio.Semaphore | None = None
         self._handshake_executor: ThreadPoolExecutor | None = None
@@ -739,7 +746,7 @@ class HTTPServer:
 
     def _get_host_id(self) -> str:
         if self._host_id is None:
-            if self._has_torch():
+            if self.has_torch():
                 from ..transport.cpu_plane import SocketStreamIO
 
                 self._host_id = SocketStreamIO.get_host_id()
@@ -841,7 +848,7 @@ class HTTPServer:
         return f"http://{display_host}:{self.port}"
 
     def _resolve_local_device(self) -> torch.device | None:
-        if not self._has_torch():
+        if not self.has_torch():
             return None
         if self._explicit_device is not None:
             return self._explicit_device
@@ -898,7 +905,7 @@ class HTTPServer:
         parsed = urlsplit(f"//{request.host}")
         if parsed.hostname:
             return parsed.hostname
-        if self._has_torch():
+        if self.has_torch():
             from ..transport.cpu_plane import SocketStreamIO
 
             return SocketStreamIO.resolve_local_ip("127.0.0.1")
@@ -908,7 +915,7 @@ class HTTPServer:
         """Return server transport capability metadata for discovery and diagnostics."""
         protocols = (
             ["connection", "ws-stream", "http-frame", "http-msgpack", "http-json"]
-            if self._has_torch()
+            if self.has_torch()
             else ["ws-stream", "http-frame", "http-msgpack", "http-json"]
         )
         return {
@@ -1009,7 +1016,7 @@ class HTTPServer:
             return web.json_response(self.transport_capabilities())
 
         async def _handshake(request: web.Request) -> web.Response:
-            if not self._has_torch():
+            if not self.has_torch():
                 return web.json_response(
                     {
                         "error": (
@@ -1081,9 +1088,17 @@ class HTTPServer:
                     if ":" not in self._host
                     else "::"
                 )
-                io_timeout = timedelta(seconds=self._connection_timeout_s)
+                io_timeout = (
+                    timedelta(seconds=self._connection_timeout_s)
+                    if self._connection_timeout_s is not None
+                    else timedelta(days=1)
+                )
                 handshake_timeout = timedelta(
-                    seconds=min(max(self._connection_timeout_s, 5.0), 15.0)
+                    seconds=(
+                        min(max(self._connection_timeout_s, 5.0), 15.0)
+                        if self._connection_timeout_s is not None
+                        else 15.0
+                    )
                 )
 
                 effective_device = self._resolve_local_device()
@@ -2246,7 +2261,7 @@ class SyncHTTPClient:
         transport: TransportMode = "auto",
         compression: CompressionCodec = "none",
         device: torch.device | str | None = None,
-        timeout_s: float | None = 60.0,
+        timeout_s: float | None = None,
         connect_timeout_s: float | None = None,
         keepalive_timeout_s: float | None = None,
         max_connections: int | None = None,
@@ -2262,8 +2277,8 @@ class SyncHTTPClient:
             compression: Optional payload compression (``"none"``, ``"lz4"``,
                 or ``"zstd"``).
             device: Optional PyTorch device for 2-rank accelerator transfers.
-            timeout_s: Default request and handshake timeout in seconds, or
-                ``None`` to leave the read timeout uncapped.
+            timeout_s: Optional default request timeout in seconds (``None``
+                disables per-request timeouts while keeping handshakes bounded).
             connect_timeout_s: Optional TCP connect timeout in seconds.
             keepalive_timeout_s: Optional idle keep-alive timeout in seconds.
             max_connections: Optional connection pool size limit.
@@ -2492,7 +2507,7 @@ class HTTPClient:
         transport: TransportMode = "auto",
         compression: CompressionCodec = "none",
         device: torch.device | str | None = None,
-        timeout_s: float | None = 60.0,
+        timeout_s: float | None = None,
         connect_timeout_s: float | None = None,
         keepalive_timeout_s: float | None = None,
         max_connections: int | None = None,
@@ -2509,8 +2524,8 @@ class HTTPClient:
                 or ``"zstd"``).
             device: Optional PyTorch device (e.g. ``"cuda:0"`` or ``"cpu"``) for
                 2-rank accelerator transfers. Requires PyTorch when specified.
-            timeout_s: Default request and handshake timeout in seconds, or
-                ``None`` to leave the read timeout uncapped.
+            timeout_s: Optional default request timeout in seconds (``None``
+                disables per-request timeouts while keeping handshakes bounded).
             connect_timeout_s: Optional TCP connect timeout in seconds.
             keepalive_timeout_s: Optional idle keep-alive timeout in seconds.
             max_connections: Optional connection pool size limit (defaults to 64).
@@ -2546,8 +2561,11 @@ class HTTPClient:
             None if transport == "auto" else transport
         )
         self._json_tagged: bool | None = None
-        self._codec = BinaryFrameCodec(compression=compression)
-        self._timeout_s = None if timeout_s is None else float(timeout_s)
+        self._codec = BinaryFrameCodec(
+            compression=compression,
+            max_decompressed_bytes=HTTPServer._DEFAULT_CLIENT_MAX_SIZE,
+        )
+        self._timeout_s: float | None = None if timeout_s is None else float(timeout_s)
         self._connect_timeout_s = (
             None if connect_timeout_s is None else float(connect_timeout_s)
         )
@@ -2696,7 +2714,7 @@ class HTTPClient:
         return SocketStreamIO.resolve_local_ip("::1" if host == "::1" else "127.0.0.1")
 
     def _resolve_local_device(self) -> torch.device | None:
-        if not HTTPServer._has_torch():
+        if not HTTPServer.has_torch():
             return None
         if self._explicit_device is not None:
             return self._explicit_device
@@ -2796,7 +2814,11 @@ class HTTPClient:
             deadline, f"Connection handshake to {self._base_url} timed out"
         )
         assert remaining is not None
-        effective_timeout = self._effective_timeout_s()
+        io_timeout = (
+            timedelta(seconds=self._timeout_s)
+            if self._timeout_s is not None
+            else timedelta(days=1)
+        )
         timeout = timedelta(seconds=min(remaining, 15.0))
         hs_cancel = threading.Event()
         conn_box: list[Connection | None] = [None]
@@ -2833,7 +2855,7 @@ class HTTPClient:
                 spec,
                 rank=1,
                 store=store,
-                timeout=timedelta(seconds=effective_timeout),
+                timeout=io_timeout,
                 handshake_timeout=timeout,
                 local_device=effective_device,
                 small_accel_inline_bytes=self._direct_threshold_bytes,
@@ -2903,7 +2925,7 @@ class HTTPClient:
             raise RuntimeError("HTTPClient has been closed.")
         session = await self._ensure_session()
         handshake_budget = (
-            timeout_s if timeout_s is not None else self._effective_timeout_s()
+            timeout_s if timeout_s is not None else self._effective_timeout_s(15.0)
         )
         ws = await asyncio.wait_for(
             session.ws_connect(
@@ -3042,7 +3064,7 @@ class HTTPClient:
                 raise RuntimeError("HTTPClient has been closed.")
             if self._negotiated_transport is not None:
                 return self._negotiated_transport
-            if HTTPServer._has_torch():
+            if HTTPServer.has_torch():
                 try:
                     async with _acquire_lock(conn_lock, deadline, timeout_msg):
                         rem = _remaining_or_timeout(deadline, timeout_msg)
@@ -3956,7 +3978,7 @@ class HTTPClient:
         return self._sync_loop
 
     def _run_sync(self, coro: Coroutine[Any, Any, _T]) -> _T:
-        if HTTPServer._has_torch() and self._explicit_device is None:
+        if HTTPServer.has_torch() and self._explicit_device is None:
             from ..transport.accel_plane import AccelPlane
 
             cur = AccelPlane.current_device(init_if_needed=False)

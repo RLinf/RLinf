@@ -29,8 +29,10 @@ import json
 import logging
 import os
 import platform
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -39,11 +41,18 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
+from ..manifest import EnvManifest
 from ..registry import EnvRegistry
-from ..sandbox import LeaseSpec, Sandbox, SandboxCapabilities, SandboxRegistry
-from .manifest import EnvManifest
+from ..sandbox import (
+    ArtifactRef,
+    LeaseSpec,
+    Sandbox,
+    SandboxCapabilities,
+    SandboxRegistry,
+)
 
 logger = logging.getLogger(__name__)
+_PEP508_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 @dataclass(frozen=True)
@@ -63,16 +72,16 @@ class EnvInstallPlan:
 
     manifest: EnvManifest
     env_dir: Path
-    sandbox: Sandbox
+    sandbox: Sandbox | None
     slot_dir: Path
     install_venv_deps: bool = False
     use_mirror: bool = False
     steps: tuple[str, ...] = ()
 
     @property
-    def sandbox_name(self) -> str:
-        """Registered name of the selected sandbox."""
-        return self.sandbox.name
+    def sandbox_name(self) -> str | None:
+        """Registered name of the selected sandbox, or ``None`` if unsandboxed."""
+        return self.sandbox.name if self.sandbox is not None else None
 
 
 @dataclass(frozen=True)
@@ -80,7 +89,7 @@ class InstalledEnvRecord:
     """Registry record stored in ``<dir>/registry.json`` after Stage 3."""
 
     name: str
-    sandbox: str
+    sandbox: str | None
     slot_dir: str
     manifest: dict[str, Any]
     installed_at: float
@@ -91,7 +100,7 @@ class VerifyReport:
     """Quick verification result produced in Stage 4 (Verify)."""
 
     name: str
-    sandbox: str
+    sandbox: str | None
     passed: bool
     detail: str
     duration_s: float = 0.0
@@ -175,15 +184,38 @@ class EnvInstaller:
                 from ..serving.openenv import OpenEnvAdapter
 
                 return OpenEnvAdapter.parse_yaml(candidate)
-            return EnvManifest.from_yaml(candidate)
+            return EnvRegistry.from_raw_manifest(EnvManifest.read_raw_yaml(candidate))
         if candidate.is_dir():
             if (candidate / "manifest.yaml").is_file():
-                return EnvManifest.from_yaml(candidate / "manifest.yaml")
+                return EnvRegistry.from_raw_manifest(
+                    EnvManifest.read_raw_yaml(candidate / "manifest.yaml")
+                )
             if (candidate / "openenv.yaml").is_file():
                 from ..serving.openenv import OpenEnvAdapter
 
                 return OpenEnvAdapter.parse_yaml(candidate / "openenv.yaml")
         return EnvRegistry.get(str(target), env_dir=self.env_dir)
+
+    @staticmethod
+    def _validate_manifest_sandbox(
+        manifest: EnvManifest,
+        sandbox: Sandbox | None,
+        caps: SandboxCapabilities | None,
+    ) -> None:
+        """Require a declared loader and validate sandbox mode when the loader is importable."""
+        if manifest.loader is None:
+            raise ValueError(
+                f"Environment {manifest.name!r} must declare an Env or VectorEnv loader."
+            )
+        try:
+            factory = manifest.resolve_env_cls(None)
+        except (ImportError, ValueError, KeyError, AttributeError):
+            # Out-of-tree venv packages or cfg-dependent loaders (e.g. IsaacLab)
+            # may not be resolvable in the installer host process; defer until launch.
+            return
+        from ..serving.inspector import _EnvInspector
+
+        _EnvInspector.resolve_sandbox_mode(manifest.name, factory, sandbox, caps)
 
     def resolve_plan(
         self,
@@ -194,11 +226,18 @@ class EnvInstaller:
     ) -> EnvInstallPlan:
         """Stage 2 (Resolve): resolve manifest, target sandbox, and install steps."""
         manifest = self._load_target_manifest(target)
-        resolved_sandbox = SandboxRegistry.resolve(manifest, override=sandbox)
+        resolved_sandbox, caps = SandboxRegistry.resolve_with_caps(
+            manifest, override=sandbox
+        )
+        self._validate_manifest_sandbox(manifest, resolved_sandbox, caps)
+        manifest = replace(
+            manifest,
+            sandbox=resolved_sandbox.name if resolved_sandbox is not None else None,
+        )
         slot_dir = self.env_dir / "envs" / manifest.name
 
         steps: list[str] = [f"create slot {slot_dir}"]
-        install_venv_deps = resolved_sandbox.name == "venv" and len(manifest.deps) > 0
+        install_venv_deps = len(manifest.deps) > 0
         if install_venv_deps:
             steps.append(f"uv venv + install {len(manifest.deps)} deps into {slot_dir}")
 
@@ -227,9 +266,44 @@ class EnvInstaller:
             finally:
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
+    @staticmethod
+    def _resolve_rlinf_install_args() -> list[str] | None:
+        """Resolve ``uv pip install --no-deps`` args for ``rlinf`` via standard package metadata."""
+        import importlib.metadata
+        from urllib.parse import unquote, urlsplit
+
+        try:
+            dist = importlib.metadata.distribution("rlinf")
+        except importlib.metadata.PackageNotFoundError:
+            return None
+
+        raw_direct = dist.read_text("direct_url.json")
+        if raw_direct:
+            direct = json.loads(raw_direct)
+            url = direct.get("url")
+            if isinstance(url, str) and url:
+                dir_info = direct.get("dir_info")
+                if isinstance(dir_info, dict):
+                    parsed = urlsplit(url)
+                    local_path = (
+                        unquote(parsed.path) if parsed.scheme == "file" else url
+                    )
+                    return (
+                        ["-e", local_path] if dir_info.get("editable") else [local_path]
+                    )
+                vcs_info = direct.get("vcs_info")
+                if isinstance(vcs_info, dict) and vcs_info.get("vcs"):
+                    vcs = str(vcs_info["vcs"])
+                    rev = vcs_info.get("commit_id") or vcs_info.get(
+                        "requested_revision"
+                    )
+                    return [f"{vcs}+{url}@{rev}" if rev else f"{vcs}+{url}"]
+                return [url]
+        return [f"rlinf=={dist.version}"]
+
     def _provision_slot(
         self, plan: EnvInstallPlan, now: float
-    ) -> tuple[InstalledEnvRecord, Any]:
+    ) -> tuple[InstalledEnvRecord, ArtifactRef]:
         """Build the slot and sandbox artifacts at ``plan.slot_dir`` (caller holds lock)."""
         if plan.install_venv_deps:
             uv_bin = shutil.which("uv")
@@ -242,37 +316,55 @@ class EnvInstaller:
                 venv_cmd.extend(["--python", plan.manifest.python])
             subprocess.run(venv_cmd, check=True)
 
+            slot_python = str(plan.slot_dir / "bin" / "python")
             pip_cmd = [
                 uv_bin,
                 "pip",
                 "install",
                 "--python",
-                str(plan.slot_dir / "bin" / "python"),
+                slot_python,
             ]
             if plan.use_mirror:
                 pip_cmd.extend(["--default-index", self.CN_PYPI_MIRROR])
-            declared_pkgs = {
-                dep.split("==", 1)[0]
-                .split(">=", 1)[0]
-                .split("<=", 1)[0]
-                .split("~=", 1)[0]
-                .split("!=", 1)[0]
-                .split("<", 1)[0]
-                .split(">", 1)[0]
-                .split("[", 1)[0]
-                .strip()
-                .lower()
-                for dep in plan.manifest.deps
-            }
+            declared_pkgs: set[str] = set()
+            for dep in plan.manifest.deps:
+                match = _PEP508_NAME_RE.match(dep.strip())
+                if match is not None:
+                    declared_pkgs.add(re.sub(r"[-_.]+", "-", match.group(0)).lower())
             runtime_deps = [
                 pkg for pkg in self.SERVER_RUNTIME_DEPS if pkg not in declared_pkgs
             ]
             pip_cmd.extend([*runtime_deps, *plan.manifest.deps])
             subprocess.run(pip_cmd, check=True)
+
+            if "rlinf" not in declared_pkgs:
+                rlinf_args = self._resolve_rlinf_install_args()
+                if rlinf_args is not None:
+                    rlinf_cmd = [
+                        uv_bin,
+                        "pip",
+                        "install",
+                        "--no-deps",
+                        "--python",
+                        slot_python,
+                    ]
+                    if plan.use_mirror:
+                        rlinf_cmd.extend(["--default-index", self.CN_PYPI_MIRROR])
+                    rlinf_cmd.extend(rlinf_args)
+                    subprocess.run(rlinf_cmd, check=True)
         else:
             plan.slot_dir.mkdir(parents=True, exist_ok=True)
 
-        artifact = plan.sandbox.prepare(plan.manifest, plan.env_dir)
+        if plan.sandbox is not None:
+            artifact = plan.sandbox.prepare(plan.manifest, plan.env_dir)
+        else:
+            py_candidate = plan.slot_dir / "bin" / "python"
+            artifact = ArtifactRef(
+                path=plan.slot_dir,
+                python_executable=(
+                    str(py_candidate) if py_candidate.is_file() else sys.executable
+                ),
+            )
 
         record = InstalledEnvRecord(
             name=plan.manifest.name,
@@ -285,7 +377,7 @@ class EnvInstaller:
 
     @staticmethod
     def _commit_registry_record(
-        env_dir: Path, record: InstalledEnvRecord, artifact: Any
+        env_dir: Path, record: InstalledEnvRecord, artifact: ArtifactRef
     ) -> None:
         store = EnvRegistryStore(env_dir)
 
@@ -381,16 +473,6 @@ class EnvInstaller:
             self.install, plan, dry_run=dry_run, verify=verify
         )
 
-    def execute(
-        self,
-        plan: EnvInstallPlan,
-        *,
-        dry_run: bool = False,
-    ) -> InstalledEnvRecord:
-        """Stage 3 (Execute): install isolated env slot and update ``registry.json``."""
-        record, _ = self.install(plan, dry_run=dry_run, verify=False)
-        return record
-
     def remove(self, name: str) -> bool:
         """Remove an installed environment slot and its ``registry.json`` entry."""
         EnvManifest.validate_safe_name(name, field_name="name")
@@ -420,19 +502,49 @@ class EnvInstaller:
     ) -> VerifyReport:
         """Stage 4 (Verify): run a live quick check on an installed environment."""
         start = time.monotonic()
-        reg = self._store.read()
-        entry = (reg.get("envs") or {}).get(name)
         resolved_manifest = (
             manifest
             if manifest is not None
             else EnvRegistry.get(name, env_dir=self.env_dir)
         )
-        manifest_for_resolve = resolved_manifest
-        if sandbox is None and entry and entry.get("sandbox"):
-            manifest_for_resolve = replace(
-                resolved_manifest, sandbox=str(entry["sandbox"])
+        inst, inst_caps = SandboxRegistry.resolve_with_caps(
+            resolved_manifest, override=sandbox
+        )
+        self._validate_manifest_sandbox(resolved_manifest, inst, inst_caps)
+        if inst is None or inst_caps is None or not inst_caps.supports_exec:
+            py_candidate = (
+                self.env_dir / "envs" / resolved_manifest.name / "bin" / "python"
             )
-        inst = SandboxRegistry.resolve(manifest_for_resolve, override=sandbox)
+            python_cmd = str(py_candidate) if py_candidate.is_file() else sys.executable
+            if resolved_manifest.verify_import:
+                proc = await asyncio.to_thread(
+                    subprocess.run,
+                    [
+                        python_cmd,
+                        "-c",
+                        "import importlib, sys; importlib.import_module(sys.argv[1])",
+                        resolved_manifest.verify_import,
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                passed = proc.returncode == 0
+                detail = (
+                    "quick check passed"
+                    if passed
+                    else f"exit={proc.returncode}, stderr={proc.stderr.strip()}"
+                )
+            else:
+                passed = True
+                detail = "python environment ready"
+            return VerifyReport(
+                name=name,
+                sandbox=inst.name if inst is not None else None,
+                passed=passed,
+                detail=detail,
+                duration_s=time.monotonic() - start,
+            )
+
         if inst.requires_task_start(resolved_manifest):
             return VerifyReport(
                 name=name,
@@ -459,24 +571,45 @@ class EnvInstaller:
                     duration_s=time.monotonic() - start,
                 )
             if resolved_manifest.verify_import:
-                from ..sandbox.venv import VenvSandbox
-
-                python_cmd = (
-                    inst.python_executable
-                    if isinstance(inst, VenvSandbox) and inst.python_executable
-                    else "python3"
+                py_candidate = (
+                    self.env_dir / "envs" / resolved_manifest.name / "bin" / "python"
                 )
-                res = await inst.exec(
-                    [
-                        python_cmd,
-                        "-c",
-                        "import importlib, sys; importlib.import_module(sys.argv[1])",
-                        resolved_manifest.verify_import,
-                    ],
-                    timeout_s=15.0,
-                )
+                if py_candidate.is_file():
+                    host_proc = await asyncio.to_thread(
+                        subprocess.run,
+                        [
+                            str(py_candidate),
+                            "-c",
+                            "import importlib, sys; importlib.import_module(sys.argv[1])",
+                            resolved_manifest.verify_import,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if host_proc.returncode != 0:
+                        return VerifyReport(
+                            name=name,
+                            sandbox=inst.name,
+                            passed=False,
+                            detail=(
+                                f"exit={host_proc.returncode}, "
+                                f"stderr={host_proc.stderr.strip()}"
+                            ),
+                            duration_s=time.monotonic() - start,
+                        )
+                    res = await inst.exec("echo rlinf-env-ok")
+                else:
+                    res = await inst.exec(
+                        [
+                            "python3",
+                            "-c",
+                            "import importlib, sys; importlib.import_module(sys.argv[1])",
+                            resolved_manifest.verify_import,
+                        ],
+                    )
             else:
-                res = await inst.exec("echo rlinf-env-ok", timeout_s=10.0)
+                res = await inst.exec("echo rlinf-env-ok")
             passed = res.exit_code == 0 and not res.timed_out
             detail = (
                 "quick check passed"
@@ -534,22 +667,28 @@ class EnvInstaller:
         installed = reg.get("envs") or {}
         lines.append(f"Installed envs ({len(installed)}):")
         for env_name, info in sorted(installed.items()):
+            sb_label = info.get("sandbox") or "none"
             lines.append(
-                f"  - {env_name} (sandbox={info['sandbox']}, slot={info['slot_dir']})"
+                f"  - {env_name} (sandbox={sb_label}, slot={info['slot_dir']})"
             )
 
         if name is not None:
             manifest = EnvRegistry.get(name, env_dir=self.env_dir)
-            installed_sb = EnvRegistry.get_installed_sandbox(name, env_dir=self.env_dir)
-            if installed_sb and installed_sb != manifest.sandbox:
-                manifest = replace(manifest, sandbox=installed_sb)
             try:
-                chosen = SandboxRegistry.resolve(manifest)
-                lines.append(
-                    f"Target {name!r}: ready via sandbox={chosen.name} "
-                    f"(installed={'yes' if name in installed else 'no'})"
-                )
-            except RuntimeError as exc:
+                chosen, chosen_caps = SandboxRegistry.resolve_with_caps(manifest)
+                self._validate_manifest_sandbox(manifest, chosen, chosen_caps)
+                installed_flag = "yes" if name in installed else "no"
+                if chosen is not None:
+                    lines.append(
+                        f"Target {name!r}: ready via sandbox={chosen.name} "
+                        f"(installed={installed_flag})"
+                    )
+                else:
+                    lines.append(
+                        f"Target {name!r}: ready (python env, "
+                        f"installed={installed_flag})"
+                    )
+            except (RuntimeError, ValueError) as exc:
                 lines.append(f"Target {name!r}: NOT READY ({exc})")
 
         return "\n".join(lines)
