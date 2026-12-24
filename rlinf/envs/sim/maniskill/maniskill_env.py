@@ -33,7 +33,7 @@ from rlinf.envs.sim.maniskill.utils import (
     get_batch_rng_state,
     set_batch_rng_state,
 )
-from rlinf.envs.utils import recursive_to_device
+from rlinf.envs.utils import recursive_to_device, resolve_skip_intermediate_renders
 
 __all__ = ["ManiskillEnv"]
 
@@ -77,9 +77,7 @@ class ManiskillEnv(gym.Env):
         self.video_cfg = cfg.video_cfg
 
         self.cfg = cfg
-        self.skip_intermediate_renders = bool(
-            OmegaConf.select(cfg, "skip_intermediate_renders", default=True)
-        )
+        self.skip_intermediate_renders = resolve_skip_intermediate_renders(cfg)
 
         with open_dict(cfg):
             cfg.init_params.num_envs = num_envs

@@ -48,6 +48,7 @@ from rlinf.envs.sim.libero.utils import (
 from rlinf.envs.utils import (
     list_of_dict_to_dict_of_list,
     parse_short_memory_config,
+    resolve_skip_intermediate_renders,
     sample_short_memory_frames,
     short_memory_window_capacity,
     to_tensor,
@@ -350,12 +351,7 @@ class LiberoEnv(gym.Env):
         self.task_ids: np.ndarray | None = None
         self.update_reset_state_ids()
         self._init_task_and_trial_ids()
-        explicit_skip = OmegaConf.select(cfg, "skip_intermediate_renders", default=None)
-        self.skip_intermediate_renders = (
-            bool(explicit_skip)
-            if explicit_skip is not None
-            else cfg.get("short_memory") is None
-        )
+        self.skip_intermediate_renders = resolve_skip_intermediate_renders(cfg)
         self._init_history()
 
         self._init_env()

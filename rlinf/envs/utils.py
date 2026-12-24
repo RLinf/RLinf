@@ -460,6 +460,53 @@ def parse_short_memory_config(
     return num_frames, stride, fps
 
 
+def resolve_skip_intermediate_renders(
+    cfg: Any,
+    *,
+    default: bool = True,
+) -> bool:
+    """Resolve ``skip_intermediate_renders`` for a chunk-stepped simulator.
+
+    Defaults to ``False`` when per-step observations are required by
+    ``data_collection.enabled`` or ``short_memory``, and raises ``ValueError``
+    if ``skip_intermediate_renders`` is explicitly set to ``True`` alongside
+    either feature.
+    """
+    from omegaconf import OmegaConf
+
+    def _select(key: str) -> Any:
+        if OmegaConf.is_config(cfg):
+            return OmegaConf.select(cfg, key, default=None)
+        if isinstance(cfg, Mapping):
+            cur: Any = cfg
+            for part in key.split("."):
+                if not isinstance(cur, Mapping) or part not in cur:
+                    return None
+                cur = cur[part]
+            return cur
+        return None
+
+    explicit = _select("skip_intermediate_renders")
+    collect_enabled = bool(_select("data_collection.enabled") or False)
+    short_memory = _select("short_memory")
+    if explicit is not None:
+        skip = bool(explicit)
+        if skip and collect_enabled:
+            raise ValueError(
+                "data_collection.enabled requires skip_intermediate_renders=False "
+                "to record observations for every control step."
+            )
+        if skip and short_memory is not None:
+            raise ValueError(
+                "short_memory requires skip_intermediate_renders=False "
+                "to record every control step."
+            )
+        return skip
+    if collect_enabled or short_memory is not None:
+        return False
+    return bool(default)
+
+
 def short_memory_window_capacity(num_frames: int, stride: int) -> int:
     """Return the ring-buffer capacity needed for ``num_frames`` at ``stride``."""
     return (num_frames - 1) * stride + 1

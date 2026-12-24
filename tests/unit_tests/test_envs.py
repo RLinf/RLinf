@@ -3006,3 +3006,101 @@ def test_robotwin_install_software_shader_fallback():
     fake_sapien_render.set_camera_shader_dir("default")
     fake_sapien_render.set_camera_shader_dir("ibl")
     assert calls == ["default", "default", "ibl"]
+
+
+def test_resolve_skip_intermediate_renders_and_per_step_obs_validation():
+    from rlinf.config import validate_env_per_step_obs_cfg
+    from rlinf.envs.utils import resolve_skip_intermediate_renders
+
+    # Defaults to True even when video_cfg.save_video is enabled, and respects default=False.
+    assert (
+        resolve_skip_intermediate_renders(
+            OmegaConf.create({"video_cfg": {"save_video": True}})
+        )
+        is True
+    )
+    assert (
+        resolve_skip_intermediate_renders({"video_cfg": {"save_video": True}}) is True
+    )
+    assert resolve_skip_intermediate_renders({}, default=False) is False
+    assert (
+        resolve_skip_intermediate_renders({"skip_intermediate_renders": False}) is False
+    )
+
+    # data_collection.enabled and short_memory automatically disable skipping when unset.
+    dc_cfg = OmegaConf.create({"data_collection": {"enabled": True}})
+    assert resolve_skip_intermediate_renders(dc_cfg) is False
+    assert (
+        resolve_skip_intermediate_renders({"data_collection": {"enabled": True}})
+        is False
+    )
+    sm_cfg = OmegaConf.create(
+        {"short_memory": {"num_frames": 4, "stride": 2, "fps": 10.0}}
+    )
+    assert resolve_skip_intermediate_renders(sm_cfg) is False
+
+    # Explicit skip_intermediate_renders=True alongside either feature fails fast.
+    with pytest.raises(ValueError, match="data_collection.enabled requires"):
+        resolve_skip_intermediate_renders(
+            OmegaConf.create(
+                {
+                    "data_collection": {"enabled": True},
+                    "skip_intermediate_renders": True,
+                }
+            )
+        )
+    with pytest.raises(ValueError, match="short_memory requires"):
+        resolve_skip_intermediate_renders(
+            OmegaConf.create(
+                {
+                    "short_memory": {"num_frames": 4, "stride": 2, "fps": 10.0},
+                    "skip_intermediate_renders": True,
+                }
+            )
+        )
+
+    # Config-level validation allows omitted skip_intermediate_renders (derived False at runtime)
+    # and rejects explicit True on both train and eval envs.
+    ok_cfg = OmegaConf.create(
+        {
+            "env": {
+                "train": {
+                    "env_type": "maniskill",
+                    "data_collection": {"enabled": True},
+                },
+                "eval": {
+                    "env_type": "libero",
+                    "short_memory": {"num_frames": 4, "stride": 2, "fps": 10.0},
+                },
+            }
+        }
+    )
+    validate_env_per_step_obs_cfg(ok_cfg)
+
+    bad_dc_cfg = OmegaConf.create(
+        {
+            "env": {
+                "eval": {
+                    "env_type": "maniskill",
+                    "data_collection": {"enabled": True},
+                    "skip_intermediate_renders": True,
+                }
+            }
+        }
+    )
+    with pytest.raises(AssertionError, match=r"env\.eval\.data_collection\.enabled"):
+        validate_env_per_step_obs_cfg(bad_dc_cfg)
+
+    bad_sm_cfg = OmegaConf.create(
+        {
+            "env": {
+                "train": {
+                    "env_type": "libero",
+                    "short_memory": {"num_frames": 4, "stride": 2, "fps": 10.0},
+                    "skip_intermediate_renders": True,
+                }
+            }
+        }
+    )
+    with pytest.raises(AssertionError, match=r"env\.train\.short_memory"):
+        validate_env_per_step_obs_cfg(bad_sm_cfg)

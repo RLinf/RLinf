@@ -35,7 +35,11 @@ from rlinf.envs.sim.robocasa365.utils import (
     resolve_robocasa365_episode_horizons,
     validate_robocasa365_eval_horizons,
 )
-from rlinf.envs.utils import list_of_dict_to_dict_of_list, to_tensor
+from rlinf.envs.utils import (
+    list_of_dict_to_dict_of_list,
+    resolve_skip_intermediate_renders,
+    to_tensor,
+)
 from rlinf.envs.vector_env import BatchVectorEnv
 
 
@@ -167,9 +171,7 @@ class Robocasa365Env(gym.Env):
         self.current_info_list = None
 
         self.video_cfg = cfg.video_cfg
-        self.skip_intermediate_renders = bool(
-            cfg.get("skip_intermediate_renders", True)
-        )
+        self.skip_intermediate_renders = resolve_skip_intermediate_renders(cfg)
 
     def _load_task_specs(self) -> list[dict[str, Any]]:
         return load_robocasa365_task_specs(self.cfg)

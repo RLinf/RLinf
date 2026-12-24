@@ -30,6 +30,7 @@ from rlinf.envs.sim.robocasa.utils import (
 )
 from rlinf.envs.utils import (
     list_of_dict_to_dict_of_list,
+    resolve_skip_intermediate_renders,
     to_tensor,
 )
 from rlinf.envs.vector_env import BatchVectorEnv
@@ -74,9 +75,7 @@ class RobocasaEnv(gym.Env):
         self._elapsed_steps = np.zeros(self.num_envs, dtype=np.int32)
 
         self.video_cfg = cfg.video_cfg
-        self.skip_intermediate_renders = bool(
-            cfg.get("skip_intermediate_renders", True)
-        )
+        self.skip_intermediate_renders = resolve_skip_intermediate_renders(cfg)
 
     @property
     def camera_names(self):

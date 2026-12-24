@@ -30,6 +30,7 @@ from rlinf.envs.utils import (
     center_crop_image,
     list_of_dict_to_dict_of_list,
     partition_success_seeds,
+    resolve_skip_intermediate_renders,
     valid_action_mask_from_counts,
 )
 
@@ -152,9 +153,7 @@ class RoboTwinEnv(gym.Env):
 
         self.cfg = cfg
         self.record_metrics = record_metrics
-        self.skip_intermediate_renders = bool(
-            cfg.get("skip_intermediate_renders", True)
-        )
+        self.skip_intermediate_renders = resolve_skip_intermediate_renders(cfg)
         self._is_start = True
         self._reset_count = 0
 
