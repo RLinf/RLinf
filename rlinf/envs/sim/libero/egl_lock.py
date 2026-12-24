@@ -71,7 +71,7 @@ def _reserve_gpu(uuid: str, timeout: float = 60.0) -> Iterator[None]:
                     raise TimeoutError(
                         f"Could not reserve GPU {uuid} within {timeout:g}s"
                     ) from exc
-                time.sleep(min(remaining, 0.01))
+                time.sleep(min(remaining, 0.001))
         yield
 
 
