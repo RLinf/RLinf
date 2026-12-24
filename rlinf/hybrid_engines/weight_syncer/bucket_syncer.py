@@ -25,7 +25,7 @@ from rlinf.scheduler import Worker
 from rlinf.scheduler.transport import AccelPlane
 from rlinf.utils.utils import (
     dtype_size,
-    materialize_tensor,
+    materialize_tensors,
     normalize_device,
     normalize_dtype,
     tensors_record_stream,
@@ -76,14 +76,19 @@ def iter_named_tensor_buckets(
             if dtype_resolver is not None
             else value.dtype
         )
+        tensor_bytes = value.numel() * dtype_size(transport_dtype)
+        if prepared_items and currently_hold + tensor_bytes > bucket_size:
+            bucket_plan.append(prepared_items)
+            prepared_items = []
+            currently_hold = 0
         prepared_items.append((key, value, transport_dtype))
-        currently_hold += value.numel() * dtype_size(transport_dtype)
+        currently_hold += tensor_bytes
         if currently_hold >= bucket_size:
             bucket_plan.append(prepared_items)
             prepared_items = []
             currently_hold = 0
 
-    if currently_hold > 0:
+    if prepared_items:
         bucket_plan.append(prepared_items)
         prepared_items = []
         currently_hold = 0
@@ -91,34 +96,46 @@ def iter_named_tensor_buckets(
     if len(bucket_plan) == 0:
         raise ValueError("No parameters to sync")
 
-    bucket: dict[str, torch.Tensor] = {
-        BucketWeightSyncer._TOTAL_BUCKETS_KEY: torch.tensor(
-            len(bucket_plan), dtype=torch.int32, device=bucket_device
-        ),
-        BucketWeightSyncer._SYNCER_POLICY_STEP_KEY: torch.as_tensor(
-            policy_step, dtype=torch.int32, device=bucket_device
-        ),
-        BucketWeightSyncer._SYNCER_VERSION_KEY: torch.as_tensor(
-            version, dtype=torch.int32, device=bucket_device
-        ),
-    }
-    for bucket_items in bucket_plan:
-        for key, value, transport_dtype in bucket_items:
-            tensor = materialize_tensor(value)
-            use_non_blocking = tensor.device == bucket_device or (
-                tensor.device.type == "cpu" and tensor.is_pinned()
-            )
-            bucket[key] = tensor.to(
-                device=bucket_device,
-                dtype=transport_dtype,
-                non_blocking=use_non_blocking,
-            )
-        yield bucket
-        bucket = {}
-
-    if bucket:
-        yield bucket
-        bucket = {}
+    for index, bucket_items in enumerate(bucket_plan):
+        bucket: dict[str, torch.Tensor] = (
+            {
+                BucketWeightSyncer._TOTAL_BUCKETS_KEY: torch.tensor(
+                    len(bucket_plan), dtype=torch.int32, device=bucket_device
+                ),
+                BucketWeightSyncer._SYNCER_POLICY_STEP_KEY: torch.as_tensor(
+                    policy_step, dtype=torch.int32, device=bucket_device
+                ),
+                BucketWeightSyncer._SYNCER_VERSION_KEY: torch.as_tensor(
+                    version, dtype=torch.int32, device=bucket_device
+                ),
+            }
+            if index == 0
+            else {}
+        )
+        gathered = materialize_tensors(
+            [value for _, value, _ in bucket_items],
+            dtypes=[transport_dtype for _, _, transport_dtype in bucket_items],
+        )
+        gathered.reverse()
+        for key, _, transport_dtype in bucket_items:
+            tensor = gathered.pop()
+            if tensor.device != bucket_device or tensor.dtype != transport_dtype:
+                use_non_blocking = tensor.device == bucket_device or (
+                    tensor.device.type == "cpu" and tensor.is_pinned()
+                )
+                tensor = tensor.to(
+                    device=bucket_device,
+                    dtype=transport_dtype,
+                    non_blocking=use_non_blocking,
+                )
+            bucket[key] = tensor
+            del tensor
+        del gathered
+        # Hand off sole ownership before suspending at yield so caller
+        # `del bucket` frees device memory before the next materialize call.
+        pending = [bucket]
+        del bucket
+        yield pending.pop()
 
 
 class BucketWeightSyncer(WeightSyncer):
