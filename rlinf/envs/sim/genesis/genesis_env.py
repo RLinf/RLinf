@@ -517,7 +517,7 @@ class GenesisEnv(gym.Env):
             if isinstance(raw, np.ndarray)
             else raw.clone().float()
         )
-        if SupportedModel(context.model_type) in (
+        if SupportedModel.models.get(context.model_type) in (
             SupportedModel.OPENVLA,
             SupportedModel.OPENVLA_OFT,
         ):

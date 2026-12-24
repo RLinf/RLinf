@@ -2253,6 +2253,7 @@ def _multi_turn_actor(dynamic):
     actor._payload_channels = None
     actor._mm_image_cache = {}
     actor.torch_platform = torch.cpu
+    actor.reinpp_kl_beta = 0.0
     actor.enable_dynamic_batch_size = dynamic
     actor.max_tokens_per_mbs = 20
     actor.tokenizer = SimpleNamespace(eos_token_id=0)
@@ -3554,7 +3555,9 @@ def test_apply_mixed_precision_bucket_weight_sync_roundtrip():
             load_instant=True,
         )
         await bucket_syncer.init_sender(actor.state_dict(), param_names, _noop_send)
-        await bucket_syncer.sync(actor.state_dict(), b_queue.put, version=1)
+        await bucket_syncer.sync(
+            actor.state_dict(), b_queue.put, policy_step=0, version=1
+        )
         await bucket_syncer.apply(rollout_bucket, b_queue.get)
 
     asyncio.run(_run_bucket_sync())
@@ -3596,7 +3599,7 @@ def test_apply_mixed_precision_patch_weight_sync_roundtrip():
             actor.backbone.weight.add_(0.25)
             actor.head.weight.add_(-0.125)
         await asyncio.gather(
-            sender_patch.sync(actor.state_dict(), s2r.put, version=1),
+            sender_patch.sync(actor.state_dict(), s2r.put, policy_step=0, version=1),
             receiver_patch.apply(rollout_patch, s2r.get),
         )
 
@@ -7702,7 +7705,6 @@ def test_ma_fsdp_run_training_pack_traj_valid_token_scale_reset(tmp_path, monkey
                 return None
 
             actor._load_weight_and_optimizer = _noop
-            actor._compute_rollout_metrics = _noop
             actor.get_rollout_metrics_group = _noop
             actor.get_step_batch = lambda ch: (copy.deepcopy(folded), [])
             seen_scales = []

@@ -453,6 +453,8 @@ class ManiskillEnv(gym.Env):
 
     def get_state(self) -> bytes | None:
         """Serialize ManiSkill simulator, RNG, and metric state to CPU bytes."""
+        if not self.env.unwrapped.gpu_sim_enabled:
+            return None
         if getattr(self.env.unwrapped, "_init_raw_obs", None) is None:
             return None
         env_state = self.env.get_state()

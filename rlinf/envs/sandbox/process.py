@@ -53,6 +53,7 @@ class ProcessSandbox(Sandbox):
         env_vars: Mapping[str, str] | None = None,
         cwd: str | os.PathLike[str] | None = None,
         daemon: bool = False,
+        isolate_device: bool = False,
     ) -> None:
         super().__init__(env_vars=env_vars)
         self._process_cfg = ProcessConfig(
@@ -64,6 +65,7 @@ class ProcessSandbox(Sandbox):
             env_vars=dict(self.env_vars),
             cwd=os.fspath(cwd) if cwd is not None else None,
             daemon=daemon,
+            isolate_device=bool(isolate_device),
         )
         self._hosted_env: Any = None
         self._runtime_env: dict[str, str] = {}
@@ -101,8 +103,18 @@ class ProcessSandbox(Sandbox):
     def daemon(self) -> bool:
         return self._process_cfg.daemon
 
+    @property
+    def isolate_device(self) -> bool:
+        """Whether child processes receive single-accelerator visibility and EGL env isolation."""
+        return self._process_cfg.isolate_device
+
     @classmethod
-    def from_process_config(cls, cfg: ProcessConfig) -> ProcessSandbox:
+    def from_process_config(
+        cls,
+        cfg: ProcessConfig,
+        *,
+        isolate_device: bool | None = None,
+    ) -> ProcessSandbox:
         """Construct an unstarted :class:`ProcessSandbox` from a :class:`ProcessConfig`."""
         return cls(
             start_method=cfg.start_method,
@@ -113,6 +125,9 @@ class ProcessSandbox(Sandbox):
             env_vars=cfg.env_vars,
             cwd=cfg.cwd,
             daemon=cfg.daemon,
+            isolate_device=(
+                cfg.isolate_device if isolate_device is None else bool(isolate_device)
+            ),
         )
 
     def with_offload(
@@ -182,6 +197,7 @@ class ProcessSandbox(Sandbox):
     ) -> Any:
         """Launch ``env_fn`` inside a dedicated child process and return its handle."""
         from ..process.host import ProcessEnv
+        from ..serving.inspector import _EnvInspector
 
         if self._hosted_env is not None:
             raise RuntimeError(
@@ -195,7 +211,12 @@ class ProcessSandbox(Sandbox):
         resolved = self._resolve_lease(manifest, lease)
         if self.instance_id is None:
             self.instance_id = resolved.lease_id
-        merged_env = self._merge_env_vars(manifest, resolved)
+        if self.isolate_device:
+            child_device, device_env = _EnvInspector.resolve_device_isolation(device)
+        else:
+            child_device, device_env = device, {}
+        merged_env = dict(device_env)
+        merged_env.update(self._merge_env_vars(manifest, resolved))
         self._runtime_env = merged_env
         effective_cfg = replace(self._process_cfg, env_vars=merged_env)
         hosted = ProcessEnv(
@@ -203,7 +224,7 @@ class ProcessSandbox(Sandbox):
             process=effective_cfg,
             default_num_envs=default_num_envs,
             cfg=cfg,
-            device=device,
+            device=child_device,
         )
         self._hosted_env = hosted
         self._started = True
