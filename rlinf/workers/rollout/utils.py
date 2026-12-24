@@ -28,13 +28,22 @@ from rlinf.config import (
 )
 from rlinf.data.schema.reasoning_requests import SeqGroupInfo
 from rlinf.scheduler.worker.worker import Worker
+from rlinf.utils.logging import get_logger
 from rlinf.utils.placement import (
     ModelParallelComponentPlacement,
     RolloutSyncMode,
 )
+from rlinf.utils.precision import torch_dtype_from_precision
 
 if typing.TYPE_CHECKING:
+    import torch
     from vllm.outputs import RequestOutput
+
+    from rlinf.workers.rollout.session_server.agentic_adapter import (
+        AgenticSessionAdapter,
+    )
+    from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+    from rlinf.workers.rollout.vllm.server_worker import VLLMServerWorker
 
 
 COLOR_END = "\033[0m"
@@ -316,28 +325,149 @@ LLM_ROLLOUT_TASK_TYPES = (*AGENTIC_SESSION_TASK_TYPES, "reasoning_eval")
 EMBODIED_ROLLOUT_TASK_TYPES = EMBODIED_SESSION_TASK_TYPES
 
 
-def bind_rollout_weight_sync(
+class RolloutWeightSyncer(typing.Protocol):
+    """Uniform actor-to-rollout weight synchronization contract."""
+
+    def sync(
+        self,
+        state_dict: dict[str, "torch.Tensor"],
+        *,
+        version: int | None = None,
+    ) -> None:
+        """Synchronize one sharded actor state dict to the rollout group."""
+        ...
+
+    def close(self) -> None:
+        """Release any persistent transport resources."""
+        ...
+
+
+class ChannelWeightSyncer:
+    """Synchronize sharded FSDP weights over RLinf scheduler channels."""
+
+    def __init__(
+        self,
+        send_hf_weights: typing.Callable[..., None],
+        group_name: str,
+        targets: list[tuple[int, int]],
+        *,
+        use_cuda_ipc: bool,
+        sync_precision: int | str | None = None,
+    ) -> None:
+        self._send_hf_weights = send_hf_weights
+        self._group_name = group_name
+        self.targets = targets
+        self._use_cuda_ipc = use_cuda_ipc
+        self._dtype = (
+            torch_dtype_from_precision(sync_precision)
+            if sync_precision is not None
+            else None
+        )
+
+    @classmethod
+    def from_placement(
+        cls,
+        rollout: DictConfig,
+        placement: ModelParallelComponentPlacement,
+        *,
+        rank: int,
+        sync_precision: int | str | None,
+        send_hf_weights: typing.Callable[..., None],
+    ) -> "ChannelWeightSyncer":
+        """Resolve RankMapper destination ranks and bind channel weight sync."""
+        rank_map = RankMapper.get_actor_rank_to_rollout_rank_map(placement)
+        raw_dst = instance_ids_to_entry_process_ranks(rank_map[rank], placement)
+        targets = raw_dst if placement.is_disaggregated else [raw_dst]
+        get_logger().info(f"Actor rank {rank} will send weights to {raw_dst}")
+        return cls(
+            send_hf_weights,
+            rollout.group_name,
+            targets,
+            use_cuda_ipc=not placement.is_disaggregated,
+            sync_precision=sync_precision,
+        )
+
+    def sync(
+        self,
+        state_dict: dict[str, "torch.Tensor"],
+        *,
+        version: int | None = None,
+    ) -> None:
+        del version
+        self._send_hf_weights(
+            state_dict,
+            self._group_name,
+            self.targets,
+            use_cuda_ipc=self._use_cuda_ipc,
+            dtype=self._dtype,
+            rename_vlm_keys=True,
+        )
+
+    def close(self) -> None:
+        """Native scheduler channels close with the owning worker."""
+
+
+def create_rollout_weight_syncer(
     rollout: DictConfig,
     placement: ModelParallelComponentPlacement,
+    *,
     rank: int,
     device: int,
     bucket_size: int,
     sync_precision: int | str | None,
-) -> tuple[
-    typing.Callable[[dict, list[str], int | None], None] | None,
-    typing.Callable[[], None] | None,
-]:
-    """Bind an external sender and its cleanup, or retain native RLinf sends."""
-    if (
-        rollout.get("rollout_backend") == "vllm"
-        and rollout.vllm.get("backend_type") == "server"
-    ):
-        from rlinf.workers.rollout.vllm.wte.fsdp import bind_weight_sync
+    param_names: list[str],
+    send_hf_weights: typing.Callable[..., None],
+) -> RolloutWeightSyncer:
+    """Create the actor-to-rollout weight syncer for the configured backend."""
+    rollout_backend = rollout.get("rollout_backend", None)
 
-        return bind_weight_sync(
-            rollout.group_name, placement, rank, device, bucket_size, sync_precision
+    if rollout_backend == "vllm":
+        backend_type = (rollout.get("vllm") or {}).get("backend_type") or "engine"
+        # External vLLM HTTP servers run outside RLinf's worker runtime and
+        # receive weights through vLLM's native Weight Transfer Engine
+        # (disaggregated NCCL broadcast or collocated CUDA IPC).
+        if backend_type == "server":
+            from rlinf.workers.rollout.vllm.wte.fsdp import WteWeightSyncer
+
+            return WteWeightSyncer(
+                rollout.group_name,
+                placement,
+                rank=rank,
+                device=device,
+                bucket_size=bucket_size,
+                sync_precision=sync_precision,
+                param_names=param_names,
+            )
+        if backend_type != "engine":
+            raise ValueError(
+                f"Unsupported rollout.vllm.backend_type {backend_type!r}; "
+                "expected 'engine' or 'server'."
+            )
+        # In-process VLLMWorker embeds RLinf's executor and receives weight
+        # buckets over RLinf scheduler channels.
+        return ChannelWeightSyncer.from_placement(
+            rollout,
+            placement,
+            rank=rank,
+            sync_precision=sync_precision,
+            send_hf_weights=send_hf_weights,
         )
-    return None, None
+
+    if rollout_backend == "sglang":
+        # Both in-process and server-mode SGLang workers embed RLinf's weight
+        # receiver and synchronize weights over RLinf scheduler channels.
+        return ChannelWeightSyncer.from_placement(
+            rollout,
+            placement,
+            rank=rank,
+            sync_precision=sync_precision,
+            send_hf_weights=send_hf_weights,
+        )
+
+    raise ValueError(
+        f"Unsupported rollout_backend {rollout_backend!r} for FSDP weight sync; "
+        f"expected one of {SUPPORTED_LLM_ROLLOUT_BACKENDS}."
+    )
 
 
 def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
@@ -477,16 +607,46 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
     )
 
 
-def get_session_sampling_defaults(cfg: DictConfig) -> dict:
-    """Resolve the rollout backend's sampling defaults for agentic sessions."""
-    if cfg.rollout.get("rollout_backend", "sglang") == "vllm":
-        from rlinf.workers.rollout.vllm.agentic_adapter import default_sampling_params
+def get_server_rollout_worker_cls(
+    cfg: DictConfig,
+) -> type["SGLangWorker | VLLMServerWorker"]:
+    """Resolve the HTTP server rollout worker class for asynchronous agent training."""
+    from omegaconf import OmegaConf
 
-        return default_sampling_params(cfg)
+    backend = OmegaConf.select(cfg, "rollout.rollout_backend", default=None) or "sglang"
+    if backend == "sglang":
+        from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
 
-    from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+        return SGLangWorker
+    if backend == "vllm":
+        from rlinf.workers.rollout.vllm.server_worker import VLLMServerWorker
 
-    return SGLangWorker.get_default_sampling_params(cfg)
+        return VLLMServerWorker
+    raise ValueError(
+        "Async agent training requires rollout.rollout_backend 'sglang' or "
+        f"'vllm', found {backend!r}."
+    )
+
+
+def get_agentic_session_adapter_cls(
+    cfg: DictConfig,
+) -> type["AgenticSessionAdapter"]:
+    """Resolve the :class:`AgenticSessionAdapter` class for ``cfg``."""
+    from omegaconf import OmegaConf
+
+    backend = OmegaConf.select(cfg, "rollout.rollout_backend", default=None) or "sglang"
+    if backend == "sglang":
+        from rlinf.workers.rollout.sglang.agentic_adapter import SGLangAgenticAdapter
+
+        return SGLangAgenticAdapter
+    if backend == "vllm":
+        from rlinf.workers.rollout.vllm.agentic_adapter import VLLMAgenticAdapter
+
+        return VLLMAgenticAdapter
+    raise ValueError(
+        "session_server.enable requires rollout.rollout_backend 'sglang' or "
+        f"'vllm', found {backend!r}."
+    )
 
 
 def launch_session_server(cfg: DictConfig, cluster, rollout_placement):
@@ -496,28 +656,19 @@ def launch_session_server(cfg: DictConfig, cluster, rollout_placement):
     from rlinf.config import resolve_session_task_type
 
     task_type = resolve_session_task_type(cfg, allow_unknown=True)
-    if task_type != "embodied" and not OmegaConf.select(
-        cfg, "session_server.enable", default=False
-    ):
+    if task_type == "embodied":
+        if cfg.rollout.get("rollout_backend") == "sglang":
+            from rlinf.workers.rollout.sglang.launcher import (
+                launch_sglang_session_server,
+            )
+
+            return launch_sglang_session_server(cfg, cluster, rollout_placement)
         return None, None
-    backend = cfg.rollout.get("rollout_backend")
-    if backend == "sglang":
-        from rlinf.workers.rollout.sglang.launcher import (
-            launch_sglang_session_server,
-        )
-
-        return launch_sglang_session_server(cfg, cluster, rollout_placement)
-    if (
-        backend == "vllm"
-        and OmegaConf.select(cfg, "rollout.vllm.backend_type") == "server"
-    ):
-        from rlinf.workers.rollout.session_server.server_worker import (
-            launch_session_server_group,
-        )
-
-        session_server, _ = launch_session_server_group(cfg, cluster, rollout_placement)
-        return session_server, None
-    return None, None
+    if not OmegaConf.select(cfg, "session_server.enable", default=False):
+        return None, None
+    return get_agentic_session_adapter_cls(cfg).launch_session_server(
+        cfg, cluster, rollout_placement
+    )
 
 
 class RunningStatusManager:

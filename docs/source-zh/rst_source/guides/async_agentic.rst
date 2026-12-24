@@ -6,9 +6,7 @@
 如何开启
 --------
 
-设置 ``runner.async_mode: true``，并将 ``rollout.rollout_backend`` 设为 ``sglang`` 或 ``vllm``。两种后端共用多轮 agent loop 和 rollout buffer。使用 vLLM 训练文本 Agent 时，可直接参考 ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml``。该配置启用 :doc:`session server <session_server>`，在单机上让每个 FSDP rank 与一个 vLLM 实例共用一张 GPU。
-
-使用 SGLang 时，在 agentic 配置上打开异步，只需要一个 runner 开关，外加两条部署要求：actor 和 rollout 必须放在不同的 GPU 上，因为两者同时运行；rollout 必须使用 SGLang server 后端，因为权重同步要通过 server 的 HTTP 接口暂停和恢复生成。以同步的 Search-R1 配置为基础，需要改的是下面几行：
+在 agentic 配置上打开异步，只需要一个 runner 开关，外加两条部署要求：actor 和 rollout 并行运行（通常部署在不同的 GPU 上）；rollout 必须使用 server 后端（SGLang 或 vLLM 的 ``backend_type: server``），因为权重同步要通过 server 的 HTTP 接口暂停和恢复生成。以同步的 Search-R1 配置为基础，需要改的是下面几行：
 
 .. code-block:: yaml
 
@@ -71,7 +69,7 @@
 
 异步训练涉及四个组件：
 
-- rollout worker：运行 SGLang server 后端，持有生成引擎；
+- rollout worker：运行 HTTP server 后端（SGLang 或 vLLM），持有生成引擎；
 - agent loop：驱动每条多轮轨迹，依次发出生成请求、解析工具调用、调用工具、把工具返回拼回对话，直到轨迹结束；
 - buffer worker：持有 dataloader，决定投放哪些 prompt、把哪些已完成的组交给训练；
 - actor：完成训练，再把新权重同步回 rollout 引擎。
@@ -138,4 +136,4 @@ Staleness
 限制
 ----
 
-异步 Agent RL 使用多轮 agent loop。SGLang 支持 Megatron 或 FSDP actor，vLLM 支持开启 session server 的 FSDP 文本训练。训练时不做 off-policy 修正，rollout 返回的 logprob 直接作为 PPO 的 old logprob，因此要靠前面介绍的 staleness 上界，让训练数据与当前 policy 保持接近。
+异步 Agent RL 需要多轮 agent loop 与 server 模式 rollout 后端（各后端支持的 Actor、placement 与功能范围见 :doc:`Session Server <session_server>`）。训练时不做 off-policy 修正，rollout 返回的 logprob 直接作为 PPO 的 old logprob，因此要靠前面介绍的 staleness 上界，让训练数据与当前 policy 保持接近。

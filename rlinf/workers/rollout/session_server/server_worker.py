@@ -330,8 +330,11 @@ class SessionServerWorker(Worker):
             )
 
     def _init_agentic_entry(self) -> None:
+        from rlinf.workers.rollout.utils import get_agentic_session_adapter_cls
+
         self._agentic_entry = AgenticEntry(
             self._cfg,
+            adapter=get_agentic_session_adapter_cls(self._cfg)(self._cfg),
             rank=self._server_index,
             select_backend_client=self.select_backend_client,
             get_min_loaded_version=self.min_loaded_version,

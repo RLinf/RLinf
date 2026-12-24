@@ -4500,8 +4500,11 @@ def test_agentic_entry_pure_python_lifecycle_without_fastapi():
         "session_server/forward_time_total_s": 0.0,
     }
     forwards = []
+    from rlinf.workers.rollout.utils import get_agentic_session_adapter_cls
+
     entry = AgenticEntry(
         cfg,
+        adapter=get_agentic_session_adapter_cls(cfg)(cfg),
         rank=0,
         select_backend_client=lambda routing_key=None: _FakeBackendClient(),
         get_min_loaded_version=lambda: 7,
@@ -4542,17 +4545,20 @@ def test_agentic_entry_pure_python_lifecycle_without_fastapi():
 
 
 def test_session_sampling_defaults_for_greedy_decoding():
-    from rlinf.workers.rollout.utils import get_session_sampling_defaults
+    from rlinf.workers.rollout.utils import get_agentic_session_adapter_cls
 
     sampling = {"do_sample": False, "max_new_tokens": 8, "stop": ["</answer>"]}
     cfg = OmegaConf.create({"rollout": {}, "algorithm": {"sampling_params": sampling}})
     greedy = {"temperature": 0, "max_new_tokens": 8}
 
-    assert get_session_sampling_defaults(cfg) == greedy
+    assert get_agentic_session_adapter_cls(cfg).default_sampling_params(cfg) == greedy
     cfg.rollout.rollout_backend = "sglang"
-    assert get_session_sampling_defaults(cfg) == greedy
+    assert get_agentic_session_adapter_cls(cfg).default_sampling_params(cfg) == greedy
     cfg.rollout.rollout_backend = "vllm"
-    assert get_session_sampling_defaults(cfg) == {**greedy, "stop": ["</answer>"]}
+    assert get_agentic_session_adapter_cls(cfg).default_sampling_params(cfg) == {
+        **greedy,
+        "stop": ["</answer>"],
+    }
 
 
 @pytest.mark.parametrize("return_logprobs", [True, False])
@@ -4637,8 +4643,11 @@ def test_vllm_session_keeps_version_spans_across_retract(tmp_path, return_logpro
             TestServer(app) as backend,
             InferenceHTTPClient(str(backend.make_url("/"))) as client,
         ):
+            from rlinf.workers.rollout.utils import get_agentic_session_adapter_cls
+
             entry = AgenticEntry(
                 cfg,
+                adapter=get_agentic_session_adapter_cls(cfg)(cfg),
                 rank=0,
                 select_backend_client=lambda key: client,
                 get_min_loaded_version=lambda: version,
@@ -4765,12 +4774,135 @@ def test_vllm_session_keeps_version_spans_across_retract(tmp_path, return_logpro
                 assert part.input_ids == [4, 5] and part.output_ids == [10, 11]
                 assert part.logprobs == ([-0.1, -0.2] if return_logprobs else None)
 
+            # Empty completion with empty weight_versions succeeds cleanly.
+            empty_choice = {
+                "text": "",
+                "token_ids": [],
+                "finish_reason": "stop",
+                "stop_reason": "</search>",
+                "weight_versions": [],
+                "logprobs": {"token_logprobs": []} if return_logprobs else None,
+            }
+            choice.clear()
+            choice.update(empty_choice)
+            empty_resp = await entry.generate(
+                next_sid,
+                {
+                    "input_ids": [4, 5],
+                    "sampling_params": {"max_new_tokens": 2, "min_new_tokens": 0},
+                },
+            )
+            assert empty_resp.status_code == 200
+            assert empty_resp.content["output_ids"] == []
+            assert empty_resp.content["weight_version"] == 2
+
             # A search may finish well after a short model request timeout.
             await entry.note_write_failure(1)
             entry._groups[1].discarded_at -= 120
             entry.expire_discard_records()
             assert (await entry.generate(sid, body)).status_code == 410
             await writer.aclose()
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+def test_agentic_entry_uses_injected_adapter():
+    """AgenticEntry delegates sampling defaults, TTL, validation, and forwarding to its adapter."""
+    from rlinf.workers.rollout.session_server.agentic_adapter import (
+        AgenticSessionAdapter,
+    )
+
+    class _RecordingAdapter(AgenticSessionAdapter):
+        def __init__(self, cfg):
+            super().__init__(cfg)
+            self.validated = 0
+            self.forwarded = 0
+
+        @classmethod
+        def default_sampling_params(cls, cfg):
+            return {"temperature": 0.5, "max_new_tokens": 4}
+
+        def discard_record_ttl_s(self) -> float:
+            return 42.0
+
+        def validate_turn(
+            self, input_ids, entry, body_fields, sampling_overrides, merged_params
+        ):
+            self.validated += 1
+            if input_ids == [0]:
+                return "adapter rejected token 0"
+            return None
+
+        async def generate(
+            self, client, forwarded, *, routing_key, version_start, timeout_s
+        ):
+            self.forwarded += 1
+            return {
+                "text": "ok",
+                "output_ids": [7],
+                "meta_info": {
+                    "finish_reason": {"type": "stop"},
+                    "weight_version": str(version_start),
+                    "prompt_tokens": len(forwarded["input_ids"]),
+                    "cached_tokens": 0,
+                },
+            }
+
+    cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "reasoning", "seq_length": 64},
+            "algorithm": {"group_size": 1},
+            "rollout": {"return_logprobs": False, "model": {}},
+            "session_server": {
+                "per_task": {},
+                "verify_assembly": False,
+                "chat_template_kwargs": {},
+            },
+        }
+    )
+    adapter = _RecordingAdapter(cfg)
+
+    async def scenario():
+        entry = AgenticEntry(
+            cfg,
+            rank=0,
+            select_backend_client=lambda key: object(),
+            get_min_loaded_version=lambda: 3,
+            record_forward=lambda elapsed, count: None,
+            fail_serving=lambda ctx, exc: pytest.fail(f"{ctx}: {exc}"),
+            metrics={},
+            adapter=adapter,
+        )
+        assert entry._discard_record_ttl_s == 42.0
+        assert entry._sampling_params == {"temperature": 0.5, "max_new_tokens": 4}
+        payloads = _MemoryChannel()
+        writer = PayloadWriter(
+            [payloads],
+            max_pending_bytes=1024,
+            put_timeout_s=5.0,
+            on_write_failure=entry.note_write_failure,
+            on_peer_failure=pytest.fail,
+        )
+        entry.bind_runtime(agent_output_channel=_MemoryChannel(), payload_writer=writer)
+        sid = (
+            await entry.create_session(
+                {
+                    "group_id": 1,
+                    "traj_index": 0,
+                    "group_size": 1,
+                    "task_name": TASK_NAME,
+                }
+            )
+        ).content["session_id"]
+        bad = await entry.generate(sid, {"input_ids": [0]})
+        assert bad.status_code == 400
+        assert "adapter rejected token 0" in bad.content["error"]
+        ok = await entry.generate(sid, {"input_ids": [1, 2]})
+        assert ok.status_code == 200
+        assert ok.content["output_ids"] == [7]
+        assert adapter.validated == 2
+        assert adapter.forwarded == 1
+        await writer.aclose()
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
 
@@ -7156,8 +7288,11 @@ def test_agentic_entry_topk_logprobs_end_to_end_to_score_centering():
         payload_ch = _MemPayloadChannel("payload_0")
         meta_ch = _MemMetaChannel()
         metrics: dict[str, int | float] = {}
+        from rlinf.workers.rollout.utils import get_agentic_session_adapter_cls
+
         entry = AgenticEntry(
             cfg,
+            adapter=get_agentic_session_adapter_cls(cfg)(cfg),
             rank=0,
             select_backend_client=lambda _rk: backend,
             get_min_loaded_version=lambda: 1,
@@ -7513,8 +7648,11 @@ class TestMultimodalSessionServer:
             "session_server/forward_count": 0,
             "session_server/forward_time_total_s": 0.0,
         }
+        from rlinf.workers.rollout.utils import get_agentic_session_adapter_cls
+
         entry = AgenticEntry(
             cfg,
+            adapter=get_agentic_session_adapter_cls(cfg)(cfg),
             rank=0,
             select_backend_client=lambda _routing_key=None: router_client,
             get_min_loaded_version=lambda: 1,

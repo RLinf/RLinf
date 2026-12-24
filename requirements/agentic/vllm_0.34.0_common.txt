@@ -1,0 +1,67 @@
+# vllm 0.34.0 dependencies shared across CUDA lines.
+# The torch family is left out: install.sh pins torch 2.14.0 via pyproject.toml.
+aiohttp>=3.14.4
+anthropic>=0.71.0
+blake3
+cachetools
+cbor2
+certifi>=2026.10.19
+cloudpickle
+compressed-tensors==0.17.0
+depyf==0.20.0
+einops
+fastapi[standard]>=0.133.0,<0.137.0
+filelock>=4.2.4
+huggingface_hub>=2.0.0
+ijson
+jsonschema>=4.23.0
+lark==1.2.2
+llguidance>=1.7.0,<1.8.0; platform_machine == "x86_64" or platform_machine == "arm64" or platform_machine == "aarch64" or platform_machine == "ppc64le" or platform_machine == "s390x"
+lm-format-enforcer==0.11.3
+mcp>=2.2.0,<3.0.0
+mistral_common[image]>=1.13.0
+model-hosting-container-standards>=0.1.14,<1.0.0
+msgspec
+multidict>=6.9.1
+ninja
+numba==0.65.0
+numpy
+openai>=2.25.0
+opencv-python-headless>=4.13.0
+opentelemetry-api>=1.45.1
+opentelemetry-exporter-otlp>=1.45.1
+opentelemetry-sdk>=1.45.1
+opentelemetry-semantic-conventions-ai>=0.4.1
+orjson>=3.11.6
+oss-harmony>=0.0.11
+outlines_core==0.2.14
+partial-json-parser
+pillow>=13.0.0
+prometheus-fastapi-instrumentator>=8.0.0
+prometheus_client>=0.18.0
+# Keep protobuf below 7 for Ray / wandb / tensorboard compatibility.
+protobuf>=6.33.5,<7
+psutil
+py-cpuinfo
+pybase64
+pydantic>=2.12.0
+python-json-logger
+pyyaml
+pyzmq>=25.0.0
+regex
+requests>=2.33.0
+safetensors>=0.6.2
+sentencepiece
+setproctitle
+setuptools>=78.1.1,<81.0.0; python_version > "3.11"
+six>=1.16.0; python_version > "3.11"
+starlette>=1.0.1
+tiktoken>=0.6.0
+tokenizers>=0.23.3
+# torchvision: vllm is installed --no-deps; version comes from pyproject.toml's override.
+torchvision
+tqdm
+transformers==5.19.0
+typing_extensions>=4.10
+watchfiles
+xgrammar==0.2.8; platform_machine == "x86_64" or platform_machine == "aarch64" or platform_machine == "arm64" or platform_machine == "s390x" or platform_machine == "ppc64le"

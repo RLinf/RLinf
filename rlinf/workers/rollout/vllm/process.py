@@ -28,14 +28,14 @@ from typing import TYPE_CHECKING
 import psutil
 import requests
 
-from rlinf.hybrid_engines.sglang.common.peer_whitelist import PeerWhitelistMiddleware
 from rlinf.utils.http_client import no_proxy_env
+from rlinf.workers.rollout.peer_whitelist import PeerWhitelistMiddleware
 
 if TYPE_CHECKING:
     from starlette.types import ASGIApp, Receive, Scope, Send
 
 
-class _WtePeerWhitelist:
+class WtePeerWhitelist:
     """Limit remote updates to the node hosting actor rank zero."""
 
     def __init__(self, app: ASGIApp) -> None:

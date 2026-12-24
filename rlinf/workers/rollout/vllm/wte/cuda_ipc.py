@@ -16,7 +16,7 @@
 
 import base64
 import pickle
-from typing import Any, Optional
+from typing import Any
 
 import torch
 
@@ -39,7 +39,7 @@ def validate_cuda_device(device_index: int) -> None:
 
 def _encode_cuda_ipc_handles(
     tensors: dict[str, torch.Tensor],
-    device_index: Optional[int] = None,
+    device_index: int,
 ) -> tuple[dict[str, Any], list[torch.Tensor]]:
     """Serialize CUDA tensors into a vLLM ``IPCWeightTransferEngine`` payload.
 
@@ -48,9 +48,7 @@ def _encode_cuda_ipc_handles(
     """
     from torch.multiprocessing.reductions import reduce_tensor
 
-    target_device = (
-        torch.device(f"cuda:{device_index}") if device_index is not None else None
-    )
+    target_device = torch.device(f"cuda:{device_index}")
     names: list[str] = []
     dtype_names: list[str] = []
     shapes: list[list[int]] = []
@@ -58,12 +56,7 @@ def _encode_cuda_ipc_handles(
     live_tensors: list[torch.Tensor] = []
 
     for name, tensor in tensors.items():
-        t = tensor.detach()
-        if target_device is not None:
-            t = t.to(device=target_device)
-        elif not t.is_cuda:
-            t = t.to(Worker.torch_platform.current_device())
-        t = t.contiguous()
+        t = tensor.detach().to(device=target_device).contiguous()
         live_tensors.append(t)
         dev_uuid = str(Worker.torch_platform.get_device_properties(t.device).uuid)
         _, args = reduce_tensor(t)

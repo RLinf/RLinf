@@ -23,9 +23,10 @@ encoded by :class:`BinaryFrameCodec` behind ``PeerWhitelistMiddleware``.
 from collections.abc import Collection
 from typing import Any
 
-from rlinf.hybrid_engines.sglang.common.peer_whitelist import PeerWhitelistMiddleware
+from rlinf.hybrid_engines.sglang.common.peer_whitelist import WHITELISTED_PATHS
 from rlinf.scheduler.transport.codec import BinaryFrameCodec
 from rlinf.utils.logging import get_logger
+from rlinf.workers.rollout.peer_whitelist import PeerWhitelistMiddleware
 
 try:
     from fastapi import Request, Response
@@ -92,7 +93,10 @@ def add_rlinf_routes(
     Also installs ``PeerWhitelistMiddleware`` guarding them. Must be called
     before uvicorn starts serving the app.
     """
-    app.add_middleware(PeerWhitelistMiddleware, allowed_paths=allowed_paths)
+    app.add_middleware(
+        PeerWhitelistMiddleware,
+        allowed_paths=WHITELISTED_PATHS if allowed_paths is None else allowed_paths,
+    )
     if manager is not None:
         app.state.rlinf_manager = manager
     app.add_api_route("/rlinf/run_task_method", rlinf_run_task_method, methods=["POST"])

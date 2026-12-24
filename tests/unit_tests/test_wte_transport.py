@@ -51,7 +51,7 @@ from torch.multiprocessing.reductions import rebuild_cuda_tensor
 from rlinf.hybrid_engines.weight_syncer import BucketWeightSyncer
 from rlinf.scheduler import AcceleratorType, Cluster, Worker, WorkerAddress
 from rlinf.scheduler.manager import ConnectionManager
-from rlinf.workers.rollout.utils import bind_rollout_weight_sync
+from rlinf.workers.rollout.utils import create_rollout_weight_syncer
 from rlinf.workers.rollout.vllm import process, server_worker
 from rlinf.workers.rollout.vllm.server_worker import VLLMServerWorker
 from rlinf.workers.rollout.vllm.wte.client import WteHttpClient
@@ -686,7 +686,7 @@ def server(tmp_path, monkeypatch):
     )
     manager = ConnectionManager()
     monkeypatch.setattr(ConnectionManager, "get_proxy", lambda: manager)
-    worker = VLLMServerWorker(cfg)
+    worker = VLLMServerWorker(cfg, SimpleNamespace(is_disaggregated=False))
     worker._worker_address = WorkerAddress("rollout", 0)
     try:
         yield worker
@@ -746,7 +746,7 @@ def test_nccl_listener_uses_discovered_nodes(server, num_nodes):
                 assert launch.call_args.kwargs["host"] == "10.0.0.1"
                 assert args["rlinf_wte_sender_ip"] == "10.0.0.2"
                 assert args["middleware"] == [
-                    "rlinf.workers.rollout.vllm.process._WtePeerWhitelist"
+                    "rlinf.workers.rollout.vllm.process.WtePeerWhitelist"
                 ]
                 sender.assert_called_once_with(WorkerAddress("actor", 0))
         finally:
@@ -761,7 +761,7 @@ def test_multinode_control_paths_require_the_registered_peer():
     async def handler(scope, receive, send):
         await send({"type": "http.response.start", "status": 200})
 
-    middleware = process._WtePeerWhitelist(handler)
+    middleware = process.WtePeerWhitelist(handler)
 
     def status(peer, path):
         messages = []
@@ -828,18 +828,20 @@ def test_server_and_actor_use_one_initialized_receiver(server, tmp_path):
             side_effect=lambda tensors, device_index: ({"names": list(tensors)}, []),
         ),
     ):
-        sync, close = bind_rollout_weight_sync(
+        syncer = create_rollout_weight_syncer(
             worker._cfg.rollout,
             placement,
             rank=0,
             device=0,
             bucket_size=32,
             sync_precision=None,
+            param_names=list(weights),
+            send_hf_weights=lambda *a, **kw: None,
         )
-        resources.callback(close)
+        resources.callback(syncer.close)
         for version in (0, 7):
             worker.pause_generation()
-            sync(weights, list(weights), version)
+            syncer.sync(weights, version=version)
             worker.sync_model_from_actor(version=version)
             with pytest.raises(RuntimeError, match=f"Expected version {version + 1}"):
                 worker.sync_model_from_actor(version=version + 1)
@@ -1205,3 +1207,424 @@ def _run_sender(rank: int, rendezvous: Path) -> None:
 
 def test_fsdp_ranks_gather_and_stop_together(tmp_path):
     torch.multiprocessing.spawn(_run_sender, args=(tmp_path / "group",), nprocs=2)
+
+
+def _has_live_vllm_wte_env(min_gpus: int) -> bool:
+    if not torch.cuda.is_available() or torch.cuda.device_count() < min_gpus:
+        return False
+    cuda_ver = torch.version.cuda or ""
+    if not cuda_ver or int(cuda_ver.split(".")[0]) < 13:
+        return False
+    try:
+        from importlib.metadata import version as pkg_version
+
+        from packaging.version import parse
+
+        return parse(pkg_version("vllm")) >= parse("0.34.0")
+    except Exception:
+        return False
+
+
+_TINY_VOCAB = 256
+_TINY_HIDDEN = 128
+_TINY_INTER = 256
+_TINY_LAYER = "model.layers.0."
+_TINY_TOKENS = (9, 177, 21)
+
+
+def _tiny_checkpoint(version: int) -> dict[str, torch.Tensor]:
+    embedding = torch.zeros(_TINY_VOCAB, _TINY_HIDDEN, dtype=torch.bfloat16)
+    embedding[:, 0] = 1
+    head = torch.zeros_like(embedding)
+    head[_TINY_TOKENS[version], 0] = 0.5 if version == 0 else 2 + version
+    norm = torch.full((_TINY_HIDDEN,), float(version + 1), dtype=torch.float32)
+    q = torch.arange(_TINY_HIDDEN, dtype=torch.bfloat16).expand(_TINY_HIDDEN, -1).T
+    return {
+        "model.embed_tokens.weight": embedding,
+        _TINY_LAYER + "self_attn.q_proj.weight": q * (version + 1),
+        _TINY_LAYER + "self_attn.k_proj.weight": torch.full(
+            (_TINY_HIDDEN, _TINY_HIDDEN), version + 2, dtype=torch.bfloat16
+        ),
+        _TINY_LAYER + "self_attn.v_proj.weight": torch.zeros(
+            _TINY_HIDDEN, _TINY_HIDDEN, dtype=torch.bfloat16
+        ),
+        _TINY_LAYER + "self_attn.o_proj.weight": torch.zeros(
+            _TINY_HIDDEN, _TINY_HIDDEN, dtype=torch.bfloat16
+        ),
+        _TINY_LAYER + "mlp.gate_proj.weight": torch.full(
+            (_TINY_INTER, _TINY_HIDDEN), version + 3, dtype=torch.bfloat16
+        ),
+        _TINY_LAYER + "mlp.up_proj.weight": torch.full(
+            (_TINY_INTER, _TINY_HIDDEN), version + 4, dtype=torch.bfloat16
+        ),
+        _TINY_LAYER + "mlp.down_proj.weight": torch.zeros(
+            _TINY_HIDDEN, _TINY_INTER, dtype=torch.bfloat16
+        ),
+        _TINY_LAYER + "input_layernorm.weight": norm.clone(),
+        _TINY_LAYER + "post_attention_layernorm.weight": norm.clone(),
+        "model.norm.weight": norm.clone(),
+        "lm_head.weight": head,
+    }
+
+
+def _make_tiny_llama_checkpoint(path: Path) -> None:
+    from safetensors.torch import save_file
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import LlamaConfig, PreTrainedTokenizerFast
+
+    path.mkdir(parents=True, exist_ok=True)
+    cfg = LlamaConfig(
+        vocab_size=_TINY_VOCAB,
+        hidden_size=_TINY_HIDDEN,
+        intermediate_size=_TINY_INTER,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        max_position_embeddings=512,
+        tie_word_embeddings=False,
+    )
+    cfg.architectures = ["LlamaForCausalLM"]
+    cfg.save_pretrained(path)
+    (path / "generation_config.json").write_text('{"do_sample": true, "top_k": 1}')
+    tokens = ["<unk>", "<s>", "</s>"] + [f"t{i}" for i in range(3, _TINY_VOCAB)]
+    tk = Tokenizer(
+        models.WordLevel(dict(zip(tokens, range(_TINY_VOCAB))), unk_token="<unk>")
+    )
+    tk.pre_tokenizer = pre_tokenizers.Whitespace()
+    PreTrainedTokenizerFast(
+        tokenizer_object=tk, unk_token="<unk>", bos_token="<s>", eos_token="</s>"
+    ).save_pretrained(path)
+    save_file(
+        {k: v.contiguous() for k, v in _tiny_checkpoint(0).items()},
+        str(path / "model.safetensors"),
+        metadata={"format": "pt"},
+    )
+
+
+class TinyWeightProbe:
+    """vLLM worker extension verifying resident WTE shards against the oracle."""
+
+    def verify_wte_shards(self, version: str) -> dict:
+        import vllm
+        from vllm.distributed import (
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
+        )
+
+        rank = get_tensor_model_parallel_rank()
+        world = get_tensor_model_parallel_world_size()
+        weights = _tiny_checkpoint(int(version))
+        model = self.model_runner.get_model()
+        expected = {}
+        for target, source in (
+            ("model.embed_tokens", "model.embed_tokens"),
+            ("lm_head", "lm_head"),
+        ):
+            module = model.get_submodule(target)
+            bounds = module.shard_indices
+            expected[target + ".weight"] = weights[source + ".weight"][
+                bounds.org_vocab_start_index : bounds.org_vocab_end_index
+            ]
+
+        def shard(suffix: str, dim: int) -> torch.Tensor:
+            return weights[_TINY_LAYER + suffix + ".weight"].chunk(world, dim=dim)[rank]
+
+        expected[_TINY_LAYER + "self_attn.qkv_proj.weight"] = torch.cat(
+            [shard("self_attn." + n + "_proj", 0) for n in ("q", "k", "v")]
+        )
+        expected[_TINY_LAYER + "mlp.gate_up_proj.weight"] = torch.cat(
+            [shard("mlp." + n + "_proj", 0) for n in ("gate", "up")]
+        )
+        for n in ("self_attn.o_proj", "mlp.down_proj"):
+            expected[_TINY_LAYER + n + ".weight"] = shard(n, 1)
+        for n in (
+            "model.norm.weight",
+            _TINY_LAYER + "input_layernorm.weight",
+            _TINY_LAYER + "post_attention_layernorm.weight",
+        ):
+            expected[n] = weights[n]
+        parameters = dict(model.named_parameters())
+        assert set(parameters) == set(expected), set(parameters) ^ set(expected)
+        for name, oracle in expected.items():
+            torch.testing.assert_close(
+                parameters[name].detach().cpu(),
+                oracle.to(torch.bfloat16),
+                rtol=0,
+                atol=0,
+                msg=lambda s: f"{name}: {s}",
+            )
+        return {
+            "gpu_uuid": str(
+                torch.cuda.get_device_properties(torch.cuda.current_device()).uuid
+            ),
+            "parameters_matched": len(expected),
+            "version": version,
+            "vllm": vllm.__version__,
+        }
+
+
+@pytest.mark.placement
+@pytest.mark.parametrize("transport", ["ipc", "nccl"])
+def test_live_vllm_server_wte_version_handoff(tmp_path: Path, transport: str):
+    """Verify live FSDP -> WTE -> vLLM 0.34.0 server updates and session versions."""
+    min_gpus = 2 if transport == "nccl" else 1
+    if not _has_live_vllm_wte_env(min_gpus):
+        pytest.skip(f"Requires >= {min_gpus} CUDA 13 GPU(s) and vllm >= 0.34.0")
+
+    from rlinf.config import validate_cfg
+    from rlinf.data.schema.reasoning_results import DiscardedGroup
+    from rlinf.runners.async_agent_runner import AsyncAgentRunner
+    from rlinf.scheduler import NodePlacementStrategy
+    from rlinf.utils.placement import ModelParallelComponentPlacement
+    from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
+    from rlinf.workers.agent.agent_loop import MultiAgentLoopWorker
+    from rlinf.workers.rollout.utils import (
+        get_rollout_backend_worker,
+        launch_session_server,
+    )
+    from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBufferWorker
+
+    model_path = tmp_path / "model"
+    _make_tiny_llama_checkpoint(model_path)
+    placement_cfg = (
+        {"actor,reward": "0", "rollout": "1"}
+        if transport == "nccl"
+        else {"actor,rollout,reward": "0"}
+    )
+    cfg = OmegaConf.create(
+        {
+            "cluster": {"num_nodes": 1, "component_placement": placement_cfg},
+            "runner": {
+                "type": "reasoning",
+                "task_type": "reasoning",
+                "async_mode": True,
+                "max_epochs": 1,
+                "seq_length": 512,
+                "resume_dir": None,
+                "logger": {
+                    "log_path": str(tmp_path),
+                    "project_name": "rlinf",
+                    "experiment_name": f"wte_{transport}",
+                    "logger_backends": None,
+                },
+            },
+            "algorithm": {
+                "group_size": 2,
+                "n_minibatches": 1,
+                "training_batch_size_per_gpu": 1,
+                "logprob_forward_micro_batch_size": 1,
+                "recompute_logprobs": False,
+                "adv_type": "grpo_dynamic",
+                "entropy_op_type": "torch",
+                "normalize_advantages": False,
+                "loss_type": "actor",
+                "loss_agg_func": "token-mean",
+                "kl_beta": 0.0,
+                "kl_penalty_type": "low_var_kl",
+                "ratio_clip_eps": 0.2,
+                "entropy_bonus": 0.0,
+                "calculate_entropy": False,
+                "sampling_params": {
+                    "do_sample": False,
+                    "temperature": 1.0,
+                    "max_new_tokens": 1,
+                    "top_k": -1,
+                    "top_p": 1.0,
+                    "stop": ["</search>", "</answer>", "<|im_end|>"],
+                    "no_stop_trim": True,
+                },
+            },
+            "data": {
+                "max_prompt_length": 32,
+                "rollout_batch_size": 1,
+                "val_rollout_batch_size": None,
+                "shuffle": False,
+                "num_workers": 0,
+                "seed": 1234,
+            },
+            "agentloop": {
+                "group_name": "AgentLoopGroup",
+                "task_name": "tiny",
+                "is_dynamic_rollout_batch": True,
+                "print_outputs": False,
+            },
+            "rollout_buffer": {"group_name": "RolloutBufferGroup"},
+            "session_server": {
+                "host": "127.0.0.1",
+                "port": 0,
+                "enable": True,
+                "verify_assembly": True,
+            },
+            "reward": {"use_reward_model": False},
+            "critic": {"use_critic_model": False},
+            "actor": {
+                "group_name": "ActorGroup",
+                "training_backend": "fsdp",
+                "enable_offload": False,
+                "seed": 1234,
+                "sync_bucket_capacity": 65536,
+                "sync_precision": "bf16",
+                "model": {
+                    "model_type": "qwen2.5",
+                    "model_path": str(model_path),
+                    "precision": "fp32",
+                    "seq_length": 512,
+                    "encoder_seq_length": 512,
+                },
+                "optim": {
+                    "optimizer": "adam",
+                    "lr": 1.0e-6,
+                    "lr_scheduler": "constant",
+                    "total_training_steps": 3,
+                    "lr_warmup_steps_ratio": 0.0,
+                    "min_lr": 0.0,
+                    "clip_grad": 1.0,
+                    "adam_beta1": 0.9,
+                    "adam_beta2": 0.95,
+                    "adam_eps": 1.0e-5,
+                    "weight_decay": 0.0,
+                },
+                "tokenizer": {
+                    "tokenizer_model": str(model_path),
+                    "use_fast": True,
+                    "trust_remote_code": False,
+                    "padding_side": "right",
+                },
+                "fsdp_config": {
+                    "strategy": "fsdp2",
+                    "sharding_strategy": "full_shard",
+                    "gradient_checkpointing": False,
+                    "use_liger_kernel": False,
+                    "mixed_precision": {
+                        "param_dtype": "bf16",
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": "fp32",
+                    },
+                },
+            },
+            "rollout": {
+                "group_name": "RolloutGroup",
+                "rollout_backend": "vllm",
+                "pause_mode": "in_place" if transport == "nccl" else "retract",
+                "tensor_parallel_size": 1,
+                "pipeline_parallel_size": 1,
+                "max_running_requests": 4,
+                "enforce_eager": True,
+                "gpu_memory_utilization": 0.15,
+                "return_logprobs": True,
+                "detokenize": True,
+                "model": {
+                    "model_path": str(model_path),
+                    "model_type": "qwen2.5",
+                    "precision": "bf16",
+                    "trust_remote_code": False,
+                },
+                "vllm": {
+                    "backend_type": "server",
+                    "attention_backend": "FLASH_ATTN",
+                    "kv_cache_memory_bytes": 268435456,
+                    "worker_extension_cls": "test_wte_transport.TinyWeightProbe",
+                },
+            },
+        }
+    )
+    cfg = validate_cfg(cfg)
+    cluster = Cluster(cluster_cfg=cfg.cluster)
+    placement = ModelParallelComponentPlacement(cfg, cluster)
+    with ExitStack() as stack:
+
+        def launch(cls, name, strategy, *args):
+            group = cls.create_group(cfg, *args).launch(
+                cluster=cluster, placement_strategy=strategy, name=name
+            )
+            stack.callback(group.shutdown)
+            return group
+
+        strategy = placement.get_strategy("rollout")
+        rollout = launch(
+            get_rollout_backend_worker(cfg),
+            cfg.rollout.group_name,
+            strategy,
+            placement,
+        )
+        actor = launch(
+            MAFSDPActor,
+            cfg.actor.group_name,
+            placement.get_strategy("actor"),
+            placement,
+        )
+        session, router = launch_session_server(cfg, cluster, strategy)
+        stack.callback(session.shutdown)
+        assert router is None
+        agent_loop = launch(
+            MultiAgentLoopWorker,
+            cfg.agentloop.group_name,
+            NodePlacementStrategy([0]),
+            placement,
+        )
+        dataset = range(cfg.data.rollout_batch_size)
+        buffer = launch(
+            RolloutBufferWorker,
+            cfg.rollout_buffer.group_name,
+            NodePlacementStrategy([0]),
+            dataset,
+        )
+        runner = AsyncAgentRunner(
+            cfg,
+            placement,
+            train_dataset=dataset,
+            val_dataset=None,
+            rollout=rollout,
+            inference=None,
+            actor=actor,
+            reward=None,
+            agent_loop=agent_loop,
+            rollout_buffer=buffer,
+            session_server=session,
+        )
+        runner.init_workers()
+        stack.callback(runner._stop_rollouts)
+        urls = rollout.get_server_url().wait()
+        assert len(urls) == 1
+
+        async def probe_generate(proxy, group_id: int) -> dict:
+            try:
+                sid = await proxy.create_session(group_id, 0, 2, "tiny")
+                output = await proxy.generate(
+                    group_id, sid, [4, 5, 6], {"max_new_tokens": 1}
+                )
+                await proxy.abort(group_id, reason="probe done")
+                return output
+            finally:
+                await proxy.aclose()
+
+        for version, target in enumerate(_TINY_TOKENS):
+            if version:
+                actor.load_model_with_state_dict(
+                    _tiny_checkpoint(version), cpu_offload=False, full_state_dict=True
+                ).wait()
+            runner._sync_weights_for_instances(version=version)
+            runner.rollout_buffer.set_loaded_versions(
+                runner._rollout_loaded_versions
+            ).wait()
+            runner._push_loaded_versions_to_session_servers()
+            runner.timer.consume_durations()
+            assert rollout.get_weight_version().wait() == [version]
+            assert session.min_loaded_version().wait() == [version]
+
+            proof = requests.post(
+                urls[0] + "/collective_rpc",
+                json={"method": "verify_wte_shards", "args": [str(version)]},
+                timeout=30,
+            )
+            proof.raise_for_status()
+            (verification,) = proof.json()["results"]
+            assert verification["parameters_matched"] == 9
+
+            output = asyncio.run(probe_generate(session.get_proxy(), version))
+            discarded = runner.agent_output_channel.get()
+            assert (
+                isinstance(discarded, DiscardedGroup) and discarded.group_id == version
+            )
+            assert int(output["weight_version"]) == version
+            assert output["output_ids"] == [target]

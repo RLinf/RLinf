@@ -13,9 +13,8 @@
 # limitations under the License.
 
 import time
-from collections.abc import Callable
 from functools import partial
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 from omegaconf import DictConfig
@@ -27,7 +26,6 @@ from rlinf.algorithms.utils import (
     build_policy_loss_kwargs,
     kl_penalty,
 )
-from rlinf.config import torch_dtype_from_precision
 from rlinf.data.schema.actor_batch import DynamicActorBatch, TokenRows
 from rlinf.data.schema.reasoning_results import BatchResizingIterator, RolloutResult
 from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
@@ -76,11 +74,10 @@ from rlinf.utils.utils import (
     masked_mean,
     retrieve_model_state_dict_in_cpu,
 )
-from rlinf.workers.rollout.utils import (
-    RankMapper,
-    bind_rollout_weight_sync,
-    instance_ids_to_entry_process_ranks,
-)
+from rlinf.workers.rollout.utils import create_rollout_weight_syncer
+
+if TYPE_CHECKING:
+    from rlinf.workers.rollout.utils import RolloutWeightSyncer
 
 
 def compute_rollout_train_kl(
@@ -119,9 +116,6 @@ class FSDPActor(FSDPModelManager, Worker):
     policy updates, and syncs updated weights to rollout workers.
     """
 
-    _rollout_sender: Callable[[dict, list[str], int | None], None] | None = None
-    _close_rollout_sync: Callable[[], None] | None = None
-
     def __init__(
         self,
         cfg: DictConfig,
@@ -158,7 +152,7 @@ class FSDPActor(FSDPModelManager, Worker):
             cfg.data.rollout_batch_size * cfg.algorithm.group_size // self._world_size
         )
 
-        self._rollout_group_name = cfg.rollout.group_name
+        self._weight_syncer: Optional["RolloutWeightSyncer"] = None
         self._component_placement = placement
         self.is_disaggregated = self._component_placement.is_disaggregated
         self.is_pipeline = self._use_streaming_pipeline()
@@ -229,40 +223,23 @@ class FSDPActor(FSDPModelManager, Worker):
         if self.enable_offload and not self.is_disaggregated:
             self.offload_param_and_grad()
             self.offload_optimizer()
-        self._rollout_sender, self._close_rollout_sync = bind_rollout_weight_sync(
+        self._weight_syncer = create_rollout_weight_syncer(
             self.cfg.rollout,
             self._component_placement,
-            self._rank,
-            self.device,
-            self.bucket_capacity,
-            self._cfg.get("sync_precision"),
+            rank=self._rank,
+            device=self.device,
+            bucket_size=self.bucket_capacity,
+            sync_precision=self._cfg.get("sync_precision"),
+            param_names=self.param_names_need_sync,
+            send_hf_weights=self.send_hf_weights,
         )
-        if self._rollout_sender is None:
-            self._setup_rollout_weight_dst_ranks()
 
     def _shutdown(self, unregister: bool = True) -> None:
         try:
-            if self._close_rollout_sync is not None:
-                self._close_rollout_sync()
+            if self._weight_syncer is not None:
+                self._weight_syncer.close()
         finally:
             super()._shutdown(unregister=unregister)
-
-    def _setup_rollout_weight_dst_ranks(self) -> None:
-        """Setup destination ranks for token and weight communication.
-
-        RankMapper's ``(engine_id, rank_in_engine)`` is converted into
-        ``(entry process rank, rank_in_engine)``: scheduler
-        child workers register under the instance's entry process.
-        """
-        rank_map = RankMapper.get_actor_rank_to_rollout_rank_map(
-            self._component_placement
-        )
-        self._weight_dst_rank_in_rollout = instance_ids_to_entry_process_ranks(
-            rank_map[self._rank], self._component_placement
-        )
-        self.log_info(
-            f"Actor rank {self._rank} will send weights to {self._weight_dst_rank_in_rollout}"
-        )
 
     def del_reshard_state_dict(self) -> None:
         """Just for interface compatibility with MegatronActor."""
@@ -323,31 +300,14 @@ class FSDPActor(FSDPModelManager, Worker):
             if self.is_weight_offloaded:
                 self.load_param_and_grad(self.device, False)
 
-        rollout_dtype = None
-        if self._cfg.get("sync_precision", None) is not None:
-            rollout_dtype = torch_dtype_from_precision(self._cfg.sync_precision)
-
         rollout_state_dict = self.get_model_state_dict(
             cpu_offload=False, full_state_dict=False
         )
-        if self._rollout_sender is not None:
-            self._rollout_sender(
-                rollout_state_dict, self.param_names_need_sync, version
-            )
-        else:
-            targets = (
-                self._weight_dst_rank_in_rollout
-                if self.is_disaggregated
-                else [self._weight_dst_rank_in_rollout]
-            )
-            self.send_hf_weights(
-                rollout_state_dict,
-                self._rollout_group_name,
-                targets,
-                use_cuda_ipc=not self.is_disaggregated,
-                dtype=rollout_dtype,
-                rename_vlm_keys=True,
-            )
+        assert self._weight_syncer is not None, (
+            "Expected FSDPActor._weight_syncer to be initialized before "
+            "sync_model_to_rollout"
+        )
+        self._weight_syncer.sync(rollout_state_dict, version=version)
 
         if self.enable_offload:
             assert not self.is_weight_offloaded, (

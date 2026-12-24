@@ -40,7 +40,7 @@ from rlinf.workers.rollout.session_server.payload import (
     PayloadPart,
     payload_channel_for,
 )
-from rlinf.workers.rollout.utils import get_session_sampling_defaults
+from rlinf.workers.rollout.utils import get_agentic_session_adapter_cls
 
 __all__ = [
     "assemble_group_payload",
@@ -721,7 +721,7 @@ def verify_group_assembly(result: DynamicRolloutResult, verify: dict, cfg) -> No
             f"assembled {field} disagrees with the agent reference: "
             f"assembled {actual!r}, reference {expected!r}"
         )
-    defaults = get_session_sampling_defaults(cfg)
+    defaults = get_agentic_session_adapter_cls(cfg).default_sampling_params(cfg)
     caller = {
         int(traj): turns for traj, turns in verify["caller_sampling_params"].items()
     }

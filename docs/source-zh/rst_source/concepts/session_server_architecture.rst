@@ -1,16 +1,14 @@
 Session Server 架构
 ===================
 
-在 RLinf 中，session server 是多轮 Agent 与具身 SGLang 工作流统一的 rollout 数据面。在多轮 Agent 训练中，它通过 HTTP（``/generate`` 与 OpenAI 兼容的 ``/v1/chat/completions``）代理 SGLang server，将同组轨迹固定路由到同一个服务实例以复用前缀 KV Cache，并把大体积轨迹数据保存在 rollout 节点本地，不经主节点中转。
+在 RLinf 中，session server 是多轮 Agent 与具身 SGLang 工作流统一的 rollout 数据面。在多轮 Agent 训练中，它通过 HTTP（支持 token-ID 生成、多模态轮次与 OpenAI 兼容的 ``/v1/chat/completions``）代理推理服务，将同组轨迹固定路由到同一个服务实例以复用前缀 KV Cache，并把大体积轨迹数据保存在 rollout 节点本地，不经主节点中转。
 
-使用 SGLang 或 vLLM 时，文本 Agent 都调用 ``SessionProxy.generate``。Session Server 直接向 vLLM 的 ``/v1/completions`` 发送请求。FSDP 通过 WTE 同步权重，同卡使用 CUDA IPC，分离部署使用 NCCL。发送端从 RLinf 获取已登记的地址，每个服务实例使用一个客户端完成整轮更新。
-
-session server 数据面与调度方式、placement 相互独立，同步或共置（collocated）Runner 同样可以复用这套服务组与本地 Payload Channel。使用 SGLang 时，多轮 Agent 训练在分离式异步 Runner（``runner.async_mode: true``）与 Megatron 或 FSDP Actor 上使用 HTTP 传输（``session_server.transport: http``），下文即按这一端到端流程展开；具身 SGLang 评测与 RL 训练复用同一套 worker 组并走 RLinf channel 传输（``session_server.transport: channel``，见 :doc:`具身 Rollout 模型（SGLang） <../extending/sglang_embodied_model>`）。如需接入其他自定义 Runner，见 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。
+session server 数据面与调度方式、placement 相互独立，同步或共置（collocated）Runner 同样可以复用这套服务组与本地 Payload Channel。多轮 Agent 训练在异步 Runner（``runner.async_mode: true``）与 Megatron 或 FSDP Actor 上使用 HTTP 传输（``session_server.transport: http``），下文即按这一端到端流程展开；具身 SGLang 评测与 RL 训练复用同一套 worker 组并走 RLinf channel 传输（``session_server.transport: channel``，见 :doc:`具身 Rollout 模型（SGLang） <../extending/sglang_embodied_model>`）。如需接入其他自定义 Runner，见 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。
 
 端到端架构
 ----------
 
-在图示的 SGLang 配置下，Actor 与 Rollout 放置在互不重叠的 GPU 上，Actor 更新权重期间采样持续运行。主节点负责任务调度与过滤（**控制面**），rollout 节点负责推理生成、多轮或具身交互与轨迹本地暂存（**统一数据面**），Actor 节点负责拉取轨迹并更新权重（**训练面**）。
+在 RLinf 内置的异步部署下，Actor 与 Rollout 放置在互不重叠的 GPU 上，Actor 更新权重期间采样持续运行。主节点负责任务调度与过滤（**控制面**），rollout 节点负责推理生成、多轮或具身交互与轨迹本地暂存（**统一数据面**），Actor 节点负责拉取轨迹并更新权重（**训练面**）。
 
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/session_server_architecture_v2_zh.svg
    :align: center
@@ -65,9 +63,9 @@ Runner、Rollout Buffer、session server、Payload Channel、SGLang Server 与 A
      - 在独立进程中封装外部检索或有状态代码沙箱与环境，避免 I/O 阻塞推理。
    * - **数据集与配置**
      - 必选
-     - 提供任务 prompt 或初始状态数据集，在 YAML 中开启 ``runner.async_mode: true`` 与 ``session_server.enable: true``，设置 ``agentloop.task_name``，并按后端分配 GPU。SGLang 的 Actor 与 Rollout 使用不同的 GPU，vLLM 支持分离或共用 GPU。
+     - 提供任务 prompt 或初始状态数据集，在 YAML 中开启 ``runner.async_mode: true`` 与 ``session_server.enable: true``，设置 ``agentloop.task_name``，并配置 Actor 与 Rollout 的 GPU 分配。
 
-SGLang 支持使用 Megatron 或 FSDP Actor 运行多轮文本与工具调用 Agent。SGLang 多模态 Agent 训练支持 FSDP 与 Megatron-Bridge Qwen3-VL / Qwen3.5-VL Actor，通过共享 SGLang Router 转发多模态 TITO ``input_ids + image_data`` 并以内容寻址 ``/media/<sha256>`` URL 缓存历史图像；其他 Megatron 模型在收到多模态 payload 时会直接报错退出。白盒与黑盒的代码接入边界见 :doc:`新增 Agent <../extending/agents/index>`。如果工作流需要不同的执行调度循环，可按下一节方式在自定义 Runner 中复用同一套数据面。
+内置配置支持 Megatron 与 FSDP Actor 运行多轮文本及工具调用 Agent，各推理后端的具体能力范围见 :doc:`Session Server <../guides/session_server>` 中的后端支持表。多模态 Agent 训练支持 FSDP 与 Megatron-Bridge Qwen3-VL / Qwen3.5-VL Actor，通过 TITO ``input_ids + image_data`` 转发与内容寻址 ``/media/<sha256>`` URL 缓存历史图像；其他 Megatron 模型在收到多模态 payload 时会直接报错退出。白盒与黑盒的代码接入边界见 :doc:`新增 Agent <../extending/agents/index>`。如果工作流需要不同的执行调度循环，可按下一节方式在自定义 Runner 中复用同一套数据面。
 
 .. _session-server-custom-runner:
 
@@ -92,7 +90,7 @@ Runner 按四个阶段编排 session server 的生命周期：
    * - **1. 启动进程**
      - 按轮询方式分布到各 rollout 节点启动单个多 rank 的 session server Worker 组；开启路由时，在首个 rollout 节点启动共享 SGLang Router。
    * - **2. 初始化服务**
-     - 推理服务就绪后，初始化 session server 组、按 rank 创建本地 Payload Channel。将 SGLang 服务地址注册到 Router，或将 vLLM 地址直接交给 Session Server，再以非阻塞方式启动服务。随后将 session 代理句柄（HTTP 或 RLinf channel）传给调用方（Agent Loop 或 Env Worker），首次权重同步后下发初始权重版本号并启动采样。
+     - 推理服务就绪后，初始化 session server 组、按 rank 创建本地 Payload Channel，将 Router 或直连推理服务地址绑定到 session server，再以非阻塞方式启动服务。随后将 session 代理句柄（HTTP 或 RLinf channel）传给调用方（Agent Loop 或 Env Worker），首次权重同步后下发初始权重版本号并启动采样。
    * - **3. 每步循环**
      - 将 Payload Channel 传入 Actor 训练，同时按 rank 监控各服务停止句柄，任一 rank 异常退出时立即终止训练；每次权重同步后刷新权重版本号，每步汇总指标。
    * - **4. 清理退出**

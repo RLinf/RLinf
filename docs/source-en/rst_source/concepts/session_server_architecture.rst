@@ -1,16 +1,14 @@
 Session Server Architecture
 ===========================
 
-The session server is RLinf's unified rollout data plane across both multi-turn agentic workflows and embodied SGLang workflows. For multi-turn agents, it fronts SGLang rollout servers over HTTP (``/generate`` and OpenAI-compatible ``/v1/chat/completions``), pins sibling trajectories to the same rollout server for KV prefix reuse, and stores heavy trajectory payloads locally on rollout nodes instead of routing them through the head node.
+The session server is RLinf's unified rollout data plane across both multi-turn agentic workflows and embodied SGLang workflows. For multi-turn agents, it fronts HTTP rollout servers (supporting token-ID generation, multimodal turns, and OpenAI-compatible ``/v1/chat/completions``), pins sibling trajectories to the same rollout server for KV prefix reuse, and stores heavy trajectory payloads locally on rollout nodes instead of routing them through the head node.
 
-Text agents use the same ``SessionProxy.generate`` interface with SGLang and vLLM. The session server forwards requests directly to vLLM at ``/v1/completions``. FSDP sends weights through WTE using CUDA IPC on shared GPUs or NCCL on separate GPUs. The sender discovers registered endpoints through RLinf and uses one client per server for the entire update.
-
-Conceptually, the session server data plane is independent of execution scheduling and placement: a synchronous or collocated runner can share the same session server group and payload channels. SGLang agentic training uses HTTP transport (``session_server.transport: http``) in the disaggregated asynchronous runner (``runner.async_mode: true``) with a Megatron or FSDP actor, which is the end-to-end flow shown below. Embodied SGLang evaluation and RL training reuse the same worker group over RLinf channels (``session_server.transport: channel``; see :doc:`Embodied Rollout Model (SGLang) <../extending/sglang_embodied_model>`). To wire another runner into this data plane, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
+Conceptually, the session server data plane is independent of execution scheduling and placement: a synchronous or collocated runner can share the same session server group and payload channels. Agentic training uses HTTP transport (``session_server.transport: http``) in the asynchronous runner (``runner.async_mode: true``) with a Megatron or FSDP actor, which is the end-to-end flow shown below. Embodied SGLang evaluation and RL training reuse the same worker group over RLinf channels (``session_server.transport: channel``; see :doc:`Embodied Rollout Model (SGLang) <../extending/sglang_embodied_model>`). To wire another runner into this data plane, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
 
 End-to-End Architecture
 -----------------------
 
-In the SGLang setup shown here, actor training and rollout generation run on disjoint GPU groups so sampling continues while the actor updates weights. The head node schedules groups (**control plane**), rollout nodes handle inference, multi-turn or embodied interaction, and local payload storage (**unified data plane**), and actor nodes fetch payloads and update weights (**training plane**).
+In RLinf's built-in asynchronous setup, actor training and rollout generation run on disjoint GPU groups so sampling continues while the actor updates weights. The head node schedules groups (**control plane**), rollout nodes handle inference, multi-turn or embodied interaction, and local payload storage (**unified data plane**), and actor nodes fetch payloads and update weights (**training plane**).
 
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/session_server_architecture_v2_en.svg
    :align: center
@@ -65,9 +63,9 @@ The runner, rollout buffer, session server, payload channels, rollout servers, a
      - Wraps external tools or stateful sandboxes and environments in isolated worker processes so I/O does not block generation.
    * - **Dataset & Config**
      - Required
-     - Provides task prompts or initial states, enables ``runner.async_mode: true`` and ``session_server.enable: true``, sets ``agentloop.task_name``, and places actor and rollout on separate GPUs for SGLang and either separate or shared GPUs for vLLM.
+     - Provides task prompts or initial states, enables ``runner.async_mode: true`` and ``session_server.enable: true``, sets ``agentloop.task_name``, and configures actor and rollout GPU placement.
 
-SGLang supports a Megatron or FSDP actor for multi-turn text and tool-calling agents. Multimodal training with SGLang supports FSDP and Megatron-Bridge Qwen3-VL / Qwen3.5-VL actors with TITO ``input_ids + image_data`` forwarding and content-addressed ``/media/<sha256>`` URL caching through the shared SGLang router, while other Megatron models fail fast on multimodal payloads. See :doc:`Add an Agent <../extending/agents/index>` for the white-box and black-box code interfaces. When a workflow needs a different execution schedule, keep the same data plane and wire it into another runner as described next.
+The built-in configuration supports Megatron and FSDP actors for multi-turn text and tool-calling agents across supported rollout backends (see the backend support matrix in :doc:`Session Server <../guides/session_server>`). Multimodal training supports FSDP and Megatron-Bridge Qwen3-VL / Qwen3.5-VL actors with TITO ``input_ids + image_data`` forwarding and content-addressed ``/media/<sha256>`` URL caching, while other Megatron models fail fast on multimodal payloads. See :doc:`Add an Agent <../extending/agents/index>` for the white-box and black-box code interfaces. When a workflow needs a different execution schedule, keep the same data plane and wire it into another runner as described next.
 
 .. _session-server-custom-runner:
 
@@ -92,7 +90,7 @@ The runner coordinates the session server across four phases:
    * - **1. Launch**
      - Launch one multi-rank session server worker group placed round-robin across rollout nodes and, when routing is enabled, one shared SGLang router on the first rollout node.
    * - **2. Startup**
-     - After rollout servers are ready, initialize the session server group, create per-rank local payload channels, register SGLang URLs with the router or pass vLLM URLs directly to the session servers, and start non-blocking serving. Then pass a session proxy handle (HTTP or RLinf channel) to the callers (agent loop or env workers), push initial loaded weight versions after the first sync, and start sampling.
+     - After rollout servers are ready, initialize the session server group, create per-rank local payload channels, bind the router or direct rollout server URLs to the session servers, and start non-blocking serving. Then pass a session proxy handle (HTTP or RLinf channel) to the callers (agent loop or env workers), push initial loaded weight versions after the first sync, and start sampling.
    * - **3. Per-step loop**
      - Pass the payload channels to actor training while watching per-rank stop handles so any single server rank crash aborts the run immediately; push updated weight versions after every weight sync and collect session server metrics each step.
    * - **4. Shutdown**

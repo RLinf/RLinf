@@ -39,68 +39,84 @@ if TYPE_CHECKING:
     from rlinf.utils.placement import ModelParallelComponentPlacement
 
 
-def bind_weight_sync(
-    group_name: str,
-    placement: ModelParallelComponentPlacement,
-    rank: int,
-    device: int,
-    bucket_size: int,
-    sync_precision: int | str | None,
-) -> tuple[Callable[[dict, list[str], int | None], None], Callable[[], None]]:
-    """Keep the WTE group alive across steps and close it when the actor exits."""
-    validate_cuda_device(device)
-    syncer = BucketWeightSyncer(
-        bucket_size=bucket_size,
-        bucket_dtype=torch_dtype_from_precision(sync_precision),
-        bucket_device=torch.device(Worker.torch_device_type, device),
-    )
-    # Only rank zero broadcasts. IPC placement pairs one instance per actor rank.
-    if placement.is_disaggregated:
-        instances = range(placement.rollout_num_model_instances) if rank == 0 else ()
-    else:
-        instances = (rank,)
+class WteWeightSyncer:
+    """Own persistent WTE HTTP/NCCL transport handles for one FSDP actor rank."""
 
-    manager = ConnectionManager.get_proxy()
-    with ExitStack() as resources:
-        clients = []
-        for instance in instances:
-            receiver = placement.rollout_model_instance_entry_process_rank(instance)
-            name = WorkerAddress(group_name, receiver).get_name()
-            url = manager.get_http_endpoint(name)
-            if not url:
-                raise RuntimeError(f"No vLLM endpoint registered for {name}")
-            client = WteHttpClient(
-                url,
-                device_index=device,
+    def __init__(
+        self,
+        group_name: str,
+        placement: ModelParallelComponentPlacement,
+        *,
+        rank: int,
+        device: int,
+        bucket_size: int,
+        sync_precision: int | str | None,
+        param_names: list[str],
+    ) -> None:
+        validate_cuda_device(device)
+        self._param_names = list(param_names)
+        self._syncer = BucketWeightSyncer(
+            bucket_size=bucket_size,
+            bucket_dtype=torch_dtype_from_precision(sync_precision),
+            bucket_device=torch.device(Worker.torch_device_type, device),
+        )
+        # Only rank zero broadcasts. IPC placement pairs one instance per actor rank.
+        if placement.is_disaggregated:
+            instances = (
+                range(placement.rollout_num_model_instances) if rank == 0 else ()
             )
-            resources.callback(client.close)
-            clients.append(client)
-        broadcast = None
-        if placement.is_disaggregated and clients:
-            sender = NcclWteSender(device_index=device)
-            # On normal exit RLinf stops the server processes before actors.
-            # Failed collectives abort both ends immediately in the sender.
-            resources.callback(sender.destroy, shutdown_receivers=False)
-            sender.init_group(clients, placement.rollout_gpus_per_process)
-            broadcast = sender.broadcast_tensors
-        elif clients:
-            clients[0].init_weight_transfer_engine()
+        else:
+            instances = (rank,)
 
-        def sync(state_dict: dict, names: list[str], version: int | None) -> None:
-            if version is None:
-                raise ValueError("Expected the target rollout version")
-            asyncio.run(
-                sync_fsdp_buckets(
-                    clients,
-                    syncer,
-                    state_dict,
-                    names,
-                    version,
-                    broadcast=broadcast,
-                )
+        manager = ConnectionManager.get_proxy()
+        with ExitStack() as resources:
+            clients: list[WteHttpClient] = []
+            for instance in instances:
+                receiver = placement.rollout_model_instance_entry_process_rank(instance)
+                name = WorkerAddress(group_name, receiver).get_name()
+                url = manager.get_http_endpoint(name)
+                if not url:
+                    raise RuntimeError(f"No vLLM endpoint registered for {name}")
+                client = WteHttpClient(url, device_index=device)
+                resources.callback(client.close)
+                clients.append(client)
+            broadcast: Callable[[dict[str, torch.Tensor]], None] | None = None
+            if placement.is_disaggregated and clients:
+                sender = NcclWteSender(device_index=device)
+                # On normal exit RLinf stops the server processes before actors.
+                # Failed collectives abort both ends immediately in the sender.
+                resources.callback(sender.destroy, shutdown_receivers=False)
+                sender.init_group(clients, placement.rollout_gpus_per_process)
+                broadcast = sender.broadcast_tensors
+            elif clients:
+                clients[0].init_weight_transfer_engine()
+            self._clients = clients
+            self._broadcast = broadcast
+            self._resources = resources.pop_all()
+
+    def sync(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        *,
+        version: int | None = None,
+    ) -> None:
+        """Stream one sharded FSDP checkpoint to the bound vLLM instances."""
+        if version is None:
+            raise ValueError("Expected the target rollout version")
+        asyncio.run(
+            sync_fsdp_buckets(
+                self._clients,
+                self._syncer,
+                state_dict,
+                self._param_names,
+                version,
+                broadcast=self._broadcast,
             )
+        )
 
-        return sync, resources.pop_all().close
+    def close(self) -> None:
+        """Release all bound WTE HTTP clients and NCCL communicators."""
+        self._resources.close()
 
 
 def _check_bucket_plan(

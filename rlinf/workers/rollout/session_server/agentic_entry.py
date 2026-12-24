@@ -36,7 +36,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from omegaconf import DictConfig
 
@@ -76,7 +76,11 @@ from rlinf.workers.rollout.session_server.turns import (
     kept_len,
     new_turn_record,
 )
-from rlinf.workers.rollout.utils import get_session_sampling_defaults
+
+if TYPE_CHECKING:
+    from rlinf.workers.rollout.session_server.agentic_adapter import (
+        AgenticSessionAdapter,
+    )
 
 logger = get_logger()
 
@@ -280,6 +284,7 @@ class AgenticEntry:
         self,
         cfg: DictConfig,
         *,
+        adapter: AgenticSessionAdapter,
         rank: int,
         select_backend_client: Callable[[Optional[int]], Any],
         get_min_loaded_version: Callable[[], Optional[int]],
@@ -292,6 +297,7 @@ class AgenticEntry:
         get_media_base_url: Optional[Callable[[], str]] = None,
     ) -> None:
         self._cfg = cfg
+        self.adapter: AgenticSessionAdapter = adapter
         self._rank = rank
         self._select_backend_client = select_backend_client
         self._get_min_loaded_version = get_min_loaded_version
@@ -311,7 +317,7 @@ class AgenticEntry:
         self._sampling_params = (
             copy.deepcopy(sampling_params)
             if sampling_params is not None
-            else get_session_sampling_defaults(cfg)
+            else self.adapter.default_sampling_params(cfg)
         )
         self._return_logprob = bool(cfg.rollout.return_logprobs)
         self._topk_log_probs = int(session_server_cfg.get("topk_log_probs", 0))
@@ -320,12 +326,7 @@ class AgenticEntry:
         self._visual_placeholder_ids = _visual_placeholder_ids(
             model.get("model_path") if model else None
         )
-        backend = cfg.rollout.get("rollout_backend", "sglang")
-        # Use the router's default idle window for direct sessions too.
-        # A tool call can outlive an individual generation timeout.
-        self._discard_record_ttl_s = (
-            float(cfg.rollout.router.max_idle_secs) if backend == "sglang" else 600.0
-        )
+        self._discard_record_ttl_s = self.adapter.discard_record_ttl_s()
         self._verify_assembly = bool(session_server_cfg.verify_assembly)
         self._use_media_urls = bool(session_server_cfg.get("use_media_urls", True))
         max_media_store_bytes = (
@@ -1017,19 +1018,15 @@ class AgenticEntry:
         group = self._groups[session.group_id]
         forwarded = dict(body_fields or {})
         forwarded["sampling_params"] = self._merged_sampling_params(sampling_overrides)
-        if self._cfg.rollout.get("rollout_backend") == "vllm":
-            from rlinf.workers.rollout.vllm.agentic_adapter import validate_turn
-
-            error = validate_turn(
-                self._cfg,
-                input_ids,
-                entry,
-                body_fields,
-                sampling_overrides,
-                forwarded["sampling_params"],
-            )
-            if error:
-                return None, (400, error)
+        error = self.adapter.validate_turn(
+            input_ids,
+            entry,
+            body_fields,
+            sampling_overrides,
+            forwarded["sampling_params"],
+        )
+        if error is not None:
+            return None, (400, error)
         routing_key = routing_key_for(session.group_id)
         owner = self._media_owner_key(session)
         added_digests: set[str] = set()
@@ -1389,15 +1386,13 @@ class AgenticEntry:
         """One generation POST, with the forward-time metrics accounted."""
         started = asyncio.get_running_loop().time()
         client = self._select_backend_client(routing_key)
-        if self._cfg.rollout.get("rollout_backend") == "vllm":
-            from rlinf.workers.rollout.vllm.agentic_adapter import generate
-
-            result = await generate(client, self._cfg, body, version_start, timeout_s)
-        else:
-            headers = {"X-SMG-Routing-Key": str(routing_key)}
-            result = await client.async_post(
-                "/generate", body, headers=headers, timeout_s=timeout_s
-            )
+        result = await self.adapter.generate(
+            client,
+            body,
+            routing_key=routing_key,
+            version_start=version_start,
+            timeout_s=timeout_s,
+        )
         elapsed = asyncio.get_running_loop().time() - started
         self._record_forward(elapsed, 1)
         return result

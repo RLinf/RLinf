@@ -3434,13 +3434,11 @@ def _validate_agentic_tokenizer_cfg(cfg: DictConfig) -> None:
     )
     if agentic_tokenizer is None or agentic_tokenizer == "default":
         return
-    if (
-        OmegaConf.select(cfg, "rollout.rollout_backend") == "vllm"
-        and OmegaConf.select(cfg, "rollout.vllm.backend_type") == "server"
-    ):
+    rollout_backend = OmegaConf.select(cfg, "rollout.rollout_backend", default="sglang")
+    if rollout_backend != "sglang":
         raise ValueError(
-            "vLLM text sessions require the default agentloop.agentic_tokenizer, "
-            f"found {agentic_tokenizer!r}."
+            f"Non-default agentloop.agentic_tokenizer ({agentic_tokenizer!r}) "
+            f"requires rollout.rollout_backend='sglang', found {rollout_backend!r}."
         )
     # Imported lazily: a top-level import would be circular, since
     # rlinf.agents imports rlinf.models, which imports rlinf.config.
@@ -3606,25 +3604,6 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
     cluster = Cluster()
     component_placement = ModelParallelComponentPlacement(cfg, cluster)
     rollout_backend = cfg.rollout.get("rollout_backend", None)
-    if rollout_backend == "vllm" and component_placement.is_collocated:
-        if (
-            cluster.num_nodes != 1
-            or component_placement.rollout_num_model_instances
-            != component_placement.actor_world_size
-        ):
-            raise ValueError(
-                "vLLM IPC requires one node and one server per actor rank (TP=PP=1)."
-            )
-    elif not component_placement.is_disaggregated:
-        raise ValueError(
-            "Async agent training requires the actor and the rollout "
-            "to be deployed on separate GPUs (disaggregated placement); "
-            "the current placement mode is "
-            f"{component_placement.placement_mode.name}."
-        )
-    # Deliberately no setdefault for backend_type: this runs after
-    # validate_sglang_cfg, and filling a default here would bypass its
-    # mutual-exclusion check between serving_mode and the server backend.
     backend_type = OmegaConf.select(
         cfg, f"rollout.{rollout_backend}.backend_type", default="engine"
     )
@@ -3633,6 +3612,11 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
             "Async agent training requires an SGLang or vLLM server "
             f"(backend_type: server), found {rollout_backend!r} in {backend_type!r} mode."
         )
+    from rlinf.workers.rollout.utils import get_server_rollout_worker_cls
+
+    get_server_rollout_worker_cls(cfg).validate_async_placement(
+        cfg, component_placement, cluster
+    )
     if cfg.algorithm.get("staleness_threshold", None) is not None:
         raise ValueError(
             f"algorithm.staleness_threshold is the embodied async "
@@ -3784,14 +3768,6 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
                 "and a remainder would leave groups behind in "
                 "rollout_channel to be picked up by the next step."
             )
-    if cfg.rollout.pause_mode == "in_place" and rollout_backend == "sglang":
-        logging.warning(
-            "rollout.pause_mode=in_place keeps the prefix cache across "
-            "weight syncs, so later requests reuse prefix KV computed "
-            "with older weights; this staleness is not reflected in "
-            "version_start/version_end. retract is recommended for "
-            "training."
-        )
     return cfg
 
 
@@ -3986,8 +3962,7 @@ def _validate_embodied_session_server_cfg(cfg: DictConfig, *, only_eval: bool) -
             )
 
 
-def _validate_agentic_session_server_cfg(cfg: DictConfig, *, only_eval: bool) -> None:
-    del only_eval
+def _validate_agentic_session_server_cfg(cfg: DictConfig) -> None:
     _validate_agentic_tokenizer_cfg(cfg)
     if cfg.session_server.transport != "http":
         raise ValueError(
@@ -4021,147 +3996,12 @@ def _validate_agentic_session_server_cfg(cfg: DictConfig, *, only_eval: bool) ->
             "path. Use 'retract' (default) or 'in_place'."
         )
 
-    if cfg.rollout.get("rollout_backend") == "vllm":
-        from rlinf.workers.rollout.vllm.agentic_adapter import validate_session_config
+    from rlinf.workers.rollout.utils import get_agentic_session_adapter_cls
 
-        validate_session_config(cfg)
-        return
-
-    # Router defaults: the values validated below are also the ones the
-    # session path runs with when the user sets nothing.
-    with open_dict(cfg):
-        if cfg.rollout.get("router", None) is None:
-            cfg.rollout.router = {}
-        router_cfg = cfg.rollout.router
-        if router_cfg.get("enable", None) is None:
-            router_cfg.enable = True
-        else:
-            router_cfg.enable = bool(router_cfg.enable)
-        router_cfg.type = router_cfg.get("type", None) or "sglang"
-        router_cfg.policy = router_cfg.get("policy", None) or "manual"
-        router_cfg.assignment_mode = (
-            router_cfg.get("assignment_mode", None) or "min_load"
-        )
-        router_cfg.disable_retries = bool(
-            True
-            if router_cfg.get("disable_retries", None) is None
-            else router_cfg.get("disable_retries")
-        )
-        router_cfg.request_timeout_secs = _coerce_cfg_int(
-            router_cfg, "request_timeout_secs", 1800, path="rollout.router"
-        )
-        # int, not float: the router CLI's argparse declares type=int for
-        # max-idle-secs, and str(600.0) would make the process exit at
-        # startup.
-        router_cfg.max_idle_secs = _coerce_cfg_int(
-            router_cfg, "max_idle_secs", 600, path="rollout.router"
-        )
-        router_cfg.disable_health_check = bool(
-            True
-            if router_cfg.get("disable_health_check", None) is None
-            else router_cfg.get("disable_health_check")
-        )
-        router_cfg.max_concurrent_requests = _coerce_cfg_int(
-            router_cfg, "max_concurrent_requests", -1, path="rollout.router"
-        )
-        router_cfg.log_level = router_cfg.get("log_level", None) or "warn"
-
-    if not cfg.rollout.router.enable:
-        raise ValueError(
-            "session_server.enable requires rollout.router.enable to be true "
-            "for agentic tasks: the session servers forward generates through "
-            "a router so a group's requests stay on one engine."
-        )
-    if cfg.rollout.router.type != "sglang":
-        raise ValueError(
-            f"session_server.enable requires rollout.router.type 'sglang': "
-            f"the session servers forward generates through a router so a "
-            f"group's requests stay on one engine; found "
-            f"{cfg.rollout.router.type!r}."
-        )
-    if cfg.rollout.router.policy not in ("manual", "cache_aware"):
-        raise ValueError(
-            f"rollout.router.policy must be 'manual' or 'cache_aware' when the "
-            f"session server is enabled, found {cfg.rollout.router.policy!r}: the "
-            "engines' peer-address whitelist covers only the endpoints "
-            "these two policies call."
-        )
-    if not cfg.rollout.router.disable_health_check:
-        raise ValueError(
-            "rollout.router.disable_health_check must be true when the "
-            "session server is enabled: the router's /health probes generate "
-            "tokens, and engine liveness is already watched by the rollout "
-            "worker."
-        )
-    generate_timeouts = [
-        float(cfg.session_server.generate_timeout_s),
-        *(
-            float(settings.generate_timeout_s)
-            for settings in cfg.session_server.per_task.values()
-        ),
-    ]
-    if max(generate_timeouts) > float(cfg.rollout.router.request_timeout_secs):
-        raise ValueError(
-            f"rollout.router.request_timeout_secs "
-            f"({cfg.rollout.router.request_timeout_secs}) must be >= "
-            f"session_server.generate_timeout_s and every "
-            f"session_server.per_task.*.generate_timeout_s (largest found: "
-            f"{max(generate_timeouts)}): the router drops a request at its "
-            "own timeout before the session server's generate timeout "
-            "fires."
-        )
-    if cfg.cluster.get("auto_scheduler", False):
-        raise ValueError(
-            "rollout.router 'sglang' cannot run with cluster.auto_scheduler: "
-            "auto-scheduler migration moves requests between rollout "
-            "instances, which breaks the router's per-group worker pinning."
-        )
-    # The router's forwarding client holds idle connections for
-    # pool_idle_timeout_secs. sglang-router 0.3.x has no such key and
-    # hardcodes 50 s (sgl-model-gateway
-    # app_context.rs, `.pool_idle_timeout(Duration::from_secs(50))`), so
-    # fall back to that hardcoded value; newer routers expose it as a CLI
-    # flag with the same default.
-    router_pool_idle = _coerce_cfg_float(
-        cfg.rollout.router,
-        "pool_idle_timeout_secs",
-        50.0,
-        path="rollout.router",
+    get_agentic_session_adapter_cls(cfg).validate_session_config(
+        cfg,
+        placement_factory=lambda: ModelParallelComponentPlacement(cfg, Cluster()),
     )
-    if not math.isfinite(router_pool_idle) or router_pool_idle < 0:
-        raise ValueError(
-            "rollout.router.pool_idle_timeout_secs must be finite and >= 0, "
-            f"found {router_pool_idle!r}."
-        )
-    if cfg.session_server.engine_keep_alive_s <= router_pool_idle:
-        raise ValueError(
-            f"session_server.engine_keep_alive_s "
-            f"({cfg.session_server.engine_keep_alive_s}) must be greater "
-            f"than rollout.router.pool_idle_timeout_secs "
-            f"({router_pool_idle}): the router's forwarding client would "
-            "reuse an idle connection the engine's uvicorn has already "
-            "closed (an ECONNRESET race)."
-        )
-    try:
-        import sglang_router  # noqa: F401
-    except ImportError:
-        raise ValueError(
-            "rollout.router.type 'sglang' requires the sglang_router "
-            "package; install it in the training environment."
-        )
-    if cfg.session_server.num_servers < 1 or cfg.session_server.payload_shards < 1:
-        raise ValueError(
-            f"session_server.num_servers and session_server.payload_shards "
-            f"must both be >= 1, found {cfg.session_server.num_servers} and "
-            f"{cfg.session_server.payload_shards}."
-        )
-    component_placement = ModelParallelComponentPlacement(cfg, Cluster())
-    if component_placement.rollout_num_model_instances == 1:
-        logging.warning(
-            "session_server.enable with a single rollout instance: the "
-            "router adds a forwarding hop but no routing; it stays "
-            "supported so single-node runs need no separate config."
-        )
 
 
 def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
@@ -4452,43 +4292,15 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             "and a value of 1 or less leaves them no keepalive window."
         )
 
-    if rollout_backend == "vllm":
-        if OmegaConf.select(cfg, "rollout.vllm.backend_type") != "server":
-            raise ValueError(
-                "session_server.enable requires rollout.vllm.backend_type 'server'."
-            )
-        if default_task_type != "agentic":
-            raise ValueError("vLLM sessions require an agentic task.")
-        _validate_agentic_session_server_cfg(cfg, only_eval=only_eval)
-        return cfg
+    from rlinf.workers.rollout.utils import get_agentic_session_adapter_cls
 
-    if rollout_backend is not None and rollout_backend != "sglang":
-        raise ValueError(
-            f"session_server.enable requires rollout.rollout_backend 'sglang', "
-            f"found {rollout_backend!r}."
-        )
-    backend_type = OmegaConf.select(
-        cfg, "rollout.sglang.backend_type", default="engine"
+    get_agentic_session_adapter_cls(cfg).validate_server_backend(
+        cfg, default_task_type=default_task_type
     )
-    if backend_type != "server":
-        raise ValueError(
-            f"session_server.enable requires rollout.sglang.backend_type "
-            f"'server', found {backend_type!r}: the session servers forward "
-            "generates to the engines' HTTP frontends."
-        )
-    sglang_cfg = OmegaConf.select(cfg, "rollout.sglang", default=None)
-    if sglang_cfg is not None:
-        from rlinf.workers.rollout.sglang.server_args import validate_env
-
-        validate_env(
-            sglang_cfg.get("env", None),
-            backend_type=sglang_cfg.get("backend_type", "engine"),
-            session_server_enabled=True,
-        )
 
     session_task_type = resolve_session_task_type(cfg)
     if session_task_type == "agentic":
-        _validate_agentic_session_server_cfg(cfg, only_eval=only_eval)
+        _validate_agentic_session_server_cfg(cfg)
     elif session_task_type == "embodied":
         _validate_embodied_session_server_cfg(cfg, only_eval=only_eval)
     else:

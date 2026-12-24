@@ -12,19 +12,12 @@ needs changing and you want to know which one and why.
 Turning It On
 -------------
 
-Set ``runner.async_mode: true`` and choose ``sglang`` or ``vllm`` as
-``rollout.rollout_backend``. Both use the same multi-turn agent loop and
-rollout buffer. For vLLM text training, start with
-``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml``.
-It enables the :doc:`session server <session_server>` and places each FSDP
-rank and its vLLM server on the same GPU on a single node.
-
-For SGLang, asynchronous training is a runner switch on top of an agentic configuration,
-plus two requirements on how the job is deployed. The actor and the rollout
-must sit on separate GPUs, because both run at the same time, and the rollout
-must use the SGLang server backend, because the weight sync pauses and resumes
-generation through the server's HTTP routes. Starting from a synchronous
-Search-R1 configuration, these are the lines that change:
+Asynchronous training is a runner switch on top of an agentic configuration,
+plus two deployment requirements. The actor and the rollout run concurrently
+(typically on separate GPUs), and the rollout must use a server backend
+(``backend_type: server`` on SGLang or vLLM), because weight sync pauses and
+resumes generation through the server's HTTP routes. Starting from a
+synchronous Search-R1 configuration, these are the lines that change:
 
 .. code-block:: yaml
 
@@ -108,8 +101,8 @@ How It Fits Together
 
 Four components take part:
 
-- the **rollout worker**, which runs the SGLang server backend and holds the
-  generation engines;
+- the **rollout worker**, which runs the HTTP server backend (SGLang or vLLM)
+  and holds the generation engines;
 - the **agent loop**, which drives each multi-turn trajectory: it sends
   generation requests, parses tool calls, queries the tools, and appends the
   tool responses until the trajectory ends;
@@ -273,8 +266,9 @@ rollout, giving the rollout more capacity or generating with a smaller model.
 Limitations
 -----------
 
-Asynchronous agentic RL uses a multi-turn agent loop. SGLang supports
-Megatron and FSDP actors. vLLM supports FSDP text training
-with the session server. There is no off-policy
-correction: the rollout logprob is used directly as the PPO old logprob, so
-the staleness bounds above keep the training data close to the current policy.
+Asynchronous agentic RL uses a multi-turn agent loop with a server rollout
+backend (see the backend support table in :doc:`Session Server
+<session_server>` for per-backend actor, placement, and feature support). There
+is no off-policy correction: the rollout logprob is used directly as the PPO
+old logprob, so the staleness bounds above keep the training data close to the
+current policy.

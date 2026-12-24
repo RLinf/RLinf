@@ -229,7 +229,22 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
            'data.train_data_paths=["./Search-R1-Data/searchr1_train_glm.jsonl"]' \
            tools.search.server_addr=localhost:8000
 
-      See :doc:`Async Agentic RL </rst_source/guides/async_agentic>` for tuning ``max_inflight_groups``, ``max_buffered_groups``, ``max_actor_accept_staleness``, and ``rollout.pause_mode`` (retract, in_place, drain). To run with the session server—including a single-node 8-GPU FSDP2 example—see :doc:`Session Server </rst_source/guides/session_server>`.
+      See :doc:`Async Agentic RL </rst_source/guides/async_agentic>` for tuning ``max_inflight_groups``, ``max_buffered_groups``, ``max_actor_accept_staleness``, and ``rollout.pause_mode`` (retract, in_place, drain).
+
+      **Launch (Single-Node 8×GPU FSDP + Session Server)**
+
+      Use ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_session_server.yaml`` (SGLang) or ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml`` (vLLM 0.34.0 on CUDA 13; install via ``rlinf install agentic --engine vllm --vllm 0.34.0``).
+
+      Both configs place FSDP2 on GPUs 0–3 and four rollout servers on GPUs 4–7. Edit ``rollout.model.model_path``, ``data.train_data_paths``, and ``tools.search.server_addr`` in the YAML (replacing the ``/path/to/...`` placeholders) or pass overrides at launch:
+
+      .. code-block:: bash
+
+         rlinf train searchr1/train_qwen2.5_fsdp_async_vllm \
+           rollout.model.model_path=./Qwen2.5-3B-Instruct \
+           'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
+           tools.search.server_addr=localhost:8000
+
+      See :doc:`Session Server </rst_source/guides/session_server>` for backend capabilities, multi-node security notes, and routing options.
 
       .. dropdown:: Async metrics, resume, and limitations
 
@@ -237,7 +252,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
          **Resume:** checkpoints save the dataloader position to ``data/data.pt`` and skip prompts already issued before saving (192 on the default Qwen config: 128 in-flight/buffered + 64 prefetched).
 
-         **Limitations:** requires a Megatron or FSDP actor, multi-turn agent loop, SGLang server backend, and disaggregated placement; uses rollout logprobs directly (``algorithm.recompute_logprobs: False``); monitor ``dropped_groups`` when enabling ``reject_equal_reward`` (``max_dropped_groups_per_step`` defaults to 10 × batch size).
+         **Limitations:** requires a Megatron or FSDP actor, multi-turn agent loop, and an SGLang or vLLM server backend (see :doc:`Session Server </rst_source/guides/session_server>` for per-backend actor and placement rules); uses rollout logprobs directly (``algorithm.recompute_logprobs: False``); monitor ``dropped_groups`` when enabling ``reject_equal_reward`` (``max_dropped_groups_per_step`` defaults to 10 × batch size).
 
 Visualization and Results
 -------------------------

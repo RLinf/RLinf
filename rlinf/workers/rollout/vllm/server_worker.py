@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from omegaconf import DictConfig, OmegaConf
 
 from rlinf.scheduler import Cluster, Worker, WorkerGroup
@@ -29,10 +31,10 @@ class VLLMServerWorker(Worker):
     """Own one vLLM instance and control generation during weight updates."""
 
     def __init__(
-        self, cfg: DictConfig, placement: ModelParallelComponentPlacement | None = None
+        self, cfg: DictConfig, placement: ModelParallelComponentPlacement
     ) -> None:
         super().__init__()
-        self._transport = "nccl" if placement and placement.is_disaggregated else "ipc"
+        self._transport = "nccl" if placement.is_disaggregated else "ipc"
         self._cfg = cfg
         self._process: VLLMServerProcess | None = None
 
@@ -92,9 +94,7 @@ class VLLMServerWorker(Worker):
                 raise RuntimeError(f"No WTE sender registered for {sender.get_name()}")
             host = self.worker_info.node_ip
             args["rlinf_wte_sender_ip"] = info.node_ip
-            args["middleware"] = [
-                "rlinf.workers.rollout.vllm.process._WtePeerWhitelist"
-            ]
+            args["middleware"] = ["rlinf.workers.rollout.vllm.process.WtePeerWhitelist"]
         self._process = VLLMServerProcess(
             args,
             self.acquire_free_port(),
@@ -171,6 +171,59 @@ class VLLMServerWorker(Worker):
             self.stop()
         finally:
             super()._shutdown(unregister=unregister)
+
+    @classmethod
+    def validate_runner_placement(
+        cls, placement: ModelParallelComponentPlacement
+    ) -> None:
+        """Allow disaggregated or single-node collocated vLLM placement."""
+        assert placement.is_disaggregated or placement.is_collocated, (
+            "AsyncAgentRunner: vLLM supports only disaggregated or "
+            f"single-node collocated placement, got {placement.placement_mode}."
+        )
+
+    @classmethod
+    def validate_async_placement(
+        cls,
+        cfg: DictConfig,
+        placement: ModelParallelComponentPlacement,
+        cluster: Cluster,
+    ) -> None:
+        """Allow disaggregated NCCL or single-node 1:1 collocated IPC."""
+        if placement.is_collocated:
+            if (
+                cluster.num_nodes != 1
+                or placement.rollout_num_model_instances != placement.actor_world_size
+            ):
+                raise ValueError(
+                    "vLLM IPC requires one node and one server per actor rank (TP=PP=1)."
+                )
+            if OmegaConf.select(cfg, "actor.enable_offload", default=False):
+                raise ValueError(
+                    "Collocated async vLLM keeps the actor and vLLM resident "
+                    "concurrently and requires actor.enable_offload=false."
+                )
+            return
+        if not placement.is_disaggregated:
+            raise ValueError(
+                "Async agent training requires the actor and the rollout "
+                "to be deployed on separate GPUs (disaggregated placement); "
+                "the current placement mode is "
+                f"{placement.placement_mode.name}."
+            )
+
+    @classmethod
+    def pause_before_initial_sync(cls) -> bool:
+        """vLLM requires a pause before the initial WTE weight transfer."""
+        return True
+
+    @classmethod
+    def sync_weights_from_actor(
+        cls, actor: Any, rollout_target: Any, version: int
+    ) -> None:
+        """Push weights directly through WTE, then verify the committed version."""
+        actor.sync_model_to_rollout(version=version).wait()
+        rollout_target.sync_model_from_actor(version=version).wait()
 
 
 def connect_session_server(

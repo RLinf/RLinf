@@ -14,10 +14,11 @@
 
 import asyncio
 import copy
+import logging
 import sys
 import traceback
 from collections.abc import Iterable, Mapping
-from typing import Any, Literal, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 from omegaconf import DictConfig, OmegaConf
 
@@ -47,6 +48,10 @@ from rlinf.workers.rollout.utils import (
     RunningStatusManager,
     print_sglang_outputs,
 )
+
+if TYPE_CHECKING:
+    from rlinf.scheduler import Cluster
+    from rlinf.utils.placement import ModelParallelComponentPlacement
 
 
 class SGLangWorker(Worker):
@@ -1121,3 +1126,53 @@ class SGLangWorker(Worker):
             )
             self._inflight_generates.add(task)
             task.add_done_callback(self._inflight_generates.discard)
+
+    @classmethod
+    def validate_runner_placement(
+        cls, placement: "ModelParallelComponentPlacement"
+    ) -> None:
+        """Require disaggregated placement for async SGLang rollout."""
+        assert placement.is_disaggregated, (
+            "AsyncAgentRunner: rollout and actor must be deployed "
+            "separately (disaggregated placement); with a shared placement "
+            "the runner does not manage weight offload / onload."
+        )
+
+    @classmethod
+    def validate_async_placement(
+        cls,
+        cfg: DictConfig,
+        placement: "ModelParallelComponentPlacement",
+        cluster: "Cluster",
+    ) -> None:
+        """Require disaggregated placement and warn on in-place prefix reuse."""
+        del cluster
+        if not placement.is_disaggregated:
+            raise ValueError(
+                "Async agent training requires the actor and the rollout "
+                "to be deployed on separate GPUs (disaggregated placement); "
+                "the current placement mode is "
+                f"{placement.placement_mode.name}."
+            )
+        if OmegaConf.select(cfg, "rollout.pause_mode", default="retract") == "in_place":
+            logging.warning(
+                "rollout.pause_mode=in_place keeps the prefix cache across "
+                "weight syncs, so later requests reuse prefix KV computed "
+                "with older weights; this staleness is not reflected in "
+                "version_start/version_end. retract is recommended for "
+                "training."
+            )
+
+    @classmethod
+    def pause_before_initial_sync(cls) -> bool:
+        """SGLang does not need a pause before generation starts."""
+        return False
+
+    @classmethod
+    def sync_weights_from_actor(
+        cls, actor: Any, rollout_target: Any, version: int
+    ) -> None:
+        """Run RLinf's concurrent actor-send / rollout-receive handshake."""
+        actor.sync_model_to_rollout()
+        rollout_target.sync_model_from_actor(version=version).wait()
+        actor.del_reshard_state_dict().wait()

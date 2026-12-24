@@ -58,6 +58,7 @@ from rlinf.workers.rollout.session_server.payload import (
     PayloadPart,
     PayloadWriter,
 )
+from rlinf.workers.rollout.utils import get_agentic_session_adapter_cls
 
 logger = get_logger()
 
@@ -164,6 +165,7 @@ async def _sample(url, processor):
     media_base = f"http://127.0.0.1:{port}"
     entry = AgenticEntry(
         cfg,
+        adapter=get_agentic_session_adapter_cls(cfg)(cfg),
         rank=0,
         select_backend_client=lambda _: client,
         get_media_base_url=lambda: media_base,

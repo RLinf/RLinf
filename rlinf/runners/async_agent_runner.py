@@ -33,6 +33,10 @@ from rlinf.workers.agent.agent_loop import AgentLoopWorker
 from rlinf.workers.agent.tool_worker import ToolWorker, ToolWorkerInfo
 from rlinf.workers.reward.reward_worker import RewardWorker
 from rlinf.workers.rollout.session_server.payload import create_payload_channels
+from rlinf.workers.rollout.utils import (
+    get_agentic_session_adapter_cls,
+    get_server_rollout_worker_cls,
+)
 from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBufferWorker
 
 if typing.TYPE_CHECKING:
@@ -45,6 +49,7 @@ if typing.TYPE_CHECKING:
     from rlinf.workers.rollout.session_server.server_worker import SessionServerGroup
     from rlinf.workers.rollout.sglang.router_worker import SGLangRouterWorker
     from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+    from rlinf.workers.rollout.vllm.server_worker import VLLMServerWorker
     from rlinf.workers.rollout.vllm.vllm_worker import VLLMWorker
 
 logging.getLogger().setLevel(logging.INFO)
@@ -85,13 +90,10 @@ class AsyncAgentRunner(AgentRunner):
         session_server: Optional["SessionServerGroup"] = None,
         session_router: Optional["SGLangRouterWorker"] = None,
     ):
-        self._rollout_backend = cfg.get("rollout", {}).get("rollout_backend", "sglang")
-        if self._rollout_backend == "sglang":
-            assert placement.is_disaggregated, (
-                "AsyncAgentRunner: rollout and actor must be deployed "
-                "separately (disaggregated placement); with a shared placement "
-                "the runner does not manage weight offload / onload."
-            )
+        self._rollout_worker_cls: type["SGLangWorker | VLLMServerWorker"] = (
+            get_server_rollout_worker_cls(cfg)
+        )
+        self._rollout_worker_cls.validate_runner_placement(placement)
         assert reward is None, (
             "AsyncAgentRunner: reward workers are invoked once per training "
             "step by the synchronous runner and are not supported here; "
@@ -182,17 +184,11 @@ class AsyncAgentRunner(AgentRunner):
                     self.pause_mode
                 ).wait()
         with self.timer("sync/transfer"):
-            # RLinf sends need a concurrent receiver. WTE completes the push
-            # before the rollout can verify its committed version.
-            if self._rollout_backend == "sglang":
-                self.actor.sync_model_to_rollout()
-            elif self._rollout_backend == "vllm":
-                self.actor.sync_model_to_rollout(version=version).wait()
-            self._rollout_target(instance_ids).sync_model_from_actor(
-                version=version
-            ).wait()
-            if self._rollout_backend == "sglang":
-                self.actor.del_reshard_state_dict().wait()
+            self._rollout_worker_cls.sync_weights_from_actor(
+                self.actor,
+                self._rollout_target(instance_ids),
+                version=version,
+            )
         if pause_generation:
             with self.timer("sync/continue"):
                 self._rollout_target(instance_ids).continue_generation().wait()
@@ -226,21 +222,12 @@ class AsyncAgentRunner(AgentRunner):
             )
             for server_index, node_rank in enumerate(node_ranks)
         ]
-        router_url = None
-        if self._rollout_backend == "sglang":
-            from rlinf.workers.rollout.sglang import attach_workers_to_router
-
-            router_url = attach_workers_to_router(
-                self._session_router, self.rollout, init_router=True
-            )
-        elif self._rollout_backend == "vllm":
-            from rlinf.workers.rollout.vllm.server_worker import connect_session_server
-
-            connect_session_server(
-                self._session_server,
-                self.rollout,
-                self.component_placement.rollout_num_model_instances,
-            )
+        router_url = get_agentic_session_adapter_cls(self.cfg).connect_endpoints(
+            self._session_server,
+            self.rollout,
+            self._session_router,
+            self.component_placement,
+        )
         self._session_server.serve(
             router_url,
             self.agent_output_channel,
@@ -349,12 +336,11 @@ class AsyncAgentRunner(AgentRunner):
 
         self.run_timer.start_time()
 
-        # First weight sync, with the version at the resume point. SGLang
-        # has no generation to pause yet. vLLM requires a pause even for
-        # the initial transfer. Its timing is discarded so it does not
-        # add to the first step's.
+        # First weight sync, with the version at the resume point. Its timing
+        # is discarded so it does not add to the first step's.
         self._sync_weights_for_instances(
-            version=self.global_steps, pause_generation=self._rollout_backend == "vllm"
+            version=self.global_steps,
+            pause_generation=self._rollout_worker_cls.pause_before_initial_sync(),
         )
         self.rollout_buffer.set_loaded_versions(self._rollout_loaded_versions).wait()
         self._push_loaded_versions_to_session_servers()

@@ -1660,12 +1660,20 @@ sglang_torch_version() {
     esac
 }
 
+# Torch a vLLM release is built against ("-": the project default).
+vllm_torch_version() {
+    case "$1" in
+        0.8.5)  echo "2.6.0" ;;
+        0.34.0) echo "2.14.0" ;;
+        *)      echo "-" ;;
+    esac
+}
+
 agentic_torch_for_engine() {
-    case "$(effective_engine):$(effective_engine_version)" in
-        sglang:*)   sglang_torch_version "$(effective_engine_version)" ;;
-        vllm:0.8.5) echo "2.6.0" ;;
-        vllm:0.34.0) echo "2.14.0" ;;
-        *)          echo "-" ;;
+    case "$(effective_engine)" in
+        sglang) sglang_torch_version "$(effective_engine_version)" ;;
+        vllm)   vllm_torch_version "$(effective_engine_version)" ;;
+        *)      echo "-" ;;
     esac
 }
 
@@ -1673,6 +1681,11 @@ engine_uses_mcore018_stack() {
     local torch_ver
     torch_ver=$(agentic_torch_for_engine)
     [ "$torch_ver" = "-" ] || [ "$torch_ver" = "2.14.0" ] || [ "$torch_ver" = "2.14.1" ]
+}
+
+# vLLM 0.34.0 server mode supports FSDP actors only and needs no Megatron stack.
+engine_supports_megatron() {
+    ! { [ "$(effective_engine)" = "vllm" ] && [ "$(effective_engine_version)" = "0.34.0" ]; }
 }
 
 agentic_cuda_line() {
@@ -1769,6 +1782,22 @@ install_sglang() {
     echo "[install.sh] Installed sglang ${version}${*:+ with extras: $*} for $(agentic_cuda_line)."
 }
 
+# Installs vLLM $1 for the CUDA line, then the extras named by the other args.
+install_vllm() {
+    local version="$1" extra extra_req
+    shift
+    install_engine_requirements "$(agentic_requirements_file vllm "$version")"
+    for extra in "$@"; do
+        extra_req="$SCRIPT_DIR/agentic/vllm_${version}_${extra}.txt"
+        if [ ! -f "$extra_req" ]; then
+            echo "[install.sh] ERROR: vllm ${version} has no '${extra}' requirements (${extra_req})." >&2
+            exit 1
+        fi
+        install_engine_requirements "$extra_req"
+    done
+    echo "[install.sh] Installed vllm ${version}${*:+ with extras: $*} for $(agentic_cuda_line)."
+}
+
 derive_torchcodec_spec() {
     local tmaj="$1" tmin="$2"
     [ "$tmaj" = "2" ] || { echo ""; return 0; }
@@ -1782,6 +1811,8 @@ derive_torchcodec_spec() {
         *)
             if [ "$tmin" -le 5 ] 2>/dev/null; then
                 echo "torchcodec==0.1"
+            elif [ "$tmin" -ge 14 ] 2>/dev/null; then
+                echo "torchcodec>=0.14"
             elif [ "$tmin" -ge 12 ] 2>/dev/null; then
                 echo "torchcodec>=0.12"
             else
@@ -1862,9 +1893,9 @@ apply_torch_override() {
     fi
     if torch_needs_setuptools77 "$_eff_torch" \
         && [[ ! " ${ENV_OVERRIDE_REPLACEMENTS[*]} " =~ " setuptools" ]]; then
-        # torch 2.14 requires setuptools>=77.0.3, above the project-wide
-        # setuptools<75.9 override; setuptools 82 removes pkg_resources.
-        ENV_OVERRIDE_REPLACEMENTS+=("setuptools>=77.0.3,<82")
+        # torch 2.14 requires setuptools>=77.0.3, nvidia-modelopt requires >=80,
+        # and vllm requires <81.0.0 (setuptools 82 removes pkg_resources).
+        ENV_OVERRIDE_REPLACEMENTS+=("setuptools>=80,<81.0.0")
     fi
     if [ -f "$PYPROJECT_FILE" ]; then
         _cur_torchcodec=$(sed -nE 's/.*"(torchcodec[<>=!][^"]*)".*/\1/p' "$PYPROJECT_FILE" | head -1)
@@ -2264,18 +2295,27 @@ print(f"{parts[0]}.{parts[1]}")
 EOF
 )
 
-    # Accelerator tag of the wheel: cu12 for CUDA 12.x, rocm7.2 for ROCm 7.2.
+    # Accelerator tag of the wheel: prefer torch's CUDA major so a cu13 torch
+    # on a cu12 toolkit image still fetches prebuilt cu13 wheels.
     local cu_tag
     if [ "$PLATFORM" = "amd" ]; then
         cu_tag="rocm${ROCM_VERSION}"
     else
         local cuda_mm cuda_major
-        cuda_mm=$(detect_cuda_major_minor) || {
-            echo "[install.sh] Could not detect CUDA version; falling back to source build." >&2
-            FLASH_ATTENTION_FORCE_BUILD=TRUE uv pip install "flash-attn==${flash_ver}" --no-build-isolation
-            return 0
-        }
-        cuda_major="${cuda_mm%% *}"
+        cuda_major=$(python - <<'EOF' 2>/dev/null || true
+import torch
+v = (torch.version.cuda or "").split(".")
+print(v[0] if v and v[0] else "")
+EOF
+)
+        if [ -z "$cuda_major" ]; then
+            cuda_mm=$(detect_cuda_major_minor) || {
+                echo "[install.sh] Could not detect CUDA version; falling back to source build." >&2
+                FLASH_ATTENTION_FORCE_BUILD=TRUE uv pip install "flash-attn==${flash_ver}" --no-build-isolation
+                return 0
+            }
+            cuda_major="${cuda_mm%% *}"
+        fi
         cu_tag="cu${cuda_major}"
     fi
     local torch_tag="torch${torch_mm}"        # e.g. torch2.6
@@ -5149,6 +5189,8 @@ install_agentic() {
     uv sync --extra agentic --active "${PLATFORM_UV_SYNC_ARGS[@]}" --no-install-project
     if [ "$engine" = "sglang" ]; then
         install_sglang "$engine_ver"
+    elif [ "$engine" = "vllm" ]; then
+        install_vllm "$engine_ver"
     else
         install_engine_requirements "$engine_req"
     fi
@@ -5158,38 +5200,45 @@ install_agentic() {
         bash $SCRIPT_DIR/sys_deps.sh "$PLATFORM"
     fi
 
-    # Megatron-LM
-    # Use MEGATRON_PATH as the checkout location if set (shared, cloned on first use);
-    # otherwise clone into the venv.
-    local megatron_branch="core_r0.13.0"
-    # megatron-bridge 0.5.0 needs mcore 0.18+.
-    [ "$mcore018_stack" -eq 1 ] && megatron_branch="core_r0.18.0"
-    local megatron_dir
-    megatron_dir=$(clone_or_reuse_repo MEGATRON_PATH "$VENV_DIR/Megatron-LM" https://github.com/NVIDIA/Megatron-LM.git -b "$megatron_branch")
+    if engine_supports_megatron; then
+        # Megatron-LM
+        # Use MEGATRON_PATH as the checkout location if set (shared, cloned on first use);
+        # otherwise clone into the venv.
+        local megatron_branch="core_r0.13.0"
+        # megatron-bridge 0.5.0 needs mcore 0.18+.
+        [ "$mcore018_stack" -eq 1 ] && megatron_branch="core_r0.18.0"
+        local megatron_dir
+        megatron_dir=$(clone_or_reuse_repo MEGATRON_PATH "$VENV_DIR/Megatron-LM" https://github.com/NVIDIA/Megatron-LM.git -b "$megatron_branch")
 
-    echo "export PYTHONPATH=$(realpath "$megatron_dir"):\$PYTHONPATH" >> "$VENV_DIR/bin/activate"
+        echo "export PYTHONPATH=$(realpath "$megatron_dir"):\$PYTHONPATH" >> "$VENV_DIR/bin/activate"
 
-    # If TEST_BUILD is 1, skip the heavy transformer-engine build (megatron.txt
-    # pins TE 2.1.0; the mcore 0.18 stack builds TE 2.17 instead).
-    if [ "$TEST_BUILD" -ne 1 ]; then
-        if [ "$mcore018_stack" -eq 1 ]; then
-            if [ -f /etc/profile.d/cuda.sh ]; then
-                source /etc/profile.d/cuda.sh
+        # If TEST_BUILD is 1, skip the heavy transformer-engine build (megatron.txt
+        # pins TE 2.1.0; the mcore 0.18 stack builds TE 2.17 instead).
+        if [ "$TEST_BUILD" -ne 1 ]; then
+            if [ "$mcore018_stack" -eq 1 ]; then
+                if [ -f /etc/profile.d/cuda.sh ]; then
+                    source /etc/profile.d/cuda.sh
+                fi
+                install_te_2_17
+            else
+                uv pip install -r $SCRIPT_DIR/agentic/megatron.txt --no-build-isolation
             fi
-            install_te_2_17
-        else
-            uv pip install -r $SCRIPT_DIR/agentic/megatron.txt --no-build-isolation
         fi
+
+        if [ "$mcore018_stack" -eq 1 ]; then
+            # megatron-bridge requires Python 3.12; an explicit --python below that
+            # still gets the rest of the stack, just without Megatron-Bridge models.
+            if python -c 'import sys; sys.exit(sys.version_info < (3, 12))'; then
+                install_mbridge
+            else
+                echo "[install.sh] WARNING: skipping megatron-bridge, which needs Python 3.12 (venv has $(python -V 2>&1))." >&2
+            fi
+        fi
+    else
+        echo "[install.sh] ${engine} ${engine_ver} uses FSDP only; skipping Megatron-LM, Transformer Engine, and megatron-bridge."
     fi
 
     if [ "$mcore018_stack" -eq 1 ]; then
-        # megatron-bridge requires Python 3.12; an explicit --python below that
-        # still gets the rest of the stack, just without Megatron-Bridge models.
-        if python -c 'import sys; sys.exit(sys.version_info < (3, 12))'; then
-            install_mbridge
-        else
-            echo "[install.sh] WARNING: skipping megatron-bridge, which needs Python 3.12 (venv has $(python -V 2>&1))." >&2
-        fi
         select_flash_attn_variant
         setup_nccl_env
     fi

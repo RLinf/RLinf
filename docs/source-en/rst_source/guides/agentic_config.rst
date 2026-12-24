@@ -227,7 +227,7 @@ Do not set runtime-assigned or RLinf-managed fields (such as ``host``, ``port``,
      - Description
    * - ``rollout.vllm.backend_type``
      - ``engine`` (default) or ``server``. The ``server`` backend requires asynchronous
-       FSDP sessions with ``algorithm.kl_beta=0``.
+       FSDP sessions with ``algorithm.kl_beta=0`` and ``algorithm.reinpp_kl_beta=0``.
    * - ``rollout.vllm.attention_backend``
      - Attention backend (``FLASH_ATTN`` or ``XFORMERS``).
    * - ``rollout.vllm.enable_chunked_prefill``

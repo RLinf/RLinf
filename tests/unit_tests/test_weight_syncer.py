@@ -2595,7 +2595,10 @@ def test_actor_weight_dst_mapping_is_a_tuple_sent_as_a_list(
     from test_placement import create_fake_cluster
 
     from rlinf.utils.placement import ModelParallelComponentPlacement
-    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+    from rlinf.workers.rollout.utils import (
+        ChannelWeightSyncer,
+        create_rollout_weight_syncer,
+    )
 
     cfg = OmegaConf.create(
         {
@@ -2605,6 +2608,7 @@ def test_actor_weight_dst_mapping_is_a_tuple_sent_as_a_list(
             },
             "actor": {"model": {}, "sync_precision": "bf16"},
             "rollout": {
+                "group_name": "RolloutGroup",
                 "rollout_backend": "sglang",
                 "sglang": {"backend_type": "server"},
                 "tensor_parallel_size": rollout_tp,
@@ -2616,16 +2620,18 @@ def test_actor_weight_dst_mapping_is_a_tuple_sent_as_a_list(
     )
     assert not placement.is_disaggregated
 
-    class LocalActor(FSDPActor):
-        def __init__(self):
-            self._component_placement = placement
-            self._rank = actor_rank
-            self._logger = logging.getLogger(__name__)
-            self._stacklevel = 1
-
-    actor = LocalActor()
-    actor._setup_rollout_weight_dst_ranks()
-    assert actor._weight_dst_rank_in_rollout == expected_dst
+    syncer = create_rollout_weight_syncer(
+        cfg.rollout,
+        placement,
+        rank=actor_rank,
+        device=0,
+        bucket_size=32,
+        sync_precision="bf16",
+        param_names=[],
+        send_hf_weights=lambda *a, **kw: None,
+    )
+    assert isinstance(syncer, ChannelWeightSyncer)
+    assert syncer.targets == [expected_dst]
 
     sent = []
 
@@ -2640,7 +2646,7 @@ def test_actor_weight_dst_mapping_is_a_tuple_sent_as_a_list(
     Transport().send_hf_weights(
         _TinyWeightSyncModel().state_dict(),
         "RolloutGroup",
-        [actor._weight_dst_rank_in_rollout],
+        syncer.targets,
         cpu_offload=True,
     )
     assert sent and all(dst == list(expected_dst) for dst in sent)
@@ -2655,6 +2661,7 @@ def test_fsdp_llm_actor_cuda_ipc_weight_sync():
     from types import SimpleNamespace
 
     from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+    from rlinf.workers.rollout.utils import ChannelWeightSyncer
 
     sent = []
     events = []
@@ -2670,7 +2677,6 @@ def test_fsdp_llm_actor_cuda_ipc_weight_sync():
             self._cfg = OmegaConf.create({"model": {}, "sync_precision": "bf16"})
             self._component_placement = None
             self._rank = 0
-            self._rollout_group_name = "RolloutGroup"
             self._logger = logging.getLogger(__name__)
             self._stacklevel = 1
             self.is_pipeline = False
@@ -2679,7 +2685,13 @@ def test_fsdp_llm_actor_cuda_ipc_weight_sync():
             self.device = Worker.torch_platform.current_device()
             self.model = _TinyWeightSyncModel().to(self.device)
             self.bucket_capacity = 32
-            self._weight_dst_rank_in_rollout = (0, 0)
+            self._weight_syncer = ChannelWeightSyncer(
+                self.send_hf_weights,
+                "RolloutGroup",
+                [(0, 0)],
+                use_cuda_ipc=True,
+                sync_precision="bf16",
+            )
 
         def get_model_state_dict(self, cpu_offload, full_state_dict):
             assert not cpu_offload and not full_state_dict
@@ -5671,21 +5683,21 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
     ranks and disable CUDA IPC when syncing weights to rollout."""
     import inspect
 
+    from test_placement import create_fake_cluster
+
     import rlinf.workers.actor.fsdp_actor_worker as fsdp_actor_mod
+    from rlinf.utils.placement import ModelParallelComponentPlacement
+    from rlinf.workers.rollout.utils import (
+        ChannelWeightSyncer,
+        create_rollout_weight_syncer,
+    )
 
     monkeypatch.setattr(fsdp_actor_mod, "clear_memory", lambda sync=False: None)
     FSDPActor = fsdp_actor_mod.FSDPActor
 
     captured: dict = {}
-    worker = FSDPActor.__new__(FSDPActor)
-    worker._cfg = OmegaConf.create({})
-    worker._rollout_group_name = "RolloutGroup"
-    worker.enable_offload = False
-    worker.is_disaggregated = True
-    worker.is_pipeline = False
-    worker._weight_dst_rank_in_rollout = [(0, 0), (1, 0)]
-    worker.get_model_state_dict = lambda **kwargs: {"w": torch.zeros(2)}
-    worker.send_hf_weights = lambda state_dict, group_name, targets, **kwargs: (
+
+    def record_send(state_dict, group_name, targets, **kwargs):
         captured.update(
             {
                 "group_name": group_name,
@@ -5694,6 +5706,38 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
                 "dtype": kwargs["dtype"],
             }
         )
+
+    worker = FSDPActor.__new__(FSDPActor)
+    worker.enable_offload = False
+    worker.get_model_state_dict = lambda **kwargs: {"w": torch.zeros(2)}
+
+    disagg_cfg = OmegaConf.create(
+        {
+            "cluster": {
+                "num_nodes": 1,
+                "component_placement": {"actor": "0", "rollout,reward": "1-2"},
+            },
+            "actor": {"model": {}},
+            "rollout": {
+                "group_name": "RolloutGroup",
+                "rollout_backend": "sglang",
+                "sglang": {"backend_type": "server"},
+                "tensor_parallel_size": 1,
+            },
+        }
+    )
+    disagg_placement = ModelParallelComponentPlacement(
+        disagg_cfg, create_fake_cluster(1, accelerators_per_node=4)
+    )
+    worker._weight_syncer = create_rollout_weight_syncer(
+        disagg_cfg.rollout,
+        disagg_placement,
+        rank=0,
+        device=0,
+        bucket_size=32,
+        sync_precision=None,
+        param_names=["w"],
+        send_hf_weights=record_send,
     )
 
     inspect.unwrap(FSDPActor.sync_model_to_rollout)(worker)
@@ -5705,8 +5749,34 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
     }
 
     captured.clear()
-    worker.is_disaggregated = False
-    worker._weight_dst_rank_in_rollout = (0, 0)
+    colloc_cfg = OmegaConf.create(
+        {
+            "cluster": {
+                "num_nodes": 1,
+                "component_placement": {"actor,rollout,reward": "0-1"},
+            },
+            "actor": {"model": {}},
+            "rollout": {
+                "group_name": "RolloutGroup",
+                "rollout_backend": "sglang",
+                "sglang": {"backend_type": "server"},
+                "tensor_parallel_size": 1,
+            },
+        }
+    )
+    colloc_placement = ModelParallelComponentPlacement(
+        colloc_cfg, create_fake_cluster(1, accelerators_per_node=4)
+    )
+    worker._weight_syncer = create_rollout_weight_syncer(
+        colloc_cfg.rollout,
+        colloc_placement,
+        rank=0,
+        device=0,
+        bucket_size=32,
+        sync_precision=None,
+        param_names=["w"],
+        send_hf_weights=record_send,
+    )
     inspect.unwrap(FSDPActor.sync_model_to_rollout)(worker)
     assert captured == {
         "group_name": "RolloutGroup",
@@ -5714,6 +5784,60 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
         "use_cuda_ipc": True,
         "dtype": None,
     }
+
+    vllm_engine_rollout = OmegaConf.create(
+        {
+            "group_name": "RolloutGroup",
+            "rollout_backend": "vllm",
+            "vllm": {"backend_type": "engine"},
+            "tensor_parallel_size": 1,
+        }
+    )
+    assert isinstance(
+        create_rollout_weight_syncer(
+            vllm_engine_rollout,
+            colloc_placement,
+            rank=0,
+            device=0,
+            bucket_size=32,
+            sync_precision=None,
+            param_names=["w"],
+            send_hf_weights=record_send,
+        ),
+        ChannelWeightSyncer,
+    )
+
+    with pytest.raises(ValueError, match="Unsupported rollout_backend"):
+        create_rollout_weight_syncer(
+            OmegaConf.create(
+                {"group_name": "RolloutGroup", "rollout_backend": "bogus"}
+            ),
+            colloc_placement,
+            rank=0,
+            device=0,
+            bucket_size=32,
+            sync_precision=None,
+            param_names=["w"],
+            send_hf_weights=record_send,
+        )
+
+    with pytest.raises(ValueError, match="Unsupported rollout.vllm.backend_type"):
+        create_rollout_weight_syncer(
+            OmegaConf.create(
+                {
+                    "group_name": "RolloutGroup",
+                    "rollout_backend": "vllm",
+                    "vllm": {"backend_type": "bogus"},
+                }
+            ),
+            colloc_placement,
+            rank=0,
+            device=0,
+            bucket_size=32,
+            sync_precision=None,
+            param_names=["w"],
+            send_hf_weights=record_send,
+        )
 
 
 def test_embodied_weight_sync_drains_buckets_on_resume_failure_and_polls_handles(

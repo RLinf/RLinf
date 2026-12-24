@@ -2498,7 +2498,9 @@ class TestSearchr1AsyncAdmissionCfg:
             ("session_server.topk_log_probs", 3, "topk_log_probs"),
             ("session_server.engine_keep_alive_s", 4, "engine_keep_alive_s"),
             ("agentloop.agentic_tokenizer", "qwen", "agentic_tokenizer"),
+            ("algorithm.reinpp_kl_beta", 0.01, "reinpp_kl_beta"),
             ("rollout.router.enable", True, "rollout.router.enable"),
+            ("actor.enable_offload", True, "enable_offload=false"),
             ("runner.async_mode", False, "async_mode"),
         ],
     )

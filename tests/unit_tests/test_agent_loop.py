@@ -605,11 +605,12 @@ def test_sglang_rollout_receives_before_actor_releases_weights(initial):
     from contextlib import nullcontext
 
     from rlinf.runners.async_agent_runner import AsyncAgentRunner
+    from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
 
     runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
     groups = mock.MagicMock()
     runner.actor, runner.rollout = groups.actor, groups.rollout
-    runner._rollout_backend = "sglang"
+    runner._rollout_worker_cls = SGLangWorker
     runner._rollout_loaded_versions = {0: 0}
     runner.timer = nullcontext
     runner.pause_mode = "retract"
@@ -667,6 +668,7 @@ class TestVllmServerWeightSync:
         )
         placement = SimpleNamespace(
             is_collocated=True,
+            is_disaggregated=False,
             is_pipeline=False,
             rollout_num_model_instances=2,
             actor_world_size=2,
