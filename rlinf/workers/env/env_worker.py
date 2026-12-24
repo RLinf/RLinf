@@ -2193,6 +2193,8 @@ class EnvWorker(Worker):
         self.should_stop = True
         self.log_info("Closing evaluation environments.")
         first_error: BaseException | None = None
+        eval_future = self._eval_future
+        eval_future_was_pending = eval_future is not None and not eval_future.done()
         for env in self.eval_env_list:
             request_stop = get_env_attr(env, "request_stop")
             if request_stop is not None:
@@ -2208,8 +2210,16 @@ class EnvWorker(Worker):
             if not task.done():
                 task.cancel()
         try:
-            if self._eval_future is not None:
-                await asyncio.wait([self._eval_future])
+            if eval_future is not None:
+                await asyncio.wait([eval_future])
+                if eval_future_was_pending and not eval_future.cancelled():
+                    eval_exc = eval_future.exception()
+                    if (
+                        eval_exc is not None
+                        and not isinstance(eval_exc, KeyboardInterrupt)
+                        and first_error is None
+                    ):
+                        first_error = eval_exc
         finally:
             for env in self.eval_env_list:
                 close = (

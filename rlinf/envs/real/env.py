@@ -54,6 +54,7 @@ class RealWorldEnv(gym.Env):
     _realworld_setup_lock: ClassVar[threading.Lock] = threading.Lock()
     _realworld_setup_done: ClassVar[bool] = False
     _stop_requested: bool = False
+    _closed: bool = False
 
     def __init__(
         self,
@@ -324,7 +325,7 @@ class RealWorldEnv(gym.Env):
         env_idx: Optional[np.ndarray] = None,
     ) -> tuple[Observation, EnvInfos]:
         # TODO(agent): Honor reset_state_ids for partial real-environment resets.
-        self._stop_requested = False
+        self._check_stop_requested()
         raw_obs, infos = self.env.reset(seed=seed, options=options)
         self._check_stop_requested()
 

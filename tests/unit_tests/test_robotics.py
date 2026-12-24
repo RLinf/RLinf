@@ -1740,10 +1740,10 @@ def test_env_packages_live_under_sim_or_real():
             "        continue\n"
             "    raise AssertionError(name + ' still resolves')\n"
             # maniskill's task modules reach sapien when instantiated; guard on
-            # sapien availability so non-simulator venvs stay clean.
+            # mani_skill itself since a RoboTwin venv has sapien without it.
             "import rlinf.envs.real, rlinf.envs.utils\n"
             "import importlib.util\n"
-            "if importlib.util.find_spec('sapien') is not None:\n"
+            "if importlib.util.find_spec('mani_skill') is not None:\n"
             "    import rlinf.envs.sim.maniskill\n",
         ],
         cwd=_ROOT,
