@@ -186,6 +186,32 @@ Call Flow
 
 For HTTP and stateful-session examples, see ``rlinf/agents/searchr1/search_tool_worker.py`` and ``rlinf/agents/rstar2/rstar2_agent_loop.py``.
 
+.. dropdown:: Send camera frames with a tool reply
+
+   To show the model what the robot sees after an action, return the camera frames as PNG or JPEG bytes. Match their order to the image placeholders in the prompt. Text-only tools can omit ``images``.
+
+   .. code-block:: python
+
+      response = ToolChannelResponse(
+          success=True, result="Front and wrist views", images=[front_png, wrist_png]
+      )
+
+   Register your camera tool as ``observe``. In the :ref:`Session Server example <session-server-images>`, replace the lines from ``followup`` through ``reply`` with the code below. The chat template inserts one placeholder per image.
+
+   .. code-block:: python
+
+      from rlinf.agents.tool_call import ToolRequest
+
+      observation = await self.tool_call(ToolRequest(name="observe", arguments={}))
+      content = observation.template_content
+      followup, after_eos = render_incremental_user_delta(
+          self.tokenizer, {"role": "user", "content": content}, {}
+      )
+      ended = first["output_ids"][-1:] == [self.tokenizer.eos_token_id]
+      reply = await ask(after_eos if ended else followup, observation.images)
+
+   Pass the image bytes directly. The server retains earlier frames and reuses them on later turns.
+
 3. Implement AgentLoopWorker
 ----------------------------
 
