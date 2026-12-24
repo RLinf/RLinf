@@ -1,22 +1,22 @@
 Add an Env or Robot
 ===================
 
-Start at the smallest layer that fits: if RLinf already supports your physical robot, add a real-world task without writing robotics drivers; for a new simulator or new hardware, follow the corresponding integration guide below.
+Pick the narrowest entry point that matches what you are adding: a new environment (single-instance task, simulator, or OpenEnv service), a custom sandbox runtime, new robot hardware, or a task on hardware RLinf already supports.
 
 .. grid:: 1 2 2 2
    :gutter: 2
 
-   .. grid-item-card:: Custom Environments and Sandboxes
-      :link: ../env_server
-      :link-type: doc
-
-      Implement an ``Env``, ``VectorEnv``, or pure-Python ``Sandbox`` backend and serve it via ``EnvServer``.
-
-   .. grid-item-card:: Simulator Env
+   .. grid-item-card:: Add an Env
       :link: ../new_env
       :link-type: doc
 
-      Wrap a simulator backend, register its environment type, and map action formats.
+      Add a single-instance Python task, a batched simulator, or an external OpenEnv service, then register and serve it.
+
+   .. grid-item-card:: Sandbox Backend
+      :link: ../new_sandbox
+      :link-type: doc
+
+      Implement a custom isolation runtime for command execution, workspace files, and lifecycle hooks.
 
    .. grid-item-card:: Real-World Hardware
       :link: ../new_robot
@@ -33,7 +33,7 @@ Start at the smallest layer that fits: if RLinf already supports your physical r
 .. toctree::
    :hidden:
 
-   Custom Environments and Sandboxes <../env_server>
-   Simulator Env <../new_env>
+   Add an Env <../new_env>
+   Sandbox Backend <../new_sandbox>
    Real-World Hardware <../new_robot>
    Real-World Task <../new_task>
