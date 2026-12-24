@@ -1776,8 +1776,19 @@ class EnvServer(Generic[EnvT]):
                             if self._device is not None and HTTPServer.has_torch()
                             else None
                         )
+                        active_sb = sandbox if set_sandbox else entry.sandbox
+                        # An isolated child only sees its assigned GPU as logical cuda:0,
+                        # so keep the server's configured device over entry_meta["device"].
+                        is_isolated_proc = (
+                            isinstance(active_sb, ProcessSandbox)
+                            and active_sb.isolate_device
+                        )
                         device_meta = {
-                            "device": entry_meta["device"] or fallback_device,
+                            "device": (
+                                fallback_device
+                                if (is_isolated_proc and fallback_device is not None)
+                                else (entry_meta["device"] or fallback_device)
+                            ),
                         }
                     self._meta = {
                         **entry_meta,

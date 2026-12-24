@@ -987,6 +987,9 @@ class EnvClient(Generic[EnvT]):
             raise RuntimeError("EnvClient has been closed.")
         if not self._root_owner and self._parent_view_index is not None:
             await self._root_client.refresh()
+            self._unhealthy_urls = set(self._root_client._unhealthy_urls)
+            self._shard_free_envs = dict(self._root_client._shard_free_envs)
+            self._ordered_shard_urls = list(self._root_client._ordered_shard_urls)
             if 0 <= self._parent_view_index < len(self._root_client._env_table):
                 entry = self._root_client._env_table[self._parent_view_index]
                 self._env_table = [entry]

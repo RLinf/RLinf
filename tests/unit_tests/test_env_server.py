@@ -12465,6 +12465,33 @@ class DynamicMetaEnv(Env):
         return {"action": int(action)}, 0.0, False, False, {}
 
 
+class _IsolatedDeviceMetaEnv(Env):
+    """Spawn-safe env reporting child-local cuda:0 under isolated single-GPU ProcessSandbox."""
+
+    def __init__(self, *, emit_cuda_tensor: bool = False) -> None:
+        self.device = "cuda:0"
+        self._emit_cuda_tensor = emit_cuda_tensor
+
+    def reset(
+        self,
+        *,
+        seed: int | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        del options
+        obs: dict[str, Any] = {"seed": int(seed or 0)}
+        if self._emit_cuda_tensor:
+            import torch
+
+            obs["tensor"] = torch.tensor([float(seed or 0)], device="cuda:0")
+        return obs, {}
+
+    def step(
+        self, action: Any
+    ) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
+        return {"action": int(action)}, 0.0, False, False, {}
+
+
 def test_pr2161_review_regressions(monkeypatch: pytest.MonkeyPatch):
     from rlinf.envs.env import ActionContext
     from rlinf.envs.manifest import EnvManifest
@@ -12889,5 +12916,57 @@ def test_pr2161_review_regressions(monkeypatch: pytest.MonkeyPatch):
                 assert rel_srv.url not in rc3._maybe_leased_urls
             finally:
                 await rc3.close()
+
+        # 9a. Indexed child views (root[i]) sync _unhealthy_urls, _shard_free_envs, and
+        #     _ordered_shard_urls from _root_client on refresh(), so reset() recovers
+        #     after a transient shard error when the shard stays at the same URL.
+        async with (
+            EnvServer(WarmSessionQueryEnv, num_envs=1) as view_s0,
+            EnvServer(WarmSessionQueryEnv, num_envs=1) as view_s1,
+        ):
+            async with EnvServer.from_endpoints([view_s0.url, view_s1.url]) as v_head:
+                async with EnvClient(v_head.url, transport="http-json") as v_root:
+                    view0 = v_root[0]
+                    http_v0 = view0._get_http_client(view_s0.url)
+                    orig_v0_post = http_v0.post
+                    fail_once_v0 = {"reset": True}
+
+                    async def _flaky_view0_post(path, payload=None, *, timeout_s=None):
+                        if path == "/reset" and fail_once_v0["reset"]:
+                            fail_once_v0["reset"] = False
+                            raise ConnectionError("shard restarted")
+                        return await orig_v0_post(path, payload, timeout_s=timeout_s)
+
+                    http_v0.post = _flaky_view0_post  # type: ignore[method-assign]
+                    obs_v0, _ = await view0.reset(seed=9)
+                    assert obs_v0["pos"] == 9
+                    assert view0._bound_url == view_s0.url
+                    assert view0._unhealthy_urls == set()
+                    assert view0._ordered_shard_urls == v_root._ordered_shard_urls
+                    assert view0._shard_free_envs == {view_s0.url: 0, view_s1.url: 1}
+                    await view0.refresh()
+                    assert view0._shard_free_envs == v_root._shard_free_envs
+
+        # 9b. Single non-zero device under ProcessSandbox(isolate_device=True) keeps
+        #     the server's logical device in meta["device"] instead of child-local cuda:0.
+        has_two_gpus = torch.cuda.is_available() and torch.cuda.device_count() >= 2
+        async with EnvServer(
+            functools.partial(_IsolatedDeviceMetaEnv, emit_cuda_tensor=has_two_gpus),
+            num_envs=1,
+            sandbox=ProcessSandbox(isolate_device=True),
+            device="cuda:1",
+        ) as iso_single_srv:
+            async with iso_single_srv.client() as iso_c:
+                assert iso_c.device == torch.device("cuda:1")
+                obs_iso, _ = await iso_c.reset(seed=5)
+                assert obs_iso["seed"] == 5
+                assert iso_c.device == torch.device("cuda:1")
+                assert "devices" not in iso_c._meta
+                assert iso_c[0].device == torch.device("cuda:1")
+                if has_two_gpus:
+                    assert obs_iso["tensor"].device == torch.device("cuda:1")
+            async with EnvClient(iso_single_srv.url) as iso_c_new:
+                assert iso_c_new.device == torch.device("cuda:1")
+                assert iso_c_new[0].device == torch.device("cuda:1")
 
     asyncio.run(_run())
