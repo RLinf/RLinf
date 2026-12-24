@@ -5776,6 +5776,7 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
     disagg_placement = ModelParallelComponentPlacement(
         disagg_cfg, create_fake_cluster(1, accelerators_per_node=4)
     )
+    worker.is_disaggregated = disagg_placement.is_disaggregated
     worker._weight_syncer = create_rollout_weight_syncer(
         disagg_cfg.rollout,
         disagg_placement,
@@ -5814,6 +5815,7 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
     colloc_placement = ModelParallelComponentPlacement(
         colloc_cfg, create_fake_cluster(1, accelerators_per_node=4)
     )
+    worker.is_disaggregated = colloc_placement.is_disaggregated
     worker._weight_syncer = create_rollout_weight_syncer(
         colloc_cfg.rollout,
         colloc_placement,
@@ -7487,6 +7489,7 @@ def test_fsdp_actor_sync_model_to_rollout_clear_memory_policy(monkeypatch):
     import inspect
 
     import rlinf.workers.actor.fsdp_actor_worker as fsdp_actor_mod
+    from rlinf.workers.rollout.utils import ChannelWeightSyncer
 
     clear_calls: list[bool] = []
     offload_calls: list[int] = []
@@ -7497,15 +7500,17 @@ def test_fsdp_actor_sync_model_to_rollout_clear_memory_policy(monkeypatch):
 
     def _make_worker(*, is_disaggregated: bool, enable_offload: bool):
         worker = FSDPActor.__new__(FSDPActor)
-        worker._cfg = OmegaConf.create({})
-        worker._rollout_group_name = "RolloutGroup"
         worker.enable_offload = enable_offload
         worker.is_disaggregated = is_disaggregated
         worker.is_optimizer_offloaded = True
         worker.is_weight_offloaded = False
-        worker._weight_dst_rank_in_rollout = [(0, 0)] if is_disaggregated else (0, 0)
         worker.get_model_state_dict = lambda **kwargs: {"w": torch.zeros(2)}
-        worker.send_hf_weights = lambda *args, **kwargs: None
+        worker._weight_syncer = ChannelWeightSyncer(
+            send_hf_weights=lambda *args, **kwargs: None,
+            group_name="RolloutGroup",
+            targets=[(0, 0)],
+            use_cuda_ipc=not is_disaggregated,
+        )
         worker.offload_param_and_grad = lambda: offload_calls.append(1)
         return worker
 
@@ -7528,6 +7533,7 @@ def test_fsdp_actor_sync_model_to_rollout_clear_memory_policy(monkeypatch):
         _make_worker(is_disaggregated=False, enable_offload=False)
     )
     assert clear_calls == [False]
+    assert offload_calls == [1]
 
 
 def test_iter_named_tensor_buckets_releases_materialized_tensors_before_yield():

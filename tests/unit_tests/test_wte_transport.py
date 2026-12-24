@@ -51,6 +51,7 @@ from torch.multiprocessing.reductions import rebuild_cuda_tensor
 from rlinf.hybrid_engines.weight_syncer import BucketWeightSyncer
 from rlinf.scheduler import AcceleratorType, Cluster, Worker, WorkerAddress
 from rlinf.scheduler.manager import ConnectionManager
+from rlinf.utils import utils
 from rlinf.workers.rollout.utils import create_rollout_weight_syncer
 from rlinf.workers.rollout.vllm import process, server_worker
 from rlinf.workers.rollout.vllm.server_worker import VLLMServerWorker
@@ -1178,16 +1179,23 @@ def _run_sender(rank: int, rendezvous: Path) -> None:
             syncer = BucketWeightSyncer(
                 bucket_size=32, bucket_dtype="bf16", bucket_device="cpu"
             )
-            full_tensor = DTensor.full_tensor
+            # Fit two aligned shards per rank in the first gather and the
+            # third in a second gather, all within the same weight bucket.
+            recv_cap = 2 * dist.get_world_size() * utils._COALESCE_ALIGN
+            gather_batch = utils._gather_coalesced_batch
 
-            def fail_after_first_gather(tensor):
-                value = full_tensor(tensor)
+            def fail_after_first_gather(*args, **kwargs):
+                gather_batch(*args, **kwargs)
                 if rank == 1:
                     raise ValueError("staging failed")
-                return value
 
             with (
-                patch.object(DTensor, "full_tensor", fail_after_first_gather),
+                patch.object(utils, "_COALESCE_MAX_RECV_BYTES", recv_cap),
+                patch.object(
+                    utils,
+                    "_gather_coalesced_batch",
+                    side_effect=fail_after_first_gather,
+                ) as gather,
                 patch.object(
                     dist,
                     "all_reduce",
@@ -1199,6 +1207,7 @@ def _run_sender(rank: int, rendezvous: Path) -> None:
                 ),
             ):
                 sync()
+            assert gather.call_count == (1 if rank else 2)
             assert not sent
     finally:
         client.close()
