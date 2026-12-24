@@ -1745,13 +1745,29 @@ class EnvServer(Generic[EnvT]):
             try:
                 await entry.wait_idle(timeout_s=None)
                 if env_to_close is not None:
-                    with contextlib.suppress(Exception):
+                    try:
                         await self._invoke_env_hook(
                             entry, env_to_close, "close", layers=env_layers
                         )
+                    except Exception as exc:
+                        logger.error(
+                            "EnvServer(%s) env[%d] deferred close() failed: %s",
+                            self.name,
+                            entry.env_index,
+                            exc,
+                            exc_info=True,
+                        )
                 for sb in sbs_to_close:
-                    with contextlib.suppress(Exception):
+                    try:
                         await sb.close()
+                    except Exception as exc:
+                        logger.error(
+                            "EnvServer(%s) env[%d] deferred sandbox close() failed: %s",
+                            self.name,
+                            entry.env_index,
+                            exc,
+                            exc_info=True,
+                        )
             finally:
                 async with self._lease_lock:
                     if entry.state is _EnvState.RELEASING and not entry.is_busy:
@@ -1766,8 +1782,22 @@ class EnvServer(Generic[EnvT]):
         td: _EnvTeardown,
         *,
         collect_errors: list[BaseException] | None = None,
+        wait_for_physical_drain: bool = False,
     ) -> None:
         """Actively cancel/drain detached env work, close or recycle resources, then mark ``FREE``."""
+
+        def _record_close_error(exc: BaseException) -> None:
+            if collect_errors is not None:
+                collect_errors.append(exc)
+            else:
+                logger.error(
+                    "EnvServer(%s) env[%d] close() failed during teardown: %s",
+                    self.name,
+                    td.entry.env_index,
+                    exc,
+                    exc_info=exc,
+                )
+
         keep_releasing_until_idle = False
         try:
             # Phase 1: actively cancel async tasks, kill running sandbox commands, and
@@ -1794,8 +1824,7 @@ class EnvServer(Generic[EnvT]):
                             td.entry, proc_env, "close", out_of_band=True
                         )
                     except BaseException as exc:
-                        if collect_errors is not None:
-                            collect_errors.append(exc)
+                        _record_close_error(exc)
                     proc_env_closed = True
                 else:
                     stop_fn = _EnvInspector.resolve_method(
@@ -1806,7 +1835,14 @@ class EnvServer(Generic[EnvT]):
                             await td.entry.call(stop_fn, out_of_band=True)
 
             # Phase 2: wait for active tasks and OS worker threads to truly exit.
-            drained = await td.entry.wait_idle(timeout_s=5.0)
+            # Explicit /close_env on physical hardware waits for the active op to finish
+            # so close() runs synchronously and surfaces parking failures to the caller.
+            is_physical = self._manifest.physical or (
+                env_to_close is not None
+                and _EnvInspector.is_physical(env_to_close, layers=env_layers)
+            )
+            drain_timeout = None if (wait_for_physical_drain and is_physical) else 5.0
+            drained = await td.entry.wait_idle(timeout_s=drain_timeout)
             if not drained:
                 logger.warning(
                     "EnvServer(%s) env[%d] did not drain within 5.0s; retiring instance.",
@@ -1842,8 +1878,7 @@ class EnvServer(Generic[EnvT]):
                                 td.entry, proc_env, "close", out_of_band=True
                             )
                         except BaseException as exc:
-                            if collect_errors is not None:
-                                collect_errors.append(exc)
+                            _record_close_error(exc)
                         proc_env_closed = True
                         drained = await td.entry.wait_idle(timeout_s=2.0)
 
@@ -1857,16 +1892,14 @@ class EnvServer(Generic[EnvT]):
                                 td.entry, proc_env, "close", out_of_band=True
                             )
                         except BaseException as exc:
-                            if collect_errors is not None:
-                                collect_errors.append(exc)
+                            _record_close_error(exc)
                 elif drained:
                     try:
                         await self._invoke_env_hook(
                             td.entry, env_to_close, "close", layers=env_layers
                         )
                     except BaseException as exc:
-                        if collect_errors is not None:
-                            collect_errors.append(exc)
+                        _record_close_error(exc)
                 else:
                     # OS worker thread is still running an uninterruptible call; keep
                     # RELEASING and close detached env/sandboxes once the thread exits.
@@ -1921,8 +1954,7 @@ class EnvServer(Generic[EnvT]):
                     try:
                         await td.sandbox.close()
                     except BaseException as exc:
-                        if collect_errors is not None:
-                            collect_errors.append(exc)
+                        _record_close_error(exc)
                     if td.can_recycle and not self._closed and self._warm_size > 0:
                         self._schedule_warm_refill()
         finally:
@@ -1936,21 +1968,69 @@ class EnvServer(Generic[EnvT]):
         td: _EnvTeardown,
         *,
         collect_errors: list[BaseException] | None = None,
+        wait_for_physical_drain: bool = False,
     ) -> asyncio.Task[None]:
         """Run ``_run_env_teardown`` in a tracked task shielded from caller cancellation."""
         task: asyncio.Task[None] = asyncio.create_task(
-            self._run_env_teardown(td, collect_errors=collect_errors)
+            self._run_env_teardown(
+                td,
+                collect_errors=collect_errors,
+                wait_for_physical_drain=wait_for_physical_drain,
+            )
         )
         self._pending_teardowns.add(task)
         task.add_done_callback(self._pending_teardowns.discard)
         return task
 
-    async def _finalize_detached_envs(self, work: list[_EnvTeardown]) -> None:
+    async def _finalize_detached_envs(
+        self,
+        work: list[_EnvTeardown],
+        *,
+        collect_errors: list[BaseException] | None = None,
+    ) -> None:
         """Complete async teardown for all detached envs concurrently outside ``_lease_lock``."""
         if not work:
             return
-        tasks = [self._spawn_teardown_task(td) for td in work]
+        tasks = [
+            self._spawn_teardown_task(td, collect_errors=collect_errors) for td in work
+        ]
         await asyncio.gather(*(asyncio.shield(t) for t in tasks))
+
+    async def _rollback_created_lease(
+        self,
+        lease_id: str,
+        lease_gen: int,
+        cause: BaseException,
+    ) -> None:
+        """Detach and finalize a lease created by a failed first RPC."""
+        rb_work: list[_EnvTeardown] = []
+        async with self._lease_lock:
+            cur = self._leases.get(lease_id)
+            if cur is not None and cur.generation == lease_gen:
+                _, rb_work = self._detach_lease_locked(lease_id)
+        if not rb_work:
+            return
+        rb_errors: list[BaseException] = []
+        await asyncio.shield(
+            self._finalize_detached_envs(rb_work, collect_errors=rb_errors)
+        )
+        if not rb_errors:
+            return
+        for err in rb_errors:
+            logger.error(
+                "EnvServer(%s) close() failed while rolling back lease %r: %s",
+                self.name,
+                lease_id,
+                err,
+                exc_info=err,
+            )
+        is_cooperative_stop = isinstance(cause, KeyboardInterrupt) or (
+            isinstance(cause, RPCError) and cause.status == STOPPED_HTTP_STATUS
+        )
+        if is_cooperative_stop:
+            raise RPCError(
+                500, f"Environment close failed: {rb_errors[0]}"
+            ) from rb_errors[0]
 
     async def _reap_expired_leases_loop(self) -> None:
         ttl = self._lease_ttl_s
@@ -2123,15 +2203,9 @@ class EnvServer(Generic[EnvT]):
                         exec_sandbox=entry.exec_sandbox,
                     )
                 return await self._await_tracked_op(entry, fn(snap), lease_id=lease_id)
-        except BaseException:
+        except BaseException as exc:
             if created_lease:
-                rb_work: list[_EnvTeardown] = []
-                async with self._lease_lock:
-                    cur = self._leases.get(lease_id)
-                    if cur is not None and cur.generation == lease_gen:
-                        _, rb_work = self._detach_lease_locked(lease_id)
-                if rb_work:
-                    await asyncio.shield(self._finalize_detached_envs(rb_work))
+                await self._rollback_created_lease(lease_id, lease_gen, exc)
             raise
 
     async def _call_env_reset(
@@ -2464,15 +2538,9 @@ class EnvServer(Generic[EnvT]):
                 obs, info = await self._await_tracked_op(
                     entry, _do_reset(), lease_id=lease_id
                 )
-        except BaseException:
+        except BaseException as exc:
             if created_lease:
-                rb_work: list[_EnvTeardown] = []
-                async with self._lease_lock:
-                    cur = self._leases.get(lease_id)
-                    if cur is not None and cur.generation == lease_gen:
-                        _, rb_work = self._detach_lease_locked(lease_id)
-                if rb_work:
-                    await asyncio.shield(self._finalize_detached_envs(rb_work))
+                await self._rollback_created_lease(lease_id, lease_gen, exc)
             raise
 
         reply_meta = {
@@ -3212,7 +3280,13 @@ class EnvServer(Generic[EnvT]):
 
         errors: list[BaseException] = []
         for td in detached:
-            await asyncio.shield(self._spawn_teardown_task(td, collect_errors=errors))
+            await asyncio.shield(
+                self._spawn_teardown_task(
+                    td,
+                    collect_errors=errors,
+                    wait_for_physical_drain=True,
+                )
+            )
 
         if errors:
             raise RPCError(500, f"Environment close failed: {errors[0]}") from errors[0]
