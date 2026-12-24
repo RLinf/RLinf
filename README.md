@@ -48,6 +48,7 @@ That launches ManiSkill3 PPO MLP training on one GPU — `rlinf` detects `.venv`
 
 ## What's NEW!
 
+- [2026/12] 🔥 RLinf supports offline QAM training on OGBench AntMaze with a native PyTorch implementation. Doc: [QAM on OGBench](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/qam_ogbench.html).
 - [2026/12] 🔥 RLinf supports π₀.₅ SFT with Short Memory and closed-loop evaluation on [RMBench](https://rmbench.github.io/). Docs: [RMBench Training](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/rmbench.html), [RMBench Evaluation](https://rlinf.readthedocs.io/en/latest/rst_source/evaluations/guides/rmbench.html).
 - [2026/12] 🔥 RLinf supports GRPO on LingbotVLA 2.0 in RoboTwin. Doc: [LingbotVLA 2.0](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/lingbotvlav2.html).
 - [2026/12] 🔥 RLinf supports online HG-DAgger on SO-101: start from an OpenPI π₀.₅ SFT checkpoint, let the policy run on the robot, and take over with the leader arm (Space) to demonstrate corrections, with expert-only training windows and both policy and operator actions archived. Doc: [SO-101 HG-DAgger](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/so101.html).
@@ -430,6 +431,7 @@ The components below cover simulators, real-world environments, and training alg
               <li><a href="https://arxiv.org/abs/2509.25756">SAC-Flow</a> ✅</li>
               <li><a href="https://arxiv.org/abs/2506.15799">DSRL</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/reference/algorithms/iql.html">IQL</a> ✅</li>
+              <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/qam_ogbench.html">QAM</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/recap.html">RECAP (CFG)</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/steam.html">STEAM</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/rlt.html">RLT</a> ✅</li>

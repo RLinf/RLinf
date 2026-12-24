@@ -110,6 +110,7 @@ SupportedModel.PSI0 = SupportedModel.register("psi0", force=True)
 SupportedModel.PI0_FAST = SupportedModel.register("pi0_fast", force=True)
 SupportedModel.STARVLA = SupportedModel.register("starvla", force=True)
 SupportedModel.MLP_POLICY = SupportedModel.register("mlp_policy", force=True)
+SupportedModel.QAM_POLICY = SupportedModel.register("qam_policy", force=True)
 SupportedModel.RLT_MLP_POLICY = SupportedModel.register("rlt_mlp_policy", force=True)
 SupportedModel.RLT_TD3_MLP_POLICY = SupportedModel.register(
     "rlt_td3_mlp_policy", force=True
@@ -3127,8 +3128,8 @@ def validate_offline_cfg(cfg: DictConfig) -> DictConfig:
     assert runner_local_update_steps_int > 0, (
         "runner.local_update_steps must be > 0 for offline training"
     )
-    assert runner_max_steps_int >= 0, (
-        f"runner.max_steps must be >= 0, got {runner_max_steps_int}"
+    assert runner_max_steps_int >= -1, (
+        f"runner.max_steps must be -1 or non-negative, got {runner_max_steps_int}"
     )
     assert actor_global_int >= actor_micro_int, (
         "actor.global_batch_size must be >= actor.micro_batch_size for offline training"
@@ -3136,6 +3137,8 @@ def validate_offline_cfg(cfg: DictConfig) -> DictConfig:
 
     with open_dict(cfg):
         cfg.runner.only_eval = bool(runner_only_eval)
+        if runner_max_steps_int == -1:
+            cfg.runner.max_steps = int(cfg.runner.max_epochs)
     _inherit_rollout_model_path(cfg.get("rollout", None), cfg.get("actor", None))
     if _parse_rollout_match_actor_precision(cfg):
         raw_model_type = OmegaConf.select(
@@ -5047,7 +5050,6 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
     assert cfg.actor.training_backend in SUPPORTED_TRAINING_BACKENDS, (
         f"Unsupported training_backend {cfg.actor.training_backend}. Supported training backends are {SUPPORTED_TRAINING_BACKENDS}."
     )
-
     if cfg.actor.training_backend == "megatron":
         cfg.actor = validate_megatron_cfg(cfg.actor)
         cfg.actor = validate_model_cfg_by_hf_config(

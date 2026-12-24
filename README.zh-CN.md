@@ -47,6 +47,7 @@ rlinf train maniskill_ppo_mlp
 
 ## 最新动态
 
+- [2026/12] 🔥 RLinf 用原生 PyTorch 实现了 QAM，支持在 OGBench AntMaze 上离线训练。文档：[OGBench 上的 QAM](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/qam_ogbench.html)。
 - [2026/12] 🔥 RLinf 支持在 [RMBench](https://rmbench.github.io/) 上使用 π₀.₅ 与 Short Memory 做 SFT 和闭环评测。文档：[RMBench 训练](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/rmbench.html)、[RMBench 评测](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/evaluations/guides/rmbench.html)。
 - [2026/12] 🔥 RLinf 支持在 RoboTwin 上用 GRPO 训练 LingbotVLA 2.0。文档：[LingbotVLA 2.0](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/lingbotvlav2.html)。
 - [2026/12] 🔥 RLinf 支持在 SO-101 上做在线 HG-DAgger：从 OpenPI π₀.₅ SFT 权重起跑，策略在真机上运行时可随时用 leader 臂（Space）接管演示纠正，支持仅用操作员动作的训练窗口，并同时归档策略动作与人工动作。文档：[SO-101 HG-DAgger](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/so101.html)。
@@ -430,6 +431,7 @@ RLinf 支持监督微调（SFT）、仿真强化学习和真机强化学习。�
               <li><a href="https://arxiv.org/abs/2509.25756">SAC-Flow</a> ✅</li>
               <li><a href="https://arxiv.org/abs/2506.15799">DSRL</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/reference/algorithms/iql.html">IQL</a> ✅</li>
+              <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/qam_ogbench.html">QAM</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/recap.html">RECAP (CFG)</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/steam.html">STEAM</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/rlt.html">RLT</a> ✅</li>
