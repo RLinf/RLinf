@@ -3,11 +3,12 @@
 </div>
 
 <div align="center">
+<a href="https://rua-r1.github.io"><img src="https://img.shields.io/badge/Project-rua--r1.github.io-00ADEF" alt="RUA-R1 Project"></a>
+<a href="https://huggingface.co/RLinf/RUA-R1"><img src="https://img.shields.io/badge/Model-RLinf%2FRUA--R1-yellow?logo=huggingface&logoColor=white" alt="RUA-R1 Model"></a>
 <a href="https://github.com/RLinf/RLinf"><img src="https://img.shields.io/badge/RLinf-Main%20Repo-181717?logo=github" alt="RLinf Main Repo"></a>
 <a href="https://github.com/RLinf/RPent/tree/reproduce/rua-r1"><img src="https://img.shields.io/badge/RPent-reproduce%2Frua--r1-24292F?logo=github" alt="RPent reproduce/rua-r1"></a>
 <a href="https://rlinf.readthedocs.io/en/latest/"><img src="https://img.shields.io/badge/RLinf%20Docs-Purple?color=8A2BE2&logo=readthedocs" alt="RLinf Docs"></a>
 <a href="https://rpent.readthedocs.io/en/latest/"><img src="https://img.shields.io/badge/RPent%20Docs-00ADEF?logo=readthedocs&logoColor=white" alt="RPent Docs"></a>
-<a href="https://huggingface.co/RLinf"><img src="https://img.shields.io/badge/HuggingFace-yellow?logo=huggingface&logoColor=white" alt="Hugging Face"></a>
 <a href="https://rlinf.org/"><img src="https://img.shields.io/badge/Website-rlinf.org-00ADEF" alt="Website"></a>
 <br>
 <a href="https://github.com/RLinf/misc/blob/main/pic/wechat.jpg?raw=true"><img src="https://img.shields.io/badge/WeChat%20Group-green?logo=wechat" alt="WeChat Group"></a>
@@ -44,7 +45,7 @@ RUA-R1 coordinates three layers cleanly split across **RPent** and **RLinf**:
 | :--- | :--- | :--- |
 | **RUA-Harness** | [`RPent:reproduce/rua-r1`](https://github.com/RLinf/RPent/tree/reproduce/rua-r1) | Canonical mounting-base coordinates and inner-pad grasp TCPs, minimal 3D geometric perception (`segment` via frozen SAM 3 + RGB-D `back_project`), contact-non-blocking action chunking (`execute_actions`), and anchor-preserving dynamic context compaction. |
 | **DAGPO** | **`RLinf:reproduce/rua-r1`** | *Decoupled Asynchronous Group Policy Optimization*: joint policy learning over active perception and chunked physical control, penalty-free group filtering, three-policy decoupled off-policy correction over compacted prefix chains, and a progressive two-stage heterogeneous curriculum (5 single-arm/brushwork simulators → 7 single- and dual-arm simulators with frontier difficulty sampling). |
-| **RUA-Infra** | **`RLinf:reproduce/rua-r1`** + [`RPent:reproduce/rua-r1`](https://github.com/RLinf/RPent/tree/reproduce/rua-r1) | Hybrid GPU placement (collocated Megatron actor + SGLang rollout nodes paired with disaggregated runtime-isolated simulator pools), episode-granularity early slot release, ready-buffer fast-pool braking, and dynamic multi-environment batch balancing across a 34× simulator runtime skew. |
+| **RUA-Infra** | **`RLinf:reproduce/rua-r1`** + [`RPent:reproduce/rua-r1`](https://github.com/RLinf/RPent/tree/reproduce/rua-r1) | Hybrid GPU placement (collocated Megatron actor + SGLang rollout nodes paired with disaggregated runtime-isolated simulator pools), episode-granularity early slot release, ready-buffer fast-pool braking, and dynamic multi-environment batch balancing across a 20× simulator runtime skew. |
 
 ## Quick Start
 
@@ -64,9 +65,12 @@ Follow the four-step workflow below to reproduce RUA-R1 training; see [`examples
      --config-name train_qwen3.5_4b_rpent_async_grpo \
      runner.max_steps=2
 
-   # Stage 1 (5 simulators, 80 GPUs) -> Stage 2 (7 simulators, 80 / 128 GPUs)
+   # Stage 1 (5 simulators, Steps 1-65, 128 RL GPUs) -> Stage 2 (7 simulators, Steps 66-200, 128 RL GPUs)
    python examples/agent/rpent/train.py \
-     --config-name train_qwen3.8_27b_rpent_async_grpo_stage1_5env_80gpu
+     --config-name train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu
+   python examples/agent/rpent/train.py \
+     --config-name train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu \
+     runner.resume_dir=/path/to/handoff_from_stage1/global_step_65
    ```
 
 ### Repository Layout (RUA-R1 Scope)

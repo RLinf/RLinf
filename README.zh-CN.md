@@ -3,11 +3,12 @@
 </div>
 
 <div align="center">
+<a href="https://rua-r1.github.io"><img src="https://img.shields.io/badge/项目主页-rua--r1.github.io-00ADEF" alt="RUA-R1 项目主页"></a>
+<a href="https://huggingface.co/RLinf/RUA-R1"><img src="https://img.shields.io/badge/模型权重-RLinf%2FRUA--R1-yellow?logo=huggingface&logoColor=white" alt="RUA-R1 模型权重"></a>
 <a href="https://github.com/RLinf/RLinf"><img src="https://img.shields.io/badge/RLinf-主仓库-181717?logo=github" alt="RLinf 主仓库"></a>
 <a href="https://github.com/RLinf/RPent/tree/reproduce/rua-r1"><img src="https://img.shields.io/badge/RPent-reproduce%2Frua--r1-24292F?logo=github" alt="RPent reproduce/rua-r1"></a>
 <a href="https://rlinf.readthedocs.io/zh-cn/latest/"><img src="https://img.shields.io/badge/RLinf%20中文文档-red?logo=readthedocs" alt="RLinf 中文文档"></a>
 <a href="https://rpent.readthedocs.io/zh-cn/latest/"><img src="https://img.shields.io/badge/RPent%20中文文档-00ADEF?logo=readthedocs&logoColor=white" alt="RPent 中文文档"></a>
-<a href="https://huggingface.co/RLinf"><img src="https://img.shields.io/badge/HuggingFace-yellow?logo=huggingface&logoColor=white" alt="Hugging Face"></a>
 <a href="https://rlinf.org/zh/"><img src="https://img.shields.io/badge/RLinf%20官网-00ADEF" alt="RLinf 官网"></a>
 <br>
 <a href="https://github.com/RLinf/misc/blob/main/pic/wechat.jpg?raw=true"><img src="https://img.shields.io/badge/微信交流群-green?logo=wechat" alt="微信交流群"></a>
@@ -44,7 +45,7 @@ RUA-R1 的系统架构清晰切分在 **RPent** 与 **RLinf** 两个仓库中：
 | :--- | :--- | :--- |
 | **RUA-Harness** | [`RPent:reproduce/rua-r1`](https://github.com/RLinf/RPent/tree/reproduce/rua-r1) | 统一安装基座坐标系与指垫抓取 TCP、极简三维几何感知（基于冻结 SAM 3 的 `segment` 与 RGB-D `back_project`）、接触不阻塞的动作分块执行（`execute_actions`）以及保留初始视角的动态上下文压缩。 |
 | **DAGPO** | **`RLinf:reproduce/rua-r1`** | *Decoupled Asynchronous Group Policy Optimization*：在主动信息获取与分块物理控制的双决策空间上联合优化，结合无惩罚任务奖励过滤、面向压缩前缀链的三策略 off-policy 修正，以及两阶段异构前沿课程（5 个单臂/绘画仿真器 → 7 个单双臂仿真器与前沿难度采样）。 |
-| **RUA-Infra** | **`RLinf:reproduce/rua-r1`** + [`RPent:reproduce/rua-r1`](https://github.com/RLinf/RPent/tree/reproduce/rua-r1) | 混合 GPU 部署（Actor 训练与 Rollout 推理共卡、仿真环境池按运行时隔离并独立部署）、Episode 粒度提前释放槽位、快池就绪缓冲限速，以及面向 34 倍回合耗时偏斜的动态多环境批均衡。 |
+| **RUA-Infra** | **`RLinf:reproduce/rua-r1`** + [`RPent:reproduce/rua-r1`](https://github.com/RLinf/RPent/tree/reproduce/rua-r1) | 混合 GPU 部署（Actor 训练与 Rollout 推理共卡、仿真环境池按运行时隔离并独立部署）、Episode 粒度提前释放槽位、快池就绪缓冲限速，以及面向 20 倍回合耗时偏斜的动态多环境批均衡。 |
 
 ## 快速开始
 
@@ -64,9 +65,12 @@ RUA-R1 的系统架构清晰切分在 **RPent** 与 **RLinf** 两个仓库中：
      --config-name train_qwen3.5_4b_rpent_async_grpo \
      runner.max_steps=2
 
-   # Stage 1（5 环境，80 卡）-> Stage 2（7 环境，80 / 128 卡）
+   # Stage 1（5 环境，Steps 1-65，128 卡）-> Stage 2（7 环境，Steps 66-200，128 卡）
    python examples/agent/rpent/train.py \
-     --config-name train_qwen3.8_27b_rpent_async_grpo_stage1_5env_80gpu
+     --config-name train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu
+   python examples/agent/rpent/train.py \
+     --config-name train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu \
+     runner.resume_dir=/path/to/handoff_from_stage1/global_step_65
    ```
 
 ### 目录结构（RUA-R1 相关）

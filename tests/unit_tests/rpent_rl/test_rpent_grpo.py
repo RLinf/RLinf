@@ -730,7 +730,7 @@ def test_trajectory_level_replica_affinity_balances_evenly() -> None:
 
 
 def test_rpent_sync_and_async_configs_resolve_and_validate(monkeypatch) -> None:
-    """Verify Harness v2 sync, 4B async, and 27B 5-env async configs resolve and validate."""
+    """Verify 4B async smoke, 27B Stage 1/2, and scaling ablation configs resolve and validate."""
     from pathlib import Path
     from types import SimpleNamespace
 
@@ -740,48 +740,42 @@ def test_rpent_sync_and_async_configs_resolve_and_validate(monkeypatch) -> None:
 
     cfg_dir = Path(__file__).parents[3] / "examples/agent/rpent/config"
     with initialize_config_dir(config_dir=str(cfg_dir), version_base="1.1"):
-        sync_cfg = compose(config_name="train_qwen3.5_4b_rpent_grpo")
         async_4b_cfg = compose(config_name="train_qwen3.5_4b_rpent_async_grpo")
         stage1_cfg = compose(
-            config_name="train_qwen3.8_27b_rpent_async_grpo_stage1_5env_80gpu"
+            config_name="train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu"
         )
         stage2_cfg = compose(
-            config_name="train_qwen3.8_27b_rpent_async_grpo_stage2_7env_80gpu"
-        )
-        stage2_128_cfg = compose(
             config_name="train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu"
         )
-        stage3_cfg = compose(
-            config_name="train_qwen3.8_27b_rpent_async_grpo_stage3_7env_sim2real_rua_r1_128gpu"
+        ablation_1env_cfg = compose(
+            config_name="ablations/train_qwen3.8_27b_rpent_async_grpo_stage1_1env_libero_rua_r1_128gpu"
+        )
+        ablation_2env_cfg = compose(
+            config_name="ablations/train_qwen3.8_27b_rpent_async_grpo_stage1_2env_libero_robodojo2_rua_r1_128gpu"
         )
 
     expected_scales = ["group_level", "agent_level", "turn_level"]
     for cfg_obj in (
-        sync_cfg,
         async_4b_cfg,
         stage1_cfg,
         stage2_cfg,
-        stage2_128_cfg,
-        stage3_cfg,
+        ablation_1env_cfg,
+        ablation_2env_cfg,
     ):
         assert list(cfg_obj.algorithm.loss_scales) == expected_scales
         assert cfg_obj.algorithm.use_valid_token_scale is False
         assert cfg_obj.agentloop.history_compaction.context_window == 65536
+        assert cfg_obj.agentloop.history_compaction.strategy == "dynamic"
         assert cfg_obj.agentloop.infra_retry_backoff_s == 5.0
         assert cfg_obj.actor.multimodal.cleanup_after_step is True
-
-    assert sync_cfg.runner.synchronous is True
-    assert sync_cfg.agentloop.history_compaction.strategy == "dynamic"
-    assert sync_cfg.tools.rpent.include_jaw_mm is True
-    assert sync_cfg.tools.rpent.image_size is None
-
-    for acfg in (async_4b_cfg, stage1_cfg, stage2_cfg, stage2_128_cfg, stage3_cfg):
-        assert acfg.runner.synchronous is False
-        assert acfg.runner.async_mode is True
-        assert acfg.rollout.pause_mode == "retract"
-        assert acfg.algorithm.down_sampling.do_down_sampling is True
+        assert cfg_obj.tools.rpent.include_jaw_mm is True
+        assert cfg_obj.tools.rpent.image_size is None
+        assert cfg_obj.runner.synchronous is False
+        assert cfg_obj.runner.async_mode is True
+        assert cfg_obj.rollout.pause_mode == "retract"
+        assert cfg_obj.algorithm.down_sampling.do_down_sampling is True
         assert (
-            acfg.algorithm.down_sampling.down_sampling_config.reject_equal_reward
+            cfg_obj.algorithm.down_sampling.down_sampling_config.reject_equal_reward
             is True
         )
 
@@ -789,21 +783,22 @@ def test_rpent_sync_and_async_configs_resolve_and_validate(monkeypatch) -> None:
     assert async_4b_cfg.rollout_buffer.max_buffered_groups == 10
     assert async_4b_cfg.agentloop.max_actor_accept_staleness == 3
 
-    assert stage2_cfg.rollout.tensor_parallel_size == 4
-    assert stage2_cfg.actor.model.tensor_model_parallel_size == 4
-    assert stage2_cfg.actor.model.context_parallel_size == 2
-    assert stage2_cfg.data.rollout_batch_size == 128
-    assert stage2_cfg.algorithm.group_size == 8
-    assert stage1_cfg.rollout_buffer.max_inflight_groups == 134
-    assert stage1_cfg.rollout_buffer.max_buffered_groups == 256
-    assert stage2_cfg.rollout_buffer.max_inflight_groups == 104
-    assert stage2_cfg.rollout_buffer.max_buffered_groups == 256
-    assert stage2_128_cfg.rollout_buffer.max_buffered_groups == 640
-    assert stage3_cfg.rollout_buffer.max_buffered_groups == 512
+    for prod_cfg in (stage1_cfg, stage2_cfg, ablation_1env_cfg, ablation_2env_cfg):
+        assert prod_cfg.rollout.tensor_parallel_size == 4
+        assert prod_cfg.actor.model.tensor_model_parallel_size == 4
+        assert prod_cfg.actor.model.context_parallel_size == 2
+        assert prod_cfg.data.rollout_batch_size == 128
+        assert prod_cfg.algorithm.group_size == 8
+        assert prod_cfg.session_server.enable is True
+
+    assert stage1_cfg.rollout_buffer.max_buffered_groups == 704
+    assert stage2_cfg.rollout_buffer.max_buffered_groups == 640
+    assert ablation_1env_cfg.rollout_buffer.max_buffered_groups == 576
+    assert ablation_2env_cfg.rollout_buffer.max_buffered_groups == 640
     assert len(mixed_simulators(stage1_cfg)) == 5
     assert len(mixed_simulators(stage2_cfg)) == 7
-    assert len(mixed_simulators(stage2_128_cfg)) == 7
-    assert len(mixed_simulators(stage3_cfg)) == 7
+    assert len(mixed_simulators(ablation_1env_cfg)) == 1
+    assert len(mixed_simulators(ablation_2env_cfg)) == 2
 
     # Verify optional RDMA env vars are cleanly omitted when unset and forwarded when set
     import importlib.util
@@ -822,19 +817,19 @@ def test_rpent_sync_and_async_configs_resolve_and_validate(monkeypatch) -> None:
     monkeypatch.setenv("NCCL_IB_HCA", "mlx5_0,mlx5_1")
     with initialize_config_dir(config_dir=str(cfg_dir), version_base="1.1"):
         stage2_with_hca = compose(
-            config_name="train_qwen3.8_27b_rpent_async_grpo_stage2_7env_80gpu"
+            config_name="train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu"
         )
     assert _env_vars(stage2_with_hca.rollout)["NCCL_IB_HCA"] == "mlx5_0,mlx5_1"
 
     monkeypatch.setattr(cfg_mod, "Cluster", lambda *a, **k: None)
-    monkeypatch.setattr(cfg_mod, "version", lambda _name: "0.5.12.post1")
+    monkeypatch.setattr(cfg_mod, "version", lambda _name: "0.5.22")
 
     for cfg_obj, replicas, dp_size in (
         (async_4b_cfg, 4, 2),
-        (stage1_cfg, 32, 8),
-        (stage2_cfg, 32, 8),
-        (stage2_128_cfg, 32, 16),
-        (stage3_cfg, 32, 16),
+        (stage1_cfg, 32, 16),
+        (stage2_cfg, 32, 16),
+        (ablation_1env_cfg, 32, 16),
+        (ablation_2env_cfg, 32, 16),
     ):
         fake_placement = SimpleNamespace(
             is_collocated=True,
@@ -860,16 +855,27 @@ def test_rpent_sync_and_async_configs_resolve_and_validate(monkeypatch) -> None:
 @pytest.mark.parametrize(
     "config_name,overrides,workers,async_mode",
     [
-        ("train_qwen3.5_4b_rpent_grpo", [], {"libero": 16, "robotwin": 16}, False),
         (
-            "train_qwen3.8_27b_rpent_async_grpo_stage1_5env_80gpu",
+            "train_qwen3.5_4b_rpent_async_grpo",
+            [
+                "runner.synchronous=true",
+                "runner.async_mode=false",
+                "data.sampling_batch_size=4",
+                "env.rpent.libero.sampling_episodes=16",
+                "env.rpent.robotwin.sampling_episodes=16",
+            ],
+            {"libero": 16, "robotwin": 16},
+            False,
+        ),
+        (
+            "train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu",
             [],
             {
-                "robolab": 80,
-                "robopaint": 160,
-                "maniskill": 256,
-                "libero": 384,
-                "metaworld": 192,
+                "robolab": 320,
+                "robopaint": 240,
+                "maniskill": 384,
+                "libero": 512,
+                "metaworld": 208,
             },
             True,
         ),
@@ -918,7 +924,7 @@ def test_robopaint_configs_validate_pool_replacement(
     assert {name: info["required"] for name, info in status.items()} == workers
     if async_mode:
         monkeypatch.setattr(cfg_mod, "Cluster", lambda: None)
-        monkeypatch.setattr(cfg_mod, "version", lambda _name: "0.5.12.post1")
+        monkeypatch.setattr(cfg_mod, "version", lambda _name: "0.5.22")
         monkeypatch.setattr(
             cfg_mod,
             "ModelParallelComponentPlacement",
@@ -927,7 +933,7 @@ def test_robopaint_configs_validate_pool_replacement(
                 is_disaggregated=False,
                 placement_mode=SimpleNamespace(name="COLLOCATED"),
                 rollout_num_model_instances=32,
-                actor_dp_size=8,
+                actor_dp_size=16,
             ),
         )
     cfg_mod.validate_rpent_async_cfg(cfg)
@@ -1190,8 +1196,10 @@ def mixed_robolab_cfg(monkeypatch):
     config_dir = Path(__file__).resolve().parents[3] / "examples/agent/rpent/config"
     with initialize_config_dir(config_dir=str(config_dir), version_base="1.1"):
         return compose(
-            config_name="train_qwen3.5_4b_rpent_grpo",
+            config_name="train_qwen3.5_4b_rpent_async_grpo",
             overrides=[
+                "runner.synchronous=true",
+                "runner.async_mode=false",
                 "runner.max_steps=1",
                 "runner.seq_length=16384",
                 "data.rollout_batch_size=2",
@@ -3037,7 +3045,7 @@ def test_rpent_episode_error_backoff_retry_and_async_group_discarded(
 
 
 def test_all_rpent_configs_enable_cuda_graph_and_10k_episode_steps() -> None:
-    """Every Harness v2 RLinf config must enable SGLang CUDA graphs and 10K step budgets."""
+    """Every RUA-R1 RLinf config must enable SGLang CUDA graphs and 10K step budgets."""
     from pathlib import Path
 
     from hydra import compose, initialize_config_dir
@@ -3045,27 +3053,30 @@ def test_all_rpent_configs_enable_cuda_graph_and_10k_episode_steps() -> None:
     cfg_dir = (
         Path(__file__).resolve().parents[3] / "examples" / "agent" / "rpent" / "config"
     )
-    yaml_files = sorted(cfg_dir.glob("*.yaml"))
-    assert len(yaml_files) >= 7
+    yaml_files = sorted(cfg_dir.rglob("*.yaml"))
+    assert len(yaml_files) == 6
     with initialize_config_dir(version_base="1.1", config_dir=str(cfg_dir)):
         for path in yaml_files:
-            cfg = compose(config_name=path.stem)
+            cfg_name = str(path.relative_to(cfg_dir).with_suffix(""))
+            cfg = compose(config_name=cfg_name)
             assert cfg.rollout.enforce_eager is False, (
-                f"{path.name}: enforce_eager must be False"
+                f"{cfg_name}: enforce_eager must be False"
             )
             assert int(cfg.rollout.cuda_graph_max_bs) >= 4, (
-                f"{path.name}: cuda_graph_max_bs too small"
+                f"{cfg_name}: cuda_graph_max_bs too small"
             )
             assert int(cfg.tools.rpent.max_episode_steps) == 10000, (
-                f"{path.name}: max_episode_steps != 10000"
+                f"{cfg_name}: max_episode_steps != 10000"
             )
             assert int(cfg.algorithm.sampling_params.max_new_tokens) <= 12288, (
-                f"{path.name}: max_new_tokens exceeds 12K ({cfg.algorithm.sampling_params.max_new_tokens})"
+                f"{cfg_name}: max_new_tokens exceeds 12K ({cfg.algorithm.sampling_params.max_new_tokens})"
             )
 
 
-def test_async_mixed_simulators_allows_zero_floor_and_validates_88gpu_config() -> None:
-    """Async mode permits zero per-task floor (maniskill=0) and 88-GPU config resolves cleanly."""
+def test_async_mixed_simulators_allows_zero_floor_and_validates_stage1_128gpu_config() -> (
+    None
+):
+    """Async mode permits zero per-task floor and 128-GPU Stage 1 config resolves cleanly."""
     from pathlib import Path
 
     from hydra import compose, initialize_config_dir
@@ -3079,10 +3090,12 @@ def test_async_mixed_simulators_allows_zero_floor_and_validates_88gpu_config() -
     )
     with initialize_config_dir(version_base="1.1", config_dir=str(cfg_dir)):
         cfg = compose(
-            config_name="train_qwen3.8_27b_rpent_async_grpo_stage1_5env_80gpu"
+            config_name="train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu"
         )
 
-    assert int(cfg.cluster.num_nodes) == 8
+    assert int(cfg.cluster.num_nodes) == 16
+    assert int(cfg.runner.max_steps) == 65
+    assert int(cfg.runner.save_interval) == 13
     assert int(cfg.data.rollout_batch_size) == 128
     assert int(cfg.algorithm.group_size) == 8
     assert int(cfg.algorithm.n_minibatches) == 2
@@ -3110,12 +3123,13 @@ def test_async_mixed_simulators_allows_zero_floor_and_validates_88gpu_config() -
     assert int(cfg.agentloop.history_compaction.keep_messages) == 6
     assert int(cfg.agentloop.history_compaction.keep_recent_images) == 2
     assert int(cfg.agentloop.history_compaction.keep_recent_thinking) == 2
-    assert int(cfg.rollout_buffer.max_inflight_groups) == 134
-    assert int(cfg.rollout_buffer.max_buffered_groups) == 256
+    assert int(cfg.rollout_buffer.max_buffered_groups) == 704
+    assert float(cfg.rollout_buffer.max_ready_buffer_factor) == pytest.approx(1.3)
     assert int(cfg.rollout_buffer.max_dropped_groups_per_step) == 256
-    assert float(cfg.rollout.gpu_memory_utilization) == pytest.approx(0.85)
+    assert float(cfg.rollout.gpu_memory_utilization) == pytest.approx(0.82)
     assert int(cfg.rollout.max_running_requests) == 64
     assert int(cfg.rollout.cuda_graph_max_bs) == 64
+    assert cfg.session_server.enable is True
     assert cfg.rollout.env_vars.PYTORCH_ALLOC_CONF == "expandable_segments:False"
     assert cfg.rollout.env_vars.PYTORCH_CUDA_ALLOC_CONF == "expandable_segments:False"
     assert cfg.actor.env_vars.PYTORCH_ALLOC_CONF == "expandable_segments:True"
@@ -3127,9 +3141,9 @@ def test_async_mixed_simulators_allows_zero_floor_and_validates_88gpu_config() -
     sims = mixed_simulators(cfg)
     assert list(sims.keys()) == [
         "robolab",
-        "robopaint",
-        "maniskill",
         "libero",
+        "maniskill",
+        "robopaint",
         "metaworld",
     ]
     assert {k: v.rollout_groups for k, v in sims.items()} == {
@@ -3140,11 +3154,11 @@ def test_async_mixed_simulators_allows_zero_floor_and_validates_88gpu_config() -
         "metaworld": 14,
     }
     assert {k: v.sampling_groups for k, v in sims.items()} == {
-        "robolab": 10,
-        "robopaint": 20,
-        "maniskill": 32,
-        "libero": 48,
-        "metaworld": 24,
+        "robolab": 40,
+        "robopaint": 30,
+        "maniskill": 48,
+        "libero": 64,
+        "metaworld": 26,
     }
 
     # Sync mode must still reject rollout_episodes == 0
@@ -3174,7 +3188,7 @@ def test_async_mixed_simulators_allows_zero_floor_and_validates_88gpu_config() -
     with pytest.raises(ValueError, match="positive multiple"):
         mixed_simulators(sync_cfg)
 
-    # Verify RolloutBuffer saturates all 134 inflight slots across the 5 Stage-1 envs
+    # Verify RolloutBuffer saturates all 208 active-episode refill slots across the 5 Stage-1 envs
     class _DummyDS(Dataset):
         def __len__(self) -> int:
             return 256
@@ -3184,20 +3198,20 @@ def test_async_mixed_simulators_allows_zero_floor_and_validates_88gpu_config() -
 
     buf = RolloutBuffer(cfg, ConcatDataset([_DummyDS() for _ in range(5)]))
     admitted: dict[str, int] = {}
-    for step in range(134):
+    for step in range(208):
         task, reason = buf.select_next_task()
         assert task is not None and reason is None
         buf.issue_group(step, task)
         admitted[task] = admitted.get(task, 0) + 1
     assert admitted == {
-        "robolab": 10,
-        "robopaint": 20,
-        "maniskill": 32,
-        "libero": 48,
-        "metaworld": 24,
+        "robolab": 40,
+        "robopaint": 30,
+        "maniskill": 48,
+        "libero": 64,
+        "metaworld": 26,
     }
     next_task, block_reason = buf.select_next_task()
-    assert next_task is None and block_reason == "inflight_limit"
+    assert next_task is None and block_reason == "episode_limit"
 
 
 def test_merge_prefix_turns_maintains_invalid_response_mask_and_token_budget() -> None:

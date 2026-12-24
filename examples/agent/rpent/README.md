@@ -12,7 +12,7 @@ RUA-R1 scales demonstration-free online RL directly on `Qwen3.8-27B` across seve
 
 ## Prerequisites
 
-1. **Paired branches**: Check out `RLinf:reproduce/rua-r1` and `RPent:reproduce/rua-r1` with an RLinf training environment providing Megatron-LM and SGLang (`0.5.22+` recommended for 128-GPU SessionServer + NEXTN MTP runs; `0.5.12.post1` supported for legacy 4B / 80-GPU configs).
+1. **Paired branches**: Check out `RLinf:reproduce/rua-r1` and `RPent:reproduce/rua-r1` with an RLinf training environment providing Megatron-LM and SGLang (`0.5.22+` with NEXTN MTP and SessionServer).
 2. **External models and assets**: Prepare your HuggingFace base checkpoint (`Qwen3.8-27B`, or `Qwen3.5-4B` for single-node verification), frozen SAM 3 weights, and simulator assets in the paired RPent node environment.
 3. **Environment variables**:
 
@@ -21,7 +21,7 @@ RUA-R1 scales demonstration-free online RL directly on `Qwen3.8-27B` across seve
 | `RPENT_ROOT` | Workspace root containing `repos/{RLinf,RPent}`, `data/<env>/`, `models/`, and `runs/`. |
 | `RPENT_MODEL_PATH` | Path to the base HuggingFace checkpoint (`Qwen3.8-27B` or `Qwen3.5-4B`). |
 | `RPENT_ENV_HOST` | Hostname or IP of the simulator pool routers for multi-node training (default `127.0.0.1`). |
-| `RPENT_STAGE_ROOT` | *(128-GPU `sgl0522_session_mtp` overlay)* Local runtime root containing `envs/rlinf_sgl0522/bin`, `envs/cuda13_home`, and `Megatron-LM` (or override `RPENT_PATH` / `CUDA_HOME` / `RPENT_PYTHONPATH` directly). |
+| `RPENT_DATA_ROOT` | *(Optional)* Override root directory for prepared task JSONLs (defaults to `${RPENT_ROOT}/data`). |
 
 ## Quick Start
 
@@ -52,6 +52,13 @@ python examples/agent/rpent/prepare_tasks.py \
 python examples/agent/rpent/prepare_tasks.py \
   --robodojo /path/to/RoboDojo/config --layouts 0-19 \
   --output-dir "${RPENT_ROOT}/data/robodojo"
+
+# (Optional, for the 2-Sim scaling ablation) RoboDojo 2-task subset (`general_pickup`, `align_blocks`)
+echo '["general_pickup", "align_blocks"]' > /tmp/robodojo_two_tasks.json
+python examples/agent/rpent/prepare_tasks.py \
+  --robodojo /tmp/robodojo_two_tasks.json --layouts 0-19 \
+  --output-dir "${RPENT_ROOT}/data/robodojo_two_tasks"
+cp "${RPENT_ROOT}/data/robodojo_two_tasks/train.jsonl" "${RPENT_ROOT}/data/robodojo/two_tasks_train.jsonl"
 
 # RoboPaint (requires external Stage 1 / Stage 2 JSONL catalogs and image dataset)
 python examples/agent/rpent/prepare_tasks.py \
@@ -87,31 +94,27 @@ python examples/agent/rpent/train.py \
 
 **Expected output**: `validate_weight success` on rollout ranks, `Global Step: 2/2`, TensorBoard metrics under `${runner.output_dir}/${runner.experiment_name}/tensorboard`, and checkpoints under `checkpoints/global_step_1/{actor,data}`.
 
-### 4. Two-Stage RUA-R1 Training (`Qwen3.8-27B`)
+### 4. Two-Stage RUA-R1 Training (`Qwen3.8-27B`, 128 RL GPUs)
 
 ```bash
 export RPENT_ROOT=/path/to/rpent_ppo
-export RPENT_STAGE_ROOT=/path/to/rpent_stage
 export RPENT_ENV_HOST=<ROUTER_HOST_IP>
 export RPENT_MODEL_PATH="${RPENT_ROOT}/models/Qwen3.8-27B"
 export PYTHONPATH="${RPENT_ROOT}/repos/RLinf:${RPENT_ROOT}/repos/RPent:/opt/venv/reason/Megatron-LM"
 
-# Stage 1: 5 environments, Steps 1 -> 65 (80 GPUs)
+# Stage 1: 5 environments, Steps 1 -> 65 (128 RL GPUs + 8 Sim nodes)
 python examples/agent/rpent/train.py \
-  --config-name train_qwen3.8_27b_rpent_async_grpo_stage1_5env_80gpu
+  --config-name train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu
 
-# Stage 2: 7 environments, Steps 66 -> 120 (80 GPUs; actor-only resume from Stage 1 global_step_65)
-python examples/agent/rpent/train.py \
-  --config-name train_qwen3.8_27b_rpent_async_grpo_stage2_7env_80gpu \
-  runner.resume_dir=/path/to/handoff_from_stage1/global_step_65
-
-# Stage 2 continuation: 7 environments, Steps 121 -> 200 (128 GPUs, SGLang 0.5.22 + SessionServer + MTP)
+# Stage 2: 7 environments, Steps 66 -> 200 (128 RL GPUs + 8 Sim nodes; actor-only resume from global_step_65)
 python examples/agent/rpent/train.py \
   --config-name train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu \
-  runner.resume_dir=/path/to/checkpoints/global_step_120
+  runner.resume_dir=/path/to/handoff_from_stage1/global_step_65
 ```
 
 > **Cross-stage checkpoint handoff**: When moving from Stage 1 (5 environments) to Stage 2 (7 environments), place only `actor/` inside the handoff directory (omitting `data/data.pt`) so Megatron restores model and optimizer state while `RolloutBuffer` resets cleanly for the expanded environment mix.
+>
+> **Controlled scaling ablations (Section 5.3)**: Pass `runner.max_steps=130` to Stage 1 to reproduce the fixed 5-simulator continuation curve (Steps 78 / 104 / 130), or launch `--config-name ablations/train_qwen3.8_27b_rpent_async_grpo_stage1_1env_libero_rua_r1_128gpu` and `--config-name ablations/train_qwen3.8_27b_rpent_async_grpo_stage1_2env_libero_robodojo2_rua_r1_128gpu` for the 1-Sim and 2-Sim 65-step baselines.
 
 ### 5. Evaluation & Real-Robot Deployment
 
@@ -122,24 +125,16 @@ Nine-benchmark simulation evaluation (`2,464` valid episodes) and zero-shot phys
 ## Reference
 
 <details>
-<summary>Training Config Matrix & Optional Overrides (<code>examples/agent/rpent/config/</code>)</summary>
+<summary>Training Config Matrix (<code>examples/agent/rpent/config/</code>)</summary>
 
 | Config | Scale | Simulators | Role |
 | :--- | :--- | :--- | :--- |
-| `train_qwen3.8_27b_rpent_async_base.yaml` | Base | — | Shared 27B DAGPO defaults (3-policy TIS + IcePop `[0.2, 5.0]`, Dr.GRPO, 48k dynamic compaction `keep=6/2/2`, `max_new_tokens=8192`, `lr=1e-6`). |
-| `train_qwen3.8_27b_rpent_async_grpo_stage1_5env_80gpu.yaml` | 64 RL + 16 Sim | 5 (`robolab`, `robopaint` S1, `maniskill`, `libero`, `metaworld`) | Stage 1 foundational 3D grounding (Steps 1–65). |
-| `train_qwen3.8_27b_rpent_async_grpo_stage2_7env_80gpu.yaml` | 64 RL + 16 Sim | 7 (`+robotwin`, `+robodojo`, `libero_10`, `robopaint` S1+S2) | Stage 2 multi-embodiment expansion (Steps 66–120). |
-| `train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml` | 128 RL + 8 Sim nodes | 7 (same mix) | Stage 2 continuation (Steps 121–200) using `rpent_infra=sgl0522_session_mtp`. |
-| `train_qwen3.8_27b_rpent_async_grpo_stage3_7env_sim2real_rua_r1_128gpu.yaml` | 128 RL + 6 Sim nodes | 7 (`robopaint` S2+S3) | Optional Sim2Real perturbation hardening. |
-| `train_qwen3.8_27b_rpent_async_grpo_stage1_1env_libero_rua_r1_128gpu.yaml` | 128 RL + 8 Sim nodes | 1 (`libero`) | Compute-matched 1-simulator scaling ablation (65 steps). |
-| `train_qwen3.8_27b_rpent_async_grpo_stage1_2env_libero_robodojo2_rua_r1_128gpu.yaml` | 128 RL + 8 Sim nodes | 2 (`libero`, `robodojo`) | Compute-matched 2-simulator scaling ablation (65 steps; uses a 2-task RoboDojo subset JSONL). |
-| `train_qwen3.5_4b_rpent_grpo.yaml` / `train_qwen3.5_4b_rpent_async_grpo.yaml` | 1 node (4 RL + 4 Sim) | 2 (`libero`, `robotwin`) | Single-node 4B sync/async verification. |
-
-Key Hydra CLI switches:
-- **Off-policy correction**: `rpent_algo=tis` (default, 3-policy TIS + IcePop `[0.2, 5.0]`) vs. `rpent_algo=bypass`.
-- **Runtime infra**: `rpent_infra=sgl0522_session_mtp` (128-GPU default) vs. `rpent_infra=channel_legacy`.
-- **Optional Stage 2 cosine LR schedule**: YAML configs default to constant `1.0e-6`; to enable cosine decay (`1.0e-6 -> 1.5e-7`) on Stage 2 resume, pass:
-  `actor.lr_sched.lr_decay_style=cosine actor.lr_sched.min_lr=1.5e-7 actor.lr_sched.lr_decay_iters=320 +actor.lr_sched.use_checkpoint_opt_param_scheduler=false +actor.lr_sched.override_opt_param_scheduler=true`.
+| `train_qwen3.8_27b_rpent_async_base.yaml` | 128 RL GPUs (Base) | — | Self-contained 27B DAGPO + RUA-Infra defaults (3-policy TIS `C_TIS=2.0` + IcePop `[0.2, 5.0]`, Dr.GRPO, `clip=(0.20, 0.28)`, 48k dynamic compaction `keep=6/2/2`, `max_new_tokens=8192`, constant `lr=1e-6`, SGLang 0.5.22 + NEXTN MTP + SessionServer, Megatron `TP=4, CP=2`). |
+| `train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml` | 128 RL + 8 Sim nodes | 5 (`robolab`, `robopaint` S1, `maniskill`, `libero`, `metaworld`) | Stage 1 foundational 3D grounding (Steps 1–65; Table 8 Stage 1 quotas). Pass `runner.max_steps=130` for the 5-Sim continuation curve. |
+| `train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml` | 128 RL + 8 Sim nodes | 7 (`+robotwin`, `+robodojo`, `libero_10`, `robopaint` S1+S2) | Stage 2 multi-embodiment frontier expansion (Steps 66–200; Table 8 Stage 2 quotas + frontier difficulty sampler `[0.10, 0.85]`). |
+| `ablations/train_qwen3.8_27b_rpent_async_grpo_stage1_1env_libero_rua_r1_128gpu.yaml` | 128 RL + 8 Sim nodes | 1 (`libero`) | Section 5.3 compute-matched 1-simulator scaling ablation (65 steps). |
+| `ablations/train_qwen3.8_27b_rpent_async_grpo_stage1_2env_libero_robodojo2_rua_r1_128gpu.yaml` | 128 RL + 8 Sim nodes | 2 (`libero`, `robodojo` 2 tasks) | Section 5.3 compute-matched 2-simulator scaling ablation (65 steps; uses `robodojo/two_tasks_train.jsonl`). |
+| `train_qwen3.5_4b_rpent_async_grpo.yaml` | 1 node (4 RL + 4 Sim) | 2 (`libero`, `robotwin`) | Single-node 4B collocated async verification. |
 
 </details>
 

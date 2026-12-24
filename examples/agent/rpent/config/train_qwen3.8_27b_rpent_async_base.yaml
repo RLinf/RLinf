@@ -1,43 +1,127 @@
-# Shared base config for Qwen3.8-27B RPent Collocated Async RL across all Stages & Scales.
+# Shared self-contained base configuration for RUA-R1 Qwen3.8-27B training
+# across Stage 1, Stage 2, and simulator-scaling ablations (128 RL GPUs:
+# 16 nodes, 32x TP=4 SGLang 0.5.22 + NEXTN MTP / TP=4 CP=2 DP=16 Megatron).
 #
-# Algorithm mode is switchable with 1 CLI flag via the `rpent_algo` Hydra config group:
-#   - default (`rpent_algo=tis`):    3-Policy TIS + IcePop [0.2, 5.0] + n_minibatches=2
-#   - baseline (`rpent_algo=bypass`): Bypass (no recompute, rollout_logprobs, n_minibatches=1)
+# Consolidates the paper's DAGPO recipe and RUA-Infra execution stack
+# (Table 7 & Appendix B):
+#   - Dr.GRPO (group_size=8, n_minibatches=2, reject_equal_reward=true)
+#   - 3-Policy Decoupled TIS (C_TIS=2.0) + bilateral IcePop ([0.2, 5.0])
+#   - Asymmetric PPO clip (0.20, 0.28), constant lr=1.0e-6, staleness <= 4
+#   - 48k dynamic context compaction (keep=6/2/2, preserve_opening_images=true)
+#   - Single-turn length penalty (soft=3072, max=8192, coef=0.15, r_trunc=-0.1)
+#   - SGLang 0.5.22 + FA3 + NEXTN MTP (3 steps, 4 draft tokens) + SessionServer
+#   - Megatron-Bridge + cuDNN FusedAttention + HybridDeviceOptimizer + FLOP DP balance
 defaults:
-  - train_qwen3.5_4b_rpent_grpo
-  - rpent_algo: tis
+  - override hydra/job_logging: stdout
   - _self_
 
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+
+cluster:
+  num_nodes: 16
+  component_placement:
+    actor: 0-127
+    rollout: 0-127
+    agentloop: 0-127
+    reward: 0-127
+
 runner:
+  task_type: reasoning
   synchronous: false
   async_mode: true
+  experiment_name: rpent-qwen3.8-27b-async-grpo
+  output_dir: ${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/runs
+  logger:
+    log_path: ${runner.output_dir}/${runner.experiment_name}
+    project_name: rlinf
+    experiment_name: ${runner.experiment_name}
+    logger_backends:
+      - tensorboard
   max_epochs: 100
+  max_steps: 200
+  val_check_interval: -1
   save_interval: 10
   seq_length: 65536
+  enable_dynamic_batch_size: true
   max_tokens_per_mbs: 32768
+  logprob_max_tokens_per_mbs: 65536
+  overlap_actor_batch_prep: true
+  resume_dir: null
 
 algorithm:
-  group_size: 8
-  shuffle_rollout: true
+  adv_type: grpo_dynamic
+  advantage_mode: trajectory
+  normalize_advantages: false
   grpo_normalize_std: false    # Dr.GRPO: A_i = R_i - mean(R_group), no std division
+  group_size: 8
+  n_minibatches: 2
+  training_batch_size_per_gpu: 1
+  rollout_batch_size_per_gpu: null
+  logprob_forward_micro_batch_size: 1
+  val_rollout_batch_size_per_gpu: 1
+  recompute_logprobs: true
+  importance_sampling_fix: true
+  importance_sampling_clip: 2.0
+  importance_sampling_mask_low: 0.2
+  importance_sampling_mask_high: 5.0
+  shuffle_rollout: true
+  loss_type: actor
+  loss_agg_func: token-mean
   loss_scales:
     - group_level
     - agent_level
     - turn_level
   use_valid_token_scale: false
+  kl_beta: 0.0
+  kl_penalty_type: low_var_kl
+  ratio_clip_eps: 0.2
+  clip_ratio_low: 0.2
+  clip_ratio_high: 0.28
+  clip_ratio_c: 3.0
+  entropy_bonus: 0.0
+  calculate_entropy: false
+  early_stop_imp_ratio: 5.0
   down_sampling:
     do_down_sampling: true
     down_sampling_config:
       reject_equal_reward: true
   sampling_params:
+    do_sample: true
+    temperature: 1.0
+    top_k: -1
+    top_p: 1.0
+    repetition_penalty: 1.0
     max_new_tokens: 8192
+    min_new_tokens: 1
+    presence_penalty: 0.0
+    min_p: 0.0
 
 data:
+  type: reasoning
+  max_prompt_length: 1792
   rollout_batch_size: 128
+  sampling_batch_size: 128
+  val_rollout_batch_size: null
+  num_workers: 0
+  prompt_key: prompt
+  answer_key: answer
+  apply_chat_template: false
+  shuffle: true
+  validation_shuffle: false
+  seed: 1234
+  train_data_paths: null
+  val_data_paths: null
+
+env:
+  rpent: {}
 
 rollout_buffer:
   max_dropped_groups_per_step: 256        # infra/runtime error circuit breaker only
   max_equal_reward_drops_per_step: 512    # surplus throttle without hard crash
+  max_ready_buffer_factor: 1.3
   difficulty_sampler:
     enabled: false
     ema_alpha: 0.3
@@ -51,7 +135,15 @@ rollout_buffer:
     max_cooldown_steps: 16
 
 agentloop:
+  group_name: AgentLoopGroup
   task_name: rpent
+  toolcall_parser: qwen3.5
+  agentic_tokenizer: qwen3_5
+  chat_template_kwargs:
+    enable_thinking: true
+    preserve_thinking: true
+  is_dynamic_rollout_batch: true
+  print_outputs: false
   max_actor_accept_staleness: 4
   max_scored_tokens: 32768
   max_turns: 40
@@ -61,6 +153,7 @@ agentloop:
     robopaint: 80
   max_output_retries: 1
   protocol_penalty: null
+  episode_timeout_s: 14400
   interrupt_turn_on_timeout: false        # never cancel in-flight SGLang generation during collocated Megatron pauses
   mask_truncated_turn: false              # keep truncated turns in loss for -0.1 penalty
   process_reward_envs:
@@ -71,77 +164,264 @@ agentloop:
   length_penalty_max_tokens: 8192
   length_penalty_coef: 0.15
   truncation_penalty: -0.1
+  merge_prefix_turns: true
   history_compaction:
+    strategy: dynamic
+    max_messages: null
     keep_messages: 6
     keep_recent_images: 2
     keep_recent_thinking: 2
-  env_vars:
+    preserve_opening_images: true
+    context_window: 65536
+    max_tokens: 48000
+    max_fraction: 0.75
+    preserve_first_user_message: true
+  max_infra_retries: 3
+  infra_retry_backoff_s: 5.0
+  max_infra_retry_rate: 1.0
+  env_vars: &rpent_common_env
     PYTHONPATH: ${oc.env:RPENT_PYTHONPATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RPent:/opt/venv/reason/Megatron-LM}
+    PATH: ${oc.env:RPENT_PATH,${oc.env:PATH,/opt/venv/reason/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}}
+    CUDA_HOME: ${oc.env:CUDA_HOME,/usr/local/cuda}
+    LD_LIBRARY_PATH: ${oc.env:RPENT_LD_LIBRARY_PATH,${oc.env:LD_LIBRARY_PATH,/usr/local/cuda/compat:/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64}}
     TMPDIR: ${oc.env:TMPDIR,/tmp}
     TRITON_CACHE_DIR: ${oc.env:TRITON_CACHE_DIR,/tmp/triton}
+    RLINF_TIMEOUT: "${oc.env:RLINF_TIMEOUT,28800}"
     HF_HUB_OFFLINE: "1"
     TRANSFORMERS_OFFLINE: "1"
     NO_PROXY: ${oc.env:NO_PROXY,'127.0.0.1,localhost'}
+    PYTORCH_ALLOC_CONF: expandable_segments:False
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:False
+    CUDNN_FRONTEND_CUDART_LIB_NAME: ${oc.env:CUDNN_FRONTEND_CUDART_LIB_NAME,null}
+    CUDA_DEVICE_MAX_CONNECTIONS: "1"
+    NCCL_MAX_CTAS: "8"
+    NCCL_NVLS_ENABLE: "0"
+    RLINF_PATH_ENV_MERGE_MODE: ${oc.env:RLINF_PATH_ENV_MERGE_MODE,override}
 
 tools:
   rpent:
-    store_images_on_disk: true  # persist BF16 pixel_refs on shared FS (cleaned per step) to avoid ChannelWorker Gloo/pickle bottleneck
+    max_episode_steps: 10000
+    episodes_per_worker: null
+    output_dir: ${runner.logger.log_path}/episodes
+    store_images_on_disk: false  # SessionServer streams deduplicated aligned multimodal tensors in memory
     sleep_sim_pools_during_training: false
+    record_artifacts: false
+    remote_toolkit_endpoint: null
     max_actions_per_call: 4
     max_parallel_read_calls: 1
     image_size: null  # null => unified per-env defaults (512x512 / 512x384 / 640x360)
+    include_jaw_mm: true
+    open_timeout_s: 600
+    tool_timeout_s: 1800
+
+session_server:
+  enable: true
+  group_name: SessionServer
+  host: 0.0.0.0
+  port: 8030
+  num_servers: 16
+  payload_shards: 4
+  routing_granularity: half_group
+  fold_continuous_turns: true
+  verify_assembly: false
+  early_close_trajectories: true
+  notify_trajectory_finished: true
+  max_pending_payload_bytes: 4294967296
+  payload_put_timeout_s: 600.0
+  generate_timeout_s: 3600.0
+  engine_keep_alive_s: 120
+  keep_alive_s: 15
+  env_vars: *rpent_common_env
 
 rollout:
-  gpu_memory_utilization: 0.85
+  group_name: RolloutGroup
+  gpu_memory_utilization: 0.82
   pause_mode: retract
-  enforce_eager: false
-  validate_weight_first_sync: true
   model:
     model_path: ${oc.env:RPENT_MODEL_PATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/models/Qwen3.8-27B}
+    model_type: qwen3_5
+    precision: bf16
+  enforce_eager: false
+  distributed_executor_backend: mp
+  disable_log_stats: false
+  detokenize: false
+  padding: null
+  eos: null
+  return_logprobs: true
+  replica_affinity: true
+  rollout_backend: sglang
   sglang:
+    backend_type: server
+    enable_weights_cpu_backup: true
+    enable_memory_saver: true
+    align_multimodal_inputs: true
+    attention_backend: fa3
+    mm_attention_backend: fa3
+    decode_log_interval: 200
+    use_torch_compile: false
     torch_compile_max_bs: 64
     context_length: 65536
-    mamba_full_memory_ratio: 0.65
+    mamba_radix_cache_strategy: extra_buffer
+    mamba_full_memory_ratio: 1.3
+    disable_overlap_schedule: false
+    disable_radix_cache: false
+    disable_fast_image_processor: false
+    enable_dynamic_batch_tokenizer: false
+    speculative_algorithm: NEXTN
+    speculative_num_steps: 3
+    speculative_eagle_topk: 1
+    speculative_num_draft_tokens: 4
+    env:
+      SGLANG_ENABLE_SPEC_V2: "1"
+      SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE: rlinf.hybrid_engines.sglang.multimodal.processors
+      SGLANG_MM_PRECOMPUTE_HASH: "1"
+      SGLANG_MM_BUFFER_SIZE_MB: "0"
+  router:
+    type: sglang
+    policy: manual
+    assignment_mode: min_load
+    disable_retries: true
+    disable_health_check: true
+    request_timeout_secs: 3600
+    max_idle_secs: 3600
+    max_concurrent_requests: -1
+    log_level: warn
   tensor_parallel_size: 4
+  pipeline_parallel_size: 1
   max_running_requests: 64
   cuda_graph_max_bs: 64
+  validate_weight: false
+  validate_weight_first_sync: true
+  validate_save_dir: null
+  print_outputs: false
   env_vars:
-    PYTHONPATH: ${oc.env:RPENT_PYTHONPATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RPent:/opt/venv/reason/Megatron-LM}
-    TMPDIR: ${oc.env:TMPDIR,/tmp}
-    TRITON_CACHE_DIR: ${oc.env:TRITON_CACHE_DIR,/tmp/triton}
+    <<: *rpent_common_env
     NCCL_SOCKET_IFNAME: ${oc.env:NCCL_SOCKET_IFNAME,eth0}
     GLOO_SOCKET_IFNAME: ${oc.env:GLOO_SOCKET_IFNAME,eth0}
     NCCL_IB_HCA: ${oc.env:NCCL_IB_HCA,null}
     NCCL_IB_GID_INDEX: ${oc.env:NCCL_IB_GID_INDEX,null}
     NCCL_CROSS_NIC: ${oc.env:NCCL_CROSS_NIC,null}
-    HF_HUB_OFFLINE: "1"
-    TRANSFORMERS_OFFLINE: "1"
+    SGLANG_ENABLE_SPEC_V2: "1"
+    SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE: rlinf.hybrid_engines.sglang.multimodal.processors
+    SGLANG_MM_PRECOMPUTE_HASH: "1"
+    SGLANG_MM_BUFFER_SIZE_MB: "0"
+
+reward:
+  group_name: RewardGroup
+  use_reward_model: false
+  reward_type: math
+  reward_scale: 1.0
+  tokenizer:
+    tokenizer_model: ${actor.tokenizer.tokenizer_model}
+    use_fast: false
+    trust_remote_code: true
+    padding_side: right
+
+critic:
+  use_critic_model: false
 
 actor:
+  group_name: ActorGroup
+  training_backend: megatron
+  mcore_gpt: true
+  spec_name: decoder_gpt
+  enable_dp_load_balance: true
+  pack_traj: false
+  response_only_logits: true
+  seed: 1234
+  offload_optimizer: true
+  offload_weight: true
+  offload_grad: true
   model:
+    model_type: qwen3_5
+    precision: bf16
+    seq_length: ${runner.seq_length}
+    encoder_seq_length: ${runner.seq_length}
+    megatron_checkpoint: null
+    activation: swiglu
+    normalization: rmsnorm
+    add_bias_linear: false
+    position_embedding_type: rope
     tensor_model_parallel_size: 4
+    pipeline_model_parallel_size: 1
     context_parallel_size: 2
+    sequence_parallel: true
+    recompute_granularity: full
+    recompute_method: uniform
+    recompute_num_layers: 1
+    apply_rope_fusion: false
+    bias_dropout_fusion: true
+    persist_layer_norm: true
+    bias_activation_fusion: true
+    masked_softmax_fusion: true
+    attention_softmax_in_fp32: true
+    batch_p2p_comm: false
+    variable_seq_lengths: true
+    gradient_accumulation_fusion: true
+    moe_token_dispatcher_type: alltoall
+    use_cpu_initialization: false
+    attention_backend: fused  # Hopper cuDNN FusedAttention (supports head_dim=256 + CP=2 + thd)
+    load_mtp: false
     freeze_vision_model: true
     freeze_vision_projection: true
   optim:
+    optimizer: adam
+    bf16: true
+    fp16: false
+    lr: 1.0e-06
+    adam_beta1: 0.9
+    adam_beta2: 0.98
+    adam_eps: 1.0e-08
+    min_lr: 0.0
+    weight_decay: 0.0
+    clip_grad: 1.0
+    use_distributed_optimizer: true
     optimizer_cpu_offload: true
     optimizer_offload_fraction: 1.0
     use_precision_aware_optimizer: true
+    overlap_grad_reduce: true
+    overlap_param_gather: true
+    optimizer_enable_pin: true
+    overlap_param_gather_with_optimizer_step: false
   lr_sched:
-    lr_decay_iters: 280
+    lr_warmup_fraction: 0.0
+    lr_warmup_init: 0.0
+    lr_warmup_iters: 0
+    max_lr: 1.0e-06
+    min_lr: 0.0
+    lr_decay_style: constant
+    lr_decay_iters: 500
+  tokenizer:
+    tokenizer_model: ${rollout.model.model_path}
+    use_fast: false
+    trust_remote_code: true
+    padding_side: right
   megatron:
+    mbridge: true
+    empty_cache_after_backward: true
+    ddp_bucket_size: null
+    ddp_pad_buckets_for_high_nccl_busbw: true
+    distributed_backend: nccl
+    distributed_timeout_minutes: 28800
+    ckpt_format: torch
+    use_dist_ckpt: false
+    tp_comm_bootstrap_backend: nccl
+    tp_comm_overlap_cfg: null
+    use_hf_ckpt: true
+    use_profiler: false
     ckpt_convertor:
       model: Qwen3.5-27B
+      hf_model_path: ${rollout.model.model_path}
+  multimodal:
+    prefetch_batches: 0
+    prefetch_bytes: 4294967296
+    cleanup_after_step: true
   env_vars:
-    PYTHONPATH: ${oc.env:RPENT_PYTHONPATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RPent:/opt/venv/reason/Megatron-LM}
-    TMPDIR: ${oc.env:TMPDIR,/tmp}
-    TRITON_CACHE_DIR: ${oc.env:TRITON_CACHE_DIR,/tmp/triton}
+    <<: *rpent_common_env
     NCCL_SOCKET_IFNAME: ${oc.env:NCCL_SOCKET_IFNAME,eth0}
     GLOO_SOCKET_IFNAME: ${oc.env:GLOO_SOCKET_IFNAME,eth0}
     NCCL_IB_HCA: ${oc.env:NCCL_IB_HCA,null}
     NCCL_IB_GID_INDEX: ${oc.env:NCCL_IB_GID_INDEX,null}
     NCCL_CROSS_NIC: ${oc.env:NCCL_CROSS_NIC,null}
-    HF_HUB_OFFLINE: "1"
-    TRANSFORMERS_OFFLINE: "1"
     PYTORCH_ALLOC_CONF: expandable_segments:True
     PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
