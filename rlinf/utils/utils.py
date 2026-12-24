@@ -23,14 +23,14 @@ from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial, wraps
-from typing import Any, Callable, Iterable, Literal, Optional
+from typing import Any, Callable, Iterable, Literal, NamedTuple, Optional, overload
 
 import numpy as np
 import torch
 import torch.distributed
 import torch.nn.functional as F
 
-from rlinf.hybrid_engines.fsdp import DTensor
+from rlinf.hybrid_engines.fsdp import DTensor, Replicate, Shard
 from rlinf.scheduler import Worker
 from rlinf.utils.metric_utils import compute_loss_mask
 
@@ -58,12 +58,484 @@ cpu_dict = partial(apply_func_to_dict, partial(move_to_device_if_tensor, "cpu"))
 _UINT32_MOD = 2**32
 
 
+_COALESCE_ALIGN = 16
+_COALESCE_DIRECT_BYTES = 32 * 1024 * 1024
+_COALESCE_MAX_RECV_BYTES = 256 * 1024 * 1024
+
+
+class _DirectShardSpec(NamedTuple):
+    idx: int
+    shape: tuple[int, ...]
+    chunk_len: int
+    local: torch.Tensor
+    out_dtype: torch.dtype
+    pg: torch.distributed.ProcessGroup
+    device: torch.device
+
+
+class _CoalescedShardSpec(NamedTuple):
+    idx: int
+    shape: tuple[int, ...]
+    shard_dim: int
+    chunk_len: int
+    outer: int
+    inner: int
+    local: torch.Tensor
+    out_dtype: torch.dtype
+    padded_bytes: int
+
+
+class _CoalescedSlot(NamedTuple):
+    spec: _CoalescedShardSpec
+    offset: int
+
+
+def _align_up(offset: int) -> int:
+    return (offset + _COALESCE_ALIGN - 1) & ~(_COALESCE_ALIGN - 1)
+
+
+def _copy_tensors_batched(dsts: list[torch.Tensor], srcs: list[torch.Tensor]) -> None:
+    """Copy paired tensors via fused ``_foreach_copy_`` launches grouped by dtype."""
+    if not dsts:
+        return
+    if len(dsts) == 1:
+        dsts[0].copy_(srcs[0])
+        return
+    groups: dict[
+        tuple[torch.dtype, torch.dtype],
+        tuple[list[torch.Tensor], list[torch.Tensor]],
+    ] = {}
+    for dst, src in zip(dsts, srcs):
+        key = (dst.dtype, src.dtype)
+        pair = groups.get(key)
+        if pair is None:
+            groups[key] = ([dst], [src])
+        else:
+            pair[0].append(dst)
+            pair[1].append(src)
+    for g_dsts, g_srcs in groups.values():
+        if len(g_dsts) == 1:
+            g_dsts[0].copy_(g_srcs[0])
+            continue
+        try:
+            torch._foreach_copy_(g_dsts, g_srcs)  # pyright: ignore[reportPrivateImportUsage]
+        except RuntimeError:
+            for dst, src in zip(g_dsts, g_srcs):
+                dst.copy_(src)
+
+
+def _gather_direct_shard0(
+    entries: Sequence[_DirectShardSpec],
+    results: list[torch.Tensor | None],
+    *,
+    discard_output: bool,
+) -> None:
+    """Gather large ``Shard(0)`` tensors directly into their output tensors."""
+    for entry in entries:
+        group_size = torch.distributed.get_world_size(entry.pg)
+        dim_len = entry.shape[0]
+        local_det = entry.local.detach()
+        if local_det.shape[0] == entry.chunk_len:
+            send_tensor = (
+                local_det
+                if local_det.dtype == entry.out_dtype and local_det.is_contiguous()
+                else local_det.to(dtype=entry.out_dtype).contiguous()
+            )
+        else:
+            send_tensor = torch.empty(
+                (entry.chunk_len, *entry.shape[1:]),
+                dtype=entry.out_dtype,
+                device=entry.device,
+            )
+            if local_det.shape[0] > 0:
+                send_tensor[: local_det.shape[0]].copy_(local_det)
+        recv_full = torch.empty(
+            (group_size * entry.chunk_len, *entry.shape[1:]),
+            dtype=entry.out_dtype,
+            device=entry.device,
+        )
+        # View as 1-D uint8 so NCCL, Gloo, and HCCL accept all dtypes (including FP8 on sm80).
+        torch.distributed.all_gather_into_tensor(
+            recv_full.reshape(-1).view(torch.uint8),
+            send_tensor.reshape(-1).view(torch.uint8),
+            group=entry.pg,
+        )
+        del send_tensor
+        if discard_output:
+            del recv_full
+            continue
+        results[entry.idx] = (
+            recv_full
+            if group_size * entry.chunk_len == dim_len
+            else recv_full[:dim_len]
+        )
+
+
+def _plan_coalesced_batches(
+    entries: Sequence[_CoalescedShardSpec],
+    group_size: int,
+) -> list[tuple[int, list[_CoalescedSlot]]]:
+    """Split coalesced shard entries into aligned sub-batches capped by receive bytes."""
+    sub_batches: list[tuple[int, list[_CoalescedSlot]]] = []
+    cur_layout: list[_CoalescedSlot] = []
+    offset = 0
+    for spec in entries:
+        aligned_off = _align_up(offset)
+        next_per_rank = _align_up(aligned_off + spec.padded_bytes)
+        if cur_layout and group_size * next_per_rank > _COALESCE_MAX_RECV_BYTES:
+            sub_batches.append((_align_up(offset), cur_layout))
+            cur_layout = []
+            offset = 0
+            aligned_off = 0
+        cur_layout.append(_CoalescedSlot(spec=spec, offset=aligned_off))
+        offset = aligned_off + spec.padded_bytes
+    if cur_layout:
+        sub_batches.append((_align_up(offset), cur_layout))
+    return sub_batches
+
+
+def _gather_coalesced_batch(
+    pg: torch.distributed.ProcessGroup,
+    device: torch.device,
+    group_size: int,
+    per_rank_bytes: int,
+    layout: Sequence[_CoalescedSlot],
+    results: list[torch.Tensor | None],
+    *,
+    discard_output: bool,
+) -> None:
+    """Pack one sub-batch into a uint8 buffer, all-gather, and unpack in O(N)."""
+    send_buf = torch.empty((per_rank_bytes,), dtype=torch.uint8, device=device)
+    pack_dsts: list[torch.Tensor] = []
+    pack_srcs: list[torch.Tensor] = []
+    for spec, off in layout:
+        local_det = spec.local.detach()
+        if local_det.numel() == 0:
+            continue
+        if spec.shard_dim == 0 or local_det.shape[spec.shard_dim] == spec.chunk_len:
+            src = local_det if local_det.is_contiguous() else local_det.contiguous()
+            local_bytes = src.numel() * spec.out_dtype.itemsize
+            dst = (
+                send_buf[off : off + local_bytes]
+                .view(spec.out_dtype)
+                .reshape(src.shape)
+            )
+            pack_dsts.append(dst)
+            pack_srcs.append(src)
+        else:
+            local_len = local_det.shape[spec.shard_dim]
+            slot = (
+                send_buf[off : off + spec.padded_bytes]
+                .view(spec.out_dtype)
+                .reshape(spec.outer, spec.chunk_len, spec.inner)
+            )
+            slot[:, :local_len, :].copy_(
+                local_det.reshape(spec.outer, local_len, spec.inner)
+            )
+    _copy_tensors_batched(pack_dsts, pack_srcs)
+    del pack_dsts, pack_srcs
+
+    # Keep recv_buf 1-D for all_gather_into_tensor so both NCCL and Gloo accept it.
+    recv_buf = torch.empty(
+        (group_size * per_rank_bytes,), dtype=torch.uint8, device=device
+    )
+    torch.distributed.all_gather_into_tensor(recv_buf, send_buf, group=pg)
+    del send_buf
+    if discard_output:
+        del recv_buf
+        return
+
+    recv_2d = recv_buf.view(group_size, per_rank_bytes)
+    unpack_dsts: list[torch.Tensor] = []
+    unpack_srcs: list[torch.Tensor] = []
+    for spec, off in layout:
+        dim_len = spec.shape[spec.shard_dim]
+        if spec.shard_dim == 0:
+            full = torch.empty(spec.shape, dtype=spec.out_dtype, device=device)
+            results[spec.idx] = full
+            full_u8 = full.reshape(-1).view(torch.uint8)
+            row_bytes = spec.inner * spec.out_dtype.itemsize
+            # At most 2 views per tensor (all full-chunk ranks + optional tail rank),
+            # keeping unpack O(N) even at large world_size.
+            num_full_ranks = dim_len // spec.chunk_len
+            full_bytes = num_full_ranks * spec.padded_bytes
+            if num_full_ranks > 0:
+                unpack_dsts.append(
+                    full_u8[:full_bytes].view(num_full_ranks, spec.padded_bytes)
+                )
+                unpack_srcs.append(
+                    recv_2d[:num_full_ranks, off : off + spec.padded_bytes]
+                )
+            rem_len = dim_len - num_full_ranks * spec.chunk_len
+            if rem_len > 0:
+                rem_bytes = rem_len * row_bytes
+                unpack_dsts.append(full_u8[full_bytes:])
+                unpack_srcs.append(recv_2d[num_full_ranks, off : off + rem_bytes])
+        else:
+            gathered = (
+                recv_2d[:, off : off + spec.padded_bytes]
+                .contiguous()
+                .view(spec.out_dtype)
+                .reshape(group_size, spec.outer, spec.chunk_len, spec.inner)
+            )
+            results[spec.idx] = (
+                gathered.transpose(0, 1)
+                .reshape(spec.outer, group_size * spec.chunk_len, spec.inner)[
+                    :, :dim_len, :
+                ]
+                .contiguous()
+                .reshape(spec.shape)
+            )
+    _copy_tensors_batched(unpack_dsts, unpack_srcs)
+    del unpack_dsts, unpack_srcs, recv_2d, recv_buf
+
+
+def _gather_coalesced_shards(
+    coalesced_groups: Mapping[
+        tuple[torch.distributed.ProcessGroup, torch.device],
+        Sequence[_CoalescedShardSpec],
+    ],
+    results: list[torch.Tensor | None],
+    *,
+    discard_output: bool,
+) -> None:
+    """Coalesce and gather each ``(process_group, device)`` shard group in sub-batches."""
+    for (pg, device), entries in coalesced_groups.items():
+        group_size = torch.distributed.get_world_size(pg)
+        for per_rank_bytes, layout in _plan_coalesced_batches(entries, group_size):
+            _gather_coalesced_batch(
+                pg,
+                device,
+                group_size,
+                per_rank_bytes,
+                layout,
+                results,
+                discard_output=discard_output,
+            )
+
+
 def materialize_tensor(tensor: torch.Tensor | DTensor) -> torch.Tensor:
     """Materialize a DTensor into a dense tensor, or return tensors as-is."""
     if isinstance(tensor, DTensor):
         return tensor.full_tensor()
     assert isinstance(tensor, torch.Tensor), "Expected a torch.Tensor or DTensor"
     return tensor
+
+
+@overload
+def materialize_tensors(
+    tensors: Sequence[torch.Tensor | DTensor],
+    *,
+    dtypes: Sequence[torch.dtype | None] | None = None,
+    discard_output: Literal[False] = False,
+) -> list[torch.Tensor]: ...
+
+
+@overload
+def materialize_tensors(
+    tensors: Sequence[torch.Tensor | DTensor],
+    *,
+    dtypes: Sequence[torch.dtype | None] | None = None,
+    discard_output: Literal[True],
+) -> list[None]: ...
+
+
+@overload
+def materialize_tensors(
+    tensors: Sequence[torch.Tensor | DTensor],
+    *,
+    dtypes: Sequence[torch.dtype | None] | None = None,
+    discard_output: bool,
+) -> list[torch.Tensor | None]: ...
+
+
+@torch.no_grad()
+def materialize_tensors(
+    tensors: Sequence[torch.Tensor | DTensor],
+    *,
+    dtypes: Sequence[torch.dtype | None] | None = None,
+    discard_output: bool = False,
+) -> list[torch.Tensor | None]:
+    """Materialize a sequence of tensors/DTensors with coalesced FSDP2 all-gather.
+
+    Small/medium single-dimension ``Shard`` DTensors sharing a process group and
+    device are cast to their target floating-point dtypes on local shards,
+    packed into bounded 16-byte-aligned buffers (capped at 256 MiB per receive
+    buffer), gathered with ``all_gather_into_tensor``, and unpacked in O(N)
+    batched copies. Large ``Shard(0)`` DTensors (>= 32 MiB target size) gather
+    directly into their output tensors after pre-gather casting to avoid extra
+    ``recv_buf`` memory and unpack D2D copies. Plain, replicated, and size-1
+    sharded tensors avoid collective traffic; multi-dim, partial, or
+    non-standard placements fall back to ``DTensor.full_tensor()``.
+
+    Args:
+        tensors: Tensors or DTensors to materialize in order. All ranks in a
+            DTensor's process group must pass entries in the same order.
+        dtypes: Optional per-tensor target dtype applied to floating-point
+            tensors before gathering. Non-floating tensors keep their dtype.
+        discard_output: When ``True``, still participate in all required
+            collectives but skip allocating and unpacking dense outputs.
+
+    Returns:
+        Dense tensors matching ``tensors`` order (or ``None`` entries when
+        ``discard_output=True``).
+    """
+    if not tensors:
+        return []
+    if dtypes is not None and len(dtypes) != len(tensors):
+        raise ValueError(
+            f"Expected dtypes length {len(tensors)} to match tensors, got {len(dtypes)}."
+        )
+
+    results: list[torch.Tensor | None] = [None] * len(tensors)
+    direct_entries: list[_DirectShardSpec] = []
+    # Coalesced single-shard groups keyed by (process_group, device) in first-seen order.
+    coalesced_groups: dict[
+        tuple[torch.distributed.ProcessGroup, torch.device],
+        list[_CoalescedShardSpec],
+    ] = {}
+    fallback_entries: list[tuple[int, DTensor, torch.dtype]] = []
+
+    # Phase 1: Classify tensors into zero-comm fast paths, coalesced 1-D Shard
+    # groups, and generic DTensor.full_tensor() fallbacks.
+    for idx, tensor in enumerate(tensors):
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(
+                f"Expected torch.Tensor or DTensor at index {idx}, got {type(tensor).__name__}."
+            )
+        req_dtype = dtypes[idx] if dtypes is not None else None
+        out_dtype = (
+            req_dtype
+            if req_dtype is not None and tensor.is_floating_point()
+            else tensor.dtype
+        )
+        if not isinstance(tensor, DTensor):
+            if not discard_output:
+                results[idx] = (
+                    tensor.to(out_dtype)
+                    if tensor.dtype != out_dtype
+                    else (tensor.detach() if tensor.requires_grad else tensor)
+                )
+            continue
+
+        mesh = tensor.device_mesh
+        placements = tensor.placements
+        active_shards: list[tuple[int, int, int]] = []
+        supported = True
+        for mesh_dim, placement in enumerate(placements):
+            dim_size = mesh.size(mesh_dim)
+            if isinstance(placement, Replicate):
+                continue
+            # Exact type check excludes _StridedShard (which subclasses Shard on PyTorch < 2.11).
+            if type(placement) is Shard:
+                if dim_size > 1:
+                    active_shards.append((mesh_dim, placement.dim, dim_size))
+                continue
+            supported = False
+            break
+
+        if not supported or len(active_shards) > 1:
+            fallback_entries.append((idx, tensor, out_dtype))
+            continue
+
+        local = tensor.to_local()
+        global_shape = tuple(tensor.shape)
+        if len(active_shards) == 0:
+            if tuple(local.shape) != global_shape:
+                raise ValueError(
+                    f"Replicated DTensor at index {idx} has local shape {tuple(local.shape)}, "
+                    f"expected {global_shape}."
+                )
+            if not discard_output:
+                results[idx] = (
+                    local.to(out_dtype)
+                    if local.dtype != out_dtype
+                    else (local.detach() if local.requires_grad else local)
+                )
+            continue
+
+        if tensor.numel() == 0:
+            if not discard_output:
+                results[idx] = torch.empty(
+                    global_shape, dtype=out_dtype, device=local.device
+                )
+            continue
+
+        if (
+            local.device.type == "meta"
+            or local.device.type != mesh.device_type
+            or local.is_conj()
+            or local.is_neg()
+        ):
+            fallback_entries.append((idx, tensor, out_dtype))
+            continue
+
+        mesh_dim, shard_dim, group_size = active_shards[0]
+        if shard_dim < 0:
+            shard_dim += len(global_shape)
+        dim_len = global_shape[shard_dim]
+        chunk_len = (dim_len + group_size - 1) // group_size
+        local_rank = mesh.get_local_rank(mesh_dim)
+        expected_local_len = max(0, min(chunk_len, dim_len - local_rank * chunk_len))
+        expected_local_shape = (
+            global_shape[:shard_dim]
+            + (expected_local_len,)
+            + global_shape[shard_dim + 1 :]
+        )
+        if tuple(local.shape) != expected_local_shape:
+            raise ValueError(
+                f"Sharded DTensor at index {idx} has local shape {tuple(local.shape)}, "
+                f"expected {expected_local_shape} for global shape {global_shape} "
+                f"sharded on dim {shard_dim} across {group_size} ranks (local_rank={local_rank})."
+            )
+
+        pg = mesh.get_group(mesh_dim)
+        full_bytes = math.prod(global_shape) * out_dtype.itemsize
+        if shard_dim == 0 and full_bytes >= _COALESCE_DIRECT_BYTES:
+            direct_entries.append(
+                _DirectShardSpec(
+                    idx=idx,
+                    shape=global_shape,
+                    chunk_len=chunk_len,
+                    local=local,
+                    out_dtype=out_dtype,
+                    pg=pg,
+                    device=local.device,
+                )
+            )
+            continue
+
+        outer = math.prod(global_shape[:shard_dim])
+        inner = math.prod(global_shape[shard_dim + 1 :])
+        coalesced_groups.setdefault((pg, local.device), []).append(
+            _CoalescedShardSpec(
+                idx=idx,
+                shape=global_shape,
+                shard_dim=shard_dim,
+                chunk_len=chunk_len,
+                outer=outer,
+                inner=inner,
+                local=local,
+                out_dtype=out_dtype,
+                padded_bytes=outer * chunk_len * inner * out_dtype.itemsize,
+            )
+        )
+
+    # Phase 2: Materialize Shard DTensors with pre-gather dtype casting.
+    _gather_direct_shard0(direct_entries, results, discard_output=discard_output)
+    _gather_coalesced_shards(coalesced_groups, results, discard_output=discard_output)
+
+    # Phase 3: Fall back to PyTorch's full_tensor() for unsupported placements.
+    for idx, tensor, out_dtype in fallback_entries:
+        full = tensor.full_tensor()
+        if not discard_output:
+            results[idx] = (
+                full.to(out_dtype)
+                if full.dtype != out_dtype
+                else (full.detach() if full.requires_grad else full)
+            )
+
+    return results
 
 
 _TORCH_STR_DTYPE_MAPPING = {
