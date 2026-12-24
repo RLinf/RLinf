@@ -171,6 +171,79 @@ class _EnvInspector:
             )
         return device
 
+    @classmethod
+    def normalize_device_list(cls, device: Any) -> list[Any]:
+        """Normalize a single device or sequence of devices into a non-empty list."""
+        if device is None:
+            return [None]
+        if isinstance(device, Sequence) and not isinstance(
+            device, (str, bytes, bytearray)
+        ):
+            devices = [cls.normalize_device(item) for item in device]
+            if not devices:
+                raise ValueError(
+                    "Expected non-empty device sequence when passing multiple devices."
+                )
+            return devices
+        return [cls.normalize_device(device)]
+
+    @staticmethod
+    def resolve_device_isolation(device: Any) -> tuple[Any, dict[str, str]]:
+        """Map a logical indexed accelerator device to child-process isolation env vars.
+
+        Translates logical ``dev_idx`` through ``AcceleratorManager.get_visible_devices``
+        when the parent already restricts visible devices, then returns
+        ``("<device_type>:0", env_vars)`` so an isolated ``ProcessSandbox`` child
+        sees only its assigned physical accelerator and matching EGL index.
+        Falls back cleanly without env overrides on CPU or pure-Python hosts.
+        """
+        if device is None:
+            return None, {}
+        dev_str = str(device).strip()
+        if ":" not in dev_str:
+            return device, {}
+        dev_type, _, raw_idx = dev_str.partition(":")
+        if dev_type == "cpu" or not raw_idx.isdigit():
+            return device, {}
+        dev_idx = int(raw_idx)
+        try:
+            from rlinf.scheduler.hardware.accelerators import (
+                AcceleratorType,
+                AcceleratorUtil,
+            )
+        except ImportError:
+            return device, {}
+
+        raw_accel_type = AcceleratorUtil.get_accelerator_type()
+        accel_type = (
+            raw_accel_type
+            if isinstance(raw_accel_type, AcceleratorType)
+            else AcceleratorType(raw_accel_type)
+        )
+        if accel_type == AcceleratorType.NO_ACCEL:
+            return device, {}
+        if AcceleratorUtil.get_device_type(accel_type) != dev_type:
+            return device, {}
+
+        visible = AcceleratorUtil.get_visible_devices(accel_type)
+        if visible:
+            if dev_idx < 0 or dev_idx >= len(visible):
+                raise ValueError(
+                    f"Device {device!r} index {dev_idx} out of range for visible "
+                    f"accelerators {visible!r}."
+                )
+            physical_id = visible[dev_idx]
+        else:
+            physical_id = dev_idx
+
+        env_vars = dict(
+            AcceleratorUtil.get_accelerator_env_var(accel_type, [str(physical_id)])
+        )
+        env_vars.update(
+            AcceleratorUtil.get_worker_local_env_var(accel_type, [physical_id])
+        )
+        return f"{dev_type}:0", env_vars
+
     @staticmethod
     def set_thread_device(device: Any) -> None:
         """Bind the current thread to ``device`` when it names an indexed accelerator."""
@@ -186,6 +259,11 @@ class _EnvInspector:
             return
         torch_mod = sys.modules.get("torch")
         if torch_mod is None:
+            if dev_index == 0:
+                # PyTorch defaults to device 0 if later imported; avoid eagerly
+                # importing torch and initializing a CUDA context for pure
+                # MuJoCo/EGL ProcessSandbox(isolate_device=True) workers.
+                return
             try:
                 import torch as torch_mod
             except ImportError:
@@ -384,12 +462,13 @@ class _EnvInspector:
         method_name: str,
         *,
         layers: Sequence[Any] | None = None,
+        include_local_only: bool = False,
     ) -> Callable[..., Any] | None:
         """Resolve the outermost callable ``method_name`` along ``env_obj``'s chain."""
         gym_bases = cls._loaded_gym_bases()
         for target in cls.walk_chain(env_obj, layers=layers):
             target_cls = type(target)
-            if any(
+            if not include_local_only and any(
                 method_name in vars(base)
                 and cls._is_local_only(vars(base)[method_name])
                 for base in target_cls.__mro__
@@ -413,7 +492,9 @@ class _EnvInspector:
                 target_dict = {}
             if method_name in target_dict:
                 val = target_dict[method_name]
-                if callable(val) and not cls._is_local_only(val):
+                if callable(val) and (
+                    include_local_only or not cls._is_local_only(val)
+                ):
                     return val
         return None
 
@@ -450,6 +531,32 @@ class _EnvInspector:
             if callable(cls.resolve_method(target, "request_stop", layers=(target,))):
                 return True
         return False
+
+    @classmethod
+    def has_custom_on_release(
+        cls, env_obj: Any, *, layers: Sequence[Any] | None = None
+    ) -> bool:
+        """Return True iff ``env_obj`` or an outer wrapper defines a non-default ``on_release``."""
+        for target in cls.walk_chain(env_obj, layers=layers):
+            if cls._is_process_env(target):
+                return bool(target.has_on_release)
+            release_fn = cls.resolve_method(
+                target, "on_release", layers=(target,), include_local_only=True
+            )
+            if not callable(release_fn):
+                continue
+            raw_fn = release_fn.__func__ if inspect.ismethod(release_fn) else release_fn
+            if raw_fn is not Env.on_release:
+                return True
+        return False
+
+    @classmethod
+    def is_unhealthy_process_env(
+        cls, env_obj: Any, *, layers: Sequence[Any] | None = None
+    ) -> bool:
+        """Return True when ``env_obj`` is backed by a faulted/closed ``ProcessEnv``."""
+        proc_env = cls.find_process_env(env_obj, layers=layers)
+        return proc_env is not None and not proc_env.is_healthy
 
     @classmethod
     def extract_factory_spec(cls, factory: Any, env_cfg: Any = None) -> dict[str, Any]:
