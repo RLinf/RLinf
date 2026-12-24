@@ -10162,3 +10162,48 @@ def test_dynamic_rollout_result_multimodal_merge_split_and_batch(monkeypatch):
         for t in padded_empty["response_mask"]
     )
     assert padded_empty["multi_modal_inputs"] == [None, None]
+
+
+def test_build_rollout_requests_propagates_task_dicts():
+    """collate_fn -> build_rollout_requests_from_batch propagates dict meta['task'] only."""
+    from rlinf.data.datasets.common.item import DatasetItem
+    from rlinf.data.datasets.reasoning import collate_fn
+    from rlinf.data.schema.reasoning_requests import build_rollout_requests_from_batch
+
+    items = [
+        DatasetItem(
+            prompt=torch.tensor([1, 2, 3], dtype=torch.long),
+            length=3,
+            answer="ans0",
+            idx=0,
+            meta={"task": {"suite": "demo", "id": 0}},
+        ),
+        DatasetItem(
+            prompt=torch.tensor([4, 5, 6], dtype=torch.long),
+            length=3,
+            answer="ans1",
+            idx=1,
+            meta={"task": {"suite": "demo", "id": 1}},
+        ),
+    ]
+    reqs = build_rollout_requests_from_batch(
+        collate_fn(items), group_size=2, split_size=2
+    )
+    assert len(reqs) == 2
+    assert reqs[0].tasks == [{"suite": "demo", "id": 0}]
+    assert reqs[1].tasks == [{"suite": "demo", "id": 1}]
+
+    # Non-dict meta["task"] values leave RolloutRequest.tasks as None.
+    non_dict_items = [
+        DatasetItem(
+            prompt=torch.tensor([1, 2], dtype=torch.long),
+            length=2,
+            answer="a",
+            idx=0,
+            meta={"task": "libero_10"},
+        ),
+    ]
+    non_dict_reqs = build_rollout_requests_from_batch(
+        collate_fn(non_dict_items), group_size=2, split_size=1
+    )
+    assert non_dict_reqs[0].tasks is None

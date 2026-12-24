@@ -38,7 +38,7 @@ from rlinf.data.schema.reasoning_results import (
 )
 from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Channel, Worker
-from rlinf.utils.metric_utils import aggregate_agent_metrics
+from rlinf.utils.metric_utils import METRIC_SUM_PREFIX, aggregate_agent_metrics
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.workers.agent.tool_worker import ToolChannelInfo
 from rlinf.workers.rollout.session_server.proxy import (
@@ -124,6 +124,9 @@ class SessionBinding:
     group_id: int
     traj_index: int
     session_id: str
+    # Opaque structured task dict for this trajectory, copied per trajectory
+    # from RolloutRequest.tasks so sibling trajectories stay isolated.
+    task: Optional[dict[str, Any]] = None
     # One record per generate call, in turn order.
     turns: list[dict[str, Any]] = field(default_factory=list)
 
@@ -198,9 +201,6 @@ class AgentLoopWorker(Worker):
         # generate.
         self._session_binding = contextvars.ContextVar(
             "rlinf_agent_session_binding", default=None
-        )
-        self._session_task: contextvars.ContextVar[Optional[dict[str, Any]]] = (
-            contextvars.ContextVar("rlinf_agent_session_task", default=None)
         )
         # Idle-time accounting for the continuous loop: seconds with no
         # in-flight group, accumulated over the window since the last
@@ -825,10 +825,10 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         rollout_tasks: list[asyncio.Task[MultiAgentLoopOutput]] = []
         # grpo group_size
         for _ in range(group_size):
-            task = asyncio.create_task(
+            task_handle = asyncio.create_task(
                 self.run_one_query(copy.deepcopy(input_ids), answer=answer)
             )
-            rollout_tasks.append(task)
+            rollout_tasks.append(task_handle)
 
         try:
             task_results = await asyncio.gather(*rollout_tasks)
@@ -869,9 +869,9 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         trajectories: list[tuple[Any, Any, dict, float]],
     ) -> dict[str, Any]:
         """Aggregate per-trajectory ``close_fields['metrics']`` for ``agent_metric_channel``."""
-        sums: dict[str, float] = {}
-        counts: dict[str, int] = {}
-        prefixed: dict[str, list[Any]] = {}
+        mean_sums: dict[str, float] = {}
+        mean_counts: dict[str, int | float] = {}
+        prefixed: dict[str, list[int | float]] = {}
         for _, _, close_fields, _ in trajectories:
             raw_metrics = close_fields.get("metrics")
             if not isinstance(raw_metrics, dict):
@@ -879,23 +879,38 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             for key, value in raw_metrics.items():
                 if not isinstance(key, str) or not key:
                     continue
-                if key.startswith(("__sum__/", "__max__/", "__min__/", "__mean__/")):
-                    prefixed.setdefault(key, []).append(value)
+                if key.startswith("__mean__/"):
+                    real_key = key[len("__mean__/") :]
+                    if (
+                        real_key
+                        and isinstance(value, (tuple, list))
+                        and len(value) == 2
+                        and not isinstance(value[0], bool)
+                        and not isinstance(value[1], bool)
+                        and isinstance(value[0], (int, float))
+                        and isinstance(value[1], (int, float))
+                        and value[1] > 0
+                    ):
+                        mean_sums[real_key] = mean_sums.get(real_key, 0.0) + float(
+                            value[0]
+                        )
+                        mean_counts[real_key] = mean_counts.get(real_key, 0) + value[1]
+                elif key.startswith((METRIC_SUM_PREFIX, "__max__/", "__min__/")):
+                    if not isinstance(value, bool) and isinstance(value, (int, float)):
+                        prefixed.setdefault(key, []).append(value)
                 elif not isinstance(value, bool) and isinstance(value, (int, float)):
-                    sums[key] = sums.get(key, 0.0) + float(value)
-                    counts[key] = counts.get(key, 0) + 1
+                    mean_sums[key] = mean_sums.get(key, 0.0) + float(value)
+                    mean_counts[key] = mean_counts.get(key, 0) + 1
         out: dict[str, Any] = {
-            f"__mean__/{key}": (sums[key], counts[key]) for key in sums
+            f"__mean__/{key}": (mean_sums[key], mean_counts[key]) for key in mean_sums
         }
         for key, vals in prefixed.items():
-            if key.startswith("__sum__/"):
+            if key.startswith(METRIC_SUM_PREFIX):
                 out[key] = sum(vals)
             elif key.startswith("__max__/"):
                 out[key] = max(vals)
             elif key.startswith("__min__/"):
                 out[key] = min(vals)
-            elif key.startswith("__mean__/"):
-                out[key] = (sum(v[0] for v in vals), sum(v[1] for v in vals))
         return out
 
     async def _run_session_server_group(
@@ -1043,16 +1058,17 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             group_id, traj_index, group_size, task_name
         )
         binding = SessionBinding(
-            group_id=group_id, traj_index=traj_index, session_id=session_id
+            group_id=group_id,
+            traj_index=traj_index,
+            session_id=session_id,
+            task=copy.deepcopy(task) if task is not None else None,
         )
         token = self._session_binding.set(binding)
-        task_token = self._session_task.set(task)
         try:
             output, close_fields, reward = await self.run_session_trajectory(
                 binding, input_ids, answer
             )
         finally:
-            self._session_task.reset(task_token)
             self._session_binding.reset(token)
         return binding, output, close_fields, reward
 
@@ -1069,7 +1085,8 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         rewards, and dropping failed groups.
 
         Args:
-            binding: The trajectory's session: its group, index, and id.
+            binding: The trajectory's session: its group, index, id, and
+                optional opaque ``task`` dict from ``RolloutRequest.tasks``.
             input_ids: The prompt's token ids, with the chat template
                 applied; decode them with ``self.tokenizer`` to get the text.
             answer: The reference answer, for scoring.
@@ -1077,7 +1094,10 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         Returns:
             The trajectory's output, the fields its close request carries,
             and the trajectory reward. An override returns ``None`` as the
-            output. Set ``kept_lens`` if the override truncates turns.
+            output. Set ``kept_lens`` if the override truncates turns,
+            ``masked_turns`` to exclude specific turn indices from training,
+            ``task_reward`` to report an unshaped raw task score separately,
+            and ``metrics`` to emit per-trajectory custom metrics.
             For ``agent_level`` loss scaling, each ``extra_fields_train`` field
             is a list with one value per trained turn, excluding rolled-back
             turns. Multimodal sessions fold all turns into one training

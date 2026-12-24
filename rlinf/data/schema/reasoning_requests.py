@@ -102,7 +102,7 @@ def build_rollout_requests_from_batch(
     meta_list = batch.get("meta")
     tasks_list: Optional[list[Optional[dict[str, Any]]]] = None
     if isinstance(meta_list, list) and any(
-        isinstance(m, dict) and "task" in m for m in meta_list
+        isinstance(m, dict) and isinstance(m.get("task"), dict) for m in meta_list
     ):
         tasks_list = [
             dict(m["task"])

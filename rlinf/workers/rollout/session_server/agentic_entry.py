@@ -1437,6 +1437,9 @@ class AgenticEntry:
             prior_chat = session.chat
             prior_tokens = (session.last_input or []) + (session.last_output or [])
             sent_snapshot = set(session.sent_image_hashes)
+            owner_media = self._media_store.snapshot_owner(
+                self._media_owner_key(session)
+            )
             use_media = self._use_media_urls and self._get_media_base_url_fn is not None
 
             def _render_and_prepare() -> tuple[
@@ -1449,7 +1452,7 @@ class AgenticEntry:
                     prior_tokens,
                     messages,
                     tools,
-                    media_lookup=self._media_store.get,
+                    media_lookup=owner_media.get,
                 )
                 est_prompt_len = self._estimate_chat_prompt_tokens(rendered_out)
                 prepared_out = None
@@ -1719,9 +1722,8 @@ class AgenticEntry:
             )
         except MediaStoreCapacityError as exc:
             return self._error(503, str(exc))
-        url = urls[0] if base_url else f"/media/{digest}"
         return self._json_response(
-            {"digest": digest, "url": url, "media_type": media_type}
+            {"digest": digest, "url": urls[0], "media_type": media_type}
         )
 
     async def abandon_turns(self, sid: str, body: dict) -> AgenticHttpResponse:
@@ -1734,6 +1736,12 @@ class AgenticEntry:
         refusal = self._turn_refusal(session)
         if refusal is not None:
             return self._error(*refusal)
+        if session.entry == "multimodal":
+            return self._error(
+                400,
+                "abandon_turns is not supported for incremental 'multimodal' "
+                "sessions; pass masked_turns to close_session instead",
+            )
         raw_count = body.get("count", 1)
         if (
             isinstance(raw_count, bool)

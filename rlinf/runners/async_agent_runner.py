@@ -537,6 +537,7 @@ class AsyncAgentRunner(AgentRunner):
                     "raw_gen_tokens_per_s",
                     "raw_generate_calls",
                     "raw_rollout_reward_mean",
+                    "raw_task_reward_mean",
                     "group_equal_reward_rate",
                     "group_mixed_rate",
                 ):

@@ -2392,6 +2392,27 @@ class TestAggregateAgentMetrics:
     def test_empty_list_returns_empty(self):
         assert aggregate_agent_metrics([]) == {}
 
+    def test_merges_sparse_keys_and_skips_zero_denom_means(self):
+        aggregated = aggregate_agent_metrics(
+            [
+                {
+                    "__mean__/turns": (3.0, 1),
+                    "__mean__/only_g0": (4.0, 2),
+                    "__mean__/empty": (0.0, 0),
+                },
+                {
+                    "__mean__/turns": (5.0, 1),
+                    "__sum__/retries": 2,
+                    "__mean__/empty": (0.0, 0),
+                },
+            ]
+        )
+        assert aggregated == {
+            "turns": pytest.approx(4.0),
+            "only_g0": pytest.approx(2.0),
+            "retries": 2,
+        }
+
 
 class TestRewardsAllEqual:
     """rewards_all_equal over per-trajectory reward views."""

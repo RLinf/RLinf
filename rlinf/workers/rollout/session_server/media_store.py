@@ -51,6 +51,7 @@ __all__ = [
     "decode_and_hash_images",
     "decode_base64_image",
     "extract_content_hash_from_url",
+    "extract_media_digest",
     "sniff_media_type",
 ]
 
@@ -137,6 +138,24 @@ def decode_and_hash_images(
     return prepared
 
 
+def extract_media_digest(url: str) -> Optional[str]:
+    """Extract the 64-hex SHA-256 digest from a ``/media/<digest>`` path or URL.
+
+    Accepts relative ``/media/<64-hex>[.<ext>]`` paths and
+    ``http(s)://<host>/media/<64-hex>[.<ext>]`` URLs (ignoring query/fragment).
+    Paths with extra leading segments return None.
+    """
+    if not isinstance(url, str):
+        return None
+    if not url.startswith(("/", "http://", "https://")):
+        return None
+    parsed = urlparse(url)
+    match = _MEDIA_PATH_RE.match(parsed.path)
+    if match is None:
+        return None
+    return match.group(1).lower()
+
+
 def extract_content_hash_from_url(url: str) -> Optional[str]:
     """Extract ``sha256:<64-hex>`` from an RLinf ``/media/<digest>`` URL.
 
@@ -149,11 +168,10 @@ def extract_content_hash_from_url(url: str) -> Optional[str]:
     """
     if not isinstance(url, str) or not url.startswith(("http://", "https://")):
         return None
-    parsed = urlparse(url)
-    match = _MEDIA_PATH_RE.match(parsed.path)
-    if match is None:
+    digest = extract_media_digest(url)
+    if digest is None:
         return None
-    return CONTENT_HASH_PREFIX + match.group(1).lower()
+    return CONTENT_HASH_PREFIX + digest
 
 
 class SessionMediaStore:
@@ -280,6 +298,20 @@ class SessionMediaStore:
         if not isinstance(digest, str) or not _HEX64_RE.match(digest):
             return None
         return self._blobs.get(digest.lower())
+
+    def snapshot_owner(self, owner: str) -> dict[str, tuple[bytes, str]]:
+        """Return a shallow ``{digest: (raw_bytes, media_type)}`` snapshot for ``owner``.
+
+        Called on the event loop before offloading rendering to a worker thread
+        so each session can resolve only its own media without cross-thread
+        dict mutation races.
+        """
+        digests = self._owner_digests.get(owner)
+        if not digests:
+            return {}
+        return {
+            digest: self._blobs[digest] for digest in digests if digest in self._blobs
+        }
 
     def release_owner(self, owner: str) -> int:
         """Release all media references held by ``owner``; return bytes freed."""

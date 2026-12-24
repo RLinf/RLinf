@@ -1147,20 +1147,27 @@ class TestHttpSessionProxyRetry:
         assert stub.calls == 2
 
     def test_reward_and_abort_are_resent(self):
-        for path in ("reward", "abort"):
+        for path in ("reward", "abort", "register_media"):
             stub = self._StubClient(
-                failures=1, error=aiohttp.ClientOSError("x"), response={}
+                failures=1,
+                error=aiohttp.ClientOSError("x"),
+                response={"digest": "0" * 64, "url": "/media/" + "0" * 64}
+                if path == "register_media"
+                else {},
             )
             transport = self._transport(stub)
             if path == "reward":
                 asyncio.run(transport.reward(1, "sid", 1.0))
-            else:
+            elif path == "abort":
                 asyncio.run(transport.abort(1, "reason"))
+            else:
+                asyncio.run(transport.register_media(1, "sid", b"\x89PNG\r\n\x1a\nx"))
             assert stub.calls == 2
 
     def test_create_and_generate_are_not_resent(self):
-        """A resent create opens a second session and a resent generate
-        samples the turn again, so neither may retry."""
+        """A resent create opens a second session, a resent generate samples
+        the turn again, and a resent abandon_turns drops additional turns, so
+        none of them may retry."""
         stub = self._StubClient(
             failures=1, error=aiohttp.ClientOSError("x"), response={}
         )
@@ -1175,6 +1182,13 @@ class TestHttpSessionProxyRetry:
         )
         with pytest.raises(aiohttp.ClientOSError):
             asyncio.run(self._transport(stub).generate(1, "sid", [1, 2]))
+        assert stub.calls == 1
+
+        stub = self._StubClient(
+            failures=1, error=aiohttp.ClientOSError("x"), response={"abandoned": 1}
+        )
+        with pytest.raises(aiohttp.ClientOSError):
+            asyncio.run(self._transport(stub).abandon_turns(1, "sid", count=1))
         assert stub.calls == 1
 
 
@@ -11612,31 +11626,11 @@ class TestMultimodalChatAndSegmentFolding:
         )
 
 
-def test_session_server_blackbox_media_abandon_assembly_and_task_metrics():
-    """Verify /media, abandon_turns, atomic masked_turns, assembly reconstruction, TITO whitespace, tasks, metrics, and task_reward."""
-    import contextvars
-    import copy
-    import hashlib
-
-    import aiohttp
-
-    from rlinf.data.datasets.common.item import DatasetItem
-    from rlinf.data.datasets.reasoning import collate_fn
-    from rlinf.data.schema.reasoning_requests import build_rollout_requests_from_batch
-    from rlinf.data.schema.reasoning_results import GroupMetadata
-    from rlinf.utils.metric_utils import aggregate_agent_metrics
-    from rlinf.workers.agent.agent_loop import GroupDiscarded, MultiAgentLoopWorker
+def test_chat_match_prefix_tolerates_assistant_whitespace_and_strict_media_urls():
+    """Verify whitespace-tolerant assistant TITO matching and strict /media/<sha256> parsing."""
     from rlinf.workers.rollout.session_server.chat_completions import _match_prefix
-    from rlinf.workers.rollout.session_server.http_server import build_http_server
-    from rlinf.workers.rollout.session_server.payload import PayloadCollector
-    from rlinf.workers.rollout.session_server.proxy import (
-        HttpSessionProxy,
-        SessionDiscardedError,
-        SessionEndpointSpec,
-    )
-    from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBuffer
+    from rlinf.workers.rollout.session_server.media_store import extract_media_digest
 
-    # 1. Whitespace-tolerant TITO prefix matching on assistant messages.
     saved_tool_msg = {
         "role": "assistant",
         "content": "\n",
@@ -11648,20 +11642,8 @@ def test_session_server_blackbox_media_abandon_assembly_and_task_metrics():
             }
         ],
     }
-    assert (
-        _match_prefix(
-            [{**saved_tool_msg, "content": None}],
-            [saved_tool_msg],
-        )
-        == 1
-    )
-    assert (
-        _match_prefix(
-            [{**saved_tool_msg, "content": ""}],
-            [saved_tool_msg],
-        )
-        == 1
-    )
+    assert _match_prefix([{**saved_tool_msg, "content": None}], [saved_tool_msg]) == 1
+    assert _match_prefix([{**saved_tool_msg, "content": ""}], [saved_tool_msg]) == 1
     assert (
         _match_prefix(
             [{"role": "assistant", "content": "hello"}],
@@ -11677,87 +11659,35 @@ def test_session_server_blackbox_media_abandon_assembly_and_task_metrics():
         is None
     )
 
-    # 2. RolloutRequest.tasks propagation through collate_fn -> build_rollout_requests_from_batch.
-    items = [
-        DatasetItem(
-            prompt=torch.tensor([1, 2, 3], dtype=torch.long),
-            length=3,
-            answer="ans0",
-            idx=0,
-            meta={"task": {"suite": "demo", "id": 0}},
-        ),
-        DatasetItem(
-            prompt=torch.tensor([4, 5, 6], dtype=torch.long),
-            length=3,
-            answer="ans1",
-            idx=1,
-            meta={"task": {"suite": "demo", "id": 1}},
-        ),
-    ]
-    batch = collate_fn(items)
-    reqs = build_rollout_requests_from_batch(batch, group_size=2, split_size=2)
-    assert len(reqs) == 2
-    assert reqs[0].tasks == [{"suite": "demo", "id": 0}]
-    assert reqs[1].tasks == [{"suite": "demo", "id": 1}]
+    digest = "a" * 64
+    assert extract_media_digest(f"/media/{digest}") == digest
+    assert extract_media_digest(f"http://127.0.0.1:9999/media/{digest}.png") == digest
+    assert extract_media_digest(f"https://example.com/foo/media/{digest}") is None
+    assert extract_media_digest(f"/foo/media/{digest}") is None
+    assert extract_media_digest(f"media/{digest}") is None
 
-    # 3. Sparse custom metrics merge cleanly without KeyError in aggregate_agent_metrics.
-    agg = aggregate_agent_metrics(
-        [
-            {"__mean__/turns": (3.0, 1), "__mean__/only_g0": (4.0, 2)},
-            {"__mean__/turns": (5.0, 1), "__sum__/retries": 2},
-        ]
+
+def test_session_server_blackbox_media_abandon_assembly_and_worker_hooks():
+    """Verify /media owner scoping, abandon_turns guards, atomic masked_turns, O(L) delta assembly, and worker hooks."""
+    import contextvars
+    import copy
+    import hashlib
+
+    import aiohttp
+
+    from rlinf.utils.metric_utils import aggregate_agent_metrics
+    from rlinf.workers.agent.agent_loop import GroupDiscarded, MultiAgentLoopWorker
+    from rlinf.workers.rollout.session_server.http_server import build_http_server
+    from rlinf.workers.rollout.session_server.payload import PayloadCollector
+    from rlinf.workers.rollout.session_server.proxy import (
+        HttpSessionProxy,
+        SessionDiscardedError,
+        SessionEndpointSpec,
     )
-    assert agg == {
-        "turns": pytest.approx(4.0),
-        "only_g0": pytest.approx(2.0),
-        "retries": 2,
-    }
 
-    # 4. RolloutBuffer tracks GroupMetadata.task_rewards separately as raw_task_reward_mean.
-    buf = RolloutBuffer.__new__(RolloutBuffer)
-    buf.tasks = {}
-    buf._step_issued_groups = 0
-    buf._step_dropped_groups = 0
-    buf._step_dropped_by_reason = {}
-    buf._step_finished_groups = 0
-    buf._step_scored_groups = 0
-    buf._step_finished_trajectories = 0
-    buf._step_raw_reward_sum = 0.0
-    buf._step_raw_reward_count = 0
-    buf._step_raw_task_reward_sum = 0.0
-    buf._step_raw_task_reward_count = 0
-    buf._step_equal_reward_groups = 0
-    buf._step_mixed_groups = 0
-    buf._step_raw_gen_tokens = 0
-    buf._step_raw_generate_calls = 0
-    buf._step_admission_wait = {"buffer_full": 0.0, "inflight_limit": 0.0}
-    buf._ongoing_wait_start = None
-    buf._ongoing_wait_reason = None
-    buf._step_batch_issue_versions = 0
-    buf._step_batch_oldest_issue_version_ratio = 0.0
-    buf._metrics_window_start = time.monotonic() - 1.0
-    buf.inflight_groups = lambda: 0  # type: ignore[method-assign]
-    buf._inflight_group_limit = lambda: 4  # type: ignore[method-assign]
-    buf._buffered_groups = lambda: 0  # type: ignore[method-assign]
-    buf.record_completed_group(
-        GroupMetadata(
-            group_id=1,
-            task_name="demo",
-            rewards=[0.2, 0.8],
-            task_rewards=[0.0, 1.0],
-            earliest_version=1,
-            completion_version=1,
-            num_gen_tokens=10,
-            num_generate_calls=2,
-        )
-    )
-    step_metrics = buf.get_step_metrics()
-    assert step_metrics["raw_rollout_reward_mean"] == pytest.approx(0.5)
-    assert step_metrics["raw_task_reward_mean"] == pytest.approx(0.5)
-
-    # 5. End-to-end /media, abandon_turns (1 and >1), atomic masked_turns, assembly
-    #    reconstruction (masked turn 0, masked middle turn 1, abandoned turns, rollback),
-    #    and MultiAgentLoopWorker task / metrics / task_reward / abort-hook plumbing.
+    # End-to-end /media, abandon_turns (1, >1, and multimodal guard), atomic masked_turns,
+    # O(L) delta assembly (masked turn 0, masked middle turn 1, abandoned turns, rollback),
+    # and MultiAgentLoopWorker binding.task / metrics / task_reward / abort-hook plumbing.
     chat, proc = TestMultimodalChatAndSegmentFolding._make_vision_chat()
     png0 = TestMultimodalChatAndSegmentFolding._make_png(28, 28, (255, 0, 0))
     png1 = TestMultimodalChatAndSegmentFolding._make_png(28, 28, (0, 255, 0))
@@ -11848,6 +11778,36 @@ def test_session_server_blackbox_media_abandon_assembly_and_task_metrics():
         assert m0.content["url"] == f"http://127.0.0.1:9999/media/{h0}"
         assert m1.status_code == 200 and m1.content["digest"] == h1
         assert m2.status_code == 200 and m2.content["digest"] == h2
+
+        # Cross-session media isolation: media registered on sid is not visible
+        # to another session even while still live in SessionMediaStore.
+        other_sid = (
+            await entry.create_session(
+                {"group_id": 199, "traj_index": 0, "group_size": 1, "task_name": "t"}
+            )
+        ).content["session_id"]
+        cross_ref = await entry.chat_completions(
+            other_sid,
+            {
+                "model": "demo",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": m0.content["url"]},
+                            },
+                            {"type": "text", "text": "cross"},
+                        ],
+                    }
+                ],
+            },
+        )
+        assert cross_ref.status_code == 400
+        assert (await entry.abort(199, {"reason": "cleanup"})).status_code == 200
+        assert len(reports) == 1 and reports[0].group_id == 199
+        reports.clear()
 
         # Unknown /media digest must return 400.
         bad_ref = await entry.chat_completions(
@@ -12103,6 +12063,30 @@ def test_session_server_blackbox_media_abandon_assembly_and_task_metrics():
         )
         assert res_ab.num_sequence == 2  # turn 0 and turn 3
 
+        # 5c-bis. abandon_turns rejects incremental 'multimodal' sessions with 400
+        #         instead of wiping last_input while leaving committed_image_refs stale.
+        entry_mm, _ = _make_capturing_entry(
+            router_client=_CountingMultimodalBackend(),
+            group_size=1,
+        )
+        sid_mm = (
+            await entry_mm.create_session(
+                {"group_id": 103, "traj_index": 0, "group_size": 1, "task_name": "t"}
+            )
+        ).content["session_id"]
+        mm_turn = await entry_mm.generate(
+            sid_mm,
+            {
+                "text": "hello",
+                "input_ids": [1, 2, 3],
+            },
+        )
+        assert mm_turn.status_code == 200
+        mm_abandon = await entry_mm.abandon_turns(sid_mm, {"count": 1})
+        assert mm_abandon.status_code == 400
+        assert entry_mm._sessions[sid_mm].not_training_turns == set()
+        assert entry_mm._sessions[sid_mm].last_input is not None
+
         # 5d. HTTP server + HttpSessionProxy + MultiAgentLoopWorker end-to-end:
         #     task ContextVar, register_media, abandon_turns(count=1), metrics,
         #     task_reward, and _on_session_group_aborted hook.
@@ -12145,8 +12129,11 @@ def test_session_server_blackbox_media_abandon_assembly_and_task_metrics():
                     self, binding: Any, input_ids: list[int], answer: str
                 ) -> tuple[Any, dict[str, Any], float]:
                     del input_ids, answer
-                    task = self._session_task.get()
-                    seen_tasks.append(task)
+                    task = binding.task
+                    seen_tasks.append(copy.deepcopy(task))
+                    if task is not None:
+                        # Mutating task locally must not leak to sibling trajectories.
+                        task["mutated_by"] = binding.traj_index
                     if task and task.get("abort"):
                         raise GroupDiscarded("sim_error")
                     media_info = await self.session_proxy.register_media(
@@ -12182,15 +12169,20 @@ def test_session_server_blackbox_media_abandon_assembly_and_task_metrics():
                             assert r_good.status == 200
                     shaped_rew = 0.25 if binding.traj_index == 0 else 0.75
                     raw_task_rew = 0.0 if binding.traj_index == 0 else 1.0
+                    traj_metrics: dict[str, Any] = {
+                        "__sum__/abandoned": 1,
+                        "__mean__/zero_denom": (0.0, 0),
+                    }
+                    if binding.traj_index == 0:
+                        traj_metrics["turns"] = 2.0
+                    else:
+                        traj_metrics["__mean__/turns"] = (3.0, 1)
                     return (
                         None,
                         {
                             "kept_lens": {},
                             "task_reward": raw_task_rew,
-                            "metrics": {
-                                "turns": 2.0 + binding.traj_index,
-                                "__sum__/abandoned": 1,
-                            },
+                            "metrics": traj_metrics,
                         },
                         shaped_rew,
                     )
@@ -12199,7 +12191,6 @@ def test_session_server_blackbox_media_abandon_assembly_and_task_metrics():
             worker.session_proxy = proxy
             worker._verify_assembly = False
             worker._session_binding = contextvars.ContextVar("test_sb", default=None)
-            worker._session_task = contextvars.ContextVar("test_st", default=None)
             worker.log_warning = lambda _msg: None
 
             group_metrics = await worker._run_session_server_group(

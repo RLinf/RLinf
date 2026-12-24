@@ -1667,3 +1667,38 @@ def test_prefilter_rollout_metrics_handle_none_rewards():
     assert metrics["raw_rollout_reward_mean"] == pytest.approx(1.4)
     assert metrics["group_equal_reward_rate"] == pytest.approx(0.5)
     assert metrics["group_mixed_rate"] == pytest.approx(0.5)
+
+
+def test_prefilter_rollout_metrics_track_raw_task_rewards():
+    """RolloutBuffer tracks optional unshaped task_rewards separately and resets per step."""
+    buffer = RolloutBuffer(_cfg(rollout_batch_size=2), _ToyDataset(8))
+    buffer.record_completed_group(
+        GroupMetadata(
+            group_id=0,
+            task_name="demo",
+            earliest_version=0,
+            completion_version=0,
+            rewards=[0.2, 0.8],
+            task_rewards=[0.0, 1.0],
+            num_gen_tokens=10,
+            num_generate_calls=2,
+        )
+    )
+    buffer.record_completed_group(
+        GroupMetadata(
+            group_id=1,
+            task_name="demo",
+            earliest_version=0,
+            completion_version=0,
+            rewards=[0.5, 0.5],
+            task_rewards=[1.0, None],
+            num_gen_tokens=8,
+            num_generate_calls=2,
+        )
+    )
+    metrics = buffer.get_step_metrics()
+    assert metrics["raw_rollout_reward_mean"] == pytest.approx(0.5)
+    assert metrics["raw_task_reward_mean"] == pytest.approx(2.0 / 3.0)
+
+    next_metrics = buffer.get_step_metrics()
+    assert "raw_task_reward_mean" not in next_metrics
