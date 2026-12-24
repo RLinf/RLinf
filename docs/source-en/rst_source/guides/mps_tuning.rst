@@ -11,10 +11,15 @@ short calibration trials and validating the best candidates on full rollout
 epochs. Each trial launches fresh workers; with default settings, calibration
 runs up to about 30 trials before the first training step and can stop earlier.
 If MPS 100/100 is slower than the no-MPS baseline, RLinf disables MPS and trains
-normally. After full-window MPS validation, RLinf also runs a full-window
-no-MPS trial with ``rollout.pipeline_stage_num: 1`` (skipping it on OOM) and
-falls back to ``pipeline_stage_num: 1`` without MPS if that is faster than the
-best MPS configuration.
+normally.
+
+After full-window MPS validation, RLinf also runs a full-window
+no-MPS trial with ``rollout.pipeline_stage_num: 1``: if it hits OOM at the
+current env count, RLinf logs a warning and keeps the best MPS configuration;
+if it is faster, RLinf logs a reminder that disabling pipelining is faster for
+this workload and launches training with ``pipeline_stage_num: 1`` without MPS.
+The actual fastest configuration used for formal training is always recorded in
+``training.yaml`` under ``runner.logger.log_path``.
 
 When to Use MPS
 ---------------
@@ -170,7 +175,7 @@ Calibration and training write outputs under ``runner.logger.log_path``:
    * - ``run_embodied.log``
      - Main log recording trial results, fallback decisions, selected quotas, timings, and gain.
    * - ``training.yaml``
-     - Final resolved configuration used to launch training.
+     - Authoritative final configuration used for formal training (reflects the actual fastest ``pipeline_stage_num`` and MPS selection).
    * - ``mps_tuning/resource_probe/resources.json``
      - Measured mapping from MPS percentages to GPU SM limits.
    * - ``mps_tuning/<trial>/run.log``

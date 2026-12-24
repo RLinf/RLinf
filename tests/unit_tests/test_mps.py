@@ -705,7 +705,7 @@ def test_probe_ignores_visible_mask_and_long_paths(
     "mode",
     ["auto", "native", "fixed_env", "trial_failure", "p1_faster", "p1_oom", "p1_error"],
 )
-def test_launcher_process_flow(config, fake_mps, fake_cuda, monkeypatch, mode):
+def test_launcher_process_flow(config, fake_mps, fake_cuda, monkeypatch, caplog, mode):
     """Exercise calibration orchestration, pipeline=1 validation, and daemon lifetimes."""
     monkeypatch.setenv("FAKE_TRAINING_MODE", mode)
     (fake_mps / "inherited").mkdir()
@@ -778,6 +778,11 @@ else:
         assert (formal["session"]["groups"] if formal["session"] else None) == want
         assert formal["stage"] == (1 if mode == "p1_faster" else 2)
         assert config.rollout.pipeline_stage_num == 2
+        if mode == "p1_oom":
+            assert "pipeline_stage_num=1 OOMed" in caplog.text
+            assert "env.train.total_num_envs=16" in caplog.text
+        if mode == "p1_faster":
+            assert "disabling pipelining and MPS" in caplog.text
         assert not Path(formal["pipe"]).exists() and formal["env"] == original["env"]
     assert (
         dict(os.environ) == previous

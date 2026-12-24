@@ -832,15 +832,20 @@ def tune_before_training(
         )
     except _TrialOOMError as error:
         get_logger().warning(
-            f"{error}; keeping MPS {caps} with "
+            f"rollout.pipeline_stage_num=1 OOMed at current "
+            f"env.train.total_num_envs={cfg.env.train.get('total_num_envs')} "
+            f"({error}); keeping MPS {caps} with "
             f"rollout.pipeline_stage_num={cfg.rollout.pipeline_stage_num}."
         )
         native_p1 = None
     if native_p1 is not None and native_p1["window_s"] < validation["window_s"]:
-        get_logger().info(
+        get_logger().warning(
             f"Pipeline=1 native window {native_p1['window_s']:.3f}s is faster than "
-            f"MPS {caps} ({validation['window_s']:.3f}s); training without MPS "
-            "and rollout.pipeline_stage_num=1."
+            f"MPS {caps} ({validation['window_s']:.3f}s) at "
+            f"rollout.pipeline_stage_num={cfg.rollout.pipeline_stage_num}; "
+            "disabling pipelining and MPS for this run (see training.yaml). "
+            "Consider setting rollout.pipeline_stage_num=1 and mps.enabled=false "
+            "for this workload."
         )
         return None, 1
     p1_note = (
