@@ -552,7 +552,6 @@ class EnvPool:
         close_env: bool,
         release_env: bool = False,
         allow_recycle: bool,
-        sandbox_requires_task_start: bool,
     ) -> _EnvTeardown | None:
         """Detach ``entry`` ownership and resources synchronously under ``lock``.
 
@@ -608,12 +607,7 @@ class EnvPool:
             entry.sandbox_caps = None
         if close_env or detach_sb:
             entry.paused = False
-        can_recycle = (
-            allow_recycle
-            and sb_mode is SandboxMode.INJECT
-            and not was_forked
-            and not sandbox_requires_task_start
-        )
+        can_recycle = allow_recycle and sb_mode is SandboxMode.INJECT and not was_forked
         if (
             env_to_release is None
             and offloaded_proc_to_clear is None
@@ -640,8 +634,6 @@ class EnvPool:
     def detach_lease_locked(
         self,
         lease_id: str,
-        *,
-        sandbox_requires_task_start: bool,
     ) -> tuple[int, list[_EnvTeardown]]:
         """Detach ``lease_id`` (active lease or pending fork claim) under ``lock``."""
         pending_fork = self.pending_forks.pop(lease_id, None)
@@ -699,15 +691,12 @@ class EnvPool:
             close_env=should_close_env,
             release_env=not should_close_env,
             allow_recycle=True,
-            sandbox_requires_task_start=sandbox_requires_task_start,
         )
         return 1, ([td] if td is not None else [])
 
     def detach_group_locked(
         self,
         group_id: str,
-        *,
-        sandbox_requires_task_start: bool,
     ) -> tuple[int, list[_EnvTeardown]]:
         """Record a cancelled-group tombstone and detach all active leases in ``group_id``."""
         now = time.monotonic()
@@ -728,17 +717,12 @@ class EnvPool:
         cancelled = 0
         cancel_work: list[_EnvTeardown] = []
         for lid in matching:
-            rel, work = self.detach_lease_locked(
-                lid,
-                sandbox_requires_task_start=sandbox_requires_task_start,
-            )
+            rel, work = self.detach_lease_locked(lid)
             cancelled += rel
             cancel_work.extend(work)
         return cancelled, cancel_work
 
-    def detach_all_locked(
-        self, *, sandbox_requires_task_start: bool
-    ) -> list[_EnvTeardown]:
+    def detach_all_locked(self) -> list[_EnvTeardown]:
         """Cancel pending forks and detach every hosted env instance for shutdown."""
         for pf in self.pending_forks.values():
             pf.cancelled = True
@@ -749,7 +733,6 @@ class EnvPool:
                 entry,
                 close_env=True,
                 allow_recycle=False,
-                sandbox_requires_task_start=sandbox_requires_task_start,
             )
             if td is not None:
                 close_work.append(td)
@@ -797,17 +780,13 @@ class EnvPool:
     def start_reaper(
         self,
         *,
-        sandbox_requires_task_start: Callable[[], bool],
         on_expired: Callable[[_EnvTeardown], Any],
     ) -> None:
         """Start the background expiry loop when ``lease_ttl_s`` is configured."""
         if self.lease_ttl_s is None:
             return
         self.reaper_task = asyncio.create_task(
-            self._reap_expired_leases_loop(
-                sandbox_requires_task_start=sandbox_requires_task_start,
-                on_expired=on_expired,
-            )
+            self._reap_expired_leases_loop(on_expired=on_expired)
         )
 
     async def stop_reaper(self) -> None:
@@ -821,7 +800,6 @@ class EnvPool:
     async def _reap_expired_leases_loop(
         self,
         *,
-        sandbox_requires_task_start: Callable[[], bool],
         on_expired: Callable[[_EnvTeardown], Any],
     ) -> None:
         ttl = self.lease_ttl_s
@@ -845,10 +823,7 @@ class EnvPool:
                         lid,
                         ttl,
                     )
-                    _, work = self.detach_lease_locked(
-                        lid,
-                        sandbox_requires_task_start=sandbox_requires_task_start(),
-                    )
+                    _, work = self.detach_lease_locked(lid)
                     reap_work.extend(work)
             for td in reap_work:
                 on_expired(td)

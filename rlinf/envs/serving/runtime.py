@@ -135,7 +135,11 @@ class EnvRuntimeManager:
         self.warm_refill_task: asyncio.Task[int] | None = None
         self.pending_teardowns: set[asyncio.Task[None]] = set()
         self.deferred_releases: set[asyncio.Task[None]] = set()
-        self.closed: bool = False
+
+    @property
+    def closed(self) -> bool:
+        """Whether the owning :class:`EnvPool` has begun shutdown."""
+        return self.pool.closed
 
     @property
     def name(self) -> str:
@@ -904,6 +908,7 @@ class EnvRuntimeManager:
                     # RELEASING and close detached env/sandboxes once the thread exits.
                     deferred_env = env_to_close
 
+            can_recycle = td.can_recycle and not self.sandbox_requires_task_start
             if not drained:
                 keep_releasing_until_idle = True
                 deferred_sbs = tuple(
@@ -918,7 +923,7 @@ class EnvRuntimeManager:
                 retired_host_sb = None
                 if (
                     td.sandbox is not None
-                    and td.can_recycle
+                    and can_recycle
                     and not self.closed
                     and self.warm_size > 0
                 ):
@@ -932,7 +937,7 @@ class EnvRuntimeManager:
             if td.sandbox is not None:
                 recycled = False
                 if (
-                    td.can_recycle
+                    can_recycle
                     and td.sandbox.is_recyclable()
                     and not self.closed
                     and len(self.warm_sandboxes) < self.warm_size
@@ -954,7 +959,7 @@ class EnvRuntimeManager:
                         await td.sandbox.close()
                     except BaseException as exc:
                         _record_close_error(exc)
-                    if td.can_recycle and not self.closed and self.warm_size > 0:
+                    if can_recycle and not self.closed and self.warm_size > 0:
                         self.schedule_warm_refill()
         finally:
             if not keep_releasing_until_idle:
@@ -1006,10 +1011,7 @@ class EnvRuntimeManager:
         async with self.pool.lock:
             cur = self.pool.leases.get(lease_id)
             if cur is not None and cur.generation == lease_gen:
-                _, rb_work = self.pool.detach_lease_locked(
-                    lease_id,
-                    sandbox_requires_task_start=self.sandbox_requires_task_start,
-                )
+                _, rb_work = self.pool.detach_lease_locked(lease_id)
         if not rb_work:
             return
         rb_errors: list[BaseException] = []
@@ -1780,7 +1782,6 @@ class EnvRuntimeManager:
                                     b_entry,
                                     close_env=True,
                                     allow_recycle=False,
-                                    sandbox_requires_task_start=self.sandbox_requires_task_start,
                                 )
                                 if td is not None:
                                     rb_work.append(td)
@@ -1795,7 +1796,6 @@ class EnvRuntimeManager:
                                     b_entry,
                                     close_env=False,
                                     allow_recycle=False,
-                                    sandbox_requires_task_start=self.sandbox_requires_task_start,
                                 )
                                 if td is not None:
                                     rb_work.append(td)
@@ -1934,9 +1934,7 @@ class EnvRuntimeManager:
             await asyncio.gather(*list(self.pending_teardowns), return_exceptions=True)
 
         async with self.pool.lock:
-            close_work = self.pool.detach_all_locked(
-                sandbox_requires_task_start=self.sandbox_requires_task_start
-            )
+            close_work = self.pool.detach_all_locked()
         if close_work:
             await self.finalize_detached_envs(close_work)
         while self.pending_teardowns:

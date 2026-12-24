@@ -78,8 +78,6 @@ from .pool import (
     _EnvState,
     _EnvTeardown,
     _HostedEnv,
-    _LeaseRecord,
-    _PendingFork,
 )
 from .process import IsolatedVenvProcess
 from .runtime import EnvRuntimeManager
@@ -444,7 +442,6 @@ class EnvServer(Generic[EnvT]):
         self._start_task: asyncio.Task[None] | None = None
         self._close_task: asyncio.Task[None] | None = None
         self._started = False
-        self._closed = False
 
     @staticmethod
     def normalize_env_sizes(
@@ -944,59 +941,12 @@ class EnvServer(Generic[EnvT]):
         )
 
     @property
+    def _closed(self) -> bool:
+        return self._pool.closed
+
+    @property
     def _child_proc(self) -> Any:
         return self._isolated_proc.proc if self._isolated_proc is not None else None
-
-    @property
-    def _envs(self) -> list[_HostedEnv]:
-        return self._pool.envs
-
-    @property
-    def _leases(self) -> dict[str, _LeaseRecord]:
-        return self._pool.leases
-
-    @property
-    def _pending_forks(self) -> dict[str, _PendingFork]:
-        return self._pool.pending_forks
-
-    @property
-    def _reaper_task(self) -> asyncio.Task[None] | None:
-        return self._pool.reaper_task
-
-    @property
-    def _warm_sandboxes(self) -> list[Sandbox]:
-        return self._runtime.warm_sandboxes
-
-    @property
-    def _warm_refill_task(self) -> asyncio.Task[int] | None:
-        return self._runtime.warm_refill_task
-
-    @property
-    def _deferred_releases(self) -> set[asyncio.Task[None]]:
-        return self._runtime.deferred_releases
-
-    def _resolve_factory(self) -> Callable[..., Any]:
-        return self._runtime.resolve_factory()
-
-    def _resolve_sandbox_mode(
-        self, factory: Callable[..., Any]
-    ) -> tuple[Sandbox | None, SandboxMode, SandboxCapabilities | None]:
-        return self._runtime.resolve_sandbox_mode(factory)
-
-    def _schedule_deferred_release(
-        self,
-        entry: _HostedEnv,
-        *,
-        env_to_close: Any | None,
-        env_layers: tuple[Any, ...],
-        sandboxes: Sequence[Sandbox] = (),
-    ) -> None:
-        self._runtime.schedule_deferred_release(
-            entry,
-            env_to_close=env_to_close,
-            env_layers=env_layers,
-            sandboxes=sandboxes,
-        )
 
     async def _handle_health(self) -> dict[str, Any]:
         counts = self._pool.health_summary()
@@ -1349,7 +1299,6 @@ class EnvServer(Generic[EnvT]):
                     entry,
                     close_env=True,
                     allow_recycle=False,
-                    sandbox_requires_task_start=self._runtime.sandbox_requires_task_start,
                 )
                 if td is not None:
                     detached.append(td)
@@ -1371,10 +1320,7 @@ class EnvServer(Generic[EnvT]):
     async def _handle_release(self, payload: Any) -> dict[str, Any]:
         _, lease_id, _ = self._pool.parse_lease_request(payload)
         async with self._pool.lock:
-            released, work = self._pool.detach_lease_locked(
-                lease_id,
-                sandbox_requires_task_start=self._runtime.sandbox_requires_task_start,
-            )
+            released, work = self._pool.detach_lease_locked(lease_id)
         if work:
             await self._runtime.finalize_detached_envs(work)
         return {"released": released}
@@ -1407,10 +1353,7 @@ class EnvServer(Generic[EnvT]):
         if raw_gid is None or str(raw_gid) == "":
             return {"cancelled": 0}
         async with self._pool.lock:
-            cancelled, cancel_work = self._pool.detach_group_locked(
-                str(raw_gid),
-                sandbox_requires_task_start=self._runtime.sandbox_requires_task_start,
-            )
+            cancelled, cancel_work = self._pool.detach_group_locked(str(raw_gid))
         if cancel_work:
             await self._runtime.finalize_detached_envs(cancel_work)
         return {"cancelled": cancelled}
@@ -1706,10 +1649,7 @@ class EnvServer(Generic[EnvT]):
         await http.start()
         if self._closed:
             raise asyncio.CancelledError
-        self._pool.start_reaper(
-            sandbox_requires_task_start=lambda: self._runtime.sandbox_requires_task_start,
-            on_expired=self._runtime.spawn_teardown_task,
-        )
+        self._pool.start_reaper(on_expired=self._runtime.spawn_teardown_task)
         self._started = True
 
     async def start(self) -> EnvServer[EnvT]:
@@ -1751,9 +1691,7 @@ class EnvServer(Generic[EnvT]):
     async def close(self) -> None:
         """Idempotently shut down HTTP server, workers, sandboxes, and hosted envs."""
         if self._close_task is None:
-            self._closed = True
             self._pool.closed = True
-            self._runtime.closed = True
             self._close_task = asyncio.create_task(self._close_impl())
         await asyncio.shield(self._close_task)
 
