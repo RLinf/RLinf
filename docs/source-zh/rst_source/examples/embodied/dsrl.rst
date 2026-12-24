@@ -157,9 +157,9 @@ DSRL 与 :doc:`pi0` 共用 OpenPI 环境与模型依赖。
 
          rlinf train libero_spatial_dsrl_reference_openpi_pi05 -- actor.model.model_path="$PWD/models/RLinf-Pi05-LIBERO-SFT"
 
-      :doc:`独立评估 </rst_source/evaluations/index>` 时，给 ``rlinf eval`` 传入 ``runner.ckpt_path=<step>/actor/model_state_dict/full_weights.pt``，其中 ``<step>`` 是保存检查点的轮次目录。
+      :doc:`独立评估 </rst_source/evaluations/index>` 时，给 ``rlinf eval`` 同时传入 ``actor.model.model_path="$PWD/models/RLinf-Pi05-LIBERO-SFT"`` 和 ``runner.ckpt_path=<step>/actor/model_state_dict/full_weights.pt``，其中 ``<step>`` 是保存检查点的轮次目录。
 
-      恢复训练时，通过 ``runner.resume_dir`` 指定已写完的轮次目录，并使用与存档相同的 actor 进程数。完整存档包含回放数据及各进程的查询调度状态。环境和采样随机数流不保证逐步重现。
+      恢复训练时，保留 ``actor.model.model_path="$PWD/models/RLinf-Pi05-LIBERO-SFT"``，通过 ``runner.resume_dir`` 指定已写完的轮次目录，并使用与存档相同的 actor 进程数。完整存档包含回放数据及各进程的查询调度状态。环境和采样随机数流不保证逐步重现。
 
       .. dropdown:: 训练设置
 

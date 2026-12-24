@@ -158,9 +158,9 @@ DSRL shares the OpenPI environment and model dependencies with :doc:`pi0`.
 
          rlinf train libero_spatial_dsrl_reference_openpi_pi05 -- actor.model.model_path="$PWD/models/RLinf-Pi05-LIBERO-SFT"
 
-      For :doc:`standalone evaluation </rst_source/evaluations/index>`, pass ``runner.ckpt_path=<step>/actor/model_state_dict/full_weights.pt`` to ``rlinf eval``, where ``<step>`` is the saved step directory.
+      For :doc:`standalone evaluation </rst_source/evaluations/index>`, pass both ``actor.model.model_path="$PWD/models/RLinf-Pi05-LIBERO-SFT"`` and ``runner.ckpt_path=<step>/actor/model_state_dict/full_weights.pt`` to ``rlinf eval``, where ``<step>`` is the saved step directory.
 
-      To resume, pass ``runner.resume_dir`` pointing to a completed step directory and use the original number of actor ranks. A full training checkpoint includes the replay and each rank’s query schedule. Environment and sampling RNG streams are outside the resume guarantee.
+      To resume, keep ``actor.model.model_path="$PWD/models/RLinf-Pi05-LIBERO-SFT"`` and pass ``runner.resume_dir`` pointing to a completed step directory and use the original number of actor ranks. A full training checkpoint includes the replay and each rank’s query schedule. Environment and sampling RNG streams are outside the resume guarantee.
 
       .. dropdown:: Training settings
 
