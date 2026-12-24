@@ -34,6 +34,7 @@ from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
 from ..manifest import EnvManifest
 from ..sandbox import SandboxRegistry
 from ..wrappers.spec import WrapperSpec
+from .topology import merge_env_meta
 
 
 class EnvServerShardWorker(Worker):
@@ -163,6 +164,11 @@ class EnvServerShardWorker(Worker):
                     "num_envs": int(desc["num_envs"]),
                     "seed_offset": desc["seed_offset"],
                     "total_num_processes": total_procs,
+                    **(
+                        {"device": desc["device"]}
+                        if desc.get("device") is not None
+                        else {}
+                    ),
                 }
                 for desc in server.env_descriptors()
             ],
@@ -242,7 +248,7 @@ class ClusterShardManager:
                     shard_urls.append(url_str)
                 methods_union.update(info["methods"])
                 if info.get("meta"):
-                    merged_meta = dict(info["meta"])
+                    merged_meta = merge_env_meta(merged_meta, info["meta"])
             env_sizes = tuple(int(e.get("num_envs", 1)) for e in all_envs)
             total_num_envs = sum(env_sizes)
             merged_meta["num_envs"] = total_num_envs

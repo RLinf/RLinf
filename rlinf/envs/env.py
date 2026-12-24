@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import inspect
+import sys
 from abc import ABC, ABCMeta, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -277,15 +278,23 @@ class Env(ABC, metaclass=EnvMeta):
         """Adapt raw policy action chunks into this environment's action format."""
         return context.to_numpy(raw_chunk_actions)
 
+    @staticmethod
+    def _is_chunk_array(value: Any) -> bool:
+        if "torch" in sys.modules and isinstance(value, sys.modules["torch"].Tensor):
+            return True
+        if "numpy" in sys.modules and isinstance(value, sys.modules["numpy"].ndarray):
+            return True
+        return False
+
     def chunk_step(
-        self, actions: Sequence[Any]
+        self, actions: Any
     ) -> (
         tuple[list[Any], list[float], list[bool], list[bool], list[dict[str, Any]]]
         | Awaitable[
             tuple[list[Any], list[float], list[bool], list[bool], list[dict[str, Any]]]
         ]
     ):
-        """Execute a sequence of actions in one round-trip, stopping early if done.
+        """Execute a sequence or 1D+ array/tensor of actions in one round-trip, stopping early if done.
 
         Returns ``(obs_list, rewards, terminations, truncations, infos)`` matching
         :meth:`VectorEnv.chunk_step`'s 5-tuple contract, with each list containing
@@ -293,22 +302,38 @@ class Env(ABC, metaclass=EnvMeta):
         Subclasses with custom batch semantics (such as closed-loop servo
         execution or deferred camera rendering) may override this method.
         """
-        if isinstance(actions, (str, bytes, bytearray)) or not isinstance(
+        if self._is_chunk_array(actions):
+            if actions.ndim == 0:
+                raise ValueError(
+                    "Expected at least 1D array/tensor of actions for chunk_step(), "
+                    "got 0D scalar."
+                )
+            chunk_len = int(actions.shape[0])
+            if chunk_len <= 0:
+                raise ValueError(
+                    "Expected non-empty actions sequence for chunk_step()."
+                )
+            step_actions: Sequence[Any] = [actions[i] for i in range(chunk_len)]
+        elif isinstance(actions, (str, bytes, bytearray)) or not isinstance(
             actions, Sequence
         ):
             raise TypeError(
-                f"Expected a sequence of actions for chunk_step(), "
+                f"Expected a sequence of actions or 1D+ array/tensor for chunk_step(), "
                 f"got {type(actions).__name__}."
             )
-        if not actions:
-            raise ValueError("Expected non-empty actions sequence for chunk_step().")
-        first = self.step(actions[0])
+        else:
+            if len(actions) == 0:
+                raise ValueError(
+                    "Expected non-empty actions sequence for chunk_step()."
+                )
+            step_actions = actions
+        first = self.step(step_actions[0])
         if inspect.isawaitable(first):
-            return self._finish_async_chunk_step(first, actions[1:])
+            return self._finish_async_chunk_step(first, step_actions[1:])
         results: list[tuple[Any, float, bool, bool, dict[str, Any]]] = [first]
         if first[2] or first[3]:
             return self._pack_chunk_steps(results)
-        for action in actions[1:]:
+        for action in step_actions[1:]:
             step_out = self.step(action)
             results.append(step_out)
             if step_out[2] or step_out[3]:

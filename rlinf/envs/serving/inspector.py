@@ -259,6 +259,11 @@ class _EnvInspector:
             return
         torch_mod = sys.modules.get("torch")
         if torch_mod is None:
+            if dev_index == 0:
+                # PyTorch defaults to device 0 if later imported; avoid eagerly
+                # importing torch and initializing a CUDA context for pure
+                # MuJoCo/EGL ProcessSandbox(isolate_device=True) workers.
+                return
             try:
                 import torch as torch_mod
             except ImportError:

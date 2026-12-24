@@ -44,6 +44,7 @@ To attach a sandbox—either hosting an entire simulator in a child-process sand
      sim_proc:
        type: process
        num_threads: 4
+       isolate_device: true
      dev_container:
        type: container
        image: "python:3.11-slim"
@@ -61,6 +62,8 @@ To attach a sandbox—either hosting an entire simulator in a child-process sand
        total_num_envs: 8
        sandbox: dev_container
 
+Set ``isolate_device: true`` on a ``process`` sandbox (or under an environment's ``process`` block) when spreading multiple simulator instances across GPUs on one host so each child process sees only its assigned GPU and EGL device.
+
 Use ``rlinf train`` for batched simulator splits such as ``maniskill``; serve single-instance agent splits such as ``shell`` with ``rlinf env serve --config my_config.yaml --split eval`` and connect with the Python client.
 
 Single-scene CPU simulators that manage their own parallel worker pool (such as LIBERO, CALVIN, and RoboCasa) do not need an outer ``process`` sandbox; to tune thread caps, CPU affinity, or RPC timeouts on their internal worker processes, set ``process`` options directly under that environment block.
@@ -76,15 +79,23 @@ To attach to an existing resident server, set ``env.train.endpoint`` (or ``env.e
 Run a Resident Environment Server
 ---------------------------------
 
-Launch a standalone server from any training or evaluation YAML on one machine, or add ``--cluster`` to launch shards across an active Ray cluster behind a single head URL:
+Launch a standalone server from any training or evaluation YAML on one machine, pass comma-separated ``--device`` entries to spread child-process instances across multiple GPUs, add ``--cluster`` for a Ray cluster, or pass ``--backends`` to aggregate standalone shards behind one head URL without Ray:
 
 .. code-block:: bash
 
    # Single-node resident server
    rlinf env serve --config examples/embodiment/config/maniskill_ppo_openvla.yaml --split train --port 8000
 
+   # Multi-GPU single-node server (requires a process sandbox)
+   rlinf env serve --config examples/embodiment/config/maniskill_ppo_openvla.yaml --split train --device cuda:0,cuda:1 --port 8000
+
    # Multi-node Ray cluster server (single head URL)
    rlinf env serve --config examples/embodiment/config/maniskill_ppo_openvla.yaml --split train --port 8000 --cluster
+
+   # Ray-free head aggregating standalone shards behind one URL
+   rlinf env serve --backends http://10.0.0.1:8000 http://10.0.0.2:8000 --port 8100
+
+A head server handles discovery only: it reports per-shard health and free-instance counts so clients route directly to healthy shards with capacity and refresh their shard view automatically if a shard fails over.
 
 Point training at that URL. A single-node server serves one env worker, so set ``cluster.component_placement.env=0``:
 
@@ -139,7 +150,7 @@ Standalone Python scripts can launch a managed local server or attach to an exis
 
 Exiting the ``with`` block releases the occupied instance and stops the managed server. The ``local`` sandbox runs trusted host commands in a per-session directory without OS isolation; use ``nono``, ``bwrap``, or ``container`` for untrusted code.
 
-Pass ``python=...`` to isolate dependencies in a separate virtual environment, pass ``sandbox=ProcessSandbox(num_threads=2)`` to run a standard Python or simulator environment inside a dedicated child process, or call ``EnvClient("http://127.0.0.1:8000")`` to attach to a running resident server. To build custom environments or parallelize a single-scene CPU simulator across worker processes, see :doc:`../extending/new_env`.
+Pass ``python=...`` to isolate dependencies in a separate virtual environment, pass ``sandbox=ProcessSandbox(num_threads=2, isolate_device=True)`` with ``device=["cuda:0", "cuda:1"]`` to isolate per-instance GPUs in child processes, or call ``EnvClient("http://127.0.0.1:8000")`` to attach to a running resident server or head server. See :doc:`../reference/api/env` for aggregating shards and refreshing topology in Python, and :doc:`../extending/new_env` to build custom environments or parallelize a single-scene CPU simulator across worker processes.
 
 Caveats
 -------

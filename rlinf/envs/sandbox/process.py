@@ -65,8 +65,8 @@ class ProcessSandbox(Sandbox):
             env_vars=dict(self.env_vars),
             cwd=os.fspath(cwd) if cwd is not None else None,
             daemon=daemon,
+            isolate_device=bool(isolate_device),
         )
-        self._isolate_device: bool = bool(isolate_device)
         self._hosted_env: Any = None
         self._runtime_env: dict[str, str] = {}
 
@@ -106,10 +106,15 @@ class ProcessSandbox(Sandbox):
     @property
     def isolate_device(self) -> bool:
         """Whether child processes receive single-accelerator visibility and EGL env isolation."""
-        return self._isolate_device
+        return self._process_cfg.isolate_device
 
     @classmethod
-    def from_process_config(cls, cfg: ProcessConfig) -> ProcessSandbox:
+    def from_process_config(
+        cls,
+        cfg: ProcessConfig,
+        *,
+        isolate_device: bool | None = None,
+    ) -> ProcessSandbox:
         """Construct an unstarted :class:`ProcessSandbox` from a :class:`ProcessConfig`."""
         return cls(
             start_method=cfg.start_method,
@@ -120,6 +125,9 @@ class ProcessSandbox(Sandbox):
             env_vars=cfg.env_vars,
             cwd=cfg.cwd,
             daemon=cfg.daemon,
+            isolate_device=(
+                cfg.isolate_device if isolate_device is None else bool(isolate_device)
+            ),
         )
 
     def with_offload(
@@ -143,8 +151,6 @@ class ProcessSandbox(Sandbox):
         proc_dict = self._process_cfg.to_dict()
         proc_dict.pop("env_vars", None)
         data.update(proc_dict)
-        if self._isolate_device:
-            data["isolate_device"] = True
         return data
 
     def _merge_env_vars(
@@ -205,7 +211,7 @@ class ProcessSandbox(Sandbox):
         resolved = self._resolve_lease(manifest, lease)
         if self.instance_id is None:
             self.instance_id = resolved.lease_id
-        if self._isolate_device:
+        if self.isolate_device:
             child_device, device_env = _EnvInspector.resolve_device_isolation(device)
         else:
             child_device, device_env = device, {}

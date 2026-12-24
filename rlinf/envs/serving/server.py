@@ -88,6 +88,7 @@ from .inspector import (
     _YamlConfigLoader,
 )
 from .process import IsolatedVenvProcess
+from .topology import ShardTopologyAggregator, merge_env_meta
 
 if TYPE_CHECKING:
     import torch
@@ -369,6 +370,7 @@ class _EnvTeardown:
 
     entry: _HostedEnv
     env_to_release: Any | None = None
+    offloaded_proc_to_clear: Any | None = None
     env_to_close: Any | None = None
     env_layers: tuple[Any, ...] = ()
     sandbox: Sandbox | None = None
@@ -430,24 +432,17 @@ class _ShardHeadAggregator:
         lease_ttl_s: float | None = None,
         probe_timeout_s: float = 5.0,
     ) -> None:
-        self._endpoints: tuple[str, ...] = tuple(
-            str(u).strip().rstrip("/") for u in endpoints if str(u).strip()
-        )
-        self._env_name: str | None = env_name
-        self._batched: bool | None = batched
-        self._methods: set[str] = set(methods)
-        self._wrappers: list[str] = [str(w) for w in wrappers]
-        self._meta: dict[str, Any] = dict(meta) if meta is not None else {}
-        self._lease_ttl_s: float | None = (
-            float(lease_ttl_s) if lease_ttl_s is not None else None
+        self._topology = ShardTopologyAggregator(
+            endpoints,
+            env_name=env_name,
+            batched=batched,
+            static_envs=static_envs,
+            methods=methods,
+            wrappers=wrappers,
+            meta=meta,
+            lease_ttl_s=lease_ttl_s,
         )
         self._probe_timeout_s: float = float(probe_timeout_s)
-        self._envs_by_shard: dict[str, list[dict[str, Any]]] = {}
-        if static_envs:
-            for item in static_envs:
-                entry = dict(item)
-                url = str(entry.get("url") or "").rstrip("/")
-                self._envs_by_shard.setdefault(url, []).append(entry)
 
     async def _probe(self, url: str) -> dict[str, Any] | None:
         try:
@@ -468,177 +463,14 @@ class _ShardHeadAggregator:
         self, *, strict_consistency: bool = False
     ) -> tuple[dict[str, Any], int]:
         """Probe all shards concurrently and build the aggregated ``/health`` payload."""
-        responses = await asyncio.gather(*(self._probe(u) for u in self._endpoints))
-
-        shards_out: list[dict[str, Any]] = []
-        unreachable_shards: list[str] = []
-        methods_union: set[str] = set(self._methods)
-        merged_meta: dict[str, Any] = dict(self._meta)
-        wrappers: list[str] = list(self._wrappers)
-        discovered_name: str | None = self._env_name
-        discovered_batched: bool | None = self._batched
-        lease_ttl_s: float | None = self._lease_ttl_s
-        active_total = 0
-        free_total = 0
-        unhealthy_total = 0
-        warm_total = 0
-        paused_total = 0
-        healthy_backends = 0
-
-        for backend_url, data in zip(self._endpoints, responses):
-            if data is None:
-                unreachable_shards.append(backend_url)
-                shards_out.append(
-                    {
-                        "url": backend_url,
-                        "capacity": 0,
-                        "active_envs": 0,
-                        "free_envs": 0,
-                        "healthy": False,
-                    }
-                )
-                continue
-
-            healthy_backends += 1
-            raw_name = data.get("env_name")
-            if raw_name:
-                backend_name = str(raw_name)
-                if discovered_name is None:
-                    discovered_name = backend_name
-                elif strict_consistency and backend_name != discovered_name:
-                    raise ValueError(
-                        f"Expected all federated EnvServer backends to serve "
-                        f"{discovered_name!r}, got {backend_name!r} at {backend_url}."
-                    )
-            if "batched" in data:
-                backend_batched = bool(data["batched"])
-                if discovered_batched is None:
-                    discovered_batched = backend_batched
-                elif strict_consistency and backend_batched != discovered_batched:
-                    raise ValueError(
-                        f"Expected all federated EnvServer backends to agree on "
-                        f"batched={discovered_batched!r}, got {backend_batched!r} at {backend_url}."
-                    )
-            if isinstance(data.get("methods"), list):
-                methods_union.update(str(m) for m in data["methods"])
-            if isinstance(data.get("wrappers"), list) and not wrappers:
-                wrappers = [str(w) for w in data["wrappers"]]
-            if isinstance(data.get("meta"), Mapping):
-                merged_meta.update(dict(data["meta"]))
-            raw_ttl = data.get("lease_ttl_s")
-            if raw_ttl is not None:
-                ttl_val = float(raw_ttl)
-                lease_ttl_s = (
-                    ttl_val if lease_ttl_s is None else min(lease_ttl_s, ttl_val)
-                )
-
-            raw_envs = data.get("envs")
-            backend_envs: list[dict[str, Any]] = []
-            if isinstance(raw_envs, list) and raw_envs:
-                for item in raw_envs:
-                    entry = dict(item)
-                    entry["url"] = str(entry.get("url") or backend_url).rstrip("/")
-                    backend_envs.append(entry)
-            else:
-                cap = int(data.get("capacity", 1))
-                per_env = max(1, int(data.get("num_envs", 1)) // max(1, cap))
-                for idx in range(cap):
-                    backend_envs.append(
-                        {
-                            "url": backend_url,
-                            "env_index": idx,
-                            "num_envs": per_env,
-                            "seed_offset": idx,
-                            "total_num_processes": cap,
-                        }
-                    )
-            self._envs_by_shard[backend_url] = backend_envs
-
-            raw_shards = data.get("shards")
-            if isinstance(raw_shards, list) and raw_shards:
-                for sh in raw_shards:
-                    if isinstance(sh, Mapping):
-                        sh_copy = dict(sh)
-                        sh_copy["url"] = str(sh_copy.get("url") or backend_url).rstrip(
-                            "/"
-                        )
-                        shards_out.append(sh_copy)
-            else:
-                cap = int(data.get("capacity", len(backend_envs)))
-                active_n = int(data.get("active_envs", 0))
-                free_n = int(data.get("free_envs", max(0, cap - active_n)))
-                shards_out.append(
-                    {
-                        "url": backend_url,
-                        "capacity": cap,
-                        "active_envs": active_n,
-                        "free_envs": free_n,
-                        "healthy": True,
-                    }
-                )
-
-            if isinstance(data.get("unreachable_shards"), list):
-                unreachable_shards.extend(str(u) for u in data["unreachable_shards"])
-            elif str(data.get("status") or "ok") != "ok":
-                unreachable_shards.append(backend_url)
-
-            cap = int(data.get("capacity", len(backend_envs)))
-            active_n = int(data.get("active_envs", 0))
-            active_total += active_n
-            free_total += int(data.get("free_envs", max(0, cap - active_n)))
-            unhealthy_total += int(data.get("unhealthy_envs", 0))
-            warm_total += int(data.get("warm_count", 0))
-            paused_total += int(data.get("paused_envs", 0))
-
-        # Keep stable global_index ordering across all known shards so client[i]
-        # views and group_pinned shard hashing never shift when one shard flaps.
-        all_envs: list[dict[str, Any]] = []
-        for backend_url in self._endpoints:
-            for item in self._envs_by_shard.get(backend_url, ()):
-                entry = dict(item)
-                entry["global_index"] = len(all_envs)
-                all_envs.append(entry)
-
-        env_sizes = tuple(int(e.get("num_envs", 1)) for e in all_envs)
-        total_num_envs = sum(env_sizes)
-        if healthy_backends > 0:
-            self._env_name = discovered_name
-            self._batched = discovered_batched
-            self._methods = set(methods_union)
-            self._wrappers = list(wrappers)
-            merged_meta["num_envs"] = total_num_envs
-            self._meta = dict(merged_meta)
-            self._lease_ttl_s = lease_ttl_s
-
-        if not unreachable_shards:
-            status = "ok"
-        elif healthy_backends == 0:
-            status = "unhealthy"
-        else:
-            status = "degraded"
-
-        payload: dict[str, Any] = {
-            "status": status,
-            "env_name": self._env_name or "federated_env",
-            "batched": bool(self._batched),
-            "num_envs": total_num_envs,
-            "env_sizes": list(env_sizes),
-            "capacity": len(all_envs),
-            "active_envs": active_total,
-            "free_envs": free_total,
-            "unhealthy_envs": unhealthy_total,
-            "warm_count": warm_total,
-            "paused_envs": paused_total,
-            "envs": all_envs,
-            "shards": shards_out,
-            "methods": sorted(self._methods),
-            "wrappers": list(self._wrappers),
-            "meta": dict(self._meta),
-            "lease_ttl_s": self._lease_ttl_s,
-        }
-        if unreachable_shards:
-            payload["unreachable_shards"] = unreachable_shards
-        return payload, healthy_backends
+        endpoints = self._topology.endpoints
+        responses = await asyncio.gather(*(self._probe(u) for u in endpoints))
+        snapshot = self._topology.aggregate(
+            list(zip(endpoints, responses)),
+            strict_consistency=strict_consistency,
+            strict_batched=strict_consistency,
+        )
+        return snapshot.to_health_payload(), snapshot.healthy_endpoints
 
 
 class EnvServer(Generic[EnvT]):
@@ -919,9 +751,18 @@ class EnvServer(Generic[EnvT]):
         self._meta: dict[str, Any] = {
             "num_envs": self._num_envs,
             "device": (
-                [str(d) if d is not None else None for d in self._env_devices]
+                None
                 if len(self._env_devices) > 1
                 else (str(self._device) if self._device is not None else None)
+            ),
+            **(
+                {
+                    "devices": [
+                        str(d) if d is not None else None for d in self._env_devices
+                    ]
+                }
+                if len(self._env_devices) > 1
+                else {}
             ),
             "supports_cooperative_stop": False,
             "spec": {},
@@ -1419,6 +1260,7 @@ class EnvServer(Generic[EnvT]):
                 "num_envs": entry.num_envs,
                 "seed_offset": entry.seed_offset,
                 "total_num_processes": entry.total_num_processes,
+                **({"device": str(entry.device)} if entry.device is not None else {}),
             }
             for entry in self._envs
         ]
@@ -1433,12 +1275,13 @@ class EnvServer(Generic[EnvT]):
         """Return an :class:`EnvClient` connected directly to this server."""
         from .client import EnvClient
 
+        client_device = None if len(self._env_devices) > 1 else self._device
         return EnvClient(
             self.url,
             env_index=env_index,
             transport=transport,
             compression=self._compression,
-            device=self._device,
+            device=client_device,
             timeout_s=timeout_s,
         )
 
@@ -1694,7 +1537,10 @@ class EnvServer(Generic[EnvT]):
             and proc_cfg is not None
             and not self._explicit_sandbox_override
         ):
-            sb = ProcessSandbox.from_process_config(proc_cfg)
+            sb = ProcessSandbox.from_process_config(
+                proc_cfg,
+                isolate_device=sb.isolate_device or proc_cfg.isolate_device,
+            )
         if (
             mode is SandboxMode.HOST
             and enable_offload
@@ -1916,15 +1762,27 @@ class EnvServer(Generic[EnvT]):
                     entry.num_envs = int(entry_meta["num_envs"])
                     self._env_sizes = tuple(e.num_envs for e in self._envs)
                     self._num_envs = sum(self._env_sizes)
-                    fallback_device = (
-                        str(self._device)
-                        if self._device is not None and HTTPServer.has_torch()
-                        else None
-                    )
+                    if len(self._env_devices) > 1:
+                        device_meta: dict[str, Any] = {
+                            "device": None,
+                            "devices": [
+                                str(d) if d is not None else None
+                                for d in self._env_devices
+                            ],
+                        }
+                    else:
+                        fallback_device = (
+                            str(self._device)
+                            if self._device is not None and HTTPServer.has_torch()
+                            else None
+                        )
+                        device_meta = {
+                            "device": entry_meta["device"] or fallback_device,
+                        }
                     self._meta = {
                         **entry_meta,
                         "num_envs": self._num_envs,
-                        "device": entry_meta["device"] or fallback_device,
+                        **device_meta,
                     }
         if set_sandbox:
             if entry.sandbox is not None and entry.sandbox is not sandbox:
@@ -1994,11 +1852,21 @@ class EnvServer(Generic[EnvT]):
         self._server_cancelled_tasks.update(tasks_to_cancel)
         env_layers = entry.env_layers
         env_to_close = entry.env if close_env else None
+        proc_env = (
+            _EnvInspector.find_process_env(entry.env, layers=env_layers)
+            if entry.env is not None
+            else None
+        )
+        is_offloaded_proc = proc_env is not None and proc_env.is_offloaded
+        offloaded_proc_to_clear = (
+            proc_env if (release_env and not close_env and is_offloaded_proc) else None
+        )
         env_to_release = (
             entry.env
             if (
                 release_env
                 and not close_env
+                and not is_offloaded_proc
                 and entry.env is not None
                 and _EnvInspector.has_custom_on_release(entry.env, layers=env_layers)
             )
@@ -2028,6 +1896,7 @@ class EnvServer(Generic[EnvT]):
         )
         if (
             env_to_release is None
+            and offloaded_proc_to_clear is None
             and env_to_close is None
             and sb is None
             and not tasks_to_cancel
@@ -2039,6 +1908,7 @@ class EnvServer(Generic[EnvT]):
         return _EnvTeardown(
             entry=entry,
             env_to_release=env_to_release,
+            offloaded_proc_to_clear=offloaded_proc_to_clear,
             env_to_close=env_to_close,
             env_layers=env_layers,
             sandbox=sb,
@@ -2259,8 +2129,31 @@ class EnvServer(Generic[EnvT]):
                         proc_env_closed = True
                         drained = await td.entry.wait_idle(timeout_s=2.0)
 
-            # Run warm-instance episode cleanup once active calls have drained.
-            if drained and env_to_close is None and td.env_to_release is not None:
+            # Keep offloaded ProcessEnv slots offloaded on release by discarding
+            # buffered snapshot state instead of invoking on_release() and respawning.
+            offloaded_proc = td.offloaded_proc_to_clear
+            if (
+                drained
+                and env_to_close is None
+                and offloaded_proc is None
+                and td.env_to_release is not None
+            ):
+                rel_proc = _EnvInspector.find_process_env(
+                    td.env_to_release, layers=env_layers
+                )
+                if rel_proc is not None and rel_proc.is_offloaded:
+                    offloaded_proc = rel_proc
+            if drained and env_to_close is None and offloaded_proc is not None:
+                with contextlib.suppress(Exception):
+                    await self._invoke_env_hook(
+                        td.entry,
+                        offloaded_proc,
+                        "offload",
+                        keep_state=False,
+                        out_of_band=True,
+                    )
+            elif drained and env_to_close is None and td.env_to_release is not None:
+                # Run warm-instance episode cleanup once active calls have drained.
                 release_failed = False
                 try:
                     await self._invoke_env_hook(
@@ -2553,6 +2446,7 @@ class EnvServer(Generic[EnvT]):
         coro: Awaitable[_ResultT],
         *,
         lease_id: str | None = None,
+        cancelled_status: int = 409,
     ) -> _ResultT:
         """Run ``coro`` in a tracked child task so server teardown cancels only this op."""
         op_task: asyncio.Task[_ResultT] = asyncio.create_task(coro)  # type: ignore[arg-type]
@@ -2571,7 +2465,7 @@ class EnvServer(Generic[EnvT]):
                     if lease_id
                     else f"Environment index {entry.env_index} was released while operation was running."
                 )
-                raise RPCError(409, detail) from None
+                raise RPCError(cancelled_status, detail) from None
             raise
         finally:
             self._server_cancelled_tasks.discard(op_task)
@@ -2797,7 +2691,7 @@ class EnvServer(Generic[EnvT]):
                 if cancelled_at is not None:
                     if time.monotonic() - cancelled_at < self._CANCELLED_GROUP_TTL_S:
                         raise RPCError(
-                            409,
+                            410,
                             f"Group {gid_str!r} was cancelled; rejecting late /reset.",
                         )
                     self._cancelled_groups.pop(gid_str, None)
@@ -2855,7 +2749,7 @@ class EnvServer(Generic[EnvT]):
                     or entry.owner_lease_id != lease_id
                 ):
                     raise RPCError(
-                        409,
+                        410,
                         f"Lease {lease_id!r} was cancelled or expired during reset.",
                     )
                 existing_env = entry.env
@@ -2954,7 +2848,7 @@ class EnvServer(Generic[EnvT]):
                         sandbox=prep.sandbox if prep.created_sandbox else None,
                     )
                     raise RPCError(
-                        409,
+                        410,
                         f"Lease {lease_id!r} was cancelled or expired during reset.",
                     )
 
@@ -2995,7 +2889,7 @@ class EnvServer(Generic[EnvT]):
                     or entry.owner_lease_id != lease_id
                 ):
                     raise RPCError(
-                        409,
+                        410,
                         f"Lease {lease_id!r} was cancelled or expired during reset.",
                     )
                 current.last_heartbeat = time.monotonic()
@@ -3004,7 +2898,10 @@ class EnvServer(Generic[EnvT]):
         try:
             async with entry.op_lock:
                 obs, info = await self._await_tracked_op(
-                    entry, _do_reset(), lease_id=lease_id
+                    entry,
+                    _do_reset(),
+                    lease_id=lease_id,
+                    cancelled_status=410,
                 )
         except BaseException as exc:
             if created_lease:
@@ -4045,7 +3942,7 @@ class EnvServer(Generic[EnvT]):
         if isinstance(info.get("methods"), list):
             self._allowed_methods.update(str(m) for m in info["methods"])
         if isinstance(info.get("meta"), Mapping):
-            self._meta.update(dict(info["meta"]))
+            self._meta = merge_env_meta(self._meta, info["meta"])
         self._external_warm_count = int(info.get("warm_count", 0))
         return str(info["url"])
 
