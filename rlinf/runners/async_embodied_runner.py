@@ -133,64 +133,44 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
         train = bool(targets) and all(train for train, _ in targets)
         return train, train and all(eval_ for _, eval_ in targets)
 
-    def _close_envs_safely(
-        self,
-        *,
-        close_train: bool,
-        close_eval: bool = False,
-        stop_workers: bool = False,
-    ) -> bool:
-        if not close_train and not close_eval:
+    def _close_envs_safely(self, close_train, close_eval=False, stop_workers=False):
+        if not close_train:
             return False
+
+        def wait(request):
+            try:
+                return request().wait()
+            except Exception:
+                self.logger.exception("Shutdown failed for %s", request)
+                return False
+
         on_main = threading.current_thread() is threading.main_thread()
-        previous = signal.signal(signal.SIGINT, signal.SIG_IGN) if on_main else None
-        cooperative = close_train
-        closed_any = False
+        if on_main:
+            previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
-            if close_train:
-                try:
-                    results = self.env.close_train_envs().wait()
-                    closed_any = closed_any or any(r is True for r in results)
-                    if not results or any(r is False for r in results):
-                        cooperative = False
-                except Exception:
-                    self.logger.exception("Failed to close training environments.")
-                    cooperative = False
+            train = wait(self.env.close_train_envs)
             if close_eval:
-                try:
-                    results = self.env.close_eval_envs().wait()
-                    if not results or any(r is False for r in results):
-                        cooperative = False
-                except Exception:
-                    self.logger.exception("Failed to close evaluation environments.")
-                    cooperative = False
+                evaluation = wait(self.env.close_eval_envs)
+                if not evaluation or False in evaluation:
+                    return False
         finally:
             if on_main:
                 signal.signal(signal.SIGINT, previous)
-        cooperative = cooperative and closed_any
-        if cooperative and stop_workers:
-            for worker in (self.rollout, self.actor, self.reward):
-                if worker is not None:
-                    try:
-                        worker.stop().wait()
-                    except Exception:
-                        self.logger.exception("Failed to stop training worker.")
-                        cooperative = False
-        return cooperative
+        if not train or not any(train) or False in train:
+            return False
+        if stop_workers:
+            workers = (self.rollout, self.actor, self.reward)
+            results = [wait(worker.stop) for worker in workers if worker is not None]
+            return False not in results
+        return True
 
     def init_workers(self):
-        close_train, close_eval = self._cooperative_stop_targets()
+        targets = self._cooperative_stop_targets()
 
         def close_on_error(exc):
             if not isinstance(exc, (KeyboardInterrupt, Exception)):
                 return
-            cooperative = self._close_envs_safely(
-                close_train=close_train, close_eval=close_eval
-            )
-            if cooperative and isinstance(exc, KeyboardInterrupt):
-                self.logger.info(
-                    "Initialization interrupted; training environments closed."
-                )
+            if self._close_envs_safely(*targets) and isinstance(exc, KeyboardInterrupt):
                 raise SystemExit(0) from None
 
         self._init_workers(on_error=close_on_error)
@@ -382,12 +362,9 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
             actor_handle.wait()
             stopped_normally = True
         except (KeyboardInterrupt, Exception) as exc:
-            cooperative = self._close_envs_safely(
-                close_train=close_train, close_eval=close_eval, stop_workers=True
-            )
-            if not cooperative or not isinstance(exc, KeyboardInterrupt):
+            closed = self._close_envs_safely(close_train, close_eval, stop_workers=True)
+            if not closed or not isinstance(exc, KeyboardInterrupt):
                 raise
-            self.logger.info("Training interrupted; training environments closed.")
         finally:
             if not stopped_normally and env_handle is not None and not close_train:
                 try:

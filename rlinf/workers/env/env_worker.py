@@ -1250,10 +1250,7 @@ class EnvWorker(Worker):
         )
         if continue_smooth and not is_last:
             policy_input = await self._call_train_env(
-                self.smooth_intervene.build_external_policy_input,
-                stage_id,
-                env=self.env_list[stage_id],
-                obs=self._train_policy_obs(env_output, env_output.obs),
+                self._external_policy_input, stage_id, env_output
             )
         else:
             policy_input = self._build_policy_input(env_output)
@@ -1323,6 +1320,13 @@ class EnvWorker(Worker):
             self._compress_policy_input(shard)
         return shards
 
+    def _external_policy_input(self, stage_id: int, output: EnvOutput) -> PolicyInput:
+        return self.smooth_intervene.build_external_policy_input(
+            stage_id,
+            env=self.env_list[stage_id],
+            obs=self._train_policy_obs(output, output.obs),
+        )
+
     def _send_train_bootstrap(
         self,
         rollout_channel: Channel,
@@ -1330,20 +1334,16 @@ class EnvWorker(Worker):
         step_id: int,
         epoch_id: int,
         *,
-        policy_inputs: list[PolicyInput] | None = None,
+        external_inputs: dict[int, PolicyInput] | None = None,
     ) -> None:
         for stage_id in range(self.stage_num):
             # Bootstrap starts chunk zero; no earlier transition exists yet.
             key = TrajectoryKey(step_id, epoch_id, self._rank, stage_id, 0)
-            if policy_inputs is not None:
-                policy_input = policy_inputs[stage_id]
-            elif self.smooth_intervene.is_active(stage_id):
-                policy_input = self.smooth_intervene.build_external_policy_input(
-                    stage_id,
-                    env=self.env_list[stage_id],
-                    obs=self._train_policy_obs(
-                        env_outputs[stage_id], env_outputs[stage_id].obs
-                    ),
+            if self.smooth_intervene.is_active(stage_id):
+                policy_input = (
+                    external_inputs[stage_id]
+                    if external_inputs is not None
+                    else self._external_policy_input(stage_id, env_outputs[stage_id])
                 )
             else:
                 policy_input = self._build_policy_input(env_outputs[stage_id])
@@ -1531,30 +1531,19 @@ class EnvWorker(Worker):
                         )
                 else:
                     env_outputs = await self._call_train_env(self.bootstrap_step)
-                    policy_inputs = None
-                    if any(
-                        self.smooth_intervene.is_active(stage_id)
-                        for stage_id in range(self.stage_num)
-                    ):
-                        policy_inputs = [
-                            await self._call_train_env(
-                                self.smooth_intervene.build_external_policy_input,
-                                stage_id,
-                                env=self.env_list[stage_id],
-                                obs=self._train_policy_obs(
-                                    env_outputs[stage_id], env_outputs[stage_id].obs
-                                ),
-                            )
-                            if self.smooth_intervene.is_active(stage_id)
-                            else self._build_policy_input(env_outputs[stage_id])
-                            for stage_id in range(self.stage_num)
-                        ]
+                    external_inputs = {
+                        stage_id: await self._call_train_env(
+                            self._external_policy_input, stage_id, output
+                        )
+                        for stage_id, output in enumerate(env_outputs)
+                        if self.smooth_intervene.is_active(stage_id)
+                    }
                     self._send_train_bootstrap(
                         rollout_channel,
                         env_outputs,
                         self._trajectory_step,
                         epoch,
-                        policy_inputs=policy_inputs,
+                        external_inputs=external_inputs,
                     )
                 # Preserve the pre-action boundary until chunk zero completes.
                 initial_transitions = [
@@ -1583,15 +1572,10 @@ class EnvWorker(Worker):
                             initial_observation = clone_nested_to_cpu(
                                 env_outputs[stage_id].obs
                             )
-                        (
-                            env_output,
-                            env_info,
-                            chunk_step_data,
-                        ) = await self._call_train_env(
-                            self.env_interact_step,
-                            actions,
-                            stage_id,
+                        step = await self._call_train_env(
+                            self.env_interact_step, actions, stage_id
                         )
+                        env_output, env_info, chunk_step_data = step
                         if self.enable_online_lerobot:
                             chunk_step_data["initial_observation"] = initial_observation
                         # Delay the next observation without blocking other worker tasks.
@@ -2141,42 +2125,41 @@ class EnvWorker(Worker):
         if not self.supports_cooperative_stop():
             return False
         if self._eval_stop_task is None:
-            self._eval_stop_task = asyncio.create_task(self._stop_eval())
+            self._eval_stop_task = asyncio.create_task(
+                self._close_envs(
+                    self.eval_env_list,
+                    (self._eval_future,),
+                    cancel_tasks=tuple(self._active_proxy_eval_tasks.values()),
+                )
+            )
         await asyncio.shield(self._eval_stop_task)
         return True
 
-    async def _stop_eval(self):
-        self.log_info("Closing evaluation environments.")
-        await self._close_envs(
-            self.eval_env_list,
-            (self._eval_future,),
-            cancel_tasks=tuple(self._active_proxy_eval_tasks.values()),
-        )
-        self.log_info("Evaluation environments closed.")
-
     async def _close_envs(self, env_list, pending, *, cancel_tasks=()):
         first_error: BaseException | None = None
+
+        async def call(env, method):
+            nonlocal first_error
+            if method is None:
+                return
+            try:
+                if isinstance(env, SyncEnvClient):
+                    await asyncio.to_thread(method)
+                else:
+                    method()
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+
         for env in env_list:
-            request_stop = get_env_attr(env, "request_stop")
-            if request_stop is not None:
-                try:
-                    if isinstance(env, SyncEnvClient):
-                        await asyncio.to_thread(request_stop)
-                    else:
-                        request_stop()
-                except BaseException as exc:
-                    if first_error is None:
-                        first_error = exc
+            await call(env, get_env_attr(env, "request_stop"))
         for task in cancel_tasks:
             if task is not None and not task.done():
                 task.cancel()
-        pending = [task for task in pending if task is not None]
         try:
-            if pending:
-                await asyncio.wait(pending)
-                for task in pending:
-                    if not task.cancelled():
-                        task.exception()
+            await asyncio.gather(
+                *(task for task in pending if task is not None), return_exceptions=True
+            )
         finally:
             for env in env_list:
                 close = (
@@ -2184,15 +2167,7 @@ class EnvWorker(Worker):
                     if isinstance(env, SyncEnvClient)
                     else getattr(env, "close", None)
                 )
-                if close is not None:
-                    try:
-                        if isinstance(env, SyncEnvClient):
-                            await asyncio.to_thread(close)
-                        else:
-                            close()
-                    except BaseException as exc:
-                        if first_error is None:
-                            first_error = exc
+                await call(env, close)
         if first_error is not None:
             raise first_error
 
