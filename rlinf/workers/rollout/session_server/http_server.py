@@ -69,6 +69,14 @@ def build_http_server(
             await entry.chat_completions(params["sid"], body or {})
         )
 
+    @server.post("/sessions/{sid}/media")
+    async def handle_register_media(body: Any, params: dict[str, str]):
+        return _to_http_response(await entry.register_media(params["sid"], body or {}))
+
+    @server.post("/sessions/{sid}/abandon_turns")
+    async def handle_abandon_turns(body: Any, params: dict[str, str]):
+        return _to_http_response(await entry.abandon_turns(params["sid"], body or {}))
+
     @server.post("/sessions/{sid}/close")
     async def handle_close(body: Any, params: dict[str, str]):
         return _to_http_response(await entry.close_session(params["sid"], body or {}))

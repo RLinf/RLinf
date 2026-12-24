@@ -876,6 +876,9 @@ class GroupMetadata:
     task_name: Optional[str] = None
     # One reward per trajectory, in trajectory order.
     rewards: Optional[list[float]]
+    # Optional unshaped per-trajectory task rewards (e.g. raw task success)
+    # tracked separately from RL training rewards.
+    task_rewards: Optional[list[Optional[float]]] = None
     # Weight version the group's earliest generate call started under and
     # the one its last call ended under; None when the rollout stamped no
     # versions.

@@ -81,6 +81,8 @@ class RolloutBuffer:
         self._step_finished_trajectories = 0
         self._step_raw_reward_sum = 0.0
         self._step_raw_reward_count = 0
+        self._step_raw_task_reward_sum = 0.0
+        self._step_raw_task_reward_count = 0
         self._step_equal_reward_groups = 0
         self._step_mixed_groups = 0
         self._step_raw_gen_tokens = 0
@@ -278,6 +280,12 @@ class RolloutBuffer:
         self._step_finished_groups += 1
         self._step_raw_gen_tokens += int(metadata.num_gen_tokens)
         self._step_raw_generate_calls += int(metadata.num_generate_calls)
+        task_rewards = metadata.task_rewards
+        if task_rewards:
+            scored_task = [r for r in task_rewards if r is not None]
+            if scored_task:
+                self._step_raw_task_reward_sum += float(sum(scored_task))
+                self._step_raw_task_reward_count += len(scored_task)
         rewards = metadata.rewards
         if not rewards:
             return
@@ -489,6 +497,10 @@ class RolloutBuffer:
             metrics["raw_rollout_reward_mean"] = (
                 self._step_raw_reward_sum / self._step_raw_reward_count
             )
+        if self._step_raw_task_reward_count > 0:
+            metrics["raw_task_reward_mean"] = (
+                self._step_raw_task_reward_sum / self._step_raw_task_reward_count
+            )
         if self._step_scored_groups > 0:
             metrics["group_equal_reward_rate"] = (
                 self._step_equal_reward_groups / self._step_scored_groups
@@ -506,6 +518,8 @@ class RolloutBuffer:
         self._step_finished_trajectories = 0
         self._step_raw_reward_sum = 0.0
         self._step_raw_reward_count = 0
+        self._step_raw_task_reward_sum = 0.0
+        self._step_raw_task_reward_count = 0
         self._step_equal_reward_groups = 0
         self._step_mixed_groups = 0
         self._step_raw_gen_tokens = 0

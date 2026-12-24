@@ -482,8 +482,11 @@ def aggregate_agent_metrics(metrics_list: list[dict]) -> dict:
         else:
             stat_key, real_key = None, None
         if stat_key is not None:
-            values = [metric_dict[key] for metric_dict in metrics_list]
-            aggregated[real_key] = stat_methods[stat_key](values)
+            values = [
+                metric_dict[key] for metric_dict in metrics_list if key in metric_dict
+            ]
+            if values:
+                aggregated[real_key] = stat_methods[stat_key](values)
 
     return aggregated
 

@@ -53,6 +53,7 @@ class TurnRecord:
     input_len: int
     output_len: int = 0
     lcp: Optional[int] = None
+    lcp_turn_index: Optional[int] = None
     declared_prev_kept_len: Optional[int] = None
     kept_len: Optional[int] = None
     continues_prev: Optional[bool] = None
@@ -99,6 +100,7 @@ def new_turn_record(
     *,
     image_hashes: Optional[list[str]] = None,
     previous_image_hashes: Optional[list[str]] = None,
+    previous_turn_index: Optional[int] = None,
 ) -> TurnRecord:
     """The turn's prefix bookkeeping, classified now where possible.
 
@@ -121,6 +123,7 @@ def new_turn_record(
     record = TurnRecord(
         input_len=len(input_ids),
         lcp=lcp,
+        lcp_turn_index=previous_turn_index,
         declared_prev_kept_len=prev_kept_len,
     )
     if lcp < len(previous_input) or not _multimodal_prefix_matches(
@@ -207,6 +210,17 @@ def classify_turns(
             continues.append(False)
             previous_index = turn_index
             continue
+        if turn.lcp is None or (
+            turn.lcp_turn_index is not None and turn.lcp_turn_index != previous_index
+        ):
+            # Either prior turns were abandoned without restoring a checkpoint
+            # (lcp is None), or an intervening committed turn was later masked
+            # out at close so this turn's lcp was measured against the masked
+            # turn rather than previous_index: start a clean new segment.
+            continues.append(False)
+            counts.rewritten += 1
+            previous_index = turn_index
+            continue
         previous = turns[previous_index]
         boundary = previous.input_len + kept[previous_index]
         if turn.lcp >= boundary:
@@ -233,7 +247,11 @@ def classify_turns(
 
     for turn_index in range(1, len(turns)):
         declared = turns[turn_index].declared_prev_kept_len
-        if declared is not None and declared != kept[turn_index - 1]:
+        if (
+            declared is not None
+            and (turn_index - 1) not in not_training_turns
+            and declared != kept[turn_index - 1]
+        ):
             raise ValueError(
                 f"turn {turn_index} of trajectory {traj_index} in group "
                 f"{group_id} declared prev_kept_len {declared} but close "

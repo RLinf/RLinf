@@ -28,6 +28,7 @@ import json
 import re
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, NamedTuple, Optional
 
@@ -54,6 +55,7 @@ class ChatCheckpoint(NamedTuple):
     last_output: Optional[list[int]]
     tools: Optional[list]
     last_image_hashes: Optional[list[str]] = None
+    last_turn_index: Optional[int] = None
 
 
 @dataclass
@@ -308,6 +310,8 @@ class ChatCompletions:
         last_tokens: list[int],
         messages: list[dict],
         tools: Optional[list],
+        *,
+        media_lookup: Optional[Callable[[str], Optional[tuple[bytes, str]]]] = None,
     ) -> RenderedInput:
         """The compact token ids for this request, per the TITO rules.
 
@@ -339,7 +343,9 @@ class ChatCompletions:
             media_types_by_hash,
             per_message_image_hashes,
         ) = _extract_and_normalize_messages(
-            messages, template_image_block=self._template_image_block
+            messages,
+            template_image_block=self._template_image_block,
+            media_lookup=media_lookup,
         )
         if self._forbidden_literal_visual_ids:
             self._reject_literal_visual_tokens_in_messages(canonical_messages)
@@ -913,13 +919,32 @@ def _template_messages(messages: list[dict]) -> list[dict]:
     return converted
 
 
-def _decode_chat_image_payload(raw_url: Any) -> tuple[bytes, str]:
-    """Decode one base64 / data-URI image payload from an OpenAI content block."""
+_MEDIA_URL_DIGEST_RE = re.compile(
+    r"(?:^|/)media/([0-9a-fA-F]{64})(?:\.[A-Za-z0-9]+)?(?:[?#].*)?$"
+)
+
+
+def _decode_chat_image_payload(
+    raw_url: Any,
+    *,
+    media_lookup: Optional[Callable[[str], Optional[tuple[bytes, str]]]] = None,
+) -> tuple[bytes, str]:
+    """Decode one base64, raw-bytes, or ``/media/<sha256>`` image payload."""
     if isinstance(raw_url, (bytes, bytearray)):
         if not raw_url:
             raise ValueError("Image payload bytes must be non-empty.")
         raw_bytes = bytes(raw_url)
         return raw_bytes, sniff_media_type(raw_bytes)
+    if isinstance(raw_url, str) and media_lookup is not None:
+        match = _MEDIA_URL_DIGEST_RE.search(raw_url.strip())
+        if match is not None:
+            digest = match.group(1).lower()
+            blob = media_lookup(digest)
+            if blob is None:
+                raise ValueError(
+                    f"Unknown session media digest {digest!r} referenced in image_url."
+                )
+            return blob
     return decode_base64_image(raw_url)
 
 
@@ -942,6 +967,7 @@ def _extract_and_normalize_messages(
     messages: list[dict],
     *,
     template_image_block: Optional[dict[str, Any]] = None,
+    media_lookup: Optional[Callable[[str], Optional[tuple[bytes, str]]]] = None,
 ) -> tuple[
     list[dict],
     list[dict],
@@ -984,7 +1010,9 @@ def _extract_and_normalize_messages(
                     )
                 is_image, raw_value = _extract_image_raw_value(part)
                 if is_image:
-                    raw_bytes, media_type = _decode_chat_image_payload(raw_value)
+                    raw_bytes, media_type = _decode_chat_image_payload(
+                        raw_value, media_lookup=media_lookup
+                    )
                     digest = hashlib.sha256(raw_bytes).hexdigest()
                     blobs_by_hash.setdefault(digest, raw_bytes)
                     media_types_by_hash.setdefault(digest, media_type)
@@ -1082,6 +1110,31 @@ def _extract_assistant_content_and_reasoning(
     return tokens, (reasoning if reasoning else None), False
 
 
+def _assistant_tokens_match(
+    req_tokens: list[tuple[str, str]],
+    saved_tokens: list[tuple[str, str]],
+) -> bool:
+    """Compare assistant content tokens tolerating leading/trailing whitespace differences.
+
+    OpenAI clients routinely strip surrounding whitespace (or collapse a
+    whitespace-only gap between ``</think>`` and ``<tool_call>`` to ``""`` /
+    ``None``) when echoing assistant history.
+    """
+    if req_tokens == saved_tokens:
+        return True
+    req_trimmed = [
+        (kind, val.strip() if kind == "text" else val)
+        for kind, val in req_tokens
+        if not (kind == "text" and not val.strip())
+    ]
+    saved_trimmed = [
+        (kind, val.strip() if kind == "text" else val)
+        for kind, val in saved_tokens
+        if not (kind == "text" and not val.strip())
+    ]
+    return req_trimmed == saved_trimmed
+
+
 def _match_prefix(request_messages: list[dict], stored: list[dict]) -> Optional[int]:
     """Where the request stops matching the stored conversation.
 
@@ -1103,24 +1156,14 @@ def _match_prefix(request_messages: list[dict], stored: list[dict]) -> Optional[
         if not _tool_calls_equal(request.get("tool_calls"), saved.get("tool_calls")):
             return None
         if request.get("role") == "assistant":
-            req_tokens, req_reasoning, req_wrapped = (
-                _extract_assistant_content_and_reasoning(request)
+            req_tokens, req_reasoning, _ = _extract_assistant_content_and_reasoning(
+                request
             )
             saved_tokens, saved_reasoning, _ = _extract_assistant_content_and_reasoning(
                 saved
             )
-            if req_tokens != saved_tokens:
-                # Clients that wrap content with "<think>\n\n</think>\n\n" may
-                # strip leading newlines from content before concatenating.
-                if not (
-                    req_wrapped
-                    and len(req_tokens) == 1
-                    and len(saved_tokens) == 1
-                    and req_tokens[0][0] == "text"
-                    and saved_tokens[0][0] == "text"
-                    and req_tokens[0][1].lstrip("\n") == saved_tokens[0][1].lstrip("\n")
-                ):
-                    return None
+            if not _assistant_tokens_match(req_tokens, saved_tokens):
+                return None
             if req_reasoning and (
                 not saved_reasoning or req_reasoning.strip() != saved_reasoning.strip()
             ):

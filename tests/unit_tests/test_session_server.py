@@ -11610,3 +11610,646 @@ class TestMultimodalChatAndSegmentFolding:
             ).image_placeholder_id
             is None
         )
+
+
+def test_session_server_blackbox_media_abandon_assembly_and_task_metrics():
+    """Verify /media, abandon_turns, atomic masked_turns, assembly reconstruction, TITO whitespace, tasks, metrics, and task_reward."""
+    import contextvars
+    import copy
+    import hashlib
+
+    import aiohttp
+
+    from rlinf.data.datasets.common.item import DatasetItem
+    from rlinf.data.datasets.reasoning import collate_fn
+    from rlinf.data.schema.reasoning_requests import build_rollout_requests_from_batch
+    from rlinf.data.schema.reasoning_results import GroupMetadata
+    from rlinf.utils.metric_utils import aggregate_agent_metrics
+    from rlinf.workers.agent.agent_loop import GroupDiscarded, MultiAgentLoopWorker
+    from rlinf.workers.rollout.session_server.chat_completions import _match_prefix
+    from rlinf.workers.rollout.session_server.http_server import build_http_server
+    from rlinf.workers.rollout.session_server.payload import PayloadCollector
+    from rlinf.workers.rollout.session_server.proxy import (
+        HttpSessionProxy,
+        SessionDiscardedError,
+        SessionEndpointSpec,
+    )
+    from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBuffer
+
+    # 1. Whitespace-tolerant TITO prefix matching on assistant messages.
+    saved_tool_msg = {
+        "role": "assistant",
+        "content": "\n",
+        "tool_calls": [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "step", "arguments": '{"a": 1}'},
+            }
+        ],
+    }
+    assert (
+        _match_prefix(
+            [{**saved_tool_msg, "content": None}],
+            [saved_tool_msg],
+        )
+        == 1
+    )
+    assert (
+        _match_prefix(
+            [{**saved_tool_msg, "content": ""}],
+            [saved_tool_msg],
+        )
+        == 1
+    )
+    assert (
+        _match_prefix(
+            [{"role": "assistant", "content": "hello"}],
+            [{"role": "assistant", "content": "\n  hello \n"}],
+        )
+        == 1
+    )
+    assert (
+        _match_prefix(
+            [{"role": "assistant", "content": "goodbye"}],
+            [{"role": "assistant", "content": "hello"}],
+        )
+        is None
+    )
+
+    # 2. RolloutRequest.tasks propagation through collate_fn -> build_rollout_requests_from_batch.
+    items = [
+        DatasetItem(
+            prompt=torch.tensor([1, 2, 3], dtype=torch.long),
+            length=3,
+            answer="ans0",
+            idx=0,
+            meta={"task": {"suite": "demo", "id": 0}},
+        ),
+        DatasetItem(
+            prompt=torch.tensor([4, 5, 6], dtype=torch.long),
+            length=3,
+            answer="ans1",
+            idx=1,
+            meta={"task": {"suite": "demo", "id": 1}},
+        ),
+    ]
+    batch = collate_fn(items)
+    reqs = build_rollout_requests_from_batch(batch, group_size=2, split_size=2)
+    assert len(reqs) == 2
+    assert reqs[0].tasks == [{"suite": "demo", "id": 0}]
+    assert reqs[1].tasks == [{"suite": "demo", "id": 1}]
+
+    # 3. Sparse custom metrics merge cleanly without KeyError in aggregate_agent_metrics.
+    agg = aggregate_agent_metrics(
+        [
+            {"__mean__/turns": (3.0, 1), "__mean__/only_g0": (4.0, 2)},
+            {"__mean__/turns": (5.0, 1), "__sum__/retries": 2},
+        ]
+    )
+    assert agg == {
+        "turns": pytest.approx(4.0),
+        "only_g0": pytest.approx(2.0),
+        "retries": 2,
+    }
+
+    # 4. RolloutBuffer tracks GroupMetadata.task_rewards separately as raw_task_reward_mean.
+    buf = RolloutBuffer.__new__(RolloutBuffer)
+    buf.tasks = {}
+    buf._step_issued_groups = 0
+    buf._step_dropped_groups = 0
+    buf._step_dropped_by_reason = {}
+    buf._step_finished_groups = 0
+    buf._step_scored_groups = 0
+    buf._step_finished_trajectories = 0
+    buf._step_raw_reward_sum = 0.0
+    buf._step_raw_reward_count = 0
+    buf._step_raw_task_reward_sum = 0.0
+    buf._step_raw_task_reward_count = 0
+    buf._step_equal_reward_groups = 0
+    buf._step_mixed_groups = 0
+    buf._step_raw_gen_tokens = 0
+    buf._step_raw_generate_calls = 0
+    buf._step_admission_wait = {"buffer_full": 0.0, "inflight_limit": 0.0}
+    buf._ongoing_wait_start = None
+    buf._ongoing_wait_reason = None
+    buf._step_batch_issue_versions = 0
+    buf._step_batch_oldest_issue_version_ratio = 0.0
+    buf._metrics_window_start = time.monotonic() - 1.0
+    buf.inflight_groups = lambda: 0  # type: ignore[method-assign]
+    buf._inflight_group_limit = lambda: 4  # type: ignore[method-assign]
+    buf._buffered_groups = lambda: 0  # type: ignore[method-assign]
+    buf.record_completed_group(
+        GroupMetadata(
+            group_id=1,
+            task_name="demo",
+            rewards=[0.2, 0.8],
+            task_rewards=[0.0, 1.0],
+            earliest_version=1,
+            completion_version=1,
+            num_gen_tokens=10,
+            num_generate_calls=2,
+        )
+    )
+    step_metrics = buf.get_step_metrics()
+    assert step_metrics["raw_rollout_reward_mean"] == pytest.approx(0.5)
+    assert step_metrics["raw_task_reward_mean"] == pytest.approx(0.5)
+
+    # 5. End-to-end /media, abandon_turns (1 and >1), atomic masked_turns, assembly
+    #    reconstruction (masked turn 0, masked middle turn 1, abandoned turns, rollback),
+    #    and MultiAgentLoopWorker task / metrics / task_reward / abort-hook plumbing.
+    chat, proc = TestMultimodalChatAndSegmentFolding._make_vision_chat()
+    png0 = TestMultimodalChatAndSegmentFolding._make_png(28, 28, (255, 0, 0))
+    png1 = TestMultimodalChatAndSegmentFolding._make_png(28, 28, (0, 255, 0))
+    png2 = TestMultimodalChatAndSegmentFolding._make_png(28, 28, (0, 0, 255))
+    h0 = hashlib.sha256(png0).hexdigest()
+    h1 = hashlib.sha256(png1).hexdigest()
+    h2 = hashlib.sha256(png2).hexdigest()
+
+    class _CountingMultimodalBackend:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+            self._counter = 0
+
+        async def async_post(
+            self,
+            path: str,
+            body: dict[str, Any],
+            headers: Optional[dict[str, str]] = None,
+            timeout_s: Optional[float] = None,
+        ) -> dict[str, Any]:
+            del path, headers, timeout_s
+            self.calls.append(copy.deepcopy(body))
+            self._counter += 1
+            out_tok = 30 + (self._counter % 5)
+            return {
+                "output_ids": [out_tok, 31],
+                "meta_info": {
+                    "finish_reason": {"type": "stop"},
+                    "weight_version": 1,
+                    "output_token_logprobs": [[-0.1, out_tok], [-0.2, 31]],
+                    "cached_tokens": 0,
+                },
+            }
+
+    def _make_capturing_entry(
+        *, router_client: Any, group_size: int = 1, reports: Optional[list] = None
+    ) -> tuple[Any, list[Any]]:
+        entry, emitted = TestMultimodalSessionServer._make_entry(
+            router_client=router_client,
+            group_size=group_size,
+            use_media_urls=True,
+            detokenize=False,
+            reports=reports,
+        )
+        orig_put = entry._payload_writer.put
+
+        async def _put_and_record(shard, group_id, item, await_completion, weight=0):
+            if isinstance(item, PayloadPart):
+                emitted.append(item)
+            return await orig_put(
+                shard, group_id, item, await_completion, weight=weight
+            )
+
+        entry._payload_writer.put = _put_and_record
+        entry._chat_entry = chat
+        entry._get_media_base_url_fn = lambda: "http://127.0.0.1:9999"
+        return entry, emitted
+
+    async def _run_async() -> None:
+        # 5a. Direct entry checks: /media validation + post-close/post-abort 410 +
+        #     atomic masked_turns validation + abandon_turns guards.
+        backend = _CountingMultimodalBackend()
+        reports: list[Any] = []
+        entry, emitted = _make_capturing_entry(
+            router_client=backend,
+            group_size=1,
+            reports=reports,
+        )
+
+        # Register media, use /media/<sha256> across 3 chat turns, mask turn 0 and assemble.
+        sid = (
+            await entry.create_session(
+                {"group_id": 100, "traj_index": 0, "group_size": 1, "task_name": "t"}
+            )
+        ).content["session_id"]
+
+        bad_media = await entry.register_media(sid, {"data": b""})
+        assert bad_media.status_code == 400
+        bad_abandon = await entry.abandon_turns(sid, {"count": -1})
+        assert bad_abandon.status_code == 400
+        bad_abandon_bool = await entry.abandon_turns(sid, {"count": True})
+        assert bad_abandon_bool.status_code == 400
+
+        m0 = await entry.register_media(sid, {"data": png0})
+        m1 = await entry.register_media(sid, {"data": png1})
+        m2 = await entry.register_media(sid, {"data": png2})
+        assert m0.status_code == 200 and m0.content["digest"] == h0
+        assert m0.content["url"] == f"http://127.0.0.1:9999/media/{h0}"
+        assert m1.status_code == 200 and m1.content["digest"] == h1
+        assert m2.status_code == 200 and m2.content["digest"] == h2
+
+        # Unknown /media digest must return 400.
+        bad_ref = await entry.chat_completions(
+            sid,
+            {
+                "model": "demo",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"/media/{'0' * 64}"},
+                            },
+                            {"type": "text", "text": "bad"},
+                        ],
+                    }
+                ],
+            },
+        )
+        assert bad_ref.status_code == 400
+
+        # Run 3 continuous multimodal turns referencing registered /media/<sha256> URLs.
+        msgs: list[dict[str, Any]] = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": m0.content["url"]}},
+                    {"type": "text", "text": "turn 0"},
+                ],
+            }
+        ]
+        r0 = await entry.chat_completions(sid, {"model": "demo", "messages": msgs})
+        assert r0.status_code == 200
+        msgs.append(r0.content["choices"][0]["message"])
+        msgs.append(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": m1.content["url"]}},
+                    {"type": "text", "text": "turn 1"},
+                ],
+            }
+        )
+        r1 = await entry.chat_completions(sid, {"model": "demo", "messages": msgs})
+        assert r1.status_code == 200
+        msgs.append(r1.content["choices"][0]["message"])
+        msgs.append(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": m2.content["url"]}},
+                    {"type": "text", "text": "turn 2"},
+                ],
+            }
+        )
+        r2 = await entry.chat_completions(sid, {"model": "demo", "messages": msgs})
+        assert r2.status_code == 200
+        assert emitted[0].prefix_len is None and emitted[0].prefix_turn_index is None
+        assert emitted[1].prefix_len is not None and emitted[1].prefix_turn_index == 0
+        assert emitted[2].prefix_len is not None and emitted[2].prefix_turn_index == 1
+
+        # Atomic close_session validation: out-of-range masked_turns or bad verdict must
+        # reject with 400 WITHOUT mutating session.not_training_turns.
+        oob_close = await entry.close_session(
+            sid, {"kept_lens": {}, "masked_turns": [99]}
+        )
+        assert oob_close.status_code == 400
+        assert entry._sessions[sid].not_training_turns == set()
+
+        bad_verdict_close = await entry.close_session(
+            sid,
+            {
+                "kept_lens": {},
+                "masked_turns": [0],
+                "verdict": {"extra_fields_train": {"w": [1.0]}},  # expected 2 turns
+            },
+        )
+        assert bad_verdict_close.status_code == 400
+        assert entry._sessions[sid].not_training_turns == set()
+
+        # Now close cleanly masking turn 0 (the root of delta chain 0 -> 1 -> 2!).
+        ok_close = await entry.close_session(
+            sid,
+            {
+                "kept_lens": {},
+                "masked_turns": [0],
+                "verdict": {"extra_fields_train": {"w": [1.0, 1.0]}},
+            },
+        )
+        assert ok_close.status_code == 200
+        # Post-close register_media and abandon_turns must return 410 (no store leak).
+        assert (await entry.register_media(sid, {"data": png0})).status_code == 410
+        assert (await entry.abandon_turns(sid, {"count": 1})).status_code == 410
+        assert entry._media_store.num_items == 0
+
+        # Invalid task_reward rejected with 400; valid task_reward recorded on GroupMetadata.
+        bad_tr = await entry.reward(sid, {"reward": 1.0, "task_reward": "bad"})
+        assert bad_tr.status_code == 400
+        ok_rew = await entry.reward(sid, {"reward": 0.4, "task_reward": 1.0})
+        assert ok_rew.status_code == 200 and ok_rew.content["group_complete"] is True
+        assert len(reports) == 1
+        assert reports[0].rewards == [pytest.approx(0.4)]
+        assert reports[0].task_rewards == [pytest.approx(1.0)]
+
+        # Assemble group 100 (masked turn 0!) in BOTH merged and unmerged modes.
+        collector = PayloadCollector()
+        payload_100 = None
+        for p in emitted:
+            for _, gp in collector.collect(p, 100):
+                payload_100 = gp
+        assert payload_100 is not None
+        res_merged_100 = assemble_group_payload(
+            payload_100,
+            return_logprobs=True,
+            merge_continuous_turns=True,
+            processor=proc,
+        )
+        assert res_merged_100.num_sequence == 1  # turns 1 & 2 merged continuously
+        assert res_merged_100.multi_modal_inputs is not None
+        assert res_merged_100.multi_modal_inputs[0]["image_grid_thw"].shape[0] == 3
+        res_unmerged_100 = assemble_group_payload(
+            payload_100,
+            return_logprobs=True,
+            merge_continuous_turns=False,
+            processor=proc,
+        )
+        assert res_unmerged_100.num_sequence == 2  # turn 1 and turn 2
+        assert res_unmerged_100.multi_modal_inputs[0]["image_grid_thw"].shape[0] == 2
+        assert res_unmerged_100.multi_modal_inputs[1]["image_grid_thw"].shape[0] == 3
+
+        # 5b. Masking middle turn 1 of a 3-turn delta-encoded multimodal trajectory:
+        #     classify_turns splits cleanly and assemble_group_payload produces 2 valid segments.
+        entry_mid, emitted_mid = _make_capturing_entry(
+            router_client=_CountingMultimodalBackend(),
+            group_size=1,
+        )
+        sid_mid = (
+            await entry_mid.create_session(
+                {"group_id": 101, "traj_index": 0, "group_size": 1, "task_name": "t"}
+            )
+        ).content["session_id"]
+        u0 = (await entry_mid.register_media(sid_mid, {"data": png0})).content["url"]
+        u1 = (await entry_mid.register_media(sid_mid, {"data": png1})).content["url"]
+        u2 = (await entry_mid.register_media(sid_mid, {"data": png2})).content["url"]
+        m_mid: list[dict[str, Any]] = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": u0}},
+                    {"type": "text", "text": "t0"},
+                ],
+            }
+        ]
+        for idx_t, img_u in enumerate((u1, u2)):
+            resp_t = await entry_mid.chat_completions(
+                sid_mid, {"model": "demo", "messages": m_mid}
+            )
+            assert resp_t.status_code == 200
+            m_mid.append(resp_t.content["choices"][0]["message"])
+            m_mid.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": img_u}},
+                        {"type": "text", "text": f"t{idx_t + 1}"},
+                    ],
+                }
+            )
+        resp_last = await entry_mid.chat_completions(
+            sid_mid, {"model": "demo", "messages": m_mid}
+        )
+        assert resp_last.status_code == 200
+        assert (
+            await entry_mid.close_session(
+                sid_mid, {"kept_lens": {}, "masked_turns": [1]}
+            )
+        ).status_code == 200
+        assert (await entry_mid.reward(sid_mid, {"reward": 1.0})).status_code == 200
+        col_mid = PayloadCollector()
+        payload_101 = None
+        for p in emitted_mid:
+            for _, gp in col_mid.collect(p, 101):
+                payload_101 = gp
+        assert payload_101 is not None
+        res_mid = assemble_group_payload(
+            payload_101,
+            return_logprobs=True,
+            merge_continuous_turns=True,
+            processor=proc,
+        )
+        assert res_mid.num_sequence == 2  # turn 0 and turn 2 as separate segments
+        assert res_mid.multi_modal_inputs[0]["image_grid_thw"].shape[0] == 1
+        assert res_mid.multi_modal_inputs[1]["image_grid_thw"].shape[0] == 3
+
+        # 5c. Multi-turn abandon_turns(count=2) clears stale prefix pointers so turn 3
+        #     starts a clean new segment without TypeError in classify_turns or assembly crash.
+        entry_ab, emitted_ab = _make_capturing_entry(
+            router_client=_CountingMultimodalBackend(),
+            group_size=1,
+        )
+        sid_ab = (
+            await entry_ab.create_session(
+                {"group_id": 102, "traj_index": 0, "group_size": 1, "task_name": "t"}
+            )
+        ).content["session_id"]
+        ua0 = (await entry_ab.register_media(sid_ab, {"data": png0})).content["url"]
+        m_ab: list[dict[str, Any]] = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": ua0}},
+                    {"type": "text", "text": "step 0"},
+                ],
+            }
+        ]
+        for step_i in range(3):
+            resp_s = await entry_ab.chat_completions(
+                sid_ab, {"model": "demo", "messages": m_ab}
+            )
+            assert resp_s.status_code == 200
+            m_ab.append(resp_s.content["choices"][0]["message"])
+            m_ab.append({"role": "user", "content": f"step {step_i + 1}"})
+        ab_resp = await entry_ab.abandon_turns(sid_ab, {"count": 2})
+        assert ab_resp.status_code == 200 and ab_resp.content["abandoned"] == 2
+        assert entry_ab._sessions[sid_ab].last_input is None
+        assert entry_ab._sessions[sid_ab].last_turn_index is None
+        # Turn 3 arrives after multi-turn abandonment and renders cleanly from scratch.
+        resp_retry = await entry_ab.chat_completions(
+            sid_ab,
+            {
+                "model": "demo",
+                "messages": m_ab[:2] + [{"role": "user", "content": "retry"}],
+            },
+        )
+        assert resp_retry.status_code == 200
+        assert emitted_ab[3].prefix_len is None
+        assert (
+            await entry_ab.close_session(sid_ab, {"kept_lens": {}})
+        ).status_code == 200
+        assert (await entry_ab.reward(sid_ab, {"reward": 1.0})).status_code == 200
+        col_ab = PayloadCollector()
+        payload_102 = None
+        for p in emitted_ab:
+            for _, gp in col_ab.collect(p, 102):
+                payload_102 = gp
+        assert payload_102 is not None
+        res_ab = assemble_group_payload(
+            payload_102,
+            return_logprobs=True,
+            merge_continuous_turns=True,
+            processor=proc,
+        )
+        assert res_ab.num_sequence == 2  # turn 0 and turn 3
+
+        # 5d. HTTP server + HttpSessionProxy + MultiAgentLoopWorker end-to-end:
+        #     task ContextVar, register_media, abandon_turns(count=1), metrics,
+        #     task_reward, and _on_session_group_aborted hook.
+        http_reports: list[Any] = []
+        http_entry, _ = TestMultimodalSessionServer._make_entry(
+            router_client=_CountingMultimodalBackend(),
+            group_size=2,
+            use_media_urls=True,
+            detokenize=False,
+            reports=http_reports,
+        )
+        http_entry._chat_entry = chat
+        http_srv = build_http_server(
+            http_entry, server_index=0, host="127.0.0.1", port=0, keep_alive_s=5
+        )
+        await http_srv.start()
+        http_entry._get_media_base_url_fn = lambda: http_srv.url.rstrip("/")
+        http_entry._media_base_url = None
+        proxy = HttpSessionProxy(
+            [
+                SessionEndpointSpec(
+                    rank=0,
+                    node_rank=0,
+                    transport="http",
+                    http_url=http_srv.url,
+                )
+            ]
+        )
+        try:
+            seen_tasks: list[Any] = []
+            aborted_groups: list[tuple[int, str]] = []
+
+            class _BlackboxTestWorker(MultiAgentLoopWorker):
+                async def _on_session_group_aborted(
+                    self, group_id: int, reason: str
+                ) -> None:
+                    aborted_groups.append((group_id, reason))
+
+                async def run_session_trajectory(
+                    self, binding: Any, input_ids: list[int], answer: str
+                ) -> tuple[Any, dict[str, Any], float]:
+                    del input_ids, answer
+                    task = self._session_task.get()
+                    seen_tasks.append(task)
+                    if task and task.get("abort"):
+                        raise GroupDiscarded("sim_error")
+                    media_info = await self.session_proxy.register_media(
+                        binding.group_id, binding.session_id, png0
+                    )
+                    base_url = self.session_proxy.session_base_url(
+                        binding.group_id, binding.session_id
+                    )
+                    user_msg = {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": media_info["url"]},
+                            },
+                            {"type": "text", "text": "act"},
+                        ],
+                    }
+                    async with aiohttp.ClientSession() as sess:
+                        async with sess.post(
+                            f"{base_url}/chat/completions",
+                            json={"model": "demo", "messages": [user_msg]},
+                        ) as r_bad:
+                            assert r_bad.status == 200
+                        abandoned_n = await self.session_proxy.abandon_turns(
+                            binding.group_id, binding.session_id, count=1
+                        )
+                        assert abandoned_n == 1
+                        async with sess.post(
+                            f"{base_url}/chat/completions",
+                            json={"model": "demo", "messages": [user_msg]},
+                        ) as r_good:
+                            assert r_good.status == 200
+                    shaped_rew = 0.25 if binding.traj_index == 0 else 0.75
+                    raw_task_rew = 0.0 if binding.traj_index == 0 else 1.0
+                    return (
+                        None,
+                        {
+                            "kept_lens": {},
+                            "task_reward": raw_task_rew,
+                            "metrics": {
+                                "turns": 2.0 + binding.traj_index,
+                                "__sum__/abandoned": 1,
+                            },
+                        },
+                        shaped_rew,
+                    )
+
+            worker = _BlackboxTestWorker.__new__(_BlackboxTestWorker)
+            worker.session_proxy = proxy
+            worker._verify_assembly = False
+            worker._session_binding = contextvars.ContextVar("test_sb", default=None)
+            worker._session_task = contextvars.ContextVar("test_st", default=None)
+            worker.log_warning = lambda _msg: None
+
+            group_metrics = await worker._run_session_server_group(
+                [0],
+                "",
+                group_size=2,
+                group_id=200,
+                task_name="demo",
+                task={"suite": "libero", "id": 7},
+            )
+            assert seen_tasks == [
+                {"suite": "libero", "id": 7},
+                {"suite": "libero", "id": 7},
+            ]
+            assert group_metrics == {
+                "__mean__/turns": (5.0, 2),
+                "__sum__/abandoned": 2,
+            }
+            assert aggregate_agent_metrics([group_metrics]) == {
+                "turns": pytest.approx(2.5),
+                "abandoned": 2,
+            }
+            assert len(http_reports) == 1
+            assert http_reports[0].rewards == [pytest.approx(0.25), pytest.approx(0.75)]
+            assert http_reports[0].task_rewards == [
+                pytest.approx(0.0),
+                pytest.approx(1.0),
+            ]
+
+            # Aborted group fires _on_session_group_aborted and refuses late /media with 410.
+            empty_metrics = await worker._run_session_server_group(
+                [0],
+                "",
+                group_size=2,
+                group_id=201,
+                task_name="demo",
+                task={"abort": True},
+            )
+            assert empty_metrics == {}
+            assert aborted_groups == [(201, "sim_error")]
+            aborted_sids = [
+                sid
+                for sid, sess in http_entry._sessions.items()
+                if sess.group_id == 201
+            ]
+            assert len(aborted_sids) == 2
+            with pytest.raises(SessionDiscardedError):
+                await proxy.register_media(201, aborted_sids[0], png0)
+        finally:
+            await proxy.aclose()
+            await http_srv.close()
+
+    asyncio.run(_run_async())
