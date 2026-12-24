@@ -14,17 +14,20 @@
 
 """Unified async and sync environment clients (:class:`EnvClient`, :class:`SyncEnvClient`).
 
-Every :class:`EnvClient` instance owns one lightweight ``lease_id`` and talks
+Every :class:`EnvClient` instance owns one lightweight ``client_id`` and talks
 directly to the :class:`EnvServer` shard(s) hosting its environments over
 :class:`rlinf.scheduler.HTTPClient` (zero ``torch`` and zero ``ray`` required).
 
-- Before ``reset()``: inspect ``health()``, ``pause()``, ``resume()``,
+- Resource lifecycle: call :meth:`EnvClient.allocate` explicitly or let the
+  first :meth:`EnvClient.reset` allocate automatically; call :meth:`release`,
+  :meth:`close_env`, or :meth:`close` to release ownership.
+- Before allocation: inspect ``health()``, ``pause()``, ``resume()``,
   ``prefetch()``, and ``cancel_group()``.
 - Multi-instance indexing: ``client[i]`` returns a same-type :class:`EnvClient`
   bound directly to hosted environment index ``i`` on its owning shard, and
   ``len(client)`` returns the number of hosted instances.
-- Forking: ``await client.fork(n)`` returns ``list[EnvClient]`` supporting
-  recursive branching with the identical API.
+- Forking: ``await client.fork(n)`` batch-allocates ``n`` branch instances and
+  returns ``list[EnvClient]`` supporting recursive branching with the same API.
 - Transparent typed RPC: public methods advertised by ``GET /health`` forward
   automatically over ``POST /rpc``, while static metadata (``num_envs``,
   ``device``, ``spec``, ``supports_cooperative_stop``) is cached locally.
@@ -39,7 +42,8 @@ import logging
 import threading
 import uuid
 import zlib
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, TypedDict, TypeVar, cast, overload
 
@@ -77,7 +81,7 @@ def _is_shard_unavailable_error(exc: BaseException) -> bool:
     """Return True when ``exc`` indicates an unreachable, dead, or restarting shard.
 
     Excludes request timeouts (``TimeoutError`` subclasses ``OSError`` in Python 3.11+)
-    because a slow ``/reset`` that times out may still hold an active lease on a live shard.
+    because a slow request that times out may still be running on a live shard.
     """
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
         return False
@@ -108,6 +112,24 @@ class EnvEndpointInfo(_EnvEndpointOptional):
     num_envs: int
     seed_offset: int
     total_num_processes: int
+
+
+@dataclass(frozen=True)
+class _ClientTarget:
+    """Pinned shard URL and local env index for an indexed :class:`EnvClient` view."""
+
+    url: str
+    env_index: int
+    num_envs: int
+
+
+@dataclass(frozen=True)
+class _ClientAllocation:
+    """Confirmed server allocation currently owned by an :class:`EnvClient`."""
+
+    url: str
+    env_index: int
+    num_envs: int
 
 
 _DEFAULT_TIMEOUT: Any = object()
@@ -189,7 +211,7 @@ class EnvClient(Generic[EnvT]):
         self._init_state(
             seed_urls=seed_urls,
             env_index=env_index,
-            lease_id=None,
+            client_id=None,
             transport=transport,
             compression=compression,
             device=device,
@@ -202,10 +224,8 @@ class EnvClient(Generic[EnvT]):
             env_table=None,
             methods=None,
             meta=None,
-            bound_url=None,
-            local_env_index=None,
-            bound_env_num_envs=None,
-            lease_active=False,
+            target=None,
+            allocation=None,
         )
 
     def _init_state(
@@ -213,7 +233,7 @@ class EnvClient(Generic[EnvT]):
         *,
         seed_urls: list[str],
         env_index: int | None,
-        lease_id: str | None,
+        client_id: str | None,
         transport: TransportMode,
         compression: CompressionCodec,
         device: str | torch.device | None,
@@ -226,18 +246,16 @@ class EnvClient(Generic[EnvT]):
         env_table: list[EnvEndpointInfo] | None,
         methods: frozenset[str] | None,
         meta: dict[str, Any] | None,
-        bound_url: str | None,
-        local_env_index: int | None,
-        bound_env_num_envs: int | None,
-        lease_active: bool,
-        server_lease_ttl_s: float | None = None,
+        target: _ClientTarget | None,
+        allocation: _ClientAllocation | None,
+        server_idle_timeout_s: float | None = None,
         wrappers: Sequence[str] | None = None,
     ) -> None:
         self._seed_urls: list[str] = seed_urls
         self._requested_env_index: int | None = (
             int(env_index) if env_index is not None else None
         )
-        self._lease_id: str = lease_id or f"lease-{uuid.uuid4().hex[:12]}"
+        self._client_id: str = client_id or f"client-{uuid.uuid4().hex[:12]}"
         self._transport: TransportMode = transport
         self._compression: CompressionCodec = compression
         self._device = _EnvInspector.normalize_device(device)
@@ -247,8 +265,8 @@ class EnvClient(Generic[EnvT]):
         self._heartbeat_interval_s: float | None = (
             float(heartbeat_interval_s) if heartbeat_interval_s is not None else None
         )
-        self._server_lease_ttl_s: float | None = (
-            float(server_lease_ttl_s) if server_lease_ttl_s is not None else None
+        self._server_idle_timeout_s: float | None = (
+            float(server_idle_timeout_s) if server_idle_timeout_s is not None else None
         )
 
         self._managed_server: EnvServer[Any] | None = managed_server
@@ -261,8 +279,6 @@ class EnvClient(Generic[EnvT]):
         )
         self._child_views: set[EnvClient[Any]] = set()
         self._indexed_views: dict[int, EnvClient[EnvT]] = {}
-        self._pending_branch_leases: dict[str, str] = {}
-        self._own_pending_branch_leases: set[str] = set()
         self._parent_view: EnvClient[Any] | None = None
         self._parent_view_index: int | None = None
 
@@ -272,14 +288,8 @@ class EnvClient(Generic[EnvT]):
         self._methods: frozenset[str] = methods if methods is not None else frozenset()
         self._wrappers: tuple[str, ...] = tuple(wrappers) if wrappers else ()
         self._meta: dict[str, Any] = dict(meta) if meta is not None else {}
-        self._bound_url: str | None = bound_url
-        self._pending_reset_url: str | None = None
-        self._maybe_leased_urls: set[str] = set()
-        self._in_flight_resets: dict[str, int] = {}
-        self._local_env_index: int | None = local_env_index
-        self._assigned_env_index: int | None = local_env_index
-        self._bound_env_num_envs: int | None = bound_env_num_envs
-        self._lease_active: bool = lease_active
+        self._target: _ClientTarget | None = target
+        self._allocation: _ClientAllocation | None = allocation
         self._ordered_shard_urls: list[str] = []
         self._shard_free_envs: dict[str, int] = {}
         self._unhealthy_urls: set[str] = set()
@@ -287,6 +297,7 @@ class EnvClient(Generic[EnvT]):
         self._discovered: bool = env_table is not None and methods is not None
         self._closed: bool = False
         self._connect_lock: asyncio.Lock | None = None
+        self._alloc_lock: asyncio.Lock | None = None
         self._heartbeat_task: asyncio.Task[None] | None = None
         self._rr_counter: int = 0
 
@@ -304,7 +315,7 @@ class EnvClient(Generic[EnvT]):
         inst._init_state(
             seed_urls=[],
             env_index=None,
-            lease_id=None,
+            client_id=None,
             transport=transport,
             compression=compression,
             device=device,
@@ -317,10 +328,8 @@ class EnvClient(Generic[EnvT]):
             env_table=None,
             methods=None,
             meta=None,
-            bound_url=None,
-            local_env_index=None,
-            bound_env_num_envs=None,
-            lease_active=False,
+            target=None,
+            allocation=None,
         )
         return inst
 
@@ -331,18 +340,32 @@ class EnvClient(Generic[EnvT]):
         shard_url: str,
         local_env_index: int,
         bound_env_num_envs: int,
-        lease_id: str | None,
+        client_id: str | None,
         parent: EnvClient[_LaunchEnvT],
         env_table: list[EnvEndpointInfo],
-        lease_active: bool,
+        allocated: bool,
     ) -> EnvClient[_LaunchEnvT]:
         child_meta = dict(parent._meta)
         child_meta["num_envs"] = bound_env_num_envs
+        target = _ClientTarget(
+            url=shard_url,
+            env_index=local_env_index,
+            num_envs=bound_env_num_envs,
+        )
+        allocation = (
+            _ClientAllocation(
+                url=shard_url,
+                env_index=local_env_index,
+                num_envs=bound_env_num_envs,
+            )
+            if allocated
+            else None
+        )
         inst = cast(EnvClient[_LaunchEnvT], cls.__new__(cls))
         inst._init_state(
             seed_urls=[shard_url],
             env_index=local_env_index,
-            lease_id=lease_id,
+            client_id=client_id,
             transport=parent._transport,
             compression=parent._compression,
             device=parent._device,
@@ -355,11 +378,9 @@ class EnvClient(Generic[EnvT]):
             env_table=env_table,
             methods=parent._methods,
             meta=child_meta,
-            bound_url=shard_url,
-            local_env_index=local_env_index,
-            bound_env_num_envs=bound_env_num_envs,
-            lease_active=lease_active,
-            server_lease_ttl_s=parent._server_lease_ttl_s,
+            target=target,
+            allocation=allocation,
+            server_idle_timeout_s=parent._server_idle_timeout_s,
             wrappers=parent._wrappers,
         )
         return inst
@@ -385,7 +406,7 @@ class EnvClient(Generic[EnvT]):
         | torch.device
         | Sequence[str | int | torch.device]
         | None = None,
-        lease_ttl_s: float | None = None,
+        idle_timeout_s: float | None = None,
         shard: ShardConfig | None = None,
         wrappers: Sequence[WrapperLike] | None = None,
         host: str = "127.0.0.1",
@@ -415,7 +436,7 @@ class EnvClient(Generic[EnvT]):
         | torch.device
         | Sequence[str | int | torch.device]
         | None = None,
-        lease_ttl_s: float | None = None,
+        idle_timeout_s: float | None = None,
         shard: ShardConfig | None = None,
         wrappers: Sequence[WrapperLike] | None = None,
         host: str = "127.0.0.1",
@@ -444,7 +465,7 @@ class EnvClient(Generic[EnvT]):
         | torch.device
         | Sequence[str | int | torch.device]
         | None = None,
-        lease_ttl_s: float | None = None,
+        idle_timeout_s: float | None = None,
         shard: ShardConfig | None = None,
         wrappers: Sequence[WrapperLike] | None = None,
         host: str = "127.0.0.1",
@@ -473,7 +494,7 @@ class EnvClient(Generic[EnvT]):
         | torch.device
         | Sequence[str | int | torch.device]
         | None = None,
-        lease_ttl_s: float | None = None,
+        idle_timeout_s: float | None = None,
         shard: ShardConfig | None = None,
         wrappers: Sequence[WrapperLike] | None = None,
         host: str = "127.0.0.1",
@@ -506,7 +527,7 @@ class EnvClient(Generic[EnvT]):
                 placement=placement,
                 compression=compression,
                 device=device,
-                lease_ttl_s=lease_ttl_s,
+                idle_timeout_s=idle_timeout_s,
                 shard=shard,
                 wrappers=wrappers,
             )
@@ -526,7 +547,7 @@ class EnvClient(Generic[EnvT]):
                 placement=placement,
                 compression=compression,
                 device=device,
-                lease_ttl_s=lease_ttl_s,
+                idle_timeout_s=idle_timeout_s,
                 shard=shard,
                 wrappers=wrappers,
             )
@@ -544,18 +565,18 @@ class EnvClient(Generic[EnvT]):
         )
 
     @property
-    def lease_id(self) -> str:
-        """Unique lease identifier owned by this client instance."""
-        return self._lease_id
+    def client_id(self) -> str:
+        """Unique client identifier used for server-side allocation ownership."""
+        return self._client_id
 
     @property
     def env_index(self) -> int | None:
-        """Bound or dynamically assigned local environment index on the active shard."""
-        return (
-            self._local_env_index
-            if self._local_env_index is not None
-            else self._assigned_env_index
-        )
+        """Allocated or pinned local environment index on the active shard."""
+        if self._allocation is not None:
+            return self._allocation.env_index
+        if self._target is not None:
+            return self._target.env_index
+        return None
 
     @property
     def envs(self) -> tuple[EnvEndpointInfo, ...]:
@@ -583,9 +604,11 @@ class EnvClient(Generic[EnvT]):
 
     @property
     def url(self) -> str:
-        """Active shard URL (or primary discovery URL before binding)."""
-        if self._bound_url is not None:
-            return self._bound_url
+        """Active shard URL (or primary discovery URL before allocation)."""
+        if self._allocation is not None:
+            return self._allocation.url
+        if self._target is not None:
+            return self._target.url
         if self._seed_urls:
             return self._seed_urls[0]
         if self._managed_server is not None and self._managed_server.is_running:
@@ -609,8 +632,10 @@ class EnvClient(Generic[EnvT]):
     @property
     def num_envs(self) -> int:
         """Total parallel environments represented by this client handle (zero network RPC)."""
-        if self._bound_env_num_envs is not None:
-            return self._bound_env_num_envs
+        if self._allocation is not None:
+            return self._allocation.num_envs
+        if self._target is not None:
+            return self._target.num_envs
         if self._env_table:
             return sum(int(entry.get("num_envs", 1)) for entry in self._env_table)
         if self._managed_server is not None:
@@ -621,22 +646,21 @@ class EnvClient(Generic[EnvT]):
     def device(self) -> Any:
         """Cached device reported by the environment (zero network RPC)."""
         dev: Any = None
-        if self._local_env_index is not None:
+        endpoint = self._allocation or self._target
+        if endpoint is not None:
             if len(self._env_table) == 1:
                 dev = self._env_table[0].get("device")
-            elif self._bound_url is not None:
+            else:
                 for entry in self._env_table:
                     if (
-                        str(entry["url"]).rstrip("/") == self._bound_url
-                        and int(entry["env_index"]) == self._local_env_index
+                        str(entry["url"]).rstrip("/") == endpoint.url
+                        and int(entry["env_index"]) == endpoint.env_index
                     ):
                         dev = entry.get("device")
                         break
         if dev is None:
             dev = self._meta.get("device")
-        if dev is None or (
-            isinstance(dev, Sequence) and not isinstance(dev, (str, bytes, bytearray))
-        ):
+        if dev is None or (isinstance(dev, Sequence) and not isinstance(dev, str)):
             return None
         try:
             import torch
@@ -748,8 +772,8 @@ class EnvClient(Generic[EnvT]):
     def _effective_heartbeat_interval_s(self) -> float:
         if self._heartbeat_interval_s is not None:
             return self._heartbeat_interval_s
-        if self._server_lease_ttl_s is not None and self._server_lease_ttl_s > 0:
-            return max(0.1, min(15.0, self._server_lease_ttl_s / 3.0))
+        if self._server_idle_timeout_s is not None and self._server_idle_timeout_s > 0:
+            return max(0.1, min(15.0, self._server_idle_timeout_s / 3.0))
         return 0.0
 
     def _ensure_heartbeat_running(self) -> None:
@@ -771,16 +795,14 @@ class EnvClient(Generic[EnvT]):
             await asyncio.sleep(interval)
             if self._closed:
                 continue
-            target_url = (
-                self._bound_url if self._lease_active else self._pending_reset_url
-            )
-            if target_url is None:
+            alloc = self._allocation
+            if alloc is None:
                 continue
             with contextlib.suppress(Exception):
-                http = self._get_http_client(target_url)
+                http = self._get_http_client(alloc.url)
                 await http.post(
                     "/heartbeat",
-                    {"lease_id": self._lease_id},
+                    {"client_id": self._client_id},
                     timeout_s=self._bounded_timeout(5.0),
                 )
 
@@ -788,15 +810,14 @@ class EnvClient(Generic[EnvT]):
         """Close cached shard clients no longer referenced by any live endpoint or view."""
         if not self._root_owner:
             return
-        keep = set(active_urls) | set(self._seed_urls) | set(self._maybe_leased_urls)
-        for url in (self._bound_url, self._pending_reset_url):
-            if url is not None:
-                keep.add(url)
+        keep = set(active_urls) | set(self._seed_urls)
+        for endpoint in (self._allocation, self._target):
+            if endpoint is not None:
+                keep.add(endpoint.url)
         for child in list(self._child_views):
-            keep.update(child._maybe_leased_urls)
-            for url in (child._bound_url, child._pending_reset_url):
-                if url is not None:
-                    keep.add(url)
+            for endpoint in (child._allocation, child._target):
+                if endpoint is not None:
+                    keep.add(endpoint.url)
         stale_urls = [u for u in self._shared_clients if u not in keep]
         for url in stale_urls:
             http = self._shared_clients.pop(url, None)
@@ -820,7 +841,7 @@ class EnvClient(Generic[EnvT]):
                 methods=sorted(self._methods),
                 wrappers=list(self._wrappers),
                 meta=self._meta,
-                lease_ttl_s=self._server_lease_ttl_s,
+                idle_timeout_s=self._server_idle_timeout_s,
             )
 
         probe_results: list[tuple[str, Mapping[str, Any] | None]] = []
@@ -893,7 +914,7 @@ class EnvClient(Generic[EnvT]):
             self._wrappers = snapshot.wrappers
         if snapshot.meta:
             self._meta = merge_env_meta(self._meta, snapshot.meta)
-        self._server_lease_ttl_s = snapshot.lease_ttl_s
+        self._server_idle_timeout_s = snapshot.idle_timeout_s
         self._ordered_shard_urls = list(snapshot.ordered_shard_urls)
         self._shard_free_envs = dict(snapshot.shard_free_envs)
         self._unhealthy_urls = set(snapshot.unhealthy_urls)
@@ -907,16 +928,12 @@ class EnvClient(Generic[EnvT]):
                     f"{len(all_envs)} discovered env instance(s)."
                 )
             entry = all_envs[self._requested_env_index]
-            if not self._lease_active:
-                self._bound_url = str(entry["url"]).rstrip("/")
-                self._local_env_index = int(entry["env_index"])
-                self._bound_env_num_envs = int(entry.get("num_envs", 1))
-        elif not self._lease_active:
-            healthy_urls = self._unique_shard_urls(include_unhealthy=False)
-            if healthy_urls:
-                self._bound_url = healthy_urls[0]
-            elif all_envs:
-                self._bound_url = str(all_envs[0]["url"]).rstrip("/")
+            if self._allocation is None:
+                self._target = _ClientTarget(
+                    url=str(entry["url"]).rstrip("/"),
+                    env_index=int(entry["env_index"]),
+                    num_envs=int(entry.get("num_envs", 1)),
+                )
 
         active_urls = {
             str(entry["url"]).rstrip("/")
@@ -996,10 +1013,13 @@ class EnvClient(Generic[EnvT]):
                 self._methods = self._root_client._methods
                 self._wrappers = self._root_client._wrappers
                 self._meta = dict(self._root_client._meta)
-                if not self._lease_active:
-                    self._bound_url = str(entry["url"]).rstrip("/")
-                    self._local_env_index = int(entry["env_index"])
-                    self._bound_env_num_envs = int(entry.get("num_envs", 1))
+                self._server_idle_timeout_s = self._root_client._server_idle_timeout_s
+                if self._allocation is None:
+                    self._target = _ClientTarget(
+                        url=str(entry["url"]).rstrip("/"),
+                        env_index=int(entry["env_index"]),
+                        num_envs=int(entry.get("num_envs", 1)),
+                    )
             return self
         if not self._discovered:
             return await self.connect()
@@ -1025,7 +1045,7 @@ class EnvClient(Generic[EnvT]):
         idx = index + count if index < 0 else index
         if idx < 0 or idx >= count:
             raise IndexError(f"Environment index {index} out of range [0, {count}).")
-        if self._local_env_index is not None and count == 1:
+        if self._target is not None and count == 1:
             return self
         cached = self._indexed_views.get(idx)
         if cached is not None and not cached._closed:
@@ -1035,10 +1055,10 @@ class EnvClient(Generic[EnvT]):
             shard_url=str(entry["url"]).rstrip("/"),
             local_env_index=int(entry["env_index"]),
             bound_env_num_envs=int(entry.get("num_envs", 1)),
-            lease_id=None,
+            client_id=None,
             parent=self,
             env_table=[entry],
-            lease_active=False,
+            allocated=False,
         )
         child._parent_view = self
         child._parent_view_index = idx
@@ -1065,9 +1085,9 @@ class EnvClient(Generic[EnvT]):
             shard_idx = zlib.crc32(gid_str.encode("utf-8")) % len(all_urls)
         return all_urls[shard_idx]
 
-    def _candidate_reset_urls(self, *, group_id: Any = None) -> list[str]:
-        if self._local_env_index is not None or self._lease_active:
-            return [self._bound_url] if self._bound_url is not None else []
+    def _candidate_allocation_urls(self, *, group_id: Any = None) -> list[str]:
+        if self._target is not None:
+            return [self._target.url]
         if self._is_group_pinned() and group_id is not None:
             return [self._resolve_group_pinned_url(group_id)]
         urls = self._unique_shard_urls(include_unhealthy=False)
@@ -1082,13 +1102,15 @@ class EnvClient(Generic[EnvT]):
             rotated.sort(key=lambda u: -self._shard_free_envs.get(u, 1))
         return rotated
 
-    def _require_target_http(self) -> HTTPClient | _InProcessHTTPClient:
-        if self._bound_url is None:
-            urls = self._unique_shard_urls()
-            if not urls:
-                raise RuntimeError("EnvClient is not bound to any server shard.")
-            self._bound_url = urls[0]
-        return self._get_http_client(self._bound_url)
+    def _require_target_url(self) -> str:
+        if self._allocation is not None:
+            return self._allocation.url
+        if self._target is not None:
+            return self._target.url
+        urls = self._unique_shard_urls()
+        if not urls:
+            raise RuntimeError("EnvClient is not bound to any server shard.")
+        return urls[0]
 
     async def health(self) -> dict[str, Any]:
         """Query ``GET /health`` on the primary endpoint."""
@@ -1097,6 +1119,162 @@ class EnvClient(Generic[EnvT]):
         return await self._get_http_client(url).get(
             "/health", timeout_s=self._timeout_s
         )
+
+    async def _ensure_allocated(
+        self,
+        *,
+        group_id: Any = None,
+        require_initialized: bool = False,
+    ) -> tuple[_ClientAllocation, bool]:
+        """Ensure this client owns a confirmed server allocation and return ``(alloc, created)``."""
+        if self._closed:
+            raise RuntimeError("EnvClient has been closed.")
+        if self._alloc_lock is None:
+            self._alloc_lock = asyncio.Lock()
+        async with self._alloc_lock:
+            if self._closed:
+                raise RuntimeError("EnvClient has been closed.")
+            # Re-route unindexed group_pinned clients when switching to a group_id
+            # hashed to a different shard.
+            if (
+                self._allocation is not None
+                and self._target is None
+                and self._requested_env_index is None
+                and self._is_group_pinned()
+                and group_id is not None
+            ):
+                pinned_url = self._resolve_group_pinned_url(group_id)
+                if self._allocation.url != pinned_url:
+                    await self.release()
+
+            if self._allocation is not None:
+                return self._allocation, False
+
+            payload: dict[str, Any] = {"client_id": self._client_id}
+            if self._target is not None:
+                payload["env_index"] = self._target.env_index
+            if group_id is not None:
+                payload["group_id"] = group_id
+            if require_initialized:
+                payload["require_initialized"] = True
+
+            candidates = self._candidate_allocation_urls(group_id=group_id)
+            last_retryable: BaseException | None = None
+            reply: dict[str, Any] | None = None
+            chosen_url = candidates[0] if candidates else ""
+            tried_urls: set[str] = set()
+            unavailable_tried_urls: set[str] = set()
+            refreshed = False
+
+            while True:
+                saw_unavailable = not candidates
+                for idx, target_url in enumerate(candidates):
+                    tried_urls.add(target_url)
+                    http = self._get_http_client(target_url)
+                    try:
+                        reply = await http.post(
+                            "/allocate", payload, timeout_s=self._timeout_s
+                        )
+                        chosen_url = target_url
+                        break
+                    except RPCError as exc:
+                        if exc.status == 410:
+                            # Cancelled group is terminal; never fail over onto another shard.
+                            raise
+                        if exc.status == 409:
+                            self._shard_free_envs[target_url] = 0
+                            last_retryable = exc
+                            if idx + 1 < len(candidates):
+                                continue
+                            break
+                        if _is_shard_unavailable_error(exc):
+                            self._unhealthy_urls.add(target_url)
+                            self._shard_free_envs[target_url] = 0
+                            unavailable_tried_urls.add(target_url)
+                            saw_unavailable = True
+                            last_retryable = exc
+                            continue
+                        raise
+                    except BaseException as exc:
+                        if _is_shard_unavailable_error(exc):
+                            self._unhealthy_urls.add(target_url)
+                            self._shard_free_envs[target_url] = 0
+                            unavailable_tried_urls.add(target_url)
+                            saw_unavailable = True
+                            last_retryable = exc
+                            continue
+                        # Timeout or cancellation during /allocate leaves outcome unknown:
+                        # release best-effort so no allocation leaks.
+                        with contextlib.suppress(Exception):
+                            await asyncio.shield(
+                                http.post(
+                                    "/release",
+                                    {"client_id": self._client_id},
+                                    timeout_s=15.0,
+                                )
+                            )
+                        raise
+
+                if reply is not None:
+                    break
+                can_refresh = (
+                    not refreshed and bool(self._seed_urls) and saw_unavailable
+                )
+                if not can_refresh:
+                    break
+                refreshed = True
+                try:
+                    await self.refresh()
+                except Exception:
+                    break
+                if self._target is not None:
+                    payload["env_index"] = self._target.env_index
+                next_candidates = [
+                    u
+                    for u in self._candidate_allocation_urls(group_id=group_id)
+                    if (u not in tried_urls)
+                    or (u in unavailable_tried_urls and u not in self._unhealthy_urls)
+                ]
+                if not next_candidates:
+                    break
+                candidates = next_candidates
+
+            if reply is None:
+                if last_retryable is not None:
+                    raise last_retryable
+                raise RPCError(
+                    503,
+                    "No healthy EnvServer shard URLs available for allocate().",
+                )
+
+            alloc = _ClientAllocation(
+                url=chosen_url,
+                env_index=int(reply["env_index"]),
+                num_envs=int(
+                    reply.get(
+                        "num_envs",
+                        self._target.num_envs if self._target is not None else 1,
+                    )
+                ),
+            )
+            self._allocation = alloc
+            self._unhealthy_urls.discard(chosen_url)
+            if chosen_url in self._shard_free_envs:
+                self._shard_free_envs[chosen_url] = max(
+                    0, self._shard_free_envs[chosen_url] - 1
+                )
+            self._ensure_heartbeat_running()
+            return alloc, True
+
+    async def allocate(
+        self,
+        *,
+        group_id: str | int | None = None,
+    ) -> EnvClient[EnvT]:
+        """Explicitly allocate a hosted environment instance and return ``self``."""
+        await self.connect()
+        await self._ensure_allocated(group_id=group_id)
+        return self
 
     async def reset(
         self,
@@ -1108,7 +1286,7 @@ class EnvClient(Generic[EnvT]):
         is_start: bool | None = None,
         **kwargs: Any,
     ) -> tuple[Any, Any]:
-        """Reset this client's bound environment (claiming an instance on first reset).
+        """Reset this client's environment, allocating an instance first if needed.
 
         ``group_id`` may be supplied either as the top-level ``group_id``
         argument or inside ``options["group_id"]`` (if both are provided, their
@@ -1145,214 +1323,86 @@ class EnvClient(Generic[EnvT]):
                 "group_id": str(effective_group_id),
             }
 
-        # Re-route unindexed group_pinned clients when reusing an active client
-        # for a new group_id that hashes to a different shard.
-        if (
-            self._local_env_index is None
-            and self._requested_env_index is None
-            and self._lease_active
-            and self._is_group_pinned()
-            and effective_group_id is not None
-        ):
-            pinned_url = self._resolve_group_pinned_url(effective_group_id)
-            if self._bound_url is not None and self._bound_url != pinned_url:
-                await self.release()
-
-        # Best-effort release of stale uncertain leases left by a prior timeout or
-        # cancellation (excluding URLs with an actively in-flight reset() on this client)
-        # before selecting a new shard so leases never leak across retries.
-        if not self._lease_active and self._maybe_leased_urls:
-            stale_uncertain = [
-                u
-                for u in self._maybe_leased_urls
-                if self._in_flight_resets.get(u, 0) == 0
-            ]
-            if stale_uncertain:
-                await self._release_uncertain_urls(stale_uncertain)
-
-        payload: dict[str, Any] = {"lease_id": self._lease_id}
-        if self._local_env_index is not None:
-            payload["env_index"] = self._local_env_index
+        alloc, allocated_now = await self._ensure_allocated(group_id=effective_group_id)
+        base_payload: dict[str, Any] = {"client_id": self._client_id}
         if seed is not None:
-            payload["seed"] = seed
+            base_payload["seed"] = seed
         if effective_options is not None:
-            payload["options"] = effective_options
+            base_payload["options"] = effective_options
         if env_ids is not None:
-            payload["env_ids"] = env_ids
+            base_payload["env_ids"] = env_ids
         if effective_group_id is not None:
-            payload["group_id"] = effective_group_id
+            base_payload["group_id"] = effective_group_id
         if is_start is not None:
-            payload["is_start"] = bool(is_start)
+            base_payload["is_start"] = bool(is_start)
         if kwargs:
-            payload["kwargs"] = kwargs
+            base_payload["kwargs"] = kwargs
 
-        candidates = self._candidate_reset_urls(group_id=effective_group_id)
-        last_retryable: BaseException | None = None
-        reply: dict[str, Any] | None = None
-        chosen_url = candidates[0] if candidates else ""
-        tried_urls: set[str] = set()
-        unavailable_tried_urls: set[str] = set()
-        refreshed = False
-
-        try:
-            while True:
-                saw_unavailable = not candidates
-                for idx, target_url in enumerate(candidates):
-                    tried_urls.add(target_url)
-                    http = self._get_http_client(target_url)
-                    # Keep the pending lease alive during slow resets while recording
-                    # target_url in _maybe_leased_urls so cancellation/timeout still releases cleanly.
-                    self._in_flight_resets[target_url] = (
-                        self._in_flight_resets.get(target_url, 0) + 1
+        while True:
+            payload = {**base_payload, "env_index": alloc.env_index}
+            http = self._get_http_client(alloc.url)
+            try:
+                reply = await http.post("/reset", payload, timeout_s=self._timeout_s)
+                break
+            except RPCError as exc:
+                if exc.status == STOPPED_HTTP_STATUS:
+                    raise KeyboardInterrupt(str(exc)) from None
+                if exc.status == 404 and not allocated_now:
+                    # Cached allocation was reclaimed server-side (cancel_group or idle timeout);
+                    # re-allocate once and retry reset cleanly.
+                    self._allocation = None
+                    alloc, allocated_now = await self._ensure_allocated(
+                        group_id=effective_group_id
                     )
-                    self._pending_reset_url = target_url
-                    self._maybe_leased_urls.add(target_url)
-                    self._ensure_heartbeat_running()
-                    try:
-                        reply = await http.post(
-                            "/reset", payload, timeout_s=self._timeout_s
-                        )
-                        chosen_url = target_url
-                        break
-                    except RPCError as exc:
-                        if exc.status in (400, 404, 409, 410):
-                            self._maybe_leased_urls.discard(target_url)
-                        if exc.status == STOPPED_HTTP_STATUS:
-                            raise KeyboardInterrupt(str(exc)) from None
-                        if exc.status == 410:
-                            # Cancelled group or mid-reset cancelled lease is terminal;
-                            # never fail over onto another shard or zero free counts.
-                            raise
-                        if exc.status == 409:
-                            self._shard_free_envs[target_url] = 0
-                            last_retryable = exc
-                            if idx + 1 < len(candidates):
-                                continue
-                            break
-                        if _is_shard_unavailable_error(exc):
-                            self._maybe_leased_urls.discard(target_url)
-                            self._unhealthy_urls.add(target_url)
-                            self._shard_free_envs[target_url] = 0
-                            unavailable_tried_urls.add(target_url)
-                            saw_unavailable = True
-                            last_retryable = exc
-                            continue
-                        raise
-                    except BaseException as exc:
-                        if _is_shard_unavailable_error(exc):
-                            self._maybe_leased_urls.discard(target_url)
-                            self._unhealthy_urls.add(target_url)
-                            self._shard_free_envs[target_url] = 0
-                            unavailable_tried_urls.add(target_url)
-                            saw_unavailable = True
-                            last_retryable = exc
-                            continue
-                        raise
-                    finally:
-                        rem = self._in_flight_resets.get(target_url, 1) - 1
-                        if rem <= 0:
-                            self._in_flight_resets.pop(target_url, None)
-                        else:
-                            self._in_flight_resets[target_url] = rem
+                    continue
+                raise
 
-                if reply is not None:
-                    break
-                # Single-pass topology refresh handles failed/restarted backend shards
-                # without refreshing unnecessarily on pure capacity-full 409 responses.
-                can_refresh = (
-                    not refreshed
-                    and not self._lease_active
-                    and bool(self._seed_urls)
-                    and saw_unavailable
-                )
-                if not can_refresh:
-                    break
-                refreshed = True
-                try:
-                    await self.refresh()
-                except Exception:
-                    break
-                if self._local_env_index is not None:
-                    payload["env_index"] = self._local_env_index
-                next_candidates = [
-                    u
-                    for u in self._candidate_reset_urls(group_id=effective_group_id)
-                    if (u not in tried_urls)
-                    or (u in unavailable_tried_urls and u not in self._unhealthy_urls)
-                ]
-                if not next_candidates:
-                    break
-                candidates = next_candidates
-        finally:
-            self._pending_reset_url = None
-
-        if reply is None:
-            if last_retryable is not None:
-                raise last_retryable
-            raise RPCError(
-                503,
-                "No healthy EnvServer shard URLs available for reset().",
-            )
-
-        self._bound_url = chosen_url
-        self._maybe_leased_urls.discard(chosen_url)
-        self._lease_active = True
-        self._unhealthy_urls.discard(chosen_url)
-        if chosen_url in self._shard_free_envs:
-            self._shard_free_envs[chosen_url] = max(
-                0, self._shard_free_envs[chosen_url] - 1
-            )
-        if "env_index" in reply:
-            self._assigned_env_index = int(reply["env_index"])
         if isinstance(reply.get("methods"), list):
             self._methods = frozenset(reply["methods"])
         if isinstance(reply.get("meta"), Mapping):
             self._meta = merge_env_meta(self._meta, reply["meta"])
-        self._ensure_heartbeat_running()
         return reply["obs"], reply["info"]
 
-    async def _post_lease_op(
+    async def _post_op(
         self,
         path: str,
         payload: dict[str, Any],
         *,
         timeout_s: Any = _DEFAULT_TIMEOUT,
     ) -> Any:
-        """Send a lease-bound RPC, activate lease heartbeat, and translate cooperative stops."""
+        """Send an allocation-bound RPC, allocating indexed initialized views on demand."""
         await self.connect()
-        req_payload: dict[str, Any] = {"lease_id": self._lease_id, **payload}
-        if self._local_env_index is not None:
-            req_payload["env_index"] = self._local_env_index
+        if self._allocation is None and self._target is not None:
+            await self._ensure_allocated(require_initialized=True)
+
+        req_payload: dict[str, Any] = {"client_id": self._client_id, **payload}
+        if self._allocation is not None:
+            req_payload["env_index"] = self._allocation.env_index
+            target_url = self._allocation.url
+        else:
+            target_url = self._require_target_url()
+
         effective_timeout = (
             self._timeout_s if timeout_s is _DEFAULT_TIMEOUT else timeout_s
         )
-        http = self._require_target_http()
-        prev_lease_active = self._lease_active
-        if self._local_env_index is not None and not prev_lease_active:
-            self._lease_active = True
-            self._ensure_heartbeat_running()
+        http = self._get_http_client(target_url)
         try:
-            reply = await http.post(path, req_payload, timeout_s=effective_timeout)
+            return await http.post(path, req_payload, timeout_s=effective_timeout)
         except RPCError as exc:
-            if not prev_lease_active:
-                self._lease_active = False
             if exc.status == STOPPED_HTTP_STATUS:
                 raise KeyboardInterrupt(str(exc)) from None
             raise
-        self._lease_active = True
-        self._ensure_heartbeat_running()
-        return reply
 
     async def step(self, action: Any) -> Any:
-        """Step the bound environment with ``action``."""
-        reply = await self._post_lease_op("/step", {"action": action})
+        """Step the allocated environment with ``action``."""
+        reply = await self._post_op("/step", {"action": action})
         return reply["result"]
 
     async def prepare_actions(
         self, raw_chunk_actions: Any, context: ActionContext
     ) -> Any:
         """Adapt raw policy chunk actions via the hosted environment's ``prepare_actions``."""
-        reply = await self._post_lease_op(
+        reply = await self._post_op(
             "/prepare_actions",
             {
                 "actions": raw_chunk_actions,
@@ -1367,7 +1417,7 @@ class EnvClient(Generic[EnvT]):
         *,
         action_context: ActionContext | None = None,
     ) -> Any:
-        """Step an action chunk on the bound environment.
+        """Step an action chunk on the allocated environment.
 
         When ``action_context`` is provided, the server runs the environment's
         :meth:`prepare_actions` before stepping in the same RPC round-trip.
@@ -1375,7 +1425,7 @@ class EnvClient(Generic[EnvT]):
         payload: dict[str, Any] = {"actions": actions}
         if action_context is not None:
             payload["action_context"] = action_context.to_dict()
-        reply = await self._post_lease_op("/chunk_step", payload)
+        reply = await self._post_op("/chunk_step", payload)
         return reply["result"]
 
     async def exec(
@@ -1386,7 +1436,7 @@ class EnvClient(Generic[EnvT]):
         cwd: str | None = None,
         env: Mapping[str, str] | None = None,
     ) -> ExecResult:
-        """Execute a command inside the bound sandbox."""
+        """Execute a command inside the allocated sandbox."""
         payload: dict[str, Any] = {
             "command": command,
             "timeout_s": float(timeout_s) if timeout_s is not None else None,
@@ -1401,101 +1451,83 @@ class EnvClient(Generic[EnvT]):
             req_timeout = max(self._timeout_s, float(timeout_s) + 10.0)
         else:
             req_timeout = self._timeout_s
-        reply = await self._post_lease_op("/exec", payload, timeout_s=req_timeout)
+        reply = await self._post_op("/exec", payload, timeout_s=req_timeout)
         return ExecResult.from_dict(reply)
 
     async def put_file(self, path: str, content: bytes | str) -> None:
-        """Write ``content`` to ``path`` relative to the bound sandbox workspace."""
+        """Write ``content`` to ``path`` relative to the allocated sandbox workspace."""
         raw = content.encode("utf-8") if isinstance(content, str) else bytes(content)
-        await self._post_lease_op("/put_file", {"path": path, "content": raw})
+        await self._post_op("/put_file", {"path": path, "content": raw})
 
     async def get_file(self, path: str) -> bytes:
-        """Read bytes from ``path`` relative to the bound sandbox workspace."""
-        reply = await self._post_lease_op("/get_file", {"path": path})
+        """Read bytes from ``path`` relative to the allocated sandbox workspace."""
+        reply = await self._post_op("/get_file", {"path": path})
         data = reply["content"]
         return data.encode("utf-8") if isinstance(data, str) else bytes(data)
 
     async def evaluate(self, sample: dict[str, Any] | None = None) -> EvalResult:
-        """Evaluate the bound environment and return a structured :class:`EvalResult`."""
+        """Evaluate the allocated environment and return a structured :class:`EvalResult`."""
         payload: dict[str, Any] = {}
         if sample is not None:
             payload["sample"] = sample
-        reply = await self._post_lease_op("/evaluate", payload)
+        reply = await self._post_op("/evaluate", payload)
         return EvalResult.from_dict(reply)
 
-    async def _release_pending_branch_leases(
-        self, branch_ids: Sequence[str] | None = None
-    ) -> None:
-        """Best-effort release of unconfirmed fork branch leases tracked on the root client."""
-        pending = self._root_client._pending_branch_leases
-        targets = (
-            [(lid, pending[lid]) for lid in branch_ids if lid in pending]
-            if branch_ids is not None
-            else list(pending.items())
-        )
-        for b_lease_id, target_url in targets:
-            http = self._shared_clients.get(target_url.rstrip("/"))
-            if http is None:
-                pending.pop(b_lease_id, None)
-                self._own_pending_branch_leases.discard(b_lease_id)
-                continue
-            try:
-                await asyncio.shield(
-                    http.post(
-                        "/release",
-                        {"lease_id": b_lease_id},
-                        timeout_s=15.0,
-                    )
-                )
-            except BaseException:
-                continue
-            pending.pop(b_lease_id, None)
-            self._own_pending_branch_leases.discard(b_lease_id)
-
     async def fork(self, n: int) -> list[EnvClient[EnvT]]:
-        """Fork the current episode state/workspace into ``n`` independent clients."""
+        """Allocate ``n`` branch instances and clone the current episode state/workspace."""
         count = int(n)
+        if count <= 0:
+            raise RPCError(400, f"Expected fork n > 0, got {count}.")
         await self.connect()
-        branch_lease_ids = (
-            [f"fork-{uuid.uuid4().hex[:12]}" for _ in range(count)] if count > 0 else []
-        )
-        target_url = (self._bound_url or self.url).rstrip("/")
-        pending = self._root_client._pending_branch_leases
-        for b_lid in branch_lease_ids:
-            pending[b_lid] = target_url
-            self._own_pending_branch_leases.add(b_lid)
+        if self._allocation is None and self._target is not None:
+            await self._ensure_allocated(require_initialized=True)
+        if self._allocation is None:
+            raise RPCError(
+                404,
+                f"Client {self._client_id!r} has no active allocation; "
+                "call allocate() or reset() first.",
+            )
+
+        parent_alloc = self._allocation
+        target_ids = [f"fork-{uuid.uuid4().hex[:12]}" for _ in range(count)]
+        http = self._get_http_client(parent_alloc.url)
+
+        # Phase 1: atomically allocate n matching branch instances on parent's shard.
         try:
-            reply = await self._post_lease_op(
-                "/fork",
-                {"n": count, "branch_lease_ids": branch_lease_ids},
+            alloc_reply = await http.post(
+                "/allocate",
+                {
+                    "client_ids": target_ids,
+                    "source_client_id": self._client_id,
+                    "source_env_index": parent_alloc.env_index,
+                },
+                timeout_s=self._timeout_s,
             )
         except RPCError:
-            for b_lid in branch_lease_ids:
-                pending.pop(b_lid, None)
-                self._own_pending_branch_leases.discard(b_lid)
             raise
         except BaseException:
-            await self._release_pending_branch_leases(branch_lease_ids)
+            for b_cid in target_ids:
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(
+                        http.post("/release", {"client_id": b_cid}, timeout_s=15.0)
+                    )
             raise
-        for b_lid in branch_lease_ids:
-            pending.pop(b_lid, None)
-            self._own_pending_branch_leases.discard(b_lid)
 
-        fallback_url = (self._bound_url or self.url).rstrip("/")
+        # Phase 2: materialize branch handles with active heartbeats so long
+        # state hydration never expires under tight idle_timeout_s.
         table_by_key = {
             (str(e["url"]).rstrip("/"), int(e["env_index"])): e for e in self._env_table
         }
         branches: list[EnvClient[EnvT]] = []
-        for item in reply["branches"]:
-            branch_url = str(item.get("url") or fallback_url).rstrip("/")
+        for item in alloc_reply["allocations"]:
             branch_idx = int(item["env_index"])
-            branch_num_envs = int(item.get("num_envs", 1))
-            matched = table_by_key.get((branch_url, branch_idx))
+            branch_num_envs = int(item.get("num_envs", parent_alloc.num_envs))
+            matched = table_by_key.get((parent_alloc.url, branch_idx))
             branch_entry: EnvEndpointInfo = (
                 EnvEndpointInfo(**matched)
                 if matched is not None
                 else EnvEndpointInfo(
-                    url=branch_url,
+                    url=parent_alloc.url,
                     env_index=branch_idx,
                     global_index=int(item.get("global_index", branch_idx)),
                     num_envs=branch_num_envs,
@@ -1504,39 +1536,59 @@ class EnvClient(Generic[EnvT]):
                 )
             )
             branch: EnvClient[EnvT] = EnvClient._from_bound_env(
-                shard_url=branch_url,
+                shard_url=parent_alloc.url,
                 local_env_index=branch_idx,
                 bound_env_num_envs=branch_num_envs,
-                lease_id=str(item["lease_id"]),
+                client_id=str(item["client_id"]),
                 parent=self,
                 env_table=[branch_entry],
-                lease_active=True,
+                allocated=True,
             )
             branch._ensure_heartbeat_running()
-            self._root_client._child_views.add(branch)
             branches.append(branch)
+
+        # Phase 3: hydrate all allocated branches; on any error or cancellation,
+        # release every allocated branch via normal branch.close().
+        try:
+            await http.post(
+                "/fork",
+                {
+                    "client_id": self._client_id,
+                    "env_index": parent_alloc.env_index,
+                    "target_client_ids": target_ids,
+                },
+                timeout_s=self._timeout_s,
+            )
+        except BaseException:
+            if branches:
+                await asyncio.gather(
+                    *(asyncio.shield(b.close()) for b in branches),
+                    return_exceptions=True,
+                )
+            raise
+
+        for branch in branches:
+            self._root_client._child_views.add(branch)
         return branches
 
     async def _post_pause_resume(self, route: str) -> None:
         await self.connect()
-        payload: dict[str, Any] = {}
-        if self._local_env_index is not None:
-            payload["env_index"] = self._local_env_index
-            payload["lease_id"] = self._lease_id
-            await self._require_target_http().post(
+        if self._target is not None:
+            payload: dict[str, Any] = {
+                "client_id": self._client_id,
+                "env_index": self._target.env_index,
+            }
+            await self._get_http_client(self._target.url).post(
                 route, payload, timeout_s=self._timeout_s
             )
             return
-        if self._lease_active and self._bound_url is not None:
-            payload["lease_id"] = self._lease_id
-            await self._get_http_client(self._bound_url).post(
-                route, payload, timeout_s=self._timeout_s
+        if self._allocation is not None:
+            await self._get_http_client(self._allocation.url).post(
+                route, {"client_id": self._client_id}, timeout_s=self._timeout_s
             )
             return
         for url in self._unique_shard_urls():
-            await self._get_http_client(url).post(
-                route, payload, timeout_s=self._timeout_s
-            )
+            await self._get_http_client(url).post(route, {}, timeout_s=self._timeout_s)
 
     async def pause(self) -> None:
         """Pause hosted sandboxes or offload hosted GPU environments."""
@@ -1570,7 +1622,7 @@ class EnvClient(Generic[EnvT]):
         return {"warm_count": total_warm, "created": total_created}
 
     async def cancel_group(self, group_id: Any) -> int:
-        """Cancel and release all active leases tagged with ``group_id`` across shards."""
+        """Cancel and release all active allocations tagged with ``group_id`` across shards."""
         if group_id is None or str(group_id) == "":
             return 0
         await self.connect()
@@ -1601,7 +1653,7 @@ class EnvClient(Generic[EnvT]):
     async def _invoke_rpc(
         self, method_name: str, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> Any:
-        reply = await self._post_lease_op(
+        reply = await self._post_op(
             "/rpc",
             {
                 "method": method_name,
@@ -1613,14 +1665,17 @@ class EnvClient(Generic[EnvT]):
 
     async def stop(self) -> int:
         """Send an out-of-band cooperative ``request_stop()`` signal without blocking on data locks."""
-        target_url = self._bound_url or (
-            self._seed_urls[0] if self._seed_urls else None
-        )
+        payload: dict[str, Any] = {"client_id": self._client_id}
+        if self._allocation is not None:
+            target_url: str | None = self._allocation.url
+            payload["env_index"] = self._allocation.env_index
+        elif self._target is not None:
+            target_url = self._target.url
+            payload["env_index"] = self._target.env_index
+        else:
+            target_url = self._seed_urls[0] if self._seed_urls else None
         if target_url is None:
             return 0
-        payload: dict[str, Any] = {"lease_id": self._lease_id}
-        if self._local_env_index is not None:
-            payload["env_index"] = self._local_env_index
         timeout_s = self._bounded_timeout(10.0)
         async with HTTPClient(
             target_url, transport="http-json", timeout_s=timeout_s
@@ -1628,63 +1683,27 @@ class EnvClient(Generic[EnvT]):
             data = await http.post("/stop", payload, timeout_s=timeout_s)
         return int(data.get("stopped", 0)) if isinstance(data, Mapping) else 0
 
-    async def _release_uncertain_urls(self, urls: Iterable[str] | None = None) -> int:
-        """Best-effort release of uncertain lease URLs left by prior timeouts/cancellations."""
-        targets = (
-            [u for u in urls if u in self._maybe_leased_urls]
-            if urls is not None
-            else list(self._maybe_leased_urls)
-        )
-        total_released = 0
-        for target_url in targets:
-            http = self._shared_clients.get(target_url)
-            if http is None:
-                self._maybe_leased_urls.discard(target_url)
-                continue
-            try:
-                reply = await http.post(
-                    "/release",
-                    {"lease_id": self._lease_id},
-                    timeout_s=15.0,
-                )
-            except Exception:
-                continue
-            self._maybe_leased_urls.discard(target_url)
-            released = int(reply.get("released", 0))
-            total_released += released
-            if released > 0 and target_url in self._shard_free_envs:
-                self._shard_free_envs[target_url] += released
-        return total_released
-
     async def close_env(self) -> None:
         """Close the remote hosted environment and propagate any close error."""
         if self._closed:
             return
         self._closed = True
         await self._cancel_heartbeat()
-        payload: dict[str, Any] = {"lease_id": self._lease_id}
-        if self._local_env_index is not None:
-            payload["env_index"] = self._local_env_index
-        target_url = self._bound_url
-        if target_url is None and self._maybe_leased_urls:
-            target_url = next(iter(self._maybe_leased_urls))
-        if target_url is None:
-            urls = self._unique_shard_urls(include_unhealthy=True)
-            target_url = urls[0] if urls else None
-        stale_urls = [u for u in self._maybe_leased_urls if u != target_url]
+        payload: dict[str, Any] = {"client_id": self._client_id}
+        target_url: str | None = None
+        if self._allocation is not None:
+            target_url = self._allocation.url
+            payload["env_index"] = self._allocation.env_index
+        elif self._target is not None:
+            target_url = self._target.url
+            payload["env_index"] = self._target.env_index
         try:
             if target_url is not None:
                 await self._get_http_client(target_url).post(
                     "/close_env", payload, timeout_s=self._timeout_s
                 )
-                self._maybe_leased_urls.discard(target_url)
         finally:
-            if stale_urls:
-                with contextlib.suppress(Exception):
-                    await self._release_uncertain_urls(stale_urls)
-            self._maybe_leased_urls.clear()
-            self._lease_active = False
-            self._assigned_env_index = None
+            self._allocation = None
             await self._close_local_views()
             await self._cleanup_owned_resources()
 
@@ -1707,48 +1726,29 @@ class EnvClient(Generic[EnvT]):
         )
 
     async def release(self) -> int:
-        """Release only this client's ``lease_id`` on the remote server."""
-        urls: list[str] = []
-        if self._lease_active and self._bound_url is not None:
-            urls.append(self._bound_url)
-        for uncertain_url in list(self._maybe_leased_urls):
-            if uncertain_url not in urls:
-                urls.append(uncertain_url)
-        if not urls:
+        """Release this client's allocated environment on the remote server."""
+        alloc = self._allocation
+        if alloc is None:
             return 0
-        total_released = 0
-        first_error: BaseException | None = None
+        http = self._shared_clients.get(alloc.url)
+        if http is None:
+            self._allocation = None
+            return 0
         try:
-            for url in urls:
-                http = self._shared_clients.get(url)
-                if http is None:
-                    self._maybe_leased_urls.discard(url)
-                    continue
-                try:
-                    reply = await http.post(
-                        "/release",
-                        {"lease_id": self._lease_id},
-                        timeout_s=15.0,
-                    )
-                except BaseException as exc:
-                    if not _is_shard_unavailable_error(exc):
-                        self._maybe_leased_urls.add(url)
-                    if first_error is None:
-                        first_error = exc
-                    continue
-                self._maybe_leased_urls.discard(url)
-                released = int(reply.get("released", 0))
-                total_released += released
-                if released > 0 and url in self._shard_free_envs:
-                    self._shard_free_envs[url] += released
-            if first_error is not None:
-                raise first_error
-            return total_released
-        finally:
-            self._lease_active = False
-            if self._requested_env_index is None:
-                self._assigned_env_index = None
-                self._bound_url = None
+            reply = await http.post(
+                "/release",
+                {"client_id": self._client_id},
+                timeout_s=15.0,
+            )
+        except BaseException as exc:
+            if _is_shard_unavailable_error(exc):
+                self._allocation = None
+            raise
+        self._allocation = None
+        released = int(reply.get("released", 0))
+        if released > 0 and alloc.url in self._shard_free_envs:
+            self._shard_free_envs[alloc.url] += released
+        return released
 
     async def _cleanup_owned_resources(self) -> None:
         if not self._root_owner:
@@ -1789,30 +1789,22 @@ class EnvClient(Generic[EnvT]):
                     await child.close()
             self._child_views.clear()
             self._indexed_views.clear()
-            with contextlib.suppress(Exception):
-                await self._release_pending_branch_leases()
         else:
-            if self._own_pending_branch_leases:
-                with contextlib.suppress(Exception):
-                    await self._release_pending_branch_leases(
-                        list(self._own_pending_branch_leases)
-                    )
             self._detach_from_parent()
 
     async def close(self) -> None:
-        """Idempotently release this client's lease and clean up owned resources."""
+        """Idempotently release this client's allocation and clean up owned resources."""
         if self._closed:
             return
         self._closed = True
         await self._cancel_heartbeat()
         await self._close_local_views()
 
-        if self._lease_active or self._maybe_leased_urls:
+        if self._allocation is not None:
             try:
                 await self.release()
             except Exception:
-                self._lease_active = False
-                self._maybe_leased_urls.clear()
+                self._allocation = None
 
         await self._cleanup_owned_resources()
 
@@ -1972,8 +1964,8 @@ class SyncEnvClient(Generic[EnvT]):
         return self._client
 
     @property
-    def lease_id(self) -> str:
-        return self._client.lease_id
+    def client_id(self) -> str:
+        return self._client.client_id
 
     @property
     def env_index(self) -> int | None:
@@ -2037,6 +2029,15 @@ class SyncEnvClient(Generic[EnvT]):
                 expected_total_num_processes=expected_total_num_processes,
             )
         )
+        return self
+
+    def allocate(
+        self,
+        *,
+        group_id: str | int | None = None,
+    ) -> SyncEnvClient[EnvT]:
+        """Explicitly allocate a hosted environment instance and return ``self``."""
+        self._runner.run(self._client.allocate(group_id=group_id))
         return self
 
     def refresh(self) -> SyncEnvClient[EnvT]:
@@ -2165,7 +2166,7 @@ class SyncEnvClient(Generic[EnvT]):
         )
 
     def close(self) -> None:
-        """Close the client lease and stop any owned background event loop."""
+        """Release the client allocation and stop any owned background event loop."""
         if self._closed:
             return
         self._closed = True

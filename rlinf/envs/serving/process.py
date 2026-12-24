@@ -260,8 +260,8 @@ class IsolatedVenvProcess:
                 if isinstance(raw_num_envs, list)
                 else int(raw_num_envs)
             )
-            raw_ttl = spec.get("lease_ttl_s")
-            lease_ttl_s = float(raw_ttl) if raw_ttl is not None else None
+            raw_timeout = spec.get("idle_timeout_s")
+            idle_timeout_s = float(raw_timeout) if raw_timeout is not None else None
             raw_wrappers = spec.get("wrappers")
             wrappers = [
                 WrapperSpec.from_dict(item)
@@ -279,7 +279,7 @@ class IsolatedVenvProcess:
                 env_cfg=env_cfg,
                 compression=spec["compression"],
                 device=spec.get("device"),
-                lease_ttl_s=lease_ttl_s,
+                idle_timeout_s=idle_timeout_s,
                 shard=ShardConfig(
                     seed_offset=int(spec["seed_offset"]),
                     total_num_processes=int(spec["total_num_processes"]),

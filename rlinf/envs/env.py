@@ -233,9 +233,9 @@ class Env(ABC, metaclass=EnvMeta):
 
     Subclasses implement :meth:`reset` and :meth:`step`. Set ``physical = True``
     on hardware-backed tasks so the server hosts them in-process (rejecting
-    ``ProcessSandbox``) and retires the instance on lease end (calling
-    ``request_stop()`` if implemented and waiting for active calls to exit
-    before :meth:`close`) rather than keeping it warm for another lease.
+    ``ProcessSandbox``) and retires the instance when its allocation ends
+    (calling ``request_stop()`` if implemented and waiting for active calls to
+    exit before :meth:`close`) rather than keeping it warm for another client.
     """
 
     physical: ClassVar[bool] = False
@@ -376,10 +376,10 @@ class Env(ABC, metaclass=EnvMeta):
 
     @local_only
     def on_release(self) -> None | Awaitable[None]:
-        """Clean up active episode state when a lease ends on a warm instance.
+        """Clean up active episode state when an allocation ends on a warm instance.
 
-        Invoked by :class:`EnvServer` outside ``_lease_lock`` when a lease is
-        released, expired, or cancelled while the hosted instance stays warm
+        Invoked by :class:`EnvServer` outside the pool lock when an allocation
+        is released, expired, or cancelled while the hosted instance stays warm
         across episodes (i.e. :meth:`close` is not called). May be overridden
         as either a regular function or an ``async def`` coroutine.
         """
