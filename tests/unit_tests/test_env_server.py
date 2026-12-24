@@ -11919,7 +11919,11 @@ class WarmSessionQueryEnv(Env):
                 "release_count": self.release_count,
                 "reset_count": self.reset_count,
                 "options": self.last_options,
-                "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+                "visible_devices_env": {
+                    k: v
+                    for k, v in os.environ.items()
+                    if k.endswith("_VISIBLE_DEVICES") and not k.startswith("RAY_")
+                },
             },
         )
 
@@ -12198,18 +12202,32 @@ def test_multi_device_process_sandbox_federated_head_and_load_aware_refresh():
                 stats0 = await root[0].query("stats")
                 assert stats0["close_count"] == 0
 
-        # 2b. On multi-GPU hosts, ProcessSandbox(isolate_device=True) isolates each
-        # child's CUDA_VISIBLE_DEVICES to its assigned physical GPU.
+        # 2b. On multi-GPU hosts (CUDA, ROCm, etc.), ProcessSandbox(isolate_device=True)
+        # isolates each child's visible-devices env var to its assigned physical GPU.
         if torch.cuda.is_available() and torch.cuda.device_count() >= 2:
+            from rlinf.scheduler.hardware.accelerators import (
+                AcceleratorType,
+                AcceleratorUtil,
+            )
+
+            raw_accel = AcceleratorUtil.get_accelerator_type()
+            accel_type = (
+                raw_accel
+                if isinstance(raw_accel, AcceleratorType)
+                else AcceleratorType(raw_accel)
+            )
             parent_visible = [
-                v.strip()
-                for v in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
-                if v.strip()
+                str(v) for v in AcceleratorUtil.get_visible_devices(accel_type)
             ]
             expected_phys = (
                 [parent_visible[0], parent_visible[1]]
                 if len(parent_visible) >= 2
                 else ["0", "1"]
+            )
+            expected_env_key = next(
+                k
+                for k in AcceleratorUtil.get_accelerator_env_var(accel_type, ["0"])
+                if k.endswith("_VISIBLE_DEVICES") and not k.startswith("RAY_")
             )
             async with EnvServer(
                 WarmSessionQueryEnv,
@@ -12223,8 +12241,14 @@ def test_multi_device_process_sandbox_federated_head_and_load_aware_refresh():
                     assert gpu_root[1].device == torch.device("cuda:1")
                     _, ginfo0 = await gpu_root[0].reset(seed=0)
                     _, ginfo1 = await gpu_root[1].reset(seed=1)
-                    assert ginfo0["cuda_visible_devices"] == expected_phys[0]
-                    assert ginfo1["cuda_visible_devices"] == expected_phys[1]
+                    assert (
+                        ginfo0["visible_devices_env"].get(expected_env_key)
+                        == expected_phys[0]
+                    )
+                    assert (
+                        ginfo1["visible_devices_env"].get(expected_env_key)
+                        == expected_phys[1]
+                    )
                     assert gpu_iso_srv._envs[0].env._device == "cuda:0"
                     assert gpu_iso_srv._envs[1].env._device == "cuda:0"
 
