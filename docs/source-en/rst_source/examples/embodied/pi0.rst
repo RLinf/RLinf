@@ -45,7 +45,7 @@ RL-fine-tune π₀ / π₀.₅ on LIBERO, ManiSkill, MetaWorld, and CALVIN with 
    .. grid-item-card:: Hardware
       :text-align: center
 
-      NVIDIA CUDA · :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA <pi0-hardware>` (π₀ / π₀.₅, LIBERO · ManiSkill)
+      NVIDIA CUDA · :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA · Kunlunxin XPU <pi0-hardware>` (π₀ / π₀.₅, LIBERO · ManiSkill)
 
 | **You'll do:** install → download an SFT checkpoint → pick a config → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a π₀ / π₀.₅ SFT checkpoint (steps below).
@@ -107,7 +107,7 @@ Setup and Run
 
 .. include:: _setup_common.rst
 
-NVIDIA CUDA supports all four environments listed above (select **π₀** or **π₀.₅** below). AMD ROCm, Huawei Ascend CANN, and Moore Threads MUSA support OpenPI π₀ / π₀.₅ on LIBERO and ManiSkill through the shared platform installer and scheduler device API; ManiSkill uses CPU simulation on non-CUDA backends, and MUSA also requires vendor simulator packages.
+NVIDIA CUDA supports all four environments listed above (select **π₀** or **π₀.₅** below). AMD ROCm, Huawei Ascend CANN, Moore Threads MUSA, and Kunlunxin XPU support OpenPI π₀ / π₀.₅ on LIBERO and ManiSkill through the shared platform installer and scheduler device API; ManiSkill uses CPU simulation on non-CUDA backends, and MUSA also requires vendor simulator packages.
 
 .. tab-set::
 
@@ -442,6 +442,75 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
       .. code-block:: bash
 
          rlinf train maniskill_ppo_openpi_pi05
+
+   .. tab-item:: Kunlunxin XPU
+      :sync: kunlun
+
+      **1. Install**
+
+      .. include:: _kunlun_libero.rst
+         :end-before: .. model-image
+
+      Inside the container, create and activate the OpenPI environment.
+
+      .. code-block:: bash
+
+         pip install rlinf-cli
+         rlinf install --platform kunlun embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+
+      .. include:: _kunlun_libero.rst
+         :start-after: .. model-image
+
+      The model image includes a preconfigured OpenPI environment. Inside the container, activate the environment and install the RLinf CLI.
+
+      .. code-block:: bash
+
+         source switch_env openpi
+         pip install rlinf-cli
+
+      **2. Download**
+
+      Download the π₀.₅ LIBERO SFT checkpoint or select another LIBERO checkpoint from the model list on the **π₀** or **π₀.₅** tab.
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-Pi05-LIBERO-SFT --local-dir ./RLinf-Pi05-LIBERO-SFT
+
+      .. include:: _model_path.rst
+
+      **3. Launch LIBERO**
+
+      Choose the YAML configuration that matches the model version and task. To train π₀.₅ on LIBERO Spatial with GRPO, set the model path in ``examples/embodiment/config/libero_spatial_grpo_openpi_pi05.yaml`` and adjust the training parameters as needed.
+
+      .. include:: _libero_osmesa.rst
+         :end-before: .. end-osmesa-env
+
+      Start training.
+
+      .. code-block:: bash
+
+         rlinf train libero_spatial_grpo_openpi_pi05
+
+      **ManiSkill on Kunlunxin XPU**
+
+      ManiSkill and LIBERO share the OpenPI environment from step 1. Make sure the environment is active before running the commands below.
+
+      Download the π₀.₅ ManiSkill SFT checkpoint.
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-Pi05-ManiSkill-25Main-SFT --local-dir ./RLinf-Pi05-ManiSkill-25Main-SFT
+
+      In ``examples/embodiment/config/maniskill_ppo_openpi_pi05.yaml``, set ``actor.model.model_path`` to the downloaded checkpoint directory.
+
+      .. include:: _kunlun_maniskill.rst
+
+      Launch PPO training.
+
+      .. code-block:: bash
+
+         rlinf train maniskill_ppo_openpi_pi05
+
 
 .. dropdown:: Advanced configuration (optional)
 

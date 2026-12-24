@@ -41,6 +41,7 @@ from omegaconf import OmegaConf
 
 import rlinf.scheduler.hardware.accelerators.iluvatar_gpu as iluvatar_module
 import rlinf.scheduler.hardware.accelerators.intel_gpu as intel_module
+import rlinf.scheduler.hardware.accelerators.kunlun_xpu as kunlun_module
 import rlinf.scheduler.hardware.accelerators.nvidia_gpu as nv_module
 from rlinf.scheduler import (
     AcceleratorType,
@@ -56,6 +57,7 @@ from rlinf.scheduler.cluster.utils import DistributedRayLogCollector
 from rlinf.scheduler.hardware import AcceleratorUtil
 from rlinf.scheduler.hardware.accelerators.iluvatar_gpu import IluvatarGPUManager
 from rlinf.scheduler.hardware.accelerators.intel_gpu import IntelGPUManager
+from rlinf.scheduler.hardware.accelerators.kunlun_xpu import KunlunXPUManager
 from rlinf.scheduler.hardware.accelerators.nvidia_gpu import NvidiaGPUManager
 from rlinf.scheduler.manager.command_manager import CommandManager
 from rlinf.scheduler.manager.manager import Manager
@@ -3373,3 +3375,162 @@ def test_port_lock_abstract_unix_socket_cross_process_and_exit_release():
             os.waitpid(pid, 0)
     finally:
         lock.close()
+
+
+class TestXprofilerProfiling:
+    @pytest.fixture(autouse=True)
+    def reset_state(self, monkeypatch):
+        monkeypatch.setattr(kunlun_module, "_kunlun_profiling_active", False)
+        monkeypatch.setenv("XPU_ENABLE_PROFILER_TRACING", "1")
+        monkeypatch.setenv("XPROFILER_PYBIND_DISABLE_DEVICES", "0")
+        self.nvtx = mock.Mock()
+        with (
+            patch("torch.cuda.nvtx.range_push", self.nvtx.range_push),
+            patch("torch.cuda.nvtx.range_pop", self.nvtx.range_pop),
+        ):
+            yield
+
+    def test_start_stop_are_idempotent(self):
+        assert not KunlunXPUManager.is_profiling_active()
+
+        KunlunXPUManager.stop_profiling()
+        KunlunXPUManager.start_profiling(step_idx=3)
+        KunlunXPUManager.start_profiling(step_idx=3)
+        assert KunlunXPUManager.is_profiling_active()
+
+        KunlunXPUManager.stop_profiling()
+        KunlunXPUManager.stop_profiling()
+        assert not KunlunXPUManager.is_profiling_active()
+
+        KunlunXPUManager.start_profiling(step_idx=5)
+        KunlunXPUManager.stop_profiling()
+
+        assert self.nvtx.mock_calls == [
+            mock.call.range_push("rlinf/profile/step_3"),
+            mock.call.range_pop(),
+            mock.call.range_push("rlinf/profile/step_5"),
+            mock.call.range_pop(),
+        ]
+
+    @pytest.mark.parametrize("operation", ["start", "stop"])
+    def test_api_failure_preserves_annotation_state(self, operation):
+        if operation == "stop":
+            KunlunXPUManager.start_profiling()
+            self.nvtx.range_pop.side_effect = RuntimeError("expected")
+            action = KunlunXPUManager.stop_profiling
+        else:
+            self.nvtx.range_push.side_effect = RuntimeError("expected")
+            action = KunlunXPUManager.start_profiling
+        with pytest.raises(RuntimeError, match="expected"):
+            action()
+        assert KunlunXPUManager.is_profiling_active() == (operation == "stop")
+
+    def test_start_ignores_workers_without_tracing(self, monkeypatch):
+        monkeypatch.delenv("XPU_ENABLE_PROFILER_TRACING")
+
+        KunlunXPUManager.start_profiling(step_idx=3)
+
+        assert not KunlunXPUManager.is_profiling_active()
+        assert self.nvtx.mock_calls == []
+
+    def test_range_is_transparent_when_inactive(self):
+        with KunlunXPUManager.profiling_range("inactive"):
+            result = 42
+
+        assert result == 42
+        assert self.nvtx.mock_calls == []
+
+    def test_range_emits_nvtx_only_while_active(self):
+        KunlunXPUManager.start_profiling()
+        with KunlunXPUManager.profiling_range("actor/train"):
+            pass
+        KunlunXPUManager.stop_profiling()
+        with KunlunXPUManager.profiling_range("actor/after"):
+            pass
+
+        assert self.nvtx.mock_calls == [
+            mock.call.range_push("rlinf/profile/step"),
+            mock.call.range_push("actor/train"),
+            mock.call.range_pop(),
+            mock.call.range_pop(),
+        ]
+
+    def test_nested_ranges_close_on_exception(self):
+        KunlunXPUManager.start_profiling()
+        self.nvtx.reset_mock()
+
+        with pytest.raises(ValueError, match="expected"):
+            with KunlunXPUManager.profiling_range("outer"):
+                with KunlunXPUManager.profiling_range("inner"):
+                    raise ValueError("expected")
+
+        assert self.nvtx.mock_calls == [
+            mock.call.range_push("outer"),
+            mock.call.range_push("inner"),
+            mock.call.range_pop(),
+            mock.call.range_pop(),
+        ]
+
+
+class TestKunlunXPUDeviceDetection:
+    @staticmethod
+    def _install_fake_xpuml(
+        monkeypatch,
+        *,
+        init_side_effect=None,
+        count_return_value=8,
+        count_side_effect=None,
+        shutdown_side_effect=None,
+    ):
+        fake_xpuml = ModuleType("xpuml")
+        fake_xpuml.xpumlInit = mock.Mock(side_effect=init_side_effect)
+        fake_xpuml.xpumlDeviceGetCount = mock.Mock(
+            return_value=count_return_value,
+            side_effect=count_side_effect,
+        )
+        fake_xpuml.xpumlShutdown = mock.Mock(side_effect=shutdown_side_effect)
+        monkeypatch.setitem(sys.modules, "xpuml", fake_xpuml)
+        return fake_xpuml
+
+    def test_get_num_devices_returns_count_and_shuts_down_once(self, monkeypatch):
+        fake_xpuml = self._install_fake_xpuml(monkeypatch, count_return_value=8)
+
+        assert KunlunXPUManager.get_num_devices() == 8
+        fake_xpuml.xpumlInit.assert_called_once_with()
+        fake_xpuml.xpumlDeviceGetCount.assert_called_once_with()
+        fake_xpuml.xpumlShutdown.assert_called_once_with()
+
+    def test_get_num_devices_returns_zero_on_count_error_and_shuts_down_once(
+        self, monkeypatch
+    ):
+        fake_xpuml = self._install_fake_xpuml(
+            monkeypatch, count_side_effect=RuntimeError("count failed")
+        )
+
+        assert KunlunXPUManager.get_num_devices() == 0
+        fake_xpuml.xpumlInit.assert_called_once_with()
+        fake_xpuml.xpumlShutdown.assert_called_once_with()
+
+    def test_get_num_devices_ignores_shutdown_error_after_count_succeeds(
+        self, monkeypatch
+    ):
+        fake_xpuml = self._install_fake_xpuml(
+            monkeypatch,
+            count_return_value=8,
+            shutdown_side_effect=RuntimeError("shutdown failed"),
+        )
+
+        assert KunlunXPUManager.get_num_devices() == 8
+        fake_xpuml.xpumlInit.assert_called_once_with()
+        fake_xpuml.xpumlDeviceGetCount.assert_called_once_with()
+        fake_xpuml.xpumlShutdown.assert_called_once_with()
+
+    def test_get_num_devices_skips_shutdown_when_init_fails(self, monkeypatch):
+        fake_xpuml = self._install_fake_xpuml(
+            monkeypatch, init_side_effect=RuntimeError("init failed")
+        )
+
+        assert KunlunXPUManager.get_num_devices() == 0
+        fake_xpuml.xpumlInit.assert_called_once_with()
+        fake_xpuml.xpumlDeviceGetCount.assert_not_called()
+        fake_xpuml.xpumlShutdown.assert_not_called()
