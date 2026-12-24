@@ -1594,14 +1594,14 @@ def test_vla_sft_dataloader_registry_registers_builtins_and_overrides(monkeypatc
     from rlinf.config import SupportedModel, validate_sft_cfg
     from rlinf.workers.sft import (
         VlaSftDataloaderRegistration,
+        VlaSftDataloaderRegistry,
         get_vla_sft_dataloader_registration,
         list_vla_sft_dataloaders,
         register_vla_sft_dataloader,
     )
     from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
-    from rlinf.workers.sft.registry import _VLA_SFT_DATALOADER_REGISTRY
 
-    saved = dict(_VLA_SFT_DATALOADER_REGISTRY)
+    saved = dict(VlaSftDataloaderRegistry._REGISTRATIONS)
     try:
         for builtin_model in (
             SupportedModel.OPENPI,
@@ -1673,6 +1673,7 @@ def test_vla_sft_dataloader_registry_registers_builtins_and_overrides(monkeypatc
                     "assert sft.get_vla_sft_dataloader_registration('openpi') is not None; "
                     "assert 'openpi' in sft.list_vla_sft_dataloaders(); "
                     "assert 'ray' not in sys.modules; "
+                    "assert 'torch' not in sys.modules; "
                     "assert 'torchdata' not in sys.modules; "
                     "assert 'rlinf.config' not in sys.modules"
                 ),
@@ -1684,11 +1685,11 @@ def test_vla_sft_dataloader_registry_registers_builtins_and_overrides(monkeypatc
         )
         assert probe.returncode == 0, probe.stderr
 
-        # list_vla_sft_dataloaders returns sorted names; invalid lookups return None.
+        # list_vla_sft_dataloaders returns sorted names; empty/None lookups return None.
         listed = list_vla_sft_dataloaders()
         assert listed == sorted(listed)
         assert "openpi" in listed and "custom_vla_unit_test" in listed
-        for bad_key in (None, "", "   ", 123):
+        for bad_key in (None, "", "   "):
             assert get_vla_sft_dataloader_registration(bad_key) is None
 
         # Built-in openpi max_steps_per_epoch (official loader vs standard + clamp).
@@ -1865,8 +1866,8 @@ def test_vla_sft_dataloader_registry_registers_builtins_and_overrides(monkeypatc
                 "bad_validator", _custom_builder, validate_cfg=123
             )
     finally:
-        _VLA_SFT_DATALOADER_REGISTRY.clear()
-        _VLA_SFT_DATALOADER_REGISTRY.update(saved)
+        VlaSftDataloaderRegistry._REGISTRATIONS.clear()
+        VlaSftDataloaderRegistry._REGISTRATIONS.update(saved)
 
 
 def test_vla_sft_dataloader_loads_via_ext_module_and_validates_sft_cfg(
@@ -1881,9 +1882,11 @@ def test_vla_sft_dataloader_loads_via_ext_module_and_validates_sft_cfg(
         SupportedModel,
         validate_sft_cfg,
     )
-    from rlinf.workers.sft import list_vla_sft_dataloaders
+    from rlinf.workers.sft import (
+        VlaSftDataloaderRegistry,
+        list_vla_sft_dataloaders,
+    )
     from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
-    from rlinf.workers.sft.registry import _VLA_SFT_DATALOADER_REGISTRY
 
     ext_mod_name = "test_ext_vla_sft_dataloader_mod"
     (tmp_path / f"{ext_mod_name}.py").write_text(
@@ -1935,7 +1938,7 @@ def test_vla_sft_dataloader_loads_via_ext_module_and_validates_sft_cfg(
         encoding="utf-8",
     )
 
-    saved_sft = dict(_VLA_SFT_DATALOADER_REGISTRY)
+    saved_sft = dict(VlaSftDataloaderRegistry._REGISTRATIONS)
     saved_models = dict(models._MODEL_REGISTRY)
     saved_embodied = set(EMBODIED_MODEL)
     saved_contracts = dict(MODEL_OBS_CONTRACT)
@@ -2058,8 +2061,8 @@ def test_vla_sft_dataloader_loads_via_ext_module_and_validates_sft_cfg(
     finally:
         sys.modules.pop(ext_mod_name, None)
         sys.modules.pop("test_ext_vla_sft_reentrant_startup_mod", None)
-        _VLA_SFT_DATALOADER_REGISTRY.clear()
-        _VLA_SFT_DATALOADER_REGISTRY.update(saved_sft)
+        VlaSftDataloaderRegistry._REGISTRATIONS.clear()
+        VlaSftDataloaderRegistry._REGISTRATIONS.update(saved_sft)
         models._MODEL_REGISTRY.clear()
         models._MODEL_REGISTRY.update(saved_models)
         EMBODIED_MODEL.clear()

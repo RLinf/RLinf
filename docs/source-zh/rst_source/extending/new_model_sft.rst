@@ -186,7 +186,7 @@
 为 VLA 模型复用 ``FSDPVlaSftWorker``
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-如果 policy 模型支持 ``model(forward_type=ForwardType.SFT, data=batch)``\ （自行将 batch 张量移至模型所在设备，并返回标量 loss 或含 loss 键的字典），用 ``register_vla_sft_dataloader`` 注册数据构建函数即可复用 ``FSDPVlaSftWorker`` 与 ``examples/sft/run_vla_sft.sh``。
+如果 policy 模型支持 ``model(forward_type=ForwardType.SFT, data=batch)``\ （自行将 batch 张量移至模型所在设备，并返回标量 loss 或含 loss 键的字典），用 ``register_vla_sft_dataloader`` 注册数据构建函数即可复用 ``FSDPVlaSftWorker`` 并通过 ``rlinf train <config_name>`` 启动训练。
 
 由于共享 VLA worker 不做在线评估，配置中需将 ``runner.val_check_interval`` 设为 ``-1`` 且省略 ``data.val_data_paths``；注册 VLA 模型时保持默认 ``embodied`` 类别即可。
 
@@ -214,7 +214,7 @@
    .. tab-item:: 主仓库内注册（In-Tree）
       :sync: ext-in-tree
 
-      在 ``rlinf/workers/sft/registry.py`` 的 ``_register_builtin_vla_sft_dataloaders`` 中注册内置数据构建函数，``FSDPVlaSftWorker`` 与 ``validate_sft_cfg`` 会自动识别。
+      在 ``rlinf/workers/sft/registry.py`` 的 ``VlaSftDataloaderRegistry._register_builtins`` 中注册内置数据构建函数，``FSDPVlaSftWorker`` 与 ``validate_sft_cfg`` 会自动识别。
 
    .. tab-item:: 外部仓库注册（Out-of-Tree）
       :sync: ext-out-of-tree

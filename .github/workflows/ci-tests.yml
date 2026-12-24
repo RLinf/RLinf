@@ -666,6 +666,7 @@ jobs:
               - '.github/workflows/sft-e2e-tests.yml'
             sft_vla_common: &sft_vla_common
               - 'rlinf/workers/sft/fsdp_vla_sft_worker.py'
+              - 'rlinf/workers/sft/registry.py'
               - 'rlinf/models/embodiment/__init__.py'
               - 'rlinf/models/embodiment/base_policy.py'
               - 'rlinf/models/embodiment/modules/**'

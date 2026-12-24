@@ -186,7 +186,7 @@ Read the three worker methods in call order:
 Reuse ``FSDPVlaSftWorker`` for VLA Models
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-If your policy handles ``model(forward_type=ForwardType.SFT, data=batch)`` (moving batch tensors to its device and returning a scalar loss tensor or a loss dict), register a dataloader builder with ``register_vla_sft_dataloader`` to reuse ``FSDPVlaSftWorker`` and ``examples/sft/run_vla_sft.sh``.
+If your policy handles ``model(forward_type=ForwardType.SFT, data=batch)`` (moving batch tensors to its device and returning a scalar loss tensor or a loss dict), register a dataloader builder with ``register_vla_sft_dataloader`` to reuse ``FSDPVlaSftWorker`` and launch via ``rlinf train <config_name>``.
 
 Because the shared VLA worker skips inline evaluation, keep ``runner.val_check_interval`` at ``-1`` and omit ``data.val_data_paths``. Keep the default ``embodied`` category when registering the model.
 
@@ -214,7 +214,7 @@ Because the shared VLA worker skips inline evaluation, keep ``runner.val_check_i
    .. tab-item:: In-Tree (Inside RLinf)
       :sync: ext-in-tree
 
-      Register the built-in dataloader builder inside ``_register_builtin_vla_sft_dataloaders`` in ``rlinf/workers/sft/registry.py`` so ``FSDPVlaSftWorker`` and ``validate_sft_cfg`` pick it up automatically.
+      Register the built-in dataloader builder inside ``VlaSftDataloaderRegistry._register_builtins`` in ``rlinf/workers/sft/registry.py`` so ``FSDPVlaSftWorker`` and ``validate_sft_cfg`` pick it up automatically.
 
    .. tab-item:: Out-of-Tree (External Repo)
       :sync: ext-out-of-tree
