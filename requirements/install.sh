@@ -875,11 +875,17 @@ configure_amd() {
     fi
 }
 
+configure_cpu_torch_index() {
+    if [ "$USE_MIRRORS" -eq 1 ]; then
+        PLATFORM_TORCH_INDEX="https://mirrors.tencent.com/pytorch-wheels/whl/cpu"
+    else
+        PLATFORM_TORCH_INDEX="https://download.pytorch.org/whl/cpu"
+    fi
+    PLATFORM_TORCH_PACKAGES=("torch" "torchvision" "torchaudio")
+}
+
 configure_ascend() {
-    # Ascend NPU uses CPU torch from PyPI plus torch-npu installed via
-    # install_ascend_extras. No platform-specific wheel index is needed
-    # because there's no ascend-tagged torch on PyTorch's index — torch-npu
-    # is the standalone package that adds the NPU backend at runtime.
+    # torch-npu adds the NPU backend to CPU torch.
     PLATFORM_TORCH_STR=""
     PLATFORM_TORCH_INDEX=""
     PLATFORM_TORCH_PACKAGES=()
@@ -895,8 +901,7 @@ configure_ascend() {
     PLATFORM_TORCHCODEC_SPEC="torchcodec>=0.5"
     PLATFORM_EXTRA_OVERRIDES=()
     if [ "$TARGET" = "agentic" ]; then
-        PLATFORM_TORCH_INDEX="https://download.pytorch.org/whl/cpu"
-        PLATFORM_TORCH_PACKAGES=("torch" "torchvision" "torchaudio")
+        configure_cpu_torch_index
     fi
     # PyPI torchcodec>=0.11 ships CUDA wheels by default (0.16.0 dlopens
     # libnvrtc.so.13). Ascend is CPU torch + torch-npu, so that import raises
@@ -973,12 +978,7 @@ EOF
     PLATFORM_TORCH_STR=""
     # torch is resolved but never installed; the CPU index keeps the
     # multi-GB nvidia-* CUDA wheels out of the resolution.
-    if [ "$USE_MIRRORS" -eq 1 ]; then
-        PLATFORM_TORCH_INDEX="https://mirrors.tencent.com/pytorch-wheels/whl/cpu"
-    else
-        PLATFORM_TORCH_INDEX="https://download.pytorch.org/whl/cpu"
-    fi
-    PLATFORM_TORCH_PACKAGES=("torch" "torchvision" "torchaudio")
+    configure_cpu_torch_index
     if [ -z "${UV_TORCH_BACKEND:-}" ]; then
         export UV_TORCH_BACKEND="cpu"
     fi

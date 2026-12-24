@@ -1106,6 +1106,10 @@ def _flash_availability(monkeypatch, **installed):
     """Pretend transformers reports exactly the given flash variants."""
     import transformers.utils as transformers_utils
 
+    from rlinf.scheduler import Worker
+    from rlinf.scheduler.hardware import AcceleratorType
+
+    monkeypatch.setattr(Worker, "accelerator_type", AcceleratorType.NO_ACCEL)
     for version in (2, 3, 4):
         name = f"is_flash_attn_{version}_available"
         monkeypatch.setattr(
@@ -1114,6 +1118,61 @@ def _flash_availability(monkeypatch, **installed):
             lambda version=version: installed.get(f"fa{version}", False),
             raising=False,
         )
+
+
+def test_attn_implementation_native_fa2_requires_explicit_request(monkeypatch):
+    from rlinf.scheduler import Worker
+    from rlinf.scheduler.hardware import AcceleratorType
+    from rlinf.utils.attention import resolve_attn_implementation
+
+    _flash_availability(monkeypatch)
+    monkeypatch.setattr(Worker, "accelerator_type", AcceleratorType.NPU)
+    assert resolve_attn_implementation("flash_attention_2") == "flash_attention_2"
+    assert resolve_attn_implementation() == "sdpa"
+    assert resolve_attn_implementation("flash_attention_3") == "sdpa"
+    assert resolve_attn_implementation("eager") == "eager"
+
+
+@pytest.mark.parametrize(
+    "accelerator, implementation, packed",
+    [
+        ("NV_GPU", "flash_attention_2", False),
+        ("NO_ACCEL", "flash_attention_2", False),
+        ("NPU", "sdpa", False),
+        ("NPU", "flash_attention_2", True),
+    ],
+)
+def test_attn_implementation_prepares_only_native_fa2(
+    accelerator, implementation, packed
+):
+    from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
+
+    if packed:
+        from transformers import modeling_flash_attention_utils
+
+        if not hasattr(
+            modeling_flash_attention_utils, "prepare_fa_kwargs_from_position_ids"
+        ):
+            pytest.skip("Transformers lacks the packed FA2 input helper")
+
+    class Model(torch.nn.Module):
+        def forward(self, **kwargs):
+            return kwargs
+
+    positions = torch.tensor([[0, 1, 0, 1, 2]])
+    model = Model()
+    AcceleratorUtil.prepare_hf_model(
+        AcceleratorType[accelerator], model, implementation
+    )
+    kwargs = model(position_ids=positions, use_cache=False)
+    if not packed:
+        assert kwargs == {"position_ids": positions, "use_cache": False}
+        return
+    for side in ("q", "k"):
+        torch.testing.assert_close(
+            kwargs[f"cu_seq_lens_{side}"], torch.tensor([0, 2, 5], dtype=torch.int32)
+        )
+        assert kwargs[f"max_length_{side}"] == 3
 
 
 def test_attn_implementation_keeps_the_preferred_variant(monkeypatch):
@@ -1189,6 +1248,49 @@ def test_get_current_device_handles_cpu_and_accelerator_platforms(monkeypatch):
         SimpleNamespace(current_device=lambda: torch.device("cpu")),
     )
     assert get_current_device() == torch.device("cpu")
+
+
+def test_all_reduce_valid_tokens_keeps_accelerator_device_type(monkeypatch):
+    from rlinf.scheduler import Worker
+    from rlinf.utils.utils import all_reduce_valid_tokens
+
+    # A meta device exercises integer device indices without requiring an NPU.
+    platform = SimpleNamespace(current_device=lambda: 0)
+    monkeypatch.setattr(Worker, "torch_device_type", "meta")
+    monkeypatch.setattr(Worker, "torch_platform", platform)
+    monkeypatch.setattr(dist, "get_backend", lambda group: "hccl")
+    reduced = []
+    monkeypatch.setattr(
+        dist, "all_reduce", lambda tensor, op, group: reduced.append(tensor.device.type)
+    )
+
+    total = all_reduce_valid_tokens(
+        torch.tensor([True, False]), dp_size=2, torch_platform=platform
+    )
+    assert reduced == ["meta"]
+    assert total.is_meta
+
+
+@pytest.mark.parametrize(
+    "positions, extra",
+    [
+        ([], {}),
+        ([5], {}),
+        ([1, 2, 3], {}),
+        ([1, 0, 1], {}),
+        ([0, 1, 0], {"use_cache": True}),
+        ([0], {"past_key_values": ()}),
+    ],
+)
+def test_packed_fa_skips_invalid_positions_and_cached_decoding(positions, extra):
+    from rlinf.scheduler.hardware.accelerators.ascend_npu import (
+        prepare_packed_fa_kwargs,
+    )
+
+    kwargs = {"position_ids": torch.tensor([positions], dtype=torch.long), **extra}
+    original = kwargs.copy()
+    prepare_packed_fa_kwargs(None, (), kwargs)
+    assert kwargs == original
 
 
 def test_dynamic_iterator_keeps_gloo_collectives_on_cpu(tmp_path, monkeypatch):

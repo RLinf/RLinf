@@ -118,11 +118,11 @@ def balance_rollout_groups(
             outgoing[target].append((idx, result))
     payloads = [pickle.dumps(rows, protocol=5) if rows else b"" for rows in outgoing]
     device = (
-        "cpu"
+        torch.device("cpu")
         if torch.distributed.get_backend(dp_group) == "gloo"
         else get_current_device()
     )
-    is_cpu = device == "cpu"
+    is_cpu = device.type == "cpu"
 
     # Gather the full world_size x world_size byte-count matrix in a single
     # collective so every rank derives both its receive counts and an identical

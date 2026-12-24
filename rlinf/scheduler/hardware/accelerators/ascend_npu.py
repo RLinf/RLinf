@@ -29,6 +29,8 @@ from .accelerator import AcceleratorManager, AcceleratorType, ProfileConfig
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    import torch
+
     from ...connection import ConnectionOptions
 
 
@@ -89,16 +91,23 @@ def prepare_packed_fa_kwargs(module: object, args: tuple, kwargs: dict) -> None:
         positions is None
         or positions.ndim != 2
         or positions.size(0) != 1
+        or positions.numel() == 0
+        or kwargs.get("use_cache")
+        or kwargs.get("past_key_values") is not None
         or kwargs.get("attention_mask") is not None
         or "cu_seq_lens_q" in kwargs
     ):
+        return
+
+    positions = positions.cpu()
+    if positions[0, 0] != 0:
         return
 
     from transformers.modeling_flash_attention_utils import (
         prepare_fa_kwargs_from_position_ids,
     )
 
-    (cu_q, cu_k), (max_q, max_k) = prepare_fa_kwargs_from_position_ids(positions.cpu())
+    (cu_q, cu_k), (max_q, max_k) = prepare_fa_kwargs_from_position_ids(positions)
     kwargs.update(
         cu_seq_lens_q=cu_q,
         cu_seq_lens_k=cu_k,
@@ -434,6 +443,18 @@ class AscendNPUManager(AcceleratorManager):
         """Install the fused-kernel SDPA and lazy rotary-embedding routes."""
         install_npu_sdpa_mask_cast()
         install_npu_fused_rotary_lazy()
+
+    @staticmethod
+    def supports_native_attention(implementation: str) -> bool:
+        """Transformers provides FA2 through torch_npu without the flash-attn package."""
+        return implementation == "flash_attention_2"
+
+    @classmethod
+    def prepare_hf_model(cls, model: "torch.nn.Module", implementation: str) -> None:
+        """Share packed sequence lengths across native FA2 layers."""
+        if cls.supports_native_attention(implementation):
+            # FSDP prepends its input transfer hook, so the lengths stay on the host.
+            model.register_forward_pre_hook(prepare_packed_fa_kwargs, with_kwargs=True)
 
     @staticmethod
     def get_accel_pg_options(options: Optional["ConnectionOptions"]):

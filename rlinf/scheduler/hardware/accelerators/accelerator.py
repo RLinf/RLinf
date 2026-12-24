@@ -263,6 +263,16 @@ class AcceleratorManager:
         return None
 
     @staticmethod
+    def supports_native_attention(implementation: str) -> bool:
+        """Return whether the accelerator provides this HF attention implementation."""
+        return False
+
+    @staticmethod
+    def prepare_hf_model(model: torch.nn.Module, implementation: str) -> None:
+        """Prepare a newly loaded HF model for the selected attention implementation."""
+        return None
+
+    @staticmethod
     def get_device_type() -> str:
         """Get the device type."""
         raise NotImplementedError
@@ -564,6 +574,23 @@ class AcceleratorUtil:
         manager = AcceleratorManager.manager_register.get(accelerator_type)
         if manager is not None:
             manager.setup_worker_torch()
+
+    @staticmethod
+    def supports_native_attention(
+        accelerator_type: AcceleratorType, implementation: str
+    ) -> bool:
+        """Check for native attention support independent of installed flash-attn packages."""
+        manager = AcceleratorManager.manager_register.get(accelerator_type)
+        return manager is not None and manager.supports_native_attention(implementation)
+
+    @staticmethod
+    def prepare_hf_model(
+        accelerator_type: AcceleratorType, model: torch.nn.Module, implementation: str
+    ) -> None:
+        """Apply the accelerator's attention setup before wrapping an HF model."""
+        manager = AcceleratorManager.manager_register.get(accelerator_type)
+        if manager is not None:
+            manager.prepare_hf_model(model, implementation)
 
     @staticmethod
     def get_device_type(accelerator_type: AcceleratorType) -> str | None:

@@ -61,6 +61,7 @@ from rlinf.hybrid_engines.fsdp.utils import (
 )
 from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Worker
+from rlinf.scheduler.hardware import AcceleratorUtil
 from rlinf.scheduler.worker import get_current_device
 from rlinf.utils.attention import resolve_attn_implementation
 from rlinf.utils.logging import get_logger
@@ -201,17 +202,8 @@ class FSDPModelManager:
         local_rank = int(os.environ.get("LOCAL_RANK", 0))
         device = torch.device(f"{Worker.torch_device_type}:{local_rank}")
 
-        attn_implementation = cfg.model.get("attn_implementation")
-        # Transformers provides FA2 through torch_npu without the flash-attn package.
-        use_npu_fa2 = (
-            Worker.torch_device_type == "npu"
-            and attn_implementation == "flash_attention_2"
-        )
-        if not use_npu_fa2:
-            attn_implementation = resolve_attn_implementation(
-                attn_implementation or "flash_attention_2"
-            )
-
+        requested_attention = cfg.model.get("attn_implementation")
+        attn_implementation = resolve_attn_implementation(requested_attention)
         model_config = AutoConfig.from_pretrained(
             cfg.model.model_path,
             trust_remote_code=True,
@@ -252,13 +244,10 @@ class FSDPModelManager:
         if torch.distributed.is_initialized():
             torch.distributed.barrier()
 
-        if use_npu_fa2:
-            from rlinf.scheduler.hardware.accelerators.ascend_npu import (
-                prepare_packed_fa_kwargs,
+        if requested_attention == attn_implementation:
+            AcceleratorUtil.prepare_hf_model(
+                Worker.accelerator_type, model, attn_implementation
             )
-
-            # FSDP prepends its input transfer hook, so the lengths stay on the host.
-            model.register_forward_pre_hook(prepare_packed_fa_kwargs, with_kwargs=True)
 
         if cfg.fsdp_config.use_liger_kernel:
             self._optimize_with_liger_kernel(model)
