@@ -4730,6 +4730,57 @@ def test_embodied_session_server_pure_adapter_dispatch_and_metrics():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("with_session_server", [True, False])
+@pytest.mark.parametrize("bad_reply", [[4, 4], [4, 5], [5], [5, None], []])
+def test_embodied_runner_publishes_once_per_sync(with_session_server, bad_reply):
+    from rlinf.runners.embodied_runner import EmbodiedRunner
+
+    sent = []
+    loaded = []
+    replies = iter([[1, 1], [2, 2], [3, 3], [4, 4], bad_reply, [6, 6]])
+
+    class _Actor:
+        def sync_model_to_rollout(self, publication_version):
+            sent.append(publication_version)
+            return SimpleNamespace(wait=lambda: None)
+
+    runner = EmbodiedRunner.__new__(EmbodiedRunner)
+    runner.publication_version = 0
+    runner.actor = _Actor()
+    runner.rollout = SimpleNamespace(
+        worker_info_list=[0, 1],
+        sync_model_from_actor=lambda: SimpleNamespace(wait=lambda: next(replies)),
+    )
+    runner.session_server = (
+        SimpleNamespace(
+            set_loaded_versions=lambda versions: SimpleNamespace(
+                wait=lambda: loaded.append(versions)
+            )
+        )
+        if with_session_server
+        else None
+    )
+    for step in (0, 1, 1, 8):
+        runner.global_step = step
+        runner.update_rollout_weights()
+    assert sent == [1, 2, 3, 4]
+    if with_session_server:
+        assert loaded == [{0: v, 1: v} for v in sent]
+    else:
+        assert loaded == []
+
+    # A peer may have committed even if another reply is stale or missing.
+    with pytest.raises(RuntimeError, match="Expected weight version 5"):
+        runner.update_rollout_weights()
+    assert len(loaded) == (4 if with_session_server else 0)
+    runner.update_rollout_weights()
+    assert sent[-2:] == [5, 6]
+    if with_session_server:
+        assert loaded[-1] == {0: 6, 1: 6}
+    else:
+        assert loaded == []
+
+
 def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
     from rlinf.runners.embodied_runner import EmbodiedRunner
 
@@ -4746,9 +4797,11 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
             return self._value
 
     class _Rollout:
+        worker_info_list = [0, 1]
+
         def sync_model_from_actor(self):
             events.append(("rollout.sync_model_from_actor",))
-            return _Done([5, 5])
+            return _Done([1, 1])
 
         def reload_model(self):
             events.append(("rollout.reload_model",))
@@ -4763,8 +4816,8 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
             return _Done()
 
     class _Actor:
-        def sync_model_to_rollout(self):
-            events.append(("actor.sync_model_to_rollout",))
+        def sync_model_to_rollout(self, publication_version):
+            events.append(("actor.sync_model_to_rollout", publication_version))
             return _Done()
 
     class _SessionServer:
@@ -4824,6 +4877,7 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
     runner.actor = _Actor()
     runner.actor.worker_group_name = "ActorGroup"
     runner.rollout = _Rollout()
+    runner.publication_version = 0
     runner.session_server = _SessionServer()
     runner.session_server.worker_group_name = "SessionServer"
     runner.session_router = _SessionRouter()
@@ -4926,8 +4980,8 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
 
     assert events == [
         ("rollout.sync_model_from_actor",),
-        ("actor.sync_model_to_rollout",),
-        ("session_server.set_loaded_versions", {0: 5, 1: 5}),
+        ("actor.sync_model_to_rollout", 1),
+        ("session_server.set_loaded_versions", {0: 1, 1: 1}),
         ("rollout.reload_model",),
         ("env.evaluate",),
         ("rollout.offload_model",),
@@ -5854,61 +5908,76 @@ def test_launch_sglang_session_server_agentic_enables_router_by_default(monkeypa
         assert closed_http is True
         assert worker._http_server is None
 
-        # Retryable 503 releases the response context before sleeping.
-        ctx_events: list[str] = []
+        # Retryable 503 releases the single pooled connection before sleeping.
+        from aiohttp import web
 
-        class _Resp:
-            def __init__(self, status: int, body: dict):
-                self.status = status
-                self._body = body
+        attempts = 0
+        events: list[str] = []
+        sleeping = asyncio.Event()
+        resume_retry = asyncio.Event()
 
-            async def __aenter__(self):
-                ctx_events.append(f"enter:{self.status}")
-                return self
+        async def handle_flaky(request):
+            nonlocal attempts
+            del request
+            attempts += 1
+            if attempts == 1:
+                events.append("server:503")
+                return web.Response(status=503, text="busy")
+            events.append("server:200")
+            return web.json_response({"ok": True})
 
-            async def __aexit__(self, exc_type, exc, tb):
-                ctx_events.append(f"exit:{self.status}")
-                return False
+        async def handle_probe(request):
+            del request
+            events.append("server:probe")
+            return web.json_response({"probe": True})
 
-            async def read(self):
-                return b"busy"
-
-            async def json(self):
-                return self._body
-
-        responses = [_Resp(503, {}), _Resp(200, {"ok": True})]
-
-        class _FakeSession:
-            closed = False
-
-            def post(self, url, **kwargs):
-                del url, kwargs
-                return responses.pop(0)
-
-            async def close(self):
-                self.closed = True
+        app = web.Application()
+        app.router.add_post("/test", handle_flaky)
+        app.router.add_post("/probe", handle_probe)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        port = runner.addresses[0][1]
 
         orig_sleep = asyncio.sleep
+        retry_task: asyncio.Task | None = None
 
-        async def _record_sleep(delay):
-            ctx_events.append(f"sleep:{delay}")
+        async def _pause_retry(delay, result=None):
+            if asyncio.current_task() is not retry_task:
+                return await orig_sleep(delay, result)
+            events.append(f"sleep:{delay}")
+            sleeping.set()
+            await resume_retry.wait()
             await orig_sleep(0)
+            return result
 
-        client = InferenceHTTPClient("http://127.0.0.1:1")
-        client._session = _FakeSession()
-        monkeypatch.setattr(asyncio, "sleep", _record_sleep)
-        result = await client.async_post(
-            "/test", {}, max_retries=1, retry_backoff_s=0.1
-        )
-        assert result == {"ok": True}
-        assert ctx_events == [
-            "enter:503",
-            "exit:503",
-            "sleep:0.1",
-            "enter:200",
-            "exit:200",
-        ]
-        await client.aclose()
+        monkeypatch.setattr(asyncio, "sleep", _pause_retry)
+        try:
+            async with InferenceHTTPClient(
+                f"http://127.0.0.1:{port}", max_connections=1
+            ) as client:
+                retry_task = asyncio.create_task(
+                    client.async_post("/test", {}, max_retries=1, retry_backoff_s=0.1)
+                )
+                await asyncio.wait_for(sleeping.wait(), timeout=5.0)
+                # With max_connections=1, /probe only succeeds if the 503
+                # response released its connection before retry backoff sleep.
+                probe_result = await asyncio.wait_for(
+                    client.async_post("/probe", {}), timeout=5.0
+                )
+                assert probe_result == {"probe": True}
+                resume_retry.set()
+                result = await asyncio.wait_for(retry_task, timeout=5.0)
+                assert result == {"ok": True}
+                assert events == [
+                    "server:503",
+                    "sleep:0.1",
+                    "server:probe",
+                    "server:200",
+                ]
+        finally:
+            monkeypatch.setattr(asyncio, "sleep", orig_sleep)
+            await runner.cleanup()
 
     asyncio.run(_check_worker_lifecycle_and_http_retry())
 

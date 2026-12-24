@@ -1208,6 +1208,7 @@ class _HTTPClientWorker(Worker):
             await self.close_all_http()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.placement
 def test_worker_first_class_http_server_and_client_discovery():
     """Workers create/register/connect/close HTTP servers through first-class Worker APIs."""
@@ -3364,6 +3365,7 @@ def test_wave12_shm_spawn_resource_tracker_and_nested_structured_numpy_dtype(tmp
         )
 
 
+@pytest.mark.cpu_only
 def test_http_zero_torch_and_zero_ray_standalone_and_mixed_peers(tmp_path):
     """HTTPServer/HTTPClient/BinaryFrameCodec run without torch/ray/numpy and interoperate with PyTorch peers."""
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -5653,7 +5655,12 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
 
     # 2. Full Connection P2P round-trip using persistent double-buffered slabs
     #    (slab size shrunk to 4 KB to exercise multi-chunk ping-pong wraparound).
-    def _run_pair(fake_lib: _FakeAscendCLLib, expect_disabled: bool) -> None:
+    def _run_pair(
+        fake_lib: _FakeAscendCLLib,
+        expect_disabled: bool,
+        *,
+        native_ipc: bool = False,
+    ) -> None:
         rt = AscendIpcRuntime(
             fake_lib,
             stream_provider=lambda _d: 1,
@@ -5669,8 +5676,22 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
             mp.setattr(
                 AcceleratorUtil,
                 "supports_tensor_ipc",
-                staticmethod(lambda _t: False),
+                staticmethod(lambda _t: native_ipc),
             )
+            if native_ipc:
+                from rlinf.scheduler.transport.accel_plane import AccelPlane
+
+                mp.setattr(
+                    AccelPlane,
+                    "pack_ipc_tensor",
+                    staticmethod(
+                        lambda _t: (_ for _ in ()).throw(
+                            AssertionError(
+                                "native tensor IPC must not preempt DeviceIpcRuntime"
+                            )
+                        )
+                    ),
+                )
 
             port, pair_stores = _make_tcp_stores(2, timeout_s=20)
 
@@ -5783,6 +5804,17 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
                         assert torch.equal(got, exp)
 
                 assert (
+                    conns[0]._get_ready_transport().supports_native_tensor_ipc is False
+                )
+                assert (
+                    conns[0]
+                    ._get_ready_transport()
+                    .preferred_slab_bytes(
+                        torch.device("privateuseone:0"), same_device_ipc=True
+                    )
+                    == 4096
+                )
+                assert (
                     conns[0]._get_ready_transport().device_ipc_slab_disabled
                     is expect_disabled
                 )
@@ -5809,7 +5841,45 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
             assert len(fake_lib.imported) == 0
 
     _run_pair(_FakeAscendCLLib(fail_import=False), expect_disabled=False)
+    _run_pair(
+        _FakeAscendCLLib(fail_import=False),
+        expect_disabled=False,
+        native_ipc=True,
+    )
     _run_pair(_FakeAscendCLLib(fail_import=True), expect_disabled=True)
+
+    # Native per-tensor IPC remains the fallback when no DeviceIpcRuntime is available.
+    fallback_spec = ConnectionSpec(
+        name="native_ipc_fallback_probe",
+        peers=(
+            PeerSpec(
+                rank=0,
+                name="np0",
+                ip="127.0.0.1",
+                accelerator_type=AcceleratorType.NPU,
+            ),
+            PeerSpec(
+                rank=1,
+                name="np1",
+                ip="127.0.0.1",
+                accelerator_type=AcceleratorType.NPU,
+            ),
+        ),
+        master_addr="127.0.0.1",
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            AcceleratorUtil, "get_device_ipc_runtime", staticmethod(lambda _t: None)
+        )
+        mp.setattr(
+            AcceleratorUtil, "supports_tensor_ipc", staticmethod(lambda _t: True)
+        )
+        assert (
+            Transport(
+                rank=0, num_channels=1, spec=fallback_spec
+            ).supports_native_tensor_ipc
+            is True
+        )
 
     # 2a. Per-lane fallback isolation: OOM on a second lane (rank 1 -> rank 0)
     #     must fall back only that lane to CPU-SHM while the established lane
@@ -6377,6 +6447,505 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
         assert ret_b is dst_b and torch.equal(dst_b, cuda_src)
         assert len(dma_fault_err) == 1 and isinstance(dma_fault_err[0], TransportError)
         assert "injected final-chunk DMA sync fault" in str(dma_fault_err[0])
+
+
+def _local_conn_echo_worker(conn: Any) -> None:
+    """Spawned child worker for LocalConnection cross-process tests."""
+    import time
+
+    import numpy as np
+
+    try:
+        while True:
+            try:
+                cmd, payload = conn.recv()
+            except EOFError:
+                break
+            if cmd == "stop":
+                conn.send(("ok", None))
+                break
+            if cmd == "echo":
+                conn.send(("ok", payload))
+            elif cmd == "make_large":
+                nbytes, fill = payload
+                arr = np.full((nbytes,), fill, dtype=np.uint8)
+                conn.send(("ok", {"arr": arr, "fill": fill}))
+            elif cmd == "make_mixed_gpu":
+                import torch as _t
+
+                fill = int(payload)
+                gpu_t = _t.full((128, 128, 3), fill, dtype=_t.uint8, device="cuda:0")
+                gpu_f = _t.full((16, 4), float(fill), dtype=_t.float32, device="cuda:0")
+                gpu_b = _t.tensor([True, False, True], dtype=_t.bool, device="cuda:0")
+                gpu_empty = _t.empty((0, 3), dtype=_t.int64, device="cuda:0")
+                cpu_a = np.full((128, 128, 6), fill, dtype=np.uint8)
+                conn.send(
+                    (
+                        "ok",
+                        {
+                            "gpu": gpu_t,
+                            "gpu_f": gpu_f,
+                            "gpu_b": gpu_b,
+                            "gpu_empty": gpu_empty,
+                            "cpu": cpu_a,
+                            "tag": f"step-{fill}",
+                        },
+                    )
+                )
+            elif cmd == "sleep":
+                time.sleep(float(payload))
+                conn.send(("ok", "awake"))
+    finally:
+        conn.close()
+
+
+class _LocalConnListSub(list):
+    pass
+
+
+class _LocalConnNamedTuple(NamedTuple):
+    x: Any
+
+
+@dataclass
+class _LocalConnExtraAttrBox:
+    tag: str
+
+
+def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_path):
+    """LocalConnection / Connection.pair covers SHM growth, buffer isolation, SIGKILL cleanup, CUDA IPC, and zero-torch standalone."""
+    import multiprocessing as mp
+    import signal
+    import threading
+    import time
+    from pathlib import Path
+
+    from rlinf.scheduler import Connection, LocalConnection
+
+    ctx = mp.get_context("spawn")
+
+    # 1. Connection.pair() delegates to LocalConnection.pair(); test inline,
+    #    closures, tuples, SHM offload + pool growth, and multi-step buffer safety.
+    p_conn, c_conn = Connection.pair()
+    assert isinstance(p_conn, LocalConnection) and isinstance(c_conn, LocalConnection)
+    proc = ctx.Process(target=_local_conn_echo_worker, args=(c_conn,))
+    proc.start()
+    c_conn.close()
+    try:
+        # Inline small payload + tuple/list/closure fidelity.
+        # Allow generous first-message wait for cold spawned worker import (e.g. aarch64 Ascend).
+        p_conn.send(("echo", (1, [2, 3], {"fn": lambda x: x + 7})))
+        assert p_conn.poll(timeout=30.0)
+        tag, rep = p_conn.recv(timeout=30.0)
+        assert tag == "ok" and type(rep) is tuple and rep[0] == 1 and rep[1] == [2, 3]
+        assert rep[2]["fn"](5) == 12
+
+        # Pre-send serialization error leaves the connection aligned.
+        with pytest.raises(TypeError):
+            p_conn.send(("echo", threading.Lock()))
+        p_conn.send(("echo", "still-aligned"))
+        assert p_conn.recv(timeout=5.0) == ("ok", "still-aligned")
+
+        # Multi-step SHM retention (no aliasing across recycled buffers) + pool growth
+        # (256 KiB -> 3 MiB exceeds initial 2 MiB pool and replaces it cleanly).
+        held = []
+        for idx, sz in enumerate((256 * 1024, 300 * 1024, 3 * 1024 * 1024)):
+            p_conn.send(("make_large", (sz, idx + 11)))
+            assert LocalConnection.wait([p_conn], timeout=15.0) == [p_conn]
+            tag, res = p_conn.recv(timeout=15.0)
+            assert tag == "ok" and res["fill"] == idx + 11
+            held.append((sz, idx + 11, res["arr"]))
+        for sz, fill, arr in held:
+            assert arr.shape == (sz,) and int(arr[0]) == fill and int(arr[-1]) == fill
+        held.clear()
+
+        # Timeout leaves connection intact when waiting on a slow worker.
+        p_conn.send(("sleep", 0.3))
+        assert LocalConnection.wait([p_conn], timeout=0.05) == []
+        assert p_conn.recv(timeout=5.0) == ("ok", "awake")
+
+        # Cross-process CUDA IPC + sibling CPU SHM when a GPU is available.
+        if torch.cuda.is_available():
+            p_conn.send(("make_mixed_gpu", 42))
+            tag, gpu_res = p_conn.recv(timeout=10.0)
+            assert tag == "ok" and gpu_res["tag"] == "step-42"
+            assert gpu_res["gpu"].device.type == "cuda"
+            assert int(gpu_res["gpu"][0, 0, 0].item()) == 42
+            assert gpu_res["gpu_f"].device.type == "cuda"
+            assert float(gpu_res["gpu_f"][-1, -1].item()) == pytest.approx(42.0)
+            assert gpu_res["gpu_b"].device.type == "cuda"
+            assert gpu_res["gpu_b"].tolist() == [True, False, True]
+            assert gpu_res["gpu_empty"].device.type == "cuda"
+            assert gpu_res["gpu_empty"].shape == (0, 3)
+            assert int(gpu_res["cpu"][0, 0, 0]) == 42
+            saved_gpu = gpu_res["gpu"]
+        else:
+            saved_gpu = None
+
+        p_conn.send(("stop", None))
+        assert p_conn.recv(timeout=10.0) == ("ok", None)
+    finally:
+        p_conn.close()
+        proc.join(timeout=15.0)
+    assert proc.exitcode == 0
+    if saved_gpu is not None:
+        # Receiver-owned GPU tensor remains valid after child process exits.
+        assert int(saved_gpu[-1, -1, -1].item()) == 42
+
+    # 2. SIGKILL dead-peer cleanup reaps orphaned child /dev/shm segment.
+    p_kill, c_kill = LocalConnection.pair()
+    kill_proc = ctx.Process(target=_local_conn_echo_worker, args=(c_kill,))
+    kill_proc.start()
+    c_kill.close()
+    try:
+        p_kill.send(("make_large", (256 * 1024, 5)))
+        tag, res = p_kill.recv(timeout=30.0)
+        assert tag == "ok" and int(res["arr"][0]) == 5
+        peer_pool_name = p_kill._peer_pool_name
+        assert peer_pool_name is not None
+        assert Path(f"/dev/shm/{peer_pool_name}").exists()
+        os.kill(kill_proc.pid, signal.SIGKILL)
+        kill_proc.join(timeout=10.0)
+        assert kill_proc.exitcode == -signal.SIGKILL
+        # Orphaned segment still exists until supervising end cleans up with peer_dead=True.
+        assert Path(f"/dev/shm/{peer_pool_name}").exists()
+        p_kill.close(peer_dead=True)
+        assert not Path(f"/dev/shm/{peer_pool_name}").exists()
+    finally:
+        p_kill.close(peer_dead=True)
+        if kill_proc.is_alive():
+            kill_proc.kill()
+            kill_proc.join(timeout=2.0)
+
+    # 3. Zero-torch / zero-ray standalone check for LocalConnection SHM round-trip.
+    standalone_script = tmp_path / "local_conn_no_torch.py"
+    standalone_script.write_text(
+        "\n".join(
+            [
+                "import multiprocessing as mp, sys, numpy as np",
+                "from rlinf.scheduler.connection import LocalConnection",
+                "assert 'torch' not in sys.modules and 'ray' not in sys.modules",
+                "def child(c):",
+                "    arr = c.recv()",
+                "    c.send(arr + 1)",
+                "    c.close()",
+                "if __name__ == '__main__':",
+                "    p, c = LocalConnection.pair()",
+                "    proc = mp.get_context('spawn').Process(target=child, args=(c,))",
+                "    proc.start(); c.close()",
+                "    src = np.arange(64 * 1024, dtype=np.int32)",
+                "    p.send(src)",
+                "    dst = p.recv()",
+                "    p.close(); proc.join(timeout=15)",
+                "    assert proc.exitcode == 0 and np.array_equal(dst, src + 1)",
+                "    assert 'torch' not in sys.modules and 'ray' not in sys.modules",
+                "    print('LOCAL_CONN_NO_TORCH_OK')",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    repo_root = Path(__file__).resolve().parents[2]
+    res_sub = subprocess.run(
+        [sys.executable, str(standalone_script)],
+        cwd=str(repo_root),
+        env={**os.environ, "PYTHONPATH": str(repo_root)},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert res_sub.returncode == 0, f"stdout={res_sub.stdout}\nstderr={res_sub.stderr}"
+    assert "LOCAL_CONN_NO_TORCH_OK" in res_sub.stdout
+
+    # 4. Full-duplex concurrent/pipelined SHM sends, timeout semantics, and
+    #    container-subclass accelerator tensor preservation.
+    a, b = LocalConnection.pair()
+    try:
+        # Non-positive timeouts rejected on send/recv (poll/wait allow timeout=0.0).
+        with pytest.raises(ValueError):
+            a.recv(timeout=-0.1)
+        with pytest.raises(ValueError):
+            a.send("x", timeout=-0.1)
+        with pytest.raises(ValueError):
+            a.recv(timeout=0.0)
+        with pytest.raises(ValueError):
+            a.send("x", timeout=0.0)
+
+        # Pipelined peer message sent before large SHM send is buffered, not consumed as ACK.
+        b.send("pipelined-hello")
+        big_a = np.arange(100 * 1024, dtype=np.uint8)
+        recv_big_holder: list[Any] = []
+
+        def _recv_b() -> None:
+            recv_big_holder.append(b.recv(timeout=5.0))
+
+        t_b = threading.Thread(target=_recv_b)
+        t_b.start()
+        a.send(big_a, timeout=5.0)
+        t_b.join(timeout=5.0)
+        assert not t_b.is_alive()
+        assert np.array_equal(recv_big_holder[0], big_a)
+        assert a.poll(timeout=0.0) is True
+        assert LocalConnection.wait([a], timeout=0.0) == [a]
+        assert a.recv(timeout=5.0) == "pipelined-hello"
+
+        # Simultaneous bidirectional large SHM sends complete without deadlock or corruption.
+        big_1 = np.full(128 * 1024, 17, dtype=np.uint8)
+        big_2 = np.full(128 * 1024, 29, dtype=np.uint8)
+        errs: list[BaseException] = []
+
+        def _send_end(conn: LocalConnection, arr: np.ndarray) -> None:
+            try:
+                conn.send(arr, timeout=5.0)
+            except BaseException as exc:  # pragma: no cover - diagnostic
+                errs.append(exc)
+
+        t1 = threading.Thread(target=_send_end, args=(a, big_1))
+        t2 = threading.Thread(target=_send_end, args=(b, big_2))
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        assert not t1.is_alive() and not t2.is_alive() and not errs
+        assert np.array_equal(a.recv(timeout=5.0), big_2)
+        assert np.array_equal(b.recv(timeout=5.0), big_1)
+
+        # Tight recv timeout that expires during a large SHM copy still sends
+        # _ACK_SHM_FRAME without deadlocking a blocking sender, and restores
+        # socket timeout cleanly.
+        big_shm = np.arange(16 * 1024 * 1024, dtype=np.uint8)
+        shm_send_err: list[BaseException] = []
+
+        def _send_blocking_shm() -> None:
+            try:
+                a.send(big_shm)
+            except BaseException as exc:  # pragma: no cover - diagnostic
+                shm_send_err.append(exc)
+
+        t_shm = threading.Thread(target=_send_blocking_shm)
+        t_shm.start()
+        assert b.poll(timeout=5.0) is True
+        received_shm = b.recv(timeout=0.0002)
+        t_shm.join(timeout=5.0)
+        assert not t_shm.is_alive() and not shm_send_err
+        assert np.array_equal(received_shm, big_shm)
+        assert b._sock is not None and b._sock.gettimeout() is None
+
+        # An exception during SHM attach/copy closes the receiver so a blocking
+        # sender waiting in _wait_ack unblocks immediately with EOFError rather
+        # than deadlocking or receiving a false-positive completion ACK.
+        bad_pool = b"rlinf_missing_shm_pool_ack_test"
+        bad_hdr = LocalConnection._HEADER_STRUCT.pack(
+            LocalConnection._MODE_SHM,
+            LocalConnection._FLAG_PLAIN,
+            len(bad_pool),
+            64,
+            0,
+        )
+        assert a._sock is not None
+        LocalConnection._send_chunks(a._sock, [bad_hdr, bad_pool])
+        with pytest.raises(FileNotFoundError):
+            b.recv(timeout=5.0)
+        assert b.closed
+        with pytest.raises(EOFError):
+            a._wait_ack(
+                a._sock, LocalConnection._ACK_SHM, deadline=time.monotonic() + 2.0
+            )
+    finally:
+        a.close()
+        b.close()
+
+    # Outer decode failure on a _FLAG_IPC_ACK frame closes the receiver so a
+    # blocking sender waiting in _wait_ack(_ACK_IPC) unblocks with EOFError.
+    a_err, b_err = LocalConnection.pair()
+    try:
+        corrupt_body = b"NOT_RLF1_BODY"
+        corrupt_hdr = LocalConnection._HEADER_STRUCT.pack(
+            LocalConnection._MODE_INLINE,
+            LocalConnection._FLAG_ACCEL | LocalConnection._FLAG_IPC_ACK,
+            0,
+            len(corrupt_body),
+            0,
+        )
+        assert a_err._sock is not None
+        LocalConnection._send_chunks(a_err._sock, [corrupt_hdr, corrupt_body])
+        with pytest.raises(ValueError, match="Invalid binary frame magic"):
+            b_err.recv(timeout=5.0)
+        assert b_err.closed
+        with pytest.raises(EOFError):
+            a_err._wait_ack(
+                a_err._sock, LocalConnection._ACK_IPC, deadline=time.monotonic() + 2.0
+            )
+    finally:
+        a_err.close()
+        b_err.close()
+    # Dual-ACK frame (_MODE_SHM + _FLAG_IPC_ACK) failing during SHM attach
+    # closes the receiver so the sender's _wait_ack unblocks with EOFError.
+    a_dual, b_dual = LocalConnection.pair()
+    try:
+        dual_bad_pool = b"rlinf_missing_shm_pool_dual_ack_test"
+        dual_bad_hdr = LocalConnection._HEADER_STRUCT.pack(
+            LocalConnection._MODE_SHM,
+            LocalConnection._FLAG_ACCEL | LocalConnection._FLAG_IPC_ACK,
+            len(dual_bad_pool),
+            64,
+            0,
+        )
+        assert a_dual._sock is not None
+        LocalConnection._send_chunks(a_dual._sock, [dual_bad_hdr, dual_bad_pool])
+        with pytest.raises(FileNotFoundError):
+            b_dual.recv(timeout=5.0)
+        assert b_dual.closed
+        with pytest.raises(EOFError):
+            a_dual._wait_ack(
+                a_dual._sock, LocalConnection._ACK_SHM, deadline=time.monotonic() + 2.0
+            )
+    finally:
+        a_dual.close()
+        b_dual.close()
+
+    a, b = LocalConnection.pair()
+    try:
+        # BinaryFrameCodec.contains_accelerator_tensor allocates zero cyclic GC objects.
+        import gc
+
+        sample_np = ("call", ("step", (np.zeros((4, 4), dtype=np.float32),), {}))
+        gc.collect()
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            for _ in range(200):
+                assert BinaryFrameCodec.contains_accelerator_tensor(sample_np) is False
+            leaked_cycles = gc.collect()
+        finally:
+            if was_enabled:
+                gc.enable()
+        assert leaked_cycles == 0
+
+        # Accelerator tensors in container subclasses, sets, OrderedDict attrs,
+        # dict keys, and dataclass extra attrs preserve device across LocalConnection.
+        if torch.cuda.is_available():
+            from collections import OrderedDict
+
+            gpu_v = torch.arange(16, dtype=torch.float32, device="cuda:0")
+            box = _LocalConnExtraAttrBox(tag="extra")
+            box.extra_gpu = gpu_v  # type: ignore[attr-defined]
+            od_extra = OrderedDict([("k", 1)])
+            od_extra.gpu_attr = gpu_v  # type: ignore[attr-defined]
+            for sample in (
+                _LocalConnListSub([gpu_v]),
+                _LocalConnNamedTuple(gpu_v),
+                {gpu_v},
+                {gpu_v: "val"},
+                od_extra,
+                box,
+            ):
+                assert BinaryFrameCodec.contains_accelerator_tensor(sample) is True
+
+            # Verify cross-process round-trip preserves CUDA device on subclasses
+            # AND never deadlocks the sender when recv timeout expires during unpack.
+            p_sub, c_sub = LocalConnection.pair()
+            sub_proc = ctx.Process(target=_local_conn_echo_worker, args=(c_sub,))
+            sub_proc.start()
+            c_sub.close()
+            try:
+                p_sub.send(
+                    (
+                        "echo",
+                        (
+                            _LocalConnListSub([gpu_v]),
+                            _LocalConnNamedTuple(gpu_v),
+                            {gpu_v},
+                            box,
+                        ),
+                    )
+                )
+                tag, echoed = p_sub.recv(timeout=10.0)
+                assert tag == "ok"
+                e_list, e_nt, e_set, e_box = echoed
+                assert e_list[0].device.type == "cuda"
+                assert e_nt[0].device.type == "cuda"
+                assert next(iter(e_set)).device.type == "cuda"
+                assert e_box.extra_gpu.device.type == "cuda"
+
+                # Coalesced multi-tensor GPU IPC unpacks into independent storages
+                # (small reward tensor must NOT pin the multi-MiB frame slab in VRAM),
+                # and empty GPU tensors need no IPC ACK.
+                p_sub.send(("make_mixed_gpu", 3))
+                tag_blk, gpu_blk = p_sub.recv()
+                assert tag_blk == "ok" and gpu_blk["gpu"].device.type == "cuda"
+                assert gpu_blk["gpu_f"].untyped_storage().nbytes() == (
+                    gpu_blk["gpu_f"].numel() * gpu_blk["gpu_f"].element_size()
+                )
+                assert p_sub._sock is not None and p_sub._sock.gettimeout() is None
+
+                empty_gpu = torch.empty((0, 4), dtype=torch.float32, device="cuda:0")
+                p_sub.send(("echo", empty_gpu), timeout=5.0)
+                tag_e, empty_out = p_sub.recv(timeout=5.0)
+                assert tag_e == "ok" and empty_out.device.type == "cuda"
+                assert tuple(empty_out.shape) == (0, 4)
+
+                # Non-IPC accelerator fallback routes directly via CPU SHM without
+                # invoking pack_ipc_tensor or requiring an IPC ACK.
+                from rlinf.scheduler.transport.accel_plane import AccelPlane
+
+                orig_supports = AccelPlane.supports_native_ipc
+                orig_pack = AccelPlane.pack_ipc_tensor
+                pack_called = False
+
+                def _fail_pack(*_a: Any, **_kw: Any) -> Any:
+                    nonlocal pack_called
+                    pack_called = True
+                    raise AssertionError(
+                        "pack_ipc_tensor must not run when unsupported"
+                    )
+
+                AccelPlane.supports_native_ipc = classmethod(lambda _cls: False)  # type: ignore[assignment]
+                AccelPlane.pack_ipc_tensor = classmethod(_fail_pack)  # type: ignore[assignment]
+                try:
+                    t_big = torch.arange(1024, dtype=torch.float32, device="cuda:0")
+                    t_small = torch.tensor([9.5], dtype=torch.float32, device="cuda:0")
+                    p_sub.send(("echo", {"big": t_big, "small": t_small}), timeout=5.0)
+                    tag_cpu, out_cpu = p_sub.recv(timeout=5.0)
+                    assert tag_cpu == "ok" and not pack_called
+                    assert out_cpu["big"].device.type == "cuda"
+                    assert out_cpu["small"].device.type == "cuda"
+                    assert out_cpu["small"].untyped_storage().nbytes() == 4
+                    assert torch.equal(out_cpu["big"].cpu(), t_big.cpu())
+                finally:
+                    AccelPlane.supports_native_ipc = orig_supports  # type: ignore[assignment]
+                    AccelPlane.pack_ipc_tensor = orig_pack  # type: ignore[assignment]
+
+                # Tight timeout after header arrival still delivers IPC ACK cleanly.
+                p_sub.send(("make_mixed_gpu", 7))
+                assert p_sub.poll(timeout=10.0) is True
+                tag2, gpu_res2 = p_sub.recv(timeout=0.0005)
+                assert tag2 == "ok" and gpu_res2["gpu"].device.type == "cuda"
+                assert p_sub._sock is not None and p_sub._sock.gettimeout() is None
+                # Worker must not be deadlocked in _wait_ack; follow-up echo succeeds immediately.
+                p_sub.send(("echo", "post-tight-ipc"))
+                assert p_sub.recv(timeout=5.0) == ("ok", "post-tight-ipc")
+
+                p_sub.send(("stop", None))
+                assert p_sub.recv(timeout=5.0) == ("ok", None)
+            finally:
+                p_sub.close()
+                sub_proc.join(timeout=5.0)
+            assert sub_proc.exitcode == 0
+
+        # SHMBufferPool.put_chunks rejects non-empty chunks when total_bytes=0,
+        # and unlink_name is idempotent without resource_tracker errors.
+        tiny_pool = SHMBufferPool.create(4096)
+        try:
+            with pytest.raises(ValueError, match="total_bytes=0"):
+                tiny_pool.put_chunks([b"abc"], total_bytes=0)
+            SHMBufferPool.unlink_name("rlinf_nonexistent_shm_segment_idempotent")
+            SHMBufferPool.unlink_name("rlinf_nonexistent_shm_segment_idempotent")
+        finally:
+            tiny_pool.close()
+    finally:
+        a.close()
+        b.close()
 
 
 def test_codec_bulk_buffer_offload_and_exttype_roundtrip():
@@ -7279,6 +7848,221 @@ def test_codec_and_connection_release_buffer_exports_without_cycles_or_async_rac
         tr1.close()
 
 
+def test_local_connection_timeout_poisoning_uuid_mapping_and_writable_no_torch_decode():
+    """Verify LocalConnection stream poisoning on mid-frame timeout, no false-positive ACK,
+    physical UUID device resolution, and writable compressed ndarray decode without torch."""
+    from rlinf.scheduler.connection import LocalConnection
+
+    # 1. Pre-byte-0 idle recv timeout stays resumable; mid-frame timeout poisons the stream.
+    parent, child = LocalConnection.pair()
+    try:
+        with pytest.raises(TimeoutError):
+            parent.recv(timeout=0.05)
+        assert not parent.closed
+        child.send({"ok": 42})
+        assert parent.recv(timeout=2.0) == {"ok": 42}
+
+        # Send a truncated 16-byte header (inline mode expecting 1024 payload bytes, no body)
+        # so parent times out mid-frame and poisons itself instead of leaving stream desynced.
+        hdr = LocalConnection._HEADER_STRUCT.pack(
+            LocalConnection._MODE_INLINE, LocalConnection._FLAG_PLAIN, 0, 1024, 0
+        )
+        assert child._sock is not None
+        child._sock.sendall(hdr)
+        with pytest.raises(TimeoutError):
+            parent.recv(timeout=0.05)
+        assert parent.closed
+        with pytest.raises(OSError, match="closed"):
+            parent.recv(timeout=0.05)
+    finally:
+        parent.close()
+        child.close()
+
+    # 2. Failed SHM frame read closes the receiver instead of emitting a fake _ACK_SHM_FRAME.
+    p2, c2 = LocalConnection.pair()
+    try:
+        # Send SHM header claiming a 16-byte pool name, but send no pool name bytes.
+        bad_shm_hdr = LocalConnection._HEADER_STRUCT.pack(
+            LocalConnection._MODE_SHM, LocalConnection._FLAG_PLAIN, 16, 128, 0
+        )
+        assert c2._sock is not None
+        c2._sock.sendall(bad_shm_hdr)
+        with pytest.raises(TimeoutError):
+            p2.recv(timeout=0.05)
+        assert p2.closed
+        # Peer must observe EOF, never a fake completion ACK.
+        assert c2._sock.recv(16) == b""
+    finally:
+        p2.close()
+        c2.close()
+
+    # 3. Physical UUID mapping resolves local device ordinal and rejects invisible IPC UUID.
+    p3, c3 = LocalConnection.pair()
+    try:
+        p3._uuid_to_local_dev = {"gpu-uuid-phys-1": torch.device("cuda:0")}
+        assert p3._resolve_recv_device(
+            "cuda:1", "gpu-uuid-phys-1", require_exact_ipc=True
+        ) == torch.device("cuda:0")
+        with pytest.raises(RuntimeError, match="not visible to this process"):
+            p3._resolve_recv_device(
+                "cuda:1", "gpu-uuid-missing", require_exact_ipc=True
+            )
+    finally:
+        p3.close()
+        c3.close()
+
+    # 4. Compressed ndarray decode without torch imported returns a writable NumPy array.
+    script = "\n".join(
+        [
+            "import sys, numpy as np",
+            "class _BlockTorch:",
+            "    def find_spec(self, fullname, path, target=None):",
+            "        if fullname == 'torch' or fullname.startswith('torch.'):",
+            "            raise ImportError('torch intentionally blocked')",
+            "        return None",
+            "sys.meta_path.insert(0, _BlockTorch())",
+            "from rlinf.scheduler.transport.codec import BinaryFrameCodec",
+            "arr = np.arange(1024, dtype=np.float32).reshape(32, 32)",
+            "raw = None",
+            "for name in ('zstd', 'lz4'):",
+            "    try:",
+            "        codec = BinaryFrameCodec(compression=name)",
+            "        raw = codec.encode({'act': arr})",
+            "        break",
+            "    except RuntimeError:",
+            "        continue",
+            "if raw is None:",
+            "    # Exercise the exact no-torch compressed decode branch even if neither",
+            "    # system/python lz4 nor zstd is installed in a minimal test image.",
+            "    import zlib",
+            "    codec = BinaryFrameCodec(compression='none')",
+            "    codec._compress = lambda chunk, owner: (zlib.compress(bytes(chunk)), None)",
+            "    codec._decompress_to_bytes = lambda mv, name, raw_nbytes: zlib.decompress(bytes(mv))",
+            "    codec.compression = 'lz4'",
+            "    raw = codec.encode({'act': arr})",
+            "out = codec.decode(raw)['act']",
+            "assert 'torch' not in sys.modules",
+            "assert out.flags.writeable, 'decoded ndarray must be writable'",
+            "out[0, 0] = -99.0",
+            "assert float(out[0, 0]) == -99.0",
+            "print('WRITABLE_DECODE_OK')",
+        ]
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    assert "WRITABLE_DECODE_OK" in res.stdout
+
+
+def test_local_connection_protocol_error_poisoning_and_phase1_accel_encode_safety():
+    """Verify protocol/header errors poison LocalConnection while Phase-1 accel encode errors do not."""
+    import threading
+
+    from rlinf.scheduler.connection import LocalConnection
+
+    # 1. Invalid header mode/flags/oversized nbytes and unexpected ACK poison receiver.
+    bad_frames = [
+        (LocalConnection._HEADER_STRUCT.pack(99, 0, 0, 0, 0), RuntimeError),
+        (LocalConnection._HEADER_STRUCT.pack(1, 0xFF, 0, 0, 0), RuntimeError),
+        (
+            LocalConnection._HEADER_STRUCT.pack(
+                1, 0, 0, LocalConnection._MAX_FRAME_BYTES + 1, 0
+            ),
+            ValueError,
+        ),
+        (LocalConnection._ACK_SHM_FRAME, RuntimeError),
+    ]
+    for raw_header, expected_exc in bad_frames:
+        a, b = LocalConnection.pair()
+        try:
+            assert a._sock is not None
+            a._sock.sendall(raw_header)
+            with pytest.raises(expected_exc):
+                b.recv(timeout=2.0)
+            assert b.closed, (
+                f"Expected receiver to be poisoned/closed after {expected_exc.__name__}"
+            )
+        finally:
+            a.close()
+            b.close()
+
+    # 2. Phase-1 encode error in _send_with_accel leaves the stream open and aligned.
+    a, b = LocalConnection.pair()
+    try:
+        unpicklable = threading.Lock()
+        if torch.cuda.is_available():
+            gpu_tensor = torch.arange(8, dtype=torch.float32, device="cuda")
+            with pytest.raises((TypeError, ValueError)):
+                a.send({"t": gpu_tensor, "bad": unpicklable}, timeout=2.0)
+        else:
+            with pytest.raises((TypeError, ValueError)):
+                a.send({"bad": unpicklable}, timeout=2.0)
+        assert not a.closed, "Phase-1 encode failure must not poison a clean stream"
+        a.send({"after": 42}, timeout=2.0)
+        assert b.recv(timeout=2.0) == {"after": 42}
+
+        # Also verify Phase-1 size rejection inside _send_encoded_payload after IPC packing.
+        if torch.cuda.is_available():
+            orig_limit = a._MAX_FRAME_BYTES
+            try:
+                a._MAX_FRAME_BYTES = 8
+                gpu_tensor = torch.arange(8, dtype=torch.float32, device="cuda")
+                with pytest.raises(ValueError, match="exceeds limit"):
+                    a.send({"t": gpu_tensor, "pad": "x" * 64}, timeout=2.0)
+            finally:
+                a._MAX_FRAME_BYTES = orig_limit
+            assert not a.closed, (
+                "Phase-1 size limit rejection must not poison a clean stream"
+            )
+            a.send({"after_limit": 99}, timeout=2.0)
+            assert b.recv(timeout=2.0) == {"after_limit": 99}
+    finally:
+        a.close()
+        b.close()
+
+    # 3. close(peer_dead=True) still unlinks the dead peer's POSIX SHM segment even
+    #    after an earlier error-path close(peer_dead=False) marked the connection closed.
+    from pathlib import Path
+
+    parent, child = LocalConnection.pair()
+    try:
+        big = np.arange(100_000, dtype=np.uint8)
+        send_err: list[BaseException] = []
+
+        def _child_send() -> None:
+            try:
+                child.send({"img": big}, timeout=5.0)
+            except BaseException as exc:
+                send_err.append(exc)
+
+        sender = threading.Thread(target=_child_send)
+        sender.start()
+        got = parent.recv(timeout=5.0)
+        sender.join(timeout=5.0)
+        assert not send_err, f"Child SHM send failed: {send_err}"
+        assert np.array_equal(got["img"], big)
+        peer_pool_name = parent._peer_pool_name
+        assert peer_pool_name is not None
+        shm_path = Path("/dev/shm") / peer_pool_name.lstrip("/")
+        # Simulate error-path self.close() before supervisor kills/reaps dead child.
+        parent.close(peer_dead=False)
+        assert parent.closed
+        if shm_path.parent.is_dir():
+            assert shm_path.exists()
+        # Supervisor close(peer_dead=True) must still unlink peer_pool_name idempotently.
+        parent.close(peer_dead=True)
+        if shm_path.parent.is_dir():
+            assert not shm_path.exists()
+        parent.close(peer_dead=True)
+    finally:
+        parent.close(peer_dead=True)
+        child.close()
+
+
 def test_connection_try_send_inline_uses_poll_for_high_fd(monkeypatch):
     """Connection.try_send_inline uses select.poll() for FDs >= FD_SETSIZE and clears cache on close."""
     import select as _select
@@ -7392,3 +8176,770 @@ def test_connection_try_send_inline_uses_poll_for_high_fd(monkeypatch):
     monkeypatch.delattr(_select, "poll", raising=False)
     assert conn.try_send_inline({"ok": 4}) is False
     conn.close()
+
+
+def test_http_default_unbounded_timeout_across_transports():
+    """HTTPServer/HTTPClient default to timeout_s=None while honoring explicit opt-in timeouts."""
+    from rlinf.scheduler.connection import HTTPClient, HTTPServer, SyncHTTPClient
+
+    async def _run() -> None:
+        srv = HTTPServer(host="127.0.0.1", port=0)
+        assert srv._connection_timeout_s is None
+
+        async def _slow(payload: Any) -> dict[str, Any]:
+            delay_s = float(payload.get("delay_s", 0.0))
+            if delay_s > 0:
+                await asyncio.sleep(delay_s)
+            return {"echo": payload}
+
+        srv.post("/slow", _slow)
+
+        async with srv:
+            for mode in ("connection", "ws-stream", "http-frame", "http-json"):
+                cli = HTTPClient(srv.url, transport=mode)
+                assert cli._timeout_s is None
+                assert cli._call_timeout(None).total is None
+                try:
+                    reply = await cli.post("/slow", {"m": mode, "delay_s": 0.05})
+                    assert reply == {"echo": {"m": mode, "delay_s": 0.05}}
+                    with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+                        await cli.post(
+                            "/slow", {"m": mode, "delay_s": 0.4}, timeout_s=0.03
+                        )
+                    if mode == "connection" and cli.connection is not None:
+                        # Exercise the DELETE /__rlinf_connection__/{id} fallback path on close
+                        # when timeout_s is None.
+                        cli.connection.abort_local("test close cleanup")
+                finally:
+                    await cli.close()
+
+                client_timeout_s = 0.8 if mode == "connection" else 0.08
+                async with HTTPClient(
+                    srv.url, transport=mode, timeout_s=client_timeout_s
+                ) as bounded:
+                    with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+                        await bounded.post(
+                            "/slow", {"m": mode, "delay_s": client_timeout_s + 0.4}
+                        )
+
+    asyncio.run(_run())
+    sync_cli = SyncHTTPClient("http://127.0.0.1:1")
+    assert sync_cli._client._timeout_s is None
+    sync_cli.close()
+
+
+def test_standalone_sync_connection_does_not_leak_pinned_transports():
+    """Direct sync ops on start_work_queues=False Connections must not leak TLS pins."""
+    import gc
+    import threading
+    import weakref
+
+    from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec
+    from rlinf.scheduler.connection.connection import _ACTIVE_WORK_CTX
+
+    assert _ACTIVE_WORK_CTX.pinned_transports is None
+
+    port, (st0, st1) = _make_tcp_stores(2, timeout_s=20)
+    spec = ConnectionSpec(
+        name=f"pin_leak_{port}",
+        peers=(
+            PeerSpec(rank=0, name="r0", ip="127.0.0.1"),
+            PeerSpec(rank=1, name="r1", ip="127.0.0.1"),
+        ),
+        master_addr="127.0.0.1",
+        master_port=port,
+    )
+    conns: list[Any] = [None, None]
+    t0 = threading.Thread(
+        target=lambda: conns.__setitem__(
+            0, Connection(spec, rank=0, store=st0, start_work_queues=False)
+        )
+    )
+    t1 = threading.Thread(
+        target=lambda: conns.__setitem__(
+            1, Connection(spec, rank=1, store=st1, start_work_queues=False)
+        )
+    )
+    t0.start()
+    t1.start()
+    t0.join(timeout=15)
+    t1.join(timeout=15)
+    c0, c1 = conns
+    assert c0 is not None and c1 is not None
+    conns.clear()
+
+    received: list[Any] = []
+    recv_thread = threading.Thread(
+        target=lambda peer=c1: received.append(peer.recv(async_op=False))
+    )
+    recv_thread.start()
+    try:
+        c0.send({"hello": 1}, async_op=False)
+        recv_thread.join(timeout=10)
+        assert received == [{"hello": 1}]
+        assert _ACTIVE_WORK_CTX.pinned_transports is None
+
+        # Scoped _bind_active_work still pins during the block and clears on exit.
+        with c0._bind_active_work(None):
+            c0._ensure_initialized()
+            assert _ACTIVE_WORK_CTX.pinned_transports is not None
+            assert _ACTIVE_WORK_CTX.pinned_transports.get(id(c0)) is c0._transport
+        assert _ACTIVE_WORK_CTX.pinned_transports is None
+
+        t_ref = weakref.ref(c0._transport)
+    finally:
+        c0.close()
+        c1.close()
+
+    del c0, c1, recv_thread
+    gc.collect()
+    assert t_ref() is None
+    assert _ACTIVE_WORK_CTX.pinned_transports is None
+
+
+def test_local_connection_and_process_env_support_large_payloads_above_256mib():
+    """Verify >256 MiB CPU arrays and offload bytes succeed without pinning huge recv caches."""
+    import threading
+
+    from rlinf.scheduler.connection import LocalConnection
+
+    # 1. LocalConnection transfers a ~281 MiB RGB-batch-sized array (32*10*480*640*3? 294,912,000 B)
+    #    cleanly over inline UDS streaming without retaining a >128 MiB recv cache entry.
+    payload_bytes = 294_912_000
+    arr = np.empty(payload_bytes, dtype=np.uint8)
+    arr[0] = 7
+    arr[payload_bytes // 2] = 42
+    arr[-1] = 99
+
+    parent, child = LocalConnection.pair()
+    received: list[Any] = []
+    send_err: list[BaseException] = []
+
+    def _sender() -> None:
+        try:
+            child.send({"rgb": arr}, timeout=30.0)
+        except BaseException as exc:
+            send_err.append(exc)
+
+    t = threading.Thread(target=_sender, daemon=True)
+    t.start()
+    try:
+        msg = parent.recv(timeout=30.0)
+        received.append(msg)
+        t.join(timeout=30.0)
+        assert not send_err, f"Unexpected send error: {send_err[0]!r}"
+        got = received[0]["rgb"]
+        assert isinstance(got, np.ndarray)
+        assert got.nbytes == payload_bytes
+        assert int(got[0]) == 7
+        assert int(got[payload_bytes // 2]) == 42
+        assert int(got[-1]) == 99
+        # Oversized (>128 MiB) recv buffers must not be cached in _recv_buf_cache.
+        assert all(
+            cap <= LocalConnection._MAX_SHM_POOL_BYTES for cap in parent._recv_buf_cache
+        )
+    finally:
+        parent.close()
+        child.close()
+
+
+def test_http_server_and_client_support_compressed_payloads_above_256mib():
+    """Verify HTTPServer and HTTPClient decode >256 MiB compressed frames on http-frame and ws-stream."""
+    import asyncio
+
+    payload_bytes = 270_000_000
+    arr = np.zeros(payload_bytes, dtype=np.uint8)
+    arr[0] = 17
+    arr[-1] = 63
+
+    async def _run() -> None:
+        for codec_name in ("lz4", "zstd"):
+            srv = HTTPServer(host="127.0.0.1", port=0, compression=codec_name)
+
+            async def _echo(payload: Any) -> Any:
+                return payload
+
+            srv.post("/echo", _echo)
+            async with srv:
+                for transport_mode in ("http-frame", "ws-stream"):
+                    async with HTTPClient(
+                        srv.url,
+                        transport=transport_mode,
+                        compression=codec_name,
+                        timeout_s=30.0,
+                    ) as cli:
+                        reply = await cli.post("/echo", {"buf": arr})
+                        got = reply["buf"]
+                        assert isinstance(got, np.ndarray)
+                        assert got.nbytes == payload_bytes
+                        assert int(got[0]) == 17 and int(got[-1]) == 63
+
+    asyncio.run(_run())
+
+
+def test_transport_error_and_rpc_error_pickle_roundtrip():
+    """TransportError and RPCError preserve HTTP status and body across pickle."""
+    import pickle
+
+    from rlinf.scheduler.connection.http import RPCError
+    from rlinf.scheduler.transport.errors import TransportError
+
+    err = TransportError("request failed", status=503, body="overloaded")
+    restored = pickle.loads(pickle.dumps(err))
+    assert type(restored) is TransportError
+    assert str(restored) == "request failed"
+    assert restored.status == 503
+    assert restored.body == "overloaded"
+
+    plain = TransportError("plain error")
+    restored_plain = pickle.loads(pickle.dumps(plain))
+    assert restored_plain.status is None
+    assert restored_plain.body == ""
+
+    rpc = RPCError(422, "bad field")
+    restored_rpc = pickle.loads(pickle.dumps(rpc))
+    assert type(restored_rpc) is RPCError
+    assert restored_rpc.status == 422
+    assert restored_rpc.message == "bad field"
+
+
+def test_http_client_raw_request_and_per_request_headers(monkeypatch):
+    """HTTPClient.request skips transport probing, bypasses proxies, and forwards headers."""
+    import pickle
+    import threading
+    from http.server import BaseHTTPRequestHandler
+    from http.server import HTTPServer as StdHTTPServer
+
+    from rlinf.scheduler import HTTPClient, HTTPServer, SyncHTTPClient, TransportError
+    from rlinf.scheduler.transport.codec import BinaryFrameCodec
+
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+
+    seen_paths: list[str] = []
+    codec = BinaryFrameCodec()
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen_paths.append(f"GET {self.path}")
+            if self.path == "/health" or self.path.startswith("/health?"):
+                body = json.dumps({"status": "ok"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("X-Echo-Header", self.headers.get("X-Custom", ""))
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "9")
+            self.end_headers()
+            self.wfile.write(b"not found")
+
+        def do_POST(self):
+            seen_paths.append(f"POST {self.path}")
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            if self.path == "/frame":
+                payload = codec.decode(raw)
+                reply = bytes(
+                    codec.encode(
+                        {"payload": payload, "hdr": self.headers.get("X-Trace")}
+                    )
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", BinaryFrameCodec.CONTENT_TYPE)
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+                return
+            if self.path == "/err_msgpack":
+                body = msgpack.packb({"error": "busy"}, use_bin_type=True)
+                self.send_response(503)
+                self.send_header("Content-Type", "application/msgpack")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/err":
+                self.send_response(418)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", "6")
+                self.end_headers()
+                self.wfile.write(b"teapot")
+                return
+            if self.path == "/inspect_accept":
+                body = json.dumps(
+                    {
+                        "accept": self.headers.get("Accept", ""),
+                        "content_type": self.headers.get("Content-Type", ""),
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            body = json.dumps(
+                {"raw": raw.decode("utf-8"), "hdr": self.headers.get("X-Key")}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    server = StdHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        with SyncHTTPClient(
+            base_url,
+            transport="http-frame",
+            timeout_s=None,
+            connect_timeout_s=5.0,
+            keepalive_timeout_s=4.0,
+            max_connections=16,
+        ) as sync_client:
+            resp = sync_client.request("GET", "/health", headers={"X-Custom": "yes"})
+            assert resp.status == 200
+            assert resp.json() == {"status": "ok"}
+            assert resp.headers.get("x-echo-header") == "yes"
+            assert resp.headers.get("X-Echo-Header") == "yes"
+
+            err_resp = sync_client.request("POST", "/err", data=b"x")
+            assert err_resp.status == 418
+            with pytest.raises(TransportError) as exc_info:
+                err_resp.raise_for_status(f"{base_url}/err")
+            restored = pickle.loads(pickle.dumps(exc_info.value))
+            assert restored.status == 418
+            assert restored.body == "teapot"
+
+            frame_reply = sync_client.post(
+                "/frame", {"n": 3}, headers={"X-Trace": "t-1"}
+            )
+            assert frame_reply == {"payload": {"n": 3}, "hdr": "t-1"}
+
+        with SyncHTTPClient(base_url, transport="auto") as auto_sync:
+            resp = auto_sync.request("GET", "/health")
+            assert resp.status == 200
+            assert resp.json() == {"status": "ok"}
+
+        async def _run_async() -> None:
+            async with HTTPClient(
+                base_url,
+                transport="http-frame",
+                timeout_s=None,
+                connect_timeout_s=5.0,
+                keepalive_timeout_s=4.0,
+                max_connections=16,
+            ) as async_client:
+                resp = await async_client.request(
+                    "POST", "/echo", data=b"hello", headers={"X-Key": "k-9"}
+                )
+                assert resp.status == 200
+                assert resp.json() == {"raw": "hello", "hdr": "k-9"}
+
+            # Lowercase per-request and client-level headers must not be overwritten.
+            for mode in ("http-msgpack", "http-frame"):
+                async with HTTPClient(base_url, transport=mode) as client:
+                    res = await client.post(
+                        "/inspect_accept",
+                        {"x": 1},
+                        headers={"accept": "application/json"},
+                    )
+                    assert res["accept"] == "application/json"
+
+            async with HTTPClient(
+                base_url,
+                transport="http-msgpack",
+                headers={
+                    "Accept": "application/x-msgpack",
+                    "Content-Type": "application/x-msgpack",
+                },
+            ) as mp_client:
+                res = await mp_client.post("/inspect_accept", {"x": 1})
+                assert res == {
+                    "accept": "application/x-msgpack",
+                    "content_type": "application/x-msgpack",
+                }
+                assert mp_client._send_ring is None
+                with pytest.raises(TransportError) as mp_err:
+                    await mp_client.post("/err_msgpack", {"x": 1})
+                assert mp_err.value.status == 503
+                assert "busy" in mp_err.value.body
+
+            async with HTTPClient(
+                base_url,
+                transport="http-frame",
+                headers={"accept": "application/json"},
+            ) as frame_client:
+                res = await frame_client.post("/inspect_accept", {"x": 1})
+                assert res["accept"] == "application/json"
+                assert frame_client._send_ring is not None
+
+            auto_async = HTTPClient(base_url, transport="auto")
+            try:
+                resp = await auto_async.request("GET", "/health")
+                assert resp.status == 200
+                assert auto_async._send_ring is None
+                # Repeated query parameters must be preserved in raw request().
+                resp_q = await auto_async.request("GET", "/health?tag=one&tag=two")
+                assert resp_q.status == 200
+                resp_q2 = await auto_async.request(
+                    "GET", "/health?tag=one&tag=two", params={"extra": "3"}
+                )
+                assert resp_q2.status == 200
+            finally:
+                await auto_async.close()
+
+        asyncio.run(_run_async())
+        assert not any(HTTPServer.TRANSPORT_INFO_PATH in p for p in seen_paths)
+        assert set(seen_paths) == {
+            "GET /health",
+            "GET /health?tag=one&tag=two",
+            "GET /health?tag=one&tag=two&extra=3",
+            "POST /err",
+            "POST /err_msgpack",
+            "POST /frame",
+            "POST /echo",
+            "POST /inspect_accept",
+        }
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_http_client_and_server_standard_msgpack():
+    """HTTPServer and HTTPClient support standard application/msgpack requests and responses."""
+    from aiohttp import web
+
+    from rlinf.scheduler import (
+        HTTPClient,
+        HTTPServer,
+        RPCError,
+        SyncHTTPClient,
+    )
+
+    async def _run() -> None:
+        server = HTTPServer(host="127.0.0.1", port=0)
+
+        @server.post("/echo")
+        def echo(data):
+            return {"echo": data, "raw": b"\x01\x02", 7: "int-key"}
+
+        @server.post("/fail")
+        def fail(data):
+            del data
+            raise RPCError(422, "bad msgpack input")
+
+        @server.post("/json_to_msgpack")
+        def json_to_msgpack(data):
+            return web.Response(
+                body=msgpack.packb(
+                    [{"prompt": data["prompt"], 0: b"blob"}], use_bin_type=True
+                ),
+                content_type="application/msgpack",
+            )
+
+        @server.post("/msgpack_error")
+        def msgpack_error(data):
+            del data
+            return web.Response(
+                status=422,
+                body=msgpack.packb({"error": "busy"}, use_bin_type=True),
+                content_type="application/msgpack",
+            )
+
+        async with server:
+            assert "http-msgpack" in server.transport_capabilities()["protocols"]
+
+            # Explicit http-msgpack async round-trip (no transport probe)
+            async with HTTPClient(server.url, transport="http-msgpack") as client:
+                reply = await client.post("/echo", {"k": [1, 2], "b": b"xyz", 3: True})
+                assert reply == {
+                    "echo": {"k": [1, 2], "b": b"xyz", 3: True},
+                    "raw": b"\x01\x02",
+                    7: "int-key",
+                }
+                with pytest.raises(RPCError) as err:
+                    await client.post("/fail", {"bad": 1})
+                assert err.value.status == 422
+                assert "bad msgpack input" in err.value.message
+
+            # JSON request -> automatic application/msgpack response decoding
+            # must be consistent across HTTP and upgraded transports (auto/ws-stream).
+            for mode in ("http-json", "ws-stream", "auto"):
+                async with HTTPClient(server.url, transport=mode) as client:
+                    out = await client.post(
+                        "/json_to_msgpack", {"prompt": f"pick-{mode}"}
+                    )
+                    assert out == [{"prompt": f"pick-{mode}", 0: b"blob"}]
+                    if mode in ("ws-stream", "auto"):
+                        with pytest.raises(ValueError, match="Per-request headers"):
+                            await client.post(
+                                "/json_to_msgpack",
+                                {"prompt": "hdr"},
+                                headers={"X-Auth": "secret"},
+                            )
+
+            # Binary MessagePack error bodies must preserve HTTP status without UnicodeDecodeError.
+            for mode in (
+                "http-msgpack",
+                "http-json",
+                "http-frame",
+                "ws-stream",
+                "auto",
+            ):
+                async with HTTPClient(server.url, transport=mode) as client:
+                    with pytest.raises(RPCError) as err:
+                        await client.post("/msgpack_error", {"x": 1})
+                    assert err.value.status == 422
+                    assert "busy" in err.value.message
+
+            # SyncHTTPClient with http-msgpack, raw HTTPResponse.msgpack(), and close_sync()
+            def _sync_calls() -> None:
+                with SyncHTTPClient(server.url, transport="http-msgpack") as sc:
+                    sync_reply = sc.post("/echo", {"sync": b"ok"})
+                    assert sync_reply["echo"] == {"sync": b"ok"}
+                    assert sync_reply["raw"] == b"\x01\x02"
+                    raw_resp = sc.request(
+                        "POST",
+                        "/echo",
+                        data=msgpack.packb({"via": "raw"}, use_bin_type=True),
+                        headers={
+                            "Content-Type": "application/msgpack",
+                            "Accept": "application/msgpack",
+                        },
+                    )
+                    assert raw_resp.status == 200
+                    assert raw_resp.msgpack()["echo"] == {"via": "raw"}
+
+                direct_client = HTTPClient(server.url, transport="http-msgpack")
+                direct_client.sync().post("/echo", {"direct": True})
+                direct_client.close_sync()
+                assert direct_client.closed
+
+            await asyncio.to_thread(_sync_calls)
+
+    asyncio.run(_run())
+
+
+def test_unclosed_sync_http_client_gc_closes_session_and_loop(caplog):
+    """Unclosed SyncHTTPClient instances GC cleanly across HTTP and upgraded modes."""
+    import gc
+    import logging
+    import warnings
+    import weakref
+
+    from rlinf.scheduler import HTTPServer, SyncHTTPClient
+
+    async def _run() -> None:
+        server = HTTPServer(host="127.0.0.1", port=0)
+
+        @server.post("/ping")
+        def ping(data):
+            return {"pong": data["v"]}
+
+        async with server:
+
+            def _exercise_gc(mode: str) -> None:
+                client = SyncHTTPClient(server.url, transport=mode)
+                assert client.post("/ping", {"v": mode}) == {"pong": mode}
+                inner = client._client
+                handles = inner._handles
+                client_ref = weakref.ref(inner)
+                loop = inner._sync_loop
+                thread = inner._sync_thread
+                session = handles.session
+                assert loop is not None and thread is not None and session is not None
+                del inner
+                del client
+                gc.collect()
+                assert client_ref() is None, (
+                    f"SyncHTTPClient(transport={mode!r}) leaked strong reference on GC"
+                )
+                assert not thread.is_alive(), (
+                    f"Background loop thread stayed alive after GC in mode={mode!r}"
+                )
+                assert loop.is_closed()
+                assert session.closed
+                assert handles.close_trace_emitted
+
+            with (
+                caplog.at_level(logging.ERROR, logger="asyncio"),
+                warnings.catch_warnings(record=True) as caught,
+            ):
+                warnings.simplefilter("always", ResourceWarning)
+                for mode in ("http-json", "ws-stream", "auto"):
+                    await asyncio.to_thread(_exercise_gc, mode)
+                gc.collect()
+
+            unclosed_warnings = [
+                str(w.message)
+                for w in caught
+                if "Unclosed client session" in str(w.message)
+                or "Unclosed connector" in str(w.message)
+            ]
+            assert not unclosed_warnings, (
+                f"Leaked session warnings: {unclosed_warnings}"
+            )
+            assert not any(
+                "Unclosed client session" in rec.getMessage() for rec in caplog.records
+            )
+
+    asyncio.run(_run())
+
+
+def test_http_client_normalizes_timeout_errors(monkeypatch):
+    """HTTPClient normalizes non-TimeoutError asyncio timeouts (Python 3.10) to TimeoutError/TransportError."""
+    import socket
+    import time
+
+    from rlinf.scheduler import HTTPClient, SyncHTTPClient, TransportError
+
+    # 1. Live stalled TCP listener: request() raises TimeoutError and negotiation honors
+    # per-call timeout_s even when the client was constructed with timeout_s=None.
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(8)
+    port = sock.getsockname()[1]
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        with SyncHTTPClient(base_url, transport="http-json", timeout_s=None) as sc:
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError):
+                sc.request("GET", "/health", timeout_s=0.15)
+            assert time.monotonic() - t0 < 1.0
+
+        # Client-level timeout_s and connect_timeout_s must remain active when
+        # per-request timeout_s is omitted (aiohttp treats explicit timeout=None as unbounded).
+        with SyncHTTPClient(base_url, transport="http-json", timeout_s=0.15) as sc:
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError):
+                sc.request("GET", "/health")
+            assert time.monotonic() - t0 < 1.0
+
+        with SyncHTTPClient(base_url, transport="http-msgpack", timeout_s=0.15) as sc:
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError):
+                sc.post("/health", {"ping": 1})
+            assert time.monotonic() - t0 < 1.0
+
+        unbounded = HTTPClient(base_url, timeout_s=None, connect_timeout_s=3.5)
+        try:
+            default_timeout = unbounded._call_timeout(None)
+            assert default_timeout.total is None
+            assert default_timeout.sock_connect == 3.5
+            assert unbounded._send_ring is None
+        finally:
+            unbounded.close_sync()
+
+        for mode, expected_exc in (
+            ("auto", TransportError),
+            ("http-json", TransportError),
+            ("ws-stream", TimeoutError),
+            ("connection", TimeoutError),
+        ):
+            with SyncHTTPClient(base_url, transport=mode, timeout_s=None) as sc:
+                t0 = time.monotonic()
+                with pytest.raises(expected_exc):
+                    sc.get("/health", timeout_s=0.15)
+                assert time.monotonic() - t0 < 1.0, (
+                    f"Negotiation in mode={mode!r} with timeout_s=None exceeded per-call budget"
+                )
+    finally:
+        sock.close()
+
+    # 2. Simulate Python 3.10 where asyncio.TimeoutError is not a subclass of TimeoutError.
+    #    Scope the monkeypatch so section 3 runs with the real asyncio.TimeoutError on Python 3.10.
+    class _Py310AsyncioTimeout(Exception):
+        pass
+
+    async def _run_py310_sim(mp: pytest.MonkeyPatch) -> None:
+        async with HTTPClient(base_url, transport="http-json") as client:
+            session = await client._ensure_session()
+
+            def _raise_timeout(*args, **kwargs):
+                del args, kwargs
+                raise _Py310AsyncioTimeout("stalled")
+
+            mp.setattr(session, "request", _raise_timeout)
+            with pytest.raises(TimeoutError):
+                await client.request("GET", "/health", timeout_s=0.1)
+            client._json_tagged = False
+            with pytest.raises(TimeoutError):
+                await client.get("/health", timeout_s=0.1)
+
+        async with HTTPClient(base_url, transport="auto") as auto_client:
+
+            async def _probe_timeout(session, *, timeout_s=None):
+                del session, timeout_s
+                raise _Py310AsyncioTimeout("probe stalled")
+
+            mp.setattr(auto_client, "_probe_rlinf_transport_info", _probe_timeout)
+            with pytest.raises(TransportError):
+                await auto_client.get("/health", timeout_s=0.1)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(asyncio, "TimeoutError", _Py310AsyncioTimeout)
+        asyncio.run(_run_py310_sim(mp))
+
+    # 3. Upgraded RPC honors client-level timeout_s and rejects expired requests waiting on locks
+    #    before sending them to the server.
+    async def _run_deadline_checks() -> None:
+        from rlinf.scheduler import HTTPServer
+
+        update_hits = 0
+        server = HTTPServer(host="127.0.0.1", port=0)
+
+        @server.post("/slow")
+        async def slow(data):
+            await asyncio.sleep(0.6)
+            return {"echo": data}
+
+        @server.post("/update")
+        def update(data):
+            nonlocal update_hits
+            update_hits += 1
+            return {"ok": data}
+
+        async with server:
+            # Client-level timeout_s must bound upgraded RPCs even without per-call timeout_s.
+            # Give the initial 2-rank handshake generous headroom, then omit timeout_s on /slow.
+            async with HTTPClient(
+                server.url, transport="auto", timeout_s=0.15
+            ) as client:
+                assert await client.post(
+                    "/update", {"warmup": True}, timeout_s=5.0
+                ) == {"ok": {"warmup": True}}
+                update_hits = 0
+                t0 = time.monotonic()
+                with pytest.raises(TimeoutError):
+                    await client.post("/slow", {"v": 1})
+                assert time.monotonic() - t0 < 0.5
+
+            # A short-deadline POST queued behind a slow handshake must time out without hitting /update.
+            async with HTTPClient(server.url, transport="ws-stream") as ws_client:
+                orig_open = ws_client._open_ws_stream
+
+                async def _slow_open(*, timeout_s=None):
+                    await asyncio.sleep(0.4)
+                    return await orig_open(timeout_s=timeout_s)
+
+                ws_client._open_ws_stream = _slow_open
+                t1 = asyncio.create_task(ws_client.post("/slow", {"first": 1}))
+                await asyncio.sleep(0.02)
+                t0 = time.monotonic()
+                with pytest.raises(TimeoutError):
+                    await ws_client.post("/update", {"expired": 1}, timeout_s=0.05)
+                assert time.monotonic() - t0 < 0.35
+                await t1
+                assert update_hits == 0
+
+    asyncio.run(_run_deadline_checks())
