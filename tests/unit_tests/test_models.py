@@ -8205,14 +8205,83 @@ def test_lingbotvlav2_realworld_r2_eval_config_composes(monkeypatch):
     ):
         cfg = compose(config_name="realworld_r2_lingbotvlav2_eval")
     OmegaConf.resolve(cfg)
-    assert cfg.env.eval.execute_steps == 15
+    assert cfg.env.eval.execute_steps == 30
+    assert cfg.env.eval.override_cfg.policy_max_joint_step == 0.03
+    assert list(cfg.env.eval.override_cfg.camera_image_size) == [256, 256]
+    assert cfg.env.eval.override_cfg.camera_center_crop is False
+    assert list(cfg.env.eval.override_cfg.hold_arms) == []
     assert cfg.rollout.model.action_dim == 19
     assert cfg.rollout.model.enable_alignment_heads is False
     assert cfg.rollout.model.lingbotvlav2.env_state_dim == 34
     assert cfg.rollout.model.lingbotvlav2.pad_action_dim == 3
+    assert cfg.rollout.model.lingbotvlav2.eval_zero_noise is True
     assert (root / cfg.rollout.model.lingbotvlav2.training_config_path).is_file()
     assert (root / cfg.rollout.model.lingbotvlav2.robot_config_path).is_file()
     validate_embodied_cfg(cfg)
+
+
+def test_lingbotvlav2_eval_zero_noise_uses_deterministic_zeros(monkeypatch):
+    from rlinf.models.embodiment.lingbotvlav2 import lingbotvlav2_action_model as mod
+
+    seen_noise = []
+
+    def fake_sample(noise, velocity_fn, times, noise_level, sde_steps):
+        seen_noise.append((noise.detach().clone(), sde_steps))
+        return (
+            noise,
+            torch.zeros((len(noise), 2, *noise.shape[1:])),
+            torch.zeros_like(noise),
+        )
+
+    monkeypatch.setattr(mod, "sample_with_one_sde_step", fake_sample)
+
+    model = object.__new__(mod.LingbotVLAV2ActionModel)
+    model.horizon = 4
+    model.latent_dim = 6
+    model.num_steps = 2
+    model.noise_level = 0.3
+    model.pad_action_dim = 0
+    model.decoded_action_dim = 4
+    model.config = OmegaConf.create({"action_dim": 4})
+    model.transform = SimpleNamespace(
+        org_features={"actions": ["actions"]},
+        unapply=lambda item: {"actions": item["actions"][:, :4]},
+    )
+    model._device_inputs = lambda prepared: prepared
+    model._prefix = lambda inputs: (None, None, None, torch.zeros((1, 8)))
+    model._velocity = lambda latent, time, inputs, context: torch.zeros_like(latent)
+    model._times = lambda device: torch.linspace(1.0, 0.0, 3, device=device)
+    model._values = lambda features: torch.zeros((len(features), 1))
+
+    prepared = {
+        "state": torch.zeros((1, 6)),
+        "action_joint_mask": torch.tensor([[True, True, True, True, False, False]]),
+    }
+
+    model.eval_zero_noise = True
+    model._sample_actions(prepared, mode="eval")
+    assert torch.equal(seen_noise[-1][0], torch.zeros((1, 4, 6)))
+    assert seen_noise[-1][1] is None
+
+    torch.manual_seed(0)
+    model._sample_actions(prepared, mode="train")
+    assert not torch.equal(seen_noise[-1][0], torch.zeros((1, 4, 6)))
+    assert seen_noise[-1][1] is not None
+
+    torch.manual_seed(0)
+    model.eval_zero_noise = False
+    model._sample_actions(prepared, mode="eval")
+    assert not torch.equal(seen_noise[-1][0], torch.zeros((1, 4, 6)))
+    assert seen_noise[-1][1] is None
+
+
+def test_lingbotvlav2_r2_dataset_state_packing():
+    from rlinf.models.embodiment.lingbotvlav2.utils import r2_dataset_state
+
+    packed = r2_dataset_state(torch.arange(34, dtype=torch.float32))
+    assert packed.tolist() == [*range(7), 20, *range(7, 14), 21]
+    with pytest.raises(ValueError, match="34D"):
+        r2_dataset_state(torch.arange(16, dtype=torch.float32))
 
 
 def test_lingbotvlav2_action_model_real_robot_observations_and_padding():
@@ -8287,6 +8356,20 @@ def test_lingbotvlav2_action_model_real_robot_observations_and_padding():
         "extra_view_image-1",
     }
     assert tuple(seen_raw[0]["image"].shape) == (3, 8, 8)
+
+    # Live 34D R2 real-robot state packs into the 16D interleaved sim dataset layout.
+    seen_raw.clear()
+    model.env_state_dim = 34
+    model._pack_r2_dataset_state = True
+    model.prepare_observations(
+        {
+            "states": torch.arange(34, dtype=torch.float32).unsqueeze(0),
+            "main_images": torch.zeros((1, 12, 12, 3), dtype=torch.uint8),
+            "extra_view_images": torch.zeros((1, 2, 12, 12, 3), dtype=torch.uint8),
+            "task_descriptions": ["twist cube"],
+        }
+    )
+    assert seen_raw[0]["state"].tolist() == [*range(7), 20, *range(7, 14), 21]
 
     model.decoded_action_dim = 4
     model._prefix = lambda inputs: (None, None, None, torch.zeros(2, 4))

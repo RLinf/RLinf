@@ -28,6 +28,7 @@ from rlinf.models.embodiment.lingbotvlav2.utils import (
     build_vla_policy,
     init_vla_parallel_state,
     is_rl_trainable,
+    r2_dataset_state,
     read_checkpoint_metadata,
     resolve_image_size,
     sample_with_one_sde_step,
@@ -77,6 +78,8 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         "expert_final_norm",
         "value_head",
     ]
+    eval_zero_noise: bool = False
+    _pack_r2_dataset_state: bool = False
 
     def __init__(self, config: DictConfig, torch_dtype: torch.dtype):
         super().__init__()
@@ -121,6 +124,7 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         # config does not map, such as R2's base velocity.
         self.env_state_dim = int(config.lingbotvlav2.get("env_state_dim", 14))
         self.pad_action_dim = int(config.lingbotvlav2.get("pad_action_dim", 0))
+        self.eval_zero_noise = bool(config.lingbotvlav2.get("eval_zero_noise", False))
         self.decoded_action_dim = int(config.action_dim) - self.pad_action_dim
         self.vla_model, self.horizon, self.latent_dim = build_vla_policy(
             model_config,
@@ -175,6 +179,12 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
                     f"Expected one raw {category} column in robot_config_path, "
                     f"got {columns}."
                 )
+        self._pack_r2_dataset_state = (
+            data_config.get("data_name") == "r2"
+            and self.env_state_dim == 34
+            and self.transform.org_features["states"] == ["state"]
+            and self.transform.org_features["actions"] == ["actions"]
+        )
         for name, module in self.named_modules():
             module._fsdp_wrap_name = name.rsplit(".", 1)[-1]
         self.vla_model.model.qwenvl_with_expert.qwen_expert.model.norm._fsdp_wrap_name = "expert_final_norm"
@@ -221,9 +231,12 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         prepared = []
         state_key = self.transform.org_features["states"][0]
         for index in range(len(states)):
+            state = states[index].detach().float().cpu()
+            if self._pack_r2_dataset_state:
+                state = r2_dataset_state(state)
             raw = {
                 "task": env_obs["task_descriptions"][index],
-                state_key: states[index].detach().float().cpu(),
+                state_key: state,
             }
             frames = (env_obs["main_images"][index], wrists[index, 0], wrists[index, 1])
             for image_feature, frame in zip(self.transform.images, frames, strict=True):
@@ -350,7 +363,10 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         context = self._prefix(inputs)
         device = inputs["state"].device
         shape = (len(inputs["state"]), self.horizon, self.latent_dim)
-        noise = torch.randn(shape, device=device, dtype=torch.float32)
+        if mode == "eval" and self.eval_zero_noise:
+            noise = torch.zeros(shape, device=device, dtype=torch.float32)
+        else:
+            noise = torch.randn(shape, device=device, dtype=torch.float32)
         sde_steps = None
         if mode == "train":
             sde_steps = torch.randint(self.num_steps, (shape[0],), device=device)

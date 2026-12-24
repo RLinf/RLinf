@@ -251,7 +251,7 @@ Setup and Run
            --stats ./r2_robot_configs/r2_norm_stats.json \
            --rounds 5
 
-      Then launch closed-loop R2 evaluation with ``evaluations/realworld/realworld_r2_lingbotvlav2_eval.yaml`` (executes the first ``execute_steps: 15`` steps of each 50-step chunk and clips per-step joint motion to ``policy_max_joint_step: 0.05`` rad):
+      Then launch closed-loop R2 evaluation with ``evaluations/realworld/realworld_r2_lingbotvlav2_eval.yaml`` (executes the first ``execute_steps: 30`` steps of each 50-step chunk and clips per-step joint motion to ``policy_max_joint_step: 0.03`` rad):
 
       .. code-block:: bash
 

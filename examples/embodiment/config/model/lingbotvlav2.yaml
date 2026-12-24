@@ -22,3 +22,4 @@ lingbotvlav2:
   robot_config_path: ""
   stats_path: ""
   attention_implementation: eager
+  eval_zero_noise: false

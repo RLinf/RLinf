@@ -68,6 +68,15 @@ def resolve_image_size(data_config: dict[str, Any]) -> int:
     return int(data_config.get("img_size", _DEFAULT_IMAGE_SIZE))
 
 
+def r2_dataset_state(state: torch.Tensor) -> torch.Tensor:
+    """Pack a 34D real-robot R2 state into the 16D dual-gripper dataset layout."""
+    if state.shape != (34,):
+        raise ValueError(f"Expected a 34D R2 state, got {tuple(state.shape)}.")
+    # The dataset interleaves each arm with its gripper. The real R2 env groups
+    # both arms, six base coordinates, both grippers, and the TCP poses.
+    return torch.cat((state[:7], state[20:21], state[7:14], state[21:22]))
+
+
 _TRAINABLE_PARTS = (
     ".qwen_expert.",
     ".state_proj.",

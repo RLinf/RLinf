@@ -251,7 +251,7 @@ LingbotVLA 2.0 监督微调
            --stats ./r2_robot_configs/r2_norm_stats.json \
            --rounds 5
 
-      随后使用 ``evaluations/realworld/realworld_r2_lingbotvlav2_eval.yaml`` 启动 R2 真机闭环评测（每个 50 步 chunk 执行前 ``execute_steps: 15`` 步即重规划，并将单步关节变化限制在 ``policy_max_joint_step: 0.05`` rad 内）：
+      随后使用 ``evaluations/realworld/realworld_r2_lingbotvlav2_eval.yaml`` 启动 R2 真机闭环评测（每个 50 步 chunk 执行前 ``execute_steps: 30`` 步即重规划，并将单步关节变化限制在 ``policy_max_joint_step: 0.03`` rad 内）：
 
       .. code-block:: bash
 

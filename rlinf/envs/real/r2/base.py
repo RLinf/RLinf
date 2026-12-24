@@ -66,8 +66,22 @@ class R2EnvConfig:
     camera_max_age: float = 0.5
     """Maximum age in seconds of a camera frame reused between control steps."""
 
+    camera_image_size: tuple[int, int] = (256, 256)
+    """Output ``(height, width)`` of each camera frame in observations."""
+
+    camera_center_crop: bool = False
+    """Whether to center-crop rectangular camera frames to a square before resizing."""
+
     active_arms: tuple[str, ...] = ("left", "right")
     """Active R2 arms controlled by the environment: subset of ``('left', 'right')``."""
+
+    hold_arms: tuple[str, ...] = ()
+    """Arms whose measured pose is held, ignoring policy arm and gripper commands.
+
+    Used when one arm holds an object while the other follows a policy: the
+    held arm re-sends its measured joints and gripper opening every step, so
+    policy noise cannot move it.
+    """
 
     reset_joint_qpos: list[float] = field(
         default_factory=lambda: [
@@ -154,10 +168,9 @@ class R2EnvConfig:
     policy_max_joint_step: Optional[float] = None
     """Largest move in radians one step may command each arm joint, or ``None``.
 
-    Set for a policy that outputs absolute joint targets, such as a VLA under
-    evaluation: each target is clipped to this distance from the joints the
-    previous step measured. Teleoperation bounds its own steps with
-    :pyattr:`joint_step_limits`.
+    Clip absolute policy targets relative to the latest joint feedback at
+    dispatch. With a step bound, streaming defaults to zero extrapolation.
+    An explicit positive max_extrapolation_s can carry setpoints past the bound.
     """
 
     policy_max_joint_offset: Optional[float] = None
@@ -191,6 +204,13 @@ class R2EnvConfig:
                 f"got {self.active_arms!r}."
             )
         num_joints = ARM_DOF * len(self.active_arms)
+        self.hold_arms = tuple(self.hold_arms)
+        if any(side not in self.active_arms for side in self.hold_arms):
+            raise ValueError(
+                "hold_arms must be a subset of active_arms, "
+                f"got hold_arms={self.hold_arms!r} and "
+                f"active_arms={self.active_arms!r}."
+            )
         low = np.asarray(self.joint_limit_low, dtype=np.float64).reshape(-1)
         high = np.asarray(self.joint_limit_high, dtype=np.float64).reshape(-1)
         if low.size == ARM_DOF and len(self.active_arms) == 2:
@@ -256,6 +276,18 @@ class R2EnvConfig:
             raise TypeError("reset_on_episode must be a bool.")
         if not isinstance(self.manual_episode_control_only, bool):
             raise TypeError("manual_episode_control_only must be a bool.")
+        if not isinstance(self.camera_center_crop, bool):
+            raise TypeError("camera_center_crop must be a bool.")
+        img_size = tuple(self.camera_image_size)
+        if len(img_size) != 2 or any(
+            isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0
+            for dim in img_size
+        ):
+            raise ValueError(
+                "camera_image_size must be two positive integers (height, width), "
+                f"got {self.camera_image_size!r}."
+            )
+        self.camera_image_size = (int(img_size[0]), int(img_size[1]))
         if not str(self.task_description).strip():
             raise ValueError("task_description must be nonempty.")
         self.task_description = str(self.task_description)
@@ -365,6 +397,10 @@ class R2Env(gym.Env):
         if controller_node_rank is None:
             controller_node_rank = self.node_rank
 
+        motion_profile = hardware.motion_profile
+        if self.config.policy_max_joint_step is not None:
+            motion_profile = {"max_extrapolation_s": 0.0, **(motion_profile or {})}
+
         self.robot = R2Robot.build(
             body_dof=hardware.body_dof,
             end_effector_type=hardware.end_effector_type,
@@ -376,7 +412,7 @@ class R2Env(gym.Env):
             enable_fault_recovery=hardware.enable_fault_recovery,
             max_recovery_attempts=hardware.max_recovery_attempts,
             recovery_cooldown_window=hardware.recovery_cooldown_window,
-            motion_profile=hardware.motion_profile,
+            motion_profile=motion_profile,
             gripper_min_closure=hardware.gripper_min_closure,
             env_idx=self.env_idx,
             node_rank=controller_node_rank,
@@ -444,8 +480,9 @@ class R2Env(gym.Env):
             )
 
         spaces: dict[str, gym.Space] = {"state": gym.spaces.Dict(state_spaces)}
+        img_h, img_w = self.config.camera_image_size
         frames = {
-            cam_name: gym.spaces.Box(0, 255, shape=(128, 128, 3), dtype=np.uint8)
+            cam_name: gym.spaces.Box(0, 255, shape=(img_h, img_w, 3), dtype=np.uint8)
             for cam_name in (self.hardware.cameras or [])
         }
         if frames:
@@ -539,27 +576,38 @@ class R2Env(gym.Env):
 
         ee_moved = False
         if not self.config.is_dummy and self.robot is not None:
+            held_arms = set(self.config.hold_arms)
+            step = self.config.policy_max_joint_step
+            offset_limit = self.config.policy_max_joint_offset
+            need_anchor = offset_limit is not None and self._policy_anchor is None
+            # The previous observation predates camera waits and asynchronous motion.
+            if step is not None or held_arms or need_anchor:
+                self._read_state()
+            if need_anchor:
+                self._policy_anchor = self._joints.copy()
             robot_action: dict[str, Any] = {}
             offset = 0
             ee_targets: list[np.ndarray] = []
             for idx, side in enumerate(self._active_arms):
                 q_slice = slice(idx * ARM_DOF, (idx + 1) * ARM_DOF)
                 q_target = action[offset : offset + ARM_DOF]
-                step = self.config.policy_max_joint_step
-                offset_limit = self.config.policy_max_joint_offset
-                if step is not None or offset_limit is not None:
-                    if not self._has_measured_state:
-                        self._get_observation()
-                    if self._policy_anchor is None:
-                        self._policy_anchor = self._joints.copy()
-                if offset_limit is not None:
-                    anchor = self._policy_anchor[q_slice]
-                    q_target = np.clip(
-                        q_target, anchor - offset_limit, anchor + offset_limit
-                    )
-                if step is not None:
-                    measured = self._joints[q_slice]
-                    q_target = np.clip(q_target, measured - step, measured + step)
+                if side in held_arms:
+                    # Keep the arm where it is: ignore the policy's joint target
+                    # and re-send the measured joints every step.
+                    q_target = self._action_state[offset : offset + ARM_DOF]
+                else:
+                    if offset_limit is not None:
+                        anchor = self._policy_anchor[q_slice]
+                        q_target = np.clip(
+                            q_target, anchor - offset_limit, anchor + offset_limit
+                        )
+                    if step is not None:
+                        measured_joints = self._joints[q_slice]
+                        q_target = np.clip(
+                            q_target,
+                            measured_joints - step,
+                            measured_joints + step,
+                        )
                 q_target = np.clip(
                     q_target,
                     self._joint_limit_low[q_slice],
@@ -571,9 +619,11 @@ class R2Env(gym.Env):
                     "arm": {"joint_position": q_target},
                 }
                 if self._ee_key is not None and self._ee_dim > 0:
-                    ee_target = np.clip(
-                        action[offset : offset + self._ee_dim], 0.0, 1.0
-                    ).astype(np.float32)
+                    if side in held_arms:
+                        ee_target = self._action_state[offset : offset + self._ee_dim]
+                    else:
+                        ee_target = action[offset : offset + self._ee_dim]
+                    ee_target = np.clip(ee_target, 0.0, 1.0).astype(np.float32)
                     offset += self._ee_dim
                     side_cmd[self._ee_key] = {"target": ee_target}
                     ee_targets.append(ee_target)
@@ -597,6 +647,10 @@ class R2Env(gym.Env):
         else:
             self._action_state = action.copy()
 
+        # Wait out the control period before observing so returned joint states
+        # and camera frames reflect the motion this step actually commanded.
+        self._pace(start_time)
+
         self._num_steps += 1
         observation = self._get_observation()
         if not self.config.manual_episode_control_only:
@@ -618,6 +672,10 @@ class R2Env(gym.Env):
                 if self.config.truncate_on_fault_recovery:
                     truncated = True
                     info["fault_truncated"] = True
+        return observation, reward, terminated, truncated, info
+
+    def _pace(self, start_time: float) -> None:
+        """Sleep out the remainder of the control period."""
         period = 1.0 / self.config.step_frequency
         cycle_start = (
             self._last_step_end
@@ -628,7 +686,6 @@ class R2Env(gym.Env):
         step_time = time.monotonic() - cycle_start
         time.sleep(max(0.0, period - step_time))
         self._last_step_end = time.monotonic()
-        return observation, reward, terminated, truncated, info
 
     def get_joint_positions(self) -> np.ndarray:
         """Return measured joints and end-effectors laid out in ``action_parts()`` order."""
@@ -760,11 +817,8 @@ class R2Env(gym.Env):
             reward -= self.config.gripper_penalty
         return reward
 
-    def _get_observation(self) -> dict[str, Any]:
-        """Return the robot state and any camera frames."""
-        if self.config.is_dummy or self.robot is None:
-            return self._base_observation_space.sample()
-
+    def _read_state(self) -> dict[str, np.ndarray]:
+        """Refresh joint and effector measurements without waiting for cameras."""
         state_source = (
             self._state_robot if self._state_robot is not None else self.robot
         )
@@ -803,7 +857,7 @@ class R2Env(gym.Env):
             action_chunks.append(np.zeros(3, dtype=np.float32))
         self._action_state = np.concatenate(action_chunks).astype(np.float32)
         self._has_measured_state = True
-        state_obs: dict[str, Any] = {
+        state_obs: dict[str, np.ndarray] = {
             "arm_joint_position": joints,
             "tcp_pose": np.concatenate(tcp_chunks),
         }
@@ -819,9 +873,19 @@ class R2Env(gym.Env):
                 raw["base"]["base_velocity"], dtype=np.float32
             ).reshape(3)
 
-        observation: dict[str, Any] = {"state": state_obs}
+        return state_obs
+
+    def _get_observation(self) -> dict[str, Any]:
+        """Return the robot state and any camera frames."""
+        if self.config.is_dummy or self.robot is None:
+            return self._base_observation_space.sample()
+
+        # Capture camera frames before reading joint state so any camera wait
+        # does not make the returned joint state lag behind the frames.
+        observation: dict[str, Any] = {}
         if "frames" in self.observation_space.spaces:
             observation["frames"] = self._get_camera_frames()
+        observation["state"] = self._read_state()
         return observation
 
     def _open_cameras(self) -> None:
@@ -836,12 +900,16 @@ class R2Env(gym.Env):
         self._cameras = []
 
     def _crop_frame(self, frame: np.ndarray, size: tuple[int, int]) -> np.ndarray:
-        """Centre-crop to a square, then resize to the declared frame size."""
+        """Optionally center-crop to a square, then resize to ``size`` ``(width, height)``."""
         height, width, _ = frame.shape
-        side = min(height, width)
-        top = (height - side) // 2
-        left = (width - side) // 2
-        return cv2.resize(frame[top : top + side, left : left + side], size)
+        if self.config.camera_center_crop:
+            side = min(height, width)
+            top = (height - side) // 2
+            left = (width - side) // 2
+            frame = frame[top : top + side, left : left + side]
+        if (frame.shape[1], frame.shape[0]) == size:
+            return frame.copy()
+        return cv2.resize(frame, size)
 
     def _get_camera_frames(self) -> dict[str, np.ndarray]:
         """Read one frame per camera."""

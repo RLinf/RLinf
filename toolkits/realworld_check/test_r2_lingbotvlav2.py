@@ -92,7 +92,14 @@ def main() -> None:
     parser.add_argument("--model-path", type=Path, default=None)
     parser.add_argument("--tokenizer-path", type=Path, default=None)
     parser.add_argument("--ckpt", type=Path, default=None)
+    parser.add_argument("--robot-config", type=Path, default=None)
+    parser.add_argument("--training-config", type=Path, default=None)
     parser.add_argument("--stats", type=Path, default=None)
+    parser.add_argument(
+        "--zero-noise",
+        action="store_true",
+        help="Start flow-ODE denoising from deterministic zeros during evaluation.",
+    )
     parser.add_argument("--task", default="pick up the cube and place into the bowl")
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--interval", type=float, default=1.0)
@@ -145,8 +152,14 @@ def main() -> None:
             cfg.tokenizer_path = str(args.tokenizer_path)
         if args.ckpt is not None:
             cfg.lingbotvlav2.sft_ckpt_path = str(args.ckpt)
+        if args.robot_config is not None:
+            cfg.lingbotvlav2.robot_config_path = str(args.robot_config)
+        if args.training_config is not None:
+            cfg.lingbotvlav2.training_config_path = str(args.training_config)
         if args.stats is not None:
             cfg.lingbotvlav2.stats_path = str(args.stats)
+        if args.zero_noise:
+            cfg.lingbotvlav2.eval_zero_noise = True
         t0 = time.monotonic()
         model = get_model(cfg, torch_dtype=torch.bfloat16).to("cuda").eval()
         print(
