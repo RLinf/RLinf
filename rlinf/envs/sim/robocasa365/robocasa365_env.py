@@ -15,13 +15,16 @@
 """RoboCasa365 environment wrapper for RLinf."""
 
 import copy
+import functools
 from typing import Any, Optional, Union
 
 import gymnasium as gym
 import numpy as np
 import torch
 
-from rlinf.envs.sim.robocasa.venv import RobocasaSubprocEnv
+from rlinf.envs.env import ActionContext
+from rlinf.envs.process import ProcessConfig, per_env
+from rlinf.envs.sim.robocasa.utils import RobocasaWorkerEnv
 from rlinf.envs.sim.robocasa365.utils import (
     _build_benchmark_selection,
     _cfg_to_python,
@@ -33,6 +36,7 @@ from rlinf.envs.sim.robocasa365.utils import (
     validate_robocasa365_eval_horizons,
 )
 from rlinf.envs.utils import list_of_dict_to_dict_of_list, to_tensor
+from rlinf.envs.vector_env import BatchVectorEnv
 
 
 class Robocasa365Env(gym.Env):
@@ -267,7 +271,7 @@ class Robocasa365Env(gym.Env):
             ]
             if changed_env_ids.size:
                 env_fns = self.get_env_fns(env_idx=changed_env_ids)
-                self.env.reconfigure_env_fns(env_fns, changed_env_ids)
+                self.env.on(changed_env_ids).reconfigure(per_env(env_fns))
 
         return affected_env_ids
 
@@ -275,7 +279,10 @@ class Robocasa365Env(gym.Env):
         self._refresh_task_context()
 
         env_fns = self.get_env_fns()
-        self.env = RobocasaSubprocEnv(env_fns)
+        self.env = BatchVectorEnv(
+            [functools.partial(RobocasaWorkerEnv, fn) for fn in env_fns],
+            process=ProcessConfig.from_cfg(self.cfg),
+        )
 
     def _refresh_task_context(self):
         self.task_descriptions = [
@@ -563,7 +570,9 @@ class Robocasa365Env(gym.Env):
         if isinstance(env_idx, int):
             env_idx = [env_idx]
 
-        raw_obs, info_list = self.env.reset(id=env_idx)
+        reset_results = self.env.on(env_idx).reset()
+        raw_obs = [r[0] for r in reset_results]
+        info_list = [r[1] for r in reset_results]
 
         if self.current_raw_obs is None:
             self.current_raw_obs = [None] * self.num_envs
@@ -617,8 +626,9 @@ class Robocasa365Env(gym.Env):
 
         self._elapsed_steps += 1
 
-        raw_obs, rewards, dones, info_lists = self.env.step(actions)
-        del rewards, dones
+        step_results = self.env.call("step", per_env(actions))
+        raw_obs = [r[0] for r in step_results]
+        info_lists = [r[3] for r in step_results]
         self.current_raw_obs = raw_obs
         self.current_info_list = info_lists
 
@@ -749,3 +759,66 @@ class Robocasa365Env(gym.Env):
         """Close the vectorized RoboCasa365 environments."""
         if hasattr(self, "env"):
             self.env.close()
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> np.ndarray:
+        """Prepare actions for RoboCasa365 mobile-manipulation envs."""
+        from collections.abc import Mapping
+
+        from rlinf.envs.serving.inspector import _EnvInspector
+
+        raw = context.to_numpy(raw_chunk_actions)
+        action_space_cfg = _EnvInspector.cfg_get(context.env_cfg, "action_space")
+        if (
+            action_space_cfg is not None
+            and not isinstance(action_space_cfg, (str, bytes))
+            and (not isinstance(action_space_cfg, Mapping) or bool(action_space_cfg))
+        ):
+            env_action_dim = _EnvInspector.cfg_get(
+                action_space_cfg, "env_action_dim", context.action_dim
+            )
+            openpi_valid_action_slice = _EnvInspector.cfg_get(
+                action_space_cfg, "openpi_valid_action_slice", [0, env_action_dim]
+            )
+            disable_base_control = _EnvInspector.cfg_get(
+                action_space_cfg, "disable_base_control", False
+            )
+            base_mode_index = _EnvInspector.cfg_get(
+                action_space_cfg, "base_mode_index", env_action_dim - 1
+            )
+            binarize_gripper_control = _EnvInspector.cfg_get(
+                action_space_cfg, "binarize_gripper_control", True
+            )
+
+            if context.is_openpi:
+                start_idx, end_idx = openpi_valid_action_slice
+                actions_env = raw[..., start_idx:end_idx].copy().astype(np.float32)
+                if actions_env.shape[-1] != env_action_dim:
+                    raise ValueError(
+                        f"RoboCasa365 OpenPI expects {env_action_dim}D action, "
+                        f"but got {actions_env.shape[-1]}D from slice "
+                        f"{openpi_valid_action_slice}. raw shape={raw.shape}"
+                    )
+                if binarize_gripper_control and env_action_dim >= 12:
+                    actions_env[..., 6] = np.where(actions_env[..., 6] < 0.5, -1.0, 1.0)
+                    actions_env[..., 11] = np.where(
+                        actions_env[..., 11] < 0.5, -1.0, 1.0
+                    )
+                if disable_base_control and env_action_dim >= 12:
+                    actions_env[..., 7:10] = 0.0
+                    actions_env[..., 10] = 0.0
+                    if 0 <= base_mode_index < env_action_dim:
+                        actions_env[..., base_mode_index] = -1.0
+                return actions_env
+
+            chunk_actions = raw[..., :env_action_dim].copy()
+            if disable_base_control and env_action_dim >= 12:
+                chunk_actions[..., 7:10] = 0.0
+                chunk_actions[..., 10] = 0.0
+                if 0 <= base_mode_index < env_action_dim:
+                    chunk_actions[..., base_mode_index] = -1.0
+            return chunk_actions
+
+        from rlinf.envs.sim.robocasa.robocasa_env import RobocasaEnv
+
+        return RobocasaEnv.prepare_actions(raw_chunk_actions, context)

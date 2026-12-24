@@ -26,14 +26,11 @@ from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 from rlinf.hybrid_engines.megatron.multimodal_inputs import build_ragged_model_inputs
 from rlinf.hybrid_engines.megatron.utils import postprocess_ragged_seqs
 from rlinf.scheduler import Channel
+from rlinf.utils.actor_batch_ops import normalize_ragged_advantages
 from rlinf.utils.data_iter_utils import (
     get_iterator_k_split,
 )
-from rlinf.utils.distributed import (
-    compute_rollout_metrics_dynamic,
-    masked_stats,
-    normalize_from_stats,
-)
+from rlinf.utils.distributed import compute_unified_rollout_metrics
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.utils.utils import (
     MicrobatchLossContext,
@@ -126,8 +123,8 @@ class MAMegatronCritic(DynamicMegatronBatchMixin, MegatronCritic):
         group = self.get_rollout_metrics_group(batch)
         if group is None:
             return None
-        metrics, _, _ = compute_rollout_metrics_dynamic(
-            batch, self.cfg.data.max_prompt_length, self.response_len, group
+        metrics, _, _ = compute_unified_rollout_metrics(
+            batch, data_parallel_group=group
         )
         return cpu_dict(metrics)
 
@@ -147,18 +144,17 @@ class MAMegatronCritic(DynamicMegatronBatchMixin, MegatronCritic):
             )
         )
         if self.cfg.algorithm.normalize_advantages:
-            stats = masked_stats(
-                torch.cat(advantages).to(self.torch_device_type),
-                torch.cat(batch["response_mask"]).to(self.torch_device_type),
+            dp_group = (
+                parallel_state.get_data_parallel_group()
+                if torch.distributed.is_initialized()
+                else None
             )
-            if torch.distributed.is_initialized():
-                torch.distributed.all_reduce(
-                    stats, group=parallel_state.get_data_parallel_group()
-                )
-            advantages = [
-                normalize_from_stats(row, stats.cpu()).masked_fill(~mask, 0.0)
-                for row, mask in zip(advantages, batch["response_mask"])
-            ]
+            advantages = normalize_ragged_advantages(
+                advantages,
+                batch["response_mask"],
+                dp_group=dp_group,
+                device=self.torch_device_type,
+            )
         batch["advantages"] = advantages
         batch["returns"] = returns
         return batch
