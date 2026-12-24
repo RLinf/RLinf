@@ -2253,6 +2253,7 @@ def _multi_turn_actor(dynamic):
     actor._payload_channels = None
     actor._mm_image_cache = {}
     actor.torch_platform = torch.cpu
+    actor.reinpp_kl_beta = 0.0
     actor.enable_dynamic_batch_size = dynamic
     actor.max_tokens_per_mbs = 20
     actor.tokenizer = SimpleNamespace(eos_token_id=0)
@@ -7704,7 +7705,6 @@ def test_ma_fsdp_run_training_pack_traj_valid_token_scale_reset(tmp_path, monkey
                 return None
 
             actor._load_weight_and_optimizer = _noop
-            actor._compute_rollout_metrics = _noop
             actor.get_rollout_metrics_group = _noop
             actor.get_step_batch = lambda ch: (copy.deepcopy(folded), [])
             seen_scales = []
