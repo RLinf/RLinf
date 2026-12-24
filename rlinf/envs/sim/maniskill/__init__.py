@@ -84,7 +84,10 @@ def configure_maniskill_env(
     "maniskill",
     batched=True,
     lazy=True,
-    config_policy=EnvConfigPolicy(validate=configure_maniskill_env),
+    config_policy=EnvConfigPolicy(
+        validate=configure_maniskill_env,
+        skip_intermediate_renders_default=True,
+    ),
 )
 def load_maniskill(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`ManiskillEnv` and register custom ManiSkill tasks."""

@@ -403,7 +403,7 @@ class ProcessConfig:
         cls,
         render_api: RenderAPI,
         *,
-        total_local_workers: int = 1,
+        total_local_workers: int | None = 1,
         host: HostCapabilities | None = None,
         explicit_env: Mapping[str, str] | None = None,
         host_env: Mapping[str, str] | None = None,
@@ -431,10 +431,18 @@ class ProcessConfig:
             return key not in user_env and not parent_env.get(key)
 
         if use_soft:
-            if render_api == "opengl":
-                if _is_unset("MUJOCO_GL") and caps.has_osmesa:
+            if render_api == "opengl" and caps.has_osmesa:
+                # Launcher scripts and robosuite default MUJOCO_GL to "egl" in
+                # the parent environment; override stale EGL defaults to OSMesa
+                # on compute-only hosts unless the caller explicitly pinned
+                # process.env_vars.
+                if "MUJOCO_GL" not in user_env and (
+                    parent_env.get("MUJOCO_GL") or ""
+                ).lower() in ("", "egl"):
                     resolved["MUJOCO_GL"] = "osmesa"
-                if _is_unset("PYOPENGL_PLATFORM") and caps.has_osmesa:
+                if "PYOPENGL_PLATFORM" not in user_env and (
+                    parent_env.get("PYOPENGL_PLATFORM") or ""
+                ).lower() in ("", "egl"):
                     resolved["PYOPENGL_PLATFORM"] = "osmesa"
             elif render_api == "vulkan" and caps.software_vulkan_icd is not None:
                 # ROCm venv activation often points VK_ICD_FILENAMES at radeon_icd,
@@ -451,12 +459,14 @@ class ProcessConfig:
             if _is_unset("MESA_SHADER_CACHE_DIR"):
                 resolved["MESA_SHADER_CACHE_DIR"] = caps.default_shader_cache_dir
 
-        if _is_unset("LP_NUM_THREADS"):
+        if total_local_workers is not None and _is_unset("LP_NUM_THREADS"):
             workers = max(1, int(total_local_workers))
             cores_per_worker = max(1, len(caps.available_cpus) // workers)
             # Leave 1 core for Python/physics (2 for Vulkan lavapipe's internal queues).
+            # Mesa llvmpipe/lavapipe scales up to 8 threads when few workers share a host
+            # and stays bounded by cores_per_worker under high worker concurrency.
             reserve = 2 if render_api == "vulkan" else 1
-            lp_threads = max(1, min(4, cores_per_worker - reserve))
+            lp_threads = max(1, min(8, cores_per_worker - reserve))
             resolved["LP_NUM_THREADS"] = str(lp_threads)
 
         return resolved
@@ -466,7 +476,7 @@ class ProcessConfig:
         cls,
         render_api: RenderAPI,
         *,
-        total_local_workers: int = 1,
+        total_local_workers: int | None = None,
         host: HostCapabilities | None = None,
         explicit_env: Mapping[str, str] | None = None,
         environ: MutableMapping[str, str] | None = None,
@@ -475,7 +485,9 @@ class ProcessConfig:
 
         Updates ``environ`` (defaulting to ``os.environ``) without overwriting
         explicit user settings, creates ``MESA_SHADER_CACHE_DIR`` when set, and
-        returns the applied key-value pairs.
+        returns the applied key-value pairs. Leave ``total_local_workers`` unset
+        for pre-import calls so ``LP_NUM_THREADS`` is deferred until the worker
+        pool size is known.
         """
         target: MutableMapping[str, str] = os.environ if environ is None else environ
         soft_env = cls.resolve_software_render_env(

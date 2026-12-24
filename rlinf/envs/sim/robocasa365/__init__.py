@@ -36,6 +36,9 @@ if TYPE_CHECKING:
 )
 def load_robocasa365(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`Robocasa365Env`."""
+    from rlinf.envs.process import ProcessConfig
+
+    ProcessConfig.apply_software_render_env("opengl")
     from rlinf.envs.sim.robocasa365.robocasa365_env import Robocasa365Env
 
     return Robocasa365Env

@@ -141,13 +141,17 @@ class CalvinEnv(gym.Env):
         )
 
     def get_env_fns(self):
+        from rlinf.envs.host import HostCapabilities
+
         env_fn_params = self.get_env_fn_params()
-        egl_device = str(self.seed_offset)
+        has_hw_gfx = HostCapabilities.probe().has_hardware_graphics
+        egl_device = str(self.seed_offset) if has_hw_gfx else None
         env_fns = []
         for env_fn_param in env_fn_params:
 
             def env_fn(params=env_fn_param, egl_id=egl_device):
-                os.environ["EGL_VISIBLE_DEVICES"] = egl_id
+                if egl_id is not None:
+                    os.environ["EGL_VISIBLE_DEVICES"] = egl_id
                 env = make_env(**params)
                 return env
 
@@ -329,8 +333,10 @@ class CalvinEnv(gym.Env):
         return infos
 
     def _extract_image_and_state(self, obs):
-        img = obs["rgb_obs"]["rgb_static"]
-        wrist_img = obs["rgb_obs"]["rgb_gripper"]
+        # PyBullet's software TinyRenderer returns int64 RGB arrays; normalize
+        # to uint8 so downstream image transforms match EGL output.
+        img = np.asarray(obs["rgb_obs"]["rgb_static"], dtype=np.uint8)
+        wrist_img = np.asarray(obs["rgb_obs"]["rgb_gripper"], dtype=np.uint8)
         state = obs["robot_obs"][:7]
 
         return {

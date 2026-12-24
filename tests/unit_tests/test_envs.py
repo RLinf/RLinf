@@ -2511,9 +2511,22 @@ def test_apply_software_render_env_and_sim_policies(tmp_path, monkeypatch):
         default_shader_cache_dir=str(cache_dir),
     )
 
+    # Pre-import calls omit total_local_workers so LP_NUM_THREADS stays unset
+    # until env initialization knows the worker pool size.
+    preimport_env: dict[str, str] = {}
+    applied_pre = ProcessConfig.apply_software_render_env(
+        "opengl",
+        host=soft_host,
+        environ=preimport_env,
+    )
+    assert applied_pre["MUJOCO_GL"] == "osmesa"
+    assert "LP_NUM_THREADS" not in applied_pre
+    assert "LP_NUM_THREADS" not in preimport_env
+
     # Explicit target dict is populated without mutating parent os.environ.
     monkeypatch.delenv("VK_ICD_FILENAMES", raising=False)
     monkeypatch.delenv("MUJOCO_GL", raising=False)
+    monkeypatch.delenv("LP_NUM_THREADS", raising=False)
     child_env: dict[str, str] = {"PATH": "/usr/bin"}
     applied = ProcessConfig.apply_software_render_env(
         "vulkan",
@@ -2525,11 +2538,13 @@ def test_apply_software_render_env_and_sim_policies(tmp_path, monkeypatch):
     assert (
         child_env["VK_ICD_FILENAMES"] == "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
     )
+    assert applied["LP_NUM_THREADS"] == "8"
     assert child_env["MESA_SHADER_CACHE_DIR"] == str(cache_dir)
     assert cache_dir.is_dir()
     assert "VK_ICD_FILENAMES" not in os.environ
 
-    # Explicit user vars in target dict are preserved.
+    # Stale EGL defaults in target dict are overridden to OSMesa on compute-only
+    # hosts, while explicit process.env_vars and non-EGL backends are preserved.
     gl_env: dict[str, str] = {"MUJOCO_GL": "egl"}
     applied_gl = ProcessConfig.apply_software_render_env(
         "opengl",
@@ -2537,9 +2552,20 @@ def test_apply_software_render_env_and_sim_policies(tmp_path, monkeypatch):
         host=soft_host,
         environ=gl_env,
     )
-    assert "MUJOCO_GL" not in applied_gl
-    assert gl_env["MUJOCO_GL"] == "egl"
+    assert applied_gl["MUJOCO_GL"] == "osmesa"
+    assert gl_env["MUJOCO_GL"] == "osmesa"
     assert gl_env["PYOPENGL_PLATFORM"] == "osmesa"
+    assert applied_gl["LP_NUM_THREADS"] == "7"
+
+    pinned_gl_env: dict[str, str] = {}
+    applied_pinned = ProcessConfig.apply_software_render_env(
+        "opengl",
+        total_local_workers=8,
+        host=soft_host,
+        explicit_env={"MUJOCO_GL": "egl"},
+        environ=pinned_gl_env,
+    )
+    assert "MUJOCO_GL" not in applied_pinned
 
     # Updated EnvConfigPolicy defaults across adapted simulators.
     for env_name in (
@@ -2556,6 +2582,10 @@ def test_apply_software_render_env_and_sim_policies(tmp_path, monkeypatch):
     for env_name in ("dexjoco", "habitat", "d4rl"):
         policy = EnvRegistry.get_config_policy(env_name)
         assert policy.supports_concurrent_reset is True, env_name
+    assert (
+        EnvRegistry.get_config_policy("maniskill").skip_intermediate_renders_default
+        is True
+    )
 
 
 def test_robocasa_worker_and_chunk_step_skip_intermediate_renders():
@@ -2658,9 +2688,40 @@ def test_robocasa_worker_and_chunk_step_skip_intermediate_renders():
     assert rc_events[-1] == ("render", True)
 
 
-def test_calvin_worker_and_chunk_step_skip_intermediate_renders():
+def test_calvin_worker_and_chunk_step_skip_intermediate_renders(monkeypatch):
     pytest.importorskip("calvin_env")
+    import os
+
+    from rlinf.envs.host import HostCapabilities
+    from rlinf.envs.sim.calvin import benchmark as calvin_benchmark
     from rlinf.envs.sim.calvin.calvin_gym_env import CalvinEnv, _CalvinWorkerEnv
+
+    # On compute-only hosts, make_env disables EGL unless explicitly requested.
+    soft_host = HostCapabilities(
+        os_name="Linux",
+        arch="aarch64",
+        kernel="6.8.0",
+        cpu_count=8,
+        available_cpus=tuple(range(8)),
+        numa_cpus=(tuple(range(8)),),
+        total_memory_mb=65536,
+        has_kvm_rw=False,
+        render_nodes=(),
+        has_hardware_graphics=False,
+        software_vulkan_icd=None,
+        has_osmesa=True,
+        default_shader_cache_dir="/tmp/shader_cache",
+    )
+    monkeypatch.setattr(HostCapabilities, "probe", classmethod(lambda cls: soft_host))
+    seen_use_egl: list[bool] = []
+    monkeypatch.setattr(
+        calvin_benchmark.hydra.utils,
+        "instantiate",
+        lambda _cfg, **kw: seen_use_egl.append(bool(kw["use_egl"])) or object(),
+    )
+    calvin_benchmark.make_env()
+    calvin_benchmark.make_env(use_egl=True)
+    assert seen_use_egl == [False, True]
 
     calls: list[str] = []
 
@@ -2698,9 +2759,10 @@ def test_calvin_worker_and_chunk_step_skip_intermediate_renders():
             return [
                 (
                     {
+                        # Match PyBullet TinyRenderer's int64 RGB output.
                         "rgb_obs": {
-                            "rgb_static": np.zeros((4, 4, 3), dtype=np.uint8),
-                            "rgb_gripper": np.zeros((4, 4, 3), dtype=np.uint8),
+                            "rgb_static": np.zeros((4, 4, 3), dtype=np.int64),
+                            "rgb_gripper": np.zeros((4, 4, 3), dtype=np.int64),
                         },
                         "robot_obs": np.zeros(15, dtype=np.float32),
                     },
@@ -2712,7 +2774,14 @@ def test_calvin_worker_and_chunk_step_skip_intermediate_renders():
             ]
 
     cenv = object.__new__(CalvinEnv)
-    cenv.cfg = OmegaConf.create({"max_episode_steps": 50, "reward_coef": 1.0})
+    cenv.cfg = OmegaConf.create(
+        {
+            "max_episode_steps": 50,
+            "reward_coef": 1.0,
+            "task_suite_name": "calvin_d",
+        }
+    )
+    cenv.seed_offset = 1
     cenv.num_envs = 2
     cenv.auto_reset = False
     cenv.ignore_terminations = False
@@ -2727,6 +2796,12 @@ def test_calvin_worker_and_chunk_step_skip_intermediate_renders():
     cenv._reset_current_task = lambda _s, _infos: None
     cenv.env = _FakeCalvinVec()
     cenv.skip_intermediate_renders = True
+
+    # On compute-only hosts, get_env_fns leaves EGL_VISIBLE_DEVICES unset.
+    monkeypatch.delenv("EGL_VISIBLE_DEVICES", raising=False)
+    fns = cenv.get_env_fns()
+    fns[0]()
+    assert "EGL_VISIBLE_DEVICES" not in os.environ
 
     obs_list, _, _, _, _ = cenv.chunk_step(np.zeros((2, 4, 7), dtype=np.float32))
     assert calvin_events == [
@@ -2744,6 +2819,8 @@ def test_calvin_worker_and_chunk_step_skip_intermediate_renders():
         4,
         3,
     )
+    assert obs_list[-1]["main_images"].dtype == torch.uint8
+    assert obs_list[-1]["wrist_images"].dtype == torch.uint8
 
 
 def test_metaworld_chunk_step_skip_intermediate_renders():
@@ -2800,3 +2877,59 @@ def test_metaworld_chunk_step_skip_intermediate_renders():
     obs_list_full, _, _, _, _ = env.chunk_step(actions)
     assert render_calls == 5
     assert all(o is not None for o in obs_list_full)
+
+
+def test_maniskill_chunk_step_skip_intermediate_renders():
+    pytest.importorskip("mani_skill")
+    from rlinf.envs.sim.maniskill.maniskill_env import ManiskillEnv
+
+    seen_modes: list[str] = []
+
+    class _FakeBaseEnv:
+        def __init__(self, fail_at: int | None = None) -> None:
+            self._obs_mode = "rgb+segmentation"
+            self.device = torch.device("cpu")
+            self.num_envs = 2
+            self.fail_at = fail_at
+            self.calls = 0
+
+        @property
+        def unwrapped(self):
+            return self
+
+        def step(self, _actions):
+            self.calls += 1
+            seen_modes.append(self._obs_mode)
+            if self.fail_at is not None and self.calls == self.fail_at:
+                raise RuntimeError("step failed")
+            raw_obs = None if self._obs_mode == "none" else {"rendered": True}
+            return (
+                raw_obs,
+                torch.zeros(2),
+                torch.zeros(2, dtype=torch.bool),
+                torch.zeros(2, dtype=torch.bool),
+                {},
+            )
+
+    ms_env = object.__new__(ManiskillEnv)
+    ms_env.env = _FakeBaseEnv()
+    ms_env.auto_reset = False
+    ms_env.ignore_terminations = False
+    ms_env.use_rel_reward = False
+    ms_env.record_metrics = False
+    ms_env.skip_intermediate_renders = True
+    ms_env._wrap_obs = lambda raw, infos=None: {"wrapped": raw["rendered"]}
+    ms_env._calc_step_reward = lambda reward, _infos: reward
+    ms_env._record_metrics = lambda _reward, infos: infos
+
+    actions = torch.zeros((2, 4, 7))
+    obs_list, _, _, _, _ = ms_env.chunk_step(actions)
+    assert seen_modes == ["none", "none", "none", "rgb+segmentation"]
+    assert obs_list == [None, None, None, {"wrapped": True}]
+    assert ms_env.env._obs_mode == "rgb+segmentation"
+
+    seen_modes.clear()
+    ms_env.env = _FakeBaseEnv(fail_at=2)
+    with pytest.raises(RuntimeError, match="step failed"):
+        ms_env.chunk_step(actions)
+    assert ms_env.env._obs_mode == "rgb+segmentation"
