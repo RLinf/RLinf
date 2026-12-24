@@ -1783,22 +1783,6 @@ install_sglang() {
     echo "[install.sh] Installed sglang ${version}${*:+ with extras: $*} for $(agentic_cuda_line)."
 }
 
-# Installs vLLM $1 for the CUDA line, then the extras named by the other args.
-install_vllm() {
-    local version="$1" extra extra_req
-    shift
-    install_engine_requirements "$(agentic_requirements_file vllm "$version")"
-    for extra in "$@"; do
-        extra_req="$SCRIPT_DIR/agentic/vllm_${version}_${extra}.txt"
-        if [ ! -f "$extra_req" ]; then
-            echo "[install.sh] ERROR: vllm ${version} has no '${extra}' requirements (${extra_req})." >&2
-            exit 1
-        fi
-        install_engine_requirements "$extra_req"
-    done
-    echo "[install.sh] Installed vllm ${version}${*:+ with extras: $*} for $(agentic_cuda_line)."
-}
-
 derive_torchcodec_spec() {
     local tmaj="$1" tmin="$2"
     [ "$tmaj" = "2" ] || { echo ""; return 0; }
@@ -5209,8 +5193,6 @@ install_agentic() {
     uv sync --extra agentic --active "${PLATFORM_UV_SYNC_ARGS[@]}" --no-install-project
     if [ "$engine" = "sglang" ]; then
         install_sglang "$engine_ver"
-    elif [ "$engine" = "vllm" ]; then
-        install_vllm "$engine_ver"
     else
         install_engine_requirements "$engine_req"
     fi
