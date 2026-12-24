@@ -22,6 +22,7 @@ from omegaconf import DictConfig
 
 from rlinf.data.schema.actor_batch import DynamicActorBatch, TokenRows
 from rlinf.scheduler import Worker
+from rlinf.scheduler.worker import get_current_device
 from rlinf.utils.data_iter_utils import (
     get_iterator_k_split,
     merge_list,
@@ -582,7 +583,7 @@ class RolloutResult:
 
         # when do_down_sample is enabled, there might be no valid rewards
         if self.rewards is not None and self.rewards.numel() == 0:
-            device = Worker.torch_device_type
+            device = get_current_device()
             batch = {
                 "input_ids": torch.zeros(
                     (0, training_seq_length), dtype=torch.long, device=device

@@ -33,7 +33,7 @@ from .routing import (
     split_channel_message,
     validate_batch_size,
 )
-from .worker import Worker, WorkerAddress
+from .worker import Worker, WorkerAddress, get_current_device
 from .worker_group import (
     ErrorPolicy,
     WorkerGroup,
@@ -56,6 +56,7 @@ __all__ = [
     "decoupled_build_recv_plan",
     "decoupled_build_send_plan",
     "get_batch_size",
+    "get_current_device",
     "get_group_info",
     "get_group_world_size",
     "infer_batch_size",

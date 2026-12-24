@@ -1739,6 +1739,67 @@ def test_attn_implementation_survives_a_probe_that_raises(monkeypatch):
     assert resolve_attn_implementation("flash_attention_2") == "sdpa"
 
 
+def test_ascend_worker_setup_defers_transformers_import(monkeypatch, tmp_path):
+    from rlinf.scheduler.hardware.accelerators.ascend_npu import AscendNPUManager
+
+    (tmp_path / "transformers.py").write_text("")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "transformers", raising=False)
+    AscendNPUManager.setup_worker_torch()
+    assert "transformers" not in sys.modules
+
+
+def test_get_current_device_handles_cpu_and_accelerator_platforms(monkeypatch):
+    from rlinf.scheduler import Worker
+    from rlinf.scheduler.worker import get_current_device
+
+    monkeypatch.setattr(Worker, "torch_device_type", None)
+    assert get_current_device() == torch.device("cpu")
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cuda")
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+    assert get_current_device() == torch.device("cpu")
+
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(current_device=lambda: 2),
+    )
+    assert get_current_device() == torch.device("cuda", 2)
+
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(current_device=lambda: torch.device("cpu")),
+    )
+    assert get_current_device() == torch.device("cpu")
+
+
+def test_dynamic_iterator_keeps_gloo_collectives_on_cpu(tmp_path, monkeypatch):
+    from rlinf.scheduler import Worker
+    from rlinf.utils.data_iter_utils import get_iterator_dynamic
+
+    # Gloo must not query the host's accelerator when choosing collective storage.
+    def accelerator_device():
+        raise AssertionError("Gloo must use CPU collectives")
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cuda")
+    monkeypatch.setattr(
+        Worker, "torch_platform", SimpleNamespace(current_device=accelerator_device)
+    )
+    dist.init_process_group(
+        "gloo", init_method=(tmp_path / "dynamic-gloo").as_uri(), rank=0, world_size=1
+    )
+    try:
+        batch = {"attention_mask": torch.tensor([[1, 1, 0], [1, 1, 1]])}
+        iterator, partitions, count = get_iterator_dynamic(batch, max_tokens_per_mbs=3)
+        assert count == 2
+        assert sorted(index for part in partitions for index in part) == [0, 1]
+        assert len(list(iterator)) == 2
+    finally:
+        dist.destroy_process_group()
+
+
 def test_attn_implementation_passes_through_non_flash_choices(monkeypatch):
     from rlinf.utils.attention import resolve_attn_implementation
 
@@ -4016,6 +4077,73 @@ class TestMegatronModelConfig:
                 AssertionError, match="load_mtp|mtp_loss_scaling_factor"
             ):
                 validate_megatron_cfg(cfg)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_packed_fa_matches_separate_causal_sequences(dtype):
+    """Check packed NPU outputs and gradients against independent CPU attention."""
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("Ascend NPU required")
+    from transformers import AttentionInterface, Qwen2Config
+    from transformers.models.qwen2.modeling_qwen2 import Qwen2Attention
+
+    from rlinf.scheduler.hardware.accelerators.ascend_npu import (
+        prepare_packed_fa_kwargs,
+    )
+
+    config = Qwen2Config(
+        hidden_size=256,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        attn_implementation="flash_attention_2",
+    )
+    module = Qwen2Attention(config, layer_idx=0)
+    generator = torch.Generator().manual_seed(1591)
+    reference = [
+        torch.randn(1, heads, 7, 64, generator=generator)
+        .to(dtype)
+        .float()
+        .requires_grad_()
+        for heads in (4, 2, 2)
+    ]
+    inputs = [
+        tensor.detach().to(device="npu", dtype=dtype).requires_grad_()
+        for tensor in reference
+    ]
+    positions = torch.tensor([[0, 1, 2, 0, 1, 2, 3]], device="npu")
+    kwargs = {"position_ids": positions}
+    prepare_packed_fa_kwargs(module, (), kwargs)
+    for side in ("q", "k"):
+        torch.testing.assert_close(
+            kwargs[f"cu_seq_lens_{side}"], torch.tensor([0, 3, 7], dtype=torch.int32)
+        )
+        assert kwargs[f"max_length_{side}"] == 4
+    output, _ = AttentionInterface()["flash_attention_2"](
+        module, *inputs, None, **kwargs
+    )
+    expected = torch.cat(
+        [
+            torch.nn.functional.scaled_dot_product_attention(
+                reference[0][:, :, start:end],
+                reference[1][:, :, start:end].repeat_interleave(2, dim=1),
+                reference[2][:, :, start:end].repeat_interleave(2, dim=1),
+                is_causal=True,
+            )
+            for start, end in ((0, 3), (3, 7))
+        ],
+        dim=2,
+    ).transpose(1, 2)
+    tolerance = 0.02 if dtype == torch.bfloat16 else 0.003
+    torch.testing.assert_close(
+        output.float().cpu(), expected, atol=tolerance, rtol=tolerance
+    )
+    output.float().square().mean().backward()
+    expected.square().mean().backward()
+    for actual, ref in zip(inputs, reference):
+        torch.testing.assert_close(
+            actual.grad.float().cpu(), ref.grad, atol=tolerance / 100, rtol=tolerance
+        )
 
 
 def _run_kl_probe(rank, init_file):
