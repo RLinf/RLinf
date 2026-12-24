@@ -31,24 +31,6 @@ if TYPE_CHECKING:
     from rlinf.utils.placement import ModelParallelComponentPlacement
 
 
-def _coerce_cfg_int(cfg: DictConfig, key: str, default: int, *, path: str) -> int:
-    value = cfg.get(key, None)
-    if value is None:
-        return default
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{path}.{key} must be an integer, found {value!r}.")
-    return int(value)
-
-
-def _coerce_cfg_float(cfg: DictConfig, key: str, default: float, *, path: str) -> float:
-    value = cfg.get(key, None)
-    if value is None:
-        return default
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{path}.{key} must be a number, found {value!r}.")
-    return float(value)
-
-
 class SGLangAgenticAdapter(AgenticSessionAdapter):
     """Agentic session adapter for router-backed SGLang HTTP servers."""
 
@@ -85,6 +67,8 @@ class SGLangAgenticAdapter(AgenticSessionAdapter):
         placement_factory: Callable[[], ModelParallelComponentPlacement],
     ) -> None:
         """Populate and validate SGLang router and session settings."""
+        from rlinf.config import coerce_cfg_float, coerce_cfg_int
+
         with open_dict(cfg):
             if cfg.rollout.get("router", None) is None:
                 cfg.rollout.router = {}
@@ -103,11 +87,11 @@ class SGLangAgenticAdapter(AgenticSessionAdapter):
                 if router_cfg.get("disable_retries", None) is None
                 else router_cfg.get("disable_retries")
             )
-            router_cfg.request_timeout_secs = _coerce_cfg_int(
+            router_cfg.request_timeout_secs = coerce_cfg_int(
                 router_cfg, "request_timeout_secs", 1800, path="rollout.router"
             )
             # The router CLI's argparse expects an integer for max-idle-secs.
-            router_cfg.max_idle_secs = _coerce_cfg_int(
+            router_cfg.max_idle_secs = coerce_cfg_int(
                 router_cfg, "max_idle_secs", 600, path="rollout.router"
             )
             router_cfg.disable_health_check = bool(
@@ -115,7 +99,7 @@ class SGLangAgenticAdapter(AgenticSessionAdapter):
                 if router_cfg.get("disable_health_check", None) is None
                 else router_cfg.get("disable_health_check")
             )
-            router_cfg.max_concurrent_requests = _coerce_cfg_int(
+            router_cfg.max_concurrent_requests = coerce_cfg_int(
                 router_cfg, "max_concurrent_requests", -1, path="rollout.router"
             )
             router_cfg.log_level = router_cfg.get("log_level", None) or "warn"
@@ -171,7 +155,7 @@ class SGLangAgenticAdapter(AgenticSessionAdapter):
                 "instances, which breaks the router's per-group worker pinning."
             )
         # sglang-router 0.3.x hardcodes a 50s forwarding pool idle timeout.
-        router_pool_idle = _coerce_cfg_float(
+        router_pool_idle = coerce_cfg_float(
             cfg.rollout.router,
             "pool_idle_timeout_secs",
             50.0,

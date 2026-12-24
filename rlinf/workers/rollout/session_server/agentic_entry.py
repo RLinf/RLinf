@@ -616,8 +616,8 @@ class AgenticEntry:
     def expire_discard_records(self) -> None:
         """Drop discard records older than their TTL.
 
-        The sweep piggybacks on the runner's metrics polling. Direct
-        sessions use the same idle window as routed sessions.
+        The runner's metrics poll triggers the sweep. Each backend adapter
+        sets the retention period for discarded groups.
         """
         now = time.monotonic()
         expired = [

@@ -3814,7 +3814,8 @@ def resolve_session_task_type(
         )
 
 
-def _coerce_cfg_int(section: DictConfig, key: str, default: int, *, path: str) -> int:
+def coerce_cfg_int(section: DictConfig, key: str, default: int, *, path: str) -> int:
+    """Read an integer setting, accepting integer strings and whole-valued floats."""
     raw = section.get(key, None)
     if raw is None:
         return default
@@ -3830,9 +3831,10 @@ def _coerce_cfg_int(section: DictConfig, key: str, default: int, *, path: str) -
         raise ValueError(f"{path}.{key} must be an integer, found {raw!r}.") from exc
 
 
-def _coerce_cfg_float(
+def coerce_cfg_float(
     section: DictConfig, key: str, default: float, *, path: str
 ) -> float:
+    """Read a numeric setting as a float, accepting numeric strings."""
     raw = section.get(key, None)
     if raw is None:
         return default
@@ -3887,7 +3889,7 @@ def _validate_embodied_session_server_cfg(cfg: DictConfig, *, only_eval: bool) -
                 if router_cfg.get("disable_health_check", None) is None
                 else router_cfg.get("disable_health_check")
             )
-            router_cfg.request_timeout_secs = _coerce_cfg_int(
+            router_cfg.request_timeout_secs = coerce_cfg_int(
                 router_cfg,
                 "request_timeout_secs",
                 max(600, math.ceil(cfg.session_server.generate_timeout_s)),
@@ -3924,7 +3926,7 @@ def _validate_embodied_session_server_cfg(cfg: DictConfig, *, only_eval: bool) -
                 f"session_server.generate_timeout_s "
                 f"({cfg.session_server.generate_timeout_s})."
             )
-        router_pool_idle = _coerce_cfg_float(
+        router_pool_idle = coerce_cfg_float(
             cfg.rollout.router,
             "pool_idle_timeout_secs",
             50.0,
@@ -4041,23 +4043,23 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             session_cfg.group_name = "SessionServer"
         session_cfg.node_group = session_cfg.get("node_group", None)
         session_cfg.host = session_cfg.get("host", None) or "0.0.0.0"
-        session_cfg.port = _coerce_cfg_int(
+        session_cfg.port = coerce_cfg_int(
             session_cfg, "port", 8030, path="session_server"
         )
         raw_num_servers = session_cfg.get("num_servers", None)
         if raw_num_servers is None:
             session_cfg.num_servers = task_defaults["num_servers"]
         else:
-            session_cfg.num_servers = _coerce_cfg_int(
+            session_cfg.num_servers = coerce_cfg_int(
                 session_cfg, "num_servers", 1, path="session_server"
             )
-        session_cfg.payload_shards = _coerce_cfg_int(
+        session_cfg.payload_shards = coerce_cfg_int(
             session_cfg, "payload_shards", 1, path="session_server"
         )
-        session_cfg.payload_put_timeout_s = _coerce_cfg_float(
+        session_cfg.payload_put_timeout_s = coerce_cfg_float(
             session_cfg, "payload_put_timeout_s", 300.0, path="session_server"
         )
-        session_cfg.max_pending_payload_bytes = _coerce_cfg_int(
+        session_cfg.max_pending_payload_bytes = coerce_cfg_int(
             session_cfg,
             "max_pending_payload_bytes",
             512 * 1024 * 1024,
@@ -4077,24 +4079,24 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
                 f"found {suppress_visual!r}."
             )
         session_cfg.suppress_visual_special_tokens = suppress_visual
-        session_cfg.generate_timeout_s = _coerce_cfg_float(
+        session_cfg.generate_timeout_s = coerce_cfg_float(
             session_cfg, "generate_timeout_s", 600.0, path="session_server"
         )
         raw_max_concurrent = session_cfg.get("max_concurrent_requests", None)
         session_cfg.max_concurrent_requests = (
             None
             if raw_max_concurrent is None
-            else _coerce_cfg_int(
+            else coerce_cfg_int(
                 session_cfg, "max_concurrent_requests", 1, path="session_server"
             )
         )
-        session_cfg.http_max_retries = _coerce_cfg_int(
+        session_cfg.http_max_retries = coerce_cfg_int(
             session_cfg,
             "http_max_retries",
             5 if only_eval else 0,
             path="session_server",
         )
-        session_cfg.http_retry_backoff_s = _coerce_cfg_float(
+        session_cfg.http_retry_backoff_s = coerce_cfg_float(
             session_cfg, "http_retry_backoff_s", 1.0, path="session_server"
         )
         # Whole seconds: uvicorn's timeout_keep_alive and sglang's EnvInt
@@ -4127,7 +4129,7 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             if task_settings.get("generate_timeout_s", None) is None:
                 task_settings.generate_timeout_s = session_cfg.generate_timeout_s
         session_cfg.verify_assembly = bool(session_cfg.get("verify_assembly", False))
-        session_cfg.topk_log_probs = _coerce_cfg_int(
+        session_cfg.topk_log_probs = coerce_cfg_int(
             session_cfg, "topk_log_probs", 0, path="session_server"
         )
         raw_use_media_urls = session_cfg.get("use_media_urls", True)
@@ -4137,7 +4139,7 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         if "max_media_store_bytes" not in session_cfg:
             session_cfg.max_media_store_bytes = 8 * 1024**3
         elif session_cfg.max_media_store_bytes is not None:
-            session_cfg.max_media_store_bytes = _coerce_cfg_int(
+            session_cfg.max_media_store_bytes = coerce_cfg_int(
                 session_cfg,
                 "max_media_store_bytes",
                 8 * 1024**3,
@@ -4147,7 +4149,7 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         if "max_image_cache_bytes" not in session_cfg:
             session_cfg.max_image_cache_bytes = default_image_cache_bytes
         elif session_cfg.max_image_cache_bytes is not None:
-            session_cfg.max_image_cache_bytes = _coerce_cfg_int(
+            session_cfg.max_image_cache_bytes = coerce_cfg_int(
                 session_cfg,
                 "max_image_cache_bytes",
                 default_image_cache_bytes,
@@ -4212,7 +4214,7 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             f"found {cfg.session_server.generate_timeout_s!r}."
         )
     for task_name, task_settings in cfg.session_server.per_task.items():
-        task_timeout = _coerce_cfg_float(
+        task_timeout = coerce_cfg_float(
             task_settings,
             "generate_timeout_s",
             cfg.session_server.generate_timeout_s,
@@ -4459,7 +4461,7 @@ def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
             "rollout_topk_logprobs."
         )
     session_cfg = OmegaConf.select(cfg, "session_server", default=None)
-    topk_log_probs = _coerce_cfg_int(
+    topk_log_probs = coerce_cfg_int(
         session_cfg, "topk_log_probs", 0, path="session_server"
     )
     if topk_log_probs <= 0:

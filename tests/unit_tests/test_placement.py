@@ -2510,6 +2510,12 @@ class TestSearchr1AsyncAdmissionCfg:
         with pytest.raises(ValueError, match=error):
             self._validate_vllm(cfg)
 
+    def test_vllm_server_requires_explicit_zero_kl_beta(self):
+        cfg = self._vllm_config()
+        del cfg.algorithm.kl_beta
+        with pytest.raises(ValueError, match="kl_beta=0"):
+            self._validate_vllm(cfg)
+
     @pytest.mark.parametrize(
         "temperature", [None, 0, 0.001, 2.1, float("nan"), float("inf")]
     )

@@ -662,6 +662,29 @@ class TestSessionServerConfig:
         with pytest.raises(ValueError, match="is not supported for runner.task_type"):
             validate_reasoning_eval_cfg(cfg)
 
+    @pytest.fixture
+    def sglang_session_cfg(self, monkeypatch):
+        import rlinf.config as cfg_mod
+
+        placement = SimpleNamespace(rollout_num_model_instances=2)
+        monkeypatch.setitem(sys.modules, "sglang_router", SimpleNamespace())
+        monkeypatch.setattr(cfg_mod, "Cluster", lambda *a, **kw: None)
+        monkeypatch.setattr(
+            cfg_mod, "ModelParallelComponentPlacement", lambda *a, **kw: placement
+        )
+        return OmegaConf.create(
+            {
+                "cluster": {},
+                "runner": {"task_type": "reasoning", "async_mode": True},
+                "actor": {"training_backend": "fsdp"},
+                "rollout": {
+                    "sglang": {"backend_type": "server"},
+                    "pause_mode": "retract",
+                },
+                "session_server": {"enable": True},
+            }
+        )
+
     @pytest.mark.parametrize(
         ("training_backend", "reward_type"),
         [
@@ -672,36 +695,57 @@ class TestSessionServerConfig:
         ],
     )
     def test_enabled_session_server_accepts_megatron_fsdp_and_any_task(
-        self, training_backend, reward_type, monkeypatch
+        self, training_backend, reward_type, sglang_session_cfg
     ):
         """Session server validation accepts both Megatron and FSDP actors
         and does not restrict reward.reward_type to searchr1."""
-        import sys
-
-        import rlinf.config as cfg_mod
-
-        placement = SimpleNamespace(rollout_num_model_instances=2)
-        monkeypatch.setitem(sys.modules, "sglang_router", SimpleNamespace())
-        monkeypatch.setattr(cfg_mod, "Cluster", lambda *a, **kw: None)
-        monkeypatch.setattr(
-            cfg_mod, "ModelParallelComponentPlacement", lambda *a, **kw: placement
-        )
-        cfg_dict = {
-            "cluster": {},
-            "runner": {"task_type": "reasoning", "async_mode": True},
-            "actor": {"training_backend": training_backend},
-            "rollout": {
-                "sglang": {"backend_type": "server"},
-                "pause_mode": "retract",
-            },
-            "session_server": {"enable": True},
-        }
+        sglang_session_cfg.actor.training_backend = training_backend
         if reward_type is not None:
-            cfg_dict["reward"] = {"reward_type": reward_type}
-        cfg = validate_session_server_cfg(OmegaConf.create(cfg_dict))
+            sglang_session_cfg.reward = {"reward_type": reward_type}
+        cfg = validate_session_server_cfg(sglang_session_cfg)
         assert cfg.session_server.enable is True
         assert cfg.rollout.router.enable is True
         assert cfg.rollout.router.policy == "manual"
+
+    @pytest.mark.parametrize(
+        ("key", "value", "expected"),
+        [
+            ("request_timeout_secs", "${session_server.generate_timeout_s}", 600),
+            ("max_idle_secs", 300.0, 300),
+            ("max_concurrent_requests", "16", 16),
+        ],
+    )
+    def test_agentic_router_normalizes_integer_settings(
+        self, sglang_session_cfg, key, value, expected
+    ):
+        sglang_session_cfg.session_server.generate_timeout_s = 600.0
+        sglang_session_cfg.rollout.router = {key: value}
+        router = validate_session_server_cfg(sglang_session_cfg).rollout.router
+        assert type(router[key]) is int
+        assert router[key] == expected
+
+    def test_agentic_router_accepts_numeric_pool_timeout(self, sglang_session_cfg):
+        sglang_session_cfg.rollout.router = {"pool_idle_timeout_secs": "50.5"}
+        validate_session_server_cfg(sglang_session_cfg)
+        sglang_session_cfg.session_server.engine_keep_alive_s = 50
+        with pytest.raises(ValueError, match="engine_keep_alive_s"):
+            validate_session_server_cfg(sglang_session_cfg)
+
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [
+            ("request_timeout_secs", 600.5),
+            ("max_idle_secs", True),
+            ("max_concurrent_requests", 1.5),
+            ("pool_idle_timeout_secs", False),
+        ],
+    )
+    def test_agentic_router_rejects_invalid_numbers(
+        self, sglang_session_cfg, key, value
+    ):
+        sglang_session_cfg.rollout.router = {key: value}
+        with pytest.raises(ValueError, match=f"rollout.router.{key} must be"):
+            validate_session_server_cfg(sglang_session_cfg)
 
     def test_agentic_session_server_rejects_channel_transport_and_disabled_router(self):
         """Agentic configs reject non-HTTP transport and explicitly disabled router
@@ -4559,6 +4603,78 @@ def test_session_sampling_defaults_for_greedy_decoding():
         **greedy,
         "stop": ["</answer>"],
     }
+
+
+def test_vllm_discard_expiry_ignores_disabled_router(monkeypatch):
+    """Late requests for an aborted direct session get 410 for ten minutes."""
+    from rlinf.workers.rollout.session_server import agentic_entry
+    from rlinf.workers.rollout.utils import get_agentic_session_adapter_cls
+
+    cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "reasoning", "seq_length": 64, "async_mode": True},
+            "actor": {"training_backend": "fsdp"},
+            "algorithm": {
+                "group_size": 1,
+                "kl_beta": 0,
+                "sampling_params": {"temperature": 1.0, "max_new_tokens": 8},
+            },
+            "rollout": {
+                "rollout_backend": "vllm",
+                "vllm": {"backend_type": "server"},
+                "router": {"enable": False, "max_idle_secs": 0},
+                "return_logprobs": False,
+            },
+            "session_server": {"enable": True},
+        }
+    )
+    validate_session_server_cfg(cfg)
+
+    async def scenario():
+        now = 1000.0
+        monkeypatch.setattr(
+            agentic_entry, "time", SimpleNamespace(monotonic=lambda: now)
+        )
+        entry = AgenticEntry(
+            cfg,
+            adapter=get_agentic_session_adapter_cls(cfg)(cfg),
+            rank=0,
+            select_backend_client=lambda key: pytest.fail("unexpected backend request"),
+            get_min_loaded_version=lambda: 1,
+            record_forward=lambda elapsed, count: None,
+            fail_serving=lambda ctx, exc: pytest.fail(f"{ctx}: {exc}"),
+            metrics={},
+        )
+        writer = PayloadWriter(
+            [_MemoryChannel()],
+            max_pending_bytes=1024,
+            put_timeout_s=5.0,
+            on_write_failure=entry.note_write_failure,
+            on_peer_failure=pytest.fail,
+        )
+        entry.bind_runtime(agent_output_channel=_MemoryChannel(), payload_writer=writer)
+        try:
+            created = await entry.create_session(
+                {
+                    "group_id": 1,
+                    "traj_index": 0,
+                    "group_size": 1,
+                    "task_name": TASK_NAME,
+                }
+            )
+            sid = created.content["session_id"]
+            assert (await entry.abort(1, {"reason": "cancelled"})).status_code == 200
+            await writer.flush()
+            now += 599
+            entry.expire_discard_records()
+            assert (await entry.generate(sid, {"input_ids": [1]})).status_code == 410
+            now += 2
+            entry.expire_discard_records()
+            assert (await entry.generate(sid, {"input_ids": [1]})).status_code == 404
+        finally:
+            await writer.aclose()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("return_logprobs", [True, False])

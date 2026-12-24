@@ -196,7 +196,7 @@ class VLLMAgenticAdapter(AgenticSessionAdapter):
                 "vLLM server training requires actor.training_backend='fsdp'."
             )
         if (
-            cfg.algorithm.get("kl_beta", 0) != 0
+            cfg.algorithm.get("kl_beta") != 0
             or cfg.algorithm.get("reinpp_kl_beta", 0) != 0
         ):
             raise ValueError(
@@ -254,11 +254,8 @@ class VLLMAgenticAdapter(AgenticSessionAdapter):
         return params
 
     def discard_record_ttl_s(self) -> float:
-        """Keep discarded group records for the configured or default idle window."""
-        configured = OmegaConf.select(
-            self._cfg, "rollout.router.max_idle_secs", default=None
-        )
-        return float(configured) if configured is not None else _DEFAULT_DISCARD_TTL_S
+        """Keep direct session discard records for ten minutes."""
+        return _DEFAULT_DISCARD_TTL_S
 
     def validate_turn(
         self,
