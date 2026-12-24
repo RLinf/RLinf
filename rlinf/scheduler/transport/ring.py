@@ -17,18 +17,26 @@
 from __future__ import annotations
 
 import ctypes
+import sys
 import threading
 from collections import deque
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
-
-try:
-    import torch as _torch
-except ImportError:  # pragma: no cover - optional dependency
-    _torch = None
+from types import TracebackType
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 if TYPE_CHECKING:
     import torch
+
+
+def _loaded_torch() -> Any | None:
+    """Return ``torch`` only when already imported in this process."""
+    return sys.modules.get("torch")
+
+
+def _is_torch_tensor(value: object) -> TypeGuard[torch.Tensor]:
+    """Return ``True`` when ``torch`` is already loaded and ``value`` is a Tensor."""
+    torch_mod = _loaded_torch()
+    return torch_mod is not None and isinstance(value, torch_mod.Tensor)
 
 
 @dataclass
@@ -85,7 +93,12 @@ class RingBufferLease:
         """Return self when entering a context manager."""
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         """Release the slice when leaving a context manager."""
         del exc_type, exc, tb
         self.release()
@@ -123,48 +136,72 @@ class StagingRingBuffer:
         if capacity_bytes <= 0:
             raise ValueError(f"Expected capacity_bytes > 0, got {capacity_bytes}.")
         self.capacity_bytes = capacity_bytes
-        self._storage: Any
-        if _torch is not None:
-            use_pinned = pinned and self._accelerator_available()
+        torch_mod = _loaded_torch()
+        self._storage: torch.Tensor | bytearray
+        self._tensor_storage: torch.Tensor | None = None
+        if torch_mod is not None:
+            use_pinned = (
+                pinned
+                and self._accelerator_available()
+                and self._supports_cached_pinned_host_memory()
+            )
             if use_pinned:
                 try:
-                    self._storage = _torch.empty(
-                        capacity_bytes, dtype=_torch.uint8, pin_memory=True
+                    tensor_storage = torch_mod.empty(
+                        capacity_bytes, dtype=torch_mod.uint8, pin_memory=True
                     )
                 except Exception:
-                    self._storage = _torch.empty(capacity_bytes, dtype=_torch.uint8)
+                    tensor_storage = torch_mod.empty(
+                        capacity_bytes, dtype=torch_mod.uint8
+                    )
                     use_pinned = False
             else:
-                self._storage = _torch.empty(capacity_bytes, dtype=_torch.uint8)
+                tensor_storage = torch_mod.empty(capacity_bytes, dtype=torch_mod.uint8)
+            self._tensor_storage = tensor_storage
+            self._storage = tensor_storage
             self.is_pinned = use_pinned
-            self._mv = self._tensor_memoryview(self._storage, capacity_bytes)
+            self._mv = self._tensor_memoryview(tensor_storage, capacity_bytes)
         else:
-            self._storage = bytearray(capacity_bytes)
+            byte_storage = bytearray(capacity_bytes)
+            self._storage = byte_storage
             self.is_pinned = False
-            self._mv = memoryview(self._storage).cast("B")
+            self._mv = memoryview(byte_storage).cast("B")
         self._lock = threading.Lock()
         self._head = 0
         self._slots: deque[_RingSlot] = deque()
 
     @staticmethod
-    def _tensor_memoryview(tensor: Any, nbytes: int) -> memoryview:
+    def _tensor_memoryview(tensor: torch.Tensor, nbytes: int) -> memoryview:
         try:
-            return memoryview(tensor.numpy()).cast("B")
+            return tensor.numpy().data.cast("B")
         except Exception:
             buf = (ctypes.c_ubyte * nbytes).from_address(tensor.data_ptr())
             return memoryview(buf).cast("B")
 
     @staticmethod
     def _accelerator_available() -> bool:
-        if _torch is None:
+        torch_mod = _loaded_torch()
+        if torch_mod is None:
             return False
-        accel = getattr(_torch, "accelerator", None)
+        accel = getattr(torch_mod, "accelerator", None)
         if accel is not None and callable(getattr(accel, "is_available", None)):
             try:
                 return bool(accel.is_available())
             except Exception:
                 return False
         return False
+
+    @staticmethod
+    def _supports_cached_pinned_host_memory() -> bool:
+        try:
+            from ..hardware import AcceleratorType, AcceleratorUtil
+            from .accel_plane import AccelPlane
+        except ImportError:
+            return True
+        accel_type, _ = AccelPlane.detect_host_ccl()
+        if accel_type == AcceleratorType.NO_ACCEL:
+            return True
+        return AcceleratorUtil.supports_cached_pinned_host_memory(accel_type)
 
     @property
     def active_leases(self) -> int:
@@ -188,7 +225,12 @@ class StagingRingBuffer:
         if size < 0:
             raise ValueError(f"Expected size >= 0, got {size}.")
         if size == 0:
-            empty = _torch.empty(0, dtype=_torch.uint8) if _torch is not None else None
+            torch_mod = _loaded_torch() if self._tensor_storage is not None else None
+            empty = (
+                torch_mod.empty(0, dtype=torch_mod.uint8)
+                if torch_mod is not None
+                else None
+            )
             return RingBufferLease(None, None, empty, memoryview(b""))
         if size > self.capacity_bytes:
             return None
@@ -223,7 +265,11 @@ class StagingRingBuffer:
             slot = _RingSlot(start=start, end=end, active=True)
             self._slots.append(slot)
 
-        tensor_slice = self._storage[start:end] if _torch is not None else None
+        tensor_slice = (
+            self._tensor_storage[start:end]
+            if self._tensor_storage is not None
+            else None
+        )
         return RingBufferLease(
             self,
             slot,

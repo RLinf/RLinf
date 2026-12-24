@@ -1530,7 +1530,7 @@ class LeRobotFrame:
 
     # Proprioceptive state, float32 [state_dim].
     state: np.ndarray
-    # Actual executed action after intervention, float32 [A].
+    # Training action, including expert relabels, float32 [A].
     action: np.ndarray
     # Language task description associated with this frame.
     task: str
@@ -1538,6 +1538,8 @@ class LeRobotFrame:
     images: dict[str, np.ndarray] = field(default_factory=dict)
     # Whether an expert action replaced the policy action.
     intervene_flag: bool = False
+    # Acting policy for online video windows, independent of expert relabeling.
+    expert_executed: bool | None = None
     # Real-world recording segment local to the current episode.
     segment_id: int = 0
     # Success reported by this frame, or ``None`` when unavailable.
@@ -1606,7 +1608,7 @@ class LeRobotFrame:
 
     def to_dict(self, *, episode_success: bool, done: bool) -> dict[str, Any]:
         """Return the frame schema consumed by the LeRobot dataset writer."""
-        return {
+        frame = {
             "state": self.state,
             "actions": self.action,
             "task": self.task,
@@ -1616,6 +1618,9 @@ class LeRobotFrame:
             "segment_id": np.array([self.segment_id], dtype=np.uint8),
             **self.images,
         }
+        if self.expert_executed is not None:
+            frame["expert_executed"] = np.array([self.expert_executed], dtype=bool)
+        return frame
 
     @staticmethod
     def success_from_info(info: Any) -> bool | None:

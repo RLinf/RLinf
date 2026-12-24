@@ -16,17 +16,25 @@
 
 from __future__ import annotations
 
-import dataclasses
 import logging
 from typing import Any, Iterator
 
 import torch
 
-from rlinf.models.embodiment.openpi_cfg.openpi_cfg_action_model import (
-    Observation as CFGObservation,
+from rlinf.models.embodiment.openpi.tasks.cfg import (
+    CFGObservation,
+    TokenizePromptWithGuidance,
 )
 
 from .common import BaseDataLoaderImpl, ReCapMixtureDataset
+
+__all__ = [
+    "AdvantagePreservingDataset",
+    "CFGDataLoaderImpl",
+    "CFGObservation",
+    "CfgMixtureDataset",
+    "TokenizePromptWithGuidance",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -143,49 +151,6 @@ class CFGDataLoaderImpl(BaseDataLoaderImpl):
                 advantage = torch.tensor(advantage, dtype=torch.bool)
 
             yield observation, actions, advantage
-
-
-@dataclasses.dataclass(frozen=True)
-class TokenizePromptWithGuidance:
-    """Tokenize both original prompt and guidance prompts for CFG models."""
-
-    tokenizer: Any
-    discrete_state_input: bool = False
-
-    def __call__(self, data: dict) -> dict:
-        if (prompt := data.pop("prompt", None)) is None:
-            raise ValueError("Prompt is required")
-
-        if self.discrete_state_input:
-            if (state := data.get("state", None)) is None:
-                raise ValueError("State is required.")
-        else:
-            state = None
-
-        if not isinstance(prompt, str):
-            prompt = prompt.item()
-
-        tokens, token_masks = self.tokenizer.tokenize(prompt, state)
-
-        positive_prompt = f"{prompt}\nAdvantage: positive"
-        negative_prompt = f"{prompt}\nAdvantage: negative"
-
-        positive_tokens, positive_masks = self.tokenizer.tokenize(
-            positive_prompt, state
-        )
-        negative_tokens, negative_masks = self.tokenizer.tokenize(
-            negative_prompt, state
-        )
-
-        return {
-            **data,
-            "tokenized_prompt": tokens,
-            "tokenized_prompt_mask": token_masks,
-            "tokenized_positive_guidance_prompt": positive_tokens,
-            "tokenized_positive_guidance_prompt_mask": positive_masks,
-            "tokenized_negative_guidance_prompt": negative_tokens,
-            "tokenized_negative_guidance_prompt_mask": negative_masks,
-        }
 
 
 class CfgMixtureDataset(ReCapMixtureDataset):

@@ -28,11 +28,11 @@ import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from multiprocessing import shared_memory
-from typing import Any, ClassVar, Protocol
+from types import TracebackType
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
-import torch
-
-from .codec import BinaryFrameCodec
+if TYPE_CHECKING:
+    import torch
 
 try:
     import _posixshmem  # type: ignore[import-not-found]
@@ -50,7 +50,7 @@ class _SharedMemoryHandle(Protocol):
     def size(self) -> int: ...
 
     @property
-    def buf(self) -> memoryview: ...
+    def buf(self) -> memoryview | None: ...
 
     def close(self) -> None: ...
 
@@ -69,7 +69,10 @@ class _UntrackedSharedMemory:
     def __init__(self, name: str) -> None:
         if not name:
             raise ValueError("Expected non-empty shared memory segment name.")
+        if _posixshmem is None:
+            raise RuntimeError("POSIX shared memory (_posixshmem) is unavailable.")
         norm_name = name.lstrip("/")
+        assert _posixshmem is not None
         fd = _posixshmem.shm_open(f"/{norm_name}", os.O_RDWR, mode=0o600)
         try:
             size = os.fstat(fd).st_size
@@ -175,7 +178,8 @@ class SHMBufferPool:
     ALIGNMENT: ClassVar[int] = 64
 
     @classmethod
-    def _align_up(cls, size: int) -> int:
+    def align_up(cls, size: int) -> int:
+        """Round ``size`` up to the pool's byte alignment boundary."""
         if size <= 0:
             return 0
         return ((size + cls.ALIGNMENT - 1) // cls.ALIGNMENT) * cls.ALIGNMENT
@@ -261,10 +265,10 @@ class SHMBufferPool:
         """Return the segment size in bytes."""
         return self._size
 
-    def _require_open(self) -> _SharedMemoryHandle:
-        if self._shm is None:
+    def _require_open(self) -> tuple[_SharedMemoryHandle, memoryview]:
+        if self._shm is None or self._shm.buf is None:
             raise RuntimeError(f"SHMBufferPool {self._name!r} is already closed.")
-        return self._shm
+        return self._shm, self._shm.buf
 
     def _alloc(self, aligned_size: int) -> int:
         for idx, (start, length) in enumerate(self._free_blocks):
@@ -283,6 +287,49 @@ class SHMBufferPool:
             f"free block of {aligned_size} bytes."
         )
 
+    def alloc_slot(self, nbytes: int) -> SHMTensorRef:
+        """Reserve an aligned ``nbytes`` slot in this owner pool for repeated writes."""
+        if not self._is_owner:
+            raise RuntimeError(
+                f"Cannot allocate in attached non-owner SHMBufferPool {self._name!r}."
+            )
+        if nbytes <= 0:
+            raise ValueError(f"Expected positive SHM slot size, got {nbytes}.")
+        aligned_size = self.align_up(nbytes)
+        with self._lock:
+            self._require_open()
+            offset = self._alloc(aligned_size)
+        return SHMTensorRef(
+            pool_name=self._name,
+            offset=offset,
+            nbytes=nbytes,
+            dtype="u8",
+            shape=(nbytes,),
+        )
+
+    def write_slot(self, slot: SHMTensorRef, mv: memoryview) -> None:
+        """Overwrite bytes ``[0 : len(mv)]`` inside an owned ``slot`` under ``_lock``."""
+        if not self._is_owner:
+            raise RuntimeError(
+                f"Cannot write to attached non-owner SHMBufferPool {self._name!r}."
+            )
+        if slot.pool_name != self._name:
+            raise ValueError(
+                f"SHMTensorRef pool {slot.pool_name!r} does not match "
+                f"SHMBufferPool {self._name!r}."
+            )
+        nbytes = len(mv)
+        if nbytes > slot.nbytes or slot.offset < 0 or slot.offset + nbytes > self._size:
+            raise ValueError(
+                f"SHM write of {nbytes} bytes exceeds slot "
+                f"[{slot.offset}:{slot.offset + slot.nbytes}] in pool size {self._size}."
+            )
+        if nbytes == 0:
+            return
+        with self._lock:
+            _, buf = self._require_open()
+            buf[slot.offset : slot.offset + nbytes] = mv
+
     def put_view(
         self,
         mv: memoryview,
@@ -299,40 +346,12 @@ class SHMBufferPool:
 
         Returns:
             :class:`SHMTensorRef` describing the stored tensor.
-
-        Raises:
-            RuntimeError: If called on an attached non-owner pool or closed pool.
         """
-        if not self._is_owner:
-            raise RuntimeError(
-                f"Cannot allocate in attached non-owner SHMBufferPool {self._name!r}."
-            )
-        shm = self._require_open()
-        nbytes = len(mv)
-        shape_tuple = tuple(int(d) for d in shape)
-        if nbytes == 0:
-            return SHMTensorRef(
-                pool_name=self._name,
-                offset=0,
-                nbytes=0,
-                dtype=dtype_name,
-                shape=shape_tuple,
-            )
-        aligned_size = self._align_up(nbytes)
-        with self._lock:
-            shm = self._require_open()
-            offset = self._alloc(aligned_size)
-            try:
-                shm.buf[offset : offset + nbytes] = mv
-            except BaseException:
-                self._free_locked(offset)
-                raise
-        return SHMTensorRef(
-            pool_name=self._name,
-            offset=offset,
-            nbytes=nbytes,
-            dtype=dtype_name,
-            shape=shape_tuple,
+        return self.put_chunks(
+            (mv,),
+            total_bytes=len(mv),
+            dtype_name=dtype_name,
+            shape=shape,
         )
 
     def put_chunks(
@@ -341,20 +360,23 @@ class SHMBufferPool:
         *,
         total_bytes: int,
         dtype_name: str = "u8",
+        shape: tuple[int, ...] | list[int] | None = None,
     ) -> SHMTensorRef:
-        """Copy multiple byte chunks contiguously into one aligned shared-memory slot.
+        """Scatter-copy ``chunks`` sequentially into one aligned shared-memory slot.
 
         Args:
-            chunks: Ordered byte-like buffers whose byte lengths sum to ``total_bytes``.
-            total_bytes: Exact combined byte length of ``chunks``.
-            dtype_name: Wire dtype name for the resulting reference (defaults to ``"u8"``).
+            chunks: Ordered byte-like buffers whose byte lengths sum to
+                ``total_bytes``.
+            total_bytes: Exact total byte length across ``chunks``.
+            dtype_name: Wire dtype name stored on the returned reference.
+            shape: Optional logical shape; defaults to ``(total_bytes,)``.
 
         Returns:
-            :class:`SHMTensorRef` describing the stored byte buffer.
+            :class:`SHMTensorRef` describing the stored slice.
 
         Raises:
             RuntimeError: If called on an attached non-owner pool or closed pool.
-            ValueError: If ``total_bytes < 0`` or chunk lengths do not sum to ``total_bytes``.
+            ValueError: If ``total_bytes`` is negative or disagrees with ``chunks``.
         """
         if not self._is_owner:
             raise RuntimeError(
@@ -363,18 +385,35 @@ class SHMBufferPool:
         if total_bytes < 0:
             raise ValueError(f"Expected total_bytes >= 0, got {total_bytes}.")
         self._require_open()
-        shape_tuple = (total_bytes,)
+        shape_tuple = (
+            tuple(int(d) for d in shape) if shape is not None else (total_bytes,)
+        )
+
+        def _chunk_byte_view(chunk: bytes | bytearray | memoryview) -> tuple[Any, bool]:
+            if isinstance(chunk, (bytes, bytearray)):
+                return chunk, False
+            if (
+                isinstance(chunk, memoryview)
+                and chunk.ndim == 1
+                and chunk.format == "B"
+                and chunk.c_contiguous
+            ):
+                return chunk, False
+            from .codec import BinaryFrameCodec
+
+            return BinaryFrameCodec.as_byte_view(chunk)
+
         if total_bytes == 0:
             for chunk in chunks:
-                mv, owned = BinaryFrameCodec._as_byte_view(chunk)
+                view, owned = _chunk_byte_view(chunk)
                 try:
-                    if len(mv) != 0:
+                    if len(view) != 0:
                         raise ValueError(
                             "Non-empty chunks provided to SHMBufferPool.put_chunks with total_bytes=0."
                         )
                 finally:
                     if owned:
-                        mv.release()
+                        view.release()
             return SHMTensorRef(
                 pool_name=self._name,
                 offset=0,
@@ -382,40 +421,29 @@ class SHMBufferPool:
                 dtype=dtype_name,
                 shape=shape_tuple,
             )
-        aligned_size = self._align_up(total_bytes)
+        aligned_size = self.align_up(total_bytes)
         with self._lock:
-            shm = self._require_open()
+            _, buf = self._require_open()
             offset = self._alloc(aligned_size)
             try:
                 pos = offset
-                end_limit = offset + total_bytes
+                end = offset + total_bytes
                 for chunk in chunks:
-                    if isinstance(chunk, (bytes, bytearray)):
-                        clen = len(chunk)
-                        if clen == 0:
-                            continue
-                        if pos + clen > end_limit:
-                            raise ValueError(
-                                f"SHMBufferPool.put_chunks chunk bytes exceed total_bytes={total_bytes}."
-                            )
-                        shm.buf[pos : pos + clen] = chunk
-                        pos += clen
-                        continue
-                    mv, owned = BinaryFrameCodec._as_byte_view(chunk)
+                    view, owned = _chunk_byte_view(chunk)
                     try:
-                        clen = len(mv)
-                        if clen == 0:
+                        cn = len(view)
+                        if cn == 0:
                             continue
-                        if pos + clen > end_limit:
+                        if pos + cn > end:
                             raise ValueError(
                                 f"SHMBufferPool.put_chunks chunk bytes exceed total_bytes={total_bytes}."
                             )
-                        shm.buf[pos : pos + clen] = mv
-                        pos += clen
+                        buf[pos : pos + cn] = view
+                        pos += cn
                     finally:
                         if owned:
-                            mv.release()
-                if pos != end_limit:
+                            view.release()
+                if pos != end:
                     raise ValueError(
                         f"SHMBufferPool.put_chunks received {pos - offset} bytes, "
                         f"expected total_bytes={total_bytes}."
@@ -440,6 +468,8 @@ class SHMBufferPool:
         Returns:
             :class:`SHMTensorRef` describing the stored tensor.
         """
+        from .codec import BinaryFrameCodec
+
         dtype_name = BinaryFrameCodec.dtype_to_wire_name(tensor.dtype)
         owner, mv = BinaryFrameCodec.tensor_to_byte_view(tensor)
         try:
@@ -461,6 +491,8 @@ class SHMBufferPool:
         Raises:
             ValueError: If ``ref`` belongs to a different pool or exceeds bounds.
         """
+        from .codec import BinaryFrameCodec
+
         if ref.pool_name != self._name:
             raise ValueError(
                 f"SHMTensorRef pool {ref.pool_name!r} does not match "
@@ -473,9 +505,9 @@ class SHMBufferPool:
             )
         dtype = BinaryFrameCodec.wire_name_to_dtype(ref.dtype)
         with self._lock:
-            shm = self._require_open()
+            _, buf = self._require_open()
             tensor = BinaryFrameCodec.tensor_from_buffer(
-                shm.buf,
+                buf,
                 dtype=dtype,
                 shape=ref.shape,
                 offset=ref.offset,
@@ -503,8 +535,8 @@ class SHMBufferPool:
         if ref.nbytes == 0:
             return
         with self._lock:
-            shm = self._require_open()
-            dst[: ref.nbytes] = shm.buf[ref.offset : ref.offset + ref.nbytes]
+            _, buf = self._require_open()
+            dst[: ref.nbytes] = buf[ref.offset : ref.offset + ref.nbytes]
 
     def read_with(
         self,
@@ -529,8 +561,8 @@ class SHMBufferPool:
         if ref.nbytes == 0:
             return reader(memoryview(b""))
         with self._lock:
-            shm = self._require_open()
-            view = shm.buf[ref.offset : ref.offset + ref.nbytes].toreadonly()
+            _, buf = self._require_open()
+            view = buf[ref.offset : ref.offset + ref.nbytes].toreadonly()
             try:
                 return reader(view)
             finally:
@@ -579,6 +611,48 @@ class SHMBufferPool:
                 merged.append((start, length))
         self._free_blocks = merged
 
+    @staticmethod
+    def unlink_name(name: str) -> None:
+        """Unlink a POSIX shared-memory segment by name (idempotent).
+
+        Used by parent supervisors to reap an orphaned segment owned by a
+        child process that exited abnormally (e.g. ``SIGKILL``).
+
+        Args:
+            name: POSIX shared-memory segment name.
+        """
+        norm = name.lstrip("/")
+        if not norm:
+            return
+        if _posixshmem is not None:
+            try:
+                _posixshmem.shm_unlink(f"/{norm}")
+            except FileNotFoundError:
+                return
+            # Spawned children share the parent's multiprocessing resource_tracker;
+            # unregister only after a live segment was actually reaped and only
+            # when the tracker is already active in this process.
+            try:
+                from multiprocessing import resource_tracker
+
+                tracker = getattr(resource_tracker, "_resource_tracker", None)
+                if tracker is not None and getattr(tracker, "_fd", None) is not None:
+                    resource_tracker.unregister(f"/{norm}", "shared_memory")
+            except Exception:
+                pass
+            return
+        try:
+            shm = shared_memory.SharedMemory(name=norm, create=False)
+        except FileNotFoundError:
+            return
+        try:
+            shm.close()
+        finally:
+            try:
+                shm.unlink()
+            except FileNotFoundError:
+                pass
+
     def close(self) -> None:
         """Close the mapping and unlink the segment if owned (idempotent)."""
         with self._lock:
@@ -600,7 +674,12 @@ class SHMBufferPool:
         """Return self when entering a context manager."""
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         """Close (and unlink if owner) when leaving a context manager."""
         del exc_type, exc, tb
         self.close()
