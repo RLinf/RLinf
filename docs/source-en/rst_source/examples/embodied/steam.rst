@@ -243,7 +243,7 @@ In ``examples/offline_rl/config/cfg_rl_openpi.yaml``, set ``data.train_data_path
    rlinf train cfg_rl_openpi \
        data.advantage_tag=steam_k32_ensemble3_q30
 
-For the ManiSkill joint-control data described in :doc:`RLT <rlt>`, set ``actor.model.openpi.config_name: pi05_rlt_maniskill_joint`` and ``actor.model.action_dim: 8``. See :doc:`RECAP <recap>` for full CFG options and :doc:`Evaluation </rst_source/evaluations/index>` to evaluate checkpoints.
+For the ManiSkill joint-control data described in :doc:`RLT <rlt>`, set ``actor.model.openpi.config_name: pi05_rlt_maniskill_joint`` and ``actor.model.action_dim: 8``. See :doc:`RECAP <recap>` for full CFG options and :ref:`Evaluating CFG Checkpoints <recap-cfg-eval>` (along with :doc:`Evaluation </rst_source/evaluations/index>`) to evaluate checkpoints with ``openpi.task=cfg``.
 
 .. dropdown:: Advanced Usage (Merge, Relabel, Visualize)
 

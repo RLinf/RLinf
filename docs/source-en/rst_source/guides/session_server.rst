@@ -121,7 +121,7 @@ With an FSDP or Megatron-Bridge Qwen3-VL / Qwen3.5-VL actor and an HTTP session 
 
 For multi-turn training, we recommend SGLang 0.5.22 and passing the new text's ``input_ids`` on every turn. This lets the server reuse the exact token IDs the model sampled. Include one placeholder per image and leave expansion to the processor.
 
-Agents without a tokenizer can set ``rollout.detokenize=true`` and omit ``input_ids`` on every turn. The engine then tokenizes the accumulated text again, which can change earlier token IDs. Use the same mode throughout the session.
+Agents without a tokenizer can omit ``input_ids`` and send ``text`` alone. The session server encodes each turn's text delta and appends it to earlier rollout token IDs, preserving earlier sampled tokens. Set ``rollout.detokenize=true`` if your agent reads decoded text instead of ``output_ids``. For black-box OpenAI agents sending base64 ``image_url`` messages, see :doc:`Black-Box Agent </rst_source/extending/openai_agent>`.
 
 This example sends a Base64-encoded image (``image_b64``) in ``run_session_trajectory``, then asks about the object's color. Render ``first_text`` with the chat template, including the question and ``<|vision_start|><|image_pad|><|vision_end|>``. Choose the follow-up text based on whether the first reply already ends with a stop token.
 
@@ -291,6 +291,15 @@ Configuration and Limits
       * - ``max_media_store_bytes``
         - 8 GiB
         - Memory cap in bytes for cached ``/media/<sha256>`` image blobs (positive integer or ``null`` for unbounded). Requests that would exceed this cap return HTTP 503.
+      * - ``max_image_cache_bytes``
+        - 2 GiB
+        - Per-actor-rank CPU memory cap in bytes for the read-side multimodal image preprocessing LRU cache (``0`` disables caching, ``null`` removes the byte cap). Set ``data.pixel_dtype`` (for example, ``bf16`` or ``fp16``) to halve cached and transferred pixel tensor memory.
+      * - ``merge_continuous_turns``
+        - ``"auto"``
+        - Merge consecutive turns that extend the previous prefix into one training sequence: ``"auto"`` merges multimodal trajectories only, ``True`` merges all continuous turns, and ``False`` trains each turn separately.
+      * - ``suppress_visual_special_tokens``
+        - ``False``
+        - Apply ``-100.0`` logit bias to visual special tokens during sampling (incompatible with ``algorithm.score_centering: true`` and ``session_server.verify_assembly: true``).
 
    ``rollout.router`` (separate from ``router_server_args`` in :doc:`SGLang Server & Routing <sglang_server>`):
 

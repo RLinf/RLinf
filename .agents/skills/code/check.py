@@ -212,6 +212,288 @@ def check_defensive_attr_probes(selection: route.Selection) -> list[route.Findin
     return findings
 
 
+IDENT_OR_MOD_RE = re.compile(r"^(?:[a-z][a-z0-9_]*|rlinf(?:\.[a-z0-9_]+)+)$")
+
+
+def _uses_dunder_file(node: ast.AST) -> bool:
+    return any(isinstance(n, ast.Name) and n.id == "__file__" for n in ast.walk(node))
+
+
+def _dirname_nesting(node: ast.AST) -> int:
+    if not isinstance(node, ast.Call):
+        return 0
+    fn = node.func
+    is_dirname = (isinstance(fn, ast.Attribute) and fn.attr == "dirname") or (
+        isinstance(fn, ast.Name) and fn.id == "dirname"
+    )
+    if not is_dirname or not node.args:
+        return 0
+    return 1 + _dirname_nesting(node.args[0])
+
+
+def _is_type_name_or_module(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Attribute):
+        return False
+    if node.attr not in ("__module__", "__name__", "__qualname__"):
+        return False
+    val = node.value
+    if (
+        isinstance(val, ast.Call)
+        and isinstance(val.func, ast.Name)
+        and val.func.id == "type"
+    ):
+        return True
+    return isinstance(val, ast.Attribute) and val.attr == "__class__"
+
+
+def scan_brittle_hacks(
+    source: str,
+    tree: ast.AST,
+    lines: set[int] | None,
+) -> list[tuple[str, str, int, str]]:
+    """Return ``(severity, rule, lineno, message)`` hits for encapsulation/layout hacks."""
+    hits: list[tuple[str, str, int, str]] = []
+    seen: set[tuple[str, int]] = set()
+    local_classes = {
+        stmt.name
+        for stmt in getattr(tree, "body", ())
+        if isinstance(stmt, ast.ClassDef)
+    }
+
+    def _add(sev: str, rule: str, node: ast.AST, msg: str) -> None:
+        lineno = getattr(node, "lineno", 0)
+        if not lineno or (lines is not None and lineno not in lines):
+            return
+        key = (rule, lineno)
+        if key in seen:
+            return
+        seen.add(key)
+        hits.append((sev, rule, lineno, msg))
+
+    def _snippet(node: ast.AST) -> str:
+        raw = ast.get_source_segment(source, node) or type(node).__name__
+        text = " ".join(raw.split())
+        return text if len(text) <= 90 else f"{text[:87]}..."
+
+    for node in ast.walk(tree):
+        # 1. Call-frame inspection hacks (sys._getframe / inspect.currentframe / inspect.stack)
+        if isinstance(node, ast.Call):
+            fn = node.func
+            if (
+                (isinstance(fn, ast.Attribute) and fn.attr == "_getframe")
+                or (isinstance(fn, ast.Name) and fn.id == "_getframe")
+                or (
+                    isinstance(fn, ast.Attribute)
+                    and isinstance(fn.value, ast.Name)
+                    and fn.value.id == "inspect"
+                    and fn.attr in ("currentframe", "stack")
+                )
+            ):
+                _add(
+                    "major",
+                    "code/frame-hack",
+                    node,
+                    f"frame inspection `{_snippet(node)}`; replace with explicit state, "
+                    "a class/metaclass contract, or a re-entrancy flag",
+                )
+
+            # 2. Runtime inspect.signature sniffing
+            if (
+                isinstance(fn, ast.Attribute)
+                and isinstance(fn.value, ast.Name)
+                and fn.value.id == "inspect"
+                and fn.attr == "signature"
+            ):
+                _add(
+                    "minor",
+                    "code/signature-sniff",
+                    node,
+                    f"added `{_snippet(node)}`; keep class contracts encapsulated via OOP "
+                    "(metaclass `__call__`, `__new__`, subclassing, or explicit methods) "
+                    "instead of sniffing parameter names",
+                )
+
+            # 3. Nested os.path.dirname(os.path.dirname(__file__))
+            if _dirname_nesting(node) >= 2 and _uses_dunder_file(node):
+                _add(
+                    "major",
+                    "code/path-layout-hack",
+                    node,
+                    f"repo-layout assumption `{_snippet(node)}`; installed wheels do not "
+                    "share source-tree paths—use `importlib.metadata` or explicit config",
+                )
+
+            # 4. env.setdefault("PYTHONPATH", ...)
+            if (
+                isinstance(fn, ast.Attribute)
+                and fn.attr == "setdefault"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value == "PYTHONPATH"
+            ):
+                _add(
+                    "major",
+                    "code/path-layout-hack",
+                    node,
+                    f"PYTHONPATH injection `{_snippet(node)}`; target venvs should "
+                    "provide the package directly instead of mutating PYTHONPATH",
+                )
+
+            # 5. type(x).__module__.startswith(...) / .endswith(...)
+            if (
+                isinstance(fn, ast.Attribute)
+                and fn.attr in ("startswith", "endswith")
+                and _is_type_name_or_module(fn.value)
+            ):
+                _add(
+                    "minor",
+                    "code/string-type-sniff",
+                    node,
+                    f"string-based type sniff `{_snippet(node)}`; use `isinstance(...)` "
+                    "(with `sys.modules.get(...)` for optional deps) or polymorphism",
+                )
+
+        # 6. Path(__file__)...parents[N]
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Attribute)
+            and node.value.attr == "parents"
+            and _uses_dunder_file(node.value)
+        ):
+            _add(
+                "major",
+                "code/path-layout-hack",
+                node,
+                f"repo-layout assumption `{_snippet(node)}`; installed wheels do not "
+                "share source-tree paths—use `importlib.metadata` or explicit config",
+            )
+
+        # 7. Writing env["PYTHONPATH"] = ...
+        if isinstance(node, (ast.Assign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for tgt in targets:
+                if (
+                    isinstance(tgt, ast.Subscript)
+                    and isinstance(tgt.slice, ast.Constant)
+                    and tgt.slice.value == "PYTHONPATH"
+                ):
+                    _add(
+                        "major",
+                        "code/path-layout-hack",
+                        node,
+                        f"PYTHONPATH mutation `{_snippet(node)}`; target venvs should "
+                        "provide the package directly instead of mutating PYTHONPATH",
+                    )
+
+        # 8. "site-packages" / "dist-packages" layout checks
+        if isinstance(node, ast.Constant) and node.value in (
+            "site-packages",
+            "dist-packages",
+        ):
+            _add(
+                "major",
+                "code/path-layout-hack",
+                node,
+                f"install-layout heuristic `{node.value!r}`; use `importlib.metadata` "
+                "(PEP 610) or an explicit contract instead of path-string checks",
+            )
+
+        # 9. type(x).__module__ == "..." / in (...)
+        if isinstance(node, ast.Compare):
+            operands = [node.left, *node.comparators]
+            if any(_is_type_name_or_module(op) for op in operands) and any(
+                isinstance(op, ast.Constant) and isinstance(op.value, str)
+                for op in operands
+            ):
+                _add(
+                    "minor",
+                    "code/string-type-sniff",
+                    node,
+                    f"string-based type sniff `{_snippet(node)}`; use `isinstance(...)` "
+                    "or polymorphism instead of comparing `__module__`/`__name__`",
+                )
+
+        # 10. Cross-module private member access on an external class (e.g. HTTPServer._has_torch)
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr.startswith("_")
+            and not node.attr.startswith("__")
+            and isinstance(node.value, ast.Name)
+            and node.value.id[0].isupper()
+            and node.value.id not in local_classes
+            and not node.value.id.isupper()
+        ):
+            _add(
+                "minor",
+                "code/cross-private-access",
+                node,
+                f"cross-module private access `{_snippet(node)}`; expose a public "
+                "method/property on the owning class instead of reaching into `_` internals",
+            )
+
+        # 11. Large hardcoded identifier sets/tuples (>= 8 method/field/module names)
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            val = node.value
+            target_name: str | None = None
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                target_name = node.target.id
+            elif (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+            ):
+                target_name = node.targets[0].id
+            if target_name in ("__all__", "_LAZY_EXPORTS", None):
+                continue
+            seq_node: ast.AST | None = val
+            if (
+                isinstance(val, ast.Call)
+                and isinstance(val.func, ast.Name)
+                and val.func.id in ("frozenset", "set", "tuple")
+                and len(val.args) == 1
+            ):
+                seq_node = val.args[0]
+            if isinstance(seq_node, (ast.Set, ast.Tuple, ast.List)):
+                str_items = [
+                    el.value
+                    for el in seq_node.elts
+                    if isinstance(el, ast.Constant) and isinstance(el.value, str)
+                ]
+                if len(str_items) == len(seq_node.elts) and len(str_items) >= 8:
+                    if all(IDENT_OR_MOD_RE.fullmatch(s) for s in str_items):
+                        _add(
+                            "minor",
+                            "code/hardcoded-name-set",
+                            node,
+                            f"large hardcoded identifier list `{target_name}` ({len(str_items)} items); "
+                            "derive from the authoritative class/dataclass/package (`__mro__`, "
+                            "`dataclasses.fields`, `pkgutil.iter_modules`, or a `@` decorator)",
+                        )
+
+    return hits
+
+
+def check_brittle_hacks(selection: route.Selection) -> list[route.Finding]:
+    """Flag frame hacks, layout heuristics, string-type/signature sniffing, and mirror lists."""
+    findings: list[route.Finding] = []
+    for change in selection.changes:
+        if (
+            change.status == "D"
+            or not change.path.startswith("rlinf/")
+            or not change.path.endswith(".py")
+        ):
+            continue
+        source = (route.REPO_ROOT / change.path).read_text(encoding="utf-8")
+        try:
+            tree = ast.parse(source, filename=change.path)
+        except SyntaxError:
+            continue
+        lines = selection.lines(change)
+        for sev, rule, lineno, msg in scan_brittle_hacks(source, tree, lines):
+            findings.append(route.Finding(sev, change.path, lineno, rule, msg))
+    return findings
+
+
 def main() -> int:
     args = route.check_parser(__doc__.splitlines()[0]).parse_args()
     selection = route.select("code", args)
@@ -237,6 +519,7 @@ def main() -> int:
                 )
             )
     findings += check_defensive_attr_probes(selection)
+    findings += check_brittle_hacks(selection)
     findings += check_ci_filters(changes)
     return route.report("code", findings)
 

@@ -31,6 +31,15 @@ RLinf 通过 :doc:`MetricLogger <../guides/logger>` 在五个核心命名空间�
    * - ``train/actor/clipped_ratio``
      - 裁剪后概率比的均值。
      - 正常训练应保持在 ``1.0`` 附近。
+   * - ``train/actor/conditional_kl_mean``
+     - 开启 ``algorithm.kl_clip_target`` 后，rollout 与当前 policy 之间有效动作块的平均条件 KL。
+     - 持续远高于 ``kl_clip_target`` 说明更新步幅偏大，可调小 actor 学习率或减少更新轮数。
+   * - ``train/actor/kl_clip_tightened_fraction``
+     - 有效动作块中因超过 ``algorithm.kl_clip_target`` 而收紧 clip 范围的比例。
+     - 接近 ``1.0`` 表示绝大多数动作块都超过目标 KL；接近 ``0.0`` 说明该阈值基本未触发。
+   * - ``train/actor/kl_clip_extra_fraction``
+     - 有效动作块中仅因 KL 收紧 clip 范围而额外触发 PPO 裁剪的比例。
+     - 通常不超过 ``clip_fraction`` 与 ``kl_clip_tightened_fraction``。
    * - ``train/actor/grad_norm``
      - 裁剪前 actor 梯度范数。
      - 频繁尖峰或 ``NaN`` 提示数值不稳定或奖励尺度异常。

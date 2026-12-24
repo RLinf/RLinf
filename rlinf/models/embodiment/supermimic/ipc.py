@@ -61,7 +61,8 @@ class FlatTensorPacker:
         device: torch.device | str | int | None = None,
     ):
         resolved: list[tuple[nn.Module, str, torch.dtype, torch.Size, int]] = []
-        offset = 0
+        # The first int64 travels with the weights in the same transfer.
+        offset = torch.int64.itemsize
         inferred_device: torch.device | None = None
         for name in names:
             parent_name, _, attr = name.rpartition(".")
@@ -76,6 +77,9 @@ class FlatTensorPacker:
 
         buf_device = inferred_device if device is None else device
         self.buffer = torch.empty(offset, dtype=torch.uint8, device=buf_device)
+        self._publication_version = self.buffer[: torch.int64.itemsize].view(
+            torch.int64
+        )
         grouped: dict[
             torch.dtype, tuple[list[tuple[nn.Module, str]], list[torch.Tensor]]
         ] = {}
@@ -88,8 +92,9 @@ class FlatTensorPacker:
         self._groups = list(grouped.values())
 
     @torch.no_grad()
-    def pack(self) -> torch.Tensor:
-        """Copy current local parameters and buffers into ``self.buffer``."""
+    def pack(self, publication_version: int) -> torch.Tensor:
+        """Pack the publication version and current parameters and buffers."""
+        self._publication_version.fill_(publication_version)
         for refs, views in self._groups:
             srcs = [
                 to_local_if_dtensor(getattr(parent, attr).detach())
@@ -99,14 +104,15 @@ class FlatTensorPacker:
         return self.buffer
 
     @torch.no_grad()
-    def unpack(self) -> None:
-        """Copy ``self.buffer`` into the target module's parameters and buffers."""
+    def unpack(self) -> int:
+        """Apply the received weights and return their publication version."""
         for refs, views in self._groups:
             dsts = [
                 to_local_if_dtensor(getattr(parent, attr).detach())
                 for parent, attr in refs
             ]
             torch._foreach_copy_(dsts, views)
+        return int(self._publication_version.item())
 
 
 def obs_packet_schema(

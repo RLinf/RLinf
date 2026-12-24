@@ -17,6 +17,7 @@ from .accelerator import (
     AcceleratorManager,
     AcceleratorType,
     AcceleratorUtil,
+    DeviceIpcRuntime,
     ProfileConfig,
 )
 from .amd_gpu import AMDGPUManager, RocprofSysConfig  # Must be imported to register
@@ -34,6 +35,7 @@ __all__ = [
     "AcceleratorUtil",
     "Accelerator",
     "AcceleratorType",
+    "DeviceIpcRuntime",
     "ProfileConfig",
     "AMDGPUManager",
     "RocprofSysConfig",
