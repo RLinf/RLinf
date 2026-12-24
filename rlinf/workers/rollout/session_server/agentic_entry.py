@@ -183,10 +183,10 @@ class _GroupState:
     finalize consults; it is recorded whatever the group's state, because a
     settlement can fail while finalize is already waiting. ``finalized``
     marks finalize as started (one-shot guard), ``reported`` as completion
-    metadata actually sent; the state is dropped once reported, a discarded
-    group keeps its record — without the token buffers — until its TTL
-    (``rollout.router.max_idle_secs``) expires. ``payload_bytes`` counts the
-    bytes this group has written to the payload channel, accumulated over
+    metadata actually sent. Completed groups release their state once reported.
+    Discarded groups release token buffers and keep their records until
+    the TTL set by the backend adapter expires. ``payload_bytes`` counts
+    the bytes this group has written to the payload channel, accumulated over
     the per-turn parts only (the finalize part is small and not counted);
     it rides on the finalize put's weight for the payload_queued_bytes
     gauge. ``verify_result`` is the agent's assembly-verification

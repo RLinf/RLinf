@@ -725,9 +725,9 @@ class TestSessionServerConfig:
         assert router[key] == expected
 
     def test_agentic_router_accepts_numeric_pool_timeout(self, sglang_session_cfg):
-        sglang_session_cfg.rollout.router = {"pool_idle_timeout_secs": "50.5"}
+        sglang_session_cfg.rollout.router = {"pool_idle_timeout_secs": "60.5"}
         validate_session_server_cfg(sglang_session_cfg)
-        sglang_session_cfg.session_server.engine_keep_alive_s = 50
+        sglang_session_cfg.session_server.engine_keep_alive_s = 60
         with pytest.raises(ValueError, match="engine_keep_alive_s"):
             validate_session_server_cfg(sglang_session_cfg)
 
@@ -5018,6 +5018,7 @@ def test_agentic_entry_uses_injected_adapter():
         assert ok.content["output_ids"] == [7]
         assert adapter.validated == 2
         assert adapter.forwarded == 1
+        await writer.flush()
         await writer.aclose()
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
