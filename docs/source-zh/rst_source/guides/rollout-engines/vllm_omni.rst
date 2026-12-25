@@ -36,7 +36,7 @@ vLLM-Omni 具身推理后端
 
 两个示例都选择 ``rollout_backend: vllm_omni``\ ，并通过 ``hybrid_engines/vllm_omni@rollout.vllm_omni`` 加载公共配置。\ ``rollout.vllm_omni.deploy_config`` 指向仓库自带的单阶段 π₀.₅ 部署文件。
 
-若改用 NCCL，在 RLinf 中设置 ``rollout.vllm_omni.weight_transfer_backend=nccl``\ ，同时在启动推理服务时指定 ``--weight-transfer-config '{"backend":"nccl"}'``\ ，或使用已配置 NCCL 的部署 YAML。
+若改用 NCCL，在 RLinf 中设置 ``rollout.vllm_omni.weight_transfer_backend=nccl``\ ：自行管理服务时，启动命令需指定 ``--weight-transfer-config '{"backend":"nccl"}'`` 或使用已配置 NCCL 的部署 YAML；若由 worker 启动服务（\ ``auto_launch=True``\ ），还需将 ``rollout.vllm_omni.deploy_config`` 指向一份包含 ``weight_transfer_config.backend: nccl`` 的部署 YAML 副本，而非仓库自带的 IPC 部署文件。
 
 图像默认按 ``float32`` 传输，以保留 actor 使用的观测精度。把 ``image_transport_dtype`` 改为 ``float16`` 可将图像传输量减半，服务收到的像素值也会损失精度。
 

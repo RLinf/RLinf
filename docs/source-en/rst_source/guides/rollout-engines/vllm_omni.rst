@@ -55,9 +55,12 @@ Both recipes select ``rollout_backend: vllm_omni`` and load
 ``deploy_config`` points to the shipped single-stage π₀.₅ deployment.
 
 To switch from IPC to NCCL, set
-``rollout.vllm_omni.weight_transfer_backend=nccl`` in RLinf and start the server
-with ``--weight-transfer-config '{"backend":"nccl"}'`` or a deploy YAML that
-selects NCCL.
+``rollout.vllm_omni.weight_transfer_backend=nccl`` in RLinf and start an
+externally managed server with ``--weight-transfer-config '{"backend":"nccl"}'``
+or a deploy YAML that selects NCCL. For worker-managed startup
+(``auto_launch=True``), also point ``rollout.vllm_omni.deploy_config`` at a copy
+of the deploy YAML with ``weight_transfer_config.backend: nccl`` instead of the
+shipped IPC file.
 
 Image transport uses ``float32`` to preserve the actor's observation precision. Setting
 ``image_transport_dtype`` to ``float16`` halves the image payload and rounds the
