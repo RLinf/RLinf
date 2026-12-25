@@ -617,7 +617,7 @@ jobs:
               - 'examples/agent/coding_online_rl/**'
               - 'tests/e2e_tests/agent/coding_online_rl/**'
             agent_agentlightning: &agent_agentlightning
-              - 'requirements/agentic/agentlightning_constraints.txt'
+              - 'requirements/agentic/agentlightning_*.txt'
               - 'rlinf/agents/agentlightning/**'
               - 'rlinf/algorithms/rewards/code/**'
               - 'rlinf/runners/agentlightning_runner.py'
