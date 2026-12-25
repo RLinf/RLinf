@@ -25,7 +25,9 @@ from typing import TYPE_CHECKING
 
 from gpu_memory_service.client.torch.allocator import (
     get_or_create_gms_client_memory_manager,
+    get_or_create_scratch_manager,
     gms_use_mem_pool,
+    is_scratch,
 )
 from gpu_memory_service.common.locks import GrantedLockType, RequestedLockType
 from gpu_memory_service.common.utils import get_socket_path
@@ -62,13 +64,21 @@ class GMSMemorySaver(TorchMemorySaverAdapter):
             raise ValueError("GMS weights require actor sync, disable CPU backup")
         device = Worker.torch_platform.current_device()
         if tag not in self.pools:
-            self.pools[tag] = get_or_create_gms_client_memory_manager(
-                get_socket_path(device, tag),
-                device,
-                RequestedLockType.RW,
-                tag=tag,
-                timeout_ms=10000,
-            )
+            if self.standby and tag == "kv_cache":
+                self.pools[tag] = get_or_create_scratch_manager(
+                    get_socket_path(device, tag), device, tag=tag
+                )
+            else:
+                # Warming weights must never request RW on the active layout.
+                # GMS reconnects by the logical tag after pause/abort.
+                socket_tag = "warm_weights" if self.standby else tag
+                self.pools[tag] = get_or_create_gms_client_memory_manager(
+                    get_socket_path(device, socket_tag),
+                    device,
+                    RequestedLockType.RW,
+                    tag=tag,
+                    timeout_ms=10000,
+                )
         return gms_use_mem_pool(tag, device)
 
     def seal(self, model: torch.nn.Module) -> None:
@@ -97,15 +107,19 @@ class GMSMemorySaver(TorchMemorySaverAdapter):
                     param.dtype,
                 )
             )
-        if not layout or not self.pools["kv_cache"].mappings:
+        kv = self.pools["kv_cache"]
+        if not layout or not (
+            kv.scratch_summary()[0] if is_scratch(kv) else kv.mappings
+        ):
             raise RuntimeError("Expected nonempty GMS weight and KV pools")
-        # The standby is built and parked first. A matching number of allocations
-        # alone cannot detect swapped equal-sized tensors inside a MemPool block.
-        path = Path(weights.socket_path).with_suffix(".layout")
+        # The active server defines the layout for every successor. Check
+        # tensor offsets as well as GMS allocation sizes before parking.
+        path = Path(get_socket_path(weights.device, "weights")).with_suffix(".layout")
         if self.standby:
-            path.write_text(repr(layout))
-        elif path.exists() and path.read_text() != repr(layout):
-            raise RuntimeError("GMS standby parameter layout differs from primary")
+            if path.read_text() != repr(layout):
+                raise RuntimeError("GMS standby parameter layout differs from primary")
+            return
+        path.write_text(repr(layout))
         weights.commit_layout()
 
     def finish_sync(self, model: torch.nn.Module) -> None:
@@ -123,8 +137,10 @@ class GMSMemorySaver(TorchMemorySaverAdapter):
             return
         pool = self.pools[tag]
         pool.unmap_all_vas()
+        if is_scratch(pool):
+            return
         pool.abort()
-        if tag == "weights":
+        if tag == "weights" and not self.standby:
             # Disconnect preserves a sealed layout on crash. Only deliberate
             # offload opens a fresh RW epoch to discard the server's pages.
             pool.connect(RequestedLockType.RW, timeout_ms=10000)
@@ -146,6 +162,8 @@ class GMSMemorySaver(TorchMemorySaverAdapter):
             self.standby = False
             return
         pool.connect(RequestedLockType.RW, timeout_ms=10000)
+        if is_scratch(pool):
+            pool.prepare_scratch_for_reallocation()
         pool.reallocate_all_handles(tag)
         pool.remap_all_vas()
         if tag == "weights":

@@ -61,7 +61,11 @@ class _Rollout(SGLangWorker):
         )
         return result["output_ids"]
 
-    async def interrupt_decode(self) -> list[list[int]]:
+    async def interrupt_decode(self, wait_for_spare: bool) -> list[list[int]]:
+        if wait_for_spare:
+            await self._backend._standby.wait()
+        spare = self._backend._standby.process
+        assert spare is not None
         port = urlsplit(self.get_server_url()).port
         (primary,) = [
             child
@@ -75,7 +79,7 @@ class _Rollout(SGLangWorker):
         # the scheduler has actually started decoding both requests.
         pending = asyncio.gather(self.decode(256), self.decode(256))
         try:
-            async with asyncio.timeout(30):
+            async with asyncio.timeout(150):
                 while (await self.check_running_state()).num_running_reqs < 2:
                     if pending.done():
                         raise AssertionError(
@@ -83,7 +87,9 @@ class _Rollout(SGLangWorker):
                         )
                     await asyncio.sleep(0.005)
                 primary.send_signal(signal.SIGKILL)
-                return await pending
+                tokens = await pending
+                assert self._backend._incarnation == spare.uid
+                return tokens
         finally:
             pending.cancel()
 
@@ -164,11 +170,13 @@ def test_sglang_standby_preserves_weights_and_reconnects_actor():
         sync()
         rollout.onload_kv_cudagraph().wait()
         assert rollout.decode().wait() == expected
-        (replayed,) = rollout.interrupt_decode().wait()
-        assert all(
-            len(tokens) == 256 and tokens[:12] == expected[0] for tokens in replayed
-        )
-        assert rollout.decode().wait() == expected
+        # Fail again during refill, then after a full background warmup.
+        for wait_for_spare in (True, False, True):
+            (replayed,) = rollout.interrupt_decode(wait_for_spare).wait()
+            for tokens in replayed:
+                assert len(tokens) == 256
+                assert tokens[:12] == expected[0]
+            assert rollout.decode().wait() == expected
         sync(zero_embeddings=True)
         assert rollout.decode().wait() != expected
         rollout.offload_engine().wait()
@@ -190,6 +198,7 @@ def test_concurrent_promotion_fences_incomplete_sync(monkeypatch, acknowledged):
     from rlinf.scheduler import WorkerAddress
     from rlinf.scheduler.manager import WorkerManager
     from rlinf.workers.rollout.sglang.backends import SGLangServerBackend, make_backend
+    from rlinf.workers.rollout.sglang.gms_backend import _StandbyServer
 
     parent = WorkerAddress("rollout", 0)
     backend = make_backend(
@@ -206,14 +215,24 @@ def test_concurrent_promotion_fences_incomplete_sync(monkeypatch, acknowledged):
     primary, spare = Mock(), Mock()
     primary.is_child_alive.return_value = True
     backend._process = primary
-    backend._standby.prepare(spare)
+    backend._standby.prepare(_StandbyServer("replacement", spare))
+    original_id = backend._incarnation
     sync = AsyncMock(return_value={})
     if not acknowledged:
         sync.side_effect = ConnectionError("lost sync acknowledgement")
     monkeypatch.setattr(SGLangServerBackend, "sync_weights", sync)
     onload = AsyncMock()
     monkeypatch.setattr(SGLangServerBackend, "onload", onload)
-    client = Mock()
+    client = Mock(aclose=AsyncMock())
+    backend._services = Mock()
+    next_spare = _StandbyServer("second", Mock())
+    backend._spawn_standby = Mock(return_value=next_spare)
+    parked = asyncio.Event()
+
+    async def park(candidate):
+        await parked.wait()
+
+    backend._park_standby = park
 
     async def initialize(**kwargs):
         await asyncio.sleep(0)
@@ -246,11 +265,35 @@ def test_concurrent_promotion_fences_incomplete_sync(monkeypatch, acknowledged):
         )
         onload.assert_awaited_once_with(["cuda_graph", "kv_cache", "weights"])
         manager.unregister_workers.assert_called_once_with(
-            [
-                (parent.get_child_address(i), backend._incarnation, None)
-                for i in range(2)
-            ],
+            [(parent.get_child_address(i), original_id, None) for i in range(2)],
             return_notify_request=True,
         )
+
+        # A live server can generate during refill. If it dies before the
+        # spare is parked, both callers must wait for the same warmup.
+        backend._spawn_standby.assert_called_once()
+        assert await backend._generation_client() is client
+        spare.is_child_alive.return_value = False
+        pending = asyncio.gather(
+            backend._generation_client(), backend._generation_client()
+        )
+        await asyncio.sleep(0)
+        assert not pending.done()
+        backend._spawn_standby.assert_called_once()
+        backend._spawn_standby.return_value = _StandbyServer("third", Mock())
+        parked.set()
+        assert await pending == [client, client]
+        assert backend._process is next_spare.process
+        assert backend._incarnation == "second"
+        assert manager.unregister_workers.call_count == 2
+        manager.unregister_workers.assert_called_with(
+            [(parent.get_child_address(i), "replacement", None) for i in range(2)],
+            return_notify_request=True,
+        )
+        await backend._standby.wait()
+        assert backend._spawn_standby.call_count == 2
+        await backend.async_shutdown()
+        backend._spawn_standby.return_value.process.terminate.assert_called_once()
+        next_spare.process.terminate.assert_called_once()
 
     asyncio.run(check())

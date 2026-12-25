@@ -372,8 +372,11 @@ class SGLangServerProcess:
         self._server_port: Optional[int] = None
         self._ready_pipe = None
 
-    def start(self) -> None:
+    def start(self, *, wait_for_health: bool = True) -> None:
         """Spawn the sglang server subprocess and establish readiness.
+
+        With ``wait_for_health=False``, the caller owns the HTTP readiness
+        check and cleanup so a standby can warm up in the background.
 
         Node rank 0 waits for ``/health`` (its readiness covers the whole
         model instance, since the entry node's health wait covers every
@@ -465,6 +468,8 @@ class SGLangServerProcess:
                 self._advertise_host = ray.util.get_node_ip_address()
 
             if self._node_rank == 0:
+                if not wait_for_health:
+                    return
                 try:
                     # Readiness is probed from this process; loopback is
                     # reachable for both bind hosts (0.0.0.0 / 127.0.0.1).

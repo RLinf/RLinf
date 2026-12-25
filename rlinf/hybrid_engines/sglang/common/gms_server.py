@@ -23,9 +23,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+_TAGS = ("weights", "kv_cache", "warm_weights")
+
 
 class GMSServers:
-    """Run a weight and a KV service on each visible TP device."""
+    """Serve live weights, KV storage and isolated warmup weights per TP device."""
 
     def __init__(self) -> None:
         self._directory = tempfile.TemporaryDirectory(prefix="rlg-", dir="/tmp")
@@ -37,7 +39,7 @@ class GMSServers:
         return self._directory.name
 
     async def start(self, devices: range) -> None:
-        """Wait for every daemon to bind both sockets before launching SGLang."""
+        """Wait for every daemon to bind all sockets before launching SGLang."""
         for device in devices:
             self._children.append(
                 subprocess.Popen(
@@ -53,7 +55,9 @@ class GMSServers:
                         raise RuntimeError(
                             f"GMS daemon exited with status {child.returncode}"
                         )
-                if len(list(Path(self.directory).glob("*.sock"))) == 2 * len(devices):
+                if len(list(Path(self.directory).glob("*.sock"))) == len(_TAGS) * len(
+                    devices
+                ):
                     return
                 await asyncio.sleep(0.05)
 
@@ -81,7 +85,7 @@ async def _serve(device: int) -> None:
         GMSRPCServer(
             get_socket_path(device, tag), device=device, allocation_retry_timeout=15
         )
-        for tag in ("weights", "kv_cache")
+        for tag in _TAGS
     ]
     tasks = [asyncio.create_task(server.serve()) for server in servers]
     tasks.append(asyncio.create_task(parent_exit.wait()))

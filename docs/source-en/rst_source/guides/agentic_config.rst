@@ -180,7 +180,7 @@ rollout
    * - ``rollout.sglang.memory_backend``
      - Defaults to ``torch_memory_saver``. For ``gms``, install ``requirements/agentic/sglang_gms.txt`` with SGLang 0.5.22. Use single-node SRT server instances with actor weight sync and CUDA graphs. TP is supported. Disable CPU weight backup, speculative decoding, DP and PP.
    * - ``rollout.sglang.standby``
-     - Set to ``true`` with ``memory_backend: gms`` for direct requests without a router. Each rollout worker parks one spare SRT server. If the primary exits during generation, the spare takes over the last acknowledged weights and rebuilds KV storage. Synchronize again after an interrupted weight update. This spare covers one server failure while the rollout worker and memory service stay alive.
+     - Set to ``true`` with ``memory_backend: gms`` for direct requests without a router. If the SRT server exits during generation, the rollout worker retries interrupted requests on the standby with the last acknowledged weights and a fresh KV cache. The worker warms up a new standby in the background after each takeover. A second failure during warmup waits for the replacement. Keep the rollout worker and GMS running. During warmup, each GPU needs space for an extra weight shard, temporary KV storage and graph capture. The standby releases these allocations once ready. Repeat any interrupted weight sync before generating again.
    * - ``rollout.sglang.attention_backend``
      - Attention kernel backend (``flashinfer`` or ``triton``).
    * - ``rollout.sglang.decode_log_interval``

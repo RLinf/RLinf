@@ -20,6 +20,7 @@ import asyncio
 import os
 import uuid
 from importlib.metadata import PackageNotFoundError, version
+from typing import NamedTuple
 
 from omegaconf import OmegaConf
 
@@ -35,16 +36,22 @@ from .process import SGLangServerProcess
 _ALL_TAGS = frozenset(("weights", "kv_cache", "cuda_graph"))
 
 
+class _StandbyServer(NamedTuple):
+    uid: str
+    process: SGLangServerProcess
+
+
 class GMSServerBackend(SGLangServerBackend):
-    """Fence weight updates and promote one parked SRT server on process loss."""
+    """Fence weight updates and promote a parked SRT server on process loss."""
 
     def __init__(self, *args, standby: bool, **kwargs):
-        """Create a backend that can take over a parked SRT process once."""
+        """Create a backend that maintains one spare across repeated server failures."""
         super().__init__(*args, **kwargs)
         self._with_standby = standby
         self._services: GMSServers | None = None
-        self._standby = StandbySlot(
-            SGLangServerProcess.is_child_alive, SGLangServerProcess.terminate
+        self._standby = StandbySlot[_StandbyServer](
+            lambda spare: spare.process.is_child_alive(),
+            lambda spare: spare.process.terminate(),
         )
         self._transition = asyncio.Lock()
         self._offloaded: set[str] = set()
@@ -88,21 +95,44 @@ class GMSServerBackend(SGLangServerBackend):
         ) == "true":
             raise ValueError("Disable DYN_GMS_USE_V1 when using RLinf GMS")
 
-    def _launch_role(self, role: str) -> SGLangServerProcess:
-        return self._launch_server(
+    def _launch_role(self, role: str, uid: str) -> SGLangServerProcess:
+        process = self._create_server(
             {
                 "GMS_SOCKET_DIR": self._services.directory,
                 "RLINF_GMS_ROLE": role,
                 "SGLANG_MEMORY_SAVER_CUDA_GRAPH": "1",
                 "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS": "0",
-                "WORKER_UNIQUE_ID": self._incarnation
-                if role == "primary"
-                else uuid.uuid4().hex,
+                "WORKER_UNIQUE_ID": uid,
             }
         )
 
+        process.start(wait_for_health=role == "primary")
+        return process
+
+    def _spawn_standby(self) -> _StandbyServer:
+        uid = uuid.uuid4().hex
+        return _StandbyServer(uid, self._launch_role("standby", uid))
+
+    async def _park_standby(self, spare: _StandbyServer) -> None:
+        # A standby owns neither a TP registration nor live GMS pages.
+        client = InferenceHTTPClient(spare.process.get_control_url())
+        try:
+            async with asyncio.timeout(900):
+                while not await client.async_health():
+                    if not spare.process.is_child_alive():
+                        raise RuntimeError("SGLang standby exited during warmup")
+                    await asyncio.sleep(0.5)
+                await client.async_release_memory_occupation()
+        finally:
+            await client.aclose()
+        self._log_info(f"SGLang standby {spare.uid} ready")
+
+    def _replenish(self) -> None:
+        if self._with_standby and self._services is not None:
+            self._standby.replenish(self._spawn_standby, self._park_standby)
+
     async def initialize(self) -> None:
-        """Park the standby before the primary allocates on the same devices."""
+        """Prepare both servers before exposing the initial endpoint."""
         self._check_config()
         args = self._server_args
         start = args.get("base_gpu_id", 0)
@@ -111,17 +141,9 @@ class GMSServerBackend(SGLangServerBackend):
         self._services = GMSServers()
         try:
             await self._services.start(devices)
-            if self._with_standby:
-                spare = self._launch_role("standby")
-                self._standby.prepare(spare)
-                # The standby must not register a second RLinf worker at the
-                # same address or retain an exclusive GMS session.
-                client = InferenceHTTPClient(spare.get_control_url())
-                try:
-                    await client.async_release_memory_occupation()
-                finally:
-                    await client.aclose()
-            self._process = self._launch_role("primary")
+            self._process = self._launch_role("primary", self._incarnation)
+            self._replenish()
+            await self._standby.wait()
             await self._initialize_entry_frontend()
         except BaseException:
             await self.async_shutdown()
@@ -144,13 +166,19 @@ class GMSServerBackend(SGLangServerBackend):
     async def _ensure_active(self) -> None:
         """Called under the transition lock, before serving or changing state."""
         if self.is_server_process_alive():
+            self._replenish()
             return
-        await super().async_shutdown()
-        self._unregister_primary()
-        self._process = self._standby.take()
-        if self._process is None:
+        if self._process is not None:
+            await super().async_shutdown()
+            self._unregister_primary()
+        # A second crash can arrive while the next spare is still booting.
+        self._replenish()
+        await self._standby.wait()
+        spare = self._standby.take()
+        if spare is None:
             raise RuntimeError("SGLang server died without a live GMS standby")
-        self._log_info("Primary SGLang server exited, promoting GMS standby")
+        self._incarnation, self._process = spare
+        self._log_info(f"Promoting GMS standby {self._incarnation}")
         try:
             await self._initialize_entry_frontend(adopt_weights=self._ready)
             # The standby starts with all three tags paused. Only adopt weights
@@ -158,6 +186,7 @@ class GMSServerBackend(SGLangServerBackend):
             resident = _ALL_TAGS - self._offloaded
             if resident:
                 await super().onload(sorted(resident))
+            self._replenish()
         except BaseException:
             self._ready = False
             await self.async_shutdown()
@@ -209,6 +238,7 @@ class GMSServerBackend(SGLangServerBackend):
 
     async def async_shutdown(self) -> None:
         """Reap both SGLang process groups before stopping GMS."""
+        await self._standby.aclose()
         try:
             await super().async_shutdown()
         finally:

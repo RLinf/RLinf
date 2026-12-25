@@ -241,7 +241,7 @@ class SGLangServerBackend(RolloutBackend):
             return (None, None)
         return self._process.poll_child_failure()
 
-    def _launch_server(self, env: dict[str, str] | None = None) -> SGLangServerProcess:
+    def _create_server(self, env: dict[str, str] | None = None) -> SGLangServerProcess:
         # Loopback unless exposed to a router (via session_server.enable
         # or expose_to_router). advertise_host=None lets SGLangServerProcess
         # advertise the node IP (ray.util.get_node_ip_address()).
@@ -284,7 +284,7 @@ class SGLangServerBackend(RolloutBackend):
         expose_to_router = (
             session_server_enabled and self._server_type == "srt"
         ) or self._expose_to_router
-        process = SGLangServerProcess(
+        return SGLangServerProcess(
             server_args_kwargs=server_args_kwargs,
             acquire_free_port=self._acquire_free_port,
             server_type=self._server_type,
@@ -299,11 +299,10 @@ class SGLangServerBackend(RolloutBackend):
             log_info=self._log_info,
             log_error=self._log_error,
         )
-        process.start()
-        return process
 
     async def initialize(self) -> None:
-        self._process = self._launch_server()
+        self._process = self._create_server()
+        self._process.start()
         try:
             await self._initialize_entry_frontend()
         except BaseException:
