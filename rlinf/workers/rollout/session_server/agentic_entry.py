@@ -1477,6 +1477,10 @@ class AgenticEntry:
                 int(merged_params["max_new_tokens"]),
                 max_len - prompt_len,
             )
+            if "min_new_tokens" in merged_params:
+                overrides["min_new_tokens"] = min(
+                    merged_params["min_new_tokens"], overrides["max_new_tokens"]
+                )
             if not self._detokenize and not merged_params.get("stop_token_ids"):
                 default_stop_ids = self._chat_entry.default_stop_token_ids()
                 if default_stop_ids:

@@ -8110,6 +8110,7 @@ class TestMultimodalSessionServer:
         seq_length: int = 4096,
         suppress_visual_special_tokens: bool = False,
         agentic_tokenizer: Optional[str] = None,
+        sampling_params: Optional[dict] = None,
     ):
         cfg = OmegaConf.create(
             {
@@ -8161,7 +8162,11 @@ class TestMultimodalSessionServer:
             metrics=metrics,
             generate_timeout_s=60.0,
             payload_put_timeout_s=10.0,
-            sampling_params={"temperature": 1.0, "max_new_tokens": 16},
+            sampling_params=(
+                sampling_params
+                if sampling_params is not None
+                else {"temperature": 1.0, "max_new_tokens": 16}
+            ),
             get_media_base_url=lambda: "http://127.0.0.1:8030",
         )
 
@@ -10519,6 +10524,61 @@ class TestMultimodalChatAndSegmentFolding:
         with pytest.raises(ValueError, match="suppress_visual_special_tokens"):
             validate_score_centering_cfg(sc_cfg)
 
+    def test_chat_caps_inherited_minimum_per_request(self):
+        chat, proc = self._make_vision_chat()
+        long_prompt = [{"role": "user", "content": "word " * 10}]
+        short_prompt = [{"role": "user", "content": "hi"}]
+        prompt_len = len(chat.render(None, [], long_prompt, None).input_ids)
+        sent = []
+
+        class _Backend:
+            async def async_post(self, path, body, **kwargs):
+                sent.append(body["sampling_params"])
+                eos = proc.tokenizer.eos_token_id
+                return {
+                    "output_ids": [eos],
+                    "meta_info": {
+                        "finish_reason": {"type": "stop", "matched": eos},
+                        "weight_version": 1,
+                        "output_token_logprobs": [[-0.1, eos]],
+                    },
+                }
+
+        entry, _ = TestMultimodalSessionServer._make_entry(
+            router_client=_Backend(),
+            detokenize=True,
+            seq_length=prompt_len + 1,
+            sampling_params={"min_new_tokens": 4, "max_new_tokens": 8},
+        )
+        entry._chat_entry = chat
+
+        async def run():
+            requests = [
+                {"messages": long_prompt},
+                {"messages": short_prompt, "max_tokens": 2},
+                {"messages": short_prompt},
+            ]
+            for group_id, body in enumerate(requests, 1):
+                session = await entry.create_session(
+                    {
+                        "group_id": group_id,
+                        "traj_index": 0,
+                        "group_size": 1,
+                        "task_name": "t",
+                    }
+                )
+                response = await entry.chat_completions(
+                    session.content["session_id"], body
+                )
+                assert response.status_code == 200, response.content
+
+        asyncio.run(run())
+        assert sent == [
+            {"min_new_tokens": 1, "max_new_tokens": 1},
+            {"min_new_tokens": 2, "max_new_tokens": 2},
+            {"min_new_tokens": 4, "max_new_tokens": 8},
+        ]
+
     def test_chat_completions_enforces_expanded_visual_length_and_usage(self, tmp_path):
         import copy
 
@@ -10617,6 +10677,7 @@ class TestMultimodalChatAndSegmentFolding:
         assert len(forwarded_calls) == 1
         compact_len = len(forwarded_calls[0]["input_ids"])
         expanded_len = compact_len + 63
+        assert "min_new_tokens" not in forwarded_calls[0]["sampling_params"]
         assert (
             forwarded_calls[0]["sampling_params"]["max_new_tokens"]
             == 100 - expanded_len
