@@ -34,7 +34,7 @@ from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
 from ..manifest import EnvManifest
 from ..sandbox import SandboxRegistry
 from ..wrappers.spec import WrapperSpec
-from .topology import merge_env_meta
+from .topology import _ShardHeadAggregator, merge_env_meta
 
 
 class EnvServerShardWorker(Worker):
@@ -267,8 +267,6 @@ class ClusterShardManager:
                 compression=compression,
                 device=None,
             )
-
-            from .server import _ShardHeadAggregator
 
             aggregator = _ShardHeadAggregator(
                 shard_urls,
