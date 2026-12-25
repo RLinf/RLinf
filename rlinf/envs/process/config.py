@@ -195,6 +195,7 @@ class ProcessConfig:
             "env_vars",
             {str(k): str(v) for k, v in self.env_vars.items()},
         )
+        self._validate_explicit_opengl_backends(self.env_vars)
 
         if self.cwd is not None:
             if isinstance(self.cwd, os.PathLike):
@@ -464,6 +465,21 @@ class ProcessConfig:
             render_api, user_env, parent_env
         )
 
+    @staticmethod
+    def _validate_explicit_opengl_backends(env_vars: Mapping[str, str]) -> None:
+        """Reject contradictory explicit ``MUJOCO_GL`` / ``PYOPENGL_PLATFORM`` pairs."""
+        raw_gl = env_vars.get("MUJOCO_GL")
+        raw_pygl = env_vars.get("PYOPENGL_PLATFORM")
+        if raw_gl is None or raw_pygl is None:
+            return
+        gl = raw_gl.strip().lower()
+        pygl = raw_pygl.strip().lower()
+        if gl and pygl and gl != pygl and ({gl, pygl} & {"egl", "osmesa"}):
+            raise ValueError(
+                "Contradictory OpenGL backends in process.env_vars: "
+                f"MUJOCO_GL={raw_gl!r} conflicts with PYOPENGL_PLATFORM={raw_pygl!r}."
+            )
+
     @classmethod
     def resolve_software_render_env(
         cls,
@@ -486,6 +502,8 @@ class ProcessConfig:
 
         caps = host if host is not None else HostCapabilities.probe()
         user_env = explicit_env or {}
+        if render_api == "opengl":
+            cls._validate_explicit_opengl_backends(user_env)
         parent_env = os.environ if host_env is None else host_env
         use_soft = not caps.has_hardware_graphics
         soft_active = use_soft or cls._is_software_render_requested(
@@ -509,19 +527,44 @@ class ProcessConfig:
 
         if use_soft:
             if render_api == "opengl":
-                if caps.has_osmesa:
-                    # Launcher scripts and robosuite default MUJOCO_GL to "egl" in
-                    # the parent environment; override stale EGL defaults to OSMesa
-                    # on compute-only hosts unless the caller explicitly pinned
-                    # process.env_vars.
-                    if "MUJOCO_GL" not in user_env and (
-                        parent_env.get("MUJOCO_GL") or ""
-                    ).lower() in ("", "egl"):
-                        resolved["MUJOCO_GL"] = "osmesa"
-                    if "PYOPENGL_PLATFORM" not in user_env and (
-                        parent_env.get("PYOPENGL_PLATFORM") or ""
-                    ).lower() in ("", "egl"):
-                        resolved["PYOPENGL_PLATFORM"] = "osmesa"
+                user_gl = (
+                    user_env["MUJOCO_GL"].strip().lower()
+                    if "MUJOCO_GL" in user_env
+                    else None
+                )
+                user_pygl = (
+                    user_env["PYOPENGL_PLATFORM"].strip().lower()
+                    if "PYOPENGL_PLATFORM" in user_env
+                    else None
+                )
+                parent_gl = (parent_env.get("MUJOCO_GL") or "").strip().lower()
+                parent_pygl = (
+                    (parent_env.get("PYOPENGL_PLATFORM") or "").strip().lower()
+                )
+                if user_gl is not None or user_pygl is not None:
+                    # Resolve MUJOCO_GL and PYOPENGL_PLATFORM as one backend
+                    # choice: when one side is pinned explicitly, align its
+                    # companion instead of injecting a conflicting "osmesa".
+                    if user_gl is not None and user_pygl is None:
+                        if user_gl in ("egl", "osmesa") and parent_pygl != user_gl:
+                            resolved["PYOPENGL_PLATFORM"] = user_gl
+                    elif user_pygl is not None and user_gl is None:
+                        if user_pygl in ("egl", "osmesa") and parent_gl != user_pygl:
+                            resolved["MUJOCO_GL"] = user_pygl
+                elif caps.has_osmesa:
+                    # Launcher scripts and robosuite default MUJOCO_GL to "egl"
+                    # in the parent environment; override stale EGL defaults to
+                    # OSMesa on compute-only hosts without clobbering other
+                    # explicitly configured OpenGL backends.
+                    if parent_gl in ("", "egl", "osmesa") and parent_pygl in (
+                        "",
+                        "egl",
+                        "osmesa",
+                    ):
+                        if parent_gl != "osmesa":
+                            resolved["MUJOCO_GL"] = "osmesa"
+                        if parent_pygl != "osmesa":
+                            resolved["PYOPENGL_PLATFORM"] = "osmesa"
                 if caps.render_nodes and _is_unset("MESA_LOADER_DRIVER_OVERRIDE"):
                     # Compute-only GPUs that still expose /dev/dri/renderD* (such as
                     # AMD CDNA) make Mesa EGL's device-platform loader pick radeonsi
@@ -744,6 +787,58 @@ class ProcessConfig:
             for worker_aff in per_worker_affinities
         )
 
+    @staticmethod
+    def _apply_runtime_blas_thread_limits(num_threads: int) -> None:
+        """Cap thread pools of BLAS/OpenMP libraries already loaded in this process."""
+        if sys.platform == "linux":
+            import ctypes
+
+            try:
+                with open("/proc/self/maps", encoding="utf-8") as f:
+                    maps_lines = f.read().splitlines()
+            except OSError:
+                maps_lines = []
+
+            seen_libs: set[str] = set()
+            for line in maps_lines:
+                parts = line.split(None, 5)
+                if len(parts) < 6:
+                    continue
+                path = parts[5].strip()
+                if not path.startswith("/") or ".so" not in path or path in seen_libs:
+                    continue
+                lower_name = os.path.basename(path).lower()
+                if not any(
+                    tok in lower_name
+                    for tok in ("openblas", "mkl_rt", "mkl_intel", "gomp", "iomp")
+                ):
+                    continue
+                seen_libs.add(path)
+                if not os.path.isfile(path):
+                    continue
+                try:
+                    handle = ctypes.CDLL(path)
+                except OSError:
+                    continue
+                for fn_name in (
+                    "openblas_set_num_threads64_",
+                    "openblas_set_num_threads",
+                    "scipy_openblas_set_num_threads64_",
+                    "scipy_openblas_set_num_threads",
+                    "mkl_set_num_threads",
+                    "omp_set_num_threads",
+                ):
+                    setter = getattr(handle, fn_name, None)
+                    if setter is not None:
+                        with contextlib.suppress(Exception):
+                            setter.argtypes = [ctypes.c_int]
+                            setter(num_threads)
+            return
+
+        if "threadpoolctl" in sys.modules:
+            with contextlib.suppress(Exception):
+                sys.modules["threadpoolctl"].threadpool_limits(limits=num_threads)
+
     def apply_in_child(self, *, before_init: bool) -> None:
         """Apply configured working directory, env vars, thread caps, and CPU affinity in a child."""
         if before_init:
@@ -764,6 +859,7 @@ class ProcessConfig:
                 if callable(set_aff):
                     set_aff(0, set(self.cpu_affinity))
         if self.num_threads is not None:
+            self._apply_runtime_blas_thread_limits(self.num_threads)
             if "torch" in sys.modules:
                 torch_mod = sys.modules["torch"]
                 set_threads = getattr(torch_mod, "set_num_threads", None)

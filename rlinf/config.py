@@ -1519,6 +1519,7 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
         return
 
     from rlinf.envs import EnvRegistry
+    from rlinf.envs.utils import resolve_skip_intermediate_renders
 
     train_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("train", None), "env.train")
     env_dir = cfg.env.train.get("dir", None) or cfg.env.get("dir", None) or ".rlinf"
@@ -1531,11 +1532,9 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
         policy = EnvRegistry.get_config_policy(manifest.name)
         if policy.skip_intermediate_renders_default is None:
             continue
-        skip_intermediate_renders = bool(
-            train_env.get(
-                "skip_intermediate_renders",
-                policy.skip_intermediate_renders_default,
-            )
+        skip_intermediate_renders = resolve_skip_intermediate_renders(
+            train_env,
+            default=bool(policy.skip_intermediate_renders_default),
         )
         assert not skip_intermediate_renders, (
             "algorithm.dagger.online_lerobot.enabled requires "
@@ -2834,6 +2833,9 @@ def validate_embodied_cfg(cfg):
         policy_setup = model_cfg.get("policy_setup", None)
         for env_path, env_cfg in {**train_env_cfgs, **eval_env_cfgs}.items():
             is_eval_env = env_path.startswith("env.eval")
+            if is_eval_env and env_cfg.get("is_eval", None) is None:
+                with open_dict(env_cfg):
+                    env_cfg.is_eval = True
             mode_dir = eval_mode_dir if is_eval_env else train_mode_dir
             manifest = _get_env_manifest(
                 EnvRegistry,
@@ -3034,6 +3036,8 @@ def resolve_embodied_env_defaults(
         manifest = EnvRegistry.get(env_type, env_dir=env_dir)
     except KeyError:
         return
+    if mode == "eval" and env_cfg.get("is_eval", None) is None:
+        env_cfg["is_eval"] = True
     policy = EnvRegistry.get_config_policy(manifest.name)
     if policy.validate is None:
         return

@@ -2356,14 +2356,32 @@ def test_host_capabilities_probe_graphics_numa_and_doctor(tmp_path):
     nv_dev.mkdir()
     (nv_dev / "nvidiactl").write_text("", encoding="utf-8")
     (nv_dev / "nvidia0").write_text("", encoding="utf-8")
+    # Graphics-enabled NVIDIA containers and bare-metal hosts count as hardware graphics.
+    for nv_env in (
+        {},
+        {"NVIDIA_DRIVER_CAPABILITIES": "all"},
+        {"NVIDIA_DRIVER_CAPABILITIES": "compute,utility,graphics"},
+    ):
+        assert (
+            HostCapabilities._probe_has_hardware_graphics(
+                "Linux",
+                (),
+                dev_root=nv_dev,
+                drm_sys_root=tmp_path / "no_drm",
+                environ=nv_env,
+            )
+            is True
+        )
+    # Compute-only NVIDIA containers lack graphics libraries and must fall back.
     assert (
         HostCapabilities._probe_has_hardware_graphics(
             "Linux",
             (),
             dev_root=nv_dev,
             drm_sys_root=tmp_path / "no_drm",
+            environ={"NVIDIA_DRIVER_CAPABILITIES": "compute,utility"},
         )
-        is True
+        is False
     )
     assert HostCapabilities._probe_has_hardware_graphics("Darwin", ()) is True
 
@@ -4003,3 +4021,240 @@ def test_restore_camera_rendering_preserves_worker_crash_and_restores_healthy():
         assert "set_camera_rendering" not in str(exc_info.value)
     finally:
         subset_vec.close()
+
+
+class _OpenBLASThreadProbeWorker:
+    """Picklable subprocess worker inspecting active OpenBLAS thread counts."""
+
+    def get_thread_counts(self) -> dict[str, Any]:
+        import ctypes
+        import os
+
+        counts: dict[str, int] = {}
+        with open("/proc/self/maps", encoding="utf-8") as f:
+            paths = sorted(
+                {
+                    parts[5].strip()
+                    for line in f.read().splitlines()
+                    if len(parts := line.split(None, 5)) >= 6
+                    and parts[5].strip().startswith("/")
+                    and "openblas" in os.path.basename(parts[5].strip()).lower()
+                    and ".so" in parts[5]
+                }
+            )
+        for path in paths:
+            if not os.path.isfile(path):
+                continue
+            handle = ctypes.CDLL(path)
+            for fn_name in (
+                "openblas_get_num_threads64_",
+                "openblas_get_num_threads",
+                "scipy_openblas_get_num_threads64_",
+                "scipy_openblas_get_num_threads",
+            ):
+                getter = getattr(handle, fn_name, None)
+                if getter is not None:
+                    getter.restype = ctypes.c_int
+                    counts[f"{os.path.basename(path)}:{fn_name}"] = int(getter())
+        return {
+            "env": os.environ.get("OPENBLAS_NUM_THREADS"),
+            "runtime": counts,
+        }
+
+    def close(self) -> None:
+        return None
+
+
+def test_review_regressions_collect_egl_openblas_policy_and_eval_video(
+    tmp_path, monkeypatch
+):
+    import pickle
+
+    from hydra import compose, initialize_config_dir
+    from omegaconf import OmegaConf
+
+    from rlinf.config import (
+        resolve_embodied_env_defaults,
+        validate_online_lerobot_env_cfg,
+    )
+    from rlinf.envs.env import EnvConfigPolicy
+    from rlinf.envs.host import HostCapabilities
+    from rlinf.envs.process import ProcessConfig
+    from rlinf.envs.utils import resolve_skip_intermediate_renders
+    from rlinf.envs.vector_env import BatchVectorEnv
+    from rlinf.envs.wrappers.collect_episode import CollectEpisode
+
+    # F5: EnvConfigPolicy preserves positional constructor compatibility.
+    policy_pos = EnvConfigPolicy(True, True, print)
+    assert policy_pos.supports_offload is True
+    assert policy_pos.skip_intermediate_renders_default is True
+    assert policy_pos.validate is print
+    assert policy_pos.supports_concurrent_reset is False
+
+    # F1a: Direct CollectEpisode(env=base_env) disables skip_intermediate_renders
+    #      and records valid observations for every step in a chunk.
+    class _ChunkCollectBaseEnv:
+        num_envs = 1
+
+        def __init__(self) -> None:
+            self.skip_intermediate_renders = True
+            self._step = 0
+
+        def reset(self):
+            self._step = 0
+            return {
+                "main_images": torch.zeros((1, 4, 4, 3), dtype=torch.uint8),
+                "states": torch.zeros((1, 2), dtype=torch.float32),
+            }, {}
+
+        def chunk_step(self, chunk_actions):
+            chunk_size = chunk_actions.shape[1]
+            obs_list = []
+            infos_list = []
+            for i in range(chunk_size):
+                self._step += 1
+                if self.skip_intermediate_renders and i < chunk_size - 1:
+                    obs_list.append(None)
+                else:
+                    obs_list.append(
+                        {
+                            "main_images": torch.full(
+                                (1, 4, 4, 3), self._step, dtype=torch.uint8
+                            ),
+                            "states": torch.full(
+                                (1, 2), float(self._step), dtype=torch.float32
+                            ),
+                        }
+                    )
+                infos_list.append({})
+            rewards = torch.zeros((1, chunk_size), dtype=torch.float32)
+            terms = torch.zeros((1, chunk_size), dtype=torch.bool)
+            terms[0, -1] = True
+            truncs = torch.zeros((1, chunk_size), dtype=torch.bool)
+            return obs_list, rewards, terms, truncs, infos_list
+
+        def close(self) -> None:
+            return None
+
+    base_env = _ChunkCollectBaseEnv()
+    collector = CollectEpisode(
+        env=base_env,
+        save_dir=str(tmp_path / "collect"),
+        num_envs=1,
+        export_format="pickle_episode",
+    )
+    assert base_env.skip_intermediate_renders is False
+    try:
+        collector.reset()
+        collector.chunk_step(torch.zeros((1, 5, 7), dtype=torch.float32))
+    finally:
+        collector.close()
+    episode_files = sorted((tmp_path / "collect" / "pickle_episode").rglob("*.pkl"))
+    assert len(episode_files) == 1
+    with open(episode_files[0], "rb") as f:
+        saved_ep = pickle.load(f)
+    assert len(saved_ep["observations"]) == 6
+    assert all(obs is not None for obs in saved_ep["observations"])
+
+    # F1b: validate_online_lerobot_env_cfg shares resolve_skip_intermediate_renders
+    #      and rejects skip_intermediate_renders=None when default is True.
+    null_skip_cfg = OmegaConf.create(
+        {
+            "runner": {"only_eval": False, "task_type": "embodied"},
+            "algorithm": {"dagger": {"online_lerobot": {"enabled": True}}},
+            "env": {
+                "train": {
+                    "env_type": "libero",
+                    "skip_intermediate_renders": None,
+                }
+            },
+        }
+    )
+    with pytest.raises(AssertionError, match="skip_intermediate_renders=False"):
+        validate_online_lerobot_env_cfg(null_skip_cfg)
+    null_skip_cfg.env.train.skip_intermediate_renders = False
+    validate_online_lerobot_env_cfg(null_skip_cfg)
+
+    # F3: Explicit MUJOCO_GL / PYOPENGL_PLATFORM resolve as one backend choice
+    #     and contradictory explicit pairs are rejected at configuration time.
+    soft_host = HostCapabilities(
+        os_name="Linux",
+        arch="x86_64",
+        kernel="6.8.0",
+        cpu_count=16,
+        available_cpus=tuple(range(16)),
+        numa_cpus=(tuple(range(16)),),
+        total_memory_mb=65536,
+        has_kvm_rw=False,
+        render_nodes=(),
+        has_hardware_graphics=False,
+        software_vulkan_icd="/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
+        has_osmesa=True,
+        default_shader_cache_dir=str(tmp_path / "mesa_cache"),
+    )
+    egl_from_mj = ProcessConfig.resolve_software_render_env(
+        "opengl",
+        total_local_workers=1,
+        host=soft_host,
+        explicit_env={"MUJOCO_GL": "egl"},
+        host_env={},
+    )
+    assert egl_from_mj.get("PYOPENGL_PLATFORM") == "egl"
+    assert "MUJOCO_GL" not in egl_from_mj
+
+    egl_from_pygl = ProcessConfig.resolve_software_render_env(
+        "opengl",
+        total_local_workers=1,
+        host=soft_host,
+        explicit_env={"PYOPENGL_PLATFORM": "egl"},
+        host_env={},
+    )
+    assert egl_from_pygl.get("MUJOCO_GL") == "egl"
+    assert "PYOPENGL_PLATFORM" not in egl_from_pygl
+
+    with pytest.raises(ValueError, match="Contradictory OpenGL backends"):
+        ProcessConfig(env_vars={"MUJOCO_GL": "egl", "PYOPENGL_PLATFORM": "osmesa"})
+    with pytest.raises(ValueError, match="Contradictory OpenGL backends"):
+        ProcessConfig.resolve_software_render_env(
+            "opengl",
+            total_local_workers=1,
+            host=soft_host,
+            explicit_env={"MUJOCO_GL": "osmesa", "PYOPENGL_PLATFORM": "egl"},
+            host_env={},
+        )
+
+    # F4: Spawned multi-worker BatchVectorEnv caps already-loaded OpenBLAS pools to 1.
+    monkeypatch.setenv("OPENBLAS_NUM_THREADS", "6")
+    vec = BatchVectorEnv(
+        [_OpenBLASThreadProbeWorker, _OpenBLASThreadProbeWorker],
+        in_process=False,
+    )
+    try:
+        reports = vec.get_thread_counts()
+        assert all(r["env"] == "1" for r in reports)
+        for report in reports:
+            for lib_fn, count in report["runtime"].items():
+                assert count == 1, f"{lib_fn} reported {count} threads instead of 1"
+    finally:
+        vec.close()
+
+    # F6: Eval splits omitting is_eval (e.g. maniskill_ppo_openvlaoft_quickstart)
+    #     derive is_eval=True so eval video recording does not skip frames.
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
+    with initialize_config_dir(
+        config_dir=str(root / "examples/embodiment/config"), version_base="1.1"
+    ):
+        ms_cfg = compose(config_name="maniskill_ppo_openvlaoft_quickstart")
+    eval_dict = OmegaConf.to_container(ms_cfg.env.eval, resolve=False)
+    assert isinstance(eval_dict, dict)
+    assert eval_dict.get("is_eval") is None
+    assert eval_dict["video_cfg"]["save_video"] is True
+    resolve_embodied_env_defaults(
+        "maniskill",
+        eval_dict,
+        OmegaConf.to_container(ms_cfg, resolve=False),
+        mode="eval",
+    )
+    assert eval_dict["is_eval"] is True
+    assert resolve_skip_intermediate_renders(eval_dict) is False

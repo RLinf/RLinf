@@ -20,6 +20,7 @@ import ctypes.util
 import os
 import platform
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
@@ -230,17 +231,17 @@ class HostCapabilities:
         *,
         dev_root: Path = Path("/dev"),
         drm_sys_root: Path = Path("/sys/class/drm"),
+        environ: Mapping[str, str] | None = None,
     ) -> bool:
         if os_name == "Darwin":
             return True
 
-        # NVIDIA GPU containers with `--gpus all` often mount `/dev/nvidia*`
-        # without bind-mounting `/dev/dri/renderD*`, yet support hardware EGL/Vulkan.
-        nvidiactl = dev_root / "nvidiactl"
-        if nvidiactl.exists() and os.access(nvidiactl, os.R_OK | os.W_OK):
-            for dev in dev_root.glob("nvidia[0-9]*"):
-                if dev.name[6:].isdigit() and os.access(dev, os.R_OK | os.W_OK):
-                    return True
+        from rlinf.scheduler.hardware.accelerators.graphics import (
+            has_nvidia_hardware_graphics,
+        )
+
+        if has_nvidia_hardware_graphics(dev_root=dev_root, environ=environ):
+            return True
 
         for node_path in render_nodes:
             node_name = Path(node_path).name

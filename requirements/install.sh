@@ -4276,7 +4276,7 @@ install_d4rl_env() {
             mkdir -p "$mujoco_dir/bin"
             cp -a "$mujoco_dir/lib/." "$mujoco_dir/bin/"
             ln -sf libmujoco.so.2.1.1 "$mujoco_dir/bin/libmujoco210.so"
-            ln -sf libmujoco.so.2.1.1 "$mujoco_dir/bin/libmujoco210nogl.so"
+            ln -sf libmujoco_nogl.so.2.1.1 "$mujoco_dir/bin/libmujoco210nogl.so"
             if [ -d "$mujoco_dir/include/mujoco" ] && [ ! -e "$mujoco_dir/include/mujoco.h" ]; then
                 ln -sf "$mujoco_dir/include/mujoco/"*.h "$mujoco_dir/include/"
             fi

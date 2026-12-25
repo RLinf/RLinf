@@ -360,6 +360,7 @@ class RobocasaWorkerEnv:
 
     def __init__(self, env_fn: Callable[[], Any]) -> None:
         self.env = env_fn()
+        self._saved_camera_sensors: dict[str, tuple[Any, Any]] = {}
 
     @staticmethod
     def _unwrap_robosuite(env: Any) -> Any:
@@ -369,12 +370,17 @@ class RobocasaWorkerEnv:
         return cur
 
     def set_camera_rendering(self, enabled: bool) -> None:
+        from rlinf.envs.utils import set_robosuite_camera_rendering
+
         observables = getattr(self._unwrap_robosuite(self.env), "_observables", None)
         if observables is None:
             return
-        for name, obs in observables.items():
-            if name.endswith(("_image", "_depth")):
-                obs._enabled = enabled
+        names = tuple(
+            name for name in observables if name.endswith(("_image", "_depth"))
+        )
+        set_robosuite_camera_rendering(
+            observables, names, enabled, self._saved_camera_sensors
+        )
 
     def reset(self, **kwargs: Any) -> tuple[Any, dict[str, Any]]:
         retval = self.env.reset(**kwargs)
@@ -405,6 +411,7 @@ class RobocasaWorkerEnv:
     def reconfigure(self, env_fn: Callable[[], Any]) -> None:
         self.env.close()
         self.env = env_fn()
+        self._saved_camera_sensors.clear()
 
     def close(self) -> None:
         self.env.close()

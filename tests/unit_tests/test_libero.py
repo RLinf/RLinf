@@ -49,6 +49,7 @@ def libero_history_env(request):
     env = LiberoEnv.__new__(LiberoEnv)
     env.num_envs = 2
     env.art_cluster_states = False
+    env.skip_intermediate_renders = False
     env.history_length = 3
     env.history_stride = 2
     env.history_fps = 20.0
@@ -706,8 +707,84 @@ def test_libero_worker_seeded_hard_reset_and_settling_render_skip(monkeypatch):
             env.reset(reset_state_ids=np.array([0, 1]))
         assert all(obs._enabled for obs in robs[0]._observables.values())
         assert all(obs._enabled for obs in robs[1]._observables.values())
+
+        # F2: explicit skip_intermediate_renders=False also disables settling skip.
+        env.task_suite.get_task_init_states.side_effect = None
+        env.skip_intermediate_renders = False
+        robs[0].render_enabled_on_step.clear()
+        robs[1].render_enabled_on_step.clear()
+        env.reset(reset_state_ids=np.array([0, 1]))
+        for r in robs:
+            assert r.render_enabled_on_step == [True, True, True, True]
     finally:
         env.env.close()
+
+    # F2: sensor-based robosuite observables keep _enabled=True (advancing
+    #     sampling clocks identically) and handle hard_reset observable rebuilds.
+    class _ClockObservable:
+        def __init__(self, tag: str) -> None:
+            self._enabled = True
+            self.clock = 0
+            self.render_calls = 0
+
+            def _sensor(_cache):
+                self.render_calls += 1
+                return np.full((2, 2, 3), self.clock, dtype=np.uint8)
+
+            _sensor.__modality__ = "image"
+            self._sensor = _sensor
+            self.tag = tag
+
+        def update(self):
+            if self._enabled:
+                self.clock += 1
+                return self._sensor({})
+            return None
+
+    class _ClockRobosuite:
+        def __init__(self) -> None:
+            self.hard_reset = True
+            self._build_observables("v1")
+
+        def _build_observables(self, tag: str) -> None:
+            self._observables = {
+                "agentview_image": _ClockObservable(tag),
+                "robot0_eye_in_hand_image": _ClockObservable(tag),
+            }
+
+        def seed(self, _seed: int) -> list[int]:
+            return [_seed]
+
+        def reset(self):
+            if self.hard_reset:
+                self._build_observables("v2")
+            return {}
+
+        def step(self):
+            return {k: obs.update() for k, obs in self._observables.items()}
+
+        def close(self) -> None:
+            return None
+
+    clock_rob = _ClockRobosuite()
+    clock_worker = _LiberoWorkerEnv(lambda: clock_rob)
+    clock_worker.seed(1)
+    clock_worker.set_camera_rendering(False)
+    clock_worker.reset()  # hard_reset rebuilds observables to v2
+    clock_worker.set_camera_rendering(False)
+    for _ in range(3):
+        clock_rob.step()
+    # Clocks kept ticking while rendering calls were skipped.
+    assert clock_rob._observables["agentview_image"].clock == 3
+    assert clock_rob._observables["agentview_image"].render_calls == 0
+    assert clock_rob._observables["agentview_image"]._enabled is True
+    # Re-enabling restores the v2 sensor (not stale v1) and renders at clock=4.
+    clock_worker.set_camera_rendering(True)
+    out = clock_rob.step()
+    assert clock_rob._observables["agentview_image"].tag == "v2"
+    assert clock_rob._observables["agentview_image"].clock == 4
+    assert clock_rob._observables["agentview_image"].render_calls == 1
+    assert int(out["agentview_image"][0, 0, 0]) == 4
 
 
 def test_libero_ordered_reset_state_ids_skips_task_affinity_permutation():

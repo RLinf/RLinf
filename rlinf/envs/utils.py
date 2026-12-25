@@ -511,6 +511,74 @@ def resolve_skip_intermediate_renders(
     return bool(default)
 
 
+def disable_skip_intermediate_renders(env: Any) -> bool:
+    """Disable intermediate render skipping on ``env`` or its wrapped base env.
+
+    Walks the wrapper chain so wrappers that require per-step observations
+    (such as :class:`CollectEpisode`) disable render skipping directly through
+    the environment contract regardless of config flags.
+
+    Returns:
+        ``True`` if an underlying environment exposed ``skip_intermediate_renders``
+        and it was updated to ``False``; ``False`` otherwise.
+    """
+    inner = env
+    while inner is not None:
+        if "skip_intermediate_renders" in getattr(inner, "__dict__", ()):
+            inner.skip_intermediate_renders = False
+            return True
+        inner = getattr(inner, "env", None)
+    return False
+
+
+def _make_noop_robosuite_sensor(orig_sensor: Any) -> Callable[[Any], np.ndarray]:
+    """Return a no-op robosuite sensor callable preserving ``__modality__``."""
+
+    def _noop_sensor(_obs_cache: Any) -> np.ndarray:
+        return np.empty((0,), dtype=np.uint8)
+
+    modality = getattr(orig_sensor, "__modality__", None)
+    if modality is not None:
+        _noop_sensor.__modality__ = modality
+    return _noop_sensor
+
+
+def set_robosuite_camera_rendering(
+    observables: Mapping[str, Any] | None,
+    names: Sequence[str],
+    enabled: bool,
+    saved_sensors: dict[str, tuple[Any, Any]],
+) -> None:
+    """Toggle robosuite camera rendering without freezing observable clocks.
+
+    Keeping ``obs._enabled = True`` and swapping ``obs._sensor`` to a no-op
+    lets robosuite's ``Observable.update()`` keep advancing its internal
+    sampling timer identically to baseline, so re-enabling on the target step
+    renders at the exact same MuJoCo substep. Entries are keyed by observable
+    object identity so a ``hard_reset`` that rebuilds observables never
+    restores a stale sensor closure.
+    """
+    if observables is None:
+        return
+    for name in names:
+        obs = observables.get(name)
+        if obs is None:
+            continue
+        orig_sensor = getattr(obs, "_sensor", None)
+        if callable(orig_sensor):
+            if not enabled:
+                saved = saved_sensors.get(name)
+                if saved is None or saved[0] is not obs:
+                    saved_sensors[name] = (obs, orig_sensor)
+                    obs._sensor = _make_noop_robosuite_sensor(orig_sensor)
+            else:
+                saved = saved_sensors.pop(name, None)
+                if saved is not None and saved[0] is obs:
+                    obs._sensor = saved[1]
+        else:
+            obs._enabled = enabled
+
+
 def restore_camera_rendering(env_target: Any) -> None:
     """Re-enable camera rendering in ``finally`` without masking an active error.
 

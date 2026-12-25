@@ -51,6 +51,7 @@ from rlinf.envs.utils import (
     resolve_skip_intermediate_renders,
     restore_camera_rendering,
     sample_short_memory_frames,
+    set_robosuite_camera_rendering,
     short_memory_window_capacity,
     to_tensor,
     valid_action_mask_from_counts,
@@ -104,6 +105,7 @@ class _LiberoWorkerEnv:
         self._track_subgoals = False
         self._last_seed: int | None = None
         self._last_hard_seed: int | None = None
+        self._saved_camera_sensors: dict[str, tuple[Any, Any]] = {}
 
     @staticmethod
     def _update_subgoal_progress(env: Any) -> dict[str, float | int | bool]:
@@ -155,6 +157,7 @@ class _LiberoWorkerEnv:
         res = self.env.reset(**kwargs)
         if need_hard_reset:
             self._last_hard_seed = self._last_seed
+            self._saved_camera_sensors.clear()
         return res
 
     def seed(self, seed: int) -> Any:
@@ -177,6 +180,7 @@ class _LiberoWorkerEnv:
         self._track_subgoals = False
         self._last_seed = seed
         self._last_hard_seed = None
+        self._saved_camera_sensors.clear()
 
     def reset_memory_progress(self) -> None:
         core = self.env.env
@@ -235,11 +239,14 @@ class _LiberoWorkerEnv:
         # LIBERO-Plus ControlEnv.step() reads obs[0]["agentview_image"] whenever
         # self.noise != 0, so keep agentview enabled on noise-perturbed tasks.
         keep_agentview = not enabled and bool(getattr(self.env, "noise", 0))
-        for name in self.CAMERA_OBS_NAMES:
-            if keep_agentview and name == "agentview_image":
-                continue
-            if name in observables:
-                observables[name]._enabled = enabled
+        names = tuple(
+            name
+            for name in self.CAMERA_OBS_NAMES
+            if not (keep_agentview and name == "agentview_image")
+        )
+        set_robosuite_camera_rendering(
+            observables, names, enabled, self._saved_camera_sensors
+        )
 
     def close(self) -> None:
         self.env.close()
@@ -1191,7 +1198,7 @@ class LiberoEnv(gym.Env):
         # Intermediate settling frames are always discarded, so camera rendering
         # only needs to be active on the final settling step.
         num_steps_wait = int(self.cfg.get("num_steps_wait", 15))
-        skip_settling_renders = num_steps_wait > 0
+        skip_settling_renders = num_steps_wait > 0 and self.skip_intermediate_renders
         rendering_disabled = False
         try:
             rendering_disabled = skip_settling_renders
