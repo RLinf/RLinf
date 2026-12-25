@@ -616,16 +616,16 @@ using LIBERO-10 as an example.
 mps Configuration
 -----------------
 
-Optional NVIDIA MPS GPU sharing and pre-training SM quota tuning for colocated
-env and rollout workers. See :doc:`MPS GPU Sharing and Auto-Tuning <mps_tuning>`
-for applicability, runnable recipes, tuning parameters, and constraints.
+Optional NVIDIA MPS GPU sharing for colocated env and rollout workers during
+synchronous embodied training. See :doc:`MPS GPU Sharing and Auto-Tuning <mps_tuning>`
+for quota tuning, runnable examples, and constraints.
 
 .. code:: yaml
 
   mps:
     enabled: false
-    env_percentage: null
-    rollout_percentage: null
+    env_percentage: 100
+    rollout_percentage: 100
 
 .. list-table::
    :header-rows: 1
@@ -634,8 +634,8 @@ for applicability, runnable recipes, tuning parameters, and constraints.
    * - Parameter
      - Description
    * - ``enabled``
-     - Enable managed NVIDIA MPS before synchronous embodied training (``examples/embodiment/train_embodied_agent.py`` only; default ``false``).
+     - Enable NVIDIA MPS GPU sharing for synchronous embodied training (``examples/embodiment/train_embodied_agent.py`` only; default ``false``).
    * - ``env_percentage``
-     - Optional fixed SM percentage cap (1-100) for env workers; omit both caps for auto-tuning.
+     - Optional SM percentage cap (1-100) for env workers; defaults to ``100`` when omitted or ``null``.
    * - ``rollout_percentage``
-     - Optional fixed SM percentage cap (1-100) for rollout workers; omitted side defaults to 100.
+     - Optional SM percentage cap (1-100) for rollout workers; defaults to ``100`` when omitted or ``null``.

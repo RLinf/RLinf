@@ -580,14 +580,14 @@ actor
 mps 配置
 --------
 
-用于同卡 env 与 rollout worker 的可选 NVIDIA MPS GPU 共享与训练前 SM 配额调优。适用场景、可运行示例配置、自动调优参数与限制详见 :doc:`MPS GPU 共享与自动调优 <mps_tuning>`。
+用于同卡 env 与 rollout worker 的可选 NVIDIA MPS GPU 共享。配额调优方法、可运行示例与使用限制详见 :doc:`MPS GPU 共享与自动调优 <mps_tuning>`。
 
 .. code:: yaml
 
   mps:
     enabled: false
-    env_percentage: null
-    rollout_percentage: null
+    env_percentage: 100
+    rollout_percentage: 100
 
 .. list-table::
    :header-rows: 1
@@ -596,8 +596,8 @@ mps 配置
    * - 参数
      - 说明
    * - ``enabled``
-     - 是否在同步具身训练前启用受管理的 NVIDIA MPS（仅支持 ``examples/embodiment/train_embodied_agent.py``；默认 ``false``）。
+     - 是否在同步具身训练中启用 NVIDIA MPS GPU 共享（仅支持 ``examples/embodiment/train_embodied_agent.py``；默认 ``false``）。
    * - ``env_percentage``
-     - 可选的 env worker 固定 SM 百分比上限（1–100）；两侧均省略时启用自动调优。
+     - 可选的 env worker SM 百分比上限（1–100）；省略或为 ``null`` 时默认为 100。
    * - ``rollout_percentage``
-     - 可选的 rollout worker 固定 SM 百分比上限（1–100）；仅填一侧时另一侧默认为 100。
+     - 可选的 rollout worker SM 百分比上限（1–100）；省略或为 ``null`` 时默认为 100。

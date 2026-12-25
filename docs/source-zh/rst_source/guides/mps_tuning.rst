@@ -1,28 +1,28 @@
 MPS GPU 共享与自动调优
 ======================
 
-当环境仿真（``env``）与策略推理（``rollout``）在同一张 NVIDIA GPU 上跨流水阶段共享设备时，两者的 kernel 通常按时间片轮流执行。NVIDIA MPS（Multi-Process Service）支持两者并发执行，配额（quota）则限制每个 worker 组可使用的 GPU 计算单元（SM）上限。
+环境仿真（``env``）与策略推理（``rollout``）在同一张 NVIDIA GPU 上按流水线阶段共享执行时，两者的 kernel 默认串行排队。NVIDIA MPS（Multi-Process Service）可让两类 kernel 并发执行，并通过配额限制各自可用的 GPU 计算单元（SM）比例。
 
-RLinf 可在训练前为 env 和 rollout worker 自动选择配额：先通过短测搜索候选配额，再用完整 rollout epoch 验证，最后以选定配额启动训练。每轮试验都会重新启动 worker；默认配置下，首次训练前最多运行约 30 轮试验，也可能提前结束。如果 MPS 100/100 比无 MPS 短测更慢，则关闭 MPS 直接训练。
+在 RLinf 中使用 MPS GPU 共享的流程如下：
 
-完成最优 MPS 配额的完整窗口验证后，还会补测一轮 ``rollout.pipeline_stage_num: 1`` 的无 MPS 完整窗口验证：若当前环境数下触发 OOM，会打印告警提醒用户并保留最优 MPS 方案；若不开启流水线更快，会提醒用户当前配置关闭 ``pipeline_stage_num >= 2`` 更快，并自动关闭 MPS、以单 stage 启动训练。实际最快配置以 ``runner.logger.log_path`` 下最终用于正式训练的 ``training.yaml`` 为准。
+1. （可选）对训练配置运行调优脚本 ``toolkits/auto_mps_tuning/tuning.py``，搜索适合当前 GPU 与负载的 SM 配额，并对比关闭流水线（``pipeline_stage_num: 1``）的性能。
+2. 在训练 YAML 中设置 ``mps.enabled: true`` 及所需的 ``env_percentage`` 与 ``rollout_percentage``；省略或设为 ``null`` 时默认按 100 处理（两侧均省略即 100/100），随后按常规方式启动训练。
 
 适用场景
 --------
 
-以下情况适合启用 MPS GPU 共享：
+满足以下条件时适合启用 MPS GPU 共享：
 
-- ``env`` 与 ``rollout`` worker 共置在同一批 NVIDIA GPU 上，且 ``rollout.pipeline_stage_num >= 2``。
-- 仿真器在 env worker 进程内执行 CUDA kernel（如 ManiSkill），且仿真与推理单独运行时均未打满 GPU SM。
-- 训练时长足够摊薄一次性的训练前校准开销（或在固定配额模式下直接复用已测得的配额）。
+- ``env`` 与 ``rollout`` worker 部署在同一组 NVIDIA GPU 上，且 ``rollout.pipeline_stage_num >= 2``。
+- 仿真器在 env worker 进程内直接执行 CUDA kernel（如 ManiSkill），且单靠仿真或单靠推理都无法打满 GPU SM。
+- 训练周期足够长，rollout 加速收益可覆盖一次性调优耗时。
 
-以下情况不建议启用 MPS：
+以下场景不建议开启 MPS：
 
-- env 与 rollout 采用分离部署（disaggregated placement），各自独占不同 GPU。
-- ``rollout.pipeline_stage_num`` 为 ``1``，env 与 rollout 不会并发重叠。
-- 仿真器运行在 CPU 或子进程中（如 LIBERO、CALVIN、Habitat），env worker 进程内无 CUDA 上下文。
-- 显存已接近上限（并发执行 env 与 rollout kernel 会抬高峰值显存占用）。
-- 短时调试任务，校准耗时超过训练本身。
+- 使用 CPU 或子进程仿真器（如 LIBERO、CALVIN、Habitat），env worker 进程内不执行 GPU 仿真 kernel。
+- ``env`` 与 ``rollout`` 分布在独立 GPU 上的分离部署。
+- 显存已接近上限的任务（并发执行 env 与 rollout kernel 会抬高峰值显存占用）。
+- 短时调试任务，调优耗时超过训练本身。
 
 前提条件
 --------
@@ -34,19 +34,30 @@ RLinf 可在训练前为 env 和 rollout worker 自动选择配额：先通过�
 快速开始
 --------
 
-直接运行免下载外部权重的 ManiSkill MLP 自动调优配置：
+第一步：运行配额调优（可选）
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+对任意同卡同步具身配置运行调优脚本（无需预先在 YAML 中开启 ``mps.enabled``）：
 
 .. code-block:: bash
 
-   rlinf train maniskill_ppo_mlp_mps
+   python toolkits/auto_mps_tuning/tuning.py --config-name maniskill_ppo_mlp
 
-对于 VLA 任务，先在 ``examples/embodiment/config/maniskill_ppo_openpi_pi05_mps.yaml`` 中修改 ``actor.model.model_path``，将默认占位路径 ``/path/to/model/RLinf-Pi05-ManiSkill-25Main-SFT`` 替换为本地权重目录，再运行：
+如需调优不在 ``examples/embodiment/config`` 目录下的自定义配置，通过 ``--config-path`` 与 ``--config-name`` 指定路径与文件名（支持追加 Hydra 覆盖参数）：
 
 .. code-block:: bash
 
-   rlinf train maniskill_ppo_openpi_pi05_mps
+   python toolkits/auto_mps_tuning/tuning.py --config-path tests/e2e_tests/embodied --config-name maniskill_ppo_mlp_mps
 
-如需在其他同卡 ManiSkill 配置中启用自动调优（参见 :doc:`具身训练配置 <embodiment_config>`），添加以下字段：
+默认设置下，调优最多执行约 30 轮短测与完整窗口验证，结束后将推荐结果保存至 ``runner.logger.log_path`` 下的 ``mps_tuning/recommendation.json`` 并在终端打印可直接复制的 YAML 片段：
+
+- 若 MPS 100/100 慢于无 MPS 基线，脚本建议保持 ``mps.enabled: false``。
+- 完整窗口 MPS 验证后，脚本还会补测关闭 MPS 且 ``rollout.pipeline_stage_num: 1`` 的完整窗口基线：若当前环境数下触发 OOM，脚本输出警告并保留最优 MPS 配额；若不开启流水线更快，脚本会提醒将 ``rollout.pipeline_stage_num`` 设为 1 并关闭 MPS。
+
+第二步：配置配额并启动训练
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+在训练 YAML 中添加 ``mps`` 配置段（参见 :doc:`具身训练配置 <embodiment_config>`）。两侧百分比各自独立限制对应 worker 组的计算单元上限（取值 1–100，无需相加等于 100）：
 
 .. code-block:: yaml
 
@@ -59,22 +70,29 @@ RLinf 可在训练前为 env 和 rollout worker 自动选择配额：先通过�
 
    mps:
      enabled: true
-
-``mps.enabled`` 为 false 或省略时，使用普通训练。在硬件与工作负载不变时，可在 ``mps`` 下指定固定配额复用已有结果。两侧百分比各自独立限制对应 worker 组的计算单元上限（取值 1–100，无需相加等于 100）：
-
-.. code-block:: yaml
-
-   mps:
-     enabled: true
      env_percentage: 100
      rollout_percentage: 89
 
-填写任意一侧即进入固定配额模式并跳过校准，未填写的一侧默认为 100。两侧均省略或均为 ``null`` 时启用自动调优。
+``mps.enabled`` 为 true 时，省略或设为 ``null`` 的一侧默认使用 100（两侧均省略则使用 100/100）；``mps.enabled`` 为 false 或省略时，使用原生无 MPS 训练。
+
+可直接运行的示例：
+
+- 免下载外部权重的 ManiSkill MLP 示例（默认 100/100 配额）：
+
+.. code-block:: bash
+
+   rlinf train maniskill_ppo_mlp_mps
+
+- ManiSkill OpenPI Pi0.5 示例（预置 100/89 配额；先在 ``examples/embodiment/config/maniskill_ppo_openpi_pi05_mps.yaml`` 中将 ``actor.model.model_path`` 替换为本地权重目录）：
+
+.. code-block:: bash
+
+   rlinf train maniskill_ppo_openpi_pi05_mps
 
 自动调优参数
 ------------
 
-在 ``mps.auto_tuning`` 下覆盖相应字段即可调整测量预算：
+在 YAML 的 ``mps.auto_tuning`` 下覆盖字段，或在运行 ``tuning.py`` 时通过 Hydra 命令行参数覆盖，即可调整测量预算：
 
 .. list-table:: 自动调优参数
    :header-rows: 1
@@ -106,32 +124,30 @@ RLinf 可在训练前为 env 和 rollout worker 自动选择配额：先通过�
      - MPS 短测次数上限，包含 100/100 对照；无 MPS 基线与完整窗口验证另计。
    * - ``trial_timeout_s``
      - 3600
-     - 每轮试验的超时秒数，包含初始化和测量；退出清理使用单独的超时。
+     - 每轮试验的超时秒数，包含初始化和测量。
 
 兼容性与限制
 ------------
 
-- 受管理的 MPS（``mps.enabled: true``）仅支持同步具身训练入口（``examples/embodiment/train_embodied_agent.py``）；异步训练、离线强化学习与独立评测入口会在配置校验阶段直接拒绝 ``mps.enabled: true``。
+- MPS GPU 共享（``mps.enabled: true``）仅适用于同步具身训练（``examples/embodiment/train_embodied_agent.py``），不支持异步训练、离线强化学习与独立评测。
 - 使用子进程或 CPU 仿真器（如 LIBERO、CALVIN、Habitat）时，env worker 进程内不会创建 CUDA 上下文，会在 MPS 接入校验阶段超时。
 - 自动调优要求所分配的 GPU 同构、env 与 rollout 的 placement 相同、单环境 ``env.train`` 配置、rollout 至少有两个 pipeline stage，且使用基于 HuggingFace 后端的标准同步具身训练 rollout。
-- 使用 ``runner.use_training_pipeline``、异构多环境（``env.train.envs``）、reward model、ART、ReFL、SuperMimic、RLT、prefix off-policy 训练或其他进程内 CUDA rollout 后端（如 PhyAI engine）时请改用固定配额；子进程 rollout 后端（如 SGLang）暂不支持。
-- 校准使用冻结权重，整体训练收益需结合端到端耗时评估。
+- 对于 ``runner.use_training_pipeline``、异构多环境配置、reward model、ART、ReFL、SuperMimic、RLT、prefix off-policy 训练或其他进程内 CUDA rollout 后端（如 PhyAI engine），可直接在训练 YAML 中配置 MPS 配额，无需运行自动调优脚本；子进程 rollout 后端（如 SGLang）暂不支持。
+- 校准使用冻结权重，整体训练收益需结合端到端单步耗时评估。
 
 输出产物
 --------
 
-校准与训练产物均写入 ``runner.logger.log_path`` 目录下：
+自动调优产物均写入 ``runner.logger.log_path`` 目录下：
 
-.. list-table:: MPS 输出路径
+.. list-table:: MPS 自动调优输出路径
    :header-rows: 1
-   :widths: 42 58
+   :widths: 44 56
 
    * - 路径（相对于 ``runner.logger.log_path``）
      - 说明
-   * - ``run_embodied.log``
-     - 主日志，记录各轮试验结果、回退决定、最终配额、耗时和提升。
-   * - ``training.yaml``
-     - 最终用于正式训练的权威配置（以其中的 ``pipeline_stage_num`` 与 MPS 开关作为实际最快配置为准）。
+   * - ``mps_tuning/recommendation.json``
+     - 结构化调优结论及推荐的 ``mps`` / ``pipeline_stage_num`` 配置。
    * - ``mps_tuning/resource_probe/resources.json``
      - 实测的 MPS 百分比与 GPU SM 上限映射。
    * - ``mps_tuning/<trial>/run.log``

@@ -157,3 +157,5 @@ critic:
 
 mps:
   enabled: true
+  env_percentage: 100
+  rollout_percentage: 89

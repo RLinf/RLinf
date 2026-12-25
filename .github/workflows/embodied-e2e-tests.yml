@@ -73,6 +73,7 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
+          .venv/bin/python toolkits/auto_mps_tuning/tuning.py --config-path tests/e2e_tests/embodied --config-name maniskill_ppo_mlp_mps
           rlinf train tests/e2e_tests/embodied/maniskill_ppo_mlp_mps.yaml
 
       - name: Clean up

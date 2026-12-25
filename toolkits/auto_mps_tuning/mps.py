@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run-local NVIDIA MPS daemon lifecycle and host prerequisite checks."""
+"""Run-local NVIDIA MPS daemon lifecycle, config validation, and runtime context."""
 
 import hashlib
 import json
@@ -20,12 +20,17 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
+import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
+from omegaconf import DictConfig
+
+from rlinf.scheduler.cluster.utils import parse_rank_config
 from rlinf.scheduler.hardware.accelerators.accelerator import (
     AcceleratorType,
     AcceleratorUtil,
@@ -36,6 +41,8 @@ from rlinf.scheduler.hardware.accelerators.nvidia_gpu import (
 )
 from rlinf.utils.logging import get_logger
 
+FULL_CAPS = {"rollout": 100, "env": 100}
+
 # Linux sockaddr_un.sun_path is 108 bytes including NUL; keep CUDA_MPS_PIPE_DIRECTORY
 # at or below 90 bytes so libcuda/MPS control socket suffixes always fit.
 _MAX_MPS_PIPE_DIR_BYTES = 90
@@ -43,6 +50,181 @@ _CLIENT_SHUTDOWN_GRACE_S = 2.0
 _CLIENT_SHUTDOWN_TERM_S = 5.0
 _CLIENT_SHUTDOWN_KILL_S = 2.0
 _CLIENT_POLL_INTERVAL_S = 0.1
+
+
+def validate_int(
+    name: str, value: object, *, minimum: int, maximum: int | None = None
+) -> int:
+    """Validate that a config value is a non-bool int within optional bounds."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    if value < minimum or (maximum is not None and value > maximum):
+        bound = f"[{minimum}, {maximum}]" if maximum is not None else f">= {minimum}"
+        raise ValueError(f"{name} must be {bound}, got {value!r}")
+    return value
+
+
+def component_placements(cfg: DictConfig) -> dict[str, object]:
+    """Map each component name in cluster.component_placement to its raw placement spec."""
+    raw = (cfg.get("cluster") or {}).get("component_placement") or {}
+    placements: dict[str, object] = {}
+    for components, placement in raw.items():
+        for component in str(components).split(","):
+            placements[component.strip()] = placement
+    return placements
+
+
+def parse_placement_gpus(spec: object) -> tuple[int, ...] | None:
+    """Normalize a component_placement entry to sorted GPU indices, or None for 'all'."""
+    if isinstance(spec, Mapping):
+        if spec.get("node_group") == "node":
+            return ()
+        spec = spec.get("placement")
+    if spec is None or isinstance(spec, bool):
+        raise ValueError(f"Invalid component placement: {spec!r}")
+    text = str(spec).strip()
+    if not text:
+        raise ValueError(f"Invalid component placement: {spec!r}")
+    gpus: set[int] = set()
+    use_all = False
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        fields = part.split(":")
+        if len(fields) > 2:
+            raise ValueError(f"Invalid component placement: {spec!r}")
+        resource_spec = fields[0].strip()
+        if not resource_spec:
+            raise ValueError(f"Invalid component placement: {spec!r}")
+        if resource_spec.lower() == "all":
+            use_all = True
+            continue
+        try:
+            ranks = parse_rank_config(resource_spec)
+        except (AssertionError, ValueError) as error:
+            raise ValueError(
+                f"Invalid component placement {spec!r}: {error}"
+            ) from error
+        if not ranks or any(rank < 0 for rank in ranks):
+            raise ValueError(f"Invalid component placement: {spec!r}")
+        gpus.update(ranks)
+    if use_all:
+        return None
+    if not gpus:
+        raise ValueError(f"Invalid component placement: {spec!r}")
+    return tuple(sorted(gpus))
+
+
+def resolve_mps_gpu_indices(cfg: DictConfig) -> tuple[int, ...] | None:
+    """Resolve physical GPU indices placed for env/rollout, or None for all host GPUs."""
+    placements = component_placements(cfg)
+    gpus: set[int] = set()
+    use_all = False
+    for side in ("env", "rollout"):
+        if side not in placements:
+            use_all = True
+            continue
+        parsed = parse_placement_gpus(placements[side])
+        if parsed is None:
+            use_all = True
+        elif not parsed:
+            raise ValueError(
+                f"Managed MPS requires GPU placement for both env and rollout; "
+                f"{side} has no GPU placement"
+            )
+        else:
+            gpus.update(parsed)
+    if use_all:
+        return None
+    if not gpus:
+        raise ValueError("Managed MPS requires GPU placement for env or rollout")
+    return tuple(sorted(gpus))
+
+
+def resolve_group_caps(
+    cfg: DictConfig, caps: dict[str, int] | None
+) -> dict[str, int] | None:
+    """Resolve logical worker sides (env/rollout) into configured group names."""
+    if not caps:
+        return None
+    return {cfg[side]["group_name"]: cap for side, cap in caps.items()}
+
+
+def validate_mps_config(
+    cfg: DictConfig,
+) -> tuple[dict[str, int], tuple[int, ...] | None]:
+    """Validate formal-training MPS config and resolve quotas (defaulting to 100/100)."""
+    mps = dict(cfg.get("mps") or {})
+    cluster_cfg = cfg.get("cluster") or {}
+    if int(cluster_cfg.get("num_nodes", 1)) != 1:
+        raise ValueError("Managed MPS requires a single node")
+    names = [(cfg.get(side) or {}).get("group_name") for side in ("env", "rollout")]
+    if not all(isinstance(name, str) and name.strip() for name in names):
+        raise ValueError("MPS requires non-empty env.group_name and rollout.group_name")
+    other_names = [
+        (cfg.get(side) or {}).get("group_name") for side in ("actor", "reward")
+    ]
+    if names[0] == names[1] or any(name in other_names for name in names):
+        raise ValueError("MPS worker group names must be distinct from other groups")
+    rollout_cfg = cfg.get("rollout") or {}
+    rollout_backend = str(rollout_cfg.get("rollout_backend", "huggingface")).lower()
+    if rollout_backend == "sglang":
+        raise ValueError(
+            "Managed MPS requires an in-process CUDA rollout backend; "
+            "rollout.rollout_backend='sglang' is unsupported"
+        )
+    gpu_indices = resolve_mps_gpu_indices(cfg)
+    caps = {
+        side: 100
+        if mps.get(f"{side}_percentage") is None
+        else validate_int(
+            f"mps.{side}_percentage",
+            mps.get(f"{side}_percentage"),
+            minimum=1,
+            maximum=100,
+        )
+        for side in ("env", "rollout")
+    }
+    return caps, gpu_indices
+
+
+@contextmanager
+def handle_shutdown_signals() -> Iterator[Callable[[], None]]:
+    """Convert SIGTERM to SystemExit(143) and guard teardown from repeat signals."""
+    if threading.current_thread() is not threading.main_thread():
+        yield lambda: None
+        return
+
+    teardown_started = False
+    previous_sigint = signal.getsignal(signal.SIGINT)
+
+    def _mark_teardown() -> None:
+        nonlocal teardown_started
+        teardown_started = True
+
+    def _handle_shutdown_signal(signum: int, frame: object) -> None:
+        nonlocal teardown_started
+        if teardown_started:
+            return
+        teardown_started = True
+        if signum == signal.SIGTERM:
+            raise SystemExit(128 + signal.SIGTERM)
+        if callable(previous_sigint):
+            previous_sigint(signum, frame)
+
+    previous_sigterm = signal.signal(signal.SIGTERM, _handle_shutdown_signal)
+    if callable(previous_sigint):
+        signal.signal(signal.SIGINT, _handle_shutdown_signal)
+    else:
+        previous_sigint = None
+    try:
+        yield _mark_teardown
+    finally:
+        teardown_started = True
+        signal.signal(signal.SIGTERM, previous_sigterm)
+        if previous_sigint is not None:
+            signal.signal(signal.SIGINT, previous_sigint)
 
 
 def _short_temp_dir(reserve_bytes: int) -> Path:
@@ -223,7 +405,7 @@ def check_mps_prerequisites(gpu_indices: Sequence[int] | None = None) -> None:
 
 
 def disabled_mps_environment(log_dir: Path) -> dict[str, str]:
-    """Isolate native trials and fallback training from inherited MPS daemons."""
+    """Isolate native trials and unselected workers from inherited MPS daemons."""
     environment = {
         key: value
         for key, value in os.environ.items()
@@ -321,3 +503,59 @@ def mps_session(
         child_environment = disabled_mps_environment(log_dir)
         child_environment[MPS_SESSION_ENV] = json.dumps(session)
         yield child_environment
+
+
+@contextmanager
+def managed_mps_context(cfg: DictConfig) -> Iterator[dict[str, int]]:
+    """Own an in-process private MPS daemon and session env for formal training."""
+    caps, gpu_indices = validate_mps_config(cfg)
+    check_mps_prerequisites(gpu_indices)
+    log_dir = Path(cfg.runner.logger.log_path).resolve()
+    log_dir.mkdir(parents=True, exist_ok=True)
+    get_logger().info(f"Starting managed NVIDIA MPS with quotas {caps}")
+    group_caps = resolve_group_caps(cfg, caps)
+    with (
+        handle_shutdown_signals() as mark_teardown,
+        mps_session(
+            log_dir, group_caps=group_caps, gpu_indices=gpu_indices
+        ) as session_env,
+    ):
+        managed_keys = {key for key in os.environ if key.startswith("CUDA_MPS_")} | {
+            "CUDA_MPS_PIPE_DIRECTORY",
+            MPS_SESSION_ENV,
+            "RAY_ADDRESS",
+        }
+        saved_env = {key: os.environ.get(key) for key in managed_keys}
+        try:
+            for key in list(os.environ):
+                if key.startswith("CUDA_MPS_") or key == MPS_SESSION_ENV:
+                    del os.environ[key]
+            os.environ["CUDA_MPS_PIPE_DIRECTORY"] = session_env[
+                "CUDA_MPS_PIPE_DIRECTORY"
+            ]
+            os.environ[MPS_SESSION_ENV] = session_env[MPS_SESSION_ENV]
+            os.environ["RAY_ADDRESS"] = "local"
+            yield caps
+        finally:
+            mark_teardown()
+            try:
+                from rlinf.scheduler.cluster.cluster import Cluster
+
+                if Cluster.has_initialized() and getattr(
+                    Cluster._instance, "_has_initialized", False
+                ):
+                    Cluster._instance.stop_distributed_log_collector()
+            except Exception as error:
+                get_logger().warning(
+                    f"Failed to stop distributed log collector during MPS teardown: {error}"
+                )
+            if "ray" in sys.modules:
+                import ray
+
+                if ray.is_initialized():
+                    ray.shutdown()
+            for key, value in saved_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
