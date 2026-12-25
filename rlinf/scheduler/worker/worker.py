@@ -443,6 +443,19 @@ class Worker(metaclass=WorkerMeta):
 
     """
 
+    standby_initializers: tuple[str, ...] = ()
+    """Zero-argument ``module:callable`` hooks run before a standby becomes ready."""
+
+    @classmethod
+    def standby_environment(cls, *args: Any, **kwargs: Any) -> dict[str, str]:
+        """Return extra worker environment for standby initialization.
+
+        Called on the driver with the worker constructor's arguments when
+        standby is enabled. Return strings without allocating resources or
+        overriding scheduler-provided identity and device variables.
+        """
+        return {}
+
     PID = None
     current_worker = None
     logging.basicConfig()

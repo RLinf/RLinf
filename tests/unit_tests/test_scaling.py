@@ -103,6 +103,26 @@ class PingSender(Worker):
         return {"sent": True, "rank": self._rank, "world_size": self._world_size}
 
 
+class StandbyEnvironmentWorker(Worker):
+    """Carry constructor-derived environment through a native Ray handoff."""
+
+    @classmethod
+    def standby_environment(cls, key: str, value: str) -> dict[str, str]:
+        return {key: value}
+
+    def __init__(self, key: str, value: str):
+        super().__init__()
+        self.key = key
+        self.value = value
+
+    def report_environment(self):
+        return {
+            "pid": os.getpid(),
+            "expected": self.value,
+            "actual": os.environ.get(self.key),
+        }
+
+
 class PingReceiver(Worker):
     """Worker that receives a dict message from a peer."""
 
@@ -6904,8 +6924,9 @@ if __name__ == "__main__":
 
 @pytest.mark.placement
 class TestGroupRestart:
+    @pytest.mark.parametrize("standby", [False, True])
     def test_overlapping_calls_preserve_results_and_exclude_removed_rank(
-        self, cluster, tmp_path
+        self, cluster, tmp_path, standby
     ):
         from testing_workers import GroupRestartProbe
 
@@ -6916,12 +6937,15 @@ class TestGroupRestart:
             max_restarts=1,
             max_func_retries=1,
             restart_group_on_failure=True,
+            standby=standby,
             failover=False,
         )
         go = tmp_path / "go"
         try:
             group.scale_down([2], force=True)
             before = group.state().wait()
+            if standby:
+                prepared = cluster.wait_standbys(["coordinated:0", "coordinated:1"])
             marker = tmp_path / "busy"
             peer = group.execute_on(1).block(str(marker))
             TestWorkerRestartHook._wait_for_file(marker)
@@ -6940,6 +6964,8 @@ class TestGroupRestart:
             assert restored[3] == replayed[3]
             for old, new in zip(before, (restored, replayed), strict=True):
                 assert new[1] == 1 and old[2] != new[2]
+                if standby:
+                    assert new[5] == prepared[f"coordinated:{new[0]}"]
         finally:
             go.touch()
             group.shutdown()
@@ -7007,3 +7033,68 @@ def test_connection_barrier_fences_replacements_and_preserves_live_registration(
     assert cm.get_connection_barrier_count("pair", first.epoch) == 0
     assert cm.get_connection_barrier_count("pair", new.epoch) == 0
     assert cm.join_connection_barrier("pair", new.epoch, "b:0", "new") == 1
+
+
+@pytest.mark.parametrize("standby", [False, True])
+def test_standby_environment_survives_external_kill(cluster, standby):
+    """Extra environment reaches both cold actors and activated standbys."""
+    import ray
+
+    name = f"standby_environment_{standby}"
+    value = "reference path with spaces"
+    group = StandbyEnvironmentWorker.create_group(
+        "RLINF_STANDBY_ENV_TEST", value
+    ).launch(
+        cluster=cluster,
+        placement_strategy=NodePlacementStrategy([0]),
+        name=name,
+        max_restarts=1,
+        max_func_retries=1,
+        failover=False,
+        standby=standby,
+    )
+    try:
+        first = group.report_environment().wait()[0]
+        assert first["actual"] == (value if standby else None)
+        for _ in range(2):
+            prepared = cluster.wait_standbys([f"{name}:0"]) if standby else {}
+            ray.kill(
+                ray.get_actor(f"{name}:0", namespace=Cluster.NAMESPACE), no_restart=True
+            )
+            # ray.kill submits an asynchronous request; do not race it with a read
+            # that the old process can still serve before termination arrives.
+            import psutil
+
+            try:
+                psutil.Process(first["pid"]).wait(timeout=10)
+            except psutil.NoSuchProcess:
+                pass
+            current = group.report_environment().wait()[0]
+            assert current["expected"] == value
+            assert current["actual"] == (value if standby else None)
+            assert current["pid"] != first["pid"]
+            if standby:
+                assert current["pid"] == prepared[f"{name}:0"]
+            first = current
+        if standby:
+            cluster.wait_standbys([f"{name}:0"])
+            group.scale_down([0], force=True)
+            with pytest.raises(KeyError):
+                cluster.wait_standbys([f"{name}:0"])
+    finally:
+        group.shutdown()
+
+
+def test_standby_environment_rejects_scheduler_identity_override(cluster):
+    """A preloader cannot change the scheduler's rank or device identity."""
+    group = StandbyEnvironmentWorker.create_group("RANK", "99")
+    try:
+        with pytest.raises(ValueError, match="must not override scheduler"):
+            group.launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0]),
+                name="invalid_standby_environment",
+                standby=True,
+            )
+    finally:
+        group.shutdown()

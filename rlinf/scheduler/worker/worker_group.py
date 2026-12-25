@@ -136,6 +136,7 @@ class WorkerGroup(Generic[WorkerClsType]):
     """The class that enables a worker to become a group of workers that can be executed collectively."""
 
     _restart_group_on_failure = False
+    _standby = False
     SHUTDOWN_RPC_TIMEOUT_S: float = 10.0
 
     @dataclass
@@ -352,6 +353,8 @@ class WorkerGroup(Generic[WorkerClsType]):
         """Disable ``auto_recovery`` on dead ranks so peer collectives fail fast."""
         if not ranks or self._cluster is None:
             return
+        if self._standby:
+            self._cluster.close_standbys(self._standby_names(ranks))
         from ..manager import WorkerManager
 
         try:
@@ -906,6 +909,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         max_func_retries: int = 0,
         failover: bool = True,
         restart_group_on_failure: bool = False,
+        standby: bool = False,
     ) -> "WorkerGroup[WorkerClsType] | WorkerClsType":
         """Create a worker group with the specified cluster and options.
 
@@ -921,6 +925,7 @@ class WorkerGroup(Generic[WorkerClsType]):
                 one logical function execution. Set to ``-1`` for unlimited.
             max_func_retries (int): Maximum number of function retries per rank
                 for one logical function execution. Set to ``-1`` for unlimited.
+            standby (bool): Preload one replacement interpreter per active rank.
             restart_group_on_failure (bool): Restart all current members together
                 when automatic recovery is enabled. Only unfinished calls replay.
             failover (bool): If True (default), terminate the main process when
@@ -943,6 +948,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         self._catch_system_failure = catch_system_failure
         self._max_concurrency = max_concurrency
         self._restart_group_on_failure = restart_group_on_failure
+        self._standby = standby
         self._disable_distributed_log = disable_distributed_log
         self._max_restarts = max_restarts
         self._max_func_retries = max_func_retries
@@ -973,6 +979,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         self._is_ready().wait()
         self._wait_for_worker_up()
         self._group_size = len(self._workers)
+        self._prepare_standbys()
 
         return self
 
@@ -1280,6 +1287,8 @@ class WorkerGroup(Generic[WorkerClsType]):
                     self._workers = [w for w in self._workers if w.rank not in rank_set]
                 if on_removed is not None:
                     on_removed(sorted_ranks)
+                if self._standby and clear_auto_recovery:
+                    self._cluster.close_standbys(self._standby_names(sorted_ranks))
                 self._shutdown_workers(
                     to_shutdown,
                     force=force,
@@ -1288,6 +1297,8 @@ class WorkerGroup(Generic[WorkerClsType]):
                 if not force:
                     self.update_state()
                     self._wait_for_worker_up(probe_actors=False)
+                if clear_auto_recovery:
+                    self._prepare_standbys()
             except BaseException:
                 emit_scheduler_trace(
                     "scale_down_rollback",
@@ -1806,6 +1817,29 @@ class WorkerGroup(Generic[WorkerClsType]):
             pending_recovery_ranks=pending_snapshot,
         )
 
+    def _standby_names(self, ranks: list[int]) -> list[str]:
+        return [
+            WorkerAddress.from_parent_name_rank(
+                self._worker_group_name, rank
+            ).get_name()
+            for rank in ranks
+        ]
+
+    def _prepare_standbys(self, ranks: list[int] | None = None) -> None:
+        if not self._standby:
+            return
+        active = self._active_ranks()
+        if not active:
+            return
+        # Resizing changes the import environment even for surviving ranks.
+        # After recovery only the consumed spares need to be replenished.
+        master = self._placements_by_rank[active[0]]
+        self._cluster.prepare_standbys(
+            self._standby_names(active if ranks is None else ranks),
+            world_size=len(active),
+            master_addr=self._cluster.get_node_ip(master.cluster_node_rank),
+        )
+
     def _create_workers(self):
         """Create workers in the group, each worker is placed on a different GPU."""
         placements = self._placement_strategy.get_placement(
@@ -1840,6 +1874,7 @@ class WorkerGroup(Generic[WorkerClsType]):
             self._wait_for_worker_up(expected_ranks=launched_ranks)
             entered_update_state = True
             self.update_state(None if sync_all_workers else launched_ranks)
+            self._prepare_standbys()
         except Exception:
             emit_scheduler_trace(
                 "scale_up_rollback",
@@ -1999,6 +2034,7 @@ class WorkerGroup(Generic[WorkerClsType]):
                     ]
                     self._refresh_survivors_after_unrecovered(failed_hooks)
 
+            self._prepare_standbys(succeeded_ranks)
             recovered_ranks = sorted(already_active + succeeded_ranks)
             if recovered_ranks:
                 Worker.logger.info(
@@ -2129,6 +2165,17 @@ class WorkerGroup(Generic[WorkerClsType]):
                 )
             )
 
+            if self._standby:
+                extra = self._worker_cls.standby_environment(
+                    *self._worker_cls_args, **self._worker_cls_kwargs
+                )
+                conflicts = env_vars.keys() & extra.keys()
+                if conflicts:
+                    raise ValueError(
+                        f"standby_environment must not override scheduler variables: {sorted(conflicts)}"
+                    )
+                env_vars.update(extra)
+
             worker = self._cluster.allocate(
                 cls=self._worker_cls,
                 worker_name=worker_name,
@@ -2141,6 +2188,7 @@ class WorkerGroup(Generic[WorkerClsType]):
                 cls_args=self._worker_cls_args,
                 cls_kwargs=self._worker_cls_kwargs,
                 python_interpreter_path=interpreter,
+                standby=self._standby,
             )
 
             self._workers.append(

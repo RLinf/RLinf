@@ -21,6 +21,7 @@ import socket
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from datetime import timedelta
 from enum import Enum
 from importlib.metadata import version
@@ -123,6 +124,16 @@ class PathEnvMergeMode(str, Enum):
 
     APPEND = "append"
     OVERRIDE = "override"
+
+
+@dataclass(frozen=True)
+class _StandbySpec:
+    """A replacement's import inputs and the node-local pool that owns it."""
+
+    pool: ActorHandle
+    modules: list[str]
+    environment: dict[str, str]
+    interpreter: str
 
 
 class Cluster:
@@ -280,6 +291,8 @@ class Cluster:
         self._setup_logger()
         self._requested_num_nodes = 0
         self._distributed_log_collector: Optional[DistributedRayLogCollector] = None
+        self._standby_pools: dict[tuple[int, str], ActorHandle] = {}
+        self._standby_specs: dict[str, _StandbySpec] = {}
         self._ray_code_sync_fragment: Optional[dict[str, Any]] = None
         self._runtime_code_sync_strip_roots: tuple[str, ...] = ()
         if num_nodes is not None or cluster_cfg is not None:
@@ -903,6 +916,7 @@ class Cluster:
         cls_args: tuple,
         cls_kwargs: dict,
         python_interpreter_path: str | None = None,
+        standby: bool = False,
     ) -> ActorHandle:
         """Allocate a ray remote class instance on a specific node and local rank.
 
@@ -917,6 +931,7 @@ class Cluster:
             disable_distributed_log (bool): Whether to disable distributed log for the worker.
             cls_args (tuple): Positional arguments to pass to the class constructor.
             cls_kwargs (dict): Keyword arguments to pass to the class constructor.
+            standby (bool): Prepare an imported process for the next replacement.
             python_interpreter_path (str | None): Interpreter for this worker. ``None`` uses the node interpreter.
 
         Returns:
@@ -990,6 +1005,7 @@ class Cluster:
                     f"Available backends: {node.profiler_backends}. "
                     f"Please install the required tools before running with profiling enabled."
                 )
+        standby_interpreter = python_interpreter_path
         python_interpreter_path = self.modify_profile_context(
             python_interpreter_path=python_interpreter_path,
             worker_name=worker_name,
@@ -1041,6 +1057,22 @@ class Cluster:
             )
             options["max_concurrency"] = max_concurrency
 
+        if standby:
+            if python_interpreter_path != standby_interpreter:
+                self._logger.warning(
+                    "Standby disabled for %s: a profiling/interpreter wrapper is active.",
+                    worker_name,
+                )
+            else:
+                self._configure_standby(
+                    cls,
+                    worker_name,
+                    node_rank,
+                    python_interpreter_path,
+                    merged_env_vars,
+                    runtime_env_worker,
+                    options["scheduling_strategy"],
+                )
         actor = remote_cls.options(**options).remote(*cls_args, **cls_kwargs)
         if self._distributed_log_collector is not None and not disable_distributed_log:
             self._distributed_log_collector.register_worker(
@@ -1049,6 +1081,146 @@ class Cluster:
                 actor_handle=actor,
             )
         return actor
+
+    def _configure_standby(
+        self,
+        cls: type,
+        worker_name: str,
+        node_rank: int,
+        python_interpreter_path: str,
+        merged_env_vars: dict[str, str],
+        runtime_env_worker: dict[str, Any],
+        scheduling_strategy: Any,
+    ) -> None:
+        """Claim a compatible spare and record inputs for its successor."""
+        from ..standby import StandbyPool
+
+        # NodeProbe observes these after Ray connects. Make the target
+        # actor's import environment explicit before Python starts;
+        # shell bookkeeping is replaced by the launcher, not an input
+        # to application imports.
+        standby_environment = {
+            key: value
+            for key, value in merged_env_vars.items()
+            # Ray supplies a fresh actor identity at activation.
+            if key not in {"PS1", "SHLVL", "_", "WORKER_UNIQUE_ID"}
+        }
+        import_environment = {
+            "RAY_JOB_ID": ray.get_runtime_context().get_job_id(),
+            "OMP_NUM_THREADS": merged_env_vars.get("OMP_NUM_THREADS", "1"),
+        }
+        standby_environment.update(import_environment)
+        runtime_env_worker["env_vars"].update(import_environment)
+        pool_key = (node_rank, python_interpreter_path)
+        pool = self._standby_pools.get(pool_key)
+        if pool is None:
+            pool = (
+                ray.remote(StandbyPool)
+                .options(
+                    num_cpus=0,
+                    scheduling_strategy=scheduling_strategy,
+                    runtime_env=Cluster._combine_ray_runtime_env(
+                        Cluster._job_code_sync_fragment_for_child_runtime_env(
+                            self._ray_code_sync_fragment
+                        ),
+                        {"py_executable": python_interpreter_path},
+                    ),
+                )
+                .remote()
+            )
+            self._standby_pools[pool_key] = pool
+        if int(merged_env_vars.get("WORKER_RESTART_COUNT", "0")) > 0:
+            try:
+                command = ray.get(
+                    pool.take.remote(worker_name, standby_environment),
+                    timeout=self.MANAGER_CALL_TIMEOUT_S,
+                )
+                if command is not None:
+                    runtime_env_worker["py_executable"] = command
+            except ray.exceptions.RayError as error:
+                self._standby_pools.pop(pool_key, None)
+                self._logger.warning(
+                    "Standby unavailable for %s: %s", worker_name, error
+                )
+        modules = list(
+            dict.fromkeys(
+                base.__module__
+                for base in cls.__mro__
+                if base.__module__ not in {"builtins", "__main__"}
+            )
+        )
+        modules.extend(cls.standby_initializers)
+        next_environment = dict(standby_environment)
+        next_environment["WORKER_RESTART_COUNT"] = str(
+            int(merged_env_vars.get("WORKER_RESTART_COUNT", "0")) + 1
+        )
+        self._standby_specs[worker_name] = _StandbySpec(
+            pool,
+            modules,
+            next_environment,
+            python_interpreter_path,
+        )
+
+    def prepare_standbys(
+        self, worker_names: list[str], *, world_size: int, master_addr: str
+    ) -> None:
+        """Import replacement dependencies asynchronously after workers are ready."""
+        refs = []
+        for name in worker_names:
+            spec = self._standby_specs.get(name)
+            if spec is not None:
+                refs.append(
+                    spec.pool.prepare.remote(
+                        name,
+                        spec.modules,
+                        dict(
+                            spec.environment,
+                            WORLD_SIZE=str(world_size),
+                            MASTER_ADDR=master_addr,
+                        ),
+                        spec.interpreter,
+                    )
+                )
+        if refs:
+            try:
+                # Await creation, not imports. Cleanup must not race an
+                # unobserved prepare request that creates children afterward.
+                ray.get(refs, timeout=self.MANAGER_CALL_TIMEOUT_S)
+            except ray.exceptions.RayError as error:
+                self._logger.warning(
+                    "Standby preparation failed; using cold startup: %s", error
+                )
+                self.close_standbys(worker_names)
+
+    def close_standbys(self, worker_names: list[str]) -> None:
+        """Retire a group's unused standbys; activated actors remain Ray-owned."""
+        pools: dict[ActorHandle, list[str]] = {}
+        for name in worker_names:
+            spec = self._standby_specs.pop(name, None)
+            if spec is not None:
+                pools.setdefault(spec.pool, []).append(name)
+        if pools:
+            try:
+                ray.get(
+                    [pool.close.remote(names) for pool, names in pools.items()],
+                    timeout=self.MANAGER_CALL_TIMEOUT_S,
+                )
+            except ray.exceptions.RayError as error:
+                self._logger.warning("Standby cleanup failed: %s", error)
+
+    def wait_standbys(
+        self, worker_names: list[str], timeout: float = 60.0
+    ) -> dict[str, int]:
+        """Wait for requested replacements and return their node-local PIDs.
+
+        This is optional: recovery falls back to cold startup if imports have
+        not finished. Missing names raise KeyError rather than claiming readiness.
+        """
+        refs = [
+            self._standby_specs[name].pool.wait.remote(name, timeout)
+            for name in worker_names
+        ]
+        return dict(zip(worker_names, ray.get(refs, timeout=timeout), strict=True))
 
     @classmethod
     def get_path_env_merge_mode(cls, env_vars: dict[str, str]) -> PathEnvMergeMode:

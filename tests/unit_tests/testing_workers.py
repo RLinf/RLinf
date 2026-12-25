@@ -355,6 +355,7 @@ class GroupRestartProbe(Worker):
             [c.func_name for c in self.restart_info.pending_calls]
             if self.restart_info
             else [],
+            os.getpid(),
         )
 
     async def block(self, marker: str):
