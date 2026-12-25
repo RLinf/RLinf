@@ -14,6 +14,7 @@
 
 """Verify process handoff through native Ray actors and real process failures."""
 
+import asyncio
 import contextlib
 import os
 import shlex
@@ -374,3 +375,63 @@ def test_standby_slot_retires_only_unused_processes():
     assert slot.take() is None
     slot.close()
     assert retired == ["unused", "dead"]
+
+
+def test_standby_replenishment_is_shared_and_cancellable():
+    """An interrupted waiter or a second request must not replace a warming slot."""
+
+    async def check():
+        created, retired = [], []
+        slot = StandbySlot(lambda process: True, retired.append)
+        parked = asyncio.Event()
+
+        def spawn():
+            created.append(object())
+            return created[-1]
+
+        async def warmup(process):
+            await parked.wait()
+
+        slot.replenish(spawn, warmup)
+        waiter = asyncio.create_task(slot.wait())
+        await asyncio.sleep(0)
+        slot.replenish(spawn, warmup)
+        assert len(created) == 1 and slot.take() is None
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        parked.set()
+        await slot.wait()
+        assert slot.take() is created[0]
+
+        parked.clear()
+        slot.replenish(spawn, warmup)
+        await asyncio.sleep(0)
+        await slot.aclose()
+        assert retired == [created[1]]
+        assert slot.take() is None
+
+    asyncio.run(check())
+
+
+def test_standby_replenishment_retries_failed_warmup():
+    """A failed warmup retires only its candidate, and the slot stays usable."""
+
+    async def check():
+        retired = []
+        slot = StandbySlot(lambda process: True, retired.append)
+
+        async def warmup(process):
+            if process == "first":
+                raise RuntimeError("warmup failed")
+
+        slot.replenish(lambda: "first", warmup)
+        with pytest.raises(RuntimeError, match="warmup failed"):
+            await slot.wait()
+        slot.replenish(lambda: "second", warmup)
+        await slot.wait()
+        assert slot.take() == "second"
+        await slot.aclose()
+        assert retired == ["first"]
+
+    asyncio.run(check())

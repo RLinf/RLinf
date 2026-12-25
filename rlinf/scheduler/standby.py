@@ -37,7 +37,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Future
 from pathlib import Path
 from typing import Generic, TypeVar
@@ -252,14 +252,66 @@ class StandbySlot(Generic[_Process]):
         self._is_ready = is_ready
         self._terminate = terminate
         self.process: _Process | None = None
+        self._warmup = None
 
     def prepare(self, process: _Process) -> None:
         """Replace any unused process with a new spare."""
         self.close()
         self.process = process
 
+    def replenish(
+        self,
+        spawn: Callable[[], _Process],
+        warmup: Callable[[_Process], Awaitable[None]],
+    ) -> None:
+        """Start at most one background replacement on the owner's event loop."""
+        import asyncio
+
+        if self._warmup is not None and not self._warmup.done():
+            return
+        if self.process is not None and self._is_ready(self.process):
+            return
+        self.close()
+
+        async def prepare() -> None:
+            process = spawn()
+            self.process = process
+            try:
+                await warmup(process)
+            except BaseException:
+                if self.process is process:
+                    self.process = None
+                    self._terminate(process)
+                raise
+
+        def report_failure(task: asyncio.Task) -> None:
+            if not task.cancelled() and (error := task.exception()) is not None:
+                logging.getLogger("RLinf").warning("Standby warmup failed: %s", error)
+
+        self._warmup = asyncio.create_task(prepare())
+        self._warmup.add_done_callback(report_failure)
+
+    async def wait(self) -> None:
+        """Wait for a shared warmup without letting one cancelled waiter stop it."""
+        import asyncio
+
+        if self._warmup is not None:
+            await asyncio.shield(self._warmup)
+
+    async def aclose(self) -> None:
+        """Cancel and drain any asynchronous warmup before releasing its owner."""
+        import asyncio
+
+        task = self._warmup
+        self.close()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+
     def take(self) -> _Process | None:
         """Consume a ready spare at most once."""
+        if self._warmup is not None and not self._warmup.done():
+            return None
+        self._warmup = None
         process = self.process
         if process is None:
             return None
@@ -271,6 +323,9 @@ class StandbySlot(Generic[_Process]):
 
     def close(self) -> None:
         """Retire an unused spare, if any."""
+        if self._warmup is not None:
+            self._warmup.cancel()
+            self._warmup = None
         process, self.process = self.process, None
         if process is not None:
             self._terminate(process)
