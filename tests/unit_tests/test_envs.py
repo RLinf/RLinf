@@ -4258,3 +4258,48 @@ def test_review_regressions_collect_egl_openblas_policy_and_eval_video(
     )
     assert eval_dict["is_eval"] is True
     assert resolve_skip_intermediate_renders(eval_dict) is False
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux /proc/self/maps BLAS probe")
+def test_apply_in_child_caps_mkl_via_c_abi(tmp_path):
+    """Verify MKL thread capping calls C MKL_Set_Num_Threads, not Fortran mkl_set_num_threads."""
+    import shutil
+    import subprocess
+
+    cc = shutil.which("cc") or shutil.which("gcc")
+    if cc is None:
+        pytest.skip("C compiler unavailable for MKL ABI shared-library test")
+
+    src_path = tmp_path / "mkl_abi_probe.c"
+    lib_path = tmp_path / "libmkl_rt.so"
+    src_path.write_text(
+        "static volatile int g_threads = 8;\n"
+        "void MKL_Set_Num_Threads(int nt) { g_threads = nt; }\n"
+        "int MKL_Get_Max_Threads(void) { return g_threads; }\n"
+        "void mkl_set_num_threads(const int *nt) { g_threads = *nt; }\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [cc, "-shared", "-fPIC", str(src_path), "-o", str(lib_path)],
+        check=True,
+    )
+
+    probe_code = (
+        "import ctypes, sys\n"
+        "from rlinf.envs.process import ProcessConfig\n"
+        "lib = ctypes.CDLL(sys.argv[1])\n"
+        "lib.MKL_Get_Max_Threads.restype = ctypes.c_int\n"
+        "assert lib.MKL_Get_Max_Threads() == 8\n"
+        "ProcessConfig(num_threads=1).apply_in_child(before_init=True)\n"
+        "assert lib.MKL_Get_Max_Threads() == 1, lib.MKL_Get_Max_Threads()\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code, str(lib_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Expected exit code 0, got {proc.returncode}; "
+        f"stdout={proc.stdout!r}, stderr={proc.stderr!r}"
+    )

@@ -817,7 +817,7 @@ class ProcessConfig:
                 if not os.path.isfile(path):
                     continue
                 try:
-                    handle = ctypes.CDLL(path)
+                    handle = ctypes.CDLL(path, mode=os.RTLD_NOLOAD)
                 except OSError:
                     continue
                 for fn_name in (
@@ -825,13 +825,16 @@ class ProcessConfig:
                     "openblas_set_num_threads",
                     "scipy_openblas_set_num_threads64_",
                     "scipy_openblas_set_num_threads",
-                    "mkl_set_num_threads",
+                    # MKL's lowercase mkl_set_num_threads ELF symbol is the
+                    # Fortran by-pointer ABI; the C by-value ABI is CamelCase.
+                    "MKL_Set_Num_Threads",
                     "omp_set_num_threads",
                 ):
                     setter = getattr(handle, fn_name, None)
                     if setter is not None:
                         with contextlib.suppress(Exception):
                             setter.argtypes = [ctypes.c_int]
+                            setter.restype = None
                             setter(num_threads)
             return
 
