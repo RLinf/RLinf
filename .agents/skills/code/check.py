@@ -495,7 +495,7 @@ def check_brittle_hacks(selection: route.Selection) -> list[route.Finding]:
 
 
 ADHOC_DUMP_TEST_RE = re.compile(
-    r"^test_(?:review|round\d+|pr\d+|phase\d+.*regress|clean_review|audit_regress)(?:_|$)"
+    r"^test_(?:(?:clean_)?review|round\d+|pr\d+|phase\d+.*regress(?:ion)?s?|.*_audit_regress(?:ion)?s?)(?:_|$)"
 )
 MAX_TEST_FUNCTION_LINES = 120
 
