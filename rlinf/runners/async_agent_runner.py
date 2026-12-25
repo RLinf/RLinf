@@ -367,6 +367,8 @@ class AsyncAgentRunner(AgentRunner):
 
         agent_handle: Optional[Handle] = None
         buffer_handle: Optional[Handle] = None
+        stopped_residents = False
+        stopped_rollouts = False
         try:
             agent_handle = self.agent_loop.run_agentloop_rollout_continuously(
                 input_channel=self.dataloader_channel,
@@ -599,17 +601,24 @@ class AsyncAgentRunner(AgentRunner):
 
             # Normal exit: stop the buffer worker and the agent loop,
             # confirm both have exited, then stop the rollout engines.
+            stopped_residents = True
             self._stop_resident_workers(agent_handle, buffer_handle)
+            stopped_rollouts = True
             self._stop_rollouts()
         finally:
-            # Failure path: stop the resident workers again (a repeated
-            # stop is harmless) and tear the servers down. On failures
-            # these calls may themselves raise; wrap them so the original
-            # error stays the one that surfaces.
-            try:
-                self._stop_resident_workers(agent_handle, buffer_handle)
-            except Exception as e:
-                logging.error(f"Stopping the resident workers failed: {e}")
+            # Failure path: stop any resident workers and rollout/session
+            # servers not yet torn down so disk-offload stores release
+            # temporary files. Wrap errors so the original exception surfaces.
+            if not stopped_residents:
+                try:
+                    self._stop_resident_workers(agent_handle, buffer_handle)
+                except Exception as e:
+                    logging.error(f"Stopping the resident workers failed: {e}")
+            if not stopped_rollouts:
+                try:
+                    self._stop_rollouts()
+                except Exception as e:
+                    logging.error(f"Stopping rollouts failed: {e}")
             for tool_worker in self.tool_workers:
                 try:
                     tool_worker.stop_server()
