@@ -1613,9 +1613,10 @@ def test_bucket_weight_syncer_strips_metadata_in_place():
         name: torch.ones(1, dtype=torch.float32) for name in ("weight", "bias", "scale")
     }
     first, second = iter_named_tensor_buckets(
-        weights.items(), version=13, bucket_size=8, bucket_device="cpu"
+        weights.items(), policy_step=31, version=13, bucket_size=8, bucket_device="cpu"
     )
     assert first["total_buckets"].item() == 2
+    assert first["syncer_policy_step"].item() == 31
     assert first["syncer_version"].item() == 13
     assert list(second) == ["scale"]
 

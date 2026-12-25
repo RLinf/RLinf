@@ -214,7 +214,8 @@ async def sync_fsdp_buckets(
     # sending its first bucket, including ranks with no local receiver.
     pending = loop.run_in_executor(None, start)
     try:
-        await syncer.sync(state_dict, send=send, version=version)
+        # AsyncAgentRunner uses the learner's global step as the rollout version.
+        await syncer.sync(state_dict, send=send, policy_step=version, version=version)
     except BaseException:
         # A local staging failure can interrupt a bucket between two gathers.
         # Drain only our outstanding send and let the worker report the failure.

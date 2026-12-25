@@ -1140,9 +1140,10 @@ def _run_sender(rank: int, rendezvous: Path) -> None:
             started, gathered = Event(), Event()
 
             class OverlappedGather(BucketWeightSyncer):
-                def iter_buckets(self, state_dict, version):
+                def iter_buckets(self, state_dict, policy_step, version):
+                    assert policy_step == version == 19
                     for i, bucket in enumerate(
-                        super().iter_buckets(state_dict, version)
+                        super().iter_buckets(state_dict, policy_step, version)
                     ):
                         if i == 1:
                             assert started.wait(timeout=5)
