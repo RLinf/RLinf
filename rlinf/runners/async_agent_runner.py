@@ -34,7 +34,7 @@ from rlinf.workers.agent.tool_worker import ToolWorker, ToolWorkerInfo
 from rlinf.workers.reward.reward_worker import RewardWorker
 from rlinf.workers.rollout.session_server.payload import create_payload_channels
 from rlinf.workers.rollout.utils import (
-    get_agentic_session_adapter_cls,
+    get_agentic_session_backend_cls,
     get_server_rollout_worker_cls,
 )
 from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBufferWorker
@@ -222,7 +222,7 @@ class AsyncAgentRunner(AgentRunner):
             )
             for server_index, node_rank in enumerate(node_ranks)
         ]
-        router_url = get_agentic_session_adapter_cls(self.cfg).connect_endpoints(
+        router_url = get_agentic_session_backend_cls(self.cfg).connect_endpoints(
             self._session_server,
             self.rollout,
             self._session_router,

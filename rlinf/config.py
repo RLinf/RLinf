@@ -3847,6 +3847,30 @@ def coerce_cfg_float(
 
 
 def _validate_embodied_session_server_cfg(cfg: DictConfig, *, only_eval: bool) -> None:
+    rollout_backend = OmegaConf.select(cfg, "rollout.rollout_backend", default=None)
+    if rollout_backend is not None and rollout_backend != "sglang":
+        raise ValueError(
+            "session_server.enable requires rollout.rollout_backend 'sglang' "
+            f"for embodied tasks, found {rollout_backend!r}."
+        )
+    backend_type = OmegaConf.select(
+        cfg, "rollout.sglang.backend_type", default="engine"
+    )
+    if backend_type != "server":
+        raise ValueError(
+            f"session_server.enable requires rollout.sglang.backend_type "
+            f"'server', found {backend_type!r}: the session servers forward "
+            "generates to the engines' HTTP frontends."
+        )
+    sglang_cfg = OmegaConf.select(cfg, "rollout.sglang", default=None)
+    if sglang_cfg is not None:
+        from rlinf.workers.rollout.sglang.server_args import validate_env
+
+        validate_env(
+            sglang_cfg.get("env", None),
+            backend_type=sglang_cfg.get("backend_type", "engine"),
+            session_server_enabled=True,
+        )
     if bool(OmegaConf.select(cfg, "runner.enable_decoupled_mode", default=False)):
         raise ValueError(
             "Embodied SGLang rollout requires runner.enable_decoupled_mode=False, "
@@ -3997,9 +4021,9 @@ def _validate_agentic_session_server_cfg(cfg: DictConfig) -> None:
             "path. Use 'retract' (default) or 'in_place'."
         )
 
-    from rlinf.workers.rollout.utils import get_agentic_session_adapter_cls
+    from rlinf.workers.rollout.utils import get_agentic_session_backend_cls
 
-    get_agentic_session_adapter_cls(cfg).validate_session_config(
+    get_agentic_session_backend_cls(cfg).validate_session_config(
         cfg,
         placement_factory=lambda: ModelParallelComponentPlacement(cfg, Cluster()),
     )
@@ -4425,12 +4449,6 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             "clients hold idle connections one second shorter than this, "
             "and a value of 1 or less leaves them no keepalive window."
         )
-
-    from rlinf.workers.rollout.utils import get_agentic_session_adapter_cls
-
-    get_agentic_session_adapter_cls(cfg).validate_server_backend(
-        cfg, default_task_type=default_task_type
-    )
 
     session_task_type = resolve_session_task_type(cfg)
     if session_task_type == "agentic":

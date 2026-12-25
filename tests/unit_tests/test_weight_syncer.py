@@ -7274,6 +7274,8 @@ class TestSGLang0522Compatibility:
             validate_session_server_cfg(
                 OmegaConf.create(
                     {
+                        "runner": {"task_type": "reasoning", "async_mode": True},
+                        "actor": {"training_backend": "fsdp"},
                         "session_server": {"enable": True},
                         "rollout": {
                             "rollout_backend": "sglang",
@@ -7675,6 +7677,67 @@ class TestSGLang0522Compatibility:
             )
             with pytest.raises(TypeError):
                 SGLangWorker.get_sampling_param_from_config(cfg_bad)
+
+        # Tokenizer-dependent stop / min_new_tokens and no_stop_trim are
+        # honored when detokenize=True; detokenize=False drops min_new_tokens
+        # and rejects string stop sequences.
+        cfg_stop = OmegaConf.create(
+            {
+                "do_sample": True,
+                "temperature": 1.0,
+                "top_k": -1,
+                "top_p": 1.0,
+                "repetition_penalty": 1.0,
+                "max_new_tokens": 512,
+                "min_new_tokens": 1,
+                "stop": ["</search>", "</answer>"],
+                "no_stop_trim": True,
+            }
+        )
+        params_stop = SGLangWorker.get_sampling_param_from_config(
+            cfg_stop, detokenize=True
+        )
+        assert params_stop["stop"] == ["</search>", "</answer>"]
+        assert params_stop["min_new_tokens"] == 1
+        assert params_stop["no_stop_trim"] is True
+
+        with pytest.raises(ValueError, match="detokenize"):
+            SGLangWorker.get_sampling_param_from_config(cfg_stop, detokenize=False)
+
+        cfg_no_stop = OmegaConf.create(
+            {
+                "do_sample": True,
+                "temperature": 1.0,
+                "top_k": -1,
+                "top_p": 1.0,
+                "repetition_penalty": 1.0,
+                "max_new_tokens": 512,
+                "min_new_tokens": 1,
+            }
+        )
+        params_no_detok = SGLangWorker.get_sampling_param_from_config(
+            cfg_no_stop, detokenize=False
+        )
+        assert "min_new_tokens" not in params_no_detok
+
+        # rollout.sampling_params inherits algorithm.sampling_params.temperature when omitted.
+        cfg_rollout_override = OmegaConf.create(
+            {
+                "algorithm": {
+                    "sampling_params": {
+                        "do_sample": True,
+                        "temperature": 0.7,
+                        "max_new_tokens": 512,
+                    }
+                },
+                "rollout": {
+                    "detokenize": True,
+                    "sampling_params": {"min_new_tokens": 2},
+                },
+            }
+        )
+        params_override = SGLangWorker.get_default_sampling_params(cfg_rollout_override)
+        assert params_override == {"temperature": 0.7, "min_new_tokens": 2}
 
 
 def _materialize_tensors_gloo_worker(rank: int, world_size: int, store_path: str):

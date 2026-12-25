@@ -17,7 +17,6 @@ import copy
 import logging
 import sys
 import traceback
-from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
 from omegaconf import DictConfig, OmegaConf
@@ -214,49 +213,33 @@ class SGLangWorker(Worker):
         sampling_params = config_rollout.get("sampling_params", None)
         if sampling_params is None:
             sampling_params = cfg.algorithm.sampling_params
-        return SGLangWorker.get_sampling_param_from_config(sampling_params)
+        detokenize = bool(config_rollout.get("detokenize", True))
+        fallback_temp = OmegaConf.select(
+            cfg, "algorithm.sampling_params.temperature", default=None
+        )
+        return SGLangWorker.get_sampling_param_from_config(
+            sampling_params,
+            detokenize=detokenize,
+            fallback_temperature=fallback_temp,
+        )
 
     @staticmethod
-    def get_sampling_param_from_config(cfg_sampling_params: DictConfig) -> dict:
-        """
-        Get sampling parameters from the configuration.
-        """
-        if not cfg_sampling_params.do_sample:
-            sampling_params = {
-                "temperature": 0,
-                "max_new_tokens": cfg_sampling_params.max_new_tokens,
-            }
-        else:
-            sampling_params = {
-                "temperature": cfg_sampling_params.temperature,
-                "top_k": cfg_sampling_params.top_k,
-                "top_p": cfg_sampling_params.top_p,
-                "repetition_penalty": cfg_sampling_params.repetition_penalty,
-                "max_new_tokens": cfg_sampling_params.max_new_tokens,
-            }
-            presence_penalty = cfg_sampling_params.get("presence_penalty", None)
-            if presence_penalty is not None and float(presence_penalty) != 0.0:
-                sampling_params["presence_penalty"] = float(presence_penalty)
-        stop_token_ids = cfg_sampling_params.get("stop_token_ids", None)
-        if stop_token_ids is not None:
-            if isinstance(stop_token_ids, (str, bytes, Mapping)) or not isinstance(
-                stop_token_ids, Iterable
-            ):
-                raise TypeError(
-                    "sampling_params.stop_token_ids must be a sequence of token IDs, "
-                    f"got {type(stop_token_ids).__name__}."
-                )
-            parsed_stop_token_ids: list[int] = []
-            for tid in stop_token_ids:
-                if isinstance(tid, bool) or tid is None:
-                    raise TypeError(
-                        "sampling_params.stop_token_ids entries must be integers, "
-                        f"got {tid!r}."
-                    )
-                parsed_stop_token_ids.append(int(tid))
-            if parsed_stop_token_ids:
-                sampling_params["stop_token_ids"] = parsed_stop_token_ids
-        return sampling_params
+    def get_sampling_param_from_config(
+        cfg_sampling_params: DictConfig,
+        *,
+        detokenize: bool = True,
+        fallback_temperature: Any = None,
+    ) -> dict:
+        """Get sampling parameters from the configuration."""
+        from rlinf.workers.rollout.session_server.agentic_adapter import (
+            parse_sampling_params_from_config,
+        )
+
+        return parse_sampling_params_from_config(
+            cfg_sampling_params,
+            fallback_temperature=fallback_temperature,
+            include_tokenizer_controls=detokenize,
+        )
 
     def _build_server_args(self) -> dict:
         """Build the shared sglang ServerArgs kwargs for the SRT rollout backend.

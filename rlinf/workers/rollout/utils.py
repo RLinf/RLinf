@@ -41,6 +41,7 @@ if typing.TYPE_CHECKING:
 
     from rlinf.workers.rollout.session_server.agentic_adapter import (
         AgenticSessionAdapter,
+        AgenticSessionBackend,
     )
     from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
     from rlinf.workers.rollout.vllm.server_worker import VLLMServerWorker
@@ -628,25 +629,32 @@ def get_server_rollout_worker_cls(
     )
 
 
-def get_agentic_session_adapter_cls(
+def get_agentic_session_backend_cls(
     cfg: DictConfig,
-) -> type["AgenticSessionAdapter"]:
-    """Resolve the :class:`AgenticSessionAdapter` class for ``cfg``."""
+) -> type["AgenticSessionBackend"]:
+    """Resolve the control-plane :class:`AgenticSessionBackend` class for ``cfg``."""
     from omegaconf import OmegaConf
 
     backend = OmegaConf.select(cfg, "rollout.rollout_backend", default=None) or "sglang"
     if backend == "sglang":
-        from rlinf.workers.rollout.sglang.agentic_adapter import SGLangAgenticAdapter
+        from rlinf.workers.rollout.sglang.agentic_adapter import SGLangSessionBackend
 
-        return SGLangAgenticAdapter
+        return SGLangSessionBackend
     if backend == "vllm":
-        from rlinf.workers.rollout.vllm.agentic_adapter import VLLMAgenticAdapter
+        from rlinf.workers.rollout.vllm.agentic_adapter import VLLMSessionBackend
 
-        return VLLMAgenticAdapter
+        return VLLMSessionBackend
     raise ValueError(
         "session_server.enable requires rollout.rollout_backend 'sglang' or "
         f"'vllm', found {backend!r}."
     )
+
+
+def get_agentic_session_adapter_cls(
+    cfg: DictConfig,
+) -> type["AgenticSessionAdapter"]:
+    """Resolve the data-plane :class:`AgenticSessionAdapter` class for ``cfg``."""
+    return get_agentic_session_backend_cls(cfg).adapter_cls
 
 
 def launch_session_server(cfg: DictConfig, cluster, rollout_placement):
@@ -666,7 +674,7 @@ def launch_session_server(cfg: DictConfig, cluster, rollout_placement):
         return None, None
     if not OmegaConf.select(cfg, "session_server.enable", default=False):
         return None, None
-    return get_agentic_session_adapter_cls(cfg).launch_session_server(
+    return get_agentic_session_backend_cls(cfg).launch_session_server(
         cfg, cluster, rollout_placement
     )
 

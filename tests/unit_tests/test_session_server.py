@@ -881,6 +881,164 @@ class TestSessionServerConfig:
         with pytest.raises(ValueError, match="importance_sampling_fix"):
             cfg_mod.validate_async_agent_cfg(bad_fsdp_is)
 
+    def test_embodied_validation_does_not_dispatch_through_agentic_backend(
+        self, monkeypatch
+    ):
+        """Embodied session-server validation stays isolated from agentic backends."""
+        import rlinf.workers.rollout.utils as rollout_utils
+
+        monkeypatch.setattr(
+            rollout_utils,
+            "get_agentic_session_backend_cls",
+            lambda cfg: pytest.fail("embodied path must not resolve agentic backend"),
+        )
+        monkeypatch.setattr(
+            rollout_utils,
+            "get_agentic_session_adapter_cls",
+            lambda cfg: pytest.fail("embodied path must not resolve agentic adapter"),
+        )
+
+        embodied_sglang = OmegaConf.create(
+            {
+                "runner": {"task_type": "embodied", "only_eval": False},
+                "rollout": {
+                    "rollout_backend": "sglang",
+                    "sglang": {"backend_type": "server"},
+                    "router": {"enable": False},
+                },
+                "session_server": {"enable": True},
+            }
+        )
+        validated = validate_session_server_cfg(embodied_sglang)
+        assert validated.session_server.transport == "channel"
+
+        embodied_vllm = OmegaConf.create(
+            {
+                "runner": {"task_type": "embodied", "only_eval": False},
+                "rollout": {
+                    "rollout_backend": "vllm",
+                    "vllm": {"backend_type": "server"},
+                },
+                "session_server": {"enable": True},
+            }
+        )
+        with pytest.raises(
+            ValueError, match="rollout.rollout_backend 'sglang' for embodied"
+        ):
+            validate_session_server_cfg(embodied_vllm)
+
+    def test_sglang_session_rejects_tokenizer_controls_when_detokenize_disabled(
+        self, sglang_session_cfg
+    ):
+        """detokenize=False omits default min_new_tokens, rejects config stop, and rejects per-turn overrides."""
+        from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+
+        sglang_session_cfg.rollout.detokenize = False
+        sglang_session_cfg.algorithm = {
+            "sampling_params": {
+                "do_sample": True,
+                "temperature": 1.0,
+                "max_new_tokens": 8,
+                "min_new_tokens": 1,
+            }
+        }
+        # Existing reasoning/rstar2 templates with detokenize=False and min_new_tokens=1
+        # remain valid and omit min_new_tokens consistently across SGLang, vLLM, and SGLangWorker.
+        validate_session_server_cfg(sglang_session_cfg)
+        sglang_defaults = get_agentic_session_adapter_cls(
+            sglang_session_cfg
+        ).default_sampling_params(sglang_session_cfg)
+        assert "min_new_tokens" not in sglang_defaults
+        assert sglang_defaults == SGLangWorker.get_default_sampling_params(
+            sglang_session_cfg
+        )
+        vllm_no_detok_cfg = OmegaConf.create(
+            {
+                "rollout": {"rollout_backend": "vllm", "detokenize": False},
+                "algorithm": sglang_session_cfg.algorithm,
+            }
+        )
+        assert (
+            get_agentic_session_adapter_cls(vllm_no_detok_cfg).default_sampling_params(
+                vllm_no_detok_cfg
+            )
+            == sglang_defaults
+        )
+
+        # Explicit string stop with detokenize=False fails fast at config validation.
+        sglang_session_cfg.algorithm.sampling_params.stop = ["</search>"]
+        with pytest.raises(ValueError, match="rollout.detokenize=True"):
+            validate_session_server_cfg(sglang_session_cfg)
+
+        turn_cfg = OmegaConf.create(
+            {
+                "runner": {"task_type": "reasoning", "seq_length": 64},
+                "algorithm": {
+                    "group_size": 1,
+                    "sampling_params": {"do_sample": False, "max_new_tokens": 8},
+                },
+                "rollout": {
+                    "rollout_backend": "sglang",
+                    "detokenize": False,
+                    "return_logprobs": False,
+                    "router": {"max_idle_secs": 60.0},
+                    "model": {},
+                },
+                "session_server": {
+                    "per_task": {},
+                    "verify_assembly": False,
+                    "chat_template_kwargs": {},
+                },
+            }
+        )
+
+        async def scenario():
+            entry = AgenticEntry(
+                turn_cfg,
+                adapter=get_agentic_session_adapter_cls(turn_cfg)(turn_cfg),
+                rank=0,
+                select_backend_client=lambda key: pytest.fail("must not forward"),
+                get_min_loaded_version=lambda: 1,
+                record_forward=lambda elapsed, count: None,
+                fail_serving=lambda ctx, exc: pytest.fail(f"{ctx}: {exc}"),
+                metrics={},
+            )
+            writer = PayloadWriter(
+                [_MemoryChannel()],
+                max_pending_bytes=1024,
+                put_timeout_s=5.0,
+                on_write_failure=entry.note_write_failure,
+                on_peer_failure=pytest.fail,
+            )
+            entry.bind_runtime(
+                agent_output_channel=_MemoryChannel(), payload_writer=writer
+            )
+            try:
+                sid = (
+                    await entry.create_session(
+                        {
+                            "group_id": 1,
+                            "traj_index": 0,
+                            "group_size": 1,
+                            "task_name": TASK_NAME,
+                        }
+                    )
+                ).content["session_id"]
+                for sampling_params in (
+                    {"stop": ["</search>"]},
+                    {"min_new_tokens": 1},
+                ):
+                    resp = await entry.generate(
+                        sid,
+                        {"input_ids": [1, 2], "sampling_params": sampling_params},
+                    )
+                    assert resp.status_code == 400
+                    assert "detokenize=true" in resp.content["error"]
+            finally:
+                await writer.aclose()
+
+        asyncio.run(scenario())
+
 
 class TestAssembly:
     def test_assembled_result_matches_get_rollout_result(self):
@@ -4611,18 +4769,98 @@ def test_agentic_entry_pure_python_lifecycle_without_fastapi():
 
 
 def test_session_sampling_defaults_for_greedy_decoding():
-    sampling = {"do_sample": False, "max_new_tokens": 8, "stop": ["</answer>"]}
-    cfg = OmegaConf.create({"rollout": {}, "algorithm": {"sampling_params": sampling}})
-    greedy = {"temperature": 0, "max_new_tokens": 8}
-
-    assert get_agentic_session_adapter_cls(cfg).default_sampling_params(cfg) == greedy
-    cfg.rollout.rollout_backend = "sglang"
-    assert get_agentic_session_adapter_cls(cfg).default_sampling_params(cfg) == greedy
-    cfg.rollout.rollout_backend = "vllm"
-    assert get_agentic_session_adapter_cls(cfg).default_sampling_params(cfg) == {
-        **greedy,
-        "stop": ["</answer>"],
+    """SGLang and vLLM share identical default sampling semantics for greedy and stochastic configs."""
+    greedy_sampling = {
+        "do_sample": False,
+        "temperature": 0.8,
+        "top_k": 50,
+        "top_p": 0.9,
+        "repetition_penalty": 1.1,
+        "presence_penalty": 0.5,
+        "max_new_tokens": 8,
+        "min_new_tokens": 1,
+        "stop": ["</search>", "</answer>"],
+        "stop_token_ids": [151645],
+        "no_stop_trim": True,
     }
+    expected_greedy = {
+        "temperature": 0,
+        "max_new_tokens": 8,
+        "min_new_tokens": 1,
+        "stop": ["</search>", "</answer>"],
+        "stop_token_ids": [151645],
+        "no_stop_trim": True,
+    }
+    for backend in (None, "sglang", "vllm"):
+        rollout_blk = {} if backend is None else {"rollout_backend": backend}
+        cfg = OmegaConf.create(
+            {"rollout": rollout_blk, "algorithm": {"sampling_params": greedy_sampling}}
+        )
+        assert (
+            get_agentic_session_adapter_cls(cfg).default_sampling_params(cfg)
+            == expected_greedy
+        )
+
+    stochastic_sampling = {
+        "do_sample": True,
+        "temperature": 1.0,
+        "top_k": -1,
+        "top_p": 1.0,
+        "repetition_penalty": 1.0,
+        "presence_penalty": 0.0,
+        "max_new_tokens": 16,
+        "min_new_tokens": 1,
+        "stop": ["</search>"],
+        "no_stop_trim": True,
+    }
+    expected_stochastic = {
+        "temperature": 1.0,
+        "top_k": -1,
+        "top_p": 1.0,
+        "repetition_penalty": 1.0,
+        "max_new_tokens": 16,
+        "min_new_tokens": 1,
+        "stop": ["</search>"],
+        "no_stop_trim": True,
+    }
+    for backend in ("sglang", "vllm"):
+        cfg = OmegaConf.create(
+            {
+                "rollout": {"rollout_backend": backend},
+                "algorithm": {"sampling_params": stochastic_sampling},
+            }
+        )
+        assert (
+            get_agentic_session_adapter_cls(cfg).default_sampling_params(cfg)
+            == expected_stochastic
+        )
+
+    # Explicit null do_sample defaults to stochastic; non-bool do_sample / no_stop_trim raise ValueError.
+    null_do_sample_cfg = OmegaConf.create(
+        {
+            "rollout": {"rollout_backend": "sglang"},
+            "algorithm": {
+                "sampling_params": {
+                    "do_sample": None,
+                    "temperature": 0.7,
+                    "max_new_tokens": 8,
+                }
+            },
+        }
+    )
+    assert get_agentic_session_adapter_cls(null_do_sample_cfg).default_sampling_params(
+        null_do_sample_cfg
+    ) == {"temperature": 0.7, "max_new_tokens": 8}
+
+    for bad_key, bad_val in (("do_sample", "false"), ("no_stop_trim", "true")):
+        bad_cfg = OmegaConf.create(
+            {
+                "rollout": {"rollout_backend": "sglang"},
+                "algorithm": {"sampling_params": {bad_key: bad_val}},
+            }
+        )
+        with pytest.raises(ValueError, match=bad_key):
+            get_agentic_session_adapter_cls(bad_cfg).default_sampling_params(bad_cfg)
 
 
 def test_vllm_discard_expiry_ignores_disabled_router(monkeypatch):
@@ -4878,6 +5116,8 @@ def test_vllm_session_keeps_version_spans_across_retract(tmp_path, return_logpro
             if return_logprobs:
                 choice["logprobs"] = {"token_logprobs": [-0.1]}
                 assert (await entry.generate(sid, body)).status_code == 500
+                choice["logprobs"] = {"token_logprobs": [-0.1, -1e100]}
+                assert (await entry.generate(sid, body)).status_code == 500
                 choice["logprobs"] = {"token_logprobs": [-0.1, -0.2]}
             for spans in (
                 None,
@@ -4940,16 +5180,37 @@ def test_vllm_session_keeps_version_spans_across_retract(tmp_path, return_logpro
 
 
 def test_agentic_entry_uses_injected_adapter():
-    """AgenticEntry delegates sampling defaults, TTL, validation, and forwarding to its adapter."""
+    """AgenticEntry communicates through backend-neutral turn IR on a pure data-plane adapter."""
     from rlinf.workers.rollout.session_server.agentic_adapter import (
         AgenticSessionAdapter,
+        AgenticSessionBackend,
+        AgenticTurnError,
+        AgenticTurnRequest,
+        AgenticTurnResult,
     )
+    from rlinf.workers.rollout.utils import get_agentic_session_backend_cls
+
+    # Control-plane lifecycle hooks live on AgenticSessionBackend, not AgenticSessionAdapter.
+    assert not hasattr(AgenticSessionBackend, "validate_server_backend")
+    for method in (
+        "validate_session_config",
+        "launch_session_server",
+        "connect_endpoints",
+    ):
+        assert not hasattr(AgenticSessionAdapter, method)
+        assert hasattr(AgenticSessionBackend, method)
+    for backend_name in ("sglang", "vllm"):
+        backend_cls = get_agentic_session_backend_cls(
+            OmegaConf.create({"rollout": {"rollout_backend": backend_name}})
+        )
+        assert issubclass(backend_cls, AgenticSessionBackend)
+        assert issubclass(backend_cls.adapter_cls, AgenticSessionAdapter)
 
     class _RecordingAdapter(AgenticSessionAdapter):
         def __init__(self, cfg):
             super().__init__(cfg)
             self.validated = 0
-            self.forwarded = 0
+            self.requests: list[AgenticTurnRequest] = []
 
         @classmethod
         def default_sampling_params(cls, cfg):
@@ -4959,27 +5220,33 @@ def test_agentic_entry_uses_injected_adapter():
             return 42.0
 
         def validate_turn(
-            self, input_ids, entry, body_fields, sampling_overrides, merged_params
+            self,
+            input_ids,
+            sampling_params,
+            *,
+            entry="generate",
+            extra_fields=None,
+            has_images=False,
         ):
+            del sampling_params, entry, extra_fields, has_images
             self.validated += 1
             if input_ids == [0]:
                 return "adapter rejected token 0"
             return None
 
-        async def generate(
-            self, client, forwarded, *, routing_key, version_start, timeout_s
-        ):
-            self.forwarded += 1
-            return {
-                "text": "ok",
-                "output_ids": [7],
-                "meta_info": {
-                    "finish_reason": {"type": "stop"},
-                    "weight_version": str(version_start),
-                    "prompt_tokens": len(forwarded["input_ids"]),
-                    "cached_tokens": 0,
-                },
-            }
+        async def generate(self, client, request: AgenticTurnRequest, *, timeout_s):
+            del client, timeout_s
+            self.requests.append(request)
+            if request.input_ids == [9]:
+                return AgenticTurnError(422, "backend rejected request")
+            return AgenticTurnResult(
+                text="ok",
+                output_ids=[7],
+                finish_reason={"type": "stop"},
+                weight_version=request.version_start,
+                prompt_tokens=len(request.input_ids),
+                cached_tokens=0,
+            )
 
     cfg = OmegaConf.create(
         {
@@ -5027,14 +5294,30 @@ def test_agentic_entry_uses_injected_adapter():
                 }
             )
         ).content["session_id"]
+        bad_overrides = await entry.generate(
+            sid, {"input_ids": [1], "sampling_params": []}
+        )
+        assert bad_overrides.status_code == 400
+        assert "sampling_params" in bad_overrides.content["error"]
         bad = await entry.generate(sid, {"input_ids": [0]})
         assert bad.status_code == 400
         assert "adapter rejected token 0" in bad.content["error"]
+        err = await entry.generate(sid, {"input_ids": [9]})
+        assert err.status_code == 422
+        assert "backend rejected request" in err.content["error"]
         ok = await entry.generate(sid, {"input_ids": [1, 2]})
         assert ok.status_code == 200
         assert ok.content["output_ids"] == [7]
-        assert adapter.validated == 2
-        assert adapter.forwarded == 1
+        assert adapter.validated == 3
+        assert len(adapter.requests) == 2
+        assert isinstance(adapter.requests[-1], AgenticTurnRequest)
+        assert adapter.requests[-1].input_ids == [1, 2]
+        assert adapter.requests[-1].sampling_params == {
+            "temperature": 0.5,
+            "max_new_tokens": 4,
+        }
+        assert adapter.requests[-1].return_logprobs is False
+        assert adapter.requests[-1].version_start == 3
         await writer.flush()
         await writer.aclose()
 
