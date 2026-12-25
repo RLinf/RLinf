@@ -123,7 +123,7 @@ and replay only unfinished ranks after every hook succeeds.
 With automatic recovery enabled, pass ``standby=True`` to ``launch()`` to
 preload a replacement Python process per rank. Each spare costs extra host
 memory. Define ``standby_initializers`` as a tuple of ``"module:callable"``
-hooks and override ``standby_environment()`` to supply import settings.
+hooks and override :meth:`~rlinf.scheduler.Worker.standby_environment` to supply import settings.
 Hooks must leave Ray and distributed process groups uninitialized.
 Recovery starts a fresh interpreter if the spare is unavailable or its
 environment differs. A successful restart prepares a new spare.
