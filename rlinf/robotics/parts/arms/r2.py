@@ -141,6 +141,7 @@ R2_WAIST_JOINTS: tuple[str, ...] = (
 R2_LEFT_ARM_JOINTS: tuple[str, ...] = tuple(f"J_LeftArm{i}" for i in range(1, 8))
 R2_RIGHT_ARM_JOINTS: tuple[str, ...] = tuple(f"J_RightArm{i}" for i in range(1, 8))
 R2_NECK_JOINTS: tuple[str, ...] = ("J_NeckYaw", "J_NeckPitch")
+R2_GRIPPER_JOINTS: tuple[str, ...] = ("J_LeftGripper", "J_RightGripper")
 #: Names a gripper may carry in ``/robotic/joint_states``, left then right.
 R2_GRIPPER_JOINT_NAMES: tuple[tuple[str, ...], ...] = (
     ("J_LeftGripper", "GripperL"),

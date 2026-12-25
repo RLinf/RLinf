@@ -3996,9 +3996,11 @@ def test_replay_lingbotvlav2_supports_real_and_sim_robot_configs_and_writes_summ
     import pyarrow.parquet as pq
     from PIL import Image
 
+    from rlinf.models.embodiment.lingbotvlav2.utils import EvalNoiseSampler
     from toolkits.lerobot.replay_lingbotvlav2 import (
         load_action_names,
         load_episodes,
+        load_model_config,
         load_tasks,
         parse_robot_schema,
         run_replay,
@@ -4076,6 +4078,40 @@ def test_replay_lingbotvlav2_supports_real_and_sim_robot_configs_and_writes_summ
             padded = torch.nn.functional.pad(pred16, (0, 3)).unsqueeze(0)
             return padded, {}
 
+    model_cfg_path = root / "examples/embodiment/config/model/lingbotvlav2_r2.yaml"
+    cfg_seed7 = load_model_config(
+        model_cfg_path,
+        SimpleNamespace(
+            model_path=None,
+            tokenizer_path=None,
+            stats=Path("/tmp/stats.json"),
+            robot_config=None,
+            training_config=None,
+            seed=7,
+            zero_noise=False,
+        ),
+    )
+    cfg_seed42 = load_model_config(
+        model_cfg_path,
+        SimpleNamespace(
+            model_path=None,
+            tokenizer_path=None,
+            stats=Path("/tmp/stats.json"),
+            robot_config=None,
+            training_config=None,
+            seed=42,
+            zero_noise=True,
+        ),
+    )
+    assert cfg_seed7.eval_seed == 7
+    assert cfg_seed7.lingbotvlav2.eval_zero_noise is False
+    assert cfg_seed42.eval_seed == 42
+    assert cfg_seed42.lingbotvlav2.eval_zero_noise is True
+    assert not torch.equal(
+        EvalNoiseSampler(cfg_seed7.eval_seed).sample((1, 4, 6), torch.device("cpu")),
+        EvalNoiseSampler(cfg_seed42.eval_seed).sample((1, 4, 6), torch.device("cpu")),
+    )
+
     out_dir = tmp_path / "replay_out"
     payload = run_replay(
         FakeModel(),
@@ -4087,7 +4123,6 @@ def test_replay_lingbotvlav2_supports_real_and_sim_robot_configs_and_writes_summ
         joint_names,
         stride=2,
         prompt_override=None,
-        seed=0,
         out_dir=out_dir,
         save_plots=True,
     )

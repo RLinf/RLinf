@@ -28,7 +28,7 @@ import numpy as np
 import pyarrow.parquet as pq
 import torch
 import yaml
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 from PIL import Image
 
 from rlinf.utils.logging import get_logger
@@ -103,6 +103,11 @@ def parse_args() -> argparse.Namespace:
         help="Task prompt override; defaults to each episode's dataset task.",
     )
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--zero-noise",
+        action="store_true",
+        help="Start flow-ODE denoising from deterministic zeros during evaluation.",
+    )
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument(
@@ -129,6 +134,10 @@ def load_model_config(path: Path, args: argparse.Namespace) -> DictConfig:
         cfg.lingbotvlav2.robot_config_path = str(args.robot_config)
     if args.training_config is not None:
         cfg.lingbotvlav2.training_config_path = str(args.training_config)
+    with open_dict(cfg):
+        cfg.eval_seed = int(args.seed)
+    if args.zero_noise:
+        cfg.lingbotvlav2.eval_zero_noise = True
     return cfg
 
 
@@ -323,7 +332,6 @@ def run_replay(
     *,
     stride: int,
     prompt_override: str | None,
-    seed: int,
     out_dir: Path,
     save_plots: bool,
 ) -> dict[str, Any]:
@@ -353,7 +361,6 @@ def run_replay(
                 )[None],
                 "task_descriptions": [prompt],
             }
-            torch.manual_seed(seed)
             with torch.no_grad():
                 actions, _ = model.predict_action_batch(batch, mode="eval")
             valid = min(horizon, num_frames - t)
@@ -460,7 +467,6 @@ def main() -> None:
         joint_names,
         stride=args.stride,
         prompt_override=args.prompt,
-        seed=args.seed,
         out_dir=args.out,
         save_plots=args.plot,
     )

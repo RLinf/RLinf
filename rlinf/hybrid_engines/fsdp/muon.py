@@ -41,6 +41,19 @@ DEFAULT_MUON_EXCLUDE_PATTERNS: tuple[str, ...] = (
 )
 _SUPPORTED_ADJUST_LR_FNS: tuple[str, ...] = ("match_rms_adamw", "original")
 _MEGABATCH_MAX_GROUP_SIZE: int = 32
+_MEGABATCH_MAX_BUFFER_BYTES: int = 256 * 1024 * 1024
+
+
+def _megabatch_chunk_size(
+    padded_global_dim: int,
+    other_dim: int,
+    *,
+    max_group_size: int = _MEGABATCH_MAX_GROUP_SIZE,
+    max_buffer_bytes: int = _MEGABATCH_MAX_BUFFER_BYTES,
+) -> int:
+    """Return the 2D mega-batch size bounded by count and gathered BF16 bytes."""
+    bytes_per_matrix = max(1, padded_global_dim * other_dim * torch.bfloat16.itemsize)
+    return max(1, min(max_group_size, max_buffer_bytes // bytes_per_matrix))
 
 
 def _can_orthogonalize_locally(param: DTensor) -> bool:
@@ -198,7 +211,7 @@ class Muon(Optimizer):
             adjust_lr_fn = group["adjust_lr_fn"]
 
             megabatch_buckets: dict[
-                tuple[int, int, int, int, tuple[int, int], torch.dtype],
+                tuple[int, int, int, int, tuple[int, int]],
                 tuple[
                     dist.ProcessGroup,
                     int,
@@ -267,14 +280,15 @@ class Muon(Optimizer):
                             rk,
                             shard_dim,
                             (int(param.shape[0]), int(param.shape[1])),
-                            update_local.dtype,
                         )
                         bucket = megabatch_buckets.get(key)
                         if bucket is None:
                             bucket = (pg, ws, rk, shard_dim, [], [])
                             megabatch_buckets[key] = bucket
                         bucket[4].append(param)
-                        bucket[5].append(update_local)
+                        # Newton-Schulz runs in bf16; pre-casting shards halves
+                        # queued shard memory, NCCL traffic, and gather buffers.
+                        bucket[5].append(update_local.to(torch.bfloat16))
                         continue
 
                     update = DTensor.from_local(
@@ -364,13 +378,16 @@ class Muon(Optimizer):
         global_shape = params[0].shape
         scale = adjust_muon_lr_scale(global_shape, adjust_lr_fn)
         global_dim = int(global_shape[shard_dim])
+        other_dim = int(global_shape[1 - shard_dim])
         chunk_len = (global_dim + world_size - 1) // world_size
         shard_start = min(global_dim, rank * chunk_len)
+        batch_limit = _megabatch_chunk_size(world_size * chunk_len, other_dim)
 
-        for start_idx in range(0, len(params), _MEGABATCH_MAX_GROUP_SIZE):
-            sub_params = params[start_idx : start_idx + _MEGABATCH_MAX_GROUP_SIZE]
-            sub_updates = local_updates[
-                start_idx : start_idx + _MEGABATCH_MAX_GROUP_SIZE
+        for start_idx in range(0, len(params), batch_limit):
+            sub_params = params[start_idx : start_idx + batch_limit]
+            sub_updates = [
+                u.to(torch.bfloat16)
+                for u in local_updates[start_idx : start_idx + batch_limit]
             ]
             orig_len = sub_updates[0].size(shard_dim)
             pad_len = chunk_len - orig_len

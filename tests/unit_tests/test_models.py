@@ -8375,6 +8375,18 @@ def test_lingbotvlav2_realworld_r2_eval_config_composes(monkeypatch):
     with pytest.raises(ValueError, match="execute_steps"):
         validate_embodied_cfg(bad_exec_cfg)
 
+    from rlinf.envs.layout import EnvLayout
+    from rlinf.workers.env.env_worker import EnvWorker
+
+    env_worker = object.__new__(EnvWorker)
+    env_worker.eval_assignment = EnvLayout(cfg.env.eval, 1, "env.eval").assign(0)
+    env_worker.eval_rollout_epoch = int(env_worker.eval_assignment.cfg.rollout_epoch)
+    env_worker.n_eval_chunk_steps = env_worker.eval_assignment.chunk_steps(
+        cfg.rollout.model.num_action_chunks
+    )
+    assert env_worker.n_eval_chunk_steps == 30
+    assert env_worker._eval_budget_steps() == 9000
+
 
 def test_lingbotvlav2_eval_zero_noise_uses_deterministic_zeros(monkeypatch):
     from rlinf.models.embodiment.lingbotvlav2 import lingbotvlav2_action_model as mod

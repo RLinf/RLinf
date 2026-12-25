@@ -5578,6 +5578,12 @@ def _muon_megabatch_and_3d_local_worker(rank, world_size, rendezvous):
 
 
 def test_fsdp2_muon_megabatch_2d_and_local_3d_match_reference(tmp_path):
+    from rlinf.hybrid_engines.fsdp.muon import _megabatch_chunk_size
+
+    assert _megabatch_chunk_size(12, 8) == 32
+    assert _megabatch_chunk_size(9728, 2560) == 5
+    assert _megabatch_chunk_size(14336, 5120) == 1
+    assert _megabatch_chunk_size(4096, 4096, max_buffer_bytes=16 * 1024 * 1024) == 1
     torch.multiprocessing.spawn(
         _muon_megabatch_and_3d_local_worker,
         args=(2, str(tmp_path / "r_megabatch")),
