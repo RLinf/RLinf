@@ -2600,6 +2600,23 @@ class TestSearchr1AsyncAdmissionCfg:
         self._validate_vllm(cfg)
         assert cfg.rollout.pause_mode == "retract"
 
+    @pytest.mark.parametrize("collocated", [True, False])
+    def test_vllm_in_place_warns_about_inflight_kv(self, collocated, caplog):
+        cfg = self._vllm_config()
+        if not collocated:
+            cfg.cluster.component_placement = {"actor": "0-1", "rollout,reward": "2-3"}
+        cfg.rollout.pause_mode = "in_place"
+        cfg.rollout.vllm.enable_prefix_caching = False
+        self._validate_vllm(cfg)
+        assert any(
+            record.levelname == "WARNING"
+            and "rollout.pause_mode=in_place" in record.message
+            and "in-flight requests" in record.message
+            and "KV" in record.message
+            and "older weights" in record.message
+            for record in caplog.records
+        )
+
     def test_vllm_defaults_to_native_engine(self):
         from rlinf.config import validate_rollout_cfg
 

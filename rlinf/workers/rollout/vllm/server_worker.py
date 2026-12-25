@@ -22,6 +22,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from rlinf.scheduler import Cluster, Worker, WorkerGroup
 from rlinf.scheduler.manager import ConnectionManager, WorkerAddress, WorkerManager
+from rlinf.utils.logging import get_logger
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.utils.precision import torch_dtype_from_precision
 from rlinf.workers.rollout.vllm.process import VLLMServerProcess
@@ -203,13 +204,19 @@ class VLLMServerWorker(Worker):
                     "Collocated async vLLM keeps the actor and vLLM resident "
                     "concurrently and requires actor.enable_offload=false."
                 )
-            return
-        if not placement.is_disaggregated:
+        elif not placement.is_disaggregated:
             raise ValueError(
                 "Async agent training requires the actor and the rollout "
                 "to be deployed on separate GPUs (disaggregated placement); "
                 "the current placement mode is "
                 f"{placement.placement_mode.name}."
+            )
+        if cfg.rollout.get("pause_mode") == "in_place":
+            get_logger().warning(
+                "With rollout.pause_mode=in_place, vLLM resumes in-flight requests "
+                "after weight sync with KV computed using older weights, even when "
+                "prefix caching is disabled. Use rollout.pause_mode=retract to "
+                "recompute KV with the updated weights."
             )
 
     @classmethod
