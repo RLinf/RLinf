@@ -11664,3 +11664,583 @@ class TestMultimodalChatAndSegmentFolding:
             ).image_placeholder_id
             is None
         )
+
+
+def _assert_assembled_results_equal(lhs: Any, rhs: Any) -> None:
+    assert lhs.num_sequence == rhs.num_sequence
+    assert lhs.group_size == rhs.group_size
+    assert lhs.idx_to_traj == rhs.idx_to_traj
+    assert lhs.input_ids == rhs.input_ids
+    assert lhs.prompt_lengths == rhs.prompt_lengths
+    assert lhs.response_lengths == rhs.response_lengths
+    assert lhs.response_mask == rhs.response_mask
+    assert lhs.rollout_logprobs == rhs.rollout_logprobs
+    assert lhs.rollout_topk_ids == rhs.rollout_topk_ids
+    assert lhs.rollout_topk_logprobs == rhs.rollout_topk_logprobs
+    assert lhs.is_end == rhs.is_end
+    assert lhs.rewards == rhs.rewards
+    assert lhs.version_start == rhs.version_start
+    assert lhs.version_end == rhs.version_end
+
+
+def _draw_full_and_delta_payloads(
+    data: Any,
+    *,
+    include_logprobs: bool,
+    include_topk: bool,
+    num_trajs: int,
+) -> tuple[GroupPayload, GroupPayload]:
+    from hypothesis import strategies as st
+
+    from rlinf.workers.rollout.session_server.turns import (
+        TurnRecord,
+        classify_turns,
+        new_turn_record,
+    )
+
+    def _make_part(
+        *,
+        traj_index: int,
+        turn_idx: int,
+        input_ids: list[int],
+        output_ids: list[int],
+        logprobs: list[float] | None,
+        topk_ids: list[list[int]] | None,
+        topk_logprobs: list[list[float]] | None,
+        v_start: int,
+        v_end: int,
+        prefix_len: int | None,
+    ) -> PayloadPart:
+        return PayloadPart(
+            group_id=0,
+            traj_index=traj_index,
+            turn_index=turn_idx,
+            input_ids=list(input_ids),
+            output_ids=list(output_ids),
+            logprobs=list(logprobs) if logprobs is not None else None,
+            version_start=v_start,
+            weight_version=v_end,
+            finish_reason={"type": "stop"},
+            topk_ids=[list(x) for x in topk_ids] if topk_ids is not None else None,
+            topk_logprobs=(
+                [list(x) for x in topk_logprobs] if topk_logprobs is not None else None
+            ),
+            prefix_len=prefix_len,
+        )
+
+    full_parts: list[PayloadPart] = []
+    delta_parts: list[PayloadPart] = []
+    verdicts: dict[int, dict[str, Any]] = {}
+    rewards: list[float] = []
+
+    for traj_index in range(num_trajs):
+        rewards.append(float(traj_index) + 0.5)
+        num_turns = data.draw(st.integers(min_value=1, max_value=5))
+        turns: list[TurnRecord] = []
+        kept_list: list[int] = []
+        ended_map: dict[int, bool] = {}
+        dropped: set[int] = set()
+        prev_full_input: list[int] | None = None
+        prev_output: list[int] | None = None
+        prev_kept: int | None = None
+        has_trained = False
+
+        for turn_idx in range(num_turns):
+            can_drop = has_trained or (turn_idx < num_turns - 1)
+            is_dropped = can_drop and data.draw(
+                st.sampled_from([False, False, False, True])
+            )
+            output_ids = data.draw(
+                st.lists(st.integers(min_value=1, max_value=9), min_size=1, max_size=4)
+            )
+            kept = data.draw(st.integers(min_value=0, max_value=len(output_ids)))
+            v_start = data.draw(st.integers(min_value=0, max_value=5))
+            v_end = v_start + data.draw(st.integers(min_value=0, max_value=3))
+            logprobs = (
+                [-0.1 * (i + 1) for i in range(len(output_ids))]
+                if include_logprobs
+                else None
+            )
+            topk_ids = [[tok, tok + 10] for tok in output_ids] if include_topk else None
+            topk_logprobs = [[-0.1, -0.5] for _ in output_ids] if include_topk else None
+            ended_map[turn_idx] = data.draw(st.booleans())
+            kept_list.append(kept)
+
+            if is_dropped:
+                dropped.add(turn_idx)
+                drop_input = data.draw(
+                    st.lists(
+                        st.integers(min_value=200, max_value=220),
+                        min_size=1,
+                        max_size=3,
+                    )
+                )
+                turns.append(
+                    TurnRecord(input_len=len(drop_input), output_len=len(output_ids))
+                )
+                for target in (full_parts, delta_parts):
+                    target.append(
+                        _make_part(
+                            traj_index=traj_index,
+                            turn_idx=turn_idx,
+                            input_ids=drop_input,
+                            output_ids=output_ids,
+                            logprobs=logprobs,
+                            topk_ids=topk_ids,
+                            topk_logprobs=topk_logprobs,
+                            v_start=v_start,
+                            v_end=v_end,
+                            prefix_len=None,
+                        )
+                    )
+                continue
+
+            if prev_full_input is None:
+                full_input = data.draw(
+                    st.lists(
+                        st.integers(min_value=10, max_value=40),
+                        min_size=1,
+                        max_size=4,
+                    )
+                )
+            else:
+                assert prev_output is not None and prev_kept is not None
+                mode = data.draw(st.sampled_from(["continue", "continue", "rewrite"]))
+                if mode == "continue":
+                    take_prev_out = data.draw(
+                        st.integers(min_value=prev_kept, max_value=len(prev_output))
+                    )
+                    delta_tokens = data.draw(
+                        st.lists(
+                            st.integers(min_value=10, max_value=40),
+                            min_size=0,
+                            max_size=3,
+                        )
+                    )
+                    full_input = (
+                        list(prev_full_input)
+                        + list(prev_output[:take_prev_out])
+                        + delta_tokens
+                    )
+                else:
+                    first_tok = 100 + ((prev_full_input[0] + 1) % 50)
+                    rest = data.draw(
+                        st.lists(
+                            st.integers(min_value=10, max_value=40),
+                            min_size=0,
+                            max_size=3,
+                        )
+                    )
+                    full_input = [first_tok, *rest]
+
+            rec = new_turn_record(
+                full_input, prev_full_input, prev_output, prev_kept_len=None
+            )
+            rec.output_len = len(output_ids)
+            turns.append(rec)
+
+            use_delta = (
+                prev_full_input is not None
+                and rec.continues_prev is not False
+                and rec.lcp is not None
+                and rec.lcp >= len(prev_full_input)
+            )
+            full_parts.append(
+                _make_part(
+                    traj_index=traj_index,
+                    turn_idx=turn_idx,
+                    input_ids=full_input,
+                    output_ids=output_ids,
+                    logprobs=logprobs,
+                    topk_ids=topk_ids,
+                    topk_logprobs=topk_logprobs,
+                    v_start=v_start,
+                    v_end=v_end,
+                    prefix_len=None,
+                )
+            )
+            delta_parts.append(
+                _make_part(
+                    traj_index=traj_index,
+                    turn_idx=turn_idx,
+                    input_ids=(
+                        full_input[rec.lcp :]
+                        if use_delta and rec.lcp is not None
+                        else full_input
+                    ),
+                    output_ids=output_ids,
+                    logprobs=logprobs,
+                    topk_ids=topk_ids,
+                    topk_logprobs=topk_logprobs,
+                    v_start=v_start,
+                    v_end=v_end,
+                    prefix_len=rec.lcp if use_delta else None,
+                )
+            )
+            prev_full_input = full_input
+            prev_output = output_ids
+            prev_kept = kept
+            has_trained = True
+
+        continues_prev, _ = classify_turns(
+            turns,
+            kept_list,
+            dropped,
+            entry="generate",
+            traj_index=traj_index,
+            group_id=0,
+        )
+        assert continues_prev[0] is False
+        for d_idx in dropped:
+            assert continues_prev[d_idx] is False
+        verdicts[traj_index] = {
+            "kept_lens": dict(enumerate(kept_list)),
+            "continues_prev": continues_prev,
+            "is_end": ended_map,
+            "not_training": dict.fromkeys(dropped, True),
+            "extra_fields_train": {},
+        }
+
+    finalize = PayloadPart(
+        group_id=0,
+        traj_index=-1,
+        turn_index=-1,
+        input_ids=[],
+        output_ids=[],
+        logprobs=None,
+        version_start=0,
+        weight_version=0,
+        finish_reason={},
+        last=True,
+        rewards=rewards,
+        verdicts=verdicts,
+    )
+    return (
+        GroupPayload(group_id=0, parts=[*full_parts, finalize]),
+        GroupPayload(group_id=0, parts=[*delta_parts, finalize]),
+    )
+
+
+def _assert_split_vs_merged_conservation(
+    full_split: Any,
+    full_merged: Any,
+    *,
+    num_trajs: int,
+    include_logprobs: bool,
+    include_topk: bool,
+) -> None:
+    for res in (full_split, full_merged):
+        assert res.num_sequence == len(res.input_ids)
+        for idx in range(res.num_sequence):
+            assert (
+                len(res.input_ids[idx])
+                == res.prompt_lengths[idx] + res.response_lengths[idx]
+            )
+            if include_logprobs:
+                assert res.rollout_logprobs is not None
+                assert len(res.rollout_logprobs[idx]) == res.response_lengths[idx]
+
+    assert full_merged.response_mask is not None
+    assert full_merged.num_sequence <= full_split.num_sequence
+    for traj_index in range(num_trajs):
+        split_indices = [
+            i for i, t in enumerate(full_split.idx_to_traj) if t == traj_index
+        ]
+        merged_indices = [
+            i for i, t in enumerate(full_merged.idx_to_traj) if t == traj_index
+        ]
+        split_resp_tokens = [
+            tok
+            for i in split_indices
+            for tok in full_split.input_ids[i][full_split.prompt_lengths[i] :]
+        ]
+        merged_trained_tokens = [
+            tok
+            for i in merged_indices
+            for tok, m in zip(
+                full_merged.input_ids[i], full_merged.response_mask[i], strict=True
+            )
+            if m
+        ]
+        assert merged_trained_tokens == split_resp_tokens
+
+        for i in merged_indices:
+            plen = full_merged.prompt_lengths[i]
+            assert all(not m for m in full_merged.response_mask[i][:plen])
+            if include_logprobs:
+                assert full_merged.rollout_logprobs is not None
+                for lp, m in zip(
+                    full_merged.rollout_logprobs[i],
+                    full_merged.response_mask[i][plen:],
+                    strict=True,
+                ):
+                    if not m:
+                        assert lp == 0.0
+
+        if include_logprobs:
+            assert full_split.rollout_logprobs is not None
+            assert full_merged.rollout_logprobs is not None
+            split_lps = [
+                lp for i in split_indices for lp in full_split.rollout_logprobs[i]
+            ]
+            merged_lps = [
+                lp
+                for i in merged_indices
+                for lp, m in zip(
+                    full_merged.rollout_logprobs[i],
+                    full_merged.response_mask[i][full_merged.prompt_lengths[i] :],
+                    strict=True,
+                )
+                if m
+            ]
+            assert merged_lps == split_lps
+
+        if include_topk:
+            assert full_split.rollout_topk_ids is not None
+            assert full_merged.rollout_topk_ids is not None
+            assert full_split.rollout_topk_logprobs is not None
+            assert full_merged.rollout_topk_logprobs is not None
+            assert [
+                entry
+                for i in merged_indices
+                for entry in full_merged.rollout_topk_ids[i]
+            ] == [
+                entry for i in split_indices for entry in full_split.rollout_topk_ids[i]
+            ]
+            assert [
+                entry
+                for i in merged_indices
+                for entry in full_merged.rollout_topk_logprobs[i]
+            ] == [
+                entry
+                for i in split_indices
+                for entry in full_split.rollout_topk_logprobs[i]
+            ]
+
+        assert min(full_merged.version_start[i] for i in merged_indices) == min(
+            full_split.version_start[i] for i in split_indices
+        )
+        assert max(full_merged.version_end[i] for i in merged_indices) == max(
+            full_split.version_end[i] for i in split_indices
+        )
+
+
+@pytest.mark.cpu_only
+def test_session_assembly_delta_vs_full_and_merge_equivalence() -> None:
+    """Hypothesis differential test for turns.classify_turns + assemble_group_payload.
+
+    Verifies bit-for-bit equivalence between full-input and O(L) delta-encoded
+    (``prefix_len``) payloads under both per-turn and continuous-segment merged
+    assembly, plus exact token/logprob/top-K/version conservation between
+    per-turn and merged outputs.
+    """
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    @settings(
+        max_examples=80,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        data=st.data(),
+        include_logprobs=st.booleans(),
+        include_topk=st.booleans(),
+        num_trajs=st.integers(min_value=1, max_value=3),
+    )
+    def _check(
+        data: st.DataObject,
+        include_logprobs: bool,
+        include_topk: bool,
+        num_trajs: int,
+    ) -> None:
+        full_payload, delta_payload = _draw_full_and_delta_payloads(
+            data,
+            include_logprobs=include_logprobs,
+            include_topk=include_topk,
+            num_trajs=num_trajs,
+        )
+        full_split = assemble_group_payload(
+            full_payload,
+            return_logprobs=include_logprobs,
+            expect_topk=include_topk,
+            merge_continuous_turns=False,
+        )
+        delta_split = assemble_group_payload(
+            delta_payload,
+            return_logprobs=include_logprobs,
+            expect_topk=include_topk,
+            merge_continuous_turns=False,
+        )
+        full_merged = assemble_group_payload(
+            full_payload,
+            return_logprobs=include_logprobs,
+            expect_topk=include_topk,
+            merge_continuous_turns=True,
+        )
+        delta_merged = assemble_group_payload(
+            delta_payload,
+            return_logprobs=include_logprobs,
+            expect_topk=include_topk,
+            merge_continuous_turns=True,
+        )
+        _assert_assembled_results_equal(full_split, delta_split)
+        _assert_assembled_results_equal(full_merged, delta_merged)
+        _assert_split_vs_merged_conservation(
+            full_split,
+            full_merged,
+            num_trajs=num_trajs,
+            include_logprobs=include_logprobs,
+            include_topk=include_topk,
+        )
+
+    _check()
+
+
+@pytest.mark.cpu_only
+def test_classify_turns_underreported_truncation_vs_chat_rewrite() -> None:
+    """Hypothesis property test: breaking inside prev_output[:kept] raises on
+    generate entry and rewrites on chat entry."""
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.workers.rollout.session_server.turns import (
+        UnderreportedTruncation,
+        classify_turns,
+        new_turn_record,
+    )
+
+    @settings(max_examples=80, deadline=None)
+    @given(
+        prev_input=st.lists(st.integers(10, 50), min_size=1, max_size=5),
+        prev_output=st.lists(st.integers(1, 9), min_size=1, max_size=5),
+        data=st.data(),
+    )
+    def _check(
+        prev_input: list[int], prev_output: list[int], data: st.DataObject
+    ) -> None:
+        kept = data.draw(st.integers(min_value=1, max_value=len(prev_output)))
+        used = data.draw(st.integers(min_value=0, max_value=kept - 1))
+        diverge_tok = 90 + (prev_output[used] % 10)
+        cur_input = list(prev_input) + list(prev_output[:used]) + [diverge_tok]
+
+        t0 = new_turn_record(prev_input, None, None, None)
+        t0.output_len = len(prev_output)
+        t1 = new_turn_record(cur_input, prev_input, prev_output, None)
+        t1.output_len = 1
+        assert t1.lcp == len(prev_input) + used
+
+        with pytest.raises(UnderreportedTruncation):
+            classify_turns([t0, t1], [kept, 1], set(), "generate", 0, 0)
+
+        continues, counts = classify_turns([t0, t1], [kept, 1], set(), "chat", 0, 0)
+        assert continues == [False, False]
+        assert counts.rewritten == 1
+        assert counts.continuous == 0
+
+    _check()
+
+
+@pytest.mark.cpu_only
+def test_payload_collector_state_machine() -> None:
+    """Hypothesis stateful model verifying PayloadCollector isolation, hoisting, and cleanup."""
+    from hypothesis import HealthCheck, settings
+    from hypothesis import strategies as st
+    from hypothesis.stateful import (
+        RuleBasedStateMachine,
+        invariant,
+        rule,
+        run_state_machine_as_test,
+    )
+
+    from rlinf.workers.rollout.session_server.payload import (
+        PayloadCollector,
+        PayloadDiscard,
+    )
+
+    keys = ("g0", "g1", "g2")
+
+    class _CollectorMachine(RuleBasedStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.collector = PayloadCollector()
+            self.pending_seq: dict[str, list[int]] = {}
+            self.pending_blobs: dict[str, dict[str, bytes]] = {}
+            self.part_seq = 0
+
+        @rule(
+            key=st.sampled_from(keys),
+            img_name=st.one_of(st.none(), st.sampled_from(["img_a", "img_b"])),
+        )
+        def put_intermediate_part(self, key: str, img_name: str | None) -> None:
+            seq = self.part_seq
+            self.part_seq += 1
+            blobs = {img_name: f"bytes-{seq}".encode()} if img_name else None
+            part = PayloadPart(
+                group_id=keys.index(key),
+                traj_index=0,
+                turn_index=seq,
+                input_ids=[seq],
+                output_ids=[seq],
+                logprobs=None,
+                version_start=0,
+                weight_version=0,
+                finish_reason={},
+                new_images=dict(blobs) if blobs else None,
+            )
+            emitted = list(self.collector.collect(part, key))
+            assert emitted == []
+            self.pending_seq.setdefault(key, []).append(seq)
+            if blobs:
+                self.pending_blobs.setdefault(key, {}).update(blobs)
+
+        @rule(key=st.sampled_from(keys))
+        def put_finalize_part(self, key: str) -> None:
+            seq = self.part_seq
+            self.part_seq += 1
+            part = PayloadPart(
+                group_id=keys.index(key),
+                traj_index=-1,
+                turn_index=seq,
+                input_ids=[],
+                output_ids=[],
+                logprobs=None,
+                version_start=0,
+                weight_version=0,
+                finish_reason={},
+                last=True,
+                rewards=[1.0],
+                verdicts={},
+            )
+            emitted = list(self.collector.collect(part, key))
+            assert len(emitted) == 1
+            out_key, group_payload = emitted[0]
+            assert out_key == key
+            expected_seqs = [*self.pending_seq.pop(key, []), seq]
+            expected_blobs = self.pending_blobs.pop(key, {}) or None
+            assert [p.turn_index for p in group_payload.parts] == expected_seqs
+            assert group_payload.image_blobs == expected_blobs
+            assert all(p.new_images is None for p in group_payload.parts)
+
+        @rule(key=st.sampled_from(keys))
+        def discard_group(self, key: str) -> None:
+            emitted = list(self.collector.collect(PayloadDiscard(keys.index(key)), key))
+            assert emitted == []
+            self.pending_seq.pop(key, None)
+            self.pending_blobs.pop(key, None)
+
+        @invariant()
+        def check_collector_state(self) -> None:
+            assert set(self.collector._pending) == set(self.pending_seq)
+            for key, seqs in self.pending_seq.items():
+                assert [p.turn_index for p in self.collector._pending[key]] == seqs
+
+    run_state_machine_as_test(
+        _CollectorMachine,
+        settings=settings(
+            max_examples=80,
+            stateful_step_count=30,
+            deadline=None,
+            suppress_health_check=[HealthCheck.too_slow],
+        ),
+    )
