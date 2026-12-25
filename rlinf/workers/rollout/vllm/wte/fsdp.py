@@ -80,6 +80,12 @@ class WteWeightSyncer:
                 client = WteHttpClient(url, device_index=device)
                 resources.callback(client.close)
                 clients.append(client)
+            # The CUDA allocator can reuse packed buffers across updates on the same stream.
+            self._transfer_stream = (
+                Worker.torch_platform.Stream(device=self._syncer.bucket_device)
+                if clients and self._syncer.bucket_device.type == "cuda"
+                else None
+            )
             broadcast: Callable[[dict[str, torch.Tensor]], None] | None = None
             if placement.is_disaggregated and clients:
                 sender = NcclWteSender(device_index=device)
@@ -110,6 +116,7 @@ class WteWeightSyncer:
                 state_dict,
                 self._param_names,
                 version,
+                transfer_stream=self._transfer_stream,
                 broadcast=self._broadcast,
             )
         )
@@ -158,6 +165,7 @@ async def sync_fsdp_buckets(
     param_names: list[str],
     version: int,
     *,
+    transfer_stream: torch.Stream | None,
     broadcast: Callable[[dict[str, torch.Tensor]], None] | None = None,
 ) -> None:
     """Gather in lockstep and commit only after all ranks finish streaming."""
@@ -173,11 +181,6 @@ async def sync_fsdp_buckets(
     transmit = broadcast
     if transmit is None and clients:
         transmit = clients[0].update_weights
-    transfer_stream = (
-        Worker.torch_platform.Stream(device=syncer.bucket_device)
-        if transmit is not None and syncer.bucket_device.type == "cuda"
-        else None
-    )
 
     async def wait_for_send() -> None:
         nonlocal pending
