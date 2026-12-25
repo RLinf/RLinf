@@ -62,6 +62,7 @@ from rlinf.scheduler import (
     WorkerAddress,
 )
 from rlinf.scheduler.connection import ConnectionWorkQueue
+from rlinf.scheduler.manager.worker_manager import WorkerManager
 from rlinf.scheduler.worker.worker import _TrackedRLock
 from rlinf.scheduler.worker.worker_group import (
     WorkerGroupFunc,
@@ -3476,10 +3477,12 @@ class TestRendezvousCacheInvalidation:
     def test_reset_local_connection_keeps_cache_entry(self):
         """reset_local_connection resets the connection in place and keeps it cached."""
         mock_conn = mock.Mock(spec=Connection)
-        rendezvous = object.__new__(ClusterRendezvous)
-        rendezvous._map_lock = threading.RLock()
+        rendezvous = ClusterRendezvous(
+            cur_worker_address=WorkerAddress("self", 0),
+            conn_manager=ConnectionManager(),
+            worker_manager=WorkerManager(start_liveness_thread=False),
+        )
         rendezvous._name_conn_map = {"cg-test": mock_conn}
-        rendezvous._conn_manager = mock.Mock()
 
         rendezvous.reset_local_connection("cg-test")
 
@@ -3491,10 +3494,12 @@ class TestRendezvousCacheInvalidation:
         conn_a = mock.Mock(spec=Connection)
         conn_b = mock.Mock(spec=Connection)
 
-        rendezvous = object.__new__(ClusterRendezvous)
-        rendezvous._map_lock = threading.RLock()
+        rendezvous = ClusterRendezvous(
+            cur_worker_address=WorkerAddress("self", 0),
+            conn_manager=ConnectionManager(),
+            worker_manager=WorkerManager(start_liveness_thread=False),
+        )
         rendezvous._name_conn_map = {"cg-a": conn_a, "cg-b": conn_b}
-        rendezvous._conn_manager = mock.Mock()
 
         rendezvous.reset_all_local_connections()
 
@@ -3840,9 +3845,12 @@ class TestFailureRecoveryConcurrency:
         worker_manager = mock.Mock()
         worker_manager.get_worker_info.side_effect = lambda _addr, **_kw: returns.pop(0)
 
-        rendezvous = object.__new__(ClusterRendezvous)
-        rendezvous._worker_manager = worker_manager
-        rendezvous._logger = mock.Mock()
+        rendezvous = ClusterRendezvous(
+            cur_worker_address=WorkerAddress("self", 0),
+            conn_manager=ConnectionManager(),
+            worker_manager=worker_manager,
+            logger=mock.Mock(),
+        )
 
         info = rendezvous._wait_worker_info(WorkerAddress("peer", 0))
         assert info is live_info
@@ -3859,9 +3867,12 @@ class TestFailureRecoveryConcurrency:
         worker_manager = mock.Mock()
         worker_manager.get_worker_info.return_value = live_info
 
-        rendezvous = object.__new__(ClusterRendezvous)
-        rendezvous._worker_manager = worker_manager
-        rendezvous._logger = mock.Mock()
+        rendezvous = ClusterRendezvous(
+            cur_worker_address=WorkerAddress("self", 0),
+            conn_manager=ConnectionManager(),
+            worker_manager=worker_manager,
+            logger=mock.Mock(),
+        )
 
         info = rendezvous._wait_worker_info(WorkerAddress("peer", 0))
         assert info is live_info
@@ -3928,10 +3939,12 @@ class TestFailureRecoveryConcurrency:
         _spec_reads = iter([stale_spec, stale_spec, fresh_spec])
         conn_manager.get_connection.side_effect = lambda _name, **_kw: next(_spec_reads)
 
-        rendezvous = object.__new__(ClusterRendezvous)
-        rendezvous._conn_manager = conn_manager
-        rendezvous._worker_manager = worker_manager
-        rendezvous._logger = mock.Mock()
+        rendezvous = ClusterRendezvous(
+            cur_worker_address=self_addr,
+            conn_manager=conn_manager,
+            worker_manager=worker_manager,
+            logger=mock.Mock(),
+        )
 
         spec = rendezvous._wait_spec("cg-test")
         assert spec is fresh_spec
@@ -3970,10 +3983,12 @@ class TestFailureRecoveryConcurrency:
         conn_manager = mock.Mock()
         conn_manager.get_connection.return_value = spec
 
-        rendezvous = object.__new__(ClusterRendezvous)
-        rendezvous._conn_manager = conn_manager
-        rendezvous._worker_manager = worker_manager
-        rendezvous._logger = mock.Mock()
+        rendezvous = ClusterRendezvous(
+            cur_worker_address=peer_addr,
+            conn_manager=conn_manager,
+            worker_manager=worker_manager,
+            logger=mock.Mock(),
+        )
 
         got = rendezvous._wait_spec("cg-test")
         assert got is spec
@@ -4008,10 +4023,12 @@ class TestFailureRecoveryConcurrency:
         conn_manager = mock.Mock()
         conn_manager.get_connection.return_value = spec
 
-        rendezvous = object.__new__(ClusterRendezvous)
-        rendezvous._conn_manager = conn_manager
-        rendezvous._worker_manager = worker_manager
-        rendezvous._logger = mock.Mock()
+        rendezvous = ClusterRendezvous(
+            cur_worker_address=peer_addr,
+            conn_manager=conn_manager,
+            worker_manager=worker_manager,
+            logger=mock.Mock(),
+        )
 
         got = rendezvous._wait_spec("cg-test")
         assert got is spec
@@ -4043,8 +4060,11 @@ class TestFailureRecoveryConcurrency:
         worker_manager = mock.Mock()
         worker_manager.get_worker_info.return_value = current
 
-        rendezvous = object.__new__(ClusterRendezvous)
-        rendezvous._worker_manager = worker_manager
+        rendezvous = ClusterRendezvous(
+            cur_worker_address=peer_addr,
+            conn_manager=ConnectionManager(),
+            worker_manager=worker_manager,
+        )
 
         assert rendezvous.spec_is_fresh(spec) is True
 
@@ -4090,14 +4110,12 @@ class TestFailureRecoveryConcurrency:
         conn_manager = mock.Mock()
         conn_manager.get_connection.return_value = stale_spec
 
-        rendezvous = object.__new__(ClusterRendezvous)
-        rendezvous._map_lock = threading.RLock()
-        rendezvous._name_conn_map = {}
-        rendezvous._conn_manager = conn_manager
-        rendezvous._worker_manager = worker_manager
-        rendezvous._cur_worker_address = cur_addr
-        rendezvous._worker = None
-        rendezvous._logger = mock.Mock()
+        rendezvous = ClusterRendezvous(
+            cur_worker_address=cur_addr,
+            conn_manager=conn_manager,
+            worker_manager=worker_manager,
+            logger=mock.Mock(),
+        )
 
         with mock.patch.object(Connection, "from_rendezvous") as mock_from_rdv:
             rendezvous.create_connection([peer_addr, cur_addr])
@@ -4460,11 +4478,12 @@ class TestRendezvousAbortEscape:
             ),
             master_addr="127.0.0.1",
         )
-        rdv = object.__new__(ClusterRendezvous)
-        rdv._cur_worker_address = cur_addr
-        rdv._conn_manager = mock.Mock()
-        rdv._worker_manager = mock.Mock()
-        rdv._logger = mock.Mock()
+        rdv = ClusterRendezvous(
+            cur_worker_address=cur_addr,
+            conn_manager=mock.Mock(),
+            worker_manager=mock.Mock(),
+            logger=mock.Mock(),
+        )
         reset_called: list[bool] = []
         return rdv, spec, [cur_addr, peer_addr], reset_called
 
@@ -4577,14 +4596,17 @@ class TestMasterPortLifecycleOnFailedInit:
             ),
             master_addr="127.0.0.1",
         )
-        rdv = object.__new__(ClusterRendezvous)
-        rdv._cur_worker_address = cur_addr
-        rdv._conn_manager = mock.Mock()
-        rdv._conn_manager.get_connection_epoch.return_value = 0
-        rdv._conn_manager.get_connection_barrier_count.return_value = world_size
-        rdv._worker_manager = mock.Mock()
-        rdv._worker_manager.get_worker_info.return_value = mock.Mock(alive=True)
-        rdv._logger = mock.Mock()
+        conn_mgr = mock.Mock()
+        conn_mgr.get_connection_epoch.return_value = 0
+        conn_mgr.get_connection_barrier_count.return_value = world_size
+        worker_mgr = mock.Mock()
+        worker_mgr.get_worker_info.return_value = mock.Mock(alive=True)
+        rdv = ClusterRendezvous(
+            cur_worker_address=cur_addr,
+            conn_manager=conn_mgr,
+            worker_manager=worker_mgr,
+            logger=mock.Mock(),
+        )
 
         conn = Connection(
             spec=spec,
@@ -5814,8 +5836,11 @@ class TestDynamicNodeJoinDiscovery:
                 *conn._collective_work_queues,
             )
         ]
-        rdv = object.__new__(ClusterRendezvous)
-        rdv._map_lock = threading.RLock()
+        rdv = ClusterRendezvous(
+            cur_worker_address=WorkerAddress("self", 0),
+            conn_manager=ConnectionManager(),
+            worker_manager=WorkerManager(start_liveness_thread=False),
+        )
         rdv._name_conn_map = {"cg-close-all": conn}
 
         rdv.close_all_local_connections(peer_dead=True)
@@ -5881,15 +5906,17 @@ class TestDynamicNodeJoinDiscovery:
         )
         assert fresh_spec.epoch == 2 and stale_spec.epoch == 1
 
-        rdv = object.__new__(ClusterRendezvous)
-        rdv._cur_worker_address = cur_addr
-        rdv._conn_manager = cm
-        rdv._worker_manager = mock.Mock()
-        rdv._worker_manager.get_worker_info.side_effect = lambda addr, **_kw: mock.Mock(
+        worker_mgr = mock.Mock()
+        worker_mgr.get_worker_info.side_effect = lambda addr, **_kw: mock.Mock(
             alive=True,
             unique_id="u-self" if addr == cur_addr else "u-new",
         )
-        rdv._logger = mock.Mock()
+        rdv = ClusterRendezvous(
+            cur_worker_address=cur_addr,
+            conn_manager=cm,
+            worker_manager=worker_mgr,
+            logger=mock.Mock(),
+        )
 
         conn = Connection(
             spec=stale_spec,
@@ -6122,8 +6149,11 @@ class TestDynamicNodeJoinDiscovery:
         bcast_sub_ac._initialized_epoch = registered_bcast.epoch
         cm.register_connection(spec_ac)
 
-        rdv = object.__new__(ClusterRendezvous)
-        rdv._map_lock = threading.RLock()
+        rdv = ClusterRendezvous(
+            cur_worker_address=a,
+            conn_manager=cm,
+            worker_manager=WorkerManager(start_liveness_thread=False),
+        )
         rdv._name_conn_map = {
             conn_abc.name: conn_abc,
             bcast_sub_ac.name: bcast_sub_ac,
@@ -6859,6 +6889,269 @@ class TestWorkerGroupScaleUpReturnAndOnError:
             assert grp._failover is True
         finally:
             grp.shutdown()
+
+
+@pytest.mark.cpu_only
+def test_connection_manager_and_rendezvous_state_machine() -> None:
+    """Zero-mock Hypothesis stateful model for ConnectionManager + WorkerManager + ClusterRendezvous.
+
+    Verifies epoch monotonicity, dead-incarnation fencing, master-port CAS
+    isolation, barrier cleanup, and rendezvous freshness/abort invariants
+    against real in-process managers.
+    """
+    from hypothesis import HealthCheck, settings
+    from hypothesis import strategies as st
+    from hypothesis.stateful import (
+        RuleBasedStateMachine,
+        invariant,
+        rule,
+        run_state_machine_as_test,
+    )
+
+    from rlinf.scheduler.manager.worker_manager import WorkerInfo
+
+    addrs = (WorkerAddress("w", 0), WorkerAddress("w", 1))
+    pg_name = ClusterRendezvous.default_name(list(addrs))
+
+    def _make_worker_info(addr: WorkerAddress, uid: str, *, alive: bool) -> WorkerInfo:
+        info = WorkerInfo(
+            address=addr,
+            actor_name="",
+            rank=addr.rank,
+            group_world_size=2,
+            cluster_node_rank=0,
+            accelerator_type="NO_ACCEL",
+            accelerator_model="",
+            accelerator_rank=0,
+            node_ip="127.0.0.1",
+            node_port=0,
+            available_accelerators=[],
+            hardware_infos=[],
+            unique_id=uid,
+        )
+        info.alive = alive
+        return info
+
+    class _RendezvousMachine(RuleBasedStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cm = ConnectionManager()
+            self.wm = WorkerManager(start_liveness_thread=False)
+            self.rdv = ClusterRendezvous(
+                cur_worker_address=addrs[0],
+                conn_manager=self.cm,
+                worker_manager=self.wm,
+            )
+            self.uid_seq = 0
+            self.live_uids: dict[WorkerAddress, str | None] = dict.fromkeys(addrs)
+            self.alive_state: dict[WorkerAddress, bool] = dict.fromkeys(addrs, False)
+            self.dead_uids: set[str] = set()
+            self.known_uids: dict[WorkerAddress, list[str]] = {a: [] for a in addrs}
+            self.last_epoch = 0
+            self.seen_epochs: list[int] = [0]
+
+        @rule(slot=st.sampled_from([0, 1]))
+        def spawn_worker_incarnation(self, slot: int) -> None:
+            addr = addrs[slot]
+            self.uid_seq += 1
+            uid = f"u-{slot}-{self.uid_seq}"
+            self.wm.register_worker(addr, _make_worker_info(addr, uid, alive=True))
+            self.live_uids[addr] = uid
+            self.alive_state[addr] = True
+            self.known_uids[addr].append(uid)
+
+        @rule(slot=st.sampled_from([0, 1]), notify_cm=st.booleans())
+        def kill_worker_incarnation(self, slot: int, notify_cm: bool) -> None:
+            addr = addrs[slot]
+            uid = self.live_uids[addr]
+            if uid is None:
+                return
+            info = self.wm.get_worker_info(addr)
+            if info is not None:
+                info.alive = False
+            self.alive_state[addr] = False
+            if notify_cm:
+                self.dead_uids.add(uid)
+                self.cm.unregister_connections_for_dead_worker(addr, uid)
+
+        @rule(
+            use_stale_uid0=st.booleans(),
+            use_stale_uid1=st.booleans(),
+        )
+        def register_connection(
+            self, use_stale_uid0: bool, use_stale_uid1: bool
+        ) -> None:
+            uids: list[str] = []
+            for addr, stale in zip(
+                addrs, (use_stale_uid0, use_stale_uid1), strict=True
+            ):
+                if not self.known_uids[addr]:
+                    return
+                uid = (
+                    self.known_uids[addr][0]
+                    if stale
+                    else (self.live_uids[addr] or self.known_uids[addr][-1])
+                )
+                uids.append(uid)
+            spec = ConnectionSpec(
+                name=pg_name,
+                peers=(
+                    PeerSpec(
+                        0,
+                        addrs[0].get_name(),
+                        "127.0.0.1",
+                        unique_id=uids[0],
+                        address=addrs[0],
+                    ),
+                    PeerSpec(
+                        1,
+                        addrs[1].get_name(),
+                        "127.0.0.1",
+                        unique_id=uids[1],
+                        address=addrs[1],
+                    ),
+                ),
+                master_addr="127.0.0.1",
+            )
+            has_dead = any(u in self.dead_uids for u in uids)
+            registered = self.cm.register_connection(spec)
+            if has_dead:
+                assert registered is None
+            else:
+                assert registered is not None
+                assert registered.epoch == self.cm.get_connection_epoch(pg_name)
+                self.seen_epochs.append(registered.epoch)
+
+        @rule(
+            port=st.integers(min_value=30000, max_value=30010),
+            use_stale_epoch=st.booleans(),
+        )
+        def set_master_port(self, port: int, use_stale_epoch: bool) -> None:
+            cur_epoch = self.cm.get_connection_epoch(pg_name)
+            spec = self.cm.get_connection(pg_name)
+            target_epoch = max(0, cur_epoch - 1) if use_stale_epoch else cur_epoch
+            if spec is None or target_epoch != cur_epoch:
+                with pytest.raises(ValueError):
+                    self.cm.set_master_port(pg_name, port, epoch=target_epoch)
+                return
+            self.cm.set_master_port(pg_name, port, epoch=target_epoch)
+            assert self.cm.get_master_port(pg_name, expected_epoch=cur_epoch) == port
+            if cur_epoch > 0:
+                assert (
+                    self.cm.get_master_port(pg_name, expected_epoch=cur_epoch - 1)
+                    is None
+                )
+
+        @rule(use_stale_epoch=st.booleans())
+        def reset_master_port(self, use_stale_epoch: bool) -> None:
+            cur_epoch = self.cm.get_connection_epoch(pg_name)
+            port_before = self.cm.get_master_port(pg_name, expected_epoch=cur_epoch)
+            target_epoch = max(0, cur_epoch - 1) if use_stale_epoch else cur_epoch
+            self.cm.reset_master_port(pg_name, epoch=target_epoch)
+            port_after = self.cm.get_master_port(pg_name, expected_epoch=cur_epoch)
+            if target_epoch != cur_epoch:
+                assert port_after == port_before
+            else:
+                assert port_after is None
+
+        @rule(use_stale_epoch=st.booleans())
+        def advance_epoch(self, use_stale_epoch: bool) -> None:
+            cur_epoch = self.cm.get_connection_epoch(pg_name)
+            expected = max(0, cur_epoch - 1) if use_stale_epoch else cur_epoch
+            res_epoch = self.cm.advance_connection_epoch(
+                pg_name, expected_epoch=expected
+            )
+            if expected != cur_epoch:
+                assert res_epoch == cur_epoch
+            else:
+                assert res_epoch == cur_epoch + 1
+                assert self.cm.get_master_port(pg_name) is None
+                assert self.cm.get_connection_barrier_count(pg_name, cur_epoch) == 0
+                self.seen_epochs.append(res_epoch)
+
+        @rule()
+        def join_barrier(self) -> None:
+            cur_epoch = self.cm.get_connection_epoch(pg_name)
+            count = self.cm.join_connection_barrier(
+                pg_name, cur_epoch, addrs[0].get_name()
+            )
+            assert count == self.cm.get_connection_barrier_count(pg_name, cur_epoch)
+
+        @rule(use_stale_epoch=st.booleans())
+        def check_rendezvous_abort(self, use_stale_epoch: bool) -> None:
+            spec = self.cm.get_connection(pg_name)
+            if spec is None:
+                return
+            cur_epoch = self.cm.get_connection_epoch(pg_name)
+            check_epoch = max(0, cur_epoch - 1) if use_stale_epoch else cur_epoch
+            peer_alive = self.alive_state[addrs[1]]
+            peer_spec_uid = spec.peers[1].unique_id
+            peer_replaced = (
+                peer_spec_uid is not None and peer_spec_uid != self.live_uids[addrs[1]]
+            )
+            reset_calls: list[bool] = []
+            should_abort = (
+                (check_epoch != cur_epoch) or (not peer_alive) or peer_replaced
+            )
+            if should_abort:
+                with pytest.raises(TransportError):
+                    self.rdv.raise_if_rendezvous_should_abort(
+                        spec, check_epoch, list(addrs), lambda: reset_calls.append(True)
+                    )
+                assert reset_calls == [True]
+                if (
+                    check_epoch == cur_epoch
+                    and peer_alive
+                    and peer_replaced
+                    and peer_spec_uid is not None
+                ):
+                    self.dead_uids.add(peer_spec_uid)
+            else:
+                self.rdv.raise_if_rendezvous_should_abort(
+                    spec, check_epoch, list(addrs), lambda: reset_calls.append(True)
+                )
+                assert reset_calls == []
+
+        @invariant()
+        def check_rendezvous_invariants(self) -> None:
+            cur_epoch = self.cm.get_connection_epoch(pg_name)
+            # 1. Epoch is strictly non-decreasing.
+            assert cur_epoch >= self.last_epoch
+            self.last_epoch = cur_epoch
+
+            spec = self.cm.get_connection(pg_name)
+            if spec is not None:
+                # 2. Stored spec never references a dead UID and matches current epoch.
+                assert spec.epoch == cur_epoch
+                assert all(p.unique_id not in self.dead_uids for p in spec.peers)
+                # 3. Freshness matches live WorkerManager state exactly.
+                expected_fresh = all(
+                    self.alive_state[p.address]
+                    and self.live_uids[p.address] == p.unique_id
+                    for p in spec.peers
+                    if p.address is not None
+                )
+                assert self.rdv.spec_is_fresh(spec) is expected_fresh
+                # 4. Published master port is never visible to a mismatched epoch.
+                if spec.master_port is not None:
+                    assert (
+                        self.cm.get_master_port(pg_name, expected_epoch=cur_epoch)
+                        == spec.master_port
+                    )
+                    assert (
+                        self.cm.get_master_port(pg_name, expected_epoch=cur_epoch + 1)
+                        is None
+                    )
+
+    run_state_machine_as_test(
+        _RendezvousMachine,
+        settings=settings(
+            max_examples=80,
+            stateful_step_count=30,
+            deadline=None,
+            suppress_health_check=[HealthCheck.too_slow],
+        ),
+    )
 
 
 if __name__ == "__main__":

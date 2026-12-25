@@ -3658,14 +3658,12 @@ class TestSchedulerRuntimeVerification:
         conn_mgr = mock.Mock()
         conn_mgr.get_connection_epoch.return_value = 1
         worker_mgr = mock.Mock()
-        rendezvous = ClusterRendezvous.__new__(ClusterRendezvous)
-        rendezvous._map_lock = threading.RLock()
-        rendezvous._worker = None
-        rendezvous._conn_manager = conn_mgr
-        rendezvous._worker_manager = worker_mgr
-        rendezvous._cur_worker_address = addr0
-        rendezvous._name_conn_map = {}
-        rendezvous._logger = logging.getLogger("test_latch_lifecycle")
+        rendezvous = ClusterRendezvous(
+            cur_worker_address=addr0,
+            conn_manager=conn_mgr,
+            worker_manager=worker_mgr,
+            logger=logging.getLogger("test_latch_lifecycle"),
+        )
         cg = Connection(
             spec=None,
             name="cg_latch_lifecycle",
@@ -4810,14 +4808,12 @@ class TestSchedulerRuntimeVerification:
         w0_addr = WorkerAddress("w0", 0)
         w1_addr = WorkerAddress("w1", 0)
         worker_mgr = mock.Mock(get_worker_info=mock.Mock(return_value=None))
-        rendezvous = ClusterRendezvous.__new__(ClusterRendezvous)
-        rendezvous._map_lock = threading.RLock()
-        rendezvous._worker = None
-        rendezvous._conn_manager = conn_mgr
-        rendezvous._worker_manager = worker_mgr
-        rendezvous._cur_worker_address = w0_addr
-        rendezvous._name_conn_map = {}
-        rendezvous._logger = logging.getLogger("test_r8_regressions")
+        rendezvous = ClusterRendezvous(
+            cur_worker_address=w0_addr,
+            conn_manager=conn_mgr,
+            worker_manager=worker_mgr,
+            logger=logging.getLogger("test_r8_regressions"),
+        )
         cg = Connection(
             spec=None,
             name=pg_name,
@@ -4934,8 +4930,11 @@ class TestSchedulerRuntimeVerification:
         w_bcast = Worker.__new__(Worker)
         w_bcast._worker_address = WorkerAddress("rollout", 2)
         w_bcast._lock = threading.Lock()
-        w_bcast._rendezvous = ClusterRendezvous.__new__(ClusterRendezvous)
-        w_bcast._rendezvous._map_lock = threading.RLock()
+        w_bcast._rendezvous = ClusterRendezvous(
+            cur_worker_address=w_bcast._worker_address,
+            conn_manager=ConnectionManager(),
+            worker_manager=WorkerManager(start_liveness_thread=False),
+        )
         captured_conn_names: list[str] = []
         w_bcast._run_connection_op_with_retry = (
             lambda worker_addresses,
@@ -5616,8 +5615,11 @@ class TestSchedulerRuntimeVerification:
         )
         assert canonical_name == "cg-prod:2-prod:10"
         fake_conn = mock.Mock()
-        rv_abort = ClusterRendezvous.__new__(ClusterRendezvous)
-        rv_abort._map_lock = threading.RLock()
+        rv_abort = ClusterRendezvous(
+            cur_worker_address=w_abort._worker_address,
+            conn_manager=ConnectionManager(),
+            worker_manager=WorkerManager(start_liveness_thread=False),
+        )
         rv_abort._name_conn_map = {canonical_name: fake_conn}
         w_abort._rendezvous = rv_abort
 
@@ -5711,14 +5713,12 @@ class TestSchedulerRuntimeVerification:
         # 6. MAJOR-1: _ensure_initialized advances ConnectionManager epoch when
         #    retiring a committed aborted transport (prevents T4 same-epoch rebuild).
         cm_ep = ConnectionManager()
-        rv_ep = ClusterRendezvous.__new__(ClusterRendezvous)
-        rv_ep._worker = None
-        rv_ep._conn_manager = cm_ep
-        rv_ep._worker_manager = mock.Mock()
-        rv_ep._cur_worker_address = a0
-        rv_ep._map_lock = threading.RLock()
-        rv_ep._name_conn_map = {}
-        rv_ep._logger = logging.getLogger("test_ep_adv")
+        rv_ep = ClusterRendezvous(
+            cur_worker_address=a0,
+            conn_manager=cm_ep,
+            worker_manager=WorkerManager(start_liveness_thread=False),
+            logger=logging.getLogger("test_ep_adv"),
+        )
         spec_ep = ConnectionSpec(
             name="cg-ep-adv",
             master_addr="127.0.0.1",
@@ -5766,12 +5766,12 @@ class TestSchedulerRuntimeVerification:
             )
         )
         assert spec_live is not None
-        rv_live = ClusterRendezvous.__new__(ClusterRendezvous)
-        rv_live._map_lock = threading.RLock()
-        rv_live._worker = None
-        rv_live._conn_manager = cm_live
-        rv_live._cur_worker_address = a0
-        rv_live._logger = logging.getLogger("test_live_rv")
+        rv_live = ClusterRendezvous(
+            cur_worker_address=a0,
+            conn_manager=cm_live,
+            worker_manager=WorkerManager(start_liveness_thread=False),
+            logger=logging.getLogger("test_live_rv"),
+        )
         conn_live = Connection(
             spec=spec_live,
             rank=0,

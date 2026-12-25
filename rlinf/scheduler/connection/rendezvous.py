@@ -22,6 +22,7 @@ epoch barriers, and master ports through :class:`ConnectionManager` and
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -31,8 +32,10 @@ from typing import TYPE_CHECKING, Optional
 import torch.distributed as dist
 from ray.exceptions import GetTimeoutError
 
+from ...utils.logging import get_logger
 from ..cluster import Cluster
 from ..manager import ConnectionManager, WorkerInfo
+from ..manager.manager import ManagerProxy
 from ..transport import TransportError
 from .connection import Connection
 from .spec import ConnectionSpec, PeerSpec
@@ -50,33 +53,77 @@ class ClusterRendezvous:
     # Poll interval (in 1 ms iterations) between rendezvous abort checks.
     RENDEZVOUS_ABORT_CHECK_INTERVAL: int = 100
 
-    def __init__(self, cur_worker: Worker) -> None:
-        """Bind rendezvous to ``cur_worker`` and its Ray manager proxies."""
+    def __init__(
+        self,
+        cur_worker: Optional[Worker] = None,
+        *,
+        cur_worker_address: Optional[WorkerAddress] = None,
+        conn_manager: Optional[ConnectionManager] = None,
+        worker_manager: Optional[WorkerManager] = None,
+        logger: Optional[logging.Logger] = None,
+    ) -> None:
+        """Bind rendezvous to ``cur_worker`` or explicit manager instances.
+
+        Args:
+            cur_worker: Owning worker when constructed on a Ray worker.
+            cur_worker_address: Explicit worker address; defaults to
+                ``cur_worker.worker_address``.
+            conn_manager: Explicit :class:`ConnectionManager` or proxy;
+                defaults to ``ConnectionManager.get_proxy()``.
+            worker_manager: Explicit :class:`WorkerManager` or proxy;
+                defaults to ``cur_worker.manager_proxy``.
+            logger: Optional logger; defaults to ``cur_worker._logger`` or
+                the module logger.
+        """
         self._worker = cur_worker
-        self._conn_manager = ConnectionManager.get_proxy()
-        manager_proxy = cur_worker.manager_proxy
-        assert manager_proxy is not None, (
-            f"Worker {cur_worker.worker_address.get_name()} has no WorkerManager proxy."
+        if cur_worker is not None:
+            resolved_addr = (
+                cur_worker_address
+                if cur_worker_address is not None
+                else cur_worker.worker_address
+            )
+            resolved_worker_manager = (
+                worker_manager
+                if worker_manager is not None
+                else cur_worker.manager_proxy
+            )
+            resolved_logger = logger if logger is not None else cur_worker._logger
+        else:
+            resolved_addr = cur_worker_address
+            resolved_worker_manager = worker_manager
+            resolved_logger = logger if logger is not None else get_logger()
+        assert resolved_addr is not None, (
+            "ClusterRendezvous requires cur_worker or cur_worker_address."
         )
-        self._worker_manager: WorkerManager = manager_proxy
-        self._cur_worker_address = cur_worker.worker_address
+        assert resolved_worker_manager is not None, (
+            f"Worker {resolved_addr.get_name()} has no WorkerManager proxy."
+        )
+        self._conn_manager: ConnectionManager = (
+            conn_manager if conn_manager is not None else ConnectionManager.get_proxy()
+        )
+        self._worker_manager: WorkerManager = resolved_worker_manager
+        self._cur_worker_address: WorkerAddress = resolved_addr
         self._map_lock = threading.RLock()
         self._name_conn_map: dict[str, Connection] = {}
-        self._logger = cur_worker._logger
+        self._logger = resolved_logger
 
     def _get_worker_info_bounded(self, address: WorkerAddress) -> Optional[WorkerInfo]:
-        """Fetch ``WorkerInfo`` through the Ray manager proxy with a bounded call timeout."""
-        return self._worker_manager.get_worker_info(
-            address,
-            _manager_call_timeout=Cluster.MANAGER_CALL_TIMEOUT_S,  # pyright: ignore[reportCallIssue]
-        )
+        """Fetch ``WorkerInfo`` through the manager with a bounded call timeout on Ray proxies."""
+        if isinstance(self._worker_manager, ManagerProxy):
+            return self._worker_manager.get_worker_info(
+                address,
+                _manager_call_timeout=Cluster.MANAGER_CALL_TIMEOUT_S,  # pyright: ignore[reportCallIssue]
+            )
+        return self._worker_manager.get_worker_info(address)
 
     def _get_connection_bounded(self, name: str) -> Optional[ConnectionSpec]:
-        """Fetch ``ConnectionSpec`` through the Ray manager proxy with a bounded call timeout."""
-        return self._conn_manager.get_connection(
-            name,
-            _manager_call_timeout=Cluster.MANAGER_CALL_TIMEOUT_S,  # pyright: ignore[reportCallIssue]
-        )
+        """Fetch ``ConnectionSpec`` through the manager with a bounded call timeout on Ray proxies."""
+        if isinstance(self._conn_manager, ManagerProxy):
+            return self._conn_manager.get_connection(
+                name,
+                _manager_call_timeout=Cluster.MANAGER_CALL_TIMEOUT_S,  # pyright: ignore[reportCallIssue]
+            )
+        return self._conn_manager.get_connection(name)
 
     @property
     def connection_manager(self) -> ConnectionManager:
