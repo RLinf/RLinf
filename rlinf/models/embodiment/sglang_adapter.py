@@ -78,6 +78,8 @@ class SGLangEmbodiedAdapter:
         request_msgpack=False,
         response_msgpack=True,
     )
+    # Opt in only if the critic depends on the observation alone.
+    can_reuse_observation_value = False
     supports_training = False
     supports_router = True
 

@@ -86,6 +86,8 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
     """
 
     train_endpoint = SGLangEmbodiedAdapter.eval_endpoint
+    # The critic uses the pooled VLM features and state before action sampling.
+    can_reuse_observation_value = True
     supports_training = True
     target_module = "policy_model"
 

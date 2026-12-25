@@ -59,8 +59,12 @@ class EmbodiedEvalRunner:
         else:
             self.env_channel = None
             self.rollout_channel = None
-            self.session_req_channel = Channel.create("SessionReq")
-            self.session_resp_channel = Channel.create("SessionResp")
+            self.session_req_channel = Channel.create(
+                "SessionReq", producers=[self.env]
+            )
+            self.session_resp_channel = Channel.create(
+                "SessionResp", producers=[self.session_server]
+            )
 
         # this timer checks if we should stop training
         self.run_timer = run_timer
