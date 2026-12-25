@@ -51,7 +51,6 @@ if TYPE_CHECKING:
         ContainerSandbox,
         ExecResult,
         IsolationLevel,
-        LeaseSpec,
         LocalSandbox,
         LocalWorkspaceSandbox,
         NonoSandbox,
@@ -59,6 +58,7 @@ if TYPE_CHECKING:
         Sandbox,
         SandboxCapabilities,
         SandboxRegistry,
+        SandboxSpec,
     )
     from .serving import (
         EnvClient,
@@ -112,7 +112,6 @@ _LAZY_EXPORTS: dict[str, str] = {
     "ContainerSandbox": ".sandbox",
     "ExecResult": ".sandbox",
     "IsolationLevel": ".sandbox",
-    "LeaseSpec": ".sandbox",
     "LocalSandbox": ".sandbox",
     "LocalWorkspaceSandbox": ".sandbox",
     "NonoSandbox": ".sandbox",
@@ -120,6 +119,7 @@ _LAZY_EXPORTS: dict[str, str] = {
     "Sandbox": ".sandbox",
     "SandboxCapabilities": ".sandbox",
     "SandboxRegistry": ".sandbox",
+    "SandboxSpec": ".sandbox",
     # wrappers
     "WrapperContext": ".wrappers",
     "WrapperSpec": ".wrappers",
@@ -143,7 +143,6 @@ __all__ = [
     "HostCapabilities",
     "IsolationLevel",
     "LazyEnvLoader",
-    "LeaseSpec",
     "LocalSandbox",
     "LocalWorkspaceSandbox",
     "NonoSandbox",
@@ -156,6 +155,7 @@ __all__ = [
     "SandboxCapabilities",
     "SandboxMode",
     "SandboxRegistry",
+    "SandboxSpec",
     "SandboxedEnv",
     "ShardConfig",
     "ShellEnv",

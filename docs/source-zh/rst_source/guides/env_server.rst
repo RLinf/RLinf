@@ -159,7 +159,7 @@
 
    同时开启训练与评测时，切勿共用顶层 ``env.endpoint``。请分别配置 ``env.train.endpoint`` 与 ``env.eval.endpoint``，避免训练和评测客户端争抢同一批托管实例。
 
-训练进程正常结束或异常退出时都会主动关闭环境 worker，并立即释放常驻服务上的实例。常驻服务默认不会自动回收空闲实例；若需在进程异常崩溃或被 SIGKILL 强杀后自动回收，请在服务端通过 ``rlinf env serve --lease-ttl <秒数>``、``EnvServer(..., lease_ttl_s=...)`` 或服务端 YAML 配置中的 ``env.<split>.lease_ttl_s`` 设置租约过期时间。
+训练进程正常结束或异常退出时都会主动关闭环境 worker，并立即释放常驻服务上的实例。常驻服务默认不会自动回收空闲实例；若需在进程异常崩溃或被 SIGKILL 强杀后自动回收，请在服务端通过 ``rlinf env serve --idle-timeout <秒数>``、``EnvServer(..., idle_timeout_s=...)`` 或服务端 YAML 配置中的 ``env.<split>.idle_timeout_s`` 设置空闲超时时间。
 
 延伸阅读
 --------

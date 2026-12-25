@@ -2260,6 +2260,6 @@ class EnvWorker(Worker):
         self.eval_env_list.clear()
 
     def _shutdown(self, unregister: bool = True) -> None:
-        """Release remote leases and shut down owned EnvServers before worker teardown."""
+        """Release remote allocations and shut down owned EnvServers before worker teardown."""
         self._close_env_clients()
         super()._shutdown(unregister=unregister)
