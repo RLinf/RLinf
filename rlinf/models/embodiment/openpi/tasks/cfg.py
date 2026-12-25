@@ -589,7 +589,9 @@ class Pi0CFG(EnvIO, Pi0):
         else:
             noise = noise.to(device=device, dtype=torch.float32)
 
-        base_obs = preprocess_observation(observation, train=False)
+        base_obs = preprocess_observation(
+            observation, train=False, image_keys=self.image_keys
+        )
         _, prefix_mask_uncond, kv_cache_uncond = self.build_prefix_cache(base_obs)
 
         if guidance_type != "no_guide":

@@ -52,6 +52,11 @@ The matrix below covers benchmarks with ready-to-run configs under ``evaluations
      - ``behavior_r1pro`` (50 household tasks)
      - ``behavior/behavior_openpi_pi05_eval.yaml``
      - :doc:`BEHAVIOR-1K <../examples/embodied/behavior>`
+   * - Bench2Dex
+     - Task22 and Task64
+     - | ``bench2dex/bench2dex_task22_openpi_pi05_eval.yaml``
+       | ``bench2dex/bench2dex_task64_openpi_pi05_eval.yaml``
+     - :doc:`Bench2Dex <../examples/embodied/bench2dex>`
    * - :doc:`RMBench <guides/rmbench>`
      - ``observe_and_pickup``
      - ``rmbench/rmbench_openpi_pi05_eval.yaml``
@@ -151,6 +156,8 @@ The evaluation runner coordinates env workers and rollout workers over channels 
         - Unified launcher with benchmark inference, log setup, and simulator env setup.
       * - ``evaluations/behavior/``
         - BEHAVIOR-1K household evaluation configs.
+      * - ``evaluations/bench2dex/``
+        - Bench2Dex Task22 and Task64 configs (single-channel runs via ``rlinf eval``; four-channel batch evaluation via ``evaluations/bench2dex/run_all_channels.py``).
       * - ``evaluations/dexjoco/``
         - DexJoCo dexterous manipulation evaluation configs.
       * - ``evaluations/geniesim/``

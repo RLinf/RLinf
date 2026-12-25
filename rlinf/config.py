@@ -1501,7 +1501,7 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
     """Require per-step observations when online LeRobot collection is enabled.
 
     The collector stores one observation/action pair per environment step.
-    RoboTwin, LIBERO, and Behavior envs share the field
+    RoboTwin, LIBERO, Behavior, and Bench2Dex envs share the field
     ``skip_intermediate_renders``; online LeRobot requires it to be false on
     every train env. Eval does not write the dataset.
     """
@@ -2149,6 +2149,33 @@ def validate_embodied_cfg(cfg):
 
         validate_actor_fsdp(cfg.actor)
 
+    if not only_eval and cfg.get("algorithm", None) is not None:
+        from rlinf.data.schema.embodied_types import resolve_bootstrap_type
+
+        train_env = cfg.get("env", {}).get("train")
+        auto_reset = bool(
+            OmegaConf.select(train_env, "auto_reset", default=False)
+            if train_env is not None
+            else False
+        )
+        resolve_bootstrap_type(cfg.algorithm, auto_reset=auto_reset)
+        for env_alg in (cfg.algorithm.get("envs") or {}).values():
+            if env_alg is not None:
+                resolve_bootstrap_type(env_alg, auto_reset=auto_reset)
+
+    if model_type == SupportedModel.OPENPI:
+        rollout_cfg = cfg.get("rollout", None)
+        rollout_override = (
+            None
+            if only_eval
+            or rollout_cfg is None
+            or rollout_cfg.get("rollout_backend") == "phyai"
+            else rollout_cfg.get("model", None)
+        )
+        from rlinf.models.embodiment.openpi.rl_config import validate_openpi_rl_cfg
+
+        validate_openpi_rl_cfg(model_cfg, rollout_override)
+
     if not only_eval and algorithm_cfg.get("recompute_logprobs", False):
         # The actor-side recompute reshapes flat logprobs by ``action_dim`` for
         # the OpenVLA family and LingBot-VLA V2. OpenPI already returns the
@@ -2329,6 +2356,10 @@ def validate_embodied_cfg(cfg):
             assert math.isfinite(noise_level) and noise_level >= 0, (
                 "Expected a finite, non-negative actor.model.openpi.noise_level "
                 f"for PhyAI training, got {noise_level}."
+            )
+            assert openpi_cfg.get("stochastic_step_range") is None, (
+                "Expected actor.model.openpi.stochastic_step_range=None for "
+                f"PhyAI training, got {openpi_cfg.get('stochastic_step_range')!r}."
             )
     with open_dict(cfg):
         cfg.runner.val_check_interval = cfg.runner.get("val_check_interval", -1)
@@ -2660,6 +2691,33 @@ def validate_embodied_cfg(cfg):
         assert stage_num == 1, (
             "enable_decoupled_mode requires rollout.pipeline_stage_num to be 1"
         )
+
+    for split in (
+        ("eval",) if only_eval else (("train", "eval") if enable_eval else ("train",))
+    ):
+        path = f"env.{split}"
+        mode_cfg = cfg.env.get(split)
+        env_cfgs = EnvLayout.env_cfgs(mode_cfg, path)
+        if not any(env_cfg.env_type == "bench2dex" for env_cfg in env_cfgs.values()):
+            continue
+
+        from rlinf.envs.sim.bench2dex.spec import validate_bench2dex_env_cfg
+
+        for spec in EnvLayout(mode_cfg, env_world_size, path).specs:
+            if spec.cfg.env_type == "bench2dex":
+                validate_bench2dex_env_cfg(
+                    cfg,
+                    spec.cfg,
+                    model_cfg,
+                    len(spec.ranks),
+                    split,
+                    actor_world_size=(
+                        None
+                        if only_eval
+                        else component_placement.get_world_size("actor")
+                    ),
+                    env_name=spec.name,
+                )
 
     if enable_eval:
         assert cfg.env.get("eval", None) is not None, (
