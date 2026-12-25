@@ -76,7 +76,7 @@ Start a 2-node Ray cluster (:doc:`multi_node`) and the retrieval server (:doc:`S
      rollout.model.model_path=./Qwen2.5-3B-Instruct \
      tools.search.server_addr=0.0.0.0:8000
 
-For a single-node 8-GPU run without multi-node Ray setup, use ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_session_server.yaml`` (FSDP2 actor on GPUs 0–3, 4 TP1 rollout instances on GPUs 4–7) or ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml`` for vLLM 0.34.0 on CUDA 13:
+For a single-node 8-GPU run without multi-node Ray setup, use ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_session_server.yaml`` (FSDP2 actor on GPUs 0–3, 4 TP1 SGLang rollout instances on GPUs 4–7):
 
 .. code-block:: bash
 
@@ -85,10 +85,13 @@ For a single-node 8-GPU run without multi-node Ray setup, use ``examples/agent/s
      rollout.model.model_path=./Qwen2.5-3B-Instruct \
      tools.search.server_addr=localhost:8000
 
-   rlinf train searchr1/train_qwen2.5_fsdp_async_vllm \
-     'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
-     rollout.model.model_path=./Qwen2.5-3B-Instruct \
-     tools.search.server_addr=localhost:8000
+For vLLM 0.34.0 on CUDA 13, ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml`` inherits the GPU placement, paths, and retrieval server address from ``train_qwen2.5_fsdp_async_session_server.yaml``.
+
+In the base YAML, replace the ``/path/to/...`` placeholders in ``rollout.model.model_path`` and ``data.train_data_paths`` with the model directory and training file paths. Set ``tools.search.server_addr`` to the retrieval server address (for example, ``localhost:8000``), then launch training.
+
+.. code-block:: bash
+
+   rlinf train searchr1/train_qwen2.5_fsdp_async_vllm
 
 How It Works
 ------------
@@ -213,15 +216,15 @@ With a single rollout instance, the router still works and logs a warning becaus
 Multi-Node Deployment
 ---------------------
 
-- **Network scope (SGLang):** Rollout engines listen on ``0.0.0.0`` so the router can reach remote nodes. Off-host requests are limited to ``/generate``, ``/health``, ``/server_info``, and ``/model_info``; other control endpoints return HTTP 403 remotely while loopback stays unrestricted.
+- **Network scope (SGLang):** Rollout engines listen on ``0.0.0.0`` so the router can reach remote nodes. Off-host requests are limited to ``/generate``, ``/health``, ``/server_info``, and ``/model_info``; other control endpoints return HTTP 403 remotely (loopback stays unrestricted).
 
-- **Network scope (vLLM):** Single-node servers listen on loopback. In multi-node NCCL runs, each server listens on its Ray node IP and checks the TCP peer IP. Local requests are unrestricted. All remote hosts can call ``/v1/completions``. The server accepts remote weight updates only from the host running actor rank 0. Only the local node can pause or resume generation or query the weight version.
+- **Network scope (vLLM):** Single-node servers listen only on loopback, while multi-node NCCL servers listen on their Ray node IP and filter requests by TCP peer IP. Local requests are unrestricted, and only local clients can pause or resume generation or query the weight version. All remote hosts can call ``/v1/completions``, but only the host running actor rank 0 can send remote weight updates.
 
 - **Idle connections:** Clients must close idle HTTP connections before servers do. Config validation enforces this via ``keep_alive_s`` and ``engine_keep_alive_s``; keep the defaults unless needed.
 
 .. warning::
 
-   Export the same ``NCCL_IB_HCA`` value in both the shell running ``ray start`` and the shell launching training. RLinf propagates the launch process environment to workers.
+   Export the same ``NCCL_IB_HCA`` value in both the shell running ``ray start`` and the shell launching ``train.py``. RLinf propagates the ``train.py`` process environment to workers.
 
    When running vLLM weight transfer, deploy on trusted hosts in an isolated network: weight transfer enables vLLM development routes, CUDA IPC accepts serialized Python objects, and peer-IP filtering grants access at the host level.
 

@@ -233,16 +233,15 @@ Search-R1 强化学习训练
 
       **启动训练（单机 8 卡 FSDP + Session Server）**
 
-      单机 8 卡可直接运行 ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_session_server.yaml``\ （SGLang）或 ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml``\ （CUDA 13 下的 vLLM 0.34.0，通过 ``rlinf install agentic --engine vllm --vllm 0.34.0`` 安装）。
+      在 CUDA 13 上用 ``rlinf install agentic --engine vllm --vllm 0.34.0`` 安装 vLLM 0.34.0，按 **Qwen2.5-3B** 标签页的下载步骤准备模型与数据。
 
-      两份配置均将 FSDP2 放在 GPU 0–3、4 个推理服务放在 GPU 4–7。在 YAML 中替换 ``rollout.model.model_path``、``data.train_data_paths`` 与 ``tools.search.server_addr``\ （默认占位符为 ``/path/to/...``），或在启动时覆盖：
+      vLLM 配置 ``train_qwen2.5_fsdp_async_vllm.yaml`` 继承同目录下的 SGLang 基础配置 ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_session_server.yaml``。两份配置都在 GPU 0–3 上运行 FSDP2 Actor，在 GPU 4–7 上运行 4 个推理服务。
+
+      先在基础配置中将 ``rollout.model.model_path`` 和 ``data.train_data_paths`` 里的 ``/path/to/...`` 占位符分别替换为模型目录和训练文件路径。将 ``tools.search.server_addr`` 设为检索服务地址（如 ``localhost:8000``），再启动训练。
 
       .. code-block:: bash
 
-         rlinf train searchr1/train_qwen2.5_fsdp_async_vllm \
-           rollout.model.model_path=./Qwen2.5-3B-Instruct \
-           'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
-           tools.search.server_addr=localhost:8000
+         rlinf train searchr1/train_qwen2.5_fsdp_async_vllm
 
       各后端支持范围、多节点安全说明与路由配置参见 :doc:`Session Server </rst_source/guides/session_server>`。
 

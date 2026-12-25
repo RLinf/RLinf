@@ -8,7 +8,7 @@ session server 数据面与调度方式、placement 相互独立，同步或共�
 端到端架构
 ----------
 
-在 RLinf 内置的异步部署下，Actor 与 Rollout 放置在互不重叠的 GPU 上，Actor 更新权重期间采样持续运行。主节点负责任务调度与过滤（**控制面**），rollout 节点负责推理生成、多轮或具身交互与轨迹本地暂存（**统一数据面**），Actor 节点负责拉取轨迹并更新权重（**训练面**）。
+在 RLinf 内置的异步配置下，Actor 与 Rollout 放置在互不重叠的 GPU 上，Actor 更新权重期间采样持续运行。主节点负责任务调度与过滤（**控制面**），rollout 节点负责推理生成、多轮或具身交互与轨迹本地暂存（**统一数据面**），Actor 节点负责拉取轨迹并更新权重（**训练面**）。
 
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/session_server_architecture_v2_zh.svg
    :align: center

@@ -233,16 +233,15 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
       **Launch (Single-Node 8×GPU FSDP + Session Server)**
 
-      Use ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_session_server.yaml`` (SGLang) or ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml`` (vLLM 0.34.0 on CUDA 13; install via ``rlinf install agentic --engine vllm --vllm 0.34.0``).
+      On CUDA 13, install vLLM 0.34.0 with ``rlinf install agentic --engine vllm --vllm 0.34.0`` and follow the download step in the **Qwen2.5-3B** tab.
 
-      Both configs place FSDP2 on GPUs 0–3 and four rollout servers on GPUs 4–7. Edit ``rollout.model.model_path``, ``data.train_data_paths``, and ``tools.search.server_addr`` in the YAML (replacing the ``/path/to/...`` placeholders) or pass overrides at launch:
+      The vLLM config ``train_qwen2.5_fsdp_async_vllm.yaml`` inherits from the SGLang base config ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_session_server.yaml`` in the same directory. Both configs place the FSDP2 actor on GPUs 0–3 and four rollout servers on GPUs 4–7.
+
+      In the base YAML, replace the ``/path/to/...`` placeholders in ``rollout.model.model_path`` and ``data.train_data_paths`` with the model directory and training file paths. Set ``tools.search.server_addr`` to the retrieval server address (for example, ``localhost:8000``), then launch training.
 
       .. code-block:: bash
 
-         rlinf train searchr1/train_qwen2.5_fsdp_async_vllm \
-           rollout.model.model_path=./Qwen2.5-3B-Instruct \
-           'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
-           tools.search.server_addr=localhost:8000
+         rlinf train searchr1/train_qwen2.5_fsdp_async_vllm
 
       See :doc:`Session Server </rst_source/guides/session_server>` for backend capabilities, multi-node security notes, and routing options.
 

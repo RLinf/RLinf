@@ -1,7 +1,7 @@
 Session Server
 ==============
 
-Session Server 在 rollout 节点本地保存多轮 Agent 轨迹。节点 0 上的 Buffer Worker 只接收组元数据，Actor 取回各轮输入、回复和 logprob 后组装训练序列。Session Server 通过共享 Router 或直连地址代理 HTTP 推理服务，并提供兼容 OpenAI 的 ``/v1/chat/completions`` 接口。
+Session Server 在 rollout 节点保存多轮 Agent 轨迹。节点 0 上的 Buffer Worker 只接收组元数据，Actor 取回各轮输入、回复和 logprob 后组装训练序列。Session Server 通过共享 Router 或直连地址代理 HTTP 推理服务，并提供兼容 OpenAI 的 ``/v1/chat/completions`` 接口。
 
 多轮图文任务可直接查看 :ref:`在自定义 Agent 中逐轮传图 <session-server-images>`。了解数据流和训练流程，参见 :doc:`Session Server 架构 <../concepts/session_server_architecture>` 与 :doc:`异步 Agent RL <async_agentic>`。具身 SGLang 评测与 RL 训练（使用 ``session_server.transport: channel``）见 :doc:`具身 Rollout 模型（SGLang） <../extending/sglang_embodied_model>`。
 
@@ -76,7 +76,7 @@ Agentic 任务启动校验要求开启异步模式（``runner.async_mode: true``
      rollout.model.model_path=./Qwen2.5-3B-Instruct \
      tools.search.server_addr=0.0.0.0:8000
 
-单机 8 卡运行（无需多节点 Ray 集群）可直接用 ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_session_server.yaml``\ （GPU 0–3 运行 FSDP2 Actor，GPU 4–7 运行 4 个 TP1 推理实例），或在 CUDA 13 环境下改用 ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml`` 运行 vLLM 0.34.0：
+单机 8 卡运行（无需多节点 Ray 集群）可直接用 ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_session_server.yaml``\ （GPU 0–3 运行 FSDP2 Actor，GPU 4–7 运行 4 个 TP1 SGLang Rollout 实例）：
 
 .. code-block:: bash
 
@@ -85,10 +85,13 @@ Agentic 任务启动校验要求开启异步模式（``runner.async_mode: true``
      rollout.model.model_path=./Qwen2.5-3B-Instruct \
      tools.search.server_addr=localhost:8000
 
-   rlinf train searchr1/train_qwen2.5_fsdp_async_vllm \
-     'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
-     rollout.model.model_path=./Qwen2.5-3B-Instruct \
-     tools.search.server_addr=localhost:8000
+在 CUDA 13 上使用 vLLM 0.34.0 时，``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml`` 从上述基础配置 ``train_qwen2.5_fsdp_async_session_server.yaml`` 继承 GPU 分配、模型和数据路径以及检索服务地址。
+
+先在基础配置中将 ``rollout.model.model_path`` 和 ``data.train_data_paths`` 里的 ``/path/to/...`` 占位符分别替换为模型目录和训练文件路径。将 ``tools.search.server_addr`` 设为检索服务地址（如 ``localhost:8000``），再启动训练。
+
+.. code-block:: bash
+
+   rlinf train searchr1/train_qwen2.5_fsdp_async_vllm
 
 工作原理
 --------
@@ -213,15 +216,15 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
 多节点部署
 ----------
 
-- **网络访问控制（SGLang）：** 推理引擎监听 ``0.0.0.0`` 供跨节点 Router 访问。非本机请求仅放行 ``/generate``、``/health``、``/server_info`` 与 ``/model_info``，其余控制接口直接返回 HTTP 403，回环地址不受限。
+- **网络访问控制（SGLang）：** Rollout 引擎监听 ``0.0.0.0`` 供跨节点 Router 访问。非本机请求仅放行 ``/generate``、``/health``、``/server_info`` 与 ``/model_info``，其余控制接口直接返回 HTTP 403（回环地址不受限）。
 
-- **网络访问控制（vLLM）：** 单机部署时只监听回环地址。多机 NCCL 部署时，各服务监听本机 Ray 节点 IP，按 TCP 对端 IP 控制访问。本机请求不受限。所有远端节点都可访问 ``/v1/completions``\ 。跨节点更新权重时，只有 Actor rank 0 所在节点能发起请求。只有本机能暂停或恢复生成、查询权重版本。
+- **网络访问控制（vLLM）：** 单机只监听回环地址，多机 NCCL 部署时各服务监听本机 Ray 节点 IP，按 TCP 对端 IP 控制访问。本机请求不受限，暂停或恢复生成、查询权重版本仅限本机操作。所有远端主机都能访问 ``/v1/completions``，只有 Actor rank 0 所在的主机能跨节点更新权重。
 
 - **空闲连接保活：** 客户端必须先于服务端关闭空闲连接；配置校验会检查 ``keep_alive_s`` 与 ``engine_keep_alive_s``，通常保持默认值即可。
 
 .. warning::
 
-   执行 ``ray start`` 与启动训练的两个 shell 中必须设置相同的 ``NCCL_IB_HCA``，因为 RLinf 会把启动进程的环境变量同步到各 Worker。
+   执行 ``ray start`` 与启动 ``train.py`` 的两个 shell 中必须设置相同的 ``NCCL_IB_HCA``，因为 RLinf 会把 ``train.py`` 的环境变量同步到各 Worker。
 
    启用 vLLM 权重传输时请在隔离网络的可信主机上运行：权重传输会开启 vLLM 开发接口，CUDA IPC 会接收序列化 Python 对象，且对端 IP 过滤按主机粒度授权。
 
