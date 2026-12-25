@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -460,3 +461,67 @@ class ShardTopologyAggregator:
             lease_ttl_s=self._lease_ttl_s,
             healthy_endpoints=healthy_endpoints,
         )
+
+
+class _ShardHeadAggregator:
+    """Aggregate ``GET /health`` across remote ``EnvServer`` shards behind one head URL.
+
+    Shared by both Ray-managed :class:`ClusterShardManager` heads and Ray-free
+    :meth:`EnvServer.from_endpoints` heads so topology stability, degraded shard
+    reporting, and ``free_envs`` / ``shards`` metadata stay identical.
+    """
+
+    def __init__(
+        self,
+        endpoints: Sequence[str],
+        *,
+        env_name: str | None = None,
+        batched: bool | None = None,
+        static_envs: Sequence[Mapping[str, Any]] | None = None,
+        methods: Sequence[str] = (),
+        wrappers: Sequence[str] = (),
+        meta: Mapping[str, Any] | None = None,
+        lease_ttl_s: float | None = None,
+        probe_timeout_s: float = 5.0,
+    ) -> None:
+        self._topology = ShardTopologyAggregator(
+            endpoints,
+            env_name=env_name,
+            batched=batched,
+            static_envs=static_envs,
+            methods=methods,
+            wrappers=wrappers,
+            meta=meta,
+            lease_ttl_s=lease_ttl_s,
+        )
+        self._probe_timeout_s: float = float(probe_timeout_s)
+
+    async def _probe(self, url: str) -> dict[str, Any] | None:
+        from rlinf.scheduler.connection.http import HTTPClient
+
+        try:
+            async with HTTPClient(
+                url, transport="http-json", timeout_s=self._probe_timeout_s
+            ) as http:
+                data = await http.get("/health", timeout_s=self._probe_timeout_s)
+            if (
+                isinstance(data, Mapping)
+                and str(data.get("status") or "ok") != "unhealthy"
+            ):
+                return dict(data)
+        except Exception:
+            pass
+        return None
+
+    async def collect(
+        self, *, strict_consistency: bool = False
+    ) -> tuple[dict[str, Any], int]:
+        """Probe all shards concurrently and build the aggregated ``/health`` payload."""
+        endpoints = self._topology.endpoints
+        responses = await asyncio.gather(*(self._probe(u) for u in endpoints))
+        snapshot = self._topology.aggregate(
+            list(zip(endpoints, responses)),
+            strict_consistency=strict_consistency,
+            strict_batched=strict_consistency,
+        )
+        return snapshot.to_health_payload(), snapshot.healthy_endpoints
