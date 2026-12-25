@@ -76,6 +76,7 @@ from rlinf.scheduler.worker.worker import (
     WorkerCMDType,
     _TrackedRLock,
 )
+from rlinf.scheduler.worker.worker_group import CallRecoveryState
 
 
 @pytest.fixture(scope="module")
@@ -1689,23 +1690,19 @@ class TestSchedulerRuntimeVerification:
                 res._max_restarts = max_restarts
                 res._max_func_retries = max_func_retries
                 res._failover = False
-                res._restart_counts = dict.fromkeys(target_ranks, 0)
-                res._func_retry_counts = dict.fromkeys(target_ranks, 0)
+                active = set(self.wg._active_ranks())
+                res._recovery = CallRecoveryState(
+                    target_ranks,
+                    max_restarts=max_restarts,
+                    max_func_retries=max_func_retries,
+                    initial_dispatched_ranks=active,
+                )
                 res._last_errors = {}
                 res._failure_exception = None
                 res._wait_done = False
                 res._done_event = threading.Event()
                 res._state_lock = threading.RLock()
-                res._pending_replay_refs = {}
-                res._failed_ranks = set()
-                res._resolved_ranks = set()
-                res._terminal_ranks = set()
-                res._cancelled_ranks = set()
                 res._replay_condition = threading.Condition(res._state_lock)
-                active = set(self.wg._active_ranks())
-                res._ranks_waiting_for_replay = {
-                    r for r in target_ranks if r not in active
-                }
                 res._remote_results_by_rank = {
                     r: f"init-{r}" for r in target_ranks if r in active
                 }
@@ -1768,15 +1765,15 @@ class TestSchedulerRuntimeVerification:
                     for c in self.calls
                     if not c._wait_done
                     and rank in c._target_ranks
-                    and rank not in c._resolved_ranks
-                    and rank not in c._terminal_ranks
+                    and rank not in c._recovery.resolved_ranks
+                    and rank not in c._recovery.terminal_ranks
                 ]
                 if not live_calls:
                     return
                 call = data.draw(st.sampled_from(live_calls))
                 with call._state_lock:
-                    call._pending_replay_refs.pop(rank, None)
-                    call._failed_ranks.add(rank)
+                    call._recovery.pending_replay_refs.pop(rank, None)
+                    call._recovery.failed_ranks.add(rank)
                     from rlinf.scheduler.trace import emit_scheduler_trace
 
                     emit_scheduler_trace(
@@ -1798,13 +1795,13 @@ class TestSchedulerRuntimeVerification:
                     for c in self.calls
                     if not c._wait_done
                     and rank in c._target_ranks
-                    and rank not in c._resolved_ranks
-                    and rank not in c._terminal_ranks
+                    and rank not in c._recovery.resolved_ranks
+                    and rank not in c._recovery.terminal_ranks
                     and (
-                        rank in c._pending_replay_refs
+                        rank in c._recovery.pending_replay_refs
                         or (
-                            rank not in c._failed_ranks
-                            and rank not in c._ranks_waiting_for_replay
+                            rank not in c._recovery.failed_ranks
+                            and rank not in c._recovery.ranks_waiting_for_replay
                         )
                     )
                 ]
@@ -1812,9 +1809,8 @@ class TestSchedulerRuntimeVerification:
                     return
                 call = data.draw(st.sampled_from(live_calls))
                 with call._state_lock:
-                    call._pending_replay_refs.pop(rank, None)
-                    call._resolved_ranks.add(rank)
-                    call._failed_ranks.discard(rank)
+                    call._recovery.pending_replay_refs.pop(rank, None)
+                    call._recovery.record_resolved(rank)
                     from rlinf.scheduler.trace import emit_scheduler_trace
 
                     emit_scheduler_trace(
@@ -1845,7 +1841,7 @@ class TestSchedulerRuntimeVerification:
                 # Consume any queued replay refs as if _wait_for_results picked them up.
                 for call in self.calls:
                     with call._state_lock:
-                        call._pending_replay_refs.clear()
+                        call._recovery.pending_replay_refs.clear()
                 self._sync()
 
             @precondition(lambda self: len(self.calls) > 0)
@@ -1891,10 +1887,11 @@ class TestSchedulerRuntimeVerification:
                 self._sync()
                 for call in self.calls:
                     with call._state_lock:
-                        assert not (call._resolved_ranks & call._terminal_ranks)
+                        rec = call._recovery
+                        assert not (rec.resolved_ranks & rec.terminal_ranks)
                         for r in call._target_ranks:
-                            assert call._restart_counts[r] <= call._max_restarts
-                            assert call._func_retry_counts[r] <= call._max_func_retries
+                            assert rec.restart_counts[r] <= call._max_restarts
+                            assert rec.func_retry_counts[r] <= call._max_func_retries
                 if self.wg._is_shut_down:
                     assert not self.wg._snapshot_pending_recovery_ranks()
 
@@ -4276,16 +4273,10 @@ class TestSchedulerRuntimeVerification:
         res._max_func_retries = 2
         res._failover = False
         res._on_error = None
-        res._restart_counts = {0: 0}
-        res._func_retry_counts = {0: 0}
+        res._recovery = CallRecoveryState([0], max_restarts=2, max_func_retries=2)
+        res._recovery.failed_ranks.add(0)
         res._state_lock = threading.RLock()
         res._replay_condition = threading.Condition(res._state_lock)
-        res._pending_replay_refs = {}
-        res._ranks_waiting_for_replay = set()
-        res._failed_ranks = {0}
-        res._resolved_ranks = set()
-        res._terminal_ranks = set()
-        res._cancelled_ranks = set()
         res._wait_done = False
         res._schedule_on_ranks = lambda ranks: {r: f"ref-{r}" for r in ranks}
         wg._register_inflight_result(res)
@@ -4955,29 +4946,14 @@ class TestSchedulerRuntimeVerification:
         w_bcast.broadcast(object="x", groups=[("rollout", [10, 2])])
         assert captured_conn_names == ["cg-rollout:2-rollout:10"]
 
-        # 6. _mark_ranks_terminal_if_exhausted must NOT mark a rank terminal while
-        #    its popped replay ref is actively executing (neither failed nor waiting),
-        #    preventing AR-3 violations when that replay succeeds.
-        wg_ex = WorkerGroup(Worker, (), {})
-        wg_ex._worker_group_name = "wg_ar3_guard"
-        res_ex = object.__new__(WorkerGroupFuncResult)
-        res_ex._worker_group = wg_ex
-        res_ex._call_id = "call-ar3-guard"
-        res_ex._target_ranks = [0]
-        res_ex._max_restarts = 1
-        res_ex._max_func_retries = 1
-        res_ex._restart_counts = {0: 1}
-        res_ex._func_retry_counts = {0: 1}
-        res_ex._state_lock = threading.RLock()
-        res_ex._replay_condition = threading.Condition(res_ex._state_lock)
-        res_ex._pending_replay_refs = {}
-        res_ex._ranks_waiting_for_replay = set()
-        res_ex._failed_ranks = set()
-        res_ex._resolved_ranks = set()
-        res_ex._terminal_ranks = set()
-        res_ex._cancelled_ranks = set()
-        res_ex._mark_ranks_terminal_if_exhausted([0])
-        assert 0 not in res_ex._terminal_ranks
+        # 6. CallRecoveryState.mark_ranks_terminal_if_exhausted must NOT mark a
+        #    rank terminal while its popped replay ref is actively executing
+        #    (neither failed nor waiting), preventing AR-3 violations on success.
+        rec_ex = CallRecoveryState([0], max_restarts=1, max_func_retries=1)
+        rec_ex.restart_counts[0] = 1
+        rec_ex.func_retry_counts[0] = 1
+        assert rec_ex.mark_ranks_terminal_if_exhausted([0]) == []
+        assert 0 not in rec_ex.terminal_ranks
 
         # 7. _recover_inflight_ranks must conjoin _still_needs_recovery and
         #    _can_attempt_recovery on the SAME call (an already-resolved sibling
@@ -5076,61 +5052,41 @@ class TestSchedulerRuntimeVerification:
                 torch.zeros(1), device="cuda", channel_id=0, src=0, async_op=False
             )
 
-        # 10. _schedule_replay_on_recovered_ranks drops replay if rank became terminal
-        #     while _state_lock was released during _schedule_on_ranks (AR-3).
-        res_term = object.__new__(WorkerGroupFuncResult)
-        res_term._worker_group = wg_ex
-        res_term._call_id = "call-ar3-mid-replay"
-        res_term._target_ranks = [0]
-        res_term._max_restarts = 2
-        res_term._max_func_retries = 2
-        res_term._restart_counts = {0: 1}
-        res_term._func_retry_counts = {0: 0}
-        res_term._state_lock = threading.RLock()
-        res_term._replay_condition = threading.Condition(res_term._state_lock)
-        res_term._pending_replay_refs = {}
-        res_term._ranks_waiting_for_replay = {0}
-        res_term._failed_ranks = {0}
-        res_term._resolved_ranks = set()
-        res_term._terminal_ranks = set()
-        res_term._cancelled_ranks = set()
+        # 10. commit_scheduled_replays drops replay if rank became cancelled/terminal
+        #     while popped for scheduling (AR-3), both when failed and wait-only.
+        rec_term = CallRecoveryState(
+            [0], max_restarts=2, max_func_retries=2, initial_dispatched_ranks=[]
+        )
+        rec_term.restart_counts[0] = 1
+        rec_term.failed_ranks.add(0)
+        claimed = rec_term.claim_replayable_ranks([0])
+        assert claimed == [0]
+        rec_term.mark_ranks_terminal_forced([0])
+        replayed, newly_terminal = rec_term.commit_scheduled_replays(
+            claimed, {0: object()}
+        )
+        assert replayed == []
+        assert newly_terminal == [] or 0 in rec_term.terminal_ranks
+        assert rec_term.pending_replay_refs == {}
+        assert rec_term.func_retry_counts[0] == 0
+        assert 0 in rec_term.terminal_ranks
 
-        def _sched_then_mark_terminal(ranks):
-            res_term._mark_ranks_terminal_forced(ranks)
-            return {0: object()}
-
-        res_term._schedule_on_ranks = _sched_then_mark_terminal
-        res_term._schedule_replay_on_recovered_ranks([0])
-        assert res_term._pending_replay_refs == {}
-        assert res_term._func_retry_counts[0] == 0
-        assert 0 in res_term._terminal_ranks
-
-        # Same cancellation race when rank was ONLY in _ranks_waiting_for_replay
-        # (dispatched during pending recovery, _failed_ranks empty): must transition
-        # to _terminal_ranks instead of stranding wait().
-        res_wait_only = object.__new__(WorkerGroupFuncResult)
-        res_wait_only._worker_group = wg_ex
-        res_wait_only._call_id = "call-ar3-wait-only-cancel"
-        res_wait_only._target_ranks = [0]
-        res_wait_only._max_restarts = 2
-        res_wait_only._max_func_retries = 2
-        res_wait_only._restart_counts = {0: 0}
-        res_wait_only._func_retry_counts = {0: 0}
-        res_wait_only._state_lock = threading.RLock()
-        res_wait_only._replay_condition = threading.Condition(res_wait_only._state_lock)
-        res_wait_only._pending_replay_refs = {}
-        res_wait_only._ranks_waiting_for_replay = {0}
-        res_wait_only._failed_ranks = set()
-        res_wait_only._resolved_ranks = set()
-        res_wait_only._terminal_ranks = set()
-        res_wait_only._cancelled_ranks = set()
-        res_wait_only._schedule_on_ranks = lambda ranks: (
-            res_wait_only._mark_ranks_terminal_forced(ranks),
-            {0: object()},
-        )[1]
-        res_wait_only._schedule_replay_on_recovered_ranks([0])
-        assert res_wait_only._pending_replay_refs == {}
-        assert 0 in res_wait_only._terminal_ranks
+        # Same cancellation race when rank was ONLY in ranks_waiting_for_replay
+        # (dispatched during pending recovery, failed_ranks empty): must transition
+        # to terminal_ranks instead of stranding wait().
+        rec_wait_only = CallRecoveryState(
+            [0], max_restarts=2, max_func_retries=2, initial_dispatched_ranks=[]
+        )
+        claimed_wait = rec_wait_only.claim_replayable_ranks([0])
+        assert claimed_wait == [0]
+        rec_wait_only.mark_ranks_terminal_forced([0])
+        replayed_w, newly_term_w = rec_wait_only.commit_scheduled_replays(
+            claimed_wait, {0: object()}
+        )
+        assert replayed_w == []
+        assert newly_term_w == [0]
+        assert rec_wait_only.pending_replay_refs == {}
+        assert 0 in rec_wait_only.terminal_ranks
 
         spec = SchedulerSpec()
         assert spec.consume_trace_file(trace_path) > 0
@@ -8170,6 +8126,7 @@ class TestSchedulerRuntimeVerification:
             AsyncFuncWork,
         )
         from rlinf.scheduler.worker.worker_group import (
+            CallRecoveryState,
             ErrorPolicy,
             WorkerGroup,
             WorkerGroupFuncResult,
@@ -8225,12 +8182,7 @@ class TestSchedulerRuntimeVerification:
         sibling = WorkerGroupFuncResult.__new__(WorkerGroupFuncResult)
         sibling._call_id = "sib-1"
         sibling._target_ranks = [1]
-        sibling._resolved_ranks = set()
-        sibling._cancelled_ranks = set()
-        sibling._pending_replay_refs = {}
-        sibling._failed_ranks = set()
-        sibling._ranks_waiting_for_replay = set()
-        sibling._terminal_ranks = set()
+        sibling._recovery = CallRecoveryState([1], max_restarts=0, max_func_retries=0)
         sibling._state_lock = threading.RLock()
         sibling._replay_condition = threading.Condition(sibling._state_lock)
         sibling._worker_group = wg2
@@ -8263,7 +8215,7 @@ class TestSchedulerRuntimeVerification:
             )
             assert r_stale.wait() == [None]
         assert 1 not in wg2._cancelled_recovery_ranks
-        assert 1 not in sibling._cancelled_ranks
+        assert 1 not in sibling._recovery.cancelled_ranks
         assert wg2._active_ranks() == [1]
 
         # 3. _unregister_dead_rank_on_raise skips WorkerManager when rank already removed.

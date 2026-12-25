@@ -19,6 +19,8 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from enum import Enum
@@ -2521,6 +2523,328 @@ class WorkerGroupFunc:
             )
 
 
+class CallRecoveryState:
+    """Pure state machine tracking per-rank recovery budgets, replay, and terminal states.
+
+    Owns all recovery accounting for a single :class:`WorkerGroupFuncResult` call
+    without spawning threads or calling Ray APIs. Callers serialize access with
+    their own lock when driving transitions from multiple threads.
+    """
+
+    def __init__(
+        self,
+        target_ranks: Sequence[int],
+        *,
+        max_restarts: int,
+        max_func_retries: int,
+        initial_dispatched_ranks: Iterable[int] | None = None,
+    ) -> None:
+        """Initialize per-rank budgets and initial replay-wait sets.
+
+        Args:
+            target_ranks: Ranks targeted by the logical call.
+            max_restarts: Per-rank worker restart budget (``-1`` for unlimited).
+            max_func_retries: Per-rank replay budget (``-1`` for unlimited).
+            initial_dispatched_ranks: Ranks that received an initial remote
+                dispatch. Ranks in ``target_ranks`` absent from this set start
+                in ``ranks_waiting_for_replay``. Defaults to all ``target_ranks``.
+        """
+        self.target_ranks: tuple[int, ...] = tuple(target_ranks)
+        self._target_rank_set: frozenset[int] = frozenset(self.target_ranks)
+        self.max_restarts: int = max_restarts
+        self.max_func_retries: int = max_func_retries
+        self.restart_counts: dict[int, int] = dict.fromkeys(self.target_ranks, 0)
+        self.func_retry_counts: dict[int, int] = dict.fromkeys(self.target_ranks, 0)
+        self.pending_replay_refs: dict[int, Any] = {}
+        dispatched = (
+            set(self.target_ranks)
+            if initial_dispatched_ranks is None
+            else set(initial_dispatched_ranks)
+        )
+        self.ranks_waiting_for_replay: set[int] = (
+            set(self.target_ranks) - dispatched if self.recovery_enabled else set()
+        )
+        self.failed_ranks: set[int] = set()
+        self.resolved_ranks: set[int] = set()
+        self.terminal_ranks: set[int] = set()
+        self.cancelled_ranks: set[int] = set()
+
+    @property
+    def recovery_enabled(self) -> bool:
+        """Return whether auto-recovery is enabled for this logical call."""
+        return self.max_restarts != 0 and self.max_func_retries != 0
+
+    def has_restart_budget(self, rank: int) -> bool:
+        """Return whether this call can spend another restart on ``rank``."""
+        return self.max_restarts == -1 or self.restart_counts[rank] < self.max_restarts
+
+    def has_func_retry_budget(self, rank: int) -> bool:
+        """Return whether this call can spend another replay on ``rank``."""
+        return (
+            self.max_func_retries == -1
+            or self.func_retry_counts[rank] < self.max_func_retries
+        )
+
+    def can_attempt_recovery(self, rank: int) -> bool:
+        """Return whether ``rank`` is eligible for another recovery attempt."""
+        if rank not in self._target_rank_set:
+            return False
+        if (
+            rank in self.terminal_ranks
+            or rank in self.resolved_ranks
+            or rank in self.cancelled_ranks
+        ):
+            return False
+        return self.has_restart_budget(rank) and self.has_func_retry_budget(rank)
+
+    def begin_recovery_attempt(
+        self, ranks: Sequence[int], *, charge_restart: bool = True
+    ) -> list[tuple[int, int]]:
+        """Mark owed ranks as waiting for replay and charge restart budget when relaunching.
+
+        Args:
+            ranks: Candidate ranks entering a recovery cycle.
+            charge_restart: Whether this cycle relaunches actors (consumes
+                restart budget) versus replaying onto already-active actors.
+
+        Returns:
+            List of ``(rank, new_restart_count)`` pairs where restart budget
+            was spent.
+        """
+        spent: list[tuple[int, int]] = []
+        for rank in ranks:
+            # Fan-out reaches every inflight call: skip ranks this call has
+            # already resolved or queued a replay for, so a cycle for another
+            # call cannot replay completed work or re-spend this call's budget.
+            if rank in self.resolved_ranks or rank in self.pending_replay_refs:
+                continue
+            needs_recovery = (
+                rank in self.failed_ranks or rank in self.ranks_waiting_for_replay
+            )
+            if needs_recovery and self.can_attempt_recovery(rank):
+                self.ranks_waiting_for_replay.add(rank)
+                if charge_restart:
+                    self.restart_counts[rank] += 1
+                    spent.append((rank, self.restart_counts[rank]))
+        return spent
+
+    def claim_replayable_ranks(self, ranks: Sequence[int]) -> list[int]:
+        """Pop waiting ranks eligible for replay before releasing the lock to dispatch.
+
+        Args:
+            ranks: Recovered ranks available for replay.
+
+        Returns:
+            Ordered deduplicated list of ranks claimed for scheduling.
+        """
+        replayable: list[int] = []
+        seen: set[int] = set()
+        for rank in ranks:
+            if rank in seen:
+                continue
+            if (
+                rank in self._target_rank_set
+                and rank in self.ranks_waiting_for_replay
+                and rank not in self.resolved_ranks
+                and rank not in self.terminal_ranks
+                and rank not in self.cancelled_ranks
+                and rank not in self.pending_replay_refs
+                and self.recovery_enabled
+                and self.has_func_retry_budget(rank)
+            ):
+                seen.add(rank)
+                self.ranks_waiting_for_replay.remove(rank)
+                replayable.append(rank)
+        return replayable
+
+    def commit_scheduled_replays(
+        self,
+        replayable_ranks: Sequence[int],
+        replay_refs: Mapping[int, Any],
+    ) -> tuple[list[tuple[int, int]], list[int]]:
+        """Commit scheduled replay refs after re-acquiring the state lock.
+
+        Handles concurrent cancellation/termination while scheduling ran
+        outside the lock, records retry budget for accepted replays, and
+        returns unscheduled ranks to ``ranks_waiting_for_replay``.
+
+        Args:
+            replayable_ranks: Ranks previously returned by
+                :meth:`claim_replayable_ranks`.
+            replay_refs: Subset of ``replayable_ranks`` that were successfully
+                scheduled, mapped to their future/ref handles.
+
+        Returns:
+            Tuple ``(replayed, newly_terminal)`` where ``replayed`` lists
+            ``(rank, new_func_retry_count)`` pairs accepted for execution and
+            ``newly_terminal`` lists ranks transitioned to ``terminal_ranks``.
+        """
+        newly_terminal: list[int] = []
+        for rank in replayable_ranks:
+            if (
+                rank in self.cancelled_ranks
+                and rank not in self.resolved_ranks
+                and rank not in self.terminal_ranks
+            ):
+                # Cancelled while popped from ranks_waiting_for_replay: mark
+                # terminal so wait() never hangs.
+                self.failed_ranks.discard(rank)
+                self.terminal_ranks.add(rank)
+                newly_terminal.append(rank)
+
+        replayed: list[tuple[int, int]] = []
+        accepted_refs: dict[int, Any] = {}
+        for rank, ref in replay_refs.items():
+            if (
+                rank in self.terminal_ranks
+                or rank in self.cancelled_ranks
+                or rank in self.resolved_ranks
+            ):
+                continue
+            accepted_refs[rank] = ref
+            self.func_retry_counts[rank] += 1
+            self.failed_ranks.discard(rank)
+            replayed.append((rank, self.func_retry_counts[rank]))
+
+        unscheduled = [
+            rank
+            for rank in replayable_ranks
+            if rank not in replay_refs
+            and rank not in self.terminal_ranks
+            and rank not in self.cancelled_ranks
+            and rank not in self.resolved_ranks
+        ]
+        self.ranks_waiting_for_replay.update(unscheduled)
+        self.pending_replay_refs.update(accepted_refs)
+        return replayed, newly_terminal
+
+    def still_needs_recovery(self, rank: int, *, wait_done: bool = False) -> bool:
+        """Return whether this call still owes ``rank`` a replay."""
+        if wait_done:
+            return False
+        if (
+            rank in self.resolved_ranks
+            or rank in self.pending_replay_refs
+            or rank in self.terminal_ranks
+        ):
+            return False
+        return rank in self.failed_ranks or rank in self.ranks_waiting_for_replay
+
+    def mark_ranks_terminal_if_exhausted(self, ranks: Sequence[int]) -> list[int]:
+        """Transition owed ranks with no remaining recovery budget to terminal.
+
+        Args:
+            ranks: Candidate ranks checked after a recovery cycle.
+
+        Returns:
+            List of ranks newly added to ``terminal_ranks``.
+        """
+        newly_terminal: list[int] = []
+        for rank in ranks:
+            if rank not in self._target_rank_set:
+                continue
+            if rank in self.resolved_ranks or rank in self.pending_replay_refs:
+                continue
+            if (
+                rank not in self.failed_ranks
+                and rank not in self.ranks_waiting_for_replay
+            ):
+                # Replay ref was already popped and is actively executing; do
+                # not mark terminal while it may succeed.
+                continue
+            if self.can_attempt_recovery(rank):
+                # Still recoverable: leave it owed for a later recovery cycle.
+                continue
+            self.ranks_waiting_for_replay.discard(rank)
+            if rank not in self.terminal_ranks:
+                self.terminal_ranks.add(rank)
+                newly_terminal.append(rank)
+        return newly_terminal
+
+    def mark_ranks_terminal_forced(self, ranks: Sequence[int]) -> list[int]:
+        """Cancel unresolved ranks immediately (e.g. explicit scale_down or shutdown).
+
+        Args:
+            ranks: Ranks explicitly cancelled or removed.
+
+        Returns:
+            List of ranks newly added to ``terminal_ranks``.
+        """
+        newly_terminal: list[int] = []
+        for rank in ranks:
+            if rank not in self._target_rank_set:
+                continue
+            if rank in self.resolved_ranks:
+                continue
+            # Record cancellation even for actively executing ranks so a late
+            # failure cannot replay onto a later replacement actor.
+            self.cancelled_ranks.add(rank)
+            if rank in self.pending_replay_refs:
+                continue
+            if (
+                rank not in self.failed_ranks
+                and rank not in self.ranks_waiting_for_replay
+            ):
+                continue
+            self.ranks_waiting_for_replay.discard(rank)
+            self.failed_ranks.discard(rank)
+            if rank not in self.terminal_ranks:
+                self.terminal_ranks.add(rank)
+                newly_terminal.append(rank)
+        return newly_terminal
+
+    def record_resolved(self, rank: int) -> None:
+        """Record that ``rank`` completed successfully."""
+        self.resolved_ranks.add(rank)
+        self.failed_ranks.discard(rank)
+
+    def record_recovery_failure(
+        self, rank: int, *, group_shut_down: bool = False
+    ) -> tuple[bool, bool]:
+        """Record a rank failure when recovery is enabled.
+
+        Args:
+            rank: Failed rank.
+            group_shut_down: Whether the owning worker group has shut down.
+
+        Returns:
+            Tuple ``(should_trigger_recovery, became_terminal)``.
+        """
+        if rank in self.pending_replay_refs or rank in self.terminal_ranks:
+            return False, False
+        if rank in self.cancelled_ranks or group_shut_down:
+            self.terminal_ranks.add(rank)
+            return False, True
+        self.failed_ranks.add(rank)
+        return True, False
+
+    def consume_replay_decision(
+        self, unresolved_ranks: Sequence[int]
+    ) -> tuple[dict[int, Any], list[int]]:
+        """Pop ready replay refs and report terminal ranks among ``unresolved_ranks``."""
+        replay_refs = {
+            rank: self.pending_replay_refs.pop(rank)
+            for rank in list(unresolved_ranks)
+            if rank in self.pending_replay_refs
+        }
+        terminal_ranks = [
+            rank for rank in unresolved_ranks if rank in self.terminal_ranks
+        ]
+        return replay_refs, terminal_ranks
+
+    def stalled_ranks(
+        self,
+        unresolved_ranks: Iterable[int],
+        recovering_ranks: AbstractSet[int],
+    ) -> list[int]:
+        """Return unresolved ranks neither actively recovering nor queued for replay."""
+        return sorted(
+            rank
+            for rank in unresolved_ranks
+            if rank not in recovering_ranks and rank not in self.pending_replay_refs
+        )
+
+
 class WorkerGroupFuncResult:
     """A result object that contains the results of a function executed on a WorkerGroup."""
 
@@ -2588,22 +2912,17 @@ class WorkerGroupFuncResult:
         self._max_func_retries = max_func_retries
         self._failover = failover
         self._on_error = on_error
-        self._restart_counts = dict.fromkeys(target_ranks, 0)
-        self._func_retry_counts = dict.fromkeys(target_ranks, 0)
+        self._recovery = CallRecoveryState(
+            target_ranks,
+            max_restarts=max_restarts,
+            max_func_retries=max_func_retries,
+            initial_dispatched_ranks=self._remote_results_by_rank.keys(),
+        )
         self._last_errors: dict[int, BaseException | str] = {}
         self._failure_exception: WorkerGroupFuncExecutionError | None = None
         self._wait_done = False
         self._done_event = threading.Event()
         self._state_lock = threading.RLock()
-        self._pending_replay_refs: dict[int, ray.remote_function.RemoteFunction] = {}
-        self._ranks_waiting_for_replay: set[int] = set(target_ranks) - set(
-            self._remote_results_by_rank
-        )
-        self._failed_ranks: set[int] = set()
-        # Ranks whose result this call has already collected.
-        self._resolved_ranks: set[int] = set()
-        self._terminal_ranks: set[int] = set()
-        self._cancelled_ranks: set[int] = set()
         self._replay_condition = threading.Condition(self._state_lock)
 
         # Every definition should be put before the thread starts
@@ -2675,219 +2994,100 @@ class WorkerGroupFuncResult:
 
     def _has_restart_budget(self, rank: int) -> bool:
         """Return whether this call can spend another restart on the rank."""
-        return (
-            self._max_restarts == -1 or self._restart_counts[rank] < self._max_restarts
-        )
+        return self._recovery.has_restart_budget(rank)
 
     def _has_func_retry_budget(self, rank: int) -> bool:
         """Return whether this call can spend another replay on the rank."""
-        return (
-            self._max_func_retries == -1
-            or self._func_retry_counts[rank] < self._max_func_retries
-        )
+        return self._recovery.has_func_retry_budget(rank)
 
     def _recovery_enabled(self) -> bool:
         """Return whether recovery is configured for this logical call."""
-        return self._max_restarts != 0 and self._max_func_retries != 0
+        return self._recovery.recovery_enabled
 
     def _can_attempt_recovery(self, rank: int) -> bool:
         """Return whether this logical call can still recover the given rank."""
         with self._state_lock:
-            if rank not in self._target_ranks:
-                return False
-            if (
-                rank in self._terminal_ranks
-                or rank in self._resolved_ranks
-                or rank in self._cancelled_ranks
-            ):
-                return False
-            return self._has_restart_budget(rank) and self._has_func_retry_budget(rank)
+            return self._recovery.can_attempt_recovery(rank)
 
     def _begin_recovery_attempt(
         self, ranks: list[int], *, charge_restart: bool = True
     ) -> None:
         """Consume one restart budget (when relaunching) for every rank this call needs recovered."""
         with self._state_lock:
-            for rank in ranks:
-                # Fan-out reaches every inflight call: skip ranks this call has
-                # already resolved or queued a replay for, so a cycle for another
-                # call can't replay completed work or re-spend this call's budget.
-                if rank in self._resolved_ranks or rank in self._pending_replay_refs:
-                    continue
-                needs_recovery = (
-                    rank in self._failed_ranks or rank in self._ranks_waiting_for_replay
+            spent = self._recovery.begin_recovery_attempt(
+                ranks, charge_restart=charge_restart
+            )
+            for rank, restart_count in spent:
+                emit_scheduler_trace(
+                    "ar_budget_spent",
+                    call_id=self._call_id,
+                    group_name=self._worker_group._worker_group_name,
+                    rank=rank,
+                    restart_count=restart_count,
+                    max_restarts=self._max_restarts,
                 )
-                if needs_recovery and self._can_attempt_recovery(rank):
-                    self._ranks_waiting_for_replay.add(rank)
-                    if charge_restart:
-                        self._restart_counts[rank] += 1
-                        emit_scheduler_trace(
-                            "ar_budget_spent",
-                            call_id=self._call_id,
-                            group_name=self._worker_group._worker_group_name,
-                            rank=rank,
-                            restart_count=self._restart_counts[rank],
-                            max_restarts=self._max_restarts,
-                        )
 
     def _schedule_replay_on_recovered_ranks(self, ranks: list[int]) -> None:
         """Replay this call on recovered ranks that were part of the call."""
         with self._state_lock:
-            replayable_ranks = [
-                rank
-                for rank in ranks
-                if rank in self._target_ranks
-                and rank in self._ranks_waiting_for_replay
-                # Skip resolved ranks, and never overwrite an un-consumed replay
-                # ref: ``_pending_replay_refs`` is a dict, so re-scheduling would
-                # drop and orphan the queued ref. Leave the rank in the waiting
-                # set for a later cycle once the current ref is consumed.
-                and rank not in self._resolved_ranks
-                and rank not in self._pending_replay_refs
-            ]
-            for rank in replayable_ranks:
-                self._ranks_waiting_for_replay.remove(rank)
+            replayable_ranks = self._recovery.claim_replayable_ranks(ranks)
         if not replayable_ranks:
             return
         # Resubmit the same logical function only on the ranks that just came back.
         replay_refs = self._schedule_on_ranks(replayable_ranks)
         with self._replay_condition:
-            for rank in replayable_ranks:
-                if (
-                    rank in self._cancelled_ranks
-                    and rank not in self._resolved_ranks
-                    and rank not in self._terminal_ranks
-                ):
-                    # Cancelled while popped from _ranks_waiting_for_replay for
-                    # _schedule_on_ranks: transition to terminal so wait() never hangs.
-                    self._failed_ranks.discard(rank)
-                    self._terminal_ranks.add(rank)
-                    emit_scheduler_trace(
-                        "ar_rank_terminal",
-                        call_id=self._call_id,
-                        group_name=self._worker_group._worker_group_name,
-                        rank=rank,
-                    )
-            accepted_refs: dict[int, ray.remote_function.RemoteFunction] = {}
-            for rank, ref in replay_refs.items():
-                if (
-                    rank in self._terminal_ranks
-                    or rank in self._cancelled_ranks
-                    or rank in self._resolved_ranks
-                ):
-                    # Rank became terminal/cancelled/resolved while _state_lock
-                    # was released; drop the replay.
-                    continue
-                accepted_refs[rank] = ref
-                self._func_retry_counts[rank] += 1
-                self._failed_ranks.discard(rank)
+            replayed, newly_terminal = self._recovery.commit_scheduled_replays(
+                replayable_ranks, replay_refs
+            )
+            for rank in newly_terminal:
+                emit_scheduler_trace(
+                    "ar_rank_terminal",
+                    call_id=self._call_id,
+                    group_name=self._worker_group._worker_group_name,
+                    rank=rank,
+                )
+            for rank, func_retry_count in replayed:
                 emit_scheduler_trace(
                     "ar_replay_scheduled",
                     call_id=self._call_id,
                     group_name=self._worker_group._worker_group_name,
                     rank=rank,
-                    func_retry_count=self._func_retry_counts[rank],
+                    func_retry_count=func_retry_count,
                     max_func_retries=self._max_func_retries,
                 )
-            unscheduled = [
-                r
-                for r in replayable_ranks
-                if r not in replay_refs
-                and r not in self._terminal_ranks
-                and r not in self._cancelled_ranks
-                and r not in self._resolved_ranks
-            ]
-            self._ranks_waiting_for_replay.update(unscheduled)
-            self._pending_replay_refs.update(accepted_refs)
             self._replay_condition.notify_all()
 
     def _still_needs_recovery(self, rank: int) -> bool:
-        """Whether this call still needs the rank recovered.
-
-        True when this call owes the rank a replay -- either it failed the rank
-        or the rank was unavailable at dispatch (``_ranks_waiting_for_replay``)
-        -- and has not reached a final state for it (resolved, replay queued, or
-        terminal). Recovery continues while *any* inflight call still needs the
-        rank, so a call that needs it later is not starved by another call's
-        decision.
-        """
+        """Whether this call still needs the rank recovered."""
         with self._state_lock:
-            if self._wait_done:
-                return False
-            if (
-                rank in self._resolved_ranks
-                or rank in self._pending_replay_refs
-                or rank in self._terminal_ranks
-            ):
-                return False
-            return rank in self._failed_ranks or rank in self._ranks_waiting_for_replay
+            return self._recovery.still_needs_recovery(rank, wait_done=self._wait_done)
 
     def _mark_ranks_terminal_if_exhausted(self, ranks: list[int]) -> None:
         """Mark ranks as terminal once this call can no longer replay them."""
         with self._replay_condition:
-            changed = False
-            for rank in ranks:
-                if rank not in self._target_ranks:
-                    continue
-                if rank in self._resolved_ranks or rank in self._pending_replay_refs:
-                    continue
-                if (
-                    rank not in self._failed_ranks
-                    and rank not in self._ranks_waiting_for_replay
-                ):
-                    # Replay ref was already popped and is actively executing on
-                    # _wait_thread; do not mark terminal while it may succeed.
-                    continue
-                if self._can_attempt_recovery(rank):
-                    # Still recoverable: leave it owed in ``_ranks_waiting_for_replay``
-                    # so a later cycle reschedules it. Discarding here would strand
-                    # the rank -- removed from recovery yet still awaited.
-                    continue
-                self._ranks_waiting_for_replay.discard(rank)
-                if rank not in self._terminal_ranks:
-                    self._terminal_ranks.add(rank)
-                    emit_scheduler_trace(
-                        "ar_rank_terminal",
-                        call_id=self._call_id,
-                        group_name=self._worker_group._worker_group_name,
-                        rank=rank,
-                    )
-                    changed = True
-            if changed:
+            newly_terminal = self._recovery.mark_ranks_terminal_if_exhausted(ranks)
+            for rank in newly_terminal:
+                emit_scheduler_trace(
+                    "ar_rank_terminal",
+                    call_id=self._call_id,
+                    group_name=self._worker_group._worker_group_name,
+                    rank=rank,
+                )
+            if newly_terminal:
                 self._replay_condition.notify_all()
 
     def _mark_ranks_terminal_forced(self, ranks: list[int]) -> None:
         """Mark still-unresolved ranks terminal immediately (e.g. explicit scale_down or shutdown)."""
         with self._replay_condition:
-            changed = False
-            for rank in ranks:
-                if rank not in self._target_ranks:
-                    continue
-                if rank in self._resolved_ranks:
-                    continue
-                # Remember cancellation even for ranks currently executing so a
-                # subsequent scale_up cannot cause a late failure to replay onto
-                # the replacement actor.
-                self._cancelled_ranks.add(rank)
-                if rank in self._pending_replay_refs:
-                    continue
-                if (
-                    rank not in self._failed_ranks
-                    and rank not in self._ranks_waiting_for_replay
-                ):
-                    continue
-                self._ranks_waiting_for_replay.discard(rank)
-                self._failed_ranks.discard(rank)
-                if rank not in self._terminal_ranks:
-                    self._terminal_ranks.add(rank)
-                    emit_scheduler_trace(
-                        "ar_rank_terminal",
-                        call_id=self._call_id,
-                        group_name=self._worker_group._worker_group_name,
-                        rank=rank,
-                    )
-                    changed = True
-            if changed:
+            newly_terminal = self._recovery.mark_ranks_terminal_forced(ranks)
+            for rank in newly_terminal:
+                emit_scheduler_trace(
+                    "ar_rank_terminal",
+                    call_id=self._call_id,
+                    group_name=self._worker_group._worker_group_name,
+                    rank=rank,
+                )
+            if newly_terminal:
                 self._replay_condition.notify_all()
 
     def _finalize_results(self, ordered_results: dict[int, object]) -> None:
@@ -2916,8 +3116,8 @@ class WorkerGroupFuncResult:
                 func_name=self._func_name,
                 cls_name=self._cls_name,
                 failed_ranks=failed_ranks,
-                restart_counts=self._restart_counts,
-                func_retry_counts=self._func_retry_counts,
+                restart_counts=self._recovery.restart_counts,
+                func_retry_counts=self._recovery.func_retry_counts,
                 last_errors=self._last_errors,
                 reason=reason,
             )
@@ -2946,41 +3146,20 @@ class WorkerGroupFuncResult:
     ) -> tuple[dict[int, ray.remote_function.RemoteFunction], list[int]]:
         """Wait up to one retry interval for replay refs or terminal decisions."""
         with self._replay_condition:
-            replay_refs = {
-                rank: self._pending_replay_refs.pop(rank)
-                for rank in list(unresolved_ranks)
-                if rank in self._pending_replay_refs
-            }
-            terminal_ranks = [
-                rank for rank in unresolved_ranks if rank in self._terminal_ranks
-            ]
+            replay_refs, terminal_ranks = self._recovery.consume_replay_decision(
+                unresolved_ranks
+            )
             if replay_refs or terminal_ranks:
                 return replay_refs, terminal_ranks
             self._replay_condition.wait(timeout=self.AUTO_RECOVERY_RETRY_INTERVAL_S)
-            replay_refs = {
-                rank: self._pending_replay_refs.pop(rank)
-                for rank in list(unresolved_ranks)
-                if rank in self._pending_replay_refs
-            }
-            terminal_ranks = [
-                rank for rank in unresolved_ranks if rank in self._terminal_ranks
-            ]
-            return replay_refs, terminal_ranks
+            return self._recovery.consume_replay_decision(unresolved_ranks)
 
     def _consume_replay_decision(
         self, unresolved_ranks: list[int]
     ) -> tuple[dict[int, ray.remote_function.RemoteFunction], list[int]]:
         """Return any replay refs or terminal ranks that are already available."""
         with self._replay_condition:
-            replay_refs = {
-                rank: self._pending_replay_refs.pop(rank)
-                for rank in list(unresolved_ranks)
-                if rank in self._pending_replay_refs
-            }
-            terminal_ranks = [
-                rank for rank in unresolved_ranks if rank in self._terminal_ranks
-            ]
-            return replay_refs, terminal_ranks
+            return self._recovery.consume_replay_decision(unresolved_ranks)
 
     def _wait_for_results(self):
         """Wait for all remote results and trigger recovery the moment a rank fails.
@@ -3004,7 +3183,7 @@ class WorkerGroupFuncResult:
 
             with self._state_lock:
                 missing_initial = set(self._target_ranks) - set(pending_refs)
-                need_trigger = set(self._ranks_waiting_for_replay)
+                need_trigger = set(self._recovery.ranks_waiting_for_replay)
             if missing_initial:
                 for rank in missing_initial:
                     self._last_errors.setdefault(
@@ -3055,14 +3234,11 @@ class WorkerGroupFuncResult:
                                 self._worker_group._snapshot_active_recovery_ranks()
                             )
                             with self._state_lock:
-                                pending_replay = set(self._pending_replay_refs)
-                            stalled = [
-                                rank
-                                for rank in unresolved_ranks
-                                if rank not in recovering and rank not in pending_replay
-                            ]
+                                stalled = self._recovery.stalled_ranks(
+                                    unresolved_ranks, recovering
+                                )
                             if stalled:
-                                self._trigger_recovery(sorted(stalled))
+                                self._trigger_recovery(stalled)
                         continue
                     ready_ref = ready_refs[0]
                     rank = ref_to_rank.pop(ready_ref)
@@ -3070,8 +3246,7 @@ class WorkerGroupFuncResult:
                     try:
                         ordered_results[rank] = ray.get(ready_ref)
                         with self._state_lock:
-                            self._resolved_ranks.add(rank)
-                            self._failed_ranks.discard(rank)
+                            self._recovery.record_resolved(rank)
                             emit_scheduler_trace(
                                 "ar_rank_resolved",
                                 call_id=self._call_id,
@@ -3090,7 +3265,7 @@ class WorkerGroupFuncResult:
                             self._last_errors[rank] = error
                             failed_worker = self._dispatched_workers_by_rank.get(rank)
                             if not self._recovery_enabled():
-                                self._failed_ranks.add(rank)
+                                self._recovery.failed_ranks.add(rank)
                                 emit_scheduler_trace(
                                     "ar_replay_failed",
                                     call_id=self._call_id,
@@ -3103,16 +3278,13 @@ class WorkerGroupFuncResult:
                                 _rank: int = rank,
                             ) -> bool:
                                 with self._replay_condition:
-                                    if (
-                                        _rank in self._pending_replay_refs
-                                        or _rank in self._terminal_ranks
-                                    ):
-                                        return False
-                                    if (
-                                        _rank in self._cancelled_ranks
-                                        or self._worker_group._is_shut_down
-                                    ):
-                                        self._terminal_ranks.add(_rank)
+                                    should_trigger_local, became_terminal = (
+                                        self._recovery.record_recovery_failure(
+                                            _rank,
+                                            group_shut_down=self._worker_group._is_shut_down,
+                                        )
+                                    )
+                                    if became_terminal:
                                         emit_scheduler_trace(
                                             "ar_rank_terminal",
                                             call_id=self._call_id,
@@ -3121,14 +3293,14 @@ class WorkerGroupFuncResult:
                                         )
                                         self._replay_condition.notify_all()
                                         return False
-                                    self._failed_ranks.add(_rank)
-                                    emit_scheduler_trace(
-                                        "ar_replay_failed",
-                                        call_id=self._call_id,
-                                        group_name=self._worker_group._worker_group_name,
-                                        rank=_rank,
-                                    )
-                                    return True
+                                    if should_trigger_local:
+                                        emit_scheduler_trace(
+                                            "ar_replay_failed",
+                                            call_id=self._call_id,
+                                            group_name=self._worker_group._worker_group_name,
+                                            rank=_rank,
+                                        )
+                                    return should_trigger_local
 
                             should_trigger = (
                                 self._worker_group._evict_failed_worker_for_recovery(
@@ -3155,7 +3327,9 @@ class WorkerGroupFuncResult:
                         else:
                             with self._worker_group._lifecycle_lock:
                                 with self._state_lock:
-                                    already_cancelled = rank in self._cancelled_ranks
+                                    already_cancelled = (
+                                        rank in self._recovery.cancelled_ranks
+                                    )
                                 active_worker = (
                                     self._worker_group._rank_to_worker().get(rank)
                                 )
@@ -3224,14 +3398,11 @@ class WorkerGroupFuncResult:
                             self._worker_group._snapshot_active_recovery_ranks()
                         )
                         with self._state_lock:
-                            pending_replay = set(self._pending_replay_refs)
-                        stalled = [
-                            rank
-                            for rank in unresolved_ranks
-                            if rank not in recovering and rank not in pending_replay
-                        ]
+                            stalled = self._recovery.stalled_ranks(
+                                unresolved_ranks, recovering
+                            )
                         if stalled:
-                            self._trigger_recovery(sorted(stalled))
+                            self._trigger_recovery(stalled)
 
             if terminal_ranks:
                 self._finalize_failure(sorted(terminal_ranks))
