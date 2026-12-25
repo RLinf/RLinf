@@ -29,10 +29,11 @@ from omegaconf.omegaconf import OmegaConf
 from rlinf.envs.env import ActionContext
 from rlinf.envs.sim.maniskill.utils import (
     allow_pci_render_backend,
+    configure_software_render,
     get_batch_rng_state,
     set_batch_rng_state,
 )
-from rlinf.envs.utils import recursive_to_device
+from rlinf.envs.utils import recursive_to_device, resolve_skip_intermediate_renders
 
 __all__ = ["ManiskillEnv"]
 
@@ -76,6 +77,7 @@ class ManiskillEnv(gym.Env):
         self.video_cfg = cfg.video_cfg
 
         self.cfg = cfg
+        self.skip_intermediate_renders = resolve_skip_intermediate_renders(cfg)
 
         with open_dict(cfg):
             cfg.init_params.num_envs = num_envs
@@ -84,6 +86,13 @@ class ManiskillEnv(gym.Env):
 
         import_all_tasks()
         allow_pci_render_backend()
+        configure_software_render(
+            env_args,
+            save_video=bool(self.video_cfg.save_video),
+            seed_offset=seed_offset,
+            total_num_processes=total_num_processes,
+            worker_info=worker_info,
+        )
         self.env: BaseEnv = gym.make(**env_args)
         self.prev_step_reward = torch.zeros(self.num_envs, dtype=torch.float32).to(
             self.device
@@ -306,12 +315,16 @@ class ManiskillEnv(gym.Env):
         return extracted_obs, infos
 
     def step(
-        self, actions: Union[Array, dict] = None, auto_reset=True
+        self,
+        actions: Union[Array, dict] = None,
+        auto_reset=True,
+        *,
+        _skip_obs_wrap: bool = False,
     ) -> tuple[Array, Array, Array, Array, dict]:
         if isinstance(actions, torch.Tensor):
             actions = actions.to(self.device)
         raw_obs, _reward, terminations, truncations, infos = self.env.step(actions)
-        extracted_obs = self._wrap_obs(raw_obs, infos=infos)
+        extracted_obs = None if _skip_obs_wrap else self._wrap_obs(raw_obs, infos=infos)
         step_reward = self._calc_step_reward(_reward, infos)
 
         infos = self._record_metrics(step_reward, infos)
@@ -343,17 +356,47 @@ class ManiskillEnv(gym.Env):
         chunk_rewards = []
         raw_chunk_terminations = []
         raw_chunk_truncations = []
-        for i in range(chunk_size):
-            actions = chunk_actions[:, i]
-            extracted_obs, step_reward, terminations, truncations, infos = self.step(
-                actions, auto_reset=False
-            )
-            obs_list.append(extracted_obs)
-            infos_list.append(infos)
+        base_env = getattr(self.env, "unwrapped", self.env)
+        orig_obs_mode = getattr(base_env, "_obs_mode", None)
+        orig_obs_mode_struct = getattr(base_env, "obs_mode_struct", None)
+        can_skip_render = (
+            self.skip_intermediate_renders
+            and chunk_size > 1
+            and orig_obs_mode not in (None, "none", "state", "state_dict")
+        )
+        none_obs_mode_struct = None
+        if can_skip_render and orig_obs_mode_struct is not None:
+            from mani_skill.envs.utils.observations import parse_obs_mode_to_struct
 
-            chunk_rewards.append(step_reward)
-            raw_chunk_terminations.append(terminations)
-            raw_chunk_truncations.append(truncations)
+            none_obs_mode_struct = parse_obs_mode_to_struct("none")
+        try:
+            for i in range(chunk_size):
+                skip_step = can_skip_render and i < chunk_size - 1
+                if can_skip_render:
+                    base_env._obs_mode = "none" if skip_step else orig_obs_mode
+                    if none_obs_mode_struct is not None:
+                        base_env.obs_mode_struct = (
+                            none_obs_mode_struct if skip_step else orig_obs_mode_struct
+                        )
+                actions = chunk_actions[:, i]
+                extracted_obs, step_reward, terminations, truncations, infos = (
+                    self.step(
+                        actions,
+                        auto_reset=False,
+                        _skip_obs_wrap=skip_step,
+                    )
+                )
+                obs_list.append(extracted_obs)
+                infos_list.append(infos)
+
+                chunk_rewards.append(step_reward)
+                raw_chunk_terminations.append(terminations)
+                raw_chunk_truncations.append(truncations)
+        finally:
+            if can_skip_render:
+                base_env._obs_mode = orig_obs_mode
+                if orig_obs_mode_struct is not None:
+                    base_env.obs_mode_struct = orig_obs_mode_struct
 
         chunk_rewards = torch.stack(chunk_rewards, dim=1)  # [num_envs, chunk_steps]
         raw_chunk_terminations = torch.stack(

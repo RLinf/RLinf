@@ -69,6 +69,10 @@ Environment Serving
 Process Configuration
 ---------------------
 
+.. autoclass:: rlinf.envs.host.HostCapabilities
+   :members:
+   :member-order: bysource
+
 .. autoclass:: rlinf.envs.process.config.ProcessConfig
    :members:
    :member-order: bysource

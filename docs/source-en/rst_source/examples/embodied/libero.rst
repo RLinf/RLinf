@@ -353,6 +353,12 @@ Setup and Run
 
          **Interpreting success:** completing the ordered sequence and retaining the final goal are both required. ``strict_success`` reports that condition at the current step (including the fork's overshoot check), and per-task evaluation statistics use ``strict_success`` at episode completion (``success_at_end`` records the same condition). ``success_once`` stays latched after any successful step even if the final condition is later lost. For diagnostics, inspect ``subgoals_completed``, ``subgoals_total``, ``subgoal_progress`` (completed / total), and ``overshot`` in episode info; progress advances once per control step and resets on episode reset (reset settling steps do not count).
 
+.. note::
+
+   LIBERO skips intermediate camera renders inside each action chunk during training (``skip_intermediate_renders: True``) and turns skipping off automatically for ``short_memory``, data collection, or evaluation video recording. Set ``skip_intermediate_renders: False`` explicitly for ``online_lerobot`` or full-frame training videos.
+
+   On hosts without hardware graphics (such as AMD CDNA or Huawei Ascend), RLinf configures OSMesa, Mesa shader caching, single-threaded numeric workers, and NUMA-local core affinity automatically. Set ``rollout.pipeline_stage_num=2`` to overlap simulation with policy inference, and keep ``runner.overlap_env_bootstrap=True`` to hide episode resets behind actor updates.
+
 **Other Supported Models on LIBERO:** :doc:`OpenPI π₀ / π₀.₅ <pi0>` · :doc:`GR00T <gr00t>` · :doc:`Dexbotic <dexbotic>` · :doc:`ABot-M0 <abot_m0>` · :doc:`StarVLA <starvla>`
 
 .. admonition:: Configure further

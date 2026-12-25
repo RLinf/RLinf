@@ -28,7 +28,6 @@ import fcntl
 import json
 import logging
 import os
-import platform
 import re
 import shutil
 import subprocess
@@ -41,6 +40,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
+from ..host import HostCapabilities
 from ..manifest import EnvManifest
 from ..registry import EnvRegistry
 from ..sandbox import (
@@ -64,6 +64,7 @@ class HostFacts:
     has_kvm: bool
     uv_bin: str | None
     sandboxes: dict[str, SandboxCapabilities]
+    capabilities: HostCapabilities | None = None
 
 
 @dataclass(frozen=True)
@@ -167,14 +168,16 @@ class EnvInstaller:
         self._store = EnvRegistryStore(self.env_dir)
 
     @classmethod
-    def probe_host(cls) -> HostFacts:
-        """Stage 1 (Probe): inspect OS, kernel, KVM, ``uv``, and sandboxes."""
+    def probe_host(cls, *, env_dir: str | Path | None = None) -> HostFacts:
+        """Stage 1 (Probe): inspect OS, kernel, CPU/NUMA, graphics, KVM, ``uv``, and sandboxes."""
+        caps = HostCapabilities.probe(env_dir=env_dir)
         return HostFacts(
-            os_name=platform.system(),
-            kernel=platform.release(),
+            os_name=caps.os_name,
+            kernel=caps.kernel,
             has_kvm=Path("/dev/kvm").exists(),
             uv_bin=shutil.which("uv"),
             sandboxes=SandboxRegistry.probe_all(),
+            capabilities=caps,
         )
 
     def _load_target_manifest(self, target: str | Path) -> EnvManifest:
@@ -653,13 +656,28 @@ class EnvInstaller:
 
     def render_doctor(self, name: str | None = None) -> str:
         """Format a human-readable host and environment diagnostic report."""
-        facts = self.probe_host()
+        facts = self.probe_host(env_dir=self.env_dir)
         reg = self._store.read()
         lines = [
             f"Host: {facts.os_name} {facts.kernel} | KVM: {'yes' if facts.has_kvm else 'no'} | uv: {'yes' if facts.uv_bin else 'no'}",
-            f"Env dir: {self.env_dir}",
-            "Sandboxes:",
         ]
+        if facts.capabilities is not None:
+            caps = facts.capabilities
+            gfx_mode = "hardware" if caps.has_hardware_graphics else "software"
+            lines.append(
+                f"Compute: {len(caps.available_cpus)}/{caps.cpu_count} CPUs | "
+                f"NUMA nodes: {caps.numa_nodes} | RAM: {caps.total_memory_mb} MiB"
+            )
+            lines.append(
+                f"Graphics: {gfx_mode} | OSMesa: {'yes' if caps.has_osmesa else 'no'} | "
+                f"lavapipe ICD: {caps.software_vulkan_icd or 'none'}"
+            )
+        lines.extend(
+            [
+                f"Env dir: {self.env_dir}",
+                "Sandboxes:",
+            ]
+        )
         for sb_name, caps in facts.sandboxes.items():
             status = "ok" if caps.available else f"unavailable ({caps.reason})"
             lines.append(f"  - {sb_name} [{caps.isolation}]: {status}")
