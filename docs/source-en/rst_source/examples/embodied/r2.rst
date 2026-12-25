@@ -67,7 +67,7 @@ Observation and Action
    * - Field
      - Description
    * - Observation
-     - ``state`` dict (``arm_joint_position``, ``tcp_pose``, optional ``gripper_position``, ``base_pose``, ``base_velocity``) and ``frames`` dict of ``128 x 128 x 3`` RGB ``uint8`` images (default ``head``, ``wrist_left``, ``wrist_right``).
+     - ``state`` dict (``arm_joint_position``, ``tcp_pose``, optional ``gripper_position``, ``base_pose``, ``base_velocity``) and ``frames`` dict of ``256 x 256 x 3`` RGB ``uint8`` images (configurable via ``camera_image_size``; default ``head``, ``wrist_left``, ``wrist_right``).
    * - Action
      - Continuous vector per active arm: 7 absolute joint targets (rad) plus end-effector target (1 gripper opening in ``[0, 1]`` or 6 hand finger targets), plus ``[vx, vy, wz]`` when ``enable_base: true`` (19-D dual-arm + grippers + base; 16-D without base).
    * - Reward

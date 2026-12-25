@@ -12,7 +12,6 @@ add_value_head: false
 enable_alignment_heads: false
 lingbotvlav2:
   training_config_path: examples/sft/config/lingbotvlav2_r2_real.yaml
-  sft_ckpt_path: /path/to/full_weights.pt
   robot_config_path: examples/embodiment/config/model/lingbotvlav2_r2_robot.yaml
   stats_path: /path/to/r2_norm_stats.json
   attention_implementation: eager

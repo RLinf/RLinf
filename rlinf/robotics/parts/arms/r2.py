@@ -320,11 +320,14 @@ _R2_TCP_STEP = (
 
 _R2UrdfStep = tuple[str, np.ndarray, np.ndarray, np.ndarray]
 _R2RevSteps = tuple[tuple[np.ndarray, np.ndarray, bool, int, float], ...]
+R2CompiledKinematics = tuple[
+    _R2RevSteps, dict[str, tuple[_R2RevSteps, np.ndarray, np.ndarray]]
+]
 
 
 def _compile_kinematics(
     waist: tuple[_R2UrdfStep, ...], arms: Mapping[str, tuple[_R2UrdfStep, ...]]
-) -> tuple[_R2RevSteps, dict[str, tuple[_R2RevSteps, np.ndarray, np.ndarray]]]:
+) -> R2CompiledKinematics:
     """Compile ``(waist_steps, {side: arm_chain})`` for the FK helpers."""
     waist_steps, _, _ = _compile_arm_urdf_chain(waist)
     return waist_steps, {
@@ -332,26 +335,25 @@ def _compile_kinematics(
     }
 
 
-_KINEMATICS = _compile_kinematics(
+_NOMINAL_KINEMATICS: R2CompiledKinematics = _compile_kinematics(
     _R2_WAIST_STEPS,
     {"left": _R2_LEFT_ARM_URDF_CHAIN, "right": _R2_RIGHT_ARM_URDF_CHAIN},
 )
 
 
-def load_r2_kinematics_from_urdf(urdf_xml: str) -> None:
-    """Use the waist and arm chains of ``urdf_xml`` for every FK and IK call.
-
-    A URDF that lacks a waist or arm joint the R2 chain needs is rejected and
-    the previous kinematics stay in effect.
+def compile_r2_kinematics_from_urdf(urdf_xml: str) -> R2CompiledKinematics:
+    """Compile the waist and arm chains of ``urdf_xml`` for FK and IK calls.
 
     Args:
         urdf_xml: URDF text as published on ``/robot_description``.
+
+    Returns:
+        Compiled waist and arm kinematic chains.
     """
     from .r2_urdf import parse_r2_urdf_chains
 
-    global _KINEMATICS
     waist, arms = parse_r2_urdf_chains(urdf_xml)
-    _KINEMATICS = _compile_kinematics(
+    return _compile_kinematics(
         waist, {side: (*chain, _R2_TCP_STEP) for side, chain in arms.items()}
     )
 
@@ -432,8 +434,11 @@ def _rotvec_to_matrix(rotvec: np.ndarray) -> np.ndarray:
 
 def _compute_r2_waist_base_transform(
     q_waist: Optional[Sequence[float] | np.ndarray] = None,
+    *,
+    kinematics: Optional[R2CompiledKinematics] = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return ``(p_waist, R_waist)`` at the top of the 5-DoF waist chain in ``base_link``."""
+    compiled = _NOMINAL_KINEMATICS if kinematics is None else kinematics
     w = (
         np.zeros(0, dtype=np.float64)
         if q_waist is None
@@ -441,7 +446,7 @@ def _compute_r2_waist_base_transform(
     )
     p_cur = np.zeros(3, dtype=np.float64)
     R_cur = np.eye(3, dtype=np.float64)
-    for idx, (p_off, R_off, has_rot, axis_idx, sign) in enumerate(_KINEMATICS[0]):
+    for idx, (p_off, R_off, has_rot, axis_idx, sign) in enumerate(compiled[0]):
         p_cur = p_cur + R_cur @ p_off
         if has_rot:
             R_cur = R_cur @ R_off
@@ -456,18 +461,20 @@ def _compute_r2_arm_fk_and_jacobian_matrix(
     q_waist: Optional[Sequence[float] | np.ndarray] = None,
     *,
     waist_transform: Optional[tuple[np.ndarray, np.ndarray]] = None,
+    kinematics: Optional[R2CompiledKinematics] = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Compute float64 ``(p_tip, R_tip, J_pos, J_rot)`` in ``base_link``."""
     if side not in ("left", "right"):
         raise ValueError(f"Expected side 'left' or 'right', got {side!r}.")
+    compiled = _NOMINAL_KINEMATICS if kinematics is None else kinematics
     q_a = np.asarray(q_arm, dtype=np.float64).reshape(7)
     if waist_transform is not None:
         p_cur = waist_transform[0].copy()
         R_cur = waist_transform[1].copy()
     else:
-        p_cur, R_cur = _compute_r2_waist_base_transform(q_waist)
+        p_cur, R_cur = _compute_r2_waist_base_transform(q_waist, kinematics=compiled)
 
-    rev_steps, p_tip_off, R_tip_off = _KINEMATICS[1][side]
+    rev_steps, p_tip_off, R_tip_off = compiled[1][side]
     origins = np.empty((3, 7), dtype=np.float64)
     J_rot = np.empty((3, 7), dtype=np.float64)
     for i, (p_off, R_off, has_rot, axis_idx, sign) in enumerate(rev_steps):
@@ -510,10 +517,12 @@ def compute_r2_arm_fk_and_jacobian(
     side: str,
     q_arm: Sequence[float] | np.ndarray,
     q_waist: Optional[Sequence[float] | np.ndarray] = None,
+    *,
+    kinematics: Optional[R2CompiledKinematics] = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Compute TCP position, Euler RPY, and 3x7 position/rotation Jacobians in ``base_link``."""
     p_tip, R_tip, J_pos, J_rot = _compute_r2_arm_fk_and_jacobian_matrix(
-        side, q_arm, q_waist
+        side, q_arm, q_waist, kinematics=kinematics
     )
     rpy_tip = _matrix_to_euler_xyz(R_tip)
     return (
@@ -531,6 +540,7 @@ def compute_r2_arm_cartesian_step(
     *,
     q_waist: Optional[Sequence[float] | np.ndarray] = None,
     max_step_rad: float = 0.35,
+    kinematics: Optional[R2CompiledKinematics] = None,
 ) -> np.ndarray:
     """Solve a joint-limit-projected damped-least-squares IK step for a 3D TCP delta ``[dx, dy, dz]``."""
     lo = (R2_LEFT_ARM_LIMITS_LOW if side == "left" else R2_RIGHT_ARM_LIMITS_LOW).astype(
@@ -542,9 +552,9 @@ def compute_r2_arm_cartesian_step(
     q0 = np.clip(np.asarray(q_init, dtype=np.float64).reshape(7), lo, hi)
     q = q0.copy()
     d_xyz = np.asarray(delta_xyz, dtype=np.float64).reshape(3)
-    waist_tf = _compute_r2_waist_base_transform(q_waist)
+    waist_tf = _compute_r2_waist_base_transform(q_waist, kinematics=kinematics)
     p0, _, Jp0, _ = _compute_r2_arm_fk_and_jacobian_matrix(
-        side, q, waist_transform=waist_tf
+        side, q, waist_transform=waist_tf, kinematics=kinematics
     )
     target_p = p0 + d_xyz
 
@@ -560,7 +570,7 @@ def compute_r2_arm_cartesian_step(
     damping_sq = 0.03**2
     for _ in range(30):
         p, _, Jp, _ = _compute_r2_arm_fk_and_jacobian_matrix(
-            side, q, waist_transform=waist_tf
+            side, q, waist_transform=waist_tf, kinematics=kinematics
         )
         err = target_p - p
         if float(np.linalg.norm(err)) < 1e-4:
@@ -663,10 +673,12 @@ class R2KinematicsAdapter:
         joint_lower: Optional[Sequence[float] | np.ndarray] = None,
         joint_upper: Optional[Sequence[float] | np.ndarray] = None,
         waist_qpos: Optional[Sequence[float] | np.ndarray] = None,
+        kinematics: Optional[R2CompiledKinematics] = None,
     ) -> None:
         if side not in ("left", "right"):
             raise ValueError(f"R2 arm side must be 'left' or 'right', got {side!r}.")
         self.side = side
+        self._kinematics = _NOMINAL_KINEMATICS if kinematics is None else kinematics
         if config is None:
             self.config = R2IKConfig()
         elif isinstance(config, R2IKConfig):
@@ -741,7 +753,10 @@ class R2KinematicsAdapter:
         del gripper_position
         q_vec = np.asarray(q, dtype=np.float64).reshape(7)
         p_tip, R_tip, _, _ = _compute_r2_arm_fk_and_jacobian_matrix(
-            self.side, q_vec, self._current_waist_qpos()
+            self.side,
+            q_vec,
+            self._current_waist_qpos(),
+            kinematics=self._kinematics,
         )
         T = np.eye(4, dtype=np.float64)
         T[:3, :3] = R_tip
@@ -775,11 +790,13 @@ class R2KinematicsAdapter:
             )
 
         q = np.clip(q0, self.lower, self.upper)
-        waist_tf = _compute_r2_waist_base_transform(self._current_waist_qpos())
+        waist_tf = _compute_r2_waist_base_transform(
+            self._current_waist_qpos(), kinematics=self._kinematics
+        )
         raw_target_p = target_mat[:3, 3]
         raw_target_R = target_mat[:3, :3]
         p0, R0, Jp0, Jr0 = _compute_r2_arm_fk_and_jacobian_matrix(
-            self.side, q, waist_transform=waist_tf
+            self.side, q, waist_transform=waist_tf, kinematics=self._kinematics
         )
         init_pos_error = float(np.linalg.norm(raw_target_p - p0))
         if init_pos_error > 1.20:
@@ -830,7 +847,10 @@ class R2KinematicsAdapter:
                 p, curr_R, Jp, Jr = p0, R0, Jp0, Jr0
             else:
                 p, curr_R, Jp, Jr = _compute_r2_arm_fk_and_jacobian_matrix(
-                    self.side, q, waist_transform=waist_tf
+                    self.side,
+                    q,
+                    waist_transform=waist_tf,
+                    kinematics=self._kinematics,
                 )
             err_p = target_p - p
             err_r = _so3_error_rotvec(target_R @ curr_R.T)
@@ -890,7 +910,7 @@ class R2KinematicsAdapter:
             q = q_next
 
         p, curr_R, _, _ = _compute_r2_arm_fk_and_jacobian_matrix(
-            self.side, q, waist_transform=waist_tf
+            self.side, q, waist_transform=waist_tf, kinematics=self._kinematics
         )
         pos_error = float(np.linalg.norm(target_p - p))
         rot_error = float(np.linalg.norm(_so3_error_rotvec(target_R @ curr_R.T)))
@@ -929,54 +949,46 @@ _SHARED_RFRAME_APP: Any = None
 _SHARED_RFRAME_LOCK = threading.Lock()
 
 
-_KINEMATICS_LOADED = False
-_KINEMATICS_LOCK = threading.Lock()
+def _read_r2_robot_description(timeout: float = 15.0) -> str:
+    """Read the URDF XML string from ``/robot_description``.
 
-
-def _preload_r2_kinematics(timeout: float = 15.0) -> None:
-    """Load the kinematics from ``/robot_description`` once per process.
-
-    Call it before :func:`_get_shared_rframe_app`: once RFrame has opened its
-    channels, discovery of this latched topic takes several seconds.
+    Call it before :func:`_get_shared_rframe_app` when opening a connection:
+    once RFrame has opened its channels, discovery of this latched topic can
+    take several seconds.
 
     Raises:
         RuntimeError: If no description arrives within ``timeout`` seconds.
     """
-    global _KINEMATICS_LOADED
-    with _KINEMATICS_LOCK:
-        if _KINEMATICS_LOADED:
-            return
-        import rclpy
-        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-        from std_msgs.msg import String
+    import rclpy
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+    from std_msgs.msg import String
 
-        if not rclpy.ok():
-            rclpy.init()
-        node = rclpy.create_node("rlinf_r2_robot_description")
-        received: list[str] = []
-        try:
-            node.create_subscription(
-                String,
-                "/robot_description",
-                lambda msg: received.append(msg.data),
-                QoSProfile(
-                    depth=1,
-                    reliability=ReliabilityPolicy.RELIABLE,
-                    durability=DurabilityPolicy.TRANSIENT_LOCAL,
-                ),
-            )
-            deadline = time.monotonic() + timeout
-            while not received and time.monotonic() < deadline:
-                rclpy.spin_once(node, timeout_sec=0.1)
-        finally:
-            node.destroy_node()
-        if not received:
-            raise RuntimeError(
-                f"R2 published no /robot_description within {timeout} s, so the "
-                "calibrated kinematics cannot be loaded."
-            )
-        load_r2_kinematics_from_urdf(received[0])
-        _KINEMATICS_LOADED = True
+    if not rclpy.ok():
+        rclpy.init()
+    node = rclpy.create_node("rlinf_r2_robot_description")
+    received: list[str] = []
+    try:
+        node.create_subscription(
+            String,
+            "/robot_description",
+            lambda msg: received.append(msg.data),
+            QoSProfile(
+                depth=1,
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            ),
+        )
+        deadline = time.monotonic() + timeout
+        while not received and time.monotonic() < deadline:
+            rclpy.spin_once(node, timeout_sec=min(0.1, max(0.01, timeout)))
+    finally:
+        node.destroy_node()
+    if not received or not received[0]:
+        raise RuntimeError(
+            f"R2 published no /robot_description within {timeout} s, so the "
+            "calibrated kinematics cannot be loaded."
+        )
+    return received[0]
 
 
 def _get_shared_rframe_app(rframe_mod: Any) -> Any:
@@ -1494,6 +1506,7 @@ class R2Connection(Connection):
         recovery_cooldown_window: float = 10.0,
         motion_profile: Optional[MotionProfile | Mapping[str, Any]] = None,
         gripper_min_closure: Sequence[float] = (0.0, 0.15),
+        robot_description_timeout: float = 15.0,
         node_name: str = "rlinf_r2_controller",
     ) -> None:
         if body_dof in (None, "auto"):
@@ -1534,6 +1547,11 @@ class R2Connection(Connection):
                 "R2 gripper_min_closure must be (left, right) closures in [0, 1), "
                 f"got {gripper_min_closure!r}."
             )
+        if not np.isfinite(robot_description_timeout) or robot_description_timeout <= 0:
+            raise ValueError(
+                "R2 robot_description_timeout must be finite and positive, "
+                f"got {robot_description_timeout!r}."
+            )
         self.body_dof = resolved_body_dof
         self.end_effector_type = resolved_ee_type
         self.detected_body_dof: Optional[int] = None
@@ -1544,7 +1562,9 @@ class R2Connection(Connection):
         self.use_compressed_camera = use_compressed_camera
         self.controller_mode = controller_mode
         self.gripper_min_closure = closure
+        self.robot_description_timeout = float(robot_description_timeout)
         self.node_name = node_name
+        self._kinematics: R2CompiledKinematics = _NOMINAL_KINEMATICS
         self._logger = get_logger()
         self.configure_fault_recovery(
             enable_fault_recovery=enable_fault_recovery,
@@ -1676,7 +1696,6 @@ class R2Connection(Connection):
                 detected["end_effector_type"] = ee
             ready.set()
 
-        _preload_r2_kinematics()
         _get_shared_rframe_app(rframe)
         channel = rframe.HybridChannel(
             rframe.ChannelConfig(
@@ -1828,7 +1847,7 @@ class R2Connection(Connection):
         import rframe
         from geometry_msgs.msg import Twist, WrenchStamped
         from navigation_msgs.msg import NaviState
-        from r2_motion_msgs.msg import TCP, ServoJ, ServoL, ServoRYHandDual
+        from r2_motion_msgs.msg import TCP, ServoJ, ServoRYHandDual
         from r2_motion_msgs.srv import GetSystemState, SwitchMode
         from rdiagnostic_msgs.msg import HealthState
         from sensor_msgs.msg import (
@@ -1840,7 +1859,9 @@ class R2Connection(Connection):
         )
         from std_srvs.srv import Trigger
 
-        _preload_r2_kinematics()
+        self._kinematics = compile_r2_kinematics_from_urdf(
+            _read_r2_robot_description(timeout=self.robot_description_timeout)
+        )
         if not rclpy.ok():
             rclpy.init()
         self._rclpy = rclpy
@@ -1856,7 +1877,6 @@ class R2Connection(Connection):
         discovery_started = time.monotonic()
         self._advertise("/robotic/servoj_data", ServoJ)
         self._advertise("/robotic/servo_ry_hand_data", ServoRYHandDual)
-        self._advertise("/robotic/servol_data", ServoL)
         if self.enable_base:
             self._advertise("/chassis/cmd_vel", Twist)
         self._subscribe("/robotic/tcp_data", TCP, self._on_tcp)
@@ -2746,45 +2766,6 @@ class R2Connection(Connection):
         """Stream 7-DoF right arm joint targets."""
         self._command({"right_arm": positions})
 
-    def servo_tcp(
-        self,
-        left_pose: Sequence[float] | np.ndarray,
-        right_pose: Sequence[float] | np.ndarray,
-        *,
-        left_gripper: float = 1.0,
-        right_gripper: float = 1.0,
-        nullspace: Sequence[float] = (),
-    ) -> None:
-        """Stream both TCP targets to the controller's own inverse kinematics.
-
-        Valid in :data:`R2_MODE_REMOTE`, which :meth:`switch_controller`
-        enters. Each pose is ``[x, y, z, qx, qy, qz, qw]`` in the frame of
-        ``/robotic/tcp_data``; each gripper is an opening, ``1`` fully open.
-
-        Raises:
-            RuntimeError: If the controller is not in remote mode.
-        """
-        self._require_connected()
-        if self._active_mode != R2_MODE_REMOTE:
-            raise RuntimeError(
-                "servo_tcp needs the controller in remote mode "
-                f"({R2_MODE_REMOTE}), but it is in {self._active_mode}."
-            )
-        channel, msg_cls = self._writers["/robotic/servol_data"]
-        msg = msg_cls()
-        for pose, value in ((msg.pose_l, left_pose), (msg.pose_r, right_pose)):
-            v = np.asarray(value, dtype=np.float64).reshape(7)
-            pose.position.x, pose.position.y, pose.position.z = map(float, v[:3])
-            o = pose.orientation
-            o.x, o.y, o.z, o.w = map(float, v[3:])
-        msg.nullspace = [float(x) for x in nullspace]
-        msg.twist_l = [0.0] * 6
-        msg.twist_r = [0.0] * 6
-        # ServoL counts closure: 1 fully closed, the inverse of an opening.
-        msg.gripper_l = float(np.clip(1.0 - left_gripper, 0.0, 1.0))
-        msg.gripper_r = float(np.clip(1.0 - right_gripper, 0.0, 1.0))
-        channel.send(msg)
-
     def move_dual_arm_joint(
         self, left_positions: np.ndarray, right_positions: np.ndarray
     ) -> None:
@@ -2935,6 +2916,10 @@ class R2Connection(Connection):
 
     # Cartesian commands
 
+    def get_kinematics(self) -> R2CompiledKinematics:
+        """Return the compiled waist and arm kinematic chains for this connection."""
+        return self._kinematics
+
     def forward_kinematics(
         self, joint_positions: Sequence[float]
     ) -> dict[str, np.ndarray]:
@@ -2947,8 +2932,12 @@ class R2Connection(Connection):
             )
         waist = q[:5] if q.size == 19 else self.get_state().waist_positions
         arms = q[-14:]
-        l_p, l_rpy, _, _ = compute_r2_arm_fk_and_jacobian("left", arms[:7], waist)
-        r_p, r_rpy, _, _ = compute_r2_arm_fk_and_jacobian("right", arms[7:], waist)
+        l_p, l_rpy, _, _ = compute_r2_arm_fk_and_jacobian(
+            "left", arms[:7], waist, kinematics=self._kinematics
+        )
+        r_p, r_rpy, _, _ = compute_r2_arm_fk_and_jacobian(
+            "right", arms[7:], waist, kinematics=self._kinematics
+        )
         return {
             "left_tcp_pose": np.concatenate([l_p, l_rpy]).astype(np.float32),
             "right_tcp_pose": np.concatenate([r_p, r_rpy]).astype(np.float32),
@@ -2997,7 +2986,9 @@ class R2Connection(Connection):
         will be in. Returns ``None`` when no solution meets the solver's
         tolerances.
         """
-        solver = R2KinematicsAdapter(side, waist_qpos=self._targets["waist"])
+        solver = R2KinematicsAdapter(
+            side, waist_qpos=self._targets["waist"], kinematics=self._kinematics
+        )
         q = np.asarray(seed, dtype=np.float64).reshape(7)
         for _ in range(_R2_IK_SEGMENTS):
             result = solver.solve(target, q)
@@ -3073,7 +3064,9 @@ class R2Connection(Connection):
         """
         vel = np.asarray(velocity, dtype=np.float64).reshape(6)
         seed = self._arm_target(side)
-        target = R2KinematicsAdapter(side, waist_qpos=self._targets["waist"]).fk(seed)
+        target = R2KinematicsAdapter(
+            side, waist_qpos=self._targets["waist"], kinematics=self._kinematics
+        ).fk(seed)
         target[:3, 3] += vel[:3] * float(dt)
         target[:3, :3] = _rotvec_to_matrix(vel[3:] * float(dt)) @ target[:3, :3]
         q = self._solve_arm_ik(side, target, seed)

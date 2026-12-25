@@ -548,12 +548,18 @@ class R2Env(gym.Env):
             )
         idx = self._active_arms.index(resolved_side)
         q_slice = slice(idx * ARM_DOF, (idx + 1) * ARM_DOF)
+        kinematics = (
+            self.robot.child(resolved_side).child("arm").owner.get_kinematics()
+            if self.robot is not None
+            else None
+        )
         return R2KinematicsAdapter(
             resolved_side,
             config=self.config.ik,
             joint_lower=self._joint_limit_low[q_slice],
             joint_upper=self._joint_limit_high[q_slice],
             waist_qpos=self._measured_waist_qpos,
+            kinematics=kinematics,
         )
 
     def _measured_waist_qpos(self) -> Optional[np.ndarray]:

@@ -257,9 +257,9 @@ LingbotVLA 2.0 监督微调
 
          export TRITON_PTXAS_BLACKWELL_PATH=/usr/local/cuda/bin/ptxas  # 仅 Jetson Thor 需要
          rlinf eval realworld_r2_lingbotvlav2_eval \
+           runner.ckpt_path=./logs/r2_sft/full_weights.pt \
            rollout.model.model_path=./lingbot-vla-v2-6b \
            rollout.model.tokenizer_path=./Qwen3-VL-4B-Instruct \
-           rollout.model.lingbotvlav2.sft_ckpt_path=./logs/r2_sft/full_weights.pt \
            rollout.model.lingbotvlav2.stats_path=./r2_robot_configs/r2_norm_stats.json
 
       .. warning::

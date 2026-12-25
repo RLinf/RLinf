@@ -43,6 +43,16 @@ def _vec(text: str | None, default: str) -> np.ndarray:
     return np.array([float(x) for x in (text or default).split()], dtype=np.float64)
 
 
+def _link_name(joint: ET.Element, joint_name: str, tag: str) -> str:
+    element = joint.find(tag)
+    link = None if element is None else element.get("link")
+    if not link:
+        raise ValueError(
+            f"R2 URDF joint {joint_name!r} is missing a <{tag} link='...'/> element."
+        )
+    return link
+
+
 def _chain(
     joints: dict[str, ET.Element], names: tuple[str, ...]
 ) -> tuple[UrdfStep, ...]:
@@ -54,13 +64,13 @@ def _chain(
             raise ValueError(
                 f"R2 URDF has no joint {name!r}; expected the chain {list(names)}."
             )
-        parent = joint.find("parent").get("link")
+        parent = _link_name(joint, name, "parent")
         if previous_link is not None and parent != previous_link:
             raise ValueError(
                 f"R2 URDF joint {name!r} hangs from link {parent!r}, "
                 f"expected {previous_link!r}."
             )
-        previous_link = joint.find("child").get("link")
+        previous_link = _link_name(joint, name, "child")
         origin = joint.find("origin")
         xyz = _vec(None if origin is None else origin.get("xyz"), "0 0 0")
         rpy = _vec(None if origin is None else origin.get("rpy"), "0 0 0")
@@ -98,12 +108,14 @@ def parse_r2_urdf_chains(
     root = ET.fromstring(urdf_xml.encode("utf-8"))
     joints = {j.get("name"): j for j in root.iter("joint")}
     waist = _chain(joints, R2_WAIST_JOINTS)
-    waist_top = joints[R2_WAIST_JOINTS[-1]].find("child").get("link")
+    waist_top = _link_name(joints[R2_WAIST_JOINTS[-1]], R2_WAIST_JOINTS[-1], "child")
     arms: dict[str, tuple[UrdfStep, ...]] = {}
     for side in ("left", "right"):
         names = r2_arm_joints(side)
         mount = (
-            joints[names[0]].find("parent").get("link") if names[0] in joints else None
+            _link_name(joints[names[0]], names[0], "parent")
+            if names[0] in joints
+            else None
         )
         if mount is not None and mount != waist_top:
             raise ValueError(

@@ -67,7 +67,7 @@ Robbyant R2 配置与强化学习
    * - 字段
      - 说明
    * - 观测
-     - ``state`` 字典（``arm_joint_position``、``tcp_pose``，以及可选的 ``gripper_position``、``base_pose``、``base_velocity``）与 ``frames`` 字典中各相机（默认 ``head``、``wrist_left``、``wrist_right``）的 ``128 x 128 x 3`` RGB ``uint8`` 图像。
+     - ``state`` 字典（``arm_joint_position``、``tcp_pose``，以及可选的 ``gripper_position``、``base_pose``、``base_velocity``）与 ``frames`` 字典中各相机（默认 ``head``、``wrist_left``、``wrist_right``）的 ``256 x 256 x 3``\ （可通过 ``camera_image_size`` 配置）RGB ``uint8`` 图像。
    * - 动作
      - 按激活机械臂依次排列 7 维绝对关节角目标（rad）与末端目标（``1`` 维夹爪开度 ``[0, 1]`` 或 ``6`` 维灵巧手目标），开启 ``enable_base: true`` 时追加 ``[vx, vy, wz]``\ （双臂 + 夹爪 + 底盘共 19 维，关闭底盘为 16 维）。
    * - 奖励

@@ -29,7 +29,6 @@ from rlinf.models.embodiment.lingbotvlav2.utils import (
     build_vla_policy,
     init_vla_parallel_state,
     is_rl_trainable,
-    r2_dataset_state,
     read_checkpoint_metadata,
     resolve_image_size,
     sample_with_one_sde_step,
@@ -80,7 +79,6 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         "value_head",
     ]
     eval_zero_noise: bool = False
-    _pack_r2_dataset_state: bool = False
 
     def __init__(self, config: DictConfig, torch_dtype: torch.dtype):
         super().__init__()
@@ -181,12 +179,6 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
                     f"Expected one raw {category} column in robot_config_path, "
                     f"got {columns}."
                 )
-        self._pack_r2_dataset_state = (
-            data_config.get("data_name") == "r2"
-            and self.env_state_dim == 34
-            and self.transform.org_features["states"] == ["state"]
-            and self.transform.org_features["actions"] == ["actions"]
-        )
         for name, module in self.named_modules():
             module._fsdp_wrap_name = name.rsplit(".", 1)[-1]
         self.vla_model.model.qwenvl_with_expert.qwen_expert.model.norm._fsdp_wrap_name = "expert_final_norm"
@@ -233,12 +225,9 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         prepared = []
         state_key = self.transform.org_features["states"][0]
         for index in range(len(states)):
-            state = states[index].detach().float().cpu()
-            if self._pack_r2_dataset_state:
-                state = r2_dataset_state(state)
             raw = {
                 "task": env_obs["task_descriptions"][index],
-                state_key: state,
+                state_key: states[index].detach().float().cpu(),
             }
             frames = (env_obs["main_images"][index], wrists[index, 0], wrists[index, 1])
             for image_feature, frame in zip(self.transform.images, frames, strict=True):

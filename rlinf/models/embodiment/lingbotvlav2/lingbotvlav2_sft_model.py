@@ -31,6 +31,7 @@ from rlinf.models.embodiment.lingbotvlav2.utils import (
     build_vla_policy,
     init_vla_parallel_state,
     load_training_config,
+    parse_vision_lr_multiplier,
     read_checkpoint_metadata,
     validate_model_config,
 )
@@ -189,11 +190,10 @@ class LingbotVLAV2SftModel(nn.Module, BasePolicy):
         self.lr_multipliers: dict[str, float] = build_moe_lr_multipliers(
             checkpoint_meta
         )
-        vision_lr_multiplier = float(
-            OmegaConf.select(config, "vision_lr_multiplier", default=1.0)
+        vision_lr_multiplier = parse_vision_lr_multiplier(
+            OmegaConf.select(config, "vision_lr_multiplier", default=1.0),
+            field_name="actor.model.vision_lr_multiplier",
         )
-        if vision_lr_multiplier <= 0:
-            raise ValueError("Expected vision_lr_multiplier > 0.")
         self._moe_load_balance_cfg: dict[str, Any] | None = (
             {
                 "coeff": float(checkpoint_meta.get("bias_update_speed", 0.0)),

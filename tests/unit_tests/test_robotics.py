@@ -9963,34 +9963,6 @@ def test_ur_rejects_invalid_camera_capture_settings(settings):
         UR5eConfig(node_rank=0, **settings)
 
 
-def test_r2_servo_tcp_streams_poses_and_closures_in_remote_mode():
-    """ServoL carries both poses and gripper closures, and only in remote mode."""
-    from robot_mocks import mocked_sdks
-
-    from rlinf.robotics.parts.arms.r2 import R2_MODE_REMOTE, R2Connection
-
-    left = [0.4, 0.3, 1.1, 0.0, 0.0, 0.0, 1.0]
-    right = [0.4, -0.3, 1.1, 0.0, 0.7071, 0.0, 0.7071]
-    with mocked_sdks() as made:
-        controller = made["rframe"].controller
-        conn = R2Connection(enable_base=False, cameras=[])
-        conn.connect()
-        try:
-            with pytest.raises(RuntimeError, match="remote mode"):
-                conn.servo_tcp(left, right)
-            assert conn.switch_controller(R2_MODE_REMOTE)
-            conn.servo_tcp(left, right, left_gripper=1.0, right_gripper=0.25)
-            with controller.lock:
-                (msg,) = controller.servol_frames
-            p, o = msg.pose_r.position, msg.pose_r.orientation
-            assert (p.x, p.y, p.z) == pytest.approx(right[:3])
-            assert (o.x, o.y, o.z, o.w) == pytest.approx(right[3:])
-            assert msg.pose_l.position.y == pytest.approx(0.3)
-            assert (msg.gripper_l, msg.gripper_r) == pytest.approx((0.0, 0.75))
-        finally:
-            conn.disconnect()
-
-
 def test_r2_gripper_opening_is_read_under_either_joint_name(monkeypatch):
     """The controller reports closure; the state reports opening, for both names."""
     import time
@@ -10037,19 +10009,21 @@ def _r2_urdf_with_offset(urdf_xml: str, joint: str, xyz: str, rpy: str) -> str:
 
 
 def test_r2_kinematics_follow_the_urdf_the_robot_publishes():
-    """FK uses the calibrated joint origins of /robot_description, waist rpy included."""
+    """FK uses the calibrated joint origins of /robot_description without mutating globals."""
     from robot_mocks import mocked_sdks
 
     from rlinf.robotics.parts.arms import r2
     from rlinf.robotics.parts.arms.r2 import R2_RIGHT_READY_QPOS, R2Connection
+    from rlinf.robotics.parts.arms.r2_urdf import parse_r2_urdf_chains
 
     nominal, _, _, _ = r2.compute_r2_arm_fk_and_jacobian(
         "right", R2_RIGHT_READY_QPOS, np.zeros(5)
     )
     with mocked_sdks() as made:
         controller = made["rframe"].controller
+        base_urdf = controller.robot_description
         urdf = _r2_urdf_with_offset(
-            controller.robot_description,
+            base_urdf,
             "J_RightArm2",
             "-0.0594 -0.0580 0.0",
             "0.0 0.0 0.0",
@@ -10061,21 +10035,41 @@ def test_r2_kinematics_follow_the_urdf_the_robot_publishes():
         conn.connect()
         try:
             calibrated, _, _, _ = r2.compute_r2_arm_fk_and_jacobian(
+                "right",
+                R2_RIGHT_READY_QPOS,
+                np.zeros(5),
+                kinematics=conn.get_kinematics(),
+            )
+            fk_pose = conn.forward_kinematics(
+                np.concatenate([np.zeros(5), np.zeros(7), R2_RIGHT_READY_QPOS])
+            )["right_tcp_pose"][:3]
+            assert np.allclose(fk_pose, calibrated)
+            # Module-level default nominal kinematics stay unchanged.
+            still_nominal, _, _, _ = r2.compute_r2_arm_fk_and_jacobian(
                 "right", R2_RIGHT_READY_QPOS, np.zeros(5)
             )
+            assert np.allclose(still_nominal, nominal)
         finally:
             conn.disconnect()
     assert np.linalg.norm(calibrated - nominal) > 1e-3
 
+    # Malformed URDF missing <parent> or <child> raises ValueError, not AttributeError.
+    broken = base_urdf.replace('<parent link="base_link"/>', "", 1)
+    with pytest.raises(ValueError, match="parent"):
+        parse_r2_urdf_chains(broken)
 
-def test_r2_connect_fails_without_a_robot_description():
-    """A robot that publishes no /robot_description is not driven with nominal kinematics."""
+
+def test_r2_connect_fails_without_a_robot_description_while_probe_falls_back():
+    """Connecting requires /robot_description, while probe_hardware() falls back cleanly."""
     from robot_mocks import mocked_sdks
 
     from rlinf.robotics.parts.arms.r2 import R2Connection
 
     with mocked_sdks() as made:
         made["rframe"].controller.robot_description = ""
-        conn = R2Connection(enable_base=False, cameras=[])
+        assert R2Connection.probe_hardware(timeout=0.05) == (21, "gripper")
+        conn = R2Connection(
+            enable_base=False, cameras=[], robot_description_timeout=0.05
+        )
         with pytest.raises(RuntimeError, match="robot_description"):
             conn.connect()

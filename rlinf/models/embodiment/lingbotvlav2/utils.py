@@ -68,13 +68,25 @@ def resolve_image_size(data_config: dict[str, Any]) -> int:
     return int(data_config.get("img_size", _DEFAULT_IMAGE_SIZE))
 
 
-def r2_dataset_state(state: torch.Tensor) -> torch.Tensor:
-    """Pack a 34D real-robot R2 state into the 16D dual-gripper dataset layout."""
-    if state.shape != (34,):
-        raise ValueError(f"Expected a 34D R2 state, got {tuple(state.shape)}.")
-    # The dataset interleaves each arm with its gripper. The real R2 env groups
-    # both arms, six base coordinates, both grippers, and the TCP poses.
-    return torch.cat((state[:7], state[20:21], state[7:14], state[21:22]))
+def parse_vision_lr_multiplier(
+    value: Any, *, field_name: str = "vision_lr_multiplier"
+) -> float:
+    """Validate and coerce ``vision_lr_multiplier`` to a positive finite float."""
+    if value is None or isinstance(value, bool):
+        raise ValueError(
+            f"LingBot-VLA V2 SFT requires {field_name} > 0, got {value!r}."
+        )
+    try:
+        multiplier = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"LingBot-VLA V2 SFT requires {field_name} > 0, got {value!r}."
+        ) from exc
+    if not (multiplier > 0.0 and multiplier != float("inf")):
+        raise ValueError(
+            f"LingBot-VLA V2 SFT requires {field_name} > 0, got {value!r}."
+        )
+    return multiplier
 
 
 _TRAINABLE_PARTS = (
@@ -257,12 +269,10 @@ def validate_lingbotvlav2_sft_cfg(cfg: DictConfig) -> None:
         raise ValueError(
             "LingBot-VLA V2 SFT does not support data.val_data_paths; keep it null."
         )
-    vision_lr_multiplier = model_cfg.get("vision_lr_multiplier", 1.0)
-    if float(vision_lr_multiplier) <= 0:
-        raise ValueError(
-            "LingBot-VLA V2 SFT requires actor.model.vision_lr_multiplier > 0, "
-            f"got {vision_lr_multiplier!r}."
-        )
+    parse_vision_lr_multiplier(
+        model_cfg.get("vision_lr_multiplier", 1.0),
+        field_name="actor.model.vision_lr_multiplier",
+    )
     if cfg.actor.get("enable_offload", False):
         raise ValueError(
             "LingBot-VLA V2 SFT does not support actor.enable_offload=true."
@@ -376,11 +386,9 @@ def build_vla_policy(
         apply_lingbot_qwen3_vl_patch,
     )
 
-    sft_ckpt_path = OmegaConf.select(config, "lingbotvlav2.sft_ckpt_path", default=None)
     full_model_config = None
     if not enable_alignment_heads:
-        if not sft_ckpt_path:
-            full_model_config = deepcopy(model_config)
+        full_model_config = deepcopy(model_config)
         model_config.align_params = {}
 
     horizon = int(model_config.n_action_steps)
@@ -422,26 +430,14 @@ def build_vla_policy(
             full_policy = LingbotVlaV2Policy(full_model_config, eval=True)
         return set(full_policy.state_dict()) - set(vla_model.state_dict())
 
-    if sft_ckpt_path:
-        state = torch.load(
-            str(Path(sft_ckpt_path).expanduser()),
-            map_location="cpu",
-            mmap=True,
-            weights_only=True,
-        )
-        vla_model.load_state_dict(
-            {k.removeprefix("vla_model."): v for k, v in state.items()},
-            strict=True,
-        )
-    else:
-        load_vla_checkpoint(
-            vla_model,
-            checkpoint_dir,
-            strict=enable_alignment_heads,
-            allowed_extra_keys_fn=(
-                None if enable_alignment_heads else _disabled_alignment_keys
-            ),
-        )
+    load_vla_checkpoint(
+        vla_model,
+        checkpoint_dir,
+        strict=enable_alignment_heads,
+        allowed_extra_keys_fn=(
+            None if enable_alignment_heads else _disabled_alignment_keys
+        ),
+    )
     # No-grad inference kernels can have different numerical reductions.
     # The source package exposes a common differentiable MoE backend.
     vla_model.set_moe_forward_backend("differentiable")

@@ -64,6 +64,7 @@ runner:
   max_steps: 10
   only_eval: true
   val_check_interval: -1
+  ckpt_path: /path/to/full_weights.pt
 
 env:
   group_name: EnvGroup

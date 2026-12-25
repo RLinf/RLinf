@@ -72,9 +72,10 @@ class EmbodiedRolloutRouterWorker(Worker):
         self.eval_rollout_epoch = (
             int(eval_env_cfg.get("rollout_epoch", 1)) if eval_env_cfg else 1
         )
+        from rlinf.envs.layout import env_chunk_steps
+
         self.n_eval_chunk_steps = (
-            int(eval_env_cfg.max_steps_per_rollout_epoch)
-            // int(self.model_cfg.num_action_chunks)
+            env_chunk_steps(eval_env_cfg, self.model_cfg.num_action_chunks)
             if eval_env_cfg is not None
             else 0
         )

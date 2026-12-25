@@ -124,7 +124,6 @@ def load_model_config(path: Path, args: argparse.Namespace) -> DictConfig:
         cfg.model_path = str(args.model_path)
     if args.tokenizer_path is not None:
         cfg.tokenizer_path = str(args.tokenizer_path)
-    cfg.lingbotvlav2.sft_ckpt_path = str(args.ckpt)
     cfg.lingbotvlav2.stats_path = str(args.stats)
     if args.robot_config is not None:
         cfg.lingbotvlav2.robot_config_path = str(args.robot_config)
@@ -442,7 +441,15 @@ def main() -> None:
         cfg.lingbotvlav2.env_state_dim = int(
             next(iter(episodes.values()))["state"].shape[-1]
         )
-    model = get_model(cfg, torch_dtype=torch.bfloat16).to(args.device).eval()
+    model = get_model(cfg, torch_dtype=torch.bfloat16)
+    state = torch.load(
+        str(args.ckpt.expanduser()),
+        map_location="cpu",
+        mmap=True,
+        weights_only=True,
+    )
+    model.load_state_dict(state, strict=True)
+    model = model.to(args.device).eval()
     run_replay(
         model,
         cfg,

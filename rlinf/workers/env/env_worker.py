@@ -212,18 +212,13 @@ class EnvWorker(Worker):
             self.eval_batch_size = self.cfg.env.eval.total_num_envs // self.stage_num
         self.n_train_chunk_steps = 0
         if self.enable_train:
-            self.n_train_chunk_steps = (
-                self.train_assignment.cfg.max_steps_per_rollout_epoch
-                // self.model_cfg.num_action_chunks
+            self.n_train_chunk_steps = self.train_assignment.chunk_steps(
+                self.model_cfg.num_action_chunks
             )
         self.n_eval_chunk_steps = 0
         if self.enable_eval:
-            self.n_eval_chunk_steps = (
-                self.eval_assignment.cfg.max_steps_per_rollout_epoch
-                // (
-                    self.eval_assignment.cfg.get("execute_steps", None)
-                    or self.model_cfg.num_action_chunks
-                )
+            self.n_eval_chunk_steps = self.eval_assignment.chunk_steps(
+                self.model_cfg.num_action_chunks
             )
         if self.enable_train:
             self.train_prev_done: list[torch.Tensor] = [

@@ -8252,6 +8252,8 @@ def test_lingbotvlav2_sft_config_validation(monkeypatch):
         ("actor.model.precision", "bf16", "precision=fp32"),
         ("data.val_data_paths", "/tmp/val.txt", "val_data_paths"),
         ("actor.model.vision_lr_multiplier", 0.0, "vision_lr_multiplier"),
+        ("actor.model.vision_lr_multiplier", None, "vision_lr_multiplier"),
+        ("actor.model.vision_lr_multiplier", True, "vision_lr_multiplier"),
         ("actor.enable_offload", True, "enable_offload"),
         ("actor.fsdp_config.strategy", "fsdp", "strategy=fsdp2"),
         ("actor.fsdp_config.sharding_strategy", "hybrid_shard", "full_shard"),
@@ -8344,6 +8346,8 @@ def test_lingbotvlav2_realworld_r2_eval_config_composes(monkeypatch):
     ):
         cfg = compose(config_name="realworld_r2_lingbotvlav2_eval")
     OmegaConf.resolve(cfg)
+    assert cfg.runner.ckpt_path == "/path/to/full_weights.pt"
+    assert "sft_ckpt_path" not in cfg.rollout.model.lingbotvlav2
     assert cfg.env.eval.execute_steps == 30
     assert cfg.env.eval.override_cfg.policy_max_joint_step == 0.03
     assert list(cfg.env.eval.override_cfg.camera_image_size) == [256, 256]
@@ -8357,6 +8361,16 @@ def test_lingbotvlav2_realworld_r2_eval_config_composes(monkeypatch):
     assert (root / cfg.rollout.model.lingbotvlav2.training_config_path).is_file()
     assert (root / cfg.rollout.model.lingbotvlav2.robot_config_path).is_file()
     validate_embodied_cfg(cfg)
+
+    sim_eval_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+    sim_eval_cfg.env.eval.env_type = "robotwin"
+    with pytest.raises(ValueError, match="env_type='real'"):
+        validate_embodied_cfg(sim_eval_cfg)
+
+    bad_exec_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+    bad_exec_cfg.env.eval.execute_steps = 0
+    with pytest.raises(ValueError, match="execute_steps"):
+        validate_embodied_cfg(bad_exec_cfg)
 
 
 def test_lingbotvlav2_eval_zero_noise_uses_deterministic_zeros(monkeypatch):
@@ -8379,6 +8393,7 @@ def test_lingbotvlav2_eval_zero_noise_uses_deterministic_zeros(monkeypatch):
     model.latent_dim = 6
     model.num_steps = 2
     model.noise_level = 0.3
+    model.eval_noise_sampler = mod.EvalNoiseSampler(0)
     model.pad_action_dim = 0
     model.decoded_action_dim = 4
     model.config = OmegaConf.create({"action_dim": 4})
@@ -8414,19 +8429,42 @@ def test_lingbotvlav2_eval_zero_noise_uses_deterministic_zeros(monkeypatch):
     assert seen_noise[-1][1] is None
 
 
-def test_lingbotvlav2_r2_dataset_state_packing():
-    from rlinf.models.embodiment.lingbotvlav2.utils import r2_dataset_state
+def test_lingbotvlav2_r2_real_and_sim_robot_configs_share_canonical_slots():
+    import yaml
 
-    packed = r2_dataset_state(torch.arange(34, dtype=torch.float32))
-    assert packed.tolist() == [*range(7), 20, *range(7, 14), 21]
-    with pytest.raises(ValueError, match="34D"):
-        r2_dataset_state(torch.arange(16, dtype=torch.float32))
+    from toolkits.lerobot.compute_lingbotvlav2_norm_stats import assemble, feature_specs
+
+    root = Path(__file__).resolve().parents[2]
+    real_cfg = yaml.safe_load(
+        (
+            root / "examples/embodiment/config/model/lingbotvlav2_r2_robot.yaml"
+        ).read_text(encoding="utf-8")
+    )
+    sim_cfg = yaml.safe_load(
+        (
+            root / "examples/embodiment/config/model/lingbotvlav2_r2_sim_robot.yaml"
+        ).read_text(encoding="utf-8")
+    )
+    real_states = {s["name"]: s for s in feature_specs(real_cfg["states"])}
+    sim_states = {s["name"]: s for s in feature_specs(sim_cfg["states"])}
+    assert set(real_states) == set(sim_states)
+
+    raw_34 = np.arange(34, dtype=np.float32).reshape(1, 34)
+    interleaved_16 = np.concatenate(
+        [raw_34[:, :7], raw_34[:, 20:21], raw_34[:, 7:14], raw_34[:, 21:22]], axis=-1
+    )
+    for slot_name in real_states:
+        np.testing.assert_array_equal(
+            assemble({"observation.state": raw_34}, real_states[slot_name]["slices"]),
+            assemble({"state": interleaved_16}, sim_states[slot_name]["slices"]),
+        )
 
 
 def test_lingbotvlav2_action_model_real_robot_observations_and_padding():
     from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_action_model import (
         LingbotVLAV2ActionModel,
     )
+    from rlinf.models.embodiment.lingbotvlav2.utils import EvalNoiseSampler
 
     model = LingbotVLAV2ActionModel.__new__(LingbotVLAV2ActionModel)
     torch.nn.Module.__init__(model)
@@ -8437,6 +8475,7 @@ def test_lingbotvlav2_action_model_real_robot_observations_and_padding():
     model.latent_dim = 6
     model.num_steps = 2
     model.noise_level = 0.3
+    model.eval_noise_sampler = EvalNoiseSampler(0)
     model.env_state_dim = 16
     model.pad_action_dim = 3
     model.decoded_action_dim = 16
@@ -8495,20 +8534,6 @@ def test_lingbotvlav2_action_model_real_robot_observations_and_padding():
         "extra_view_image-1",
     }
     assert tuple(seen_raw[0]["image"].shape) == (3, 8, 8)
-
-    # Live 34D R2 real-robot state packs into the 16D interleaved sim dataset layout.
-    seen_raw.clear()
-    model.env_state_dim = 34
-    model._pack_r2_dataset_state = True
-    model.prepare_observations(
-        {
-            "states": torch.arange(34, dtype=torch.float32).unsqueeze(0),
-            "main_images": torch.zeros((1, 12, 12, 3), dtype=torch.uint8),
-            "extra_view_images": torch.zeros((1, 2, 12, 12, 3), dtype=torch.uint8),
-            "task_descriptions": ["twist cube"],
-        }
-    )
-    assert seen_raw[0]["state"].tolist() == [*range(7), 20, *range(7, 14), 21]
 
     model.decoded_action_dim = 4
     model._prefix = lambda inputs: (None, None, None, torch.zeros(2, 4))

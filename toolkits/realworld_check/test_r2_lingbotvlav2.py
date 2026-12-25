@@ -36,8 +36,8 @@ import numpy as np
 import torch
 from omegaconf import OmegaConf
 
-_REPO = Path(__file__).resolve().parents[2]
-_MODEL_CONFIG = _REPO / "examples/embodiment/config/model/lingbotvlav2_r2.yaml"
+_MODEL_CONFIG = Path("examples/embodiment/config/model/lingbotvlav2_r2.yaml")
+_DEFAULT_OUT = Path("logs/lingbotvlav2_dry_run")
 _JOINTS = [f"L{i}" for i in range(1, 8)] + [f"R{i}" for i in range(1, 8)]
 
 
@@ -103,7 +103,8 @@ def main() -> None:
     parser.add_argument("--task", default="pick up the cube and place into the bowl")
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--interval", type=float, default=1.0)
-    parser.add_argument("--out", type=Path, default=_REPO / "logs/lingbotvlav2_dry_run")
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--out", type=Path, default=_DEFAULT_OUT)
     parser.add_argument(
         "--execute",
         action="store_true",
@@ -150,8 +151,6 @@ def main() -> None:
             cfg.model_path = str(args.model_path)
         if args.tokenizer_path is not None:
             cfg.tokenizer_path = str(args.tokenizer_path)
-        if args.ckpt is not None:
-            cfg.lingbotvlav2.sft_ckpt_path = str(args.ckpt)
         if args.robot_config is not None:
             cfg.lingbotvlav2.robot_config_path = str(args.robot_config)
         if args.training_config is not None:
@@ -161,7 +160,16 @@ def main() -> None:
         if args.zero_noise:
             cfg.lingbotvlav2.eval_zero_noise = True
         t0 = time.monotonic()
-        model = get_model(cfg, torch_dtype=torch.bfloat16).to("cuda").eval()
+        model = get_model(cfg, torch_dtype=torch.bfloat16)
+        if args.ckpt is not None:
+            state = torch.load(
+                str(args.ckpt.expanduser()),
+                map_location="cpu",
+                mmap=True,
+                weights_only=True,
+            )
+            model.load_state_dict(state, strict=True)
+        model = model.to(args.device).eval()
         print(
             f"Model loaded in {time.monotonic() - t0:.1f} s. "
             + (
@@ -208,6 +216,8 @@ def main() -> None:
             )
             if args.execute:
                 _execute_chunk(env, chunk, args.ticks)
+            elif r + 1 < args.rounds and args.interval > 0:
+                time.sleep(args.interval)
         print(f"\nSaved chunks to {args.out}")
     finally:
         env.close()

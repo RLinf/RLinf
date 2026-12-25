@@ -422,8 +422,6 @@ class R2Controller:
         self.silent = False
         self.frames: list[tuple[float, list[float], float, float]] = []
         self.hand_frames: list[Any] = []
-        #: ServoL messages received while in remote mode.
-        self.servol_frames: list[Any] = []
         self.base_commands: list[list[float]] = []
         self.base_pose = [0.0, 0.0, 0.0]
         self.base_velocity = [0.0, 0.0, 0.0]
@@ -566,10 +564,6 @@ class R2Controller:
                         if name in self.joints:
                             self.joints[name] = float(value)
             self.deliver("/robotic/tcp_data", self.tcp)
-        elif topic == "/robotic/servol_data":
-            with self.lock:
-                if self.run_mode == 1:
-                    self.servol_frames.append(msg)
         elif topic == "/robotic/servo_ry_hand_data":
             self.hand_frames.append(msg)
             with self.lock:
@@ -725,19 +719,6 @@ def r2(controller: Optional[R2Controller] = None) -> dict[str, types.ModuleType]
     def _message(name: str) -> type:
         return type(name, (), {})
 
-    def _pose() -> Any:
-        return types.SimpleNamespace(
-            position=types.SimpleNamespace(x=0.0, y=0.0, z=0.0),
-            orientation=types.SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0),
-        )
-
-    class _servol_message:
-        """``r2_motion_msgs/ServoL``: its poses exist when it is built, as in ROS."""
-
-        def __init__(self) -> None:
-            self.pose_l = _pose()
-            self.pose_r = _pose()
-
     rframe_mod = module(
         "rframe",
         App=App,
@@ -751,7 +732,6 @@ def r2(controller: Optional[R2Controller] = None) -> dict[str, types.ModuleType]
         "r2_motion_msgs.msg",
         TCP=_message("TCP"),
         ServoJ=_message("ServoJ"),
-        ServoL=_servol_message,
         ServoRYHandDual=_message("ServoRYHandDual"),
     )
     r2_srv = module(
