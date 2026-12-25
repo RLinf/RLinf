@@ -2968,6 +2968,50 @@ def _make_ema_model_manager(
     return mgr
 
 
+def test_fsdp_foreach_ema_handles_empty_and_mixed_shards():
+    from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
+
+    model = nn.ParameterList(
+        [
+            nn.Parameter(torch.empty(0)),
+            nn.Parameter(torch.ones(5)),
+            nn.Parameter(torch.ones(3, dtype=torch.bfloat16)),
+            nn.Parameter(torch.ones(2, 3)),
+        ]
+    )
+    reference = FSDPEMA(model, decay=0.75)
+    batched = FSDPEMA(model, decay=0.75)
+    batched.use_foreach = True
+    assert not reference.use_foreach
+    with torch.no_grad():
+        for param in model:
+            param.add_(2)
+    reference.update(model)
+    batched.update(model)
+    torch.testing.assert_close(batched.params, reference.params, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("order", [1.0, 2.0])
+def test_fsdp_foreach_grad_norm_mixed_precision(order):
+    from rlinf.hybrid_engines.fsdp.utils import get_grad_norm_for_mixed_precision
+
+    params = [
+        nn.Parameter(torch.ones(3, dtype=d)) for d in (torch.bfloat16, torch.float32)
+    ]
+    for param in params:
+        param.grad = torch.tensor([3, 4, 0], dtype=param.dtype)
+    params.append(nn.Parameter(torch.ones(1)))
+    zero = torch.zeros(())
+    args = (params, order, zero, zero.device)
+    expected = get_grad_norm_for_mixed_precision(*args)
+    actual = get_grad_norm_for_mixed_precision(*args, foreach=True)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert (
+        get_grad_norm_for_mixed_precision([], order, zero, zero.device, foreach=True)
+        is zero
+    )
+
+
 def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch):
     from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
 

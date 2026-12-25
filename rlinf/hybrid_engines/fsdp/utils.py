@@ -947,6 +947,8 @@ def get_grad_norm_for_mixed_precision(
     norm_type: float,
     zero: torch.Tensor,
     device: torch.device,
+    *,
+    foreach: bool = False,
 ) -> torch.Tensor:
     """
     Return the gradient norm of parameters ``param`` s, where the gradients are viewed as a single vector.
@@ -961,15 +963,15 @@ def get_grad_norm_for_mixed_precision(
     grads = [param.grad.detach().to(torch.float32) for param in params_with_grad]
     # Compute the gradient norm in FP32, where we treat the gradients as a
     # single vector
+    if foreach and norm_type == 2.0:
+        norms = torch._foreach_norm(grads, norm_type, dtype=torch.float32)
+    else:
+        norms = [
+            torch.linalg.vector_norm(grad, norm_type, dtype=torch.float32)
+            for grad in grads
+        ]
     grad_norm = torch.linalg.vector_norm(
-        torch.stack(
-            [
-                torch.linalg.vector_norm(grad, norm_type, dtype=torch.float32)
-                for grad in grads
-            ],
-        ),
-        norm_type,
-        dtype=torch.float32,
+        torch.stack(norms), norm_type, dtype=torch.float32
     )
     return grad_norm.to(device=device)
 

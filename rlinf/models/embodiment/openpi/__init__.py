@@ -61,6 +61,113 @@ def resolve_openpi_embed_dtype(
     return torch.bfloat16 if resolved is None else resolved
 
 
+def _sft_image_options(cfg: Any) -> tuple[str | None, bool]:
+    """Resolve a fixed padding slot so every FSDP rank skips the same encoder call."""
+    model_cfg = cfg.openpi
+    skip = model_cfg.get("skip_masked_image_encoding", False)
+    remove = model_cfg.get("remove_masked_image_tokens", False)
+    if not isinstance(skip, bool) or not isinstance(remove, bool):
+        raise ValueError(
+            "openpi.skip_masked_image_encoding and remove_masked_image_tokens "
+            f"must be booleans, got {skip!r} and {remove!r}."
+        )
+    batch = model_cfg.get("batch_image_augmentation", False)
+    if not isinstance(batch, bool):
+        raise ValueError(
+            f"openpi.batch_image_augmentation must be a boolean, got {batch!r}."
+        )
+    if batch and not skip:
+        raise ValueError(
+            "openpi.batch_image_augmentation requires skip_masked_image_encoding=true."
+        )
+    if remove and not skip:
+        raise ValueError(
+            "openpi.remove_masked_image_tokens requires skip_masked_image_encoding=true."
+        )
+    if not skip:
+        return None, False
+    _require_libero_sft(cfg, "skip_masked_image_encoding")
+    return "right_wrist_0_rgb", remove
+
+
+def _require_libero_sft(cfg: Any, option: str) -> None:
+    model_cfg = cfg.openpi
+    if (
+        model_cfg.get("config_name") != "pi05_libero"
+        or not cfg.get("pi05", True)
+        or cfg.get("envs")
+        or str(model_cfg.get("task", "sft")).lower() != "sft"
+        or model_cfg.get("num_images_in_input") != 2
+        or model_cfg.get("short_memory", False)
+        or model_cfg.get("use_rlt", False)
+    ):
+        raise ValueError(
+            f"openpi.{option} requires a single two-camera "
+            "pi05_libero SFT dataset without short_memory or RLT. "
+            f"Got config_name={model_cfg.get('config_name')!r}, "
+            f"task={model_cfg.get('task', 'sft')!r}."
+        )
+
+
+def _sft_flag(cfg: Any, key: str) -> bool:
+    enabled = cfg.openpi.get(key, False)
+    if not isinstance(enabled, bool):
+        raise ValueError(f"openpi.{key} must be a boolean, got {enabled!r}.")
+    if enabled:
+        _require_libero_sft(cfg, key)
+    return enabled
+
+
+def sft_foreach_options(cfg: Any, device_type: str) -> tuple[bool, bool]:
+    """Resolve the local EMA and gradient-norm fast paths for an SFT actor."""
+    if cfg.get("model_type") != "openpi":
+        return False, False
+    ema = _sft_flag(cfg, "sft_foreach_ema")
+    norm = _sft_flag(cfg, "sft_foreach_grad_norm")
+    return (ema, norm) if device_type == "npu" else (False, False)
+
+
+def configure_sft_adamw(
+    cfg: Any, optimizer: torch.optim.Optimizer, device_type: str
+) -> None:
+    """Batch native AdamW updates only for the opted-in Ascend SFT actor."""
+    if cfg.get("model_type") != "openpi" or not _sft_flag(cfg, "sft_foreach_adamw"):
+        return
+    if device_type != "npu":
+        return
+    import torch
+
+    if type(optimizer) is not torch.optim.AdamW or any(
+        group["fused"] for group in optimizer.param_groups
+    ):
+        raise ValueError(
+            "openpi.sft_foreach_adamw requires native AdamW with fused disabled, "
+            f"got {type(optimizer).__name__}."
+        )
+
+    # Keep the execution policy local to this run, even across checkpoint loads.
+    def enable_foreach(opt: torch.optim.Optimizer) -> None:
+        for group in opt.param_groups:
+            group["foreach"] = True
+
+    def save_defaults(opt: torch.optim.Optimizer, state: dict) -> None:
+        for group in state["param_groups"]:
+            group["foreach"] = opt.defaults["foreach"]
+
+    enable_foreach(optimizer)
+    optimizer.register_load_state_dict_post_hook(enable_foreach)
+    optimizer.register_state_dict_post_hook(save_defaults)
+
+
+def _sft_no_recompute_count(cfg: Any, key: str) -> int:
+    count = cfg.openpi.get(key, 0)
+    if type(count) is not int or count < 0:
+        raise ValueError(f"openpi.{key} must be a non-negative integer, got {count!r}.")
+    if count:
+        _require_libero_sft(cfg, key)
+    return count
+
+
 def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
     """Build an OpenPI PyTorch Pi0/Pi0.5 model from ``actor.model`` config.
 
@@ -104,6 +211,26 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
                 "openpi: is_lora=True wraps matched layers with standard nn.Linear "
                 "LoRA adapters, which are not batch-invariant."
             )
+    padding_camera, remove_masked_image_tokens = _sft_image_options(cfg)
+    batch_cameras = _sft_flag(cfg, "sft_batch_camera_encoding")
+    batch_first_qkv = _sft_flag(cfg, "sft_siglip_batch_first_qkv")
+    fused_rope = _sft_flag(cfg, "sft_fused_rope")
+    native_gqa = _sft_flag(cfg, "sft_native_gqa")
+    skip_rng = _sft_flag(cfg, "sft_skip_checkpoint_rng")
+    if fused_rope and model_cfg.get("pytorch_numerics", False):
+        raise ValueError("openpi.sft_fused_rope requires pytorch_numerics=false.")
+    if native_gqa and model_cfg.get("pytorch_numerics", False):
+        raise ValueError("openpi.sft_native_gqa requires pytorch_numerics=false.")
+    if batch_cameras and padding_camera is None:
+        raise ValueError(
+            "openpi.sft_batch_camera_encoding requires skip_masked_image_encoding=true."
+        )
+    if batch_first_qkv and model_cfg.get("pytorch_numerics", False):
+        raise ValueError(
+            "openpi.sft_siglip_batch_first_qkv requires pytorch_numerics=false."
+        )
+    gemma_count = _sft_no_recompute_count(cfg, "sft_gemma_no_recompute_layers")
+    siglip_count = _sft_no_recompute_count(cfg, "sft_siglip_no_recompute_layers")
     set_torch_compile(
         bool(OmegaConf.select(model_cfg, "torch_compile", default=True))
         and inductor_available()
@@ -149,6 +276,16 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
 
     pi0_kwargs = {
         "pi05": pi05,
+        "sft_padding_camera": padding_camera,
+        "remove_masked_image_tokens": remove_masked_image_tokens,
+        "batch_image_augmentation": model_cfg.get("batch_image_augmentation", False),
+        "sft_gemma_no_recompute_layers": gemma_count,
+        "sft_siglip_no_recompute_layers": siglip_count,
+        "sft_batch_camera_encoding": batch_cameras,
+        "sft_siglip_batch_first_qkv": batch_first_qkv,
+        "sft_fused_rope": fused_rope,
+        "sft_native_gqa": native_gqa,
+        "sft_skip_checkpoint_rng": skip_rng,
         "action_horizon": action_horizon,
         "action_dim": int(model_cfg.model_action_dim),
         "paligemma_variant": str(model_cfg.paligemma_variant),

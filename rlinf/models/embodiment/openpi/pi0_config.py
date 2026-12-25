@@ -45,6 +45,16 @@ class Pi0Config:
     short_memory_temporal_layers: tuple[int, ...] = (3, 7, 11, 15)
     short_memory_drop_history_layer: int = 15
     batch_invariant_ops: bool = False
+    sft_padding_camera: str | None = None
+    remove_masked_image_tokens: bool = False
+    batch_image_augmentation: bool = False
+    sft_gemma_no_recompute_layers: int = 0
+    sft_siglip_no_recompute_layers: int = 0
+    sft_batch_camera_encoding: bool = False
+    sft_siglip_batch_first_qkv: bool = False
+    sft_fused_rope: bool = False
+    sft_skip_checkpoint_rng: bool = False
+    sft_native_gqa: bool = False
 
     def __post_init__(self):
         if self.pi05 and self.max_token_len == 48:

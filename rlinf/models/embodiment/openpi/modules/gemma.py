@@ -27,6 +27,7 @@ from __future__ import annotations
 import dataclasses
 import math
 from collections.abc import Callable, Sequence
+from functools import partial
 from typing import Literal
 
 import torch
@@ -229,6 +230,8 @@ class Attention(nn.Module):
         self.expert_configs = configs
         self.pytorch_numerics = pytorch_numerics
         self.batch_invariant_attention = batch_invariant_attention
+        self.fused_rope = False
+        self.native_gqa = False
         self.num_heads = configs[0].num_heads
         self.num_kv_heads = configs[0].num_kv_heads
         self.head_dim = configs[0].head_dim
@@ -352,6 +355,8 @@ class Attention(nn.Module):
             # Keep RoPE eager so TorchInductor does not emit different kernels
             # for 1-head keys under no_grad rollout vs grad-enabled training.
             rope = _apply_rope_eager
+        elif self.fused_rope and self.training and q.device.type == "npu":
+            rope = partial(_apply_rope_eager, fused=True)
         else:
             rope = _apply_rope
         q = rope(q, positions=positions)
@@ -382,6 +387,19 @@ class Attention(nn.Module):
                 dtype
             )
             encoded = torch.matmul(probs, value).transpose(1, 2).contiguous()
+        elif (
+            self.native_gqa
+            and not self.batch_invariant_attention
+            and self.training
+            and kv_cache is None
+            and q.device.type == "npu"
+            and q.dtype == torch.bfloat16
+            and (self.num_heads, K, self.head_dim) == (8, 1, 256)
+            and sdpa_attention_enabled()
+        ):
+            from rlinf.scheduler.hardware.accelerators.ascend_npu import native_gqa_bsh
+
+            encoded = native_gqa_bsh(q, k, v, attn_mask.bool())
         elif self.batch_invariant_attention or sdpa_attention_enabled():
             # Fused SDPA in (B, heads, T, H) layout with keys/values repeated per
             # query group. Selected per accelerator via Worker.accelerator_type so
@@ -653,6 +671,8 @@ class Module(nn.Module):
         )
 
         self.gradient_checkpointing = use_gradient_checkpointing
+        self.no_recompute_layers = range(0)
+        self.preserve_rng_state = True
         # Whether the activation checkpoint uses reentrant autograd. Configurable
         # via Pi0.gradient_checkpointing_enable(gradient_checkpointing_kwargs=...).
         self.gradient_checkpointing_use_reentrant = False
@@ -715,7 +735,11 @@ class Module(nn.Module):
             layer_kv = layer_kv_caches[i] if i < len(layer_kv_caches) else None
             skip_prefix_ffn = not return_prefix and i == len(self.layers) - 1
             layer_prefix_grad = prefix_requires_grad or i != len(self.layers) - 1
-            if self.gradient_checkpointing and self.training:
+            if (
+                self.gradient_checkpointing
+                and self.training
+                and i not in self.no_recompute_layers
+            ):
                 xs, new_kv = torch.utils.checkpoint.checkpoint(
                     layer,
                     xs,
@@ -726,6 +750,7 @@ class Module(nn.Module):
                     skip_prefix_ffn,
                     layer_prefix_grad,
                     use_reentrant=self.gradient_checkpointing_use_reentrant,
+                    preserve_rng_state=self.preserve_rng_state,
                 )
             else:
                 xs, new_kv = layer(
@@ -777,8 +802,31 @@ def _apply_rope_pytorch(
     return x * cos + torch.cat((-right, left), dim=-1) * sin
 
 
+class _FusedRotary(torch.autograd.Function):
+    """Fuse the forward but round each product before adding in the backward."""
+
+    @staticmethod
+    def forward(ctx, x, cos, sin):
+        from rlinf.scheduler.hardware.accelerators.ascend_npu import rotary_mul_half
+
+        ctx.save_for_backward(cos, sin)
+        return rotary_mul_half(x, cos, sin)
+
+    @staticmethod
+    def backward(ctx, grad):
+        cos, sin = ctx.saved_tensors
+        a, b = grad.float().chunk(2, -1)
+        dx1 = (a * cos).to(grad.dtype) + (b * sin).to(grad.dtype)
+        dx2 = (b * cos).to(grad.dtype) - (a * sin).to(grad.dtype)
+        return torch.cat((dx1, dx2), dim=-1), None, None
+
+
 def _apply_rope_eager(
-    x: torch.Tensor, *, positions: torch.Tensor, max_wavelength: float = 10000.0
+    x: torch.Tensor,
+    *,
+    positions: torch.Tensor,
+    max_wavelength: float = 10000.0,
+    fused: bool = False,
 ) -> torch.Tensor:
     """Apply RoPE to input tensor."""
     head_dim = x.shape[-1]
@@ -790,6 +838,16 @@ def _apply_rope_eager(
     radians = radians[..., None, :]  # (B, T, 1, head_dim//2)
 
     sin, cos = torch.sin(radians), torch.cos(radians)
+    if (
+        fused
+        and x.device.type == "npu"
+        and x.ndim == 4
+        and head_dim == 256
+        and x.shape[0] * x.shape[2] < 1000
+        and x.dtype in (torch.bfloat16, torch.float32)
+        and not positions.requires_grad
+    ):
+        return _FusedRotary.apply(x, cos, sin)
     x1, x2 = torch.chunk(x, 2, dim=-1)
     res = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
     return res.to(x.dtype)

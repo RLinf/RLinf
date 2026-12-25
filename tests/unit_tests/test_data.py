@@ -8400,6 +8400,148 @@ def test_dataset_factory_import_does_not_require_gym():
     assert result.returncode == 0, result.stderr
 
 
+def test_libero_sft_options_are_opt_in_and_scoped():
+    from rlinf.data.datasets.openpi import libero_sft_options
+
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "model": {
+                    "model_type": "openpi",
+                    "openpi": {
+                        "config_name": "pi05_libero",
+                        "task": "sft",
+                        "num_images_in_input": 2,
+                    },
+                }
+            },
+            "data": {},
+        }
+    )
+    opt = cfg.actor.model.openpi
+    assert libero_sft_options(cfg) == (False, False)
+    opt.sft_worker_tensor_collate = True
+    assert libero_sft_options(cfg) == (True, False)
+    opt.sft_freeze_gc = True
+    assert libero_sft_options(cfg) == (True, True)
+    opt.sft_worker_tensor_collate = False
+    assert libero_sft_options(cfg) == (False, True)
+    opt.sft_freeze_gc = "false"
+    with pytest.raises(ValueError, match="booleans"):
+        libero_sft_options(cfg)
+    opt.sft_freeze_gc = True
+    for key, value in [
+        ("config_name", "pi05_ur5e"),
+        ("task", "eval"),
+        ("num_images_in_input", 3),
+        ("short_memory", True),
+        ("use_rlt", True),
+    ]:
+        other = OmegaConf.merge(cfg, {"actor": {"model": {"openpi": {key: value}}}})
+        with pytest.raises(ValueError, match="pi05_libero"):
+            libero_sft_options(other)
+    cfg.actor.model.model_type = "cnn_policy"
+    assert libero_sft_options(cfg) == (False, False)
+
+
+def test_openpi_worker_tensor_collate_matches_official_batch():
+    pytest.importorskip("openpi")
+    from openpi.training.data_loader import DataLoaderImpl, TorchDataLoader
+
+    from rlinf.data.datasets.openpi.official_sft_data_loader import (
+        _EpochAwareOpenPIDataLoader,
+    )
+    from rlinf.models.embodiment.openpi.modules.model import Observation
+
+    samples = [
+        {
+            "image": {"base": np.full((5, 7, 3), i, np.uint8)},
+            "image_mask": {"base": np.bool_(True)},
+            "state": np.arange(7, dtype=np.float32),
+            "tokenized_prompt": np.arange(32, dtype=np.int32),
+            "tokenized_prompt_mask": np.arange(32) < 20,
+            "actions": np.full((10, 7), i, np.float32),
+        }
+        for i in (0, 125, 255, 60)
+    ]
+
+    def loader(workers, enabled):
+        inner = TorchDataLoader(
+            samples, local_batch_size=2, num_workers=workers, framework="pytorch"
+        )
+        return _EpochAwareOpenPIDataLoader(
+            DataLoaderImpl(None, inner), worker_tensor_collate=enabled
+        )
+
+    with pytest.raises(ValueError, match="num_workers"):
+        loader(0, True)
+    reference, optimized = loader(0, False), loader(1, True)
+    assert len(reference) == len(optimized) == 2
+    for (src, actions), (obs, shared) in zip(reference, optimized, strict=True):
+        assert not isinstance(src, Observation)
+        assert Observation.from_observation_like(obs) is obs
+        ref = Observation.from_observation_like(src)
+        for a, b in [
+            (actions, shared),
+            (ref.images["base"], obs.images["base"]),
+            (ref.image_masks["base"], obs.image_masks["base"]),
+            (ref.state, obs.state),
+            (ref.tokenized_prompt, obs.tokenized_prompt),
+            (ref.tokenized_prompt_mask, obs.tokenized_prompt_mask),
+        ]:
+            assert b.is_shared()
+            torch.testing.assert_close(a, b, rtol=0, atol=0, check_stride=True)
+
+
+def test_vla_sft_training_gc_restores_process_state():
+    # Exercise the process-wide GC API in an isolated interpreter.
+    script = """
+        import gc
+        from types import SimpleNamespace
+        from omegaconf import OmegaConf
+        from rlinf.workers.sft.fsdp_vla_sft_worker import (
+            FSDPVlaSftWorker, vla_sft_training_gc,
+        )
+
+        worker = object.__new__(FSDPVlaSftWorker)
+        worker._owns_gc_freeze = False
+
+        class LocalGroup:
+            def set_training_gc_frozen(self, frozen):
+                worker.set_training_gc_frozen(frozen)
+                return SimpleNamespace(wait=lambda: None)
+
+        cfg = OmegaConf.create({
+            "data": {"train_data_paths": "libero"},
+            "actor": {"model": {"model_type": "openpi", "openpi": {
+                "config_name": "pi05_libero", "task": "sft", "num_images_in_input": 2,
+            }}},
+        })
+        assert "set_training_gc_frozen" in FSDPVlaSftWorker.get_public_worker_methods()
+        with vla_sft_training_gc(cfg, None):
+            assert gc.get_freeze_count() == 0
+        cfg.actor.model.openpi.sft_freeze_gc = True
+        for fail in (False, True):
+            try:
+                with vla_sft_training_gc(cfg, LocalGroup()):
+                    assert gc.isenabled() and gc.get_freeze_count() > 0
+                    if fail:
+                        raise ArithmeticError
+            except ArithmeticError:
+                assert fail
+            assert gc.isenabled() and gc.get_freeze_count() == 0
+        gc.freeze()
+        try:
+            with vla_sft_training_gc(cfg, LocalGroup()):
+                raise AssertionError("Unexpected nested freeze")
+        except RuntimeError as exc:
+            assert "empty frozen generation" in str(exc)
+        assert gc.get_freeze_count() > 0
+        gc.unfreeze()
+    """
+    subprocess.run([sys.executable, "-c", textwrap.dedent(script)], check=True)
+
+
 def test_epoch_aware_openpi_dataloader_advances_distributed_sampler(monkeypatch):
     import types
 

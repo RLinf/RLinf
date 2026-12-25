@@ -17,10 +17,13 @@
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 from omegaconf import OmegaConf
 
+from rlinf.data.datasets.openpi import libero_sft_options
 from rlinf.data.storage.lerobot import resolve_lerobot_repo_id
 from rlinf.models.embodiment.openpi.transforms.pipeline import (
     apply_openpi_model_overrides,
@@ -42,6 +45,32 @@ def _to_tensor_tree(obj: Any) -> Any:
     return torch.as_tensor(obj)
 
 
+def _share_tensors(value: Any) -> Any:
+    import torch
+
+    if isinstance(value, dict):
+        return {key: _share_tensors(item) for key, item in value.items()}
+    if value is None:
+        return None
+    # OpenPI permutes NHWC pixels to NCHW with channels-last strides.
+    if value.ndim == 4 and value.is_contiguous(memory_format=torch.channels_last):
+        return value.share_memory_()
+    return value.contiguous().share_memory_()
+
+
+def _collate_shared_batch(
+    collate_fn: Callable, items: list[Any]
+) -> tuple[dict[str, Any], Any]:
+    """Run OpenPI's original collation and normalization in the loader worker."""
+    from openpi.models.model import Observation
+
+    batch = _to_tensor_tree(collate_fn(items))
+    obs = Observation.from_dict(batch)
+    # Observation.to_dict() deep-copies every tensor via dataclasses.asdict.
+    fields = {field.name: getattr(obs, field.name) for field in dataclasses.fields(obs)}
+    return _share_tensors(fields), _share_tensors(batch["actions"])
+
+
 class _EpochAwareOpenPIDataLoader:
     """Wrap OpenPI's PyTorch DataLoader so multi-GPU epochs advance ``DistributedSampler``.
 
@@ -52,12 +81,24 @@ class _EpochAwareOpenPIDataLoader:
     ``_data_epoch`` and invoke ``forward_set_epoch`` cleanly.
     """
 
-    def __init__(self, openpi_data_loader: Any) -> None:
+    def __init__(
+        self, openpi_data_loader: Any, *, worker_tensor_collate: bool = False
+    ) -> None:
         self._wrapped = openpi_data_loader
         self._data_loader = getattr(openpi_data_loader, "_data_loader", None)
         self._torch_loader = getattr(
             self._data_loader, "_data_loader", None
         ) or getattr(self._data_loader, "torch_loader", None)
+
+        self._worker_tensor_collate = worker_tensor_collate
+        if worker_tensor_collate:
+            loader = self._torch_loader
+            if loader is None or loader.num_workers < 1:
+                raise ValueError(
+                    "sft_worker_tensor_collate requires an OpenPI PyTorch loader "
+                    "with data.num_workers > 0."
+                )
+            loader.collate_fn = partial(_collate_shared_batch, loader.collate_fn)
 
     @property
     def sampler(self) -> Any:
@@ -85,6 +126,13 @@ class _EpochAwareOpenPIDataLoader:
         if self._torch_loader is None:
             yield from self._wrapped
             return
+        if self._worker_tensor_collate:
+            from rlinf.models.embodiment.openpi.modules.model import Observation
+
+            for fields, actions in self._torch_loader:
+                yield Observation(**fields), actions
+            return
+
         import openpi.models.model as openpi_model
 
         for batch in self._torch_loader:
@@ -107,7 +155,11 @@ def build_official_openpi_sft_dataloader(
     raw_loader = openpi_data_loader.create_data_loader(
         config, framework="pytorch", shuffle=not eval_dataset
     )
-    data_loader = _EpochAwareOpenPIDataLoader(raw_loader)
+    data_loader = _EpochAwareOpenPIDataLoader(
+        raw_loader,
+        worker_tensor_collate=not eval_dataset
+        and libero_sft_options(cfg).worker_tensor_collate,
+    )
     return data_loader, data_loader.data_config()
 
 

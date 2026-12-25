@@ -2682,6 +2682,566 @@ def test_siglip_time_encoding_preserves_timestamp_precision():
     )
 
 
+@pytest.fixture
+def openpi_sft_camera_config(monkeypatch, tmp_path):
+    """Build the SFT recipe with a CPU-sized SigLIP and dual-expert Gemma."""
+    import hydra
+
+    from rlinf.models.embodiment.openpi.modules import gemma, siglip
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    sft = Path(__file__).resolve().parents[2] / "examples/sft"
+    monkeypatch.setenv("EMBODIED_PATH", str(sft))
+    with hydra.initialize_config_dir(
+        version_base="1.1", config_dir=str(sft / "config")
+    ):
+        cfg = hydra.compose(config_name="libero_sft_openpi_pi05")
+    assert cfg.cluster.component_placement["actor,env,rollout"] == "all"
+    assert cfg.actor.fsdp_config.backward_prefetch is None
+    monkeypatch.setattr(gemma, "PALIGEMMA_VOCAB_SIZE", 32)
+    tiny = siglip._decode_variant("mu/14")
+    monkeypatch.setattr(siglip, "_decode_variant", lambda variant: tiny)
+    shape = Pi0Config(
+        pi05=True,
+        dtype="float32",
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        action_horizon=2,
+        max_token_len=4,
+    )
+    torch.save(Pi0(shape).state_dict(), tmp_path / "full_weights.pt")
+    OmegaConf.set_struct(cfg.actor.model, False)
+    model_cfg = OmegaConf.merge(
+        cfg.actor.model,
+        {
+            "model_path": str(tmp_path),
+            "load_to_device": False,
+            "num_action_chunks": 2,
+            "openpi": {
+                "torch_compile": False,
+                "embed_dtype": "fp32",
+                "action_horizon": 2,
+                "paligemma_variant": "dummy",
+                "action_expert_variant": "dummy",
+                "max_token_len": 4,
+            },
+        },
+    )
+    return model_cfg, shape
+
+
+def test_openpi_sft_selective_recomputation(openpi_sft_camera_config):
+    cfg, shape = openpi_sft_camera_config
+    assert cfg.openpi.sft_gemma_no_recompute_layers == 0
+    assert cfg.openpi.sft_siglip_no_recompute_layers == 0
+    cfg.openpi.skip_masked_image_encoding = True
+    cfg.openpi.batch_image_augmentation = True
+    obs = shape.fake_obs()
+    obs.image_masks["right_wrist_0_rgb"] = torch.tensor([False])
+    actions = shape.fake_act()
+
+    def run(gemma_count, siglip_count, enabled=True):
+        cfg.openpi.sft_gemma_no_recompute_layers = gemma_count
+        cfg.openpi.sft_siglip_no_recompute_layers = siglip_count
+        policy = get_model(cfg).train()
+        policy.gradient_checkpointing_enable()
+        if not enabled:
+            policy.gradient_checkpointing_disable()
+        blocks = [*policy.llm.layers, *policy.img.encoder.layers]
+        calls = dict.fromkeys(blocks, 0)
+
+        def count(module, args):
+            calls[module] += 1
+
+        for layer in blocks:
+            layer.register_forward_pre_hook(count)
+        torch.manual_seed(42)
+        loss = policy(forward_type=ForwardType.SFT, data=(obs, actions))
+        loss.backward()
+        grads = {k: p.grad for k, p in policy.named_parameters() if p.grad is not None}
+        return list(calls.values()), loss.detach(), grads
+
+    # Four Gemma blocks, one SigLIP block called for each of two cameras.
+    calls, loss, grads = run(0, 0)
+    assert calls == [2, 2, 2, 2, 4]
+    assert grads
+    for gemma, siglip, enabled, expected in [
+        (2, 0, True, [2, 1, 1, 2, 4]),
+        (0, 1, True, [2, 2, 2, 2, 2]),
+        (3, 1, True, [1, 1, 1, 2, 2]),
+        (4, 1, True, [1, 1, 1, 1, 2]),
+        (1, 0, False, [1, 1, 1, 1, 2]),
+    ]:
+        calls, actual, actual_grads = run(gemma, siglip, enabled)
+        assert calls == expected
+        torch.testing.assert_close(actual, loss, rtol=0, atol=0)
+        torch.testing.assert_close(actual_grads, grads, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("network", ["gemma", "siglip"])
+def test_openpi_sft_no_recompute_limits(openpi_sft_camera_config, network):
+    cfg, _ = openpi_sft_camera_config
+    key = f"sft_{network}_no_recompute_layers"
+    for invalid in (-1, True, 1.5, "1", 5 if network == "gemma" else 2):
+        cfg.openpi[key] = invalid
+        with pytest.raises(ValueError, match=key):
+            get_model(cfg)
+
+
+@pytest.mark.parametrize(
+    "key, enabled",
+    [
+        ("sft_gemma_no_recompute_layers", 1),
+        ("sft_siglip_no_recompute_layers", 1),
+        ("sft_batch_camera_encoding", True),
+        ("sft_siglip_batch_first_qkv", True),
+        ("sft_fused_rope", True),
+        ("sft_foreach_ema", True),
+        ("sft_foreach_grad_norm", True),
+        ("sft_skip_checkpoint_rng", True),
+        ("sft_native_gqa", True),
+        ("sft_foreach_adamw", True),
+    ],
+)
+def test_openpi_sft_rejects_other_recipes(openpi_sft_camera_config, key, enabled):
+    cfg, _ = openpi_sft_camera_config
+    cfg.openpi[key] = enabled
+    for field, value in [
+        ("openpi.config_name", "pi05_behavior"),
+        ("openpi.task", "eval"),
+        ("openpi.short_memory", True),
+        ("openpi.use_rlt", True),
+        ("openpi.num_images_in_input", 3),
+        ("pi05", False),
+        ("envs", {"other": {"config_name": "pi05_behavior"}}),
+    ]:
+        other = OmegaConf.create(OmegaConf.to_container(cfg))
+        OmegaConf.update(other, field, value)
+        with pytest.raises(ValueError, match="pi05_libero"):
+            if key == "sft_foreach_adamw":
+                from rlinf.models.embodiment.openpi import configure_sft_adamw
+
+                optimizer = torch.optim.AdamW([torch.nn.Parameter(torch.ones(1))])
+                configure_sft_adamw(other, optimizer, "npu")
+            elif key.startswith("sft_foreach_"):
+                from rlinf.models.embodiment.openpi import sft_foreach_options
+
+                sft_foreach_options(other, "npu")
+            else:
+                get_model(other)
+
+
+def test_openpi_sft_independent_training_flags(openpi_sft_camera_config):
+    from rlinf.models.embodiment.openpi import sft_foreach_options
+
+    cfg, shape = openpi_sft_camera_config
+    keys = (
+        "sft_fused_rope",
+        "sft_foreach_ema",
+        "sft_foreach_grad_norm",
+        "sft_skip_checkpoint_rng",
+        "sft_native_gqa",
+    )
+    for key in keys:
+        assert cfg.openpi[key] is False
+        cfg.openpi[key] = "false"
+        with pytest.raises(ValueError, match=key):
+            sft_foreach_options(cfg, "npu")
+            get_model(cfg)
+        cfg.openpi[key] = False
+
+    obs, actions = shape.fake_obs(), shape.fake_act()
+    reference = None
+    for active in [(), *((key,) for key in keys), keys]:
+        for key in keys:
+            cfg.openpi[key] = key in active
+        assert sft_foreach_options(cfg, "npu") == (
+            "sft_foreach_ema" in active,
+            "sft_foreach_grad_norm" in active,
+        )
+        assert sft_foreach_options(cfg, "cpu") == (False, False)
+        policy = get_model(cfg).train()
+        policy.gradient_checkpointing_enable({"use_reentrant": False})
+        for block in policy.llm.layers:
+            assert block.attn.fused_rope == ("sft_fused_rope" in active)
+            assert block.attn.native_gqa == ("sft_native_gqa" in active)
+        for stack in (policy.llm, policy.img.encoder):
+            assert stack.preserve_rng_state == ("sft_skip_checkpoint_rng" not in active)
+        # CPU keeps the original RoPE. Skipping the RNG snapshot must leave
+        # both gradients and the next batch's random stream unchanged.
+        torch.manual_seed(42)
+        loss = policy(forward_type=ForwardType.SFT, data=(obs, actions))
+        loss.backward()
+        grads = {k: p.grad for k, p in policy.named_parameters() if p.grad is not None}
+        current = (loss.detach(), grads, torch.get_rng_state())
+        if reference is None:
+            reference = current
+        else:
+            torch.testing.assert_close(current, reference, rtol=0, atol=0)
+
+    policy.img.encoder.layers[0].attn.dropout = 0.1
+    with pytest.raises(ValueError, match="zero dropout"):
+        policy.gradient_checkpointing_enable()
+
+    cfg.openpi.pytorch_numerics = True
+    with pytest.raises(ValueError, match="sft_fused_rope"):
+        get_model(cfg)
+
+    cfg.openpi.sft_fused_rope = False
+    with pytest.raises(ValueError, match="sft_native_gqa"):
+        get_model(cfg)
+
+
+def test_openpi_sft_foreach_adamw(openpi_sft_camera_config):
+    from rlinf.models.embodiment.openpi import configure_sft_adamw
+
+    cfg, _ = openpi_sft_camera_config
+    assert cfg.openpi.sft_foreach_adamw is False
+    a, b = (torch.nn.Parameter(torch.ones(3)) for _ in range(2))
+    optimizer = torch.optim.AdamW([{"params": [a]}, {"params": [b]}], fused=False)
+    original = optimizer.state_dict()
+    configure_sft_adamw(cfg, optimizer, "npu")
+    assert all(g["foreach"] is None for g in optimizer.param_groups)
+    cfg.openpi.sft_foreach_adamw = "false"
+    with pytest.raises(ValueError, match="sft_foreach_adamw"):
+        configure_sft_adamw(cfg, optimizer, "npu")
+    cfg.openpi.sft_foreach_adamw = True
+    configure_sft_adamw(cfg, optimizer, "cpu")
+    configure_sft_adamw({"model_type": "other"}, optimizer, "npu")
+    assert all(g["foreach"] is None for g in optimizer.param_groups)
+    with pytest.raises(ValueError, match="native AdamW"):
+        configure_sft_adamw(cfg, torch.optim.SGD([a], lr=0.1), "npu")
+    with pytest.raises(ValueError, match="fused"):
+        configure_sft_adamw(cfg, torch.optim.AdamW([a], fused=True), "npu")
+
+    configure_sft_adamw(cfg, optimizer, "npu")
+    assert all(g["foreach"] is True for g in optimizer.param_groups)
+    optimizer.load_state_dict(original)
+    assert all(g["foreach"] is True for g in optimizer.param_groups)
+    a.grad, b.grad = torch.ones_like(a), torch.ones_like(b)
+    optimizer.step()
+    saved = optimizer.state_dict()
+    assert all(g["foreach"] is None for g in saved["param_groups"])
+    assert all(g["foreach"] is True for g in optimizer.param_groups)
+    assert all(optimizer.state[p]["step"] == 1 for p in (a, b))
+
+
+def test_openpi_sft_native_gqa_mask_and_gradients(monkeypatch):
+    from rlinf.scheduler.hardware.accelerators.ascend_npu import native_gqa_bsh
+
+    def attention(query, key, value, **kwargs):
+        assert kwargs["input_layout"] == "BSH" and kwargs["head_num"] == 8
+        assert key.shape == value.shape == (2, 5, 4)
+        assert kwargs["keep_prob"] == 1.0
+        probs = torch.nn.functional.scaled_dot_product_attention(
+            query.unflatten(-1, (8, 4)).transpose(1, 2),
+            key[:, None],
+            value[:, None],
+            attn_mask=~kwargs["atten_mask"],
+            scale=kwargs["scale"],
+        )
+        return (probs.transpose(1, 2).flatten(2),)
+
+    monkeypatch.setitem(
+        sys.modules, "torch_npu", SimpleNamespace(npu_fusion_attention=attention)
+    )
+    q, k, v = [torch.randn(2, 5, h, 4, requires_grad=True) for h in (8, 1, 1)]
+    keep = torch.ones(2, 1, 5, 5, dtype=torch.bool).tril()
+    keep[:, :, 1] = False
+    scores = (q.transpose(1, 2) @ k.transpose(1, 2).transpose(-1, -2)) / 2
+    weights = scores.masked_fill(~keep, -1e30).softmax(dim=-1)
+    expected = (weights @ v.transpose(1, 2)).transpose(1, 2)
+    actual = native_gqa_bsh(q, k, v, keep)
+    torch.testing.assert_close(actual, expected)
+    dy = torch.randn_like(actual)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, (q, k, v), dy),
+        torch.autograd.grad(expected, (q, k, v), dy),
+    )
+
+
+def test_openpi_sft_vision_flags(openpi_sft_camera_config):
+    cfg, shape = openpi_sft_camera_config
+    assert cfg.openpi.sft_batch_camera_encoding is False
+    assert cfg.openpi.sft_siglip_batch_first_qkv is False
+    cfg.openpi.skip_masked_image_encoding = True
+    cfg.openpi.batch_image_augmentation = True
+    torch.manual_seed(42)
+    obs = shape.fake_obs(batch_size=2)
+    obs.images = {k: torch.rand_like(x) * 2 - 1 for k, x in obs.images.items()}
+    obs.image_masks["right_wrist_0_rgb"] = torch.zeros(2, dtype=torch.bool)
+    actions = shape.fake_act(batch_size=2)
+    # A fresh model has a zero vision head and closed action attention gates.
+    # Use nonzero weights so the loss actually tests the vision backward pass.
+    reference = get_model(cfg)
+    torch.nn.init.normal_(reference.img.head.weight, std=0.02)
+    for layer in reference.llm.layers:
+        torch.nn.init.normal_(layer.pre_attention_norms[1].ada_modulation.bias, std=0.1)
+
+    def run(batch, qkv):
+        cfg.openpi.sft_batch_camera_encoding = batch
+        cfg.openpi.sft_siglip_batch_first_qkv = qkv
+        policy = get_model(cfg).train()
+        policy.load_state_dict(reference.state_dict(), strict=True)
+        sizes, mha_calls = [], []
+        policy.img.register_forward_pre_hook(
+            lambda m, args: sizes.append(args[0].shape[0])
+        )
+        policy.img.encoder.layers[0].attn.register_forward_hook(
+            lambda *args: mha_calls.append(1)
+        )
+        torch.manual_seed(42)
+        loss = policy(forward_type=ForwardType.SFT, data=(obs, actions))
+        assert sizes == ([4] if batch else [2, 2])
+        assert len(mha_calls) == (0 if qkv else len(sizes))
+        loss.backward()
+        grads = {k: p.grad for k, p in policy.named_parameters() if p.grad is not None}
+        assert grads["img.stem.weight"].norm() > 0
+        return loss.detach(), grads
+
+    loss, grads = run(False, False)
+    for batch, qkv in [(True, False), (False, True), (True, True)]:
+        actual, actual_grads = run(batch, qkv)
+        torch.testing.assert_close(actual, loss, atol=1e-6, rtol=1e-5)
+        torch.testing.assert_close(actual_grads, grads, atol=1e-5, rtol=1e-4)
+
+
+def test_openpi_sft_invalid_vision_flags(openpi_sft_camera_config):
+    cfg, _ = openpi_sft_camera_config
+    for key in ("sft_batch_camera_encoding", "sft_siglip_batch_first_qkv"):
+        cfg.openpi[key] = "false"
+        with pytest.raises(ValueError, match=key):
+            get_model(cfg)
+        cfg.openpi[key] = False
+    cfg.openpi.sft_batch_camera_encoding = True
+    with pytest.raises(ValueError, match="skip_masked_image_encoding"):
+        get_model(cfg)
+    cfg.openpi.sft_batch_camera_encoding = False
+    cfg.openpi.sft_siglip_batch_first_qkv = True
+    cfg.openpi.pytorch_numerics = True
+    with pytest.raises(ValueError, match="pytorch_numerics"):
+        get_model(cfg)
+
+
+def test_openpi_sft_masked_camera_modes(openpi_sft_camera_config):
+    import torchvision.transforms.functional as TF
+
+    cfg, shape = openpi_sft_camera_config
+    obs = shape.fake_obs()
+    obs.tokenized_prompt_mask[:, -1] = False
+    obs.image_masks["right_wrist_0_rgb"] = torch.tensor([False])
+    obs.images["right_wrist_0_rgb"] = torch.zeros_like(obs.images["base_0_rgb"])
+    actions = shape.fake_act()
+    assert cfg.openpi.skip_masked_image_encoding is False
+    assert cfg.openpi.remove_masked_image_tokens is False
+    assert cfg.openpi.batch_image_augmentation is False
+
+    def run():
+        policy = get_model(cfg).train()
+        calls = []
+        inputs = {}
+
+        def record_prefix(module, args, kwargs):
+            inputs["prefix"] = args[0][0].detach()
+            inputs["positions"] = kwargs["positions"]
+            inputs["mask"] = kwargs["mask"]
+
+        policy.img.register_forward_hook(lambda *args: calls.append(1))
+        policy.llm.register_forward_pre_hook(record_prefix, with_kwargs=True)
+        torch.manual_seed(42)
+        with patch.object(TF, "resize", wraps=TF.resize) as resize:
+            loss = policy(forward_type=ForwardType.SFT, data=(obs, actions))
+        # Only the main camera is cropped. C3 resizes the entire NCHW batch.
+        assert resize.call_args.args[0].ndim == (
+            4 if cfg.openpi.batch_image_augmentation else 3
+        )
+        loss.backward()
+        return len(calls), inputs, loss.detach(), policy.img.stem.weight.grad
+
+    count, baseline, loss, grad = run()
+    assert count == 3
+    assert grad is not None and torch.isfinite(grad).all()
+    patches = 256  # 224 x 224 with 14 x 14 patches.
+    assert baseline["prefix"].shape[1] == 3 * patches + shape.max_token_len
+    cfg.openpi.skip_masked_image_encoding = True
+    for remove, batch in ((False, False), (True, False), (False, True), (True, True)):
+        cfg.openpi.remove_masked_image_tokens = remove
+        cfg.openpi.batch_image_augmentation = batch
+        count, actual, new_loss, new_grad = run()
+        assert count == 2
+        keep = torch.arange(baseline["positions"].shape[1])
+        if remove:
+            keep = keep[(keep < 2 * patches) | (keep >= 3 * patches)]
+        else:
+            assert not actual["prefix"][:, 2 * patches : 3 * patches].any()
+        assert torch.equal(actual["positions"], baseline["positions"][:, keep])
+        assert torch.equal(actual["mask"], baseline["mask"][:, keep][:, :, keep])
+        torch.testing.assert_close(new_loss, loss, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(new_grad, grad, atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize("remove, batch", [(True, False), (True, True), (False, True)])
+def test_openpi_sft_camera_optimization_is_training_only(
+    openpi_sft_camera_config, remove, batch
+):
+    cfg, shape = openpi_sft_camera_config
+    cfg.openpi.skip_masked_image_encoding = True
+    cfg.openpi.remove_masked_image_tokens = remove
+    cfg.openpi.batch_image_augmentation = batch
+    cfg.openpi.sft_batch_camera_encoding = True
+    cfg.openpi.sft_siglip_batch_first_qkv = True
+    policy = get_model(cfg).eval()
+    obs = shape.fake_obs()
+    calls = []
+    policy.img.encoder.layers[0].attn.register_forward_hook(
+        lambda *args: calls.append(1)
+    )
+    with torch.no_grad():
+        policy(forward_type=ForwardType.SFT, data=(obs, shape.fake_act()))
+    assert len(calls) == 3
+
+
+def test_openpi_sft_existing_three_camera_recipe(openpi_sft_camera_config):
+    cfg, shape = openpi_sft_camera_config
+    del cfg.openpi.skip_masked_image_encoding
+    del cfg.openpi.remove_masked_image_tokens
+    del cfg.openpi.batch_image_augmentation
+    del cfg.openpi.sft_gemma_no_recompute_layers
+    del cfg.openpi.sft_siglip_no_recompute_layers
+    del cfg.openpi.sft_batch_camera_encoding
+    del cfg.openpi.sft_siglip_batch_first_qkv
+    del cfg.openpi.sft_fused_rope
+    del cfg.openpi.sft_foreach_ema
+    del cfg.openpi.sft_foreach_grad_norm
+    del cfg.openpi.sft_skip_checkpoint_rng
+    del cfg.openpi.sft_native_gqa
+    del cfg.openpi.sft_foreach_adamw
+    cfg.openpi.config_name = "pi05_behavior"
+    cfg.openpi.num_images_in_input = 3
+    policy = get_model(cfg).train()
+    calls = []
+    policy.img.register_forward_hook(lambda *args: calls.append(1))
+    loss = policy(
+        forward_type=ForwardType.SFT, data=(shape.fake_obs(), shape.fake_act())
+    )
+    assert torch.isfinite(loss)
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("remove, batch", [(False, False), (True, True), (False, True)])
+def test_openpi_sft_masked_camera_rejects_real_views(
+    openpi_sft_camera_config, remove, batch
+):
+    cfg, shape = openpi_sft_camera_config
+    obs = shape.fake_obs(batch_size=2)
+    obs.image_masks["right_wrist_0_rgb"] = torch.tensor([False, True])
+    data = (obs, shape.fake_act(batch_size=2))
+    cfg.openpi.skip_masked_image_encoding = True
+    cfg.openpi.remove_masked_image_tokens = remove
+    cfg.openpi.batch_image_augmentation = batch
+    policy = get_model(cfg).train()
+    with pytest.raises(ValueError, match="right_wrist_0_rgb"):
+        policy(forward_type=ForwardType.SFT, data=data)
+    del obs.image_masks["right_wrist_0_rgb"]
+    with pytest.raises(ValueError, match="right_wrist_0_rgb"):
+        policy(forward_type=ForwardType.SFT, data=data)
+
+
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("openpi.config_name", "pi05_behavior"),
+        ("openpi.config_name", "pi05_libero_mem"),
+        ("openpi.task", "eval"),
+        ("openpi.task", "rl"),
+        ("openpi.short_memory", True),
+        ("openpi.use_rlt", True),
+        ("openpi.num_images_in_input", 3),
+        ("openpi.skip_masked_image_encoding", False),
+        ("openpi.skip_masked_image_encoding", "false"),
+        ("openpi.remove_masked_image_tokens", "true"),
+        ("pi05", False),
+        ("envs", {"other": {"config_name": "pi05_behavior"}}),
+    ],
+)
+@pytest.mark.parametrize("batch", [False, True])
+def test_openpi_sft_rejects_unsupported_camera_config(key, value, batch):
+    from rlinf.models.embodiment.openpi import get_model as build_openpi
+
+    cfg = OmegaConf.create(
+        {
+            "openpi": {
+                "config_name": "pi05_libero",
+                "num_images_in_input": 2,
+                "skip_masked_image_encoding": True,
+                "remove_masked_image_tokens": True,
+                "batch_image_augmentation": batch,
+            }
+        }
+    )
+    OmegaConf.update(cfg, key, value)
+    with pytest.raises(ValueError, match="skip_masked_image_encoding"):
+        build_openpi(cfg)
+
+
+@pytest.mark.parametrize(
+    "skip, remove, batch",
+    [(False, False, True), (False, True, True), (True, True, "false")],
+)
+def test_openpi_sft_rejects_invalid_batch_augmentation(skip, remove, batch):
+    from rlinf.models.embodiment.openpi import get_model as build_openpi
+
+    cfg = OmegaConf.create(
+        {
+            "openpi": {
+                "config_name": "pi05_libero",
+                "num_images_in_input": 2,
+                "skip_masked_image_encoding": skip,
+                "remove_masked_image_tokens": remove,
+                "batch_image_augmentation": batch,
+            }
+        }
+    )
+    with pytest.raises(ValueError, match="batch_image_augmentation"):
+        build_openpi(cfg)
+
+
+@pytest.mark.parametrize("channels_first", [False, True])
+def test_openpi_sft_batch_augmentation_matches_per_image_rng(channels_first):
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    obs = Pi0Config(pi05=True).fake_obs(batch_size=3)
+    padding = "right_wrist_0_rgb"
+    obs.image_masks[padding] = torch.zeros(3, dtype=torch.bool)
+    generator = torch.Generator().manual_seed(91)
+    for key, image in obs.images.items():
+        image = torch.rand(image.shape, generator=generator) * 2 - 1
+        obs.images[key] = image.movedim(-1, 1).contiguous() if channels_first else image
+
+    rng = torch.Generator().manual_seed(42)
+    reference = preprocess_observation(obs, train=True, rng=rng)
+    batch_rng = torch.Generator().manual_seed(42)
+    actual = preprocess_observation(
+        obs,
+        train=True,
+        rng=batch_rng,
+        batch_image_augmentation=True,
+        padding_camera=padding,
+    )
+    assert torch.equal(rng.get_state(), batch_rng.get_state())
+    for key in obs.images:
+        assert torch.equal(reference.image_masks[key], actual.image_masks[key])
+        if key == padding:
+            original = obs.images[key]
+            expected = original.movedim(1, -1) if channels_first else original
+            assert torch.equal(actual.images[key], expected)
+        else:
+            torch.testing.assert_close(
+                actual.images[key], reference.images[key], atol=1e-6, rtol=0
+            )
+
+
 def test_openpi_prefix_preserves_camera_inputs(siglip_with_history):
     from rlinf.models.embodiment.openpi.pi0 import Pi0
 

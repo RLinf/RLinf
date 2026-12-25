@@ -14,9 +14,49 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 SftDataLoaderBuilder = Callable[..., tuple[Any, Any]]
+
+
+class LiberoSftOptions(NamedTuple):
+    """Process-local optimizations for the two-camera LIBERO training recipe."""
+
+    worker_tensor_collate: bool = False
+    freeze_gc: bool = False
+
+
+def libero_sft_options(cfg: Any) -> LiberoSftOptions:
+    """Read the opt-in training switches without changing other model recipes."""
+    model = cfg.actor.model
+    if model.get("model_type") != "openpi":
+        return LiberoSftOptions()
+    options = model.openpi
+    collate = options.get("sft_worker_tensor_collate", False)
+    freeze = options.get("sft_freeze_gc", False)
+    if not isinstance(collate, bool) or not isinstance(freeze, bool):
+        raise ValueError(
+            "openpi.sft_worker_tensor_collate and sft_freeze_gc must be booleans, "
+            f"got {collate!r} and {freeze!r}."
+        )
+    if not (collate or freeze):
+        return LiberoSftOptions()
+    if (
+        options.get("config_name") != "pi05_libero"
+        or not model.get("pi05", True)
+        or model.get("envs")
+        or options.get("task") != "sft"
+        or options.get("num_images_in_input") != 2
+        or options.get("use_rlt", False)
+        or options.get("short_memory", False)
+        or cfg.data.get("short_memory") is not None
+    ):
+        raise ValueError(
+            "sft_worker_tensor_collate and sft_freeze_gc require a single "
+            "two-camera pi05_libero SFT dataset without short_memory or RLT. "
+            f"Got config_name={options.get('config_name')!r}, task={options.get('task')!r}."
+        )
+    return LiberoSftOptions(collate, freeze)
 
 
 def _load_behavior_sft_dataloader() -> SftDataLoaderBuilder:
@@ -118,6 +158,8 @@ def is_official_openpi_sft_dataloader(data_loader: Any) -> bool:
 
 
 __all__ = [
+    "LiberoSftOptions",
+    "libero_sft_options",
     "build_official_openpi_sft_dataloader",
     "build_openpi_sft_dataloader",
     "get_official_openpi_sft_num_batches",

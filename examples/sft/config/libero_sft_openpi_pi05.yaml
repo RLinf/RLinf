@@ -50,6 +50,38 @@ actor:
       task: sft
       config_name: "pi05_libero"
       num_images_in_input: 2
+      # LIBERO SFT only. The right wrist must be masked for every sample.
+      # B sets actor.fsdp_config.backward_prefetch=pre at launch.
+      # C1 skips encoding, C2 also drops the placeholder tokens.
+      # C3 adds batch augmentation to C1 and keeps the placeholder tokens.
+      # C4 also enables actor.fsdp_config.forward_prefetch.
+      skip_masked_image_encoding: false
+      remove_masked_image_tokens: false
+      batch_image_augmentation: false
+      # D1 uses C4 with max_token_len=32 for the verified LIBERO prompts.
+      # D2 adds worker-side tensor conversion (data.num_workers > 0).
+      # D3 keeps D2 and freezes long-lived objects in each training process.
+      sft_worker_tensor_collate: false
+      sft_freeze_gc: false
+      # With gradient_checkpointing enabled, 0/0 keeps the D3 checkpoint policy.
+      # D4 uses 3/6 on top of D3. More retained activations require more memory.
+      # Gemma (0-18) counts back from layer 17, including layer 18 only at 18.
+      # SigLIP (0-27) counts back from layer 27. Layer numbers are one-based.
+      sft_gemma_no_recompute_layers: 0
+      sft_siglip_no_recompute_layers: 0
+      # D5 enables both options on top of D4. Each can be tested separately.
+      # D5.1 encodes both views together. Requires skip_masked_image_encoding.
+      sft_batch_camera_encoding: false
+      # D5.2 keeps the packed SigLIP QKV projection in batch-first layout.
+      sft_siglip_batch_first_qkv: false
+      # E1 switches are independent. They do not enable D5 or change the LR.
+      sft_fused_rope: false  # Ascend Gemma Q/K, keep the original backward rounding.
+      sft_foreach_ema: false  # Batch local FP32 EMA updates on Ascend.
+      sft_foreach_grad_norm: false  # Batch local L2 norms on sharded Ascend FSDP1.
+      sft_skip_checkpoint_rng: false  # Only for dropout-free Gemma/SigLIP blocks.
+      # E2 and E3 are independent Ascend training options.
+      sft_native_gqa: false  # Gemma BF16 attention shares K/V across eight Q heads.
+      sft_foreach_adamw: false  # Batch updates with native, non-fused AdamW.
       discrete_state_input: False
     openpi_data:
       norm_stats_path: null

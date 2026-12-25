@@ -19,6 +19,7 @@ from __future__ import annotations
 import abc
 import dataclasses
 import logging
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -205,6 +206,85 @@ def _observation_to_dtype(obs: Observation, dtype: torch.dtype) -> Observation:
     )
 
 
+def _rotate_batch(images: torch.Tensor, matrices: list[list[float]]) -> torch.Tensor:
+    """Apply independent torchvision-style rotations with bilinear zero fill."""
+    batch, _, height, width = images.shape
+    # Match torchvision's pixel centres and normalize the matrix before bmm.
+    base = images.new_empty((height, width, 3))
+    base[..., 0] = torch.arange(width, device=images.device) - (width - 1) / 2
+    base[..., 1] = (torch.arange(height, device=images.device) - (height - 1) / 2)[
+        :, None
+    ]
+    base[..., 2] = 1
+    theta = images.new_tensor(matrices).view(batch, 2, 3).transpose(1, 2)
+    theta = theta / images.new_tensor([width / 2, height / 2])
+    grid = base.view(1, -1, 3).expand(batch, -1, -1).bmm(theta)
+    # TF.rotate(fill=0) also weights boundary pixels by the interpolated mask.
+    mask = images.new_ones((batch, 1, height, width))
+    sampled = tF.grid_sample(
+        torch.cat((images, mask), dim=1),
+        grid.view(batch, height, width, 2),
+        mode="bilinear",
+        padding_mode="zeros",
+        align_corners=False,
+    )
+    return sampled[:, :-1] * sampled[:, -1:]
+
+
+def _augment_image_batch(
+    image: torch.Tensor, *, spatial: bool, rng: torch.Generator | None
+) -> torch.Tensor:
+    """Augment a batch of NHWC images with the same random draws as the scalar path."""
+    import torchvision.transforms.functional as TF
+
+    batch, height, width, channels = image.shape
+    crop_h, crop_w = int(height * 0.95), int(width * 0.95)
+    offsets = []
+    matrices = []
+    colors = []
+    for i in range(batch):
+        if spatial:
+            top = torch.randint(0, height - crop_h + 1, (1,), generator=rng).item()
+            left = torch.randint(0, width - crop_w + 1, (1,), generator=rng).item()
+            offsets.append((i * height + top) * width + left)
+            angle = math.radians(torch.rand(1, generator=rng).item() * 10 - 5)
+            cos, sin = math.cos(angle), math.sin(angle)
+            matrices.append([cos, -sin, 0.0, sin, cos, 0.0])
+
+        brightness, contrast, saturation = (
+            1.0 + (torch.rand(1, generator=rng).item() * 2 - 1) * scale
+            for scale in (0.3, 0.4, 0.5)
+        )
+        # Compute both blend coefficients before rounding them to the image dtype.
+        colors.append(
+            (brightness, contrast, 1.0 - contrast, saturation, 1.0 - saturation)
+        )
+
+    image = image / 2.0 + 0.5
+    if spatial:
+        rows = torch.arange(crop_h, dtype=torch.int32, device=image.device)
+        cols = torch.arange(crop_w, dtype=torch.int32, device=image.device)
+        starts = torch.tensor(offsets, dtype=torch.int32, device=image.device)
+        indices = starts[:, None, None] + (rows[:, None] * width + cols)
+        pixels = image.reshape(-1, channels).index_select(0, indices.flatten().long())
+        image = pixels.view(batch, crop_h, crop_w, channels)
+    image = image.movedim(-1, 1)
+    if spatial:
+        image = TF.resize(image.contiguous(), [height, width], antialias=True)
+        image = _rotate_batch(image, matrices)
+
+    brightness, contrast, gray_weight, saturation, desaturate = (
+        image.new_tensor(colors).view(batch, 5, 1, 1, 1).unbind(1)
+    )
+    image = (brightness * image).clamp(0, 1)
+    gray = TF.rgb_to_grayscale(image)
+    # Preserve per-image reduction order even for short batches.
+    mean = torch.stack([g.mean((-3, -2, -1), keepdim=True) for g in gray.unbind(0)])
+    image = (contrast * image + gray_weight * mean).clamp(0, 1)
+    image = (saturation * image + desaturate * TF.rgb_to_grayscale(image)).clamp(0, 1)
+    return image.movedim(1, -1).contiguous() * 2.0 - 1.0
+
+
 def preprocess_observation(
     observation: Observation,
     *,
@@ -212,11 +292,15 @@ def preprocess_observation(
     image_keys: Sequence[str] = IMAGE_KEYS,
     image_resolution: tuple[int, int] = IMAGE_RESOLUTION,
     rng: torch.Generator | None = None,
+    batch_image_augmentation: bool = False,
+    padding_camera: str | None = None,
 ) -> Observation:
     """Preprocess observations with optional image augmentations.
 
     For training, applies random crop, rotate, and color jitter augmentations.
-    Resizes images to the target resolution with padding.
+    Resizes images to the target resolution with padding. Batched augmentation
+    preserves per-sample randomness and skips pixel transforms for a padding
+    camera already validated by the SFT caller.
 
     Random draws use ``rng`` when provided; when ``rng`` is ``None`` (the
     default for every training caller) they fall back to the global torch
@@ -246,7 +330,24 @@ def preprocess_observation(
         if image.shape[1:3] != image_resolution:
             image = resize_with_pad_torch(image, *image_resolution)
 
-        if train:
+        if train and batch_image_augmentation:
+            if (
+                history_shape is not None
+                or image.dtype != torch.float32
+                or image.shape[-1] != 3
+            ):
+                raise ValueError(
+                    "Batched SFT augmentation requires float32 RGB images without history, "
+                    f"got {key} with shape {tuple(observation.images[key].shape)} and dtype {image.dtype}."
+                )
+            if key == padding_camera:
+                # The masked wrist still consumes three color draws per sample
+                # so noise and time sampling see the original RNG state.
+                for _ in range(3 * image.shape[0]):
+                    torch.rand(1, generator=rng)
+            else:
+                image = _augment_image_batch(image, spatial="wrist" not in key, rng=rng)
+        elif train:
             import torchvision.transforms.functional as TF
 
             # Convert from [-1, 1] to [0, 1] for augmentations

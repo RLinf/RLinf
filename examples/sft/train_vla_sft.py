@@ -23,7 +23,10 @@ from rlinf.config import validate_cfg
 from rlinf.runners.sft_runner import SFTRunner
 from rlinf.scheduler import Cluster
 from rlinf.utils.placement import HybridComponentPlacement
-from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+from rlinf.workers.sft.fsdp_vla_sft_worker import (
+    FSDPVlaSftWorker,
+    vla_sft_training_gc,
+)
 
 mp.set_start_method("spawn", force=True)
 
@@ -55,7 +58,8 @@ def main(cfg) -> None:
     )
 
     runner.init_workers()
-    runner.run()
+    with vla_sft_training_gc(cfg, actor_group):
+        runner.run()
 
 
 if __name__ == "__main__":

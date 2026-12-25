@@ -124,10 +124,12 @@ class Encoder1DBlock(nn.Module):
         dropout: float = 0.0,
         pytorch_numerics: bool = False,
         linear_fn: LinearFn | None = None,
+        batch_first_qkv: bool = False,
     ):
         super().__init__()
         self.pytorch_numerics = pytorch_numerics
         self.linear_fn = linear_fn
+        self.batch_first_qkv = batch_first_qkv
         self.norm1 = nn.LayerNorm(dim, eps=1e-6)
         self.norm2 = nn.LayerNorm(dim, eps=1e-6)
         self.attn = nn.MultiheadAttention(
@@ -197,6 +199,18 @@ class Encoder1DBlock(nn.Module):
                 .reshape(batch, length, width)
             )
             y = self.attn.out_proj(y)
+        elif self.training and self.batch_first_qkv:
+            # Reuse MHA parameters without repacking QKV in sequence-first layout.
+            batch, length, width = y.shape
+            heads = self.attn.num_heads
+            packed = F.linear(y, self.attn.in_proj_weight, self.attn.in_proj_bias)
+            q, k, v = (
+                packed.view(batch, length, 3, heads, width // heads)
+                .permute(2, 0, 3, 1, 4)
+                .unbind(0)
+            )
+            out = F.scaled_dot_product_attention(q, k, v, dropout_p=self.attn.dropout)
+            y = self.attn.out_proj(out.transpose(1, 2).reshape(batch, length, width))
         else:
             y, _ = self.attn(y, y, y, need_weights=False)
         y = self.dropout1(y)
@@ -223,6 +237,7 @@ class Encoder(nn.Module):
         use_gradient_checkpointing: bool = False,
         temporal_layers: Sequence[int] = (),
         drop_history_layer: int | None = None,
+        batch_first_qkv: bool = False,
     ):
         super().__init__()
         self.temporal_layers = tuple(temporal_layers)
@@ -249,12 +264,15 @@ class Encoder(nn.Module):
                     mlp_dim,
                     dropout,
                     pytorch_numerics=pytorch_numerics,
+                    batch_first_qkv=batch_first_qkv,
                 )
                 for _ in range(depth)
             ]
         )
         self.norm = nn.LayerNorm(dim, eps=1e-6)
         self.gradient_checkpointing = use_gradient_checkpointing
+        self.no_recompute_layers = range(0)
+        self.preserve_rng_state = True
         # Whether the activation checkpoint uses reentrant autograd. Configurable
         # via Pi0.gradient_checkpointing_enable(gradient_checkpointing_kwargs=...).
         self.gradient_checkpointing_use_reentrant = False
@@ -274,11 +292,16 @@ class Encoder(nn.Module):
                 if index in self.temporal_layers
                 else layer
             )
-            if self.gradient_checkpointing and self.training:
+            if (
+                self.gradient_checkpointing
+                and self.training
+                and index not in self.no_recompute_layers
+            ):
                 x = torch.utils.checkpoint.checkpoint(
                     layer_forward,
                     x,
                     use_reentrant=self.gradient_checkpointing_use_reentrant,
+                    preserve_rng_state=self.preserve_rng_state,
                 )
             else:
                 x = layer_forward(x)
@@ -308,6 +331,7 @@ class SigLIPViT(nn.Module):
         pytorch_numerics: bool = False,
         temporal_layers: Sequence[int] = (),
         drop_history_layer: int | None = None,
+        batch_first_qkv: bool = False,
     ):
         super().__init__()
 
@@ -349,6 +373,7 @@ class SigLIPViT(nn.Module):
             use_gradient_checkpointing=use_gradient_checkpointing,
             temporal_layers=temporal_layers,
             drop_history_layer=drop_history_layer,
+            batch_first_qkv=batch_first_qkv,
         )
 
         # Output head: projects width -> num_classes (used when num_classes matches PaliGemma width)

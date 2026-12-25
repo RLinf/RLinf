@@ -129,6 +129,42 @@ def install_npu_sdpa_mask_cast() -> bool:
     return True
 
 
+def native_gqa_bsh(
+    q: "torch.Tensor",
+    k: "torch.Tensor",
+    v: "torch.Tensor",
+    keep: "torch.Tensor",
+) -> "torch.Tensor":
+    """Apply grouped attention to [batch, sequence, heads, width] tensors."""
+    import torch_npu
+
+    # Fully masked rows must retain uniform attention and zero query gradients.
+    has_keys = keep.any(dim=-1, keepdim=True)
+    query = (q.flatten(2) * (q.shape[-1] ** -0.5)).masked_fill(~has_keys[:, 0], 0)
+    output = torch_npu.npu_fusion_attention(
+        query,
+        k.flatten(2),
+        v.flatten(2),
+        head_num=q.shape[2],
+        input_layout="BSH",
+        atten_mask=~(keep | ~has_keys),
+        scale=1.0,
+        keep_prob=1.0,
+        sparse_mode=0,
+    )[0]
+    return output.view_as(q)
+
+
+def rotary_mul_half(x, cos, sin):
+    """Apply half-split rotary embedding with FP32 products on Ascend."""
+    import torch
+    import torch_npu
+
+    c = torch.cat((cos, cos), dim=-1)
+    s = torch.cat((sin, sin), dim=-1)
+    return torch_npu.npu_rotary_mul(x.float(), c, s, rotary_mode="half").to(x.dtype)
+
+
 _LLAMA_ROTARY_MODULE_NAME = "transformers.models.llama.modeling_llama"
 
 

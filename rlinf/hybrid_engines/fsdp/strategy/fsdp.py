@@ -40,6 +40,7 @@ from rlinf.utils.utils import clear_memory
 
 
 class FSDPStrategy(FSDPStrategyBase):
+    foreach_grad_norm: bool = False
     _FSDP_CACHE_ATTRS = (
         "_mp_shard",
         "_full_param_padded",
@@ -391,6 +392,7 @@ class FSDPStrategy(FSDPStrategyBase):
             norm_type,
             torch.tensor(0.0, device=device, dtype=torch.float32),
             device,
+            foreach=self.foreach_grad_norm,
         )
         if debug_nan_checks and not torch.isfinite(local_sharded_norm):
             raise RuntimeError(
@@ -403,6 +405,7 @@ class FSDPStrategy(FSDPStrategyBase):
                 norm_type,
                 torch.tensor(0.0, device=device, dtype=torch.float32),
                 device,
+                foreach=self.foreach_grad_norm,
             )
             if nonsharded_params
             else None

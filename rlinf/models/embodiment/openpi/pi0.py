@@ -135,12 +135,34 @@ class Pi0(model.BaseModel):
             use_gradient_checkpointing=False,
             pytorch_numerics=config.pytorch_numerics,
             dtype_mm=config.dtype,
+            batch_first_qkv=config.sft_siglip_batch_first_qkv,
             temporal_layers=(
                 config.short_memory_temporal_layers if config.short_memory else ()
             ),
             drop_history_layer=(
                 config.short_memory_drop_history_layer if config.short_memory else None
             ),
+        )
+
+        for layer in self.llm.layers:
+            layer.attn.fused_rope = config.sft_fused_rope
+            layer.attn.native_gqa = config.sft_native_gqa
+
+        gemma_count = config.sft_gemma_no_recompute_layers
+        siglip_count = config.sft_siglip_no_recompute_layers
+        gemma_depth = len(self.llm.layers)
+        siglip_depth = len(self.img.encoder.layers)
+        if gemma_count > gemma_depth or siglip_count > siglip_depth:
+            raise ValueError(
+                f"sft_gemma_no_recompute_layers must be in [0, {gemma_depth}] and "
+                f"sft_siglip_no_recompute_layers in [0, {siglip_depth}], "
+                f"got {gemma_count} and {siglip_count}."
+            )
+        # SFT skips the final prefix FFN. Keep complete Gemma blocks first.
+        end = gemma_depth if gemma_count == gemma_depth else gemma_depth - 1
+        self.llm.no_recompute_layers = range(end - gemma_count, end)
+        self.img.encoder.no_recompute_layers = range(
+            siglip_depth - siglip_count, siglip_depth
         )
 
         action_expert_width = action_expert_config.width
@@ -234,7 +256,9 @@ class Pi0(model.BaseModel):
             nn.init.normal_(self.action_time_mlp_out.weight, std=0.02)
             nn.init.zeros_(self.action_time_mlp_out.bias)
 
-    def embed_images(self, obs: model.Observation) -> ImageFeatures:
+    def embed_images(
+        self, obs: model.Observation, *, padding_camera: str | None = None
+    ) -> ImageFeatures:
         """Return the SigLIP tokens and validity mask for each camera in order."""
         # Embed images through SigLIP in IMAGE_KEYS order (not dict iteration
         # order). Official OpenPI preprocess rebuilds cameras this way, then
@@ -258,9 +282,29 @@ class Pi0(model.BaseModel):
                 ).tolist()
                 current_only_by_camera = dict(zip(history_names, current_only))
         features = []
+        encoded = {}
+        if padding_camera is not None and self._config.sft_batch_camera_encoding:
+            # Stack by camera, then restore the original token and mask order.
+            views = [name for name in image_names if name != padding_camera]
+            if (
+                len(views) != 2
+                or obs.images[views[0]].shape != obs.images[views[1]].shape
+            ):
+                raise ValueError(
+                    "sft_batch_camera_encoding requires two equally shaped camera batches."
+                )
+            images = torch.cat([obs.images[name] for name in views], dim=0)
+            image_tokens, _ = self.img(images)
+            encoded = dict(zip(views, image_tokens.chunk(2, dim=0), strict=True))
         for name in image_names:
             image_mask = obs.image_masks[name]
-            if self._config.short_memory:
+            if name == padding_camera:
+                if self._config.remove_masked_image_tokens:
+                    continue
+                image_tokens = torch.zeros_like(features[0][0])
+            elif name in encoded:
+                image_tokens = encoded[name]
+            elif self._config.short_memory:
                 image_tokens, _ = self.img(
                     obs.images[name],
                     frame_mask=image_mask,
@@ -278,6 +322,7 @@ class Pi0(model.BaseModel):
         obs: model.Observation,
         *,
         image_features: ImageFeatures | None = None,
+        padding_camera: str | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Embed the prefix (images + language + optional point cloud).
 
@@ -290,7 +335,7 @@ class Pi0(model.BaseModel):
         input_mask = []
         ar_mask = []
         if image_features is None:
-            image_features = self.embed_images(obs)
+            image_features = self.embed_images(obs, padding_camera=padding_camera)
         for image_tokens, image_mask in image_features:
             tokens.append(image_tokens)
             # Image tokens use bidirectional attention
@@ -429,6 +474,7 @@ class Pi0(model.BaseModel):
         rng: torch.Generator | None = None,
         noise: torch.Tensor | None = None,
         time: torch.Tensor | None = None,
+        padding_camera: str | None = None,
     ) -> torch.Tensor:
         """Compute flow matching loss.
 
@@ -441,7 +487,15 @@ class Pi0(model.BaseModel):
         # Preprocess first (requires float32 for image ops), then cast the
         # observation to embed_dtype for Gemma / SigLIP. Keep actions in
         # fp32 like the RL sampler: action / time projections stay fp32.
-        observation = model.preprocess_observation(observation, train=train, rng=rng)
+        observation = model.preprocess_observation(
+            observation,
+            train=train,
+            rng=rng,
+            batch_image_augmentation=(
+                padding_camera is not None and self._config.batch_image_augmentation
+            ),
+            padding_camera=padding_camera,
+        )
 
         observation = model._observation_to_dtype(observation, self.embed_dtype)
         actions = actions.to(dtype=torch.float32)
@@ -469,8 +523,9 @@ class Pi0(model.BaseModel):
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
 
-        # One forward pass for prefix + suffix
-        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
+        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(
+            observation, padding_camera=padding_camera
+        )
         suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
             observation, x_t, time
         )
@@ -816,8 +871,18 @@ class Pi0(model.BaseModel):
             raise ValueError("SFT batch is missing observation or actions.")
         return observation, actions
 
-    def _observation_to_device(self, observation: Any) -> model.Observation:
+    def _observation_to_device(
+        self, observation: Any, *, padding_camera: str | None = None
+    ) -> model.Observation:
         observation = model.Observation.from_observation_like(observation)
+        if padding_camera is not None:
+            # Check before device transfer. Never pick a different camera per rank.
+            mask = observation.image_masks.get(padding_camera)
+            if mask is None or torch.as_tensor(mask).any().item():
+                raise ValueError(
+                    f"Expected a fully masked {padding_camera} in every SFT sample. "
+                    "Disable the SFT image optimizations for real or missing views."
+                )
         device = self.device
 
         def _move(x):
@@ -928,10 +993,15 @@ class Pi0(model.BaseModel):
         """Flow-matching SFT loss. Shared by SFT, DAgger, and PPO co-train."""
         del kwargs
         observation, actions = self._unpack_sft_batch(data)
-        observation = self._observation_to_device(observation)
+        padding_camera = self._config.sft_padding_camera if self.training else None
+        observation = self._observation_to_device(
+            observation, padding_camera=padding_camera
+        )
         actions = self._actions_to_device(actions)
         if not self.rlt_cfg.use_rlt:
-            per_element_loss = self.compute_loss(observation, actions, train=True)
+            per_element_loss = self.compute_loss(
+                observation, actions, train=True, padding_camera=padding_camera
+            )
             return self._reduce_sft_loss(per_element_loss, use_action_chunk_loss)
 
         per_element_loss, prefix_output, prefix_mask = (
@@ -1051,6 +1121,19 @@ class Pi0(model.BaseModel):
                 checkpoint. Currently honors ``use_reentrant`` (default ``False``), so
                 the FSDP ``gradient_checkpointing_use_reentrant`` setting is respected.
         """
+        if self._config.sft_skip_checkpoint_rng:
+            # Augmentation and flow noise are sampled outside these blocks.
+            for stack in (self.llm, self.img.encoder):
+                for module in stack.layers.modules():
+                    if (isinstance(module, nn.Dropout) and module.p) or (
+                        isinstance(module, nn.MultiheadAttention) and module.dropout
+                    ):
+                        raise ValueError(
+                            "sft_skip_checkpoint_rng requires zero dropout in "
+                            f"checkpointed blocks, got {module!r}."
+                        )
+                stack.preserve_rng_state = False
+
         kwargs = gradient_checkpointing_kwargs or {}
         use_reentrant = kwargs.get("use_reentrant", False)
         self.llm.gradient_checkpointing = True

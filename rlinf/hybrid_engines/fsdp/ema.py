@@ -75,6 +75,7 @@ class FSDPEMA:
             raise ValueError(
                 f"actor.optim.ema_device must be 'auto' or 'cpu'; got {device_mode!r}."
             )
+        self.use_foreach = False
         self.decay = decay
         self.device_mode = device_mode
         self._logger = logger or logging.getLogger(__name__)
@@ -129,15 +130,30 @@ class FSDPEMA:
             return
         decay = self.decay
         one_minus_decay = 1.0 - decay
+        shadows, live = [], []
         for name, param in model.named_parameters():
             ema = self.params.get(name)
             if ema is None:
                 continue
             local_param = to_local_if_dtensor(param.detach())
-            ema.mul_(decay).add_(
-                local_param.to(device=ema.device, dtype=ema.dtype),
-                alpha=one_minus_decay,
-            )
+            if (
+                self.use_foreach
+                and self.device_mode == "auto"
+                and ema.device == local_param.device
+                and ema.dtype == local_param.dtype
+            ):
+                # FSDP may expose an empty shard on this rank.
+                if ema.numel():
+                    shadows.append(ema)
+                    live.append(local_param)
+            else:
+                ema.mul_(decay).add_(
+                    local_param.to(device=ema.device, dtype=ema.dtype),
+                    alpha=one_minus_decay,
+                )
+        if shadows:
+            torch._foreach_mul_(shadows, decay)
+            torch._foreach_add_(shadows, live, alpha=one_minus_decay)
 
     @torch.no_grad()
     def copy_from_model(self, model: nn.Module) -> None:
