@@ -631,13 +631,20 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
               module_names: [state_proj]
             value_head:              # PPO only
               module_names: [value_head]
+            noise_head:              # flow_noise only
+              module_names: [noise_head]
           mixed_precision_rules:
             state_projection: fp32   # π₀ only
             value_head: fp32         # PPO only
+            noise_head: fp32         # flow_noise only
 
    ``actor.model.openpi.embed_dtype: bf16`` keeps backbone activations in BF16 while master weights stay in FP32. ``hybrid_engines/openpi_fsdp`` already defines the ``fp32`` policy and base wrapper rules (projections, norms, and vision embeddings).
 
-   For π₀.₅, remove both ``state_projection`` entries; when ``add_value_head`` is disabled (such as GRPO), remove both ``value_head`` entries. Omit empty ``wrappers`` and ``mixed_precision_rules`` blocks if neither applies.
+   ``state_proj`` stays out of the shared ``hybrid_engines/openpi_fsdp`` template because π₀.₅ has no ``state_proj`` module and unmatched selectors fail fast. Remove optional entries that do not apply (and omit empty ``wrappers`` and ``mixed_precision_rules`` blocks):
+
+   - ``state_projection``: π₀ only.
+   - ``value_head``: PPO only (when ``add_value_head`` is enabled).
+   - ``noise_head``: ``flow_noise`` only (when ``actor.model.openpi.noise_method`` is ``flow_noise``).
 
 Visualization and Results
 -------------------------

@@ -32,12 +32,6 @@ import rlinf.robotics.robots  # noqa: F401
 from rlinf.envs.layout import EnvLayout, EnvSpec
 from rlinf.scheduler.cluster import Cluster, load_user_extension_module
 from rlinf.scheduler.placement import ComponentPlacement
-from rlinf.utils.fsdp_config import (
-    build_mixed_precision,
-    has_low_precision_dtypes,
-    normalize_fsdp_strategy,
-    validate_fsdp_wrapper_config,
-)
 from rlinf.utils.placement import (
     EmbodiedComponentPlacement,
     HybridComponentPlacement,
@@ -771,6 +765,13 @@ def validate_gradient_checkpointing_ratio(raw_ratio: Any) -> float:
 
 
 def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
+    from rlinf.hybrid_engines.fsdp.mixed_precision import (
+        build_mixed_precision,
+        has_low_precision_dtypes,
+        normalize_fsdp_strategy,
+        validate_fsdp_wrapper_config,
+    )
+
     def validate_amp_cfg(config: DictConfig, mp_policy: Any) -> DictConfig:
         """Validate AMP configuration and ensure mutual exclusivity with FSDP mixed_precision."""
         amp_autocast = config.get("amp_autocast") or {}
@@ -802,7 +803,7 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
 
     OmegaConf.set_struct(cfg, True)
     with open_dict(cfg):
-        strategy = normalize_fsdp_strategy(cfg.fsdp_config.get("strategy", "fsdp"))
+        strategy = normalize_fsdp_strategy(cfg.fsdp_config)
         cfg.fsdp_config.strategy = strategy
 
         cfg.fsdp_config.sharding_strategy = cfg.fsdp_config.get(
@@ -1887,9 +1888,6 @@ def validate_refl_cfg(cfg: DictConfig) -> None:
         )
 
 
-_ROLLOUT_MATCH_ACTOR_PRECISION_MODELS = (SupportedModel.OPENPI,)
-
-
 def _parse_rollout_match_actor_precision(cfg: DictConfig) -> bool:
     rollout_cfg = cfg.get("rollout") or {}
     match_actor_precision = rollout_cfg.get("match_actor_precision", False)
@@ -1899,6 +1897,25 @@ def _parse_rollout_match_actor_precision(cfg: DictConfig) -> bool:
             f"got {match_actor_precision!r}."
         )
     return match_actor_precision
+
+
+def _resolve_rollout_precision_model_type(
+    cfg: DictConfig,
+) -> Optional[SupportedModel | str]:
+    only_eval = bool(cfg.runner.get("only_eval", False))
+    raw_model_type = OmegaConf.select(
+        cfg,
+        "rollout.model.model_type" if only_eval else "actor.model.model_type",
+        default=None,
+    )
+    if raw_model_type is None:
+        raw_model_type = OmegaConf.select(cfg, "actor.model.model_type", default=None)
+    if raw_model_type is None:
+        return None
+    try:
+        return SupportedModel(raw_model_type)
+    except NotImplementedError:
+        return raw_model_type
 
 
 def _validate_rollout_precision_cfg(
@@ -1913,13 +1930,10 @@ def _validate_rollout_precision_cfg(
             "rollout.match_actor_precision=True is not supported when only_eval=True "
             "or task_type='embodied_eval'."
         )
-    if model_type not in _ROLLOUT_MATCH_ACTOR_PRECISION_MODELS:
-        supported = ", ".join(m.value for m in _ROLLOUT_MATCH_ACTOR_PRECISION_MODELS)
-        got = model_type.value if isinstance(model_type, SupportedModel) else model_type
-        raise ValueError(
-            f"rollout.match_actor_precision=True currently only supports {supported}, "
-            f"got model_type={got!r}."
-        )
+
+    from rlinf.models import validate_model_rollout_precision_cfg
+
+    validate_model_rollout_precision_cfg(cfg, model_type)
     if rollout_cfg.get("rollout_backend", "huggingface") != "huggingface":
         raise ValueError(
             "rollout.match_actor_precision=True requires "
@@ -1990,25 +2004,6 @@ def _validate_rollout_precision_cfg(
                 f"({rollout_model_cfg.get('precision')!r}) to match "
                 f"actor.model.precision ({actor_model_cfg.get('precision')!r})."
             )
-    if model_type == SupportedModel.OPENPI:
-        rollout_openpi_cfg = rollout_model_cfg.get("openpi") or {}
-        if "embed_dtype" in rollout_openpi_cfg:
-            from rlinf.models.embodiment.openpi import resolve_openpi_embed_dtype
-
-            rollout_embed = rollout_openpi_cfg.get("embed_dtype")
-            actor_embed = OmegaConf.select(
-                cfg, "actor.model.openpi.embed_dtype", default=None
-            )
-            actor_embed_dtype = resolve_openpi_embed_dtype(actor_embed, actor_precision)
-            rollout_embed_dtype = resolve_openpi_embed_dtype(
-                rollout_embed, actor_precision
-            )
-            if rollout_embed_dtype != actor_embed_dtype:
-                raise ValueError(
-                    "rollout.match_actor_precision=True requires "
-                    f"rollout.model.openpi.embed_dtype ({rollout_embed!r}) to match "
-                    f"actor effective embed_dtype ({actor_embed_dtype})."
-                )
 
 
 def validate_embodied_sglang_weight_sync_cfg(cfg: DictConfig) -> None:
@@ -2105,7 +2100,6 @@ def validate_embodied_cfg(cfg):
             )
         validate_openwam_eval_cfg(cfg)
 
-    _validate_rollout_precision_cfg(cfg, model_type, only_eval)
     if not only_eval and (
         algorithm_cfg.get("kl_clip_target") is not None
         or algorithm_cfg.get("kl_stop") is not None
@@ -3193,26 +3187,6 @@ def validate_offline_cfg(cfg: DictConfig) -> DictConfig:
     with open_dict(cfg):
         cfg.runner.only_eval = bool(runner_only_eval)
     _inherit_rollout_model_path(cfg.get("rollout", None), cfg.get("actor", None))
-    if _parse_rollout_match_actor_precision(cfg):
-        raw_model_type = OmegaConf.select(
-            cfg,
-            "rollout.model.model_type"
-            if cfg.runner.only_eval
-            else "actor.model.model_type",
-            default=None,
-        )
-        if raw_model_type is None:
-            raw_model_type = OmegaConf.select(
-                cfg, "actor.model.model_type", default=None
-            )
-        if raw_model_type is None:
-            model_type: Optional[SupportedModel | str] = None
-        else:
-            try:
-                model_type = SupportedModel(raw_model_type)
-            except NotImplementedError:
-                model_type = raw_model_type
-        _validate_rollout_precision_cfg(cfg, model_type, cfg.runner.only_eval)
 
     if cfg.runner.val_check_interval > 0 or cfg.runner.only_eval:
         component_placement = HybridComponentPlacement(cfg, Cluster())
@@ -5170,6 +5144,11 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
                 "rollout.match_actor_precision=True is only supported for "
                 f"embodied and offline tasks, got task_type={cfg.runner.task_type!r}."
             )
+    elif only_eval and _parse_rollout_match_actor_precision(cfg):
+        raise ValueError(
+            "rollout.match_actor_precision=True is not supported when only_eval=True "
+            "or task_type='embodied_eval'."
+        )
     actor_hf_config = None
     if OmegaConf.select(
         cfg, "actor.training_backend"
@@ -5261,6 +5240,13 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
             f"actor.global_batch_size ({cfg.actor.global_batch_size}) must be divisible by (actor.micro_batch_size ({cfg.actor.micro_batch_size}) * actor_world_size ({actor_world_size}))"
         )
         cfg.actor = validate_fsdp_cfg(cfg.actor)
+
+    if cfg.runner.task_type in ("embodied", "offline"):
+        _validate_rollout_precision_cfg(
+            cfg,
+            _resolve_rollout_precision_model_type(cfg),
+            bool(cfg.runner.get("only_eval", False)),
+        )
 
     if cfg.get("critic", None) is not None:
         if cfg.critic.use_critic_model and cfg.critic.training_backend == "megatron":

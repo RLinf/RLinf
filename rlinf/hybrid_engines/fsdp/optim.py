@@ -353,12 +353,13 @@ def validate_adam_mixed_precision(
         param = handle.flat_param
         if not param.requires_grad:
             continue
-        # Match FlatParamHandle.prepare_gradient_for_optim (PyTorch 2.4+).
-        grad_dtype = (
-            handle._fwd_bwd_param_dtype
-            if handle.uses_sharded_strategy or handle._offload_params
-            else handle._reduce_dtype
-        )
+        # Match _post_backward_hook and FlatParamHandle.prepare_gradient_for_optim:
+        # Tensor.to(None) is a no-op, so grads keep the previous stage's dtype.
+        grad_dtype = handle._reduce_dtype or handle._fwd_bwd_param_dtype or param.dtype
+        if (
+            handle.uses_sharded_strategy or handle._offload_params
+        ) and handle._fwd_bwd_param_dtype is not None:
+            grad_dtype = handle._fwd_bwd_param_dtype
         if grad_dtype == param.dtype:
             continue
         scope = path.replace("_fsdp_wrapped_module.", "") or "<root>"

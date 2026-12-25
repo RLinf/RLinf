@@ -46,6 +46,7 @@ from rlinf.hybrid_engines.fsdp import (
     FSDPModule,
 )
 from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
+from rlinf.hybrid_engines.fsdp.mixed_precision import normalize_fsdp_strategy
 from rlinf.hybrid_engines.fsdp.muon import build_muon
 from rlinf.hybrid_engines.fsdp.optim import (
     StreamedAdamW,
@@ -120,7 +121,7 @@ class FSDPModelManager:
         if cfg.get("tokenizer", {}).get("tokenizer_model", None) is not None:
             self.tokenizer = hf_tokenizer(cfg.tokenizer.tokenizer_model)
 
-        fsdp_strategy = self._cfg.fsdp_config.get("strategy", "fsdp")
+        fsdp_strategy = normalize_fsdp_strategy(self._cfg.fsdp_config)
         mesh_sharding = (
             str(self._cfg.fsdp_config.get("sharding_strategy", "full_shard"))
             .strip()

@@ -462,7 +462,7 @@ Unsharded rollout replicas and off-policy NFT reference models do not run inside
 
 Because rollout workers call policy task methods rather than ``model.forward``, root input casting cannot run on the unsharded model; global ``mixed_precision.cast_forward_inputs`` and ``mixed_precision.cast_root_forward_inputs`` must stay ``false`` whenever a root ``param_dtype`` is set.
 
-To opt another FSDP1 model into ``rollout.match_actor_precision``, add its ``SupportedModel`` entry to ``_ROLLOUT_MATCH_ACTOR_PRECISION_MODELS`` in ``rlinf/config.py`` and satisfy the validation contract below (see :ref:`Align rollout and actor FSDP mixed precision <openpi-rollout-precision>`):
+To opt another FSDP1 model into ``rollout.match_actor_precision``, register it with ``supports_rollout_precision_match=True`` (and an optional ``validate_rollout_precision_cfg`` hook for extra activation dtypes) via ``register_model`` in ``rlinf/models/__init__.py``, and satisfy the validation contract below (see :ref:`Align rollout and actor FSDP mixed precision <openpi-rollout-precision>`):
 
 .. list-table::
    :header-rows: 1
@@ -479,4 +479,4 @@ To opt another FSDP1 model into ``rollout.match_actor_precision``, add its ``Sup
    * - Model and weight-sync dtypes
      - ``rollout.model.precision`` (if set) matches ``actor.model.precision``, any model-specific activation dtype (such as OpenPI ``embed_dtype``) matches the actor's effective dtype, and ``weight_syncer.bucket.bucket_dtype`` is ``null`` or ``fp32`` for bucket sync.
 
-In off-policy NFT (``tau < 1.0``), ``EmbodiedNFTFSDPPolicy`` automatically applies ``apply_mixed_precision`` to its cached reference model whenever the actor uses FSDP1 mixed precision or wrapper rules with AMP and root input casting disabled, independent of ``rollout.match_actor_precision``.
+In off-policy NFT (``tau < 1.0``), ``EmbodiedNFTFSDPPolicy`` automatically applies ``apply_mixed_precision`` to its cached reference model for models registered with ``supports_rollout_precision_match=True`` whenever the actor uses FSDP1 mixed precision or wrapper rules with AMP and root input casting disabled, independent of ``rollout.match_actor_precision``.

@@ -46,13 +46,34 @@ def apply_buffer_dtype_compatibility(model: FSDP) -> None:
     ):
         return
 
+    cached_buffers_and_dtypes: (
+        tuple[list[torch.Tensor], list[torch.dtype | None]] | None
+    ) = None
+
     def restore_buffer_dtypes(module: nn.Module, args: tuple) -> None:
+        nonlocal cached_buffers_and_dtypes
         if not model._is_root or any(
             handle._force_full_precision for handle in model._all_handles
         ):
             return
-        buffers, dtypes = _get_buffers_and_dtypes_for_computation(model, model)
-        _cast_buffers_to_dtype_and_device(buffers, dtypes, model.compute_device)
+        if cached_buffers_and_dtypes is None:
+            cached_buffers_and_dtypes = _get_buffers_and_dtypes_for_computation(
+                model, model
+            )
+        buffers, dtypes = cached_buffers_and_dtypes
+        device = model.compute_device
+        pending_buffers = []
+        pending_dtypes = []
+        for buffer, dtype in zip(buffers, dtypes):
+            if buffer.device != device or (
+                torch.is_floating_point(buffer)
+                and dtype is not None
+                and buffer.dtype != dtype
+            ):
+                pending_buffers.append(buffer)
+                pending_dtypes.append(dtype)
+        if pending_buffers:
+            _cast_buffers_to_dtype_and_device(pending_buffers, pending_dtypes, device)
 
     def restore_checkpoint_dtypes(
         module: nn.Module, state_dict: dict, prefix: str, local_metadata: dict
@@ -70,7 +91,9 @@ def apply_buffer_dtype_compatibility(model: FSDP) -> None:
             if id(buffer) not in mixed_precision_buffers:
                 continue
             name = clean_tensor_name(name)
-            dtype = model._buffer_name_to_orig_dtype[name]
+            dtype = model._buffer_name_to_orig_dtype.get(name)
+            if dtype is None:
+                continue
             key = prefix + name
             buffer = state_dict.get(key)
             if (

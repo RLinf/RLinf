@@ -462,9 +462,11 @@ def apply_fsdp2_to_model(
     reshard_after_forward: bool = True,
 ):
     """Apply FSDP2 ``fully_shard`` inside-out with optional per-wrapper mixed precision."""
-    from rlinf.hybrid_engines.fsdp.mixed_precision import WrapUnit, plan_mixed_precision
-    from rlinf.utils.fsdp_config import (
+    from rlinf.hybrid_engines.fsdp.mixed_precision import (
+        WrapUnit,
+        _validate_fsdp2_global_mp_options,
         build_mixed_precision,
+        plan_mixed_precision,
         validate_fsdp_wrapper_config,
     )
 
@@ -475,6 +477,8 @@ def apply_fsdp2_to_model(
             strategy="fsdp2",
             ignore_buffer_dtype=True,
         )
+    else:
+        _validate_fsdp2_global_mp_options(config)
     offload_policy = offload_policy if offload_policy is not None else OffloadPolicy()
     wrap_policy_config = config.get("wrap_policy", {}) or {}
 

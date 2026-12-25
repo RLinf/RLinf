@@ -25,6 +25,7 @@ from rlinf.hybrid_engines.fsdp import (
     FSDPModule,
     OffloadPolicy,
 )
+from rlinf.hybrid_engines.fsdp.mixed_precision import build_mixed_precision
 from rlinf.hybrid_engines.fsdp.optim import unwrap_optimizers
 from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
 from rlinf.hybrid_engines.fsdp.utils import (
@@ -33,7 +34,6 @@ from rlinf.hybrid_engines.fsdp.utils import (
     clip_grad_by_total_norm_,
     get_grad_norm,
 )
-from rlinf.utils.fsdp_config import build_mixed_precision
 from rlinf.utils.utils import clear_memory
 
 

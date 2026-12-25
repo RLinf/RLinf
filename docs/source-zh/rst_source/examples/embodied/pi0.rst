@@ -628,13 +628,20 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
               module_names: [state_proj]
             value_head:              # 仅 PPO 使用
               module_names: [value_head]
+            noise_head:              # 仅 flow_noise 使用
+              module_names: [noise_head]
           mixed_precision_rules:
             state_projection: fp32   # 仅 π₀ 使用
             value_head: fp32         # 仅 PPO 使用
+            noise_head: fp32         # 仅 flow_noise 使用
 
    其中 ``actor.model.openpi.embed_dtype: bf16`` 让 backbone 激活以 BF16 计算、master weights 仍保持 FP32；``hybrid_engines/openpi_fsdp`` 已自带 ``fp32`` policy 及基础 wrapper 规则（projection、norm 和 vision embedding）。
 
-   训练 π₀.₅ 时同时删掉 ``wrappers`` 和 ``mixed_precision_rules`` 里的 ``state_projection``；关闭 ``add_value_head``\ （如 GRPO）时同时删掉两处 ``value_head``。两项都删掉时，顺手去掉空的块，避免留空块报错。
+   由于 π₀.₅ 不含 ``state_proj`` 且未命中的 selector 会直接报错，共享模板 ``hybrid_engines/openpi_fsdp`` 不默认包含它。按需同时删去两处不适用项，全部删掉时去掉空块：
+
+   - ``state_projection``：仅 π₀ 使用。
+   - ``value_head``：仅 PPO（开启 ``add_value_head``\ ）使用。
+   - ``noise_head``：仅 ``flow_noise``\ （将 ``actor.model.openpi.noise_method`` 设为 ``flow_noise``\ ）使用。
 
 可视化与结果
 ----------------------------------------

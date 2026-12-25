@@ -61,6 +61,28 @@ def resolve_openpi_embed_dtype(
     return torch.bfloat16 if resolved is None else resolved
 
 
+def validate_rollout_precision_cfg(cfg: Any) -> None:
+    """Validate OpenPI's rollout ``embed_dtype`` against the actor's effective dtype."""
+    from omegaconf import OmegaConf
+
+    actor_model_cfg = cfg.actor.model
+    rollout_model_cfg = (cfg.get("rollout") or {}).get("model") or {}
+    rollout_openpi_cfg = rollout_model_cfg.get("openpi") or {}
+    if "embed_dtype" not in rollout_openpi_cfg:
+        return
+    actor_precision = torch_dtype_from_precision(actor_model_cfg.get("precision", None))
+    rollout_embed = rollout_openpi_cfg.get("embed_dtype")
+    actor_embed = OmegaConf.select(cfg, "actor.model.openpi.embed_dtype", default=None)
+    actor_embed_dtype = resolve_openpi_embed_dtype(actor_embed, actor_precision)
+    rollout_embed_dtype = resolve_openpi_embed_dtype(rollout_embed, actor_precision)
+    if rollout_embed_dtype != actor_embed_dtype:
+        raise ValueError(
+            "rollout.match_actor_precision=True requires "
+            f"rollout.model.openpi.embed_dtype ({rollout_embed!r}) to match "
+            f"actor effective embed_dtype ({actor_embed_dtype})."
+        )
+
+
 def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
     """Build an OpenPI PyTorch Pi0/Pi0.5 model from ``actor.model`` config.
 
