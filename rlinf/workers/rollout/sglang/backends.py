@@ -21,6 +21,7 @@ sglang HTTP server subprocess.
 
 import asyncio
 from collections.abc import Collection
+from functools import partial
 from typing import TYPE_CHECKING, Callable, Optional
 
 import aiohttp
@@ -240,7 +241,7 @@ class SGLangServerBackend(RolloutBackend):
             return (None, None)
         return self._process.poll_child_failure()
 
-    async def initialize(self) -> None:
+    def _launch_server(self, env: dict[str, str] | None = None) -> SGLangServerProcess:
         # Loopback unless exposed to a router (via session_server.enable
         # or expose_to_router). advertise_host=None lets SGLangServerProcess
         # advertise the node IP (ray.util.get_node_ip_address()).
@@ -283,7 +284,7 @@ class SGLangServerBackend(RolloutBackend):
         expose_to_router = (
             session_server_enabled and self._server_type == "srt"
         ) or self._expose_to_router
-        self._process = SGLangServerProcess(
+        process = SGLangServerProcess(
             server_args_kwargs=server_args_kwargs,
             acquire_free_port=self._acquire_free_port,
             server_type=self._server_type,
@@ -293,12 +294,16 @@ class SGLangServerBackend(RolloutBackend):
             bind_host="0.0.0.0" if expose_to_router else "127.0.0.1",
             advertise_host=None if expose_to_router else "127.0.0.1",
             apply_rlinf_patch=self._apply_rlinf_patch,
-            extra_env=extra_env_arg,
+            extra_env={**(extra_env_arg or {}), **(env or {})} or None,
             allowed_paths=self._allowed_paths,
             log_info=self._log_info,
             log_error=self._log_error,
         )
-        self._process.start()
+        process.start()
+        return process
+
+    async def initialize(self) -> None:
+        self._process = self._launch_server()
         try:
             await self._initialize_entry_frontend()
         except BaseException:
@@ -307,7 +312,7 @@ class SGLangServerBackend(RolloutBackend):
             await self.async_shutdown()
             raise
 
-    async def _initialize_entry_frontend(self) -> None:
+    async def _initialize_entry_frontend(self, **init_kwargs) -> None:
         if self._node_rank != 0:
             # Non-entry nodes have no HTTP frontend. The entry's
             # init_rlinf_worker still reaches every SRT scheduler: sglang
@@ -326,6 +331,7 @@ class SGLangServerBackend(RolloutBackend):
             await self._client.async_run_task_method(
                 _io_struct().TaskMethodInput(
                     method_name="init_rlinf_worker",
+                    kwargs=init_kwargs,
                     args=(
                         self._rlinf_ctx.parent_address,
                         self._rlinf_ctx.weight_reload,
@@ -335,6 +341,9 @@ class SGLangServerBackend(RolloutBackend):
                     ),
                 )
             )
+
+    async def _generation_client(self) -> InferenceHTTPClient:
+        return self.http_client
 
     async def async_generate(
         self,
@@ -350,9 +359,10 @@ class SGLangServerBackend(RolloutBackend):
         # another sample, so retry connection errors; HTTP status errors
         # are not retried.
         max_retries = 3
-        for attempt in range(max_retries):
+        for attempt in range(max_retries + 1):
+            client = await self._generation_client()
             try:
-                return await self.http_client.async_generate(
+                return await client.async_generate(
                     prompt=prompt,
                     input_ids=input_ids,
                     sampling_params=sampling_params,
@@ -360,18 +370,13 @@ class SGLangServerBackend(RolloutBackend):
                     image_data=image_data,
                 )
             except aiohttp.ClientConnectionError as e:
+                if attempt == max_retries:
+                    raise
                 self._log_info(
                     f"sglang server connection error on generate attempt "
                     f"{attempt + 1}/{max_retries + 1} ({type(e).__name__}: {e}), retrying"
                 )
                 await asyncio.sleep(0.5 * (attempt + 1))
-        return await self.http_client.async_generate(
-            prompt=prompt,
-            input_ids=input_ids,
-            sampling_params=sampling_params,
-            return_logprob=return_logprob,
-            image_data=image_data,
-        )
 
     async def sync_weights(self, pause_mode: Optional[str] = None) -> dict:
         return await self.http_client.async_sync_hf_weight(
@@ -477,6 +482,8 @@ def make_backend(
     expose_to_router: bool = False,
     apply_rlinf_patch: bool = True,
     allowed_paths: Optional[Collection[str]] = None,
+    memory_backend: str = "torch_memory_saver",
+    standby: bool = False,
 ) -> RolloutBackend:
     """Select a rollout backend implementation by config value.
 
@@ -504,10 +511,25 @@ def make_backend(
             router access; otherwise use loopback (server backend only).
         apply_rlinf_patch: Inject RLinf scheduler/app hooks into the
             spawned server subprocess (server backend only).
+        standby: Park one SRT server for recovery with GMS.
+        memory_backend: Use the default memory saver or a GMS-backed server.
 
     Returns:
         A backend instance (not yet initialized).
     """
+    backend_cls = SGLangServerBackend
+    if standby and memory_backend == "torch_memory_saver":
+        raise ValueError("SGLang standby requires memory_backend=gms")
+    if memory_backend != "torch_memory_saver":
+        from .gms_backend import GMSServerBackend
+
+        if memory_backend not in ("gms", "gms_shadow"):
+            raise ValueError(f"Unknown SGLang memory backend: {memory_backend!r}")
+        if backend_type != "server" or server_type != "srt" or nnodes != 1:
+            raise ValueError("GMS requires a single-node SRT server per model instance")
+        backend_cls = partial(
+            GMSServerBackend, standby=standby or memory_backend == "gms_shadow"
+        )
     if backend_type == "engine":
         if server_type != "srt":
             raise ValueError("Embodied SGLang requires backend_type='server'")
@@ -517,7 +539,7 @@ def make_backend(
             "rollout.sglang.backend_type=server requires the worker's "
             "acquire_free_port (node-local port lock)."
         )
-        return SGLangServerBackend(
+        return backend_cls(
             server_args,
             rlinf_ctx,
             acquire_free_port=acquire_free_port,

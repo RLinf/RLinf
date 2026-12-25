@@ -3897,6 +3897,7 @@ def test_sglang_srt_sync_waits_before_load_and_handles_cache(monkeypatch, pause_
     scheduler.weight_reload = "sync"
     scheduler.cfg = OmegaConf.create({"rollout": {"enforce_eager": False}})
     scheduler.is_weight_offloaded = False
+    scheduler.gms = None
     scheduler.weight_norm_dict = None
     scheduler._sync_draft_model = None
     scheduler.rollout_sync_mode = RolloutSyncMode.DISAGGREGATED
@@ -5032,6 +5033,7 @@ def weight_sync_receiver(monkeypatch):
         scheduler.rollout_sync_mode = RolloutSyncMode.DISAGGREGATED
         scheduler.weight_reload = "sync"
         scheduler.is_weight_offloaded = False
+        scheduler.gms = None
         scheduler.weight_norm_dict = None
         scheduler.running_batch = SimpleNamespace(reqs=[], is_empty=lambda: True)
         scheduler.waiting_queue = []
@@ -6826,6 +6828,7 @@ class TestSGLang0522Compatibility:
                 "cuda_graph": False,
             }
             s.is_weight_offloaded = False
+            s.gms = None
             s.weight_reload = "sync"
             s._sync_draft_model = "draft"
             s._draft_static_state = None

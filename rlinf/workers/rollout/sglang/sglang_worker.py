@@ -589,6 +589,12 @@ class SGLangWorker(Worker):
             server_type=self._server_type,
             expose_to_router=expose_to_router,
             apply_rlinf_patch=apply_rlinf_patch,
+            standby=OmegaConf.select(
+                self._cfg_rollout, "sglang.standby", default=False
+            ),
+            memory_backend=OmegaConf.select(
+                self._cfg_rollout, "sglang.memory_backend", default="torch_memory_saver"
+            ),
             allowed_paths=allowed_paths,
             **server_multi_node_kwargs,
         )

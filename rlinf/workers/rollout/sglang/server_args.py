@@ -425,6 +425,24 @@ def validate_sglang_config(
         backend_type=plain_cfg.get("backend_type", "engine"),
     )
     _check_reserved_keys(plain_cfg)
+    memory_backend = plain_cfg.get("memory_backend", "torch_memory_saver")
+    if memory_backend not in ("torch_memory_saver", "gms", "gms_shadow"):
+        raise ValueError(
+            f"Unsupported rollout.sglang.memory_backend: {memory_backend!r}"
+        )
+    if not isinstance(plain_cfg.get("standby", False), bool):
+        raise ValueError("rollout.sglang.standby must be a boolean")
+    if plain_cfg.get("standby") and memory_backend == "torch_memory_saver":
+        raise ValueError("SGLang standby requires memory_backend=gms")
+    if memory_backend != "torch_memory_saver":
+        if plain_cfg.get("backend_type", "engine") != "server":
+            raise ValueError("GMS requires rollout.sglang.backend_type=server")
+        if plain_cfg.get("enable_weights_cpu_backup") or plain_cfg.get(
+            "speculative_algorithm"
+        ):
+            raise ValueError(
+                "GMS requires actor sync without CPU backup or speculative decoding"
+            )
     if is_rl_training:
         _validate_attn_cp_size(plain_cfg)
         _validate_speculative_config(plain_cfg, sync_mtp=sync_mtp)
@@ -533,6 +551,8 @@ def build_server_args(
     control_keys = frozenset(
         {
             "backend_type",
+            "memory_backend",
+            "standby",
             "serving_mode",
             "server",
             "enable_ep_moe",
@@ -571,6 +591,10 @@ def build_server_args(
             # trusting those digests unlocks zero-I/O preprocess cache hits.
             merged_args["trust_mm_content_hashes"] = True
 
+    if plain_cfg.get("memory_backend") in ("gms", "gms_shadow"):
+        # SGLang 0.5.22's default breakable prefill graph rejects a pauseable
+        # memory saver. Leave decode graphs on and honor explicit backends.
+        merged_args.setdefault("disable_prefill_cuda_graph", True)
     merged_args.setdefault("log_level", "info")
     formatted_dtype = _format_dtype(merged_args.get("dtype"))
     if formatted_dtype is None:

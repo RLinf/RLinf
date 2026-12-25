@@ -170,6 +170,10 @@ rollout
      - 说明
    * - ``rollout.sglang.backend_type``
      - 以独立 HTTP 子进程（``server``，推荐）或进程内引擎（``engine``，兼容存量同步配置的默认值）启动 SGLang。异步训练、 :doc:`session_server` 与 ``rollout.sglang.env`` 均要求设为 ``server``。
+   * - ``rollout.sglang.memory_backend``
+     - 默认值为 ``torch_memory_saver``。使用 ``gms`` 需安装 SGLang 0.5.22 和 ``requirements/agentic/sglang_gms.txt``。每个 SRT 实例须在单机以 server 模式运行，使用 actor 同步权重和 CUDA Graph。支持 TP，需关闭 CPU 权重备份、推测解码、DP 和 PP。
+   * - ``rollout.sglang.standby``
+     - 使用 ``memory_backend: gms`` 且直接请求 SRT、不经过路由器时，可设置为 ``true``。每个 rollout worker 预备一个 SRT 服务进程。生成过程中主进程退出，备用进程接管已确认的权重并重建 KV 缓存。权重同步中断后需要重新同步。每个备用进程可接管一次，要求 rollout worker 和显存服务仍然存活。
    * - ``rollout.sglang.attention_backend``
      - 注意力内核后端（``flashinfer`` 或 ``triton``）。
    * - ``rollout.sglang.decode_log_interval``

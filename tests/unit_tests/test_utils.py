@@ -6955,6 +6955,19 @@ class TestSGLangServerArgsConfig:
     @pytest.mark.parametrize(
         "sglang_options,with_actor,error_pattern",
         [
+            ({"memory_backend": "unknown"}, True, "memory_backend"),
+            ({"standby": True}, True, "requires memory_backend=gms"),
+            ({"standby": "true"}, True, "must be a boolean"),
+            ({"memory_backend": "gms_shadow"}, True, "backend_type=server"),
+            (
+                {
+                    "backend_type": "server",
+                    "memory_backend": "gms",
+                    "enable_weights_cpu_backup": True,
+                },
+                True,
+                "without CPU backup",
+            ),
             ({"host": "0.0.0.0"}, False, "RLinf-managed field 'host'"),
             ({"pp_size": 2}, False, "RLinf-managed field 'pp_size'"),
             ({"api_key": "secret"}, False, "RLinf-managed field 'api_key'"),
@@ -7314,6 +7327,31 @@ class TestSGLangServerArgsConfig:
             match="scheduler-managed device visibility variable 'HIP_VISIBLE_DEVICES'",
         ):
             validate_env({"HIP_VISIBLE_DEVICES": "0"}, backend_type="server")
+
+    @pytest.mark.parametrize("memory_backend", ["gms", "gms_shadow"])
+    def test_gms_is_a_rollout_control_not_a_server_arg(self, memory_backend):
+        from rlinf.workers.rollout.sglang.server_args import (
+            build_server_args,
+            validate_sglang_config,
+        )
+
+        config = {"backend_type": "server", "memory_backend": memory_backend}
+        if memory_backend == "gms":
+            config["standby"] = True
+        validate_sglang_config(config, is_rl_training=True)
+        args = build_server_args(
+            derived_args={"enable_memory_saver": True},
+            sglang_cfg=config,
+            valid_fields={"enable_memory_saver", "disable_prefill_cuda_graph"},
+            sync_mtp=False,
+            is_rl_weight_sync=True,
+            will_offload=True,
+            log_info=lambda _: None,
+        )
+        assert args["enable_memory_saver"] is True
+        assert args["disable_prefill_cuda_graph"] is True
+        assert "memory_backend" not in args
+        assert "standby" not in args
 
     def test_build_server_args_edge_cases(self):
         from rlinf.workers.rollout.sglang.server_args import build_server_args

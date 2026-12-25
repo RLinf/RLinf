@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import os
 from functools import wraps
 from importlib.metadata import version
 from typing import Any, Callable, Literal, Optional
@@ -206,6 +207,14 @@ class Scheduler(_Scheduler):
         self.weight_norm_dict = None
         self._sync_draft_model = None
         self._draft_static_state = None
+        self.gms = None
+        if "RLINF_GMS_ROLE" in os.environ:
+            from .gms import GMSMemorySaver
+
+            if not isinstance(self.memory_saver_adapter, GMSMemorySaver):
+                raise RuntimeError("SGLang did not install the RLinf GMS adapter")
+            self.gms = self.memory_saver_adapter
+            self.gms.seal(self.tp_worker.worker.model_runner.model)
 
         try:
             sglang_version = parse(version("sglang"))
@@ -313,6 +322,12 @@ class Scheduler(_Scheduler):
             self.offloaded_tags[tag] = False
         self.is_weight_offloaded = self.offloaded_tags.get("weights", False)
         result = self._invoke_memory_occupation("resume_memory_occupation", recv_req)
+        if self.gms is not None and "kv_cache" in requested_tags:
+            # Fresh mappings have no padding row for graph replay.
+            with torch.inference_mode():
+                self.tp_worker.worker.model_runner.req_to_token_pool.req_to_token[
+                    0
+                ].zero_()
         if self._sync_draft_model is not None and "weights" in requested_tags:
             _, import_static_state = _resolve_static_state_helpers()
             import_static_state(self._sync_draft_model, self._draft_static_state)
@@ -485,6 +500,9 @@ class Scheduler(_Scheduler):
             if embedding_cache is not None:
                 embedding_cache.clear()
         self._handle_cache_after_sync(recv_req.pause_mode)
+        if self.gms is not None:
+            self.gms.finish_sync(self.tp_worker.worker.model_runner.model)
+            torch.distributed.barrier(group=self.weight_updater.tp_cpu_group)
         return SyncHFWeightOutput()
 
     def _handle_cache_after_sync(self, pause_mode: Optional[str]):
@@ -581,7 +599,12 @@ class Scheduler(_Scheduler):
         placement: ModelParallelComponentPlacement = None,
         config: DictConfig = None,
         model_instance_id: int | None = None,
+        adopt_weights: bool | None = None,
     ):
+        if adopt_weights is not None:
+            if self.gms is None or not self.gms.standby or not self.is_weight_offloaded:
+                raise RuntimeError("Expected a parked GMS standby before promotion")
+            self.gms.standby = adopt_weights
         # WARNNING(wyq): Is world_size == tp_size when we enable EP in MoE?
         tp_size, tp_rank = self._tp_world()
         self._rlinf_worker = Worker(
@@ -643,7 +666,7 @@ class Scheduler(_Scheduler):
                 # validate_weight_first_sync compare hf weights with megatron weights,
                 # and if resume_dir is enabled, hf weights can't equal to megatron's.
                 validate_weight_first_sync = False
-            if validate_weight_first_sync:
+            if validate_weight_first_sync and adopt_weights is None:
                 self.weight_norm_dict = {"target": validate_weight_init(model)}
                 if self._sync_draft_model is not None:
                     self.weight_norm_dict["draft"] = validate_weight_init(
@@ -980,6 +1003,10 @@ def validate_weight_diff(model, weight_norm_dict):
 def run_scheduler_process(*args, **kwargs):
     from rlinf.utils.patcher import Patcher
 
+    if "RLINF_GMS_ROLE" in os.environ:
+        from .gms import register_gms
+
+        register_gms()
     Patcher.clear()
     Patcher.add_patch(
         "sglang.srt.managers.scheduler.Scheduler",

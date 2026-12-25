@@ -1,0 +1,2 @@
+# Optional GMS allocator and daemon for SGLang 0.5.22 (Dynamo v1.8.0).
+gpu-memory-service @ git+https://github.com/ai-dynamo/dynamo.git@96860ccd59476b3531cde661bd4e381aab0fd16f#subdirectory=lib/gpu_memory_service

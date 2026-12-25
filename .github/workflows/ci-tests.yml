@@ -825,6 +825,7 @@ jobs:
               - 'tests/unit_tests/test_scaling.py'
               - 'tests/unit_tests/test_standby.py'
               - 'tests/unit_tests/test_scheduler_spec.py'
+              - 'tests/unit_tests/test_sglang_gms.py'
               - 'tests/unit_tests/test_supermimic.py'
               - 'tests/unit_tests/test_transport.py'
               - 'tests/unit_tests/test_utils.py'
