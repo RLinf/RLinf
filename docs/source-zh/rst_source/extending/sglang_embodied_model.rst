@@ -183,6 +183,8 @@ HTTP 收发与重试由 ``SessionServerWorker`` 统一管理。按需实现以�
      - 支持 RL rollout 时设为 ``True`` 并处理 ``mode="train"``；按需覆写 ``validate_training`` 校验 RL 配置。
    * - ``map_weight_name`` / ``create_weight_target``
      - 映射 actor 参数键名并返回 ``SGLangWeightTarget``，供在线 RL 权重同步或 ``runner.ckpt_path`` 加载。
+   * - ``create_weight_target_from_config``
+     - 如果服务端需要加载哪些权重取决于 rollout 模型配置，请覆写此方法。默认实现调用 ``create_weight_target(load_weights, model_path)``。
 
 步骤四：注册适配器
 ^^^^^^^^^^^^^^^^^^

@@ -2267,18 +2267,35 @@ def validate_embodied_cfg(cfg):
 
         validate_actor_fsdp(cfg.actor)
 
+    if (
+        not only_eval
+        and model_type == SupportedModel.GR00T
+        and cfg.rollout.rollout_backend == "sglang"
+    ):
+        if not algorithm_cfg.get("recompute_logprobs", False):
+            raise ValueError(
+                "GR00T SGLang PPO requires algorithm.recompute_logprobs=true"
+            )
+        if algorithm_cfg.get("loss_type") == "decoupled_actor_critic":
+            raise ValueError(
+                "GR00T SGLang PPO requires actor recomputation, which "
+                "loss_type=decoupled_actor_critic skips."
+            )
+
     if not only_eval and algorithm_cfg.get("recompute_logprobs", False):
-        # The actor-side recompute reshapes flat logprobs by ``action_dim`` for
-        # the OpenVLA family and LingBot-VLA V2. OpenPI already returns the
-        # action-token layout. GR00T rescores inside its training forward.
-        assert model_type in [
+        # GR00T's SGLang adapter selects the sampled denoising step. HF
+        # returns the entire chain, which the actor scores during training.
+        recompute_models = [
             SupportedModel.OPENVLA,
             SupportedModel.OPENVLA_OFT,
             SupportedModel.OPENPI,
             SupportedModel.LINGBOTVLAV2,
-        ], (
+        ]
+        if cfg.rollout.rollout_backend == "sglang":
+            recompute_models.append(SupportedModel.GR00T)
+        assert model_type in recompute_models, (
             f"algorithm.recompute_logprobs supports "
-            f"{[SupportedModel.OPENVLA.value, SupportedModel.OPENVLA_OFT.value, SupportedModel.OPENPI.value, SupportedModel.LINGBOTVLAV2.value]}, "
+            f"{[model.value for model in recompute_models]}, "
             f"got '{model_cfg.model_type}'."
         )
         assert algorithm_cfg.get("adv_type", None) != "opd", (

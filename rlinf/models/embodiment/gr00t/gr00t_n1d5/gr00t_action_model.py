@@ -35,6 +35,7 @@ from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
 from rlinf.models.embodiment.gr00t.simulation_io import (
     ACTION_CONVERSION_N1D5,
     OBS_CONVERSION,
+    eagle_pixel_values_from_frames,
 )
 from rlinf.models.embodiment.gr00t.utils import (
     backbone_graph_call,
@@ -483,21 +484,16 @@ class GR00T_N1_5_ForRLActionPrediction(GR00T_N1_5, BasePolicy):
         else:
             self.embodiment_tag = embodiment_tag
 
-        if denoising_steps is not None:
-            if hasattr(self, "action_head") and hasattr(
-                self.action_head, "num_inference_timesteps"
-            ):
-                self.action_head.num_inference_timesteps = denoising_steps
-
         self.obs_convert_fn = OBS_CONVERSION[obs_converter_type]
         self.action_convert_fn = ACTION_CONVERSION_N1D5[obs_converter_type]
         self._load_metadata(self.model_path / "experiment_cfg")
 
-        # The param loading is after construction in from_pretrained(), so it should be safe to to so.
         action_head_cfg = FlowmatchingActionHeadConfig(**config.action_head_cfg)
         self.action_head = FlowMatchingActionHeadForRLActionPrediction(
             action_head_cfg, rl_head_config, output_action_chunks, self.valid_action_dim
         )
+        if denoising_steps is not None:
+            self.action_head.num_inference_timesteps = denoising_steps
 
     def eval(self):
         self._modality_transform.eval()
@@ -524,14 +520,20 @@ class GR00T_N1_5_ForRLActionPrediction(GR00T_N1_5, BasePolicy):
         use_cache: bool = False,
         **kwargs,
     ) -> dict[str, Any]:
+        if "eagle_frames" in forward_inputs:
+            # SGLang rollouts store uint8 Eagle frames; these are the bf16 pixel
+            # values the HF rollout stores for the same frames.
+            pixel_values = eagle_pixel_values_from_frames(
+                forward_inputs["eagle_frames"], torch.bfloat16
+            )
+        else:
+            pixel_values = forward_inputs["eagle_pixel_values"]
         normalized_input = {
             "state": forward_inputs["state"],
             "state_mask": forward_inputs["state_mask"],
             "eagle_input_ids": forward_inputs["eagle_input_ids"],
             "eagle_attention_mask": forward_inputs["eagle_attention_mask"],
-            "eagle_pixel_values": forward_inputs["eagle_pixel_values"].reshape(
-                -1, *forward_inputs["eagle_pixel_values"].shape[2:]
-            ),
+            "eagle_pixel_values": pixel_values.reshape(-1, *pixel_values.shape[2:]),
             "eagle_image_sizes": forward_inputs["eagle_image_sizes"].reshape(
                 -1, *forward_inputs["eagle_image_sizes"].shape[2:]
             ),
@@ -556,28 +558,32 @@ class GR00T_N1_5_ForRLActionPrediction(GR00T_N1_5, BasePolicy):
             : self.action_head.action_chunk,
             : self.valid_action_dim,
         ]
-        # post process
+        # HF passes [batch, step, chunk, action]. After actor recomputation,
+        # prev_logprobs already contains just [batch, chunk, action].
+        prev_logprobs = kwargs.get("prev_logprobs")
         if self.action_head.rl_config.joint_logprob:
             log_probs = log_probs.mean(dim=1)
-            prev_logprobs = kwargs["prev_logprobs"].mean(dim=1)
+            if prev_logprobs is not None:
+                prev_logprobs = prev_logprobs.mean(dim=1)
         else:
-            bsize = log_probs.shape[0]
             log_probs = log_probs[:, 0]
-            prev_logprobs = kwargs["prev_logprobs"]
-            prev_logprobs = prev_logprobs[
-                torch.arange(bsize),
-                denoise_inds[:, 0],
-                : self.action_head.action_chunk,
-                : self.valid_action_dim,
-            ]
+            if prev_logprobs is not None and prev_logprobs.ndim == 4:
+                prev_logprobs = prev_logprobs[
+                    torch.arange(log_probs.shape[0]),
+                    denoise_inds[:, 0],
+                    : self.action_head.action_chunk,
+                    : self.valid_action_dim,
+                ]
         value_t = value_t.mean(dim=-1, keepdim=False)
 
-        return {
+        output = {
             "logprobs": log_probs.float(),
-            "prev_logprobs": prev_logprobs.float(),
             "values": value_t,
             "entropy": None,
         }
+        if prev_logprobs is not None:
+            output["prev_logprobs"] = prev_logprobs.float()
+        return output
 
     @torch.no_grad()
     def predict_action_batch(

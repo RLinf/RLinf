@@ -24,14 +24,21 @@ An adapter whose server cannot batch every env together also defines
 ``request_groups(env_obs)``; the worker then sends one request per group.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Callable, Literal, Optional
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
 
 import numpy as np
 import torch
 
 from rlinf.config import SupportedModel
 from rlinf.utils.obs_compression import infer_obs_batch_size
+
+if TYPE_CHECKING:
+    from rlinf.hybrid_engines.sglang.common.weight_target import (
+        SGLangWeightTarget,
+        WeightLoader,
+    )
 
 _SGLANG_ADAPTER_REGISTRY: dict[str, Callable[[], type]] = {}
 
@@ -91,8 +98,25 @@ class SGLangEmbodiedAdapter:
             raise ValueError(f"{cls.__name__} supports evaluation only")
 
     @classmethod
-    def create_weight_target(cls, load_weights, model_path: str):
-        """Return a SGLangWeightTarget using the server-local loading callback."""
+    def create_weight_target_from_config(
+        cls,
+        load_weights: "WeightLoader",
+        model_path: str,
+        *,
+        model_config: Mapping[str, Any],
+    ) -> "SGLangWeightTarget":
+        """Build the serving target for the rollout model.
+
+        Override this hook when the configuration declares weights absent
+        from the checkpoint, such as a critic initialized by the actor.
+        """
+        return cls.create_weight_target(load_weights, model_path)
+
+    @classmethod
+    def create_weight_target(
+        cls, load_weights: "WeightLoader", model_path: str
+    ) -> "SGLangWeightTarget":
+        """Build a serving weight target from the checkpoint directory."""
         raise NotImplementedError(
             f"{cls.__name__} must implement create_weight_target() "
             "to load or synchronize serving weights"
@@ -236,6 +260,17 @@ def _register_builtin_sglang_adapters():
     register_sglang_adapter(
         SupportedModel.COSMOS3.value,
         _build_cosmos3_sglang_adapter,
+        force=True,
+    )
+
+    def _build_gr00t_sglang_adapter():
+        from rlinf.models.embodiment.gr00t.sglang_adapter import GR00TSGLangAdapter
+
+        return GR00TSGLangAdapter
+
+    register_sglang_adapter(
+        SupportedModel.GR00T.value,
+        _build_gr00t_sglang_adapter,
         force=True,
     )
 

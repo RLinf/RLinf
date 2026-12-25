@@ -166,6 +166,20 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
          - **Flow-RL knobs**: Adjust ``actor.model.num_action_chunks``, ``actor.model.denoising_steps``, ``rl_head_config.noise_level``, and ``rl_head_config.noise_method`` (`flow-sde <https://arxiv.org/abs/2505.05470>`__ or `flow-noise <https://arxiv.org/abs/2505.22094>`__). Keep ``rl_head_config.disable_dropout: True`` so dropout in the action head does not corrupt log-probabilities.
          - **New embodiments**: GR00T N1.5 maps datasets to robot encoders through ``modality.json``, ``DataConfig``, and ``embodiment_tag``. Fine-tuning produces ``experiment_cfg/metadata.json`` (required for inference and RL); see NVIDIA's `fine-tuning guide <https://github.com/NVIDIA/Isaac-GR00T/blob/main/getting_started/finetune_new_embodiment.md>`__ and `inference notebook <https://github.com/NVIDIA/Isaac-GR00T/blob/main/getting_started/GR00T_inference.ipynb>`__.
 
+   .. tab-item:: GR00T N1.5 (SGLang)
+
+      Complete the install step in both tabs of the :doc:`GR00T N1.5 evaluation guide <../../evaluations/guides/gr00t_sglang>`. Download the LIBERO-Spatial checkpoint once and skip the evaluation commands. The actor and simulator use ``.venv``. The rollout and session servers use ``.venv-sglang``. Use the same Ray version and NCCL library in both environments.
+
+      The default placement uses GPUs 0–3 for the actor and GPUs 4–7 for rollout and simulation. Run from the repository root.
+
+      .. code-block:: bash
+
+         rlinf train libero_spatial_ppo_gr00t_sglang --venv .venv \
+           actor.model.model_path="$PWD/assets/gr00t-spatial" \
+           cluster.node_groups.0.env_configs.0.python_interpreter_path="$PWD/.venv-sglang/bin/python"
+
+      The actor recomputes old log probabilities before each PPO update. Monitor ``actor/rollout_train_logprob_gap`` for the mean absolute difference between the actor and server log probabilities.
+
    .. tab-item:: GR00T N1.6
       :sync: gr00t_n1d6
 
