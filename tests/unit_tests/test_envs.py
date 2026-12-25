@@ -529,6 +529,91 @@ def test_unified_env_registry_builtins_actions_and_hooks():
             assert env_name in block["python"]
 
 
+def test_simulator_prepare_actions_accepts_unregistered_out_of_tree_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Simulator prepare_actions() handles custom unregistered model_type strings without raising."""
+    import importlib
+    import importlib.util
+    import sys
+    import types
+
+    import torch
+
+    from rlinf.envs.env import ActionContext
+    from rlinf.envs.sim.isaaclab.isaaclab_env import IsaaclabBaseEnv
+    from rlinf.envs.sim.libero.libero_env import LiberoEnv
+    from rlinf.envs.sim.polaris.polaris_env import PolarisEnv
+
+    # Stub only external third-party simulator SDKs when absent from the unit-test venv.
+    stubbed_pkgs: list[str] = []
+    if importlib.util.find_spec("genesis") is None:
+        fake_gs = types.ModuleType("genesis")
+        fake_gs.__path__ = []
+        fake_gs_utils = types.ModuleType("genesis.utils")
+        fake_gs_utils.__path__ = []
+        fake_gs_geom = types.ModuleType("genesis.utils.geom")
+        fake_gs_geom.transform_by_quat = None
+        monkeypatch.setitem(sys.modules, "genesis", fake_gs)
+        monkeypatch.setitem(sys.modules, "genesis.utils", fake_gs_utils)
+        monkeypatch.setitem(sys.modules, "genesis.utils.geom", fake_gs_geom)
+        stubbed_pkgs.append("rlinf.envs.sim.genesis.")
+    if importlib.util.find_spec("metaworld") is None:
+        fake_mw = types.ModuleType("metaworld")
+        fake_mw.register_mw_envs = lambda: None
+        monkeypatch.setitem(sys.modules, "metaworld", fake_mw)
+        stubbed_pkgs.append("rlinf.envs.sim.metaworld.")
+
+    try:
+        GenesisEnv = importlib.import_module(
+            "rlinf.envs.sim.genesis.genesis_env"
+        ).GenesisEnv
+        MetaWorldEnv = importlib.import_module(
+            "rlinf.envs.sim.metaworld.metaworld_env"
+        ).MetaWorldEnv
+
+        raw = np.array([[[0.1, 0.2, 0.3, 0.0, 0.0, 0.0, 0.8]]], dtype=np.float32)
+        custom_ctx = ActionContext(
+            model_type="custom_out_of_tree_vla", num_action_chunks=1, action_dim=7
+        )
+        openvla_ctx = ActionContext(
+            model_type="openvla", num_action_chunks=1, action_dim=7
+        )
+
+        for env_cls in (
+            LiberoEnv,
+            IsaaclabBaseEnv,
+            PolarisEnv,
+            GenesisEnv,
+            MetaWorldEnv,
+        ):
+            out_custom = env_cls.prepare_actions(raw.copy(), custom_ctx)
+            actual_custom = (
+                out_custom.detach().cpu().numpy()
+                if isinstance(out_custom, torch.Tensor)
+                else out_custom
+            )
+            np.testing.assert_allclose(actual_custom, raw)
+
+        # Built-in OpenVLA adaptation stays intact on all five classes.
+        for env_cls in (LiberoEnv, IsaaclabBaseEnv, PolarisEnv, GenesisEnv):
+            out_vla = env_cls.prepare_actions(raw.copy(), openvla_ctx)
+            actual_vla = (
+                out_vla.detach().cpu().numpy()
+                if isinstance(out_vla, torch.Tensor)
+                else out_vla
+            )
+            assert actual_vla[0, 0, -1] == pytest.approx(-1.0)
+        mw_vla = MetaWorldEnv.prepare_actions(raw.copy(), openvla_ctx)
+        assert mw_vla.shape == (1, 1, 4)
+        np.testing.assert_allclose(mw_vla[0, 0], [0.1, 0.2, 0.3, 0.8])
+    finally:
+        for prefix in stubbed_pkgs:
+            for mod_name in list(sys.modules):
+                if mod_name.startswith(prefix):
+                    sys.modules.pop(mod_name, None)
+
+
 def test_listed_envs_get_contiguous_worker_blocks_sized_by_their_share():
     mode_cfg = _hetero_mode(libero=_env("libero", 48), maniskill=_env("maniskill", 16))
     layout = EnvLayout(mode_cfg, world_size=4, path="env.train")

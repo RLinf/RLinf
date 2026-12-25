@@ -162,12 +162,21 @@ class EnvCLI:
         # rlinf env serve
         p_serve = env_sub.add_parser(
             "serve",
-            help="Start a standalone or Ray-cluster EnvServer from YAML.",
+            help="Start a standalone, federated, or Ray-cluster EnvServer.",
         )
         p_serve.add_argument(
             "--config",
-            required=True,
+            default=None,
             help="Path to a training YAML or standalone env YAML.",
+        )
+        p_serve.add_argument(
+            "--backends",
+            nargs="+",
+            default=None,
+            help=(
+                "Aggregate one or more remote EnvServer HTTP URLs behind a single "
+                "head discovery endpoint (no Ray required)."
+            ),
         )
         p_serve.add_argument(
             "--split",
@@ -191,6 +200,14 @@ class EnvCLI:
             "--cluster",
             action="store_true",
             help="Launch EnvServer shards across the active Ray cluster with single-URL head discovery.",
+        )
+        p_serve.add_argument(
+            "--device",
+            default=None,
+            help=(
+                "Optional device or comma-separated device list assigned across "
+                "hosted instances (e.g. 'cuda:0' or 'cuda:0,cuda:1' with ProcessSandbox)."
+            ),
         )
         p_serve.add_argument(
             "--compression",
@@ -288,10 +305,12 @@ class EnvCLI:
             if cls._current_python_is(target_python) and resolved_root is not None:
                 try:
                     import aiohttp  # noqa: F401
-                    import hydra  # noqa: F401
                     import msgpack  # noqa: F401
-                    import omegaconf  # noqa: F401
                     import yaml  # noqa: F401
+
+                    if args.config is not None:
+                        import hydra  # noqa: F401
+                        import omegaconf  # noqa: F401
 
                     if args.cluster:
                         import ray  # noqa: F401
@@ -472,26 +491,62 @@ class EnvCLI:
             return 0
 
         if args.env_command == "serve":
+            has_config = bool(args.config)
+            has_backends = bool(args.backends)
+            if has_config == has_backends:
+                raise ValueError(
+                    "rlinf env serve requires exactly one of '--config' or '--backends'."
+                )
+            if has_backends and (
+                args.cluster
+                or args.device is not None
+                or args.lease_ttl_s is not None
+                or bool(args.overrides)
+            ):
+                raise ValueError(
+                    "'--backends' cannot be combined with '--cluster', '--device', "
+                    "'--lease-ttl', or positional overrides."
+                )
+            parsed_device: str | list[str] | None = None
+            if args.device is not None:
+                parts = [
+                    part.strip() for part in str(args.device).split(",") if part.strip()
+                ]
+                if not parts:
+                    raise ValueError(
+                        f"Expected non-empty '--device' specification, got {args.device!r}."
+                    )
+                parsed_device = parts if len(parts) > 1 else parts[0]
+
             from rlinf.envs import EnvServer
 
-            cluster_obj = None
-            if args.cluster:
-                from rlinf.scheduler import Cluster
+            if has_backends:
+                server = EnvServer.from_endpoints(
+                    args.backends,
+                    host=args.host,
+                    port=args.port,
+                    compression=args.compression,
+                )
+            else:
+                cluster_obj = None
+                if args.cluster:
+                    from rlinf.scheduler import Cluster
 
-                cluster_obj = Cluster()
+                    cluster_obj = Cluster()
 
-            server = EnvServer.from_yaml(
-                args.config,
-                split=args.split,
-                host=args.host,
-                port=args.port,
-                dir=args.env_dir,
-                cluster=cluster_obj,
-                compression=args.compression,
-                lease_ttl_s=args.lease_ttl_s,
-                overrides=args.overrides,
-            )
-            if not args.cluster:
+                server = EnvServer.from_yaml(
+                    args.config,
+                    split=args.split,
+                    host=args.host,
+                    port=args.port,
+                    dir=args.env_dir,
+                    cluster=cluster_obj,
+                    compression=args.compression,
+                    device=parsed_device,
+                    lease_ttl_s=args.lease_ttl_s,
+                    overrides=args.overrides,
+                )
+            if not args.cluster and not has_backends:
                 target_py = server.target_python
                 if target_py is not None and not os.environ.get("RLINF_ENV_EXECV_DONE"):
                     spec_dir = Path(tempfile.mkdtemp(prefix="rlinf-env-serve-"))

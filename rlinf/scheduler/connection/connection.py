@@ -3160,6 +3160,74 @@ class Connection:
         except Exception:
             pass
 
+    def _abort_mid_broadcast(
+        self,
+        reason: str,
+        *,
+        expected_transport: Optional[Transport] = None,
+        _visited: Optional[set[int]] = None,
+    ) -> None:
+        """Abort active parent and child transports after a mid-broadcast failure.
+
+        Wakes peers waiting on the parent or sibling sub-connections so all
+        ranks exit the failed broadcast and re-rendezvous at a fresh epoch on
+        retry. Skips already-reset child sub-connections (``_spec is None`` and
+        ``_transport is None``) so their abort latch is not re-armed before the
+        next retry.
+        """
+        visited = _visited if _visited is not None else set()
+        if id(self) in visited:
+            return
+        visited.add(id(self))
+
+        with self._lock:
+            with self._state_trace_lock:
+                if expected_transport is not None:
+                    active = self._transport is expected_transport
+                else:
+                    active = self._spec is not None or self._transport is not None
+                transport = self._transport
+                stale_epoch = self._initialized_epoch
+                stale_name = self._spec.name if self._spec is not None else self._name
+                child_subs = self._snapshot_child_sub_groups_locked()
+                queues: tuple[ConnectionWorkQueue, ...] = ()
+                if active:
+                    was_aborted = self._aborted_event.is_set()
+                    self._reset_gen += 1
+                    self._aborted_event.set()
+                    if not was_aborted and self._cur_worker_address is not None:
+                        self._emit_trace(
+                            "pg_oob_abort",
+                            pg_name=self._name,
+                            worker_addr=self._cur_worker_address.get_name(),
+                            reason=reason,
+                            epoch=self._initialized_epoch,
+                        )
+                    with self._queue_lock:
+                        queues = (
+                            *self._send_work_queues,
+                            *self._recv_work_queues,
+                            *self._collective_work_queues,
+                        )
+
+        if expected_transport is not None and not active:
+            return
+        if active:
+            for wq in queues:
+                wq.mark_retrying()
+            if transport is not None:
+                with contextlib.suppress(Exception):
+                    transport.abort(reason=reason)
+            if (
+                stale_epoch is not None
+                and self._rendezvous is not None
+                and not self._closed
+                and not self._shut_down
+            ):
+                self._rendezvous.advance_epoch(stale_name, expected_epoch=stale_epoch)
+        for sub in child_subs:
+            sub._abort_mid_broadcast(reason=reason, _visited=visited)
+
     def _resolve_slab_bytes_for_p2p(self, tensors: list[torch.Tensor]) -> int:
         """Ask Transport for the slab cap matching this 2-rank link and device HBM."""
         if len(tensors) < 2:
@@ -3712,6 +3780,7 @@ class Connection:
                 platform.set_device(current_device)
 
         self._ensure_initialized(options=options)
+        init_transport = self._get_ready_transport()
         src_rank = self._worker_addresses.index(src_addr)
         self._wait_for_net_emulation_broadcast(src_rank, object)
 
@@ -3759,47 +3828,64 @@ class Connection:
             meta = None
             tensors_to_bcast = None
 
-        meta = self._broadcast_meta_object(meta, comm_id, src_rank)
-        tag = meta["t"]
+        try:
+            meta = self._broadcast_meta_object(meta, comm_id, src_rank)
+            tag = meta["t"]
 
-        if tag == self.TAG_BARE_TENSOR:
-            shape = tuple(int(d) for d in meta["shape"])
-            dtype = BinaryFrameCodec.wire_name_to_dtype(str(meta["dtype"]))
-            is_cpu = bool(meta["is_cpu"])
-            res = self._broadcast_tensor_list(
-                tensors_to_bcast,
-                tensor_specs=[(shape, dtype)],
-                cpu_tensor_mask=[is_cpu],
-                comm_id=comm_id,
-                src_rank=src_rank,
-                options=options,
-                work=work,
-            )
-            return res[0]
+            if tag == self.TAG_BARE_TENSOR:
+                shape = tuple(int(d) for d in meta["shape"])
+                dtype = BinaryFrameCodec.wire_name_to_dtype(str(meta["dtype"]))
+                is_cpu = bool(meta["is_cpu"])
+                res = self._broadcast_tensor_list(
+                    tensors_to_bcast,
+                    tensor_specs=[(shape, dtype)],
+                    cpu_tensor_mask=[is_cpu],
+                    comm_id=comm_id,
+                    src_rank=src_rank,
+                    options=options,
+                    work=work,
+                )
+                return res[0]
 
-        tensor_specs = [
-            (
-                tuple(int(d) for d in s),
-                BinaryFrameCodec.wire_name_to_dtype(str(dt)),
+            tensor_specs = [
+                (
+                    tuple(int(d) for d in s),
+                    BinaryFrameCodec.wire_name_to_dtype(str(dt)),
+                )
+                for s, dt in meta["specs"]
+            ]
+            cpu_mask = list(meta["cpu_mask"])
+            all_tensors: list[torch.Tensor] = []
+            if tensor_specs:
+                all_tensors = self._broadcast_tensor_list(
+                    tensors_to_bcast,
+                    tensor_specs=tensor_specs,
+                    cpu_tensor_mask=cpu_mask,
+                    comm_id=comm_id,
+                    src_rank=src_rank,
+                    options=options,
+                    work=work,
+                    slab_bytes=int(meta.get("slab", 0)),
+                )
+        except Exception as exc:
+            # Metadata or a sub-connection may already be in flight on peers;
+            # abort active parent and child transports so every rank re-enters
+            # the retried broadcast cleanly instead of hanging on a sibling wait.
+            self._abort_mid_broadcast(
+                f"mid-broadcast failed: {exc}",
+                expected_transport=init_transport,
             )
-            for s, dt in meta["specs"]
-        ]
-        cpu_mask = list(meta["cpu_mask"])
+            if isinstance(exc, (EOFError, ConnectionError, OSError)):
+                raise TransportError(
+                    f"Mid-broadcast failed on connection {self._name}: {exc}"
+                ) from exc
+            raise
+
         if not tensor_specs:
             if self._rank == src_rank:
                 return object
             return self._wire_codec.reassemble_payload(meta["skel"], [], [])
 
-        all_tensors = self._broadcast_tensor_list(
-            tensors_to_bcast,
-            tensor_specs=tensor_specs,
-            cpu_tensor_mask=cpu_mask,
-            comm_id=comm_id,
-            src_rank=src_rank,
-            options=options,
-            work=work,
-            slab_bytes=int(meta.get("slab", 0)),
-        )
         n_cpu = int(meta["n_cpu"])
         if self._rank == src_rank:
             return object
@@ -3851,6 +3937,7 @@ class Connection:
             with self._track_payload_time(work):
                 return self._ring_broadcast_tensor_list(
                     ring_tensors,
+                    comm_id=comm_id,
                     src_rank=src_rank,
                     cpu_tensor_mask=cpu_tensor_mask,
                     options=options,
@@ -3987,28 +4074,26 @@ class Connection:
                         )
             elif self._rank == src_rank:
                 # Pre-initialize all sub-connections on the caller thread before
-                # overlapping same-device IPC/SHM with cross-device CCL broadcast.
+                # running same-device IPC/SHM and cross-device CCL broadcast.
+                # Reuse parent ``comm_id`` across sub-connections so retries and
+                # concurrent collective queues always map to matching channels.
                 same_jobs: list[tuple[Connection, int]] = []
                 for dst in definitely_same:
                     sub = self._get_or_create_sub_connection(src_rank, dst)
                     sub._ensure_initialized(options=options)
-                    same_jobs.append((sub, next(sub._send_comm_id_iter)))
+                    same_jobs.append((sub, comm_id))
                 uncertain_jobs: list[tuple[Connection, int]] = []
                 for dst in uncertain:
                     sub = self._get_or_create_sub_connection(src_rank, dst)
                     sub._ensure_initialized(options=options)
-                    uncertain_jobs.append((sub, next(sub._send_comm_id_iter)))
+                    uncertain_jobs.append((sub, comm_id))
                 diff_sub_info: Optional[tuple[Connection, int, int]] = None
                 if diff_dev_repr:
                     diff_sub, sub_src = self._get_or_create_diff_dev_sub_connection(
                         src_rank, diff_dev_repr
                     )
                     diff_sub._ensure_initialized(options=options)
-                    diff_sub_info = (
-                        diff_sub,
-                        sub_src,
-                        next(diff_sub._broadcast_comm_id_iter),
-                    )
+                    diff_sub_info = (diff_sub, sub_src, comm_id)
 
                 def _run_same_device_fanout(
                     src_dev: Optional[torch.device], *, use_dedicated_stream: bool
@@ -4037,7 +4122,20 @@ class Connection:
                                 accel_tensors, cid, slab_bytes=slab_bytes
                             )
 
-                if (same_jobs or uncertain_jobs) and diff_sub_info is not None:
+                diff_sub_ccl_uninitialized = False
+                if diff_sub_info is not None:
+                    diff_sub_transport = diff_sub_info[0]._get_ready_transport()
+                    diff_sub_ccl_uninitialized = (
+                        diff_sub_transport.has_accel_ccl
+                        and not diff_sub_transport.accel_plane.is_initialized
+                    )
+                can_overlap_fanout = (
+                    bool(same_jobs or uncertain_jobs)
+                    and diff_sub_info is not None
+                    and not diff_sub_ccl_uninitialized
+                )
+                if can_overlap_fanout:
+                    assert diff_sub_info is not None
                     if accel_tensors:
                         self._sync_accel_devices(accel_tensors)
                     src_dev = (
@@ -4101,7 +4199,10 @@ class Connection:
                     if diff_err is None and same_err[0] is not None:
                         raise same_err[0]
                 else:
-                    _run_same_device_fanout(None, use_dedicated_stream=False)
+                    # Run cross-device CCL before same-device IPC when serialized
+                    # so diff-device peers waiting on CCL init's bounded handshake
+                    # timeout do not stall behind a slow same-device fanout.
+                    has_same_fanout = bool(same_jobs or uncertain_jobs)
                     if diff_sub_info is not None:
                         diff_sub, sub_src, sub_cid = diff_sub_info
                         if diff_sub._send_accel_list(
@@ -4110,16 +4211,18 @@ class Connection:
                             collective=True,
                             src_rank=sub_src,
                             slab_bytes=slab_bytes,
-                            sync_after=False,
+                            sync_after=has_same_fanout,
                         ):
                             sub_conn_to_sync = (diff_sub, accel_tensors)
+                    if has_same_fanout:
+                        _run_same_device_fanout(None, use_dedicated_stream=False)
             elif self._rank in definitely_same:
                 sub = self._get_or_create_sub_connection(src_rank, self._rank)
                 sub._ensure_initialized(options=options)
                 received, _ = sub._recv_accel_list(
                     accel_specs,
                     recv_accel_dev,
-                    next(sub._recv_comm_id_iter),
+                    comm_id,
                     same_device_ipc=True,
                     slab_bytes=slab_bytes,
                 )
@@ -4130,7 +4233,7 @@ class Connection:
                 received = sub._recv_accel_list_uncertain(
                     accel_specs,
                     recv_accel_dev,
-                    next(sub._recv_comm_id_iter),
+                    comm_id,
                     slab_bytes=slab_bytes,
                 )
                 self._fill_accel_slots(broadcast_slots, cpu_tensor_mask, received)
@@ -4139,12 +4242,11 @@ class Connection:
                     src_rank, diff_dev_repr
                 )
                 sub._ensure_initialized(options=options)
-                sub_cid = next(sub._broadcast_comm_id_iter)
                 same_peers = next(g[1:] for g in diff_dev_groups if g[0] == self._rank)
                 _, needs_sync = sub._recv_accel_list(
                     accel_specs,
                     recv_accel_dev,
-                    sub_cid,
+                    comm_id,
                     collective=True,
                     src_rank=sub_src,
                     out_tensors=accel_tensors,
@@ -4159,7 +4261,7 @@ class Connection:
                         ipc_sub._ensure_initialized(options=options)
                         ipc_sub._send_accel_list(
                             accel_tensors,
-                            next(ipc_sub._send_comm_id_iter),
+                            comm_id,
                             same_device_ipc=True,
                             slab_bytes=slab_bytes,
                         )
@@ -4172,7 +4274,7 @@ class Connection:
                 received, _ = ipc_sub._recv_accel_list(
                     accel_specs,
                     recv_accel_dev,
-                    next(ipc_sub._recv_comm_id_iter),
+                    comm_id,
                     same_device_ipc=True,
                     slab_bytes=slab_bytes,
                 )
@@ -4448,6 +4550,7 @@ class Connection:
         self,
         broadcast_tensors: list[torch.Tensor],
         *,
+        comm_id: int,
         src_rank: int,
         cpu_tensor_mask: list[bool],
         options: Optional[ConnectionOptions],
@@ -4494,7 +4597,7 @@ class Connection:
                 hop_conn._send_raw(
                     tensor,
                     dev_kind,
-                    next(hop_conn._send_comm_id_iter),
+                    comm_id,
                     sync_ack=hop_conn._require_delivery_ack and idx == last_idx,
                 )
                 if dev_kind != self.CPU:
@@ -4509,7 +4612,7 @@ class Connection:
             prev_works: list[AsyncWork] = []
             for idx, tensor in enumerate(broadcast_tensors):
                 dev_kind = _dev(idx)
-                hop_conn._recv_raw(tensor, dev_kind, next(hop_conn._recv_comm_id_iter))
+                hop_conn._recv_raw(tensor, dev_kind, comm_id)
                 if dev_kind != self.CPU:
                     hop_conn._sync_accel_devices([tensor])
                 for w in prev_works:
@@ -4520,7 +4623,7 @@ class Connection:
                     w = sub._send_raw(
                         tensor,
                         dev_kind,
-                        next(sub._send_comm_id_iter),
+                        comm_id,
                         async_op=True,
                         sync_ack=sub._require_delivery_ack and idx == last_idx,
                     )
@@ -4533,7 +4636,7 @@ class Connection:
             accel_recvd: list[torch.Tensor] = []
             for idx, tensor in enumerate(broadcast_tensors):
                 dev_kind = _dev(idx)
-                sub._recv_raw(tensor, dev_kind, next(sub._recv_comm_id_iter))
+                sub._recv_raw(tensor, dev_kind, comm_id)
                 if dev_kind != self.CPU:
                     accel_recvd.append(tensor)
             if accel_recvd:

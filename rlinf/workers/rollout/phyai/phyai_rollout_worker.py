@@ -213,6 +213,7 @@ class PhyAIRolloutWorker(Worker):
         )
         self.collect_prev_infos = bool(cfg.rollout.get("collect_prev_infos", True))
         self.version = 0
+        self.policy_step = 0
         self.weight_syncer = None
         self._sync_weight_comm_options = None
         if not self.only_eval:
@@ -841,7 +842,7 @@ class PhyAIRolloutWorker(Worker):
             intervene_flags=None,
             forward_inputs=result["forward_inputs"],
             versions=torch.full_like(
-                result["prev_logprobs"], float(self.version), dtype=torch.float32
+                result["prev_logprobs"], float(self.policy_step), dtype=torch.float32
             )
             if self.collect_prev_infos
             else None,
@@ -1060,13 +1061,16 @@ class PhyAIRolloutWorker(Worker):
                     )
 
     @Worker.timer("sync_model_from_actor")
-    async def sync_model_from_actor(self) -> None:
+    async def sync_model_from_actor(self) -> int:
         """Receive the actor's weights and load them into the PhyAI engine.
 
         The update is opened before the first bucket arrives and finished after
         the last one. If receiving or applying any bucket fails, the update is
         aborted, the error propagates to the runner, and ``self.version`` keeps
         its previous value.
+
+        Returns:
+            The applied weight version.
 
         Raises:
             RuntimeError: If ``init_worker`` has not run or no weight syncer is
@@ -1128,6 +1132,7 @@ class PhyAIRolloutWorker(Worker):
             self._engine.abort_weight_update()
             raise
         self.version = applied_version
+        self.policy_step = self.weight_syncer.last_policy_step
         self.log_info(
             "PhyAI hot weight update applied: "
             f"version={self.version}, loaded={len(report.loaded)}."
@@ -1135,6 +1140,7 @@ class PhyAIRolloutWorker(Worker):
         gc.collect()
         if self.torch_platform is not None:
             self.torch_platform.empty_cache()
+        return int(self.version)
 
     def set_global_step(self, global_step: int) -> None:
         """Ignore the step; PhyAI sampling has no step-dependent schedule.

@@ -28,12 +28,13 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from rlinf.scheduler import NodePlacementStrategy, Worker
-from rlinf.scheduler.connection.http import HTTPClient, HTTPServer
+from rlinf.scheduler.connection.http import HTTPServer
 from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
 
 from ..manifest import EnvManifest
 from ..sandbox import SandboxRegistry
 from ..wrappers.spec import WrapperSpec
+from .topology import _ShardHeadAggregator, merge_env_meta
 
 
 class EnvServerShardWorker(Worker):
@@ -163,6 +164,11 @@ class EnvServerShardWorker(Worker):
                     "num_envs": int(desc["num_envs"]),
                     "seed_offset": desc["seed_offset"],
                     "total_num_processes": total_procs,
+                    **(
+                        {"device": desc["device"]}
+                        if desc.get("device") is not None
+                        else {}
+                    ),
                 }
                 for desc in server.env_descriptors()
             ],
@@ -242,7 +248,7 @@ class ClusterShardManager:
                     shard_urls.append(url_str)
                 methods_union.update(info["methods"])
                 if info.get("meta"):
-                    merged_meta = dict(info["meta"])
+                    merged_meta = merge_env_meta(merged_meta, info["meta"])
             env_sizes = tuple(int(e.get("num_envs", 1)) for e in all_envs)
             total_num_envs = sum(env_sizes)
             merged_meta["num_envs"] = total_num_envs
@@ -262,64 +268,20 @@ class ClusterShardManager:
                 device=None,
             )
 
+            aggregator = _ShardHeadAggregator(
+                shard_urls,
+                env_name=env_name,
+                batched=batched,
+                static_envs=all_envs,
+                methods=sorted(methods_union),
+                wrappers=list(wrappers),
+                meta=merged_meta,
+                lease_ttl_s=shard_spec.get("lease_ttl_s"),
+                probe_timeout_s=10.0,
+            )
+
             async def _head_health() -> dict[str, Any]:
-                active_total = 0
-                warm_total = 0
-                paused_total = 0
-                unreachable_shards: list[str] = []
-
-                async def _query(url: str) -> tuple[int, int, int, bool]:
-                    try:
-                        async with HTTPClient(
-                            url, transport="http-json", timeout_s=10.0
-                        ) as http:
-                            data = await http.get("/health", timeout_s=10.0)
-                        if isinstance(data, Mapping) and (
-                            not data.get("status") or data.get("status") == "ok"
-                        ):
-                            return (
-                                int(data.get("active_envs", 0)),
-                                int(data.get("warm_count", 0)),
-                                int(data.get("paused_envs", 0)),
-                                True,
-                            )
-                    except Exception:
-                        pass
-                    return 0, 0, 0, False
-
-                results = await asyncio.gather(*(_query(u) for u in shard_urls))
-                for url, (active_n, warm_n, paused_n, ok) in zip(shard_urls, results):
-                    if not ok:
-                        unreachable_shards.append(url)
-                        continue
-                    active_total += active_n
-                    warm_total += warm_n
-                    paused_total += paused_n
-
-                if not unreachable_shards:
-                    status = "ok"
-                elif len(unreachable_shards) == len(shard_urls):
-                    status = "unhealthy"
-                else:
-                    status = "degraded"
-                payload: dict[str, Any] = {
-                    "status": status,
-                    "env_name": env_name,
-                    "batched": batched,
-                    "num_envs": total_num_envs,
-                    "env_sizes": list(env_sizes),
-                    "capacity": len(all_envs),
-                    "active_envs": active_total,
-                    "warm_count": warm_total,
-                    "paused_envs": paused_total,
-                    "envs": list(all_envs),
-                    "methods": sorted(methods_union),
-                    "wrappers": list(wrappers),
-                    "meta": dict(merged_meta),
-                    "lease_ttl_s": shard_spec.get("lease_ttl_s"),
-                }
-                if unreachable_shards:
-                    payload["unreachable_shards"] = unreachable_shards
+                payload, _ = await aggregator.collect(strict_consistency=False)
                 return payload
 
             head_http.get("/health", _head_health)

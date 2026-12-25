@@ -4371,6 +4371,82 @@ class TestRendezvousAbortEscape:
 
         rdv._worker_manager.get_worker_info.assert_not_called()
 
+    def test_prepare_rendezvous_barrier_polls_with_backoff(self):
+        """Barrier waiting backs off exponentially instead of spinning at 1 ms."""
+        import threading
+        import time
+
+        cm = ConnectionManager()
+        w0 = WorkerAddress("w", 0)
+        w1 = WorkerAddress("w", 1)
+        spec = cm.register_connection(
+            ConnectionSpec(
+                name="cg-backoff-test",
+                peers=(
+                    PeerSpec(rank=0, name=w0.get_name(), ip="127.0.0.1", address=w0),
+                    PeerSpec(rank=1, name=w1.get_name(), ip="127.0.0.1", address=w1),
+                ),
+                master_addr="127.0.0.1",
+            )
+        )
+        assert spec is not None
+
+        poll_calls = 0
+        first_poll = threading.Event()
+        orig_barrier_count = cm.get_connection_barrier_count
+
+        def _counting_barrier_count(name: str, epoch: int) -> int:
+            nonlocal poll_calls
+            poll_calls += 1
+            first_poll.set()
+            return orig_barrier_count(name, epoch)
+
+        cm.get_connection_barrier_count = _counting_barrier_count  # type: ignore[method-assign]
+
+        rdv = object.__new__(ClusterRendezvous)
+        rdv._cur_worker_address = w0
+        rdv._conn_manager = cm
+        rdv._worker_manager = mock.Mock()
+        rdv._worker_manager.get_worker_info.return_value = mock.Mock(
+            alive=True, actor_name=""
+        )
+        rdv._logger = mock.Mock()
+
+        def _join_peer_late() -> None:
+            first_poll.wait(timeout=5.0)
+            time.sleep(0.25)
+            cm.join_connection_barrier(spec.name, spec.epoch, w1.get_name())
+
+        joiner = threading.Thread(target=_join_peer_late, daemon=True)
+        joiner.start()
+        try:
+            epoch, store, port, published = rdv.prepare_rendezvous(
+                spec=spec,
+                rank=0,
+                worker_addresses=[w0, w1],
+                on_stale_reset=lambda: None,
+            )
+        finally:
+            joiner.join(timeout=5)
+
+        assert epoch == spec.epoch
+        assert store is not None and port > 0 and published is True
+        # 1ms tight loop over 250ms would issue ~250 polls; capped backoff (1->50ms) stays tiny.
+        assert 2 <= poll_calls < 30
+
+    def test_connect_timeout_follows_rlinf_timeout(self, monkeypatch):
+        """Rendezvous connect timeout tracks ``RLINF_TIMEOUT`` instead of a 30s cap."""
+        from datetime import timedelta
+
+        rdv = object.__new__(ClusterRendezvous)
+        monkeypatch.delenv("RLINF_TIMEOUT", raising=False)
+        assert rdv.connect_timeout == timedelta(minutes=180)
+        assert rdv.connect_timeout == Cluster.get_collective_timeout()
+
+        monkeypatch.setenv("RLINF_TIMEOUT", "7")
+        assert rdv.connect_timeout == timedelta(minutes=7)
+        assert rdv.connect_timeout == Cluster.get_collective_timeout()
+
 
 class TestMasterPortLifecycleOnFailedInit:
     """Regression tests for ``master_port`` orphaning on failed connection init."""
