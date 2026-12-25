@@ -58,6 +58,7 @@ from rlinf.workers.rollout.session_server.media_store import (
     MediaStoreCapacityError,
     SessionMediaStore,
     decode_base64_image,
+    decode_image_payload,
     sniff_media_type,
 )
 from rlinf.workers.rollout.session_server.payload import (
@@ -225,13 +226,15 @@ class AgenticEntry:
         predecoded_images: Optional[list[tuple[str, bytes, str]]],
         sent_image_hashes: set[str],
         use_media_urls: bool,
+        media_lookup: Optional[Callable[[str], Optional[tuple[bytes, str]]]] = None,
     ) -> _PreparedTurnImages:
-        """Prepare token-ID or chat multimodal images off the event loop.
+        """Prepare token-ID, incremental, or chat multimodal images off the event loop.
 
         Reuses pre-decoded ``(digest, raw_bytes, media_type)`` tuples from
-        ``ChatCompletions.render`` without re-hashing, sniffs MIME types for
-        raw bytes, and skips base64 encoding for images already sent on earlier
-        turns when ``use_media_urls`` is enabled.
+        ``ChatCompletions.render`` without re-hashing, resolves owner-scoped
+        ``/media/<sha256>`` references from :meth:`register_media`, sniffs MIME
+        types for raw bytes, and skips base64 encoding for images already sent
+        on earlier turns when ``use_media_urls`` is enabled.
         """
         image_hashes: list[str] = []
         current_images: list[tuple[str, bytes, str, Optional[str]]] = []
@@ -252,23 +255,20 @@ class AgenticEntry:
             )
 
         for item in raw_image_data or ():
-            if isinstance(item, (bytes, bytearray)):
-                if not item:
-                    raise ValueError("Image payload bytes must be non-empty.")
-                blob = bytes(item)
-                media_type = sniff_media_type(blob)
-                digest = hashlib.sha256(blob).hexdigest()
-                b64_str = (
-                    None
-                    if (use_media_urls and digest in sent_image_hashes)
-                    else base64.b64encode(blob).decode("ascii")
-                )
+            blob, media_type, verified_digest = decode_image_payload(
+                item, media_lookup=media_lookup
+            )
+            digest = (
+                verified_digest
+                if verified_digest is not None
+                else hashlib.sha256(blob).hexdigest()
+            )
+            if use_media_urls and digest in sent_image_hashes:
+                b64_str = None
+            elif verified_digest is None and isinstance(item, str):
+                b64_str = item
             else:
-                blob, media_type = decode_base64_image(item)
-                digest = hashlib.sha256(blob).hexdigest()
-                b64_str = (
-                    None if (use_media_urls and digest in sent_image_hashes) else item
-                )
+                b64_str = base64.b64encode(blob).decode("ascii")
             image_hashes.append(digest)
             current_images.append((digest, blob, media_type, b64_str))
         return _PreparedTurnImages(
@@ -811,7 +811,8 @@ class AgenticEntry:
                     or any(not isinstance(item, str) for item in raw_image_data)
                 ):
                     return self._error(
-                        400, "image_data must be a list of base64 strings"
+                        400,
+                        "image_data must be a list of base64 strings or session /media URLs",
                     )
                 if prev_kept_len is not None and (
                     not isinstance(prev_kept_len, int) or prev_kept_len < 0
@@ -836,6 +837,9 @@ class AgenticEntry:
                 prior_hashes = [digest for digest, _ in prior_refs]
                 prior_data = [ref for _, ref in prior_refs]
                 sent_snapshot = set(session.sent_image_hashes)
+                owner_media = self._media_store.snapshot_owner(
+                    self._media_owner_key(session)
+                )
                 use_media = (
                     self._use_media_urls and self._get_media_base_url_fn is not None
                 )
@@ -853,15 +857,23 @@ class AgenticEntry:
                             int(t)
                             for t in tok.encode(delta_text, add_special_tokens=False)
                         ]
-                    current_images: list[tuple[str, bytes, str, Optional[str]]] = []
-                    for item in turn_images:
-                        blob, media_type = decode_base64_image(item)
-                        digest = hashlib.sha256(blob).hexdigest()
-                        b64_str: Optional[str] = (
-                            None if (use_media and digest in sent_snapshot) else item
+                    prepared_new = (
+                        self._prepare_token_id_images(
+                            turn_images,
+                            None,
+                            sent_snapshot,
+                            use_media,
+                            owner_media.get,
                         )
-                        current_images.append((digest, blob, media_type, b64_str))
-                    all_hashes = prior_hashes + [d for d, _, _, _ in current_images]
+                        if turn_images
+                        else None
+                    )
+                    current_images = (
+                        prepared_new.current_images if prepared_new is not None else []
+                    )
+                    all_hashes = prior_hashes + (
+                        prepared_new.image_hashes if prepared_new is not None else []
+                    )
                     prepared = (
                         _PreparedTurnImages(
                             image_hashes=all_hashes,
@@ -1035,6 +1047,7 @@ class AgenticEntry:
             if raw_image_data is not None:
                 if not isinstance(raw_image_data, list):
                     return None, (400, "image_data must be a list when provided")
+                owner_media = self._media_store.snapshot_owner(owner)
                 try:
                     prepared_tok = await asyncio.to_thread(
                         self._prepare_token_id_images,
@@ -1042,6 +1055,7 @@ class AgenticEntry:
                         None,
                         set(session.sent_image_hashes),
                         use_media,
+                        owner_media.get,
                     )
                 except ValueError as exc:
                     return None, (400, str(exc))
@@ -1689,7 +1703,12 @@ class AgenticEntry:
         return digest, raw_bytes, media_type
 
     async def register_media(self, sid: str, body: dict) -> AgenticHttpResponse:
-        """Store raw image bytes in ``SessionMediaStore`` and return a ``/media/<sha256>`` URL."""
+        """Store raw image bytes in ``SessionMediaStore`` and return a ``/media/<sha256>`` URL.
+
+        The returned URL is scoped to this session and can be passed in
+        subsequent ``/v1/chat/completions``, token-ID ``/generate``, or
+        incremental multimodal ``/generate`` requests for the same session.
+        """
         session, error = self._session(sid)
         if error is not None:
             return self._error(*error)

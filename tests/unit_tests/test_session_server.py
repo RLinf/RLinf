@@ -7331,6 +7331,9 @@ class TestMultimodalSessionServer:
                 del shard, group_id, item, await_completion, weight
                 return True
 
+            async def remove_key(self, shard, group_id):
+                del shard, group_id
+
             def channel_for(self, shard):
                 del shard
                 return SimpleNamespace(name="Payload_0")
@@ -12063,29 +12066,138 @@ def test_session_server_blackbox_media_abandon_assembly_and_worker_hooks():
         )
         assert res_ab.num_sequence == 2  # turn 0 and turn 3
 
-        # 5c-bis. abandon_turns rejects incremental 'multimodal' sessions with 400
-        #         instead of wiping last_input while leaving committed_image_refs stale.
-        entry_mm, _ = _make_capturing_entry(
-            router_client=_CountingMultimodalBackend(),
+        # 5c-bis. Incremental 'multimodal' session: register_media URLs resolve
+        #         with owner scoping, external URLs still fail 400, and
+        #         abandon_turns rejects 'multimodal' sessions with 400.
+        mm_backend = _CountingMultimodalBackend()
+        entry_mm, emitted_mm = _make_capturing_entry(
+            router_client=mm_backend,
             group_size=1,
         )
+        entry_mm._image_placeholder_id = 11
         sid_mm = (
             await entry_mm.create_session(
                 {"group_id": 103, "traj_index": 0, "group_size": 1, "task_name": "t"}
             )
         ).content["session_id"]
-        mm_turn = await entry_mm.generate(
+        mm_u0 = (await entry_mm.register_media(sid_mm, {"data": png0})).content["url"]
+        mm_u1 = (await entry_mm.register_media(sid_mm, {"data": png1})).content["url"]
+        mm_turn0 = await entry_mm.generate(
             sid_mm,
             {
-                "text": "hello",
-                "input_ids": [1, 2, 3],
+                "text": "turn0",
+                "input_ids": [1, 11, 2],
+                "image_data": [mm_u0],
             },
         )
-        assert mm_turn.status_code == 200
+        assert mm_turn0.status_code == 200
+        assert not mm_backend.calls[0]["image_data"][0].startswith("http")
+        assert emitted_mm[0].new_images == {h0: png0}
+        mm_turn1 = await entry_mm.generate(
+            sid_mm,
+            {
+                "text": "turn1",
+                "input_ids": [3, 11, 4],
+                "image_data": [mm_u1],
+            },
+        )
+        assert mm_turn1.status_code == 200
+        assert mm_backend.calls[1]["image_data"][0] == mm_u0
+        assert not mm_backend.calls[1]["image_data"][1].startswith("http")
+        assert emitted_mm[1].new_images == {h1: png1}
+        # Repeating an already-sent registered URL forwards the URL directly.
+        mm_turn2 = await entry_mm.generate(
+            sid_mm,
+            {
+                "text": "turn2",
+                "input_ids": [5, 11, 6],
+                "image_data": [mm_u0],
+            },
+        )
+        assert mm_turn2.status_code == 200
+        assert mm_backend.calls[2]["image_data"] == [mm_u0, mm_u1, mm_u0]
+        # External HTTP URL is still rejected on incremental multimodal /generate.
+        mm_ext = await entry_mm.generate(
+            sid_mm,
+            {
+                "text": "ext",
+                "input_ids": [7, 11, 8],
+                "image_data": ["https://example.com/a.png"],
+            },
+        )
+        assert mm_ext.status_code == 400
+        # Cross-session /media reference is rejected on incremental multimodal /generate.
+        sid_mm_other = (
+            await entry_mm.create_session(
+                {"group_id": 104, "traj_index": 0, "group_size": 1, "task_name": "t"}
+            )
+        ).content["session_id"]
+        mm_cross = await entry_mm.generate(
+            sid_mm_other,
+            {
+                "text": "cross",
+                "input_ids": [1, 11, 2],
+                "image_data": [mm_u0],
+            },
+        )
+        assert mm_cross.status_code == 400
         mm_abandon = await entry_mm.abandon_turns(sid_mm, {"count": 1})
         assert mm_abandon.status_code == 400
         assert entry_mm._sessions[sid_mm].not_training_turns == set()
         assert entry_mm._sessions[sid_mm].last_input is not None
+
+        # 5c-ter. Token-ID /generate resolves owner-scoped register_media URLs
+        #         and switches repeated images to /media/<sha256> on turn 2+.
+        tok_backend = _CountingMultimodalBackend()
+        entry_tok, emitted_tok = _make_capturing_entry(
+            router_client=tok_backend,
+            group_size=1,
+        )
+        entry_tok._image_placeholder_id = 11
+        sid_tok = (
+            await entry_tok.create_session(
+                {"group_id": 105, "traj_index": 0, "group_size": 1, "task_name": "t"}
+            )
+        ).content["session_id"]
+        tok_u0 = (await entry_tok.register_media(sid_tok, {"data": png0})).content[
+            "url"
+        ]
+        tok_u1 = (await entry_tok.register_media(sid_tok, {"data": png1})).content[
+            "url"
+        ]
+        tok_r0 = await entry_tok.generate(
+            sid_tok,
+            {"input_ids": [1, 11, 2], "image_data": [tok_u0]},
+        )
+        assert tok_r0.status_code == 200
+        assert not tok_backend.calls[0]["image_data"][0].startswith("http")
+        assert emitted_tok[0].new_images == {h0: png0}
+        tok_r1 = await entry_tok.generate(
+            sid_tok,
+            {
+                "input_ids": [1, 11, 2, *tok_r0.content["output_ids"], 11, 3],
+                "image_data": [tok_u0, tok_u1],
+            },
+        )
+        assert tok_r1.status_code == 200
+        assert tok_backend.calls[1]["image_data"][0] == tok_u0
+        assert not tok_backend.calls[1]["image_data"][1].startswith("http")
+        assert emitted_tok[1].new_images == {h1: png1}
+        tok_ext = await entry_tok.generate(
+            sid_tok,
+            {"input_ids": [1, 11, 2], "image_data": ["https://example.com/a.png"]},
+        )
+        assert tok_ext.status_code == 400
+        sid_tok_other = (
+            await entry_tok.create_session(
+                {"group_id": 106, "traj_index": 0, "group_size": 1, "task_name": "t"}
+            )
+        ).content["session_id"]
+        tok_cross = await entry_tok.generate(
+            sid_tok_other,
+            {"input_ids": [1, 11, 2], "image_data": [tok_u0]},
+        )
+        assert tok_cross.status_code == 400
 
         # 5d. HTTP server + HttpSessionProxy + MultiAgentLoopWorker end-to-end:
         #     task ContextVar, register_media, abandon_turns(count=1), metrics,
@@ -12118,6 +12230,7 @@ def test_session_server_blackbox_media_abandon_assembly_and_worker_hooks():
         try:
             seen_tasks: list[Any] = []
             aborted_groups: list[tuple[int, str]] = []
+            late_discard_finished = 0
 
             class _BlackboxTestWorker(MultiAgentLoopWorker):
                 async def _on_session_group_aborted(
@@ -12128,6 +12241,7 @@ def test_session_server_blackbox_media_abandon_assembly_and_worker_hooks():
                 async def run_session_trajectory(
                     self, binding: Any, input_ids: list[int], answer: str
                 ) -> tuple[Any, dict[str, Any], float]:
+                    nonlocal late_discard_finished
                     del input_ids, answer
                     task = binding.task
                     seen_tasks.append(copy.deepcopy(task))
@@ -12167,11 +12281,20 @@ def test_session_server_blackbox_media_abandon_assembly_and_worker_hooks():
                             json={"model": "demo", "messages": [user_msg]},
                         ) as r_good:
                             assert r_good.status == 200
+                    if task and task.get("late_discard"):
+                        late_discard_finished += 1
+                        if late_discard_finished == 2:
+                            await http_entry.note_write_failure(binding.group_id)
+                        return None, {"kept_lens": {}}, 1.0
                     shaped_rew = 0.25 if binding.traj_index == 0 else 0.75
                     raw_task_rew = 0.0 if binding.traj_index == 0 else 1.0
                     traj_metrics: dict[str, Any] = {
                         "__sum__/abandoned": 1,
                         "__mean__/zero_denom": (0.0, 0),
+                        "__sum__/": 5,
+                        "__max__/": 3,
+                        "__min__/": 1,
+                        "__mean__/": (2, 1),
                     }
                     if binding.traj_index == 0:
                         traj_metrics["turns"] = 2.0
@@ -12239,6 +12362,21 @@ def test_session_server_blackbox_media_abandon_assembly_and_worker_hooks():
             assert len(aborted_sids) == 2
             with pytest.raises(SessionDiscardedError):
                 await proxy.register_media(201, aborted_sids[0], png0)
+
+            # Server-side discard surfacing during close/reward must also invoke
+            # _on_session_group_aborted.
+            late_metrics = await worker._run_session_server_group(
+                [0],
+                "",
+                group_size=2,
+                group_id=202,
+                task_name="demo",
+                task={"late_discard": True},
+            )
+            assert late_metrics == {}
+            assert len(aborted_groups) == 2
+            assert aborted_groups[1][0] == 202
+            assert "payload_write_failed" in aborted_groups[1][1]
         finally:
             await proxy.aclose()
             await http_srv.close()

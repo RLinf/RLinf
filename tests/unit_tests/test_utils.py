@@ -2413,6 +2413,21 @@ class TestAggregateAgentMetrics:
             "retries": 2,
         }
 
+    def test_drops_bare_stat_prefixes(self):
+        assert (
+            aggregate_agent_metrics(
+                [
+                    {
+                        "__sum__/": 5,
+                        "__max__/": 3,
+                        "__min__/": 1,
+                        "__mean__/": (2, 1),
+                    }
+                ]
+            )
+            == {}
+        )
+
 
 class TestRewardsAllEqual:
     """rewards_all_equal over per-trajectory reward views."""

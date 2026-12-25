@@ -204,7 +204,12 @@ class SessionProxy:
         *,
         media_type: Optional[str] = None,
     ) -> dict[str, str]:
-        """Store raw image bytes on the session server and return ``{digest, url, media_type}``."""
+        """Store raw image bytes on the session server and return ``{digest, url, media_type}``.
+
+        The returned ``url`` is scoped to ``session_id`` and can be referenced
+        by subsequent ``/v1/chat/completions``, :meth:`generate`, or
+        :meth:`generate_multimodal` calls on the same session.
+        """
         raise NotImplementedError
 
     async def abandon_turns(

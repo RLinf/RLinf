@@ -860,7 +860,7 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         return agent_metrics
 
     async def _on_session_group_aborted(self, group_id: int, reason: str) -> None:
-        """Hook invoked after a session-server group is aborted (e.g. to cancel env leases)."""
+        """Hook invoked after a session-server group is aborted or discarded."""
         del group_id, reason
         return None
 
@@ -896,7 +896,12 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                         )
                         mean_counts[real_key] = mean_counts.get(real_key, 0) + value[1]
                 elif key.startswith((METRIC_SUM_PREFIX, "__max__/", "__min__/")):
-                    if not isinstance(value, bool) and isinstance(value, (int, float)):
+                    real_key = key.split("/", 1)[1]
+                    if (
+                        real_key
+                        and not isinstance(value, bool)
+                        and isinstance(value, (int, float))
+                    ):
                         prefixed.setdefault(key, []).append(value)
                 elif not isinstance(value, bool) and isinstance(value, (int, float)):
                     mean_sums[key] = mean_sums.get(key, 0.0) + float(value)
@@ -1039,6 +1044,7 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                 f"Dropping group {group_id} at close/reward: the session "
                 f"server discarded it ({exc.reason})."
             )
+            await self._on_session_group_aborted(group_id, exc.reason)
             return {}
         return self._collect_session_metrics(trajectories)
 
