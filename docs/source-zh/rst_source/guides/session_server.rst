@@ -33,7 +33,9 @@ Session Server 在 rollout 节点保存多轮 Agent 轨迹。节点 0 上的 Buf
 
 Agentic 任务启动校验要求开启异步模式（``runner.async_mode: true``）、HTTP 传输（``session_server.transport: http``）、server 模式推理后端（``backend_type: server``）、``retract`` 或 ``in_place`` 暂停模式，且关闭自动调度。
 
-SGLang 会话的默认采样参数中如果指定了停止字符串，或将 ``min_new_tokens`` 设为正数，请设置 ``rollout.detokenize: true``。关闭反分词时，可用 ``stop_token_ids`` 指定停止条件，并将 ``min_new_tokens`` 设为 0。
+SGLang 会话需要使用停止字符串或设置最少生成 token 数时，请开启 ``rollout.detokenize: true``。关闭反分词后，SGLang 会话会忽略配置中的 ``min_new_tokens``，并拒绝在单轮请求中将其设为正数。此时可用 ``stop_token_ids`` 指定停止条件。
+
+托管的 vLLM 服务始终启用分词器。即使设置 ``rollout.detokenize: false``，配置中的 ``stop`` 和 ``min_new_tokens`` 仍然生效。
 
 vLLM 使用 ``rollout.pause_mode: in_place`` 时，暂停的请求在权重更新后会继续使用旧权重计算的 KV 缓存。如需重新计算，请使用 ``retract``。
 

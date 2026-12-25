@@ -33,7 +33,9 @@ The setup below applies to **agentic** tasks (embodied SGLang runs enable the se
 
 Startup config validation for agentic tasks requires asynchronous mode (``runner.async_mode: true``), HTTP transport (``session_server.transport: http``), a server rollout backend (``backend_type: server``), ``retract`` or ``in_place`` pause mode, and the auto-scheduler disabled.
 
-For SGLang sessions, set ``rollout.detokenize: true`` if the sampling defaults specify stop strings or a positive ``min_new_tokens``. If you disable detokenization, use ``stop_token_ids`` and leave ``min_new_tokens`` at zero.
+SGLang sessions need ``rollout.detokenize: true`` to use stop strings or a positive ``min_new_tokens``. When detokenization is off, SGLang sessions ignore the configured minimum and reject a positive minimum supplied per turn. Use ``stop_token_ids`` to stop generation without a tokenizer.
+
+Managed vLLM servers keep their tokenizer active. Setting ``rollout.detokenize: false`` leaves their ``stop`` and ``min_new_tokens`` defaults in effect.
 
 With vLLM, ``rollout.pause_mode: in_place`` resumes in-flight requests after a weight update using cached keys and values from the previous weights. Use ``retract`` to recompute them.
 
