@@ -2746,6 +2746,7 @@ EOF
             cmake -S "$pinocchio_dir" -B "$pinocchio_build_dir" "${generator_args[@]}" \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DCMAKE_INSTALL_PREFIX="$pinocchio_prefix" \
+                -DCMAKE_INSTALL_LIBDIR=lib \
                 -DBUILD_TESTING=OFF \
                 -DBUILD_PYTHON_INTERFACE=OFF \
                 -DBUILD_WITH_AUTODIFF_SUPPORT=ON \

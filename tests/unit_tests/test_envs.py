@@ -2491,14 +2491,29 @@ def test_maniskill_configure_software_render_compute_only_vs_hardware_gpu(
     configure_software_render(rocm_hw_args, save_video=False, host=hw_host)
     assert rocm_hw_args["sim_backend"] == "physx_cpu"
 
-    # NVIDIA CUDA hosts with explicit software render_backend keep GPU PhysX.
+    # NVIDIA CUDA hosts with explicit software render_backend activate lavapipe
+    # (overriding nvidia_icd.json) while keeping GPU PhysX.
     monkeypatch.setattr(torch.version, "cuda", "12.4")
+    monkeypatch.setenv("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/nvidia_icd.json")
+    monkeypatch.delenv("VK_DRIVER_FILES", raising=False)
+    monkeypatch.delenv("LP_NUM_THREADS", raising=False)
+    monkeypatch.delenv("RLINF_MANAGED_LP_NUM_THREADS", raising=False)
     nvidia_soft_args = {
         "id": "PickCube-v1",
         "render_backend": "cpu",
         "sim_backend": "physx_cuda",
     }
-    configure_software_render(nvidia_soft_args, save_video=False, host=hw_host)
+    applied_nv_soft = configure_software_render(
+        nvidia_soft_args, save_video=False, host=hw_host
+    )
+    assert (
+        applied_nv_soft["VK_ICD_FILENAMES"]
+        == "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
+    )
+    assert (
+        os.environ["VK_ICD_FILENAMES"] == "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
+    )
+    assert nvidia_soft_args["render_backend"] == "pci:0000:00:00.0"
     assert nvidia_soft_args["sim_backend"] == "physx_cuda"
 
 
@@ -3070,13 +3085,18 @@ def test_metaworld_chunk_step_skip_intermediate_renders():
 
 def test_maniskill_chunk_step_skip_intermediate_renders():
     pytest.importorskip("mani_skill")
+    from mani_skill.envs.utils.observations import parse_obs_mode_to_struct
+
     from rlinf.envs.sim.maniskill.maniskill_env import ManiskillEnv
 
-    seen_modes: list[str] = []
+    seen_modes: list[tuple[str, bool]] = []
 
     class _FakeBaseEnv:
-        def __init__(self, fail_at: int | None = None) -> None:
-            self._obs_mode = "rgb+segmentation"
+        def __init__(
+            self, obs_mode: str = "rgb+state", fail_at: int | None = None
+        ) -> None:
+            self._obs_mode = obs_mode
+            self.obs_mode_struct = parse_obs_mode_to_struct(obs_mode)
             self.device = torch.device("cpu")
             self.num_envs = 2
             self.fail_at = fail_at
@@ -3088,12 +3108,17 @@ def test_maniskill_chunk_step_skip_intermediate_renders():
 
         def step(self, _actions):
             self.calls += 1
-            seen_modes.append(self._obs_mode)
+            seen_modes.append((self._obs_mode, bool(self.obs_mode_struct.state)))
+            # Mirrors ManiSkill BaseEnv._flatten_raw_obs: when obs_mode == "none"
+            # returns {}, leaving obs_mode_struct.state=True raises KeyError("agent").
+            raw_obs = {} if self._obs_mode == "none" else {"agent": {}, "extra": {}}
+            if self.obs_mode_struct.state:
+                raw_obs.pop("agent")
+                raw_obs.pop("extra")
             if self.fail_at is not None and self.calls == self.fail_at:
                 raise RuntimeError("step failed")
-            raw_obs = None if self._obs_mode == "none" else {"rendered": True}
             return (
-                raw_obs,
+                None if self._obs_mode == "none" else {"rendered": True},
                 torch.zeros(2),
                 torch.zeros(2, dtype=torch.bool),
                 torch.zeros(2, dtype=torch.bool),
@@ -3101,7 +3126,8 @@ def test_maniskill_chunk_step_skip_intermediate_renders():
             )
 
     ms_env = object.__new__(ManiskillEnv)
-    ms_env.env = _FakeBaseEnv()
+    ms_env.env = _FakeBaseEnv("rgb+state")
+    orig_struct = ms_env.env.obs_mode_struct
     ms_env.auto_reset = False
     ms_env.ignore_terminations = False
     ms_env.use_rel_reward = False
@@ -3113,15 +3139,22 @@ def test_maniskill_chunk_step_skip_intermediate_renders():
 
     actions = torch.zeros((2, 4, 7))
     obs_list, _, _, _, _ = ms_env.chunk_step(actions)
-    assert seen_modes == ["none", "none", "none", "rgb+segmentation"]
+    assert seen_modes == [
+        ("none", False),
+        ("none", False),
+        ("none", False),
+        ("rgb+state", True),
+    ]
     assert obs_list == [None, None, None, {"wrapped": True}]
-    assert ms_env.env._obs_mode == "rgb+segmentation"
+    assert ms_env.env._obs_mode == "rgb+state"
+    assert ms_env.env.obs_mode_struct == orig_struct
 
     seen_modes.clear()
-    ms_env.env = _FakeBaseEnv(fail_at=2)
+    ms_env.env = _FakeBaseEnv("rgb+state", fail_at=2)
     with pytest.raises(RuntimeError, match="step failed"):
         ms_env.chunk_step(actions)
-    assert ms_env.env._obs_mode == "rgb+segmentation"
+    assert ms_env.env._obs_mode == "rgb+state"
+    assert ms_env.env.obs_mode_struct == orig_struct
 
 
 def test_robotwin_install_software_shader_fallback():

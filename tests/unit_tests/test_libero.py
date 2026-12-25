@@ -732,3 +732,48 @@ def test_libero_ordered_reset_state_ids_skips_task_affinity_permutation():
     env._get_random_reset_state_ids = lambda n: np.array([0, 5])[:n]
     env.update_reset_state_ids()
     assert env.reset_state_ids.tolist() == [5, 0]
+
+
+def test_libero_plus_noise_task_keeps_agentview_enabled_when_skipping_renders():
+    from rlinf.envs.sim.libero.libero_env import _LiberoWorkerEnv
+
+    class _FakeObservable:
+        def __init__(self) -> None:
+            self._enabled = True
+
+    class _FakeLiberoPlusEnv:
+        def __init__(self, noise: int) -> None:
+            self.noise = noise
+            self._observables = {
+                "agentview_image": _FakeObservable(),
+                "robot0_eye_in_hand_image": _FakeObservable(),
+            }
+
+        def step(self, _action: Any):
+            obs: dict[str, Any] = {}
+            for name, observable in self._observables.items():
+                if observable._enabled:
+                    obs[name] = np.zeros((2, 2, 3), dtype=np.uint8)
+            # Mirrors liberoplus ControlEnv.step(): reads agentview_image when noise != 0.
+            if self.noise != 0:
+                _ = obs["agentview_image"]
+            return obs, 0.0, False, {}
+
+        def close(self) -> None:
+            return None
+
+    noisy = _FakeLiberoPlusEnv(noise=12)
+    worker = _LiberoWorkerEnv(lambda: noisy)
+    worker.set_camera_rendering(False)
+    assert noisy._observables["agentview_image"]._enabled is True
+    assert noisy._observables["robot0_eye_in_hand_image"]._enabled is False
+    obs, _, _, _ = worker.step(np.zeros(7))
+    assert "agentview_image" in obs and "robot0_eye_in_hand_image" not in obs
+    worker.set_camera_rendering(True)
+    assert noisy._observables["robot0_eye_in_hand_image"]._enabled is True
+
+    clean = _FakeLiberoPlusEnv(noise=0)
+    clean_worker = _LiberoWorkerEnv(lambda: clean)
+    clean_worker.set_camera_rendering(False)
+    assert clean._observables["agentview_image"]._enabled is False
+    assert clean._observables["robot0_eye_in_hand_image"]._enabled is False

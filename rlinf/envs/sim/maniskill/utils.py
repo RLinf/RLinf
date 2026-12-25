@@ -35,10 +35,19 @@ def configure_software_render(
     before ``gym.make`` initializes SAPIEN, and drops unused human-render
     cameras when ``save_video`` is disabled under software rendering.
     """
+    from dataclasses import replace
+
     from rlinf.envs.host import HostCapabilities
     from rlinf.envs.process import ProcessConfig
 
     caps = host if host is not None else HostCapabilities.probe()
+    render_backend = str(env_args.get("render_backend") or "").lower()
+    explicit_sw_backend = render_backend in ("cpu", "sapien_cpu")
+    effective_caps = (
+        replace(caps, has_hardware_graphics=False)
+        if explicit_sw_backend and caps.has_hardware_graphics
+        else caps
+    )
     _, total_local_workers = ProcessConfig.local_worker_layout(
         1,
         seed_offset=seed_offset,
@@ -48,13 +57,12 @@ def configure_software_render(
     soft_env = ProcessConfig.apply_software_render_env(
         "vulkan",
         total_local_workers=total_local_workers,
-        host=caps,
+        host=effective_caps,
     )
 
-    render_backend = str(env_args.get("render_backend") or "").lower()
     is_software = (
-        ProcessConfig.is_software_render_active("vulkan", host=caps)
-        or render_backend in ("cpu", "sapien_cpu")
+        ProcessConfig.is_software_render_active("vulkan", host=effective_caps)
+        or explicit_sw_backend
         or bool(soft_env)
     )
     if (

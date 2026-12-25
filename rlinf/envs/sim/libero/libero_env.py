@@ -232,7 +232,12 @@ class _LiberoWorkerEnv:
         observables = getattr(self._unwrap_robosuite(self.env), "_observables", None)
         if observables is None:
             return
+        # LIBERO-Plus ControlEnv.step() reads obs[0]["agentview_image"] whenever
+        # self.noise != 0, so keep agentview enabled on noise-perturbed tasks.
+        keep_agentview = not enabled and bool(getattr(self.env, "noise", 0))
         for name in self.CAMERA_OBS_NAMES:
+            if keep_agentview and name == "agentview_image":
+                continue
             if name in observables:
                 observables[name]._enabled = enabled
 
