@@ -49,6 +49,7 @@ from rlinf.envs.utils import (
     list_of_dict_to_dict_of_list,
     parse_short_memory_config,
     resolve_skip_intermediate_renders,
+    restore_camera_rendering,
     sample_short_memory_frames,
     short_memory_window_capacity,
     to_tensor,
@@ -145,13 +146,16 @@ class _LiberoWorkerEnv:
         # (task, seed), subsequent resets with the same seed are bit-exact with
         # hard_reset=False and avoid rebuilding the MuJoCo XML and GL context.
         rob = self._unwrap_robosuite(self.env)
+        need_hard_reset = False
         if hasattr(rob, "hard_reset"):
-            if self._last_seed is not None and self._last_seed == self._last_hard_seed:
-                rob.hard_reset = False
-            else:
-                rob.hard_reset = True
-                self._last_hard_seed = self._last_seed
-        return self.env.reset(**kwargs)
+            need_hard_reset = (
+                self._last_seed is None or self._last_seed != self._last_hard_seed
+            )
+            rob.hard_reset = need_hard_reset
+        res = self.env.reset(**kwargs)
+        if need_hard_reset:
+            self._last_hard_seed = self._last_seed
+        return res
 
     def seed(self, seed: int) -> Any:
         self._last_seed = seed
@@ -1200,7 +1204,7 @@ class LiberoEnv(gym.Env):
                 raw_obs = [r[0] for r in step_results]
         finally:
             if rendering_disabled:
-                self.env.on(env_idx).set_camera_rendering(True)
+                restore_camera_rendering(self.env.on(env_idx))
         if self.current_raw_obs is None:
             self.current_raw_obs = [None] * self.num_envs
         for i, idx in enumerate(env_idx):
@@ -1387,7 +1391,7 @@ class LiberoEnv(gym.Env):
                 raw_chunk_truncations.append(truncations)
         finally:
             if rendering_disabled:
-                self.env.set_camera_rendering(True)
+                restore_camera_rendering(self.env)
 
         chunk_rewards = torch.stack(chunk_rewards, dim=1)  # [num_envs, chunk_steps]
         raw_chunk_terminations = torch.stack(

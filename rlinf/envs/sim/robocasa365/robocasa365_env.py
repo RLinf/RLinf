@@ -38,6 +38,7 @@ from rlinf.envs.sim.robocasa365.utils import (
 from rlinf.envs.utils import (
     list_of_dict_to_dict_of_list,
     resolve_skip_intermediate_renders,
+    restore_camera_rendering,
     to_tensor,
 )
 from rlinf.envs.vector_env import BatchVectorEnv
@@ -730,7 +731,7 @@ class Robocasa365Env(gym.Env):
                 raw_chunk_truncations.append(truncations)
         finally:
             if rendering_disabled:
-                self.env.set_camera_rendering(True)
+                restore_camera_rendering(self.env)
 
         chunk_rewards = torch.stack(chunk_rewards, dim=1)
         raw_chunk_terminations = torch.stack(raw_chunk_terminations, dim=1)

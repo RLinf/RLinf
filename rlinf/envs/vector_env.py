@@ -317,22 +317,49 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
                 "BatchVectorEnv does not accept process=False; pass in_process=True "
                 "to run workers in the current process."
             )
-        resolved_cfgs = ProcessConfig.resolve_pool(
-            process,
-            num_workers=len(factories),
-            worker_offset=worker_offset,
-            total_local_workers=total_local_workers,
-            render_api=render_api,
-            host=host,
-            start_method=start_method,
-            offload=offload,
-            rpc_timeout_s=rpc_timeout_s,
-            num_threads=num_threads,
-            cpu_affinity=cpu_affinity,
-            env_vars=env_vars,
-            cwd=cwd,
-            daemon=daemon,
-        )
+        if in_process:
+            if worker_offset < 0:
+                raise ValueError(f"Expected worker_offset >= 0, got {worker_offset}.")
+            base_cfg = ProcessConfig.resolve(
+                process,
+                start_method=start_method,
+                offload=offload,
+                rpc_timeout_s=rpc_timeout_s,
+                num_threads=num_threads,
+                cpu_affinity=cpu_affinity,
+                env_vars=env_vars,
+                cwd=cwd,
+                daemon=daemon,
+            )
+            if render_api is not None:
+                ProcessConfig.apply_software_render_env(
+                    render_api,
+                    total_local_workers=(
+                        int(total_local_workers)
+                        if total_local_workers is not None
+                        else 1
+                    ),
+                    host=host,
+                    explicit_env=base_cfg.env_vars,
+                )
+            resolved_cfgs: tuple[ProcessConfig, ...] = (base_cfg,) * len(factories)
+        else:
+            resolved_cfgs = ProcessConfig.resolve_pool(
+                process,
+                num_workers=len(factories),
+                worker_offset=worker_offset,
+                total_local_workers=total_local_workers,
+                render_api=render_api,
+                host=host,
+                start_method=start_method,
+                offload=offload,
+                rpc_timeout_s=rpc_timeout_s,
+                num_threads=num_threads,
+                cpu_affinity=cpu_affinity,
+                env_vars=env_vars,
+                cwd=cwd,
+                daemon=daemon,
+            )
 
         self._pool: _ProcessPool[EnvT] = _ProcessPool(
             factories,

@@ -259,7 +259,9 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
 原生批量模拟器 Env
 ------------------
 
-当模拟器本身就能在单次调用中推进 ``num_envs`` 个并行场景（例如 ManiSkill、IsaacLab 等 GPU 物理引擎），或自带子进程管理器（如 RoboTwin、RMBench）时，直接继承 ``VectorEnv``。在缺少硬件图形接口的主机上初始化 OpenGL 或 Vulkan 渲染前，可调用 ``ProcessConfig.apply_software_render_env("opengl" | "vulkan", ...)``，自动配置 OSMesa 或 Mesa lavapipe、着色器缓存与 ``LP_NUM_THREADS``，同时保留用户显式设置的环境变量。
+当模拟器本身就能在单次调用中推进 ``num_envs`` 个并行场景（例如 ManiSkill、IsaacLab 等 GPU 物理引擎），或自带并发调度与子进程管理（如 RoboTwin、RMBench）时，直接继承 ``VectorEnv``。
+
+在缺少硬件图形接口的主机上初始化 OpenGL 或 Vulkan 渲染前，可调用 ``ProcessConfig.apply_software_render_env("opengl" | "vulkan", ...)`` 自动配置 OSMesa 或 Mesa lavapipe、着色器缓存与 ``LP_NUM_THREADS``。在无硬件图形接口的主机上，除非通过 ``process.env_vars`` 显式固定，它会替换父环境残留的 EGL 或硬件 Vulkan ICD 默认值，同时保留用户手动设置的线程数。
 
 需要实现的接口
 ~~~~~~~~~~~~~~

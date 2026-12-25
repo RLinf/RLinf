@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import os
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Optional, Protocol, Union
 
@@ -508,6 +509,22 @@ def resolve_skip_intermediate_renders(
     if collect_enabled or short_memory is not None or (is_eval and save_video):
         return False
     return bool(default)
+
+
+def restore_camera_rendering(env_target: Any) -> None:
+    """Re-enable camera rendering in ``finally`` without masking an active error.
+
+    When an exception is already unwinding (for example, a worker crash or RPC
+    timeout that faulted the ``BatchVectorEnv`` pool), secondary errors from
+    restoring rendering are suppressed so the original failure propagates.
+    """
+    if sys.exc_info()[0] is None:
+        env_target.set_camera_rendering(True)
+        return
+    try:
+        env_target.set_camera_rendering(True)
+    except Exception:
+        pass
 
 
 def short_memory_window_capacity(num_frames: int, stride: int) -> int:

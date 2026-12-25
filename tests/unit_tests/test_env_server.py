@@ -4440,6 +4440,7 @@ def test_process_config_resolve_pool_numa_threads_and_software_render(
     monkeypatch.delenv("MUJOCO_GL", raising=False)
     monkeypatch.delenv("PYOPENGL_PLATFORM", raising=False)
     monkeypatch.delenv("LP_NUM_THREADS", raising=False)
+    monkeypatch.delenv("RLINF_MANAGED_LP_NUM_THREADS", raising=False)
     monkeypatch.delenv("MESA_SHADER_CACHE_DIR", raising=False)
     monkeypatch.delenv("VK_ICD_FILENAMES", raising=False)
     monkeypatch.delenv("VK_DRIVER_FILES", raising=False)

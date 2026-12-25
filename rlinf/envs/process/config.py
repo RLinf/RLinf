@@ -22,7 +22,6 @@ import math
 import operator
 import os
 import sys
-import threading
 from collections.abc import Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field, replace
 from dataclasses import fields as dataclass_fields
@@ -37,8 +36,6 @@ RenderAPI = Literal["opengl", "vulkan"]
 _STAGE_CONTEXT: contextvars.ContextVar[tuple[int, int] | None] = contextvars.ContextVar(
     "rlinf_env_stage_context", default=None
 )
-_MANAGED_ENV_LOCK = threading.Lock()
-_MANAGED_OS_LP_THREADS: str | None = None
 
 
 class OffloadMode(str, Enum):
@@ -119,6 +116,7 @@ class ProcessConfig:
         "NUMEXPR_NUM_THREADS",
         "VECLIB_MAXIMUM_THREADS",
     )
+    _MANAGED_LP_THREADS_ENV: ClassVar[str] = "RLINF_MANAGED_LP_NUM_THREADS"
 
     start_method: StartMethod = StartMethod.SPAWN
     offload: OffloadMode = OffloadMode.NONE
@@ -476,10 +474,13 @@ class ProcessConfig:
         explicit_env: Mapping[str, str] | None = None,
         host_env: Mapping[str, str] | None = None,
     ) -> dict[str, str]:
-        """Compute non-intrusive software rendering env vars when hardware graphics are absent.
+        """Compute software rendering env vars when hardware graphics are absent.
 
         Returns an empty mapping on hardware-graphics hosts unless software
-        rendering is already active in ``explicit_env`` or ``host_env``.
+        rendering is already active in ``explicit_env`` or ``host_env``. On
+        compute-only hosts, overrides stale parent ``egl`` OpenGL defaults or
+        non-lavapipe Vulkan ICD paths unless pinned in ``explicit_env``, while
+        preserving user-set ``LP_NUM_THREADS`` values.
         """
         from ..host import HostCapabilities
 
@@ -504,13 +505,7 @@ class ProcessConfig:
             current = parent_env.get("LP_NUM_THREADS")
             if not current:
                 return True
-            if parent_env is os.environ:
-                with _MANAGED_ENV_LOCK:
-                    return (
-                        _MANAGED_OS_LP_THREADS is not None
-                        and current == _MANAGED_OS_LP_THREADS
-                    )
-            return False
+            return current == parent_env.get(cls._MANAGED_LP_THREADS_ENV)
 
         if use_soft:
             if render_api == "opengl":
@@ -555,8 +550,9 @@ class ProcessConfig:
             # Mesa llvmpipe/lavapipe scales up to 8 threads when few workers share a host
             # and stays bounded by cores_per_worker under high worker concurrency.
             reserve = 2 if render_api == "vulkan" else 1
-            lp_threads = max(1, min(8, cores_per_worker - reserve))
-            resolved["LP_NUM_THREADS"] = str(lp_threads)
+            lp_threads = str(max(1, min(8, cores_per_worker - reserve)))
+            resolved["LP_NUM_THREADS"] = lp_threads
+            resolved[cls._MANAGED_LP_THREADS_ENV] = lp_threads
 
         return resolved
 
@@ -572,13 +568,15 @@ class ProcessConfig:
     ) -> dict[str, str]:
         """Resolve and apply software rendering env defaults to ``environ``.
 
-        Updates ``environ`` (defaulting to ``os.environ``) without overwriting
-        explicit user settings, creates ``MESA_SHADER_CACHE_DIR`` when set, and
-        returns the applied key-value pairs. Leave ``total_local_workers`` unset
-        for pre-import calls so ``LP_NUM_THREADS`` is deferred until the worker
-        pool size is known.
+        Updates ``environ`` (defaulting to ``os.environ``), creates
+        ``MESA_SHADER_CACHE_DIR`` when set, and returns the applied key-value
+        pairs. On compute-only hosts, stale parent ``egl`` OpenGL settings or
+        non-lavapipe Vulkan ICD variables are overridden unless pinned via
+        ``explicit_env``; user-set ``LP_NUM_THREADS`` values are preserved, and
+        RLinf-managed values only tighten downward on a shared ``environ``.
+        Leave ``total_local_workers`` unset for pre-import calls so
+        ``LP_NUM_THREADS`` is deferred until the worker pool size is known.
         """
-        global _MANAGED_OS_LP_THREADS
         target: MutableMapping[str, str] = os.environ if environ is None else environ
         soft_env = cls.resolve_software_render_env(
             render_api,
@@ -587,11 +585,22 @@ class ProcessConfig:
             explicit_env=explicit_env,
             host_env=target,
         )
+        if (
+            "LP_NUM_THREADS" in soft_env
+            and (prev_lp := target.get("LP_NUM_THREADS"))
+            and prev_lp == target.get(cls._MANAGED_LP_THREADS_ENV)
+        ):
+            # Keep an already tightened RLinf-managed LP_NUM_THREADS bounded
+            # downward on a shared environ (e.g. a 1-worker eval split after a
+            # 64-worker train split in the same process).
+            try:
+                clamped = str(min(int(prev_lp), int(soft_env["LP_NUM_THREADS"])))
+            except ValueError:
+                clamped = soft_env["LP_NUM_THREADS"]
+            soft_env["LP_NUM_THREADS"] = clamped
+            soft_env[cls._MANAGED_LP_THREADS_ENV] = clamped
         if soft_env:
             target.update(soft_env)
-            if target is os.environ and "LP_NUM_THREADS" in soft_env:
-                with _MANAGED_ENV_LOCK:
-                    _MANAGED_OS_LP_THREADS = soft_env["LP_NUM_THREADS"]
             cache_dir = soft_env.get("MESA_SHADER_CACHE_DIR")
             if cache_dir:
                 with contextlib.suppress(OSError):

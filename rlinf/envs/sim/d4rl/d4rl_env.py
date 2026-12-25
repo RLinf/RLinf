@@ -207,7 +207,7 @@ class D4RLEnv(gym.Env):
             for _ in range(self.num_envs)
         ]
         worker_offset, total_local_workers = ProcessConfig.local_worker_layout(
-            self.num_envs,
+            self.num_envs if self.use_subproc_vector_env else 1,
             seed_offset=self.seed_offset,
             total_num_processes=self.total_num_processes,
             worker_info=self.worker_info,

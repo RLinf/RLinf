@@ -580,6 +580,7 @@ def test_libero_worker_seeded_hard_reset_and_settling_render_skip(monkeypatch):
                 "robot0_eye_in_hand_image": _FakeObservable(),
             }
             self.fail_on_step: int | None = None
+            self.fail_next_reset = False
             self._step_calls = 0
 
         def _make_obs(self) -> dict[str, np.ndarray]:
@@ -596,6 +597,9 @@ def test_libero_worker_seeded_hard_reset_and_settling_render_skip(monkeypatch):
 
         def reset(self) -> dict[str, np.ndarray]:
             self.reset_hard_flags.append(bool(self.hard_reset))
+            if self.fail_next_reset:
+                self.fail_next_reset = False
+                raise RuntimeError("boom during reset")
             if self.hard_reset:
                 # Real robosuite rebuilds observables enabled on hard_reset.
                 for obs in self._observables.values():
@@ -617,16 +621,20 @@ def test_libero_worker_seeded_hard_reset_and_settling_render_skip(monkeypatch):
             return None
 
     # 1. _LiberoWorkerEnv reuses hard_reset=False for identical seeded resets,
-    #    and switches back to hard_reset=True on a new seed.
+    #    switches back to hard_reset=True on a new seed, and does not latch
+    #    _last_hard_seed if the first hard reset raises.
     rob = _FakeRobosuite()
     worker = _LiberoWorkerEnv(lambda: rob)
     worker.seed(7)
+    rob.fail_next_reset = True
+    with pytest.raises(RuntimeError, match="boom during reset"):
+        worker.reset()
     worker.reset()
     worker.seed(7)
     worker.reset()
     worker.seed(8)
     worker.reset()
-    assert rob.reset_hard_flags == [True, False, True]
+    assert rob.reset_hard_flags == [True, True, False, True]
 
     # 2. LiberoEnv.reset() disables camera rendering during settling steps
     #    0..num_steps_wait-2, enables on num_steps_wait-1, and restores via finally.

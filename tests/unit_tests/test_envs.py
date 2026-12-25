@@ -450,13 +450,13 @@ def test_unified_env_registry_builtins_actions_and_hooks():
         "robocasa365",
         "dexjoco",
         "habitat",
-        "d4rl",
     ):
         assert (
             EnvRegistry.get_config_policy(concurrent_env).supports_concurrent_reset
             is True
         )
     assert EnvRegistry.get_config_policy("maniskill").supports_concurrent_reset is False
+    assert EnvRegistry.get_config_policy("d4rl").supports_concurrent_reset is False
 
     # Config policies derive defaults cleanly for dict configs (from_yaml path).
     ms_dict = {"use_fixed_reset_state_ids": True, "init_params": {"control_mode": None}}
@@ -2405,6 +2405,7 @@ def test_maniskill_configure_software_render_compute_only_vs_hardware_gpu(
     monkeypatch.delenv("VK_ICD_FILENAMES", raising=False)
     monkeypatch.delenv("VK_DRIVER_FILES", raising=False)
     monkeypatch.delenv("LP_NUM_THREADS", raising=False)
+    monkeypatch.delenv("RLINF_MANAGED_LP_NUM_THREADS", raising=False)
     monkeypatch.delenv("MESA_SHADER_CACHE_DIR", raising=False)
 
     hw_host = HostCapabilities(
@@ -2483,6 +2484,12 @@ def test_maniskill_configure_software_render_compute_only_vs_hardware_gpu(
     rocm_gpu_args = {"id": "PickCube-v1", "sim_backend": "physx_cuda"}
     configure_software_render(rocm_gpu_args, save_video=False, host=soft_host)
     assert rocm_gpu_args["sim_backend"] == "physx_cpu"
+
+    # Hardware-graphics non-NVIDIA GPUs (e.g. AMD Radeon running ROCm) also
+    # require physx_cpu because SAPIEN GPU PhysX is CUDA-only.
+    rocm_hw_args = {"id": "PickCube-v1", "sim_backend": "auto"}
+    configure_software_render(rocm_hw_args, save_video=False, host=hw_host)
+    assert rocm_hw_args["sim_backend"] == "physx_cpu"
 
     # NVIDIA CUDA hosts with explicit software render_backend keep GPU PhysX.
     monkeypatch.setattr(torch.version, "cuda", "12.4")
@@ -2639,6 +2646,7 @@ def test_apply_software_render_env_and_sim_policies(tmp_path, monkeypatch):
     monkeypatch.delenv("VK_ICD_FILENAMES", raising=False)
     monkeypatch.delenv("MUJOCO_GL", raising=False)
     monkeypatch.delenv("LP_NUM_THREADS", raising=False)
+    monkeypatch.delenv("RLINF_MANAGED_LP_NUM_THREADS", raising=False)
     child_env: dict[str, str] = {"PATH": "/usr/bin"}
     applied = ProcessConfig.apply_software_render_env(
         "vulkan",
@@ -2718,13 +2726,55 @@ def test_apply_software_render_env_and_sim_policies(tmp_path, monkeypatch):
         policy = EnvRegistry.get_config_policy(env_name)
         assert policy.supports_concurrent_reset is True, env_name
         assert policy.skip_intermediate_renders_default is True, env_name
-    for env_name in ("dexjoco", "habitat", "d4rl"):
+    for env_name in ("dexjoco", "habitat"):
         policy = EnvRegistry.get_config_policy(env_name)
         assert policy.supports_concurrent_reset is True, env_name
     for env_name in ("maniskill", "robotwin"):
         policy = EnvRegistry.get_config_policy(env_name)
         assert policy.skip_intermediate_renders_default is True, env_name
         assert policy.supports_concurrent_reset is False, env_name
+    assert EnvRegistry.get_config_policy("d4rl").supports_concurrent_reset is False
+
+    # BatchVectorEnv(in_process=True, render_api="opengl") applies software
+    # rendering env vars before invoking factories (used by default D4RLEnv).
+    from rlinf.envs.vector_env import BatchVectorEnv
+
+    monkeypatch.delenv("MUJOCO_GL", raising=False)
+    monkeypatch.delenv("PYOPENGL_PLATFORM", raising=False)
+    monkeypatch.delenv("MESA_LOADER_DRIVER_OVERRIDE", raising=False)
+    monkeypatch.delenv("MESA_SHADER_CACHE_DIR", raising=False)
+    monkeypatch.delenv("LP_NUM_THREADS", raising=False)
+    monkeypatch.delenv("RLINF_MANAGED_LP_NUM_THREADS", raising=False)
+    seen_env: dict[str, str | None] = {}
+
+    class _ProbeInProcessEnv:
+        def __init__(self) -> None:
+            seen_env["MUJOCO_GL"] = os.environ.get("MUJOCO_GL")
+            seen_env["PYOPENGL_PLATFORM"] = os.environ.get("PYOPENGL_PLATFORM")
+            seen_env["MESA_LOADER_DRIVER_OVERRIDE"] = os.environ.get(
+                "MESA_LOADER_DRIVER_OVERRIDE"
+            )
+            seen_env["LP_NUM_THREADS"] = os.environ.get("LP_NUM_THREADS")
+
+        def close(self) -> None:
+            return None
+
+    in_proc = BatchVectorEnv(
+        [_ProbeInProcessEnv],
+        in_process=True,
+        total_local_workers=8,
+        render_api="opengl",
+        host=cdna_host,
+    )
+    try:
+        assert seen_env == {
+            "MUJOCO_GL": "osmesa",
+            "PYOPENGL_PLATFORM": "osmesa",
+            "MESA_LOADER_DRIVER_OVERRIDE": "kms_swrast",
+            "LP_NUM_THREADS": "7",
+        }
+    finally:
+        in_proc.close()
 
 
 def test_robocasa_worker_and_chunk_step_skip_intermediate_renders():
@@ -3302,6 +3352,7 @@ def test_local_worker_layout_stage_context_lp_recompute_and_numa_remainder(
         default_shader_cache_dir=str(tmp_path / "cache"),
     )
     monkeypatch.delenv("LP_NUM_THREADS", raising=False)
+    monkeypatch.delenv("RLINF_MANAGED_LP_NUM_THREADS", raising=False)
     monkeypatch.delenv("MUJOCO_GL", raising=False)
     monkeypatch.delenv("PYOPENGL_PLATFORM", raising=False)
     monkeypatch.delenv("MESA_SHADER_CACHE_DIR", raising=False)
@@ -3310,11 +3361,53 @@ def test_local_worker_layout_stage_context_lp_recompute_and_numa_remainder(
     )
     assert applied_train["LP_NUM_THREADS"] == "8"
     assert os.environ["LP_NUM_THREADS"] == "8"
+    assert os.environ["RLINF_MANAGED_LP_NUM_THREADS"] == "8"
 
     eval_env = ProcessConfig.resolve_software_render_env(
         "opengl", total_local_workers=64, host=soft_host
     )
     assert eval_env["LP_NUM_THREADS"] == "1"
+
+    # Copied env dicts (e.g. RMBenchEnv) and spawned children carry the
+    # companion marker so high-concurrency pools tighten LP_NUM_THREADS cleanly.
+    copied_env = os.environ.copy()
+    applied_copy = ProcessConfig.apply_software_render_env(
+        "vulkan", total_local_workers=32, host=soft_host, environ=copied_env
+    )
+    assert applied_copy["LP_NUM_THREADS"] == "1"
+    assert copied_env["LP_NUM_THREADS"] == "1"
+    child_resolved = ProcessConfig.resolve_software_render_env(
+        "opengl",
+        total_local_workers=32,
+        host=soft_host,
+        host_env={"LP_NUM_THREADS": "8", "RLINF_MANAGED_LP_NUM_THREADS": "8"},
+    )
+    assert child_resolved["LP_NUM_THREADS"] == "1"
+    unmarked_child = ProcessConfig.resolve_software_render_env(
+        "opengl",
+        total_local_workers=32,
+        host=soft_host,
+        host_env={"LP_NUM_THREADS": "8"},
+    )
+    assert "LP_NUM_THREADS" not in unmarked_child
+
+    # Shared os.environ clamps RLinf-managed LP_NUM_THREADS downward only so a
+    # later 1-worker in-process eval split never raises a 64-worker train cap.
+    ProcessConfig.apply_software_render_env(
+        "opengl", total_local_workers=64, host=soft_host
+    )
+    assert os.environ["LP_NUM_THREADS"] == "1"
+    ProcessConfig.apply_software_render_env(
+        "opengl", total_local_workers=1, host=soft_host
+    )
+    assert os.environ["LP_NUM_THREADS"] == "1"
+    # Fresh subprocess pools still resolve their own exact thread budget.
+    assert (
+        ProcessConfig.resolve_software_render_env(
+            "opengl", total_local_workers=1, host=soft_host
+        )["LP_NUM_THREADS"]
+        == "8"
+    )
 
     monkeypatch.setenv("LP_NUM_THREADS", "4")
     pinned_env = ProcessConfig.resolve_software_render_env(
@@ -3801,3 +3894,79 @@ def test_preinsert_sft_config_matches_eef_data_contract(monkeypatch):
     data = get_openpi_config(cfg.actor.model.openpi.config_name).data
     assert data.eef_rot6d and data.output_action_dim == 10
     assert not data.extra_delta_transform
+
+
+class _CrashingRenderWorker:
+    """Picklable subprocess worker for testing restore_camera_rendering fault safety."""
+
+    def __init__(self) -> None:
+        self.render_enabled = True
+
+    def set_camera_rendering(self, enabled: bool) -> None:
+        self.render_enabled = bool(enabled)
+
+    def get_render_enabled(self) -> bool:
+        return self.render_enabled
+
+    def step(self, mode: str) -> str:
+        if mode == "crash":
+            import os
+
+            os._exit(1)
+        if mode == "error":
+            raise ValueError("healthy boom")
+        return "ok"
+
+    def close(self) -> None:
+        return None
+
+
+def test_restore_camera_rendering_preserves_worker_crash_and_restores_healthy():
+    from rlinf.envs.process import per_env
+    from rlinf.envs.utils import restore_camera_rendering
+    from rlinf.envs.vector_env import BatchVectorEnv
+
+    # 1. Healthy worker exception: restore_camera_rendering re-enables rendering
+    #    while the original exception propagates.
+    healthy_vec = BatchVectorEnv([_CrashingRenderWorker], in_process=False)
+    try:
+        healthy_vec.set_camera_rendering(False)
+        with pytest.raises(ValueError, match="healthy boom"):
+            try:
+                healthy_vec.step(["error"])
+            finally:
+                restore_camera_rendering(healthy_vec)
+        assert healthy_vec.get_render_enabled() == [True]
+    finally:
+        healthy_vec.close()
+
+    # 2. Fatal worker crash (os._exit): restore_camera_rendering in finally does
+    #    not mask the worker-crash error with a secondary faulted-pool error.
+    crashing_vec = BatchVectorEnv([_CrashingRenderWorker], in_process=False)
+    try:
+        crashing_vec.set_camera_rendering(False)
+        with pytest.raises(
+            RuntimeError, match="terminated unexpectedly|disconnected"
+        ) as exc_info:
+            try:
+                crashing_vec.step(["crash"])
+            finally:
+                restore_camera_rendering(crashing_vec)
+        assert "set_camera_rendering" not in str(exc_info.value)
+    finally:
+        crashing_vec.close()
+
+    # 3. Subset proxy (vec.on([0])) behaves identically on worker crash.
+    subset_vec = BatchVectorEnv([_CrashingRenderWorker], in_process=False)
+    try:
+        subset_vec.on([0]).set_camera_rendering(False)
+        with pytest.raises(
+            RuntimeError, match="terminated unexpectedly|disconnected"
+        ) as exc_info:
+            try:
+                subset_vec.on([0]).step(per_env(["crash"]))
+            finally:
+                restore_camera_rendering(subset_vec.on([0]))
+        assert "set_camera_rendering" not in str(exc_info.value)
+    finally:
+        subset_vec.close()
