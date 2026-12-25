@@ -124,6 +124,8 @@ Each group flows through four steps:
 
 Control calls (pause, resume, and weight sync) stay off the router path: rollout workers manage generation pauses while weights transfer directly from the actor to each rollout engine.
 
+With disaggregated vLLM, all FSDP actor ranks gather the weights, but only rank 0 broadcasts each bucket to the rollout servers over NCCL. Adding servers does not add senders. For large models or many replicas, measure weight sync time at your target scale, as rank 0 can limit throughput.
+
 .. note::
 
    **Failure semantics:** Only connection failures to the router or rollout server are retried (before reaching an engine). An isolated payload write failure or timeout voids and drops that single group; a generate timeout, engine abort, or crashed payload channel stops the run.

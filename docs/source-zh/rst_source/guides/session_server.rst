@@ -124,6 +124,8 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
 
 暂停、恢复与权重同步等控制调用不经过 Router，由 Rollout Worker 协调暂停窗口，权重直接从 Actor 同步到各推理引擎。
 
+vLLM 训推分离时，所有 FSDP Actor 进程都参与权重收集，只有 rank 0 通过 NCCL 将每个权重桶广播给 Rollout 服务。增加 Rollout 实例不会增加发送端。模型较大或副本较多时，rank 0 可能成为瓶颈，建议按实际部署规模测量权重同步耗时。
+
 .. note::
 
    **故障语义：** 仅连不上 Router 或推理服务时才会重试（请求尚未到达引擎）。单次 payload 写入失败或超时只会作废并丢弃当前组；generate 超时、引擎中止或 payload channel 崩溃会直接终止训练。
