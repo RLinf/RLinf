@@ -25,6 +25,10 @@ _FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("cluster shared path", re.compile(r"/mnt/public/")),
     ("cluster shm stage path", re.compile(r"/dev/shm/rpent_h100")),
     ("personal username", re.compile(r"\bxzxuan\b")),
+    ("internal project codename", re.compile(r"\bpear80\b", re.IGNORECASE)),
+    ("internal env hostname", re.compile(r"\bhenv_\d+\b", re.IGNORECASE)),
+    ("internal cluster range", re.compile(r"\bh1\.\.h16\b", re.IGNORECASE)),
+    ("internal harness codename", re.compile(r"\bharness-v2-rl\b", re.IGNORECASE)),
     (
         "private cluster HTTP IP",
         re.compile(r"http://(?:10|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d+\.\d+"),
@@ -35,9 +39,13 @@ _SCAN_SUFFIXES = frozenset({".py", ".yaml", ".yml", ".sh", ".md", ".txt"})
 
 
 def test_rlinf_rpent_examples_have_no_hardcoded_cluster_paths_or_internal_ips() -> None:
-    root = REPO_ROOT / "examples/agent/rpent"
+    targets = [
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "README.zh-CN.md",
+        *sorted((REPO_ROOT / "examples/agent/rpent").rglob("*")),
+    ]
     hits: list[str] = []
-    for path in sorted(root.rglob("*")):
+    for path in targets:
         if not path.is_file() or path.suffix not in _SCAN_SUFFIXES:
             continue
         if "__pycache__" in path.parts:
@@ -49,4 +57,4 @@ def test_rlinf_rpent_examples_have_no_hardcoded_cluster_paths_or_internal_ips() 
                 hits.append(
                     f"{path.relative_to(REPO_ROOT)}:{line_no} ({label}: {match.group(0)})"
                 )
-    assert not hits, "Forbidden cluster paths/IPs found:\n" + "\n".join(hits)
+    assert not hits, "Forbidden cluster paths/IPs/codenames found:\n" + "\n".join(hits)

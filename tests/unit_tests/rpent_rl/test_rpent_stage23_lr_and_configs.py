@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Offline CPU verification of Stage 1/2/3 Hydra validate_cfg + real Megatron Cosine LR scheduler."""
+"""Offline CPU verification of Stage 1/2 & ablation Hydra validate_cfg + Megatron Cosine LR scheduler."""
 
 from __future__ import annotations
 
@@ -32,8 +32,8 @@ from rlinf.utils.initialize import set_megatron_args
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RPENT_CFG_DIR = REPO_ROOT / "examples" / "agent" / "rpent" / "config"
 
-# Exact opt_param_scheduler state_dict recorded in Stage 1 global_step_70 checkpoint:
-#   /path/to/runs/rpent-qwen3.8-27b-async-grpo-stage1-5env-176gpu/
+# Exact opt_param_scheduler state_dict recorded in a Stage 1 global_step_70 checkpoint:
+#   /path/to/runs/rpent-qwen3.8-27b-async-grpo-stage1-5env-rua-r1-128gpu/
 #     checkpoints/global_step_70/actor/iter_0000070/mp_rank_00/model_optim_rng.pt
 STEP70_OPT_PARAM_SCHEDULER_SD = {
     "max_lr": 1e-6,
@@ -143,18 +143,22 @@ def _compose_and_validate(
     return validate_cfg(cfg)
 
 
-def test_validate_cfg_stage1_stage2_stage3_compaction_gaf_and_lr_fields(
+def test_validate_cfg_stage1_stage2_and_ablations_compaction_gaf_and_lr_fields(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Real rlinf.config.validate_cfg must pass with zero errors across Stage 1/2/3."""
+    """Real rlinf.config.validate_cfg must pass with zero errors across Stage 1/2 and ablations."""
     s1 = _compose_and_validate(
-        "train_qwen3.8_27b_rpent_async_grpo_stage1_5env_80gpu", monkeypatch
+        "train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu", monkeypatch
     )
     s2 = _compose_and_validate(
         "train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu", monkeypatch
     )
-    s3 = _compose_and_validate(
-        "train_qwen3.8_27b_rpent_async_grpo_stage3_7env_sim2real_rua_r1_128gpu",
+    a1 = _compose_and_validate(
+        "ablations/train_qwen3.8_27b_rpent_async_grpo_stage1_1env_libero_rua_r1_128gpu",
+        monkeypatch,
+    )
+    a2 = _compose_and_validate(
+        "ablations/train_qwen3.8_27b_rpent_async_grpo_stage1_2env_libero_robodojo2_rua_r1_128gpu",
         monkeypatch,
     )
 
@@ -166,7 +170,7 @@ def test_validate_cfg_stage1_stage2_stage3_compaction_gaf_and_lr_fields(
         base.agentloop.history_compaction.keep_recent_thinking,
     ) == (6, 2, 2)
 
-    for cfg, exp_steps in ((s1, 80), (s2, 200), (s3, 140)):
+    for cfg, exp_steps in ((s1, 65), (s2, 200), (a1, 65), (a2, 65)):
         assert cfg.runner.max_steps == exp_steps
         assert cfg.actor.optim.lr == pytest.approx(1.0e-6)
         assert cfg.actor.lr_sched.lr_decay_style == "constant"
@@ -179,8 +183,6 @@ def test_validate_cfg_stage1_stage2_stage3_compaction_gaf_and_lr_fields(
             cfg.agentloop.history_compaction.keep_recent_thinking,
         ) == (6, 2, 2)
         assert sum(dict(cfg.rollout_buffer.max_groups_per_task).values()) >= 128
-
-    for cfg in (s2, s3):
         assert cfg.actor.model.gradient_accumulation_fusion is True
         assert cfg.session_server.enable is True
 
@@ -198,12 +200,12 @@ def _expected_cosine_lr(
     return min_lr + coeff * (max_lr - min_lr)
 
 
-def test_real_megatron_cosine_scheduler_resume_from_step70_through_stage2_and_stage3(
+def test_real_megatron_cosine_scheduler_resume_from_step70_through_stage2_continuation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Instantiate real Megatron OptimizerParamScheduler via RLinf's set_megatron_args +
     get_optimizer_param_scheduler, load Stage 1 global_step_70 state_dict, verify exact
-    continuous cosine decay from Step 70 -> Step 130 (Stage 2) -> Step 150 (Stage 3).
+    continuous cosine decay from Step 70 -> Step 130 -> Step 150 across Stage 2 resumes.
     """
     from megatron.training import global_vars
     from megatron.training.training import get_optimizer_param_scheduler
@@ -211,7 +213,7 @@ def test_real_megatron_cosine_scheduler_resume_from_step70_through_stage2_and_st
     # Optional: if RPENT_VERIFY_REAL_STEP70_CKPT=1 and the real checkpoint exists, cross-check it!
     step70_sd = dict(STEP70_OPT_PARAM_SCHEDULER_SD)
     real_ckpt_path = Path(
-        "/path/to/runs/rpent-qwen3.8-27b-async-grpo-stage1-5env-176gpu"
+        "/path/to/runs/rpent-qwen3.8-27b-async-grpo-stage1-5env-rua-r1-128gpu"
         "/checkpoints/global_step_70/actor/iter_0000070/mp_rank_00/model_optim_rng.pt"
     )
     if (
@@ -238,8 +240,8 @@ def test_real_megatron_cosine_scheduler_resume_from_step70_through_stage2_and_st
         monkeypatch,
         overrides=cosine_overrides,
     )
-    s3 = _compose_and_validate(
-        "train_qwen3.8_27b_rpent_async_grpo_stage3_7env_sim2real_rua_r1_128gpu",
+    s2_cont = _compose_and_validate(
+        "train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu",
         monkeypatch,
         overrides=cosine_overrides,
     )
@@ -295,20 +297,20 @@ def test_real_megatron_cosine_scheduler_resume_from_step70_through_stage2_and_st
         assert lrs_by_step[130] == pytest.approx(2.216254e-7, rel=1e-4)
         assert sched_s2.num_steps == 130 * n_minibatches * gbs_per_iter
 
-        # 3) Save Step 130 state_dict and resume with Stage 3 config -> ZERO jump, decay to Step 150
+        # 3) Save Step 130 state_dict and resume Stage 2 continuation -> ZERO jump, decay to Step 150
         step130_sd = sched_s2.state_dict()
-        opt_s3, sched_s3 = _build_scheduler_for_cfg(s3.actor)
-        sched_s3.load_state_dict(step130_sd)
+        opt_cont, sched_cont = _build_scheduler_for_cfg(s2_cont.actor)
+        sched_cont.load_state_dict(step130_sd)
 
-        lr_s3_start = opt_s3.param_groups[0]["lr"]
-        assert sched_s3.num_steps == sched_s2.num_steps
-        assert lr_s3_start == pytest.approx(lrs_by_step[130], rel=1e-9)
+        lr_cont_start = opt_cont.param_groups[0]["lr"]
+        assert sched_cont.num_steps == sched_s2.num_steps
+        assert lr_cont_start == pytest.approx(lrs_by_step[130], rel=1e-9)
 
-        prev_lr = lr_s3_start
+        prev_lr = lr_cont_start
         for rl_step in range(131, 151):
             for _mb in range(n_minibatches):
-                sched_s3.step(increment=gbs_per_iter)
-            cur_lr = opt_s3.param_groups[0]["lr"]
+                sched_cont.step(increment=gbs_per_iter)
+            cur_lr = opt_cont.param_groups[0]["lr"]
             assert cur_lr < prev_lr
             assert cur_lr == pytest.approx(_expected_cosine_lr(rl_step), rel=1e-6)
             lrs_by_step[rl_step] = cur_lr

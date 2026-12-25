@@ -52,7 +52,7 @@ def _env_vars(section) -> dict[str, str] | None:
 @hydra.main(
     version_base="1.1",
     config_path="config",
-    config_name="train_qwen3.5_4b_rpent_grpo",
+    config_name="train_qwen3.5_4b_rpent_async_grpo",
 )
 @output_redirector
 def main(cfg) -> None:
