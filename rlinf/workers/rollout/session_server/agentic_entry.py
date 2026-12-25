@@ -1673,6 +1673,14 @@ class AgenticEntry:
             else list(checkpoint.last_image_hashes)
         )
 
+    def _in_flight_inline_bytes(self) -> int:
+        """Sum inline payload bytes across active groups not yet settled on the channel."""
+        return sum(
+            group.payload_bytes
+            for group in self._groups.values()
+            if group.discard_reason is None and not group.reported
+        )
+
     async def _emit_part(self, session: _SessionState, part: PayloadPart) -> None:
         """Emit one turn's part and register its settlement on the group.
 
@@ -1683,7 +1691,11 @@ class AgenticEntry:
         group = self._groups.get(part.group_id)
         if group is None:
             return
-        nbytes, task = await self._payload_writer.emit_part(group.payload_shard, part)
+        nbytes, task = await self._payload_writer.emit_part(
+            group.payload_shard,
+            part,
+            in_flight_inline_bytes=self._in_flight_inline_bytes(),
+        )
         group.payload_bytes += nbytes
         if task is not None and not group.finalized:
             group.pending_settles.append(task)
@@ -1975,6 +1987,19 @@ class AgenticEntry:
             }
             for traj_index, session in group.sessions.items()
         }
+        try:
+            sealed_offload = await self._payload_writer.seal_group(group_id)
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            logger.error(
+                f"Failed to seal offloaded blobs for group {group_id} ({exc!r})."
+            )
+            group.write_failed = True
+            await self._void_group(group_id, _WRITE_FAILED)
+            return False
+        blob_locator = sealed_offload[0] if sealed_offload is not None else None
+        blob_shared = sealed_offload[1] if sealed_offload is not None else False
         finalize_part = PayloadPart(
             group_id=group_id,
             traj_index=-1,
@@ -1989,6 +2014,8 @@ class AgenticEntry:
             rewards=list(group.rewards),
             verdicts=verdicts,
             verify=verify,
+            blob_locator=blob_locator,
+            blob_shared=blob_shared,
         )
         if not await self._payload_writer.put(
             group.payload_shard,
@@ -1999,7 +2026,11 @@ class AgenticEntry:
         ):
             # The writer already reported the failure, which voided the group
             # and removed any container the part produced.
+            await self._payload_writer.abort_group(group_id)
             return False
+        # The group's inline weight is now counted in the payload channel's
+        # queued summary and PayloadWriter._approx_queued_bytes.
+        group.payload_bytes = 0
         payload_channel = self._payload_writer.channel_for(group.payload_shard)
         metadata = GroupMetadata(
             group_id=group_id,
@@ -2012,6 +2043,7 @@ class AgenticEntry:
             payload_ref=PayloadRef(
                 locator=payload_locator_for(payload_channel),
                 key=payload_key_for(group_id),
+                blob_locator=blob_locator,
             ),
         )
         try:
@@ -2024,6 +2056,7 @@ class AgenticEntry:
             # told. Drop the container; the dead agent_output_channel makes
             # every future result equally undeliverable, so the run fails
             # instead of leaking admission slot after slot.
+            await self._payload_writer.abort_group(group_id)
             await self._payload_writer.remove_key(group.payload_shard, group_id)
             self._fail_serving(f"GroupMetadata put for group {group_id}", exc)
             return False
@@ -2057,6 +2090,7 @@ class AgenticEntry:
             return
         group.discard_reason = reason
         group.discarded_at = time.monotonic()
+        group.payload_bytes = 0
         group.closed.clear()
         group.rewarded.clear()
         group.rewards = []
@@ -2075,6 +2109,7 @@ class AgenticEntry:
         group.verify_result = None
         if reason == _WRITE_FAILED:
             self._metrics["session_server/payload_write_failed"] += 1
+        await self._payload_writer.abort_group(group_id)
         await self._report_discard(group_id, reason)
         await self._payload_writer.put(
             group.payload_shard,

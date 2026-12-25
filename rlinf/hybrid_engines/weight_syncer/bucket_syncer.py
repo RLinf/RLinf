@@ -36,6 +36,7 @@ from .base import RecvFn, SendFn, WeightSyncer
 
 def iter_named_tensor_buckets(
     items: Iterable[tuple[str, torch.Tensor | DTensor]],
+    policy_step: int | torch.Tensor,
     version: int | torch.Tensor,
     *,
     bucket_size: int,
@@ -47,6 +48,7 @@ def iter_named_tensor_buckets(
 
     Args:
         - items (Iterable[tuple[str, torch.Tensor | DTensor]]): An iterable of tuples containing parameter names and their corresponding tensors.
+        - policy_step (int | torch.Tensor): Learner step carried in the first bucket header.
         - version (int | torch.Tensor): The version of the model weights.
         - bucket_size (int): The maximum threshold (in bytes) of each bucket.
         - bucket_device (str | torch.device): The device to which the buckets will be moved, cpu or accelerator device.
@@ -59,6 +61,7 @@ def iter_named_tensor_buckets(
     metadata_keys = {
         BucketWeightSyncer._TOTAL_BUCKETS_KEY,
         BucketWeightSyncer._SYNCER_VERSION_KEY,
+        BucketWeightSyncer._SYNCER_POLICY_STEP_KEY,
     }
     bucket_device = normalize_device(bucket_device)
     prepared_items: list[tuple[str, torch.Tensor | DTensor, torch.dtype]] = []
@@ -98,6 +101,9 @@ def iter_named_tensor_buckets(
             {
                 BucketWeightSyncer._TOTAL_BUCKETS_KEY: torch.tensor(
                     len(bucket_plan), dtype=torch.int32, device=bucket_device
+                ),
+                BucketWeightSyncer._SYNCER_POLICY_STEP_KEY: torch.as_tensor(
+                    policy_step, dtype=torch.int32, device=bucket_device
                 ),
                 BucketWeightSyncer._SYNCER_VERSION_KEY: torch.as_tensor(
                     version, dtype=torch.int32, device=bucket_device
@@ -142,7 +148,8 @@ class BucketWeightSyncer(WeightSyncer):
     ``load_state_dict(strict=False)``.
 
     The first bucket also carries metadata used by the receiver-side protocol:
-    ``_TOTAL_BUCKETS_KEY`` stores the number of buckets to receive, and
+    ``_TOTAL_BUCKETS_KEY`` stores the number of buckets to receive,
+    ``_SYNCER_POLICY_STEP_KEY`` stores the learner step, and
     ``_SYNCER_VERSION_KEY`` stores the weight version associated with the
     transfer. These keys are reserved and must not collide with state dict keys.
 
@@ -160,6 +167,7 @@ class BucketWeightSyncer(WeightSyncer):
 
     _TOTAL_BUCKETS_KEY = "total_buckets"
     _SYNCER_VERSION_KEY = "syncer_version"
+    _SYNCER_POLICY_STEP_KEY = "syncer_policy_step"
 
     def __init__(
         self,
@@ -222,6 +230,7 @@ class BucketWeightSyncer(WeightSyncer):
     def iter_buckets(
         self,
         state_dict: dict[str, torch.Tensor | DTensor],
+        policy_step: int | torch.Tensor,
         version: int | torch.Tensor,
     ) -> Iterator[dict[str, torch.Tensor]]:
         """
@@ -230,6 +239,7 @@ class BucketWeightSyncer(WeightSyncer):
         Args:
             state_dict (dict[str, torch.Tensor | DTensor]): The model's state dictionary. If the tensor is a DTensor,
                 it will be materialized to a regular torch.Tensor before being added to the bucket.
+            policy_step (int | torch.Tensor): Learner step carried in the first bucket header.
             version (int | torch.Tensor): The version of the model weights being synchronized.
 
         Yields:
@@ -253,6 +263,7 @@ class BucketWeightSyncer(WeightSyncer):
 
         yield from iter_named_tensor_buckets(
             iter_named_items(),
+            policy_step,
             version,
             bucket_size=self.bucket_size,
             bucket_device=self.bucket_device,
@@ -291,6 +302,7 @@ class BucketWeightSyncer(WeightSyncer):
         self,
         state_dict: dict[str, torch.Tensor | DTensor],
         send: SendFn,
+        policy_step: int | torch.Tensor,
         version: int | torch.Tensor,
     ) -> None:
         """
@@ -300,9 +312,10 @@ class BucketWeightSyncer(WeightSyncer):
         Args:
             - state_dict (dict[str, torch.Tensor | DTensor]): The model's state dictionary
             - send (SendFn): The function to send synchronized buckets. it should define who sends, how to send, and where to send.
+            - policy_step (int | torch.Tensor): Learner step associated with these weights.
             - version (int | torch.Tensor): The version of the model weights being synchronized.
         """
-        for bucket in self.iter_buckets(state_dict, version):
+        for bucket in self.iter_buckets(state_dict, policy_step, version):
             await send(bucket)
             del bucket
 
@@ -444,6 +457,7 @@ class BucketWeightSyncer(WeightSyncer):
 
         bucket: dict[str, torch.Tensor] = await recv()
         total_buckets = int(bucket.pop(self._TOTAL_BUCKETS_KEY).item())
+        policy_step = int(bucket.pop(self._SYNCER_POLICY_STEP_KEY).item())
         applied_version = int(bucket.pop(self._SYNCER_VERSION_KEY).item())
 
         fallback_keepalive: list[torch.Tensor] = []
@@ -546,4 +560,5 @@ class BucketWeightSyncer(WeightSyncer):
             prev_pinned.clear()
             cur_pinned.clear()
 
+        self._last_policy_step = policy_step
         return applied_version

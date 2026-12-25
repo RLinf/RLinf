@@ -2387,7 +2387,11 @@ class Worker(metaclass=WorkerMeta):
 
     @staticmethod
     def check_worker_alive(worker_name: str) -> bool:
-        """Check if a worker is alive.
+        """Check if a worker is alive directly via Ray GCS.
+
+        Queries the GCS named-actor table and actor state table rather than the
+        Ray dashboard HTTP API so latency-sensitive paths such as rendezvous
+        polling do not stall behind dashboard load.
 
         Args:
             worker_name (str): The name of the worker to check.
@@ -2395,21 +2399,7 @@ class Worker(metaclass=WorkerMeta):
         Returns:
             bool: True if the worker is alive, False otherwise.
         """
-        filters: list[tuple[str, str, str]] = [
-            ("NAME", "=", worker_name),
-            ("STATE", "!=", "DEAD"),
-        ]
-        if Cluster.NAMESPACE:
-            filters.append(("RAY_NAMESPACE", "=", Cluster.NAMESPACE))
-        try:
-            with without_http_proxies():
-                actors = ray.util.state.list_actors(filters=filters, limit=10000)
-
-            return len(actors) > 0
-        except Exception:
-            # Fall back to direct GCS actor state when the Ray State API /
-            # dashboard is unavailable (e.g., --include-dashboard=false).
-            return Worker._check_worker_alive_via_gcs(worker_name)
+        return Worker._check_worker_alive_via_gcs(worker_name)
 
     def _check_initialized(self):
         """Check if the Worker has been initialized.

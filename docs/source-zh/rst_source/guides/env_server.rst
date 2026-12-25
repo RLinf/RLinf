@@ -44,6 +44,7 @@
      sim_proc:
        type: process
        num_threads: 4
+       isolate_device: true
      dev_container:
        type: container
        image: "python:3.11-slim"
@@ -61,6 +62,8 @@
        total_num_envs: 8
        sandbox: dev_container
 
+在单机多卡上分布运行多个模拟器实例时，可在 ``process`` 沙箱（或环境块下的 ``process`` 配置）中设置 ``isolate_device: true``，让每个子进程只看到分配给自己的 GPU 与 EGL 设备。
+
 像 ``maniskill`` 这类批量模拟器配置可直接通过 ``rlinf train`` 启动；像 ``shell`` 这类单实例 Agent 配置请用 ``rlinf env serve --config my_config.yaml --split eval`` 启动并通过 Python 客户端连接。
 
 对于内部已自行管理多进程池的单场景 CPU 模拟器（如 LIBERO、CALVIN、RoboCasa），无需再套一层 ``process`` 沙箱；要调整内部工作进程的线程数、绑核或 RPC 超时，直接在该环境块下配置 ``process`` 选项即可。
@@ -76,15 +79,23 @@
 运行常驻环境服务
 ----------------
 
-你可以直接用任意训练或评测 YAML 启动单机常驻服务，或加上 ``--cluster`` 在现有 Ray 集群上启动多节点分片并暴露单一头节点地址：
+你可以直接用任意训练或评测 YAML 启动单机常驻服务，传入逗号分隔的 ``--device`` 将子进程实例分配到多张 GPU，加上 ``--cluster`` 在 Ray 集群上启动多节点分片，或用 ``--backends`` 在无 Ray 环境下把多个独立分片聚合到同一个头节点地址：
 
 .. code-block:: bash
 
    # 单节点常驻服务
    rlinf env serve --config examples/embodiment/config/maniskill_ppo_openvla.yaml --split train --port 8000
 
+   # 单节点多 GPU 常驻服务（需使用配置了 process 沙箱的多实例 YAML，例如 sandbox: sim_proc）
+   rlinf env serve --config my_config.yaml --split train --device cuda:0,cuda:1 --port 8000
+
    # 多节点 Ray 集群常驻服务（统一头节点地址）
    rlinf env serve --config examples/embodiment/config/maniskill_ppo_openvla.yaml --split train --port 8000 --cluster
+
+   # 无 Ray 头节点，聚合多个独立分片到统一地址
+   rlinf env serve --backends http://10.0.0.1:8000 http://10.0.0.2:8000 --port 8100
+
+头节点只负责服务发现，汇总各分片健康状态与空闲实例数；客户端直接向健康且有空闲实例的分片发送请求，分片故障时自动刷新拓扑并切换。
 
 随后在训练命令中指向该服务地址。单节点服务只对接 1 个环境 worker，因此需同步设置 ``cluster.component_placement.env=0``：
 
@@ -139,7 +150,7 @@
 
 退出 ``with`` 代码块时会自动释放所占用的实例并停止托管服务。``local`` 沙箱仅在会话工作目录下运行可信宿主机命令，不提供操作系统级安全隔离；执行不可信代码请改用 ``nono``、``bwrap`` 或 ``container``。
 
-传入 ``python=...`` 可切换至独立虚拟环境，传入 ``sandbox=ProcessSandbox(num_threads=2)`` 可将常规 Python 或模拟器环境托管进独立子进程，直接调用 ``EnvClient("http://127.0.0.1:8000")`` 则可连接已运行的常驻服务。如需编写自定义环境或将单场景 CPU 模拟器并行化，请参阅 :doc:`../extending/new_env`。
+传入 ``python=...`` 可切换至独立虚拟环境，传入 ``sandbox=ProcessSandbox(num_threads=2, isolate_device=True)`` 与 ``device=["cuda:0", "cuda:1"]`` 可在子进程中按实例隔离多张 GPU，直接调用 ``EnvClient("http://127.0.0.1:8000")`` 则可连接常驻服务或服务发现头节点。在 Python 中聚合分片与手动刷新拓扑的接口见 :doc:`../reference/api/env`，编写自定义环境或将单场景 CPU 模拟器并行化见 :doc:`../extending/new_env`。
 
 注意事项
 --------

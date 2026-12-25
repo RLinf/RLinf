@@ -21,20 +21,20 @@ Model recipes default to NVIDIA CUDA. AMD ROCm, Huawei Ascend CANN, Moore Thread
      - :ref:`Huawei Ascend CANN <sft-dreamzero-hardware>`
      - SFT (LeRobot datasets)
    * - :doc:`GR00T N1.5 / N1.7 <embodied/gr00t>`
-     - :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA <gr00t-hardware>` · Intel XPU
-     - N1.5 on LIBERO · ManiSkill (all four) · N1.7 on LIBERO · ManiSkill (Intel XPU); ManiSkill requires a ``maniskill_widowx`` checkpoint
+     - :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA <gr00t-hardware>` · Intel XPU · :ref:`Kunlunxin XPU <gr00t-hardware>`
+     - N1.5 on LIBERO and ManiSkill (all five backends) · N1.7 on LIBERO and ManiSkill (Intel XPU and Kunlunxin XPU). ManiSkill requires a checkpoint with the ``maniskill_widowx`` embodiment head.
    * - :doc:`LingbotVLA 1.0 <embodied/lingbotvla>`
      - :ref:`AMD ROCm <robotwin-hardware>`
      - :ref:`RoboTwin <robotwin-hardware>`
    * - :doc:`OpenPI <embodied/openpi_index>`
-     - :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA <pi0-hardware>` · Intel XPU · Kunlunxin XPU · MetaX MACA · Biren SUPA · :ref:`Iluvatar CoreX <sft-openpi-hardware>`
-     - LIBERO (AMD, Ascend, MUSA, Intel, Kunlunxin, MetaX) · ManiSkill (AMD, Ascend, MUSA, Intel) · :ref:`RoboTwin on ROCm <robotwin-hardware>` · :doc:`SFT <embodied/sft_openpi>` (Biren SUPA, Iluvatar CoreX)
+     - :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA <pi0-hardware>` · Intel XPU · :ref:`Kunlunxin XPU <pi0-hardware>` · MetaX MACA · Biren SUPA · :ref:`Iluvatar CoreX <sft-openpi-hardware>`
+     - LIBERO (AMD, Ascend, MUSA, Intel, Kunlunxin, MetaX) · ManiSkill (AMD, Ascend, MUSA, Intel, Kunlunxin) · :ref:`RoboTwin on ROCm <robotwin-hardware>` · :doc:`SFT <embodied/sft_openpi>` (Biren SUPA, Iluvatar CoreX)
    * - :doc:`OpenVLA <embodied/maniskill>`
-     - AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA · MetaX MACA
+     - AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA · Kunlunxin XPU · MetaX MACA
      - ManiSkill
    * - :doc:`OpenVLA-OFT <embodied/openvla_oft>`
-     - :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA <openvla-oft-hardware>` · Kunlunxin XPU
-     - LIBERO · ManiSkill (AMD, Ascend, MUSA) · :ref:`RoboTwin on ROCm <robotwin-hardware>` · :ref:`Wan world model <wan-hardware>` (Ascend, MUSA, ROCm, Kunlunxin)
+     - :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA <openvla-oft-hardware>` · :ref:`Kunlunxin XPU <openvla-oft-hardware>`
+     - LIBERO · ManiSkill (AMD, Ascend, MUSA, Kunlunxin) · :ref:`RoboTwin on ROCm <robotwin-hardware>` · :ref:`Wan world model <wan-hardware>` (Ascend, MUSA, ROCm, Kunlunxin)
    * - :doc:`StarVLA (QwenOFT) <embodied/starvla>`
      - :ref:`Huawei Ascend CANN <starvla-hardware>`
      - LIBERO
@@ -117,7 +117,7 @@ Open a model page for the full workflow and its supported environments.
       :link: embodied/openvla_oft
       :link-type: doc
 
-      Train OpenVLA-OFT on LIBERO and ManiSkill across NVIDIA CUDA, AMD ROCm, Huawei Ascend CANN, and Moore Threads MUSA.
+      Train OpenVLA-OFT on NVIDIA CUDA, AMD ROCm, Huawei Ascend CANN, Moore Threads MUSA, and Kunlunxin XPU.
 
    .. grid-item-card:: π₀-FAST
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/pi0_icon.jpg
