@@ -2682,7 +2682,6 @@ def test_shutdown_workers_parallel_uses_batched_liveness_check():
         mock.patch(
             "ray.get_actor", side_effect=ValueError("released")
         ) as get_actor_mock,
-        mock.patch("ray.util.state.list_actors", return_value=[]),
         mock.patch.object(
             Worker,
             "list_alive_worker_names",
@@ -2705,6 +2704,8 @@ def test_shutdown_workers_parallel_uses_batched_liveness_check():
     assert kill_mock.call_args_list == [mock.call(w0), mock.call(w1)]
     assert list_alive_mock.call_count == 3
     assert get_actor_mock.call_args_list == [
+        mock.call(name="parallel_shutdown_group:0", namespace=Cluster.NAMESPACE),
+        mock.call(name="parallel_shutdown_group:1", namespace=Cluster.NAMESPACE),
         mock.call("parallel_shutdown_group:0", namespace=Cluster.NAMESPACE),
         mock.call("parallel_shutdown_group:1", namespace=Cluster.NAMESPACE),
     ]
@@ -2798,12 +2799,9 @@ def test_worker_manager_liveness_loop_batches_and_confirms_deaths():
         wm._liveness_stop_event.set()
         return True
 
-    def _confirm_list_actors(filters=None, **_kwargs):
+    def _confirm_via_gcs(name: str) -> bool:
         # BatchGroup:2 is transiently RESTARTING (still non-DEAD); BatchGroup:1 is DEAD.
-        names = [v for k, _, v in (filters or []) if k == "NAME"]
-        if names == ["BatchGroup:2"]:
-            return [{"name": "BatchGroup:2"}]
-        return []
+        return name == "BatchGroup:2"
 
     with (
         mock.patch.object(
@@ -2811,8 +2809,8 @@ def test_worker_manager_liveness_loop_batches_and_confirms_deaths():
             "list_alive_worker_names",
             return_value={"BatchGroup:0"},
         ) as batch_mock,
-        mock.patch(
-            "ray.util.state.list_actors", side_effect=_confirm_list_actors
+        mock.patch.object(
+            Worker, "_check_worker_alive_via_gcs", side_effect=_confirm_via_gcs
         ) as confirm_mock,
         mock.patch.object(
             wm,
@@ -2829,7 +2827,10 @@ def test_worker_manager_liveness_loop_batches_and_confirms_deaths():
 
     batch_mock.assert_called_once()
     # Alive BatchGroup:0 was NOT individually queried; only missing candidates were confirmed.
-    assert confirm_mock.call_count == 2
+    assert confirm_mock.call_args_list == [
+        mock.call("BatchGroup:1"),
+        mock.call("BatchGroup:2"),
+    ]
     assert unregistered == [(dead_addr, "u1")]
 
     # When dashboard/State API is unavailable (list_alive_worker_names -> None),
@@ -3534,3 +3535,29 @@ class TestKunlunXPUDeviceDetection:
         fake_xpuml.xpumlInit.assert_called_once_with()
         fake_xpuml.xpumlDeviceGetCount.assert_not_called()
         fake_xpuml.xpumlShutdown.assert_not_called()
+
+
+def test_check_worker_alive_uses_gcs_without_dashboard_list_actors(cluster):
+    """Worker.check_worker_alive queries GCS directly without hitting dashboard HTTP."""
+    actor_name = f"gcs-liveness-probe-{uuid.uuid4().hex[:8]}"
+
+    @ray.remote
+    class _ProbeActor:
+        def ping(self) -> bool:
+            return True
+
+    handle = _ProbeActor.options(name=actor_name, namespace=Cluster.NAMESPACE).remote()
+    assert ray.get(handle.ping.remote()) is True
+
+    with patch(
+        "ray.util.state.list_actors",
+        side_effect=AssertionError("check_worker_alive must not call list_actors"),
+    ):
+        assert Worker.check_worker_alive(actor_name) is True
+        assert Worker.check_worker_alive(f"{actor_name}-missing") is False
+
+        ray.kill(handle)
+        deadline = time.monotonic() + 10.0
+        while Worker.check_worker_alive(actor_name) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert Worker.check_worker_alive(actor_name) is False
