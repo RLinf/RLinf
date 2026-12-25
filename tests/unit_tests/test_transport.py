@@ -3877,6 +3877,48 @@ def test_connect_store_invokes_on_wait_slice_abort():
     assert elapsed < 5.0
 
 
+def test_connect_store_rechecks_ready_after_slow_wait_slice():
+    """A slow on_wait_slice must not fail connect_store if __rlinf_init_ready__ is set."""
+    import time
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from rlinf.scheduler.connection import ClusterRendezvous, ConnectionSpec, PeerSpec
+
+    store = dist.TCPStore(
+        host_name="127.0.0.1",
+        port=0,
+        world_size=2,
+        is_master=True,
+        timeout=timedelta(seconds=10),
+        wait_for_workers=False,
+    )
+    assert store.port > 0
+    spec = ConnectionSpec(
+        name="cg-test-slow-slice",
+        peers=(
+            PeerSpec(rank=0, name="w0", ip="127.0.0.1"),
+            PeerSpec(rank=1, name="w1", ip="127.0.0.1"),
+        ),
+        master_addr="127.0.0.1",
+        master_port=store.port,
+    )
+
+    def _slow_slice_then_peer_ready() -> None:
+        time.sleep(0.25)
+        store.set("__rlinf_init_ready__", "1")
+
+    got = ClusterRendezvous.connect_store(
+        spec=spec,
+        store=store,
+        master_port=store.port,
+        connect_timeout=timedelta(seconds=0.2),
+        on_wait_slice=_slow_slice_then_peer_ready,
+    )
+    assert got is store
+
+
 def test_binary_frame_codec_msgspec_struct_roundtrip():
     """Unregistered msgspec.Struct types (e.g., SGLang >= 0.5.19) round-trip cleanly."""
     msgspec = pytest.importorskip("msgspec")
@@ -7226,6 +7268,234 @@ def test_connection_broadcast_tensor_free_src_rank_returns_original():
     assert not errors, f"Broadcast worker errors: {errors!r}"
     assert results[0] is payload
     assert results[1] == payload
+
+
+def test_broadcast_mid_transfer_abort_vs_reassemble_error():
+    """Mid-broadcast wire errors abort active parent/child transports; post-wire reassemble errors do not."""
+    import threading as _threading
+
+    from rlinf.scheduler.connection.connection import Connection
+    from rlinf.scheduler.connection.spec import (
+        ConnectionOptions,
+        ConnectionSpec,
+        PeerSpec,
+    )
+    from rlinf.scheduler.hardware import AcceleratorType
+    from rlinf.scheduler.transport import SocketStreamIO, TransportError
+
+    host_id = SocketStreamIO.get_host_id()
+
+    # Part 1: 3-rank ring broadcast exercises real child sub-connections reusing parent comm_id,
+    # then verifies a mid-broadcast failure on rank 1 aborts both parent and active child transports
+    # so rank 2 unblocks promptly instead of hanging on the child wait.
+    port3, stores3 = _make_tcp_stores(3, timeout_s=30)
+    spec3 = ConnectionSpec(
+        name=f"test_ring_bcast_abort_{port3}",
+        master_addr="127.0.0.1",
+        master_port=port3,
+        peers=tuple(
+            PeerSpec(
+                rank=r,
+                name=f"r{r}",
+                ip="127.0.0.1",
+                host_id=host_id,
+                accelerator_type=AcceleratorType.NO_ACCEL,
+                address=f"r{r}",
+            )
+            for r in range(3)
+        ),
+    )
+    sub_ports_and_stores: dict[str, tuple[int, list[Any]]] = {}
+    sub_lock = _threading.Lock()
+
+    def _make_sub_factory(my_addr: str):
+        def _factory(
+            addrs: list[Any], *, name: str, start_work_queues: bool = False
+        ) -> Connection:
+            with sub_lock:
+                if name not in sub_ports_and_stores:
+                    sub_ports_and_stores[name] = _make_tcp_stores(
+                        len(addrs), timeout_s=30
+                    )
+                sub_port, sub_stores = sub_ports_and_stores[name]
+            sub_rank = addrs.index(my_addr)
+            sub_spec = ConnectionSpec(
+                name=name,
+                master_addr="127.0.0.1",
+                master_port=sub_port,
+                peers=tuple(
+                    PeerSpec(
+                        rank=i,
+                        name=str(a),
+                        ip="127.0.0.1",
+                        host_id=host_id,
+                        accelerator_type=AcceleratorType.NO_ACCEL,
+                        address=a,
+                    )
+                    for i, a in enumerate(addrs)
+                ),
+            )
+            return Connection(
+                sub_spec,
+                rank=sub_rank,
+                store=sub_stores[sub_rank],
+                worker_addresses=list(addrs),
+                start_work_queues=start_work_queues,
+                local_device=None,
+            )
+
+        return _factory
+
+    ring_opts = ConnectionOptions(use_ring_broadcast=True)
+    payload1 = {
+        "a": torch.arange(8, dtype=torch.float32),
+        "b": torch.arange(12, dtype=torch.int64) * 3,
+    }
+    round1_out: dict[int, Any] = {}
+    round2_err: dict[int, BaseException] = {}
+    rank1_state: dict[str, bool] = {}
+
+    def _ring_worker(rank: int) -> None:
+        conn = Connection(
+            spec3,
+            rank=rank,
+            store=stores3[rank],
+            worker_addresses=["r0", "r1", "r2"],
+            sub_connection_factory=_make_sub_factory(f"r{rank}"),
+            start_work_queues=False,
+            local_device=None,
+        )
+        try:
+            round1_out[rank] = conn.broadcast(
+                payload1 if rank == 0 else None, src_addr="r0", options=ring_opts
+            )
+            if rank == 1:
+                orig_bcast_list = conn._broadcast_tensor_list
+
+                def _fail_once(*_args, **_kwargs):
+                    raise TransportError("injected mid-broadcast failure")
+
+                conn._broadcast_tensor_list = _fail_once  # type: ignore[method-assign]
+                try:
+                    conn.broadcast(None, src_addr="r0", options=ring_opts)
+                except BaseException as exc:
+                    round2_err[rank] = exc
+                finally:
+                    conn._broadcast_tensor_list = orig_bcast_list  # type: ignore[method-assign]
+                rank1_state["parent_aborted"] = bool(
+                    conn._transport is not None and conn._transport.is_aborted
+                )
+                child_subs = conn.get_child_sub_groups()
+                rank1_state["has_children"] = len(child_subs) >= 2
+                rank1_state["all_children_aborted"] = all(
+                    sub._transport is not None and sub._transport.is_aborted
+                    for sub in child_subs
+                )
+            else:
+                try:
+                    conn.broadcast(
+                        payload1 if rank == 0 else None,
+                        src_addr="r0",
+                        options=ring_opts,
+                    )
+                except BaseException as exc:
+                    round2_err[rank] = exc
+        finally:
+            for sub in conn.get_child_sub_groups():
+                sub.close()
+            conn.close()
+
+    threads3 = [_threading.Thread(target=_ring_worker, args=(r,)) for r in range(3)]
+    for t in threads3:
+        t.start()
+    for t in threads3:
+        t.join(timeout=20)
+        assert not t.is_alive(), (
+            "Ring broadcast worker hung after mid-broadcast failure"
+        )
+
+    for r in (1, 2):
+        assert torch.equal(round1_out[r]["a"], payload1["a"])
+        assert torch.equal(round1_out[r]["b"], payload1["b"])
+    assert isinstance(round2_err.get(1), TransportError)
+    assert isinstance(round2_err.get(2), TransportError)
+    assert rank1_state == {
+        "parent_aborted": True,
+        "has_children": True,
+        "all_children_aborted": True,
+    }
+
+    # Part 2: Post-wire reassemble_payload errors must NOT abort a healthy transport.
+    port2, stores2 = _make_tcp_stores(2, timeout_s=30)
+    spec2 = ConnectionSpec(
+        name=f"test_bcast_reassemble_err_{port2}",
+        master_addr="127.0.0.1",
+        master_port=port2,
+        peers=(
+            PeerSpec(
+                rank=0,
+                name="rank0",
+                ip="127.0.0.1",
+                host_id=host_id,
+                accelerator_type=AcceleratorType.NO_ACCEL,
+            ),
+            PeerSpec(
+                rank=1,
+                name="rank1",
+                ip="127.0.0.1",
+                host_id=host_id,
+                accelerator_type=AcceleratorType.NO_ACCEL,
+            ),
+        ),
+    )
+    good_payload = {"v": torch.tensor([1.0, 2.0, 3.0])}
+    part2_errors: list[BaseException] = []
+    part2_out: dict[str, Any] = {}
+
+    def _reassemble_worker(rank: int) -> None:
+        conn = Connection(
+            spec2,
+            rank=rank,
+            store=stores2[rank],
+            worker_addresses=["rank0", "rank1"],
+            start_work_queues=False,
+            local_device=None,
+        )
+        try:
+            if rank == 0:
+                conn.broadcast(good_payload, src_addr="rank0")
+                conn.broadcast(good_payload, src_addr="rank0")
+            else:
+                orig_reassemble = conn._wire_codec.reassemble_payload
+
+                def _fail_reassemble(*_args, **_kwargs):
+                    raise ValueError("local reassemble error")
+
+                conn._wire_codec.reassemble_payload = _fail_reassemble  # type: ignore[method-assign]
+                try:
+                    with pytest.raises(ValueError, match="local reassemble error"):
+                        conn.broadcast(None, src_addr="rank0")
+                finally:
+                    conn._wire_codec.reassemble_payload = orig_reassemble  # type: ignore[method-assign]
+
+                part2_out["aborted_after_reassemble_err"] = (
+                    conn._get_ready_transport().is_aborted
+                )
+                part2_out["second_round"] = conn.broadcast(None, src_addr="rank0")
+        except BaseException as exc:
+            part2_errors.append(exc)
+        finally:
+            conn.close()
+
+    t0 = _threading.Thread(target=_reassemble_worker, args=(0,))
+    t1 = _threading.Thread(target=_reassemble_worker, args=(1,))
+    t0.start()
+    t1.start()
+    t0.join(timeout=20)
+    t1.join(timeout=20)
+    assert not part2_errors, f"Post-wire reassemble test failed: {part2_errors!r}"
+    assert part2_out["aborted_after_reassemble_err"] is False
+    assert torch.equal(part2_out["second_round"]["v"], good_payload["v"])
 
 
 def test_websocket_and_http_frame_zero_copy_bytes_and_writable_tensors():
