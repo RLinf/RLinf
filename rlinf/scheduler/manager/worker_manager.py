@@ -203,6 +203,9 @@ class WorkerInfo:
     generation: int = 0
     """Monotonic per-address slot generation assigned by WorkerManager on registration."""
 
+    restart_count: int = 0
+    """Automatic restart attempt of this rank, zero on cold start."""
+
     def __hash__(self):
         """Hash function for WorkerInfo."""
         return self.address.__hash__()

@@ -17,6 +17,18 @@ Worker
    :class-doc-from: class
    :exclude-members: __new__
 
+.. autoattribute:: rlinf.scheduler.Worker.is_restarted
+
+.. autoattribute:: rlinf.scheduler.Worker.restart_count
+
+.. autoattribute:: rlinf.scheduler.Worker.restart_info
+
+.. automethod:: rlinf.scheduler.Worker.on_restart
+
+.. autoclass:: rlinf.scheduler.WorkerRestartInfo
+
+.. autoclass:: rlinf.scheduler.PendingCall
+
 WorkerGroup
 -----------
 

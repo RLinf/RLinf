@@ -89,11 +89,13 @@ if TYPE_CHECKING:
     )
     from .worker import (
         ErrorPolicy,
+        PendingCall,
         Worker,
         WorkerAddress,
         WorkerGroup,
         WorkerGroupFuncExecutionError,
         WorkerGroupFuncResult,
+        WorkerRestartInfo,
     )
     from .worker.routing import (
         CommMapper,
@@ -180,11 +182,13 @@ _EXPORTS: dict[str, str] = {
     "TransportError": ".transport",
     # worker & routing
     "ErrorPolicy": ".worker",
+    "PendingCall": ".worker",
     "Worker": ".worker",
     "WorkerAddress": ".worker",
     "WorkerGroup": ".worker",
     "WorkerGroupFuncExecutionError": ".worker",
     "WorkerGroupFuncResult": ".worker",
+    "WorkerRestartInfo": ".worker",
     "CommMapper": ".worker.routing",
     "build_recv_plan": ".worker.routing",
     "build_route_channel_key": ".worker.routing",
@@ -242,6 +246,7 @@ __all__ = [
     "ErrorPolicy",
     "PeerCommunicationError",
     "PeerSpec",
+    "PendingCall",
     "PlacementStrategy",
     "RPCError",
     "SHMBufferPool",
@@ -265,6 +270,7 @@ __all__ = [
     "WorkerAddress",
     "WorkerGroupFuncResult",
     "WorkerInfo",
+    "WorkerRestartInfo",
     "build_recv_plan",
     "build_route_channel_key",
     "build_send_key",

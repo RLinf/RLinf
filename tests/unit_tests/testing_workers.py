@@ -22,7 +22,47 @@ import time
 from pathlib import Path
 from typing import Any
 
-from rlinf.scheduler import Channel, Worker
+from rlinf.scheduler import Channel, Worker, WorkerRestartInfo
+
+
+class RestartProbeWorker(Worker):
+    """Expose constructor, hook and replay state for an externally killed rank."""
+
+    def __init__(self, directory: str, fail_hook: bool = False):
+        self.cold_start = not self.is_restarted
+        super().__init__()
+        self.directory = Path(directory)
+        self.fail_hook = fail_hook
+        self.restored = False
+
+    def on_restart(self, info: WorkerRestartInfo) -> None:
+        assert self.restart_info is info
+        assert self.worker_info.restart_count == info.restart_count
+        if self.fail_hook:
+            raise RuntimeError("failed to restore worker state")
+        self.restored = True
+
+    def report(self, block_first_call: bool = False):
+        if block_first_call and self._rank == 0 and self.cold_start:
+            (self.directory / "running").touch()
+            time.sleep(90)
+        return self.cold_start, self.restored, self.get_unique_id(), self.restart_info
+
+
+class AsyncRestartProbeWorker(RestartProbeWorker):
+    """Keep the hook suspended until the driver has issued a concurrent call."""
+
+    async def on_restart(self, info: WorkerRestartInfo) -> None:
+        self.hook_loop = asyncio.get_running_loop()
+        (self.directory / "hook_started").touch()
+        deadline = time.monotonic() + 60
+        while not (self.directory / "release").exists():
+            assert time.monotonic() < deadline, "Timed out waiting for hook release"
+            await asyncio.sleep(0.01)
+        super().on_restart(info)
+
+    async def observe(self) -> bool:
+        return self.restored and self.hook_loop is asyncio.get_running_loop()
 
 
 class AutoRecoveryExitOnceWorker(Worker):

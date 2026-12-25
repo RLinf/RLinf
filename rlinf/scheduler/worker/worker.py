@@ -67,6 +67,7 @@ if TYPE_CHECKING:
         TransportMode,
     )
     from ..manager import CommandManager, WorkerInfo
+    from ..placement import Placement
     from ..transport.codec import CompressionCodec
     from ..transport.compression import TensorCodecProvider
     from .worker_group import WorkerGroup
@@ -143,6 +144,27 @@ class WorkerCMDResponse:
     error: Optional[str] = None
 
 
+@dataclass
+class PendingCall:
+    """A call awaiting replay on this rank, with its last error if available."""
+
+    func_name: str
+    error: str | None = None
+
+
+@dataclass
+class WorkerRestartInfo:
+    """Context available to a replacement worker before replay."""
+
+    group_name: str
+    rank: int
+    world_size: int
+    restart_count: int
+    placement: "Placement"
+    previous_unique_id: str | None
+    pending_calls: list[PendingCall] = field(default_factory=list)
+
+
 class WorkerMeta(type):
     """Metaclass to capture failures in worker classes."""
 
@@ -200,6 +222,14 @@ class WorkerMeta(type):
                 return sync_func
 
         return func_wrapper(func)
+
+
+async def _invoke_async_restart_hook(self: "Worker", info: WorkerRestartInfo) -> None:
+    """Run an asynchronous hook on the Ray actor's event loop."""
+    self._restart_info = info
+    result = self.on_restart(info)
+    if inspect.isawaitable(result):
+        await result
 
 
 class Worker(metaclass=WorkerMeta):
@@ -422,6 +452,15 @@ class Worker(metaclass=WorkerMeta):
     torch_platform = AcceleratorUtil.get_torch_platform(accelerator_type)
     torch_device_type = AcceleratorUtil.get_device_type(accelerator_type)
 
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Keep synchronous workers synchronous when exposing the hook to Ray."""
+        super().__init_subclass__(**kwargs)
+        cls._invoke_restart_hook = (
+            _invoke_async_restart_hook
+            if inspect.iscoroutinefunction(cls.on_restart)
+            else Worker._invoke_restart_hook
+        )
+
     def __new__(cls, *args, **kwargs):
         """Create a new instance of the Worker class."""
         instance = super().__new__(cls)
@@ -444,6 +483,8 @@ class Worker(metaclass=WorkerMeta):
         """Set up distributed Worker environments."""
         # These are required env_vars necessary for both Ray Worker and non-Ray Worker
         # For non-ray workers, these are reset in the __init__ method
+        self._restart_count = int(os.environ.get("WORKER_RESTART_COUNT", "0"))
+        self._restart_info: WorkerRestartInfo | None = None
         self._rank = int(os.environ.get("RANK", "-1"))
         self._worker_name = os.environ.get("WORKER_NAME", None)
         self._world_size = int(os.environ.get("WORLD_SIZE", "-1"))
@@ -526,6 +567,9 @@ class Worker(metaclass=WorkerMeta):
             self._worker_name = self._worker_address.get_name()
             # Forked process might inherit the environment variable RAY_ACTOR, but it is not a Ray actor.
             self._is_ray_actor = False
+            # Forked children inherit the parent's environment.
+            self._restart_count = 0
+            self._restart_info = None
         else:
             self._is_ray_actor = True
 
@@ -618,6 +662,33 @@ class Worker(metaclass=WorkerMeta):
         Worker.current_worker = self
         self._start_cmd_dispatcher()
         self._has_initialized = True
+
+    @property
+    def restart_count(self) -> int:
+        """Return the rank's automatic restart attempt, zero on cold start."""
+        return self._restart_count
+
+    @property
+    def is_restarted(self) -> bool:
+        """Return whether this worker was created by automatic recovery."""
+        return self._restart_count > 0
+
+    @property
+    def restart_info(self) -> WorkerRestartInfo | None:
+        """Return the recovery context once the restart hook starts."""
+        return self._restart_info
+
+    def on_restart(self, info: WorkerRestartInfo) -> None:
+        """Restore worker-local state after registration and before replay.
+
+        Subclasses may override this with a synchronous or asynchronous method.
+        A failure consumes the current restart attempt. Other ranks can still
+        be busy, so avoid collectives that require them to join.
+        """
+
+    def _invoke_restart_hook(self, info: WorkerRestartInfo) -> None:
+        self._restart_info = info
+        self.on_restart(info)
 
     @property
     def has_accelerator(self) -> bool:
@@ -2727,7 +2798,9 @@ class Worker(metaclass=WorkerMeta):
             self._local_rank = -1
             self._local_world_size = -1
 
-    def _setup_master_address_and_port(self):
+    def _setup_master_address_and_port(
+        self, master_rank: int | None = None, min_restart_count: int = 0
+    ) -> None:
         # Executed after _init_ray_and_proxies
         from ..manager import WorkerInfo
 
@@ -2736,9 +2809,19 @@ class Worker(metaclass=WorkerMeta):
             worker_info: WorkerInfo | None = None
             count = 0
             while worker_info is None:
-                worker_info = self._worker_manager.get_master_worker_of_group(
-                    group_name
-                )
+                if master_rank is None:
+                    worker_info = self._worker_manager.get_master_worker_of_group(
+                        group_name
+                    )
+                else:
+                    worker_info = self._worker_manager.get_worker_info(
+                        WorkerAddress(group_name, master_rank)
+                    )
+                    if worker_info is not None and (
+                        not worker_info.alive
+                        or worker_info.restart_count < min_restart_count
+                    ):
+                        worker_info = None
                 time.sleep(0.001)
                 count += 1
                 if count % Cluster.TIMEOUT_WARN_TIME == 0:
@@ -3474,6 +3557,7 @@ class Worker(metaclass=WorkerMeta):
             unique_id=self._unique_id,
             auto_recovery=self._auto_recovery,
             generation=self._generation,
+            restart_count=self._restart_count,
         )
 
     def _is_ready(self):

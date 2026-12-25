@@ -39,9 +39,11 @@ from ..placement import (
 )
 from ..trace import emit_scheduler_trace
 from .worker import (
+    PendingCall,
     Worker,
     WorkerAddress,
     WorkerClsType,
+    WorkerRestartInfo,
 )
 
 if TYPE_CHECKING:
@@ -176,6 +178,8 @@ class WorkerGroup(Generic[WorkerClsType]):
         self._membership_lock = threading.RLock()
         self._lifecycle_lock = threading.RLock()
         self._placements_by_rank: dict[int, Placement] = {}
+        self._restart_counts_by_rank: dict[int, int] = {}
+        self._previous_unique_ids: dict[int, str | None] = {}
         self._isolate_gpu = True
         self._catch_system_failure = None
         self._max_concurrency = None
@@ -1228,6 +1232,10 @@ class WorkerGroup(Generic[WorkerClsType]):
                 rank_set = set(sorted_ranks)
                 with self._membership_lock:
                     to_shutdown = [w for w in self._workers if w.rank in rank_set]
+                    if not clear_auto_recovery:
+                        self._previous_unique_ids.update(
+                            (w.rank, w.unique_id) for w in to_shutdown
+                        )
                     self._workers = [w for w in self._workers if w.rank not in rank_set]
                 if on_removed is not None:
                     on_removed(sorted_ranks)
@@ -1878,7 +1886,9 @@ class WorkerGroup(Generic[WorkerClsType]):
 
             try:
                 with self._membership_lock:
-                    self._create_workers_from_placements(placements_to_recover)
+                    self._create_workers_from_placements(
+                        placements_to_recover, recovering=True
+                    )
                     self._sort_workers()
                     rank_worker_map = self._rank_to_worker()
                     ready_refs = {
@@ -1925,6 +1935,15 @@ class WorkerGroup(Generic[WorkerClsType]):
                     _rollback_relaunch(succeeded_ranks)
                     succeeded_ranks = []
 
+            if succeeded_ranks:
+                failed_hooks = self._run_restart_hooks(succeeded_ranks)
+                if failed_hooks:
+                    _rollback_relaunch(failed_hooks)
+                    succeeded_ranks = [
+                        r for r in succeeded_ranks if r not in failed_hooks
+                    ]
+                    self._refresh_survivors_after_unrecovered(failed_hooks)
+
             recovered_ranks = sorted(already_active + succeeded_ranks)
             if recovered_ranks:
                 Worker.logger.info(
@@ -1932,10 +1951,53 @@ class WorkerGroup(Generic[WorkerClsType]):
                 )
             return recovered_ranks
 
-    def _create_workers_from_placements(self, placements: list[Placement]):
+    def _run_restart_hooks(self, ranks: list[int]) -> list[int]:
+        """Start hooks in parallel and return the ranks that failed before replay."""
+        workers = self._rank_to_worker()
+        results = self._snapshot_inflight_results()
+        refs = {}
+        failed = []
+        for rank in ranks:
+            info = WorkerRestartInfo(
+                group_name=self._worker_group_name,
+                rank=rank,
+                world_size=self._world_size,
+                restart_count=self._restart_counts_by_rank[rank],
+                placement=deepcopy(self._placements_by_rank[rank]),
+                previous_unique_id=self._previous_unique_ids.pop(rank, None),
+                pending_calls=[
+                    call
+                    for result in results
+                    if (call := result._describe_pending_call(rank)) is not None
+                ],
+            )
+            try:
+                refs[rank] = workers[rank]._invoke_restart_hook.remote(info)
+            except Exception as error:
+                Worker.logger.warning(
+                    f"Failed to submit restart hook for {self._worker_group_name}:{rank}: {error}"
+                )
+                failed.append(rank)
+        for rank, ref in refs.items():
+            try:
+                ray.get(ref)
+            except Exception as error:
+                Worker.logger.warning(
+                    f"Restart hook failed for {self._worker_group_name}:{rank}: {error}"
+                )
+                failed.append(rank)
+        return failed
+
+    def _create_workers_from_placements(
+        self, placements: list[Placement], *, recovering: bool = False
+    ) -> None:
         if len(placements) == 0:
             return
-        master_addr = self._cluster.get_node_ip(placements[0].cluster_node_rank)
+        # A partial launch must use the same master as the surviving group
+        # even before the new actor can resolve it through WorkerManager.
+        members = [self._placements_by_rank[w.rank] for w in self._workers] + placements
+        master = min(members, key=lambda member: member.rank)
+        master_addr = self._cluster.get_node_ip(master.cluster_node_rank)
         world_size = len(self._workers) + len(placements)
         # Resolve per-rank interpreters before spawning actors so an invalid
         # interpreter config fails without leaking earlier ranks.
@@ -1959,10 +2021,15 @@ class WorkerGroup(Generic[WorkerClsType]):
                 placement.cluster_node_rank
             ).accelerator_model
             worker_unique_id = uuid.uuid4().hex[:8]
+            restart_count = 0
+            if recovering:
+                restart_count = self._restart_counts_by_rank.get(placement.rank, 0) + 1
+                self._restart_counts_by_rank[placement.rank] = restart_count
             env_vars = {
                 "GROUP_NAME": self._worker_group_name,
                 "WORKER_NAME": worker_name,
                 "WORKER_UNIQUE_ID": worker_unique_id,
+                "WORKER_RESTART_COUNT": str(restart_count),
                 "MASTER_ADDR": master_addr,
                 "WORLD_SIZE": str(world_size),
                 "RANK": str(placement.rank),
@@ -2061,6 +2128,8 @@ class WorkerGroup(Generic[WorkerClsType]):
             and not func.startswith("__")
         ]
         for func_name in func_list:
+            if func_name == "on_restart":
+                continue  # Only automatic recovery invokes this lifecycle hook.
             if func_name in worker_group_cls_func_list:
                 if func_name == "update_state":
                     # Use WorkerGroup.update_state as the authoritative API.
@@ -2492,19 +2561,20 @@ class WorkerGroupFunc:
             recovery_enabled = (
                 effective_max_restarts != 0 and effective_max_func_retries != 0
             )
+            # A replacement is present during registration and its restart hook.
+            # Keep new calls on the existing replay path until recovery publishes it.
+            with self._worker_group._recovery_state_lock:
+                pending = (
+                    self._worker_group._pending_recovery_ranks
+                    - self._worker_group._cancelled_recovery_ranks
+                )
             rank_worker_info_map = {
                 worker_info.rank: worker_info
                 for worker_info in self._worker_group._workers
+                if worker_info.rank not in pending
             }
             active_ranks = sorted(rank_worker_info_map.keys())
-            if recovery_enabled:
-                with self._worker_group._recovery_state_lock:
-                    pending_recovery_ranks = (
-                        set(self._worker_group._pending_recovery_ranks)
-                        - self._worker_group._cancelled_recovery_ranks
-                    )
-            else:
-                pending_recovery_ranks = set()
+            pending_recovery_ranks = pending if recovery_enabled else set()
 
             target_ranks = execution_ranks
             if target_ranks is None:
@@ -2842,6 +2912,14 @@ class WorkerGroupFuncResult:
             ):
                 return False
             return rank in self._failed_ranks or rank in self._ranks_waiting_for_replay
+
+    def _describe_pending_call(self, rank: int) -> PendingCall | None:
+        """Snapshot this call only if the rank still owes it a replay."""
+        with self._state_lock:
+            if not self._still_needs_recovery(rank):
+                return None
+            error = self._last_errors.get(rank)
+            return PendingCall(self._func_name, None if error is None else str(error))
 
     def _mark_ranks_terminal_if_exhausted(self, ranks: list[int]) -> None:
         """Mark ranks as terminal once this call can no longer replay them."""

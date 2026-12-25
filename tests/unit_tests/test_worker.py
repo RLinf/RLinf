@@ -3652,3 +3652,56 @@ def test_worker_manager_batch_retirement_preserves_replacements(monkeypatch):
     }
     manager.unregister_workers(removals)
     assert len(delivered) == 2
+
+
+def test_partial_restart_keeps_surviving_master_in_launch_environment():
+    """A remote replacement sees the original master before Worker.__init__."""
+    from rlinf.scheduler.placement import Placement
+
+    def placement(rank):
+        return Placement(
+            rank=rank,
+            cluster_node_rank=rank,
+            placement_node_rank=rank,
+            local_accelerator_rank=0,
+            accelerator_type=AcceleratorType.NO_ACCEL,
+            local_rank=0,
+            local_world_size=1,
+            visible_accelerators=[],
+            isolate_accelerator=False,
+            local_hardware_ranks=[],
+            node_group_label="cpu",
+        )
+
+    group = DistributedTestWorker.create_group()
+    cluster = mock.Mock()
+    cluster.get_node_ip.side_effect = ["10.0.0.1", "10.0.0.2"].__getitem__
+    cluster.get_node_info.return_value.accelerator_type = AcceleratorType.NO_ACCEL
+    group._cluster = cluster
+    group._create_workers_from_placements([placement(0)])
+    group._create_workers_from_placements([placement(1)], recovering=True)
+    launch_env = cluster.allocate.call_args.kwargs["env_vars"]
+    assert launch_env["MASTER_ADDR"] == "10.0.0.1"
+    assert launch_env["WORLD_SIZE"] == "2"
+    assert launch_env["WORKER_RESTART_COUNT"] == "1"
+
+
+def test_fixed_master_waits_for_live_restart(monkeypatch):
+    """Ignore a stale master and a dead replacement before taking the new port."""
+    monkeypatch.setenv("MASTER_ADDR", "")
+    monkeypatch.setenv("MASTER_PORT", "")
+    worker = object.__new__(Worker)
+    worker._is_ray_actor = True
+    worker._worker_address = WorkerAddress("recovery", 1)
+    worker._worker_manager = mock.Mock()
+    lookup = worker._worker_manager.get_worker_info
+    lookup.side_effect = [
+        SimpleNamespace(
+            alive=alive, restart_count=count, node_ip="10.0.0.1", node_port=port
+        )
+        for alive, count, port in [(True, 0, 1234), (False, 1, 1235), (True, 2, 1236)]
+    ]
+    worker._setup_master_address_and_port(master_rank=0, min_restart_count=1)
+    assert lookup.call_args_list == [mock.call(WorkerAddress("recovery", 0))] * 3
+    assert os.environ["MASTER_ADDR"] == "10.0.0.1"
+    assert os.environ["MASTER_PORT"] == "1236"

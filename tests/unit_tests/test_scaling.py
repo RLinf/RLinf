@@ -33,14 +33,17 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+import ray
 import torch
 from testing_workers import (
+    AsyncRestartProbeWorker,
     AutoRecoveryExitNTimesWorker,
     AutoRecoveryExitOnceWorker,
     AutoRecoveryOrderedWorker,
     CollectiveReceiver,
     FlakeyCollectiveSender,
     MultiFuncPartialFailureWorker,
+    RestartProbeWorker,
     SlowWorker,
 )
 
@@ -56,10 +59,12 @@ from rlinf.scheduler import (
     ConnectionSpec,
     NodePlacementStrategy,
     PeerSpec,
+    PendingCall,
     Transport,
     TransportError,
     Worker,
     WorkerAddress,
+    WorkerRestartInfo,
 )
 from rlinf.scheduler.connection import ConnectionWorkQueue
 from rlinf.scheduler.worker.worker import _TrackedRLock
@@ -1556,6 +1561,105 @@ class TestMultipleExchangesAfterScaling:
             for idx in range(count)
         ]
         assert recv_result["all_cuda"] is False
+
+
+@pytest.mark.placement
+class TestWorkerRestartHook:
+    @staticmethod
+    def _launch(cluster, tmp_path, worker=RestartProbeWorker, fail_hook=False):
+        return worker.create_group(str(tmp_path), fail_hook).launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            name=f"restart_{tmp_path.name}",
+            max_restarts=1,
+            max_func_retries=1,
+            failover=False,
+        )
+
+    @staticmethod
+    def _wait_for_file(path):
+        deadline = time.monotonic() + 60
+        while not path.exists():
+            assert time.monotonic() < deadline, f"Timed out waiting for {path}"
+            time.sleep(0.01)
+
+    @staticmethod
+    def _kill_rank_zero(group):
+        ray.kill(group.worker_info_list[0].worker)
+        deadline = time.monotonic() + 30
+        while Worker.check_worker_alive(f"{group.worker_group_name}:0"):
+            assert time.monotonic() < deadline, "Rank 0 did not exit after ray.kill"
+            time.sleep(0.01)
+
+    def test_restart_context_survives_replay_and_tracks_independent_calls(
+        self, cluster, tmp_path
+    ):
+        group = self._launch(cluster, tmp_path)
+        try:
+            first, healthy = group.report().wait()
+            assert first[:2] == healthy[:2] == (True, False)
+            assert first[3] is healthy[3] is None
+
+            # Kill a busy worker, then kill its idle replacement. Each call
+            # has one restart available even as the rank's counter increases.
+            previous_uid = first[2]
+            for attempt in (1, 2):
+                if attempt == 1:
+                    result = group.report(block_first_call=True)
+                    self._wait_for_file(tmp_path / "running")
+                    ray.kill(group.worker_info_list[0].worker)
+                else:
+                    self._kill_rank_zero(group)
+                    result = group.report()
+                restarted, survivor = result.wait()
+                assert survivor == healthy
+                cold, restored, uid, info = restarted
+                assert not cold and restored and uid != previous_uid
+                assert isinstance(info, WorkerRestartInfo)
+                assert info.group_name == group.worker_group_name
+                assert info.rank == info.placement.rank == 0
+                assert info.placement.cluster_node_rank == 0
+                assert info.world_size == 2
+                assert info.restart_count == attempt
+                assert info.previous_unique_id == previous_uid
+                (call,) = info.pending_calls
+                assert isinstance(call, PendingCall)
+                assert call.func_name == "report" and call.error
+                assert group.execute_on(0).report().wait() == [restarted]
+                previous_uid = uid
+        finally:
+            group.shutdown()
+
+    def test_failed_hook_spends_restart_without_replaying(self, cluster, tmp_path):
+        group = self._launch(cluster, tmp_path, fail_hook=True)
+        try:
+            self._kill_rank_zero(group)
+            with pytest.raises(WorkerGroupFuncExecutionError) as caught:
+                group.report().wait()
+            assert caught.value.failed_ranks == [0]
+            assert caught.value.restart_counts[0] == 1
+            assert caught.value.func_retry_counts[0] == 0
+            assert _active_ranks(group) == [1]
+        finally:
+            group.shutdown()
+
+    def test_async_hook_finishes_before_replay_and_concurrent_dispatch(
+        self, cluster, tmp_path
+    ):
+        group = self._launch(cluster, tmp_path, AsyncRestartProbeWorker)
+        try:
+            self._kill_rank_zero(group)
+            result = group.execute_on(0).observe()
+            self._wait_for_file(tmp_path / "hook_started")
+            concurrent = group.execute_on(0).observe()
+            assert group.execute_on(1).observe().wait() == [False]
+            assert not concurrent.done()
+            (tmp_path / "release").touch()
+            assert result.wait() == [True]
+            assert concurrent.wait() == [True]
+        finally:
+            (tmp_path / "release").touch()
+            group.shutdown()
 
 
 class TestWorkerGroupAutoRecoveryIntegration:

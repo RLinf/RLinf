@@ -33,7 +33,7 @@ from .routing import (
     split_channel_message,
     validate_batch_size,
 )
-from .worker import Worker, WorkerAddress
+from .worker import PendingCall, Worker, WorkerAddress, WorkerRestartInfo
 from .worker_group import (
     ErrorPolicy,
     WorkerGroup,
@@ -63,8 +63,10 @@ __all__ = [
     "split_batch",
     "validate_batch_size",
     "ErrorPolicy",
+    "PendingCall",
     "Worker",
     "WorkerAddress",
+    "WorkerRestartInfo",
     "WorkerGroup",
     "WorkerGroupFunc",
     "WorkerGroupFuncExecutionError",

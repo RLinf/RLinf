@@ -94,7 +94,25 @@ WorkerGroup
 ``WorkerGroup`` launches and manages a collection of workers of the same class:
 
 - **Group Creation**: ``MyWorker.create_group(...).launch(cluster, placement_strategy=placement)`` resolves how many workers to spawn and where each runs (see :doc:`placement`), injects distributed environment variables, and delegates actor creation to ``Cluster``.
-- **Collective Method Calls**: ``WorkerGroup`` mirrors every public method of the underlying ``Worker`` class. Calling a method on the group invokes it in parallel across all ranks and returns a handle whose ``.wait()`` gathers results. Use ``execute_on(ranks)`` when only a subset of ranks should run the next call.
+- **Collective Method Calls**: Calling a worker method on the group invokes it in parallel across all ranks. Call ``.wait()`` on the returned handle to gather results. Use ``execute_on(ranks)`` when only a subset of ranks should run the next call.
+
+Restoring a worker before replay
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A replacement worker may need to reload a model before it can retry a call.
+Set both ``max_restarts`` and ``max_func_retries`` to nonzero values in
+``launch()`` to enable automatic recovery. The constructor can check
+:attr:`self.is_restarted <rlinf.scheduler.Worker.is_restarted>` and :attr:`self.restart_count <rlinf.scheduler.Worker.restart_count>` to distinguish a restart
+from a cold start. A partial restart keeps the surviving group's master
+address when the lowest rank stays online.
+
+Override ``on_restart(info)`` to restore local state after registration and
+before replay. The hook can be synchronous or asynchronous. It receives a
+:class:`~rlinf.scheduler.WorkerRestartInfo` with the rank's placement, previous worker ID and
+pending calls. For example, check ``info.pending_calls`` to see whether
+initialization will run again. The context remains available through
+:attr:`self.restart_info <rlinf.scheduler.Worker.restart_info>`. A failed hook consumes one restart attempt. Other
+ranks may still be busy, so keep collective operations out of the hook.
 
 Stopping Workers
 ~~~~~~~~~~~~~~~~

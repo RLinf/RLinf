@@ -94,7 +94,16 @@ WorkerGroup
 ``WorkerGroup`` 用于统一启动并管理同一类 worker：
 
 - **组创建**：``MyWorker.create_group(...).launch(cluster, placement_strategy=placement)`` 根据 placement 策略确定 worker 数量与物理位置（见 :doc:`placement`），自动注入环境变量并交由 ``Cluster`` 创建各 Ray actor。
-- **并行方法调用**：``WorkerGroup`` 会暴露底层 ``Worker`` 类的全部公有方法。调用该组方法时会在全部 rank 上并行执行，并返回句柄，调用 ``.wait()`` 收集结果；只需在部分 rank 执行时，可配合 ``execute_on(ranks)``。
+- **并行方法调用**：在组上调用 worker 方法时，所有 rank 并行执行该方法。对返回的句柄调用 ``.wait()`` 即可收集结果。若只需部分 rank 执行，使用 ``execute_on(ranks)`` 指定这些 rank。
+
+重放调用前恢复 worker 状态
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+worker 重启后可能要先重新加载模型，才能继续执行之前的任务。在 ``launch()`` 中将 ``max_restarts`` 和 ``max_func_retries`` 都设为非零值即可启用自动恢复。构造函数可以通过 :attr:`self.is_restarted <rlinf.scheduler.Worker.is_restarted>` 判断是否为重启，通过 :attr:`self.restart_count <rlinf.scheduler.Worker.restart_count>` 读取重启次数。部分 rank 重启时，只要最小 rank 仍在运行，新 worker 就沿用它的 master 地址。
+
+调度器在新 worker 注册并同步状态后调用 ``on_restart(info)``，等钩子执行成功再重放调用。你可以用同步或异步方法实现这个钩子。参数 :class:`~rlinf.scheduler.WorkerRestartInfo` 记录了该 rank 的 placement、上一实例的 ID 和待重放的调用。例如，可查看 ``info.pending_calls``，判断初始化函数是否还会执行。后续方法仍能通过 :attr:`self.restart_info <rlinf.scheduler.Worker.restart_info>` 读取这些信息。
+
+钩子执行失败会消耗一次重启机会。其他 rank 可能还在执行任务，因此钩子只适合恢复本地状态，应避免在其中发起集合通信。
 
 停止 Worker
 ~~~~~~~~~~~
