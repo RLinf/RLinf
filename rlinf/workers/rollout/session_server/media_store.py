@@ -39,8 +39,8 @@ import base64
 import binascii
 import hashlib
 import re
-from collections.abc import Iterable, Sequence
-from typing import Optional
+from collections.abc import Callable, Iterable, Sequence
+from typing import Any, Optional
 from urllib.parse import urlparse
 
 __all__ = [
@@ -50,6 +50,7 @@ __all__ = [
     "SessionMediaStore",
     "decode_and_hash_images",
     "decode_base64_image",
+    "decode_image_payload",
     "extract_content_hash_from_url",
     "extract_media_digest",
     "sniff_media_type",
@@ -154,6 +155,49 @@ def extract_media_digest(url: str) -> Optional[str]:
     if match is None:
         return None
     return match.group(1).lower()
+
+
+def decode_image_payload(
+    raw_value: Any,
+    *,
+    media_lookup: Optional[Callable[[str], Optional[tuple[bytes, str]]]] = None,
+) -> tuple[bytes, str, Optional[str]]:
+    """Decode raw bytes, an owner-scoped ``/media/<sha256>`` ref, or base64.
+
+    Args:
+        raw_value: Incoming image payload as raw ``bytes``/``bytearray``, a
+            base64 or data-URI string, or (when ``media_lookup`` is provided)
+            a ``/media/<64-hex>`` path or URL previously registered on this
+            session.
+        media_lookup: Optional owner-scoped digest lookup returning
+            ``(raw_bytes, media_type)`` or ``None``.
+
+    Returns:
+        Tuple of ``(raw_bytes, media_type, verified_digest)`` where
+        ``verified_digest`` is the 64-char SHA-256 hex digest when resolved
+        through ``media_lookup``, or ``None`` otherwise.
+
+    Raises:
+        ValueError: If ``raw_value`` is empty, references an unknown session
+            media digest, is an unsupported external HTTP(S) URL, or is not
+            valid base64.
+    """
+    if isinstance(raw_value, (bytes, bytearray)):
+        if not raw_value:
+            raise ValueError("Image payload bytes must be non-empty.")
+        raw_bytes = bytes(raw_value)
+        return raw_bytes, sniff_media_type(raw_bytes), None
+    if isinstance(raw_value, str) and media_lookup is not None:
+        digest = extract_media_digest(raw_value.strip())
+        if digest is not None:
+            blob = media_lookup(digest)
+            if blob is None:
+                raise ValueError(
+                    f"Unknown session media digest {digest!r} referenced in image payload."
+                )
+            return blob[0], blob[1], digest
+    raw_bytes, media_type = decode_base64_image(raw_value)
+    return raw_bytes, media_type, None
 
 
 def extract_content_hash_from_url(url: str) -> Optional[str]:

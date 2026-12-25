@@ -34,11 +34,7 @@ from typing import Any, NamedTuple, Optional
 
 from rlinf.agents.tokenization.agentic_tokenizer import AgenticTokenizer
 from rlinf.utils.logging import get_logger
-from rlinf.workers.rollout.session_server.media_store import (
-    decode_base64_image,
-    extract_media_digest,
-    sniff_media_type,
-)
+from rlinf.workers.rollout.session_server.media_store import decode_image_payload
 
 logger = get_logger()
 
@@ -920,35 +916,6 @@ def _template_messages(messages: list[dict]) -> list[dict]:
     return converted
 
 
-def _decode_chat_image_payload(
-    raw_url: Any,
-    *,
-    media_lookup: Optional[Callable[[str], Optional[tuple[bytes, str]]]] = None,
-) -> tuple[bytes, str, Optional[str]]:
-    """Decode one base64, raw-bytes, or ``/media/<sha256>`` image payload.
-
-    Returns ``(raw_bytes, media_type, verified_digest_or_none)``. When resolved
-    through ``media_lookup``, the already-verified SHA-256 digest is returned
-    so callers skip redundant hashing on repeated turns.
-    """
-    if isinstance(raw_url, (bytes, bytearray)):
-        if not raw_url:
-            raise ValueError("Image payload bytes must be non-empty.")
-        raw_bytes = bytes(raw_url)
-        return raw_bytes, sniff_media_type(raw_bytes), None
-    if isinstance(raw_url, str) and media_lookup is not None:
-        digest = extract_media_digest(raw_url.strip())
-        if digest is not None:
-            blob = media_lookup(digest)
-            if blob is None:
-                raise ValueError(
-                    f"Unknown session media digest {digest!r} referenced in image_url."
-                )
-            return blob[0], blob[1], digest
-    raw_bytes, media_type = decode_base64_image(raw_url)
-    return raw_bytes, media_type, None
-
-
 def _extract_image_raw_value(part: dict) -> tuple[bool, Any]:
     """Return ``(is_image_part, raw_value)`` for one OpenAI content part."""
     part_type = part.get("type")
@@ -1011,7 +978,7 @@ def _extract_and_normalize_messages(
                     )
                 is_image, raw_value = _extract_image_raw_value(part)
                 if is_image:
-                    raw_bytes, media_type, verified_digest = _decode_chat_image_payload(
+                    raw_bytes, media_type, verified_digest = decode_image_payload(
                         raw_value, media_lookup=media_lookup
                     )
                     digest = (

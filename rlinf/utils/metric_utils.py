@@ -481,7 +481,7 @@ def aggregate_agent_metrics(metrics_list: list[dict]) -> dict:
                 break
         else:
             stat_key, real_key = None, None
-        if stat_key is not None:
+        if stat_key is not None and real_key:
             values = [
                 metric_dict[key] for metric_dict in metrics_list if key in metric_dict
             ]
