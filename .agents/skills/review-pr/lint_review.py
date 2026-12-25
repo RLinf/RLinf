@@ -87,7 +87,7 @@ TEMPLATE = """\
 
 <what it tries to do, what happens instead, and why it matters, in 1-3 plain sentences>
 
-Suggested fix: <one sentence, then a code block when code changes>
+Suggested fix: <one direct sentence; add a short code block or suggestion only when it helps>
 
 Evidence: <one line: command and result, or trace; for unresolved, what settles it>
 """
@@ -95,6 +95,7 @@ PAYLOAD_KEYS = {"commit_id", "event", "body", "comments"}
 COMMENT_KEYS = {"path", "line", "side", "start_line", "start_side", "body"}
 MAX_COMMENT_PROSE = 1000
 MAX_MINOR_FINDINGS = 5
+MAX_CORRECTNESS_PER_FILE_WITHOUT_DESIGN = 3
 MAX_REPRO_BULLET = 300
 
 
@@ -328,6 +329,7 @@ class ReviewLinter:
     FINDING = re.compile(r"^#### (F\d+) · ([\w-]+) · ([\w-]+): \S")
     INLINE_HEADING = re.compile(r"^\*\*(F\d+) · ([\w-]+) · ([\w-]+): \S.*\*\*$")
     LOCATION = re.compile(r"`([^`:\s]+):(\d+)(?:-(\d+))?`")
+    FILE_LOCATION = re.compile(r"`([^`:\s]+)(?::\d+(?:-\d+)?)?`")
 
     def __init__(self, payload: dict, pr: PullRequest | None) -> None:
         self.payload = payload
@@ -472,6 +474,28 @@ class ReviewLinter:
                 "body",
                 f"review lists {minor_count} minor findings; merge or drop low-value nitpicks so major issues stay in focus",
             )
+        correctness_by_file: dict[str, int] = {}
+        design_files: set[str] = set()
+        for row in rows:
+            loc_match = self.FILE_LOCATION.search(row.location)
+            if not loc_match:
+                continue
+            loc_path = loc_match[1]
+            if row.category == "correctness":
+                correctness_by_file[loc_path] = correctness_by_file.get(loc_path, 0) + 1
+            elif row.category == "design":
+                design_files.add(loc_path)
+        for loc_path, count in sorted(correctness_by_file.items()):
+            if (
+                count >= MAX_CORRECTNESS_PER_FILE_WITHOUT_DESIGN
+                and loc_path not in design_files
+            ):
+                self.warn(
+                    "body",
+                    f"{count} correctness findings target `{loc_path}` with no design finding; "
+                    "check whether they share a root-cause lifecycle, ownership, or edge-mode "
+                    "issue that should be simplified or merged into one design finding",
+                )
         starts = sorted(s.n for s in sections.values())
         next_start = {
             start: starts[i + 1] - 1 if i + 1 < len(starts) else len(raw_lines)

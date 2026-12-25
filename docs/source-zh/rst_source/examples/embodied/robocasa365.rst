@@ -193,7 +193,7 @@ RoboCasa365 是 RLinf 中面向基准测试的厨房操作集成。与旧版 :do
 
            .. code-block:: bash
 
-              bash tests/e2e_tests/embodied/run.sh robocasa365_ppo_openpi
+              rlinf train tests/e2e_tests/embodied/robocasa365_ppo_openpi.yaml
 
 可视化与结果
 ----------------------------------------

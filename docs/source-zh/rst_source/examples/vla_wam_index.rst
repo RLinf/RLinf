@@ -8,7 +8,7 @@
 硬件支持
 --------
 
-模型示例默认使用 NVIDIA CUDA。AMD ROCm、华为昇腾 CANN、摩尔线程 MUSA、Intel XPU、昆仑芯 XPU、沐曦 MACA 和壁仞 SUPA 也支持下列模型与环境组合。点击模型或硬件链接查看训练示例及已提供的硬件配置说明。非 CUDA 后端上，ManiSkill 用 CPU 运行 PhysX，渲染后端单独配置。
+模型示例默认使用 NVIDIA CUDA。AMD ROCm、华为昇腾 CANN、摩尔线程 MUSA、Intel XPU、昆仑芯 XPU、沐曦 MACA、壁仞 SUPA 和天数智芯 CoreX 也支持下列模型与环境组合。点击模型或硬件链接查看训练示例及已提供的硬件配置说明。非 CUDA 后端上，ManiSkill 用 CPU 运行 PhysX，渲染后端单独配置。
 
 .. list-table::
    :header-rows: 1
@@ -21,20 +21,20 @@
      - :ref:`华为昇腾 CANN <sft-dreamzero-hardware>`
      - SFT（LeRobot 数据集）
    * - :doc:`GR00T N1.5 / N1.7 <embodied/gr00t>`
-     - :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <gr00t-hardware>` · Intel XPU
-     - N1.5：LIBERO · ManiSkill（全部四种后端）· N1.7：LIBERO · ManiSkill（Intel XPU）；ManiSkill 需要带有 ``maniskill_widowx`` head 的 checkpoint
+     - :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <gr00t-hardware>` · Intel XPU · :ref:`昆仑芯 XPU <gr00t-hardware>`
+     - N1.5：LIBERO · ManiSkill（全部五种后端）· N1.7：LIBERO · ManiSkill（Intel XPU、昆仑芯）。ManiSkill 需要带有 ``maniskill_widowx`` head 的 checkpoint。
    * - :doc:`LingbotVLA 1.0 <embodied/lingbotvla>`
      - :ref:`AMD ROCm <robotwin-hardware>`
      - :ref:`RoboTwin <robotwin-hardware>`
    * - :doc:`OpenPI <embodied/openpi_index>`
-     - :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <pi0-hardware>` · Intel XPU · 昆仑芯 XPU · 沐曦 MACA · 壁仞 SUPA
-     - LIBERO（AMD、昇腾、MUSA、Intel、昆仑芯、沐曦）· ManiSkill（AMD、昇腾、MUSA、Intel）· :ref:`RoboTwin（ROCm） <robotwin-hardware>` · :doc:`SFT <embodied/sft_openpi>`\ （壁仞 SUPA）
+     - :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <pi0-hardware>` · Intel XPU · :ref:`昆仑芯 XPU <pi0-hardware>` · 沐曦 MACA · 壁仞 SUPA · :ref:`天数智芯 CoreX <sft-openpi-hardware>`
+     - LIBERO（AMD、昇腾、MUSA、Intel、昆仑芯、沐曦）· ManiSkill（AMD、昇腾、MUSA、Intel、昆仑芯）· :ref:`RoboTwin（ROCm） <robotwin-hardware>` · :doc:`SFT <embodied/sft_openpi>`\ （壁仞 SUPA、天数智芯 CoreX）
    * - :doc:`OpenVLA <embodied/maniskill>`
-     - AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA · 沐曦 MACA
+     - AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA · 昆仑芯 XPU · 沐曦 MACA
      - ManiSkill
    * - :doc:`OpenVLA-OFT <embodied/openvla_oft>`
-     - :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <openvla-oft-hardware>` · 昆仑芯 XPU
-     - LIBERO · ManiSkill（AMD、昇腾、MUSA）· :ref:`RoboTwin（ROCm） <robotwin-hardware>` · :ref:`Wan 世界模型 <wan-hardware>`\ （昇腾、MUSA、ROCm、昆仑芯）
+     - :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <openvla-oft-hardware>` · :ref:`昆仑芯 XPU <openvla-oft-hardware>`
+     - LIBERO · ManiSkill（AMD、昇腾、MUSA、昆仑芯）· :ref:`RoboTwin（ROCm） <robotwin-hardware>` · :ref:`Wan 世界模型 <wan-hardware>`\ （昇腾、MUSA、ROCm、昆仑芯）
    * - :doc:`StarVLA (QwenOFT) <embodied/starvla>`
      - :ref:`华为昇腾 CANN <starvla-hardware>`
      - LIBERO
@@ -85,7 +85,7 @@
       :link: embodied/lingbotvla_index
       :link-type: doc
 
-      在 RoboTwin 操作任务上训练 LingbotVLA 1.0（GRPO）与 2.0（PPO）。
+      在 RoboTwin 操作任务上训练 LingbotVLA 1.0（GRPO）与 2.0（PPO、GRPO）。
 
    .. grid-item-card:: MLP Policy
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/3_layer_mlp.jpg
@@ -117,7 +117,7 @@
       :link: embodied/openvla_oft
       :link-type: doc
 
-      在 NVIDIA CUDA、AMD ROCm、华为昇腾 CANN 和摩尔线程 MUSA 上训练 OpenVLA-OFT。
+      在 NVIDIA CUDA、AMD ROCm、华为昇腾 CANN、摩尔线程 MUSA 和昆仑芯 XPU 上训练 OpenVLA-OFT。
 
    .. grid-item-card:: π₀-FAST
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/pi0_icon.jpg

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Recipe discovery, metadata inspection, and target resolution for ``rlinf``."""
+"""Recipe discovery, runner registry, metadata inspection, and target resolution."""
 
 from __future__ import annotations
 
@@ -25,18 +25,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 
-class RecipeFamily(str, Enum):
-    """Top-level task families shipped under ``examples/`` and ``evaluations/``."""
-
-    EMBODIED = "embodied"
-    SFT = "sft"
-    OFFLINE_RL = "offline_rl"
-    DIFFUSION = "diffusion"
-    REASONING = "reasoning"
-    AGENT = "agent"
-    REWARD = "reward"
-
-
 class RecipeMode(str, Enum):
     """Execution mode selected by the CLI subcommand."""
 
@@ -46,16 +34,190 @@ class RecipeMode(str, Enum):
 
 
 @dataclass(frozen=True)
+class RunnerSpec:
+    """Declarative contract for one runnable RLinf runner entry."""
+
+    name: str
+    entries: dict[RecipeMode, str]
+    env_profile: str
+    searchpath: tuple[str, ...] = ()
+    inject_log_path: bool = True
+
+
+RUNNER_SPECS: dict[str, RunnerSpec] = {
+    "embodied": RunnerSpec(
+        name="embodied",
+        entries={
+            RecipeMode.TRAIN: "examples/embodiment/train_embodied_agent.py",
+            RecipeMode.EVAL: "evaluations/eval_embodied_agent.py",
+            RecipeMode.COLLECT: "examples/embodiment/collect_real_data.py",
+        },
+        env_profile="embodied_sim",
+        searchpath=("examples/embodiment/config",),
+        inject_log_path=True,
+    ),
+    "embodied/async": RunnerSpec(
+        name="embodied/async",
+        entries={
+            RecipeMode.TRAIN: "examples/embodiment/train_async.py",
+        },
+        env_profile="embodied_sim",
+        searchpath=("examples/embodiment/config",),
+        inject_log_path=True,
+    ),
+    "sft/vla": RunnerSpec(
+        name="sft/vla",
+        entries={
+            RecipeMode.TRAIN: "examples/sft/train_vla_sft.py",
+        },
+        env_profile="sft_vla",
+        searchpath=("examples/sft/config",),
+        inject_log_path=True,
+    ),
+    "sft/vlm": RunnerSpec(
+        name="sft/vlm",
+        entries={
+            RecipeMode.TRAIN: "examples/sft/train_vlm_sft.py",
+        },
+        env_profile="sft_vlm",
+        searchpath=("examples/sft/config",),
+        inject_log_path=True,
+    ),
+    "offline_rl/embodied": RunnerSpec(
+        name="offline_rl/embodied",
+        entries={
+            RecipeMode.TRAIN: "examples/embodiment/train_offline_rl.py",
+        },
+        env_profile="embodied_sim",
+        searchpath=("examples/offline_rl/config", "examples/embodiment/config"),
+        inject_log_path=True,
+    ),
+    "offline_rl/cfg_rl": RunnerSpec(
+        name="offline_rl/cfg_rl",
+        entries={
+            RecipeMode.TRAIN: "examples/offline_rl/policy_optimization/cfg_rl/train_cfg.py",
+        },
+        env_profile="embodied_sim",
+        searchpath=("examples/offline_rl/config", "examples/embodiment/config"),
+        inject_log_path=True,
+    ),
+    "offline_rl/recap": RunnerSpec(
+        name="offline_rl/recap",
+        entries={
+            RecipeMode.TRAIN: "examples/offline_rl/advantage_labeling/recap/train_value.py",
+        },
+        env_profile="embodied_sim",
+        searchpath=("examples/offline_rl/config", "examples/embodiment/config"),
+        inject_log_path=True,
+    ),
+    "offline_rl/steam": RunnerSpec(
+        name="offline_rl/steam",
+        entries={
+            RecipeMode.TRAIN: "examples/offline_rl/advantage_labeling/steam/train_steam.py",
+        },
+        env_profile="embodied_sim",
+        searchpath=("examples/offline_rl/config", "examples/embodiment/config"),
+        inject_log_path=True,
+    ),
+    "diffusion": RunnerSpec(
+        name="diffusion",
+        entries={
+            RecipeMode.TRAIN: "examples/embodiment/train_embodied_agent.py",
+        },
+        env_profile="diffusion",
+        searchpath=("examples/diffusion/config",),
+        inject_log_path=True,
+    ),
+    "reasoning": RunnerSpec(
+        name="reasoning",
+        entries={
+            RecipeMode.TRAIN: "examples/reasoning/main_grpo.py",
+        },
+        env_profile="agent_reason",
+        searchpath=(),
+        inject_log_path=False,
+    ),
+    "reward": RunnerSpec(
+        name="reward",
+        entries={
+            RecipeMode.TRAIN: "examples/reward/train_reward_model.py",
+            RecipeMode.EVAL: "examples/reward/eval_realworld_teleop.py",
+            RecipeMode.COLLECT: "examples/reward/realworld_collect_process_dataset.py",
+        },
+        env_profile="reward",
+        searchpath=("examples/reward/config",),
+        inject_log_path=True,
+    ),
+    "agent/searchr1": RunnerSpec(
+        name="agent/searchr1",
+        entries={
+            RecipeMode.TRAIN: "examples/agent/searchr1/train.py",
+            RecipeMode.EVAL: "examples/agent/searchr1/eval.py",
+        },
+        env_profile="agent_reason",
+        searchpath=(),
+        inject_log_path=False,
+    ),
+    "agent/wideseek_r1": RunnerSpec(
+        name="agent/wideseek_r1",
+        entries={
+            RecipeMode.TRAIN: "examples/agent/wideseek_r1/train.py",
+            RecipeMode.EVAL: "examples/agent/wideseek_r1/eval.py",
+        },
+        env_profile="agent_reason",
+        searchpath=(),
+        inject_log_path=False,
+    ),
+    "agent/rstar2": RunnerSpec(
+        name="agent/rstar2",
+        entries={
+            RecipeMode.TRAIN: "examples/agent/rstar2/main_rstar2.py",
+        },
+        env_profile="agent_reason",
+        searchpath=(),
+        inject_log_path=False,
+    ),
+    "agent/coding_online_rl": RunnerSpec(
+        name="agent/coding_online_rl",
+        entries={
+            RecipeMode.TRAIN: "examples/agent/coding_online_rl/main_coding_online_rl.py",
+        },
+        env_profile="agent_reason",
+        searchpath=(),
+        inject_log_path=False,
+    ),
+    "agent/coding_online_rl_llm_judge": RunnerSpec(
+        name="agent/coding_online_rl_llm_judge",
+        entries={
+            RecipeMode.TRAIN: "examples/agent/coding_online_rl/main_coding_rl_llm_judge.py",
+        },
+        env_profile="agent_reason",
+        searchpath=(),
+        inject_log_path=False,
+    ),
+    "agent/calc_x": RunnerSpec(
+        name="agent/calc_x",
+        entries={
+            RecipeMode.TRAIN: "examples/agent/agentlightning/calc_x/main.py",
+        },
+        env_profile="agent_reason",
+        searchpath=(),
+        inject_log_path=False,
+    ),
+}
+
+
+@dataclass(frozen=True)
 class RecipeSpec:
     """Resolved launch target for a single Hydra configuration file."""
 
     name: str
-    family: RecipeFamily
+    runner: str
     mode: RecipeMode
     config_file: Path
     config_dir: Path
     entry_script: Path
-    subgroup: str = ""
+    scope: str = ""
     env_profile: str = "embodied_sim"
     inject_log_path: bool = True
     searchpath: tuple[Path, ...] = ()
@@ -63,37 +225,34 @@ class RecipeSpec:
 
     @property
     def qualified_name(self) -> str:
-        """Return ``subgroup/name`` when scoped to a subgroup, otherwise ``name``."""
-        return f"{self.subgroup}/{self.name}" if self.subgroup else self.name
+        """Return ``scope/name`` when scoped to a directory, otherwise ``name``."""
+        return f"{self.scope}/{self.name}" if self.scope else self.name
 
 
 class RecipeCatalog:
     """Discovers, filters, inspects, and resolves runnable RLinf recipes."""
 
-    FEATURED_RECIPES: tuple[tuple[RecipeFamily, RecipeMode, str], ...] = (
-        (RecipeFamily.EMBODIED, RecipeMode.TRAIN, "maniskill_ppo_mlp"),
-        (RecipeFamily.EMBODIED, RecipeMode.TRAIN, "maniskill_ppo_openvla_quickstart"),
-        (
-            RecipeFamily.EMBODIED,
-            RecipeMode.TRAIN,
-            "maniskill_ppo_openvlaoft_quickstart",
-        ),
-        (RecipeFamily.EMBODIED, RecipeMode.TRAIN, "libero_spatial_ppo_openpi_pi05"),
-        (
-            RecipeFamily.EMBODIED,
-            RecipeMode.TRAIN,
-            "robotwin_adjust_bottle_ppo_openpi_pi05",
-        ),
-        (RecipeFamily.EMBODIED, RecipeMode.TRAIN, "realworld_charger_sac_cnn_async"),
-        (RecipeFamily.EMBODIED, RecipeMode.EVAL, "libero_spatial_openpi_pi05_eval"),
-        (RecipeFamily.EMBODIED, RecipeMode.COLLECT, "realworld_collect_data"),
-        (RecipeFamily.SFT, RecipeMode.TRAIN, "libero_sft_openpi"),
-        (RecipeFamily.OFFLINE_RL, RecipeMode.TRAIN, "d4rl_iql_mujoco"),
-        (RecipeFamily.DIFFUSION, RecipeMode.TRAIN, "sd3_nft_ocr"),
-        (RecipeFamily.REASONING, RecipeMode.TRAIN, "qwen2.5-1.5b-grpo-megatron"),
-        (RecipeFamily.AGENT, RecipeMode.TRAIN, "train_qwen2.5"),
-        (RecipeFamily.AGENT, RecipeMode.TRAIN, "train_qwen3_hybrid"),
-        (RecipeFamily.REWARD, RecipeMode.TRAIN, "reward_training"),
+    SUPPORTED_RUNNERS: tuple[str, ...] = tuple(RUNNER_SPECS)
+    RUNNER_GROUPS: frozenset[str] = frozenset(
+        name.split("/", 1)[0] for name in RUNNER_SPECS
+    )
+
+    FEATURED_RECIPES: tuple[tuple[str, RecipeMode, str], ...] = (
+        ("embodied", RecipeMode.TRAIN, "maniskill_ppo_mlp"),
+        ("embodied", RecipeMode.TRAIN, "maniskill_ppo_openvla_quickstart"),
+        ("embodied", RecipeMode.TRAIN, "maniskill_ppo_openvlaoft_quickstart"),
+        ("embodied", RecipeMode.TRAIN, "libero_spatial_ppo_openpi_pi05"),
+        ("embodied", RecipeMode.TRAIN, "robotwin_adjust_bottle_ppo_openpi_pi05"),
+        ("embodied/async", RecipeMode.TRAIN, "realworld_charger_sac_cnn_async"),
+        ("embodied", RecipeMode.EVAL, "libero_spatial_openpi_pi05_eval"),
+        ("embodied", RecipeMode.COLLECT, "realworld_collect_data"),
+        ("sft/vla", RecipeMode.TRAIN, "libero_sft_openpi"),
+        ("offline_rl/embodied", RecipeMode.TRAIN, "d4rl_iql_mujoco"),
+        ("diffusion", RecipeMode.TRAIN, "sd3_nft_ocr"),
+        ("reasoning", RecipeMode.TRAIN, "qwen2.5-1.5b-grpo-megatron"),
+        ("agent/searchr1", RecipeMode.TRAIN, "train_qwen2.5"),
+        ("agent/wideseek_r1", RecipeMode.TRAIN, "train_qwen3_hybrid"),
+        ("reward", RecipeMode.TRAIN, "reward_training"),
     )
 
     _OC_ENV_RE = re.compile(r"\$\{oc\.env:([A-Za-z_][A-Za-z0-9_]*)(,[^}]*)?\}")
@@ -116,61 +275,11 @@ class RecipeCatalog:
         }
     )
 
-    _FAMILY_CONFIG_ROOTS: dict[RecipeFamily, str] = {
-        RecipeFamily.EMBODIED: "examples/embodiment/config",
-        RecipeFamily.SFT: "examples/sft/config",
-        RecipeFamily.OFFLINE_RL: "examples/offline_rl/config",
-        RecipeFamily.DIFFUSION: "examples/diffusion/config",
-        RecipeFamily.REASONING: "examples/reasoning/config/math",
-        RecipeFamily.AGENT: "examples/agent/searchr1/config",
-        RecipeFamily.REWARD: "examples/reward/config",
-    }
-
-    _TRAIN_ONLY_FAMILIES: frozenset[RecipeFamily] = frozenset(
-        {
-            RecipeFamily.SFT,
-            RecipeFamily.OFFLINE_RL,
-            RecipeFamily.DIFFUSION,
-            RecipeFamily.REASONING,
-        }
-    )
-
-    _AGENT_SUBGROUP_ALIASES: dict[str, str] = {
-        "searchr1": "searchr1",
+    _SCOPE_ALIASES: dict[str, str] = {
         "wideseek": "wideseek_r1",
-        "wideseek_r1": "wideseek_r1",
-        "rstar2": "rstar2",
-        "coding_online_rl": "coding_online_rl",
         "agentlightning": "calc_x",
-        "calc_x": "calc_x",
-    }
-
-    _SUBGROUP_ALIASES: dict[str, str] = {
-        **_AGENT_SUBGROUP_ALIASES,
         "mani-ood": "maniskill",
     }
-
-    _OFFLINE_SUBGROUP_ENTRIES: dict[str, str] = {
-        "cfg_rl": "examples/offline_rl/policy_optimization/cfg_rl/train_cfg.py",
-        "recap": "examples/offline_rl/advantage_labeling/recap/train_value.py",
-        "steam": "examples/offline_rl/advantage_labeling/steam/train_steam.py",
-        "embodied": "examples/embodiment/train_offline_rl.py",
-    }
-
-    _DIR_FAMILY_MAP: tuple[tuple[str, RecipeFamily], ...] = (
-        ("offline_rl", RecipeFamily.OFFLINE_RL),
-        ("reasoning", RecipeFamily.REASONING),
-        ("dynamic_scheduler", RecipeFamily.REASONING),
-        ("diffusion", RecipeFamily.DIFFUSION),
-        ("reward", RecipeFamily.REWARD),
-    )
-
-    _TASK_TYPE_FAMILY_MAP: tuple[tuple[str, RecipeFamily], ...] = (
-        ("sft", RecipeFamily.SFT),
-        ("reasoning", RecipeFamily.REASONING),
-        ("agent", RecipeFamily.AGENT),
-        ("offline", RecipeFamily.OFFLINE_RL),
-    )
 
     def __init__(self, repo_root: Path) -> None:
         self.repo_root = repo_root
@@ -213,6 +322,50 @@ class RecipeCatalog:
             "run inside an RLinf checkout."
         )
 
+    @classmethod
+    def runner_matches(cls, spec_runner: str, filter_runner: str) -> bool:
+        """Return True if ``spec_runner`` equals or belongs to ``filter_runner``."""
+        return spec_runner == filter_runner or spec_runner.startswith(
+            f"{filter_runner}/"
+        )
+
+    @classmethod
+    def validate_runner_filter(cls, runner: str) -> str:
+        """Validate a ``--runner`` filter (exact runner or top-level runner group)."""
+        normalized = runner.strip()
+        if normalized in RUNNER_SPECS or normalized in cls.RUNNER_GROUPS:
+            return normalized
+        valid = sorted(set(RUNNER_SPECS) | cls.RUNNER_GROUPS)
+        close = difflib.get_close_matches(normalized, valid, n=4, cutoff=0.45)
+        hint = f" Did you mean: {', '.join(close)}?" if close else ""
+        raise ValueError(
+            f"Unknown runner '{runner}'.{hint} "
+            f"Supported runners: {', '.join(cls.SUPPORTED_RUNNERS)}."
+        )
+
+    @classmethod
+    def validate_concrete_runner(cls, runner: str) -> RunnerSpec:
+        """Resolve an exact runner name to its :class:`RunnerSpec`."""
+        normalized = runner.strip()
+        spec = RUNNER_SPECS.get(normalized)
+        if spec is not None:
+            return spec
+        variants = [
+            name for name in cls.SUPPORTED_RUNNERS if name.startswith(f"{normalized}/")
+        ]
+        if variants:
+            raise ValueError(
+                f"Runner '{runner}' requires a specific variant: {', '.join(variants)}."
+            )
+        close = difflib.get_close_matches(
+            normalized, cls.SUPPORTED_RUNNERS, n=4, cutoff=0.45
+        )
+        hint = f" Did you mean: {', '.join(close)}?" if close else ""
+        raise ValueError(
+            f"Unknown runner '{runner}'.{hint} "
+            f"Supported runners: {', '.join(cls.SUPPORTED_RUNNERS)}."
+        )
+
     @staticmethod
     def _strip_yaml_suffix(name: str) -> str:
         if name.endswith(".yaml"):
@@ -232,6 +385,74 @@ class RecipeCatalog:
         except (OSError, yaml.YAMLError):
             return {}
         return parsed if isinstance(parsed, dict) else {}
+
+    @staticmethod
+    def _read_runner_type_from_text(text: str) -> str | None:
+        """Stdlib fallback for reading ``runner.type`` when PyYAML is unavailable."""
+        in_runner = False
+        runner_indent = -1
+        child_indent: int | None = None
+        for raw in text.splitlines():
+            code = raw.split("#", 1)[0].rstrip()
+            if not code.strip():
+                continue
+            indent = len(code) - len(code.lstrip(" "))
+            stripped = code.strip()
+            if not in_runner:
+                if indent == 0 and re.match(r"^runner\s*:\s*$", stripped):
+                    in_runner = True
+                    runner_indent = indent
+                    child_indent = None
+                continue
+            if indent <= runner_indent:
+                in_runner = False
+                child_indent = None
+                if indent == 0 and re.match(r"^runner\s*:\s*$", stripped):
+                    in_runner = True
+                    runner_indent = indent
+                continue
+            if child_indent is None:
+                child_indent = indent
+            if indent == child_indent:
+                match = re.match(r"^type\s*:\s*['\"]?([^'\"\s]+)['\"]?$", stripped)
+                if match:
+                    return match.group(1)
+        return None
+
+    @classmethod
+    def read_yaml_runner_type(
+        cls,
+        yaml_path: Path,
+        *,
+        _seen: set[Path] | None = None,
+    ) -> str | None:
+        """Read explicit ``runner.type`` from ``yaml_path`` (or its local ``defaults``)."""
+        resolved = yaml_path.resolve()
+        seen = set() if _seen is None else _seen
+        if resolved in seen or not resolved.is_file():
+            return None
+        seen.add(resolved)
+
+        parsed = cls._read_yaml_dict(resolved)
+        if parsed:
+            runner_cfg = parsed.get("runner")
+            if isinstance(runner_cfg, dict):
+                raw_type = runner_cfg.get("type")
+                if isinstance(raw_type, str) and raw_type.strip():
+                    return raw_type.strip()
+            for default_file in cls._collect_default_yaml_files(
+                resolved, [resolved.parent]
+            ):
+                nested = cls.read_yaml_runner_type(default_file, _seen=seen)
+                if nested:
+                    return nested
+            return None
+
+        try:
+            text = resolved.read_text(encoding="utf-8")
+        except OSError:
+            return None
+        return cls._read_runner_type_from_text(text)
 
     @staticmethod
     def _yaml_declares_searchpath(parsed: dict[str, Any]) -> bool:
@@ -260,8 +481,6 @@ class RecipeCatalog:
 
     @classmethod
     def _is_real_env_config(cls, cfg_file: Path, search_dirs: list[Path]) -> bool:
-        if "realworld" in cfg_file.stem.lower():
-            return True
         try:
             text = cfg_file.read_text(encoding="utf-8")
         except OSError:
@@ -284,11 +503,8 @@ class RecipeCatalog:
                     break
         return False
 
-    @classmethod
-    def _is_eval_only_embodied_config(cls, cfg_file: Path) -> bool:
-        if cls._is_eval_stem(cfg_file.stem):
-            return True
-        parsed = cls._read_yaml_dict(cfg_file)
+    @staticmethod
+    def _is_eval_only_embodied_yaml(parsed: dict[str, Any]) -> bool:
         if not parsed or "actor" in parsed:
             return False
         env_cfg = parsed.get("env")
@@ -308,6 +524,12 @@ class RecipeCatalog:
                 return False
         return has_eval_env and has_rollout
 
+    @classmethod
+    def _is_eval_only_embodied_config(cls, cfg_file: Path) -> bool:
+        if cls._is_eval_stem(cfg_file.stem):
+            return True
+        return cls._is_eval_only_embodied_yaml(cls._read_yaml_dict(cfg_file))
+
     def _classify_embodied_config(self, cfg_file: Path) -> RecipeSpec:
         stem = cfg_file.stem
         lower = stem.lower()
@@ -318,110 +540,144 @@ class RecipeCatalog:
 
         if "collect" in lower:
             if "collect_dataset" in lower:
-                entry = (
-                    self.repo_root
-                    / "examples/reward/realworld_collect_process_dataset.py"
+                return RecipeSpec(
+                    name=stem,
+                    runner="reward",
+                    mode=RecipeMode.COLLECT,
+                    config_file=cfg_file,
+                    config_dir=cfg_file.parent,
+                    entry_script=self.repo_root
+                    / RUNNER_SPECS["reward"].entries[RecipeMode.COLLECT],
+                    env_profile="reward",
+                    inject_log_path=True,
                 )
-            elif "collect_data" in lower or is_realworld:
+            if "collect_data" in lower or is_realworld:
                 entry = self.repo_root / "examples/embodiment/collect_real_data.py"
                 env_profile = "embodied_real"
             else:
                 entry = self.repo_root / "examples/embodiment/train_embodied_agent.py"
-            mode = RecipeMode.COLLECT
-        elif "d4rl" in lower or "offline" in lower:
             return RecipeSpec(
                 name=stem,
-                family=RecipeFamily.OFFLINE_RL,
-                mode=RecipeMode.TRAIN,
+                runner="embodied",
+                mode=RecipeMode.COLLECT,
                 config_file=cfg_file,
                 config_dir=cfg_file.parent,
-                entry_script=self.repo_root / "examples/embodiment/train_offline_rl.py",
+                entry_script=entry,
                 env_profile=env_profile,
                 inject_log_path=True,
             )
-        elif self._is_eval_only_embodied_config(cfg_file):
-            entry = self.repo_root / "evaluations/eval_embodied_agent.py"
-            mode = RecipeMode.EVAL
-        elif "async" in lower:
-            entry = self.repo_root / "examples/embodiment/train_async.py"
-            mode = RecipeMode.TRAIN
-        else:
-            entry = self.repo_root / "examples/embodiment/train_embodied_agent.py"
-            mode = RecipeMode.TRAIN
+
+        if "d4rl" in lower or "offline" in lower:
+            return RecipeSpec(
+                name=stem,
+                runner="offline_rl/embodied",
+                mode=RecipeMode.TRAIN,
+                config_file=cfg_file,
+                config_dir=cfg_file.parent,
+                entry_script=self.repo_root
+                / RUNNER_SPECS["offline_rl/embodied"].entries[RecipeMode.TRAIN],
+                env_profile=env_profile,
+                inject_log_path=True,
+            )
+
+        if self._is_eval_only_embodied_config(cfg_file):
+            return RecipeSpec(
+                name=stem,
+                runner="embodied",
+                mode=RecipeMode.EVAL,
+                config_file=cfg_file,
+                config_dir=cfg_file.parent,
+                entry_script=self.repo_root
+                / RUNNER_SPECS["embodied"].entries[RecipeMode.EVAL],
+                env_profile=env_profile,
+                inject_log_path=True,
+            )
+
+        if "async" in lower:
+            return RecipeSpec(
+                name=stem,
+                runner="embodied/async",
+                mode=RecipeMode.TRAIN,
+                config_file=cfg_file,
+                config_dir=cfg_file.parent,
+                entry_script=self.repo_root
+                / RUNNER_SPECS["embodied/async"].entries[RecipeMode.TRAIN],
+                env_profile=env_profile,
+                inject_log_path=True,
+            )
 
         return RecipeSpec(
             name=stem,
-            family=RecipeFamily.EMBODIED,
-            mode=mode,
+            runner="embodied",
+            mode=RecipeMode.TRAIN,
             config_file=cfg_file,
             config_dir=cfg_file.parent,
-            entry_script=entry,
+            entry_script=self.repo_root
+            / RUNNER_SPECS["embodied"].entries[RecipeMode.TRAIN],
             env_profile=env_profile,
             inject_log_path=True,
         )
 
     def _discover_agent_specs(self) -> list[RecipeSpec]:
         agent_sources: tuple[
-            tuple[str, str, Callable[[str], tuple[RecipeMode, str]]], ...
+            tuple[str, str, Callable[[str], tuple[str, RecipeMode]]], ...
         ] = (
             (
                 "searchr1",
                 "examples/agent/searchr1/config",
                 lambda s: (
-                    (RecipeMode.EVAL, "examples/agent/searchr1/eval.py")
-                    if self._is_eval_stem(s)
-                    else (RecipeMode.TRAIN, "examples/agent/searchr1/train.py")
+                    "agent/searchr1",
+                    RecipeMode.EVAL if self._is_eval_stem(s) else RecipeMode.TRAIN,
                 ),
             ),
             (
                 "wideseek_r1",
                 "examples/agent/wideseek_r1/config",
                 lambda s: (
-                    (RecipeMode.EVAL, "examples/agent/wideseek_r1/eval.py")
-                    if self._is_eval_stem(s)
-                    else (RecipeMode.TRAIN, "examples/agent/wideseek_r1/train.py")
+                    "agent/wideseek_r1",
+                    RecipeMode.EVAL if self._is_eval_stem(s) else RecipeMode.TRAIN,
                 ),
             ),
             (
                 "rstar2",
                 "examples/agent/rstar2/config",
-                lambda _s: (RecipeMode.TRAIN, "examples/agent/rstar2/main_rstar2.py"),
+                lambda _s: ("agent/rstar2", RecipeMode.TRAIN),
             ),
             (
                 "coding_online_rl",
                 "examples/agent/coding_online_rl/config",
                 lambda s: (
+                    (
+                        "agent/coding_online_rl_llm_judge"
+                        if "llm_judge" in s.lower()
+                        else "agent/coding_online_rl"
+                    ),
                     RecipeMode.TRAIN,
-                    "examples/agent/coding_online_rl/main_coding_rl_llm_judge.py"
-                    if "llm_judge" in s.lower()
-                    else "examples/agent/coding_online_rl/main_coding_online_rl.py",
                 ),
             ),
             (
                 "calc_x",
                 "examples/agent/agentlightning/calc_x/config",
-                lambda s: (
-                    RecipeMode.EVAL if self._is_eval_stem(s) else RecipeMode.TRAIN,
-                    "examples/agent/agentlightning/calc_x/main.py",
-                ),
+                lambda _s: ("agent/calc_x", RecipeMode.TRAIN),
             ),
         )
         specs: list[RecipeSpec] = []
-        for subgroup, config_rel, classify in agent_sources:
+        for scope, config_rel, classify in agent_sources:
             cfg_dir = self.repo_root / config_rel
             for cfg_file in self._iter_yaml_files(cfg_dir):
-                mode, entry_rel = classify(cfg_file.stem)
+                runner_name, mode = classify(cfg_file.stem)
+                r_spec = RUNNER_SPECS[runner_name]
                 specs.append(
                     RecipeSpec(
                         name=cfg_file.stem,
-                        family=RecipeFamily.AGENT,
+                        runner=runner_name,
                         mode=mode,
                         config_file=cfg_file,
                         config_dir=cfg_dir,
-                        entry_script=self.repo_root / entry_rel,
-                        subgroup=subgroup,
-                        env_profile="agent_reason",
-                        inject_log_path=False,
+                        entry_script=self.repo_root / r_spec.entries[mode],
+                        scope=scope,
+                        env_profile=r_spec.env_profile,
+                        inject_log_path=r_spec.inject_log_path,
                     )
                 )
         return specs
@@ -429,29 +685,27 @@ class RecipeCatalog:
     def _discover_offline_specs(self) -> list[RecipeSpec]:
         offline_dir = self.repo_root / "examples/offline_rl/config"
         matchers: tuple[tuple[Callable[[str], bool], str], ...] = (
-            (
-                lambda s: s.startswith("cfg_rl"),
-                self._OFFLINE_SUBGROUP_ENTRIES["cfg_rl"],
-            ),
-            (lambda s: "recap_value" in s, self._OFFLINE_SUBGROUP_ENTRIES["recap"]),
-            (lambda s: "steam_value" in s, self._OFFLINE_SUBGROUP_ENTRIES["steam"]),
+            (lambda s: s.startswith("cfg_rl"), "offline_rl/cfg_rl"),
+            (lambda s: "recap_value" in s, "offline_rl/recap"),
+            (lambda s: "steam_value" in s, "offline_rl/steam"),
         )
         specs: list[RecipeSpec] = []
         for cfg_file in self._iter_yaml_files(offline_dir):
             lower = cfg_file.stem.lower()
-            entry_rel = next((rel for pred, rel in matchers if pred(lower)), None)
-            if entry_rel is None:
+            runner_name = next((name for pred, name in matchers if pred(lower)), None)
+            if runner_name is None:
                 continue
+            r_spec = RUNNER_SPECS[runner_name]
             specs.append(
                 RecipeSpec(
                     name=cfg_file.stem,
-                    family=RecipeFamily.OFFLINE_RL,
+                    runner=runner_name,
                     mode=RecipeMode.TRAIN,
                     config_file=cfg_file,
                     config_dir=offline_dir,
-                    entry_script=self.repo_root / entry_rel,
-                    env_profile="embodied_sim",
-                    inject_log_path=True,
+                    entry_script=self.repo_root / r_spec.entries[RecipeMode.TRAIN],
+                    env_profile=r_spec.env_profile,
+                    inject_log_path=r_spec.inject_log_path,
                 )
             )
         return specs
@@ -476,13 +730,13 @@ class RecipeCatalog:
                     specs.append(
                         RecipeSpec(
                             name=cfg_file.stem,
-                            family=RecipeFamily.EMBODIED,
+                            runner="embodied",
                             mode=RecipeMode.EVAL,
                             config_file=cfg_file,
                             config_dir=bench_dir,
                             entry_script=self.repo_root
-                            / "evaluations/eval_embodied_agent.py",
-                            subgroup=benchmark,
+                            / RUNNER_SPECS["embodied"].entries[RecipeMode.EVAL],
+                            scope=benchmark,
                             env_profile=env_profile,
                             inject_log_path=True,
                         )
@@ -490,95 +744,86 @@ class RecipeCatalog:
 
         sft_dir = self.repo_root / "examples/sft/config"
         for cfg_file in self._iter_yaml_files(sft_dir):
-            is_vlm = "vlm" in cfg_file.stem.lower()
+            runner_name = "sft/vlm" if "vlm" in cfg_file.stem.lower() else "sft/vla"
+            r_spec = RUNNER_SPECS[runner_name]
             specs.append(
                 RecipeSpec(
                     name=cfg_file.stem,
-                    family=RecipeFamily.SFT,
+                    runner=runner_name,
                     mode=RecipeMode.TRAIN,
                     config_file=cfg_file,
                     config_dir=sft_dir,
-                    entry_script=self.repo_root
-                    / (
-                        "examples/sft/train_vlm_sft.py"
-                        if is_vlm
-                        else "examples/sft/train_vla_sft.py"
-                    ),
-                    env_profile="sft_vlm" if is_vlm else "sft_vla",
-                    inject_log_path=True,
+                    entry_script=self.repo_root / r_spec.entries[RecipeMode.TRAIN],
+                    env_profile=r_spec.env_profile,
+                    inject_log_path=r_spec.inject_log_path,
                 )
             )
 
         specs.extend(self._discover_offline_specs())
 
         diffusion_dir = self.repo_root / "examples/diffusion/config"
+        diff_spec = RUNNER_SPECS["diffusion"]
         for cfg_file in self._iter_yaml_files(diffusion_dir):
             specs.append(
                 RecipeSpec(
                     name=cfg_file.stem,
-                    family=RecipeFamily.DIFFUSION,
+                    runner="diffusion",
                     mode=RecipeMode.TRAIN,
                     config_file=cfg_file,
                     config_dir=diffusion_dir,
-                    entry_script=self.repo_root
-                    / "examples/embodiment/train_embodied_agent.py",
-                    env_profile="diffusion",
-                    inject_log_path=True,
+                    entry_script=self.repo_root / diff_spec.entries[RecipeMode.TRAIN],
+                    env_profile=diff_spec.env_profile,
+                    inject_log_path=diff_spec.inject_log_path,
                 )
             )
 
-        for subgroup in ("math", "vqa"):
-            reason_dir = self.repo_root / "examples/reasoning/config" / subgroup
+        reason_spec = RUNNER_SPECS["reasoning"]
+        for scope in ("math", "vqa"):
+            reason_dir = self.repo_root / "examples/reasoning/config" / scope
             for cfg_file in self._iter_yaml_files(reason_dir):
                 specs.append(
                     RecipeSpec(
                         name=cfg_file.stem,
-                        family=RecipeFamily.REASONING,
+                        runner="reasoning",
                         mode=RecipeMode.TRAIN,
                         config_file=cfg_file,
                         config_dir=reason_dir,
-                        entry_script=self.repo_root / "examples/reasoning/main_grpo.py",
-                        subgroup=subgroup,
-                        env_profile="agent_reason",
-                        inject_log_path=False,
+                        entry_script=self.repo_root
+                        / reason_spec.entries[RecipeMode.TRAIN],
+                        scope=scope,
+                        env_profile=reason_spec.env_profile,
+                        inject_log_path=reason_spec.inject_log_path,
                     )
                 )
 
         specs.extend(self._discover_agent_specs())
 
         reward_dir = self.repo_root / "examples/reward/config"
+        reward_spec = RUNNER_SPECS["reward"]
         for cfg_file in self._iter_yaml_files(reward_dir):
             lower = cfg_file.stem.lower()
             if "teleop" in lower:
                 reward_mode = RecipeMode.EVAL
-                reward_entry = (
-                    self.repo_root / "examples/reward/eval_realworld_teleop.py"
-                )
             elif "collect" in lower:
                 reward_mode = RecipeMode.COLLECT
-                reward_entry = (
-                    self.repo_root
-                    / "examples/reward/realworld_collect_process_dataset.py"
-                )
             else:
                 reward_mode = RecipeMode.TRAIN
-                reward_entry = self.repo_root / "examples/reward/train_reward_model.py"
             specs.append(
                 RecipeSpec(
                     name=cfg_file.stem,
-                    family=RecipeFamily.REWARD,
+                    runner="reward",
                     mode=reward_mode,
                     config_file=cfg_file,
                     config_dir=reward_dir,
-                    entry_script=reward_entry,
-                    env_profile="reward",
-                    inject_log_path=True,
+                    entry_script=self.repo_root / reward_spec.entries[reward_mode],
+                    env_profile=reward_spec.env_profile,
+                    inject_log_path=reward_spec.inject_log_path,
                 )
             )
 
         return sorted(
             specs,
-            key=lambda s: (s.family.value, s.mode.value, s.subgroup, s.name),
+            key=lambda s: (s.runner, s.mode.value, s.scope, s.name),
         )
 
     @classmethod
@@ -587,16 +832,19 @@ class RecipeCatalog:
         recipes: list[RecipeSpec],
         *,
         featured_only: bool = False,
-        family: RecipeFamily | None = None,
+        runner: str | None = None,
         mode: RecipeMode | None = None,
         env: str | None = None,
         model: str | None = None,
         search: str | None = None,
     ) -> list[RecipeSpec]:
-        """Filter discovered recipes by curated set, family, mode, or tokens."""
+        """Filter discovered recipes by curated set, runner, mode, or tokens."""
         filtered = recipes
-        if family is not None:
-            filtered = [r for r in filtered if r.family == family]
+        if runner is not None:
+            valid_runner = cls.validate_runner_filter(runner)
+            filtered = [
+                r for r in filtered if cls.runner_matches(r.runner, valid_runner)
+            ]
         if mode is not None:
             filtered = [r for r in filtered if r.mode == mode]
         if env:
@@ -604,7 +852,7 @@ class RecipeCatalog:
             filtered = [
                 r
                 for r in filtered
-                if token in r.name.lower() or token in r.subgroup.lower()
+                if token in r.name.lower() or token in r.scope.lower()
             ]
         if model:
             token = model.lower()
@@ -616,16 +864,16 @@ class RecipeCatalog:
                 for r in filtered
                 if all(
                     token in r.name.lower()
-                    or token in r.subgroup.lower()
-                    or token in r.family.value
+                    or token in r.scope.lower()
+                    or token in r.runner.lower()
                     or token in r.mode.value
                     for token in tokens
                 )
             ]
         if featured_only:
             order = {key: idx for idx, key in enumerate(cls.FEATURED_RECIPES)}
-            featured = [r for r in filtered if (r.family, r.mode, r.name) in order]
-            featured.sort(key=lambda r: order[(r.family, r.mode, r.name)])
+            featured = [r for r in filtered if (r.runner, r.mode, r.name) in order]
+            featured.sort(key=lambda r: order[(r.runner, r.mode, r.name)])
             return featured
         return filtered
 
@@ -711,12 +959,17 @@ class RecipeCatalog:
 
         return sorted(searchpath_vars), sorted(body_vars)
 
+    def _runner_search_dirs(self, spec: RecipeSpec) -> list[Path]:
+        dirs = [spec.config_dir, *spec.searchpath]
+        r_spec = RUNNER_SPECS.get(spec.runner)
+        if r_spec is not None:
+            dirs.extend(self.repo_root / p for p in r_spec.searchpath)
+        return dirs
+
     def extract_component_placement(self, spec: RecipeSpec) -> dict[str, Any] | None:
         """Resolve ``cluster.component_placement`` for ``spec`` walking ``defaults:``."""
         search_dirs = [
-            spec.config_dir,
-            *spec.searchpath,
-            self.repo_root / self._FAMILY_CONFIG_ROOTS[spec.family],
+            *self._runner_search_dirs(spec),
             self.repo_root / "examples/embodiment/config",
         ]
         return self._extract_placement_from_yaml(
@@ -795,11 +1048,7 @@ class RecipeCatalog:
     def inspect(self, spec: RecipeSpec) -> dict[str, Any]:
         """Extract metadata summary for ``rlinf show``."""
         parsed = self._read_yaml_dict(spec.config_file)
-        search_dirs = [
-            spec.config_dir,
-            *spec.searchpath,
-            self.repo_root / self._FAMILY_CONFIG_ROOTS[spec.family],
-        ]
+        search_dirs = self._runner_search_dirs(spec)
         searchpath_vars, body_vars = self.extract_required_env_vars(
             spec.config_file, search_dirs=search_dirs
         )
@@ -848,10 +1097,16 @@ class RecipeCatalog:
 
         rel_cfg = _rel(spec.config_file)
         launch_target = rel_cfg if spec.is_external else spec.qualified_name
+        runner_flag = ""
+        if (
+            spec.is_external
+            and self.read_yaml_runner_type(spec.config_file) != spec.runner
+        ):
+            runner_flag = f"--runner {spec.runner} "
         return {
             "name": spec.name,
             "qualified_name": spec.qualified_name,
-            "family": spec.family.value,
+            "runner": spec.runner,
             "mode": spec.mode.value,
             "config_file": rel_cfg,
             "entry_script": _rel(spec.entry_script),
@@ -863,302 +1118,67 @@ class RecipeCatalog:
             "max_steps": runner.get("max_steps"),
             "model_path": model_path,
             "required_env_vars": user_env_vars,
-            "launch_command": f"rlinf {spec.mode.value} {launch_target}",
+            "launch_command": f"rlinf {spec.mode.value} {runner_flag}{launch_target}",
         }
-
-    @classmethod
-    def _infer_external_family_and_subgroup(
-        cls, yaml_path: Path, parsed: dict[str, Any]
-    ) -> tuple[RecipeFamily, str]:
-        parent_parts = [p.lower() for p in yaml_path.parent.parts]
-        for part in reversed(parent_parts):
-            if part in cls._AGENT_SUBGROUP_ALIASES:
-                return RecipeFamily.AGENT, cls._AGENT_SUBGROUP_ALIASES[part]
-        if "sft" in parent_parts:
-            return (
-                (RecipeFamily.REWARD, "")
-                if "reward" in yaml_path.stem.lower()
-                else (RecipeFamily.SFT, "")
-            )
-        for token, fam in cls._DIR_FAMILY_MAP:
-            if token in parent_parts:
-                return fam, ""
-
-        runner = parsed.get("runner")
-        task_type = runner.get("task_type") if isinstance(runner, dict) else None
-        if isinstance(task_type, str):
-            lower_task = task_type.lower()
-            for token, fam in cls._TASK_TYPE_FAMILY_MAP:
-                if token in lower_task:
-                    return fam, ""
-
-        lower_name = yaml_path.stem.lower()
-        if "sft" in lower_name:
-            return RecipeFamily.SFT, ""
-        if "d4rl" in lower_name or "offline" in lower_name:
-            return RecipeFamily.OFFLINE_RL, ""
-        return RecipeFamily.EMBODIED, ""
-
-    def _resolve_agent_entry(self, subgroup: str, mode: RecipeMode, lower: str) -> Path:
-        canonical = self._AGENT_SUBGROUP_ALIASES.get(subgroup.lower(), subgroup.lower())
-        dispatch: dict[str, Callable[[], str]] = {
-            "searchr1": lambda: (
-                "examples/agent/searchr1/eval.py"
-                if mode == RecipeMode.EVAL
-                else "examples/agent/searchr1/train.py"
-            ),
-            "wideseek_r1": lambda: (
-                "examples/agent/wideseek_r1/eval.py"
-                if mode == RecipeMode.EVAL
-                else "examples/agent/wideseek_r1/train.py"
-            ),
-            "rstar2": lambda: "examples/agent/rstar2/main_rstar2.py",
-            "coding_online_rl": lambda: (
-                "examples/agent/coding_online_rl/main_coding_rl_llm_judge.py"
-                if "llm_judge" in lower
-                else "examples/agent/coding_online_rl/main_coding_online_rl.py"
-            ),
-            "calc_x": lambda: "examples/agent/agentlightning/calc_x/main.py",
-        }
-        builder = dispatch.get(canonical)
-        if builder is None:
-            supported = ", ".join(sorted(set(self._AGENT_SUBGROUP_ALIASES.values())))
-            raise ValueError(
-                f"Unknown agent subgroup '{subgroup}'. Expected one of: {supported}."
-            )
-        return self.repo_root / builder()
-
-    def _external_agent_spec(
-        self,
-        yaml_path: Path,
-        mode: RecipeMode,
-        subgroup: str,
-        _has_sp: bool,
-        _use_async: bool,
-    ) -> tuple[Path, str, tuple[Path, ...]]:
-        if not subgroup:
-            supported = ", ".join(sorted(set(self._AGENT_SUBGROUP_ALIASES.values())))
-            raise ValueError(
-                f"Cannot determine agent entry script for '{yaml_path}'. "
-                f"Pass '--subgroup' with one of: {supported}."
-            )
-        entry = self._resolve_agent_entry(subgroup, mode, yaml_path.stem.lower())
-        return entry, "agent_reason", ()
-
-    def _external_reward_spec(
-        self,
-        yaml_path: Path,
-        mode: RecipeMode,
-        _subgroup: str,
-        has_sp: bool,
-        _use_async: bool,
-    ) -> tuple[Path, str, tuple[Path, ...]]:
-        lower = yaml_path.stem.lower()
-        if mode == RecipeMode.EVAL or "teleop" in lower:
-            entry = self.repo_root / "examples/reward/eval_realworld_teleop.py"
-        elif mode == RecipeMode.COLLECT or "collect" in lower:
-            entry = (
-                self.repo_root / "examples/reward/realworld_collect_process_dataset.py"
-            )
-        else:
-            entry = self.repo_root / "examples/reward/train_reward_model.py"
-        sp = (
-            ()
-            if has_sp
-            else (self.repo_root / self._FAMILY_CONFIG_ROOTS[RecipeFamily.REWARD],)
-        )
-        return entry, "reward", sp
-
-    def _external_sft_spec(
-        self,
-        yaml_path: Path,
-        mode: RecipeMode,
-        subgroup: str,
-        has_sp: bool,
-        _use_async: bool,
-    ) -> tuple[Path, str, tuple[Path, ...]]:
-        if mode != RecipeMode.TRAIN:
-            raise ValueError(
-                f"Family 'sft' does not support '{mode.value}' mode for '{yaml_path}'. "
-                "Use 'rlinf train' instead."
-            )
-        lower = yaml_path.stem.lower()
-        if subgroup:
-            sub_l = subgroup.lower()
-            if sub_l not in ("vla", "vlm"):
-                raise ValueError(
-                    f"Unknown SFT subgroup '{subgroup}'. Expected one of: vla, vlm."
-                )
-            is_vlm = sub_l == "vlm"
-        else:
-            is_vlm = "vlm" in lower
-        entry = self.repo_root / (
-            "examples/sft/train_vlm_sft.py"
-            if is_vlm
-            else "examples/sft/train_vla_sft.py"
-        )
-        sp = (
-            ()
-            if has_sp
-            else (self.repo_root / self._FAMILY_CONFIG_ROOTS[RecipeFamily.SFT],)
-        )
-        return entry, ("sft_vlm" if is_vlm else "sft_vla"), sp
-
-    def _external_offline_spec(
-        self,
-        yaml_path: Path,
-        mode: RecipeMode,
-        subgroup: str,
-        has_sp: bool,
-        _use_async: bool,
-    ) -> tuple[Path, str, tuple[Path, ...]]:
-        if mode != RecipeMode.TRAIN:
-            raise ValueError(
-                f"Family 'offline_rl' does not support '{mode.value}' mode for '{yaml_path}'. "
-                "Use 'rlinf train' instead."
-            )
-        lower = yaml_path.stem.lower()
-        if subgroup:
-            sub_l = subgroup.lower()
-            if sub_l not in self._OFFLINE_SUBGROUP_ENTRIES:
-                supported = ", ".join(sorted(self._OFFLINE_SUBGROUP_ENTRIES))
-                raise ValueError(
-                    f"Unknown offline_rl subgroup '{subgroup}'. Expected one of: {supported}."
-                )
-            entry_rel = self._OFFLINE_SUBGROUP_ENTRIES[sub_l]
-        else:
-            token_map = (("cfg", "cfg_rl"), ("recap", "recap"), ("steam", "steam"))
-            key = next((k for tok, k in token_map if tok in lower), "embodied")
-            entry_rel = self._OFFLINE_SUBGROUP_ENTRIES[key]
-        sp = (
-            ()
-            if has_sp
-            else (
-                self.repo_root / self._FAMILY_CONFIG_ROOTS[RecipeFamily.OFFLINE_RL],
-                self.repo_root / "examples/embodiment/config",
-            )
-        )
-        return self.repo_root / entry_rel, "embodied_sim", sp
-
-    def _external_diffusion_spec(
-        self,
-        yaml_path: Path,
-        mode: RecipeMode,
-        _subgroup: str,
-        has_sp: bool,
-        _use_async: bool,
-    ) -> tuple[Path, str, tuple[Path, ...]]:
-        if mode != RecipeMode.TRAIN:
-            raise ValueError(
-                f"Family 'diffusion' does not support '{mode.value}' mode for '{yaml_path}'. "
-                "Use 'rlinf train' instead."
-            )
-        sp = (
-            ()
-            if has_sp
-            else (self.repo_root / self._FAMILY_CONFIG_ROOTS[RecipeFamily.DIFFUSION],)
-        )
-        return (
-            self.repo_root / "examples/embodiment/train_embodied_agent.py",
-            "diffusion",
-            sp,
-        )
-
-    def _external_reasoning_spec(
-        self,
-        yaml_path: Path,
-        mode: RecipeMode,
-        _subgroup: str,
-        _has_sp: bool,
-        _use_async: bool,
-    ) -> tuple[Path, str, tuple[Path, ...]]:
-        if mode != RecipeMode.TRAIN:
-            raise ValueError(
-                f"Family 'reasoning' does not support '{mode.value}' mode for '{yaml_path}'. "
-                "Use 'rlinf train' instead."
-            )
-        return self.repo_root / "examples/reasoning/main_grpo.py", "agent_reason", ()
-
-    def _external_embodied_spec(
-        self,
-        yaml_path: Path,
-        mode: RecipeMode,
-        _subgroup: str,
-        has_sp: bool,
-        use_async: bool,
-    ) -> tuple[Path, str, tuple[Path, ...]]:
-        lower = yaml_path.stem.lower()
-        embodied_cfg = self.repo_root / "examples/embodiment/config"
-        is_real = self._is_real_env_config(yaml_path, [yaml_path.parent, embodied_cfg])
-        env_profile = "embodied_real" if is_real else "embodied_sim"
-        sp = () if has_sp else (embodied_cfg,)
-
-        if mode == RecipeMode.EVAL:
-            return (
-                self.repo_root / "evaluations/eval_embodied_agent.py",
-                env_profile,
-                sp,
-            )
-        if mode == RecipeMode.COLLECT:
-            if "collect_dataset" in lower:
-                entry = (
-                    self.repo_root
-                    / "examples/reward/realworld_collect_process_dataset.py"
-                )
-            elif "collect_data" in lower or is_real:
-                entry = self.repo_root / "examples/embodiment/collect_real_data.py"
-                env_profile = "embodied_real"
-            else:
-                entry = self.repo_root / "examples/embodiment/train_embodied_agent.py"
-                env_profile = "embodied_sim"
-            return entry, env_profile, sp
-        entry = (
-            self.repo_root / "examples/embodiment/train_async.py"
-            if use_async
-            else self.repo_root / "examples/embodiment/train_embodied_agent.py"
-        )
-        return entry, env_profile, sp
 
     def _build_external_spec(
         self,
         yaml_path: Path,
         mode: RecipeMode,
-        family: RecipeFamily | None,
-        subgroup: str | None,
+        runner: str | None,
         use_async: bool,
     ) -> RecipeSpec:
-        parsed = self._read_yaml_dict(yaml_path)
-        inferred_family, inferred_subgroup = self._infer_external_family_and_subgroup(
-            yaml_path, parsed
-        )
-        resolved_family = family or inferred_family
-        resolved_subgroup = (
-            self._AGENT_SUBGROUP_ALIASES.get(subgroup.lower(), subgroup)
-            if subgroup
-            else inferred_subgroup
-        )
-        has_searchpath = self._yaml_declares_searchpath(parsed)
+        declared_runner = runner or self.read_yaml_runner_type(yaml_path)
+        if not declared_runner:
+            supported = ", ".join(self.SUPPORTED_RUNNERS)
+            raise ValueError(
+                f"Cannot determine runner for '{yaml_path}': set 'runner.type' in the "
+                f"YAML or pass '--runner <name>'. Supported runners: {supported}."
+            )
 
-        builders = {
-            RecipeFamily.AGENT: self._external_agent_spec,
-            RecipeFamily.REWARD: self._external_reward_spec,
-            RecipeFamily.SFT: self._external_sft_spec,
-            RecipeFamily.OFFLINE_RL: self._external_offline_spec,
-            RecipeFamily.DIFFUSION: self._external_diffusion_spec,
-            RecipeFamily.REASONING: self._external_reasoning_spec,
-            RecipeFamily.EMBODIED: self._external_embodied_spec,
-        }
-        entry_script, env_profile, searchpath = builders[resolved_family](
-            yaml_path, mode, resolved_subgroup, has_searchpath, use_async
+        r_spec = self.validate_concrete_runner(declared_runner)
+        if use_async:
+            if r_spec.name == "embodied" and mode == RecipeMode.TRAIN:
+                r_spec = RUNNER_SPECS["embodied/async"]
+            elif r_spec.name != "embodied/async" or mode != RecipeMode.TRAIN:
+                raise ValueError(
+                    f"'--async' is only supported for 'embodied' training, not "
+                    f"runner '{r_spec.name}' in '{mode.value}' mode."
+                )
+
+        if mode not in r_spec.entries:
+            supported_modes = ", ".join(m.value for m in r_spec.entries)
+            raise ValueError(
+                f"Runner '{r_spec.name}' does not support '{mode.value}' mode for "
+                f"'{yaml_path}' (supported modes: {supported_modes})."
+            )
+
+        parsed = self._read_yaml_dict(yaml_path)
+        has_searchpath = self._yaml_declares_searchpath(parsed)
+        yaml_dir = yaml_path.parent.resolve()
+        searchpath = (
+            ()
+            if has_searchpath
+            else tuple(
+                self.repo_root / p
+                for p in r_spec.searchpath
+                if (self.repo_root / p).resolve() != yaml_dir
+            )
         )
+
+        env_profile = r_spec.env_profile
+        if r_spec.name in ("embodied", "embodied/async"):
+            embodied_cfg = self.repo_root / "examples/embodiment/config"
+            if self._is_real_env_config(yaml_path, [yaml_path.parent, embodied_cfg]):
+                env_profile = "embodied_real"
+
         return RecipeSpec(
             name=yaml_path.stem,
-            family=resolved_family,
+            runner=r_spec.name,
             mode=mode,
             config_file=yaml_path,
             config_dir=yaml_path.parent,
-            entry_script=entry_script,
-            subgroup=resolved_subgroup,
+            entry_script=self.repo_root / r_spec.entries[mode],
             env_profile=env_profile,
             inject_log_path=False,
             searchpath=searchpath,
@@ -1173,65 +1193,97 @@ class RecipeCatalog:
     ) -> RecipeSpec:
         entry = spec.entry_script
         resolved_mode = spec.mode
+        resolved_runner = spec.runner
         if (
             mode == RecipeMode.EVAL
-            and spec.family == RecipeFamily.EMBODIED
+            and spec.runner in ("embodied", "embodied/async")
             and spec.mode == RecipeMode.TRAIN
         ):
-            entry = self.repo_root / "evaluations/eval_embodied_agent.py"
+            entry = self.repo_root / RUNNER_SPECS["embodied"].entries[RecipeMode.EVAL]
             resolved_mode = RecipeMode.EVAL
-        elif (
-            use_async
-            and spec.family == RecipeFamily.EMBODIED
-            and mode == RecipeMode.TRAIN
-            and spec.mode == RecipeMode.TRAIN
-        ):
-            entry = self.repo_root / "examples/embodiment/train_async.py"
+            resolved_runner = "embodied"
+        elif use_async:
+            if (
+                spec.runner in ("embodied", "embodied/async")
+                and mode == RecipeMode.TRAIN
+                and spec.mode == RecipeMode.TRAIN
+            ):
+                entry = (
+                    self.repo_root
+                    / RUNNER_SPECS["embodied/async"].entries[RecipeMode.TRAIN]
+                )
+                resolved_runner = "embodied/async"
+            else:
+                raise ValueError(
+                    f"'--async' is only supported for 'embodied' training, not "
+                    f"runner '{spec.runner}' in '{mode.value}' mode."
+                )
 
         if resolved_mode != mode:
             raise ValueError(
                 f"Recipe '{spec.qualified_name}' is a {spec.mode.value} recipe, not "
                 f"{mode.value}. Did you mean 'rlinf {spec.mode.value} {spec.qualified_name}'?"
             )
-        if entry == spec.entry_script and resolved_mode == spec.mode:
+        if (
+            entry == spec.entry_script
+            and resolved_mode == spec.mode
+            and resolved_runner == spec.runner
+        ):
             return spec
         return RecipeSpec(
             name=spec.name,
-            family=spec.family,
+            runner=resolved_runner,
             mode=resolved_mode,
             config_file=spec.config_file,
             config_dir=spec.config_dir,
             entry_script=entry,
-            subgroup=spec.subgroup,
+            scope=spec.scope,
             env_profile=spec.env_profile,
             inject_log_path=spec.inject_log_path,
             searchpath=spec.searchpath,
             is_external=spec.is_external,
         )
 
+    def _is_in_catalog_tree(self, resolved_path: Path) -> bool:
+        repo_resolved = self.repo_root.resolve()
+        for sub in ("examples", "evaluations"):
+            try:
+                resolved_path.relative_to(repo_resolved / sub)
+                return True
+            except ValueError:
+                continue
+        return False
+
     def resolve(
         self,
         target: str,
         mode: RecipeMode,
         *,
-        family: RecipeFamily | None = None,
-        subgroup: str | None = None,
+        runner: str | None = None,
         benchmark: str | None = None,
         use_async: bool = False,
     ) -> RecipeSpec:
         """Resolve a recipe name or local YAML path to a concrete :class:`RecipeSpec`."""
-        all_recipes = self.discover()
-        effective_subgroup = benchmark or subgroup
-
         candidate_path = Path(target).expanduser()
         if candidate_path.is_file():
             resolved_path = candidate_path.resolve()
-            for spec in all_recipes:
-                if spec.config_file.resolve() == resolved_path:
-                    return self._apply_mode_overrides(spec, mode, use_async)
-            return self._build_external_spec(
-                resolved_path, mode, family, effective_subgroup, use_async
-            )
+            if self._is_in_catalog_tree(resolved_path):
+                for spec in self.discover():
+                    if spec.config_file.resolve() == resolved_path:
+                        if runner is None or spec.runner == runner.strip():
+                            return self._apply_mode_overrides(spec, mode, use_async)
+                        if (
+                            runner.strip() == "embodied/async"
+                            and spec.runner == "embodied"
+                            and mode == RecipeMode.TRAIN
+                        ):
+                            return self._apply_mode_overrides(
+                                spec, mode, use_async=True
+                            )
+                        break
+            return self._build_external_spec(resolved_path, mode, runner, use_async)
+
+        all_recipes = self.discover()
 
         if target.endswith((".yaml", ".yml")) and (
             os.sep in target or target.startswith(".")
@@ -1241,33 +1293,35 @@ class RecipeCatalog:
                 "or a recipe name from 'rlinf list'."
             )
 
+        valid_runner = (
+            self.validate_runner_filter(runner) if runner is not None else None
+        )
+
         normalized = self._strip_yaml_suffix(target)
-        lookup_subgroup = effective_subgroup
+        lookup_scope = benchmark
         lookup_name = normalized
         if "/" in normalized:
-            lookup_subgroup, lookup_name = normalized.split("/", 1)
-        if lookup_subgroup is not None:
-            lookup_subgroup = self._SUBGROUP_ALIASES.get(
-                lookup_subgroup.lower(), lookup_subgroup
-            )
+            lookup_scope, lookup_name = normalized.split("/", 1)
+        if lookup_scope is not None:
+            lookup_scope = self._SCOPE_ALIASES.get(lookup_scope.lower(), lookup_scope)
 
         pool = [r for r in all_recipes if r.mode == mode]
-        if family is not None:
-            pool = [r for r in pool if r.family == family]
-        if lookup_subgroup is not None:
-            pool = [r for r in pool if r.subgroup == lookup_subgroup]
+        if valid_runner is not None:
+            pool = [r for r in pool if self.runner_matches(r.runner, valid_runner)]
+        if lookup_scope is not None:
+            pool = [r for r in pool if r.scope == lookup_scope]
 
         matches = [r for r in pool if r.name == lookup_name]
 
         if (
             not matches
             and mode == RecipeMode.EVAL
-            and family in (None, RecipeFamily.EMBODIED)
+            and valid_runner in (None, "embodied")
         ):
             embodied_pool = [
                 r
                 for r in all_recipes
-                if r.family == RecipeFamily.EMBODIED
+                if self.runner_matches(r.runner, "embodied")
                 and r.config_dir == self.repo_root / "examples/embodiment/config"
                 and r.name == lookup_name
             ]
@@ -1275,22 +1329,39 @@ class RecipeCatalog:
                 base = embodied_pool[0]
                 return RecipeSpec(
                     name=base.name,
-                    family=RecipeFamily.EMBODIED,
+                    runner="embodied",
                     mode=RecipeMode.EVAL,
                     config_file=base.config_file,
                     config_dir=base.config_dir,
-                    entry_script=self.repo_root / "evaluations/eval_embodied_agent.py",
-                    subgroup=lookup_subgroup or "",
+                    entry_script=self.repo_root
+                    / RUNNER_SPECS["embodied"].entries[RecipeMode.EVAL],
+                    scope=lookup_scope or "",
                     env_profile=base.env_profile,
                     inject_log_path=True,
                 )
+
+        if (
+            not matches
+            and mode == RecipeMode.TRAIN
+            and valid_runner == "embodied/async"
+            and lookup_scope is None
+        ):
+            sync_matches = [
+                r
+                for r in all_recipes
+                if r.mode == RecipeMode.TRAIN
+                and r.runner == "embodied"
+                and r.name == lookup_name
+            ]
+            if len(sync_matches) == 1:
+                return self._apply_mode_overrides(sync_matches[0], mode, use_async=True)
 
         if len(matches) == 1:
             return self._apply_mode_overrides(matches[0], mode, use_async)
 
         if len(matches) > 1:
             commands = ", ".join(
-                f"'rlinf {mode.value} --family {m.family.value} {m.qualified_name}'"
+                f"'rlinf {mode.value} --runner {m.runner} {m.qualified_name}'"
                 for m in matches
             )
             raise ValueError(
@@ -1298,7 +1369,22 @@ class RecipeCatalog:
                 f"Disambiguate with one of: {commands}."
             )
 
-        other_matches = [r for r in all_recipes if r.name == lookup_name]
+        same_mode_other_filter = [
+            r for r in all_recipes if r.name == lookup_name and r.mode == mode
+        ]
+        if same_mode_other_filter:
+            suggestions = ", ".join(
+                f"'rlinf {m.mode.value} --runner {m.runner} {m.qualified_name}'"
+                for m in same_mode_other_filter
+            )
+            raise ValueError(
+                f"Recipe '{target}' does not match the requested filter. "
+                f"Did you mean: {suggestions}?"
+            )
+
+        other_matches = [
+            r for r in all_recipes if r.name == lookup_name and r.mode != mode
+        ]
         if other_matches:
             suggestions = ", ".join(
                 f"'rlinf {m.mode.value} {m.qualified_name}'" for m in other_matches
@@ -1321,39 +1407,58 @@ class RecipeCatalog:
         target: str,
         *,
         mode: RecipeMode | None = None,
-        family: RecipeFamily | None = None,
-        subgroup: str | None = None,
+        runner: str | None = None,
     ) -> RecipeSpec:
         """Resolve ``target`` across modes (used by ``rlinf show``)."""
         if mode is not None:
-            return self.resolve(target, mode, family=family, subgroup=subgroup)
+            return self.resolve(target, mode, runner=runner)
 
-        all_recipes = self.discover()
         candidate_path = Path(target).expanduser()
         if candidate_path.is_file():
             resolved_path = candidate_path.resolve()
-            for spec in all_recipes:
-                if spec.config_file.resolve() == resolved_path:
-                    return spec
-            parsed = self._read_yaml_dict(resolved_path)
-            inferred_family, _ = self._infer_external_family_and_subgroup(
-                resolved_path, parsed
-            )
-            effective_family = family or inferred_family
-            if effective_family in self._TRAIN_ONLY_FAMILIES:
-                inferred_mode = RecipeMode.TRAIN
-            elif self._is_eval_stem(resolved_path.stem) or (
-                effective_family == RecipeFamily.EMBODIED
-                and self._is_eval_only_embodied_config(resolved_path)
-            ):
-                inferred_mode = RecipeMode.EVAL
-            elif "collect" in resolved_path.stem.lower():
-                inferred_mode = RecipeMode.COLLECT
+            if runner is None and self._is_in_catalog_tree(resolved_path):
+                for spec in self.discover():
+                    if spec.config_file.resolve() == resolved_path:
+                        return spec
+            declared_runner = runner or self.read_yaml_runner_type(resolved_path)
+            if not declared_runner:
+                supported = ", ".join(self.SUPPORTED_RUNNERS)
+                raise ValueError(
+                    f"Cannot determine runner for '{resolved_path}': set 'runner.type' "
+                    f"in the YAML or pass '--runner <name>'. Supported runners: {supported}."
+                )
+            r_spec = self.validate_concrete_runner(declared_runner)
+            if len(r_spec.entries) == 1:
+                inferred_mode = next(iter(r_spec.entries))
             else:
-                inferred_mode = RecipeMode.TRAIN
+                parsed = self._read_yaml_dict(resolved_path)
+                runner_cfg = parsed.get("runner") if isinstance(parsed, dict) else {}
+                task_type = (
+                    runner_cfg.get("task_type")
+                    if isinstance(runner_cfg, dict)
+                    else None
+                )
+                only_eval = (
+                    runner_cfg.get("only_eval")
+                    if isinstance(runner_cfg, dict)
+                    else False
+                )
+                if RecipeMode.EVAL in r_spec.entries and (
+                    task_type == "embodied_eval"
+                    or only_eval is True
+                    or (
+                        r_spec.name == "embodied"
+                        and self._is_eval_only_embodied_yaml(parsed)
+                    )
+                ):
+                    inferred_mode = RecipeMode.EVAL
+                else:
+                    inferred_mode = RecipeMode.TRAIN
             return self._build_external_spec(
-                resolved_path, inferred_mode, family, subgroup, use_async=False
+                resolved_path, inferred_mode, r_spec.name, use_async=False
             )
+
+        all_recipes = self.discover()
 
         if target.endswith((".yaml", ".yml")) and (
             os.sep in target or target.startswith(".")
@@ -1363,28 +1468,30 @@ class RecipeCatalog:
                 "or a recipe name from 'rlinf list'."
             )
 
+        valid_runner = (
+            self.validate_runner_filter(runner) if runner is not None else None
+        )
+
         normalized = self._strip_yaml_suffix(target)
-        lookup_subgroup = subgroup
+        lookup_scope = None
         lookup_name = normalized
         if "/" in normalized:
-            lookup_subgroup, lookup_name = normalized.split("/", 1)
-        if lookup_subgroup is not None:
-            lookup_subgroup = self._SUBGROUP_ALIASES.get(
-                lookup_subgroup.lower(), lookup_subgroup
-            )
+            lookup_scope, lookup_name = normalized.split("/", 1)
+        if lookup_scope is not None:
+            lookup_scope = self._SCOPE_ALIASES.get(lookup_scope.lower(), lookup_scope)
 
         pool = all_recipes
-        if family is not None:
-            pool = [r for r in pool if r.family == family]
-        if lookup_subgroup is not None:
-            pool = [r for r in pool if r.subgroup == lookup_subgroup]
+        if valid_runner is not None:
+            pool = [r for r in pool if self.runner_matches(r.runner, valid_runner)]
+        if lookup_scope is not None:
+            pool = [r for r in pool if r.scope == lookup_scope]
 
         matches = [r for r in pool if r.name == lookup_name]
         if len(matches) == 1:
             return matches[0]
         if len(matches) > 1:
             options = ", ".join(
-                f"--mode {m.mode.value} --family {m.family.value} {m.qualified_name}"
+                f"--mode {m.mode.value} --runner {m.runner} {m.qualified_name}"
                 for m in matches
             )
             raise ValueError(

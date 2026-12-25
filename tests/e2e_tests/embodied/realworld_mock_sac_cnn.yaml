@@ -45,6 +45,7 @@ cluster:
             camera_serials: ["MOCK0001"]
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: /workspace/results/realworld_mock_sac_cnn

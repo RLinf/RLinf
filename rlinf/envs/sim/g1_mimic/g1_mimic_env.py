@@ -39,10 +39,13 @@ from rlinf.utils.utils import seed_everything
 class G1MimicEnv:
     """One rank's G1 motion-tracking training envs.
 
-    Resets draw a library frame (uniformly by default, or from an injected
-    reset sampler), write that frame with mjlab's reset noise, and point the
+    Resets draw a library frame (uniformly by default, from a pushed bin
+    probability vector via :meth:`set_reset_probs`, or from an injected reset
+    sampler), write that frame with mjlab's reset noise, and point the
     reference clock at the next frame, the target of the first step.
     """
+
+    _reset_probs: torch.Tensor | None = None
 
     def __init__(
         self,
@@ -74,10 +77,25 @@ class G1MimicEnv:
             enabled=bool(cfg.torch_compile), dynamic=False
         )
         self.reset_sampler = None
+        self._reset_probs = None
         self.prev_action = torch.zeros(self.num_envs, ACTION_DIM, device=self.device)
         self._observed: dict[str, torch.Tensor] = {}
         self._clear_metrics()
         self._reset(torch.arange(self.num_envs, device=self.device))
+
+    def spec(self) -> dict[str, object]:
+        """Static simulator metadata cached once on :class:`EnvServer` startup."""
+        return {
+            "num_envs": self.num_envs,
+            "device": str(self.device),
+            "encoding_dim": int(self.representation.encoding_dim),
+            "state_dim": int(self.representation.state_dim),
+            "motion_ends": self.motion.ends.detach().cpu().tolist(),
+        }
+
+    def set_reset_probs(self, probs: torch.Tensor) -> None:
+        """Update bin-sampling probabilities pushed by :class:`SuperMimicEnvWorker`."""
+        self._reset_probs = probs.to(device=self.device, dtype=torch.float32)
 
     def set_reset_sampler(self, reset_sampler) -> None:
         """Attach an algorithm-owned reset sampler (``sample``/``record``)."""
@@ -92,7 +110,16 @@ class G1MimicEnv:
         frame_count = self.motion.num_frames
         if frame_count <= 1:
             return torch.zeros(count, dtype=torch.long, device=self.device)
-        frames = torch.randint(0, frame_count - 1, (count,), device=self.device)
+        if self._reset_probs is not None:
+            bin_count = int(self._reset_probs.shape[0])
+            bins = torch.multinomial(self._reset_probs, count, replacement=True)
+            last = frame_count - 2
+            low = bins * last // bin_count
+            span = ((bins + 1) * last // bin_count - low).clamp(min=1)
+            jitter = (torch.rand(count, device=self.device) * span).long()
+            frames = (low + jitter).clamp(max=last)
+        else:
+            frames = torch.randint(0, frame_count - 1, (count,), device=self.device)
         ends = self.motion.ends.to(self.device)
         offsets = self.motion.offsets.to(self.device)
         clip = torch.searchsorted(ends, frames, right=True)
@@ -200,6 +227,9 @@ class G1MimicEnv:
             "sim_context": context,
             "reward": reward,
             "pd_target": sim.pd_offset + sim.action_scale * executed,
+            "scored_frame": result["frame"],
+            "clip_end": result["clip_end"],
+            "timed_out": result["timeout"] & ~result["clip_end"],
         }
         # The transition keeps ``executed``; resetting envs zeroes prev_action.
         self.prev_action.copy_(executed)

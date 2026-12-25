@@ -35,6 +35,7 @@ from .routing import (
 )
 from .worker import Worker, WorkerAddress
 from .worker_group import (
+    ErrorPolicy,
     WorkerGroup,
     WorkerGroupFunc,
     WorkerGroupFuncExecutionError,
@@ -61,6 +62,7 @@ __all__ = [
     "merge_batches",
     "split_batch",
     "validate_batch_size",
+    "ErrorPolicy",
     "Worker",
     "WorkerAddress",
     "WorkerGroup",

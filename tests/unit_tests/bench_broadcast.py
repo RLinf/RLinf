@@ -39,7 +39,7 @@ receivers:
      receiver and then awaits every handle; each receiver issues a single
      async ``recv`` and waits on it.
   3. ``ring``: ``Worker.broadcast(...)`` with
-     ``CollectiveGroupOptions(use_ring_broadcast=True)``. The source sends
+     ``ConnectionOptions(use_ring_broadcast=True)``. The source sends
      each tensor to the first receiver; the first receiver async-broadcasts
      tensor K to the other receivers while it concurrently receives tensor
      K+1 from the source.
@@ -94,7 +94,7 @@ import torch
 
 from rlinf.scheduler import (
     Cluster,
-    CollectiveGroupOptions,
+    ConnectionOptions,
     NodePlacementStrategy,
     Worker,
 )
@@ -269,10 +269,10 @@ class _BroadcastBenchWorker(Worker):
         return [self._make_payload(s, dtype_name) for s in sizes if s > 0]
 
     @staticmethod
-    def _broadcast_options(use_ring: bool) -> Optional[CollectiveGroupOptions]:
+    def _broadcast_options(use_ring: bool) -> Optional[ConnectionOptions]:
         if not use_ring:
             return None
-        return CollectiveGroupOptions(use_ring_broadcast=True)
+        return ConnectionOptions(use_ring_broadcast=True)
 
 
 class SenderWorker(_BroadcastBenchWorker):
@@ -296,7 +296,7 @@ class SenderWorker(_BroadcastBenchWorker):
         for r in range(num_receivers):
             self.send(tiny, dst_group_name=RECEIVER_GROUP_NAME, dst_rank=r)
         if prime_ring:
-            ring_opts = CollectiveGroupOptions(use_ring_broadcast=True)
+            ring_opts = ConnectionOptions(use_ring_broadcast=True)
             self.broadcast([tiny], groups=groups, options=ring_opts)
         self._sync()
 
@@ -313,7 +313,7 @@ class SenderWorker(_BroadcastBenchWorker):
         """Run warmup + timed ``broadcast`` calls for a single tensor size.
 
         When ``use_ring_broadcast`` is True the call goes through the ring
-        broadcast path (``CollectiveGroupOptions.use_ring_broadcast``). When
+        broadcast path (``ConnectionOptions.use_ring_broadcast``). When
         ``num_tensors > 1`` the payload is a list of tensors so the ring's
         per-tensor recv/bcast pipeline can overlap consecutive tensors.
         """
@@ -390,7 +390,7 @@ class ReceiverWorker(_BroadcastBenchWorker):
         self.broadcast(None, groups=groups)
         self.recv(src_group_name=SENDER_GROUP_NAME, src_rank=0)
         if prime_ring:
-            ring_opts = CollectiveGroupOptions(use_ring_broadcast=True)
+            ring_opts = ConnectionOptions(use_ring_broadcast=True)
             self.broadcast(None, groups=groups, options=ring_opts)
         self._sync()
 
@@ -407,7 +407,7 @@ class ReceiverWorker(_BroadcastBenchWorker):
         """Receiver-side mirror of ``SenderWorker.run_broadcast``.
 
         ``options`` must match the sender so the ring-vs-hybrid dispatch
-        agrees across ranks (see ``CollectiveGroup.broadcast`` docstring).
+        agrees across ranks (see ``Connection.broadcast`` docstring).
         ``num_tensors`` itself is irrelevant on the receive side – the
         payload shape is exchanged via metadata – but ``use_ring_broadcast``
         must mirror the sender's option.

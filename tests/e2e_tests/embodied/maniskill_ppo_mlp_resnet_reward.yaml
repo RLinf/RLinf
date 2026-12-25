@@ -22,6 +22,7 @@ cluster:
     reward: 0-0  # Add reward worker placement
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: "/workspace/results/maniskill_ppo_mlp_resnet_reward"

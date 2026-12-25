@@ -40,6 +40,12 @@
      - 否
      - 否
      - ``examples/reasoning/config/math/qwen2.5-1.5b-drpo-fsdp.yaml``
+   * - :doc:`EXPO-FT <expo_ft>`
+     - Off-policy 残差 Actor-Critic
+     - 具身（ManiSkill）
+     - 是（Q 网络集成）
+     - 否
+     - :doc:`FlexRLT <../../examples/embodied/flexrlt>` · ``examples/embodiment/config/maniskill_prefix_expo_ft_openpi_pi05_async.yaml`` · ``examples/embodiment/config/maniskill_prefix_expo_ft_openpi_pi05_eef_preinsert_async.yaml``
    * - :doc:`GRPO <grpo>`
      - 无 critic 组内相对优化
      - 具身、推理、智能体、VQA
@@ -90,6 +96,7 @@
    CrossQ <crossq>
    DAPO <dapo>
    DRPO <drpo>
+   EXPO-FT <expo_ft>
    GRPO <grpo>
    IQL <iql>
    PPO <ppo>

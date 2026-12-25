@@ -19,6 +19,7 @@ cluster:
     actor,env,rollout: all
 
 runner:
+  type: embodied
   task_type: embodied
   weight_sync_interval: 1
   logger:

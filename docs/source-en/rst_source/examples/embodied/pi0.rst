@@ -45,7 +45,7 @@ RL-fine-tune π₀ / π₀.₅ on LIBERO, ManiSkill, MetaWorld, and CALVIN with 
    .. grid-item-card:: Hardware
       :text-align: center
 
-      NVIDIA CUDA · :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA <pi0-hardware>` (π₀ / π₀.₅, LIBERO · ManiSkill)
+      NVIDIA CUDA · :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA · Kunlunxin XPU <pi0-hardware>` (π₀ / π₀.₅, LIBERO · ManiSkill)
 
 | **You'll do:** install → download an SFT checkpoint → pick a config → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a π₀ / π₀.₅ SFT checkpoint (steps below).
@@ -107,7 +107,7 @@ Setup and Run
 
 .. include:: _setup_common.rst
 
-NVIDIA CUDA supports all four environments listed above (select **π₀** or **π₀.₅** below). AMD ROCm, Huawei Ascend CANN, and Moore Threads MUSA support OpenPI π₀ / π₀.₅ on LIBERO and ManiSkill through the shared platform installer and scheduler device API; ManiSkill uses CPU simulation on non-CUDA backends, and MUSA also requires vendor simulator packages.
+NVIDIA CUDA supports all four environments listed above (select **π₀** or **π₀.₅** below). AMD ROCm, Huawei Ascend CANN, Moore Threads MUSA, and Kunlunxin XPU support OpenPI π₀ / π₀.₅ on LIBERO and ManiSkill through the shared platform installer and scheduler device API; ManiSkill uses CPU simulation on non-CUDA backends, and MUSA also requires vendor simulator packages.
 
 .. tab-set::
 
@@ -443,6 +443,75 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
          rlinf train maniskill_ppo_openpi_pi05
 
+   .. tab-item:: Kunlunxin XPU
+      :sync: kunlun
+
+      **1. Install**
+
+      .. include:: _kunlun_libero.rst
+         :end-before: .. model-image
+
+      Inside the container, create and activate the OpenPI environment.
+
+      .. code-block:: bash
+
+         pip install rlinf-cli
+         rlinf install --platform kunlun embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+
+      .. include:: _kunlun_libero.rst
+         :start-after: .. model-image
+
+      The model image includes a preconfigured OpenPI environment. Inside the container, activate the environment and install the RLinf CLI.
+
+      .. code-block:: bash
+
+         source switch_env openpi
+         pip install rlinf-cli
+
+      **2. Download**
+
+      Download the π₀.₅ LIBERO SFT checkpoint or select another LIBERO checkpoint from the model list on the **π₀** or **π₀.₅** tab.
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-Pi05-LIBERO-SFT --local-dir ./RLinf-Pi05-LIBERO-SFT
+
+      .. include:: _model_path.rst
+
+      **3. Launch LIBERO**
+
+      Choose the YAML configuration that matches the model version and task. To train π₀.₅ on LIBERO Spatial with GRPO, set the model path in ``examples/embodiment/config/libero_spatial_grpo_openpi_pi05.yaml`` and adjust the training parameters as needed.
+
+      .. include:: _libero_osmesa.rst
+         :end-before: .. end-osmesa-env
+
+      Start training.
+
+      .. code-block:: bash
+
+         rlinf train libero_spatial_grpo_openpi_pi05
+
+      **ManiSkill on Kunlunxin XPU**
+
+      ManiSkill and LIBERO share the OpenPI environment from step 1. Make sure the environment is active before running the commands below.
+
+      Download the π₀.₅ ManiSkill SFT checkpoint.
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-Pi05-ManiSkill-25Main-SFT --local-dir ./RLinf-Pi05-ManiSkill-25Main-SFT
+
+      In ``examples/embodiment/config/maniskill_ppo_openpi_pi05.yaml``, set ``actor.model.model_path`` to the downloaded checkpoint directory.
+
+      .. include:: _kunlun_maniskill.rst
+
+      Launch PPO training.
+
+      .. code-block:: bash
+
+         rlinf train maniskill_ppo_openpi_pi05
+
+
 .. dropdown:: Advanced configuration (optional)
 
    **OpenPI model and flow-RL parameters**
@@ -459,9 +528,10 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
             openpi:
               torch_compile: False
 
-   **LoRA and FSDP sharding**
+   **Gradient checkpointing and FSDP sharding**
 
-   - Set ``actor.model.is_lora: True`` and ``actor.model.lora_rank: 8`` to fine-tune the VLM with LoRA. Keep ``gradient_checkpointing: False`` in RL recipes (SFT and online DAgger support ``gradient_checkpointing: True`` with ``gradient_checkpointing_use_reentrant: False``; see :doc:`sft_openpi`).
+   - Keep ``gradient_checkpointing: False`` in RL recipes; SFT, CFG, and online DAgger support enabling it alongside ``gradient_checkpointing_use_reentrant: False`` (see :doc:`sft_openpi`).
+   - PEFT LoRA is not supported on RLinf's PyTorch ``Pi0`` backbone; set ``actor.model.openpi.train_expert_only: True`` to freeze the VLM instead.
    - OpenPI supports FSDP1 ``no_shard``, ``shard_grad_op``, and ``full_shard``. Set ``actor.fsdp_config.sharding_strategy: full_shard`` and ``actor.fsdp_config.use_orig_params: true`` to shard training state across actor ranks while keeping the recipe's mixed-precision settings.
 
    **Minimum test case and OOM tuning**
@@ -481,6 +551,93 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
    **Alternative evaluation script**
 
    For per-subtask LIBERO success rates matching upstream OpenPI, or for MetaWorld (which does not support ``env.eval.auto_reset=True``), use the standalone script in `toolkits/standalone_eval_scripts/openpi/README.md <https://github.com/RLinf/RLinf/blob/main/toolkits/standalone_eval_scripts/openpi/README.md>`__.
+
+.. _openpi-batch-invariant:
+
+.. dropdown:: Align rollout and actor log-probabilities with batch-invariant kernels (optional)
+
+   Rollout and actor replay often run with different batch sizes or attention paths, which can produce different log-probabilities for the same action. Enabling ``batch_invariant_ops`` keeps a fixed forward reduction order across batch sizes for OpenPI's patch embedding, linear projections, feed-forward layers, RMSNorm variance, and attention kernels, and routes SigLIP attention through explicit memory-efficient SDPA instead of ``nn.MultiheadAttention``'s inference-only fast path.
+
+   Prerequisites:
+
+   - NVIDIA Ampere (SM80+) or newer GPU.
+   - PyTorch 2.6 or later and Triton.
+
+   **Enable batch-invariant kernels**
+
+   Set ``actor.model.openpi.batch_invariant_ops: True`` in your OpenPI training YAML (or pass ``actor.model.openpi.batch_invariant_ops=true`` on the Hydra CLI):
+
+   .. code-block:: yaml
+
+      actor:
+        model:
+          openpi:
+            batch_invariant_ops: True
+
+   Hugging Face rollout inherits the actor setting unless overridden under ``rollout.model.openpi`` (use the leading ``+`` on the CLI, such as ``+rollout.model.openpi.batch_invariant_ops=false``, because the base config omits ``rollout.model.openpi``). Omit the key or set it to ``False`` to use standard PyTorch operators.
+
+   **Covered layers and scope**
+
+   - **Batch-invariant kernels**: SigLIP image patch embedding, SigLIP encoder projections and MLPs, PaliGemma and action-expert projections, feed-forward layers, RMSNorm variance reductions, adaRMS modulation layers, action/state/time MLPs, value head, and ``flow_noise`` head run on fixed-reduction Triton kernels (FP32 linear inputs compute with TF32x3 and FP32 accumulation). SigLIP and Gemma attention use PyTorch's memory-efficient SDPA backend, while Gemma RoPE stays eager and GELU-GLU / gated residuals use dynamic-shape compilation.
+   - **Standard PyTorch operators and exclusions**: Short-memory temporal attention (``short_memory: True``), PEFT LoRA adapters (``is_lora: True``), RLT token transformers (``use_rlt: True``), and DSRL SAC heads (``task: dsrl``) remain on standard PyTorch operators. ``batch_invariant_ops: True`` cannot be combined with ``pytorch_numerics: True``.
+
+   **Verify parity and overhead**
+
+   - Match weights, attention backend, and forward precision between rollout and actor (see :ref:`Align rollout and actor FSDP mixed precision <openpi-rollout-precision>` for FP32 master weights with BF16 FSDP).
+   - Enable ``algorithm.recompute_logprobs: True`` in YAML (or pass ``+algorithm.recompute_logprobs=True`` on the CLI, since ``algorithm/ppo.yaml`` omits the key) and inspect ``train/actor/rollout_train_joint_logprob_gap_max`` before the first optimizer step.
+   - To fail fast on numerical drift, also set ``algorithm.max_recompute_logprob_gap`` in YAML (or ``+algorithm.max_recompute_logprob_gap=...`` on the CLI).
+   - Benchmark step time and peak GPU memory at your usual batch sizes; fixed tiles primarily add latency during small-batch rollout while actor training and peak GPU memory stay close to baseline.
+
+.. _openpi-rollout-precision:
+
+.. dropdown:: Align rollout and actor FSDP mixed precision (optional)
+
+   Training OpenPI with FP32 master weights and BF16 compute under ``hybrid_engines/openpi_fsdp`` keeps optimizer updates stable while lowering compute cost (see :doc:`../../extending/new_model_fsdp`). Without alignment, the unsharded Hugging Face rollout model stays in uniform FP32 and either hits a BF16/FP32 dtype mismatch during forward or drifts numerically from the actor. Enable ``rollout.match_actor_precision: true`` so rollout mirrors each actor FSDP1 wrapper's parameter, buffer, and input dtypes before weight sync (see :doc:`../../extending/weight_syncer`).
+
+   Prerequisites:
+
+   - Training only (unsupported when ``runner.only_eval=True`` or ``runner.task_type=embodied_eval``).
+   - Match rollout and actor model storage precision (``fp32`` below).
+   - Keep ``actor.fsdp_config.amp_autocast.enabled``, ``actor.fsdp_config.mixed_precision.cast_forward_inputs``, and ``actor.fsdp_config.mixed_precision.cast_root_forward_inputs`` disabled (already ``false`` in ``hybrid_engines/openpi_fsdp``).
+   - For bucket weight sync, keep ``weight_syncer.bucket.bucket_dtype`` set to ``null`` or ``fp32``.
+
+   In configs that inherit ``base/embodied_rl``, add ``hybrid_engines/openpi_fsdp@actor.fsdp_config`` right after it. In standalone configs that list ``hybrid_engines/fsdp@actor.fsdp_config`` directly (such as ``libero_10_grpo_openpi_pi05.yaml``), replace that line in place so it stays before ``_self_`` and any Hydra override entries:
+
+   .. code-block:: yaml
+
+      defaults:
+        # ...
+        - hybrid_engines/openpi_fsdp@actor.fsdp_config
+        - _self_  # keep if present; place openpi_fsdp before _self_ and override entries
+
+      rollout:
+        match_actor_precision: true
+        model:
+          precision: fp32
+
+      actor:
+        model:
+          precision: fp32
+          openpi:
+            embed_dtype: bf16
+        fsdp_config:
+          use_orig_params: true
+          mixed_precision:
+            param_dtype: bf16
+            reduce_dtype: fp32
+            buffer_dtype: fp32
+          wrappers:
+            state_projection:        # π₀ only
+              module_names: [state_proj]
+            value_head:              # PPO only
+              module_names: [value_head]
+          mixed_precision_rules:
+            state_projection: fp32   # π₀ only
+            value_head: fp32         # PPO only
+
+   ``actor.model.openpi.embed_dtype: bf16`` keeps backbone activations in BF16 while master weights stay in FP32. ``hybrid_engines/openpi_fsdp`` already defines the ``fp32`` policy and base wrapper rules (projections, norms, and vision embeddings).
+
+   For π₀.₅, remove both ``state_projection`` entries; when ``add_value_head`` is disabled (such as GRPO), remove both ``value_head`` entries. Omit empty ``wrappers`` and ``mixed_precision_rules`` blocks if neither applies.
 
 Visualization and Results
 -------------------------

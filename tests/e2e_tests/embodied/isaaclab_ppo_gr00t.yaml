@@ -36,6 +36,7 @@ cluster:
             - OMP_NUM_THREADS: 32
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: /workspace/results/isaaclab_ppo_gr00t

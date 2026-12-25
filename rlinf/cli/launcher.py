@@ -73,6 +73,24 @@ class VenvResolver:
             return
         env["PATH"] = os.pathsep.join([entry, *(p for p in existing if p != entry)])
 
+    @staticmethod
+    def python_env_identity(exe: str | Path) -> Path:
+        """Return a venv's root path (or executable path) without dereferencing python symlinks."""
+        path = Path(exe)
+        resolved_dir = path.parent.resolve()
+        venv_root = resolved_dir.parent
+        if (venv_root / "pyvenv.cfg").is_file():
+            return venv_root
+        return resolved_dir / path.name
+
+    @staticmethod
+    def _is_within(path: Path, parent: Path) -> bool:
+        try:
+            path.resolve().relative_to(parent.resolve())
+            return True
+        except ValueError:
+            return False
+
     @classmethod
     def resolve_python(
         cls,
@@ -85,13 +103,19 @@ class VenvResolver:
 
         Resolution order:
         1. Explicit ``--venv`` path (raises ``FileNotFoundError`` if missing).
-        2. Active ``VIRTUAL_ENV`` when it points to a valid Python interpreter.
-        3. Current ``sys.executable`` when running inside an active environment
+        2. Active ``VIRTUAL_ENV`` inside ``repo_root`` (e.g. ``.venv-openpi``
+           selected via ``rlinf use`` or ``source``).
+        3. Repository default ``<repo_root>/.venv`` or ``<repo_root>/.rlinf/venv``
+           when present (takes precedence over external/container-default venvs
+           such as ``/opt/venv/openvla`` or the venv where ``rlinf-cli`` is
+           installed).
+        4. External active ``VIRTUAL_ENV`` when it points to a valid Python
+           interpreter (e.g. Docker ``switch_env`` when no repo ``.venv`` exists).
+        5. Current ``sys.executable`` when running inside an active environment
            (``CONDA_PREFIX`` or ``sys.prefix != sys.base_prefix``) that already
            has RLinf's runtime stack; returns ``Path(sys.prefix).resolve()``
            when ``VIRTUAL_ENV`` is unset so ``bin/activate`` exports still load.
-        4. Default ``<repo_root>/.venv`` when present.
-        5. Current ``sys.executable`` as final fallback.
+        6. Current ``sys.executable`` as final fallback.
         """
         current_py_abs = os.path.abspath(sys.executable)
 
@@ -123,13 +147,14 @@ class VenvResolver:
 
         env_map = os.environ if base_env is None else base_env
         active_venv_raw = env_map.get("VIRTUAL_ENV")
+        external_active: tuple[str, Path] | None = None
         if active_venv_raw:
             active_venv = Path(active_venv_raw).expanduser()
             active_py = cls.venv_python_path(active_venv)
             if active_py.is_file():
                 resolved_active = active_venv.resolve()
                 active_py_abs = os.path.abspath(str(active_py))
-                return (
+                active_pair = (
                     (
                         sys.executable
                         if current_py_abs == active_py_abs
@@ -137,6 +162,25 @@ class VenvResolver:
                     ),
                     resolved_active,
                 )
+                if cls._is_within(resolved_active, repo_root):
+                    return active_pair
+                external_active = active_pair
+
+        for default_venv in (repo_root / ".venv", repo_root / ".rlinf" / "venv"):
+            default_py = cls.venv_python_path(default_venv)
+            if default_py.is_file():
+                default_py_abs = os.path.abspath(str(default_py))
+                return (
+                    (
+                        sys.executable
+                        if current_py_abs == default_py_abs
+                        else default_py_abs
+                    ),
+                    default_venv.resolve(),
+                )
+
+        if external_active is not None:
+            return external_active
 
         if (
             env_map.get("CONDA_PREFIX") or sys.prefix != sys.base_prefix
@@ -146,11 +190,6 @@ class VenvResolver:
                 if cls._activate_script_path(prefix_dir).is_file():
                     return sys.executable, prefix_dir
             return sys.executable, None
-
-        default_venv = repo_root / ".venv"
-        default_py = cls.venv_python_path(default_venv)
-        if default_py.is_file():
-            return os.path.abspath(str(default_py)), default_venv.resolve()
 
         if not env_map.get("CONDA_PREFIX") and sys.prefix != sys.base_prefix:
             prefix_dir = Path(sys.prefix).resolve()
@@ -173,6 +212,15 @@ class VenvResolver:
         active_raw = env.get("VIRTUAL_ENV")
         if active_raw and Path(active_raw).expanduser().resolve() == resolved_venv:
             return env
+        if active_raw:
+            old_bin = str(
+                Path(active_raw).expanduser().resolve()
+                / ("Scripts" if os.name == "nt" else "bin")
+            )
+            env["PATH"] = os.pathsep.join(
+                p for p in env.get("PATH", "").split(os.pathsep) if p and p != old_bin
+            )
+            env.pop("VIRTUAL_ENV", None)
 
         activate_script = resolved_venv / "bin" / "activate"
         bash_bin = shutil.which("bash")
@@ -205,7 +253,21 @@ class VenvResolver:
                             continue
                         parsed[key] = val
                     for key, val in parsed.items():
-                        if base_env.get(key) != val:
+                        if base_env.get(key) == val:
+                            continue
+                        if key == "PYTHONPATH" and base_env.get("PYTHONPATH"):
+                            # Keep caller-specified PYTHONPATH entries ahead of
+                            # entries prepended by bin/activate (e.g. MEGATRON_PATH).
+                            caller_entries = [
+                                p for p in base_env["PYTHONPATH"].split(os.pathsep) if p
+                            ]
+                            activate_entries = [p for p in val.split(os.pathsep) if p]
+                            merged: list[str] = []
+                            for entry in [*caller_entries, *activate_entries]:
+                                if entry not in merged:
+                                    merged.append(entry)
+                            env[key] = os.pathsep.join(merged)
+                        else:
                             env[key] = val
             except (OSError, subprocess.TimeoutExpired):
                 pass
@@ -293,10 +355,10 @@ class LaunchPlanner:
         if extra_pp:
             self._prepend_pythonpath(env, extra_pp)
 
-        if recipe.subgroup == "robocasa365" or "robocasa365" in recipe.name.lower():
+        if recipe.scope == "robocasa365" or "robocasa365" in recipe.name.lower():
             env.setdefault("NUMBA_DISABLE_JIT", "1")
         env.setdefault("ROBOT_PLATFORM", "LIBERO")
-        if recipe.subgroup == "libero" or "libero" in recipe.name.lower():
+        if recipe.scope == "libero" or "libero" in recipe.name.lower():
             libero_type = env.setdefault("LIBERO_TYPE", "standard")
             if libero_type == "pro":
                 env.setdefault("LIBERO_PERTURBATION", "all")
@@ -350,7 +412,16 @@ class LaunchPlanner:
         env.pop("_RLINF_CLI_DELEGATED", None)
         env.pop("_RLINF_DOCTOR_DELEGATED", None)
         env["REPO_PATH"] = str(self.repo_root)
-        self._prepend_pythonpath(env, [str(self.repo_root)])
+        env.setdefault("HYDRA_FULL_ERROR", "1")
+        base_pythonpath = [str(self.repo_root)]
+        if env.get("RLINF_ROBOT_MOCKS"):
+            for mock_dir in (
+                self.repo_root / "tests",
+                self.repo_root / "tests/robot_mocks",
+            ):
+                if mock_dir.is_dir():
+                    base_pythonpath.append(str(mock_dir))
+        self._prepend_pythonpath(env, base_pythonpath)
 
         handlers = {
             "embodied_sim": self._apply_embodied_sim_env,
@@ -588,7 +659,7 @@ class LaunchPlanner:
             log_stem = (
                 "eval_embodiment.log"
                 if recipe.mode == RecipeMode.EVAL
-                else f"run_{recipe.family.value}.log"
+                else f"run_{recipe.runner.replace('/', '_')}.log"
             )
             resolved_log_file = resolved_log_dir / log_stem
             if not self._has_override_key(overrides, "runner.logger.log_path"):
@@ -622,7 +693,7 @@ class LaunchPlanner:
     def format_dry_run(cls, plan: LaunchPlan) -> str:
         """Format a human-readable shell preview of ``plan``."""
         lines = [
-            f"# recipe: {plan.recipe.family.value}/{plan.recipe.mode.value} ({plan.recipe.qualified_name})",
+            f"# recipe: {plan.recipe.runner} ({plan.recipe.mode.value}: {plan.recipe.qualified_name})",
             f"# config: {plan.recipe.config_file}",
         ]
         if plan.missing_searchpath_env:
@@ -703,7 +774,7 @@ class LaunchPlanner:
             return proc.returncode
 
         out.write(
-            f"[rlinf] Config OK: {plan.recipe.family.value}/{plan.recipe.mode.value} "
+            f"[rlinf] Config OK: {plan.recipe.runner} ({plan.recipe.mode.value}) "
             f"({plan.recipe.qualified_name})\n"
         )
         if plan.missing_body_env:
@@ -752,7 +823,7 @@ class LaunchPlanner:
 
         log_note = f" | Logs: {plan.log_file}" if plan.log_file is not None else ""
         out.write(
-            f"[rlinf] Launching {plan.recipe.family.value}/{plan.recipe.mode.value}: "
+            f"[rlinf] Launching {plan.recipe.runner} ({plan.recipe.mode.value}): "
             f"{plan.recipe.qualified_name}{log_note}\n"
         )
         out.flush()

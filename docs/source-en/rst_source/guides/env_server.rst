@@ -1,0 +1,170 @@
+Serve and Isolate Environments
+==============================
+
+Use this guide to isolate simulators in separate Python virtual environments, host thread-unsafe or GPU-offloaded simulators in child-process sandboxes, contain untrusted agent tasks in workspace or container sandboxes, or keep slow-starting simulators behind a resident HTTP server across training runs. With a resident server, training jobs attach directly without cold starts while tensors still transfer over shared memory, CUDA IPC, TCP, or CCL.
+
+Before you start, install ``rlinf-cli`` (see :doc:`../start/installation`). For how the server, parallelization patterns, and unified sandbox boundary work, see :doc:`../concepts/env_server`.
+
+Install and Verify Environments
+-------------------------------
+
+``rlinf env`` stores isolated virtual environments and registry metadata under one ``--dir`` root (default ``./.rlinf``).
+
+1. Install an environment by built-in name (such as ``shell``), or pass a directory containing ``manifest.yaml`` or ``openenv.yaml``:
+
+   .. code-block:: bash
+
+      rlinf env install shell --sandbox local --dir ./.rlinf
+
+   Omit ``--sandbox`` to use the environment's default runtime. Add ``--dry-run`` to preview the plan without writing files, or ``--use-mirror`` to use mainland China PyPI mirrors.
+
+2. Check host sandbox support and list available environments (built-in, registered, and installed):
+
+   .. code-block:: bash
+
+      rlinf env doctor shell --dir ./.rlinf
+      rlinf env list --dir ./.rlinf
+
+3. Remove an installed environment:
+
+   .. code-block:: bash
+
+      rlinf env remove shell --dir ./.rlinf
+
+Configure Venvs and Sandboxes in YAML
+-------------------------------------
+
+Under the train or eval environment block, set ``python`` or ``dir`` to run the server in another Python virtual environment. That environment must have ``rlinf`` installed (environments created by ``rlinf env install`` add it automatically without pulling duplicate dependencies).
+
+To attach a sandbox—either hosting an entire simulator in a child-process sandbox or injecting a workspace or container sandbox into an agent environment—define named sandboxes under top-level ``sandboxes`` and reference one with ``sandbox`` (for mixing multiple isolated environments in one run, see :doc:`hetero_envs`):
+
+.. code-block:: yaml
+
+   sandboxes:
+     sim_proc:
+       type: process
+       num_threads: 4
+       isolate_device: true
+     dev_container:
+       type: container
+       image: "python:3.11-slim"
+       memory_mb: 8192
+       warm_size: 4  # pre-warmed standby containers
+
+   env:
+     train:
+       env_type: maniskill
+       total_num_envs: 64
+       python: /opt/venv/maniskill/bin/python
+       sandbox: sim_proc
+     eval:
+       env_type: shell
+       total_num_envs: 8
+       sandbox: dev_container
+
+Set ``isolate_device: true`` on a ``process`` sandbox (or under an environment's ``process`` block) when spreading multiple simulator instances across GPUs on one host so each child process sees only its assigned GPU and EGL device.
+
+Use ``rlinf train`` for batched simulator splits such as ``maniskill``; serve single-instance agent splits such as ``shell`` with ``rlinf env serve --config my_config.yaml --split eval`` and connect with the Python client.
+
+Single-scene CPU simulators that manage their own parallel worker pool (such as LIBERO, CALVIN, and RoboCasa) do not need an outer ``process`` sandbox; to tune thread caps, CPU affinity, or RPC timeouts on their internal worker processes, set ``process`` options directly under that environment block.
+
+Set interpreter startup variables such as ``PYTHONUTF8`` or ``LD_LIBRARY_PATH`` under ``env_vars`` in the manifest so they take effect before launching an isolated interpreter; ``process.env_vars`` and ``process.cwd`` apply inside the child process before environment construction.
+
+To attach custom server-side wrappers (outside any ``process`` sandbox so stateful wrappers survive offload respawns), add a ``wrappers`` list under the environment block with each wrapper's ``target`` and keyword arguments, or pass them directly to ``EnvClient.launch``.
+
+Standard embodied blocks (``video_cfg``, ``data_collection``, and ``delay_sampler``) become server-side wrappers automatically when enabled in YAML. Resident servers launched via ``rlinf env serve`` attach no wrappers unless enabled in config and report active wrappers in the startup banner and ``client.wrappers``.
+
+To attach to an existing resident server, set ``env.train.endpoint`` (or ``env.eval.endpoint``) to its HTTP URL. On low-bandwidth cross-node links, set ``env.train.transport_compression`` to ``lz4`` or ``zstd``.
+
+Run a Resident Environment Server
+---------------------------------
+
+Launch a standalone server from any training or evaluation YAML on one machine, pass comma-separated ``--device`` entries to spread child-process instances across multiple GPUs, add ``--cluster`` for a Ray cluster, or pass ``--backends`` to aggregate standalone shards behind one head URL without Ray:
+
+.. code-block:: bash
+
+   # Single-node resident server
+   rlinf env serve --config examples/embodiment/config/maniskill_ppo_openvla.yaml --split train --port 8000
+
+   # Multi-GPU single-node server (multi-instance YAML with a process sandbox, e.g. sandbox: sim_proc)
+   rlinf env serve --config my_config.yaml --split train --device cuda:0,cuda:1 --port 8000
+
+   # Multi-node Ray cluster server (single head URL)
+   rlinf env serve --config examples/embodiment/config/maniskill_ppo_openvla.yaml --split train --port 8000 --cluster
+
+   # Ray-free head aggregating standalone shards behind one URL
+   rlinf env serve --backends http://10.0.0.1:8000 http://10.0.0.2:8000 --port 8100
+
+A head server handles discovery only: it reports per-shard health and free-instance counts so clients route directly to healthy shards with capacity and refresh their shard view automatically if a shard fails over.
+
+Point training at that URL. A single-node server serves one env worker, so set ``cluster.component_placement.env=0``:
+
+.. code-block:: bash
+
+   rlinf train examples/embodiment/config/maniskill_ppo_openvla.yaml \
+       cluster.component_placement.env=0 \
+       +env.train.endpoint=http://127.0.0.1:8000
+
+With ``--cluster`` on two nodes and ``pipeline_stage_num: 2``, traffic flows as follows:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 26 22 30
+
+   * - Process
+     - Role
+     - Global Instances
+     - Data Path
+   * - Head (``:8000``)
+     - Discovery and instance map
+     - Advertises 0–3
+     - Discovery only (no tensor proxying)
+   * - Shard 0 (Node 0)
+     - Hosts stages 0 and 1 in one GPU process
+     - 0, 1
+     - Direct CUDA IPC, shared memory, or CCL to env worker 0
+   * - Shard 1 (Node 1)
+     - Hosts stages 0 and 1 in one GPU process
+     - 2, 3
+     - Direct CUDA IPC, shared memory, or CCL to env worker 1
+
+Drive Environments From Python
+------------------------------
+
+Standalone Python scripts can launch a managed local server or attach to an existing URL, even without PyTorch or Ray installed:
+
+.. code-block:: python
+
+   from rlinf.envs import EnvClient, LocalSandbox
+
+   with EnvClient.launch(
+       "shell",
+       num_envs=4,
+       dir="./.rlinf",
+       sandbox=LocalSandbox(),
+   ).sync() as env:
+       env.reset()
+       env.put_file("hello.py", b"print(6 * 7)\n")
+       result = env.exec(["python3", "hello.py"])
+       print(result.stdout.strip())  # 42
+
+Exiting the ``with`` block releases the occupied instance and stops the managed server. The ``local`` sandbox runs trusted host commands in a per-session directory without OS isolation; use ``nono``, ``bwrap``, or ``container`` for untrusted code.
+
+Pass ``python=...`` to isolate dependencies in a separate virtual environment, pass ``sandbox=ProcessSandbox(num_threads=2, isolate_device=True)`` with ``device=["cuda:0", "cuda:1"]`` to isolate per-instance GPUs in child processes, or call ``EnvClient("http://127.0.0.1:8000")`` to attach to a running resident server or head server. See :doc:`../reference/api/env` for aggregating shards and refreshing topology in Python, and :doc:`../extending/new_env` to build custom environments or parallelize a single-scene CPU simulator across worker processes.
+
+Caveats
+-------
+
+.. warning::
+
+   Do not share one top-level ``env.endpoint`` when both training and evaluation are enabled in the same run. Set ``env.train.endpoint`` and ``env.eval.endpoint`` separately so training and evaluation clients never contend for the same hosted instances.
+
+Training runs close env workers on both normal and failed exits and release resident instances immediately. By default, resident servers do not expire idle instances automatically; if you need automatic reclamation after a crash or SIGKILL, configure the TTL on the server via ``rlinf env serve --lease-ttl <seconds>``, ``EnvServer(..., lease_ttl_s=...)``, or ``env.<split>.lease_ttl_s`` in the server's YAML config.
+
+See Also
+--------
+
+- :doc:`../concepts/env_server` for the client-instance model, parallelization patterns, and unified sandbox boundary.
+- :doc:`../concepts/http_transport` for transport negotiation and cross-node benchmarks.
+- :doc:`../extending/new_env` to add a custom Python task, injected-sandbox task, multi-process CPU simulator, batched GPU simulator, or OpenEnv integration.
+- :doc:`../extending/new_sandbox` to implement a custom sandbox backend.

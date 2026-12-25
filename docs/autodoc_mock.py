@@ -42,6 +42,7 @@ AUTODOC_MOCK_IMPORTS = [
     "icmplib",
     "liger_kernel",
     "lz4",
+    "msgpack",
     "ninja",
     "numpy",
     "nvitop",

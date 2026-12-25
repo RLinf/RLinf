@@ -26,15 +26,11 @@ from torch.optim import Optimizer
 
 from rlinf.hybrid_engines.fsdp import FSDP, CPUOffload
 from rlinf.hybrid_engines.fsdp.compat import apply_buffer_dtype_compatibility
-from rlinf.hybrid_engines.fsdp.mixed_precision import (
-    build_mixed_precision,
-    get_mixed_precision_wrap_policy,
-)
+from rlinf.hybrid_engines.fsdp.mixed_precision import resolve_mixed_precision
 from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
 from rlinf.hybrid_engines.fsdp.utils import (
     FSDPVersion,
     get_backward_prefetch_strategy,
-    get_fsdp_wrap_policy,
     get_grad_norm_for_mixed_precision,
     get_sharding_strategy,
     init_fn,
@@ -146,31 +142,9 @@ class FSDPStrategy(FSDPStrategyBase):
         Returns:
             - FSDP: The wrapped FSDP model.
         """
-        mixed_precision_config = self.cfg.fsdp_config.mixed_precision
-        mixed_precision = build_mixed_precision(
-            {
-                **dict(mixed_precision_config),
-                "cast_forward_inputs": mixed_precision_config.get(
-                    "cast_forward_inputs", True
-                ),
-                "cast_root_forward_inputs": mixed_precision_config.get(
-                    "cast_root_forward_inputs", True
-                ),
-            }
-        )
-
+        mixed_precision, auto_wrap_policy = resolve_mixed_precision(model, self.cfg)
         sharding_strategy = get_sharding_strategy(
             self.cfg.fsdp_config.sharding_strategy
-        )
-
-        auto_wrap_policy = get_fsdp_wrap_policy(
-            module=model,
-            config=self.cfg.fsdp_config,
-            is_lora=self.cfg.model.is_lora,
-            model_type=self.cfg.model.model_type,
-        )
-        auto_wrap_policy = get_mixed_precision_wrap_policy(
-            model, self.cfg.fsdp_config, auto_wrap_policy, mixed_precision
         )
 
         backward_prefetch = get_backward_prefetch_strategy(

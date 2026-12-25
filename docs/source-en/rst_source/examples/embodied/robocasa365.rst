@@ -197,7 +197,7 @@ Setup and Run
 
            .. code-block:: bash
 
-              bash tests/e2e_tests/embodied/run.sh robocasa365_ppo_openpi
+              rlinf train tests/e2e_tests/embodied/robocasa365_ppo_openpi.yaml
 
 Visualization and Results
 -------------------------

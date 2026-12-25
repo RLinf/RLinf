@@ -13,16 +13,17 @@
 # limitations under the License.
 
 import asyncio
+from typing import Optional
 
 from omegaconf.omegaconf import DictConfig
 
-from rlinf.scheduler import Channel, Worker
+from rlinf.scheduler import Channel, ComponentPlacement, Worker
 from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 
 
 class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
-    def __init__(self, cfg: DictConfig):
-        super().__init__(cfg)
+    def __init__(self, cfg: DictConfig, placement: Optional[ComponentPlacement] = None):
+        super().__init__(cfg, placement)
         self._generate_task: asyncio.Task = None
         self.staleness_threshold = cfg.algorithm.get("staleness_threshold", None)
         assert not self.enable_offload, (
@@ -88,7 +89,7 @@ class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
         )
         while True:
             capacity = (
-                self.staleness_threshold + self.version + 1
+                self.staleness_threshold + self.policy_step + 1
             ) * self.train_trajectories_per_step
             if self.finished_episodes + self.train_trajectories_per_step <= capacity:
                 break
@@ -121,7 +122,13 @@ class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
         Both the poll loop and an outstanding request can await the same task,
         so only the caller that still sees it as the active one retires it.
         """
-        applied_version = await work
+        try:
+            applied_version = await work
+        except BaseException:
+            if self._weight_sync_work is work:
+                self._weight_sync_work = None
+            raise
+
         if self._weight_sync_work is work:
             self._weight_sync_work = None
             self._weight_sync_apply_total += 1

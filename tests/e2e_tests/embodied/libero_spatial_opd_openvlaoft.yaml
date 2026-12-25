@@ -23,6 +23,7 @@ weight_syncer:
     transport_device: cpu
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: /workspace/results/libero_spatial_opd_openvlaoft

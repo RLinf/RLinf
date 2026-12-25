@@ -48,6 +48,7 @@ cluster:
             camera_type: realsense
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: /workspace/results/gim_arm_mock_sac_cnn

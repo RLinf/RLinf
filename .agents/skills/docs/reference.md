@@ -4,7 +4,7 @@ Background for the rules [check.py](check.py) applies and for the judgment items
 
 ## Source of truth for models and envs
 
-Docs name models by the string values of `SupportedModel` in `rlinf/config.py` (`openpi`, `openvla_oft`, `gr00t`) and envs by the string values of `SupportedEnvType` in `rlinf/envs/__init__.py` (`maniskill`, `libero`). Read the enums rather than a list on another page.
+Docs name models by the string values of `SupportedModel` in `rlinf/config.py` (`openpi`, `openvla_oft`, `gr00t`) and envs by `EnvRegistry.list_envs()` (discovered from `@register_env` in `rlinf/envs/sim/<name>/__init__.py`, `rlinf/envs/real/__init__.py`, and `rlinf/envs/shell_env.py`, e.g. `maniskill`, `libero`). Read those sources rather than a list on another page.
 
 ## The build gate
 

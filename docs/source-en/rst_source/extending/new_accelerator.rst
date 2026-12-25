@@ -26,7 +26,9 @@ At a Glance
 1. Implement the Accelerator Manager
 ------------------------------------
 
-RLinf keeps all vendor-specific accelerator logic inside ``rlinf/scheduler/hardware/accelerators/``. Worker code calls ``self.torch_platform`` inside a ``Worker`` (and ``Worker.torch_platform`` elsewhere) instead of ``torch.cuda``. During worker startup, ``Worker._env_setup_before_init()`` resolves ``AcceleratorUtil.get_torch_platform()`` and ``AcceleratorUtil.get_device_type()`` from the registered manager and runs ``setup_worker_torch()``, keeping FSDP, Megatron, and rollout workers portable across NVIDIA, AMD, Ascend, MUSA, Kunlun, Biren, MetaX, and Intel backends.
+RLinf keeps all vendor-specific accelerator logic inside ``rlinf/scheduler/hardware/accelerators/``. Worker code calls ``self.torch_platform`` inside a ``Worker`` (and ``Worker.torch_platform`` elsewhere) instead of ``torch.cuda``.
+
+During worker startup the registered manager resolves ``AcceleratorUtil.get_torch_platform()`` and ``AcceleratorUtil.get_device_type()`` and runs ``setup_worker_torch()``, keeping FSDP, Megatron, and rollout workers portable across NVIDIA, AMD, Ascend, MUSA, Kunlun, Biren, MetaX, Intel, and Iluvatar backends.
 
 Create a backend module (for example ``rlinf/scheduler/hardware/accelerators/example_accel.py``) with a ``ProfileConfig`` subclass and an ``AcceleratorManager`` subclass. Always lazy-import vendor packages inside methods so CPU hosts and other platforms import the module without errors:
 
@@ -39,7 +41,7 @@ Create a backend module (for example ``rlinf/scheduler/hardware/accelerators/exa
    from .accelerator import AcceleratorManager, AcceleratorType, ProfileConfig
 
    if TYPE_CHECKING:
-       from ...collective import CollectiveGroupOptions
+       from ...connection import ConnectionOptions
 
 
    def _ensure_vendor_torch() -> bool:
@@ -127,7 +129,7 @@ Create a backend module (for example ``rlinf/scheduler/hardware/accelerators/exa
            return "example"
 
        @staticmethod
-       def get_accel_pg_options(options: Optional["CollectiveGroupOptions"]):
+       def get_accel_pg_options(options: Optional["ConnectionOptions"]):
            return None
 
 Each static method answers one scheduler or runtime query:
@@ -147,7 +149,7 @@ Override optional hooks on ``AcceleratorManager`` only when your platform needs 
 
 ``Accelerator`` (the default ``Hardware`` policy in ``rlinf/scheduler/hardware/accelerators/accelerator.py``) discovers devices automatically by iterating over ``AcceleratorManager.manager_register``. Wire your backend in two files so registration runs on package import:
 
-1. In ``rlinf/scheduler/hardware/accelerators/accelerator.py``, add your enum member to ``AcceleratorType``. If ``MultiChannelProcessGroup`` supports your CCL backend, add the same member to ``AcceleratorUtil.CCL_SUPPORT_LIST``; otherwise multi-channel collectives fall back to Gloo.
+1. In ``rlinf/scheduler/hardware/accelerators/accelerator.py``, add your enum member to ``AcceleratorType``. If ``Transport`` supports your CCL backend, add the same member to ``AcceleratorUtil.CCL_SUPPORT_LIST``; otherwise multi-channel connections stage tensors through the CPU plane.
 
 .. code-block:: python
 
@@ -191,7 +193,7 @@ The pattern below follows ``configure_biren`` and ``install_biren_extras`` in ``
 
 .. code-block:: bash
 
-   SUPPORTED_PLATFORMS=("nvidia" "amd" "ascend" "musa" "kunlun" "biren" "metax" "example")
+   SUPPORTED_PLATFORMS=("nvidia" "amd" "ascend" "musa" "kunlun" "biren" "metax" "iluvatar" "example")
 
    configure_example() {
        configure_vendor_torch_platform example "is this an Example runtime container?"

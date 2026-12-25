@@ -83,7 +83,9 @@ REQUIRED_KEY = re.compile(
 # Keys that are outputs (created by the run) — existence is not required.
 OUTPUT_KEY = re.compile(r"(log_path|log_dir|output|save|video|results?)", re.I)
 
-RUN_RE = re.compile(r"tests/e2e_tests/(embodied|evaluations)/(run\w*)\.sh\s+(\S+)(.*)")
+RUN_RE = re.compile(
+    r"\brlinf\s+(train|eval|collect)\b[^\n]*?\btests/e2e_tests/(embodied|evaluations)/([^\s/]+?)\.yaml(.*)"
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -123,16 +125,17 @@ def load_jobs():
                 job.env = e.group(1).rstrip(";") if e else None
                 job.platform = p.group(1) if p else None
             if (
-                "tests/e2e_tests/embodied/run" in run
-                or "tests/e2e_tests/evaluations/run" in run
+                "tests/e2e_tests/embodied/" in run
+                or "tests/e2e_tests/evaluations/" in run
             ):
-                for line in run.splitlines():
+                joined = re.sub(r"\\\n\s*", " ", run)
+                for line in joined.splitlines():
                     rm = RUN_RE.search(line)
                     if rm:
                         job.tests.append(
                             {
-                                "subdir": rm.group(1),
-                                "runner": rm.group(2),
+                                "subcmd": rm.group(1),
+                                "subdir": rm.group(2),
                                 "config": rm.group(3),
                                 "args": rm.group(4).strip(),
                                 "run": run,
@@ -277,7 +280,9 @@ def cmd_resolve(args):
         print("--- install (CI step, verbatim) ---")
         print(j.install_run.rstrip())
         for t in j.tests:
-            print(f"--- test: {t['runner']}.sh {t['config']} {t['args']} ---")
+            print(
+                f"--- test: rlinf {t['subcmd']} tests/e2e_tests/{t['subdir']}/{t['config']}.yaml {t['args']} ---"
+            )
         print()
     return 0
 
@@ -328,8 +333,14 @@ def cmd_install(args):
 
 
 def _test_script(test, venv):
-    # CI's test step, verbatim, but pointed at the chosen venv.
-    return test["run"].replace(".venv/bin/activate", f"{venv}/bin/activate")
+    # CI's test step, verbatim, with --venv pointed at the chosen venv.
+    script = test["run"].replace(".venv/bin/", f"{venv}/bin/")
+    script = script.replace(".venv/bin/activate", f"{venv}/bin/activate")
+    return re.sub(
+        r"\brlinf\s+(train|eval|collect)\b(?!(?:\s+--venv\b))",
+        rf"rlinf \1 --venv {venv}",
+        script,
+    )
 
 
 def cmd_test(args):
@@ -343,24 +354,30 @@ def cmd_test(args):
         if test:
             break
     if not test:
-        # Config exists but isn't wired into CI: run it directly, ask the user
-        # to confirm the runner.
+        # Config exists but isn't wired into CI: run it directly via rlinf CLI.
         cfg_file = resolve_config_path(args.config)
         if not cfg_file:
             sys.exit(f"error: no e2e config '{args.config}' and not in CI.")
         subdir = os.path.basename(os.path.dirname(cfg_file))
+        rel_cfg = os.path.relpath(cfg_file, ROOT)
         runner = args.runner or "run"
+        if subdir == "evaluations":
+            cli_cmd = f"rlinf eval {rel_cfg}"
+        elif runner == "run_async":
+            cli_cmd = f"rlinf train --runner embodied/async {rel_cfg}"
+        elif runner == "run_offline":
+            cli_cmd = f"rlinf train --runner offline_rl/embodied {rel_cfg}"
+        elif runner != "run":
+            cli_cmd = f"rlinf train --runner {runner} {rel_cfg}"
+        else:
+            cli_cmd = f"rlinf train {rel_cfg}"
         print(
             f"# '{args.config}' is not referenced by any CI job.\n"
-            f"# Falling back to tests/e2e_tests/{subdir}/{runner}.sh — pass "
-            f"--runner run|run_async|run_offline if that's wrong.",
+            f"# Falling back to '{cli_cmd}' — pass "
+            f"--runner <runner> (or run|run_async|run_offline) if that's wrong.",
             file=sys.stderr,
         )
-        test = {
-            "run": f"unset PYTHONPATH\nexport REPO_PATH=$(pwd)\n"
-            f"source .venv/bin/activate\n"
-            f"bash tests/e2e_tests/{subdir}/{runner}.sh {args.config}"
-        }
+        test = {"run": f"unset PYTHONPATH\n{cli_cmd}"}
     return _run_shell(_test_script(test, args.venv), args.dry_run)
 
 

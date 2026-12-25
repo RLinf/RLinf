@@ -125,6 +125,39 @@ This mode requires synchronous, non-pipelined embodied training with
 ``actor/behav_approx_kl``, and ``actor/recomputed_logprob_abs_diff`` to measure
 rollout-actor divergence.
 
+.. _kl-adaptive-clip-bounds:
+
+KL-Adaptive Clip Bounds
+^^^^^^^^^^^^^^^^^^^^^^^
+
+Use ``algorithm.kl_clip_target`` to narrow the policy ratio bounds for individual action chunks. For each chunk, the actor computes the conditional KL from the rollout policy to the current policy on the selected denoising transition.
+
+Chunks with KL :math:`D \le D_{\mathrm{target}}` keep the configured bounds :math:`[1 - \varepsilon_{\mathrm{low}},\, 1 + \varepsilon_{\mathrm{high}}]` set by ``clip_ratio_low`` and ``clip_ratio_high``. Above the target, both bounds contract by :math:`s = \max\!\big(0.25,\, \sqrt{D_{\mathrm{target}} / D}\big)` to :math:`[1 - s\,\varepsilon_{\mathrm{low}},\, 1 + s\,\varepsilon_{\mathrm{high}}]`. With ``kl_clip_target: 0.05``, a chunk at KL 0.20 halves both distances.
+
+OpenPI supports ``algorithm.kl_clip_target`` when all of the following hold:
+
+- Training runs synchronous, non-pipelined embodied PPO or GRPO (``runner.task_type: embodied``, ``runner.use_training_pipeline: false``) with the ``fsdp`` actor backend and ``huggingface`` rollout backend.
+- ``algorithm.loss_type`` is ``actor`` or ``actor_critic``.
+- Both ``algorithm.logprob_type`` and ``algorithm.reward_type`` are ``chunk_level``.
+- ``algorithm.recompute_logprobs`` is ``false`` so the policy ratio uses the rollout log probabilities.
+- OpenPI runs in RL mode (``actor.model.openpi.task: rl``) using Flow-SDE (``noise_method: flow_sde`` with a finite positive ``noise_level``) and matching actor and rollout ``noise_level`` and denoising step counts.
+- Single-step scoring is enabled (``joint_logprob: false`` and ``is_nft: false`` under ``openpi``).
+
+Set a finite positive target in the training YAML (or pass ``+algorithm.kl_clip_target=0.05`` on the Hydra CLI, since base algorithm presets omit the key). Omit the key or set it to ``null`` to turn the option off.
+
+.. code-block:: yaml
+
+   algorithm:
+     kl_clip_target: 0.05
+
+Recorded metrics (logged under ``train/`` and aggregated across all valid chunks in the rollout update; see :doc:`Training Metrics <../metrics>`):
+
+- ``train/actor/conditional_kl_mean``: Mean conditional KL across valid action chunks.
+- ``train/actor/kl_clip_tightened_fraction``: Fraction of valid action chunks whose clip bounds narrowed.
+- ``train/actor/kl_clip_extra_fraction``: Fraction of valid action chunks clipped only because of the narrowed bounds.
+
+This option only narrows clip bounds; it does not stop updates early or change the configured number of update epochs.
+
 3.2. LLM Reasoning Tasks
 ~~~~~~~~~~~~~~~~~~~~~~~~
 

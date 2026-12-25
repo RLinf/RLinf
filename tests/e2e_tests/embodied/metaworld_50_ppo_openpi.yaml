@@ -21,6 +21,7 @@ cluster:
     rollout: 1
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: "../results/metaworld_50_ppo_openpi"

@@ -21,6 +21,7 @@ cluster:
     actor,env,rollout: all
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: "../results/liberoplus_10_ppo_abot_m0_e2e"
