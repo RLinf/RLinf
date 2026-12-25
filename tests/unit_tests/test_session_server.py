@@ -3515,6 +3515,114 @@ def test_embodied_entry_direct_sharding_uses_explicit_context_and_no_private_obs
     assert clients[0].calls[0][2:] == (True, False)
 
 
+@pytest.mark.parametrize("fail_value", [False, True])
+def test_embodied_channel_replies_before_terminal_value_and_drains(fail_value):
+    from rlinf.workers.rollout.session_server.proxy import EmbodiedInferRequest
+
+    async def run():
+        started, release = asyncio.Event(), asyncio.Event()
+
+        class Client(_FakeHTTPClient):
+            async def async_post(self, path, payload, **kwargs):
+                if payload["ids"] == [8]:
+                    started.set()
+                    await release.wait()
+                    if fail_value:
+                        raise RuntimeError("value failed")
+                return await super().async_post(path, payload, **kwargs)
+
+        client = Client(0)
+        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker._resp_channel = _MemoryChannel()
+        worker._stopping = False
+        worker._fatal_error = None
+        worker._http_server_task = worker._channel_server_task = None
+        worker._active_tasks = set()
+        worker._train_locks = defaultdict(asyncio.Lock)
+        worker.log_error = lambda msg: None
+        worker._embodied_entry = EmbodiedEntry(
+            OmegaConf.create({"rollout": {}}),
+            rank=0,
+            select_backend_client=lambda idx=None: client,
+            backend_client_count=lambda: 1,
+            has_router=lambda: False,
+            get_min_loaded_version=lambda: 1,
+            record_forward=lambda elapsed, count=1: None,
+            only_eval=False,
+            adapter=_DemoAdapter(),
+        )
+        actor = _MemoryChannel()
+        worker._payload_writer = PayloadWriter(
+            [actor],
+            max_pending_bytes=1024 * 1024,
+            put_timeout_s=5.0,
+            on_write_failure=worker._note_embodied_write_failure,
+            on_peer_failure=lambda exc: worker._fail_serving("payload", exc),
+            size_fn=estimate_payload_bytes,
+        )
+
+        def request(i):
+            source = TrajectorySource(key=TrajectoryKey(0, 0, 0, 0, i), size=1)
+            return EmbodiedInferRequest(
+                req_id=str(i),
+                resp_key="slot",
+                mode="train",
+                stage_id=0,
+                caller_rank=0,
+                policy_input=PolicyInput(
+                    obs={"ids": torch.tensor([i + 1])},
+                    sources=[source],
+                    env_parts=[
+                        EnvPart(
+                            sources=[source],
+                            transition=EnvTransition(rewards=torch.ones(1, 1)),
+                            next_obs={"ids": torch.tensor([8 + i])},
+                            requires_inference=True,
+                        )
+                    ],
+                    request_sizes=[1],
+                    is_last=bool(i),
+                ),
+            )
+
+        task = asyncio.create_task(worker._handle_channel_request(request(0)))
+        worker._active_tasks.add(task)
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            [(key, response)] = worker._resp_channel.items
+            assert key == "slot" and response.req_id == "0"
+            assert response.actions.tolist() == [[1.0, 0.0]]
+            assert not task.done()
+            flush = asyncio.create_task(worker.flush())
+            await asyncio.sleep(0)
+            assert not flush.done()
+            if not fail_value:
+                last = asyncio.create_task(worker._handle_channel_request(request(1)))
+                await asyncio.sleep(0)
+                assert not last.done()
+            release.set()
+            await task
+            if fail_value:
+                with pytest.raises(RuntimeError, match="value failed"):
+                    await flush
+                assert len(worker._resp_channel.items) == 1
+                return
+            await last
+            await flush
+            assert [x.req_id for _, x in worker._resp_channel.items] == ["0", "1"]
+            assert worker._resp_channel.items[-1][1].actions is None
+            policy, first, final = [p for _, p in actor.items]
+            assert isinstance(policy, PolicyPart)
+            assert first.final_prev_values.tolist() == [[4.0]]
+            assert final.final_prev_values.tolist() == [[4.5]]
+        finally:
+            release.set()
+            await task
+            await worker._payload_writer.aclose()
+
+    asyncio.run(run())
+
+
 def test_embodied_entry_train_emits_parts_and_runs_bootstrap_only_when_required():
     adapter = _DemoAdapter()
     client = _FakeHTTPClient(0)

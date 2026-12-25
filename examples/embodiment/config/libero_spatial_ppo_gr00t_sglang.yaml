@@ -120,6 +120,9 @@ rollout:
       pipeline_config:
         # The critic head trained by the actor is pushed with the weights.
         with_value_head: True
+        # Variable unpadded lengths cause frequent recaptures on LIBERO.
+        # Keep the action graph enabled.
+        enable_backbone_cuda_graph: False
 
 actor:
   group_name: "ActorGroup"

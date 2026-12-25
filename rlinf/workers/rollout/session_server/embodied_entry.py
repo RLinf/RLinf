@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any, Callable, Literal, Optional
+from typing import Any, Awaitable, Callable, Literal, Optional
 
 import torch
 from omegaconf import DictConfig, OmegaConf
@@ -290,6 +290,7 @@ class EmbodiedEntry:
         stage_id: Optional[int] = None,
         routing_key: Optional[int] = None,
         caller_rank: Optional[int] = None,
+        reply_early: Optional[Callable[[torch.Tensor], Awaitable[None]]] = None,
     ) -> Optional[torch.Tensor]:
         """Handle one embodied training step, emit trajectory parts, and return actions."""
         if self._only_eval:
@@ -339,6 +340,17 @@ class EmbodiedEntry:
                 external_actions=external_actions,
             )
             await payload_writer.emit(0, policy_part, key=DEFAULT_KEY)
+
+        # Like the HF worker, let the environment step while we infer the
+        # preceding transition's terminal value. Final-only requests still flush.
+        if (
+            reply_early is not None
+            and reply_actions is not None
+            and any(
+                p is not None and p.requires_inference for p in policy_input.env_parts
+            )
+        ):
+            await reply_early(reply_actions)
 
         await self._publish_env_parts(
             policy_input,
