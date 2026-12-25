@@ -12,17 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Agentic session adapter for router-backed SGLang HTTP servers."""
+"""Agentic session adapter and control-plane backend for SGLang HTTP servers."""
 
 from __future__ import annotations
 
 import logging
 import math
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
 
 from omegaconf import DictConfig, OmegaConf, open_dict
 
-from rlinf.workers.rollout.session_server.agentic_adapter import AgenticSessionAdapter
+from rlinf.workers.rollout.session_server.agentic_adapter import (
+    AgenticSessionAdapter,
+    AgenticSessionBackend,
+    AgenticTurnError,
+    AgenticTurnRequest,
+    AgenticTurnResult,
+)
+from rlinf.workers.rollout.session_server.payload import extract_topk_logprobs
 
 if TYPE_CHECKING:
     from rlinf.scheduler import Cluster, WorkerGroup
@@ -31,15 +38,174 @@ if TYPE_CHECKING:
     from rlinf.utils.placement import ModelParallelComponentPlacement
 
 
+def _parse_sglang_response(
+    raw: dict[str, Any],
+    *,
+    return_logprobs: bool,
+    top_logprobs_k: int,
+) -> AgenticTurnResult | AgenticTurnError:
+    """Parse an SGLang ``/generate`` JSON response into a backend-neutral turn result."""
+    meta_info = raw.get("meta_info") or {}
+    output_ids = raw.get("output_ids")
+    if not isinstance(output_ids, list):
+        return AgenticTurnError(
+            500,
+            f"the router response has no output_ids; got keys {sorted(raw)}",
+        )
+    finish_reason = dict(meta_info.get("finish_reason") or {})
+    if finish_reason.get("type") == "abort":
+        # HTTP 200 with a truncated output is how an engine-side abort
+        # surfaces; half a turn must never reach the payload.
+        return AgenticTurnError(
+            503,
+            "the engine aborted this generation; the turn failed and "
+            "no payload was written",
+        )
+    if any(type(token) is not int or token < 0 for token in output_ids):
+        return AgenticTurnError(500, "engine output_ids must be non-negative integers")
+
+    raw_version = meta_info.get("weight_version")
+    if raw_version == "default":
+        return AgenticTurnError(
+            500,
+            'the engine reported weight_version "default": it has not '
+            "been written a version yet; staleness cannot be computed",
+        )
+    if isinstance(raw_version, bool):
+        return AgenticTurnError(
+            500,
+            f"the engine reported a non-integer weight_version {raw_version!r}",
+        )
+    try:
+        weight_version = int(raw_version)
+    except (TypeError, ValueError):
+        return AgenticTurnError(
+            500,
+            f"the engine reported a non-integer weight_version {raw_version!r}",
+        )
+
+    token_logprobs: Optional[list[float]] = None
+    top_logprob_ids: Optional[list[list[int]]] = None
+    top_logprobs: Optional[list[list[float]]] = None
+    if return_logprobs or top_logprobs_k > 0:
+        try:
+            token_lps, top_logprob_ids, top_logprobs = extract_topk_logprobs(
+                meta_info, output_ids, top_logprobs_k
+            )
+        except ValueError as exc:
+            return AgenticTurnError(500, f"invalid engine logprobs: {exc}")
+        if return_logprobs:
+            if len(output_ids) == 0 and token_lps is None:
+                token_logprobs = []
+            elif token_lps is None:
+                return AgenticTurnError(500, "engine omitted output_token_logprobs")
+            else:
+                token_logprobs = token_lps
+
+    raw_prompt_tokens = meta_info.get("prompt_tokens")
+    if isinstance(raw_prompt_tokens, str) and raw_prompt_tokens.isdecimal():
+        prompt_tokens: Any = int(raw_prompt_tokens)
+    else:
+        prompt_tokens = raw_prompt_tokens
+    if prompt_tokens is not None and (
+        type(prompt_tokens) is not int or prompt_tokens < 0
+    ):
+        return AgenticTurnError(
+            500, "engine prompt_tokens must be a non-negative integer"
+        )
+
+    return AgenticTurnResult(
+        output_ids=output_ids,
+        finish_reason=finish_reason,
+        weight_version=weight_version,
+        text=raw.get("text"),
+        token_logprobs=token_logprobs,
+        top_logprob_ids=top_logprob_ids,
+        top_logprobs=top_logprobs,
+        prompt_tokens=prompt_tokens,
+        cached_tokens=meta_info.get("cached_tokens", 0),
+    )
+
+
 class SGLangAgenticAdapter(AgenticSessionAdapter):
-    """Agentic session adapter for router-backed SGLang HTTP servers."""
+    """Data-plane session adapter for router-backed SGLang HTTP servers."""
+
+    def discard_record_ttl_s(self) -> float:
+        """Match the SGLang router's routing-key idle timeout."""
+        return float(self._cfg.rollout.router.max_idle_secs)
+
+    def validate_turn(
+        self,
+        input_ids: list[int],
+        sampling_params: dict[str, Any],
+        *,
+        entry: Literal["generate", "multimodal", "chat"] = "generate",
+        extra_fields: Optional[dict[str, Any]] = None,
+        has_images: bool = False,
+    ) -> Optional[str]:
+        """Reject invalid or tokenizer-dependent sampling params for SGLang."""
+        del input_ids, entry, extra_fields, has_images
+        if (
+            "no_stop_trim" in sampling_params
+            and type(sampling_params["no_stop_trim"]) is not bool
+        ):
+            return "no_stop_trim must be a bool"
+        if not bool(OmegaConf.select(self._cfg, "rollout.detokenize", default=True)):
+            if sampling_params.get("stop") or sampling_params.get("stop_regex"):
+                return "SGLang string stop sequences require rollout.detokenize=true"
+            min_new = sampling_params.get("min_new_tokens")
+            if type(min_new) is int and min_new > 0:
+                return "SGLang min_new_tokens > 0 requires rollout.detokenize=true"
+        return None
+
+    async def generate(
+        self,
+        client: InferenceHTTPClient,
+        request: AgenticTurnRequest,
+        *,
+        timeout_s: float,
+    ) -> AgenticTurnResult | AgenticTurnError:
+        """POST one turn to the SGLang router's ``/generate`` endpoint."""
+        payload: dict[str, Any] = dict(request.extra_fields)
+        if request.request_id is not None:
+            payload.setdefault("rid", request.request_id)
+        payload["input_ids"] = request.input_ids
+        sgl_sampling = dict(request.sampling_params)
+        if "seed" in sgl_sampling:
+            sgl_sampling.setdefault("sampling_seed", sgl_sampling.pop("seed"))
+        payload["sampling_params"] = sgl_sampling
+        if request.images:
+            payload["image_data"] = request.images
+        payload["return_logprob"] = (
+            request.return_logprobs or request.top_logprobs_k > 0
+        )
+        if request.top_logprobs_k > 0:
+            payload["top_logprobs_num"] = request.top_logprobs_k
+
+        headers = {"X-SMG-Routing-Key": str(request.routing_key)}
+        raw = await client.async_post(
+            "/generate", payload, headers=headers, timeout_s=timeout_s
+        )
+        return _parse_sglang_response(
+            raw,
+            return_logprobs=request.return_logprobs,
+            top_logprobs_k=request.top_logprobs_k,
+        )
+
+
+class SGLangSessionBackend(AgenticSessionBackend):
+    """Control-plane config validation and lifecycle for SGLang agentic sessions."""
+
+    adapter_cls = SGLangAgenticAdapter
 
     @classmethod
-    def validate_server_backend(
-        cls, cfg: DictConfig, *, default_task_type: str
+    def validate_session_config(
+        cls,
+        cfg: DictConfig,
+        *,
+        placement_factory: Callable[[], ModelParallelComponentPlacement],
     ) -> None:
-        """Require SGLang server mode and validate session-server env rules."""
-        del default_task_type
+        """Require SGLang server mode, validate env, and populate router settings."""
         backend_type = OmegaConf.select(
             cfg, "rollout.sglang.backend_type", default="engine"
         )
@@ -59,14 +225,6 @@ class SGLangAgenticAdapter(AgenticSessionAdapter):
                 session_server_enabled=True,
             )
 
-    @classmethod
-    def validate_session_config(
-        cls,
-        cfg: DictConfig,
-        *,
-        placement_factory: Callable[[], ModelParallelComponentPlacement],
-    ) -> None:
-        """Populate and validate SGLang router and session settings."""
         from rlinf.config import coerce_cfg_float, coerce_cfg_int
 
         with open_dict(cfg):
@@ -188,6 +346,13 @@ class SGLangAgenticAdapter(AgenticSessionAdapter):
                 f"must both be >= 1, found {cfg.session_server.num_servers} and "
                 f"{cfg.session_server.payload_shards}."
             )
+        defaults = cls.adapter_cls.default_sampling_params(cfg)
+        if not bool(OmegaConf.select(cfg, "rollout.detokenize", default=True)):
+            if defaults.get("stop_regex"):
+                raise ValueError(
+                    "SGLang session server requires rollout.detokenize=True "
+                    "when sampling_params sets stop_regex."
+                )
         component_placement = placement_factory()
         if component_placement.rollout_num_model_instances == 1:
             logging.warning(
@@ -195,33 +360,6 @@ class SGLangAgenticAdapter(AgenticSessionAdapter):
                 "router adds a forwarding hop but no routing; it stays "
                 "supported so single-node runs need no separate config."
             )
-
-    @classmethod
-    def default_sampling_params(cls, cfg: DictConfig) -> dict[str, Any]:
-        """Resolve SGLang sampling defaults from ``cfg``."""
-        from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
-
-        return SGLangWorker.get_default_sampling_params(cfg)
-
-    def discard_record_ttl_s(self) -> float:
-        """Match the SGLang router's routing-key idle timeout."""
-        return float(self._cfg.rollout.router.max_idle_secs)
-
-    async def generate(
-        self,
-        client: InferenceHTTPClient,
-        forwarded: dict[str, Any],
-        *,
-        routing_key: int,
-        version_start: int,
-        timeout_s: float,
-    ) -> dict[str, Any]:
-        """POST one turn to the SGLang router's ``/generate`` endpoint."""
-        del version_start
-        headers = {"X-SMG-Routing-Key": str(routing_key)}
-        return await client.async_post(
-            "/generate", forwarded, headers=headers, timeout_s=timeout_s
-        )
 
     @classmethod
     def launch_session_server(

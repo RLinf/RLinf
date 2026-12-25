@@ -12,16 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Agentic session adapter translating token-ID turns to vLLM completions."""
+"""Agentic session adapter and control-plane backend for vLLM HTTP servers."""
 
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
 
 from omegaconf import DictConfig, OmegaConf
 
-from rlinf.workers.rollout.session_server.agentic_adapter import AgenticSessionAdapter
+from rlinf.workers.rollout.session_server.agentic_adapter import (
+    AgenticSessionAdapter,
+    AgenticSessionBackend,
+    AgenticTurnError,
+    AgenticTurnRequest,
+    AgenticTurnResult,
+)
+from rlinf.workers.rollout.session_server.payload import parse_token_logprobs
 
 if TYPE_CHECKING:
     from rlinf.scheduler import Cluster, WorkerGroup
@@ -60,6 +67,8 @@ def _validate_sampling(
     unsupported = params.keys() - _SAMPLING_FIELDS.keys()
     if unsupported:
         return f"Unsupported vLLM sampling parameters: {sorted(unsupported)}"
+    if "no_stop_trim" in params and type(params["no_stop_trim"]) is not bool:
+        return "vLLM no_stop_trim must be a bool"
     max_tokens = params.get("max_new_tokens")
     min_tokens = params.get("min_new_tokens", 0)
     # An agent can supply the limit per turn instead of setting a default.
@@ -104,18 +113,31 @@ def _validate_sampling(
 
 
 def _parse_response(
-    response: dict[str, Any], input_ids: list[int], version: int
-) -> dict[str, Any]:
-    """Normalize vLLM's single completion for shared turn and payload checks."""
+    response: dict[str, Any],
+    input_ids: list[int],
+    version: int,
+    *,
+    return_logprobs: bool,
+) -> AgenticTurnResult | AgenticTurnError:
+    """Parse vLLM's completion reply directly into a backend-neutral turn result."""
     (choice,) = response["choices"]
     reason = choice["finish_reason"]
     if reason == "abort":
-        return {"output_ids": [], "meta_info": {"finish_reason": {"type": "abort"}}}
+        return AgenticTurnError(
+            503,
+            "the engine aborted this generation; the turn failed and "
+            "no payload was written",
+        )
     if reason not in ("stop", "length"):
         raise ValueError(f"Unexpected vLLM finish reason {reason!r}")
     if choice.get("prompt_token_ids") != input_ids:
         raise ValueError("vLLM prompt_token_ids differ from the submitted input_ids")
     output_ids = choice["token_ids"]
+    if not isinstance(output_ids, list) or any(
+        type(token) is not int or token < 0 for token in output_ids
+    ):
+        raise ValueError("vLLM token_ids must be non-negative integers")
+
     # A retracted turn can resume under newer weights. Spans must cover
     # the output in order; empty outputs may report an empty span list.
     spans = choice.get("weight_versions")
@@ -142,41 +164,109 @@ def _parse_response(
         raise ValueError(
             f"vLLM weight_versions cover {end} of {len(output_ids)} tokens"
         )
+
+    token_logprobs: Optional[list[float]] = None
+    if return_logprobs:
+        raw_lps = (choice.get("logprobs") or {}).get("token_logprobs")
+        token_logprobs = parse_token_logprobs(raw_lps, output_ids)
+        if token_logprobs is None:
+            if not output_ids:
+                token_logprobs = []
+            else:
+                raise ValueError("vLLM omitted token_logprobs")
+
     usage = response["usage"]
+    prompt_tokens = usage["prompt_tokens"]
+    if type(prompt_tokens) is not int or prompt_tokens < 0:
+        raise ValueError(
+            f"vLLM prompt_tokens must be a non-negative integer, got {prompt_tokens!r}"
+        )
     finish_reason: dict[str, Any] = {"type": reason}
     if choice.get("stop_reason") is not None:
         finish_reason["matched"] = choice["stop_reason"]
-    return {
-        "text": choice["text"],
-        "output_ids": output_ids,
-        "meta_info": {
-            "finish_reason": finish_reason,
-            "weight_version": str(last_version),
-            "prompt_tokens": usage["prompt_tokens"],
-            "cached_tokens": (usage.get("prompt_tokens_details") or {}).get(
-                "cached_tokens", 0
-            ),
-            "output_token_logprobs": (choice.get("logprobs") or {}).get(
-                "token_logprobs"
-            ),
-        },
-    }
+    return AgenticTurnResult(
+        output_ids=output_ids,
+        finish_reason=finish_reason,
+        weight_version=last_version,
+        text=choice["text"],
+        token_logprobs=token_logprobs,
+        prompt_tokens=prompt_tokens,
+        cached_tokens=(usage.get("prompt_tokens_details") or {}).get(
+            "cached_tokens", 0
+        ),
+    )
 
 
 class VLLMAgenticAdapter(AgenticSessionAdapter):
-    """Agentic session adapter for direct vLLM HTTP servers with WTE sync."""
+    """Data-plane session adapter translating token-ID turns to vLLM completions."""
 
-    @classmethod
-    def validate_server_backend(
-        cls, cfg: DictConfig, *, default_task_type: str
-    ) -> None:
-        """Require vLLM server mode and an agentic task."""
-        if OmegaConf.select(cfg, "rollout.vllm.backend_type") != "server":
-            raise ValueError(
-                "session_server.enable requires rollout.vllm.backend_type 'server'."
+    def discard_record_ttl_s(self) -> float:
+        """Keep direct session discard records for ten minutes."""
+        return _DEFAULT_DISCARD_TTL_S
+
+    def validate_turn(
+        self,
+        input_ids: list[int],
+        sampling_params: dict[str, Any],
+        *,
+        entry: Literal["generate", "multimodal", "chat"] = "generate",
+        extra_fields: Optional[dict[str, Any]] = None,
+        has_images: bool = False,
+    ) -> Optional[str]:
+        """Return a client error before acquiring media or forwarding."""
+        if entry != "generate" or extra_fields or has_images:
+            return "vLLM text sessions accept input_ids and sampling_params only"
+        if any(type(t) is not int or t < 0 for t in input_ids):
+            return "input_ids must contain non-negative integer token IDs"
+        return _validate_sampling(self._cfg, sampling_params, require_max_tokens=True)
+
+    async def generate(
+        self,
+        client: InferenceHTTPClient,
+        request: AgenticTurnRequest,
+        *,
+        timeout_s: float,
+    ) -> AgenticTurnResult | AgenticTurnError:
+        """Forward a token-ID turn to vLLM ``/v1/completions``."""
+        from rlinf.utils.http_client import HTTPStatusError
+
+        vllm_request: dict[str, Any] = {
+            _SAMPLING_FIELDS[key]: value
+            for key, value in request.sampling_params.items()
+        }
+        vllm_request.update(
+            model=self._cfg.rollout.model.model_path,
+            prompt=request.input_ids,
+            add_special_tokens=False,
+            return_token_ids=True,
+            return_weight_versions=True,
+        )
+        if request.return_logprobs:
+            vllm_request["logprobs"] = 0
+        try:
+            response = await client.async_post(
+                "/v1/completions", vllm_request, timeout_s=timeout_s
             )
-        if default_task_type != "agentic":
-            raise ValueError("vLLM sessions require an agentic task.")
+        except HTTPStatusError as exc:
+            if exc.status is not None and 400 <= exc.status < 500:
+                return AgenticTurnError(
+                    exc.status, "vLLM rejected the completion request"
+                )
+            raise RuntimeError(
+                f"vLLM completion failed with HTTP {exc.status}"
+            ) from exc
+        return _parse_response(
+            response,
+            request.input_ids,
+            request.version_start,
+            return_logprobs=request.return_logprobs,
+        )
+
+
+class VLLMSessionBackend(AgenticSessionBackend):
+    """Control-plane config validation and lifecycle for vLLM agentic sessions."""
+
+    adapter_cls = VLLMAgenticAdapter
 
     @classmethod
     def validate_session_config(
@@ -231,7 +321,7 @@ class VLLMAgenticAdapter(AgenticSessionAdapter):
                     "vLLM rollout logprobs require a policy temperature in [0.01, 2]."
                 )
         error = _validate_sampling(
-            cfg, cls.default_sampling_params(cfg), require_max_tokens=False
+            cfg, cls.adapter_cls.default_sampling_params(cfg), require_max_tokens=False
         )
         if error:
             raise ValueError(error)
@@ -240,77 +330,6 @@ class VLLMAgenticAdapter(AgenticSessionAdapter):
                 "vLLM text sessions require session_server.topk_log_probs=0, "
                 f"found {cfg.session_server.topk_log_probs}."
             )
-
-    @classmethod
-    def default_sampling_params(cls, cfg: DictConfig) -> dict[str, Any]:
-        """Resolve sampling defaults used by session forwarding and verification."""
-        sampling = cfg.rollout.get("sampling_params") or cfg.algorithm.sampling_params
-        params = OmegaConf.to_container(sampling, resolve=True)
-        assert isinstance(params, dict)
-        if params.pop("do_sample", True):
-            params.setdefault("temperature", cfg.algorithm.sampling_params.temperature)
-        else:
-            params["temperature"] = 0
-        return params
-
-    def discard_record_ttl_s(self) -> float:
-        """Keep direct session discard records for ten minutes."""
-        return _DEFAULT_DISCARD_TTL_S
-
-    def validate_turn(
-        self,
-        input_ids: list[int],
-        entry: str,
-        body_fields: Optional[dict[str, Any]],
-        sampling_overrides: Any,
-        merged_params: dict[str, Any],
-    ) -> Optional[str]:
-        """Return a client error before acquiring media or forwarding."""
-        if entry != "generate" or body_fields:
-            return "vLLM text sessions accept input_ids and sampling_params only"
-        if sampling_overrides is not None and not isinstance(sampling_overrides, dict):
-            return "vLLM sampling_params must be an object"
-        if any(type(t) is not int or t < 0 for t in input_ids):
-            return "input_ids must contain non-negative integer token IDs"
-        return _validate_sampling(self._cfg, merged_params, require_max_tokens=True)
-
-    async def generate(
-        self,
-        client: InferenceHTTPClient,
-        forwarded: dict[str, Any],
-        *,
-        routing_key: int,
-        version_start: int,
-        timeout_s: float,
-    ) -> dict[str, Any] | tuple[int, str]:
-        """Forward a token-ID turn to vLLM ``/v1/completions``."""
-        del routing_key
-        from rlinf.utils.http_client import HTTPStatusError
-
-        request: dict[str, Any] = {
-            _SAMPLING_FIELDS[key]: value
-            for key, value in forwarded["sampling_params"].items()
-        }
-        request.update(
-            model=self._cfg.rollout.model.model_path,
-            prompt=forwarded["input_ids"],
-            add_special_tokens=False,
-            return_token_ids=True,
-            return_weight_versions=True,
-        )
-        if forwarded["return_logprob"]:
-            request["logprobs"] = 0
-        try:
-            response = await client.async_post(
-                "/v1/completions", request, timeout_s=timeout_s
-            )
-        except HTTPStatusError as exc:
-            if exc.status is not None and 400 <= exc.status < 500:
-                return exc.status, "vLLM rejected the completion request"
-            raise RuntimeError(
-                f"vLLM completion failed with HTTP {exc.status}"
-            ) from exc
-        return _parse_response(response, forwarded["input_ids"], version_start)
 
     @classmethod
     def launch_session_server(
