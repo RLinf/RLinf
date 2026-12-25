@@ -13,31 +13,34 @@
 # limitations under the License.
 
 
-"""RLinf adapter for RMBench's simulator process."""
+"""RLinf adapter for the RMBench SAPIEN/CuRobo simulator."""
 
-import json
+import contextlib
 import os
-import signal
-import subprocess
-import time
-from multiprocessing.connection import Pipe
+import random
+import sys
+from collections import deque
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig
 from torch.utils._pytree import tree_map_only
 
-from rlinf.envs.process import ProcessConfig
-from rlinf.envs.utils import parse_short_memory_config
+from rlinf.envs.utils import (
+    parse_short_memory_config,
+    sample_short_memory_frames,
+    short_memory_window_capacity,
+)
+from rlinf.utils.logging import get_logger
+
+MAX_SEED_SCREEN_ATTEMPTS = 1000
 
 
 class RMBenchEnv:
-    """Run serial RMBench episodes through the standard evaluation worker."""
-
-    _CLOSE_WAIT_TIMEOUT = 5.0
-    _GROUP_CLEANUP_TIMEOUT = 2.0
+    """Run serial RMBench episodes in the simulator's Python environment."""
 
     def __init__(
         self,
@@ -48,7 +51,9 @@ class RMBenchEnv:
         worker_info: Any,
     ) -> None:
         del seed_offset, worker_info
-        self._process = None
+        self.active = False
+        self._added_sys_path = False
+        self._rmbench_path: Path | None = None
         if num_envs != 1 or total_num_processes != 1:
             raise ValueError(
                 "RMBench expects one environment and one worker to preserve seed "
@@ -70,14 +75,22 @@ class RMBenchEnv:
                 f"episodes finish and report metrics, got {max_rollout_steps} < "
                 f"{cfg.max_episode_steps}."
             )
-        short_memory = cfg.get("short_memory")
-        parse_short_memory_config(short_memory)
+        parsed_sm = parse_short_memory_config(cfg.get("short_memory"))
 
-        self.cfg = cfg
-        self.num_envs = num_envs
-        self.seed = int(cfg.seed)
-        self.is_start = True
         params = cfg.init_params
+        if "sim_python" in params:
+            raise ValueError(
+                "RMBench no longer supports init_params.sim_python; "
+                "set env.eval.python to the simulator venv Python executable instead."
+            )
+        max_seed_screen_attempts = int(
+            params.get("max_seed_screen_attempts", MAX_SEED_SCREEN_ATTEMPTS)
+        )
+        if max_seed_screen_attempts <= 0:
+            raise ValueError(
+                "RMBench expects max_seed_screen_attempts > 0, "
+                f"got {max_seed_screen_attempts}."
+            )
         rmbench_path = Path(params.rmbench_path).expanduser().resolve()
         for relative_path in ("assets/embodiments/aloha-agilex", "assets/objects"):
             if not (rmbench_path / relative_path).is_dir():
@@ -86,88 +99,114 @@ class RMBenchEnv:
                     "Run bash scripts/_download_assets.sh from the RMBench checkout."
                 )
 
-        settings = {
-            "task_name": params.task_name,
-            "instruction_type": params.instruction_type,
-            "seed": self.seed,
-            "episodes": cfg.rollout_epoch,
-            "max_episode_steps": cfg.max_episode_steps,
-            "record_video": cfg.video_cfg.save_video,
-            "short_memory": OmegaConf.to_container(short_memory, resolve=True)
-            if short_memory is not None
-            else None,
-        }
-        self._connection, child = Pipe()
-        sim_python = Path(params.sim_python).expanduser().absolute()
-        env = os.environ.copy()
-        env["PATH"] = os.pathsep.join(
-            filter(None, (str(sim_python.parent), env.get("PATH")))
-        )
-        if (sim_python.parent.parent / "pyvenv.cfg").is_file():
-            env["VIRTUAL_ENV"] = str(sim_python.parent.parent)
-        else:
-            env.pop("VIRTUAL_ENV", None)
-        env["PYTHONUTF8"] = "1"
-        ProcessConfig.apply_software_render_env(
-            "vulkan",
-            total_local_workers=1,
-            environ=env,
-        )
-        try:
-            self._process = subprocess.Popen(
-                [
-                    str(sim_python),
-                    "-m",
-                    "rlinf.envs.sim.rmbench.sim_worker",
-                    str(child.fileno()),
-                    json.dumps(settings),
-                ],
-                cwd=rmbench_path,
-                env=env,
-                pass_fds=(child.fileno(),),
-                start_new_session=True,
+        self.cfg = cfg
+        self.num_envs = num_envs
+        self.seed = int(cfg.seed)
+        self._next_seed = 100_000 * (1 + self.seed)
+        self._rng = random.Random(self._next_seed)
+        self.is_start = True
+        self.task_name = params.task_name
+        self.instruction_type = params.instruction_type
+        self.episodes = cfg.rollout_epoch
+        self.max_episode_steps = cfg.max_episode_steps
+        self.max_seed_screen_attempts = max_seed_screen_attempts
+        self.record_video = bool(cfg.video_cfg.save_video)
+        self.episode = 0
+        self._observation: dict[str, Any] | None = None
+        self.history = None
+        if parsed_sm is not None:
+            self.history_length, self.stride, self.history_fps = parsed_sm
+            self.history = deque(
+                maxlen=short_memory_window_capacity(self.history_length, self.stride)
             )
-        except BaseException:
-            self._connection.close()
-            raise
-        finally:
-            child.close()
 
+        self._rmbench_path = rmbench_path
+        rmbench_path_str = str(rmbench_path)
+        if rmbench_path_str not in sys.path:
+            sys.path.insert(0, rmbench_path_str)
+            self._added_sys_path = True
         try:
-            ready = self._recv("startup")
-            if ready != "ready":
-                raise RuntimeError(
-                    f"Unexpected RMBench simulator startup message: {ready!r}."
+            with self._rmbench_cwd():
+                from scripts.eval_policy_xpolicylab import (
+                    UnStableError,
+                    class_decorator,
+                    generate_episode_descriptions,
+                    load_task_args,
                 )
+
+                self._unstable_error = UnStableError
+                self._generate_descriptions = generate_episode_descriptions
+                self.args, _ = load_task_args(
+                    {"task_name": self.task_name, "policy_name": "RLinf"}
+                )
+                self.args.update(eval_mode=True, render_freq=0)
+                self.args["data_type"].update(endpose=False, third_view=False)
+                self.task = class_decorator(self.task_name)
         except BaseException:
             self.close()
             raise
 
-    def _worker_exit_error(self, action: str) -> RuntimeError:
-        process = self._process
-        self.close()
-        returncode = process.returncode if process is not None else None
-        return RuntimeError(
-            f"RMBench simulator exited unexpectedly during {action} "
-            f"(exit code {returncode})."
-        )
-
-    def _recv(self, action: str) -> Any:
+    @contextlib.contextmanager
+    def _rmbench_cwd(self) -> Iterator[None]:
+        assert self._rmbench_path is not None
+        previous_cwd = Path.cwd()
+        if previous_cwd == self._rmbench_path:
+            yield
+            return
+        os.chdir(self._rmbench_path)
         try:
-            return self._connection.recv()
-        except (EOFError, BrokenPipeError, ConnectionResetError) as exc:
-            raise self._worker_exit_error(action) from exc
-
-    def _request(self, command: str, payload: Any = None) -> Any:
-        try:
-            self._connection.send((command, payload))
-        except (EOFError, BrokenPipeError, ConnectionResetError) as exc:
-            raise self._worker_exit_error(repr(command)) from exc
-        return self._recv(repr(command))
+            yield
+        finally:
+            os.chdir(previous_cwd)
 
     def reset(self) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Reset to the next scene accepted by the RMBench expert."""
-        return tree_map_only(np.ndarray, torch.from_numpy, self._request("reset")), {}
+        """Screen seeds with the expert and recreate the accepted scene."""
+        self._release_scene()
+        start_seed = self._next_seed
+        with self._rmbench_cwd():
+            for _ in range(self.max_seed_screen_attempts):
+                seed = self._next_seed
+                self._next_seed += 1
+                try:
+                    self.task.setup_demo(
+                        now_ep_num=self.episode, seed=seed, is_test=True, **self.args
+                    )
+                    expert_info = self.task.play_once()
+                except self._unstable_error:
+                    continue
+                finally:
+                    self.task.close_env()
+                if not (self.task.plan_success and self.task.check_success()):
+                    continue
+                try:
+                    self.task.setup_demo(
+                        now_ep_num=self.episode, seed=seed, is_test=True, **self.args
+                    )
+                except self._unstable_error:
+                    self.task.close_env()
+                    continue
+                self.active = True
+                break
+            else:
+                raise RuntimeError(
+                    f"RMBench expert failed to find a valid seed for task "
+                    f"{self.task_name!r} after {self.max_seed_screen_attempts} "
+                    f"attempts starting from seed {start_seed}."
+                )
+
+            descriptions = self._generate_descriptions(
+                self.task_name, [expert_info["info"]], self.episodes
+            )
+            self.instruction = str(
+                self._rng.choice(descriptions[0][self.instruction_type])
+            )
+            self.task.set_instruction(instruction=self.instruction)
+            self.episode += 1
+            get_logger().info("RMBench episode %d, seed %d", self.episode, seed)
+            if self.history is not None:
+                self.history.clear()
+            self._observation = self._observe()
+        return tree_map_only(np.ndarray, torch.from_numpy, self._observation), {}
 
     def chunk_step(self, chunk_actions: np.ndarray | torch.Tensor) -> tuple:
         """Execute a chunk of Aloha joint and gripper targets."""
@@ -176,14 +215,60 @@ class RMBenchEnv:
             actions = actions.detach().cpu().numpy()
         else:
             actions = np.asarray(actions)
-        observations, reward, terminated, truncated, info = self._request(
-            "chunk_step", actions
-        )
+
+        shape = (1, len(actions))
+        rewards = np.zeros(shape, dtype=np.float32)
+        terminations = np.zeros(shape, dtype=np.bool_)
+        truncations = np.zeros(shape, dtype=np.bool_)
+        if not self.active:
+            return (
+                [tree_map_only(np.ndarray, torch.from_numpy, self._observation)],
+                torch.from_numpy(rewards),
+                torch.from_numpy(terminations),
+                torch.from_numpy(truncations),
+                [{}],
+            )
+
+        limit = min(self.task.step_lim, self.max_episode_steps)
+        info: dict[str, Any] = {}
+        observations: list[dict[str, Any]] = []
+        with self._rmbench_cwd():
+            for i, action in enumerate(actions):
+                previous_reward = self.task.max_reward
+                self.task.take_action(action, action_type="qpos")
+                rewards[0, i] = self.task.max_reward - previous_reward
+                success = self.task.eval_success
+                at_limit = self.task.take_action_cnt >= limit
+                if success or at_limit:
+                    terminations[0, i] = success
+                    truncations[0, i] = not success and at_limit
+                    info["episode"] = {
+                        "success_once": np.array([success], dtype=np.bool_),
+                        "max_reward": np.array(
+                            [self.task.max_reward], dtype=np.float32
+                        ),
+                        "episode_len": np.array(
+                            [self.task.take_action_cnt], dtype=np.int64
+                        ),
+                    }
+                    break
+                if (self.history is not None or self.record_video) and i + 1 < len(
+                    actions
+                ):
+                    main, _, _, _ = self._capture()
+                    if self.record_video:
+                        observations.append({"main_images": main[None]})
+
+            self._observation = self._observe()
+            if info:
+                self._release_scene()
+            observations.append(self._observation)
+
         return (
             tree_map_only(np.ndarray, torch.from_numpy, observations),
-            torch.from_numpy(reward),
-            torch.from_numpy(terminated),
-            torch.from_numpy(truncated),
+            torch.from_numpy(rewards),
+            torch.from_numpy(terminations),
+            torch.from_numpy(truncations),
             [{} for _ in observations[:-1]]
             + [tree_map_only(np.ndarray, torch.from_numpy, info)],
         )
@@ -202,43 +287,60 @@ class RMBenchEnv:
         )
 
     def update_reset_state_ids(self) -> None:
-        """RMBench advances through accepted seeds in the simulator."""
+        """RMBench advances through accepted seeds during reset."""
 
-    @staticmethod
-    def _signal_process_group(pgid: int, sig: int) -> bool:
-        try:
-            os.killpg(pgid, sig)
-            return True
-        except ProcessLookupError:
-            return False
+    def _capture(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        raw = self.task.get_obs()
+        cameras = raw["observation"]
+        main = cameras["head_camera"]["rgb"]
+        left = cameras["left_camera"]["rgb"]
+        right = cameras["right_camera"]["rgb"]
+        if self.history is not None:
+            self.history.append((main, left, right))
+        return main, left, right, raw["joint_action"]["vector"]
+
+    def _observe(self) -> dict[str, Any]:
+        main, left, right, state = self._capture()
+        observation: dict[str, Any] = {
+            "main_images": main[None],
+            "wrist_images": np.stack((left, right))[None],
+            "states": np.asarray(state, dtype=np.float32)[None],
+            "task_descriptions": [self.instruction],
+        }
+        if self.history is not None:
+            n = self.history_length
+            frames, missing, frame_mask, time_offsets = sample_short_memory_frames(
+                self.history, n, self.stride, self.history_fps
+            )
+            main_history = np.zeros((1, n, *main.shape), dtype=main.dtype)
+            wrist_history = np.zeros((1, n, 2, *left.shape), dtype=left.dtype)
+            for i, (head, left_wrist, right_wrist) in enumerate(frames, start=missing):
+                main_history[0, i] = head
+                wrist_history[0, i, 0] = left_wrist
+                wrist_history[0, i, 1] = right_wrist
+            observation["history"] = {
+                "main_images": main_history,
+                "wrist_images": wrist_history,
+                "frame_mask": frame_mask[None],
+                "time_offsets": time_offsets[None],
+            }
+        return observation
+
+    def _release_scene(self) -> None:
+        if self.active:
+            self.active = False
+            with self._rmbench_cwd():
+                self.task.close_env(
+                    clear_cache=self.episode % self.args["clear_cache_freq"] == 0
+                )
 
     def close(self) -> None:
-        """Close the pipe and reap the simulator and its planner processes."""
-        process = self._process
-        if process is None:
-            return
-        self._process = None
-        pgid = process.pid
-        self._connection.close()
+        """Release the current scene and restore ``sys.path``."""
         try:
-            process.wait(timeout=self._CLOSE_WAIT_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            if self._signal_process_group(pgid, signal.SIGTERM):
-                try:
-                    process.wait(timeout=self._CLOSE_WAIT_TIMEOUT)
-                except subprocess.TimeoutExpired:
-                    self._signal_process_group(pgid, signal.SIGKILL)
-                    process.wait()
-            else:
-                process.wait()
-        if self._signal_process_group(pgid, signal.SIGTERM):
-            deadline = time.monotonic() + self._GROUP_CLEANUP_TIMEOUT
-            while time.monotonic() < deadline:
-                if not self._signal_process_group(pgid, 0):
-                    break
-                time.sleep(0.05)
-            else:
-                self._signal_process_group(pgid, signal.SIGKILL)
-
-    def __del__(self) -> None:
-        self.close()
+            self._release_scene()
+        finally:
+            if self._added_sys_path and self._rmbench_path is not None:
+                rmbench_path_str = str(self._rmbench_path)
+                with contextlib.suppress(ValueError):
+                    sys.path.remove(rmbench_path_str)
+                self._added_sys_path = False

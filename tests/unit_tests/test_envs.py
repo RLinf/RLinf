@@ -17,6 +17,7 @@
 import json
 import math
 import os
+import random
 import shlex
 import sys
 from pathlib import Path
@@ -26,7 +27,7 @@ from typing import Any
 import numpy as np
 import pytest
 import torch
-from omegaconf import OmegaConf
+from omegaconf import OmegaConf, open_dict
 
 from rlinf.config import (
     resolve_embodied_env_defaults,
@@ -40,7 +41,6 @@ from rlinf.config import (
 from rlinf.data.schema.embodied_types import PolicyInput
 from rlinf.envs.layout import EnvLayout
 from rlinf.envs.policy_obs import PolicyObsSpec
-from rlinf.envs.sim.rmbench import sim_worker as rmbench
 from rlinf.models.embodiment.maniskill_eef import EEFNormalizer, decode_eef_actions
 from rlinf.utils.metric_utils import compute_evaluate_metrics
 from rlinf.utils.rot6d import canonicalize_rot6d, tensor_rot6d_to_matrix
@@ -138,9 +138,23 @@ class _FakeRMBenchTask:
         self.eval_success = self._success and self.take_action_cnt == self.step_lim
 
 
-def _make_rmbench_simulator(
-    monkeypatch, task: _FakeRMBenchTask, *, descriptions_fn=None, **cfg_overrides
+def _make_rmbench_env(
+    tmp_path: Path,
+    monkeypatch,
+    task: _FakeRMBenchTask,
+    *,
+    descriptions_fn=None,
+    record_video: bool = False,
+    short_memory: dict[str, Any] | None = None,
+    **init_overrides,
 ):
+    from rlinf.envs.sim.rmbench.rmbench_env import RMBenchEnv
+
+    rmbench_dir = tmp_path / "RMBench"
+    (rmbench_dir / "assets" / "embodiments" / "aloha-agilex").mkdir(
+        parents=True, exist_ok=True
+    )
+    (rmbench_dir / "assets" / "objects").mkdir(parents=True, exist_ok=True)
     monkeypatch.setitem(
         sys.modules,
         "scripts.eval_policy_xpolicylab",
@@ -155,17 +169,36 @@ def _make_rmbench_simulator(
             or (lambda _name, info, _episodes: [{"seen": [f"seed {info[0]['seed']}"]}]),
         ),
     )
-    cfg = {
+    init_params = {
+        "rmbench_path": str(rmbench_dir),
         "task_name": "observe_and_pickup",
         "instruction_type": "seen",
-        "seed": 0,
-        "episodes": 1,
-        "max_episode_steps": 5,
-        "record_video": False,
-        "short_memory": None,
-        **cfg_overrides,
+        **init_overrides,
     }
-    return rmbench.RMBenchSimulator(cfg)
+    cfg = OmegaConf.create(
+        {
+            "env_type": "rmbench",
+            "rollout_epoch": init_overrides.get("episodes", 1),
+            "max_episode_steps": 5,
+            "auto_reset": False,
+            "ignore_terminations": False,
+            "seed": 0,
+            "init_params": init_params,
+            "short_memory": short_memory,
+            "video_cfg": {
+                "save_video": record_video,
+                "video_base_dir": str(tmp_path / "videos"),
+                "fps": 4,
+            },
+        }
+    )
+    return RMBenchEnv(
+        cfg,
+        num_envs=1,
+        seed_offset=0,
+        total_num_processes=1,
+        worker_info=None,
+    )
 
 
 @pytest.mark.parametrize(
@@ -173,102 +206,125 @@ def _make_rmbench_simulator(
     [(False, False, False), (True, False, False), (False, True, True)],
 )
 def test_rmbench_screens_seeds_and_steps_episode(
-    monkeypatch, use_history, record_video, success
+    tmp_path, monkeypatch, use_history, record_video, success
 ):
+    caller_cwd = Path.cwd()
     task = _FakeRMBenchTask(
         success=success, unstable_seeds={100000}, fail_plan_seeds={100001}
     )
-    simulator = _make_rmbench_simulator(
+    env = _make_rmbench_env(
+        tmp_path,
         monkeypatch,
         task,
         episodes=2,
         record_video=record_video,
         short_memory={"num_frames": 3, "stride": 2, "fps": 2} if use_history else None,
     )
-    assert simulator.reset()["task_descriptions"] == ["seed 100002"]
+    assert Path.cwd() == caller_cwd
+    obs, info = env.reset()
+    assert Path.cwd() == caller_cwd
+    assert info == {}
+    assert obs["task_descriptions"] == ["seed 100002"]
     assert task.setup_seeds == [100000, 100001, 100002, 100002]
 
-    observations, _, terminated, truncated, info = simulator.chunk_step(
-        np.zeros((3, 14))
-    )
+    observations, _, terminated, truncated, infos = env.chunk_step(np.zeros((1, 3, 14)))
+    assert Path.cwd() == caller_cwd
     obs = observations[-1]
-    assert not (terminated.any() or truncated.any() or info)
-    np.testing.assert_array_equal(obs["states"], np.full((1, 14), 3))
-    np.testing.assert_array_equal(obs["wrist_images"][0, :, 0, 0, 0], [24, 44])
+    assert not (terminated.any() or truncated.any() or infos[-1])
+    assert isinstance(obs["states"], torch.Tensor)
+    torch.testing.assert_close(obs["states"], torch.full((1, 14), 3.0))
+    assert obs["wrist_images"][0, :, 0, 0, 0].tolist() == [24, 44]
     if record_video:
-        assert [frame["main_images"].item(0) for frame in observations] == [2, 3, 4]
+        assert [int(frame["main_images"][0, 0, 0, 0]) for frame in observations] == [
+            2,
+            3,
+            4,
+        ]
     else:
         assert len(observations) == 1
     if use_history:
         history = obs["history"]
-        np.testing.assert_array_equal(history["main_images"][0, :, 0, 0, 0], [0, 2, 4])
-        np.testing.assert_array_equal(history["frame_mask"], [[False, True, True]])
-        np.testing.assert_allclose(history["time_offsets"][0], [0.0, -1.0, 0.0])
+        assert history["main_images"][0, :, 0, 0, 0].tolist() == [0, 2, 4]
+        assert history["frame_mask"].tolist() == [[False, True, True]]
+        torch.testing.assert_close(
+            history["time_offsets"][0], torch.tensor([0.0, -1.0, 0.0])
+        )
     else:
         assert "history" not in obs
     assert task.observation_calls == (4 if use_history or record_video else 2)
 
-    observations, _, terminated, truncated, info = simulator.chunk_step(
-        np.zeros((3, 14))
+    observations, _, terminated, truncated, infos = env.chunk_step(
+        torch.zeros((1, 3, 14), dtype=torch.float32)
     )
     assert len(observations) == (2 if record_video else 1)
-    np.testing.assert_array_equal(terminated, [[False, success, False]])
-    np.testing.assert_array_equal(truncated, [[False, not success, False]])
-    assert info["episode"]["episode_len"].item() == 5
-    assert info["episode"]["success_once"].item() == success
+    assert terminated.tolist() == [[False, success, False]]
+    assert truncated.tolist() == [[False, not success, False]]
+    assert infos[-1]["episode"]["episode_len"].item() == 5
+    assert infos[-1]["episode"]["success_once"].item() == success
     assert task.take_action_cnt == 5
 
     # Stepping after episode completion is a no-op until reset().
-    idle_obs, idle_rew, idle_term, idle_trunc, idle_info = simulator.chunk_step(
-        np.zeros((2, 14))
+    idle_obs, idle_rew, idle_term, idle_trunc, idle_infos = env.chunk_step(
+        np.zeros((1, 2, 14))
     )
     assert len(idle_obs) == 1
-    np.testing.assert_array_equal(idle_rew, np.zeros((1, 2), dtype=np.float32))
-    assert not (idle_term.any() or idle_trunc.any() or idle_info)
+    torch.testing.assert_close(idle_rew, torch.zeros((1, 2), dtype=torch.float32))
+    assert not (idle_term.any() or idle_trunc.any() or idle_infos[-1])
     assert task.take_action_cnt == 5
 
-    obs = simulator.reset()
+    obs, _ = env.reset()
     assert obs["task_descriptions"] == ["seed 100003"]
     if use_history:
-        np.testing.assert_array_equal(
-            obs["history"]["frame_mask"], [[False, False, True]]
-        )
-    simulator.close()
+        assert obs["history"]["frame_mask"].tolist() == [[False, False, True]]
+    rmbench_path_str = str((tmp_path / "RMBench").resolve())
+    assert rmbench_path_str in sys.path
+    env.close()
+    env.close()
+    assert rmbench_path_str not in sys.path
+    assert Path.cwd() == caller_cwd
     assert task.close_clear_cache == [False, False, False, False, False, True]
 
 
-def test_rmbench_simulator_screening_replay_and_rng_determinism(monkeypatch):
+def test_rmbench_env_screening_replay_and_rng_determinism(tmp_path, monkeypatch):
     # Exhausting seed screening attempts raises and closes every attempt.
     fail_task = _FakeRMBenchTask(unstable_seeds={100000}, always_fail=True)
-    fail_sim = _make_rmbench_simulator(
-        monkeypatch, fail_task, max_seed_screen_attempts=3
+    fail_env = _make_rmbench_env(
+        tmp_path, monkeypatch, fail_task, max_seed_screen_attempts=3
     )
-    with pytest.raises(RuntimeError, match="after 3 attempts"):
-        fail_sim.reset()
+    try:
+        with pytest.raises(RuntimeError, match="after 3 attempts"):
+            fail_env.reset()
+    finally:
+        fail_env.close()
     assert len(fail_task.setup_seeds) == 3 and len(fail_task.close_clear_cache) == 3
 
     # An UnStableError during eval replay retries with the next seed cleanly.
     replay_task = _FakeRMBenchTask(unstable_replay_seeds={100000})
-    replay_sim = _make_rmbench_simulator(monkeypatch, replay_task)
-    obs = replay_sim.reset()
+    replay_env = _make_rmbench_env(tmp_path, monkeypatch, replay_task)
+    obs, _ = replay_env.reset()
     assert obs["task_descriptions"] == ["seed 100001"]
     assert replay_task.setup_seeds == [100000, 100000, 100001, 100001]
-    assert replay_sim.active and len(replay_task.close_clear_cache) == 3
-    replay_sim.close()
-    assert not replay_sim.active and len(replay_task.close_clear_cache) == 4
+    assert replay_env.active and len(replay_task.close_clear_cache) == 3
+    replay_env.close()
+    assert not replay_env.active and len(replay_task.close_clear_cache) == 4
 
-    # Instruction sampling uses random.seed(self.seed) and ignores NumPy's RNG state.
+    # Instruction sampling uses an instance-private RNG and leaves global RNG state intact.
     candidates = [f"instr-{i}" for i in range(8)]
     picks = []
-    for np_seed in (1, 999):
+    for py_seed, np_seed in ((7, 1), (1234, 999)):
+        random.seed(py_seed)
         np.random.seed(np_seed)
-        sim = _make_rmbench_simulator(
+        before_state = random.getstate()
+        env = _make_rmbench_env(
+            tmp_path,
             monkeypatch,
             _FakeRMBenchTask(),
             descriptions_fn=lambda *_: [{"seen": candidates}],
         )
-        picks.append(sim.reset()["task_descriptions"][0])
-        sim.close()
+        obs, _ = env.reset()
+        picks.append(obs["task_descriptions"][0])
+        assert random.getstate() == before_state
+        env.close()
     assert picks[0] == picks[1] and picks[0] in candidates
 
 
@@ -1390,8 +1446,8 @@ def generate_episode_descriptions(name, info, episodes):
     payload = json.dumps(
         {{
             "path": os.environ.get("PATH", ""),
+            "ld_library_path": os.environ.get("LD_LIBRARY_PATH"),
             "virtual_env": os.environ.get("VIRTUAL_ENV"),
-            "pythonutf8": os.environ.get("PYTHONUTF8"),
             "cwd": os.getcwd(),
         }}
     )
@@ -1414,10 +1470,10 @@ def _make_fake_sim_python(venv_dir: Path, *, with_pyvenv_cfg: bool) -> Path:
 
 def _rmbench_env_cfg(
     rmbench_path: Path,
-    sim_python: Path,
     *,
     save_video: bool = False,
     video_dir: Path | None = None,
+    short_memory: dict[str, Any] | None = None,
 ):
     return OmegaConf.create(
         {
@@ -1429,11 +1485,10 @@ def _rmbench_env_cfg(
             "seed": 0,
             "init_params": {
                 "rmbench_path": str(rmbench_path),
-                "sim_python": str(sim_python),
                 "task_name": "observe_and_pickup",
                 "instruction_type": "seen",
             },
-            "short_memory": None,
+            "short_memory": short_memory,
             "video_cfg": {
                 "save_video": save_video,
                 "video_base_dir": str(video_dir or rmbench_path / "videos"),
@@ -1450,6 +1505,7 @@ def test_env_registry_resolves_rmbench_env():
     manifest = EnvRegistry.get("rmbench")
     assert manifest.batched is True
     assert manifest.resolve_env_cls() is RMBenchEnv
+    assert EnvRegistry.get_config_policy("rmbench").supports_offload is False
 
 
 @pytest.mark.parametrize(
@@ -1469,6 +1525,16 @@ def test_env_registry_resolves_rmbench_env():
             {"max_episode_steps": 600, "max_steps_per_rollout_epoch": 256},
             {},
             "max_steps_per_rollout_epoch >= max_episode_steps",
+        ),
+        (
+            {"init_params": {"sim_python": "/tmp/python"}},
+            {},
+            "env.eval.python",
+        ),
+        (
+            {"init_params": {"max_seed_screen_attempts": 0}},
+            {},
+            "max_seed_screen_attempts > 0",
         ),
         (
             {"short_memory": {"num_frames": 0, "stride": 1, "fps": 15.0}},
@@ -1492,7 +1558,7 @@ def test_rmbench_env_validates_config(tmp_path, cfg_patch, ctor_kwargs, match):
 
     rmbench_dir = tmp_path / "RMBench"
     rmbench_dir.mkdir()
-    cfg = OmegaConf.merge(_rmbench_env_cfg(rmbench_dir, tmp_path / "python"), cfg_patch)
+    cfg = OmegaConf.merge(_rmbench_env_cfg(rmbench_dir), cfg_patch)
     kwargs = {
         "num_envs": 1,
         "seed_offset": 0,
@@ -1509,7 +1575,7 @@ def test_rmbench_env_validates_assets(tmp_path):
 
     rmbench_dir = tmp_path / "RMBench"
     rmbench_dir.mkdir()
-    cfg = _rmbench_env_cfg(rmbench_dir, tmp_path / "python")
+    cfg = _rmbench_env_cfg(rmbench_dir)
     for mkdir_first in (False, True):
         if mkdir_first:
             (rmbench_dir / "assets" / "embodiments" / "aloha-agilex").mkdir(
@@ -1525,57 +1591,61 @@ def test_rmbench_env_validates_assets(tmp_path):
             )
 
 
-@pytest.mark.parametrize("has_pyvenv", [True, False])
-def test_rmbench_env_sanitizes_sim_env_and_runs_pipe_ipc(
-    tmp_path, monkeypatch, has_pyvenv
-):
-    import json
-
-    from rlinf.envs.sim.rmbench.rmbench_env import RMBenchEnv
+def test_rmbench_env_served_via_isolated_env_server(tmp_path, monkeypatch):
+    from rlinf.envs import EnvClient
 
     rmbench_dir = _make_fake_rmbench_checkout(tmp_path / "RMBench")
+    openpi_venv = tmp_path / "openpi_venv"
     sim_venv = tmp_path / "sim_venv"
-    sim_python = _make_fake_sim_python(sim_venv, with_pyvenv_cfg=has_pyvenv)
+    sim_python = _make_fake_sim_python(sim_venv, with_pyvenv_cfg=True)
+    openpi_lib = openpi_venv / "lib" / "nvidia"
+    system_lib = Path("/usr/local/cuda/lib64")
 
-    monkeypatch.setenv("VIRTUAL_ENV", str(tmp_path / "openpi_venv"))
-    monkeypatch.setenv("PYTHONUTF8", "0")
+    monkeypatch.setenv("VIRTUAL_ENV", str(openpi_venv))
     monkeypatch.setenv(
         "PATH",
-        os.pathsep.join(
-            [str(tmp_path / "openpi_venv" / "bin"), os.environ.get("PATH", "")]
-        ),
+        os.pathsep.join([str(openpi_venv / "bin"), os.environ.get("PATH", "")]),
+    )
+    monkeypatch.setenv(
+        "LD_LIBRARY_PATH",
+        os.pathsep.join([str(openpi_lib), str(system_lib)]),
     )
 
-    env = RMBenchEnv(
-        _rmbench_env_cfg(rmbench_dir, sim_python),
-        num_envs=1,
-        seed_offset=0,
-        total_num_processes=1,
-        worker_info=None,
+    cfg = _rmbench_env_cfg(
+        rmbench_dir,
+        short_memory={"num_frames": 2, "stride": 1, "fps": 15.0},
     )
+    client = EnvClient.launch(
+        "rmbench",
+        num_envs=1,
+        python=sim_python,
+        env_cfg=cfg,
+    ).sync()
     try:
-        obs, info = env.reset()
+        client.connect()
+        obs, info = client.reset()
         assert info == {}
         assert isinstance(obs["main_images"], torch.Tensor)
         assert obs["main_images"].shape == (1, 4, 4, 3)
         assert obs["wrist_images"].shape == (1, 2, 4, 4, 3)
         assert obs["states"].shape == (1, 14)
+        assert obs["history"]["frame_mask"].tolist() == [[False, True]]
 
         child_env = json.loads(obs["task_descriptions"][0])
         assert child_env["path"].split(os.pathsep)[0] == str(sim_python.parent)
-        assert child_env["pythonutf8"] == "1"
+        assert child_env["virtual_env"] == str(sim_venv)
+        assert child_env["ld_library_path"] == str(system_lib)
         assert Path(child_env["cwd"]) == rmbench_dir.resolve()
-        assert child_env["virtual_env"] == (str(sim_venv) if has_pyvenv else None)
 
-        # Accepts both torch.Tensor and np.ndarray actions across the Pipe boundary.
-        step_obs, reward, terminated, truncated, step_info = env.step(
+        # Accepts both torch.Tensor and np.ndarray actions across EnvServer HTTP codec.
+        step_obs, reward, terminated, truncated, step_info = client.step(
             torch.zeros((1, 14), dtype=torch.float32)
         )
         assert step_obs["states"].shape == (1, 14)
         assert torch.equal(reward, torch.zeros(1))
         assert not terminated.item() and not truncated.item() and step_info == {}
 
-        obs_list, rewards, terminations, truncations, infos = env.chunk_step(
+        obs_list, rewards, terminations, truncations, infos = client.chunk_step(
             np.zeros((1, 3, 14), dtype=np.float32)
         )
         assert len(obs_list) == 1 and rewards.shape == (1, 3)
@@ -1583,11 +1653,9 @@ def test_rmbench_env_sanitizes_sim_env_and_runs_pipe_ipc(
         assert truncations.tolist() == [[False, False, True]]
         assert infos[-1]["episode"]["episode_len"].item() == 4
         assert not infos[-1]["episode"]["success_once"].item()
+        client.update_reset_state_ids()
     finally:
-        env.close()
-
-    assert env._process is None
-    env.close()
+        client.close()
 
 
 def test_rmbench_env_works_with_record_video(tmp_path, monkeypatch):
@@ -1620,11 +1688,10 @@ def test_rmbench_env_works_with_record_video(tmp_path, monkeypatch):
     monkeypatch.setattr(record_video_mod.imageio, "get_writer", _fake_get_writer)
 
     rmbench_dir = _make_fake_rmbench_checkout(tmp_path / "RMBench")
-    sim_python = _make_fake_sim_python(tmp_path / "sim_venv", with_pyvenv_cfg=True)
-    video_dir = tmp_path / "videos"
-    cfg = _rmbench_env_cfg(
-        rmbench_dir, sim_python, save_video=True, video_dir=video_dir
-    )
+    # Use a relative video_base_dir to prove RMBenchEnv leaves host cwd unchanged.
+    monkeypatch.chdir(tmp_path)
+    video_dir = Path("videos")
+    cfg = _rmbench_env_cfg(rmbench_dir, save_video=True, video_dir=video_dir)
     env = RecordVideo(
         RMBenchEnv(
             cfg, num_envs=1, seed_offset=0, total_num_processes=1, worker_info=None
@@ -1638,119 +1705,35 @@ def test_rmbench_env_works_with_record_video(tmp_path, monkeypatch):
     finally:
         env.close()
 
-    mp4_path = video_dir / "seed_0" / "0.mp4"
+    mp4_path = tmp_path / "videos" / "seed_0" / "0.mp4"
+    assert Path.cwd() == tmp_path
     assert len(writers) == 1
-    assert writers[0].path == mp4_path
+    assert writers[0].path == Path("videos/seed_0/0.mp4")
     assert writers[0].fps == 4
     assert len(writers[0].frames) == 5
     assert writers[0].closed
     assert mp4_path.is_file() and mp4_path.stat().st_size > 0
 
 
-def test_rmbench_env_reports_exit_code_on_startup_and_request_crash(tmp_path):
-    from rlinf.envs.sim.rmbench.rmbench_env import RMBenchEnv
+def test_rmbench_env_isolated_server_reports_startup_exit_code(tmp_path):
+    from rlinf.envs import EnvClient
 
     rmbench_dir = _make_fake_rmbench_checkout(tmp_path / "RMBench")
-
-    # 1. Startup failure surfaces child exit code immediately in __init__.
     broken_python = tmp_path / "broken_venv" / "bin" / "python"
     broken_python.parent.mkdir(parents=True)
     broken_python.write_text("#!/bin/sh\nexit 42\n")
     broken_python.chmod(0o755)
-    with pytest.raises(RuntimeError, match="during startup .*exit code 42"):
-        RMBenchEnv(
-            _rmbench_env_cfg(rmbench_dir, broken_python),
-            num_envs=1,
-            seed_offset=0,
-            total_num_processes=1,
-            worker_info=None,
-        )
-
-    # 2. Crash during reset() reaps the worker and surfaces its exit code.
-    crash_dir = _make_fake_rmbench_checkout(
-        tmp_path / "RMBenchCrash", crash_exit_code=17
-    )
-    sim_python = _make_fake_sim_python(tmp_path / "sim_venv", with_pyvenv_cfg=True)
-    env = RMBenchEnv(
-        _rmbench_env_cfg(crash_dir, sim_python),
+    client = EnvClient.launch(
+        "rmbench",
         num_envs=1,
-        seed_offset=0,
-        total_num_processes=1,
-        worker_info=None,
-    )
-    with pytest.raises(RuntimeError, match="during 'reset' .*exit code 17"):
-        env.reset()
-    assert env._process is None
-
-
-@pytest.mark.parametrize("worker_exits_early", [False, True])
-def test_rmbench_env_close_terminates_process_group(
-    tmp_path, monkeypatch, worker_exits_early
-):
-    from rlinf.envs.sim.rmbench.rmbench_env import RMBenchEnv
-
-    rmbench_dir = _make_fake_rmbench_checkout(tmp_path / "RMBench")
-    pid_file = tmp_path / "grandchild.pid"
-    term_file = tmp_path / "grandchild.term"
-    pid_tmp = tmp_path / "grandchild.pid.tmp"
-    grandchild_code = (
-        "import os, signal, sys, time; "
-        f"signal.signal(signal.SIGTERM, lambda *_: (open({str(term_file)!r}, 'w').write('term'), sys.exit(0))); "
-        f"open({str(pid_tmp)!r}, 'w').write(str(os.getpid())); "
-        f"os.replace({str(pid_tmp)!r}, {str(pid_file)!r}); "
-        "time.sleep(30)"
-    )
-    worker_body = "conn.recv()" if worker_exits_early else "time.sleep(30)"
-    worker_script = tmp_path / "pg_worker.py"
-    worker_script.write_text(
-        f"""
-from multiprocessing.connection import Connection
-import os
-import subprocess
-import sys
-import time
-
-child = subprocess.Popen([sys.executable, "-c", {grandchild_code!r}])
-deadline = time.monotonic() + 5.0
-while not os.path.exists({str(pid_file)!r}) and time.monotonic() < deadline:
-    time.sleep(0.01)
-with Connection(int(sys.argv[3])) as conn:
-    conn.send("ready")
+        python=broken_python,
+        env_cfg=_rmbench_env_cfg(rmbench_dir),
+    ).sync()
     try:
-        {worker_body}
-    except EOFError:
-        pass
-""".lstrip()
-    )
-    fake_python = tmp_path / "pg_venv" / "bin" / "python"
-    fake_python.parent.mkdir(parents=True)
-    fake_python.write_text(
-        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(worker_script))} "$@"\n'
-    )
-    fake_python.chmod(0o755)
-
-    monkeypatch.setattr(RMBenchEnv, "_CLOSE_WAIT_TIMEOUT", 0.2)
-    monkeypatch.setattr(RMBenchEnv, "_GROUP_CLEANUP_TIMEOUT", 0.5)
-    env = RMBenchEnv(
-        _rmbench_env_cfg(rmbench_dir, fake_python),
-        num_envs=1,
-        seed_offset=0,
-        total_num_processes=1,
-        worker_info=None,
-    )
-    grandchild_pid = int(pid_file.read_text().strip())
-    env.close()
-    assert env._process is None
-    assert term_file.read_text() == "term"
-    # On Linux containers whose PID 1 does not reap zombies immediately, a
-    # terminated reparented grandchild may briefly show State: Z in /proc.
-    try:
-        os.kill(grandchild_pid, 0)
-    except ProcessLookupError:
-        pass
-    else:
-        status_path = Path(f"/proc/{grandchild_pid}/status")
-        assert status_path.is_file() and "State:\tZ" in status_path.read_text()
+        with pytest.raises(RuntimeError, match="exited with code 42"):
+            client.connect()
+    finally:
+        client.close()
 
 
 def test_rmbench_training_and_eval_configs_compose(monkeypatch):
@@ -1781,6 +1764,8 @@ def test_rmbench_training_and_eval_configs_compose(monkeypatch):
     OmegaConf.resolve(eval_cfg)
     assert eval_cfg.runner.task_type == "embodied_eval"
     assert eval_cfg.env.eval.env_type == "rmbench"
+    assert eval_cfg.env.eval.python == "/path/to/.rmbench-venv/bin/python"
+    assert "sim_python" not in eval_cfg.env.eval.init_params
     assert not eval_cfg.env.eval.auto_reset
     assert not eval_cfg.env.eval.ignore_terminations
     assert (
@@ -1794,6 +1779,11 @@ def test_rmbench_training_and_eval_configs_compose(monkeypatch):
     )
     assert eval_cfg.rollout.model.openpi.config_name == "pi05_rmbench"
     assert eval_cfg.rollout.model.model_path.endswith("global_step_11642")
+
+    with open_dict(eval_cfg.env.eval):
+        eval_cfg.env.eval.enable_offload = True
+    with pytest.raises(AssertionError, match="env.eval.enable_offload must be false"):
+        validate_embodied_cfg(eval_cfg)
 
 
 @pytest.mark.parametrize(

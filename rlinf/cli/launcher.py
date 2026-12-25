@@ -213,13 +213,22 @@ class VenvResolver:
         if active_raw and Path(active_raw).expanduser().resolve() == resolved_venv:
             return env
         if active_raw:
-            old_bin = str(
-                Path(active_raw).expanduser().resolve()
-                / ("Scripts" if os.name == "nt" else "bin")
-            )
+            old_venv = Path(active_raw).expanduser().resolve()
+            old_bin = str(old_venv / ("Scripts" if os.name == "nt" else "bin"))
             env["PATH"] = os.pathsep.join(
                 p for p in env.get("PATH", "").split(os.pathsep) if p and p != old_bin
             )
+            ld_library_path = env.get("LD_LIBRARY_PATH")
+            if ld_library_path is not None:
+                kept_ld = [
+                    p
+                    for p in ld_library_path.split(os.pathsep)
+                    if p and not cls._is_within(Path(p), old_venv)
+                ]
+                if kept_ld:
+                    env["LD_LIBRARY_PATH"] = os.pathsep.join(kept_ld)
+                else:
+                    env.pop("LD_LIBRARY_PATH", None)
             env.pop("VIRTUAL_ENV", None)
 
         activate_script = resolved_venv / "bin" / "activate"
