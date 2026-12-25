@@ -17,8 +17,9 @@
 from __future__ import annotations
 
 import inspect
+import sys
 from abc import ABC, ABCMeta, abstractmethod
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
@@ -276,6 +277,113 @@ class Env(ABC, metaclass=EnvMeta):
     def prepare_actions(self, raw_chunk_actions: Any, context: ActionContext) -> Any:
         """Adapt raw policy action chunks into this environment's action format."""
         return context.to_numpy(raw_chunk_actions)
+
+    @staticmethod
+    def _is_chunk_array(value: Any) -> bool:
+        if "torch" in sys.modules and isinstance(value, sys.modules["torch"].Tensor):
+            return True
+        if "numpy" in sys.modules and isinstance(value, sys.modules["numpy"].ndarray):
+            return True
+        return False
+
+    def chunk_step(
+        self, actions: Any
+    ) -> (
+        tuple[list[Any], list[float], list[bool], list[bool], list[dict[str, Any]]]
+        | Awaitable[
+            tuple[list[Any], list[float], list[bool], list[bool], list[dict[str, Any]]]
+        ]
+    ):
+        """Execute a sequence or 1D+ array/tensor of actions in one round-trip, stopping early if done.
+
+        Returns ``(obs_list, rewards, terminations, truncations, infos)`` matching
+        :meth:`VectorEnv.chunk_step`'s 5-tuple contract, with each list containing
+        the executed steps up to and including the first terminal/truncated step.
+        Subclasses with custom batch semantics (such as closed-loop servo
+        execution or deferred camera rendering) may override this method.
+        """
+        if self._is_chunk_array(actions):
+            if actions.ndim == 0:
+                raise ValueError(
+                    "Expected at least 1D array/tensor of actions for chunk_step(), "
+                    "got 0D scalar."
+                )
+            chunk_len = int(actions.shape[0])
+            if chunk_len <= 0:
+                raise ValueError(
+                    "Expected non-empty actions sequence for chunk_step()."
+                )
+            step_actions: Sequence[Any] = [actions[i] for i in range(chunk_len)]
+        elif isinstance(actions, (str, bytes, bytearray)) or not isinstance(
+            actions, Sequence
+        ):
+            raise TypeError(
+                f"Expected a sequence of actions or 1D+ array/tensor for chunk_step(), "
+                f"got {type(actions).__name__}."
+            )
+        else:
+            if len(actions) == 0:
+                raise ValueError(
+                    "Expected non-empty actions sequence for chunk_step()."
+                )
+            step_actions = actions
+        first = self.step(step_actions[0])
+        if inspect.isawaitable(first):
+            return self._finish_async_chunk_step(first, step_actions[1:])
+        results: list[tuple[Any, float, bool, bool, dict[str, Any]]] = [first]
+        if first[2] or first[3]:
+            return self._pack_chunk_steps(results)
+        for action in step_actions[1:]:
+            step_out = self.step(action)
+            results.append(step_out)
+            if step_out[2] or step_out[3]:
+                break
+        return self._pack_chunk_steps(results)
+
+    @staticmethod
+    def _pack_chunk_steps(
+        results: Sequence[tuple[Any, float, bool, bool, dict[str, Any]]],
+    ) -> tuple[list[Any], list[float], list[bool], list[bool], list[dict[str, Any]]]:
+        obs_list: list[Any] = []
+        rewards: list[float] = []
+        terminations: list[bool] = []
+        truncations: list[bool] = []
+        infos: list[dict[str, Any]] = []
+        for obs, reward, terminated, truncated, info in results:
+            obs_list.append(obs)
+            rewards.append(reward)
+            terminations.append(terminated)
+            truncations.append(truncated)
+            infos.append(info)
+        return obs_list, rewards, terminations, truncations, infos
+
+    async def _finish_async_chunk_step(
+        self,
+        first_awaitable: Awaitable[tuple[Any, float, bool, bool, dict[str, Any]]],
+        remaining: Sequence[Any],
+    ) -> tuple[list[Any], list[float], list[bool], list[bool], list[dict[str, Any]]]:
+        first = await first_awaitable
+        results: list[tuple[Any, float, bool, bool, dict[str, Any]]] = [first]
+        if first[2] or first[3]:
+            return self._pack_chunk_steps(results)
+        for action in remaining:
+            res = self.step(action)
+            step_out = await res if inspect.isawaitable(res) else res
+            results.append(step_out)
+            if step_out[2] or step_out[3]:
+                break
+        return self._pack_chunk_steps(results)
+
+    @local_only
+    def on_release(self) -> None | Awaitable[None]:
+        """Clean up active episode state when a lease ends on a warm instance.
+
+        Invoked by :class:`EnvServer` outside ``_lease_lock`` when a lease is
+        released, expired, or cancelled while the hosted instance stays warm
+        across episodes (i.e. :meth:`close` is not called). May be overridden
+        as either a regular function or an ``async def`` coroutine.
+        """
+        return None
 
     @classmethod
     @local_only
