@@ -67,18 +67,23 @@ def _build_hosted_env_instance(
     total_num_processes: int,
     worker_info: Any,
     sandbox: Sandbox | None,
+    stage_index: int = 0,
+    stages_per_worker: int = 1,
 ) -> Any:
     """Construct one raw hosted environment instance (picklable for ``ProcessSandbox``)."""
-    return _EnvInspector.instantiate(
-        factory,
-        batched=batched,
-        env_cfg=env_cfg,
-        num_envs=num_envs,
-        seed_offset=seed_offset,
-        total_num_processes=total_num_processes,
-        worker_info=worker_info,
-        sandbox=sandbox,
-    )
+    with ProcessConfig.stage_context(
+        stage_id=stage_index, stages_per_worker=stages_per_worker
+    ):
+        return _EnvInspector.instantiate(
+            factory,
+            batched=batched,
+            env_cfg=env_cfg,
+            num_envs=num_envs,
+            seed_offset=seed_offset,
+            total_num_processes=total_num_processes,
+            worker_info=worker_info,
+            sandbox=sandbox,
+        )
 
 
 @dataclass(frozen=True)
@@ -464,6 +469,8 @@ class EnvRuntimeManager:
                 total_num_processes=entry.total_num_processes,
                 worker_info=self.worker_info,
                 sandbox=sb if mode is SandboxMode.INJECT else None,
+                stage_index=entry.env_index,
+                stages_per_worker=max(1, len(self.pool.envs)),
             )
             if mode is SandboxMode.HOST:
                 assert effective_sb is not None

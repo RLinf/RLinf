@@ -69,6 +69,10 @@ Env 接口
 进程配置
 --------
 
+.. autoclass:: rlinf.envs.host.HostCapabilities
+   :members:
+   :member-order: bysource
+
 .. autoclass:: rlinf.envs.process.config.ProcessConfig
    :members:
    :member-order: bysource

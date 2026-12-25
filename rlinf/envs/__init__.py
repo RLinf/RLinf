@@ -36,6 +36,7 @@ if TYPE_CHECKING:
         ShardConfig,
         local_only,
     )
+    from .host import HostCapabilities
     from .install import EnvInstaller
     from .manifest import EnvManifest, LazyEnvLoader, ResourceSpec
     from .process import (
@@ -93,8 +94,9 @@ _LAZY_EXPORTS: dict[str, str] = {
     "LazyEnvLoader": ".manifest",
     "ResourceSpec": ".manifest",
     "register_env": ".registry",
-    # installer
+    # host capabilities & installer
     "EnvInstaller": ".install",
+    "HostCapabilities": ".host",
     # server, client & openenv
     "EnvClient": ".serving.client",
     "EnvServer": ".serving.server",
@@ -138,6 +140,7 @@ __all__ = [
     "EnvServer",
     "EvalResult",
     "ExecResult",
+    "HostCapabilities",
     "IsolationLevel",
     "LazyEnvLoader",
     "LocalSandbox",
