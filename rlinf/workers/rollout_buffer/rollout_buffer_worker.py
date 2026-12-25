@@ -33,6 +33,9 @@ from rlinf.scheduler import Channel, Worker
 from rlinf.utils.down_sampling import rewards_all_equal
 from rlinf.utils.runner_utils import local_mkdir_safe
 from rlinf.workers.rollout.session_server.payload import payload_channel_for
+from rlinf.workers.rollout.session_server.payload_disk_store import (
+    AsyncPayloadBlobCleaner,
+)
 
 
 class RolloutBuffer:
@@ -558,6 +561,7 @@ class RolloutBufferWorker(Worker):
         # Payload channels behind the metadata this worker buffers, set by
         # run_continuously; payloads are released through these.
         self._payload_channels: list[Channel] = []
+        self._blob_cleaner = AsyncPayloadBlobCleaner()
         self._pending_fetch: Optional[asyncio.Future] = None
 
     async def run_continuously(
@@ -596,6 +600,7 @@ class RolloutBufferWorker(Worker):
             for task in (admission, receive):
                 task.cancel()
             await asyncio.gather(admission, receive, return_exceptions=True)
+            await self._blob_cleaner.aclose()
 
     async def _next_batch(self) -> Any:
         """Pull the next dataloader batch without blocking the event loop.
@@ -770,6 +775,8 @@ class RolloutBufferWorker(Worker):
             return
         channel = payload_channel_for(ref.locator, self._payload_channels)
         await channel.remove_key(key=ref.key, async_op=True).async_wait()
+        if ref.blob_locator:
+            await self._blob_cleaner.release_locator(ref.blob_locator)
 
     async def release_batch(self, version: int):
         """Request a training batch of the oldest buffered groups.

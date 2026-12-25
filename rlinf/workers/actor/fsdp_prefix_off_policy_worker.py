@@ -59,8 +59,8 @@ class PrefixOffPolicyRuntime:
         )
         return self.algorithm_component.rollout_state_dict(online, target)
 
-    def get_rollout_sync_version(self) -> int:
-        """Return the model version that controls online actor routing."""
+    def get_rollout_policy_step(self) -> int:
+        """Return the learner step that controls online actor routing."""
         return self.update_schedule.rollout_version(
             model_version=self.version,
             update_step=self.update_step,
