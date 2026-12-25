@@ -371,6 +371,14 @@ class ClusterRendezvous:
                     abort_event=abort_event,
                     joined_barrier=False,
                 )
+            # A retired actor may have resolved a fresh spec for the same name.
+            # Fence it before it can publish a port for its replacement.
+            local_uid = self._worker.get_unique_id()
+            if spec.peers[rank].unique_id and spec.peers[rank].unique_id != local_uid:
+                on_stale_reset()
+                raise TransportError(
+                    f"Local worker was replaced in connection {spec.name}"
+                )
             if rank == 0:
                 tcp_store = dist.TCPStore(  # pyright: ignore[reportPrivateImportUsage]
                     host_name=spec.master_addr,
@@ -394,11 +402,18 @@ class ClusterRendezvous:
                     ) from error
                 rank0_published_master_port = True
 
-            self._conn_manager.join_connection_barrier(
-                spec.name,
-                barrier_epoch,
-                self._cur_worker_address.get_name(),
-            )
+            try:
+                self._conn_manager.join_connection_barrier(
+                    spec.name,
+                    barrier_epoch,
+                    self._cur_worker_address.get_name(),
+                    local_uid,
+                )
+            except ValueError as error:
+                on_stale_reset()
+                raise TransportError(
+                    f"Connection {spec.name} changed before barrier entry: {error}"
+                ) from error
             barrier_count = self._conn_manager.get_connection_barrier_count(
                 spec.name, barrier_epoch
             )
@@ -487,14 +502,14 @@ class ClusterRendezvous:
                         )
                         next_warn_time = now + warn_interval_s
 
-            if abort_event is not None and abort_event.is_set():
-                self.raise_if_rendezvous_should_abort(
-                    spec,
-                    barrier_epoch,
-                    worker_addresses,
-                    on_stale_reset,
-                    abort_event=abort_event,
-                )
+            # An already full barrier bypasses all checks in the polling loops.
+            self.raise_if_rendezvous_should_abort(
+                spec,
+                barrier_epoch,
+                worker_addresses,
+                on_stale_reset,
+                abort_event=abort_event,
+            )
             if master_port is None:
                 raise TransportError(
                     f"Expected resolved master port for connection {spec.name} at epoch "

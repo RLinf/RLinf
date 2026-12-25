@@ -4508,6 +4508,8 @@ class TestRendezvousAbortEscape:
         cm.get_connection_barrier_count = _counting_barrier_count  # type: ignore[method-assign]
 
         rdv = object.__new__(ClusterRendezvous)
+        rdv._worker = mock.Mock()
+        rdv._worker.get_unique_id.return_value = "u0"
         rdv._cur_worker_address = w0
         rdv._conn_manager = cm
         rdv._worker_manager = mock.Mock()
@@ -4580,12 +4582,16 @@ class TestMasterPortLifecycleOnFailedInit:
             master_addr="127.0.0.1",
         )
         rdv = object.__new__(ClusterRendezvous)
+        rdv._worker = mock.Mock()
+        rdv._worker.get_unique_id.return_value = "self"
         rdv._cur_worker_address = cur_addr
         rdv._conn_manager = mock.Mock()
         rdv._conn_manager.get_connection_epoch.return_value = 0
         rdv._conn_manager.get_connection_barrier_count.return_value = world_size
         rdv._worker_manager = mock.Mock()
-        rdv._worker_manager.get_worker_info.return_value = mock.Mock(alive=True)
+        rdv._worker_manager.get_worker_info.return_value = mock.Mock(
+            alive=True, actor_name=""
+        )
         rdv._logger = mock.Mock()
 
         conn = Connection(
@@ -4609,6 +4615,32 @@ class TestMasterPortLifecycleOnFailedInit:
         store.port = port
         store.add.return_value = world_size
         return store
+
+    def test_full_barrier_rechecks_epoch_before_connect(self):
+        conn = self._make_connection(rank=0)
+        cm = conn._rendezvous._conn_manager
+        epoch = 0
+
+        def full(*args):
+            nonlocal epoch
+            epoch += 1
+            return 2
+
+        cm.get_connection_epoch.side_effect = lambda name: epoch
+        cm.get_connection_barrier_count.side_effect = full
+        with mock.patch(
+            "torch.distributed.TCPStore", return_value=self._fake_tcp_store()
+        ):
+            with pytest.raises(TransportError, match="reset during rendezvous"):
+                conn._rendezvous.prepare_rendezvous(
+                    spec=conn.spec,
+                    rank=0,
+                    worker_addresses=conn._worker_addresses,
+                    on_stale_reset=lambda: None,
+                )
+        cm.reset_master_port.assert_called_once_with(
+            "cg-test", expected_port=55555, epoch=0
+        )
 
     def test_rank0_resets_master_port_on_success(self):
         """Preserves original behaviour — the port doesn't leak across connections."""
@@ -5884,11 +5916,14 @@ class TestDynamicNodeJoinDiscovery:
         assert fresh_spec.epoch == 2 and stale_spec.epoch == 1
 
         rdv = object.__new__(ClusterRendezvous)
+        rdv._worker = mock.Mock()
+        rdv._worker.get_unique_id.return_value = "u-self"
         rdv._cur_worker_address = cur_addr
         rdv._conn_manager = cm
         rdv._worker_manager = mock.Mock()
         rdv._worker_manager.get_worker_info.side_effect = lambda addr, **_kw: mock.Mock(
             alive=True,
+            actor_name="",
             unique_id="u-self" if addr == cur_addr else "u-new",
         )
         rdv._logger = mock.Mock()
@@ -5902,7 +5937,7 @@ class TestDynamicNodeJoinDiscovery:
             cur_worker_address=cur_addr,
             start_work_queues=False,
         )
-        cm.join_connection_barrier("cg-stale", 2, peer_addr.get_name())
+        cm.join_connection_barrier("cg-stale", 2, peer_addr.get_name(), "u-new")
 
         with (
             mock.patch(
@@ -6936,3 +6971,39 @@ class TestGroupRestart:
                 assert [s[1] for s in group.state().wait()] == [2, 2]
         finally:
             group.shutdown()
+
+
+def test_connection_barrier_fences_replacements_and_preserves_live_registration():
+    cm = ConnectionManager()
+
+    def register(uid):
+        return cm.register_connection(
+            ConnectionSpec(
+                "pair",
+                (
+                    PeerSpec(0, "a:0", "127.0.0.1", unique_id="master"),
+                    PeerSpec(1, "b:0", "127.0.0.1", unique_id=uid),
+                ),
+                "127.0.0.1",
+            )
+        )
+
+    first = register("old")
+    cm.set_master_port("pair", 1234, epoch=first.epoch)
+    assert cm.join_connection_barrier("pair", first.epoch, "a:0", "master") == 1
+    same = register("old")
+    assert same.epoch == first.epoch and same.master_port == 1234
+    assert cm.join_connection_barrier("pair", same.epoch, "b:0", "old") == 2
+    new = register("new")
+    assert new.epoch > first.epoch and new.master_port is None
+    for epoch, worker, uid in [
+        (first.epoch, "b:0", "old"),
+        (new.epoch, "b:0", "old"),
+        (new.epoch, "b:0", None),
+        (new.epoch, "other:0", "new"),
+    ]:
+        with pytest.raises(ValueError):
+            cm.join_connection_barrier("pair", epoch, worker, uid)
+    assert cm.get_connection_barrier_count("pair", first.epoch) == 0
+    assert cm.get_connection_barrier_count("pair", new.epoch) == 0
+    assert cm.join_connection_barrier("pair", new.epoch, "b:0", "new") == 1

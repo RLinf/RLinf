@@ -4805,9 +4805,16 @@ class TestSchedulerRuntimeVerification:
         #    clears ghost barrier membership at barrier_epoch without disturbing newer epochs.
         conn_mgr = ConnectionManager()
         pg_name = "cg-epoch-guard"
-        conn_mgr.join_connection_barrier(pg_name, 0, "w0:0")
-        assert conn_mgr.get_connection_barrier_count(pg_name, 0) == 1
-        assert conn_mgr.advance_connection_epoch(pg_name, expected_epoch=0) == 1
+        with pytest.raises(ValueError):
+            conn_mgr.join_connection_barrier(pg_name, 0, "w0:0")
+        registered = conn_mgr.register_connection(
+            ConnectionSpec(
+                pg_name,
+                (PeerSpec(0, "w0:0", "127.0.0.1"), PeerSpec(1, "w1:0", "127.0.0.1")),
+                "127.0.0.1",
+            )
+        )
+        assert registered.epoch == 1
         assert conn_mgr.get_connection_barrier_count(pg_name, 0) == 0
         # Stale expected_epoch=0 must NOT bump epoch 1 -> 2.
         assert conn_mgr.advance_connection_epoch(pg_name, expected_epoch=0) == 1
@@ -5021,7 +5028,6 @@ class TestSchedulerRuntimeVerification:
         #    underlying accel PG was already unregistered (KeyError in _get_process_group_name).
         from datetime import timedelta
 
-        from rlinf.scheduler.connection.spec import PeerSpec
         from rlinf.scheduler.hardware import AcceleratorType
         from rlinf.scheduler.transport.accel_plane import AccelPlane
         from rlinf.scheduler.transport.transport import Transport

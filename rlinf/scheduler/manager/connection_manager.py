@@ -56,7 +56,7 @@ class ConnectionManager(Manager):
         """Create or overwrite a :class:`ConnectionSpec` by name with a monotonic epoch.
 
         Overwriting an existing entry whose membership or incarnations changed
-        (or that still carries stale barrier state) advances the connection epoch
+        advances the connection epoch
         and clears all barrier members so in-flight rendezvous retry cleanly.
         Rejects specs containing an incarnation already marked dead in this manager
         without disrupting any live replacement registration.
@@ -76,22 +76,13 @@ class ConnectionManager(Manager):
                     member_name=peer.name,
                 )
                 return None
-        current_epoch = self._epochs.setdefault(name, 0)
-        has_stale_barrier = (name, current_epoch) in self._barrier_members
-        if (
-            existing is None
-            or not spec.same_configuration(existing)
-            or has_stale_barrier
-        ):
-            self._name_spec_map[name] = spec
-            current_epoch = self.advance_connection_epoch(name)
-        else:
-            # Preserve an already-published master port for the unchanged live epoch
-            # when a peer re-registers the identical configuration with master_port=None.
-            if spec.master_port is None and existing.master_port is not None:
-                spec = dataclasses.replace(spec, master_port=existing.master_port)
-            self._name_spec_map[name] = spec
-        spec.epoch = current_epoch
+        if existing is not None and spec.same_configuration(existing):
+            # A concurrent registration must not discard peers already waiting
+            # in this epoch. Explicit resets invalidate abandoned attempts.
+            return existing
+        self._name_spec_map[name] = spec
+        current_epoch = self.advance_connection_epoch(name)
+        spec = self._name_spec_map[name]
         emit_scheduler_trace(
             "coll_group_register",
             pg_name=name,
@@ -139,8 +130,19 @@ class ConnectionManager(Manager):
         )
         return new_epoch
 
-    def join_connection_barrier(self, name: str, epoch: int, worker_name: str) -> int:
-        """Join a reconnect barrier for ``(name, epoch)`` and return joined member count."""
+    def join_connection_barrier(
+        self, name: str, epoch: int, worker_name: str, unique_id: str | None = None
+    ) -> int:
+        """Count each registered worker once, only in its current epoch."""
+        spec = self._name_spec_map.get(name)
+        if spec is None or spec.epoch != epoch:
+            raise ValueError(f"Connection {name!r} is no longer at epoch {epoch}")
+        peer = next((p for p in spec.peers if p.name == worker_name), None)
+        if peer is None or (peer.unique_id and peer.unique_id != unique_id):
+            raise ValueError(
+                f"Worker {worker_name!r} with UID {unique_id!r} is not a member of "
+                f"connection {name!r} at epoch {epoch}"
+            )
         members = self._barrier_members.setdefault((name, epoch), set())
         members.add(worker_name)
         return len(members)
