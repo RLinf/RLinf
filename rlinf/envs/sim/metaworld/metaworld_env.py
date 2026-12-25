@@ -27,7 +27,11 @@ import torch
 from rlinf.envs.env import ActionContext
 from rlinf.envs.process import ProcessConfig, per_env
 from rlinf.envs.sim.metaworld import MetaWorldBenchmark
-from rlinf.envs.utils import list_of_dict_to_dict_of_list, to_tensor
+from rlinf.envs.utils import (
+    list_of_dict_to_dict_of_list,
+    resolve_skip_intermediate_renders,
+    to_tensor,
+)
 from rlinf.envs.vector_env import BatchVectorEnv
 
 if not getattr(metaworld, "_has_registered_mw_envs", False):
@@ -113,6 +117,7 @@ class MetaWorldEnv(gym.Env):
         self._elapsed_steps = np.zeros(self.num_envs, dtype=np.int32)
 
         self.video_cfg = cfg.video_cfg
+        self.skip_intermediate_renders = resolve_skip_intermediate_renders(cfg)
 
     def _init_env(self):
         # metaworld task and prompt description
@@ -124,12 +129,21 @@ class MetaWorldEnv(gym.Env):
             self.env = gym.vector.AsyncVectorEnv(self.get_env_fns())
         else:
             env_fn_params = self.get_env_fn_params()
+            worker_offset, total_local_workers = ProcessConfig.local_worker_layout(
+                self.num_envs,
+                seed_offset=self.seed_offset,
+                total_num_processes=self.total_num_processes,
+                worker_info=self.worker_info,
+            )
             self.env = BatchVectorEnv(
                 [
                     functools.partial(_MetaWorldWorkerEnv, param["env_name"])
                     for param in env_fn_params
                 ],
                 process=ProcessConfig.from_cfg(self.cfg),
+                worker_offset=worker_offset,
+                total_local_workers=total_local_workers,
+                render_api="opengl",
             )
 
     def get_env_fns(self):
@@ -355,7 +369,7 @@ class MetaWorldEnv(gym.Env):
         infos = {}
         return obs, infos
 
-    def step(self, actions=None, auto_reset=True):
+    def step(self, actions=None, auto_reset=True, _skip_obs_wrap: bool = False):
         if isinstance(actions, torch.Tensor):
             actions = actions.detach().cpu().numpy()
 
@@ -370,7 +384,7 @@ class MetaWorldEnv(gym.Env):
             infos = list_of_dict_to_dict_of_list(info_lists)
         terminations = np.array(infos["success"]).astype(bool)
         truncations = self.elapsed_steps >= self.cfg.max_episode_steps
-        obs = self._wrap_obs(raw_obs)
+        obs = None if _skip_obs_wrap else self._wrap_obs(raw_obs)
 
         step_reward = self._calc_step_reward(terminations)
 
@@ -404,7 +418,9 @@ class MetaWorldEnv(gym.Env):
         for i in range(chunk_size):
             actions = chunk_actions[:, i]
             extracted_obs, step_reward, terminations, truncations, infos = self.step(
-                actions, auto_reset=False
+                actions,
+                auto_reset=False,
+                _skip_obs_wrap=self.skip_intermediate_renders and (i < chunk_size - 1),
             )
             obs_list.append(extracted_obs)
             infos_list.append(infos)

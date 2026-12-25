@@ -60,6 +60,7 @@ class EnvConfigPolicy:
     supports_offload: bool = True
     skip_intermediate_renders_default: bool | None = None
     validate: EnvConfigValidator | None = None
+    supports_concurrent_reset: bool = False
 
 
 @dataclass(frozen=True)
