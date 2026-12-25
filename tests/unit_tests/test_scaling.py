@@ -2563,62 +2563,240 @@ class TestWorkerGroupAutoRecovery:
         """Fan-out reaches every inflight call, so a call that already has an
         un-consumed replay queued for a rank must not re-spend budget, overwrite
         the queued ref, or dispatch a duplicate when reached again."""
-        group = self._make_group()
-        worker = mock.Mock()
-        group._workers = [group.WorkerRank(worker=worker, rank=0)]
+        from rlinf.scheduler.worker.worker_group import CallRecoveryState
 
-        with mock.patch.object(
-            WorkerGroupFuncResult, "_wait_for_results", lambda self: None
-        ):
-            result = WorkerGroupFuncResult(
-                group, {}, "do_work", "EchoWorker", [0], (), {}, -1, -1
-            )
-            # Rank 0 failed and already has an un-consumed replay ref queued.
-            existing_ref = object()
-            result._failed_ranks.add(0)
-            result._pending_replay_refs[0] = existing_ref
-            result._restart_counts[0] = 1
-            result._func_retry_counts[0] = 1
+        state = CallRecoveryState([0], max_restarts=-1, max_func_retries=-1)
+        existing_ref = object()
+        state.failed_ranks.add(0)
+        state.pending_replay_refs[0] = existing_ref
+        state.restart_counts[0] = 1
+        state.func_retry_counts[0] = 1
 
-            # A fan-out cycle triggered by another call reaches this result.
-            result._begin_recovery_attempt([0])
-            result._schedule_replay_on_recovered_ranks([0])
-
-            assert result._pending_replay_refs[0] is existing_ref
-            assert result._restart_counts[0] == 1
-            assert result._func_retry_counts[0] == 1
-            worker.do_work.remote.assert_not_called()
-            assert result._still_needs_recovery(0) is False
+        assert state.begin_recovery_attempt([0]) == []
+        assert state.claim_replayable_ranks([0]) == []
+        assert state.pending_replay_refs[0] is existing_ref
+        assert state.restart_counts[0] == 1
+        assert state.func_retry_counts[0] == 1
+        assert state.still_needs_recovery(0) is False
 
     def test_mark_terminal_keeps_recoverable_rank_owed(self):
-        """A rank a cycle could not recover but still has budget must stay owed.
+        """A rank a cycle could not recover but still has budget must stay owed."""
+        from rlinf.scheduler.worker.worker_group import CallRecoveryState
 
-        Regression: ``_mark_ranks_terminal_if_exhausted`` used to discard the
-        rank from ``_ranks_waiting_for_replay`` before the budget check, dropping
-        it from recovery while the consumer still awaited it (permanent stall).
-        """
-        group = self._make_group()
-        with mock.patch.object(
-            WorkerGroupFuncResult, "_wait_for_results", lambda self: None
-        ):
-            # Unlimited budget: the rank stays owed for a later cycle.
-            recoverable = WorkerGroupFuncResult(
-                group, {}, "do_work", "EchoWorker", [0], (), {}, -1, -1
-            )
-            recoverable._ranks_waiting_for_replay = {0}
-            recoverable._mark_ranks_terminal_if_exhausted([0])
-            assert 0 in recoverable._ranks_waiting_for_replay
-            assert 0 not in recoverable._terminal_ranks
+        recoverable = CallRecoveryState(
+            [0], max_restarts=-1, max_func_retries=-1, initial_dispatched_ranks=[]
+        )
+        assert recoverable.mark_ranks_terminal_if_exhausted([0]) == []
+        assert 0 in recoverable.ranks_waiting_for_replay
+        assert 0 not in recoverable.terminal_ranks
 
-            # Exhausted budget: the rank goes terminal and leaves the waiting set.
-            exhausted = WorkerGroupFuncResult(
-                group, {}, "do_work", "EchoWorker", [0], (), {}, 1, 1
+        exhausted = CallRecoveryState(
+            [0], max_restarts=1, max_func_retries=1, initial_dispatched_ranks=[]
+        )
+        exhausted.restart_counts[0] = 1
+        assert exhausted.mark_ranks_terminal_if_exhausted([0]) == [0]
+        assert 0 not in exhausted.ranks_waiting_for_replay
+        assert 0 in exhausted.terminal_ranks
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("max_restarts", "max_func_retries"),
+    [(0, 0), (0, 1), (1, 0), (1, 1), (2, 1), (1, 3), (-1, -1)],
+)
+def test_call_recovery_state_machine(max_restarts: int, max_func_retries: int) -> None:
+    """Hypothesis stateful model verifying CallRecoveryState safety and budget invariants."""
+    from hypothesis import HealthCheck, settings
+    from hypothesis import strategies as st
+    from hypothesis.stateful import (
+        RuleBasedStateMachine,
+        invariant,
+        rule,
+        run_state_machine_as_test,
+    )
+
+    from rlinf.scheduler.worker.worker_group import CallRecoveryState
+
+    ranks_all = (0, 1, 2)
+
+    class _CallRecoveryMachine(RuleBasedStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.state = CallRecoveryState(
+                ranks_all,
+                max_restarts=max_restarts,
+                max_func_retries=max_func_retries,
+                initial_dispatched_ranks=(0, 1),  # rank 2 starts missing/waiting
             )
-            exhausted._ranks_waiting_for_replay = {0}
-            exhausted._restart_counts[0] = 1  # the only restart is spent
-            exhausted._mark_ranks_terminal_if_exhausted([0])
-            assert 0 not in exhausted._ranks_waiting_for_replay
-            assert 0 in exhausted._terminal_ranks
+            self.unresolved: set[int] = {2} if self.state.recovery_enabled else set()
+            self.executing: set[int] = {0, 1}
+            self.ref_seq: int = 0
+            self.ever_resolved: set[int] = set()
+            self.ever_terminal: set[int] = set()
+            self.ever_cancelled: set[int] = set()
+
+        @rule(rank=st.sampled_from(ranks_all), group_shut_down=st.booleans())
+        def fail_executing_rank(self, rank: int, group_shut_down: bool) -> None:
+            if rank not in self.executing:
+                return
+            self.executing.remove(rank)
+            if self.state.recovery_enabled:
+                _, became_terminal = self.state.record_recovery_failure(
+                    rank, group_shut_down=group_shut_down
+                )
+                if became_terminal:
+                    self.ever_terminal.add(rank)
+                else:
+                    self.unresolved.add(rank)
+            else:
+                self.state.failed_ranks.add(rank)
+                self.state.terminal_ranks.add(rank)
+                self.ever_terminal.add(rank)
+
+        @rule(rank=st.sampled_from(ranks_all))
+        def resolve_executing_rank(self, rank: int) -> None:
+            if rank not in self.executing:
+                return
+            self.executing.remove(rank)
+            self.state.record_resolved(rank)
+            self.ever_resolved.add(rank)
+
+        @rule(
+            ranks=st.lists(
+                st.sampled_from(ranks_all), min_size=1, max_size=3, unique=True
+            ),
+            charge_restart=st.booleans(),
+        )
+        def begin_recovery(self, ranks: list[int], charge_restart: bool) -> None:
+            prev_restarts = dict(self.state.restart_counts)
+            prev_refs = dict(self.state.pending_replay_refs)
+            spent = self.state.begin_recovery_attempt(
+                ranks, charge_restart=charge_restart
+            )
+            if not charge_restart:
+                assert spent == []
+                assert self.state.restart_counts == prev_restarts
+            for r, cnt in spent:
+                assert cnt == prev_restarts[r] + 1
+                assert r not in prev_refs
+                assert r not in self.ever_resolved
+                assert r not in self.ever_terminal
+                assert r not in self.ever_cancelled
+
+        @rule(
+            ranks=st.lists(
+                st.sampled_from(ranks_all), min_size=1, max_size=3, unique=True
+            ),
+            cancel_mid_schedule=st.booleans(),
+            drop_second=st.booleans(),
+        )
+        def claim_and_commit_replays(
+            self,
+            ranks: list[int],
+            cancel_mid_schedule: bool,
+            drop_second: bool,
+        ) -> None:
+            prev_retries = dict(self.state.func_retry_counts)
+            claimed = self.state.claim_replayable_ranks(ranks)
+            assert len(claimed) == len(set(claimed))
+            for r in claimed:
+                assert r not in self.state.ranks_waiting_for_replay
+                assert r not in self.state.pending_replay_refs
+            if cancel_mid_schedule and claimed:
+                forced = self.state.mark_ranks_terminal_forced([claimed[0]])
+                self.ever_cancelled.add(claimed[0])
+                self.ever_terminal.update(forced)
+            replay_refs: dict[int, str] = {}
+            for idx, r in enumerate(claimed):
+                if drop_second and idx == 1:
+                    continue
+                self.ref_seq += 1
+                replay_refs[r] = f"ref-{self.ref_seq}"
+            replayed, newly_terminal = self.state.commit_scheduled_replays(
+                claimed, replay_refs
+            )
+            self.ever_terminal.update(newly_terminal)
+            for r, retry_cnt in replayed:
+                assert retry_cnt == prev_retries[r] + 1
+                assert r not in self.ever_cancelled
+                assert r not in self.ever_resolved
+                assert r not in self.ever_terminal
+                assert r in self.state.pending_replay_refs
+
+        @rule()
+        def consume_decisions(self) -> None:
+            if not self.unresolved:
+                return
+            refs, term = self.state.consume_replay_decision(sorted(self.unresolved))
+            for r in term:
+                self.unresolved.discard(r)
+                self.ever_terminal.add(r)
+            for r in refs:
+                self.unresolved.discard(r)
+                self.executing.add(r)
+
+        @rule(
+            ranks=st.lists(
+                st.sampled_from(ranks_all), min_size=1, max_size=3, unique=True
+            )
+        )
+        def mark_exhausted(self, ranks: list[int]) -> None:
+            newly = self.state.mark_ranks_terminal_if_exhausted(ranks)
+            for r in newly:
+                assert r not in self.executing
+                assert r not in self.ever_resolved
+                assert not self.state.can_attempt_recovery(r)
+            self.ever_terminal.update(newly)
+
+        @rule(
+            ranks=st.lists(
+                st.sampled_from(ranks_all), min_size=1, max_size=3, unique=True
+            )
+        )
+        def force_cancel(self, ranks: list[int]) -> None:
+            newly = self.state.mark_ranks_terminal_forced(ranks)
+            for r in ranks:
+                if r not in self.ever_resolved:
+                    self.ever_cancelled.add(r)
+            self.ever_terminal.update(newly)
+
+        @invariant()
+        def check_recovery_invariants(self) -> None:
+            s = self.state
+            # 1. Resolved and terminal are strictly disjoint and monotonic.
+            assert not (s.resolved_ranks & s.terminal_ranks)
+            assert self.ever_resolved == s.resolved_ranks
+            assert self.ever_terminal.issubset(s.terminal_ranks)
+
+            # 2. Budget conservation.
+            for r in ranks_all:
+                if max_restarts >= 0:
+                    assert s.restart_counts[r] <= max_restarts
+                if max_func_retries >= 0:
+                    assert s.func_retry_counts[r] <= max_func_retries
+
+            # 3. Resolved ranks never sit in failed/waiting/pending sets.
+            assert not (s.resolved_ranks & s.failed_ranks)
+            assert not (s.resolved_ranks & s.ranks_waiting_for_replay)
+            assert not (s.resolved_ranks & set(s.pending_replay_refs))
+
+            # 4. Terminal ranks never sit in waiting/pending sets.
+            assert not (s.terminal_ranks & s.ranks_waiting_for_replay)
+            assert not (s.terminal_ranks & set(s.pending_replay_refs))
+
+            # 5. Cancelled ranks cannot attempt recovery.
+            for r in s.cancelled_ranks:
+                assert s.can_attempt_recovery(r) is False
+
+    run_state_machine_as_test(
+        _CallRecoveryMachine,
+        settings=settings(
+            max_examples=80,
+            stateful_step_count=30,
+            deadline=None,
+            suppress_health_check=[HealthCheck.too_slow],
+        ),
+    )
 
 
 class TestConnectionWorkQueueShutdown:
