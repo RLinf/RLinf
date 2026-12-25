@@ -1287,6 +1287,9 @@ class PandaPutOnPlateInScene25DigitalTwin(PandaPutOnPlateInScene25):
                 new_action
             )
 
+        if raw_obs is None or "sensor_data" not in raw_obs:
+            return raw_obs, _reward, terminations, truncations, infos
+
         obs_image = raw_obs["sensor_data"]["c19_front_view"]["rgb"].to(torch.uint8)
         gripper_state = (
             self.unwrapped.agent.robot.get_qpos().to(torch.float32)[:, -1:] * 2

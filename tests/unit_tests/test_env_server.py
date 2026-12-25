@@ -4222,6 +4222,10 @@ class _TuningProbeEnv(Env):
             "omp": os.environ.get("OMP_NUM_THREADS"),
             "mkl": os.environ.get("MKL_NUM_THREADS"),
             "tag": os.environ.get("RLINF_PROC_TUNING_TAG"),
+            "mujoco_gl": os.environ.get("MUJOCO_GL"),
+            "pyopengl": os.environ.get("PYOPENGL_PLATFORM"),
+            "lp_threads": os.environ.get("LP_NUM_THREADS"),
+            "shader_cache": os.environ.get("MESA_SHADER_CACHE_DIR"),
             "affinity": affinity,
         }
 
@@ -4423,6 +4427,211 @@ def test_process_config_os_tuning_and_process_sandbox_hosting():
                 assert obs_batch["tag"] == ["tuned", "tuned"]
 
     asyncio.run(_run())
+
+
+def test_process_config_resolve_pool_numa_threads_and_software_render(
+    tmp_path, monkeypatch
+):
+    """ProcessConfig.resolve_pool auto-tunes threads, NUMA affinity, and Mesa env vars."""
+    from types import SimpleNamespace
+
+    from rlinf.envs import BatchVectorEnv, HostCapabilities, ProcessConfig
+
+    monkeypatch.delenv("MUJOCO_GL", raising=False)
+    monkeypatch.delenv("PYOPENGL_PLATFORM", raising=False)
+    monkeypatch.delenv("LP_NUM_THREADS", raising=False)
+    monkeypatch.delenv("RLINF_MANAGED_LP_NUM_THREADS", raising=False)
+    monkeypatch.delenv("MESA_SHADER_CACHE_DIR", raising=False)
+    monkeypatch.delenv("VK_ICD_FILENAMES", raising=False)
+    monkeypatch.delenv("VK_DRIVER_FILES", raising=False)
+    monkeypatch.delenv("NODE_LOCAL_RANK", raising=False)
+    monkeypatch.delenv("NODE_LOCAL_WORLD_SIZE", raising=False)
+
+    # Kunpeng-920 shape: 192 cores across 8 NUMA nodes, 64 total local workers.
+    kunpeng_host = HostCapabilities(
+        os_name="Linux",
+        arch="aarch64",
+        kernel="5.10.0",
+        cpu_count=192,
+        available_cpus=tuple(range(192)),
+        numa_cpus=tuple(tuple(range(i * 24, (i + 1) * 24)) for i in range(8)),
+        total_memory_mb=524288,
+        has_kvm_rw=False,
+        render_nodes=(),
+        has_hardware_graphics=False,
+        software_vulkan_icd="/usr/share/vulkan/icd.d/lvp_icd.aarch64.json",
+        has_osmesa=True,
+        default_shader_cache_dir=str(tmp_path / "kunpeng_cache"),
+    )
+    stage0 = ProcessConfig.resolve_pool(
+        num_workers=32,
+        worker_offset=0,
+        total_local_workers=64,
+        render_api="opengl",
+        host=kunpeng_host,
+    )
+    stage1 = ProcessConfig.resolve_pool(
+        num_workers=32,
+        worker_offset=32,
+        total_local_workers=64,
+        render_api="opengl",
+        host=kunpeng_host,
+    )
+    assert len(stage0) == 32 and len(stage1) == 32
+    all_cfgs = stage0 + stage1
+    assert all(cfg.num_threads == 1 for cfg in all_cfgs)
+    # 192 / 64 = 3 cores/worker -> LP_NUM_THREADS = clamp(3 - 1, 1, 4) = 2.
+    assert all(cfg.env_vars["LP_NUM_THREADS"] == "2" for cfg in all_cfgs)
+    assert all(cfg.env_vars["MUJOCO_GL"] == "osmesa" for cfg in all_cfgs)
+    assert all(cfg.env_vars["PYOPENGL_PLATFORM"] == "osmesa" for cfg in all_cfgs)
+    assert all(
+        cfg.env_vars["MESA_SHADER_CACHE_DIR"] == str(tmp_path / "kunpeng_cache")
+        for cfg in all_cfgs
+    )
+    # Disjoint 3-core NUMA-local spans covering all 192 cores cleanly.
+    spans = [cfg.cpu_affinity for cfg in all_cfgs]
+    assert all(span is not None and len(span) == 3 for span in spans)
+    flat_cores = [core for span in spans for core in span]
+    assert sorted(flat_cores) == list(range(192))
+    # Every worker's span stays within a single 24-core NUMA node.
+    for span in spans:
+        assert len({core // 24 for core in span}) == 1
+
+    # Asymmetric container cpuset (14 cores on node 0, 42 on node 1) allocates
+    # 16 + 48 workers proportionally and shares each node's local cores when
+    # workers outnumber cores on a node.
+    asym_host = HostCapabilities(
+        os_name="Linux",
+        arch="x86_64",
+        kernel="6.8.0",
+        cpu_count=56,
+        available_cpus=tuple(range(14)) + tuple(range(32, 74)),
+        numa_cpus=(tuple(range(14)), tuple(range(32, 74))),
+        total_memory_mb=131072,
+        has_kvm_rw=False,
+        render_nodes=(),
+        has_hardware_graphics=True,
+        software_vulkan_icd=None,
+        has_osmesa=True,
+        default_shader_cache_dir=str(tmp_path / "asym_cache"),
+    )
+    asym_cfgs = ProcessConfig.resolve_pool(
+        num_workers=64,
+        total_local_workers=64,
+        host=asym_host,
+    )
+    node0_workers = [c for c in asym_cfgs if c.cpu_affinity == tuple(range(14))]
+    node1_workers = [c for c in asym_cfgs if c.cpu_affinity == tuple(range(32, 74))]
+    assert len(node0_workers) == 16 and len(node1_workers) == 48
+
+    # Explicit user overrides win over automatic defaults.
+    custom = ProcessConfig.resolve_pool(
+        ProcessConfig(
+            num_threads=4,
+            cpu_affinity=(0, 1),
+            env_vars={"LP_NUM_THREADS": "1", "MUJOCO_GL": "egl"},
+        ),
+        num_workers=2,
+        total_local_workers=64,
+        render_api="opengl",
+        host=kunpeng_host,
+    )
+    assert all(cfg.num_threads == 4 for cfg in custom)
+    assert all(cfg.cpu_affinity == (0, 1) for cfg in custom)
+    assert all(cfg.env_vars["LP_NUM_THREADS"] == "1" for cfg in custom)
+    assert all(cfg.env_vars["MUJOCO_GL"] == "egl" for cfg in custom)
+
+    # Hardware-graphics host leaves software rendering env vars untouched.
+    nv_host = HostCapabilities(
+        os_name="Linux",
+        arch="x86_64",
+        kernel="6.8.0",
+        cpu_count=64,
+        available_cpus=tuple(range(64)),
+        numa_cpus=(tuple(range(64)),),
+        total_memory_mb=131072,
+        has_kvm_rw=False,
+        render_nodes=("/dev/dri/renderD128",),
+        has_hardware_graphics=True,
+        software_vulkan_icd="/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
+        has_osmesa=True,
+        default_shader_cache_dir=str(tmp_path / "nv_cache"),
+    )
+    nv_cfgs = ProcessConfig.resolve_pool(
+        num_workers=4,
+        render_api="opengl",
+        host=nv_host,
+    )
+    assert all(cfg.num_threads == 1 for cfg in nv_cfgs)
+    assert all(cfg.cpu_affinity is None for cfg in nv_cfgs)
+    assert all(cfg.env_vars == {} for cfg in nv_cfgs)
+
+    # Multi-node local_worker_layout uses NODE_LOCAL_RANK / NODE_LOCAL_WORLD_SIZE.
+    monkeypatch.setenv("NODE_LOCAL_WORLD_SIZE", "2")
+    monkeypatch.setenv("NODE_LOCAL_RANK", "1")
+    w_info = SimpleNamespace(group_world_size=4)
+    # 4 workers across 2 nodes, 2 stages/worker -> total_num_processes = 8,
+    # stage 1 on node-local rank 1 gets local_proc_idx = 1*2 + 1 = 3 out of 4.
+    offset, total_local = ProcessConfig.local_worker_layout(
+        16,
+        seed_offset=5,
+        total_num_processes=8,
+        worker_info=w_info,
+    )
+    assert (offset, total_local) == (48, 64)
+
+    # Real multi-process BatchVectorEnv applies per-worker affinity, OMP=1, and
+    # software rendering env vars strictly inside child processes without mutating
+    # the parent environment.
+    monkeypatch.delenv("NODE_LOCAL_RANK", raising=False)
+    monkeypatch.delenv("NODE_LOCAL_WORLD_SIZE", raising=False)
+    parent_omp_before = os.environ.get("OMP_NUM_THREADS")
+    avail = (
+        tuple(sorted(os.sched_getaffinity(0)))
+        if hasattr(os, "sched_getaffinity")
+        else (0, 1, 2, 3)
+    )
+    if len(avail) >= 2:
+        half = len(avail) // 2
+        sim_numa = (avail[:half], avail[half:])
+    else:
+        sim_numa = (avail,)
+    cache_dir = tmp_path / "child_mesa_cache"
+    sim_soft_host = HostCapabilities(
+        os_name="Linux",
+        arch="x86_64",
+        kernel="6.8.0",
+        cpu_count=len(avail),
+        available_cpus=avail,
+        numa_cpus=sim_numa,
+        total_memory_mb=16384,
+        has_kvm_rw=False,
+        render_nodes=(),
+        has_hardware_graphics=False,
+        software_vulkan_icd=None,
+        has_osmesa=True,
+        default_shader_cache_dir=str(cache_dir),
+    )
+    with BatchVectorEnv(
+        _TuningProbeEnv,
+        num_envs=2,
+        render_api="opengl",
+        host=sim_soft_host,
+    ) as vec:
+        infos = vec.probe()
+        assert len(infos) == 2
+        assert all(info["omp"] == "1" for info in infos)
+        assert all(info["mujoco_gl"] == "osmesa" for info in infos)
+        assert all(info["pyopengl"] == "osmesa" for info in infos)
+        assert all(info["shader_cache"] == str(cache_dir) for info in infos)
+        assert all(int(info["lp_threads"]) >= 1 for info in infos)
+        assert cache_dir.is_dir()
+        if len(sim_numa) == 2 and hasattr(os, "sched_getaffinity"):
+            assert set(infos[0]["affinity"]).isdisjoint(set(infos[1]["affinity"]))
+            assert set(infos[0]["affinity"]).issubset(set(sim_numa[0]))
+            assert set(infos[1]["affinity"]).issubset(set(sim_numa[1]))
+    assert os.environ.get("OMP_NUM_THREADS") == parent_omp_before
+    assert "MUJOCO_GL" not in os.environ
 
 
 class _SlowFastProcessEnv:

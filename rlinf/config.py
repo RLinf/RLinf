@@ -1565,7 +1565,8 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
     """Require per-step observations when online LeRobot collection is enabled.
 
     The collector stores one observation/action pair per environment step.
-    RoboTwin, LIBERO, and Behavior envs share the field
+    Simulators whose ``EnvConfigPolicy`` declares
+    ``skip_intermediate_renders_default`` share the field
     ``skip_intermediate_renders``; online LeRobot requires it to be false on
     every train env. Eval does not write the dataset.
     """
@@ -1582,6 +1583,7 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
         return
 
     from rlinf.envs import EnvRegistry
+    from rlinf.envs.utils import resolve_skip_intermediate_renders
 
     train_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("train", None), "env.train")
     env_dir = cfg.env.train.get("dir", None) or cfg.env.get("dir", None) or ".rlinf"
@@ -1594,11 +1596,9 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
         policy = EnvRegistry.get_config_policy(manifest.name)
         if policy.skip_intermediate_renders_default is None:
             continue
-        skip_intermediate_renders = bool(
-            train_env.get(
-                "skip_intermediate_renders",
-                policy.skip_intermediate_renders_default,
-            )
+        skip_intermediate_renders = resolve_skip_intermediate_renders(
+            train_env,
+            default=bool(policy.skip_intermediate_renders_default),
         )
         assert not skip_intermediate_renders, (
             "algorithm.dagger.online_lerobot.enabled requires "
@@ -1606,6 +1606,60 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
             f"{manifest.name!r}. Skipped intermediate renders drop the "
             "observation for each action."
         )
+
+
+def validate_env_per_step_obs_cfg(cfg: DictConfig) -> None:
+    """Reject explicit ``skip_intermediate_renders=True`` when per-step obs are required.
+
+    Environments using ``resolve_skip_intermediate_renders`` default
+    ``skip_intermediate_renders`` to ``False`` when ``data_collection.enabled``
+    or ``short_memory`` is set. Fail fast here if a config explicitly forces
+    ``skip_intermediate_renders=True`` alongside either feature.
+    """
+    env_root = cfg.get("env", None)
+    if env_root is None:
+        return
+
+    from rlinf.envs import EnvRegistry
+
+    root_env_dir = env_root.get("dir", None) or ".rlinf"
+    for mode in ("train", "eval"):
+        mode_cfg = env_root.get(mode, None)
+        if mode_cfg is None:
+            continue
+        mode_env_dir = mode_cfg.get("dir", None) or root_env_dir
+        for path, env_cfg in EnvLayout.env_cfgs(mode_cfg, f"env.{mode}").items():
+            explicit_skip = OmegaConf.select(
+                env_cfg, "skip_intermediate_renders", default=None
+            )
+            if not (explicit_skip is not None and bool(explicit_skip)):
+                continue
+            dc_cfg = env_cfg.get("data_collection", None)
+            collect_enabled = bool(
+                dc_cfg.get("enabled", False) if dc_cfg is not None else False
+            )
+            short_memory = env_cfg.get("short_memory", None)
+            if not collect_enabled and short_memory is None:
+                continue
+            manifest = _get_env_manifest(
+                EnvRegistry,
+                env_cfg.env_type,
+                env_dir=env_cfg.get("dir", None) or mode_env_dir,
+            )
+            policy = EnvRegistry.get_config_policy(manifest.name)
+            if policy.skip_intermediate_renders_default is None:
+                continue
+            if collect_enabled:
+                raise AssertionError(
+                    f"{path}.data_collection.enabled requires "
+                    f"{path}.skip_intermediate_renders=False for env_type "
+                    f"{manifest.name!r}."
+                )
+            raise AssertionError(
+                f"{path}.short_memory requires "
+                f"{path}.skip_intermediate_renders=False for env_type "
+                f"{manifest.name!r}."
+            )
 
 
 def resolve_env_mode_cfg(mode_cfg: DictConfig, path: str, env_world_size: int) -> None:
@@ -2843,6 +2897,9 @@ def validate_embodied_cfg(cfg):
         policy_setup = model_cfg.get("policy_setup", None)
         for env_path, env_cfg in {**train_env_cfgs, **eval_env_cfgs}.items():
             is_eval_env = env_path.startswith("env.eval")
+            if is_eval_env and env_cfg.get("is_eval", None) is None:
+                with open_dict(env_cfg):
+                    env_cfg.is_eval = True
             mode_dir = eval_mode_dir if is_eval_env else train_mode_dir
             manifest = _get_env_manifest(
                 EnvRegistry,
@@ -2875,6 +2932,7 @@ def validate_embodied_cfg(cfg):
             check_supermimic_placement(cfg, component_placement)
     validate_env_sandbox_cfg(cfg)
     validate_online_lerobot_env_cfg(cfg)
+    validate_env_per_step_obs_cfg(cfg)
     validate_weight_sync_overlap_cfg(cfg)
     return cfg
 
@@ -3042,6 +3100,8 @@ def resolve_embodied_env_defaults(
         manifest = EnvRegistry.get(env_type, env_dir=env_dir)
     except KeyError:
         return
+    if mode == "eval" and env_cfg.get("is_eval", None) is None:
+        env_cfg["is_eval"] = True
     policy = EnvRegistry.get_config_policy(manifest.name)
     if policy.validate is None:
         return

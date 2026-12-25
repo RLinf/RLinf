@@ -198,7 +198,19 @@ class DexJoCoEnv(gym.Env):
 
     def _init_env(self) -> None:
         env_fns = self.get_env_fns()
-        self.env = BatchVectorEnv(env_fns, process=ProcessConfig.from_cfg(self.cfg))
+        worker_offset, total_local_workers = ProcessConfig.local_worker_layout(
+            self.num_envs,
+            seed_offset=self.seed_offset,
+            total_num_processes=self.total_num_processes,
+            worker_info=self.worker_info,
+        )
+        self.env = BatchVectorEnv(
+            env_fns,
+            process=ProcessConfig.from_cfg(self.cfg),
+            worker_offset=worker_offset,
+            total_local_workers=total_local_workers,
+            render_api="opengl",
+        )
 
     def get_env_fns(self):
         init_params = OmegaConf.to_container(self.cfg.init_params, resolve=True)
