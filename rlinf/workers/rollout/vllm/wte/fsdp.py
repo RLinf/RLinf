@@ -168,21 +168,27 @@ async def sync_fsdp_buckets(
     )
     _check_bucket_plan(state_dict, names, syncer, version)
     loop = asyncio.get_running_loop()
-    pending = None
+    pending: asyncio.Future[None] | None = None
 
     transmit = broadcast
     if transmit is None and clients:
         transmit = clients[0].update_weights
+    transfer_stream = (
+        Worker.torch_platform.Stream(device=syncer.bucket_device)
+        if transmit is not None and syncer.bucket_device.type == "cuda"
+        else None
+    )
 
     async def wait_for_send() -> None:
         nonlocal pending
-        previous, pending = pending, None
         error = None
-        if previous is not None:
+        if pending is not None:
             try:
-                await previous
+                # Cancelling the coroutine cannot stop the executor thread.
+                await asyncio.shield(pending)
             except Exception as exc:
                 error = exc
+            pending = None
 
         # Stop together at the bucket boundary if sending failed.
         if dist.get_world_size() > 1:
@@ -200,9 +206,25 @@ async def sync_fsdp_buckets(
         if transmit is None:
             return
         syncer.strip_metadata(bucket)
-        # Submit immediately so the next gather overlaps this HTTP request. The
-        # executor and IPC encoder keep the tensors live through the response.
-        pending = loop.run_in_executor(None, transmit, bucket)
+        if transfer_stream is None:
+            pending = loop.run_in_executor(None, transmit, bucket)
+            return
+
+        # Record readiness on the producer before it queues the next gather.
+        ready = Worker.torch_platform.current_stream(
+            syncer.bucket_device
+        ).record_event()
+
+        def transfer() -> None:
+            # Stream selection is thread-local. Both IPC and packed NCCL use
+            # the current stream in this executor thread.
+            with Worker.torch_platform.stream(transfer_stream):
+                transfer_stream.wait_event(ready)
+                for tensor in bucket.values():
+                    tensor.record_stream(transfer_stream)
+                transmit(bucket)
+
+        pending = loop.run_in_executor(None, transfer)
 
     if not syncer.sender_initialized():
         await syncer.init_sender(state_dict, param_names_need_sync=names, send=send)
@@ -210,6 +232,10 @@ async def sync_fsdp_buckets(
     def start() -> None:
         for client in clients:
             client.start_weight_update()
+
+    def finish() -> None:
+        for client in clients:
+            client.finish_weight_update(weight_version=str(version))
 
     # Overlap startup with the first gather. Every rank checks the result before
     # sending its first bucket, including ranks with no local receiver.
@@ -224,6 +250,12 @@ async def sync_fsdp_buckets(
             version=version,
             discard_output=transmit is None,
         )
+        await wait_for_send()
+
+        # A failed commit must also fail ranks with no local receiver.
+        if clients:
+            pending = loop.run_in_executor(None, finish)
+        await wait_for_send()
     except BaseException:
         # A local staging failure can interrupt a bucket between two gathers.
         # Drain only our outstanding send and let the worker report the failure.
@@ -234,13 +266,3 @@ async def sync_fsdp_buckets(
             except Exception:
                 get_logger().exception("Failed to drain the pending vLLM weight send")
         raise
-    await wait_for_send()
-
-    def finish() -> None:
-        for client in clients:
-            client.finish_weight_update(weight_version=str(version))
-
-    # A failed commit must also fail ranks with no local receiver.
-    if clients:
-        pending = loop.run_in_executor(None, finish)
-    await wait_for_send()

@@ -65,7 +65,8 @@ def _encode_cuda_ipc_handles(
         shapes.append(list(t.shape))
         handle_dicts.append({dev_uuid: args})
 
-    Worker.torch_platform.synchronize(target_device)
+    # Publish IPC handles once this bucket's copies are visible to the receiver.
+    Worker.torch_platform.current_stream(target_device).synchronize()
     payload = {
         "names": names,
         "dtype_names": dtype_names,

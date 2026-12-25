@@ -121,6 +121,7 @@ def test_nccl_bucket_reaches_all_receivers(cuda_trainer, dtype, split):
                     ]
             broadcasts = cdll.return_value.ncclBroadcast.call_args_list
             for call, names in zip(broadcasts, groups, strict=True):
+                assert call.args[-1].value == 2048
                 assert call.args[2:4] == (
                     sum(weights[name].nbytes for name in names),
                     1,
@@ -449,7 +450,10 @@ def _send(connection, pair, senders_ready):
             "weight": torch.arange(12, dtype=torch.float32).reshape(3, 4).T + base,
             "bias": torch.full((4,), base + 3, dtype=torch.bfloat16),
         }
-        payload, keepalive = _encode_cuda_ipc_handles(weights, device_index=0)
+        with patch.object(
+            torch.cuda, "synchronize", side_effect=AssertionError("device-wide wait")
+        ):
+            payload, keepalive = _encode_cuda_ipc_handles(weights, device_index=0)
         senders_ready.wait(timeout=60)
         connection.send(payload)
         assert connection.recv() == version
@@ -1241,6 +1245,118 @@ def _run_sender(rank: int, rendezvous: Path) -> None:
 
 def test_fsdp_ranks_gather_and_stop_together(tmp_path):
     torch.multiprocessing.spawn(_run_sender, args=(tmp_path / "group",), nprocs=2)
+
+
+@pytest.mark.parametrize(
+    "phase", ["start_weight_update", "update_weights", "finish_weight_update"]
+)
+def test_fsdp_cancellation_drains_pending_request(phase, monkeypatch):
+    client = WteHttpClient("http://receiver")
+    syncer = BucketWeightSyncer(8, None, "cpu")
+    monkeypatch.setattr(dist, "get_world_size", lambda: 1)
+    monkeypatch.setattr(client, "_post", lambda path, payload: None)
+    monkeypatch.setattr(client, "update_weights", lambda bucket: None)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release, finished = Event(), Event()
+
+        def request(*args, **kwargs):
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(5)
+            finished.set()
+
+        monkeypatch.setattr(client, phase, request)
+        task = asyncio.create_task(
+            sync_fsdp_buckets([client], syncer, {"w": torch.ones(2)}, ["w"], 1)
+        )
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert finished.is_set()
+
+    try:
+        asyncio.run(run())
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("transport", ["ipc", "nccl"])
+def test_fsdp_cuda_transfer_stream(transport, monkeypatch):
+    if (
+        Worker.accelerator_type != AcceleratorType.NV_GPU
+        or not torch.cuda.is_available()
+    ):
+        pytest.skip("WTE stream ordering requires an NVIDIA GPU")
+
+    producer = torch.cuda.Stream()
+    syncer = BucketWeightSyncer(8, torch.bfloat16, producer.device)
+    client = WteHttpClient("http://receiver")
+    recorded, waited, lifetime, received = [], [], [], []
+    record_event = torch.cuda.Stream.record_event
+    wait_event = torch.cuda.Stream.wait_event
+    record_stream = torch.Tensor.record_stream
+
+    def record(stream, event=None):
+        ready = record_event(stream, event)
+        if stream == producer:
+            recorded.append(ready)
+        return ready
+
+    def wait(stream, event):
+        wait_event(stream, event)
+        waited.append((stream, event))
+
+    def retain(tensor, stream):
+        record_stream(tensor, stream)
+        lifetime.append((tensor.data_ptr(), stream))
+
+    def receive(bucket):
+        stream = torch.cuda.current_stream()
+        assert stream not in (producer, torch.cuda.default_stream())
+        assert waited[len(received)] == (stream, recorded[len(received)])
+        assert all((t.data_ptr(), stream) in lifetime for t in bucket.values())
+        received.append({name: t.cpu() for name, t in bucket.items()})
+
+    monkeypatch.setattr(torch.cuda.Stream, "record_event", record)
+    monkeypatch.setattr(torch.cuda.Stream, "wait_event", wait)
+    monkeypatch.setattr(torch.Tensor, "record_stream", retain)
+    monkeypatch.setattr(client, "_post", lambda path, payload: None)
+    if transport == "ipc":
+        monkeypatch.setattr(client, "update_weights", receive)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 1)
+    try:
+        with torch.cuda.stream(producer):
+            state = {
+                key: torch.full((2,), float(i), device=producer.device)
+                for i, key in enumerate("abcd")
+            }
+            asyncio.run(
+                sync_fsdp_buckets(
+                    [client],
+                    syncer,
+                    state,
+                    list(state),
+                    1,
+                    broadcast=receive if transport == "nccl" else None,
+                )
+            )
+            assert torch.cuda.current_stream() == producer
+    finally:
+        client.close()
+    assert [list(bucket) for bucket in received] == [["a", "b"], ["c", "d"]]
+    assert len(recorded) == len(waited) == 2
+    assert waited[0][0] == waited[1][0]
+    for bucket in received:
+        for name, tensor in bucket.items():
+            torch.testing.assert_close(tensor, state[name].cpu().bfloat16())
 
 
 def _has_live_vllm_wte_env(min_gpus: int) -> bool:
