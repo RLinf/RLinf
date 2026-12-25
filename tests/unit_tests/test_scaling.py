@@ -5561,6 +5561,7 @@ class TestDynamicNodeJoinDiscovery:
         worker.global_accelerator_ids = []
         worker._local_hardware_ranks = []
         worker._unique_id = "uid0"
+        worker._restart_count = 2
         worker._auto_recovery = False
         worker._generation = 1
         worker._node_port = None
@@ -5577,6 +5578,7 @@ class TestDynamicNodeJoinDiscovery:
 
         assert first_port == 40001
         assert second_port == 40001
+        assert worker._worker_info.restart_count == 2
         assert worker.acquire_free_port.call_count == 1
 
     def test_connection_work_queue_discard_no_drop_when_thread_exits_after_join(self):
