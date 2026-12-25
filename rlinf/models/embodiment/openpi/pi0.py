@@ -32,7 +32,10 @@ import torch.nn.functional as F
 
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.models.embodiment.openpi.modules import gemma, model, pointnet, siglip
-from rlinf.models.embodiment.openpi.modules.utils import _str_to_dtype
+from rlinf.models.embodiment.openpi.modules.utils import (
+    _str_to_dtype,
+    linear_cls_for_ops,
+)
 from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
 from rlinf.models.embodiment.openpi.rlt_config import OpenPiPytorchRLTConfig
 
@@ -125,6 +128,7 @@ class Pi0(model.BaseModel):
             adarms=adarms,
             use_gradient_checkpointing=False,
             pytorch_numerics=config.pytorch_numerics,
+            batch_invariant_ops=config.batch_invariant_ops,
         )
 
         # SigLIP vision encoder
@@ -141,26 +145,28 @@ class Pi0(model.BaseModel):
             drop_history_layer=(
                 config.short_memory_drop_history_layer if config.short_memory else None
             ),
+            batch_invariant_ops=config.batch_invariant_ops,
         )
 
         action_expert_width = action_expert_config.width
         self.action_dim = config.action_dim
+        linear_cls = linear_cls_for_ops(config.batch_invariant_ops)
 
-        self.action_in_proj = nn.Linear(config.action_dim, action_expert_width)
+        self.action_in_proj = linear_cls(config.action_dim, action_expert_width)
 
         if config.pi05:
-            self.time_mlp_in = nn.Linear(action_expert_width, action_expert_width)
-            self.time_mlp_out = nn.Linear(action_expert_width, action_expert_width)
+            self.time_mlp_in = linear_cls(action_expert_width, action_expert_width)
+            self.time_mlp_out = linear_cls(action_expert_width, action_expert_width)
         else:
-            self.state_proj = nn.Linear(config.action_dim, action_expert_width)
-            self.action_time_mlp_in = nn.Linear(
+            self.state_proj = linear_cls(config.action_dim, action_expert_width)
+            self.action_time_mlp_in = linear_cls(
                 2 * action_expert_width, action_expert_width
             )
-            self.action_time_mlp_out = nn.Linear(
+            self.action_time_mlp_out = linear_cls(
                 action_expert_width, action_expert_width
             )
 
-        self.action_out_proj = nn.Linear(action_expert_width, config.action_dim)
+        self.action_out_proj = linear_cls(action_expert_width, config.action_dim)
 
         # Optional PointNet
         if config.pcd:
@@ -171,10 +177,14 @@ class Pi0(model.BaseModel):
                 hidden_dim=pointnet_config.hidden_dim,
                 hidden_depth=pointnet_config.hidden_depth,
             )
+            if config.batch_invariant_ops:
+                from rlinf.models.embodiment.openpi.modules.batch_invariant import (
+                    replace_linear_modules,
+                )
+
+                self.pointnet = replace_linear_modules(self.pointnet)
 
         self._init_weights()
-        if config.batch_invariant_ops:
-            self._enable_batch_invariant_ops()
         self._init_rlinf_runtime(
             num_steps=num_steps,
             action_env_dim=action_env_dim,
@@ -186,33 +196,6 @@ class Pi0(model.BaseModel):
         # PI0Pytorch.__init__ sets this globally so fp32 action/value heads
         # use TF32. OpenPI RL keeps this even though it un-compiles sample_actions.
         torch.set_float32_matmul_precision("high")
-
-    def _enable_batch_invariant_ops(self) -> None:
-        """Wire batch-invariant kernels across OpenPI linear, norm, stem, and attention layers."""
-        from rlinf.models.embodiment.openpi.modules.batch_invariant import (
-            batch_invariant_linear,
-            batch_invariant_patch_embedding,
-            batch_invariant_rms_var,
-            replace_linear_modules,
-        )
-
-        replace_linear_modules(self)
-        self.img.stem.patch_embed_fn = batch_invariant_patch_embedding
-        for block in self.img.encoder.layers:
-            block.linear_fn = batch_invariant_linear
-        for layer in self.llm.layers:
-            layer.attn.batch_invariant_attention = True
-            for norm in (*layer.pre_attention_norms, *layer.pre_ffw_norms):
-                norm.rms_var_fn = batch_invariant_rms_var
-            for expert_index, mlp in enumerate(layer.mlps):
-                if type(mlp) is not gemma.FeedForward:
-                    raise ValueError(
-                        "batch_invariant_ops requires standard Gemma FeedForward for "
-                        f"expert {expert_index}, got {type(mlp).__name__}."
-                    )
-                mlp.linear_fn = batch_invariant_linear
-        for norm in self.llm.final_norms:
-            norm.rms_var_fn = batch_invariant_rms_var
 
     def _init_weights(self):
         """Initialize projection weights."""
