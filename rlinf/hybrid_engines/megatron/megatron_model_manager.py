@@ -469,7 +469,13 @@ class MegatronCheckpointTask(CheckpointTask):
         while queue.async_calls:
             request = queue.async_calls.popleft()
             if not queue.persistent:
-                request.async_caller.close()
+                close = request.async_caller.close
+                # Megatron-Core 0.18.3 needs abort=True to kill a stuck writer.
+                # In 0.13.2, close() takes no arguments and waits for the writer.
+                if "abort" in inspect.signature(close).parameters:
+                    close(abort=True)
+                else:
+                    close()
         if hasattr(async_utils, "reset_persistent_async_worker"):
             async_utils.reset_persistent_async_worker("mcore")
         else:
