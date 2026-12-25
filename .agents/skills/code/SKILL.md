@@ -51,6 +51,11 @@ It prints findings in the shared format of [README.md](../README.md#findings):
 | `code/cross-private-access` | minor | reaching into another class's `_` private member across modules (`OtherClass._attr`) |
 | `code/hardcoded-name-set` | minor | large hardcoded identifier/module lists (`>= 8` items) that mirror another class, dataclass, or package instead of deriving dynamically |
 | `code/test-layout` | minor | a new file in `tests/unit_tests/` |
+| `code/test-object-new` | major | added `object.__new__(...)` or `inspect.unwrap(...)` in tests bypassing `__init__` or decorators |
+| `code/test-adhoc-dump-name` | major | added grab-bag test named after a review round, PR, or phase (`test_review_*`, `test_round*`, `test_pr*`) |
+| `code/test-private-patch` | major | added `monkeypatch.setattr` / `mock.patch` targeting a private `_` member of RLinf internals |
+| `code/test-mega-function` | minor | added test function over 120 lines (excluding Hypothesis `RuleBasedStateMachine` models) |
+| `code/test-sleep-sync` | minor | added `time.sleep(...)` in `tests/unit_tests/` instead of `Event`/`Barrier`/explicit timestamps |
 
 Then go through what a script cannot decide, for every changed function, compared with its version on `main`. [mistakes.md](mistakes.md) lists the concrete forms these take:
 
