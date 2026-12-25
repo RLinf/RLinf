@@ -296,6 +296,7 @@ class EnvClient(Generic[EnvT]):
         self._topology: ShardTopologyAggregator | None = None
         self._discovered: bool = env_table is not None and methods is not None
         self._closed: bool = False
+        self._close_task: asyncio.Task[None] | None = None
         self._connect_lock: asyncio.Lock | None = None
         self._alloc_lock: asyncio.Lock | None = None
         self._heartbeat_task: asyncio.Task[None] | None = None
@@ -682,7 +683,12 @@ class EnvClient(Generic[EnvT]):
     def _bounded_timeout(self, cap_s: float) -> float:
         return cap_s if self._timeout_s is None else min(cap_s, self._timeout_s)
 
+    def _is_closing(self) -> bool:
+        return self._closed or self._root_client._closed
+
     def _get_http_client(self, url: str) -> HTTPClient | _InProcessHTTPClient:
+        if self._is_closing():
+            raise RuntimeError("EnvClient has been closed.")
         normalized = url.rstrip("/")
         client = self._shared_clients.get(normalized)
         if client is None:
@@ -1125,13 +1131,19 @@ class EnvClient(Generic[EnvT]):
         if not client_ids:
             return
         normalized = url.rstrip("/")
+        remaining: list[str] = []
         cached = self._shared_clients.get(normalized)
         if cached is not None:
             for cid in client_ids:
-                with contextlib.suppress(Exception):
+                try:
                     await asyncio.shield(
                         cached.post("/release", {"client_id": cid}, timeout_s=15.0)
                     )
+                except Exception:
+                    remaining.append(cid)
+        else:
+            remaining = list(client_ids)
+        if not remaining:
             return
         managed = self._root_client._managed_server
         if managed is not None and not managed.is_running:
@@ -1140,7 +1152,7 @@ class EnvClient(Generic[EnvT]):
             async with HTTPClient(
                 normalized, transport="http-json", timeout_s=15.0
             ) as tmp_http:
-                for cid in client_ids:
+                for cid in remaining:
                     with contextlib.suppress(Exception):
                         await asyncio.shield(
                             tmp_http.post(
@@ -1157,6 +1169,50 @@ class EnvClient(Generic[EnvT]):
                 self._allocation = None
                 await self._cancel_heartbeat()
 
+    async def _post_allocate_attempt(
+        self,
+        target_url: str,
+        payload: dict[str, Any],
+        *,
+        release_on_abort: bool = True,
+    ) -> tuple[dict[str, Any] | None, BaseException | None, bool]:
+        """Attempt one ``POST /allocate`` call with unified close-fencing and cleanup."""
+        if self._is_closing():
+            raise RuntimeError("EnvClient has been closed.")
+        http = self._get_http_client(target_url)
+        try:
+            reply = await http.post("/allocate", payload, timeout_s=self._timeout_s)
+        except RPCError as exc:
+            if self._is_closing():
+                raise RuntimeError("EnvClient has been closed.") from None
+            if exc.status == 410:
+                raise
+            if exc.status == 409:
+                return None, exc, False
+            if _is_shard_unavailable_error(exc):
+                self._unhealthy_urls.add(target_url)
+                self._shard_free_envs[target_url] = 0
+                return None, exc, True
+            raise
+        except BaseException as exc:
+            if self._is_closing():
+                self._allocation = None
+                await self._release_remote_ids(target_url, (self._client_id,))
+                raise RuntimeError("EnvClient has been closed.") from None
+            if _is_shard_unavailable_error(exc):
+                self._unhealthy_urls.add(target_url)
+                self._shard_free_envs[target_url] = 0
+                return None, exc, True
+            if release_on_abort:
+                await self._release_remote_ids(target_url, (self._client_id,))
+            raise
+
+        if self._is_closing():
+            self._allocation = None
+            await self._release_remote_ids(target_url, (self._client_id,))
+            raise RuntimeError("EnvClient has been closed.")
+        return reply, None, False
+
     async def _ensure_allocated(
         self,
         *,
@@ -1166,12 +1222,12 @@ class EnvClient(Generic[EnvT]):
         stale_allocation: _ClientAllocation | None = None,
     ) -> tuple[_ClientAllocation, bool]:
         """Ensure this client owns a confirmed server allocation and return ``(alloc, created)``."""
-        if self._closed:
+        if self._is_closing():
             raise RuntimeError("EnvClient has been closed.")
         if self._alloc_lock is None:
             self._alloc_lock = asyncio.Lock()
         async with self._alloc_lock:
-            if self._closed:
+            if self._is_closing():
                 raise RuntimeError("EnvClient has been closed.")
             if stale_allocation is not None and self._allocation is stale_allocation:
                 self._allocation = None
@@ -1201,44 +1257,10 @@ class EnvClient(Generic[EnvT]):
                     confirm_payload["group_id"] = group_id
                 if require_initialized:
                     confirm_payload["require_initialized"] = True
-                http = self._get_http_client(cached.url)
-                try:
-                    confirm_reply = await http.post(
-                        "/allocate", confirm_payload, timeout_s=self._timeout_s
-                    )
-                except RPCError as exc:
-                    if exc.status == 410:
-                        raise
-                    if exc.status == 409:
-                        self._allocation = None
-                        await self._cancel_heartbeat()
-                        if self._target is not None:
-                            raise
-                    elif _is_shard_unavailable_error(exc):
-                        self._unhealthy_urls.add(cached.url)
-                        self._shard_free_envs[cached.url] = 0
-                        self._allocation = None
-                        await self._cancel_heartbeat()
-                    else:
-                        raise
-                except BaseException as exc:
-                    if _is_shard_unavailable_error(exc):
-                        self._unhealthy_urls.add(cached.url)
-                        self._shard_free_envs[cached.url] = 0
-                        self._allocation = None
-                        await self._cancel_heartbeat()
-                    else:
-                        if self._closed:
-                            self._allocation = None
-                            await self._release_remote_ids(
-                                cached.url, (self._client_id,)
-                            )
-                        raise
-                else:
-                    if self._closed:
-                        self._allocation = None
-                        await self._release_remote_ids(cached.url, (self._client_id,))
-                        raise RuntimeError("EnvClient has been closed.")
+                confirm_reply, confirm_err, _ = await self._post_allocate_attempt(
+                    cached.url, confirm_payload, release_on_abort=False
+                )
+                if confirm_reply is not None:
                     refreshed_alloc = _ClientAllocation(
                         url=cached.url,
                         env_index=int(confirm_reply["env_index"]),
@@ -1248,6 +1270,14 @@ class EnvClient(Generic[EnvT]):
                     self._unhealthy_urls.discard(cached.url)
                     self._ensure_heartbeat_running()
                     return refreshed_alloc, False
+                self._allocation = None
+                await self._cancel_heartbeat()
+                if (
+                    isinstance(confirm_err, RPCError)
+                    and confirm_err.status == 409
+                    and self._target is not None
+                ):
+                    raise confirm_err
 
             payload: dict[str, Any] = {"client_id": self._client_id}
             if self._target is not None:
@@ -1269,50 +1299,26 @@ class EnvClient(Generic[EnvT]):
                 saw_unavailable = not candidates
                 for idx, target_url in enumerate(candidates):
                     tried_urls.add(target_url)
-                    http = self._get_http_client(target_url)
-                    try:
-                        reply = await http.post(
-                            "/allocate", payload, timeout_s=self._timeout_s
-                        )
+                    reply, attempt_err, unavailable = await self._post_allocate_attempt(
+                        target_url, payload, release_on_abort=True
+                    )
+                    if reply is not None:
                         chosen_url = target_url
                         break
-                    except RPCError as exc:
-                        if exc.status == 410:
-                            # Cancelled group is terminal; never fail over onto another shard.
-                            raise
-                        if exc.status == 409:
-                            self._shard_free_envs[target_url] = 0
-                            last_retryable = exc
-                            if idx + 1 < len(candidates):
-                                continue
-                            break
-                        if _is_shard_unavailable_error(exc):
-                            self._unhealthy_urls.add(target_url)
-                            self._shard_free_envs[target_url] = 0
-                            unavailable_tried_urls.add(target_url)
-                            saw_unavailable = True
-                            last_retryable = exc
-                            continue
-                        raise
-                    except BaseException as exc:
-                        if _is_shard_unavailable_error(exc):
-                            self._unhealthy_urls.add(target_url)
-                            self._shard_free_envs[target_url] = 0
-                            unavailable_tried_urls.add(target_url)
-                            saw_unavailable = True
-                            last_retryable = exc
-                            continue
-                        # Timeout or cancellation during /allocate leaves outcome unknown:
-                        # release best-effort so no allocation leaks.
-                        await self._release_remote_ids(target_url, (self._client_id,))
-                        raise
+                    last_retryable = attempt_err
+                    if unavailable:
+                        unavailable_tried_urls.add(target_url)
+                        saw_unavailable = True
+                        continue
+                    self._shard_free_envs[target_url] = 0
+                    if idx + 1 >= len(candidates):
+                        break
 
                 if reply is not None:
                     break
-                can_refresh = (
-                    not refreshed and bool(self._seed_urls) and saw_unavailable
-                )
-                if not can_refresh:
+                if self._is_closing():
+                    raise RuntimeError("EnvClient has been closed.")
+                if refreshed or not self._seed_urls or not saw_unavailable:
                     break
                 refreshed = True
                 try:
@@ -1321,15 +1327,14 @@ class EnvClient(Generic[EnvT]):
                     break
                 if self._target is not None:
                     payload["env_index"] = self._target.env_index
-                next_candidates = [
+                candidates = [
                     u
                     for u in self._candidate_allocation_urls(group_id=group_id)
                     if (u not in tried_urls)
                     or (u in unavailable_tried_urls and u not in self._unhealthy_urls)
                 ]
-                if not next_candidates:
+                if not candidates:
                     break
-                candidates = next_candidates
 
             if reply is None:
                 if last_retryable is not None:
@@ -1338,10 +1343,6 @@ class EnvClient(Generic[EnvT]):
                     503,
                     "No healthy EnvServer shard URLs available for allocate().",
                 )
-
-            if self._closed:
-                await self._release_remote_ids(chosen_url, (self._client_id,))
-                raise RuntimeError("EnvClient has been closed.")
 
             alloc = _ClientAllocation(
                 url=chosen_url,
@@ -1787,10 +1788,9 @@ class EnvClient(Generic[EnvT]):
 
     async def close_env(self) -> None:
         """Close the remote hosted environment and propagate any close error."""
-        if self._closed:
+        if self._close_task is not None:
+            await asyncio.shield(self._close_task)
             return
-        self._closed = True
-        await self._cancel_heartbeat()
         payload: dict[str, Any] = {"client_id": self._client_id}
         target_url: str | None = None
         if self._allocation is not None:
@@ -1799,15 +1799,30 @@ class EnvClient(Generic[EnvT]):
         elif self._target is not None:
             target_url = self._target.url
             payload["env_index"] = self._target.env_index
-        try:
-            if target_url is not None:
-                await self._get_http_client(target_url).post(
-                    "/close_env", payload, timeout_s=self._timeout_s
-                )
-        finally:
-            self._allocation = None
-            await self._close_local_views()
-            await self._cleanup_owned_resources()
+        http = (
+            self._get_http_client(target_url)
+            if target_url is not None and not self._is_closing()
+            else None
+        )
+        self._closed = True
+        close_error: list[BaseException] = []
+
+        async def _close_env_impl() -> None:
+            await self._cancel_heartbeat()
+            try:
+                if http is not None:
+                    await http.post("/close_env", payload, timeout_s=self._timeout_s)
+            except BaseException as exc:
+                close_error.append(exc)
+            finally:
+                self._allocation = None
+                await self._close_local_views()
+                await self._cleanup_owned_resources()
+
+        self._close_task = asyncio.create_task(_close_env_impl())
+        await asyncio.shield(self._close_task)
+        if close_error:
+            raise close_error[0]
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_") or name in _EnvInspector.client_reserved_names():
@@ -1907,25 +1922,29 @@ class EnvClient(Generic[EnvT]):
         else:
             self._detach_from_parent()
 
-    async def close(self) -> None:
-        """Idempotently release this client's allocation and clean up owned resources."""
-        if self._closed:
-            return
-        self._closed = True
+    async def _close_impl(self, *, release_alloc: bool = True) -> None:
         await self._cancel_heartbeat()
         await self._close_local_views()
 
-        alloc = self._allocation
-        if alloc is not None:
-            try:
-                await self.release()
-            except Exception:
-                if self._allocation is alloc:
-                    self._allocation = None
-                if self._root_client._closed:
-                    await self._release_remote_ids(alloc.url, (self._client_id,))
+        if release_alloc:
+            alloc = self._allocation
+            if alloc is not None:
+                try:
+                    await self.release()
+                except Exception:
+                    if self._allocation is alloc:
+                        self._allocation = None
+                    if self._root_client._closed:
+                        await self._release_remote_ids(alloc.url, (self._client_id,))
 
         await self._cleanup_owned_resources()
+
+    async def close(self) -> None:
+        """Idempotently release this client's allocation and clean up owned resources."""
+        if self._close_task is None:
+            self._closed = True
+            self._close_task = asyncio.create_task(self._close_impl())
+        await asyncio.shield(self._close_task)
 
     def sync(self) -> SyncEnvClient[EnvT]:
         """Return a synchronous facade backed by a dedicated event-loop thread."""

@@ -13315,6 +13315,103 @@ def test_explicit_allocate_and_separated_execution_lifecycle() -> None:
                 await b2.close()
                 await b1.close()
 
+        # 9. Round-2 F1a: close() racing in-flight http-json /allocate on multi-shard
+        #    must release the committed allocation and never repopulate _shared_clients.
+        s0_committed = asyncio.Event()
+        s0_reply_gate = asyncio.Event()
+        s0_r2 = EnvServer(CounterEnv, num_envs=1)
+        orig_s0_alloc = s0_r2._handle_allocate
+
+        async def _commit_then_pause_alloc(payload: Any) -> dict[str, Any]:
+            res = await orig_s0_alloc(payload)
+            s0_committed.set()
+            await s0_reply_gate.wait()
+            return res
+
+        s0_r2._handle_allocate = _commit_then_pause_alloc  # type: ignore[method-assign]
+        async with s0_r2, EnvServer(CounterEnv, num_envs=1) as s1_r2:
+            c_r2 = EnvClient([s0_r2.url, s1_r2.url], transport="http-json")
+            await c_r2.connect()
+            alloc_r2_task = asyncio.create_task(c_r2.allocate())
+            try:
+                await asyncio.wait_for(s0_committed.wait(), timeout=3.0)
+                await c_r2.close()
+            finally:
+                s0_reply_gate.set()
+            with pytest.raises(RuntimeError, match="closed"):
+                await alloc_r2_task
+            assert s0_r2._pool.allocations == {}
+            assert s1_r2._pool.allocations == {}
+            assert c_r2._shared_clients == {}
+
+        # 10. Round-2 F1b: _release_remote_ids() falls back to a temporary HTTPClient
+        #     when root.close() closes cached mid-loop across both auto and http-json.
+        for transport_mode in ("auto", "http-json"):
+            b0_entered = asyncio.Event()
+            b0_gate = asyncio.Event()
+            rel_srv = EnvServer(CounterEnv, num_envs=2)
+            orig_rel = rel_srv._handle_release
+
+            async def _gated_release(
+                payload: Any,
+                _orig: Any = orig_rel,
+                _entered: asyncio.Event = b0_entered,
+                _gate: asyncio.Event = b0_gate,
+            ) -> dict[str, Any]:
+                if isinstance(payload, dict) and payload.get("client_id") == "fb-0":
+                    _entered.set()
+                    await _gate.wait()
+                return await _orig(payload)
+
+            rel_srv._handle_release = _gated_release  # type: ignore[method-assign]
+            async with rel_srv:
+                rc = EnvClient(rel_srv.url, transport=transport_mode)
+                await rc.connect()
+                http_rc = rc._get_http_client(rel_srv.url)
+                await http_rc.post("/allocate", {"client_ids": ["fb-0", "fb-1"]})
+                assert len(rel_srv._pool.allocations) == 2
+                rel_task = asyncio.create_task(
+                    rc._release_remote_ids(rel_srv.url, ("fb-0", "fb-1"))
+                )
+                try:
+                    await asyncio.wait_for(b0_entered.wait(), timeout=3.0)
+                    await rc.close()
+                finally:
+                    b0_gate.set()
+                await rel_task
+                assert rel_srv._pool.allocations == {}
+                assert all(e.is_free for e in rel_srv._pool.envs)
+
+        # 11. Round-2 F1c: concurrent close() calls coalesce and wait for slow on_release().
+        on_rel_entered = asyncio.Event()
+        on_rel_gate = asyncio.Event()
+
+        class _SlowReleaseEnv(Env):
+            def reset(self, *, seed: int | None = None, options: Any = None):
+                del seed, options
+                return {"v": 0}, {}
+
+            def step(self, action: Any):
+                return {"v": int(action)}, 0.0, False, False, {}
+
+            async def on_release(self) -> None:
+                on_rel_entered.set()
+                await on_rel_gate.wait()
+
+        async with EnvServer(_SlowReleaseEnv, num_envs=1) as coal_srv:
+            coal_c = EnvClient(coal_srv.url)
+            await coal_c.connect()
+            await coal_c.reset()
+            close1 = asyncio.create_task(coal_c.close())
+            await asyncio.wait_for(on_rel_entered.wait(), timeout=3.0)
+            close2 = asyncio.create_task(coal_c.close())
+            await asyncio.sleep(0.05)
+            assert not close2.done()
+            assert coal_srv._pool.envs[0].is_free is False
+            on_rel_gate.set()
+            await asyncio.gather(close1, close2)
+            assert coal_srv._pool.envs[0].is_free is True
+
     asyncio.run(_run())
 
     # 3. SyncEnvClient.allocate() exposes the identical explicit allocation contract.
