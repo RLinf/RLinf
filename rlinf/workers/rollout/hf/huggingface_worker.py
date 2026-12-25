@@ -71,6 +71,7 @@ class MultiStepRolloutWorker(Worker):
 
     # Class-level defaults for unit tests built with ``object.__new__``.
     _model_env_names: frozenset[str] = frozenset()
+    _sequence_eval: bool = False
     _evaluate_task: asyncio.Task | None = None
 
     def __init__(self, cfg: DictConfig, placement: Optional[ComponentPlacement] = None):
@@ -238,7 +239,11 @@ class MultiStepRolloutWorker(Worker):
                 f"predict_value_batch, got {type(self.hf_model).__name__}."
             )
 
-        if self.cfg.runner.get("ckpt_path", None):
+        self._sequence_eval = rollout_model_config.get("sequence_eval", False)
+        if self._sequence_eval:
+            # Recurrent policies restore preprocessing and weights together.
+            self.hf_model.load_inference_checkpoint(self.cfg.runner.ckpt_path)
+        elif self.cfg.runner.get("ckpt_path", None):
             model_dict = torch.load(self.cfg.runner.ckpt_path)
             self.hf_model.load_state_dict(model_dict)
 
@@ -1749,6 +1754,9 @@ class MultiStepRolloutWorker(Worker):
         if self.enable_offload:
             self.reload_model()
         try:
+            if self._sequence_eval:
+                # early_stop_on_done pins one environment to each rollout rank.
+                self.hf_model.start_episode(self.cfg.env.eval.seed, self._rank)
             if self.prefix_runtime is not None:
                 self.prefix_runtime.reset("eval")
             if self.env_decoupled_mode:

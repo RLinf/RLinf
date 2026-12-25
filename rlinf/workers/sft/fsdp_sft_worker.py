@@ -163,6 +163,19 @@ class FSDPSftWorker(FSDPModelManager, Worker):
             metrics = all_reduce_dict(metrics, op=torch.distributed.ReduceOp.AVG)
             return metrics
 
+    def _forward_backward_microbatch(
+        self, batch: dict[str, Any], is_last_micro_batch: bool
+    ) -> dict[str, Any]:
+        """Accumulate one microbatch, synchronizing the last backward."""
+        backward_ctx = self.before_micro_batch(
+            self.model, is_last_micro_batch=is_last_micro_batch
+        )
+        loss, step_metrics = self.get_train_model_output(batch)
+        loss = loss / self.gradient_accumulation
+        with backward_ctx:
+            self.grad_scaler.scale(loss).backward()
+        return step_metrics
+
     def run_training(self):
         with self.worker_timer():
             self.model.train()
@@ -170,12 +183,6 @@ class FSDPSftWorker(FSDPModelManager, Worker):
             metrics = {}
 
             for idx in range(self.gradient_accumulation):
-                # set the gradient accumulation backward_ctx
-                backward_ctx = self.before_micro_batch(
-                    self.model,
-                    is_last_micro_batch=(idx + 1) == self.gradient_accumulation,
-                )
-
                 try:
                     batch = next(self.data_iter)
                     self._data_iter_offset += 1
@@ -189,12 +196,10 @@ class FSDPSftWorker(FSDPModelManager, Worker):
                     batch = next(self.data_iter)
                     self._data_iter_offset = 1
 
-                loss, step_metrics = self.get_train_model_output(batch)
+                step_metrics = self._forward_backward_microbatch(
+                    batch, is_last_micro_batch=(idx + 1) == self.gradient_accumulation
+                )
                 append_to_dict(metrics, step_metrics)
-
-                loss = loss / self.gradient_accumulation
-                with backward_ctx:
-                    self.grad_scaler.scale(loss).backward()
 
             # in one step do the optimizer step
             grad_norm, lr_list = self.optimizer_step()

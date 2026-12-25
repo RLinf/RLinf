@@ -515,6 +515,53 @@ NVIDIA CUDA 支持 GR00T N1.5、N1.6 和 N1.7（在下方选择对应版本标�
 
       在 ManiSkill 上运行 GR00T N1.7 时，将 ``model_type`` 改为 ``gr00t_n1d7``，并按 **GR00T N1.7** 标签页的说明将 ``backbone_model_path`` 指向本地 ``Cosmos-Reason2-2B`` 目录。
 
+.. _robottt-bowlandcup:
+
+在 BowlAndCup 上微调 RoboTTT
+-----------------------------
+
+用 104 条 BowlAndCup 示范训练带记忆的 policy，再用保存的权重在 RoboCasa365 中评测。请使用未修改的 Isaac-GR00T，提交号为 ``23ace64f17aa5015259b8609d371eb61a357c776``。在两台机器上设置相同的共享路径。
+
+LeRobot 数据目录需包含 ``data/``、``videos/`` 和 ``meta/``。
+
+请核对 ``meta/`` 中的文件。
+
+- 轨迹和任务列表保存在 ``episodes.jsonl`` 和 ``tasks.jsonl`` 中。
+- 加载数据还需要 ``info.json``、``stats.json``、``modality.json`` 和 ``embodiment.json``。
+
+每条示范至少 512 帧，包含三个相机视角、16 维状态和 12 维动作。
+
+.. tab-set::
+
+   .. tab-item:: CUDA
+      :sync: cuda
+
+      .. code-block:: bash
+
+         export ROBOCASA_ASSETS_PATH="$PWD/robocasa_assets"
+         export GR00T_PATH="$PWD/data/Isaac-GR00T"
+         export GR00T_MODEL_PATH="$PWD/data/GR00T-N1.7-3B"
+         export GR00T_BACKBONE_PATH="$PWD/data/Cosmos-Reason2-2B"
+         export ROBOTTT_DATA_PATH="$PWD/data/BowlAndCup/lerobot"
+         rlinf install embodied --model gr00t_n1d7 --env robocasa365 && source .venv/bin/activate
+
+训练使用两台机器，每台 8 张 GPU。安装完成后，按照 :doc:`多机训练 </rst_source/guides/multi_node>` 设置各节点的 ``RLINF_NODE_RANK`` 并启动 Ray。
+
+在主节点启动训练，每卡取两个窗口，全局批量为 32。每轮打乱全部合法起点，最后一个批次不足时从下一轮接着取。一个窗口包含 32 次观测，每隔 16 帧取一次，每次监督 16 步动作。窗口内保留快权重，每 4 次观测截断一次梯度。动作归一化和反归一化均不裁剪，状态处理保持原样。
+
+.. code-block:: bash
+
+   rlinf train robocasa365_bowlandcup_robottt_sft --log-dir ./data/runs/robottt
+
+训练共 20,000 步，每 2,000 步保存一次。步数目录生成 ``_SUCCESS`` 后才可使用。续训时，将 ``runner.resume_dir`` 指向该目录。请一并保留处理器、元数据和训练状态。加载时会核对保存时记录的代码和配置。
+
+评测沿用训练时的模型、骨干网络和 Isaac-GR00T 路径。请按 :doc:`RoboCasa365 <robocasa365>` 中的步骤下载并解压场景资源。单机 8 卡评测同一场景，每卡使用不同的 policy 种子。每预测一组 16 步动作就更新一次记忆，回合结束后对应的进程停止采样。每个场景使用独立输出目录，便于查看成功率和回放视频。
+
+.. code-block:: bash
+
+   export ROBOTTT_CHECKPOINT="$PWD/data/runs/robottt/robocasa365_bowlandcup_robottt/checkpoints/global_step_14000/actor/model_state_dict/full_weights.pt"
+   rlinf eval robocasa365_bowlandcup_robottt_eval --log-dir ./data/runs/eval_7 env.eval.seed=7
+
 可视化与结果
 ----------------------------------------
 

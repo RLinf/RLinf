@@ -3561,3 +3561,121 @@ def test_check_worker_alive_uses_gcs_without_dashboard_list_actors(cluster):
         while Worker.check_worker_alive(actor_name) and time.monotonic() < deadline:
             time.sleep(0.05)
         assert Worker.check_worker_alive(actor_name) is False
+
+
+def test_sequence_sft_carries_detached_memory_and_syncs_only_last_segment():
+    from contextlib import contextmanager, nullcontext
+
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+
+    class RecurrentLoss(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.tensor(1.0))
+            self.sync = True
+            self.events = []
+
+        @contextmanager
+        def no_sync(self):
+            self.sync = False
+            try:
+                yield
+            finally:
+                self.sync = True
+
+        def forward(self, data, forward_type, memory):
+            self.events.append(self.sync)
+            assert data["policy_noise_seed"].shape == (1, 4)
+            state = self.weight * data["action"].sum()
+            if memory is not None:
+                assert not memory.requires_grad
+                state = state + memory
+            return {
+                "memory": state,
+                "ttt_update_rms": state.abs(),
+                "loss": state.square() / data["denominator"][0],
+            }
+
+    # Run the actual FSDP accumulation policy without creating a Ray actor.
+    worker = object.__new__(FSDPVlaSftWorker)
+    worker.cfg = OmegaConf.create(
+        {
+            "actor": {
+                "model": {
+                    "sequence_training": True,
+                    "tbptt_segment_length": 4,
+                    "rl_head_config": {"use_ttt": True},
+                },
+                "seed": 42,
+                "fsdp_config": {"enable_gradient_accumulation": True},
+            },
+            "runner": {"max_steps": 4, "max_epochs": -1},
+        }
+    )
+    worker.device = torch.device("cpu")
+    worker.model = RecurrentLoss()
+    worker._strategy = FSDPStrategy(worker.cfg.actor, world_size=1)
+    worker.amp_context = nullcontext()
+    worker.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+    worker.gradient_accumulation = 2
+    worker.global_batch_size = 2
+    worker.micro_batch_size = 1
+    batch = {
+        "action": torch.ones(8),
+        "anchor_valid": torch.ones((1, 8), dtype=torch.bool),
+        "denominator": torch.tensor([8.0]),
+        "descriptions": [
+            {"anchors": list(range(0, 128, 16)), "episode": 2, "epoch": 3}
+        ],
+    }
+    worker.data_config = {"data": {"sample_count": 5}}
+    worker.data_loader = iter([batch, batch])
+    assert worker.get_max_steps_per_epoch() == 3
+
+    for last in (False, True):
+        metrics = worker._forward_backward_microbatch(batch, last)
+        # The two states are 4w and 4w + stop_gradient(4w).
+        assert metrics["loss"] == 10.0
+        assert metrics["ttt_update_rms"] == 6.0
+    assert worker.model.weight.grad.item() == 12.0
+    assert worker.model.events == [False, False, False, True]
+    batch["action"][0] = torch.nan
+    with pytest.raises(FloatingPointError, match="Non-finite sequence loss"):
+        worker._forward_backward_microbatch(batch, True)
+    assert worker.model.weight.grad.item() == 12.0
+
+
+def test_sequence_checkpoint_validates_shards_and_processor(tmp_path):
+    from rlinf.workers.sft.fsdp_vla_sft_worker import SequenceCheckpoint
+
+    actor = tmp_path / "global_step_2" / "actor"
+    for name in (
+        "data.pt",
+        "rng.pt",
+        "model_state_dict/full_weights.pt",
+        "dcp_checkpoint/.metadata",
+    ):
+        path = actor / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"state")
+    progress = {"step": 2, "optimizer_steps": 2, "microbatches_consumed": 4}
+    metadata = {
+        "format": "rlinf_native_gr00t_sequence_v1",
+        "processor": {"action_clip_outliers": False},
+    }
+    with pytest.raises(ValueError, match="DCP shards"):
+        SequenceCheckpoint.publish(actor, metadata, progress)
+    assert not (actor.parent / "_SUCCESS").exists()
+
+    shard = actor / "dcp_checkpoint/__0_0.distcp"
+    shard.write_bytes(b"shard")
+    SequenceCheckpoint.publish(actor, metadata, progress)
+    shard.write_bytes(b"")
+    with pytest.raises(ValueError, match="Incomplete sequence checkpoint member"):
+        SequenceCheckpoint.validate(actor)
+    shard.write_bytes(b"shard")
+    bundle = actor / "processor_bundle.json"
+    bundle.write_text(bundle.read_text().replace("false", "true "))
+    with pytest.raises(ValueError, match="Processor bundle differs"):
+        SequenceCheckpoint.validate(actor)

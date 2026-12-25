@@ -20,6 +20,7 @@ import asyncio
 import copy
 import importlib.util
 import inspect
+import io
 import json
 import logging
 import math
@@ -13797,3 +13798,264 @@ def test_openpi_prefix_rejects_unknown_action_coordinates():
     )
     with pytest.raises(ValueError, match="prefix.action_space"):
         build_rlt_config(cfg.openpi, parent_cfg=cfg)
+
+
+def _robottt_fast_module(position_mode="flattened"):
+    from rlinf.models.embodiment.gr00t.gr00t_n1d7 import ttt as core
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(1947)
+        return core.FastWeightTTT(
+            core.TTTConfig(
+                hidden_size=16,
+                num_heads=2,
+                mlp_ratio=2,
+                tokens_per_anchor=4,
+                gate_init=0.08,
+                position_mode=position_mode,
+            )
+        )
+
+
+def _robottt_training_step(module, optimizer, x):
+    valid = torch.tensor([[True, True, False], [True, False, True]])
+    rng = torch.get_rng_state().clone()
+    output, state, update = module(
+        x,
+        incoming=None,
+        position=torch.tensor([0, 3]),
+        valid=valid,
+        active_tokens=3,
+    )
+    assert torch.equal(rng, torch.get_rng_state())
+    loss = output.square().sum() + sum(value.square().mean() for value in state)
+    optimizer.zero_grad(set_to_none=True)
+    loss.backward()
+    assert torch.count_nonzero(output[~valid]) == 0
+    assert torch.count_nonzero(output[:, :, 3:]) == 0
+    assert torch.count_nonzero(x.grad[~valid]) == 0
+    assert torch.count_nonzero(x.grad[:, :, 3:]) == 0
+    gradients = {
+        name: parameter.grad.clone() for name, parameter in module.named_parameters()
+    }
+    assert all(torch.isfinite(value).all() for value in gradients.values())
+    assert any(torch.count_nonzero(value) for value in gradients.values())
+    optimizer.step()
+    return output.detach(), state.detach(), update.detach(), gradients
+
+
+def _assert_robottt_equal(actual, expected):
+    if isinstance(expected, torch.Tensor):
+        assert actual.dtype == expected.dtype
+        assert torch.equal(actual, expected)
+    elif isinstance(expected, dict):
+        assert actual.keys() == expected.keys()
+        for key in expected:
+            _assert_robottt_equal(actual[key], expected[key])
+    elif isinstance(expected, (list, tuple)):
+        assert len(actual) == len(expected)
+        for value, reference in zip(actual, expected, strict=True):
+            _assert_robottt_equal(value, reference)
+    else:
+        assert actual == expected
+
+
+def test_robottt_fast_weight_backward_and_adam_resume_are_exact():
+    module = _robottt_fast_module()
+    optimizer = torch.optim.Adam(module.parameters(), lr=3e-4)
+    generator = torch.Generator().manual_seed(37)
+    first = torch.randn(2, 3, 4, 16, generator=generator).requires_grad_()
+    _robottt_training_step(module, optimizer, first)
+    checkpoint = io.BytesIO()
+    torch.save(
+        {"model": module.state_dict(), "optimizer": optimizer.state_dict()},
+        checkpoint,
+    )
+    checkpoint.seek(0)
+    saved = torch.load(checkpoint, weights_only=True)
+    restored = _robottt_fast_module()
+    restored.load_state_dict(saved["model"], strict=True)
+    resumed_optimizer = torch.optim.Adam(restored.parameters(), lr=3e-4)
+    resumed_optimizer.load_state_dict(saved["optimizer"])
+    second = torch.randn(2, 3, 4, 16, generator=generator)
+    expected = _robottt_training_step(
+        module, optimizer, second.clone().requires_grad_()
+    )
+    actual = _robottt_training_step(
+        restored, resumed_optimizer, second.clone().requires_grad_()
+    )
+    _assert_robottt_equal(actual, expected)
+    _assert_robottt_equal(restored.state_dict(), module.state_dict())
+    _assert_robottt_equal(resumed_optimizer.state_dict(), optimizer.state_dict())
+
+
+@pytest.mark.parametrize("position_mode", ["flattened", "shared_temporal", "slot_only"])
+@pytest.mark.parametrize("active_tokens", [3, 4])
+def test_robottt_anchor_chunks_preserve_recurrence_and_selective_reset(
+    position_mode, active_tokens
+):
+    module = _robottt_fast_module(position_mode)
+    generator = torch.Generator().manual_seed(63)
+    x = torch.randn(2, 3, 4, 16, generator=generator)
+    valid = torch.tensor([[True, False, True], [False, True, True]])
+    reset = torch.tensor([True, False])
+    initial = module.initial_state(2)
+    incoming = type(initial)(*(value + 0.03 for value in initial))
+    position = torch.tensor([0, 7])
+    full_output, full_state, _ = module(
+        x, incoming, position, valid, reset, active_tokens=active_tokens
+    )
+    state = incoming
+    outputs = []
+    for anchor in range(3):
+        output, state, _ = module(
+            x[:, anchor : anchor + 1],
+            state,
+            position,
+            valid[:, anchor : anchor + 1],
+            reset if anchor == 0 else None,
+            active_tokens=active_tokens,
+        )
+        outputs.append(output)
+        position = position + valid[:, anchor].long()
+    torch.testing.assert_close(
+        torch.cat(outputs, dim=1), full_output, rtol=2e-5, atol=2e-7
+    )
+    for actual, expected in zip(state, full_state, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-7)
+    unchanged_output, unchanged_state, _ = module(
+        x, incoming, position, torch.zeros_like(valid), active_tokens=active_tokens
+    )
+    assert torch.count_nonzero(unchanged_output) == 0
+    _assert_robottt_equal(unchanged_state, incoming)
+
+
+def test_robottt_memory_reset_reorder_and_detach_preserve_caller_ownership():
+    from rlinf.models.embodiment.gr00t.gr00t_n1d7 import ttt as core
+
+    module = _robottt_fast_module()
+    initial = core.TTTMemory(
+        (module.initial_state(2),), torch.zeros(2, dtype=torch.long)
+    )
+    changed = core.TTTMemory(
+        (core.FastState(*(value + 0.2 for value in initial.layers[0])),),
+        torch.tensor([2, 5]),
+    )
+    before = copy.deepcopy(changed.detach())
+    reset = changed.reset(initial, torch.tensor([True, False]))
+    assert isinstance(reset, core.TTTMemory)
+    assert reset.position.tolist() == [0, 5]
+    for actual, start, prior in zip(
+        reset.layers[0], initial.layers[0], changed.layers[0], strict=True
+    ):
+        assert torch.equal(actual[0], start[0])
+        assert torch.equal(actual[1], prior[1])
+    reordered = reset.reorder(torch.tensor([1, 0])).detach()
+    assert reordered.position.tolist() == [5, 0]
+    assert all(value.grad_fn is None for value in reordered.layers[0])
+    for actual, expected in zip(reordered.layers[0], reset.layers[0], strict=True):
+        assert torch.equal(actual, expected.flip(0))
+    _assert_robottt_equal(changed, before)
+
+
+def test_robottt_install_preserves_native_parameters_rng_and_fast_weight_scopes():
+    native = pytest.importorskip("gr00t.model.modules.dit")
+    from rlinf.models.embodiment.gr00t.gr00t_n1d7 import ttt_dit as adapter
+
+    policy = torch.nn.Module()
+    policy.action_head = torch.nn.Module()
+    head = policy.action_head
+    head.action_dim, head.action_horizon, head.num_inference_timesteps = 6, 2, 4
+    head.model = native.AlternateVLDiT(
+        num_attention_heads=2,
+        attention_head_dim=8,
+        output_dim=16,
+        num_layers=4,
+        dropout=0.0,
+        cross_attention_dim=16,
+        interleave_self_attention=True,
+        positional_embeddings=None,
+    )
+    native_parameters = dict(policy.named_parameters())
+    values = {name: value.detach().clone() for name, value in native_parameters.items()}
+    rng = torch.get_rng_state().clone()
+    adapter.install_ttt(
+        policy,
+        {
+            "rl_head_config": {
+                "use_ttt": True,
+                "ttt": {"num_register_tokens": 1, "num_heads": 2, "mlp_ratio": 2},
+            }
+        },
+    )
+    assert torch.equal(rng, torch.get_rng_state())
+    installed_parameters = dict(policy.named_parameters())
+    for name, parameter in native_parameters.items():
+        assert installed_parameters[name] is parameter
+        assert torch.equal(installed_parameters[name], values[name])
+    assert isinstance(head.model, adapter.TTTDiT)
+    assert all(
+        isinstance(block, adapter.TTTTransformerBlock)
+        for block in head.model.transformer_blocks
+    )
+    assert [
+        (name, module._fsdp_wrap_name)
+        for name, module in policy.named_modules()
+        if hasattr(module, "_fsdp_wrap_name")
+    ] == [
+        (
+            f"action_head.model.transformer_blocks.{layer}.ttt",
+            "robottt_fast_weights",
+        )
+        for layer in range(4)
+    ]
+
+
+def test_robottt_recipe_preserves_training_and_evaluation_contracts(
+    monkeypatch, tmp_path
+):
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.config import _validate_gr00t_sequence_eval, validate_sft_cfg
+
+    root = Path(__file__).resolve().parents[2]
+    for key in (
+        "GR00T_MODEL_PATH",
+        "GR00T_BACKBONE_PATH",
+        "GR00T_PATH",
+        "ROBOTTT_DATA_PATH",
+        "ROBOTTT_CHECKPOINT",
+    ):
+        monkeypatch.setenv(key, str(tmp_path / key))
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
+    with initialize_config_dir(
+        version_base="1.1", config_dir=str(root / "examples/sft/config")
+    ):
+        train = compose(config_name="robocasa365_bowlandcup_robottt_sft")
+    validate_sft_cfg(train)
+    with initialize_config_dir(
+        version_base="1.1", config_dir=str(root / "evaluations/robocasa365")
+    ):
+        evaluation = compose(config_name="robocasa365_bowlandcup_robottt_eval")
+    _validate_gr00t_sequence_eval(evaluation, only_eval=True)
+    windows = train.data.robottt
+    assert windows.action_clip_outliers is False
+    assert (
+        windows.action_horizon
+        == windows.stride
+        == evaluation.rollout.model.num_action_chunks
+        == 16
+    )
+    assert windows.max_anchors == 32
+    assert train.actor.model.tbptt_segment_length == 4
+    assert train.actor.model.rl_head_config == evaluation.rollout.model.rl_head_config
+    assert train.actor.model.rl_head_config.ttt.tokens_per_anchor == 57
+    assert train.actor.model.training_memory_source == "supervised_noisy"
+    assert evaluation.rollout.model.memory_mode == "carry"
+
+    windows.stride = 8
+    with pytest.raises(ValueError, match="stride"):
+        validate_sft_cfg(train)
+    evaluation.env.eval.early_stop_on_done = False
+    with pytest.raises(ValueError, match="early_stop_on_done"):
+        _validate_gr00t_sequence_eval(evaluation, only_eval=True)

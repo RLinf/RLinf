@@ -2643,3 +2643,146 @@ def test_preinsert_sft_config_matches_eef_data_contract(monkeypatch):
     data = get_openpi_config(cfg.actor.model.openpi.config_name).data
     assert data.eef_rot6d and data.output_action_dim == 10
     assert not data.extra_delta_transform
+
+
+def test_robottt_mobile_observations_and_actions_preserve_precision():
+    from rlinf.models.embodiment.gr00t.simulation_io import (
+        ACTION_CONVERSION_N1D7,
+        OBS_CONVERSION,
+    )
+
+    images = torch.zeros(2, 256, 256, 3, dtype=torch.uint8)
+    state = torch.arange(32, dtype=torch.float32).reshape(2, 16) + 0.0001
+    obs = OBS_CONVERSION["robocasa365"](
+        {
+            "states": state,
+            "main_images": images + 1,
+            "extra_view_images": (images + 2).unsqueeze(1),
+            "wrist_images": images + 3,
+            "task_descriptions": ["place", "carry"],
+        }
+    )
+    for name, value in (
+        ("agentview_left", 1),
+        ("agentview_right", 2),
+        ("eye_in_hand", 3),
+    ):
+        assert (obs[f"video.robot0_{name}"] == value).all()
+    channels = [
+        "base_position",
+        "base_rotation",
+        "end_effector_position_relative",
+        "end_effector_rotation_relative",
+        "gripper_qpos",
+    ]
+    np.testing.assert_array_equal(
+        np.concatenate([obs[f"state.{name}"][:, 0] for name in channels], axis=-1),
+        state.numpy(),
+    )
+    decoded = {
+        name: np.full((2, 40, dim), value, dtype=np.float32)
+        for name, dim, value in [
+            ("end_effector_position", 3, 2.5),
+            ("end_effector_rotation", 3, -2),
+            ("gripper_close", 1, -0.1),
+            ("base_motion", 4, 4),
+            ("control_mode", 1, 0),
+        ]
+    }
+    action = ACTION_CONVERSION_N1D7["robocasa365"](decoded, chunk_size=16)
+    assert action.shape == (2, 16, 12)
+    expected = [2.5] * 3 + [-2] * 3 + [-1] + [4] * 4 + [1]
+    np.testing.assert_array_equal(action, np.broadcast_to(expected, action.shape))
+
+
+@pytest.mark.parametrize(("early_stop", "length"), [(True, 14), (False, 16)])
+def test_robottt_terminal_chunk(early_stop, length):
+    from rlinf.envs.sim.robocasa365.robocasa365_env import Robocasa365Env
+
+    class Episode(Robocasa365Env):
+        def __init__(self):
+            self.cfg = {"early_stop_on_done": early_stop, "is_eval": True}
+            self.auto_reset = self.ignore_terminations = False
+            self.steps = 0
+
+        def step(self, actions, auto_reset=True):
+            self.steps += 1
+            return (
+                {},
+                torch.ones(1),
+                torch.tensor([self.steps == 14]),
+                torch.tensor([False]),
+                {},
+            )
+
+    env = Episode()
+    observations, rewards, done, _, _ = env.chunk_step(np.zeros((1, 16, 12)))
+    assert env.steps == len(observations) == length
+    assert rewards.shape == (1, length)
+    assert done[0, -1] and not done[0, :-1].any()
+
+
+def test_robottt_memory_follows_env_ids_and_commits_only_on_success():
+    from rlinf.models.embodiment.gr00t.gr00t_n1d7.ttt import (
+        FastWeightTTT,
+        TTTConfig,
+        TTTMemory,
+    )
+    from rlinf.models.embodiment.gr00t.gr00t_n1d7.ttt_rollout import (
+        TTTRolloutState,
+        set_inference_precision,
+    )
+
+    class TinyPolicy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fast = FastWeightTTT(TTTConfig(hidden_size=16, num_heads=2))
+            self.base = torch.nn.Linear(16, 16)
+
+        def predict_with_memory(self, data, *, memory, reset_mask, policy_noise):
+            batch = data.shape[0]
+            initial = TTTMemory(
+                (self.fast.initial_state(batch),), torch.zeros(batch, dtype=torch.long)
+            )
+            if memory is None:
+                memory = initial
+            if reset_mask is not None:
+                memory = memory.reset(initial, reset_mask)
+            readout, state, _ = self.fast(
+                data,
+                memory.layers[0],
+                memory.position,
+                torch.ones(batch, 1, dtype=torch.bool),
+                active_tokens=33,
+            )
+            return {
+                "actions": readout[:, 0, :16, :12],
+                "memory": TTTMemory((state,), memory.position + 1),
+            }
+
+    model = TinyPolicy()
+    before = [p.detach().clone() for p in model.fast.parameters()]
+    set_inference_precision(model)
+    assert model.base.weight.dtype == torch.bfloat16
+    for current, original in zip(model.fast.parameters(), before, strict=True):
+        assert current.dtype == torch.float32 and torch.equal(current, original)
+    pair = TTTRolloutState(model)
+    independent = TTTRolloutState(model)
+    x = torch.randn(2, 1, 57, 16)
+    pair.predict(x, [101, 202])
+    independent.predict(x[1:], [202])
+    pair.reset([101])
+
+    def fail(actions):
+        raise ValueError("failed decoding")
+
+    with pytest.raises(ValueError, match="failed decoding"):
+        pair.predict(x.flip(0), [202, 101], decode=fail)
+    result = pair.predict(x.flip(0), [202, 101])
+    assert result["memory"].position.tolist() == [2, 1]
+    reference = independent.predict(x[1:], [202])
+    torch.testing.assert_close(result["actions"][0], reference["actions"][0])
+    with pytest.raises(ValueError, match="Active environment IDs"):
+        pair.predict(x[:1], [303])
+    pair.reset()
+    assert pair.predict(x[:1], [303])["memory"].position.tolist() == [1]

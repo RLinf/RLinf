@@ -10725,3 +10725,173 @@ def test_unified_advantage_estimators_token_rows_match_dense():
     )
     for row in interleaved_reinpp:
         torch.testing.assert_close(row, torch.zeros_like(row))
+
+
+def test_gr00t_complete_windows_include_every_start_and_reject_short_episodes():
+    from rlinf.data.datasets.gr00t_n1d7 import Gr00tSequenceWindowDataset
+
+    config = {
+        "seed": 42,
+        "data": {"stride": 16, "max_anchors": 32, "action_horizon": 16},
+    }
+    # Only episode metadata from the optional LeRobot SDK is needed for indexing.
+    source = SimpleNamespace(
+        episodes_metadata=[{"episode_index": 18}, {"episode_index": 42}],
+        episode_lengths=[512, 527],
+    )
+    windows = Gr00tSequenceWindowDataset(config, None, source)
+    assert len(windows) == 17
+    first = windows.describe((0, 0))
+    assert first["episode"] == 18 and first["terminal_aligned"]
+    for start in range(16):
+        sample = windows.describe((3, start + 1))
+        assert sample["episode"] == 42
+        assert sample["anchors"] == list(range(start, start + 512, 16))
+        assert sample["terminal_aligned"] == (start == 15)
+        assert sample["augmentation_seed"] == int(
+            np.random.SeedSequence([42, 3, start + 1, 2]).generate_state(1)[0]
+        )
+    with pytest.raises(IndexError):
+        windows.describe((0, 17))
+    source.episode_lengths[0] = 511
+    with pytest.raises(ValueError, match="shorter"):
+        Gr00tSequenceWindowDataset(config, None, source)
+
+
+def test_gr00t_window_sampler_shards_a_single_permutation_across_epochs():
+    from rlinf.data.datasets.gr00t_n1d7 import WindowSampler
+
+    # An epoch ends partway through a group of 16 ranks.
+    streams = [iter(WindowSampler(17, 42, rank, 16)) for rank in range(16)]
+    for epoch in range(3):
+        order = list(range(17))
+        random.Random(f"42:{epoch}:window").shuffle(order)
+        actual = [next(streams[(epoch * 17 + i) % 16]) for i in range(17)]
+        assert actual == [(epoch, i) for i in order]
+
+
+def test_gr00t_resume_uses_consumed_windows_despite_prefetch():
+    from torchdata.stateful_dataloader import StatefulDataLoader
+
+    from rlinf.data.datasets.gr00t_n1d7 import WindowSampler
+
+    def loader():
+        return StatefulDataLoader(
+            {
+                (epoch, i): torch.tensor([epoch, i])
+                for epoch in range(8)
+                for i in range(17)
+            },
+            batch_size=2,
+            sampler=WindowSampler(17, 42, 0, 8),
+            num_workers=1,
+            prefetch_factor=2,
+        )
+
+    original = loader()
+    stream = iter(original)
+    next(stream)
+    state = original.state_dict()
+    expected = next(stream)
+    assert expected[:, 0].tolist() == [0, 1]
+    resumed = loader()
+    resumed.load_state_dict(state)
+    assert torch.equal(next(iter(resumed)), expected)
+
+
+def test_gr00t_tbptt_slices_preserve_window_weights_and_noise():
+    from rlinf.data.datasets.gr00t_n1d7 import (
+        segment_batch,
+        sequence_policy_seeds,
+        validate_action_supervision,
+    )
+
+    device = torch.device("cpu")
+    mask = torch.zeros(40, 132, dtype=torch.bool)
+    mask[:16, :12] = True
+    step = {"action": torch.zeros(40, 132), "action_mask": mask}
+    validate_action_supervision(step, 16)
+    mask[16, 0] = True
+    with pytest.raises(ValueError, match="exactly"):
+        validate_action_supervision(step, 16)
+    batch = {
+        "anchor_valid": torch.ones(2, 32, dtype=torch.bool),
+        "denominator": torch.tensor([32.0, 32.0]),
+        "pixel_values": torch.arange(64 * 3).reshape(64, 3, 1),
+        "descriptions": [
+            {"epoch": 3, "episode": i, "anchors": list(range(i, i + 512, 16))}
+            for i in (2, 5)
+        ],
+    }
+    piece = segment_batch(batch, 4, 8, device)
+    assert torch.equal(piece["denominator"], batch["denominator"])
+    assert torch.equal(
+        piece["pixel_values"].flatten(),
+        torch.cat([torch.arange(12, 24), torch.arange(108, 120)]),
+    )
+    seeds = sequence_policy_seeds(batch, 4, 8, 42, device)
+    assert torch.equal(seeds, sequence_policy_seeds(batch, 0, 32, 42, device)[:, 4:8])
+    assert seeds[1, 0].item() == int(
+        np.random.SeedSequence([42, 3, 5, 69, 90211]).generate_state(1)[0]
+    )
+
+
+def test_gr00t_saved_action_clip_policy_is_explicit():
+    from rlinf.data.datasets.gr00t_n1d7 import configure_action_clipping
+
+    original = {"clip_outliers": True}
+    requested = {"action_clip_outliers": False}
+    saved = configure_action_clipping(original, requested)
+    assert original == {"clip_outliers": True}
+    assert saved == {**original, **requested}
+    assert configure_action_clipping(saved, {}, restoring=True) == saved
+    for bundle, override in (
+        (original, requested),
+        (saved, {"action_clip_outliers": True}),
+    ):
+        with pytest.raises(ValueError, match="checkpoint"):
+            configure_action_clipping(bundle, override, restoring=True)
+    with pytest.raises(TypeError, match="boolean"):
+        configure_action_clipping(original, {"action_clip_outliers": "false"})
+
+
+def test_gr00t_unclipped_action_roundtrip_preserves_state_clipping_after_pickle():
+    sdk = pytest.importorskip("gr00t.data.state_action.state_action_processor")
+    from rlinf.data.datasets.gr00t_n1d7 import build_action_processor
+
+    stats = {
+        "min": [-2.0],
+        "max": [2.0],
+        "q01": [-0.5],
+        "q99": [0.5],
+        "mean": [0.0],
+        "std": [1.0],
+    }
+    tag = "new_embodiment"
+    bundle = {
+        "modality_configs": {
+            tag: {
+                "state": {"delta_indices": [0], "modality_keys": ["arm"]},
+                "action": {"delta_indices": [0, 1], "modality_keys": ["arm"]},
+            }
+        },
+        "statistics": {tag: {"state": {"arm": stats}, "action": {"arm": stats}}},
+        "use_percentiles": True,
+        "clip_outliers": True,
+    }
+    assert type(build_action_processor(bundle)) is sdk.StateActionProcessor
+    proc = build_action_processor(dict(bundle, action_clip_outliers=False))
+    proc.eval()
+    worker_proc = pickle.loads(pickle.dumps(proc))
+    assert not worker_proc.training
+    actions = {"arm": np.array([[-1.5], [1.5]], dtype=np.float32)}
+    normalized = worker_proc.apply_action(actions, tag)
+    np.testing.assert_array_equal(normalized["arm"], [[-3.0], [3.0]])
+    np.testing.assert_allclose(
+        worker_proc.unapply_action(normalized, tag)["arm"],
+        actions["arm"],
+        rtol=0,
+        atol=1e-6,
+    )
+    state = worker_proc.apply_state({"arm": np.array([[3.0]], dtype=np.float32)}, tag)
+    np.testing.assert_array_equal(state["arm"], [[1.0]])

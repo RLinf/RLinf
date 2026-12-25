@@ -23,6 +23,15 @@ from .npu_patches import apply_npu_patches, restore_npu_patches
 
 
 def get_model(cfg: DictConfig, torch_dtype=torch.bfloat16):
+    if cfg.get("sequence_eval", False):
+        from .ttt_rollout import build_rollout_policy
+
+        return build_rollout_policy(cfg, torch_dtype)
+    if cfg.get("sequence_training", False):
+        from .ttt_dit import build_sequence_model
+
+        return build_sequence_model(cfg, torch_dtype)
+
     from gr00t.configs.model.gr00t_n1d7 import Gr00tN1d7Config
     from gr00t.model.gr00t_n1d7.gr00t_n1d7 import Gr00tN1d7
     from transformers import AutoConfig, AutoModel

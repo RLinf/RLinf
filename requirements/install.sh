@@ -3328,15 +3328,20 @@ install_gr00t_n1d7_model() {
         maniskill_libero)
             install_maniskill_libero_env
             install_flash_attn
+            uv pip install -r "$SCRIPT_DIR/embodied/models/gr00t_n1d7.txt"
+            ;;
+        robocasa365)
+            # Resolve RoboCasa's MuJoCo and LeRobot pins last. Sequence SFT
+            # reads the LeRobot files through the native GR00T dataset API.
+            install_flash_attn
+            uv pip install -r "$SCRIPT_DIR/embodied/models/gr00t_n1d7.txt"
+            install_robocasa365_env
             ;;
         *)
             echo "Environment '$ENV_NAME' is not yet validated for Gr00t N1.7." >&2
             exit 1
             ;;
     esac
-
-    # Apply the backbone's version pins after environment dependency resolution.
-    uv pip install -r "$SCRIPT_DIR/embodied/models/gr00t_n1d7.txt"
 
     uv pip uninstall pynvml || true
 }
