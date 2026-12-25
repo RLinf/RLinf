@@ -4064,6 +4064,13 @@ def test_sglang_router_verify_routes_and_embodied_paths():
             self.send_response(code)
             self.end_headers()
 
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
         def log_message(self, format, *args):
             return
 
@@ -4077,6 +4084,9 @@ def test_sglang_router_verify_routes_and_embodied_paths():
         router._router_url = f"http://127.0.0.1:{server.server_port}"
         try:
             router.verify_routes(["/v1/actions/generations", "/rollout/generate"])
+
+            request = router.generate(input_ids=[1], sampling_params={"seed": 7})
+            assert request["sampling_params"] == {"sampling_seed": 7}
 
             with pytest.raises(RuntimeError, match=r"/missing_route.*HTTP 404"):
                 router.verify_routes(["/v1/actions/generations", "/missing_route"])
@@ -7618,6 +7628,90 @@ class TestSGLang0522Compatibility:
                     == f"{cu13_lib}{os.pathsep}/existing/lib"
                 )
         assert os.environ["LD_LIBRARY_PATH"] == "/existing/lib"
+
+    def test_sglang_worker_seed_defaults_and_overrides(self):
+        from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+
+        cfg = OmegaConf.create(
+            {"algorithm": {"sampling_params": {"seed": 7}}, "rollout": {}}
+        )
+        worker = object.__new__(SGLangWorker)
+        worker._sampling_params = SGLangWorker.get_default_sampling_params(cfg)
+        worker._is_model_instance_entry = True
+        worker._weight_version = 0
+        worker._return_logprobs = False
+        sent = []
+
+        async def generate(*, sampling_params, **kwargs):
+            sent.append(sampling_params)
+            return {"output_ids": [2], "meta_info": {"finish_reason": {"type": "stop"}}}
+
+        worker._backend = SimpleNamespace(async_generate=generate)
+        channel = MagicMock()
+        channel.put.return_value.async_wait = AsyncMock()
+        override = {"seed": 0}
+        asyncio.run(worker.generate_and_send(channel, "default", [1]))
+        asyncio.run(worker.generate_and_send(channel, "override", [1], override))
+        assert sent == [{"sampling_seed": 7}, {"sampling_seed": 0}]
+        assert override == {"seed": 0}
+        assert worker._sampling_params == {"sampling_seed": 7}
+
+    @pytest.mark.parametrize(
+        ("params", "expected"),
+        [
+            ({"seed": 7}, {"sampling_seed": 7}),
+            (
+                [{"seed": 7}, {"seed": 5, "sampling_seed": 3}],
+                [{"sampling_seed": 7}, {"sampling_seed": 3}],
+            ),
+        ],
+    )
+    def test_sglang_direct_generate_translates_seed(self, params, expected):
+        from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+
+        async def generate(*, sampling_params, **kwargs):
+            return sampling_params
+
+        worker = object.__new__(SGLangWorker)
+        worker._backend = SimpleNamespace(async_generate=generate)
+        original = copy.deepcopy(params)
+        sent, _ = asyncio.run(worker.async_generate(sampling_params=params))
+        assert sent == expected
+        assert params == original
+
+    def test_sglang_resumed_group_counts_generated_tokens_toward_both_limits(self):
+        from rlinf.data.schema.reasoning_requests import SeqGroupInfo
+        from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+
+        group = SeqGroupInfo(id=1, input_ids=[1], answer=["x"], group_size=2)
+        for idx, count in enumerate((2, 7)):
+            group.record_sglang_result(
+                idx,
+                {
+                    "output_ids": [2] * count,
+                    "meta_info": {"finish_reason": {"type": "abort"}},
+                },
+            )
+        sent = {}
+
+        async def generate(*, input_ids, sampling_params, **kwargs):
+            sent[len(input_ids) - len(group.input_ids)] = sampling_params
+            return {
+                "output_ids": [3],
+                "meta_info": {"finish_reason": {"type": "length"}},
+            }
+
+        worker = object.__new__(SGLangWorker)
+        worker._backend = SimpleNamespace(async_generate=generate)
+        worker._logger = None
+        worker._return_logprobs = False
+        worker._sampling_params = {"min_new_tokens": 4, "max_new_tokens": 8}
+        asyncio.run(worker._async_generate_group(group))
+        assert sent == {
+            2: {"min_new_tokens": 2, "max_new_tokens": 6},
+            7: {"min_new_tokens": 0, "max_new_tokens": 1},
+        }
+        assert worker._sampling_params == {"min_new_tokens": 4, "max_new_tokens": 8}
 
     def test_sglang_sampling_params_passthrough_presence_penalty_and_stop_token_ids(
         self,

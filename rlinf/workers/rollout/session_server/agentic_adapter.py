@@ -232,6 +232,11 @@ class AgenticSessionAdapter:
     def __init__(self, cfg: DictConfig) -> None:
         self._cfg = cfg
 
+    @staticmethod
+    def has_tokenizer(cfg: DictConfig) -> bool:
+        """Return whether the backend initializes a tokenizer for generation."""
+        return True
+
     @classmethod
     def default_sampling_params(cls, cfg: DictConfig) -> dict[str, Any]:
         """Resolve canonical sampling defaults consistently across backends."""
@@ -245,11 +250,10 @@ class AgenticSessionAdapter:
         fallback_temp = OmegaConf.select(
             cfg, "algorithm.sampling_params.temperature", default=None
         )
-        detokenize = bool(OmegaConf.select(cfg, "rollout.detokenize", default=True))
         return parse_sampling_params_from_config(
             sampling_cfg,
             fallback_temperature=fallback_temp,
-            include_tokenizer_controls=detokenize,
+            include_tokenizer_controls=cls.has_tokenizer(cfg),
         )
 
     def discard_record_ttl_s(self) -> float:

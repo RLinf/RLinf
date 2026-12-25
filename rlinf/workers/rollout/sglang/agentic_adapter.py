@@ -30,6 +30,7 @@ from rlinf.workers.rollout.session_server.agentic_adapter import (
     AgenticTurnResult,
 )
 from rlinf.workers.rollout.session_server.payload import extract_topk_logprobs
+from rlinf.workers.rollout.sglang.sampling import to_sglang_sampling_params
 
 if TYPE_CHECKING:
     from rlinf.scheduler import Cluster, WorkerGroup
@@ -130,6 +131,11 @@ def _parse_sglang_response(
 class SGLangAgenticAdapter(AgenticSessionAdapter):
     """Data-plane session adapter for router-backed SGLang HTTP servers."""
 
+    @staticmethod
+    def has_tokenizer(cfg: DictConfig) -> bool:
+        """SGLang skips tokenizer initialization when detokenization is disabled."""
+        return bool(OmegaConf.select(cfg, "rollout.detokenize", default=True))
+
     def discard_record_ttl_s(self) -> float:
         """Match the SGLang router's routing-key idle timeout."""
         return float(self._cfg.rollout.router.max_idle_secs)
@@ -150,7 +156,7 @@ class SGLangAgenticAdapter(AgenticSessionAdapter):
             and type(sampling_params["no_stop_trim"]) is not bool
         ):
             return "no_stop_trim must be a bool"
-        if not bool(OmegaConf.select(self._cfg, "rollout.detokenize", default=True)):
+        if not self.has_tokenizer(self._cfg):
             if sampling_params.get("stop") or sampling_params.get("stop_regex"):
                 return "SGLang string stop sequences require rollout.detokenize=true"
             min_new = sampling_params.get("min_new_tokens")
@@ -170,10 +176,7 @@ class SGLangAgenticAdapter(AgenticSessionAdapter):
         if request.request_id is not None:
             payload.setdefault("rid", request.request_id)
         payload["input_ids"] = request.input_ids
-        sgl_sampling = dict(request.sampling_params)
-        if "seed" in sgl_sampling:
-            sgl_sampling.setdefault("sampling_seed", sgl_sampling.pop("seed"))
-        payload["sampling_params"] = sgl_sampling
+        payload["sampling_params"] = to_sglang_sampling_params(request.sampling_params)
         if request.images:
             payload["image_data"] = request.images
         payload["return_logprob"] = (
@@ -347,12 +350,11 @@ class SGLangSessionBackend(AgenticSessionBackend):
                 f"{cfg.session_server.payload_shards}."
             )
         defaults = cls.adapter_cls.default_sampling_params(cfg)
-        if not bool(OmegaConf.select(cfg, "rollout.detokenize", default=True)):
-            if defaults.get("stop_regex"):
-                raise ValueError(
-                    "SGLang session server requires rollout.detokenize=True "
-                    "when sampling_params sets stop_regex."
-                )
+        if not cls.adapter_cls.has_tokenizer(cfg) and defaults.get("stop_regex"):
+            raise ValueError(
+                "SGLang session server requires rollout.detokenize=True "
+                "when sampling_params sets stop_regex."
+            )
         component_placement = placement_factory()
         if component_placement.rollout_num_model_instances == 1:
             logging.warning(

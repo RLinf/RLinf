@@ -37,6 +37,7 @@ from rlinf.workers.rollout.sglang.rendezvous import (
     wait_for_instance_readiness,
     wait_for_rollout_finished,
 )
+from rlinf.workers.rollout.sglang.sampling import to_sglang_sampling_params
 from rlinf.workers.rollout.sglang.server_args import (
     build_server_args,
     get_server_args_fields,
@@ -235,11 +236,12 @@ class SGLangWorker(Worker):
             parse_sampling_params_from_config,
         )
 
-        return parse_sampling_params_from_config(
+        params = parse_sampling_params_from_config(
             cfg_sampling_params,
             fallback_temperature=fallback_temperature,
             include_tokenizer_controls=detokenize,
         )
+        return to_sglang_sampling_params(params)
 
     def _build_server_args(self) -> dict:
         """Build the shared sglang ServerArgs kwargs for the SRT rollout backend.
@@ -482,6 +484,10 @@ class SGLangWorker(Worker):
         Returns:
             Tuple[Dict, Any | None]: A tuple containing the engine result and the original request_info.
         """
+        if isinstance(sampling_params, list):
+            sampling_params = [to_sglang_sampling_params(p) for p in sampling_params]
+        elif sampling_params is not None:
+            sampling_params = to_sglang_sampling_params(sampling_params)
         result = await self._backend.async_generate(
             prompt=prompt,
             sampling_params=sampling_params,
@@ -903,6 +909,10 @@ class SGLangWorker(Worker):
                 input_batch.append(seq_group_info.input_ids + generated_ids)
                 params = self._sampling_params.copy()
                 params["max_new_tokens"] -= len(generated_ids)
+                if "min_new_tokens" in params:
+                    params["min_new_tokens"] = max(
+                        0, params["min_new_tokens"] - len(generated_ids)
+                    )
                 sampling_params_list.append(params)
                 image_data_list.append(seq_group_info.image_data)
 
@@ -1045,10 +1055,9 @@ class SGLangWorker(Worker):
         if not self._is_model_instance_entry:
             return
         final_sampling_params = self._sampling_params
-        if sampling_params is not None and len(sampling_params) > 0:
+        if sampling_params:
             final_sampling_params = copy.deepcopy(self._sampling_params)
-            for key, value in sampling_params.items():
-                final_sampling_params[key] = value
+            final_sampling_params.update(to_sglang_sampling_params(sampling_params))
 
         # Fire-and-forget: on failure, put an error payload on the same
         # channel key so the requesting agent loop raises instead of

@@ -942,8 +942,7 @@ class TestSessionServerConfig:
                 "min_new_tokens": 1,
             }
         }
-        # Existing reasoning/rstar2 templates with detokenize=False and min_new_tokens=1
-        # remain valid and omit min_new_tokens consistently across SGLang, vLLM, and SGLangWorker.
+        # SGLang reasoning/rstar2 templates set min_new_tokens=1 without a tokenizer.
         validate_session_server_cfg(sglang_session_cfg)
         sglang_defaults = get_agentic_session_adapter_cls(
             sglang_session_cfg
@@ -951,18 +950,6 @@ class TestSessionServerConfig:
         assert "min_new_tokens" not in sglang_defaults
         assert sglang_defaults == SGLangWorker.get_default_sampling_params(
             sglang_session_cfg
-        )
-        vllm_no_detok_cfg = OmegaConf.create(
-            {
-                "rollout": {"rollout_backend": "vllm", "detokenize": False},
-                "algorithm": sglang_session_cfg.algorithm,
-            }
-        )
-        assert (
-            get_agentic_session_adapter_cls(vllm_no_detok_cfg).default_sampling_params(
-                vllm_no_detok_cfg
-            )
-            == sglang_defaults
         )
 
         # Explicit string stop with detokenize=False fails fast at config validation.
@@ -4671,6 +4658,7 @@ def test_agentic_entry_pure_python_lifecycle_without_fastapi():
     class _FakeBackendClient:
         async def async_post(self, path, body, headers=None, timeout_s=None):
             assert path == "/generate"
+            assert body["sampling_params"] == {"max_new_tokens": 8, "sampling_seed": 7}
             return {
                 "text": "ok",
                 "output_ids": [10, 11],
@@ -4735,7 +4723,7 @@ def test_agentic_entry_pure_python_lifecycle_without_fastapi():
         record_forward=lambda elapsed, count: forwards.append((elapsed, count)),
         fail_serving=lambda ctx, exc: (_ for _ in ()).throw(exc),
         metrics=metrics,
-        sampling_params={"max_new_tokens": 8},
+        sampling_params={"max_new_tokens": 8, "seed": 7},
     )
     out_ch = _FakeOutputChannel()
     writer = _FakePayloadWriter()
@@ -4861,6 +4849,36 @@ def test_session_sampling_defaults_for_greedy_decoding():
         )
         with pytest.raises(ValueError, match=bad_key):
             get_agentic_session_adapter_cls(bad_cfg).default_sampling_params(bad_cfg)
+
+
+@pytest.mark.parametrize("stop", [[], ["</answer>"]])
+def test_vllm_session_keeps_tokenizer_controls_with_default_detokenize(stop):
+    """The vLLM server initializes its tokenizer even with detokenize disabled."""
+    from rlinf.config import validate_rollout_cfg
+
+    sampling = {"temperature": 1.0, "max_new_tokens": 8, "min_new_tokens": 2, "seed": 7}
+    if stop:
+        sampling["stop"] = stop
+    cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "reasoning", "async_mode": True},
+            "actor": {"training_backend": "fsdp"},
+            "algorithm": {"kl_beta": 0, "sampling_params": sampling},
+            "rollout": {
+                "rollout_backend": "vllm",
+                "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                "vllm": {"backend_type": "server"},
+                "return_logprobs": True,
+            },
+            "session_server": {"enable": True},
+        }
+    )
+    validate_rollout_cfg(cfg.rollout, cfg.algorithm)
+    assert cfg.rollout.detokenize is False
+    validate_session_server_cfg(cfg)
+    adapter = get_agentic_session_adapter_cls(cfg)(cfg)
+    assert adapter.default_sampling_params(cfg) == sampling
+    assert adapter.validate_turn([1], sampling) is None
 
 
 def test_vllm_discard_expiry_ignores_disabled_router(monkeypatch):

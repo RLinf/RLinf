@@ -33,6 +33,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from rlinf.scheduler import SyncHTTPClient, Worker
 from rlinf.utils.http_client import no_proxy_env
+from rlinf.workers.rollout.sglang.sampling import to_sglang_sampling_params
 
 # RouterArgs fields the launch_router CLI does NOT accept and that we
 # therefore must not forward as flags.
@@ -473,7 +474,7 @@ class SGLangRouterWorker(Worker):
         if input_ids is not None:
             body["input_ids"] = input_ids
         if sampling_params is not None:
-            body["sampling_params"] = sampling_params
+            body["sampling_params"] = to_sglang_sampling_params(sampling_params)
         resp = client.request("POST", "/generate", json=body, timeout_s=timeout)
         resp.raise_for_status(f"{self._router_url}/generate")
         return resp.json()
