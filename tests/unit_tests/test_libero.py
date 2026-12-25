@@ -315,6 +315,107 @@ class OffScreenRenderEnv(gym.Env):
                     del sys.modules[name]
 
 
+def test_libero_in_process_switches_context_and_rng(libero_reset_env, monkeypatch):
+    from copy import copy
+    from types import SimpleNamespace
+
+    from rlinf.envs.process import per_env
+
+    vendor = importlib.import_module("libero.libero.envs")
+    current = None
+    closed = []
+
+    class Context:
+        def make_current(self):
+            nonlocal current
+            current = self
+
+    class Simulator(vendor.OffScreenRenderEnv):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.new_context()
+
+        def new_context(self):
+            self.context = Context()
+            self.context.make_current()
+            self.sim = SimpleNamespace(
+                _render_context_offscreen=SimpleNamespace(gl_ctx=self.context),
+                render=self.render,
+            )
+
+        def seed(self, seed):
+            np.random.seed(seed)
+
+        def reset(self):
+            assert current is self.context
+            self.new_context()
+            return np.random.random()
+
+        def set_init_state(self, state):
+            assert current is self.context
+            return super().set_init_state(state)
+
+        def step(self, action):
+            assert current is self.context
+            if action is None:
+                np.random.random()
+                raise ValueError("missing action")
+            return np.random.random(), 0.0, False, {}
+
+        def render(self, **kwargs):
+            assert current is self.context
+            return self.dynamic_state.copy()
+
+        def close(self):
+            assert current is self.context
+            closed.append(self.context)
+
+    monkeypatch.setattr(vendor, "OffScreenRenderEnv", Simulator)
+    assert not libero_reset_env.env.in_process
+    env = copy(libero_reset_env)
+    env.cfg = OmegaConf.merge(env.cfg, {"use_subproc_vector_env": False})
+    env.num_envs = 2
+    parent = np.random.get_state()
+    first, second = np.random.RandomState(11), np.random.RandomState(12)
+    try:
+        env._init_env()
+        batch = env.env
+        try:
+            assert batch.in_process
+            batch.seed(per_env([11, 12]))
+            assert batch.on([1, 0]).reset() == [second.random(), first.random()]
+            batch.on([1, 0]).set_init_state(per_env([[1], [0]]))
+            assert [x.item() for x in batch.on([1, 0]).render_camera()] == [1, 0]
+            assert batch[1].step(0)[0] == second.random()
+            assert batch[0].step(0)[0] == first.random()
+            batch[1].reconfigure({"seed": 13})
+            assert batch[1].reset() == np.random.RandomState(13).random()
+            with pytest.raises(ValueError, match="missing action"):
+                batch[1].step(None)
+            np.testing.assert_equal(np.random.get_state(), parent)
+            assert batch[0].step(0)[0] == first.random()
+        finally:
+            batch.close()
+        assert len(set(closed)) == 3
+        np.testing.assert_equal(np.random.get_state(), parent)
+    finally:
+        np.random.set_state(parent)
+
+
+def test_libero_in_process_config():
+    pytest.importorskip("gymnasium")
+    from rlinf.envs.sim.libero.libero_env import LiberoEnv
+
+    env = LiberoEnv.__new__(LiberoEnv)
+    env.cfg = OmegaConf.create({"use_subproc_vector_env": "false"})
+    with pytest.raises(TypeError, match="use_subproc_vector_env"):
+        env._init_env()
+    env.cfg.use_subproc_vector_env = False
+    env.cfg.process = {"rpc_timeout_s": 30}
+    with pytest.raises(ValueError, match="process block"):
+        env._init_env()
+
+
 def test_art_grouped_reset_matches_static_fixtures(libero_reset_env):
     env = libero_reset_env
     env.cfg.art_grouped_reset = True

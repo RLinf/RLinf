@@ -21,8 +21,10 @@ import importlib
 import os
 import re
 import sys
+import threading
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
@@ -149,13 +151,18 @@ class _LiberoWorkerEnv:
     def get_sim_state(self) -> Any:
         return self.env.get_sim_state()
 
-    def reconfigure(self, params: dict[str, Any]) -> None:
+    @staticmethod
+    def _create_simulator(params: dict[str, Any]) -> gym.Env:
         OffScreenRenderEnv = import_libero_module("envs").OffScreenRenderEnv
-        self.env.close()
         init_params = dict(params)
         seed = init_params.pop("seed")
-        self.env = OffScreenRenderEnv(**init_params)
-        self.env.seed(seed)
+        env = OffScreenRenderEnv(**init_params)
+        env.seed(seed)
+        return env
+
+    def reconfigure(self, params: dict[str, Any]) -> None:
+        self.env.close()
+        self.env = self._create_simulator(params)
         self._track_subgoals = False
 
     def reset_memory_progress(self) -> None:
@@ -218,6 +225,72 @@ class _LiberoWorkerEnv:
 
     def close(self) -> None:
         self.env.close()
+
+
+class _InProcessLiberoWorkerEnv(_LiberoWorkerEnv):
+    """Keep each local simulator's NumPy stream and rendering context separate."""
+
+    # Separate batches can run on different threads in the same process.
+    _rng_lock = threading.Lock()
+
+    def __init__(self, params: dict[str, Any], *, is_libero_mem: bool = False) -> None:
+        self._rng_state = None
+        with self._activate(render=False):
+            super().__init__(
+                functools.partial(self._create_simulator, params),
+                is_libero_mem=is_libero_mem,
+            )
+
+    @contextmanager
+    def _activate(self, *, render: bool = True) -> Iterator[None]:
+        # LIBERO seeds the process-wide NumPy generator.
+        with self._rng_lock:
+            parent_state = np.random.get_state()
+            if self._rng_state is not None:
+                np.random.set_state(self._rng_state)
+            try:
+                if render:
+                    # robosuite 1.4 binds on creation. A hard reset replaces the context.
+                    sim = self._unwrap_robosuite(self.env).sim
+                    sim._render_context_offscreen.gl_ctx.make_current()
+                yield
+            finally:
+                self._rng_state = np.random.get_state()
+                np.random.set_state(parent_state)
+
+    def seed(self, seed: int) -> Any:
+        with self._activate(render=False):
+            return super().seed(seed)
+
+    def reset(self, **kwargs: Any) -> Any:
+        with self._activate():
+            return super().reset(**kwargs)
+
+    def set_init_state(self, state: Any) -> Any:
+        with self._activate():
+            return super().set_init_state(state)
+
+    def step(self, action: Any) -> tuple[Any, Any, Any, dict[str, Any]]:
+        with self._activate():
+            return super().step(action)
+
+    def reconfigure(self, params: dict[str, Any]) -> None:
+        with self._activate():
+            super().reconfigure(params)
+
+    def render_camera(
+        self,
+        camera_name: str = "agentview",
+        height: int = 1024,
+        width: int = 1024,
+        depth: bool = False,
+    ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+        with self._activate():
+            return super().render_camera(camera_name, height, width, depth)
+
+    def close(self) -> None:
+        with self._activate():
+            super().close()
 
 
 def _read_bddl_language_and_goal(
@@ -383,16 +456,33 @@ class LiberoEnv(gym.Env):
             logger.info("Evaluation Mode: Standard LIBERO")
 
     def _init_env(self) -> None:
-        env_fns = self.get_env_fns()
-        self.env = BatchVectorEnv(
-            [
+        use_subproc = self.cfg.get("use_subproc_vector_env", True)
+        if not isinstance(use_subproc, bool):
+            raise TypeError(
+                f"Expected use_subproc_vector_env to be a bool, got {use_subproc!r}."
+            )
+        process = ProcessConfig.from_cfg(self.cfg)
+        if not use_subproc and process is not None and process != ProcessConfig():
+            raise ValueError(
+                "LIBERO runs in the current process when use_subproc_vector_env=false. "
+                "Remove the subprocess settings from the process block."
+            )
+        if use_subproc:
+            workers = [
                 functools.partial(
                     _LiberoWorkerEnv, fn, is_libero_mem=self.is_libero_mem
                 )
-                for fn in env_fns
-            ],
-            process=ProcessConfig.from_cfg(self.cfg),
-        )
+                for fn in self.get_env_fns()
+            ]
+        else:
+            # _init_libero already selected the package in the current process.
+            workers = [
+                functools.partial(
+                    _InProcessLiberoWorkerEnv, params, is_libero_mem=self.is_libero_mem
+                )
+                for params in self.get_env_fn_params()
+            ]
+        self.env = BatchVectorEnv(workers, in_process=not use_subproc, process=process)
 
     def get_env_fns(self) -> list[Callable[[], gym.Env]]:
         """Return simulator constructors for the current task assignments."""
