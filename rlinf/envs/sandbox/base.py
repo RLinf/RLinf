@@ -81,10 +81,10 @@ class ArtifactRef:
 
 
 @dataclass
-class LeaseSpec:
+class SandboxSpec:
     """Per-instance launch specification passed to :meth:`Sandbox.start`."""
 
-    lease_id: str
+    instance_id: str
     task: dict[str, Any] = field(default_factory=dict)
     resources: ResourceSpec = field(default_factory=ResourceSpec)
     workdir: Path | None = None
@@ -95,7 +95,9 @@ class LeaseSpec:
     env_dir: Path | None = None
 
     def __post_init__(self) -> None:
-        EnvManifest.validate_safe_name(self.lease_id, field_name="LeaseSpec.lease_id")
+        EnvManifest.validate_safe_name(
+            self.instance_id, field_name="SandboxSpec.instance_id"
+        )
 
 
 @dataclass(frozen=True)
@@ -201,13 +203,13 @@ class CoWWorkspaceMixin:
     @staticmethod
     def create_workspace(
         *,
-        lease_id: str,
+        instance_id: str,
         base_workdir: Path | None = None,
         scratch_root: Path | None = None,
         explicit_workdir: Path | None = None,
     ) -> Path:
         """Create an isolated workspace directory, cloning ``base_workdir`` if set."""
-        EnvManifest.validate_safe_name(lease_id, field_name="lease_id")
+        EnvManifest.validate_safe_name(instance_id, field_name="instance_id")
         if explicit_workdir is not None:
             workdir = Path(explicit_workdir).expanduser().resolve()
             workdir.mkdir(parents=True, exist_ok=True)
@@ -221,7 +223,7 @@ class CoWWorkspaceMixin:
                 ).resolve()
                 root.mkdir(mode=0o700, parents=True, exist_ok=True)
                 os.chmod(root, 0o700)
-            workdir = (root / f"ws-{lease_id}").resolve()
+            workdir = (root / f"ws-{instance_id}").resolve()
             if root not in workdir.parents:
                 raise ValueError(f"Workspace {workdir} escapes scratch root {root}.")
             if workdir.exists():
@@ -564,39 +566,39 @@ class Sandbox(ABC):
             ),
         )
 
-    def _resolve_network(self, manifest: EnvManifest | None, lease: LeaseSpec) -> bool:
-        if lease.network is not None:
-            return lease.network
+    def _resolve_network(self, manifest: EnvManifest | None, spec: SandboxSpec) -> bool:
+        if spec.network is not None:
+            return spec.network
         if self.network is not None:
             return self.network
         if manifest is not None:
             return manifest.network
         return False
 
-    def _resolve_lease(
-        self, manifest: EnvManifest | None, lease: LeaseSpec | None
-    ) -> LeaseSpec:
+    def _resolve_spec(
+        self, manifest: EnvManifest | None, spec: SandboxSpec | None
+    ) -> SandboxSpec:
         base_res = (
-            lease.resources
-            if lease is not None
+            spec.resources
+            if spec is not None
             else (manifest.resources if manifest is not None else ResourceSpec())
         )
         merged_res = self._resolve_resources(base_res)
-        if lease is None:
-            return LeaseSpec(
-                lease_id=f"sb-{uuid.uuid4().hex[:10]}",
+        if spec is None:
+            return SandboxSpec(
+                instance_id=f"sb-{uuid.uuid4().hex[:10]}",
                 resources=merged_res,
             )
-        return LeaseSpec(
-            lease_id=lease.lease_id,
-            task=dict(lease.task),
+        return SandboxSpec(
+            instance_id=spec.instance_id,
+            task=dict(spec.task),
             resources=merged_res,
-            workdir=lease.workdir,
-            base_workdir=lease.base_workdir,
-            scratch_root=lease.scratch_root,
-            env_vars=dict(lease.env_vars),
-            network=lease.network,
-            env_dir=lease.env_dir,
+            workdir=spec.workdir,
+            base_workdir=spec.base_workdir,
+            scratch_root=spec.scratch_root,
+            env_vars=dict(spec.env_vars),
+            network=spec.network,
+            env_dir=spec.env_dir,
         )
 
     def to_config(self) -> dict[str, Any]:
@@ -633,7 +635,7 @@ class Sandbox(ABC):
         home_dir: str,
         manifest_env: Mapping[str, str] | None = None,
         sandbox_env: Mapping[str, str] | None = None,
-        lease_env: Mapping[str, str] | None = None,
+        spec_env: Mapping[str, str] | None = None,
     ) -> dict[str, str]:
         """Construct a sanitized environment without leaking host credentials."""
         env = {k: os.environ[k] for k in cls.SANDBOX_BASE_ENV_KEYS if k in os.environ}
@@ -643,8 +645,8 @@ class Sandbox(ABC):
             env.update(manifest_env)
         if sandbox_env:
             env.update(sandbox_env)
-        if lease_env:
-            env.update(lease_env)
+        if spec_env:
+            env.update(spec_env)
         return env
 
     @classmethod
@@ -658,7 +660,7 @@ class Sandbox(ABC):
         return ArtifactRef()
 
     def requires_task_start(self, manifest: EnvManifest | None = None) -> bool:
-        """Return whether starting this sandbox depends on per-task lease parameters."""
+        """Return whether starting this sandbox depends on per-task spec parameters."""
         del manifest
         return False
 
@@ -670,7 +672,7 @@ class Sandbox(ABC):
     async def start(
         self: _SandboxSelfT,
         manifest: EnvManifest | None = None,
-        lease: LeaseSpec | None = None,
+        spec: SandboxSpec | None = None,
     ) -> _SandboxSelfT:
         """Start this isolated sandbox and return ``self``."""
 
@@ -690,13 +692,13 @@ class Sandbox(ABC):
         env_fn: Any,
         *,
         manifest: EnvManifest | None = None,
-        lease: LeaseSpec | None = None,
+        spec: SandboxSpec | None = None,
         default_num_envs: int = 1,
         cfg: Any = None,
         device: Any = None,
     ) -> Any:
         """Host a Python :class:`Env` or :class:`VectorEnv` inside this sandbox (optional)."""
-        del env_fn, manifest, lease, default_num_envs, cfg, device
+        del env_fn, manifest, spec, default_num_envs, cfg, device
         raise NotImplementedError(
             f"Sandbox {self.sandbox_name!r} does not support host_env()."
         )
@@ -790,30 +792,30 @@ class LocalWorkspaceSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
     async def start(
         self: _LocalWorkspaceSelfT,
         manifest: EnvManifest | None = None,
-        lease: LeaseSpec | None = None,
+        spec: SandboxSpec | None = None,
     ) -> _LocalWorkspaceSelfT:
         """Initialize the local workspace directory and mark the sandbox running."""
         self._require_unstarted()
-        resolved = self._resolve_lease(manifest, lease)
+        resolved = self._resolve_spec(manifest, spec)
         workdir = self._init_local_workspace(resolved)
         self._runtime_env = self.build_minimal_sandbox_env(
             home_dir=str(workdir),
             manifest_env=manifest.env_vars if manifest is not None else None,
             sandbox_env=self.env_vars,
-            lease_env=resolved.env_vars,
+            spec_env=resolved.env_vars,
         )
         return self
 
-    def _init_local_workspace(self, lease: LeaseSpec) -> Path:
+    def _init_local_workspace(self, spec: SandboxSpec) -> Path:
         workdir = self.create_workspace(
-            lease_id=lease.lease_id,
-            base_workdir=lease.base_workdir,
-            scratch_root=lease.scratch_root,
-            explicit_workdir=lease.workdir,
+            instance_id=spec.instance_id,
+            base_workdir=spec.base_workdir,
+            scratch_root=spec.scratch_root,
+            explicit_workdir=spec.workdir,
         )
-        self.instance_id = lease.lease_id
+        self.instance_id = spec.instance_id
         self.workdir = workdir
-        self._owns_workdir = lease.workdir is None
+        self._owns_workdir = spec.workdir is None
         self._started = True
         self._alive = True
         return workdir

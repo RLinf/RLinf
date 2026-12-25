@@ -28,9 +28,9 @@ from .base import (
     CoWWorkspaceMixin,
     ExecResult,
     IsolationLevel,
-    LeaseSpec,
     LocalWorkspaceSandbox,
     SandboxCapabilities,
+    SandboxSpec,
 )
 from .registry import SandboxRegistry
 
@@ -133,7 +133,7 @@ class BwrapSandbox(LocalWorkspaceSandbox):
     async def start(
         self,
         manifest: EnvManifest | None = None,
-        lease: LeaseSpec | None = None,
+        spec: SandboxSpec | None = None,
     ) -> BwrapSandbox:
         self._require_unstarted()
         caps = await asyncio.to_thread(self.probe)
@@ -142,7 +142,7 @@ class BwrapSandbox(LocalWorkspaceSandbox):
         bwrap_bin = shutil.which("bwrap")
         if bwrap_bin is None:
             raise RuntimeError("`bwrap` binary not found in PATH.")
-        resolved = self._resolve_lease(manifest, lease)
+        resolved = self._resolve_spec(manifest, spec)
         self._init_local_workspace(resolved)
         self._bwrap_bin = bwrap_bin
         self._effective_network = self._resolve_network(manifest, resolved)
@@ -150,7 +150,7 @@ class BwrapSandbox(LocalWorkspaceSandbox):
             home_dir="/workspace",
             manifest_env=manifest.env_vars if manifest is not None else None,
             sandbox_env=self.env_vars,
-            lease_env=resolved.env_vars,
+            spec_env=resolved.env_vars,
         )
         return self
 
