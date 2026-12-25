@@ -494,6 +494,218 @@ def check_brittle_hacks(selection: route.Selection) -> list[route.Finding]:
     return findings
 
 
+ADHOC_DUMP_TEST_RE = re.compile(
+    r"^test_(?:(?:clean_)?review|round\d+|pr\d+|phase\d+.*regress(?:ion)?s?|.*_audit_regress(?:ion)?s?)(?:_|$)"
+)
+MAX_TEST_FUNCTION_LINES = 120
+
+
+def _is_stateful_model_test(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Return whether ``node`` wraps a Hypothesis ``RuleBasedStateMachine`` test."""
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.ClassDef):
+            for base in sub.bases:
+                if (
+                    isinstance(base, ast.Name) and base.id == "RuleBasedStateMachine"
+                ) or (
+                    isinstance(base, ast.Attribute)
+                    and base.attr == "RuleBasedStateMachine"
+                ):
+                    return True
+        if isinstance(sub, ast.Call):
+            fn = sub.func
+            if (isinstance(fn, ast.Name) and fn.id == "run_state_machine_as_test") or (
+                isinstance(fn, ast.Attribute) and fn.attr == "run_state_machine_as_test"
+            ):
+                return True
+    return False
+
+
+def scan_test_hygiene(
+    source: str,
+    tree: ast.AST,
+    lines: set[int] | None,
+    *,
+    is_unit_test: bool,
+) -> list[tuple[str, str, int, str]]:
+    """Return ``(severity, rule, lineno, message)`` hits for brittle test patterns."""
+    hits: list[tuple[str, str, int, str]] = []
+    seen: set[tuple[str, int]] = set()
+
+    def _add(sev: str, rule: str, node: ast.AST, msg: str) -> None:
+        lineno = getattr(node, "lineno", 0)
+        if not lineno or (lines is not None and lineno not in lines):
+            return
+        key = (rule, lineno)
+        if key in seen:
+            return
+        seen.add(key)
+        hits.append((sev, rule, lineno, msg))
+
+    def _snippet(node: ast.AST) -> str:
+        raw = ast.get_source_segment(source, node) or type(node).__name__
+        text = " ".join(raw.split())
+        return text if len(text) <= 90 else f"{text[:87]}..."
+
+    def _is_private_name(name: str) -> bool:
+        return name.startswith("_") and not name.startswith("__")
+
+    for node in ast.walk(tree):
+        # 1. Review-round / PR grab-bag test names and mega-test functions.
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+            node.name.startswith("test_")
+        ):
+            if ADHOC_DUMP_TEST_RE.match(node.name):
+                _add(
+                    "major",
+                    "code/test-adhoc-dump-name",
+                    node,
+                    f"ad-hoc grab-bag test name `{node.name}`; name the test after the "
+                    "contract it verifies or add a rule/invariant to a stateful model",
+                )
+            span = (node.end_lineno or node.lineno) - node.lineno + 1
+            if span > MAX_TEST_FUNCTION_LINES and not _is_stateful_model_test(node):
+                _add(
+                    "minor",
+                    "code/test-mega-function",
+                    node,
+                    f"test `{node.name}` is {span} lines (>{MAX_TEST_FUNCTION_LINES}); "
+                    "split into focused contract tests or replace with a Hypothesis model",
+                )
+
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+
+        # 2. object.__new__(...) and inspect.unwrap(...) bypassing real initialization.
+        if (
+            isinstance(fn, ast.Attribute)
+            and fn.attr == "__new__"
+            and isinstance(fn.value, ast.Name)
+            and fn.value.id == "object"
+        ):
+            _add(
+                "major",
+                "code/test-object-new",
+                node,
+                f"added `{_snippet(node)}`; construct the real object or extract a "
+                "pure core class instead of bypassing `__init__`",
+            )
+        if (
+            is_unit_test
+            and isinstance(fn, ast.Attribute)
+            and isinstance(fn.value, ast.Name)
+            and fn.value.id == "inspect"
+            and fn.attr == "unwrap"
+        ):
+            _add(
+                "major",
+                "code/test-object-new",
+                node,
+                f"added `{_snippet(node)}`; test through the public contract or a "
+                "pure core class instead of unwrapping worker decorators",
+            )
+
+        # 3. Patching RLinf private methods/attributes via monkeypatch or mock.patch.
+        if (
+            isinstance(fn, ast.Attribute)
+            and isinstance(fn.value, ast.Name)
+            and fn.value.id == "monkeypatch"
+            and fn.attr == "setattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and _is_private_name(node.args[1].value)
+        ):
+            _add(
+                "major",
+                "code/test-private-patch",
+                node,
+                f"patching private member `{_snippet(node)}`; test through the public "
+                "contract and fake only external boundaries",
+            )
+        if (
+            isinstance(fn, ast.Attribute)
+            and fn.attr == "object"
+            and (
+                (isinstance(fn.value, ast.Name) and fn.value.id == "patch")
+                or (isinstance(fn.value, ast.Attribute) and fn.value.attr == "patch")
+            )
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and _is_private_name(node.args[1].value)
+        ):
+            _add(
+                "major",
+                "code/test-private-patch",
+                node,
+                f"patching private member `{_snippet(node)}`; test through the public "
+                "contract and fake only external boundaries",
+            )
+        if (
+            (
+                (isinstance(fn, ast.Name) and fn.id == "patch")
+                or (isinstance(fn, ast.Attribute) and fn.attr == "patch")
+            )
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and node.args[0].value.startswith("rlinf.")
+            and _is_private_name(node.args[0].value.rsplit(".", 1)[-1])
+        ):
+            _add(
+                "major",
+                "code/test-private-patch",
+                node,
+                f"patching private RLinf symbol `{_snippet(node)}`; test through the "
+                "public contract and fake only external boundaries",
+            )
+
+        # 4. time.sleep(...) in unit tests (prefer Events, Barriers, or virtual time).
+        if (
+            is_unit_test
+            and isinstance(fn, ast.Attribute)
+            and isinstance(fn.value, ast.Name)
+            and fn.value.id == "time"
+            and fn.attr == "sleep"
+        ):
+            _add(
+                "minor",
+                "code/test-sleep-sync",
+                node,
+                f"added `{_snippet(node)}` in unit tests; prefer `Event`/`Barrier` "
+                "synchronization or explicit timestamps over sleep-based timing",
+            )
+
+    return hits
+
+
+def check_test_hygiene(selection: route.Selection) -> list[route.Finding]:
+    """Ratchet guardrails on changed lines in tests/ against brittle whitebox mocks."""
+    findings: list[route.Finding] = []
+    for change in selection.changes:
+        if (
+            change.status == "D"
+            or not change.path.startswith("tests/")
+            or change.path.startswith("tests/robot_mocks/")
+            or not change.path.endswith(".py")
+        ):
+            continue
+        source = (route.REPO_ROOT / change.path).read_text(encoding="utf-8")
+        try:
+            tree = ast.parse(source, filename=change.path)
+        except SyntaxError:
+            continue
+        lines = selection.lines(change)
+        is_unit_test = change.path.startswith("tests/unit_tests/")
+        for sev, rule, lineno, msg in scan_test_hygiene(
+            source, tree, lines, is_unit_test=is_unit_test
+        ):
+            findings.append(route.Finding(sev, change.path, lineno, rule, msg))
+    return findings
+
+
 def main() -> int:
     args = route.check_parser(__doc__.splitlines()[0]).parse_args()
     selection = route.select("code", args)
@@ -520,6 +732,7 @@ def main() -> int:
             )
     findings += check_defensive_attr_probes(selection)
     findings += check_brittle_hacks(selection)
+    findings += check_test_hygiene(selection)
     findings += check_ci_filters(changes)
     return route.report("code", findings)
 
