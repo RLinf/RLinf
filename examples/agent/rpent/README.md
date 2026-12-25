@@ -1,159 +1,116 @@
-# RUA-R1 Training Guide (`examples/agent/rpent`)
+# RUA-R1 Training Quick Start
 
-This directory provides the training entry point (`train.py`), dataset preparation utility (`prepare_tasks.py`), and Hydra configuration suite (`config/`) for **RUA-R1** in **[RLinf](https://github.com/RLinf/RLinf)**. It implements **DAGPO** (Decoupled Asynchronous Group Policy Optimization) and the RL compute side of **RUA-Infra**, pairing with **[`RPent:reproduce/rua-r1`](https://github.com/RLinf/RPent/tree/reproduce/rua-r1)** (`robots/rl/`) for **RUA-Harness**, disaggregated simulator pools, evaluation, and physical robot deployment.
+[English](README.md) · [简体中文](README.zh-CN.md) · [Paper results](../../../README.md#paper-results) · [Evaluate a checkpoint](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#quick-start)
 
-## Architecture & Scope
+Train [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) for **65 steps** on LIBERO, RoboLab-120, ManiSkill 3, Meta-World and RoboPaint with the [Stage 1 configuration](config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml). Evaluate the checkpoint or [continue to step 200](#stage-2).
 
-RUA-R1 scales demonstration-free online RL directly on `Qwen3.8-27B` across seven heterogeneous simulators using a two-stage curriculum:
+Both stages use **128 H100s on 16 training nodes** and **64 H100s on 8 simulator nodes**. Only the training nodes join the Ray cluster. Mount the workspace at the same path on all nodes. Check [SAM 3 access and Isaac Sim assets](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#required-assets) before you start. Stage 2 also requires a separate [RoboTwin training seed list](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#stage-2). Stage 1 and evaluation do not need it.
 
-- **Stage 1 (Foundational 3D Grounding, Steps 1–65)**: 5 single-arm and continuous-brushwork simulators (`libero`, `robolab`, `maniskill`, `metaworld`, `robopaint`) to internalize canonical base-frame geometry, RGB-D unprojection, and chunked physical control.
-- **Stage 2 (Multi-Embodiment Frontier Expansion, Steps 66–200)**: All 7 simulators (adding bimanual `robotwin` and articulated `robodojo`, plus `libero_10` and RoboPaint Stage 2) with hierarchical frontier difficulty sampling and dynamic per-simulator batch quotas.
-- **Zero-Shot Evaluation**: Two strictly unseen simulation benchmarks (`liberopro` and `robouniverse`) plus physical robots, hosted in [`RPent:reproduce/rua-r1`](https://github.com/RLinf/RPent/tree/reproduce/rua-r1).
+## 1. Set up training
 
-## Prerequisites
-
-1. **Paired branches**: Check out `RLinf:reproduce/rua-r1` and `RPent:reproduce/rua-r1` with an RLinf training environment providing Megatron-LM and SGLang (`0.5.22+` with NEXTN MTP and SessionServer).
-2. **External models and assets**: Prepare your HuggingFace base checkpoint (`Qwen3.8-27B`, or `Qwen3.5-4B` for single-node verification), frozen SAM 3 weights, and simulator assets in the paired RPent node environment.
-3. **Environment variables**:
-
-| Variable | Purpose |
-| :--- | :--- |
-| `RPENT_ROOT` | Workspace root containing `repos/{RLinf,RPent}`, `data/<env>/`, `models/`, and `runs/`. |
-| `RPENT_MODEL_PATH` | Path to the base HuggingFace checkpoint (`Qwen3.8-27B` or `Qwen3.5-4B`). |
-| `RPENT_ENV_HOST` | Hostname or IP of the simulator pool routers for multi-node training (default `127.0.0.1`). |
-| `RPENT_DATA_ROOT` | *(Optional)* Override root directory for prepared task JSONLs (defaults to `${RPENT_ROOT}/data`). |
-
-## Quick Start
-
-### 1. Prepare Task JSONL Datasets
-
-Generate training task pools under `${RPENT_ROOT}/data/<env>/` with `prepare_tasks.py`. Four environments (`libero`, `metaworld`, `maniskill`, `robolab`) generate directly from bundled catalogs or installed simulator packages; `robotwin`, `robodojo`, and `robopaint` take external seed tables or task catalogs as noted below.
+Use Linux, Bash, Git, [uv](https://docs.astral.sh/uv/getting-started/installation/) and CUDA 13 with nvcc. Install the [RLinf system packages](https://rlinf.readthedocs.io/en/latest/rst_source/start/installation.html) on every training node. Run the commands below once on shared storage.
 
 ```bash
-# LIBERO (3 suites for Stage 1, plus LIBERO-Long for Stage 2)
-python examples/agent/rpent/prepare_tasks.py --output-dir "${RPENT_ROOT}/data/libero"
-python examples/agent/rpent/prepare_tasks.py --libero-10 --output-dir "${RPENT_ROOT}/data/libero"
-
-# MetaWorld ML45 training split (run inside the MetaWorld environment)
-python examples/agent/rpent/prepare_tasks.py --metaworld --seeds 0-49 --output-dir "${RPENT_ROOT}/data/metaworld"
-
-# RoboLab (catalog bundled in RPent) and ManiSkill (catalog bundled in RLinf)
-python examples/agent/rpent/prepare_tasks.py \
-  --robolab-catalog "${RPENT_ROOT}/repos/RPent/robots/robolab/task_catalog.json" \
-  --seeds 0-19 --output-dir "${RPENT_ROOT}/data/robolab"
-python examples/agent/rpent/prepare_tasks.py --maniskill --seeds 0-49 --output-dir "${RPENT_ROOT}/data/maniskill"
-
-# RoboTwin (requires external training seed table JSON)
-python examples/agent/rpent/prepare_tasks.py \
-  --robotwin-seeds /path/to/robotwin_seed_table.json \
-  --output-dir "${RPENT_ROOT}/data/robotwin"
-
-# RoboDojo (requires external task/RoboDojo/config directory; layouts 0-19 for training)
-python examples/agent/rpent/prepare_tasks.py \
-  --robodojo /path/to/RoboDojo/config --layouts 0-19 \
-  --output-dir "${RPENT_ROOT}/data/robodojo"
-
-# (Optional, for the 2-Sim scaling ablation) RoboDojo 2-task subset (`general_pickup`, `align_blocks`)
-echo '["general_pickup", "align_blocks"]' > /tmp/robodojo_two_tasks.json
-python examples/agent/rpent/prepare_tasks.py \
-  --robodojo /tmp/robodojo_two_tasks.json --layouts 0-19 \
-  --output-dir "${RPENT_ROOT}/data/robodojo_two_tasks"
-cp "${RPENT_ROOT}/data/robodojo_two_tasks/train.jsonl" "${RPENT_ROOT}/data/robodojo/two_tasks_train.jsonl"
-
-# RoboPaint (requires external Stage 1 / Stage 2 JSONL catalogs and image dataset)
-python examples/agent/rpent/prepare_tasks.py \
-  --robopaint-catalog /path/to/robopaint_stage1_catalog.jsonl \
-  --output-dir "${RPENT_ROOT}/data/robopaint/stage1"
+export RPENT_ROOT="${RPENT_ROOT:-$HOME/rua-r1}"
+mkdir -p "$RPENT_ROOT"/{repos,envs,models,assets,data,runs,installer}
+git clone -b reproduce/rua-r1 https://github.com/RLinf/RLinf.git "$RPENT_ROOT/repos/RLinf"
+git clone -b reproduce/rua-r1 https://github.com/RLinf/RPent.git "$RPENT_ROOT/repos/RPent"
 ```
 
-### 2. Start Simulator & SAM 3 Pools
-
-In your paired **`RPent:reproduce/rua-r1`** checkout, launch the supervised simulator pools and SAM 3 service using a template from `robots/rl/deploy/` (see [`RPent/robots/rl/README.md`](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md)):
+Use [this RLinf installer](https://github.com/RLinf/RLinf/tree/db099b08b85ae928f0be6f2a811c2feed03f4888/requirements) for SGLang 0.5.22 and keep both paper branches for training. The installer needs root or passwordless sudo for system packages. Add `--no-root` if they are already installed.
 
 ```bash
-PYTHONPATH="${RPENT_ROOT}/repos/RPent" \
-  python -m robots.rl.deploy.serve --config /path/to/sim_services.yaml
+cd "$RPENT_ROOT/repos/RLinf"
+git archive db099b08b85ae928f0be6f2a811c2feed03f4888 requirements pyproject.toml \
+  | tar -x -C "$RPENT_ROOT/installer"
+cd "$RPENT_ROOT/installer"
+unset MEGATRON_PATH
+UV_TORCH_BACKEND=cu130 bash requirements/install.sh agentic \
+  --engine sglang --sglang 0.5.22 --python 3.12 --no-install-rlinf \
+  --venv "$RPENT_ROOT/envs/rl27"
+source "$RPENT_ROOT/envs/rl27/bin/activate"
+hf download Qwen/Qwen3.8-27B --local-dir "$RPENT_ROOT/models/Qwen3.8-27B"
 ```
 
-Confirm each active pool returns `{"ok": true, ...}` from `GET /health`.
+## 2. Prepare the five training splits
 
-### 3. Single-Node Verification (`Qwen3.5-4B`)
-
-Run a 2-step collocated asynchronous GRPO check on one 8-GPU node (4 GPUs for RL, 4 GPUs for simulators and SAM 3) before launching multi-node jobs:
+Follow the [RPent setup](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#prepare-the-simulator-nodes) through both Stage 1 sections, then [generate the RoboPaint images](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#robopaint-training-images). In the training shell, run the [data script](prepare_rua_r1.sh) for the tasks and seeds in Table 8.
 
 ```bash
-export RPENT_ROOT=/path/to/rpent_ppo
-export RPENT_MODEL_PATH=/path/to/Qwen3.5-4B
-export PYTHONPATH="${RPENT_ROOT}/repos/RLinf:${RPENT_ROOT}/repos/RPent:/opt/venv/reason/Megatron-LM"
-
-python examples/agent/rpent/train.py \
-  --config-name train_qwen3.5_4b_rpent_async_grpo \
-  runner.max_steps=2 \
-  runner.save_interval=1
+cd "$RPENT_ROOT/repos/RLinf"
+bash examples/agent/rpent/prepare_rua_r1.sh stage1
 ```
 
-**Expected output**: `validate_weight success` on rollout ranks, `Global Step: 2/2`, TensorBoard metrics under `${runner.output_dir}/${runner.experiment_name}/tensorboard`, and checkpoints under `checkpoints/global_step_1/{actor,data}`.
+Check the JSONL files and manifests under `$RPENT_ROOT/data`. Stage 1 reads five splits totaling **7,650 scenes**, including 400 from RoboPaint S1.
 
-### 4. Two-Stage RUA-R1 Training (`Qwen3.8-27B`, 128 RL GPUs)
+## 3. Start the simulators and Ray
+
+[Start the Stage 1 pools and routers](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#start-the-pools) and check all five environments. Run this block in a separate shell on each training node. Start rank 0 first, then assign ranks 1–15 once each. With multiple network interfaces, set `RLINF_COMM_NET_DEVICES` [before starting Ray](https://rlinf.readthedocs.io/en/latest/rst_source/guides/multi_node.html).
 
 ```bash
-export RPENT_ROOT=/path/to/rpent_ppo
-export RPENT_ENV_HOST=<ROUTER_HOST_IP>
-export RPENT_MODEL_PATH="${RPENT_ROOT}/models/Qwen3.8-27B"
-export PYTHONPATH="${RPENT_ROOT}/repos/RLinf:${RPENT_ROOT}/repos/RPent:/opt/venv/reason/Megatron-LM"
-
-# Stage 1: 5 environments, Steps 1 -> 65 (128 RL GPUs + 8 Sim nodes)
-python examples/agent/rpent/train.py \
-  --config-name train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu
-
-# Stage 2: 7 environments, Steps 66 -> 200 (128 RL GPUs + 8 Sim nodes; actor-only resume from global_step_65)
-python examples/agent/rpent/train.py \
-  --config-name train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu \
-  runner.resume_dir=/path/to/handoff_from_stage1/global_step_65
+export RPENT_ROOT="${RPENT_ROOT:-$HOME/rua-r1}"
+cd "$RPENT_ROOT/repos/RLinf"
+source "$RPENT_ROOT/envs/rl27/bin/activate"
+read -rp "Ray head IP: " HEAD_IP
+read -rp "This node's rank (0-15): " RLINF_NODE_RANK
+export RLINF_NODE_RANK
+export RPENT_ENV_HOST="$HEAD_IP"
+if [ "$RLINF_NODE_RANK" = 0 ]; then
+  ray start --head --node-ip-address="$HEAD_IP" --port=6379
+else
+  ray start --address="$HEAD_IP:6379"
+fi
 ```
 
-> **Cross-stage checkpoint handoff**: When moving from Stage 1 (5 environments) to Stage 2 (7 environments), place only `actor/` inside the handoff directory (omitting `data/data.pt`) so Megatron restores model and optimizer state while `RolloutBuffer` resets cleanly for the expanded environment mix.
->
-> **Controlled scaling ablations (Section 5.3)**: Pass `runner.max_steps=130` to Stage 1 to reproduce the fixed 5-simulator continuation curve (Steps 78 / 104 / 130), or launch `--config-name ablations/train_qwen3.8_27b_rpent_async_grpo_stage1_1env_libero_rua_r1_128gpu` and `--config-name ablations/train_qwen3.8_27b_rpent_async_grpo_stage1_2env_libero_robodojo2_rua_r1_128gpu` for the 1-Sim and 2-Sim 65-step baselines.
+## 4. Train and evaluate
 
-### 5. Evaluation & Real-Robot Deployment
-
-Nine-benchmark simulation evaluation (`2,464` valid episodes) and zero-shot physical robot deployment live in [`RPent:reproduce/rua-r1`](https://github.com/RLinf/RPent/tree/reproduce/rua-r1) under `robots/rl/eval/` and `robots/rl/real_robot/`.
-
----
-
-## Reference
-
-<details>
-<summary>Training Config Matrix (<code>examples/agent/rpent/config/</code>)</summary>
-
-| Config | Scale | Simulators | Role |
-| :--- | :--- | :--- | :--- |
-| `train_qwen3.8_27b_rpent_async_base.yaml` | 128 RL GPUs (Base) | — | Self-contained 27B DAGPO + RUA-Infra defaults (3-policy TIS `C_TIS=2.0` + IcePop `[0.2, 5.0]`, Dr.GRPO, `clip=(0.20, 0.28)`, 48k dynamic compaction `keep=6/2/2`, `max_new_tokens=8192`, constant `lr=1e-6`, SGLang 0.5.22 + NEXTN MTP + SessionServer, Megatron `TP=4, CP=2`). |
-| `train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml` | 128 RL + 8 Sim nodes | 5 (`robolab`, `robopaint` S1, `maniskill`, `libero`, `metaworld`) | Stage 1 foundational 3D grounding (Steps 1–65; Table 8 Stage 1 quotas). Pass `runner.max_steps=130` for the 5-Sim continuation curve. |
-| `train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml` | 128 RL + 8 Sim nodes | 7 (`+robotwin`, `+robodojo`, `libero_10`, `robopaint` S1+S2) | Stage 2 multi-embodiment frontier expansion (Steps 66–200; Table 8 Stage 2 quotas + frontier difficulty sampler `[0.10, 0.85]`). |
-| `ablations/train_qwen3.8_27b_rpent_async_grpo_stage1_1env_libero_rua_r1_128gpu.yaml` | 128 RL + 8 Sim nodes | 1 (`libero`) | Section 5.3 compute-matched 1-simulator scaling ablation (65 steps). |
-| `ablations/train_qwen3.8_27b_rpent_async_grpo_stage1_2env_libero_robodojo2_rua_r1_128gpu.yaml` | 128 RL + 8 Sim nodes | 2 (`libero`, `robodojo` 2 tasks) | Section 5.3 compute-matched 2-simulator scaling ablation (65 steps; uses `robodojo/two_tasks_train.jsonl`). |
-| `train_qwen3.5_4b_rpent_async_grpo.yaml` | 1 node (4 RL + 4 Sim) | 2 (`libero`, `robotwin`) | Single-node 4B collocated async verification. |
-
-</details>
-
-<details>
-<summary>Unit Tests</summary>
+Run `ray status` in the rank 0 shell. Once you see 16 nodes and 128 GPUs, start Stage 1 training.
 
 ```bash
-# Config & path hygiene check (CPU only)
-PYTHONPATH="/path/to/RLinf" \
-  pytest tests/unit_tests/rpent_rl/test_rlinf_rpent_path_hygiene.py -q
-
-# Full RUA-R1 RLinf unit test suite (inside the RL training environment)
-PYTHONPATH="/path/to/RLinf:/path/to/RPent:/path/to/Megatron-LM" \
-  pytest tests/unit_tests/rpent_rl/ tests/unit_tests/test_rollout_buffer.py -q
+bash examples/agent/rpent/run_train.sh \
+  --config-name train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu \
+  runner.experiment_name=rua-stage1
 ```
 
-</details>
+RLinf saves a checkpoint every 13 steps. Once step 65 has written `data/data.pt`, [evaluate](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#quick-start) `$RPENT_ROOT/runs/rua-stage1/checkpoints/global_step_65/actor/hf_checkpoint`.
 
-## Explore RLinf & RPent
+**Resume after interruption** · Repeat the same command with `runner.resume_dir=auto` to load the latest checkpoint with both `actor/` and `data/data.pt`. Without a complete checkpoint, training starts from the base model.
 
-- **[RLinf (`main`)](https://github.com/RLinf/RLinf)** — Open-source RL infrastructure for Embodied and Agentic AI ([Docs](https://rlinf.readthedocs.io/en/latest/) · [Paper](https://arxiv.org/abs/2509.15965) · [HuggingFace](https://huggingface.co/RLinf)).
-- **[RPent (`main`)](https://github.com/RLinf/RPent)** — Service-oriented, composable agentic infrastructure for the physical world ([Docs](https://rpent.readthedocs.io/en/latest/) · [Leaderboard](https://rpent.readthedocs.io/en/latest/rst_source/leaderboard/index.html) · [RUA-R1 Branch](https://github.com/RLinf/RPent/tree/reproduce/rua-r1)).
+## Stage 2
+
+Resume from **your step 65 checkpoint**. This guide uses the group quotas in the last column of Table 8 for steps 66–200. For the Stage 2 result in [Table 2](../../../README.md#paper-results), we resumed at step 65 of a separate five-simulator run.
+
+[Stage 2](config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) keeps all five splits and adds LIBERO-10 (Long), RoboPaint S2, RoboTwin 2.0 and RoboDojo for **13,890 scenes**. [Install the two additional simulators and supply the 2,000-entry RoboTwin training split](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#stage-2), then run this on the head.
+
+```bash
+cd "$RPENT_ROOT/repos/RLinf"
+bash examples/agent/rpent/prepare_rua_r1.sh stage2
+```
+
+Switch both [pools and routers](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#start-the-pools) to `stage=2` and check all seven environments. Restore the model, optimizer and step from step 65 with fresh data loaders. Expect a warning about missing data loader state at this transition.
+
+```bash
+(
+  set -e
+  s1="$RPENT_ROOT/runs/rua-stage1/checkpoints/global_step_65"
+  test -s "$s1/data/data.pt"
+  test -d "$s1/actor"
+  handoff="$(mktemp -d "$RPENT_ROOT/runs/handoff.XXXXXX")/global_step_65"
+  mkdir "$handoff"
+  ln -s "$s1/actor" "$handoff/actor"
+
+  bash examples/agent/rpent/run_train.sh \
+    --config-name train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu \
+    runner.experiment_name=rua-stage2 "runner.resume_dir=$handoff"
+)
+```
+
+Updates start at step 66. If training stops before the first Stage 2 checkpoint finishes saving at step 70, rerun the block above. After that, replace `"runner.resume_dir=$handoff"` with `runner.resume_dir=auto` to resume.
+
+At step 200, [evaluate](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#quick-start) `$RPENT_ROOT/runs/rua-stage2/checkpoints/global_step_200/actor/hf_checkpoint`.
+
+## Simulator scaling
+
+[1-Sim and 2-Sim](config/ablations/) train from the base model for 65 steps. For 2-Sim, supply the separate 318-scene split of `general_pickup` and `align_blocks` at `data/robodojo/two_tasks_train.jsonl`. The Stage 2 layout range applies only to the seven-simulator run.
+
+For the [5-Sim comparison](../../../README.md#simulator-scaling), change the Stage 1 experiment name to `runner.experiment_name=rua-5sim` and add `runner.max_steps=130`. Evaluate step 78 for Table 4 and steps 65, 78, 104 and 130 for Figure 7(c). The 7-Sim result uses Stage 2 at step 200.
