@@ -161,7 +161,7 @@ rollout:
   enforce_eager: False          # if False, rollout engine will capture cuda graph, which will take more time to initialize.
   distributed_executor_backend: mp   # ray or mp
   disable_log_stats: False
-  detokenize: True              # Whether to detokenize the output. During RL we actually don't need to detokenize it. Can be set to True for debugging.
+  detokenize: True  # SGLang needs the tokenizer for stop strings and min_new_tokens > 0.
   padding: null                 # will be tokenizer.pad_token_id if null. it is used to filter padding for rollout engine
   eos: null                     # will be tokenizer.eos_token_id if null.
   return_logprobs: ${not:${algorithm.recompute_logprobs}}
