@@ -26,7 +26,6 @@ from rlinf.models.embodiment.modules.value_head import ValueHead
 from rlinf.models.embodiment.openpi.env_io import EnvIO
 from rlinf.models.embodiment.openpi.kl import (
     KL_CLIP_TRANSITION_MEAN,
-    KL_CLIP_TRANSITION_STD,
     validate_openpi_rl_transition_cfg,
 )
 from rlinf.models.embodiment.openpi.modules import gemma
@@ -79,6 +78,21 @@ class Pi0RLConfig:
 PrefixKV = tuple[torch.Tensor, tuple[tuple[torch.Tensor, torch.Tensor], ...]]
 
 
+def _slice_batch(value: torch.Tensor, count: int) -> torch.Tensor:
+    return value[:count].clone() if count < value.shape[0] else value
+
+
+def _slice_observation(obs: Observation, count: int) -> Observation:
+    updates: dict[str, Any] = {}
+    for field in dataclasses.fields(obs):
+        value = getattr(obs, field.name)
+        if isinstance(value, dict):
+            updates[field.name] = {k: _slice_batch(v, count) for k, v in value.items()}
+        elif torch.is_tensor(value):
+            updates[field.name] = _slice_batch(value, count)
+    return dataclasses.replace(obs, **updates)
+
+
 class _DenoiseProbeInputs:
     # This is a leaf for FSDP input casting. The wrapped reference forward
     # already applied its precision policy before preparing these inputs.
@@ -91,18 +105,41 @@ class _DenoiseProbeInputs:
         image_features: ImageFeatures | None,
         prefix_kv: PrefixKV | None,
         env_dim: int,
+        slice_count: int | None = None,
     ) -> None:
-        self.chains = chains
-        self.denoise_inds = denoise_inds
-        self.image_features = image_features
-        self.prefix_kv = prefix_kv
+        count = chains.shape[0] if slice_count is None else slice_count
+        self.chains = _slice_batch(chains, count)
+        self.denoise_inds = _slice_batch(denoise_inds, count)
+        self.image_features = (
+            tuple(
+                (_slice_batch(tok, count), _slice_batch(mask, count))
+                for tok, mask in image_features
+            )
+            if image_features is not None
+            else None
+        )
+        self.prefix_kv = (
+            (
+                _slice_batch(prefix_kv[0], count),
+                tuple(
+                    (_slice_batch(k, count), _slice_batch(v, count))
+                    for k, v in prefix_kv[1]
+                ),
+            )
+            if prefix_kv is not None
+            else None
+        )
         self.env_dim = env_dim
         if prefix_kv is not None:
             observation = Observation(
-                images={}, image_masks={}, state=observation.state
+                images={}, image_masks={}, state=_slice_batch(observation.state, count)
             )
         elif image_features is not None:
-            observation = dataclasses.replace(observation, images={}, image_masks={})
+            observation = _slice_observation(
+                dataclasses.replace(observation, images={}, image_masks={}), count
+            )
+        else:
+            observation = _slice_observation(observation, count)
         self.observation = observation
 
 
@@ -211,6 +248,11 @@ class Pi0RL(EnvIO, Pi0):
     def validate_transition_stats_support(self) -> None:
         """Require one stochastic Flow-SDE transition per action chunk."""
         validate_openpi_rl_transition_cfg(self.rl_cfg, self.num_steps)
+
+    def enable_transition_stats(self) -> None:
+        """Validate Flow-SDE support and emit rollout transition mean for KL clipping."""
+        self.validate_transition_stats_support()
+        self.rl_cfg = dataclasses.replace(self.rl_cfg, collect_kl_stats=True)
 
     def _build_prefix_cache_for_actor(
         self,
@@ -374,8 +416,11 @@ class Pi0RL(EnvIO, Pi0):
                 noise_std=noise_std,
             )
             if rl_cfg.collect_kl_stats and selected:
-                transition_stats = self._transition_stats(
-                    x_t_mean, x_t_std, env_dim=env_dim
+                transition_stats = (
+                    x_t_mean[:, : self.action_chunk, :env_dim]
+                    .detach()
+                    .float()
+                    .contiguous()
                 )
             x_t_prev = x_t
             step_noise = torch.randn(
@@ -447,8 +492,7 @@ class Pi0RL(EnvIO, Pi0):
                 )
 
         if transition_stats is not None:
-            forward_inputs[KL_CLIP_TRANSITION_MEAN] = transition_stats["mean"]
-            forward_inputs[KL_CLIP_TRANSITION_STD] = transition_stats["std"]
+            forward_inputs[KL_CLIP_TRANSITION_MEAN] = transition_stats
 
         return actions, {
             "prev_logprobs": log_probs_picked,
@@ -656,6 +700,7 @@ class Pi0RL(EnvIO, Pi0):
         env_name: str | None = None,
         return_transition_stats: bool = False,
         denoise_probe: Literal["capture", "score"] | None = None,
+        denoise_probe_count: int | None = None,
         replay_cache: ReplayCache = "observation",
         **kwargs,
     ) -> dict[str, Any]:
@@ -803,15 +848,25 @@ class Pi0RL(EnvIO, Pi0):
             result["transition_stats"] = transition_stats
         if denoise_probe == "capture":
             assert transition_stats is not None
+            if denoise_probe_count is not None and denoise_probe_count < 1:
+                raise ValueError(
+                    f"Expected positive denoise_probe_count, got {denoise_probe_count!r}."
+                )
+            probe_count = (
+                B if denoise_probe_count is None else min(B, denoise_probe_count)
+            )
             result["denoise_probe"] = {
-                **transition_stats,
+                **{
+                    k: _slice_batch(v, probe_count) for k, v in transition_stats.items()
+                },
                 "probe_inputs": _DenoiseProbeInputs(
                     chains,
                     denoise_inds,
                     observation,
-                    image_features=image_features,
+                    image_features=None if capture_prefix_kv else image_features,
                     prefix_kv=(prefix_mask, kv_cache) if capture_prefix_kv else None,
                     env_dim=env_dim,
+                    slice_count=probe_count,
                 ),
             }
         return result

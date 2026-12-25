@@ -40,6 +40,9 @@ RLinf 通过 :doc:`MetricLogger <../guides/logger>` 在五个核心命名空间�
    * - ``train/actor/kl_clip_extra_fraction``
      - 有效动作块中仅因 KL 收紧 clip 范围而额外触发 PPO 裁剪的比例。
      - 通常不超过 ``clip_fraction`` 与 ``kl_clip_tightened_fraction``。
+   * - ``train/actor/kl_clip_nonfinite_fraction``
+     - 有效动作块中条件 KL 为 ``NaN`` 或 ``+inf`` 的比例。
+     - 正常训练应为 ``0.0``；非零时打印警告（``NaN`` 行保留原 clip 范围，``+inf`` 行收缩到 ``0.25``）。
    * - ``train/actor/grad_norm``
      - 裁剪前 actor 梯度范数。
      - 频繁尖峰或 ``NaN`` 提示数值不稳定或奖励尺度异常。

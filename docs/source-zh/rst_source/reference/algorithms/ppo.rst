@@ -144,6 +144,7 @@ OpenPI 在同时满足以下条件时支持 ``algorithm.kl_clip_target``：
 - ``train/actor/conditional_kl_mean``：有效动作块的平均条件 KL。
 - ``train/actor/kl_clip_tightened_fraction``：有效动作块中 clip 范围收紧的比例。
 - ``train/actor/kl_clip_extra_fraction``：有效动作块中仅因 clip 范围收紧而触发 PPO clip 的比例。
+- ``train/actor/kl_clip_nonfinite_fraction``：有效动作块中条件 KL 为 ``NaN`` 或 ``+inf`` 的比例。
 
 ``algorithm.kl_clip_target`` 只收紧概率比的 clip 范围，不会提前终止更新，也不会改变配置的更新轮数。
 

@@ -208,6 +208,7 @@ def compute_ppo_actor_loss(
     rollout_logprobs: Optional[torch.Tensor] = None,
     importance_sampling_clip: Optional[float] = None,
     importance_sampling_fix: Optional[bool] = None,
+    clip_ratio_scale: Optional[torch.Tensor] = None,
     **kwargs,
 ) -> tuple[torch.Tensor, dict]:
     """
@@ -234,6 +235,10 @@ def compute_ppo_actor_loss(
         importance_sampling_fix (Optional[bool], optional): Whether to apply
             rollout-to-actor importance-sampling correction. When omitted (``None``),
             enabled whenever ``rollout_logprobs`` is provided.
+        clip_ratio_scale (Optional[torch.Tensor], optional): Optional detached
+            per-entry multiplier applied to ``clip_ratio_low`` and ``clip_ratio_high``.
+            When provided, ``actor/kl_clip_extra_count`` reports valid entries clipped
+            only because of the scaled bounds (excluding dual-clipped entries).
 
     Returns:
         Tuple[torch.Tensor, Dict]: (actor_loss, metrics_dict)
@@ -249,6 +254,7 @@ def compute_ppo_actor_loss(
         fast_path_zero_loss_mask
         and not log_logprob_diagnostics
         and not apply_importance_sampling
+        and clip_ratio_scale is None
         and loss_mask is not None
         and not loss_mask.any()
     ):
@@ -351,7 +357,13 @@ def compute_ppo_actor_loss(
         log_ratio = torch.clamp(log_ratio, max=clip_log_ratio_max)
     ratio = torch.where(loss_mask, torch.exp(log_ratio), 0)
 
-    clipped_ratio = torch.clamp(ratio, 1.0 - clip_ratio_low, 1.0 + clip_ratio_high)
+    eff_clip_low = clip_ratio_low
+    eff_clip_high = clip_ratio_high
+    if clip_ratio_scale is not None:
+        scale = clip_ratio_scale.to(device=ratio.device, dtype=ratio.dtype).detach()
+        eff_clip_low = clip_ratio_low * scale
+        eff_clip_high = clip_ratio_high * scale
+    clipped_ratio = torch.clamp(ratio, 1.0 - eff_clip_low, 1.0 + eff_clip_high)
     policy_loss1 = -advantages * ratio
     policy_loss2 = -advantages * clipped_ratio
 
@@ -416,6 +428,18 @@ def compute_ppo_actor_loss(
             dual_clip_mask.float(), loss_mask_for_metrics
         ),
     }
+    if clip_ratio_scale is not None:
+        with torch.no_grad():
+            standard_clipped_ratio = torch.clamp(
+                ratio.detach(), 1.0 - clip_ratio_low, 1.0 + clip_ratio_high
+            )
+            standard_clip_mask = policy_loss1.detach() < (
+                -advantages.detach() * standard_clipped_ratio
+            )
+            extra_clip_mask = (
+                clip_mask & ~standard_clip_mask & ~dual_clip_mask & loss_mask
+            )
+            metrics_data["actor/kl_clip_extra_count"] = extra_clip_mask.sum()
     if log_logprob_diagnostics:
         with torch.no_grad():
             valid = loss_mask_for_metrics

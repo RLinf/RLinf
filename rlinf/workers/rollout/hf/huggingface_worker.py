@@ -230,6 +230,8 @@ class MultiStepRolloutWorker(Worker):
         if self.cfg.rollout.get("seed", None) is not None:
             torch.manual_seed(int(self.cfg.rollout.seed) + self._rank)
         self.hf_model: BasePolicy = get_model(rollout_model_config)
+        if not self.only_eval and self.algorithm_cfg.get("kl_clip_target") is not None:
+            self.hf_model.enable_transition_stats()
         if self.value_only_bootstrap and getattr(
             type(self.hf_model), "predict_value_batch", None
         ) in (None, BasePolicy.predict_value_batch):

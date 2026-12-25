@@ -40,6 +40,9 @@ Policy and value optimization statistics logged every actor update (on-policy PP
    * - ``train/actor/kl_clip_extra_fraction``
      - Fraction of valid action chunks clipped only because of the KL-narrowed bounds.
      - Typically stays bounded by ``clip_fraction`` and ``kl_clip_tightened_fraction``.
+   * - ``train/actor/kl_clip_nonfinite_fraction``
+     - Fraction of valid action chunks whose conditional KL was ``NaN`` or ``+inf``.
+     - Should stay ``0.0``; non-zero values trigger a warning (``NaN`` rows keep standard bounds and ``+inf`` rows contract to ``0.25``).
    * - ``train/actor/grad_norm``
      - Actor gradient norm before clipping.
      - Repeated spikes or ``NaN`` point to numerical instability or bad reward scaling.

@@ -14,7 +14,6 @@
 
 import math
 from collections import defaultdict
-from contextlib import nullcontext
 from functools import cached_property
 from itertools import chain
 from typing import Any, Callable, Iterator
@@ -41,7 +40,7 @@ from rlinf.data.storage.replay import EnvReplayBuffer, TrajectoryReplayBuffer
 from rlinf.envs.layout import EnvSpec
 from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
 from rlinf.hybrid_engines.weight_syncer import WeightSyncer
-from rlinf.models import build_model_kl_controller, get_model
+from rlinf.models import build_model_kl_controls, get_model
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.scheduler import Channel, Cluster, Worker
 from rlinf.utils.distributed import (
@@ -103,14 +102,12 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
     updates, and broadcasts updated parameters to rollout workers.
     """
 
-    # Class-level default for unit tests built with ``object.__new__``.
-    _kl_controller: Any = None
-
     def __init__(self, cfg: DictConfig):
         Worker.__init__(self)
         super().__init__(cfg.actor, self._world_size, self._rank)
         self.cfg = cfg
-        self._kl_controller = None
+        self._kl_clip = None
+        self._kl_stop = None
         self._pool_env_names: list[str | None] = []
         self._env_group_name = cfg.env.group_name
         self.rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
@@ -240,7 +237,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             model_dict = torch.load(self.cfg.runner.ckpt_path)
             model.load_state_dict(model_dict)
 
-        self._kl_controller = build_model_kl_controller(
+        self._kl_clip, self._kl_stop = build_model_kl_controls(
             self.cfg,
             model,
             score_fn=self._score_kl_probe,
@@ -1203,10 +1200,8 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         mean_metric_dict = all_reduce_dict(
             mean_metric_dict, op=torch.distributed.ReduceOp.AVG
         )
-        if self._kl_controller is not None:
-            mean_metric_dict.update(
-                self._kl_controller.reduce_round_metrics(all_reduce_dict)
-            )
+        if self._kl_clip is not None:
+            mean_metric_dict.update(self._kl_clip.reduce_round_metrics(all_reduce_dict))
         if explained_variance_stats:
             reduced_stats = all_reduce_dict(
                 explained_variance_stats, op=torch.distributed.ReduceOp.SUM
@@ -1218,11 +1213,9 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         return mean_metric_dict
 
     def _run_policy_updates(self, metrics: dict[str, list[float]]) -> None:
-        kl_controller = self._kl_controller
-        if kl_controller is not None:
-            kl_controller.begin_round(
-                self.cfg.actor.global_batch_size // self._world_size
-            )
+        kl_stop = self._kl_stop
+        if kl_stop is not None:
+            kl_stop.begin_round(self.cfg.actor.global_batch_size // self._world_size)
 
         try:
             updates_used = 0
@@ -1246,28 +1239,25 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     micro_batch_entries[idx] = None
                     del batch
 
-                if (
-                    kl_controller is not None
-                    and kl_controller.has_step_check
-                    and updates_used == 0
-                ):
+                if kl_stop is not None and kl_stop.has_captured_reference:
                     with self.worker_timer("update_kl_reference"):
-                        kl_controller.finish_reference()
+                        kl_stop.finish_reference()
 
                 self.finish_global_batch(metrics)
                 updates_used += 1
-                if kl_controller is not None and kl_controller.stopped:
+                if kl_stop is not None and kl_stop.stopped:
                     break
 
-            if kl_controller is not None:
-                round_metrics = kl_controller.round_metrics(
-                    updates_used, len(self._global_batch_plan) * self.update_epoch
+            if kl_stop is not None:
+                append_to_dict(
+                    metrics,
+                    kl_stop.round_metrics(
+                        updates_used, len(self._global_batch_plan) * self.update_epoch
+                    ),
                 )
-                if round_metrics:
-                    append_to_dict(metrics, round_metrics)
         finally:
-            if kl_controller is not None:
-                kl_controller.end_round()
+            if kl_stop is not None:
+                kl_stop.end_round()
 
     def train_micro_batch(
         self,
@@ -1302,14 +1292,18 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         valid_action_mask = micro_batch.get("valid_action_mask", None)
         forward_inputs = micro_batch.get("forward_inputs", None)
 
-        kl_controller = self._kl_controller
-        kl_state = None
+        kl_clip = self._kl_clip
+        kl_stop = self._kl_stop
+        critic_warmup = self.optimizer_steps < self.critic_warmup_steps
+        kl_old_mean = None
+        captured_probe = False
         kwargs: dict[str, Any] = {}
-        if kl_controller is not None:
-            forward_inputs, kl_kwargs, kl_state = kl_controller.before_forward(
-                forward_inputs
-            )
-            kwargs.update(kl_kwargs)
+        if kl_stop is not None and not critic_warmup and kl_stop.needs_reference:
+            kwargs.update(kl_stop.capture_kwargs())
+            captured_probe = True
+        if kl_clip is not None:
+            forward_inputs, kl_old_mean = kl_clip.prepare_forward(forward_inputs)
+            kwargs["return_transition_stats"] = True
         if env_name is not None:
             kwargs["env_name"] = env_name
         if SupportedModel(self.cfg.actor.model.model_type) in [
@@ -1381,16 +1375,31 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             value_clip=self.cfg.algorithm.get("value_clip", None),
             huber_delta=self.cfg.algorithm.get("huber_delta", None),
             loss_mask_ratio=loss_mask_ratio,
-            critic_warmup=self.optimizer_steps < self.critic_warmup_steps,
+            critic_warmup=critic_warmup,
             logprob_mask=output_dict.get("logprob_mask", None),
             log_logprob_diagnostics=self.cfg.algorithm.get(
                 "log_logprob_diagnostics", False
             ),
         )
-        if kl_controller is not None:
-            kl_controller.after_forward(output_dict, loss_kwargs, kl_state)
+        if captured_probe:
+            assert kl_stop is not None
+            kl_stop.capture_reference(
+                output_dict.pop("denoise_probe"),
+                loss_kwargs.get("loss_mask"),
+                valid_action_mask=loss_kwargs.get("valid_action_mask"),
+            )
+        if kl_clip is not None:
+            assert kl_old_mean is not None
+            loss_kwargs["clip_ratio_scale"] = kl_clip.compute_scale(
+                kl_old_mean,
+                output_dict.pop("transition_stats"),
+                loss_kwargs.get("loss_mask"),
+                valid_action_mask=loss_kwargs.get("valid_action_mask"),
+            )
 
         loss, metrics_data = policy_loss(**loss_kwargs)
+        if kl_clip is not None:
+            kl_clip.record_extra_count(metrics_data.pop("actor/kl_clip_extra_count"))
         entropy_loss = torch.tensor(0.0, device=self.device)
         if compute_entropy and not loss_kwargs["critic_warmup"]:
             entropy = output_dict.get("entropy", None)
@@ -1452,14 +1461,15 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
     def finish_global_batch(self, metrics: dict[str, list[float]]) -> None:
         """Apply the optimizer step and optionally check the updated policy."""
         self.torch_platform.empty_cache()
+        in_critic_warmup = self.optimizer_steps < self.critic_warmup_steps
         grad_norm, lr_list = self.optimizer_step()
         self.optimizer.zero_grad()
-        kl_controller = self._kl_controller
-        with (
-            self.worker_timer("update_kl_probe")
-            if kl_controller is not None and kl_controller.has_step_check
-            else nullcontext(),
-            kl_controller.check_step() if kl_controller is not None else nullcontext(),
+        metric_data = self.build_optimizer_step_metrics(grad_norm, lr_list)
+        append_to_dict(metrics, metric_data)
+        if (
+            self._kl_stop is not None
+            and not in_critic_warmup
+            and bool(torch.isfinite(torch.as_tensor(grad_norm)))
         ):
-            metric_data = self.build_optimizer_step_metrics(grad_norm, lr_list)
-            append_to_dict(metrics, metric_data)
+            with self.worker_timer("update_kl_probe"):
+                self._kl_stop.check()

@@ -155,6 +155,7 @@ Recorded metrics (logged under ``train/`` and aggregated across all valid chunks
 - ``train/actor/conditional_kl_mean``: Mean conditional KL across valid action chunks.
 - ``train/actor/kl_clip_tightened_fraction``: Fraction of valid action chunks whose clip bounds narrowed.
 - ``train/actor/kl_clip_extra_fraction``: Fraction of valid action chunks clipped only because of the narrowed bounds.
+- ``train/actor/kl_clip_nonfinite_fraction``: Fraction of valid action chunks whose conditional KL was ``NaN`` or ``+inf``.
 
 This option only narrows clip bounds; it does not stop updates early or change the configured number of update epochs.
 

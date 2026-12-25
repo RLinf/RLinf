@@ -12106,25 +12106,17 @@ def _tiny_pi0_rl(
 
 def test_pi0_rl_kl_controls_replay_and_step_mismatch(monkeypatch):
     import rlinf.models.embodiment.openpi.kl as kl_mod
-    from rlinf.models import build_model_kl_controller
+    from rlinf.models import build_model_kl_controls
 
-    class _NoOpWork:
-        def wait(self) -> None:
-            return None
-
-    monkeypatch.setattr(
-        kl_mod.dist,
-        "all_reduce",
-        lambda tensor, group=None, async_op=False: _NoOpWork() if async_op else None,
-    )
+    monkeypatch.setattr(kl_mod.dist, "all_reduce", lambda tensor, group=None: None)
 
     model, cfg = _tiny_pi0_rl(
         action_dim=4,
         action_chunk=2,
         action_env_dim=3,
-        collect_kl_stats=True,
         train_expert_only=True,
     )
+    model.enable_transition_stats()
     model.freeze_vlm()
     model.eval()
 
@@ -12138,11 +12130,9 @@ def test_pi0_rl_kl_controls_replay_and_step_mismatch(monkeypatch):
         _, eval_out = model._predict_eval(obs, noise=noise, rng=rng)
 
     rollout_mean = rollout_out["forward_inputs"][kl_mod.KL_CLIP_TRANSITION_MEAN]
-    rollout_std = rollout_out["forward_inputs"][kl_mod.KL_CLIP_TRANSITION_STD]
     assert rollout_mean.shape == (2, 2, 3) and rollout_mean.dtype == torch.float32
-    assert rollout_std.shape == (2, 2, 3) and rollout_std.dtype == torch.float32
+    assert "kl_clip_transition_std" not in rollout_out["forward_inputs"]
     assert kl_mod.KL_CLIP_TRANSITION_MEAN not in eval_out["forward_inputs"]
-    assert kl_mod.KL_CLIP_TRANSITION_STD not in eval_out["forward_inputs"]
 
     forward_inputs = dict(rollout_out["forward_inputs"])
     forward_inputs["obs_state"] = obs.state
@@ -12159,7 +12149,7 @@ def test_pi0_rl_kl_controls_replay_and_step_mismatch(monkeypatch):
             },
         }
     )
-    controller = build_model_kl_controller(
+    kl_clip, kl_stop = build_model_kl_controls(
         run_cfg,
         model,
         score_fn=lambda inp, **kw: model.default_forward(
@@ -12167,12 +12157,17 @@ def test_pi0_rl_kl_controls_replay_and_step_mismatch(monkeypatch):
         ),
         group=None,
     )
-    assert controller is not None and controller.has_step_check
+    assert kl_clip is not None and kl_stop is not None
 
-    controller.begin_round(2)
-    clean_inputs, extra_kwargs, kl_state = controller.before_forward(forward_inputs)
+    kl_stop.begin_round(2)
+    clean_inputs, old_mean = kl_clip.prepare_forward(forward_inputs)
+    extra_kwargs = {
+        **kl_stop.capture_kwargs(),
+        "return_transition_stats": True,
+    }
     assert extra_kwargs == {
         "denoise_probe": "capture",
+        "denoise_probe_count": 2,
         "replay_cache": "prefix",
         "return_transition_stats": True,
     }
@@ -12185,40 +12180,34 @@ def test_pi0_rl_kl_controls_replay_and_step_mismatch(monkeypatch):
     assert out["transition_stats"]["mean"].dtype == torch.float32
     assert "denoise_probe" in out
 
-    loss_kwargs = {
-        "logprobs": out["logprobs"],
-        "old_logprobs": rollout_out["prev_logprobs"],
-        "advantages": torch.ones(2, 1),
-        "loss_mask": torch.ones(2, 1, dtype=torch.bool),
-        "clip_ratio_low": 0.2,
-        "clip_ratio_high": 0.2,
-    }
-    controller.after_forward(out, loss_kwargs, kl_state)
-    torch.testing.assert_close(loss_kwargs["clip_ratio_low"], torch.full((2,), 0.2))
-    controller.finish_reference()
+    loss_mask = torch.ones(2, 1, dtype=torch.bool)
+    kl_stop.capture_reference(out.pop("denoise_probe"), loss_mask)
+    scale = kl_clip.compute_scale(old_mean, out.pop("transition_stats"), loss_mask)
+    torch.testing.assert_close(scale, torch.full((2,), 1.0))
+    kl_stop.finish_reference()
 
     with torch.no_grad():
         model.action_out_proj.weight.add_(0.5)
-        with controller.check_step():
-            pass
+        kl_stop.check()
         shifted_out = model.default_forward(
             clean_inputs, return_transition_stats=True, compute_values=False
         )
-    assert controller.stopped is True
-    stop_metrics = controller.round_metrics(1, 4)
+    assert kl_stop.stopped is True
+    stop_metrics = kl_stop.round_metrics(1, 4)
     assert stop_metrics["actor/kl_stop/stopped"] == 1
     assert stop_metrics["actor/kl_stop/last_kl"] >= 0.05
     shifted_kl = kl_mod.gaussian_transition_kl(
         rollout_mean,
-        rollout_std,
+        shifted_out["transition_stats"]["std"],
         shifted_out["transition_stats"]["mean"],
         shifted_out["transition_stats"]["std"],
     )
     assert torch.isfinite(shifted_kl).all() and (shifted_kl > 0).all()
 
-    controller.end_round()
-    clip_metrics = controller.reduce_round_metrics(lambda d, op: d)
+    kl_stop.end_round()
+    clip_metrics = kl_clip.reduce_round_metrics(lambda d, op: d)
     assert clip_metrics["actor/conditional_kl_mean"] == pytest.approx(0.0, abs=1e-5)
+    assert clip_metrics["actor/kl_clip_nonfinite_fraction"] == 0.0
 
     bad_inputs = {**clean_inputs, "chains": clean_inputs["chains"][:, :-1]}
     with pytest.raises(
@@ -12230,7 +12219,7 @@ def test_pi0_rl_kl_controls_replay_and_step_mismatch(monkeypatch):
 
 
 def test_pi0_rl_kl_controls_reject_unsupported_models_and_configs():
-    from rlinf.models import build_model_kl_controller
+    from rlinf.models import build_model_kl_controls
     from rlinf.models.embodiment.openpi.kl import validate_openpi_rl_transition_cfg
     from rlinf.models.embodiment.openpi.tasks.rl import Pi0RLConfig
 
@@ -12258,6 +12247,8 @@ def test_pi0_rl_kl_controls_reject_unsupported_models_and_configs():
 
     model, _ = _tiny_pi0_rl(joint_logprob=True)
     with pytest.raises(ValueError, match="joint_logprob=False"):
+        model.enable_transition_stats()
+    with pytest.raises(ValueError, match="joint_logprob=False"):
         model.default_forward({}, return_transition_stats=True, compute_values=False)
     with pytest.raises(ValueError, match="joint_logprob=True"):
         model.default_forward({}, denoise_probe="capture", replay_cache="observation")
@@ -12272,12 +12263,9 @@ def test_pi0_rl_kl_controls_reject_unsupported_models_and_configs():
     disabled_cfg = OmegaConf.create(
         {"actor": {"model": {"model_type": "openpi"}}, "algorithm": {}}
     )
-    assert (
-        build_model_kl_controller(
-            disabled_cfg, model, score_fn=lambda *a, **kw: {}, group=None
-        )
-        is None
-    )
+    assert build_model_kl_controls(
+        disabled_cfg, model, score_fn=lambda *a, **kw: {}, group=None
+    ) == (None, None)
     openpi_cfg = OmegaConf.create(
         {
             "actor": {"model": {"model_type": "openpi"}},
@@ -12285,7 +12273,7 @@ def test_pi0_rl_kl_controls_reject_unsupported_models_and_configs():
         }
     )
     with pytest.raises(NotImplementedError, match="require Pi0RL"):
-        build_model_kl_controller(
+        build_model_kl_controls(
             openpi_cfg, object(), score_fn=lambda *a, **kw: {}, group=None
         )
     openvla_cfg = OmegaConf.create(
@@ -12294,8 +12282,8 @@ def test_pi0_rl_kl_controls_reject_unsupported_models_and_configs():
             "algorithm": {"kl_clip_target": 0.05},
         }
     )
-    with pytest.raises(NotImplementedError, match="currently only support openpi"):
-        build_model_kl_controller(
+    with pytest.raises(NotImplementedError, match="currently only supports openpi"):
+        build_model_kl_controls(
             openvla_cfg, _DummyPolicy(), score_fn=lambda *a, **kw: {}, group=None
         )
 
@@ -12317,7 +12305,7 @@ def test_openpi_kl_controls_hydra_config_integration(monkeypatch):
             cfg.rollout.model.openpi.task = "eval"
         return cfg
 
-    # Combined kl_stop + kl_clip_target derives _collect_kl_stats on a struct Hydra config.
+    # Validation leaves struct Hydra configs untouched without mutating _collect_kl_stats.
     both_cfg = _with_overrides(
         {
             "algorithm.kl_clip_target": 0.05,
@@ -12329,19 +12317,13 @@ def test_openpi_kl_controls_hydra_config_integration(monkeypatch):
         }
     )
     validate_embodied_cfg(both_cfg)
-    assert both_cfg.actor.model.openpi._collect_kl_stats is True
+    assert "_collect_kl_stats" not in both_cfg.actor.model.openpi
 
-    # kl_stop alone does not enable rollout transition stats collection.
     stop_only_cfg = _with_overrides(
         {"algorithm.kl_stop": {"enabled": True, "target_kl": 0.05}}
     )
     validate_embodied_cfg(stop_only_cfg)
-    assert (
-        OmegaConf.select(
-            stop_only_cfg, "actor.model.openpi._collect_kl_stats", default=False
-        )
-        is False
-    )
+    assert "_collect_kl_stats" not in stop_only_cfg.actor.model.openpi
 
     # only_eval skips training KL control checks even with non-training overrides.
     eval_cfg = _with_overrides(
@@ -12400,7 +12382,8 @@ def test_openpi_select_replay_cache_modes_and_rejections():
 
 
 @pytest.mark.parametrize("replay_cache", ["observation", "vision", "prefix"])
-def test_openpi_replay_cache_capture_score_parity(replay_cache):
+@pytest.mark.parametrize("probe_count", [None, 1])
+def test_openpi_replay_cache_capture_score_parity(replay_cache, probe_count):
     torch.manual_seed(0)
     model, _ = _tiny_pi0_rl(train_expert_only=replay_cache != "observation")
     if replay_cache != "observation":
@@ -12408,6 +12391,7 @@ def test_openpi_replay_cache_capture_score_parity(replay_cache):
     model.train()
 
     batch_size = 2
+    expected_rows = batch_size if probe_count is None else probe_count
     forward_inputs = {
         **{
             f"obs_image__{name}": torch.randn(batch_size, 224, 224, 3)
@@ -12425,12 +12409,24 @@ def test_openpi_replay_cache_capture_score_parity(replay_cache):
     }
 
     captured = model.default_forward(
-        forward_inputs, denoise_probe="capture", replay_cache=replay_cache
+        forward_inputs,
+        denoise_probe="capture",
+        denoise_probe_count=probe_count,
+        replay_cache=replay_cache,
     )
     probe = captured["denoise_probe"]
-    scored = model.default_forward(
-        probe["probe_inputs"], denoise_probe="score", replay_cache=replay_cache
+    probe_inputs = probe["probe_inputs"]
+    assert probe["mean"].shape[0] == expected_rows
+    assert probe["std"].shape[0] == expected_rows
+    assert probe_inputs.chains.shape[0] == expected_rows
+    assert (
+        probe_inputs.chains.untyped_storage().nbytes()
+        == probe_inputs.chains.numel() * probe_inputs.chains.element_size()
     )
+    scored = model.default_forward(
+        probe_inputs, denoise_probe="score", replay_cache=replay_cache
+    )
+    assert scored["mean"].shape[0] == expected_rows
 
     torch.testing.assert_close(scored["mean"], probe["mean"])
     torch.testing.assert_close(scored["std"], probe["std"])
@@ -12438,7 +12434,7 @@ def test_openpi_replay_cache_capture_score_parity(replay_cache):
     with torch.no_grad():
         model.action_out_proj.weight.add_(0.25)
     rescored = model.default_forward(
-        probe["probe_inputs"], denoise_probe="score", replay_cache=replay_cache
+        probe_inputs, denoise_probe="score", replay_cache=replay_cache
     )
     assert not torch.allclose(rescored["mean"], probe["mean"])
 

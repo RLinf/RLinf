@@ -5124,6 +5124,66 @@ def _validate_loss_agg_cfg(
             )
 
 
+_KL_STOP_KEYS = frozenset({"enabled", "target_kl", "cache_prefix"})
+
+
+@dataclasses.dataclass(frozen=True)
+class KLStopCfg:
+    """Validated ``algorithm.kl_stop`` settings."""
+
+    enabled: bool = False
+    target_kl: float | None = None
+    cache_prefix: bool = False
+
+
+def validate_positive_target_kl(value: Any, field: str) -> float:
+    """Validate and return a finite positive KL threshold."""
+    if type(value) not in (int, float) or not 0 < value < float("inf"):
+        raise ValueError(f"Expected a finite positive {field}, got {value!r}.")
+    return float(value)
+
+
+def parse_kl_control_cfg(
+    algorithm: Mapping[str, Any],
+) -> tuple[float | None, KLStopCfg]:
+    """Parse ``algorithm.kl_clip_target`` and ``algorithm.kl_stop`` once."""
+    raw_clip = algorithm.get("kl_clip_target")
+    kl_clip_target = (
+        validate_positive_target_kl(raw_clip, "algorithm.kl_clip_target")
+        if raw_clip is not None
+        else None
+    )
+    raw_stop = algorithm.get("kl_stop")
+    if raw_stop is None:
+        return kl_clip_target, KLStopCfg()
+    if not isinstance(raw_stop, Mapping):
+        raise ValueError(f"Expected mapping for algorithm.kl_stop, got {raw_stop!r}.")
+    unknown_keys = sorted(set(raw_stop.keys()) - _KL_STOP_KEYS)
+    if unknown_keys:
+        raise ValueError(
+            f"Unexpected keys in algorithm.kl_stop: {unknown_keys}; "
+            f"expected only {sorted(_KL_STOP_KEYS)}."
+        )
+    enabled = raw_stop.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ValueError(
+            f"Expected boolean algorithm.kl_stop.enabled, got {enabled!r}."
+        )
+    if not enabled:
+        return kl_clip_target, KLStopCfg()
+    cache_prefix = raw_stop.get("cache_prefix", False)
+    if not isinstance(cache_prefix, bool):
+        raise ValueError(
+            f"Expected boolean algorithm.kl_stop.cache_prefix, got {cache_prefix!r}."
+        )
+    target_kl = validate_positive_target_kl(
+        raw_stop.get("target_kl"), "algorithm.kl_stop.target_kl"
+    )
+    return kl_clip_target, KLStopCfg(
+        enabled=True, target_kl=target_kl, cache_prefix=cache_prefix
+    )
+
+
 def _validate_ppo_clip_cfg(algorithm_cfg: DictConfig) -> None:
     """Validate PPO dual-clip and log-ratio clipping options in ``algorithm``."""
     from rlinf.algorithms.utils import resolve_clip_ratio_c
@@ -5252,13 +5312,13 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
     }
     algorithm_cfg = cfg.get("algorithm", None) or {}
     if not only_eval and cfg.runner.task_type != "embodied":
-        if algorithm_cfg.get("kl_clip_target") is not None:
+        kl_clip_target, kl_stop = parse_kl_control_cfg(algorithm_cfg)
+        if kl_clip_target is not None:
             raise ValueError(
                 "algorithm.kl_clip_target is only supported for runner.task_type='embodied', "
                 f"got {cfg.runner.task_type!r}."
             )
-        raw_kl_stop = algorithm_cfg.get("kl_stop")
-        if isinstance(raw_kl_stop, Mapping) and raw_kl_stop.get("enabled", False):
+        if kl_stop.enabled:
             raise ValueError(
                 "algorithm.kl_stop is only supported for runner.task_type='embodied', "
                 f"got {cfg.runner.task_type!r}."
