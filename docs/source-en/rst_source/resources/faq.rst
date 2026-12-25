@@ -273,7 +273,9 @@ On Linux, if LIBERO workers sharing an NVIDIA GPU hang during EGL setup, set ``R
 
 If RLinf cannot identify the GPU by UUID, check that ``MUJOCO_EGL_DEVICE_ID`` selects a single EGL device visible to CUDA.
 
-Workers wait up to 60 seconds for the lock. With locking enabled, the process pool allows 120 seconds for startup and each call by default. Set ``process.rpc_timeout_s`` in the environment config to change that timeout. If the pool times out, check the worker tracebacks before restarting. The kernel releases the lock when the worker exits.
+Each attempt to acquire the lock can take up to 60 seconds. If the wait times out or EGL setup fails during a reset, the worker reports the GPU UUID and the error to the parent process. LIBERO still retries randomization failures.
+
+With locking enabled, the process pool allows 120 seconds for startup and each call by default, including time spent waiting for the lock. Set ``process.rpc_timeout_s`` in the environment config to change the pool timeout. If this deadline expires first, check the worker tracebacks before restarting. The kernel releases the lock when the worker exits.
 
 OSMesa and GLX skip the lock. On Huawei Ascend, set both ``MUJOCO_GL=osmesa`` and ``PYOPENGL_PLATFORM=osmesa`` to render on the CPU.
 

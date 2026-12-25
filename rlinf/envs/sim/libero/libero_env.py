@@ -34,7 +34,11 @@ from omegaconf import DictConfig, OmegaConf
 from rlinf.envs.env import ActionContext
 from rlinf.envs.process import ProcessConfig, per_env
 from rlinf.envs.sim.libero.art_state import ART_PHASES, cluster_features, object_state
-from rlinf.envs.sim.libero.egl_lock import _egl_lock_uuid, _guard_egl_contexts
+from rlinf.envs.sim.libero.egl_lock import (
+    _egl_lock_uuid,
+    _guard_egl_contexts,
+    _reset_with_egl_lock,
+)
 from rlinf.envs.sim.libero.utils import (
     build_interleaved_eval_reset_state_ids,
     distribute_reset_state_ids_round_robin,
@@ -142,8 +146,9 @@ class _LiberoWorkerEnv:
 
     def reset(self, **kwargs: Any) -> Any:
         self._track_subgoals = False
-        with _guard_egl_contexts(self._egl_lock_uuid):
+        if self._egl_lock_uuid is None:
             return self.env.reset(**kwargs)
+        return _reset_with_egl_lock(self.env, self._egl_lock_uuid, **kwargs)
 
     def seed(self, seed: int) -> Any:
         return self.env.seed(seed)

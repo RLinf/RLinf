@@ -19,6 +19,7 @@ import os
 import sys
 from collections import deque
 from contextlib import closing
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
@@ -297,18 +298,31 @@ def GLContext(stall=False, fail=False):
         """
 from robosuite.utils import binding_utils
 
+class Simulator:
+    def reset(self, hard, fail, stall):
+        if self.retry:
+            self.retry = False
+            raise ValueError("randomization failed")
+        return binding_utils.GLContext(fail=fail, stall=stall) if hard else False
+
 class OffScreenRenderEnv:
     def __init__(self, **kwargs):
+        self.env = Simulator()
         self.initial = binding_utils.GLContext()
 
-    def reset(self, hard=True, fail=False, stall=False):
-        try:
-            return [self.initial, binding_utils.GLContext(fail=fail, stall=stall) if hard else False]
-        except ValueError:
-            # LIBERO can retry reset without propagating the renderer failure.
-            return self.reset()
+    def reset(self, hard=True, fail=False, stall=False, retry=False):
+        self.env.retry = retry
+        while True:
+            try:
+                result = self.env.reset(hard, fail, stall)
+            except Exception:
+                # ControlEnv.reset in LIBERO 0.1.3 retries even renderer errors.
+                fail = False
+                continue
+            return [self.initial, result]
 
     def step(self, action):
+        assert "reset" not in vars(self.env)
         return [False], 0, False, {}
 
     def seed(self, seed):
@@ -353,7 +367,7 @@ def test_libero_locks_each_context_creation(egl_simulator):
     create, gpu = egl_simulator
     with closing(create()) as vector:
         assert vector.process_config.rpc_timeout_s == 120
-        np.testing.assert_array_equal(vector.on([0]).reset(), [[True, True]])
+        np.testing.assert_array_equal(vector.on([0]).reset(retry=True), [[True, True]])
         np.testing.assert_array_equal(vector.on([0]).reset(), [[True, True]])
         vector.reconfigure({"seed": 42})
         np.testing.assert_array_equal(vector.on([0]).reset(), [[True, True]])
@@ -373,6 +387,25 @@ def test_libero_reports_egl_failure_even_if_reset_retries(egl_simulator):
         with pytest.raises(RuntimeError, match=f"GPU={gpu}.*bad EGL configuration"):
             vector.on([0]).reset(fail=True)
     with _reserve_gpu(gpu, timeout=0):
+        pass
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract sockets")
+def test_libero_reset_reports_persistent_egl_contention(egl_simulator, monkeypatch):
+    from rlinf.envs.sim.libero import egl_lock
+
+    create, gpu = egl_simulator
+    reserve = egl_lock._reserve_gpu
+    # Fork inherits the short lock deadline. The parent holds the real socket
+    # throughout reset, so a retry loop would hit the pool timeout instead.
+    monkeypatch.setattr(egl_lock, "_reserve_gpu", partial(reserve, timeout=0.05))
+    with closing(create(start_method="fork", rpc_timeout_s=3)) as vector:
+        with (
+            reserve(gpu),
+            pytest.raises(RuntimeError, match=f"Could not reserve GPU {gpu}"),
+        ):
+            vector.on([0]).reset()
+    with reserve(gpu, timeout=0):
         pass
 
 

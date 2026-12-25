@@ -15,6 +15,8 @@
 
 """Coordinate LIBERO offscreen context creation across Linux workers."""
 
+from __future__ import annotations
+
 import errno
 import os
 import socket
@@ -22,9 +24,14 @@ import sys
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from rlinf.utils.logging import get_logger
+if TYPE_CHECKING:
+    from libero.libero.envs.env_wrapper import ControlEnv
+
+
+class _EGLSetupError(RuntimeError):
+    """A lock or driver error that LIBERO must not retry during reset."""
 
 
 def _egl_lock_uuid(env: Mapping[str, str]) -> str | None:
@@ -85,28 +92,50 @@ def _guard_egl_contexts(uuid: str | None) -> Iterator[None]:
     from robosuite.utils import binding_utils
 
     original = binding_utils.GLContext
-    failure = None
 
     def create_context(*args: Any, **kwargs: Any) -> Any:
-        nonlocal failure
         try:
             with _reserve_gpu(uuid):
                 return original(*args, **kwargs)
         except Exception as exc:
-            # LIBERO's ControlEnv.reset can retry even after a renderer failure.
-            # Keep the first error if a subsequent attempt succeeds.
-            if failure is None:
-                failure = RuntimeError(
-                    f"LIBERO worker pid={os.getpid()} rank={os.environ.get('RANK', '?')} "
-                    f"GPU={uuid} failed during EGL setup: {exc}"
-                )
-                get_logger().error("%s", failure)
-            raise
+            raise _EGLSetupError(
+                f"LIBERO worker pid={os.getpid()} rank={os.environ.get('RANK', '?')} "
+                f"GPU={uuid} failed during EGL setup: {exc}"
+            ) from exc
 
     binding_utils.GLContext = create_context
     try:
         yield
-        if failure is not None:
-            raise failure
     finally:
         binding_utils.GLContext = original
+
+
+def _reset_with_egl_lock(env: ControlEnv, uuid: str, **kwargs: Any) -> Any:
+    """Keep LIBERO's randomization retries and observation processing intact."""
+    simulator = env.env
+    reset = simulator.reset
+    instance_reset = "reset" in vars(simulator)
+    failure: _EGLSetupError | None = None
+
+    def reset_once(*args: Any, **options: Any) -> Any:
+        nonlocal failure
+        try:
+            return reset(*args, **options)
+        except _EGLSetupError as exc:
+            # ControlEnv.reset retries every exception in a finally block.
+            # End that loop and raise the error before any observation escapes.
+            failure = exc
+            return {}
+
+    with _guard_egl_contexts(uuid):
+        simulator.reset = reset_once
+        try:
+            obs = env.reset(**kwargs)
+        finally:
+            if instance_reset:
+                simulator.reset = reset
+            else:
+                del simulator.reset
+    if failure is not None:
+        raise failure
+    return obs
