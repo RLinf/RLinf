@@ -109,7 +109,12 @@ def test_robopaint_catalog_uses_relative_verified_metadata_without_dataset_root(
         "subject_mask_sha256": "b" * 64,
     }
     catalog.write_text(json.dumps(task) + "\n", encoding="utf-8")
-    args = SimpleNamespace(robopaint_catalog=catalog, output_dir=output, split="train")
+    args = SimpleNamespace(
+        robopaint_catalog=catalog,
+        robopaint_stage=None,
+        output_dir=output,
+        split="train",
+    )
     write_tasks(args)
     data = (output / "train.jsonl").read_bytes()
     row = json.loads(data)
@@ -122,6 +127,38 @@ def test_robopaint_catalog_uses_relative_verified_metadata_without_dataset_root(
     catalog.write_text(json.dumps(task) + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="relative POSIX path"):
         write_tasks(args)
+
+
+def test_robopaint_combined_catalog_keeps_only_requested_stage(tmp_path):
+    script = (
+        Path(__file__).resolve().parents[3] / "examples/agent/rpent/prepare_tasks.py"
+    )
+    catalog = tmp_path / "catalog.jsonl"
+    rows = [
+        {
+            "task_name": f"scene_{stage}",
+            "dataset_version": "v2",
+            "goal": "Paint the scene.",
+            "reference_image": f"stage{stage}/reference.png",
+            "reference_sha256": "a" * 64,
+        }
+        for stage in (1, 2, 3)
+    ]
+    rows[1].update(subject_mask="stage2/mask.png", subject_mask_sha256="b" * 64)
+    catalog.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    write_tasks = runpy.run_path(str(script))["write_robopaint_tasks"]
+    for stage in (1, 2):
+        output = tmp_path / f"stage{stage}"
+        write_tasks(
+            SimpleNamespace(
+                robopaint_catalog=catalog,
+                robopaint_stage=stage,
+                output_dir=output,
+                split="train",
+            )
+        )
+        row = json.loads((output / "train.jsonl").read_text())
+        assert row["query_id"] == f"robopaint:v2:scene_{stage}:seed107"
 
 
 def test_episode_task_parsing():
@@ -729,6 +766,19 @@ def test_trajectory_level_replica_affinity_balances_evenly() -> None:
     assert dict(counts) == dict.fromkeys(range(8), 36)
 
 
+def test_rpent_defaults_to_stage1_on_128_gpus(monkeypatch, capsys) -> None:
+    entry = Path(__file__).resolve().parents[3] / "examples/agent/rpent/train.py"
+    monkeypatch.setattr(sys, "argv", [str(entry), "--cfg", "job"])
+    runpy.run_path(str(entry), run_name="__main__")
+    cfg = OmegaConf.create(capsys.readouterr().out)
+
+    assert cfg.cluster.num_nodes == 16
+    placement = cfg.cluster.component_placement
+    assert placement.actor == placement.rollout == "0-127"
+    assert len(mixed_simulators(cfg)) == 5
+    assert (cfg.runner.max_steps, cfg.runner.save_interval) == (65, 13)
+
+
 def test_rpent_sync_and_async_configs_resolve_and_validate(monkeypatch) -> None:
     """Verify 4B async smoke, 27B Stage 1/2, and scaling ablation configs resolve and validate."""
     from pathlib import Path
@@ -974,6 +1024,102 @@ def test_versioned_trajectory_records_and_staleness_metrics():
     assert metrics["data_staleness/max"] == 2
     assert abs(metrics["data_staleness/token_mean"] - (2.0 - 5.0 / 6.0)) < 1e-6
     assert metrics["cross_version_call_ratio"] == 0.5
+
+
+def test_robodojo_paper_split_orders_by_seed_task_layout(tmp_path):
+    script = (
+        Path(__file__).resolve().parents[3] / "examples/agent/rpent/prepare_tasks.py"
+    )
+    for task in ("general_pickup", "align_blocks", "_task"):
+        (tmp_path / f"{task}.yml").touch()
+    runpy.run_path(str(script))["write_robodojo_tasks"](
+        SimpleNamespace(
+            robodojo_tasks=tmp_path,
+            output_dir=tmp_path,
+            split="train",
+            robodojo_env_cfg_type="arx_x5",
+            seeds="all",
+            layouts="0-19",
+        )
+    )
+    rows = (tmp_path / "train.jsonl").read_text().splitlines()
+    assert [json.loads(line)["query_id"] for line in rows] == [
+        f"robodojo-{task}-s{seed}-l{layout}"
+        for seed in range(3)
+        for task in ("align_blocks", "general_pickup")
+        for layout in range(20)
+    ]
+
+
+def test_robotwin_training_pool_preserves_fallback_seeds(tmp_path):
+    script = (
+        Path(__file__).resolve().parents[3] / "examples/agent/rpent/prepare_tasks.py"
+    )
+    catalog = tmp_path / "train_seeds.json"
+    entries = [
+        {"seed": 2, "task_language": "adjust bottle", "fallback_seeds": [3, 5]},
+        {"seed": 3, "task_language": "adjust bottle"},
+    ]
+    catalog.write_text(
+        json.dumps(
+            {"task_config": "demo_randomized", "tasks": {"adjust_bottle": entries}}
+        )
+    )
+    runpy.run_path(str(script))["write_robotwin_tasks"](
+        SimpleNamespace(robotwin_seeds=catalog, output_dir=tmp_path, split="train")
+    )
+    first, second = [
+        episode_task(json.loads(line)["answer"])
+        for line in (tmp_path / "train.jsonl").read_text().splitlines()
+    ]
+    assert first["seed"] == 2 and first["fallback_seeds"] == [3, 5]
+    assert second["seed"] == 3 and "fallback_seeds" not in second
+
+
+def test_libero_long_preserves_stage1_pool(tmp_path, monkeypatch):
+    script = (
+        Path(__file__).resolve().parents[3] / "examples/agent/rpent/prepare_tasks.py"
+    )
+    bddl = tmp_path / "mug.bddl"
+    bddl.write_text("(:language Pick up the   red mug.)", encoding="utf-8")
+    bench = SimpleNamespace(
+        n_tasks=1,
+        get_task_init_states=lambda task: [[0.0]],
+        get_task=lambda task: SimpleNamespace(language="Pick up the mug."),
+        get_task_bddl_file_path=lambda task: str(bddl),
+    )
+    sdk = SimpleNamespace(
+        benchmark=SimpleNamespace(get_benchmark=lambda suite: lambda: bench)
+    )
+    monkeypatch.setitem(sys.modules, "liberopro.liberopro", sdk)
+    monkeypatch.setitem(sys.modules, "libero.libero", sdk)
+    monkeypatch.setenv("LIBERO_TYPE", "pro")
+    prepare = runpy.run_path(str(script))["main"]
+    command = [str(script), "--output-dir", str(tmp_path)]
+    for flags in (
+        [],
+        ["--libero-10"],
+        ["--libero-10", "--libero-type", "standard", "--split", "eval"],
+    ):
+        monkeypatch.setattr(sys, "argv", [*command, *flags])
+        prepare()
+
+    for split, suites, prompt in (
+        (
+            "train",
+            ["libero_goal", "libero_spatial", "libero_object"],
+            "Pick up the red mug.",
+        ),
+        ("libero_10", ["libero_10"], "Pick up the red mug."),
+        ("eval", ["libero_10"], "Pick up the mug."),
+    ):
+        data = (tmp_path / f"{split}.jsonl").read_bytes()
+        manifest = json.loads((tmp_path / f"{split}-manifest.json").read_bytes())
+        rows = [json.loads(line) for line in data.splitlines()]
+        assert [episode_task(row["answer"])["suite"] for row in rows] == suites
+        assert {row["prompt"] for row in rows} == {prompt}
+        assert manifest["suites"] == suites
+        assert manifest["files"][split]["sha256"] == hashlib.sha256(data).hexdigest()
 
 
 def test_metaworld_task_pools(tmp_path, monkeypatch):
