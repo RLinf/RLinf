@@ -197,34 +197,38 @@ class SuperMimicRunner(EmbodiedRunner):
         return os.path.join(root, f"global_step_{max(steps)}") if steps else None
 
     def init_workers(self) -> None:
-        rollout_handle = self.rollout.init_worker()
-        env_handle = self.env.init_worker()
-        rollout_handle.wait()
-        env_handle.wait()
-        self.actor.init_worker().wait()
+        try:
+            rollout_handle = self.rollout.init_worker()
+            env_handle = self.env.init_worker()
+            rollout_handle.wait()
+            env_handle.wait()
+            self.actor.init_worker().wait()
 
-        resume_dir = self.cfg.runner.get("resume_dir", None)
-        if resume_dir == "auto":
-            resume_dir = self._latest_checkpoint()
-            if resume_dir is None:
-                self.logger.info(
-                    "resume_dir=auto found no complete checkpoint under "
-                    f"{self._checkpoint_root()}; starting from scratch."
-                )
-        if not resume_dir:
-            return
-        self.logger.info(
-            f"Resuming from {resume_dir}. Networks, optimizers, reset statistics "
-            "and RNG are restored; the replay and simulator state are not saved, "
-            "so the run refills the replay before its next update."
-        )
-        self.global_step = parse_global_step_from_checkpoint_path(resume_dir)
-        self.actor.load_checkpoint(os.path.join(resume_dir, "actor")).wait()
-        self.env.load_checkpoint(os.path.join(resume_dir, "env")).wait()
-        with open(os.path.join(resume_dir, _RUNNER_STATE)) as file:
-            state = json.load(file)
-        self.anchor = state["anchor"]
-        self.env_steps = int(state["env_steps"])
+            resume_dir = self.cfg.runner.get("resume_dir", None)
+            if resume_dir == "auto":
+                resume_dir = self._latest_checkpoint()
+                if resume_dir is None:
+                    self.logger.info(
+                        "resume_dir=auto found no complete checkpoint under "
+                        f"{self._checkpoint_root()}; starting from scratch."
+                    )
+            if not resume_dir:
+                return
+            self.logger.info(
+                f"Resuming from {resume_dir}. Networks, optimizers, reset statistics "
+                "and RNG are restored; the replay and simulator state are not saved, "
+                "so the run refills the replay before its next update."
+            )
+            self.global_step = parse_global_step_from_checkpoint_path(resume_dir)
+            self.actor.load_checkpoint(os.path.join(resume_dir, "actor")).wait()
+            self.env.load_checkpoint(os.path.join(resume_dir, "env")).wait()
+            with open(os.path.join(resume_dir, _RUNNER_STATE)) as file:
+                state = json.load(file)
+            self.anchor = state["anchor"]
+            self.env_steps = int(state["env_steps"])
+        except BaseException:
+            self._finish_run(close_env_proxy=False)
+            raise
 
     def _save_checkpoint(self) -> None:
         self.logger.info(f"Saving checkpoint at step {self.global_step}.")
@@ -311,46 +315,48 @@ class SuperMimicRunner(EmbodiedRunner):
     def run(self) -> None:
         start_step = self.global_step
         start_time = time.time()
-        self._logged_step = start_step
-        self._set_global_step()
-        self.update_rollout_weights()
+        try:
+            self._logged_step = start_step
+            self._set_global_step()
+            self.update_rollout_weights()
 
-        while self.global_step < self.max_steps:
-            step = self.global_step
-            profiled_step = step if self._should_profile_step(step) else None
-            if profiled_step is not None:
-                self._open_profiling_window(profiled_step)
-            with self.timer("step"):
-                with self.timer("generate_rollouts"):
-                    env_handle, rollout_handle, due = self._collect_until_update()
-                # check_progress matches exact multiples, so a batch that would
-                # pass a save or evaluation step stops on that step first.
-                spans = boundary_update_spans(
-                    step,
-                    due,
-                    self.max_steps,
-                    int(self.cfg.runner.save_interval),
-                    int(self.cfg.runner.val_check_interval),
-                )
-                (
-                    actor_handle,
+            while self.global_step < self.max_steps:
+                step = self.global_step
+                profiled_step = step if self._should_profile_step(step) else None
+                if profiled_step is not None:
+                    self._open_profiling_window(profiled_step)
+                with self.timer("step"):
+                    with self.timer("generate_rollouts"):
+                        env_handle, rollout_handle, due = self._collect_until_update()
+                    # check_progress matches exact multiples, so a batch that would
+                    # pass a save or evaluation step stops on that step first.
+                    spans = boundary_update_spans(
+                        step,
+                        due,
+                        self.max_steps,
+                        int(self.cfg.runner.save_interval),
+                        int(self.cfg.runner.val_check_interval),
+                    )
+                    (
+                        actor_handle,
+                        training_metrics,
+                        eval_metrics,
+                        last_step,
+                        span_durations,
+                    ) = self._execute_update_spans(spans)
+                if profiled_step is not None:
+                    self._close_profiling_window(profiled_step)
+                self._log_iteration(
+                    last_step,
+                    start_time,
+                    start_step,
+                    (env_handle, rollout_handle, actor_handle),
                     training_metrics,
                     eval_metrics,
-                    last_step,
                     span_durations,
-                ) = self._execute_update_spans(spans)
-            if profiled_step is not None:
-                self._close_profiling_window(profiled_step)
-            self._log_iteration(
-                last_step,
-                start_time,
-                start_step,
-                (env_handle, rollout_handle, actor_handle),
-                training_metrics,
-                eval_metrics,
-                span_durations,
-            )
-        self._finish_run()
+                )
+        finally:
+            self._finish_run()
 
     def _execute_update_spans(
         self, spans: list[int]

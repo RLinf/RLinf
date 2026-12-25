@@ -115,6 +115,7 @@ rollout
     cuda_graph_max_bs: 128
 
     sglang:
+      backend_type: server        # [server, engine]
       attention_backend: triton   # [flashinfer, triton]
       decode_log_interval: 500000
       use_torch_compile: False
@@ -174,6 +175,8 @@ rollout
 
    * - Parameter
      - Description
+   * - ``rollout.sglang.backend_type``
+     - Launch SGLang as a managed HTTP subprocess (``server``, recommended) or in-process (``engine``, default for legacy synchronous configs). Required to be ``server`` for async training, :doc:`session_server`, and ``rollout.sglang.env``.
    * - ``rollout.sglang.attention_backend``
      - Attention kernel backend (``flashinfer`` or ``triton``).
    * - ``rollout.sglang.decode_log_interval``
@@ -182,6 +185,37 @@ rollout
      - Enable ``torch.compile`` inside SGLang.
    * - ``rollout.sglang.torch_compile_max_bs``
      - Max batch size eligible for ``torch.compile``.
+   * - ``rollout.sglang.env``
+     - String key-value environment variables for ``server`` subprocesses (quote numbers such as ``"1"`` in YAML). When :doc:`session_server` is enabled, set ``session_server.engine_keep_alive_s`` instead of ``SGLANG_TIMEOUT_KEEP_ALIVE``.
+   * - ``rollout.sglang.<option>``
+     - Additional SGLang options, forwarded in both ``engine`` and ``server`` modes and checked against the installed SGLang version when rollout workers initialize.
+
+Example ``rollout.sglang`` tuning block:
+
+.. code:: yaml
+
+  rollout:
+    sglang:
+      backend_type: server
+      attention_backend: flashinfer
+      # Speculative decoding (checkpoints with NEXTN / MTP draft heads only)
+      # speculative_algorithm: NEXTN
+      # speculative_eagle_topk: 1
+      # speculative_num_steps: 3
+      # speculative_num_draft_tokens: 4
+      # speculative_attention_mode: decode
+      # Hybrid Mamba cache tuning (hybrid Mamba models only)
+      # max_mamba_cache_size: 160
+      # mamba_scheduler_strategy: extra_buffer   # mamba_radix_cache_strategy on SGLang 0.5.22+
+      # Subprocess environment variables (supported with backend_type: server)
+      # env:
+      #   SGLANG_MM_PRECOMPUTE_HASH: "1"
+
+Do not set runtime-assigned or RLinf-managed fields (such as ``host``, ``port``, ``pp_size``, or ``load_format``) or options already managed at the top level of ``rollout`` (such as tensor parallelism, GPU memory utilization, or CUDA graph batch size).
+
+.. note::
+
+   For speculative decoding in RL training, leave SGLang's acceptance thresholds unset or set them to ``1.0``; RLinf rejects other values to keep rollout sampling unbiased. Only Megatron Qwen3.5 with ``actor.model.load_mtp: true`` syncs draft weights from the actor. For other models, RLinf loads draft weights from the checkpoint and preserves them across GPU memory offload and resume.
 
 **vLLM backend (``rollout.vllm``):**
 

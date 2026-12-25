@@ -16,7 +16,7 @@ GR00T 强化学习
 
 .. note::
 
-   RLinf 同时支持 GR00T-N1.5、GR00T-N1.6 和 GR00T-N1.7。N1.6 引入了流匹配动作头、FSDP 训练和更强的跨具身支持；N1.7 则进一步将官方 backbone 升级到 Cosmos-Reason2-2B / Qwen3-VL，并显著扩展了官方通用 state/action 空间。版本差异以 **N1.5** / **N1.6** / **N1.7** 标注区分。本页的 AMD、昇腾与 MUSA 步骤适用于 N1.5 + LIBERO 或 ManiSkill；昇腾还可运行 N1.6 与 N1.7，其余组合在这些后端上需要分别验证。
+   RLinf 同时支持 GR00T-N1.5、GR00T-N1.6 和 GR00T-N1.7。N1.6 引入了流匹配动作头、FSDP 训练和更强的跨具身支持；N1.7 则进一步将官方 backbone 升级到 Cosmos-Reason2-2B / Qwen3-VL，并显著扩展了官方通用 state/action 空间。版本差异以 **N1.5** / **N1.6** / **N1.7** 标注区分。本页的 AMD、昇腾、MUSA 与昆仑芯步骤适用于 N1.5 + LIBERO 或 ManiSkill；昇腾与昆仑芯还可运行 N1.6 与 N1.7，其余组合在这些后端上需要分别验证。
 
 概览
 ----------------------------------------
@@ -44,7 +44,7 @@ GR00T 强化学习
    .. grid-item-card:: 硬件
       :text-align: center
 
-      NVIDIA CUDA · :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <gr00t-hardware>`\ （N1.5，LIBERO · ManiSkill）
+      NVIDIA CUDA · :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA · 昆仑芯 XPU <gr00t-hardware>`\ （LIBERO · ManiSkill）
 
 | **你将完成：** 安装目标 GR00T 版本 → 下载 SFT / 任务 checkpoint → 选择配置 → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 一个 GR00T LIBERO checkpoint（见下文）。
@@ -104,7 +104,7 @@ GR00T 强化学习
 
 .. include:: _setup_common.rst
 
-NVIDIA CUDA 支持 GR00T N1.5、N1.6 和 N1.7（在下方选择对应版本标签页）。AMD ROCm、华为昇腾 CANN 和摩尔线程 MUSA 支持 GR00T N1.5 在 LIBERO 和 ManiSkill 上运行，昇腾还支持 N1.6 与 N1.7 在 LIBERO 上运行。AMD 与 MUSA 上的 N1.6、N1.7，以及所有非 NVIDIA 后端上的 IsaacLab，尚未验证。
+NVIDIA CUDA 支持 GR00T N1.5、N1.6 和 N1.7（在下方选择对应版本标签页）。AMD ROCm、华为昇腾 CANN、摩尔线程 MUSA 和昆仑芯 XPU 支持 GR00T N1.5 在 LIBERO 和 ManiSkill 上运行。昇腾还支持 N1.6 与 N1.7 在 LIBERO 上运行，昆仑芯 XPU 还支持 N1.6 在 LIBERO 上运行以及 N1.7 在 LIBERO 和 ManiSkill 上运行。AMD 与 MUSA 上的 N1.6、N1.7，以及所有非 NVIDIA 后端上的 IsaacLab，尚未验证。
 
 .. tab-set::
 
@@ -173,7 +173,7 @@ NVIDIA CUDA 支持 GR00T N1.5、N1.6 和 N1.7（在下方选择对应版本标�
          pip install rlinf-cli
          rlinf install embodied --model gr00t_n1d6 --env maniskill_libero && source .venv/bin/activate
 
-      在 **华为昇腾 CANN** 上运行时，在 ``embodied`` 前加上 ``--platform ascend``\ （容器、驱动与 OSMesa 软件渲染配置见 **华为昇腾 CANN** 标签页）。
+      在 **华为昇腾 CANN** 或 **昆仑芯 XPU** 上运行时，在 ``embodied`` 前加上 ``--platform ascend`` 或 ``--platform kunlun``\ （容器、驱动与 OSMesa 软件渲染配置见对应的硬件标签页）。
 
       **2. 下载模型**
 
@@ -208,7 +208,7 @@ NVIDIA CUDA 支持 GR00T N1.5、N1.6 和 N1.7（在下方选择对应版本标�
          pip install rlinf-cli
          rlinf install embodied --model gr00t_n1d7 --env maniskill_libero && source .venv/bin/activate
 
-      在 **华为昇腾 CANN** 上运行时，在 ``embodied`` 前加上 ``--platform ascend``\ （容器、驱动与 OSMesa 软件渲染配置见 **华为昇腾 CANN** 标签页）。
+      在 **华为昇腾 CANN** 或 **昆仑芯 XPU** 上运行时，在 ``embodied`` 前加上 ``--platform ascend`` 或 ``--platform kunlun``\ （容器、驱动与 OSMesa 软件渲染配置见对应的硬件标签页）。
 
       **2. 下载模型**
 
@@ -445,6 +445,75 @@ NVIDIA CUDA 支持 GR00T N1.5、N1.6 和 N1.7（在下方选择对应版本标�
              model_path: /path/to/maniskill-gr00t-checkpoint
              obs_converter_type: maniskill
              embodiment_tag: maniskill_widowx
+
+   .. tab-item:: 昆仑芯 XPU
+      :sync: kunlun
+
+      下方步骤覆盖 GR00T N1.5 在 LIBERO 和 ManiSkill 上的运行。运行 N1.6 或 N1.7 时，请在基础镜像中使用 ``--model gr00t_n1d6`` 或 ``--model gr00t_n1d7`` 安装环境，并按对应版本标签页下载权重与修改配置。
+
+      **1. 安装环境**
+
+      .. include:: _kunlun_libero.rst
+         :end-before: .. model-image
+
+      进入容器后，创建并激活 GR00T N1.5 环境：
+
+      .. code-block:: bash
+
+         pip install rlinf-cli
+         rlinf install --platform kunlun embodied --model gr00t --env maniskill_libero && source .venv/bin/activate
+
+      .. include:: _kunlun_libero.rst
+         :start-after: .. model-image
+
+      模型镜像已预装 GR00T N1.5 环境。进入容器后，激活该环境并安装 RLinf CLI。
+
+      .. code-block:: bash
+
+         source switch_env gr00t
+         pip install rlinf-cli
+
+      **2. 下载模型**
+
+      下载 GR00T N1.5 的 LIBERO-Spatial SFT checkpoint：
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-Gr00t-SFT-Spatial --local-dir ./RLinf-Gr00t-SFT-Spatial
+
+      .. include:: _model_path.rst
+
+      **3. 启动 LIBERO 训练**
+
+      在 ``examples/embodiment/config/libero_spatial_ppo_gr00t.yaml`` 中设置模型路径，并在已激活的环境中启用软件渲染：
+
+      .. include:: _libero_osmesa.rst
+         :end-before: .. end-osmesa-env
+
+      启动 PPO 训练：
+
+      .. code-block:: bash
+
+         rlinf train libero_spatial_ppo_gr00t
+
+      **在昆仑芯 XPU 上运行 ManiSkill**
+
+      ManiSkill 和 LIBERO 共用第 1 步配置的 GR00T 环境。运行以下命令前，确认环境已激活。
+
+      .. include:: _kunlun_maniskill.rst
+
+      从一个 ManiSkill 任务配置开始，选择 metadata 中带有 ``maniskill_widowx`` embodiment head 的 GR00T checkpoint，填写以下 ``actor.model`` 字段（rollout 自动继承 ``model_path``），确认 action shape 与 normalization statistics 一致后，通过 ``rlinf train`` 启动训练：
+
+      .. code-block:: yaml
+
+         actor:
+           model:
+             model_type: gr00t
+             model_path: /path/to/maniskill-gr00t-checkpoint
+             obs_converter_type: maniskill
+             embodiment_tag: maniskill_widowx
+
+      在 ManiSkill 上运行 GR00T N1.7 时，将 ``model_type`` 改为 ``gr00t_n1d7``，并按 **GR00T N1.7** 标签页的说明将 ``backbone_model_path`` 指向本地 ``Cosmos-Reason2-2B`` 目录。
 
 可视化与结果
 ----------------------------------------

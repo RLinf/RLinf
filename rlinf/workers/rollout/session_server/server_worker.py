@@ -18,7 +18,7 @@ A single :class:`SessionServerWorker` class mediates between callers
 (``AgentLoopWorker``, ``EnvWorker``, or external clients) and SGLang backends
 (a shared :class:`SGLangRouterWorker` or direct server URLs):
 
-- Transport is selectable per workflow: HTTP via lazy FastAPI + uvicorn
+- Transport is selectable per workflow: HTTP via :class:`~rlinf.scheduler.HTTPServer`
   (``http_server.py``) or RLinf channels (:class:`ChannelSessionProxy`).
 - Domain/protocol logic is delegated symmetrically to pure-Python plugins:
   :class:`AgenticEntry` (with :class:`ChatCompletions`) for agentic LLM
@@ -43,6 +43,10 @@ from rlinf.workers.rollout.session_server.embodied_entry import EmbodiedEntry
 from rlinf.workers.rollout.session_server.payload import (
     PayloadWriter,
     estimate_payload_bytes,
+)
+from rlinf.workers.rollout.session_server.payload_disk_store import (
+    PayloadDiskOffloadConfig,
+    PayloadDiskStore,
 )
 from rlinf.workers.rollout.session_server.proxy import (
     EmbodiedInferRequest,
@@ -69,8 +73,8 @@ class SessionServerWorker(Worker):
 
     - **Agentic mode**: mounts :class:`AgenticEntry` (with optional
       :class:`ChatCompletions`) and serves ``/sessions/*``, ``/groups/*``, and
-      OpenAI ``/v1/chat/completions`` over FastAPI + uvicorn, emitting
-      :class:`PayloadPart` records through :class:`PayloadWriter`.
+      OpenAI ``/v1/chat/completions`` over :class:`~rlinf.scheduler.HTTPServer`,
+      emitting :class:`PayloadPart` records through :class:`PayloadWriter`.
     - **Embodied mode**: mounts :class:`EmbodiedEntry` + ``SGLangEmbodiedAdapter``
       and serves concurrent :class:`EmbodiedInferRequest` RPCs over channels,
       emitting ``PolicyPart`` and ``EnvPart`` records through
@@ -129,6 +133,10 @@ class SessionServerWorker(Worker):
         self._backend_clients: list[InferenceHTTPClient] = []
         self._next_backend_index = 0
         self._payload_writer: Optional[PayloadWriter] = None
+        self._disk_offload_config: Optional[PayloadDiskOffloadConfig] = (
+            self._parse_disk_offload_config(cfg)
+        )
+        self._disk_store: Optional[PayloadDiskStore] = None
         self._http_server: Optional[Any] = None
         self._http_server_task: Optional[asyncio.Task] = None
         self._channel_server_task: Optional[asyncio.Task] = None
@@ -157,6 +165,27 @@ class SessionServerWorker(Worker):
             )
         else:
             self._only_eval = False
+
+    @staticmethod
+    def _parse_disk_offload_config(
+        cfg: DictConfig,
+    ) -> Optional[PayloadDiskOffloadConfig]:
+        """Parse optional ``session_server.disk_offload`` settings from ``cfg``."""
+        from rlinf.config import normalize_disk_offload_cfg
+
+        raw_offload = OmegaConf.select(cfg, "session_server.disk_offload", default=None)
+        normalized = normalize_disk_offload_cfg(raw_offload, validate_ranges=True)
+        if normalized["dir"] is None:
+            return None
+        return PayloadDiskOffloadConfig(
+            offload_dir=normalized["dir"],
+            shared_storage=normalized["shared_storage"],
+            max_memory_bytes=normalized["max_memory_bytes"],
+            min_offload_bytes=normalized["min_offload_bytes"],
+            max_disk_bytes=normalized["max_disk_bytes"],
+            io_threads=normalized["io_threads"],
+            compression=normalized["compression"],
+        )
 
     async def set_backend_endpoints(
         self,
@@ -259,6 +288,9 @@ class SessionServerWorker(Worker):
             history_bytes, media_bytes = self._agentic_entry.multimodal_storage_bytes()
             metrics["session_server/retained_history_bytes"] = history_bytes
             metrics["session_server/media_store_bytes"] = media_bytes
+        if self._disk_store is not None:
+            for key, value in (await self._disk_store.collect_metrics()).items():
+                metrics[f"session_server/{key}"] = value
         return metrics
 
     async def init_worker(self) -> None:
@@ -410,6 +442,7 @@ class SessionServerWorker(Worker):
             host=self._host,
             port=self._port,
             keep_alive_s=self._keep_alive_s,
+            disk_store=self._disk_store,
         )
 
     async def _start_http_server(self) -> None:
@@ -535,12 +568,21 @@ class SessionServerWorker(Worker):
             await self.set_backend_endpoints(
                 router_url=router_url, keepalive_timeout=4.0
             )
+        disk_store: Optional[PayloadDiskStore] = None
+        if self._disk_offload_config is not None:
+            disk_store = PayloadDiskStore(
+                self._disk_offload_config,
+                server_index=self._server_index,
+                get_base_url=self._get_media_base_url,
+            )
+            self._disk_store = disk_store
         writer = PayloadWriter(
             my_payload_channels,
             max_pending_bytes=self._max_pending_payload_bytes,
             put_timeout_s=self._payload_put_timeout_s,
             on_write_failure=self._agentic_entry.note_write_failure,
             on_peer_failure=lambda exc: self._fail_serving("payload put", exc),
+            disk_store=disk_store,
         )
         self._payload_writer = writer
         self._agentic_entry.bind_runtime(
@@ -555,6 +597,13 @@ class SessionServerWorker(Worker):
                 await writer.aclose()
             except BaseException:
                 pass
+            if self._disk_store is not None:
+                store = self._disk_store
+                self._disk_store = None
+                try:
+                    await store.aclose()
+                except BaseException:
+                    pass
             raise
 
     async def _start_embodied_serving(
@@ -812,6 +861,16 @@ class SessionServerWorker(Worker):
                 if first_error is None:
                     first_error = exc
 
+        if self._disk_store is not None:
+            store = self._disk_store
+            self._disk_store = None
+            try:
+                await store.aclose()
+            except BaseException as exc:
+                self.log_error(f"Failed closing PayloadDiskStore: {exc!r}")
+                if first_error is None:
+                    first_error = exc
+
         try:
             await self._close_backend_clients()
         except BaseException as exc:
@@ -823,6 +882,16 @@ class SessionServerWorker(Worker):
 
         if first_error is not None:
             raise first_error
+
+    def _shutdown(self, unregister: bool = True):
+        """Close any remaining disk offload store when the worker actor terminates."""
+        try:
+            if self._disk_store is not None:
+                store = self._disk_store
+                self._disk_store = None
+                store.close()
+        finally:
+            super()._shutdown(unregister=unregister)
 
     def _resolve_advertised_host(self, *, fallback_loopback: bool = False) -> str:
         host = self._host

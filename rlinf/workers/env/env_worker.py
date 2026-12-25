@@ -13,15 +13,17 @@
 # limitations under the License.
 
 import asyncio
+import contextlib
 import copy
 import inspect
 import time
 from collections import defaultdict
-from typing import Any, Literal
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal, cast, get_args
 
 import numpy as np
 import torch
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, ListConfig, OmegaConf, open_dict
 
 from rlinf.algorithms.prefix_off_policy.config import (
     is_gate_trace_enabled,
@@ -36,13 +38,12 @@ from rlinf.data.schema.embodied_types import (
     TrajectoryKey,
     TrajectorySource,
 )
-from rlinf.envs import SupportedEnvType, get_env_cls
-from rlinf.envs.action_utils import prepare_actions
-from rlinf.envs.layout import EnvAssignment, EnvLayout, resolve_env_worker_interpreter
+from rlinf.envs import ActionContext, EnvClient, ShardConfig, SyncEnvClient
+from rlinf.envs.layout import EnvAssignment, EnvLayout
 from rlinf.envs.policy_obs import PolicyObsSpec
 from rlinf.envs.utils import get_env_attr, get_rollout_info_receiver
-from rlinf.envs.wrappers import InsertDelay, RecordVideo
 from rlinf.scheduler import Channel, Cluster, Worker, merge_batches
+from rlinf.scheduler.transport.codec import CompressionCodec
 from rlinf.utils.env_helpers import HistoryManager, SmoothInterveneController
 from rlinf.utils.nested_dict_process import (
     clone_nested_to_cpu,
@@ -61,14 +62,6 @@ class EnvWorker(Worker):
     channels.
     """
 
-    @classmethod
-    def python_interpreter_for_rank(
-        cls, rank: int, world_size: int, cfg: DictConfig, *args, **kwargs
-    ) -> str | None:
-        """Start this rank in the interpreter of the simulator it hosts."""
-        del args, kwargs
-        return resolve_env_worker_interpreter(cfg, rank, world_size)
-
     # Class-level default so the observation send path is safe even when the
     # instance is built without running ``__init__`` (e.g. ``object.__new__`` in
     # unit tests). ``None`` means "use the scheduler's default split"; when
@@ -83,6 +76,7 @@ class EnvWorker(Worker):
     collect_final_values = True
     should_stop = False
     _session_proxy = None
+    _root_env_clients: list[SyncEnvClient] | None = None
 
     def __init__(self, cfg: DictConfig):
         Worker.__init__(self)
@@ -101,6 +95,7 @@ class EnvWorker(Worker):
 
         self.env_list = []
         self.eval_env_list = []
+        self._root_env_clients = []
 
         self.last_obs_list = []
         self.last_intervened_info_list = []
@@ -281,6 +276,7 @@ class EnvWorker(Worker):
                 self.train_assignment,
                 num_envs_per_stage=self.train_num_envs_per_stage,
                 insert_delay=True,
+                split="train",
             )
             if self.train_enable_offload:
                 assert all(
@@ -292,6 +288,7 @@ class EnvWorker(Worker):
                 self.eval_assignment,
                 num_envs_per_stage=self.eval_num_envs_per_stage,
                 insert_delay=False,
+                split="eval",
             )
             if self.eval_enable_offload:
                 assert all(
@@ -351,7 +348,10 @@ class EnvWorker(Worker):
     def _inject_realworld_reward_cfg(self, env_cfg: DictConfig):
         if not (self.use_reward_model and self.use_realworld_reward):
             return
-        if SupportedEnvType(env_cfg.env_type) is not SupportedEnvType.REAL:
+        from rlinf.envs import EnvRegistry
+
+        env_dir = str(self._env_option(env_cfg, "dir", ".rlinf"))
+        if not EnvRegistry.get(env_cfg.env_type, env_dir=env_dir).physical:
             return
 
         reward_placements = self._component_placement.get_strategy(
@@ -379,55 +379,255 @@ class EnvWorker(Worker):
         override_cfg["reward_image_key"] = env_cfg.main_image_key
         setattr(env_cfg, "override_cfg", OmegaConf.create(override_cfg))
 
+    @staticmethod
+    def _reset_env_start(env: Any) -> tuple[Any, Any]:
+        """Reset ``env`` at episode start, forwarding ``is_start=True`` to clients."""
+        if isinstance(env, SyncEnvClient):
+            return env.reset(is_start=True)
+        env.is_start = True
+        return env.reset()
+
+    @staticmethod
+    def _close_env_safely(env: Any) -> None:
+        if isinstance(env, SyncEnvClient):
+            with contextlib.suppress(Exception):
+                env.close()
+            return
+        close_fn = get_env_attr(env, "close")
+        if callable(close_fn):
+            with contextlib.suppress(Exception):
+                close_fn()
+
+    def _env_option(self, env_cfg: DictConfig, key: str, default: Any = None) -> Any:
+        """Read an env-level option, falling back to top-level ``cfg.env``."""
+        val = env_cfg.get(key, None)
+        if val not in (None, ""):
+            return val
+        top = self.cfg.env.get(key, None)
+        return top if top not in (None, "") else default
+
+    def _worker_device(self) -> torch.device | None:
+        if self.torch_platform is not None and self.torch_platform.is_available():
+            return torch.device(
+                f"{self.torch_device_type}:{int(self.torch_platform.current_device())}"
+            )
+        return None
+
+    def _select_remote_stage_indices(
+        self,
+        discovered_envs: Sequence[Mapping[str, Any]],
+        *,
+        endpoint: str,
+        assignment: EnvAssignment,
+    ) -> list[int]:
+        expected_total_stages = assignment.world_size * self.stage_num
+        base_seed_offset = assignment.rank * self.stage_num
+        if len(discovered_envs) >= expected_total_stages:
+            env_indices = [base_seed_offset + s for s in range(self.stage_num)]
+        elif len(discovered_envs) >= self.stage_num and assignment.rank == 0:
+            env_indices = list(range(self.stage_num))
+        else:
+            raise ValueError(
+                f"Resident EnvServer at {endpoint!r} exposes {len(discovered_envs)} "
+                f"hosted env instance(s), but rank {assignment.rank} needs indices "
+                f"[{base_seed_offset}, {base_seed_offset + self.stage_num})."
+            )
+
+        for stage_id, global_idx in enumerate(env_indices):
+            env_meta = discovered_envs[global_idx]
+            expected_seed = base_seed_offset + stage_id
+            if (
+                "seed_offset" in env_meta
+                and int(env_meta["seed_offset"]) != expected_seed
+            ):
+                raise ValueError(
+                    f"Shard seed_offset mismatch on env index {global_idx} at {endpoint!r}: "
+                    f"expected {expected_seed}, got {env_meta['seed_offset']}."
+                )
+            if (
+                "total_num_processes" in env_meta
+                and int(env_meta["total_num_processes"]) != expected_total_stages
+            ):
+                raise ValueError(
+                    f"Shard total_num_processes mismatch on env index {global_idx} at {endpoint!r}: "
+                    f"expected {expected_total_stages}, got {env_meta['total_num_processes']}."
+                )
+        return env_indices
+
+    def _connect_remote_endpoints(
+        self,
+        endpoint: Any,
+        *,
+        env_cfg: DictConfig,
+        assignment: EnvAssignment,
+        compression: CompressionCodec,
+        worker_device: torch.device | None,
+        cleanup_stack: contextlib.ExitStack,
+    ) -> tuple[list[SyncEnvClient], list[SyncEnvClient]]:
+        if isinstance(endpoint, str):
+            root = EnvClient(
+                endpoint,
+                compression=compression,
+                device=worker_device,
+            ).sync()
+            cleanup_stack.callback(self._close_env_safely, root)
+            root.connect(expected_env_name=str(env_cfg.env_type))
+            env_indices = self._select_remote_stage_indices(
+                root.envs, endpoint=endpoint, assignment=assignment
+            )
+            return [root[idx] for idx in env_indices], [root]
+
+        if not isinstance(endpoint, (list, tuple, ListConfig)):
+            raise ValueError(
+                f"Expected HTTP URL string or list for endpoint, got {endpoint!r}."
+            )
+
+        expected_total_stages = assignment.world_size * self.stage_num
+        base_seed_offset = assignment.rank * self.stage_num
+        ep_list = [str(u) for u in endpoint]
+        if len(ep_list) == expected_total_stages:
+            rank_eps = ep_list[base_seed_offset : base_seed_offset + self.stage_num]
+        elif len(ep_list) == self.stage_num:
+            rank_eps = ep_list
+        else:
+            raise ValueError(
+                f"Expected {expected_total_stages} or {self.stage_num} endpoint URLs "
+                f"for {env_cfg.env_type!r}, got {len(ep_list)}."
+            )
+
+        stage_clients: list[SyncEnvClient] = []
+        for stage_id, ep_url in enumerate(rank_eps):
+            stage_client = EnvClient(
+                ep_url,
+                env_index=0,
+                compression=compression,
+                device=worker_device,
+            ).sync()
+            cleanup_stack.callback(self._close_env_safely, stage_client)
+            stage_client.connect(
+                expected_env_name=str(env_cfg.env_type),
+                expected_seed_offset=base_seed_offset + stage_id,
+                expected_total_num_processes=expected_total_stages,
+            )
+            stage_clients.append(stage_client)
+        return stage_clients, stage_clients
+
+    def _launch_local_env(
+        self,
+        *,
+        assignment: EnvAssignment,
+        num_envs_per_stage: int,
+        insert_delay: bool,
+        split: Literal["train", "eval"],
+        compression: CompressionCodec,
+        worker_device: torch.device | None,
+        cleanup_stack: contextlib.ExitStack,
+    ) -> tuple[list[SyncEnvClient], list[SyncEnvClient]]:
+        from rlinf.envs.sandbox import SandboxRegistry
+        from rlinf.envs.wrappers import build_wrappers_from_cfg
+
+        env_cfg = assignment.cfg
+        top_process = self.cfg.env.get("process", None)
+        if top_process is not None and env_cfg.get("process", None) is None:
+            env_cfg = copy.deepcopy(env_cfg)
+            if OmegaConf.is_config(env_cfg):
+                with open_dict(env_cfg):
+                    env_cfg["process"] = copy.deepcopy(top_process)
+            else:
+                env_cfg["process"] = copy.deepcopy(top_process)
+
+        env_path = (
+            f"env.{split}.{EnvLayout.ENVS_KEY}.{assignment.name}"
+            if assignment.name is not None
+            else f"env.{split}"
+        )
+        sandboxes = SandboxRegistry.parse_named_configs(self.cfg.get("sandboxes", None))
+        sandbox_override = SandboxRegistry.resolve_named_ref(
+            self._env_option(env_cfg, "sandbox"), sandboxes, path=env_path
+        )
+        stage_num_envs: int | list[int] = (
+            [num_envs_per_stage] * self.stage_num
+            if self.stage_num > 1
+            else num_envs_per_stage
+        )
+        wrappers = build_wrappers_from_cfg(
+            env_cfg,
+            delay_sampler=(
+                self.cfg.env.delay_sampler
+                if insert_delay and self.cfg.env.get("delay_sampler", None)
+                else None
+            ),
+            video_sub_dir=assignment.name,
+            rank=self._rank,
+        )
+        root = EnvClient.launch(
+            str(env_cfg.env_type),
+            num_envs=stage_num_envs,
+            dir=str(self._env_option(env_cfg, "dir", ".rlinf")),
+            python=self._env_option(env_cfg, "python"),
+            sandbox=sandbox_override,
+            env_cfg=env_cfg,
+            warm_size=int(self._env_option(env_cfg, "warm_size", 0)),
+            compression=compression,
+            device=worker_device,
+            shard=ShardConfig(
+                seed_offset=assignment.rank * self.stage_num,
+                total_num_processes=assignment.world_size * self.stage_num,
+                worker_info=self.worker_info,
+                rank=self._rank,
+            ),
+            wrappers=wrappers,
+        ).sync()
+        cleanup_stack.callback(self._close_env_safely, root)
+        root.connect()
+        return [root[s] for s in range(self.stage_num)], [root]
+
     def _setup_env_and_wrappers(
         self,
         assignment: EnvAssignment,
         num_envs_per_stage: int,
         insert_delay: bool,
-    ):
+        *,
+        split: Literal["train", "eval"] = "train",
+    ) -> list[SyncEnvClient]:
         env_cfg = assignment.cfg
-        env_cls = get_env_cls(env_cfg.env_type, env_cfg)
-        env_list = []
-
-        for stage_id in range(self.stage_num):
-            # Seeds and reset-state shards are split among the workers hosting
-            # this env, so it behaves as it would running alone on them.
-            env = env_cls(
-                cfg=env_cfg,
-                num_envs=num_envs_per_stage,
-                seed_offset=assignment.rank * self.stage_num + stage_id,
-                total_num_processes=assignment.world_size * self.stage_num,
-                worker_info=self.worker_info,
+        raw_compression = str(
+            self._env_option(env_cfg, "transport_compression", "none")
+        )
+        valid_codecs = get_args(CompressionCodec)
+        if raw_compression not in valid_codecs:
+            raise ValueError(
+                f"Expected transport_compression in {valid_codecs}, "
+                f"got {raw_compression!r}."
             )
-            if insert_delay and self.cfg.env.get("delay_sampler", None):
-                env = InsertDelay(env, self.cfg.env.delay_sampler)
-            if env_cfg.video_cfg.save_video:
-                env = RecordVideo(env, env_cfg.video_cfg, video_sub_dir=assignment.name)
-            if env_cfg.get("data_collection", None) and getattr(
-                env_cfg.data_collection, "enabled", False
-            ):
-                from rlinf.envs.wrappers import CollectEpisode
+        compression = cast(CompressionCodec, raw_compression)
+        endpoint = self._env_option(env_cfg, "endpoint")
+        worker_device = self._worker_device()
+        if self._root_env_clients is None:
+            self._root_env_clients = []
 
-                env = CollectEpisode(
-                    env,
-                    save_dir=env_cfg.data_collection.save_dir,
-                    rank=self._rank,
-                    num_envs=num_envs_per_stage,
-                    export_format=getattr(
-                        env_cfg.data_collection, "export_format", "pickle_episode"
-                    ),
-                    robot_type=getattr(env_cfg.data_collection, "robot_type", "panda"),
-                    fps=getattr(env_cfg.data_collection, "fps", 10),
-                    only_success=getattr(
-                        env_cfg.data_collection, "only_success", False
-                    ),
-                    finalize_interval=getattr(
-                        env_cfg.data_collection, "finalize_interval", 100
-                    ),
-                    resume=bool(getattr(env_cfg.data_collection, "resume", False)),
-                    streaming=getattr(env_cfg.data_collection, "streaming", False),
+        with contextlib.ExitStack() as cleanup_stack:
+            if endpoint is not None:
+                env_list, roots = self._connect_remote_endpoints(
+                    endpoint,
+                    env_cfg=env_cfg,
+                    assignment=assignment,
+                    compression=compression,
+                    worker_device=worker_device,
+                    cleanup_stack=cleanup_stack,
                 )
-            env_list.append(env)
+            else:
+                env_list, roots = self._launch_local_env(
+                    assignment=assignment,
+                    num_envs_per_stage=num_envs_per_stage,
+                    insert_delay=insert_delay,
+                    split=split,
+                    compression=compression,
+                    worker_device=worker_device,
+                    cleanup_stack=cleanup_stack,
+                )
+            cleanup_stack.pop_all()
+        self._root_env_clients.extend(roots)
         return env_list
 
     def _init_env(self):
@@ -452,6 +652,10 @@ class EnvWorker(Worker):
         latency off the event loop so co-scheduled coroutines keep running.
         """
         env = self.env_list[stage_id]
+        if isinstance(env, SyncEnvClient):
+            if "wait_delay" in env.methods:
+                await asyncio.to_thread(env.wait_delay)
+            return
         if get_env_attr(env, "wait_delay") is None:
             return
         await env.wait_delay()
@@ -464,6 +668,51 @@ class EnvWorker(Worker):
                 return int(env_action_dim)
         return int(self.model_cfg.action_dim)
 
+    def _build_action_context(self, assignment: EnvAssignment) -> ActionContext:
+        return ActionContext(
+            model_type=str(self.model_cfg.model_type),
+            num_action_chunks=int(self.model_cfg.num_action_chunks),
+            action_dim=self._env_action_dim(assignment.name),
+            policy=self.model_cfg.get("policy_setup", None),
+            env_cfg=assignment.cfg,
+        )
+
+    @staticmethod
+    def _prepare_actions(env: Any, raw_actions: Any, ctx: ActionContext) -> Any:
+        """Adapt raw policy actions via ``env.prepare_actions``."""
+        if isinstance(env, SyncEnvClient):
+            return env.prepare_actions(raw_actions, ctx)
+        prepare_fn = get_env_attr(env, "prepare_actions")
+        if callable(prepare_fn):
+            return prepare_fn(raw_actions, ctx)
+        return ActionContext.to_numpy(raw_actions)
+
+    @classmethod
+    def _prepare_and_chunk_step(
+        cls,
+        env: Any,
+        chunk_actions: Any,
+        ctx: ActionContext,
+        *,
+        need_prepared_actions: bool = False,
+    ) -> tuple[Any, Any]:
+        """Adapt raw chunk actions on ``env`` and run ``chunk_step``."""
+        if isinstance(env, SyncEnvClient) and not need_prepared_actions:
+            return chunk_actions, env.chunk_step(chunk_actions, action_context=ctx)
+
+        raw = (
+            chunk_actions["raw_actions"]
+            if isinstance(chunk_actions, dict)
+            else chunk_actions
+        )
+        exec_actions = cls._prepare_actions(env, raw, ctx)
+        step_input = (
+            {**chunk_actions, "actions": exec_actions}
+            if isinstance(chunk_actions, dict)
+            else exec_actions
+        )
+        return exec_actions, env.chunk_step(step_input)
+
     @Worker.timer("env_interact_step")
     def env_interact_step(
         self, chunk_actions: torch.Tensor, stage_id: int
@@ -473,26 +722,23 @@ class EnvWorker(Worker):
         ``obs_list`` in the payload stays post-action. The caller snapshots the
         observation from before this chunk for LeRobot action pairing.
         """
-        exec_actions = prepare_actions(
-            raw_chunk_actions=chunk_actions["raw_actions"]
-            if isinstance(chunk_actions, dict)
-            else chunk_actions,
-            env_type=self.train_assignment.cfg.env_type,
-            model_type=self.model_cfg.model_type,
-            num_action_chunks=self.model_cfg.num_action_chunks,
-            action_dim=self._env_action_dim(self.train_assignment.name),
-            policy=self.model_cfg.get("policy_setup", None),
-            wm_env_type=self.train_assignment.cfg.get("wm_env_type", None),
-            env_cfg=self.train_assignment.cfg,
-        )
-        if isinstance(chunk_actions, dict):
-            chunk_actions["actions"] = exec_actions
-        else:
-            chunk_actions = exec_actions
+        ctx = self._build_action_context(self.train_assignment)
         env_info = {}
 
-        obs_list, chunk_rewards, chunk_terminations, chunk_truncations, infos_list = (
-            self.env_list[stage_id].chunk_step(chunk_actions)
+        (
+            exec_actions,
+            (
+                obs_list,
+                chunk_rewards,
+                chunk_terminations,
+                chunk_truncations,
+                infos_list,
+            ),
+        ) = self._prepare_and_chunk_step(
+            self.env_list[stage_id],
+            chunk_actions,
+            ctx,
+            need_prepared_actions=self.enable_online_lerobot,
         )
         extracted_obs = obs_list
         infos = infos_list
@@ -576,20 +822,16 @@ class EnvWorker(Worker):
         """
         This function is used to evaluate the environment.
         """
-        chunk_actions = prepare_actions(
-            raw_chunk_actions=raw_actions,
-            env_type=self.eval_assignment.cfg.env_type,
-            model_type=self.model_cfg.model_type,
-            num_action_chunks=self.model_cfg.num_action_chunks,
-            action_dim=self._env_action_dim(self.eval_assignment.name),
-            policy=self.model_cfg.get("policy_setup", None),
-            wm_env_type=self.eval_assignment.cfg.get("wm_env_type", None),
-            env_cfg=self.eval_assignment.cfg,
-        )
+        ctx = self._build_action_context(self.eval_assignment)
         env_info = {}
 
-        obs_list, _, chunk_terminations, chunk_truncations, infos_list = (
-            self.eval_env_list[stage_id].chunk_step(chunk_actions)
+        _, (obs_list, _, chunk_terminations, chunk_truncations, infos_list) = (
+            self._prepare_and_chunk_step(
+                self.eval_env_list[stage_id],
+                raw_actions,
+                ctx,
+                need_prepared_actions=False,
+            )
         )
         if isinstance(obs_list, (list, tuple)):
             extracted_obs = obs_list[-1] if obs_list else None
@@ -849,8 +1091,7 @@ class EnvWorker(Worker):
         env_outputs: list[EnvOutput] = []
         if not self.train_assignment.cfg.auto_reset:
             for stage_id in range(self.stage_num):
-                self.env_list[stage_id].is_start = True
-                extracted_obs, infos = self.env_list[stage_id].reset()
+                extracted_obs, infos = self._reset_env_start(self.env_list[stage_id])
                 dones = get_zero_dones()
                 terminations = dones.clone()
                 truncations = dones.clone()
@@ -1087,7 +1328,10 @@ class EnvWorker(Worker):
                 chunk_id + 1,
             )
         continue_smooth = self.smooth_intervene.on_chunk_done(
-            stage_id, env_output.intervene_flags, env_output.dones
+            stage_id,
+            env_output.intervene_flags,
+            env_output.dones,
+            env=(self.env_list[stage_id] if self.smooth_intervene.enabled else None),
         )
         if continue_smooth and not is_last:
             policy_input = self.smooth_intervene.build_external_policy_input(
@@ -1437,14 +1681,15 @@ class EnvWorker(Worker):
                             chunk_step_idx,
                             stage_id,
                         )
+                        stage_env = self.env_list[stage_id]
                         if (
-                            get_env_attr(
-                                self.env_list[stage_id], "insert_delay_metrics"
-                            )
+                            "insert_delay_metrics" in stage_env.methods
+                            if isinstance(stage_env, SyncEnvClient)
+                            else get_env_attr(stage_env, "insert_delay_metrics")
                             is not None
                         ):
                             env_metrics["time/interact_delay"].append(
-                                self.env_list[stage_id].insert_delay_metrics()
+                                stage_env.insert_delay_metrics()
                             )
                         env_outputs[stage_id] = env_output
                         should_record = (
@@ -1646,16 +1891,17 @@ class EnvWorker(Worker):
                     or not pending_eval
                 ):
                     for stage_id in range(self.stage_num):
-                        self.eval_env_list[stage_id].is_start = True
                         self.eval_prev_done[stage_id] = torch.zeros(
                             self.eval_num_envs_per_stage, dtype=torch.bool
                         )
                         if cooperative:
                             extracted_obs, infos = await asyncio.to_thread(
-                                self.eval_env_list[stage_id].reset
+                                self._reset_env_start, self.eval_env_list[stage_id]
                             )
                         else:
-                            extracted_obs, infos = self.eval_env_list[stage_id].reset()
+                            extracted_obs, infos = self._reset_env_start(
+                                self.eval_env_list[stage_id]
+                            )
                         if self.should_stop:
                             eval_stopped = True
                             break
@@ -1805,11 +2051,12 @@ class EnvWorker(Worker):
         for eval_rollout_epoch in range(self.eval_rollout_epoch):
             if not self.eval_assignment.cfg.auto_reset or eval_rollout_epoch == 0:
                 for stage_id in range(self.stage_num):
-                    self.eval_env_list[stage_id].is_start = True
                     self.eval_prev_done[stage_id] = torch.zeros(
                         self.eval_num_envs_per_stage, dtype=torch.bool
                     )
-                    extracted_obs, infos = self.eval_env_list[stage_id].reset()
+                    extracted_obs, infos = self._reset_env_start(
+                        self.eval_env_list[stage_id]
+                    )
                     env_output = EnvOutput(
                         obs=extracted_obs,
                         final_obs=(
@@ -1928,20 +2175,31 @@ class EnvWorker(Worker):
         """Summarize and optionally export eval results when the env provides a hook."""
         if not getattr(self, "eval_env_list", None):
             return None
-        finalize_fn = get_env_attr(self.eval_env_list[0], "finalize_eval_results")
+        eval_env = self.eval_env_list[0]
+        finalize_fn = get_env_attr(eval_env, "finalize_eval_results")
         if not callable(finalize_fn):
             return None
-        return finalize_fn(self.cfg, env_results, step=step)
+        cfg_arg: Any = (
+            OmegaConf.to_container(self.cfg, resolve=True)
+            if isinstance(eval_env, SyncEnvClient) and OmegaConf.is_config(self.cfg)
+            else self.cfg
+        )
+        return finalize_fn(cfg_arg, env_results, step=step)
 
     async def close_eval_envs(self) -> None:
         self.should_stop = True
         self.log_info("Closing evaluation environments.")
         first_error: BaseException | None = None
+        eval_future = self._eval_future
+        eval_future_was_pending = eval_future is not None and not eval_future.done()
         for env in self.eval_env_list:
             request_stop = get_env_attr(env, "request_stop")
             if request_stop is not None:
                 try:
-                    request_stop()
+                    if isinstance(env, SyncEnvClient):
+                        await asyncio.to_thread(request_stop)
+                    else:
+                        request_stop()
                 except BaseException as exc:
                     if first_error is None:
                         first_error = exc
@@ -1949,11 +2207,23 @@ class EnvWorker(Worker):
             if not task.done():
                 task.cancel()
         try:
-            if self._eval_future is not None:
-                await asyncio.wait([self._eval_future])
+            if eval_future is not None:
+                await asyncio.wait([eval_future])
+                if eval_future_was_pending and not eval_future.cancelled():
+                    eval_exc = eval_future.exception()
+                    if (
+                        eval_exc is not None
+                        and not isinstance(eval_exc, KeyboardInterrupt)
+                        and first_error is None
+                    ):
+                        first_error = eval_exc
         finally:
             for env in self.eval_env_list:
-                close = getattr(env, "close", None)
+                close = (
+                    env.close_env
+                    if isinstance(env, SyncEnvClient)
+                    else getattr(env, "close", None)
+                )
                 if close is not None:
                     try:
                         close()
@@ -1963,3 +2233,19 @@ class EnvWorker(Worker):
         if first_error is not None:
             raise first_error
         self.log_info("Evaluation environments closed.")
+
+    def _close_env_clients(self) -> None:
+        """Close owned train and eval environment clients and managed servers idempotently."""
+        for env in (*self.env_list, *self.eval_env_list):
+            self._close_env_safely(env)
+        for root in list(self._root_env_clients or ()):
+            self._close_env_safely(root)
+        if self._root_env_clients is not None:
+            self._root_env_clients.clear()
+        self.env_list.clear()
+        self.eval_env_list.clear()
+
+    def _shutdown(self, unregister: bool = True) -> None:
+        """Release remote leases and shut down owned EnvServers before worker teardown."""
+        self._close_env_clients()
+        super()._shutdown(unregister=unregister)

@@ -247,8 +247,11 @@ class BehaviorProcessPool:
     ) -> tuple["BehaviorProcessPool", int]:
         """Attach to the shared pool and return ``(pool, pool_offset)``."""
         if cls._shared_pool is None:  # pool init
-            total_envs = int(OmegaConf.select(cfg, "total_num_envs", default=None))
-            total_envs_per_worker = total_envs // worker_info.group_world_size
+            if worker_info is None:
+                total_envs_per_worker = num_envs * pipeline_stage_num
+            else:
+                total_envs = int(OmegaConf.select(cfg, "total_num_envs", default=None))
+                total_envs_per_worker = total_envs // worker_info.group_world_size
             num_env_subprocess = int(
                 OmegaConf.select(cfg, "num_env_subprocess", default=1)
             )
@@ -520,12 +523,17 @@ class BehaviorEnv(gym.Env):
         self.pool = None
         self.pool_offset = None
         self.task_description = None
-        if total_num_processes % worker_info.group_world_size != 0:
-            raise ValueError(
-                f"total_num_processes ({total_num_processes}) must be divisible by "
-                f"worker_info.group_world_size ({worker_info.group_world_size}) to infer pipeline_stage_num."
+        if worker_info is None:
+            self.pipeline_stage_num = max(1, int(total_num_processes))
+        else:
+            if total_num_processes % worker_info.group_world_size != 0:
+                raise ValueError(
+                    f"total_num_processes ({total_num_processes}) must be divisible by "
+                    f"worker_info.group_world_size ({worker_info.group_world_size}) to infer pipeline_stage_num."
+                )
+            self.pipeline_stage_num = (
+                total_num_processes // worker_info.group_world_size
             )
-        self.pipeline_stage_num = total_num_processes // worker_info.group_world_size
 
         self.auto_reset = cfg.auto_reset
         self.max_episode_steps = torch.tensor(cfg.max_episode_steps)

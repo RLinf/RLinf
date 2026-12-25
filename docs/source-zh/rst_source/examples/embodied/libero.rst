@@ -18,7 +18,7 @@ LIBERO 强化学习
 - :ref:`LIBERO-Pro / LIBERO-Plus <zh-liberopro-plus-benchmark>`：通过反记忆扰动检验泛化能力。
 - :ref:`LIBERO-Mem <zh-libero-mem-benchmark>`：包含有序操作任务，为 OpenPI short memory 提供显式观测历史。
 
-硬件运行步骤按模型组织：:ref:`AMD／昇腾上的 OpenVLA-OFT <openvla-oft-hardware>`、:ref:`昇腾上的 GR00T N1.5 <gr00t-hardware>` 和 :ref:`摩尔线程 MUSA 上的 π₀.₅ <pi0-hardware>`。这些组合覆盖标准 LIBERO 套件；LIBERO-Pro、LIBERO-Plus 和 LIBERO-Mem 需要单独验证。
+硬件运行步骤按模型组织：:ref:`AMD／昇腾／昆仑芯 XPU 上的 OpenVLA-OFT <openvla-oft-hardware>`、:ref:`昇腾／昆仑芯 XPU 上的 GR00T N1.5 <gr00t-hardware>` 和 :ref:`摩尔线程 MUSA／昆仑芯 XPU 上的 π₀.₅ <pi0-hardware>`。这些组合覆盖标准 LIBERO 套件；LIBERO-Pro、LIBERO-Plus 和 LIBERO-Mem 需要单独验证。
 
 概览
 ----------------------------------------
@@ -46,7 +46,7 @@ LIBERO 强化学习
    .. grid-item-card:: 硬件
       :text-align: center
 
-      NVIDIA CUDA · AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA
+      NVIDIA CUDA · AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA · 昆仑芯 XPU
 
 | **你将完成：** 安装依赖 → 下载基座模型 → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 已下载的基座检查点（见下文步骤）。

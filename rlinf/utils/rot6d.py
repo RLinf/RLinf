@@ -11,18 +11,28 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""6D-rotation + SE(3) helpers, shared by all dual-Franka geometry.
-Quaternions are xyzw; rot6d is the first two columns of R flattened
+"""Column-based 6D rotations and SE(3) helpers.
+
+NumPy quaternion helpers use xyzw and the tensor encoder uses wxyz.
+Rot6d is the first two columns of R flattened
 (decoding is Gram-Schmidt on r1, r2); SE(3) body-frame delta is
 ``T_delta = inv(T_state) @ T_abs``.
 """
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 
+if TYPE_CHECKING:
+    import torch
+
 __all__ = [
+    "canonicalize_rot6d",
+    "tensor_rot6d_to_matrix",
+    "quaternion_wxyz_to_rot6d",
     "quat_xyzw_to_rot6d",
     "rot6d_to_matrix",
     "matrix_to_rot6d",
@@ -195,3 +205,61 @@ def se3_body_compose(T_state: np.ndarray, T_delta: np.ndarray) -> np.ndarray:
     T_state = np.asarray(T_state, dtype=np.float64)
     T_delta = np.asarray(T_delta, dtype=np.float64)
     return T_state @ T_delta
+
+
+def canonicalize_rot6d(value: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Return the first two orthonormal columns after Gram–Schmidt.
+
+    Positive rescaling and adding the first column to the second leave the
+    result unchanged. Degenerate inputs use a deterministic orthogonal axis;
+    gradients follow Gram–Schmidt everywhere outside that fallback region.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    if value.shape[-1] != 6:
+        raise ValueError(f"Expected rot6d trailing dimension 6, got {value.shape}.")
+    first, second = value[..., :3], value[..., 3:]
+    norm = first.norm(dim=-1, keepdim=True)
+    identity_first = torch.zeros_like(first)
+    identity_first[..., 0] = 1
+    first = torch.where(norm > eps, first / norm.clamp_min(eps), identity_first)
+    second = second - (first * second).sum(-1, keepdim=True) * first
+    norm = second.norm(dim=-1, keepdim=True)
+    axis = F.one_hot(first.abs().argmin(-1), num_classes=3).to(value.dtype)
+    fallback = axis - (first * axis).sum(-1, keepdim=True) * first
+    fallback = F.normalize(fallback, dim=-1, eps=eps)
+    second = torch.where(norm > eps, second / norm.clamp_min(eps), fallback)
+    return torch.cat((first, second), dim=-1)
+
+
+def tensor_rot6d_to_matrix(value: torch.Tensor) -> torch.Tensor:
+    """Decode column-based rot6d to a right-handed rotation matrix."""
+    import torch
+
+    canonical = canonicalize_rot6d(value)
+    first, second = canonical[..., :3], canonical[..., 3:]
+    return torch.stack((first, second, torch.linalg.cross(first, second)), dim=-1)
+
+
+def quaternion_wxyz_to_rot6d(value: torch.Tensor) -> torch.Tensor:
+    """Encode nonzero wxyz quaternions as two rotation-matrix columns."""
+    import torch
+    import torch.nn.functional as F
+
+    if value.shape[-1] != 4:
+        raise ValueError(
+            f"Expected quaternion trailing dimension 4, got {value.shape}."
+        )
+    w, x, y, z = F.normalize(value, dim=-1).unbind(-1)
+    return torch.stack(
+        (
+            1 - 2 * (y * y + z * z),
+            2 * (x * y + w * z),
+            2 * (x * z - w * y),
+            2 * (x * y - w * z),
+            1 - 2 * (x * x + z * z),
+            2 * (y * z + w * x),
+        ),
+        dim=-1,
+    )

@@ -117,11 +117,11 @@ Weight sync and control calls still go straight from each rollout worker to its 
 Send Images from a Custom Agent
 -------------------------------
 
-With an FSDP actor and an HTTP session server, call ``generate_multimodal`` from the first turn, even if it contains only text. Send only the new ``text`` and any new ``image_data`` each turn. The server retains previous images and replies. Leave ``session_server.verify_assembly=false``.
+With an FSDP or Megatron-Bridge Qwen3-VL / Qwen3.5-VL actor and an HTTP session server, call ``generate_multimodal`` from the first turn, even if it contains only text. Send only the new ``text`` and any new ``image_data`` each turn. The server retains previous images and replies. Leave ``session_server.verify_assembly=false``.
 
 For multi-turn training, we recommend SGLang 0.5.22 and passing the new text's ``input_ids`` on every turn. This lets the server reuse the exact token IDs the model sampled. Include one placeholder per image and leave expansion to the processor.
 
-Agents without a tokenizer can set ``rollout.detokenize=true`` and omit ``input_ids`` on every turn. The engine then tokenizes the accumulated text again, which can change earlier token IDs. Use the same mode throughout the session.
+Agents without a tokenizer can omit ``input_ids`` and send ``text`` alone. The session server encodes each turn's text delta and appends it to earlier rollout token IDs, preserving earlier sampled tokens. Set ``rollout.detokenize=true`` if your agent reads decoded text instead of ``output_ids``. For black-box OpenAI agents sending base64 ``image_url`` messages, see :doc:`Black-Box Agent </rst_source/extending/openai_agent>`.
 
 This example sends a Base64-encoded image (``image_b64``) in ``run_session_trajectory``, then asks about the object's color. Render ``first_text`` with the chat template, including the question and ``<|vision_start|><|image_pad|><|vision_end|>``. Choose the follow-up text based on whether the first reply already ends with a stop token.
 
@@ -156,6 +156,29 @@ The runner closes the session and reports the reward. All turns form a single tr
    - Use the same resize and normalization settings for rollout and training.
    - SGLang 0.5.12.post1 can re-tokenize earlier replies even when you pass ``input_ids``. Compare individual token IDs because the total length may stay the same.
    - If a reply contains an image or video placeholder ID from the model configuration, the session server drops that group so the actor cannot mistake a reply token for a visual feature.
+
+.. _session-server-disk-offload:
+
+Offload Large Payloads to Disk
+------------------------------
+
+Multi-turn image trajectories or large per-token tensors can fill rollout-node memory when several groups buffer ahead of training. Set ``session_server.disk_offload.dir`` to offload large blobs to disk once queued payload memory crosses a watermark:
+
+.. code-block:: yaml
+
+   session_server:
+     enable: true
+     disk_offload:
+       dir: /mnt/shared/rlinf_offload
+
+While queued and in-flight payloads stay below ``session_server.disk_offload.max_memory_bytes`` (per server), turns remain in memory on the payload channel. Above that limit, the session server writes large images, top-K logprob tables, and tensor blobs of at least ``session_server.disk_offload.min_offload_bytes`` asynchronously to per-group temporary files, including for groups already in progress. Once actor training frees enough memory, later turns return to memory.
+
+Choose the storage mode that matches your cluster filesystem:
+
+- **Shared filesystem** (``shared_storage: true``, default): Mount the same directory on rollout, actor, and buffer worker nodes, such as Lustre or GPFS. Actors read blobs directly from disk and delete each file after reading; the buffer worker deletes dropped groups directly.
+- **Local disk** (``shared_storage: false``): Write to node-local storage such as NVMe on rollout nodes. Actors fetch offloaded blobs from the rollout node's session server and delete them on read; the buffer worker deletes dropped groups over HTTP.
+
+Set ``disk_offload.compression`` to ``"lz4"`` or ``"zstd"`` to reduce disk usage, and set ``disk_offload.max_disk_bytes`` to cap active offload space per server with backpressure. See the configuration reference below and :ref:`session-server-metrics` to monitor disk usage.
 
 Choose a Routing Policy
 -----------------------
@@ -215,6 +238,10 @@ Reported every step under ``rollout/session_server/`` (counts/times are per-step
      - Queued payload data. ``payload_queued_groups`` should track ``rollout/buffer/size``; a growing gap indicates leaked payloads.
    * - ``chat_reasoning_responses``, ``chat_tool_call_responses``, ``chat_tool_call_parse_failed``
      - Chat completions responses with parsed reasoning, tool calls, or unparseable tool-call blocks.
+   * - ``offloaded_bytes``, ``offloaded_blobs_count``
+     - Per-step bytes written to disk and offloaded blob count when ``session_server.disk_offload.dir`` is set.
+   * - ``offloaded_disk_bytes``, ``offloaded_groups_active``
+     - Live bytes and active offloaded group files on disk; both return to 0 once buffered groups drain.
 
 Configuration and Limits
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -291,6 +318,36 @@ Configuration and Limits
       * - ``max_media_store_bytes``
         - 8 GiB
         - Memory cap in bytes for cached ``/media/<sha256>`` image blobs (positive integer or ``null`` for unbounded). Requests that would exceed this cap return HTTP 503.
+      * - ``max_image_cache_bytes``
+        - 2 GiB
+        - Per-actor-rank CPU memory cap in bytes for the read-side multimodal image preprocessing LRU cache (``0`` disables caching, ``null`` removes the byte cap). Set ``data.pixel_dtype`` (for example, ``bf16`` or ``fp16``) to halve cached and transferred pixel tensor memory.
+      * - ``merge_continuous_turns``
+        - ``"auto"``
+        - Merge consecutive turns that extend the previous prefix into one training sequence: ``"auto"`` merges multimodal trajectories only, ``True`` merges all continuous turns, and ``False`` trains each turn separately.
+      * - ``suppress_visual_special_tokens``
+        - ``False``
+        - Apply ``-100.0`` logit bias to visual special tokens during sampling (incompatible with ``algorithm.score_centering: true`` and ``session_server.verify_assembly: true``).
+      * - ``disk_offload.dir``
+        - ``null``
+        - Directory for per-group temporary offload files (agentic HTTP session servers only; ``null`` disables disk offload).
+      * - ``disk_offload.shared_storage``
+        - ``True``
+        - Read and delete offloaded files directly on a shared filesystem mounted across rollout, actor, and buffer worker nodes (``True``), or fetch and delete local-disk files over the session server HTTP port (``False``).
+      * - ``disk_offload.max_memory_bytes``
+        - 4 GiB
+        - Per-server in-memory byte watermark (queued plus in-flight) before disk offload begins (``0`` offloads every eligible blob immediately).
+      * - ``disk_offload.min_offload_bytes``
+        - 64 KiB
+        - Minimum single-blob or top-K table size eligible for disk offload; smaller items stay in memory.
+      * - ``disk_offload.max_disk_bytes``
+        - ``0``
+        - Per-server disk cap for active offload files, in bytes (``0`` disables the cap); writes wait for space to free before timing out.
+      * - ``disk_offload.io_threads``
+        - ``4``
+        - Background worker threads per pool (write and read/control) per server for disk offload (``>= 1``).
+      * - ``disk_offload.compression``
+        - ``"none"``
+        - Blob compression codec: ``"none"``, ``"lz4"``, or ``"zstd"`` (incompressible blobs fall back to raw storage).
 
    ``rollout.router`` (separate from ``router_server_args`` in :doc:`SGLang Server & Routing <sglang_server>`):
 
@@ -340,7 +397,7 @@ Configuration and Limits
       * - Runner & backend
         - Agentic tasks require the async runner, Megatron or FSDP actor, and SGLang server backend (embodied SGLang tasks use ``transport: channel`` in synchronous RL and standalone evaluation). To wire another runner, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
       * - Multimodal actor
-        - Built-in multimodal session server training supports FSDP actors only; Megatron actors fail fast when a multimodal payload arrives.
+        - Built-in multimodal session server training supports FSDP actors and Megatron-Bridge Qwen3-VL / Qwen3.5-VL actors (set ``actor.optim.overlap_grad_reduce: False`` when vision modules are unfrozen); other Megatron models fail fast on multimodal payloads.
       * - Chat streaming
         - No token-by-token streaming: ``stream: true`` returns the full turn in one chunk followed by ``[DONE]``.
       * - Chat parameters
@@ -351,6 +408,8 @@ Configuration and Limits
         - Only ``extra_fields_train`` is accepted; ``agentloop.print_outputs`` prints only when ``verify_assembly`` is enabled.
       * - Fault tolerance
         - If a session server exits, the run terminates without automatic restart.
+      * - Payload disk offload
+        - ``session_server.disk_offload.dir`` supports agentic HTTP session servers only; offloaded files are temporary and removed on shutdown.
 
 Related Extensions
 ------------------

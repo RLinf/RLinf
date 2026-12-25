@@ -357,6 +357,8 @@ class AsyncAgentRunner(AgentRunner):
 
         agent_handle: Optional[Handle] = None
         buffer_handle: Optional[Handle] = None
+        stopped_residents = False
+        stopped_rollouts = False
         try:
             agent_handle = self.agent_loop.run_agentloop_rollout_continuously(
                 input_channel=self.dataloader_channel,
@@ -518,6 +520,19 @@ class AsyncAgentRunner(AgentRunner):
                 rollout_metrics["rollout/buffer/repeatedly_dropped_prompts"] = (
                     buffer_metrics["repeatedly_dropped_prompts"]
                 )
+                for key in (
+                    "finished_groups",
+                    "finished_trajectories",
+                    "finished_trajectories_per_hour",
+                    "raw_gen_tokens",
+                    "raw_gen_tokens_per_s",
+                    "raw_generate_calls",
+                    "raw_rollout_reward_mean",
+                    "group_equal_reward_rate",
+                    "group_mixed_rate",
+                ):
+                    if key in buffer_metrics:
+                        rollout_metrics[f"rollout/buffer/{key}"] = buffer_metrics[key]
                 loaded_versions = list(self._rollout_loaded_versions.values())
                 rollout_metrics["rollout/loaded_version_min"] = min(loaded_versions)
                 rollout_metrics["rollout/loaded_version_max"] = max(loaded_versions)
@@ -573,23 +588,29 @@ class AsyncAgentRunner(AgentRunner):
                     logging.info(f"{reason} reached. Stopping run")
                     break
 
-            # Normal exit: finalize any pending async checkpoint, stop the
-            # buffer worker and the agent loop, then stop the rollout engines.
+            # Finish writes before stopping the resident workers and rollout engines.
             self._checkpoint_manager.close()
+            stopped_residents = True
             self._stop_resident_workers(agent_handle, buffer_handle)
+            stopped_rollouts = True
             self._stop_rollouts()
         except BaseException:
             self._checkpoint_manager.abort()
             raise
         finally:
-            # Failure path: stop the resident workers again (a repeated
-            # stop is harmless) and tear the servers down. On failures
-            # these calls may themselves raise; wrap them so the original
-            # error stays the one that surfaces.
-            try:
-                self._stop_resident_workers(agent_handle, buffer_handle)
-            except Exception as e:
-                logging.error(f"Stopping the resident workers failed: {e}")
+            # Failure path: stop any resident workers and rollout/session
+            # servers not yet torn down so disk-offload stores release
+            # temporary files. Wrap errors so the original exception surfaces.
+            if not stopped_residents:
+                try:
+                    self._stop_resident_workers(agent_handle, buffer_handle)
+                except Exception as e:
+                    logging.error(f"Stopping the resident workers failed: {e}")
+            if not stopped_rollouts:
+                try:
+                    self._stop_rollouts()
+                except Exception as e:
+                    logging.error(f"Stopping rollouts failed: {e}")
             for tool_worker in self.tool_workers:
                 try:
                     tool_worker.stop_server()

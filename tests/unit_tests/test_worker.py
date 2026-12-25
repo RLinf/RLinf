@@ -41,6 +41,7 @@ from omegaconf import OmegaConf
 
 import rlinf.scheduler.hardware.accelerators.iluvatar_gpu as iluvatar_module
 import rlinf.scheduler.hardware.accelerators.intel_gpu as intel_module
+import rlinf.scheduler.hardware.accelerators.kunlun_xpu as kunlun_module
 import rlinf.scheduler.hardware.accelerators.nvidia_gpu as nv_module
 from rlinf.scheduler import (
     AcceleratorType,
@@ -56,6 +57,7 @@ from rlinf.scheduler.cluster.utils import DistributedRayLogCollector
 from rlinf.scheduler.hardware import AcceleratorUtil
 from rlinf.scheduler.hardware.accelerators.iluvatar_gpu import IluvatarGPUManager
 from rlinf.scheduler.hardware.accelerators.intel_gpu import IntelGPUManager
+from rlinf.scheduler.hardware.accelerators.kunlun_xpu import KunlunXPUManager
 from rlinf.scheduler.hardware.accelerators.nvidia_gpu import NvidiaGPUManager
 from rlinf.scheduler.manager.command_manager import CommandManager
 from rlinf.scheduler.manager.manager import Manager
@@ -2680,7 +2682,6 @@ def test_shutdown_workers_parallel_uses_batched_liveness_check():
         mock.patch(
             "ray.get_actor", side_effect=ValueError("released")
         ) as get_actor_mock,
-        mock.patch("ray.util.state.list_actors", return_value=[]),
         mock.patch.object(
             Worker,
             "list_alive_worker_names",
@@ -2703,6 +2704,8 @@ def test_shutdown_workers_parallel_uses_batched_liveness_check():
     assert kill_mock.call_args_list == [mock.call(w0), mock.call(w1)]
     assert list_alive_mock.call_count == 3
     assert get_actor_mock.call_args_list == [
+        mock.call(name="parallel_shutdown_group:0", namespace=Cluster.NAMESPACE),
+        mock.call(name="parallel_shutdown_group:1", namespace=Cluster.NAMESPACE),
         mock.call("parallel_shutdown_group:0", namespace=Cluster.NAMESPACE),
         mock.call("parallel_shutdown_group:1", namespace=Cluster.NAMESPACE),
     ]
@@ -2796,12 +2799,9 @@ def test_worker_manager_liveness_loop_batches_and_confirms_deaths():
         wm._liveness_stop_event.set()
         return True
 
-    def _confirm_list_actors(filters=None, **_kwargs):
+    def _confirm_via_gcs(name: str) -> bool:
         # BatchGroup:2 is transiently RESTARTING (still non-DEAD); BatchGroup:1 is DEAD.
-        names = [v for k, _, v in (filters or []) if k == "NAME"]
-        if names == ["BatchGroup:2"]:
-            return [{"name": "BatchGroup:2"}]
-        return []
+        return name == "BatchGroup:2"
 
     with (
         mock.patch.object(
@@ -2809,8 +2809,8 @@ def test_worker_manager_liveness_loop_batches_and_confirms_deaths():
             "list_alive_worker_names",
             return_value={"BatchGroup:0"},
         ) as batch_mock,
-        mock.patch(
-            "ray.util.state.list_actors", side_effect=_confirm_list_actors
+        mock.patch.object(
+            Worker, "_check_worker_alive_via_gcs", side_effect=_confirm_via_gcs
         ) as confirm_mock,
         mock.patch.object(
             wm,
@@ -2827,7 +2827,10 @@ def test_worker_manager_liveness_loop_batches_and_confirms_deaths():
 
     batch_mock.assert_called_once()
     # Alive BatchGroup:0 was NOT individually queried; only missing candidates were confirmed.
-    assert confirm_mock.call_count == 2
+    assert confirm_mock.call_args_list == [
+        mock.call("BatchGroup:1"),
+        mock.call("BatchGroup:2"),
+    ]
     assert unregistered == [(dead_addr, "u1")]
 
     # When dashboard/State API is unavailable (list_alive_worker_names -> None),
@@ -3214,3 +3217,347 @@ class _IsolatedHttpDeviceWorker(Worker):
             self._srv_thread.join(timeout=5)
             self._srv_loop.close()
             self._srv = None
+
+
+def test_find_free_port_avoids_ephemeral_range_and_respects_max_port():
+    """Cluster.find_free_port samples outside ip_local_port_range and ignores global random.seed."""
+    import random
+
+    eph_lo, eph_hi = Cluster._get_ephemeral_port_range()
+    ports: list[int] = []
+    for _ in range(30):
+        random.seed(0)
+        port = Cluster.find_free_port()
+        assert Cluster.PORT_MIN <= port <= Cluster.PORT_MAX
+        assert not (eph_lo <= port <= eph_hi), (
+            f"Expected port outside ephemeral range [{eph_lo}, {eph_hi}], got {port}"
+        )
+        assert port not in Cluster.RESERVED_PORTS
+        ports.append(port)
+    # SystemRandom must not collapse to one deterministic port under random.seed(0).
+    assert len(set(ports)) > 1
+
+    bounded = Cluster.find_free_port(max_port_num=25000)
+    assert Cluster.PORT_MIN <= bounded <= 25000
+
+    with pytest.raises(ValueError, match="max_port_num"):
+        Cluster.find_free_port(max_port_num=512)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract AF_UNIX port lock")
+def test_port_lock_abstract_unix_socket_cross_process_and_exit_release():
+    """PortLock enforces netns-wide mutual exclusion without blocking TCP bind and frees on SIGKILL."""
+    import socket
+    import subprocess
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from rlinf.scheduler.worker.lock import PortLock
+
+    worker = object.__new__(Worker)
+    lock = PortLock(worker)
+    try:
+        port = Cluster.find_free_port()
+        assert lock.acquire(port) is True
+        # Re-acquiring the same port in the same process fails atomically.
+        assert lock.acquire(port) is False
+
+        # Holding the AF_UNIX abstract lock must NOT prevent TCP / TCPStore from binding port.
+        store = dist.TCPStore(
+            "127.0.0.1",
+            port,
+            1,
+            is_master=True,
+            timeout=timedelta(seconds=5),
+            wait_for_workers=False,
+        )
+        assert store.port == port
+        del store
+
+        # A second independent process in the same netns is rejected while lock is held.
+        probe_code = (
+            "from rlinf.scheduler.worker.lock import PortLock; "
+            "from rlinf.scheduler.worker.worker import Worker; "
+            f"lk = PortLock(object.__new__(Worker)); "
+            f"ok = lk.acquire({port}); "
+            "lk.close(); "
+            "print('ACQUIRED' if ok else 'BUSY')"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe_code],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        assert proc.stdout.strip() == "BUSY"
+
+        # Explicit release frees the abstract lock immediately.
+        lock.release(port)
+        proc2 = subprocess.run(
+            [sys.executable, "-c", probe_code],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        assert proc2.stdout.strip() == "ACQUIRED"
+
+        # If an unrelated AF_INET socket already owns a port, acquire() returns False
+        # without leaking its abstract AF_UNIX socket.
+        busy_port = Cluster.find_free_port()
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as holder:
+            holder.bind(("", busy_port))
+            holder.listen(1)
+            assert lock.acquire(busy_port) is False
+        assert lock.acquire(busy_port) is True
+        lock.release(busy_port)
+
+        # Killing a child holder with SIGKILL immediately releases the kernel lock.
+        kill_port = Cluster.find_free_port()
+        holder_code = (
+            "import time; "
+            "from rlinf.scheduler.worker.lock import PortLock; "
+            "from rlinf.scheduler.worker.worker import Worker; "
+            f"lk = PortLock(object.__new__(Worker)); "
+            f"assert lk.acquire({kill_port}); "
+            "print('READY', flush=True); "
+            "time.sleep(60)"
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-c", holder_code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert child.stdout is not None
+            assert child.stdout.readline().strip() == "READY"
+            assert lock.acquire(kill_port) is False
+            child.kill()
+            child.wait(timeout=10)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+        assert lock.acquire(kill_port) is True
+        lock.release(kill_port)
+
+        # Forked children must drop inherited abstract lock fds so closing the
+        # parent's PortLock frees the port even while the child is still alive.
+        fork_port = Cluster.find_free_port()
+        assert lock.acquire(fork_port) is True
+        r_fd, w_fd = os.pipe()
+        ready_r, ready_w = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(w_fd)
+            os.close(ready_r)
+            os.write(ready_w, b"1")
+            os.close(ready_w)
+            os.read(r_fd, 1)
+            os.close(r_fd)
+            os._exit(0)
+        os.close(r_fd)
+        os.close(ready_w)
+        try:
+            assert os.read(ready_r, 1) == b"1"
+            os.close(ready_r)
+            lock.release(fork_port)
+            lock2 = PortLock(worker)
+            try:
+                assert lock2.acquire(fork_port) is True
+            finally:
+                lock2.close()
+        finally:
+            os.write(w_fd, b"x")
+            os.close(w_fd)
+            os.waitpid(pid, 0)
+    finally:
+        lock.close()
+
+
+class TestXprofilerProfiling:
+    @pytest.fixture(autouse=True)
+    def reset_state(self, monkeypatch):
+        monkeypatch.setattr(kunlun_module, "_kunlun_profiling_active", False)
+        monkeypatch.setenv("XPU_ENABLE_PROFILER_TRACING", "1")
+        monkeypatch.setenv("XPROFILER_PYBIND_DISABLE_DEVICES", "0")
+        self.nvtx = mock.Mock()
+        with (
+            patch("torch.cuda.nvtx.range_push", self.nvtx.range_push),
+            patch("torch.cuda.nvtx.range_pop", self.nvtx.range_pop),
+        ):
+            yield
+
+    def test_start_stop_are_idempotent(self):
+        assert not KunlunXPUManager.is_profiling_active()
+
+        KunlunXPUManager.stop_profiling()
+        KunlunXPUManager.start_profiling(step_idx=3)
+        KunlunXPUManager.start_profiling(step_idx=3)
+        assert KunlunXPUManager.is_profiling_active()
+
+        KunlunXPUManager.stop_profiling()
+        KunlunXPUManager.stop_profiling()
+        assert not KunlunXPUManager.is_profiling_active()
+
+        KunlunXPUManager.start_profiling(step_idx=5)
+        KunlunXPUManager.stop_profiling()
+
+        assert self.nvtx.mock_calls == [
+            mock.call.range_push("rlinf/profile/step_3"),
+            mock.call.range_pop(),
+            mock.call.range_push("rlinf/profile/step_5"),
+            mock.call.range_pop(),
+        ]
+
+    @pytest.mark.parametrize("operation", ["start", "stop"])
+    def test_api_failure_preserves_annotation_state(self, operation):
+        if operation == "stop":
+            KunlunXPUManager.start_profiling()
+            self.nvtx.range_pop.side_effect = RuntimeError("expected")
+            action = KunlunXPUManager.stop_profiling
+        else:
+            self.nvtx.range_push.side_effect = RuntimeError("expected")
+            action = KunlunXPUManager.start_profiling
+        with pytest.raises(RuntimeError, match="expected"):
+            action()
+        assert KunlunXPUManager.is_profiling_active() == (operation == "stop")
+
+    def test_start_ignores_workers_without_tracing(self, monkeypatch):
+        monkeypatch.delenv("XPU_ENABLE_PROFILER_TRACING")
+
+        KunlunXPUManager.start_profiling(step_idx=3)
+
+        assert not KunlunXPUManager.is_profiling_active()
+        assert self.nvtx.mock_calls == []
+
+    def test_range_is_transparent_when_inactive(self):
+        with KunlunXPUManager.profiling_range("inactive"):
+            result = 42
+
+        assert result == 42
+        assert self.nvtx.mock_calls == []
+
+    def test_range_emits_nvtx_only_while_active(self):
+        KunlunXPUManager.start_profiling()
+        with KunlunXPUManager.profiling_range("actor/train"):
+            pass
+        KunlunXPUManager.stop_profiling()
+        with KunlunXPUManager.profiling_range("actor/after"):
+            pass
+
+        assert self.nvtx.mock_calls == [
+            mock.call.range_push("rlinf/profile/step"),
+            mock.call.range_push("actor/train"),
+            mock.call.range_pop(),
+            mock.call.range_pop(),
+        ]
+
+    def test_nested_ranges_close_on_exception(self):
+        KunlunXPUManager.start_profiling()
+        self.nvtx.reset_mock()
+
+        with pytest.raises(ValueError, match="expected"):
+            with KunlunXPUManager.profiling_range("outer"):
+                with KunlunXPUManager.profiling_range("inner"):
+                    raise ValueError("expected")
+
+        assert self.nvtx.mock_calls == [
+            mock.call.range_push("outer"),
+            mock.call.range_push("inner"),
+            mock.call.range_pop(),
+            mock.call.range_pop(),
+        ]
+
+
+class TestKunlunXPUDeviceDetection:
+    @staticmethod
+    def _install_fake_xpuml(
+        monkeypatch,
+        *,
+        init_side_effect=None,
+        count_return_value=8,
+        count_side_effect=None,
+        shutdown_side_effect=None,
+    ):
+        fake_xpuml = ModuleType("xpuml")
+        fake_xpuml.xpumlInit = mock.Mock(side_effect=init_side_effect)
+        fake_xpuml.xpumlDeviceGetCount = mock.Mock(
+            return_value=count_return_value,
+            side_effect=count_side_effect,
+        )
+        fake_xpuml.xpumlShutdown = mock.Mock(side_effect=shutdown_side_effect)
+        monkeypatch.setitem(sys.modules, "xpuml", fake_xpuml)
+        return fake_xpuml
+
+    def test_get_num_devices_returns_count_and_shuts_down_once(self, monkeypatch):
+        fake_xpuml = self._install_fake_xpuml(monkeypatch, count_return_value=8)
+
+        assert KunlunXPUManager.get_num_devices() == 8
+        fake_xpuml.xpumlInit.assert_called_once_with()
+        fake_xpuml.xpumlDeviceGetCount.assert_called_once_with()
+        fake_xpuml.xpumlShutdown.assert_called_once_with()
+
+    def test_get_num_devices_returns_zero_on_count_error_and_shuts_down_once(
+        self, monkeypatch
+    ):
+        fake_xpuml = self._install_fake_xpuml(
+            monkeypatch, count_side_effect=RuntimeError("count failed")
+        )
+
+        assert KunlunXPUManager.get_num_devices() == 0
+        fake_xpuml.xpumlInit.assert_called_once_with()
+        fake_xpuml.xpumlShutdown.assert_called_once_with()
+
+    def test_get_num_devices_ignores_shutdown_error_after_count_succeeds(
+        self, monkeypatch
+    ):
+        fake_xpuml = self._install_fake_xpuml(
+            monkeypatch,
+            count_return_value=8,
+            shutdown_side_effect=RuntimeError("shutdown failed"),
+        )
+
+        assert KunlunXPUManager.get_num_devices() == 8
+        fake_xpuml.xpumlInit.assert_called_once_with()
+        fake_xpuml.xpumlDeviceGetCount.assert_called_once_with()
+        fake_xpuml.xpumlShutdown.assert_called_once_with()
+
+    def test_get_num_devices_skips_shutdown_when_init_fails(self, monkeypatch):
+        fake_xpuml = self._install_fake_xpuml(
+            monkeypatch, init_side_effect=RuntimeError("init failed")
+        )
+
+        assert KunlunXPUManager.get_num_devices() == 0
+        fake_xpuml.xpumlInit.assert_called_once_with()
+        fake_xpuml.xpumlDeviceGetCount.assert_not_called()
+        fake_xpuml.xpumlShutdown.assert_not_called()
+
+
+def test_check_worker_alive_uses_gcs_without_dashboard_list_actors(cluster):
+    """Worker.check_worker_alive queries GCS directly without hitting dashboard HTTP."""
+    actor_name = f"gcs-liveness-probe-{uuid.uuid4().hex[:8]}"
+
+    @ray.remote
+    class _ProbeActor:
+        def ping(self) -> bool:
+            return True
+
+    handle = _ProbeActor.options(name=actor_name, namespace=Cluster.NAMESPACE).remote()
+    assert ray.get(handle.ping.remote()) is True
+
+    with patch(
+        "ray.util.state.list_actors",
+        side_effect=AssertionError("check_worker_alive must not call list_actors"),
+    ):
+        assert Worker.check_worker_alive(actor_name) is True
+        assert Worker.check_worker_alive(f"{actor_name}-missing") is False
+
+        ray.kill(handle)
+        deadline = time.monotonic() + 10.0
+        while Worker.check_worker_alive(actor_name) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert Worker.check_worker_alive(actor_name) is False
