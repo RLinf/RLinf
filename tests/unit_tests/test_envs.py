@@ -4042,10 +4042,12 @@ class _OpenBLASThreadProbeWorker:
                     and ".so" in parts[5]
                 }
             )
+        rtld_noload = getattr(os, "RTLD_NOLOAD", ctypes.DEFAULT_MODE)
         for path in paths:
-            if not os.path.isfile(path):
+            try:
+                handle = ctypes.CDLL(path, mode=rtld_noload)
+            except OSError:
                 continue
-            handle = ctypes.CDLL(path)
             for fn_name in (
                 "openblas_get_num_threads64_",
                 "openblas_get_num_threads",
@@ -4303,3 +4305,87 @@ def test_apply_in_child_caps_mkl_via_c_abi(tmp_path):
         f"Expected exit code 0, got {proc.returncode}; "
         f"stdout={proc.stdout!r}, stderr={proc.stderr!r}"
     )
+
+    # Verify per-library prefix dispatch skips libmkl_intel_* and prefers
+    # already-loaded threadpoolctl on Linux too.
+    import builtins
+    import ctypes
+    import io
+
+    from rlinf.envs.process import ProcessConfig
+
+    fake_maps = "\n".join(
+        [
+            "7f0000000000-7f0000001000 r-xp 00000000 00:00 1 /usr/lib/libmkl_intel_lp64.so.2",
+            "7f0000002000-7f0000003000 r-xp 00000000 00:00 2 /usr/lib/libmkl_rt.so.2",
+            "7f0000004000-7f0000005000 r-xp 00000000 00:00 3 /usr/lib/libiomp5.so",
+        ]
+    )
+    opened_libs: list[tuple[str, int | None]] = []
+    called_symbols: list[tuple[str, str, int]] = []
+
+    class _FakeSetter:
+        def __init__(self, path: str, sym: str) -> None:
+            self._path = path
+            self._sym = sym
+            self.argtypes: list[Any] = []
+            self.restype: Any = None
+
+        def __call__(self, value: int) -> None:
+            called_symbols.append((os.path.basename(self._path), self._sym, value))
+
+    class _FakeLib:
+        def __init__(self, path: str) -> None:
+            self._path = path
+            if "libmkl_rt" in path:
+                self.MKL_Set_Num_Threads = _FakeSetter(path, "MKL_Set_Num_Threads")
+                self.mkl_set_num_threads = _FakeSetter(path, "mkl_set_num_threads")
+            elif "libiomp5" in path:
+                self.omp_set_num_threads = _FakeSetter(path, "omp_set_num_threads")
+
+    real_open = builtins.open
+
+    def _fake_open(file, *args, **kwargs):
+        if file == "/proc/self/maps":
+            return io.StringIO(fake_maps)
+        return real_open(file, *args, **kwargs)
+
+    def _fake_cdll(path, mode=ctypes.DEFAULT_MODE, *args, **kwargs):
+        opened_libs.append((path, mode))
+        return _FakeLib(path)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sys, "platform", "linux")
+        mp.delitem(sys.modules, "threadpoolctl", raising=False)
+        mp.setattr(builtins, "open", _fake_open)
+        mp.setattr(ctypes, "CDLL", _fake_cdll)
+        ProcessConfig._apply_runtime_blas_thread_limits(2)
+
+        expected_mode = getattr(os, "RTLD_NOLOAD", ctypes.DEFAULT_MODE)
+        assert opened_libs == [
+            ("/usr/lib/libmkl_rt.so.2", expected_mode),
+            ("/usr/lib/libiomp5.so", expected_mode),
+        ]
+        assert called_symbols == [
+            ("libmkl_rt.so.2", "MKL_Set_Num_Threads", 2),
+            ("libiomp5.so", "omp_set_num_threads", 2),
+        ]
+
+        tpc_calls: list[int] = []
+        mp.setitem(
+            sys.modules,
+            "threadpoolctl",
+            type(
+                "_FakeThreadpoolctl",
+                (),
+                {
+                    "threadpool_limits": staticmethod(
+                        lambda *, limits: tpc_calls.append(limits)
+                    )
+                },
+            )(),
+        )
+        opened_libs.clear()
+        ProcessConfig._apply_runtime_blas_thread_limits(1)
+        assert tpc_calls == [1]
+        assert opened_libs == []

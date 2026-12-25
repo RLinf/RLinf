@@ -790,57 +790,69 @@ class ProcessConfig:
     @staticmethod
     def _apply_runtime_blas_thread_limits(num_threads: int) -> None:
         """Cap thread pools of BLAS/OpenMP libraries already loaded in this process."""
-        if sys.platform == "linux":
-            import ctypes
-
-            try:
-                with open("/proc/self/maps", encoding="utf-8") as f:
-                    maps_lines = f.read().splitlines()
-            except OSError:
-                maps_lines = []
-
-            seen_libs: set[str] = set()
-            for line in maps_lines:
-                parts = line.split(None, 5)
-                if len(parts) < 6:
-                    continue
-                path = parts[5].strip()
-                if not path.startswith("/") or ".so" not in path or path in seen_libs:
-                    continue
-                lower_name = os.path.basename(path).lower()
-                if not any(
-                    tok in lower_name
-                    for tok in ("openblas", "mkl_rt", "mkl_intel", "gomp", "iomp")
-                ):
-                    continue
-                seen_libs.add(path)
-                if not os.path.isfile(path):
-                    continue
-                try:
-                    handle = ctypes.CDLL(path, mode=os.RTLD_NOLOAD)
-                except OSError:
-                    continue
-                for fn_name in (
-                    "openblas_set_num_threads64_",
-                    "openblas_set_num_threads",
-                    "scipy_openblas_set_num_threads64_",
-                    "scipy_openblas_set_num_threads",
-                    # MKL's lowercase mkl_set_num_threads ELF symbol is the
-                    # Fortran by-pointer ABI; the C by-value ABI is CamelCase.
-                    "MKL_Set_Num_Threads",
-                    "omp_set_num_threads",
-                ):
-                    setter = getattr(handle, fn_name, None)
-                    if setter is not None:
-                        with contextlib.suppress(Exception):
-                            setter.argtypes = [ctypes.c_int]
-                            setter.restype = None
-                            setter(num_threads)
-            return
-
         if "threadpoolctl" in sys.modules:
             with contextlib.suppress(Exception):
                 sys.modules["threadpoolctl"].threadpool_limits(limits=num_threads)
+                return
+
+        if sys.platform != "linux":
+            return
+
+        import ctypes
+
+        try:
+            with open("/proc/self/maps", encoding="utf-8") as f:
+                maps_lines = f.read().splitlines()
+        except OSError:
+            return
+
+        rtld_noload = getattr(os, "RTLD_NOLOAD", ctypes.DEFAULT_MODE)
+        seen_libs: set[str] = set()
+        for line in maps_lines:
+            parts = line.split(None, 5)
+            if len(parts) < 6:
+                continue
+            path = parts[5].strip()
+            if not path.startswith("/") or ".so" not in path or path in seen_libs:
+                continue
+            lower_name = os.path.basename(path).lower()
+            if lower_name.startswith(("libopenblas", "libscipy_openblas")):
+                candidates: tuple[str, ...] = (
+                    "openblas_set_num_threads64_",
+                    "openblas_set_num_threads_64",
+                    "openblas_set_num_threads",
+                    "scipy_openblas_set_num_threads64_",
+                    "scipy_openblas_set_num_threads_64",
+                    "scipy_openblas_set_num_threads",
+                )
+            elif lower_name.startswith(("libmkl_rt", "mkl_rt")):
+                # MKL's lowercase mkl_set_num_threads ELF symbol is the
+                # Fortran by-pointer ABI; the C by-value ABI is CamelCase.
+                candidates = ("MKL_Set_Num_Threads",)
+            elif lower_name.startswith("libblas"):
+                candidates = (
+                    "openblas_set_num_threads64_",
+                    "openblas_set_num_threads_64",
+                    "openblas_set_num_threads",
+                    "MKL_Set_Num_Threads",
+                )
+            elif lower_name.startswith(("libgomp", "libiomp", "libomp")):
+                candidates = ("omp_set_num_threads",)
+            else:
+                continue
+            seen_libs.add(path)
+            try:
+                handle = ctypes.CDLL(path, mode=rtld_noload)
+            except OSError:
+                continue
+            for fn_name in candidates:
+                setter = getattr(handle, fn_name, None)
+                if setter is not None:
+                    with contextlib.suppress(Exception):
+                        setter.argtypes = [ctypes.c_int]
+                        setter.restype = None
+                        setter(num_threads)
+                    break
 
     def apply_in_child(self, *, before_init: bool) -> None:
         """Apply configured working directory, env vars, thread caps, and CPU affinity in a child."""
