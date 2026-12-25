@@ -512,6 +512,20 @@ class EnvWorker(Worker):
             stage_clients.append(stage_client)
         return stage_clients, stage_clients
 
+    @staticmethod
+    def resolve_local_env_cfg(cfg: DictConfig, assignment_cfg: Any) -> Any:
+        """Return ``assignment_cfg`` with top-level ``env.process`` inherited when unset."""
+        top_process = cfg.env.get("process", None)
+        if top_process is not None and assignment_cfg.get("process", None) is None:
+            env_cfg = copy.deepcopy(assignment_cfg)
+            if OmegaConf.is_config(env_cfg):
+                with open_dict(env_cfg):
+                    env_cfg["process"] = copy.deepcopy(top_process)
+            else:
+                env_cfg["process"] = copy.deepcopy(top_process)
+            return env_cfg
+        return assignment_cfg
+
     def _launch_local_env(
         self,
         *,
@@ -526,15 +540,7 @@ class EnvWorker(Worker):
         from rlinf.envs.sandbox import SandboxRegistry
         from rlinf.envs.wrappers import build_wrappers_from_cfg
 
-        env_cfg = assignment.cfg
-        top_process = self.cfg.env.get("process", None)
-        if top_process is not None and env_cfg.get("process", None) is None:
-            env_cfg = copy.deepcopy(env_cfg)
-            if OmegaConf.is_config(env_cfg):
-                with open_dict(env_cfg):
-                    env_cfg["process"] = copy.deepcopy(top_process)
-            else:
-                env_cfg["process"] = copy.deepcopy(top_process)
+        env_cfg = self.resolve_local_env_cfg(self.cfg, assignment.cfg)
 
         env_path = (
             f"env.{split}.{EnvLayout.ENVS_KEY}.{assignment.name}"
