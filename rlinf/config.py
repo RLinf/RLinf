@@ -4067,25 +4067,25 @@ def normalize_disk_offload_cfg(
         normalized = {
             "dir": raw_offload_dir.strip() or None if raw_offload_dir else None,
             "shared_storage": resolved_shared,
-            "max_memory_bytes": _coerce_cfg_int(
+            "max_memory_bytes": coerce_cfg_int(
                 raw_disk_offload,
                 "max_memory_bytes",
                 4 * 1024**3,
                 path="session_server.disk_offload",
             ),
-            "min_offload_bytes": _coerce_cfg_int(
+            "min_offload_bytes": coerce_cfg_int(
                 raw_disk_offload,
                 "min_offload_bytes",
                 64 * 1024,
                 path="session_server.disk_offload",
             ),
-            "max_disk_bytes": _coerce_cfg_int(
+            "max_disk_bytes": coerce_cfg_int(
                 raw_disk_offload,
                 "max_disk_bytes",
                 0,
                 path="session_server.disk_offload",
             ),
-            "io_threads": _coerce_cfg_int(
+            "io_threads": coerce_cfg_int(
                 raw_disk_offload,
                 "io_threads",
                 4,

@@ -155,6 +155,9 @@ from rlinf.workers.rollout.session_server.turns import (  # noqa: E402
     classify_turns,
     new_turn_record,
 )
+from rlinf.workers.rollout.utils import (  # noqa: E402
+    get_agentic_session_adapter_cls,
+)
 from rlinf.workers.rollout_buffer.rollout_buffer_worker import (  # noqa: E402
     RolloutBufferWorker,
 )
@@ -4564,7 +4567,6 @@ def test_agentic_entry_pure_python_lifecycle_without_fastapi():
         "session_server/forward_time_total_s": 0.0,
     }
     forwards = []
-    from rlinf.workers.rollout.utils import get_agentic_session_adapter_cls
 
     entry = AgenticEntry(
         cfg,
@@ -4609,8 +4611,6 @@ def test_agentic_entry_pure_python_lifecycle_without_fastapi():
 
 
 def test_session_sampling_defaults_for_greedy_decoding():
-    from rlinf.workers.rollout.utils import get_agentic_session_adapter_cls
-
     sampling = {"do_sample": False, "max_new_tokens": 8, "stop": ["</answer>"]}
     cfg = OmegaConf.create({"rollout": {}, "algorithm": {"sampling_params": sampling}})
     greedy = {"temperature": 0, "max_new_tokens": 8}
@@ -4628,7 +4628,6 @@ def test_session_sampling_defaults_for_greedy_decoding():
 def test_vllm_discard_expiry_ignores_disabled_router(monkeypatch):
     """Late requests for an aborted direct session get 410 for ten minutes."""
     from rlinf.workers.rollout.session_server import agentic_entry
-    from rlinf.workers.rollout.utils import get_agentic_session_adapter_cls
 
     cfg = OmegaConf.create(
         {
@@ -4779,8 +4778,6 @@ def test_vllm_session_keeps_version_spans_across_retract(tmp_path, return_logpro
             TestServer(app) as backend,
             InferenceHTTPClient(str(backend.make_url("/"))) as client,
         ):
-            from rlinf.workers.rollout.utils import get_agentic_session_adapter_cls
-
             entry = AgenticEntry(
                 cfg,
                 adapter=get_agentic_session_adapter_cls(cfg)(cfg),
@@ -7483,7 +7480,6 @@ def test_agentic_entry_topk_logprobs_end_to_end_to_score_centering():
         payload_ch = _MemPayloadChannel("payload_0")
         meta_ch = _MemMetaChannel()
         metrics: dict[str, int | float] = {}
-        from rlinf.workers.rollout.utils import get_agentic_session_adapter_cls
 
         entry = AgenticEntry(
             cfg,
@@ -7843,7 +7839,6 @@ class TestMultimodalSessionServer:
             "session_server/forward_count": 0,
             "session_server/forward_time_total_s": 0.0,
         }
-        from rlinf.workers.rollout.utils import get_agentic_session_adapter_cls
 
         entry = AgenticEntry(
             cfg,
@@ -13559,6 +13554,7 @@ class TestTieredPayloadOffload:
             cfg = self._make_agentic_entry_cfg()
             entry = AgenticEntry(
                 cfg,
+                adapter=get_agentic_session_adapter_cls(cfg)(cfg),
                 rank=0,
                 select_backend_client=lambda idx: self._StubBackend(prompt_tokens=5),
                 get_min_loaded_version=lambda: 1,
@@ -13740,8 +13736,10 @@ class TestTieredPayloadOffload:
 
             ch_dead.queued_summary = _boom_summary
             peer_errs: list[Any] = []
+            cfg = self._make_agentic_entry_cfg()
             entry = AgenticEntry(
-                self._make_agentic_entry_cfg(),
+                cfg,
+                adapter=get_agentic_session_adapter_cls(cfg)(cfg),
                 rank=0,
                 select_backend_client=lambda idx: self._StubBackend(),
                 get_min_loaded_version=lambda: 1,
@@ -13933,6 +13931,7 @@ class TestTieredPayloadOffload:
 
             entry = AgenticEntry(
                 cfg,
+                adapter=get_agentic_session_adapter_cls(cfg)(cfg),
                 rank=0,
                 select_backend_client=lambda idx: _SimpleBackend(),
                 get_min_loaded_version=lambda: 1,
@@ -14045,6 +14044,7 @@ class TestTieredPayloadOffload:
         from types import SimpleNamespace
 
         from rlinf.runners.async_agent_runner import AsyncAgentRunner
+        from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
 
         class _NoopTimer:
             def __call__(self, _name):
@@ -14062,6 +14062,7 @@ class TestTieredPayloadOffload:
                 start_time=lambda: None, is_finished=lambda: False
             )
             runner.timer = _NoopTimer()
+            runner._rollout_worker_cls = SGLangWorker
             runner._rollout_loaded_versions = {0: 0}
             runner._session_server = None
             runner._session_payload_channels = []
