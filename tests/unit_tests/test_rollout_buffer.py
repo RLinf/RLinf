@@ -104,6 +104,16 @@ class _ToyDataset(Dataset):
         )
 
 
+class _AsyncHandle:
+    """Minimal awaitable handle matching Channel's ``async_op=True`` contract."""
+
+    def __init__(self, coro_fn):
+        self._coro_fn = coro_fn
+
+    async def async_wait(self):
+        return await self._coro_fn()
+
+
 class _QueueChannel:
     """Channel double whose get() waits when empty, like a real Channel."""
 
@@ -116,13 +126,10 @@ class _QueueChannel:
         async def _wait():
             return None
 
-        return mock.MagicMock(async_wait=_wait)
+        return _AsyncHandle(_wait)
 
     def get(self, key=None, async_op=False):
-        async def _wait():
-            return await self._queue.get()
-
-        return mock.MagicMock(async_wait=_wait)
+        return _AsyncHandle(self._queue.get)
 
     def get_nowait(self, key=None):
         return self._queue.get_nowait()
@@ -141,7 +148,7 @@ class _RecordingPayloadChannel:
         async def _wait():
             return None
 
-        return mock.MagicMock(async_wait=_wait)
+        return _AsyncHandle(_wait)
 
 
 def _ref_result(group_id, earliest_version, key=None):
@@ -183,7 +190,7 @@ def _result(group_id=None, earliest_version=None, rewards=None, task_name=None):
 
 
 class _BufferFixture:
-    """A RolloutBuffer without the dataloader (tests patch it out)."""
+    """Construct a pure ``RolloutBuffer`` without a dataloader."""
 
     @staticmethod
     def make(
@@ -192,16 +199,13 @@ class _BufferFixture:
         max_buffered_groups=8,
         loaded_versions=None,
     ):
-        with mock.patch.object(RolloutBuffer, "_build_dataloader"):
-            buffer = RolloutBuffer(
-                _cfg(
-                    rollout_batch_size,
-                    max_inflight_groups=max_inflight_groups,
-                    max_buffered_groups=max_buffered_groups,
-                ),
-                None,
+        buffer = RolloutBuffer(
+            _cfg(
+                rollout_batch_size,
+                max_inflight_groups=max_inflight_groups,
+                max_buffered_groups=max_buffered_groups,
             )
-        buffer.dataloader = None
+        )
         if loaded_versions is not None:
             buffer.loaded_versions = dict(loaded_versions)
         return buffer
@@ -217,7 +221,7 @@ def _make_worker(
     max_dropped_groups_per_step=1000,
     task_name=None,
 ):
-    """A RolloutBufferWorker with the loop state but no Worker init."""
+    """A RolloutBufferWorker with loop state wired to a real RolloutBuffer."""
     cfg = _cfg(
         rollout_batch_size,
         max_inflight_groups=max_inflight_groups,
@@ -230,12 +234,6 @@ def _make_worker(
     worker = RolloutBufferWorker.__new__(RolloutBufferWorker)
     worker.cfg = cfg
     worker.buffer = RolloutBuffer(cfg, _ToyDataset(num_samples))
-    # This double holds the parsed flag directly; parsing from cfg is
-    # covered by test_reject_equal_flag_is_parsed_from_repo_shape.
-    worker.reject_equal_reward = reject_equal_reward
-    worker.max_actor_accept_staleness = max_actor_accept_staleness
-    worker.max_dropped_groups_per_step = max_dropped_groups_per_step
-    worker.task_name = task_name
     worker.log_warning = mock.MagicMock()
     worker.log_info = mock.MagicMock()
     worker._resident_task = None
@@ -1245,16 +1243,12 @@ class TestRejectEqualReward:
     def test_reject_equal_flag_is_parsed_from_repo_shape(self):
         """The flag is read from down_sampling_config, RLinf's own shape."""
         cfg = _cfg(rollout_batch_size=2, reject_equal_reward=True)
-        with mock.patch.object(Worker, "__init__", return_value=None):
-            worker = RolloutBufferWorker(cfg, _ToyDataset(num_samples=8))
-        assert worker.reject_equal_reward is True
+        assert RolloutBuffer(cfg).reject_equal_reward is True
 
     def test_reject_equal_flag_defaults_to_off(self):
-        """Without down_sampling the worker keeps every group."""
+        """Without down_sampling the buffer keeps every group."""
         cfg = _cfg(rollout_batch_size=2)
-        with mock.patch.object(Worker, "__init__", return_value=None):
-            worker = RolloutBufferWorker(cfg, _ToyDataset(num_samples=8))
-        assert worker.reject_equal_reward is False
+        assert RolloutBuffer(cfg).reject_equal_reward is False
 
     def test_reject_equal_flag_respects_master_switch(self):
         """A set sub-option with do_down_sampling off stays inert."""
@@ -1264,9 +1258,7 @@ class TestRejectEqualReward:
                 "do_down_sampling": False,
                 "down_sampling_config": {"reject_equal_reward": True},
             }
-        with mock.patch.object(Worker, "__init__", return_value=None):
-            worker = RolloutBufferWorker(cfg, _ToyDataset(num_samples=8))
-        assert worker.reject_equal_reward is False
+        assert RolloutBuffer(cfg).reject_equal_reward is False
 
     def test_all_equal_rewards_are_dropped(self):
         """A group whose trajectories share one reward never buffers."""
@@ -1519,9 +1511,7 @@ class TestIssuedRequestTaskName:
     def test_max_actor_accept_staleness_is_read_from_agentloop(self):
         """The staleness cap moved from algorithm to agentloop."""
         cfg = _cfg(rollout_batch_size=2, max_actor_accept_staleness=3)
-        with mock.patch.object(Worker, "__init__", return_value=None):
-            worker = RolloutBufferWorker(cfg, _ToyDataset(num_samples=8))
-        assert worker.max_actor_accept_staleness == 3
+        assert RolloutBuffer(cfg).max_actor_accept_staleness == 3
 
 
 def test_real_length_groups_keep_versions_through_buffer_release():
@@ -1667,3 +1657,288 @@ def test_prefilter_rollout_metrics_handle_none_rewards():
     assert metrics["raw_rollout_reward_mean"] == pytest.approx(1.4)
     assert metrics["group_equal_reward_rate"] == pytest.approx(0.5)
     assert metrics["group_mixed_rate"] == pytest.approx(0.5)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    (
+        "rollout_batch_size",
+        "max_inflight_groups",
+        "max_buffered_groups",
+        "reject_equal_reward",
+        "max_actor_accept_staleness",
+    ),
+    [
+        (1, 2, 3, False, None),
+        (2, 3, 5, True, 1),
+        (3, 4, 6, True, 0),
+    ],
+)
+def test_rollout_buffer_state_machine(
+    rollout_batch_size: int,
+    max_inflight_groups: int,
+    max_buffered_groups: int,
+    reject_equal_reward: bool,
+    max_actor_accept_staleness: int | None,
+) -> None:
+    """Hypothesis stateful model verifying RolloutBuffer conservation and filtering invariants."""
+    from hypothesis import HealthCheck, settings
+    from hypothesis import strategies as st
+    from hypothesis.stateful import (
+        RuleBasedStateMachine,
+        invariant,
+        rule,
+        run_state_machine_as_test,
+    )
+
+    from rlinf.utils.down_sampling import rewards_all_equal
+
+    task_names = ("task_a", "task_b")
+
+    class _RolloutBufferMachine(RuleBasedStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cfg = _cfg(
+                rollout_batch_size=rollout_batch_size,
+                max_inflight_groups=max_inflight_groups,
+                max_buffered_groups=max_buffered_groups,
+                reject_equal_reward=reject_equal_reward,
+                max_actor_accept_staleness=max_actor_accept_staleness,
+                max_dropped_groups_per_step=10_000,
+            )
+            self.buf = RolloutBuffer(self.cfg)
+            self.inflight: dict[int, tuple[str, int, int | None]] = {}
+            self.buffered: dict[int, tuple[str, GroupMetadata]] = {}
+            self.released_count_by_task: dict[str, int] = dict.fromkeys(task_names, 0)
+            self.dropped_count_by_task: dict[str, int] = dict.fromkeys(task_names, 0)
+            self.sample_drops_by_task: dict[str, dict[int, int]] = {
+                t: {} for t in task_names
+            }
+            self.total_issued = 0
+            self.total_dropped = 0
+            self.total_completed = 0
+            self.drained_issued = 0
+            self.drained_dropped = 0
+            self.drained_completed = 0
+            self.loaded_version_floor = 0
+
+        @rule(
+            task_name=st.sampled_from(task_names),
+            sample_idx=st.integers(min_value=0, max_value=5),
+        )
+        def admit_group(self, task_name: str, sample_idx: int) -> None:
+            if self.buf._admission_block_reason() is not None:
+                return
+            group_id, issue_ver = self.buf.issue_group(sample_idx, task_name)
+            assert group_id == self.total_issued
+            self.inflight[group_id] = (task_name, sample_idx, issue_ver)
+            self.total_issued += 1
+
+        @rule(
+            v0=st.integers(min_value=0, max_value=6),
+            v1=st.integers(min_value=0, max_value=6),
+        )
+        def update_loaded_versions(self, v0: int, v1: int) -> None:
+            self.buf.set_loaded_versions({0: v0, 1: v1})
+            self.loaded_version_floor = min(v0, v1)
+            assert self.buf.min_loaded_version() == self.loaded_version_floor
+
+        @rule(
+            pick_idx=st.integers(min_value=0, max_value=20),
+            reward_kind=st.sampled_from(["mixed", "equal", "partial_none", "empty"]),
+            earliest_ver=st.one_of(st.none(), st.integers(min_value=0, max_value=6)),
+        )
+        def complete_inflight_group(
+            self, pick_idx: int, reward_kind: str, earliest_ver: int | None
+        ) -> None:
+            if not self.inflight:
+                return
+            gid = sorted(self.inflight)[pick_idx % len(self.inflight)]
+            task_name, sample_idx, _ = self.inflight.pop(gid)
+            rewards_map: dict[str, list[float | None] | None] = {
+                "mixed": [0.0, 1.0],
+                "equal": [1.0, 1.0],
+                "partial_none": [1.0, None],
+                "empty": None,
+            }
+            metadata = GroupMetadata(
+                group_id=gid,
+                task_name=task_name,
+                rewards=rewards_map[reward_kind],
+                earliest_version=earliest_ver,
+                completion_version=earliest_ver,
+                num_gen_tokens=4,
+                num_generate_calls=2,
+            )
+            self.buf.record_completed_group(metadata)
+            self.total_completed += 1
+            reason = self.buf.receive_drop_reason(metadata)
+            if reason is not None:
+                self.buf.drop_group(
+                    gid,
+                    reason,
+                    self.buf.max_dropped_groups_per_step,
+                    already_buffered=False,
+                )
+                self.dropped_count_by_task[task_name] += 1
+                self.total_dropped += 1
+                self.sample_drops_by_task[task_name][sample_idx] = (
+                    self.sample_drops_by_task[task_name].get(sample_idx, 0) + 1
+                )
+            else:
+                returned_gid = self.buf.record_result(None, metadata)
+                assert returned_gid == gid
+                self.buffered[gid] = (task_name, metadata)
+
+        @rule(
+            pick_idx=st.integers(min_value=0, max_value=20),
+            reason=st.sampled_from(["cancelled", "aborted"]),
+        )
+        def external_discard_inflight(self, pick_idx: int, reason: str) -> None:
+            if not self.inflight:
+                return
+            gid = sorted(self.inflight)[pick_idx % len(self.inflight)]
+            task_name, sample_idx, _ = self.inflight.pop(gid)
+            self.buf.drop_group(
+                gid,
+                reason,
+                self.buf.max_dropped_groups_per_step,
+                already_buffered=False,
+            )
+            self.dropped_count_by_task[task_name] += 1
+            self.total_dropped += 1
+            self.sample_drops_by_task[task_name][sample_idx] = (
+                self.sample_drops_by_task[task_name].get(sample_idx, 0) + 1
+            )
+
+        @rule(train_version=st.integers(min_value=0, max_value=8))
+        def attempt_release(self, train_version: int) -> None:
+            stale = self.buf.stale_buffered_entries(train_version)
+            for task_name, gid, metadata in stale:
+                assert max_actor_accept_staleness is not None
+                assert metadata.earliest_version is not None
+                assert train_version - metadata.earliest_version > (
+                    max_actor_accept_staleness
+                )
+                self.buf.drop_group(
+                    gid,
+                    "stale",
+                    self.buf.max_dropped_groups_per_step,
+                    already_buffered=True,
+                    task_name=task_name,
+                )
+                popped_task, _ = self.buffered.pop(gid)
+                assert popped_task == task_name
+                self.dropped_count_by_task[popped_task] += 1
+                self.total_dropped += 1
+                # Record drop count matching the original sample_idx from buffer history.
+                self.sample_drops_by_task[popped_task] = dict(
+                    self.buf.tasks[popped_task]["sample_drop_counts"]
+                )
+            if not self.buf.can_release():
+                return
+            expected_gids = sorted(self.buffered)[:rollout_batch_size]
+            released = self.buf.release_groups()
+            assert [md.group_id for md, _ in released] == expected_gids
+            for md, _ in released:
+                assert md.group_id is not None
+                task_name, _ = self.buffered.pop(md.group_id)
+                self.released_count_by_task[task_name] += 1
+                if reject_equal_reward:
+                    assert not rewards_all_equal(md.rewards)
+                if (
+                    max_actor_accept_staleness is not None
+                    and md.earliest_version is not None
+                ):
+                    assert (
+                        train_version - md.earliest_version
+                        <= max_actor_accept_staleness
+                    )
+            for task in self.buf.tasks.values():
+                assert task["drops_since_release"] == {}
+
+        @rule()
+        def drain_metrics(self) -> None:
+            metrics = self.buf.get_step_metrics()
+            assert metrics["inflight_groups"] == len(self.inflight)
+            assert metrics["size"] == len(self.buffered)
+            self.drained_issued += metrics["issued_groups"]
+            self.drained_dropped += metrics["dropped_groups"]
+            self.drained_completed += metrics["finished_groups"]
+            reason_sum = sum(
+                v
+                for k, v in metrics.items()
+                if k.startswith("dropped_") and k != "dropped_groups"
+            )
+            assert reason_sum == metrics["dropped_groups"]
+            if "group_equal_reward_rate" in metrics:
+                assert metrics["group_equal_reward_rate"] + metrics[
+                    "group_mixed_rate"
+                ] == pytest.approx(1.0)
+
+        @invariant()
+        def check_buffer_invariants(self) -> None:
+            # 1. Capacity bounds & exact block-reason priority.
+            inflight_n = self.buf.inflight_groups()
+            buffered_n = self.buf._buffered_groups()
+            assert inflight_n == len(self.inflight)
+            assert buffered_n == len(self.buffered)
+            assert 0 <= inflight_n <= max_inflight_groups
+            assert 0 <= inflight_n + buffered_n <= max_buffered_groups
+            if inflight_n >= max_inflight_groups:
+                assert self.buf._admission_block_reason() == "inflight_limit"
+            elif inflight_n + buffered_n >= max_buffered_groups:
+                assert self.buf._admission_block_reason() == "buffer_full"
+            else:
+                assert self.buf._admission_block_reason() is None
+
+            # 2. Structural consistency: no leaked ids between inflight & buffered.
+            assert set(self.buf.group_tasks) == set(self.inflight)
+            assert set(self.inflight).isdisjoint(set(self.buffered))
+            all_buffered_in_buf: set[int] = set()
+            for task_name, task in self.buf.tasks.items():
+                buf_ids = set(task["buffer"])
+                all_buffered_in_buf.update(buf_ids)
+                inflight_ids = {
+                    gid for gid, (tn, _, _) in self.inflight.items() if tn == task_name
+                }
+                live_ids = inflight_ids | buf_ids
+                assert set(task["group_sample_indices"]) == live_ids
+                assert set(task["issue_versions"]).issubset(live_ids)
+                # 3. Exact per-task group conservation law.
+                dropped_total = sum(task["num_dropped_groups"].values())
+                assert dropped_total == self.dropped_count_by_task[task_name]
+                assert task["num_finished_groups"] == (
+                    self.released_count_by_task[task_name]
+                    + dropped_total
+                    + len(buf_ids)
+                )
+                assert task["num_issued_groups"] == (
+                    len(inflight_ids) + task["num_finished_groups"]
+                )
+                expected_repeated = {
+                    s for s, c in task["sample_drop_counts"].items() if c >= 2
+                }
+                assert task["repeatedly_dropped_samples"] == expected_repeated
+            assert all_buffered_in_buf == set(self.buffered)
+
+            # 4. Metrics delta + drained totals conserve every group event.
+            assert self.drained_issued + self.buf._step_issued_groups == (
+                self.total_issued
+            )
+            assert self.drained_dropped + self.buf._step_dropped_groups == (
+                self.total_dropped
+            )
+            assert self.drained_completed + self.buf._step_finished_groups == (
+                self.total_completed
+            )
+
+    run_state_machine_as_test(
+        _RolloutBufferMachine,
+        settings=settings(
+            max_examples=60,
+            stateful_step_count=35,
+            deadline=None,
+            suppress_health_check=[HealthCheck.too_slow],
+        ),
+    )

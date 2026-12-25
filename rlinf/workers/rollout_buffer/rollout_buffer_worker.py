@@ -60,10 +60,25 @@ class RolloutBuffer:
     second task arrives.
     """
 
-    def __init__(self, cfg: DictConfig, train_dataset: Dataset):
+    def __init__(self, cfg: DictConfig, train_dataset: Optional[Dataset] = None):
         self.rollout_batch_size = cfg.data.rollout_batch_size
         self.max_inflight_groups = cfg.rollout_buffer.max_inflight_groups
         self.max_buffered_groups = cfg.rollout_buffer.max_buffered_groups
+        down_sampling_cfg = cfg.algorithm.get("down_sampling", None) or {}
+        down_sampling_config = down_sampling_cfg.get("down_sampling_config", None) or {}
+        self.reject_equal_reward = bool(
+            down_sampling_cfg.get("do_down_sampling", False)
+            and down_sampling_config.get("reject_equal_reward", False)
+        )
+        self.max_actor_accept_staleness = OmegaConf.select(
+            cfg, "agentloop.max_actor_accept_staleness", default=None
+        )
+        self.max_dropped_groups_per_step = (
+            cfg.rollout_buffer.max_dropped_groups_per_step
+        )
+        # Agent task name stamped on every issued request; the buffer keys
+        # its per-task state by it. Required in async training.
+        self.task_name = OmegaConf.select(cfg, "agentloop.task_name", default=None)
         # Per-task state, keyed by task name; a task's dict is created at
         # its first issued group.
         self.tasks: dict[str, dict[str, Any]] = {}
@@ -111,7 +126,9 @@ class RolloutBuffer:
         # Version of the release request waiting for a full batch.
         self.pending_release_version: Optional[int] = None
         self.next_group_id = 0
-        self._build_dataloader(cfg, train_dataset)
+        self.dataloader: Optional[StatefulDataLoader] = None
+        if train_dataset is not None:
+            self._build_dataloader(cfg, train_dataset)
 
     def _task(self, task_name: Optional[str]) -> dict[str, Any]:
         """The per-task state dict, created at the task's first issued
@@ -388,6 +405,20 @@ class RolloutBuffer:
     def can_release(self) -> bool:
         return self._buffered_groups() >= self.rollout_batch_size
 
+    def receive_drop_reason(self, metadata: GroupMetadata) -> Optional[str]:
+        """Return the receive-time drop reason for ``metadata``, or ``None`` to keep it."""
+        if self.reject_equal_reward and rewards_all_equal(metadata.rewards):
+            return "equal_reward"
+        min_loaded = self.min_loaded_version()
+        if (
+            self.max_actor_accept_staleness is not None
+            and metadata.earliest_version is not None
+            and min_loaded is not None
+            and min_loaded - metadata.earliest_version > self.max_actor_accept_staleness
+        ):
+            return "stale"
+        return None
+
     def stale_group_ids(
         self, task: dict[str, Any], version: int, max_staleness: int
     ) -> list[int]:
@@ -405,6 +436,21 @@ class RolloutBuffer:
             if earliest is not None and version - earliest > max_staleness:
                 stale.append(group_id)
         return stale
+
+    def stale_buffered_entries(
+        self, version: int
+    ) -> list[tuple[Optional[str], int, GroupMetadata]]:
+        """Return ``(task_name, group_id, metadata)`` for buffered groups stale at ``version``."""
+        if self.max_actor_accept_staleness is None:
+            return []
+        entries: list[tuple[Optional[str], int, GroupMetadata]] = []
+        for task_name, task in list(self.tasks.items()):
+            for group_id in self.stale_group_ids(
+                task, version, self.max_actor_accept_staleness
+            ):
+                metadata = task["buffer"][group_id][0]
+                entries.append((task_name, group_id, metadata))
+        return entries
 
     def release_groups(self) -> list[tuple[GroupMetadata, Any]]:
         """Take the oldest `rollout_batch_size` groups out of the buffer.
@@ -537,21 +583,6 @@ class RolloutBufferWorker(Worker):
         super().__init__()
         self.cfg = cfg
         self.buffer = RolloutBuffer(cfg, train_dataset)
-        down_sampling_cfg = cfg.algorithm.get("down_sampling", None) or {}
-        down_sampling_config = down_sampling_cfg.get("down_sampling_config", None) or {}
-        self.reject_equal_reward = bool(
-            down_sampling_cfg.get("do_down_sampling", False)
-            and down_sampling_config.get("reject_equal_reward", False)
-        )
-        self.max_actor_accept_staleness = OmegaConf.select(
-            cfg, "agentloop.max_actor_accept_staleness", default=None
-        )
-        self.max_dropped_groups_per_step = (
-            cfg.rollout_buffer.max_dropped_groups_per_step
-        )
-        # Agent task name stamped on every issued request; the buffer keys
-        # its per-task state by it. Required in async training.
-        self.task_name = OmegaConf.select(cfg, "agentloop.task_name", default=None)
         self._resident_task: Optional[asyncio.Task] = None
         self._data_iter = None
         self._rollout_channel: Optional[Channel] = None
@@ -559,6 +590,22 @@ class RolloutBufferWorker(Worker):
         # run_continuously; payloads are released through these.
         self._payload_channels: list[Channel] = []
         self._pending_fetch: Optional[asyncio.Future] = None
+
+    @property
+    def reject_equal_reward(self) -> bool:
+        return self.buffer.reject_equal_reward
+
+    @property
+    def max_actor_accept_staleness(self) -> Optional[int]:
+        return self.buffer.max_actor_accept_staleness
+
+    @property
+    def max_dropped_groups_per_step(self) -> int:
+        return self.buffer.max_dropped_groups_per_step
+
+    @property
+    def task_name(self) -> Optional[str]:
+        return self.buffer.task_name
 
     async def run_continuously(
         self,
@@ -681,30 +728,15 @@ class RolloutBufferWorker(Worker):
             else:
                 metadata = result.group_metadata()
             self.buffer.record_completed_group(metadata)
-            if self.reject_equal_reward and rewards_all_equal(metadata.rewards):
+            # First pass at receive time (equal reward and staleness against the
+            # current loaded version); release_batch re-checks staleness against
+            # the authoritative training version.
+            drop_reason = self.buffer.receive_drop_reason(metadata)
+            if drop_reason is not None:
                 await self._release_payload(metadata)
                 self.buffer.drop_group(
                     metadata.group_id,
-                    "equal_reward",
-                    self.max_dropped_groups_per_step,
-                    already_buffered=False,
-                )
-                continue
-            if (
-                self.max_actor_accept_staleness is not None
-                and metadata.earliest_version is not None
-                and self.buffer.min_loaded_version() is not None
-                and self.buffer.min_loaded_version() - metadata.earliest_version
-                > self.max_actor_accept_staleness
-            ):
-                # First pass at receive time against the current loaded
-                # version; release_batch re-checks against the version the
-                # training batch actually runs under, which is the
-                # authoritative one.
-                await self._release_payload(metadata)
-                self.buffer.drop_group(
-                    metadata.group_id,
-                    "stale",
+                    drop_reason,
                     self.max_dropped_groups_per_step,
                     already_buffered=False,
                 )
@@ -719,27 +751,20 @@ class RolloutBufferWorker(Worker):
     async def _dispatch_release(self, rollout_channel: Channel):
         version = self.buffer.pending_release_version
         self.buffer.pending_release_version = None
-        if self.max_actor_accept_staleness is not None:
-            # Release-time check against the version the training batch
-            # actually runs under; the receive-time check only prunes
-            # early. The check runs here, not in the actor: dropping here
-            # returns the admission capacity so a replacement is issued
-            # while the actor still trains.
-            for task_name, task in list(self.buffer.tasks.items()):
-                for group_id in self.buffer.stale_group_ids(
-                    task, version, self.max_actor_accept_staleness
-                ):
-                    # Read the entry before drop_group pops it: the
-                    # payload ref is what tells where to release.
-                    metadata = task["buffer"][group_id][0]
-                    await self._release_payload(metadata)
-                    self.buffer.drop_group(
-                        group_id,
-                        "stale",
-                        self.max_dropped_groups_per_step,
-                        already_buffered=True,
-                        task_name=task_name,
-                    )
+        # Release-time check against the version the training batch actually
+        # runs under; dropping here returns admission capacity so a replacement
+        # is issued while the actor still trains.
+        for task_name, group_id, metadata in self.buffer.stale_buffered_entries(
+            version
+        ):
+            await self._release_payload(metadata)
+            self.buffer.drop_group(
+                group_id,
+                "stale",
+                self.max_dropped_groups_per_step,
+                already_buffered=True,
+                task_name=task_name,
+            )
         if not self.buffer.can_release():
             # Stale drops emptied the batch; keep the request pending and
             # let the receive coroutine dispatch once replacements arrive.
