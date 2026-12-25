@@ -991,22 +991,27 @@ class EnvServer(Generic[EnvT]):
                 if raw_src_idx is not None
                 else None
             )
-            raw_match = body.get("match_num_envs")
-            match_num_envs = int(raw_match) if raw_match is not None else None
             async with self._pool.lock:
                 allocated = self._pool.allocate_batch_locked(
                     [str(cid) for cid in raw_cids],
                     source_client_id=source_client_id,
                     source_env_index=source_env_index,
                     group_id=group_id,
-                    match_num_envs=match_num_envs,
                 )
             return {
                 "allocations": [
                     {
                         "client_id": alloc.client_id,
                         "env_index": entry.env_index,
+                        "global_index": entry.env_index,
                         "num_envs": entry.num_envs,
+                        "seed_offset": entry.seed_offset,
+                        "total_num_processes": entry.total_num_processes,
+                        **(
+                            {"device": str(entry.device)}
+                            if entry.device is not None
+                            else {}
+                        ),
                     }
                     for alloc, entry in allocated
                 ]

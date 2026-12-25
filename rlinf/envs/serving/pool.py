@@ -524,7 +524,6 @@ class EnvPool:
         source_client_id: str | None = None,
         source_env_index: int | None = None,
         group_id: Any = None,
-        match_num_envs: int | None = None,
     ) -> list[tuple[_Allocation, _HostedEnv]]:
         """Atomically allocate one free instance per entry in ``client_ids`` under ``lock``."""
         if self.closed:
@@ -544,7 +543,7 @@ class EnvPool:
                 raise RPCError(409, f"Client {cid!r} is already allocated.")
 
         effective_group_id = group_id
-        effective_match_num_envs = match_num_envs
+        effective_match_num_envs: int | None = None
         if source_client_id is not None:
             source_alloc, source_entry = self.resolve_allocated_env_locked(
                 source_client_id, source_env_index
