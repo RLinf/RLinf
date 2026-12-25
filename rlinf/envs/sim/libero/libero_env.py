@@ -21,7 +21,7 @@ import importlib
 import os
 import re
 import sys
-from collections import deque
+from collections import ChainMap, deque
 from collections.abc import Callable, Iterable
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
@@ -34,6 +34,11 @@ from omegaconf import DictConfig, OmegaConf
 from rlinf.envs.env import ActionContext
 from rlinf.envs.process import ProcessConfig, per_env
 from rlinf.envs.sim.libero.art_state import ART_PHASES, cluster_features, object_state
+from rlinf.envs.sim.libero.egl_lock import (
+    _egl_lock_uuid,
+    _guard_egl_contexts,
+    _reset_with_egl_lock,
+)
 from rlinf.envs.sim.libero.utils import (
     build_interleaved_eval_reset_state_ids,
     distribute_reset_state_ids_round_robin,
@@ -95,8 +100,11 @@ class _LiberoWorkerEnv:
         env_fn: Callable[[], gym.Env],
         *,
         is_libero_mem: bool = False,
+        egl_lock_uuid: str | None = None,
     ) -> None:
-        self.env = env_fn()
+        self._egl_lock_uuid = egl_lock_uuid
+        with _guard_egl_contexts(self._egl_lock_uuid):
+            self.env = env_fn()
         self.is_libero_mem = is_libero_mem
         # Reset settling steps must not advance LIBERO-Mem subgoals.
         self._track_subgoals = False
@@ -138,7 +146,9 @@ class _LiberoWorkerEnv:
 
     def reset(self, **kwargs: Any) -> Any:
         self._track_subgoals = False
-        return self.env.reset(**kwargs)
+        if self._egl_lock_uuid is None:
+            return self.env.reset(**kwargs)
+        return _reset_with_egl_lock(self.env, self._egl_lock_uuid, **kwargs)
 
     def seed(self, seed: int) -> Any:
         return self.env.seed(seed)
@@ -154,7 +164,8 @@ class _LiberoWorkerEnv:
         self.env.close()
         init_params = dict(params)
         seed = init_params.pop("seed")
-        self.env = OffScreenRenderEnv(**init_params)
+        with _guard_egl_contexts(self._egl_lock_uuid):
+            self.env = OffScreenRenderEnv(**init_params)
         self.env.seed(seed)
         self._track_subgoals = False
 
@@ -384,14 +395,22 @@ class LiberoEnv(gym.Env):
 
     def _init_env(self) -> None:
         env_fns = self.get_env_fns()
+        process = ProcessConfig.from_cfg(self.cfg) or ProcessConfig()
+        uuid = _egl_lock_uuid(ChainMap(process.env_vars, os.environ))
+        # Bound native driver stalls through the pool's traceback and cleanup path.
+        if uuid is not None and process.rpc_timeout_s is None:
+            process = ProcessConfig.resolve(process, rpc_timeout_s=120)
         self.env = BatchVectorEnv(
             [
                 functools.partial(
-                    _LiberoWorkerEnv, fn, is_libero_mem=self.is_libero_mem
+                    _LiberoWorkerEnv,
+                    fn,
+                    is_libero_mem=self.is_libero_mem,
+                    egl_lock_uuid=uuid,
                 )
                 for fn in env_fns
             ],
-            process=ProcessConfig.from_cfg(self.cfg),
+            process=process,
         )
 
     def get_env_fns(self) -> list[Callable[[], gym.Env]]:

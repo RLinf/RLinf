@@ -497,6 +497,37 @@ class NvidiaGPUManager(AcceleratorManager):
         return _egl_index_by_cuda_device().get(cuda_device_id)
 
     @staticmethod
+    def get_egl_device_uuid(egl_device_id: int) -> str:
+        """Identify the GPU backing an EGL device across CUDA visibility masks.
+
+        Args:
+            egl_device_id: Index in the driver's EGL device enumeration.
+
+        Returns:
+            The GPU UUID in hexadecimal.
+
+        Raises:
+            RuntimeError: If the device cannot be mapped to a visible GPU.
+        """
+        try:
+            devices = _query_egl_index_by_cuda_ordinal()
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError(
+                f"Cannot query the NVIDIA GPU for EGL device {egl_device_id}: {exc}"
+            ) from exc
+        for ordinal, index in devices.items():
+            if index != egl_device_id:
+                continue
+            platform = NvidiaGPUManager.get_torch_platform()
+            uuid = bytes(platform.get_device_properties(ordinal).uuid.bytes)
+            if any(uuid):
+                return uuid.hex()
+        raise RuntimeError(
+            f"Cannot resolve EGL device {egl_device_id} to a visible NVIDIA GPU "
+            "UUID. Check MUJOCO_EGL_DEVICE_ID and CUDA_VISIBLE_DEVICES."
+        )
+
+    @staticmethod
     def get_visible_devices():
         """Get the visible device IDs."""
         visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES", None)
