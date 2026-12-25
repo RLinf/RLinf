@@ -32,7 +32,12 @@ import rlinf.robotics.robots  # noqa: F401
 from rlinf.envs.layout import EnvLayout, EnvSpec
 from rlinf.scheduler.cluster import Cluster, load_user_extension_module
 from rlinf.scheduler.placement import ComponentPlacement
-from rlinf.utils.fsdp_config import validate_fsdp_wrapper_config
+from rlinf.utils.fsdp_config import (
+    build_mixed_precision,
+    has_low_precision_dtypes,
+    normalize_fsdp_strategy,
+    validate_fsdp_wrapper_config,
+)
 from rlinf.utils.placement import (
     EmbodiedComponentPlacement,
     HybridComponentPlacement,
@@ -766,28 +771,15 @@ def validate_gradient_checkpointing_ratio(raw_ratio: Any) -> float:
 
 
 def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
-    def validate_amp_cfg(config: DictConfig) -> DictConfig:
+    def validate_amp_cfg(config: DictConfig, mp_policy: Any) -> DictConfig:
         """Validate AMP configuration and ensure mutual exclusivity with FSDP mixed_precision."""
-
-        param_dtype = config.mixed_precision.param_dtype
-        reduce_dtype = config.mixed_precision.reduce_dtype
-        buffer_dtype = config.mixed_precision.buffer_dtype
-
-        all_none = param_dtype is None and reduce_dtype is None and buffer_dtype is None
-
-        all_fp32 = (
-            param_dtype == "fp32" and reduce_dtype == "fp32" and buffer_dtype == "fp32"
-        )
-
-        use_fsdp_mixed_precision = not (all_none or all_fp32)
-
-        amp_autocast = config.get("amp_autocast", {})
+        amp_autocast = config.get("amp_autocast") or {}
         config.amp_autocast = {
             "enabled": amp_autocast.get("enabled", False),
             "precision": amp_autocast.get("precision", "bf16"),
         }
 
-        grad_scaler = config.get("grad_scaler", {})
+        grad_scaler = config.get("grad_scaler") or {}
         config.grad_scaler = {
             "enabled": grad_scaler.get("enabled", False),
             "init_scale": grad_scaler.get("init_scale", None),
@@ -799,9 +791,9 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
                 "fsdp_config.amp is no longer supported, use fsdp_config.amp_autocast and fsdp_config.grad_scaler instead"
             )
 
-        if config.amp_autocast.enabled and use_fsdp_mixed_precision:
-            assert False, (
-                "amp_autocast should not be enabled when fsdp mixed_precision is enabled"
+        if config.amp_autocast.enabled and has_low_precision_dtypes(mp_policy):
+            raise ValueError(
+                "amp_autocast should not be enabled when fsdp mixed_precision uses low-precision dtypes"
             )
         assert config.amp_autocast.precision in ["fp16", "bf16", "fp32"], (
             "fsdp.amp_autocast.precision must be one of ['fp16', 'bf16', 'fp32']"
@@ -810,7 +802,8 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
 
     OmegaConf.set_struct(cfg, True)
     with open_dict(cfg):
-        cfg.fsdp_config.strategy = cfg.fsdp_config.get("strategy", "fsdp")
+        strategy = normalize_fsdp_strategy(cfg.fsdp_config.get("strategy", "fsdp"))
+        cfg.fsdp_config.strategy = strategy
 
         cfg.fsdp_config.sharding_strategy = cfg.fsdp_config.get(
             "sharding_strategy", "full_shard"
@@ -901,19 +894,22 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
         mixed_precision_config.reduce_dtype = mixed_precision_config.get(
             "reduce_dtype", None
         )
-        mixed_precision_config.buffer_dtype = mixed_precision_config.get(
-            "buffer_dtype", None
+        if strategy == "fsdp":
+            mixed_precision_config.buffer_dtype = mixed_precision_config.get(
+                "buffer_dtype", None
+            )
+        mp_policy = build_mixed_precision(
+            mixed_precision_config,
+            strategy=strategy,
+            ignore_buffer_dtype=(strategy == "fsdp2"),
         )
-        cfg.fsdp_config = validate_amp_cfg(cfg.fsdp_config)
+        cfg.fsdp_config = validate_amp_cfg(cfg.fsdp_config, mp_policy)
         validate_fsdp_wrapper_config(cfg.fsdp_config)
 
         if model_type is not None and str(model_type) == SupportedModel.OPENPI.value:
-            low_precision = any(
-                torch_dtype_from_precision(mixed_precision_config[field])
-                not in (None, torch.float32)
-                for field in ("param_dtype", "reduce_dtype", "buffer_dtype")
-            )
-            if low_precision and not cfg.fsdp_config.get("mixed_precision_rules"):
+            if has_low_precision_dtypes(mp_policy) and not cfg.fsdp_config.get(
+                "mixed_precision_rules"
+            ):
                 raise ValueError(
                     "OpenPI low-precision FSDP policies require mixed_precision_rules "
                     "for its FP32 modules."
