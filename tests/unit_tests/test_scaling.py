@@ -6865,3 +6865,74 @@ class TestWorkerGroupScaleUpReturnAndOnError:
 
 if __name__ == "__main__":
     pytest.main(["-v", __file__])
+
+
+@pytest.mark.placement
+class TestGroupRestart:
+    def test_overlapping_calls_preserve_results_and_exclude_removed_rank(
+        self, cluster, tmp_path
+    ):
+        from testing_workers import GroupRestartProbe
+
+        group = GroupRestartProbe.create_group().launch(
+            cluster,
+            name="coordinated",
+            placement_strategy=NodePlacementStrategy([0, 0, 0]),
+            max_restarts=1,
+            max_func_retries=1,
+            restart_group_on_failure=True,
+            failover=False,
+        )
+        go = tmp_path / "go"
+        try:
+            group.scale_down([2], force=True)
+            before = group.state().wait()
+            marker = tmp_path / "busy"
+            peer = group.execute_on(1).block(str(marker))
+            TestWorkerRestartHook._wait_for_file(marker)
+            result = group.run(0, str(go))
+            deadline = time.monotonic() + 30
+            while 1 not in result._resolved_ranks:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            go.touch()
+            restored, completed = result.wait()
+            (replayed,) = peer.wait()
+            assert completed == before[1]
+            assert restored[4] == ["run"]
+            assert replayed[4] == ["block"]
+            assert group.state().wait() == [restored, replayed]
+            assert restored[3] == replayed[3]
+            for old, new in zip(before, (restored, replayed), strict=True):
+                assert new[1] == 1 and old[2] != new[2]
+        finally:
+            go.touch()
+            group.shutdown()
+
+    @pytest.mark.parametrize("budget", [1, 2])
+    def test_idle_peer_hook_failure_rolls_back_whole_attempt(
+        self, cluster, tmp_path, budget
+    ):
+        from testing_workers import GroupRestartProbe
+
+        group = GroupRestartProbe.create_group(True).launch(
+            cluster,
+            name=f"group_rollback_{budget}",
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            max_restarts=budget,
+            max_func_retries=1,
+            restart_group_on_failure=True,
+            failover=False,
+        )
+        try:
+            call = group.execute_on(0).run(0, str(tmp_path))
+            if budget == 1:
+                with pytest.raises(WorkerGroupFuncExecutionError):
+                    call.wait()
+                assert not group.worker_info_list
+            else:
+                (result,) = call.wait()
+                assert result[1] == 2
+                assert [s[1] for s in group.state().wait()] == [2, 2]
+        finally:
+            group.shutdown()

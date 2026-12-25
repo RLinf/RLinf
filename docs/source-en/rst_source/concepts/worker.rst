@@ -114,6 +114,12 @@ initialization will run again. The context remains available through
 :attr:`self.restart_info <rlinf.scheduler.Worker.restart_info>`. A failed hook consumes one restart attempt. Other
 ranks may still be busy, so keep collective operations out of the hook.
 
+If a distributed process group must restart together, pass
+``restart_group_on_failure=True`` to ``launch()`` with automatic recovery
+enabled. All current ranks restart, including idle peers. A failed constructor
+or hook rolls back the whole attempt. Calls keep results already collected
+and replay only unfinished ranks after every hook succeeds.
+
 Stopping Workers
 ~~~~~~~~~~~~~~~~
 

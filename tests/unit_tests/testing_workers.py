@@ -328,3 +328,44 @@ class CrashOncePutWorker(Worker):
         for i in range(n):
             channel.put(f"post_{i}")
         return {"rank": self._rank, "status": "recovered"}
+
+
+class GroupRestartProbe(Worker):
+    """Report membership and replay state after coordinated recovery."""
+
+    def __init__(self, fail_first_hook: bool = False):
+        super().__init__()
+        self.fail_first_hook = fail_first_hook
+
+    def _setup_master_address_and_port(self):
+        super()._setup_master_address_and_port(
+            master_rank=0, min_restart_count=self.restart_count
+        )
+
+    def on_restart(self, info: WorkerRestartInfo) -> None:
+        if self.fail_first_hook and self._rank == 1 and info.restart_count == 1:
+            raise RuntimeError("reject first group")
+
+    def state(self):
+        return (
+            self._rank,
+            self.restart_count,
+            self.get_unique_id(),
+            (os.environ["MASTER_ADDR"], os.environ["MASTER_PORT"]),
+            [c.func_name for c in self.restart_info.pending_calls]
+            if self.restart_info
+            else [],
+        )
+
+    async def block(self, marker: str):
+        if not self.is_restarted:
+            Path(marker).touch()
+            await asyncio.sleep(90)
+        return self.state()
+
+    async def run(self, fail_rank: int, marker: str):
+        if self._rank == fail_rank and not self.is_restarted:
+            while not Path(marker).exists():
+                await asyncio.sleep(0.01)
+            os._exit(1)
+        return self.state()
