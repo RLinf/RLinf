@@ -2526,3 +2526,93 @@ class TestSearchr1AsyncAdmissionCfg:
             for r in caplog.records
             if r.name == "root"
         )
+
+
+@pytest.mark.cpu_only
+def test_placement_strategies_partition_invariants() -> None:
+    """Hypothesis property test verifying Packed, Node, and Flexible placement invariants."""
+    import logging
+
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    @settings(
+        max_examples=80,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        accel_counts=st.lists(
+            st.integers(min_value=1, max_value=8), min_size=1, max_size=4
+        ),
+        data=st.data(),
+    )
+    def _check(accel_counts: list[int], data: st.DataObject) -> None:
+        cluster = create_fake_cluster(len(accel_counts), accel_counts)
+        total_accels = sum(accel_counts)
+
+        # 1. PackedPlacementStrategy: covers [start, end] exactly once with unique devices.
+        start = data.draw(st.integers(min_value=0, max_value=total_accels - 1))
+        end = data.draw(st.integers(min_value=start, max_value=total_accels - 1))
+        span = end - start + 1
+        valid_strides = [s for s in range(1, span + 1) if span % s == 0]
+        stride = data.draw(st.sampled_from(valid_strides))
+        packed = PackedPlacementStrategy(
+            start_hardware_rank=start,
+            end_hardware_rank=end,
+            stride=stride,
+        )
+        placements = packed.get_placement(cluster)
+        assert placements == packed.get_placement(cluster)
+        assert [p.rank for p in placements] == list(range(span))
+        seen_devices: set[tuple[int, int]] = set()
+        for p in placements:
+            assert 0 <= p.cluster_node_rank < len(accel_counts)
+            assert 0 <= p.local_accelerator_rank < accel_counts[p.cluster_node_rank]
+            dev = (p.cluster_node_rank, p.local_accelerator_rank)
+            assert dev not in seen_devices
+            seen_devices.add(dev)
+        assert len(seen_devices) == span
+
+        # 2. NodePlacementStrategy: exact rank sequence, sorted node assignment, valid local ranks.
+        node_ranks = data.draw(
+            st.lists(
+                st.integers(min_value=0, max_value=len(accel_counts) - 1),
+                min_size=1,
+                max_size=6,
+            )
+        )
+        node_strat = NodePlacementStrategy(node_ranks)
+        node_placements = node_strat.get_placement(cluster)
+        assert node_placements == node_strat.get_placement(cluster)
+        assert [p.rank for p in node_placements] == list(range(len(node_ranks)))
+        assert [p.cluster_node_rank for p in node_placements] == sorted(node_ranks)
+
+        # 3. FlexiblePlacementStrategy: disjoint explicit subsets preserve bounds & ranks.
+        subset_size = data.draw(st.integers(min_value=1, max_value=total_accels))
+        chosen = data.draw(
+            st.lists(
+                st.integers(min_value=0, max_value=total_accels - 1),
+                min_size=subset_size,
+                max_size=subset_size,
+                unique=True,
+            )
+        )
+        flex = FlexiblePlacementStrategy([[r] for r in chosen])
+        flex_placements = flex.get_placement(cluster)
+        assert flex_placements == flex.get_placement(cluster)
+        assert [p.rank for p in flex_placements] == list(range(len(chosen)))
+        flex_devs = [
+            (p.cluster_node_rank, p.local_accelerator_rank) for p in flex_placements
+        ]
+        assert len(set(flex_devs)) == len(chosen)
+        for node_id, local_accel in flex_devs:
+            assert 0 <= node_id < len(accel_counts)
+            assert 0 <= local_accel < accel_counts[node_id]
+
+    prev_level = logging.root.manager.disable
+    logging.disable(logging.INFO)
+    try:
+        _check()
+    finally:
+        logging.disable(prev_level)

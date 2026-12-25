@@ -10725,3 +10725,302 @@ def test_unified_advantage_estimators_token_rows_match_dense():
     )
     for row in interleaved_reinpp:
         torch.testing.assert_close(row, torch.zeros_like(row))
+
+
+@pytest.mark.cpu_only
+def test_ppo_actor_loss_algebraic_invariants() -> None:
+    """Hypothesis property & differential test for PPO and decoupled PPO actor losses.
+
+    Verifies mask-out invariance, fast-path vs standard equivalence, zero-KL
+    identity, decoupled-vs-standard equivalence, and positive advantage scaling.
+    """
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.algorithms.losses import (
+        compute_decoupled_ppo_actor_loss,
+        compute_ppo_actor_loss,
+    )
+    from rlinf.utils.utils import get_loss_agg_func
+
+    @settings(
+        max_examples=80,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        bsz=st.integers(min_value=1, max_value=4),
+        seq_len=st.integers(min_value=1, max_value=6),
+        seed=st.integers(min_value=0, max_value=10_000),
+        clip_low=st.floats(min_value=0.05, max_value=0.4),
+        clip_high=st.floats(min_value=0.05, max_value=0.4),
+        scale=st.floats(min_value=0.25, max_value=4.0),
+        aggregation=st.sampled_from(
+            ["token-mean", "seq-mean-token-mean", "seq-mean-token-sum"]
+        ),
+        data=st.data(),
+    )
+    def _check(
+        bsz: int,
+        seq_len: int,
+        seed: int,
+        clip_low: float,
+        clip_high: float,
+        scale: float,
+        aggregation: str,
+        data: st.DataObject,
+    ) -> None:
+        gen = torch.Generator().manual_seed(seed)
+        base_lp = torch.randn((bsz, seq_len), generator=gen, dtype=torch.float32) * 0.3
+        old_lp = torch.randn((bsz, seq_len), generator=gen, dtype=torch.float32) * 0.3
+        adv = torch.randn((bsz, seq_len), generator=gen, dtype=torch.float32)
+        mask = torch.tensor(
+            data.draw(
+                st.lists(st.booleans(), min_size=bsz * seq_len, max_size=bsz * seq_len)
+            ),
+            dtype=torch.bool,
+        ).reshape(bsz, seq_len)
+        agg = get_loss_agg_func(aggregation)
+
+        def _eval(
+            lp: torch.Tensor, old: torch.Tensor, a: torch.Tensor, **extra: object
+        ):
+            lp_var = lp.clone().requires_grad_(True)
+            loss, metrics = compute_ppo_actor_loss(
+                logprobs=lp_var,
+                old_logprobs=old,
+                advantages=a,
+                clip_ratio_low=clip_low,
+                clip_ratio_high=clip_high,
+                loss_mask=mask,
+                loss_agg_func=agg,
+                **extra,
+            )
+            loss.backward()
+            return loss.detach(), lp_var.grad, metrics
+
+        # 1. Fast-path vs standard differential equivalence (loss and gradients).
+        loss_std, grad_std, _ = _eval(
+            base_lp, old_lp, adv, fast_path_zero_loss_mask=False
+        )
+        loss_fast, grad_fast, _ = _eval(
+            base_lp, old_lp, adv, fast_path_zero_loss_mask=True
+        )
+        torch.testing.assert_close(loss_fast, loss_std, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(grad_fast, grad_std, atol=1e-5, rtol=1e-5)
+
+        # 2. Mask-out invariance: perturbing masked-out positions leaves loss & grads identical.
+        loss_pert, grad_pert, _ = _eval(
+            torch.where(mask, base_lp, torch.full_like(base_lp, 1e4)),
+            torch.where(mask, old_lp, torch.full_like(old_lp, -1e4)),
+            torch.where(mask, adv, torch.full_like(adv, 1e5)),
+        )
+        torch.testing.assert_close(loss_pert, loss_std, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(grad_pert, grad_std, atol=1e-5, rtol=1e-5)
+        assert torch.equal(grad_pert[~mask], torch.zeros_like(grad_pert[~mask]))
+
+        # 3. Positive advantage scaling homogeneity (without dual-clip).
+        loss_scaled, grad_scaled, _ = _eval(base_lp, old_lp, adv * scale)
+        torch.testing.assert_close(loss_scaled, loss_std * scale, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(grad_scaled, grad_std * scale, atol=1e-4, rtol=1e-4)
+
+        # 4. Zero-divergence identity + decoupled PPO equivalence when proximal == old.
+        loss_zero, _, metrics_zero = _eval(old_lp, old_lp, adv)
+        torch.testing.assert_close(loss_zero, agg(-adv, mask), atol=1e-5, rtol=1e-5)
+        assert metrics_zero["actor/clip_fraction"].item() == pytest.approx(
+            0.0, abs=1e-6
+        )
+        assert metrics_zero["actor/approx_kl"].item() == pytest.approx(0.0, abs=1e-6)
+
+        loss_dec, _ = compute_decoupled_ppo_actor_loss(
+            logprobs=base_lp.clone(),
+            old_logprobs=old_lp,
+            advantages=adv,
+            clip_ratio_low=clip_low,
+            clip_ratio_high=clip_high,
+            loss_mask=mask,
+            loss_agg_func=agg,
+        )
+        torch.testing.assert_close(loss_dec, loss_std, atol=1e-5, rtol=1e-5)
+
+    _check()
+
+
+@pytest.mark.cpu_only
+def test_gae_and_grpo_algebraic_and_differential_invariants() -> None:
+    """Hypothesis differential & invariance test for GAE (ragged vs dense) and GRPO."""
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.algorithms.advantages import (
+        compute_gae_advantages_and_returns,
+        compute_grpo_turn_advantages,
+    )
+
+    @settings(
+        max_examples=80,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        num_trajs=st.integers(min_value=2, max_value=4),
+        gamma=st.floats(min_value=0.0, max_value=1.0),
+        gae_lambda=st.floats(min_value=0.0, max_value=1.0),
+        shift=st.floats(min_value=-10.0, max_value=10.0),
+        seed=st.integers(min_value=0, max_value=10_000),
+        data=st.data(),
+    )
+    def _check(
+        num_trajs: int,
+        gamma: float,
+        gae_lambda: float,
+        shift: float,
+        seed: int,
+        data: st.DataObject,
+    ) -> None:
+        gen = torch.Generator().manual_seed(seed)
+        resp_lens = [
+            data.draw(st.integers(min_value=1, max_value=5)) for _ in range(num_trajs)
+        ]
+        prompt_lens = [
+            data.draw(st.integers(min_value=1, max_value=3)) for _ in range(num_trajs)
+        ]
+        masks = [
+            torch.cat(
+                [
+                    torch.zeros(plen, dtype=torch.bool),
+                    torch.ones(rlen, dtype=torch.bool),
+                ]
+            )
+            for plen, rlen in zip(prompt_lens, resp_lens, strict=True)
+        ]
+        values = [
+            torch.randn(plen + rlen, generator=gen, dtype=torch.float32)
+            for plen, rlen in zip(prompt_lens, resp_lens, strict=True)
+        ]
+        rewards = torch.randn(num_trajs, generator=gen, dtype=torch.float32)
+
+        # 1. Ragged TokenRows GAE matches dense [max_T, B] GAE at every active token.
+        ragged_adv, ragged_ret = compute_gae_advantages_and_returns(
+            rewards=rewards,
+            values=values,
+            loss_mask=masks,
+            idx_to_traj=list(range(num_trajs)),
+            prompt_lengths=torch.tensor(prompt_lens, dtype=torch.long),
+            gamma=gamma,
+            gae_lambda=gae_lambda,
+            normalize_advantages=False,
+        )
+        max_len = max(resp_lens)
+        dense_rewards = torch.zeros((max_len, num_trajs), dtype=torch.float32)
+        dense_values = torch.zeros((max_len + 1, num_trajs), dtype=torch.float32)
+        dones = torch.zeros((max_len + 1, num_trajs), dtype=torch.bool)
+        for i, (plen, rlen) in enumerate(zip(prompt_lens, resp_lens, strict=True)):
+            dense_rewards[rlen - 1, i] = rewards[i]
+            dense_values[:rlen, i] = values[i][plen:]
+            dones[rlen, i] = True
+        dense_adv, dense_ret = compute_gae_advantages_and_returns(
+            rewards=dense_rewards,
+            values=dense_values,
+            dones=dones,
+            gamma=gamma,
+            gae_lambda=gae_lambda,
+            normalize_advantages=False,
+        )
+        for i, (plen, rlen) in enumerate(zip(prompt_lens, resp_lens, strict=True)):
+            torch.testing.assert_close(ragged_adv[i][:plen], torch.zeros(plen))
+            torch.testing.assert_close(ragged_ret[i][:plen], torch.zeros(plen))
+            torch.testing.assert_close(
+                ragged_adv[i][plen:], dense_adv[:rlen, i], atol=1e-5, rtol=1e-5
+            )
+            torch.testing.assert_close(
+                ragged_ret[i][plen:], dense_ret[:rlen, i], atol=1e-5, rtol=1e-5
+            )
+
+        # 2. GRPO shift invariance & equal-reward zero property (float64 avoids
+        # float32 ULP amplification by 1/1e-6 when std == 0).
+        idx_to_traj = list(range(num_trajs))
+        rewards64 = rewards.double()
+        grpo_base = compute_grpo_turn_advantages(
+            rewards64, group_size=num_trajs, idx_to_traj=idx_to_traj
+        )
+        grpo_shifted = compute_grpo_turn_advantages(
+            rewards64 + shift, group_size=num_trajs, idx_to_traj=idx_to_traj
+        )
+        torch.testing.assert_close(grpo_shifted, grpo_base, atol=1e-6, rtol=1e-6)
+
+        const_rewards = torch.full((num_trajs,), shift, dtype=torch.float64)
+        grpo_const = compute_grpo_turn_advantages(
+            const_rewards, group_size=num_trajs, idx_to_traj=idx_to_traj
+        )
+        torch.testing.assert_close(grpo_const, torch.zeros_like(grpo_const))
+
+    _check()
+
+
+@pytest.mark.cpu_only
+def test_dynamic_rollout_result_merge_split_roundtrip() -> None:
+    """Hypothesis roundtrip test: merge_result_list -> split_results conserves all fields."""
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+
+    @settings(
+        max_examples=80,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        data=st.data(),
+        num_items=st.integers(min_value=1, max_value=6),
+    )
+    def _check(data: st.DataObject, num_items: int) -> None:
+        results: list[DynamicRolloutResult] = []
+        for idx in range(num_items):
+            plen = data.draw(st.integers(min_value=1, max_value=4))
+            rlen = data.draw(st.integers(min_value=1, max_value=5))
+            total = plen + rlen
+            results.append(
+                DynamicRolloutResult(
+                    num_sequence=1,
+                    group_size=1,
+                    idx_to_traj=[0],
+                    input_ids=[[idx * 100 + t for t in range(total)]],
+                    prompt_lengths=[plen],
+                    response_lengths=[rlen],
+                    is_end=[data.draw(st.booleans())],
+                    rewards=[float(idx)],
+                    recomputed_logprobs=[torch.arange(rlen, dtype=torch.float32) - idx],
+                    ref_logprobs=[torch.arange(rlen, dtype=torch.float32) * -0.1],
+                    version_start=[idx],
+                    version_end=[idx + 1],
+                )
+            )
+        merged = DynamicRolloutResult.merge_result_list(results)
+        assert merged.num_sequence == num_items
+        remaining = num_items
+        partition: list[int] = []
+        while remaining > 0:
+            take = data.draw(st.integers(min_value=1, max_value=remaining))
+            partition.append(take)
+            remaining -= take
+        chunks = DynamicRolloutResult.split_results(merged, partition)
+        assert len(chunks) == len(partition)
+        assert [c.num_sequence for c in chunks] == partition
+        re_merged = DynamicRolloutResult.merge_result_list(chunks)
+        assert re_merged.input_ids == merged.input_ids
+        assert re_merged.prompt_lengths == merged.prompt_lengths
+        assert re_merged.response_lengths == merged.response_lengths
+        assert re_merged.is_end == merged.is_end
+        assert re_merged.rewards == merged.rewards
+        assert re_merged.version_start == merged.version_start
+        assert re_merged.version_end == merged.version_end
+        for lhs, rhs in zip(
+            re_merged.recomputed_logprobs, merged.recomputed_logprobs, strict=True
+        ):
+            torch.testing.assert_close(lhs, rhs)
+        for lhs, rhs in zip(re_merged.ref_logprobs, merged.ref_logprobs, strict=True):
+            torch.testing.assert_close(lhs, rhs)
+
+    _check()
