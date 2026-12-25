@@ -42,6 +42,7 @@ def iter_named_tensor_buckets(
     bucket_size: int,
     bucket_device: str | torch.device,
     dtype_resolver: Callable[[str, torch.dtype], torch.dtype] | None = None,
+    discard_output: bool = False,
 ) -> Iterator[dict[str, torch.Tensor]]:
     """
     Iterate transport-ready buckets from already-selected named tensors.
@@ -54,6 +55,7 @@ def iter_named_tensor_buckets(
         - bucket_device (str | torch.device): The device to which the buckets will be moved, cpu or accelerator device.
         - dtype_resolver (Callable[[str, torch.dtype], torch.dtype] | None): A function that takes a parameter name and its original dtype,
             and returns the dtype to be used for transport. If None, the original dtype is used.
+        - discard_output (bool): Participate in gathers and yield an empty dictionary at each bucket boundary.
 
     Yields:
         dict[str, torch.Tensor]: A dictionary representing a bucket of parameters to be synchronized.
@@ -109,16 +111,21 @@ def iter_named_tensor_buckets(
                     version, dtype=torch.int32, device=bucket_device
                 ),
             }
-            if index == 0
+            if index == 0 and not discard_output
             else {}
         )
         gathered = materialize_tensors(
             [value for _, value, _ in bucket_items],
             dtypes=[transport_dtype for _, _, transport_dtype in bucket_items],
+            discard_output=discard_output,
         )
+        if discard_output:
+            yield bucket
+            continue
         gathered.reverse()
         for key, _, transport_dtype in bucket_items:
             tensor = gathered.pop()
+            assert tensor is not None
             if tensor.device != bucket_device or tensor.dtype != transport_dtype:
                 use_non_blocking = tensor.device == bucket_device or (
                     tensor.device.type == "cpu" and tensor.is_pinned()
@@ -233,6 +240,8 @@ class BucketWeightSyncer(WeightSyncer):
         state_dict: dict[str, torch.Tensor | DTensor],
         policy_step: int | torch.Tensor,
         version: int | torch.Tensor,
+        *,
+        discard_output: bool = False,
     ) -> Iterator[dict[str, torch.Tensor]]:
         """
         Iterate over the state_dict and yield buckets of parameters that need to be synchronized.
@@ -242,6 +251,7 @@ class BucketWeightSyncer(WeightSyncer):
                 it will be materialized to a regular torch.Tensor before being added to the bucket.
             policy_step (int | torch.Tensor): Learner step carried in the first bucket header.
             version (int | torch.Tensor): The version of the model weights being synchronized.
+            discard_output (bool): Yield empty buckets after each gather on ranks without a receiver.
 
         Yields:
             dict[str, torch.Tensor]: A dictionary representing a bucket of parameters to be synchronized.
@@ -269,6 +279,7 @@ class BucketWeightSyncer(WeightSyncer):
             bucket_size=self.bucket_size,
             bucket_device=self.bucket_device,
             dtype_resolver=lambda _, dtype: self._transport_dtype(dtype),
+            discard_output=discard_output,
         )
 
     async def init_sender(
@@ -305,6 +316,8 @@ class BucketWeightSyncer(WeightSyncer):
         send: SendFn,
         policy_step: int | torch.Tensor,
         version: int | torch.Tensor,
+        *,
+        discard_output: bool = False,
     ) -> None:
         """
         Synchronize the model weights by sending buckets of parameters to the receiver.
@@ -315,8 +328,11 @@ class BucketWeightSyncer(WeightSyncer):
             - send (SendFn): The function to send synchronized buckets. it should define who sends, how to send, and where to send.
             - policy_step (int | torch.Tensor): Learner step associated with these weights.
             - version (int | torch.Tensor): The version of the model weights being synchronized.
+            - discard_output (bool): Pass an empty dictionary to send at each bucket boundary.
         """
-        for bucket in self.iter_buckets(state_dict, policy_step, version):
+        for bucket in self.iter_buckets(
+            state_dict, policy_step, version, discard_output=discard_output
+        ):
             await send(bucket)
             del bucket
 

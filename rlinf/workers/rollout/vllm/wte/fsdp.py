@@ -158,7 +158,7 @@ async def sync_fsdp_buckets(
     param_names: list[str],
     version: int,
     *,
-    broadcast: Callable | None = None,
+    broadcast: Callable[[dict[str, torch.Tensor]], None] | None = None,
 ) -> None:
     """Gather in lockstep and commit only after all ranks finish streaming."""
     names = (
@@ -170,20 +170,19 @@ async def sync_fsdp_buckets(
     loop = asyncio.get_running_loop()
     pending = None
 
-    def transmit(bucket: dict) -> None:
-        if broadcast is not None:
-            broadcast(bucket)
-        elif clients:
-            clients[0].update_weights(bucket)
+    transmit = broadcast
+    if transmit is None and clients:
+        transmit = clients[0].update_weights
 
     async def wait_for_send() -> None:
         nonlocal pending
         previous, pending = pending, None
         error = None
-        try:
-            await previous
-        except Exception as exc:
-            error = exc
+        if previous is not None:
+            try:
+                await previous
+            except Exception as exc:
+                error = exc
 
         # Stop together at the bucket boundary if sending failed.
         if dist.get_world_size() > 1:
@@ -197,8 +196,10 @@ async def sync_fsdp_buckets(
 
     async def send(bucket: dict[str, torch.Tensor]) -> None:
         nonlocal pending
-        syncer.strip_metadata(bucket)
         await wait_for_send()
+        if transmit is None:
+            return
+        syncer.strip_metadata(bucket)
         # Submit immediately so the next gather overlaps this HTTP request. The
         # executor and IPC encoder keep the tensors live through the response.
         pending = loop.run_in_executor(None, transmit, bucket)
@@ -212,10 +213,17 @@ async def sync_fsdp_buckets(
 
     # Overlap startup with the first gather. Every rank checks the result before
     # sending its first bucket, including ranks with no local receiver.
-    pending = loop.run_in_executor(None, start)
+    if clients:
+        pending = loop.run_in_executor(None, start)
     try:
         # AsyncAgentRunner uses the learner's global step as the rollout version.
-        await syncer.sync(state_dict, send=send, policy_step=version, version=version)
+        await syncer.sync(
+            state_dict,
+            send=send,
+            policy_step=version,
+            version=version,
+            discard_output=transmit is None,
+        )
     except BaseException:
         # A local staging failure can interrupt a bucket between two gathers.
         # Drain only our outstanding send and let the worker report the failure.
@@ -233,5 +241,6 @@ async def sync_fsdp_buckets(
             client.finish_weight_update(weight_version=str(version))
 
     # A failed commit must also fail ranks with no local receiver.
-    pending = loop.run_in_executor(None, finish)
+    if clients:
+        pending = loop.run_in_executor(None, finish)
     await wait_for_send()

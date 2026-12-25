@@ -1109,10 +1109,34 @@ def _run_sender(rank: int, rendezvous: Path) -> None:
                         match="Another FSDP rank" if rank else "broadcast failed",
                     ):
                         asyncio.run(transfer)
+                elif rank:
+                    with (
+                        patch.object(
+                            utils,
+                            "_gather_coalesced_batch",
+                            wraps=utils._gather_coalesced_batch,
+                        ) as gather,
+                        patch.object(
+                            asyncio.BaseEventLoop,
+                            "run_in_executor",
+                            side_effect=AssertionError("unexpected send work"),
+                        ),
+                    ):
+                        asyncio.run(transfer)
+                    assert not sent
+                    assert gather.call_count == len(names)
+                    assert all(
+                        c.kwargs["discard_output"] for c in gather.call_args_list
+                    )
                 else:
                     asyncio.run(transfer)
-                    assert sent == ([] if rank else ["a", "b", "c"])
+                    assert sent == ["a", "b", "c"]
             fail_on = None
+
+            # The same syncer can send again after participating without a receiver.
+            sent.clear()
+            sync()
+            assert sent == ["a", "b", "c"]
 
             # Rank zero owns all the receivers in a disaggregated deployment.
             with (
@@ -1140,10 +1164,10 @@ def _run_sender(rank: int, rendezvous: Path) -> None:
             started, gathered = Event(), Event()
 
             class OverlappedGather(BucketWeightSyncer):
-                def iter_buckets(self, state_dict, policy_step, version):
+                def iter_buckets(self, state_dict, policy_step, version, **kwargs):
                     assert policy_step == version == 19
                     for i, bucket in enumerate(
-                        super().iter_buckets(state_dict, policy_step, version)
+                        super().iter_buckets(state_dict, policy_step, version, **kwargs)
                     ):
                         if i == 1:
                             assert started.wait(timeout=5)

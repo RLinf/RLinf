@@ -1491,6 +1491,22 @@ def test_iter_named_tensor_buckets_supports_custom_dtype_resolver():
     assert buckets[0]["syncer_version"].dtype == torch.int32
 
 
+def test_iter_named_tensor_buckets_discard_output_preserves_boundaries():
+    # Meta inputs have no data to copy to the bucket device, even for the header.
+    items = [(key, torch.empty(2, device="meta")) for key in ("a", "b", "c")]
+    step = torch.empty((), dtype=torch.int32, device="meta")
+    buckets = iter_named_tensor_buckets(
+        items,
+        policy_step=step,
+        version=step,
+        bucket_size=8,
+        bucket_device="cpu",
+        dtype_resolver=lambda key, dtype: torch.bfloat16,
+        discard_output=True,
+    )
+    assert list(buckets) == [{}, {}]
+
+
 def test_bucket_weight_syncer_preserves_nonfloating_dtypes_when_bucket_dtype_set():
     model = _make_bucket_dtype_model()
     syncer = BucketWeightSyncer(
