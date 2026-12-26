@@ -1552,6 +1552,22 @@ def test_iter_named_tensor_buckets_supports_custom_dtype_resolver():
     assert buckets[0]["syncer_version"].dtype == torch.int32
 
 
+def test_iter_named_tensor_buckets_discard_output_preserves_boundaries():
+    # Meta inputs have no data to copy to the bucket device, even for the header.
+    items = [(key, torch.empty(2, device="meta")) for key in ("a", "b", "c")]
+    step = torch.empty((), dtype=torch.int32, device="meta")
+    buckets = iter_named_tensor_buckets(
+        items,
+        policy_step=step,
+        version=step,
+        bucket_size=8,
+        bucket_device="cpu",
+        dtype_resolver=lambda key, dtype: torch.bfloat16,
+        discard_output=True,
+    )
+    assert list(buckets) == [{}, {}]
+
+
 def test_bucket_weight_syncer_preserves_nonfloating_dtypes_when_bucket_dtype_set():
     model = _make_bucket_dtype_model()
     syncer = BucketWeightSyncer(
@@ -1667,6 +1683,28 @@ def test_bucket_weight_syncer_metadata_dtypes_are_nccl_safe():
     assert buckets[0]["total_buckets"].dtype == torch.int32
     assert buckets[0]["syncer_policy_step"].dtype == torch.int32
     assert buckets[0]["syncer_version"].dtype == torch.int32
+
+
+def test_bucket_weight_syncer_strips_metadata_in_place():
+    weights = {
+        name: torch.ones(1, dtype=torch.float32) for name in ("weight", "bias", "scale")
+    }
+    first, second = iter_named_tensor_buckets(
+        weights.items(), policy_step=31, version=13, bucket_size=8, bucket_device="cpu"
+    )
+    assert first["total_buckets"].item() == 2
+    assert first["syncer_policy_step"].item() == 31
+    assert first["syncer_version"].item() == 13
+    assert list(second) == ["scale"]
+
+    BucketWeightSyncer.strip_metadata(first)
+    BucketWeightSyncer.strip_metadata(second)
+
+    assert list(first) == ["weight", "bias"]
+    assert list(second) == ["scale"]
+    for bucket in (first, second):
+        for name, tensor in bucket.items():
+            assert tensor is weights[name]
 
 
 def test_bucket_weight_syncer_skips_frozen_params_but_syncs_persistent_buffers():
@@ -2801,7 +2839,10 @@ def test_actor_weight_dst_mapping_is_a_tuple_sent_as_a_list(
     from test_placement import create_fake_cluster
 
     from rlinf.utils.placement import ModelParallelComponentPlacement
-    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+    from rlinf.workers.rollout.utils import (
+        ChannelWeightSyncer,
+        create_rollout_weight_syncer,
+    )
 
     cfg = OmegaConf.create(
         {
@@ -2811,6 +2852,7 @@ def test_actor_weight_dst_mapping_is_a_tuple_sent_as_a_list(
             },
             "actor": {"model": {}, "sync_precision": "bf16"},
             "rollout": {
+                "group_name": "RolloutGroup",
                 "rollout_backend": "sglang",
                 "sglang": {"backend_type": "server"},
                 "tensor_parallel_size": rollout_tp,
@@ -2822,16 +2864,18 @@ def test_actor_weight_dst_mapping_is_a_tuple_sent_as_a_list(
     )
     assert not placement.is_disaggregated
 
-    class LocalActor(FSDPActor):
-        def __init__(self):
-            self._component_placement = placement
-            self._rank = actor_rank
-            self._logger = logging.getLogger(__name__)
-            self._stacklevel = 1
-
-    actor = LocalActor()
-    actor._setup_rollout_weight_dst_ranks()
-    assert actor._weight_dst_rank_in_rollout == expected_dst
+    syncer = create_rollout_weight_syncer(
+        cfg.rollout,
+        placement,
+        rank=actor_rank,
+        device=0,
+        bucket_size=32,
+        sync_precision="bf16",
+        param_names=[],
+        send_hf_weights=lambda *a, **kw: None,
+    )
+    assert isinstance(syncer, ChannelWeightSyncer)
+    assert syncer.targets == [expected_dst]
 
     sent = []
 
@@ -2846,7 +2890,7 @@ def test_actor_weight_dst_mapping_is_a_tuple_sent_as_a_list(
     Transport().send_hf_weights(
         _TinyWeightSyncModel().state_dict(),
         "RolloutGroup",
-        [actor._weight_dst_rank_in_rollout],
+        syncer.targets,
         cpu_offload=True,
     )
     assert sent and all(dst == list(expected_dst) for dst in sent)
@@ -2861,6 +2905,7 @@ def test_fsdp_llm_actor_cuda_ipc_weight_sync():
     from types import SimpleNamespace
 
     from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+    from rlinf.workers.rollout.utils import ChannelWeightSyncer
 
     sent = []
     events = []
@@ -2876,7 +2921,6 @@ def test_fsdp_llm_actor_cuda_ipc_weight_sync():
             self._cfg = OmegaConf.create({"model": {}, "sync_precision": "bf16"})
             self._component_placement = None
             self._rank = 0
-            self._rollout_group_name = "RolloutGroup"
             self._logger = logging.getLogger(__name__)
             self._stacklevel = 1
             self.is_pipeline = False
@@ -2885,7 +2929,13 @@ def test_fsdp_llm_actor_cuda_ipc_weight_sync():
             self.device = Worker.torch_platform.current_device()
             self.model = _TinyWeightSyncModel().to(self.device)
             self.bucket_capacity = 32
-            self._weight_dst_rank_in_rollout = (0, 0)
+            self._weight_syncer = ChannelWeightSyncer(
+                self.send_hf_weights,
+                "RolloutGroup",
+                [(0, 0)],
+                use_cuda_ipc=True,
+                sync_precision="bf16",
+            )
 
         def get_model_state_dict(self, cpu_offload, full_state_dict):
             assert not cpu_offload and not full_state_dict
@@ -4075,6 +4125,13 @@ def test_sglang_router_verify_routes_and_embodied_paths():
             self.send_response(code)
             self.end_headers()
 
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
         def log_message(self, format, *args):
             return
 
@@ -4088,6 +4145,9 @@ def test_sglang_router_verify_routes_and_embodied_paths():
         router._router_url = f"http://127.0.0.1:{server.server_port}"
         try:
             router.verify_routes(["/v1/actions/generations", "/rollout/generate"])
+
+            request = router.generate(input_ids=[1], sampling_params={"seed": 7})
+            assert request["sampling_params"] == {"sampling_seed": 7}
 
             with pytest.raises(RuntimeError, match=r"/missing_route.*HTTP 404"):
                 router.verify_routes(["/v1/actions/generations", "/missing_route"])
@@ -6245,21 +6305,21 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
     ranks and disable CUDA IPC when syncing weights to rollout."""
     import inspect
 
+    from test_placement import create_fake_cluster
+
     import rlinf.workers.actor.fsdp_actor_worker as fsdp_actor_mod
+    from rlinf.utils.placement import ModelParallelComponentPlacement
+    from rlinf.workers.rollout.utils import (
+        ChannelWeightSyncer,
+        create_rollout_weight_syncer,
+    )
 
     monkeypatch.setattr(fsdp_actor_mod, "clear_memory", lambda sync=False: None)
     FSDPActor = fsdp_actor_mod.FSDPActor
 
     captured: dict = {}
-    worker = FSDPActor.__new__(FSDPActor)
-    worker._cfg = OmegaConf.create({})
-    worker._rollout_group_name = "RolloutGroup"
-    worker.enable_offload = False
-    worker.is_disaggregated = True
-    worker.is_pipeline = False
-    worker._weight_dst_rank_in_rollout = [(0, 0), (1, 0)]
-    worker.get_model_state_dict = lambda **kwargs: {"w": torch.zeros(2)}
-    worker.send_hf_weights = lambda state_dict, group_name, targets, **kwargs: (
+
+    def record_send(state_dict, group_name, targets, **kwargs):
         captured.update(
             {
                 "group_name": group_name,
@@ -6268,6 +6328,39 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
                 "dtype": kwargs["dtype"],
             }
         )
+
+    worker = FSDPActor.__new__(FSDPActor)
+    worker.enable_offload = False
+    worker.get_model_state_dict = lambda **kwargs: {"w": torch.zeros(2)}
+
+    disagg_cfg = OmegaConf.create(
+        {
+            "cluster": {
+                "num_nodes": 1,
+                "component_placement": {"actor": "0", "rollout,reward": "1-2"},
+            },
+            "actor": {"model": {}},
+            "rollout": {
+                "group_name": "RolloutGroup",
+                "rollout_backend": "sglang",
+                "sglang": {"backend_type": "server"},
+                "tensor_parallel_size": 1,
+            },
+        }
+    )
+    disagg_placement = ModelParallelComponentPlacement(
+        disagg_cfg, create_fake_cluster(1, accelerators_per_node=4)
+    )
+    worker.is_disaggregated = disagg_placement.is_disaggregated
+    worker._weight_syncer = create_rollout_weight_syncer(
+        disagg_cfg.rollout,
+        disagg_placement,
+        rank=0,
+        device=0,
+        bucket_size=32,
+        sync_precision=None,
+        param_names=["w"],
+        send_hf_weights=record_send,
     )
 
     inspect.unwrap(FSDPActor.sync_model_to_rollout)(worker)
@@ -6279,8 +6372,35 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
     }
 
     captured.clear()
-    worker.is_disaggregated = False
-    worker._weight_dst_rank_in_rollout = (0, 0)
+    colloc_cfg = OmegaConf.create(
+        {
+            "cluster": {
+                "num_nodes": 1,
+                "component_placement": {"actor,rollout,reward": "0-1"},
+            },
+            "actor": {"model": {}},
+            "rollout": {
+                "group_name": "RolloutGroup",
+                "rollout_backend": "sglang",
+                "sglang": {"backend_type": "server"},
+                "tensor_parallel_size": 1,
+            },
+        }
+    )
+    colloc_placement = ModelParallelComponentPlacement(
+        colloc_cfg, create_fake_cluster(1, accelerators_per_node=4)
+    )
+    worker.is_disaggregated = colloc_placement.is_disaggregated
+    worker._weight_syncer = create_rollout_weight_syncer(
+        colloc_cfg.rollout,
+        colloc_placement,
+        rank=0,
+        device=0,
+        bucket_size=32,
+        sync_precision=None,
+        param_names=["w"],
+        send_hf_weights=record_send,
+    )
     inspect.unwrap(FSDPActor.sync_model_to_rollout)(worker)
     assert captured == {
         "group_name": "RolloutGroup",
@@ -6288,6 +6408,60 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
         "use_cuda_ipc": True,
         "dtype": None,
     }
+
+    vllm_engine_rollout = OmegaConf.create(
+        {
+            "group_name": "RolloutGroup",
+            "rollout_backend": "vllm",
+            "vllm": {"backend_type": "engine"},
+            "tensor_parallel_size": 1,
+        }
+    )
+    assert isinstance(
+        create_rollout_weight_syncer(
+            vllm_engine_rollout,
+            colloc_placement,
+            rank=0,
+            device=0,
+            bucket_size=32,
+            sync_precision=None,
+            param_names=["w"],
+            send_hf_weights=record_send,
+        ),
+        ChannelWeightSyncer,
+    )
+
+    with pytest.raises(ValueError, match="Unsupported rollout_backend"):
+        create_rollout_weight_syncer(
+            OmegaConf.create(
+                {"group_name": "RolloutGroup", "rollout_backend": "bogus"}
+            ),
+            colloc_placement,
+            rank=0,
+            device=0,
+            bucket_size=32,
+            sync_precision=None,
+            param_names=["w"],
+            send_hf_weights=record_send,
+        )
+
+    with pytest.raises(ValueError, match="Unsupported rollout.vllm.backend_type"):
+        create_rollout_weight_syncer(
+            OmegaConf.create(
+                {
+                    "group_name": "RolloutGroup",
+                    "rollout_backend": "vllm",
+                    "vllm": {"backend_type": "bogus"},
+                }
+            ),
+            colloc_placement,
+            rank=0,
+            device=0,
+            bucket_size=32,
+            sync_precision=None,
+            param_names=["w"],
+            send_hf_weights=record_send,
+        )
 
 
 def test_embodied_weight_sync_drains_buckets_on_resume_failure_and_polls_handles(
@@ -7187,6 +7361,8 @@ class TestSGLang0522Compatibility:
             validate_session_server_cfg(
                 OmegaConf.create(
                     {
+                        "runner": {"task_type": "reasoning", "async_mode": True},
+                        "actor": {"training_backend": "fsdp"},
                         "session_server": {"enable": True},
                         "rollout": {
                             "rollout_backend": "sglang",
@@ -7514,6 +7690,90 @@ class TestSGLang0522Compatibility:
                 )
         assert os.environ["LD_LIBRARY_PATH"] == "/existing/lib"
 
+    def test_sglang_worker_seed_defaults_and_overrides(self):
+        from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+
+        cfg = OmegaConf.create(
+            {"algorithm": {"sampling_params": {"seed": 7}}, "rollout": {}}
+        )
+        worker = object.__new__(SGLangWorker)
+        worker._sampling_params = SGLangWorker.get_default_sampling_params(cfg)
+        worker._is_model_instance_entry = True
+        worker._weight_version = 0
+        worker._return_logprobs = False
+        sent = []
+
+        async def generate(*, sampling_params, **kwargs):
+            sent.append(sampling_params)
+            return {"output_ids": [2], "meta_info": {"finish_reason": {"type": "stop"}}}
+
+        worker._backend = SimpleNamespace(async_generate=generate)
+        channel = MagicMock()
+        channel.put.return_value.async_wait = AsyncMock()
+        override = {"seed": 0}
+        asyncio.run(worker.generate_and_send(channel, "default", [1]))
+        asyncio.run(worker.generate_and_send(channel, "override", [1], override))
+        assert sent == [{"sampling_seed": 7}, {"sampling_seed": 0}]
+        assert override == {"seed": 0}
+        assert worker._sampling_params == {"sampling_seed": 7}
+
+    @pytest.mark.parametrize(
+        ("params", "expected"),
+        [
+            ({"seed": 7}, {"sampling_seed": 7}),
+            (
+                [{"seed": 7}, {"seed": 5, "sampling_seed": 3}],
+                [{"sampling_seed": 7}, {"sampling_seed": 3}],
+            ),
+        ],
+    )
+    def test_sglang_direct_generate_translates_seed(self, params, expected):
+        from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+
+        async def generate(*, sampling_params, **kwargs):
+            return sampling_params
+
+        worker = object.__new__(SGLangWorker)
+        worker._backend = SimpleNamespace(async_generate=generate)
+        original = copy.deepcopy(params)
+        sent, _ = asyncio.run(worker.async_generate(sampling_params=params))
+        assert sent == expected
+        assert params == original
+
+    def test_sglang_resumed_group_counts_generated_tokens_toward_both_limits(self):
+        from rlinf.data.schema.reasoning_requests import SeqGroupInfo
+        from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+
+        group = SeqGroupInfo(id=1, input_ids=[1], answer=["x"], group_size=2)
+        for idx, count in enumerate((2, 7)):
+            group.record_sglang_result(
+                idx,
+                {
+                    "output_ids": [2] * count,
+                    "meta_info": {"finish_reason": {"type": "abort"}},
+                },
+            )
+        sent = {}
+
+        async def generate(*, input_ids, sampling_params, **kwargs):
+            sent[len(input_ids) - len(group.input_ids)] = sampling_params
+            return {
+                "output_ids": [3],
+                "meta_info": {"finish_reason": {"type": "length"}},
+            }
+
+        worker = object.__new__(SGLangWorker)
+        worker._backend = SimpleNamespace(async_generate=generate)
+        worker._logger = None
+        worker._return_logprobs = False
+        worker._sampling_params = {"min_new_tokens": 4, "max_new_tokens": 8}
+        asyncio.run(worker._async_generate_group(group))
+        assert sent == {
+            2: {"min_new_tokens": 2, "max_new_tokens": 6},
+            7: {"min_new_tokens": 0, "max_new_tokens": 1},
+        }
+        assert worker._sampling_params == {"min_new_tokens": 4, "max_new_tokens": 8}
+
     def test_sglang_sampling_params_passthrough_presence_penalty_and_stop_token_ids(
         self,
     ):
@@ -7588,6 +7848,67 @@ class TestSGLang0522Compatibility:
             )
             with pytest.raises(TypeError):
                 SGLangWorker.get_sampling_param_from_config(cfg_bad)
+
+        # Tokenizer-dependent stop / min_new_tokens and no_stop_trim are
+        # honored when detokenize=True; detokenize=False drops min_new_tokens
+        # and rejects string stop sequences.
+        cfg_stop = OmegaConf.create(
+            {
+                "do_sample": True,
+                "temperature": 1.0,
+                "top_k": -1,
+                "top_p": 1.0,
+                "repetition_penalty": 1.0,
+                "max_new_tokens": 512,
+                "min_new_tokens": 1,
+                "stop": ["</search>", "</answer>"],
+                "no_stop_trim": True,
+            }
+        )
+        params_stop = SGLangWorker.get_sampling_param_from_config(
+            cfg_stop, detokenize=True
+        )
+        assert params_stop["stop"] == ["</search>", "</answer>"]
+        assert params_stop["min_new_tokens"] == 1
+        assert params_stop["no_stop_trim"] is True
+
+        with pytest.raises(ValueError, match="detokenize"):
+            SGLangWorker.get_sampling_param_from_config(cfg_stop, detokenize=False)
+
+        cfg_no_stop = OmegaConf.create(
+            {
+                "do_sample": True,
+                "temperature": 1.0,
+                "top_k": -1,
+                "top_p": 1.0,
+                "repetition_penalty": 1.0,
+                "max_new_tokens": 512,
+                "min_new_tokens": 1,
+            }
+        )
+        params_no_detok = SGLangWorker.get_sampling_param_from_config(
+            cfg_no_stop, detokenize=False
+        )
+        assert "min_new_tokens" not in params_no_detok
+
+        # rollout.sampling_params inherits algorithm.sampling_params.temperature when omitted.
+        cfg_rollout_override = OmegaConf.create(
+            {
+                "algorithm": {
+                    "sampling_params": {
+                        "do_sample": True,
+                        "temperature": 0.7,
+                        "max_new_tokens": 512,
+                    }
+                },
+                "rollout": {
+                    "detokenize": True,
+                    "sampling_params": {"min_new_tokens": 2},
+                },
+            }
+        )
+        params_override = SGLangWorker.get_default_sampling_params(cfg_rollout_override)
+        assert params_override == {"temperature": 0.7, "min_new_tokens": 2}
 
 
 def _materialize_tensors_gloo_worker(rank: int, world_size: int, store_path: str):
@@ -7895,6 +8216,7 @@ def test_fsdp_actor_sync_model_to_rollout_clear_memory_policy(monkeypatch):
     import inspect
 
     import rlinf.workers.actor.fsdp_actor_worker as fsdp_actor_mod
+    from rlinf.workers.rollout.utils import ChannelWeightSyncer
 
     clear_calls: list[bool] = []
     offload_calls: list[int] = []
@@ -7905,15 +8227,17 @@ def test_fsdp_actor_sync_model_to_rollout_clear_memory_policy(monkeypatch):
 
     def _make_worker(*, is_disaggregated: bool, enable_offload: bool):
         worker = FSDPActor.__new__(FSDPActor)
-        worker._cfg = OmegaConf.create({})
-        worker._rollout_group_name = "RolloutGroup"
         worker.enable_offload = enable_offload
         worker.is_disaggregated = is_disaggregated
         worker.is_optimizer_offloaded = True
         worker.is_weight_offloaded = False
-        worker._weight_dst_rank_in_rollout = [(0, 0)] if is_disaggregated else (0, 0)
         worker.get_model_state_dict = lambda **kwargs: {"w": torch.zeros(2)}
-        worker.send_hf_weights = lambda *args, **kwargs: None
+        worker._weight_syncer = ChannelWeightSyncer(
+            send_hf_weights=lambda *args, **kwargs: None,
+            group_name="RolloutGroup",
+            targets=[(0, 0)],
+            use_cuda_ipc=not is_disaggregated,
+        )
         worker.offload_param_and_grad = lambda: offload_calls.append(1)
         return worker
 
@@ -7936,6 +8260,7 @@ def test_fsdp_actor_sync_model_to_rollout_clear_memory_policy(monkeypatch):
         _make_worker(is_disaggregated=False, enable_offload=False)
     )
     assert clear_calls == [False]
+    assert offload_calls == [1]
 
 
 def test_iter_named_tensor_buckets_releases_materialized_tensors_before_yield():

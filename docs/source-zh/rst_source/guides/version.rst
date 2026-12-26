@@ -5,7 +5,7 @@ RLinf 支持将不同的生成后端接入强化学习流水线，同时支持 *
 
 .. note::
 
-   RLinf 兼容 **SGLang 0.4.4 → 0.5.22** 与 **vLLM 0.8.5 → 0.23.x**，无需手动打补丁，框架会自动检测已安装的版本并加载匹配的 shim。
+   RLinf 支持 **SGLang 0.4.4 → 0.5.22**。vLLM 的 ``engine`` 模式支持 ``0.8.5 <= vLLM < 0.9.0`` 和 ``0.22.0 <= vLLM < 0.24.0`` 两个版本区间。无需手动打补丁，框架会自动检测已安装的版本并加载匹配的 shim。
 
 支持的引擎版本
 -------------------------
@@ -21,6 +21,7 @@ SGLang        0.5.12.post1    cu12,cu13  2.11.0   ``agentic`` 默认
 SGLang        0.5.4           cu12       2.8.0    ``agentic`` / ``embodied`` Qwen3-VL
 SGLang        0.5.2           cu12       2.8.0    ``agentic``
 SGLang        0.4.6.post5     cu12       2.6.0    ``agentic``
+vLLM          0.34.0          cu13       2.14.0   ``--engine vllm --vllm 0.34.0`` 仅限 server 模式
 vLLM          0.23.0          cu12,cu13  2.11.0   ``agentic --engine vllm`` 默认
 vLLM          0.8.5           cu12       2.6.0    ``agentic --engine vllm``
 ============  ==============  =========  =======  ===================================================

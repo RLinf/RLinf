@@ -1,7 +1,7 @@
 Session Server
 ==============
 
-The session server keeps multi-turn trajectories on the rollout nodes. The buffer worker on node 0 receives group metadata, and the actor fetches each turn’s inputs, responses, and logprobs to build training sequences. The session server forwards requests through the SGLang router and exposes an OpenAI-compatible ``/v1/chat/completions`` endpoint.
+The session server keeps multi-turn trajectories on the rollout nodes. The buffer worker on node 0 receives group metadata, and the actor fetches each turn’s inputs, responses, and logprobs to build training sequences. The session server fronts HTTP rollout servers (through a shared router or direct server endpoints) and exposes an OpenAI-compatible ``/v1/chat/completions`` endpoint.
 
 For multi-turn image tasks, see :ref:`Send Images from a Custom Agent <session-server-images>`. For background, see :doc:`Session Server Architecture <../concepts/session_server_architecture>` and :doc:`Async Agentic RL <async_agentic>`. For embodied SGLang evaluation and RL (which run over ``session_server.transport: channel``), see :doc:`Embodied Rollout Model (SGLang) <../extending/sglang_embodied_model>`.
 
@@ -19,7 +19,7 @@ When to Use It
    * - **Keep default when**
      - For agentic tasks: you use a synchronous or evaluation runner, need ``pause_mode: drain``, or run small jobs that do not need extra server processes. Embodied SGLang training and evaluation enable the session server automatically over ``transport: channel``.
    * - **What starts**
-     - For agentic tasks: HTTP session servers on rollout nodes, per-server payload channels, and one shared SGLang router. For embodied SGLang tasks: channel-based session servers (``transport: channel``, no HTTP server) with an optional SGLang router.
+     - For agentic tasks: HTTP session servers on rollout nodes, per-server payload channels, and an optional shared router. For embodied SGLang tasks: channel-based session servers (``transport: channel``, no HTTP server) with an optional router.
 
 Enable and Launch
 -----------------
@@ -31,28 +31,42 @@ The setup below applies to **agentic** tasks (embodied SGLang runs enable the se
    session_server:
      enable: true
 
-Startup config validation for agentic tasks requires:
+Startup config validation for agentic tasks requires asynchronous mode (``runner.async_mode: true``), HTTP transport (``session_server.transport: http``), a server rollout backend (``backend_type: server``), ``retract`` or ``in_place`` pause mode, and the auto-scheduler disabled.
+
+SGLang sessions need ``rollout.detokenize: true`` to use stop strings or a positive ``min_new_tokens``. When detokenization is off, SGLang sessions ignore the configured minimum and reject a positive minimum supplied per turn. Use ``stop_token_ids`` to stop generation without a tokenizer.
+
+Managed vLLM servers keep their tokenizer active. Setting ``rollout.detokenize: false`` leaves their ``stop`` and ``min_new_tokens`` defaults in effect.
+
+With vLLM, ``rollout.pause_mode: in_place`` resumes in-flight requests after a weight update using cached keys and values from the previous weights. Use ``retract`` to recompute them.
+
+Backend Support
+~~~~~~~~~~~~~~~
 
 .. list-table::
    :header-rows: 1
-   :widths: 38 62
+   :widths: 22 39 39
 
-   * - Setting / Package
-     - Requirement
-   * - ``runner.async_mode`` & Actor
-     - ``True`` with a Megatron or FSDP actor
-   * - ``session_server.transport``
-     - ``http`` (required for agentic tasks; embodied tasks require ``channel``)
-   * - ``rollout.router.enable``
-     - ``True`` (default for agentic tasks)
-   * - ``rollout.sglang.backend_type``
-     - ``server``
-   * - ``rollout.pause_mode``
-     - ``retract`` or ``in_place`` (not ``drain``)
-   * - ``cluster.auto_scheduler``
-     - ``False``
-   * - Python package
-     - ``sglang_router`` installed
+   * - Capability
+     - SGLang (``server``)
+     - vLLM 0.34.0 (``server``, CUDA 13)
+   * - **Install**
+     - ``rlinf install agentic`` (includes ``sglang_router``)
+     - ``rlinf install agentic --engine vllm --vllm 0.34.0``
+   * - **Actor backend**
+     - Megatron or FSDP
+     - FSDP (``algorithm.kl_beta: 0``, ``algorithm.reinpp_kl_beta: 0``)
+   * - **Agent entrypoints**
+     - Token-ID ``generate``, multimodal turns, and OpenAI ``/v1/chat/completions``
+     - Token-ID text ``generate`` only (default ``agentloop.agentic_tokenizer``)
+   * - **Routing**
+     - Shared SGLang router (``rollout.router.enable: true``)
+     - Direct server URLs (``rollout.router.enable: false``)
+   * - **Placement & weight sync**
+     - Disaggregated; RLinf P2P weight sync
+     - Disaggregated (NCCL WTE) or single-node TP=PP=1 collocated (CUDA IPC WTE); each instance fits on one node
+   * - **Rollout logprobs**
+     - Full support, including ``topk_log_probs``
+     - ``topk_log_probs: 0``; policy temperature ``1.0`` allows per-turn sampling overrides, while other values in ``[0.01, 2]`` require matching temperature without truncation, penalties, or token masks
 
 Example: Search-R1
 ~~~~~~~~~~~~~~~~~~
@@ -77,6 +91,14 @@ For a single-node 8-GPU run without multi-node Ray setup, use ``examples/agent/s
      rollout.model.model_path=./Qwen2.5-3B-Instruct \
      tools.search.server_addr=localhost:8000
 
+For vLLM 0.34.0 on CUDA 13, ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml`` inherits the GPU placement, paths, and retrieval server address from ``train_qwen2.5_fsdp_async_session_server.yaml``.
+
+In the base YAML, replace the ``/path/to/...`` placeholders in ``rollout.model.model_path`` and ``data.train_data_paths`` with the model directory and training file paths. Set ``tools.search.server_addr`` to the retrieval server address (for example, ``localhost:8000``), then launch training.
+
+.. code-block:: bash
+
+   rlinf train searchr1/train_qwen2.5_fsdp_async_vllm
+
 How It Works
 ------------
 
@@ -94,23 +116,25 @@ The session server splits scheduling (**control plane**) from trajectory storage
      - Buffer worker (admission, dropping, hand-off) & runner (training, weight sync)
    * - **Data**
      - Generate requests and recorded turn payloads
-     - Session server, SGLang router, rollout engines, and payload channels (until the actor fetches them)
+     - Session server, rollout engines, optional router, and payload channels (until the actor fetches them)
 
 Each group flows through four steps:
 
 1. **Open:** The agent loop opens one session per trajectory, pinning all sessions of a group to the same session server.
 
-2. **Generate:** The session server forwards each turn through the router, records tokens, logprobs, and weight version, replies to the agent first, and writes to the payload channel in the background.
+2. **Generate:** The session server forwards each turn to the rollout backend, records tokens, logprobs, and weight version, replies to the agent first, and writes to the payload channel in the background.
 
 3. **Close:** The agent loop closes each trajectory, reports rewards, and records kept token lengths (for example, Search-R1 cuts at ``</search>``).
 
 4. **Deliver:** Once the group completes, metadata goes to the buffer worker; at hand-off, the actor fetches the payloads and assembles training sequences.
 
-Weight sync and control calls still go straight from each rollout worker to its engine.
+Control calls (pause, resume, and weight sync) stay off the router path: rollout workers manage generation pauses while weights transfer directly from the actor to each rollout engine.
+
+With disaggregated vLLM, all FSDP actor ranks gather the weights, but only rank 0 broadcasts each bucket to the rollout servers over NCCL. Adding servers does not add senders. For large models or many replicas, measure weight sync time at your target scale, as rank 0 can limit throughput.
 
 .. note::
 
-   **Failure semantics:** Only connection failures to the router are retried (before reaching an engine). An isolated payload write failure or timeout voids and drops that single group; a generate timeout, engine abort, or crashed payload channel stops the run.
+   **Failure semantics:** Only connection failures to the router or rollout server are retried (before reaching an engine). An isolated payload write failure or timeout voids and drops that single group; a generate timeout, engine abort, or crashed payload channel stops the run.
 
 .. _session-server-images:
 
@@ -183,7 +207,7 @@ Set ``disk_offload.compression`` to ``"lz4"`` or ``"zstd"`` to reduce disk usage
 Choose a Routing Policy
 -----------------------
 
-Set ``rollout.router.policy`` to control how the router assigns requests to rollout servers. ``cache_aware`` routing does not always balance load well: when tasks share a long system or instruction prefix (such as Search-R1), prefix matching keeps sending new groups to whichever server cached that prefix first, creating a severe hotspot while other servers sit nearly idle.
+When the shared router is enabled, set ``rollout.router.policy`` to control how the router assigns requests to rollout servers. ``cache_aware`` routing does not always balance load well: when tasks share a long system or instruction prefix (such as Search-R1), prefix matching keeps sending new groups to whichever server cached that prefix first, creating a severe hotspot while other servers sit nearly idle.
 
 - ``manual`` (default): picks the least-loaded server for a group's first request and pins later turns of that group to the same server. **Keep this default whenever prompts share a common prefix.**
 - ``cache_aware``: picks the server whose KV cache best matches the prefix. Use it only when prompts have diverse prefixes across groups.
@@ -200,13 +224,17 @@ With a single rollout instance, the router still works and logs a warning becaus
 Multi-Node Deployment
 ---------------------
 
-- **Network scope:** Rollout engines listen on ``0.0.0.0`` so the router can reach remote nodes. Off-host requests are limited to ``/generate``, ``/health``, ``/server_info``, and ``/model_info``; other control endpoints return HTTP 403 remotely (loopback stays unrestricted).
+- **Network scope (SGLang):** Rollout engines listen on ``0.0.0.0`` so the router can reach remote nodes. Off-host requests are limited to ``/generate``, ``/health``, ``/server_info``, and ``/model_info``; other control endpoints return HTTP 403 remotely (loopback stays unrestricted).
+
+- **Network scope (vLLM):** Single-node servers listen only on loopback, while multi-node NCCL servers listen on their Ray node IP and filter requests by TCP peer IP. Local requests are unrestricted, and only local clients can pause or resume generation or query the weight version. All remote hosts can call ``/v1/completions``, but only the host running actor rank 0 can send remote weight updates.
 
 - **Idle connections:** Clients must close idle HTTP connections before servers do. Config validation enforces this via ``keep_alive_s`` and ``engine_keep_alive_s``; keep the defaults unless needed.
 
 .. warning::
 
    Export the same ``NCCL_IB_HCA`` value in both the shell running ``ray start`` and the shell launching ``train.py``. RLinf propagates the ``train.py`` process environment to workers.
+
+   When running vLLM weight transfer, deploy on trusted hosts in an isolated network: weight transfer enables vLLM development routes, CUDA IPC accepts serialized Python objects, and peer-IP filtering grants access at the host level.
 
 Monitoring and Reference
 ------------------------
@@ -302,13 +330,13 @@ Configuration and Limits
         - Idle HTTP keep-alive for the session server in whole seconds.
       * - ``engine_keep_alive_s``
         - ``120``
-        - Rollout server idle HTTP keep-alive in whole seconds (must exceed the router's 50 s pool timeout).
+        - Rollout server idle HTTP keep-alive in whole seconds. For direct connections (including vLLM), set it above 4 s. With the SGLang router, set it above ``rollout.router.pool_idle_timeout_secs`` (default 50 s).
       * - ``verify_assembly``
         - ``False``
         - Field-by-field assembly check against the direct-channel path (text-only agents using ``generate``).
       * - ``topk_log_probs``
         - ``0``
-        - Per-token top-K candidate logprobs collected from the engine for agentic score centering (``0`` disables collection).
+        - Per-token top-K candidate logprobs collected from the engine for agentic score centering (``0`` disables collection and is required for vLLM).
       * - ``chat_template_kwargs``
         - ``{}``
         - Fixed chat template kwargs for ``/v1/chat/completions`` (for example ``clear_thinking``).
@@ -360,7 +388,7 @@ Configuration and Limits
         - Description
       * - ``enable``
         - ``True`` (agentic) / ``False`` (embodied)
-        - Launch the shared SGLang router (must stay ``True`` for agentic session server runs; embodied tasks require a router build with embodied routes when enabled).
+        - Launch the shared SGLang router (required for SGLang agents, disabled for vLLM; embodied tasks require a router build with embodied routes when enabled).
       * - ``type``
         - ``sglang``
         - Router backend type (must be ``sglang``).
@@ -395,7 +423,7 @@ Configuration and Limits
       * - Area
         - Limitation
       * - Runner & backend
-        - Agentic tasks require the async runner, Megatron or FSDP actor, and SGLang server backend (embodied SGLang tasks use ``transport: channel`` in synchronous RL and standalone evaluation). To wire another runner, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
+        - Agentic tasks require the async runner with SGLang or vLLM (embodied SGLang tasks use ``transport: channel`` in synchronous RL and standalone evaluation). To wire another runner, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
       * - Multimodal actor
         - Built-in multimodal session server training supports FSDP actors and Megatron-Bridge Qwen3-VL / Qwen3.5-VL actors (set ``actor.optim.overlap_grad_reduce: False`` when vision modules are unfrozen); other Megatron models fail fast on multimodal payloads.
       * - Chat streaming

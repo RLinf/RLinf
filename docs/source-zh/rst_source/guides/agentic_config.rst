@@ -218,6 +218,8 @@ rollout
 
    * - 参数
      - 说明
+   * - ``rollout.vllm.backend_type``
+     - 默认为 ``engine``。使用 ``server`` 时需启用异步 FSDP 会话，并将 ``algorithm.kl_beta`` 与 ``algorithm.reinpp_kl_beta`` 设为 ``0``。
    * - ``rollout.vllm.attention_backend``
      - 注意力后端（``FLASH_ATTN`` 或 ``XFORMERS``）。
    * - ``rollout.vllm.enable_chunked_prefill``

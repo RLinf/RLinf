@@ -600,6 +600,189 @@ class TestSyncWeightsInstanceSubset:
             assert "subset" in str(e)
 
 
+@pytest.mark.parametrize("initial", [True, False])
+def test_sglang_rollout_receives_before_actor_releases_weights(initial):
+    from contextlib import nullcontext
+
+    from rlinf.runners.async_agent_runner import AsyncAgentRunner
+    from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+
+    runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
+    groups = mock.MagicMock()
+    runner.actor, runner.rollout = groups.actor, groups.rollout
+    runner._rollout_worker_cls = SGLangWorker
+    runner._rollout_loaded_versions = {0: 0}
+    runner.timer = nullcontext
+    runner.pause_mode = "retract"
+    runner._sync_weights_for_instances(3, pause_generation=not initial)
+
+    calls = [
+        mock.call.actor.sync_model_to_rollout(),
+        mock.call.rollout.sync_model_from_actor(version=3),
+        mock.call.rollout.sync_model_from_actor().wait(),
+        mock.call.actor.del_reshard_state_dict(),
+        mock.call.actor.del_reshard_state_dict().wait(),
+    ]
+    if not initial:
+        calls = [
+            mock.call.rollout.pause_generation("retract"),
+            mock.call.rollout.pause_generation().wait(),
+            *calls,
+            mock.call.rollout.continue_generation(),
+            mock.call.rollout.continue_generation().wait(),
+        ]
+    assert groups.mock_calls == calls
+    assert runner._rollout_loaded_versions == {0: 3}
+
+
+class TestVllmServerWeightSync:
+    """Exercise the async runner across the RPC boundary without GPU processes."""
+
+    @pytest.fixture
+    def runner(self):
+        from rlinf.runners.async_agent_runner import AsyncAgentRunner
+        from rlinf.scheduler import Channel
+
+        cfg = OmegaConf.create(
+            {
+                "runner": {
+                    "max_epochs": 1,
+                    "resume_dir": None,
+                    "logger": {"logger_backends": []},
+                },
+                "algorithm": {"kl_beta": 0, "recompute_logprobs": False},
+                "actor": {"training_backend": "fsdp"},
+                "data": {
+                    "shuffle": False,
+                    "rollout_batch_size": 1,
+                    "num_workers": 0,
+                    "val_rollout_batch_size": None,
+                },
+                "rollout": {
+                    "rollout_backend": "vllm",
+                    "vllm": {"backend_type": "server"},
+                    "pause_mode": "retract",
+                },
+                "session_server": {"payload_shards": 1},
+            }
+        )
+        placement = SimpleNamespace(
+            is_collocated=True,
+            is_disaggregated=False,
+            is_pipeline=False,
+            rollout_num_model_instances=2,
+            actor_world_size=2,
+        )
+        groups = mock.MagicMock()
+        groups.servers.get_server_url.return_value.wait.return_value = [
+            "http://localhost:1",
+            "http://localhost:2",
+        ]
+        groups.session.get_node_rank.return_value.wait.return_value = [0]
+        groups.agent_loop._workers = [object()]
+        with mock.patch.object(
+            Channel, "create", side_effect=lambda *a, **kw: _QueueChannel()
+        ):
+            runner = AsyncAgentRunner(
+                cfg,
+                placement,
+                train_dataset=range(1),
+                val_dataset=None,
+                rollout=groups.servers,
+                inference=None,
+                actor=groups.actor,
+                reward=None,
+                agent_loop=groups.agent_loop,
+                rollout_buffer=groups.buffer,
+                session_server=groups.session,
+            )
+            yield runner, groups
+
+    def test_only_sessions_receive_urls_and_actor_receives_version(self, runner):
+        runner, groups = runner
+        runner.init_workers()
+        groups.servers.init_worker.return_value.wait.assert_called_once()
+        urls = groups.servers.get_server_url.return_value.wait.return_value
+        groups.session.set_backend_endpoints.assert_called_once_with(server_urls=urls)
+        groups.actor.init_worker.assert_called_once_with()
+        groups.reset_mock()
+        runner.global_steps = 3
+        runner.max_steps = 4
+        # Stop after the initial sync, before starting the continuous loops.
+        with mock.patch.object(
+            runner.timer, "consume_durations", side_effect=StopIteration
+        ):
+            with pytest.raises(StopIteration):
+                runner.run()
+        assert runner._rollout_loaded_versions == {0: 3, 1: 3}
+        # Record completions, so dispatch without waiting would fail the test.
+        assert [call[0] for call in groups.mock_calls if call[0].endswith(".wait")] == [
+            "servers.pause_generation().wait",
+            "actor.sync_model_to_rollout().wait",
+            "servers.sync_model_from_actor().wait",
+            "servers.continue_generation().wait",
+            "buffer.set_loaded_versions().wait",
+            "session.set_loaded_versions().wait",
+        ]
+        groups.servers.pause_generation.assert_called_once_with("retract")
+        groups.actor.sync_model_to_rollout.assert_called_once_with(version=3)
+        groups.servers.sync_model_from_actor.assert_called_once_with(version=3)
+        groups.actor.del_reshard_state_dict.assert_not_called()
+        groups.servers.finish_weight_update.assert_not_called()
+        groups.servers.start_weight_update.assert_not_called()
+        groups.session.set_loaded_versions.assert_called_once_with({0: 3, 1: 3})
+        groups.buffer.set_loaded_versions.assert_called_once_with({0: 3, 1: 3})
+
+    def test_handshake_failure_prevents_publication(self, runner):
+        runner, groups = runner
+        groups.actor.init_worker.return_value.wait.side_effect = RuntimeError(
+            "handshake"
+        )
+        with pytest.raises(RuntimeError, match="handshake"):
+            runner.init_workers()
+        groups.session.set_loaded_versions.assert_not_called()
+
+    @pytest.mark.parametrize("urls", [[], ["one"], ["one", "one"], ["one", None]])
+    def test_invalid_server_map_stops_before_actor_init(self, runner, urls):
+        runner, groups = runner
+        groups.servers.get_server_url.return_value.wait.return_value = urls
+        with pytest.raises(RuntimeError, match="one distinct vLLM URL"):
+            runner.init_workers()
+        groups.actor.init_worker.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "stage", ["pause", "transfer", "readback", "resume", "buffer", "publish"]
+    )
+    def test_failed_update_preserves_error_and_stops_publication(self, runner, stage):
+        runner, groups = runner
+        runner.init_workers()
+        runner._sync_weights_for_instances(0)
+        runner.timer.consume_durations()
+        groups.reset_mock()
+        failure = {
+            "pause": groups.servers.pause_generation,
+            "transfer": groups.actor.sync_model_to_rollout,
+            "readback": groups.servers.sync_model_from_actor,
+            "resume": groups.servers.continue_generation,
+            "buffer": groups.buffer.set_loaded_versions,
+            "publish": groups.session.set_loaded_versions,
+        }[stage]
+        failure.return_value.wait.side_effect = RuntimeError("injected failure")
+        runner.global_steps = 1
+        runner.max_steps = 2
+        with pytest.raises(RuntimeError, match="injected failure"):
+            runner.run()
+        if stage in ("pause", "transfer", "readback"):
+            groups.servers.continue_generation.assert_not_called()
+        if stage not in ("buffer", "publish"):
+            groups.buffer.set_loaded_versions.assert_not_called()
+        if stage != "publish":
+            groups.session.set_loaded_versions.assert_not_called()
+        # As on main, local state records the version loaded by the engines.
+        loaded = 1 if stage in ("buffer", "publish") else 0
+        assert runner._rollout_loaded_versions == {0: loaded, 1: loaded}
+
+
 def _single_turn_output(
     version_start: int | None,
     version_end: int | None,

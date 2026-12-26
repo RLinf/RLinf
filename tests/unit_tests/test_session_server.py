@@ -155,6 +155,9 @@ from rlinf.workers.rollout.session_server.turns import (  # noqa: E402
     classify_turns,
     new_turn_record,
 )
+from rlinf.workers.rollout.utils import (  # noqa: E402
+    get_agentic_session_adapter_cls,
+)
 from rlinf.workers.rollout_buffer.rollout_buffer_worker import (  # noqa: E402
     RolloutBufferWorker,
 )
@@ -665,6 +668,29 @@ class TestSessionServerConfig:
         with pytest.raises(ValueError, match="is not supported for runner.task_type"):
             validate_reasoning_eval_cfg(cfg)
 
+    @pytest.fixture
+    def sglang_session_cfg(self, monkeypatch):
+        import rlinf.config as cfg_mod
+
+        placement = SimpleNamespace(rollout_num_model_instances=2)
+        monkeypatch.setitem(sys.modules, "sglang_router", SimpleNamespace())
+        monkeypatch.setattr(cfg_mod, "Cluster", lambda *a, **kw: None)
+        monkeypatch.setattr(
+            cfg_mod, "ModelParallelComponentPlacement", lambda *a, **kw: placement
+        )
+        return OmegaConf.create(
+            {
+                "cluster": {},
+                "runner": {"task_type": "reasoning", "async_mode": True},
+                "actor": {"training_backend": "fsdp"},
+                "rollout": {
+                    "sglang": {"backend_type": "server"},
+                    "pause_mode": "retract",
+                },
+                "session_server": {"enable": True},
+            }
+        )
+
     @pytest.mark.parametrize(
         ("training_backend", "reward_type"),
         [
@@ -675,36 +701,57 @@ class TestSessionServerConfig:
         ],
     )
     def test_enabled_session_server_accepts_megatron_fsdp_and_any_task(
-        self, training_backend, reward_type, monkeypatch
+        self, training_backend, reward_type, sglang_session_cfg
     ):
         """Session server validation accepts both Megatron and FSDP actors
         and does not restrict reward.reward_type to searchr1."""
-        import sys
-
-        import rlinf.config as cfg_mod
-
-        placement = SimpleNamespace(rollout_num_model_instances=2)
-        monkeypatch.setitem(sys.modules, "sglang_router", SimpleNamespace())
-        monkeypatch.setattr(cfg_mod, "Cluster", lambda *a, **kw: None)
-        monkeypatch.setattr(
-            cfg_mod, "ModelParallelComponentPlacement", lambda *a, **kw: placement
-        )
-        cfg_dict = {
-            "cluster": {},
-            "runner": {"task_type": "reasoning", "async_mode": True},
-            "actor": {"training_backend": training_backend},
-            "rollout": {
-                "sglang": {"backend_type": "server"},
-                "pause_mode": "retract",
-            },
-            "session_server": {"enable": True},
-        }
+        sglang_session_cfg.actor.training_backend = training_backend
         if reward_type is not None:
-            cfg_dict["reward"] = {"reward_type": reward_type}
-        cfg = validate_session_server_cfg(OmegaConf.create(cfg_dict))
+            sglang_session_cfg.reward = {"reward_type": reward_type}
+        cfg = validate_session_server_cfg(sglang_session_cfg)
         assert cfg.session_server.enable is True
         assert cfg.rollout.router.enable is True
         assert cfg.rollout.router.policy == "manual"
+
+    @pytest.mark.parametrize(
+        ("key", "value", "expected"),
+        [
+            ("request_timeout_secs", "${session_server.generate_timeout_s}", 600),
+            ("max_idle_secs", 300.0, 300),
+            ("max_concurrent_requests", "16", 16),
+        ],
+    )
+    def test_agentic_router_normalizes_integer_settings(
+        self, sglang_session_cfg, key, value, expected
+    ):
+        sglang_session_cfg.session_server.generate_timeout_s = 600.0
+        sglang_session_cfg.rollout.router = {key: value}
+        router = validate_session_server_cfg(sglang_session_cfg).rollout.router
+        assert type(router[key]) is int
+        assert router[key] == expected
+
+    def test_agentic_router_accepts_numeric_pool_timeout(self, sglang_session_cfg):
+        sglang_session_cfg.rollout.router = {"pool_idle_timeout_secs": "60.5"}
+        validate_session_server_cfg(sglang_session_cfg)
+        sglang_session_cfg.session_server.engine_keep_alive_s = 60
+        with pytest.raises(ValueError, match="engine_keep_alive_s"):
+            validate_session_server_cfg(sglang_session_cfg)
+
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [
+            ("request_timeout_secs", 600.5),
+            ("max_idle_secs", True),
+            ("max_concurrent_requests", 1.5),
+            ("pool_idle_timeout_secs", False),
+        ],
+    )
+    def test_agentic_router_rejects_invalid_numbers(
+        self, sglang_session_cfg, key, value
+    ):
+        sglang_session_cfg.rollout.router = {key: value}
+        with pytest.raises(ValueError, match=f"rollout.router.{key} must be"):
+            validate_session_server_cfg(sglang_session_cfg)
 
     def test_agentic_session_server_rejects_channel_transport_and_disabled_router(self):
         """Agentic configs reject non-HTTP transport and explicitly disabled router
@@ -833,6 +880,151 @@ class TestSessionServerConfig:
         )
         with pytest.raises(ValueError, match="importance_sampling_fix"):
             cfg_mod.validate_async_agent_cfg(bad_fsdp_is)
+
+    def test_embodied_validation_does_not_dispatch_through_agentic_backend(
+        self, monkeypatch
+    ):
+        """Embodied session-server validation stays isolated from agentic backends."""
+        import rlinf.workers.rollout.utils as rollout_utils
+
+        monkeypatch.setattr(
+            rollout_utils,
+            "get_agentic_session_backend_cls",
+            lambda cfg: pytest.fail("embodied path must not resolve agentic backend"),
+        )
+        monkeypatch.setattr(
+            rollout_utils,
+            "get_agentic_session_adapter_cls",
+            lambda cfg: pytest.fail("embodied path must not resolve agentic adapter"),
+        )
+
+        embodied_sglang = OmegaConf.create(
+            {
+                "runner": {"task_type": "embodied", "only_eval": False},
+                "rollout": {
+                    "rollout_backend": "sglang",
+                    "sglang": {"backend_type": "server"},
+                    "router": {"enable": False},
+                },
+                "session_server": {"enable": True},
+            }
+        )
+        validated = validate_session_server_cfg(embodied_sglang)
+        assert validated.session_server.transport == "channel"
+
+        embodied_vllm = OmegaConf.create(
+            {
+                "runner": {"task_type": "embodied", "only_eval": False},
+                "rollout": {
+                    "rollout_backend": "vllm",
+                    "vllm": {"backend_type": "server"},
+                },
+                "session_server": {"enable": True},
+            }
+        )
+        with pytest.raises(
+            ValueError, match="rollout.rollout_backend 'sglang' for embodied"
+        ):
+            validate_session_server_cfg(embodied_vllm)
+
+    def test_sglang_session_rejects_tokenizer_controls_when_detokenize_disabled(
+        self, sglang_session_cfg
+    ):
+        """detokenize=False omits default min_new_tokens, rejects config stop, and rejects per-turn overrides."""
+        from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+
+        sglang_session_cfg.rollout.detokenize = False
+        sglang_session_cfg.algorithm = {
+            "sampling_params": {
+                "do_sample": True,
+                "temperature": 1.0,
+                "max_new_tokens": 8,
+                "min_new_tokens": 1,
+            }
+        }
+        # SGLang reasoning/rstar2 templates set min_new_tokens=1 without a tokenizer.
+        validate_session_server_cfg(sglang_session_cfg)
+        sglang_defaults = get_agentic_session_adapter_cls(
+            sglang_session_cfg
+        ).default_sampling_params(sglang_session_cfg)
+        assert "min_new_tokens" not in sglang_defaults
+        assert sglang_defaults == SGLangWorker.get_default_sampling_params(
+            sglang_session_cfg
+        )
+
+        # Explicit string stop with detokenize=False fails fast at config validation.
+        sglang_session_cfg.algorithm.sampling_params.stop = ["</search>"]
+        with pytest.raises(ValueError, match="rollout.detokenize=True"):
+            validate_session_server_cfg(sglang_session_cfg)
+
+        turn_cfg = OmegaConf.create(
+            {
+                "runner": {"task_type": "reasoning", "seq_length": 64},
+                "algorithm": {
+                    "group_size": 1,
+                    "sampling_params": {"do_sample": False, "max_new_tokens": 8},
+                },
+                "rollout": {
+                    "rollout_backend": "sglang",
+                    "detokenize": False,
+                    "return_logprobs": False,
+                    "router": {"max_idle_secs": 60.0},
+                    "model": {},
+                },
+                "session_server": {
+                    "per_task": {},
+                    "verify_assembly": False,
+                    "chat_template_kwargs": {},
+                },
+            }
+        )
+
+        async def scenario():
+            entry = AgenticEntry(
+                turn_cfg,
+                adapter=get_agentic_session_adapter_cls(turn_cfg)(turn_cfg),
+                rank=0,
+                select_backend_client=lambda key: pytest.fail("must not forward"),
+                get_min_loaded_version=lambda: 1,
+                record_forward=lambda elapsed, count: None,
+                fail_serving=lambda ctx, exc: pytest.fail(f"{ctx}: {exc}"),
+                metrics={},
+            )
+            writer = PayloadWriter(
+                [_MemoryChannel()],
+                max_pending_bytes=1024,
+                put_timeout_s=5.0,
+                on_write_failure=entry.note_write_failure,
+                on_peer_failure=pytest.fail,
+            )
+            entry.bind_runtime(
+                agent_output_channel=_MemoryChannel(), payload_writer=writer
+            )
+            try:
+                sid = (
+                    await entry.create_session(
+                        {
+                            "group_id": 1,
+                            "traj_index": 0,
+                            "group_size": 1,
+                            "task_name": TASK_NAME,
+                        }
+                    )
+                ).content["session_id"]
+                for sampling_params in (
+                    {"stop": ["</search>"]},
+                    {"min_new_tokens": 1},
+                ):
+                    resp = await entry.generate(
+                        sid,
+                        {"input_ids": [1, 2], "sampling_params": sampling_params},
+                    )
+                    assert resp.status_code == 400
+                    assert "detokenize=true" in resp.content["error"]
+            finally:
+                await writer.aclose()
+
+        asyncio.run(scenario())
 
 
 class TestAssembly:
@@ -4466,6 +4658,7 @@ def test_agentic_entry_pure_python_lifecycle_without_fastapi():
     class _FakeBackendClient:
         async def async_post(self, path, body, headers=None, timeout_s=None):
             assert path == "/generate"
+            assert body["sampling_params"] == {"max_new_tokens": 8, "sampling_seed": 7}
             return {
                 "text": "ok",
                 "output_ids": [10, 11],
@@ -4520,15 +4713,17 @@ def test_agentic_entry_pure_python_lifecycle_without_fastapi():
         "session_server/forward_time_total_s": 0.0,
     }
     forwards = []
+
     entry = AgenticEntry(
         cfg,
+        adapter=get_agentic_session_adapter_cls(cfg)(cfg),
         rank=0,
         select_backend_client=lambda routing_key=None: _FakeBackendClient(),
         get_min_loaded_version=lambda: 7,
         record_forward=lambda elapsed, count: forwards.append((elapsed, count)),
         fail_serving=lambda ctx, exc: (_ for _ in ()).throw(exc),
         metrics=metrics,
-        sampling_params={"max_new_tokens": 8},
+        sampling_params={"max_new_tokens": 8, "seed": 7},
     )
     out_ch = _FakeOutputChannel()
     writer = _FakePayloadWriter()
@@ -4559,6 +4754,592 @@ def test_agentic_entry_pure_python_lifecycle_without_fastapi():
     assert len(out_ch.items) == 1
     assert out_ch.items[0].group_id == 42
     assert out_ch.items[0].payload_ref.locator == "channel://SessionPayload-0"
+
+
+def test_session_sampling_defaults_for_greedy_decoding():
+    """SGLang and vLLM share identical default sampling semantics for greedy and stochastic configs."""
+    greedy_sampling = {
+        "do_sample": False,
+        "temperature": 0.8,
+        "top_k": 50,
+        "top_p": 0.9,
+        "repetition_penalty": 1.1,
+        "presence_penalty": 0.5,
+        "max_new_tokens": 8,
+        "min_new_tokens": 1,
+        "stop": ["</search>", "</answer>"],
+        "stop_token_ids": [151645],
+        "no_stop_trim": True,
+    }
+    expected_greedy = {
+        "temperature": 0,
+        "max_new_tokens": 8,
+        "min_new_tokens": 1,
+        "stop": ["</search>", "</answer>"],
+        "stop_token_ids": [151645],
+        "no_stop_trim": True,
+    }
+    for backend in (None, "sglang", "vllm"):
+        rollout_blk = {} if backend is None else {"rollout_backend": backend}
+        cfg = OmegaConf.create(
+            {"rollout": rollout_blk, "algorithm": {"sampling_params": greedy_sampling}}
+        )
+        assert (
+            get_agentic_session_adapter_cls(cfg).default_sampling_params(cfg)
+            == expected_greedy
+        )
+
+    stochastic_sampling = {
+        "do_sample": True,
+        "temperature": 1.0,
+        "top_k": -1,
+        "top_p": 1.0,
+        "repetition_penalty": 1.0,
+        "presence_penalty": 0.0,
+        "max_new_tokens": 16,
+        "min_new_tokens": 1,
+        "stop": ["</search>"],
+        "no_stop_trim": True,
+    }
+    expected_stochastic = {
+        "temperature": 1.0,
+        "top_k": -1,
+        "top_p": 1.0,
+        "repetition_penalty": 1.0,
+        "max_new_tokens": 16,
+        "min_new_tokens": 1,
+        "stop": ["</search>"],
+        "no_stop_trim": True,
+    }
+    for backend in ("sglang", "vllm"):
+        cfg = OmegaConf.create(
+            {
+                "rollout": {"rollout_backend": backend},
+                "algorithm": {"sampling_params": stochastic_sampling},
+            }
+        )
+        assert (
+            get_agentic_session_adapter_cls(cfg).default_sampling_params(cfg)
+            == expected_stochastic
+        )
+
+    # Explicit null do_sample defaults to stochastic; non-bool do_sample / no_stop_trim raise ValueError.
+    null_do_sample_cfg = OmegaConf.create(
+        {
+            "rollout": {"rollout_backend": "sglang"},
+            "algorithm": {
+                "sampling_params": {
+                    "do_sample": None,
+                    "temperature": 0.7,
+                    "max_new_tokens": 8,
+                }
+            },
+        }
+    )
+    assert get_agentic_session_adapter_cls(null_do_sample_cfg).default_sampling_params(
+        null_do_sample_cfg
+    ) == {"temperature": 0.7, "max_new_tokens": 8}
+
+    for bad_key, bad_val in (("do_sample", "false"), ("no_stop_trim", "true")):
+        bad_cfg = OmegaConf.create(
+            {
+                "rollout": {"rollout_backend": "sglang"},
+                "algorithm": {"sampling_params": {bad_key: bad_val}},
+            }
+        )
+        with pytest.raises(ValueError, match=bad_key):
+            get_agentic_session_adapter_cls(bad_cfg).default_sampling_params(bad_cfg)
+
+
+@pytest.mark.parametrize("stop", [[], ["</answer>"]])
+def test_vllm_session_keeps_tokenizer_controls_with_default_detokenize(stop):
+    """The vLLM server initializes its tokenizer even with detokenize disabled."""
+    from rlinf.config import validate_rollout_cfg
+
+    sampling = {"temperature": 1.0, "max_new_tokens": 8, "min_new_tokens": 2, "seed": 7}
+    if stop:
+        sampling["stop"] = stop
+    cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "reasoning", "async_mode": True},
+            "actor": {"training_backend": "fsdp"},
+            "algorithm": {"kl_beta": 0, "sampling_params": sampling},
+            "rollout": {
+                "rollout_backend": "vllm",
+                "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                "vllm": {"backend_type": "server"},
+                "return_logprobs": True,
+            },
+            "session_server": {"enable": True},
+        }
+    )
+    validate_rollout_cfg(cfg.rollout, cfg.algorithm)
+    assert cfg.rollout.detokenize is False
+    validate_session_server_cfg(cfg)
+    adapter = get_agentic_session_adapter_cls(cfg)(cfg)
+    assert adapter.default_sampling_params(cfg) == sampling
+    assert adapter.validate_turn([1], sampling) is None
+
+
+def test_vllm_discard_expiry_ignores_disabled_router(monkeypatch):
+    """Late requests for an aborted direct session get 410 for ten minutes."""
+    from rlinf.workers.rollout.session_server import agentic_entry
+
+    cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "reasoning", "seq_length": 64, "async_mode": True},
+            "actor": {"training_backend": "fsdp"},
+            "algorithm": {
+                "group_size": 1,
+                "kl_beta": 0,
+                "sampling_params": {"temperature": 1.0, "max_new_tokens": 8},
+            },
+            "rollout": {
+                "rollout_backend": "vllm",
+                "vllm": {"backend_type": "server"},
+                "router": {"enable": False, "max_idle_secs": 0},
+                "return_logprobs": False,
+            },
+            "session_server": {"enable": True},
+        }
+    )
+    validate_session_server_cfg(cfg)
+
+    async def scenario():
+        now = 1000.0
+        monkeypatch.setattr(
+            agentic_entry, "time", SimpleNamespace(monotonic=lambda: now)
+        )
+        entry = AgenticEntry(
+            cfg,
+            adapter=get_agentic_session_adapter_cls(cfg)(cfg),
+            rank=0,
+            select_backend_client=lambda key: pytest.fail("unexpected backend request"),
+            get_min_loaded_version=lambda: 1,
+            record_forward=lambda elapsed, count: None,
+            fail_serving=lambda ctx, exc: pytest.fail(f"{ctx}: {exc}"),
+            metrics={},
+        )
+        writer = PayloadWriter(
+            [_MemoryChannel()],
+            max_pending_bytes=1024,
+            put_timeout_s=5.0,
+            on_write_failure=entry.note_write_failure,
+            on_peer_failure=pytest.fail,
+        )
+        entry.bind_runtime(agent_output_channel=_MemoryChannel(), payload_writer=writer)
+        try:
+            created = await entry.create_session(
+                {
+                    "group_id": 1,
+                    "traj_index": 0,
+                    "group_size": 1,
+                    "task_name": TASK_NAME,
+                }
+            )
+            sid = created.content["session_id"]
+            assert (await entry.abort(1, {"reason": "cancelled"})).status_code == 200
+            await writer.flush()
+            now += 599
+            entry.expire_discard_records()
+            assert (await entry.generate(sid, {"input_ids": [1]})).status_code == 410
+            now += 2
+            entry.expire_discard_records()
+            assert (await entry.generate(sid, {"input_ids": [1]})).status_code == 404
+        finally:
+            await writer.aclose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("return_logprobs", [True, False])
+def test_vllm_session_keeps_version_spans_across_retract(tmp_path, return_logprobs):
+    """A turn queued during a weight update uses the new policy and exact token IDs."""
+    from pathlib import Path
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.utils.http_client import InferenceHTTPClient
+
+    # Compose the recipe so inherited SGLang stop variants cannot slip back in.
+    config_dir = Path(__file__).resolve().parents[2] / "examples/agent/searchr1/config"
+    with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        recipe = compose(config_name="train_qwen2.5_fsdp_async_vllm")
+    sampling = recipe.algorithm.sampling_params
+    cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "reasoning", "seq_length": 64},
+            "algorithm": {
+                "group_size": 1,
+                "sampling_params": {
+                    "do_sample": False,
+                    "temperature": 1.0,
+                    "max_new_tokens": 8,
+                    "stop": sampling.stop,
+                    "no_stop_trim": sampling.no_stop_trim,
+                },
+            },
+            "rollout": {
+                "rollout_backend": "vllm",
+                "router": {"enable": False, "max_idle_secs": None},
+                "pause_mode": "retract",
+                "vllm": {"backend_type": "server"},
+                "model": {"model_path": str(tmp_path)},
+                "return_logprobs": return_logprobs,
+            },
+            "session_server": {
+                "per_task": {},
+                "verify_assembly": False,
+                "chat_template_kwargs": {},
+            },
+        }
+    )
+
+    async def scenario():
+        arrived, release = asyncio.Event(), asyncio.Event()
+        sent = []
+        version = None
+        choice = {
+            "text": "answer",
+            "token_ids": [10, 11],
+            "finish_reason": "stop",
+            "stop_reason": 11,
+            "logprobs": {"token_logprobs": [-0.1, -0.2]} if return_logprobs else None,
+        }
+
+        async def complete(request):
+            body = await request.json()
+            if body["prompt"] == [999]:
+                return web.json_response(
+                    {"error": "private backend detail"}, status=422
+                )
+            sent.append(body)
+            arrived.set()
+            await release.wait()
+            return web.json_response(
+                {
+                    "choices": [dict(choice, prompt_token_ids=body["prompt"])],
+                    "usage": {
+                        "prompt_tokens": len(body["prompt"]),
+                        "prompt_tokens_details": {"cached_tokens": 1},
+                    },
+                }
+            )
+
+        app = web.Application()
+        app.router.add_post("/v1/completions", complete)
+        async with (
+            TestServer(app) as backend,
+            InferenceHTTPClient(str(backend.make_url("/"))) as client,
+        ):
+            entry = AgenticEntry(
+                cfg,
+                adapter=get_agentic_session_adapter_cls(cfg)(cfg),
+                rank=0,
+                select_backend_client=lambda key: client,
+                get_min_loaded_version=lambda: version,
+                record_forward=lambda elapsed, count: None,
+                fail_serving=lambda ctx, exc: pytest.fail(f"{ctx}: {exc}"),
+                metrics={},
+                generate_timeout_s=5,
+            )
+            payloads = _MemoryChannel()
+            writer = PayloadWriter(
+                [payloads],
+                max_pending_bytes=1024,
+                put_timeout_s=5.0,
+                on_write_failure=entry.note_write_failure,
+                on_peer_failure=pytest.fail,
+            )
+            entry.bind_runtime(
+                agent_output_channel=_MemoryChannel(), payload_writer=writer
+            )
+
+            async def create(group_id):
+                response = await entry.create_session(
+                    {
+                        "group_id": group_id,
+                        "traj_index": 0,
+                        "group_size": 1,
+                        "task_name": TASK_NAME,
+                    }
+                )
+                return response.content["session_id"]
+
+            sid, next_sid = await create(1), await create(2)
+            body = {
+                "input_ids": [4, 5],
+                "sampling_params": {
+                    "max_new_tokens": 2,
+                    "min_new_tokens": 1,
+                    "stop_token_ids": [11],
+                    "logit_bias": {"12": -100.0},
+                },
+            }
+            assert (await entry.generate(sid, body)).status_code == 500
+            version = 1
+            for invalid in (
+                {"sampling_params": []},
+                {"sampling_params": {"unknown": 1}},
+                {"sampling_params": {"temperature": 3}},
+                {"sampling_params": {"max_new_tokens": 0}},
+                {"sampling_params": {"min_new_tokens": -1}},
+                {"sampling_params": {"min_new_tokens": 9}},
+                {"sampling_params": {"max_new_tokens": True}},
+                {"input_ids": [-1]},
+                {"image_data": []},
+            ):
+                assert (
+                    await entry.generate(sid, {**body, **invalid})
+                ).status_code == 400
+            assert not sent
+            rejected = await entry.generate(sid, {**body, "input_ids": [999]})
+            assert rejected.status_code == 422
+            assert "private backend detail" not in rejected.content["error"]
+            first = asyncio.create_task(entry.generate(sid, body))
+            await arrived.wait()
+            version = 2
+            choice["weight_versions"] = [
+                {"version": "1", "start": 0, "end": 1},
+                {"version": "2", "start": 1, "end": 2},
+            ]
+            release.set()
+            response = await first
+            assert response.content == {
+                "output_ids": [10, 11],
+                "weight_version": 2,
+                "finish_reason": {"type": "stop", "matched": 11},
+                "cached_tokens": 1,
+            }
+            assert len(sent) == 1
+            assert sent[0]["model"] == str(tmp_path)
+            assert sent[0]["prompt"] == [4, 5]
+            assert sent[0]["add_special_tokens"] is False
+            assert sent[0]["return_token_ids"] and sent[0]["return_weight_versions"]
+            assert sent[0]["temperature"] == 0
+            assert sent[0]["max_tokens"] == 2 and sent[0]["stop_token_ids"] == [11]
+            assert sent[0]["min_tokens"] == 1
+            assert sent[0]["stop"] == ["</search>", "</answer>", "<|im_end|>"]
+            assert sent[0]["include_stop_str_in_output"] is True
+            assert sent[0]["logit_bias"] == {"12": -100.0}
+            assert sent[0].get("logprobs") == (0 if return_logprobs else None)
+
+            choice["weight_versions"] = [{"version": "2", "start": 0, "end": 2}]
+            assert (await entry.generate(next_sid, body)).content["weight_version"] == 2
+            assert (
+                await entry.generate(sid, {"text": "prompt", "image_data": []})
+            ).status_code == 400
+            if return_logprobs:
+                choice["logprobs"] = {"token_logprobs": [-0.1]}
+                assert (await entry.generate(sid, body)).status_code == 500
+                choice["logprobs"] = {"token_logprobs": [-0.1, -1e100]}
+                assert (await entry.generate(sid, body)).status_code == 500
+                choice["logprobs"] = {"token_logprobs": [-0.1, -0.2]}
+            for spans in (
+                None,
+                [{"version": "2", "start": 1, "end": 2}],
+                [
+                    {"version": "3", "start": 0, "end": 1},
+                    {"version": "2", "start": 1, "end": 2},
+                ],
+                [
+                    {"version": "2", "start": 0, "end": 1},
+                    {"version": "2", "start": 0, "end": 2},
+                ],
+                [{"version": "1", "start": 0, "end": 2}],
+                [{"version": "2", "start": 0, "end": 1}],
+                [
+                    {"version": "1", "start": 0, "end": 1},
+                    {"version": "2", "start": 1, "end": 2},
+                ],
+            ):
+                choice["weight_versions"] = spans
+                assert (await entry.generate(sid, body)).status_code == 500
+            await writer.flush()
+            assert len(payloads.items) == 2
+            for published, (_, part) in enumerate(payloads.items, 1):
+                assert part.version_start == published
+                assert part.weight_version == 2
+                assert part.input_ids == [4, 5] and part.output_ids == [10, 11]
+                assert part.logprobs == ([-0.1, -0.2] if return_logprobs else None)
+
+            # Empty completion with empty weight_versions succeeds cleanly.
+            empty_choice = {
+                "text": "",
+                "token_ids": [],
+                "finish_reason": "stop",
+                "stop_reason": "</search>",
+                "weight_versions": [],
+                "logprobs": {"token_logprobs": []} if return_logprobs else None,
+            }
+            choice.clear()
+            choice.update(empty_choice)
+            empty_resp = await entry.generate(
+                next_sid,
+                {
+                    "input_ids": [4, 5],
+                    "sampling_params": {"max_new_tokens": 2, "min_new_tokens": 0},
+                },
+            )
+            assert empty_resp.status_code == 200
+            assert empty_resp.content["output_ids"] == []
+            assert empty_resp.content["weight_version"] == 2
+
+            # A search may finish well after a short model request timeout.
+            await entry.note_write_failure(1)
+            entry._groups[1].discarded_at -= 120
+            entry.expire_discard_records()
+            assert (await entry.generate(sid, body)).status_code == 410
+            await writer.aclose()
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+def test_agentic_entry_uses_injected_adapter():
+    """AgenticEntry communicates through backend-neutral turn IR on a pure data-plane adapter."""
+    from rlinf.workers.rollout.session_server.agentic_adapter import (
+        AgenticSessionAdapter,
+        AgenticSessionBackend,
+        AgenticTurnError,
+        AgenticTurnRequest,
+        AgenticTurnResult,
+    )
+    from rlinf.workers.rollout.utils import get_agentic_session_backend_cls
+
+    # Control-plane lifecycle hooks live on AgenticSessionBackend, not AgenticSessionAdapter.
+    assert not hasattr(AgenticSessionBackend, "validate_server_backend")
+    for method in (
+        "validate_session_config",
+        "launch_session_server",
+        "connect_endpoints",
+    ):
+        assert not hasattr(AgenticSessionAdapter, method)
+        assert hasattr(AgenticSessionBackend, method)
+    for backend_name in ("sglang", "vllm"):
+        backend_cls = get_agentic_session_backend_cls(
+            OmegaConf.create({"rollout": {"rollout_backend": backend_name}})
+        )
+        assert issubclass(backend_cls, AgenticSessionBackend)
+        assert issubclass(backend_cls.adapter_cls, AgenticSessionAdapter)
+
+    class _RecordingAdapter(AgenticSessionAdapter):
+        def __init__(self, cfg):
+            super().__init__(cfg)
+            self.validated = 0
+            self.requests: list[AgenticTurnRequest] = []
+
+        @classmethod
+        def default_sampling_params(cls, cfg):
+            return {"temperature": 0.5, "max_new_tokens": 4}
+
+        def discard_record_ttl_s(self) -> float:
+            return 42.0
+
+        def validate_turn(
+            self,
+            input_ids,
+            sampling_params,
+            *,
+            entry="generate",
+            extra_fields=None,
+            has_images=False,
+        ):
+            del sampling_params, entry, extra_fields, has_images
+            self.validated += 1
+            if input_ids == [0]:
+                return "adapter rejected token 0"
+            return None
+
+        async def generate(self, client, request: AgenticTurnRequest, *, timeout_s):
+            del client, timeout_s
+            self.requests.append(request)
+            if request.input_ids == [9]:
+                return AgenticTurnError(422, "backend rejected request")
+            return AgenticTurnResult(
+                text="ok",
+                output_ids=[7],
+                finish_reason={"type": "stop"},
+                weight_version=request.version_start,
+                prompt_tokens=len(request.input_ids),
+                cached_tokens=0,
+            )
+
+    cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "reasoning", "seq_length": 64},
+            "algorithm": {"group_size": 1},
+            "rollout": {"return_logprobs": False, "model": {}},
+            "session_server": {
+                "per_task": {},
+                "verify_assembly": False,
+                "chat_template_kwargs": {},
+            },
+        }
+    )
+    adapter = _RecordingAdapter(cfg)
+
+    async def scenario():
+        entry = AgenticEntry(
+            cfg,
+            rank=0,
+            select_backend_client=lambda key: object(),
+            get_min_loaded_version=lambda: 3,
+            record_forward=lambda elapsed, count: None,
+            fail_serving=lambda ctx, exc: pytest.fail(f"{ctx}: {exc}"),
+            metrics={},
+            adapter=adapter,
+        )
+        assert entry._discard_record_ttl_s == 42.0
+        assert entry._sampling_params == {"temperature": 0.5, "max_new_tokens": 4}
+        payloads = _MemoryChannel()
+        writer = PayloadWriter(
+            [payloads],
+            max_pending_bytes=1024,
+            put_timeout_s=5.0,
+            on_write_failure=entry.note_write_failure,
+            on_peer_failure=pytest.fail,
+        )
+        entry.bind_runtime(agent_output_channel=_MemoryChannel(), payload_writer=writer)
+        sid = (
+            await entry.create_session(
+                {
+                    "group_id": 1,
+                    "traj_index": 0,
+                    "group_size": 1,
+                    "task_name": TASK_NAME,
+                }
+            )
+        ).content["session_id"]
+        bad_overrides = await entry.generate(
+            sid, {"input_ids": [1], "sampling_params": []}
+        )
+        assert bad_overrides.status_code == 400
+        assert "sampling_params" in bad_overrides.content["error"]
+        bad = await entry.generate(sid, {"input_ids": [0]})
+        assert bad.status_code == 400
+        assert "adapter rejected token 0" in bad.content["error"]
+        err = await entry.generate(sid, {"input_ids": [9]})
+        assert err.status_code == 422
+        assert "backend rejected request" in err.content["error"]
+        ok = await entry.generate(sid, {"input_ids": [1, 2]})
+        assert ok.status_code == 200
+        assert ok.content["output_ids"] == [7]
+        assert adapter.validated == 3
+        assert len(adapter.requests) == 2
+        assert isinstance(adapter.requests[-1], AgenticTurnRequest)
+        assert adapter.requests[-1].input_ids == [1, 2]
+        assert adapter.requests[-1].sampling_params == {
+            "temperature": 0.5,
+            "max_new_tokens": 4,
+        }
+        assert adapter.requests[-1].return_logprobs is False
+        assert adapter.requests[-1].version_start == 3
+        await writer.flush()
+        await writer.aclose()
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
 
 
 def test_agentic_session_server_endpoint_spec_payload_sharding_and_http_proxy():
@@ -7000,8 +7781,10 @@ def test_agentic_entry_topk_logprobs_end_to_end_to_score_centering():
         payload_ch = _MemPayloadChannel("payload_0")
         meta_ch = _MemMetaChannel()
         metrics: dict[str, int | float] = {}
+
         entry = AgenticEntry(
             cfg,
+            adapter=get_agentic_session_adapter_cls(cfg)(cfg),
             rank=0,
             select_backend_client=lambda _rk: backend,
             get_min_loaded_version=lambda: 1,
@@ -7327,6 +8110,7 @@ class TestMultimodalSessionServer:
         seq_length: int = 4096,
         suppress_visual_special_tokens: bool = False,
         agentic_tokenizer: Optional[str] = None,
+        sampling_params: Optional[dict] = None,
     ):
         cfg = OmegaConf.create(
             {
@@ -7357,8 +8141,10 @@ class TestMultimodalSessionServer:
             "session_server/forward_count": 0,
             "session_server/forward_time_total_s": 0.0,
         }
+
         entry = AgenticEntry(
             cfg,
+            adapter=get_agentic_session_adapter_cls(cfg)(cfg),
             rank=0,
             select_backend_client=lambda _routing_key=None: router_client,
             get_min_loaded_version=lambda: 1,
@@ -7376,7 +8162,11 @@ class TestMultimodalSessionServer:
             metrics=metrics,
             generate_timeout_s=60.0,
             payload_put_timeout_s=10.0,
-            sampling_params={"temperature": 1.0, "max_new_tokens": 16},
+            sampling_params=(
+                sampling_params
+                if sampling_params is not None
+                else {"temperature": 1.0, "max_new_tokens": 16}
+            ),
             get_media_base_url=lambda: "http://127.0.0.1:8030",
         )
 
@@ -9734,6 +10524,61 @@ class TestMultimodalChatAndSegmentFolding:
         with pytest.raises(ValueError, match="suppress_visual_special_tokens"):
             validate_score_centering_cfg(sc_cfg)
 
+    def test_chat_caps_inherited_minimum_per_request(self):
+        chat, proc = self._make_vision_chat()
+        long_prompt = [{"role": "user", "content": "word " * 10}]
+        short_prompt = [{"role": "user", "content": "hi"}]
+        prompt_len = len(chat.render(None, [], long_prompt, None).input_ids)
+        sent = []
+
+        class _Backend:
+            async def async_post(self, path, body, **kwargs):
+                sent.append(body["sampling_params"])
+                eos = proc.tokenizer.eos_token_id
+                return {
+                    "output_ids": [eos],
+                    "meta_info": {
+                        "finish_reason": {"type": "stop", "matched": eos},
+                        "weight_version": 1,
+                        "output_token_logprobs": [[-0.1, eos]],
+                    },
+                }
+
+        entry, _ = TestMultimodalSessionServer._make_entry(
+            router_client=_Backend(),
+            detokenize=True,
+            seq_length=prompt_len + 1,
+            sampling_params={"min_new_tokens": 4, "max_new_tokens": 8},
+        )
+        entry._chat_entry = chat
+
+        async def run():
+            requests = [
+                {"messages": long_prompt},
+                {"messages": short_prompt, "max_tokens": 2},
+                {"messages": short_prompt},
+            ]
+            for group_id, body in enumerate(requests, 1):
+                session = await entry.create_session(
+                    {
+                        "group_id": group_id,
+                        "traj_index": 0,
+                        "group_size": 1,
+                        "task_name": "t",
+                    }
+                )
+                response = await entry.chat_completions(
+                    session.content["session_id"], body
+                )
+                assert response.status_code == 200, response.content
+
+        asyncio.run(run())
+        assert sent == [
+            {"min_new_tokens": 1, "max_new_tokens": 1},
+            {"min_new_tokens": 2, "max_new_tokens": 2},
+            {"min_new_tokens": 4, "max_new_tokens": 8},
+        ]
+
     def test_chat_completions_enforces_expanded_visual_length_and_usage(self, tmp_path):
         import copy
 
@@ -9832,6 +10677,7 @@ class TestMultimodalChatAndSegmentFolding:
         assert len(forwarded_calls) == 1
         compact_len = len(forwarded_calls[0]["input_ids"])
         expanded_len = compact_len + 63
+        assert "min_new_tokens" not in forwarded_calls[0]["sampling_params"]
         assert (
             forwarded_calls[0]["sampling_params"]["max_new_tokens"]
             == 100 - expanded_len
@@ -13070,6 +13916,7 @@ class TestTieredPayloadOffload:
             cfg = self._make_agentic_entry_cfg()
             entry = AgenticEntry(
                 cfg,
+                adapter=get_agentic_session_adapter_cls(cfg)(cfg),
                 rank=0,
                 select_backend_client=lambda idx: self._StubBackend(prompt_tokens=5),
                 get_min_loaded_version=lambda: 1,
@@ -13251,8 +14098,10 @@ class TestTieredPayloadOffload:
 
             ch_dead.queued_summary = _boom_summary
             peer_errs: list[Any] = []
+            cfg = self._make_agentic_entry_cfg()
             entry = AgenticEntry(
-                self._make_agentic_entry_cfg(),
+                cfg,
+                adapter=get_agentic_session_adapter_cls(cfg)(cfg),
                 rank=0,
                 select_backend_client=lambda idx: self._StubBackend(),
                 get_min_loaded_version=lambda: 1,
@@ -13444,6 +14293,7 @@ class TestTieredPayloadOffload:
 
             entry = AgenticEntry(
                 cfg,
+                adapter=get_agentic_session_adapter_cls(cfg)(cfg),
                 rank=0,
                 select_backend_client=lambda idx: _SimpleBackend(),
                 get_min_loaded_version=lambda: 1,
@@ -13556,6 +14406,7 @@ class TestTieredPayloadOffload:
         from types import SimpleNamespace
 
         from rlinf.runners.async_agent_runner import AsyncAgentRunner
+        from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
 
         class _NoopTimer:
             def __call__(self, _name):
@@ -13573,6 +14424,7 @@ class TestTieredPayloadOffload:
                 start_time=lambda: None, is_finished=lambda: False
             )
             runner.timer = _NoopTimer()
+            runner._rollout_worker_cls = SGLangWorker
             runner._rollout_loaded_versions = {0: 0}
             runner._session_server = None
             runner._session_payload_channels = []

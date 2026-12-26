@@ -229,7 +229,21 @@ Search-R1 强化学习训练
            'data.train_data_paths=["./Search-R1-Data/searchr1_train_glm.jsonl"]' \
            tools.search.server_addr=localhost:8000
 
-      ``max_inflight_groups``、``max_buffered_groups``、``max_actor_accept_staleness`` 与 ``rollout.pause_mode``\ （retract、in_place、drain）的调优原理见 :doc:`异步 Agent RL </rst_source/guides/async_agentic>`。如需启用 Session Server（含单机 8 卡 FSDP2 示例），参见 :doc:`Session Server </rst_source/guides/session_server>`。
+      ``max_inflight_groups``、``max_buffered_groups``、``max_actor_accept_staleness`` 与 ``rollout.pause_mode``\ （retract、in_place、drain）的调优原理见 :doc:`异步 Agent RL </rst_source/guides/async_agentic>`。
+
+      **启动训练（单机 8 卡 FSDP + Session Server）**
+
+      在 CUDA 13 上用 ``rlinf install agentic --engine vllm --vllm 0.34.0`` 安装 vLLM 0.34.0，按 **Qwen2.5-3B** 标签页的下载步骤准备模型与数据。
+
+      vLLM 配置 ``train_qwen2.5_fsdp_async_vllm.yaml`` 继承同目录下的 SGLang 基础配置 ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_session_server.yaml``。两份配置都在 GPU 0–3 上运行 FSDP2 Actor，在 GPU 4–7 上运行 4 个推理服务。
+
+      先在基础配置中将 ``rollout.model.model_path`` 和 ``data.train_data_paths`` 里的 ``/path/to/...`` 占位符分别替换为模型目录和训练文件路径。将 ``tools.search.server_addr`` 设为检索服务地址（如 ``localhost:8000``），再启动训练。
+
+      .. code-block:: bash
+
+         rlinf train searchr1/train_qwen2.5_fsdp_async_vllm
+
+      各后端支持范围、多节点安全说明与路由配置参见 :doc:`Session Server </rst_source/guides/session_server>`。
 
       .. dropdown:: 异步指标、断点续训与限制
 
@@ -237,7 +251,7 @@ Search-R1 强化学习训练
 
          **断点续训：** checkpoint 将 dataloader 进度保存在 ``data/data.pt``，恢复时跳过存档前已投放的 prompt（Qwen 默认配置实测跳过 192 个：在途与缓冲 128 个加预取 64 个）。
 
-         **限制：** 需配合 Megatron 或 FSDP actor、多轮 agent loop、SGLang server 后端与分离式 placement 使用；直接使用 rollout logprob（``algorithm.recompute_logprobs: False``）；开启 ``reject_equal_reward`` 时需监控 ``dropped_groups``\ （``max_dropped_groups_per_step`` 默认为 10 × batch size）。
+         **限制：** 需配合 Megatron 或 FSDP actor、多轮 agent loop 以及 SGLang 或 vLLM server 后端使用（各后端支持的 Actor 与 placement 规则见 :doc:`Session Server </rst_source/guides/session_server>`）；直接使用 rollout logprob（``algorithm.recompute_logprobs: False``）；开启 ``reject_equal_reward`` 时需监控 ``dropped_groups``\ （``max_dropped_groups_per_step`` 默认为 10 × batch size）。
 
 可视化与结果
 ------------

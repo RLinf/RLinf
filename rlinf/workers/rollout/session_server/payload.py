@@ -66,6 +66,7 @@ __all__ = [
     "PayloadCollector",
     "PayloadWriter",
     "estimate_payload_bytes",
+    "parse_token_logprobs",
     "extract_topk_logprobs",
     "routing_key_for",
     "payload_key_for",
@@ -891,6 +892,34 @@ def _parse_logprob(entry: Any, *, topk: bool) -> tuple[float, Optional[int]]:
     return lp, token_id
 
 
+def parse_token_logprobs(
+    raw_token_lps: Any,
+    output_ids: list[int],
+) -> Optional[list[float]]:
+    """Validate and extract float32-safe per-token logprobs for ``output_ids``."""
+    if raw_token_lps is None:
+        return None
+    if not isinstance(raw_token_lps, list):
+        raise ValueError(
+            f"output_token_logprobs must be a list, got {type(raw_token_lps).__name__}."
+        )
+    if len(raw_token_lps) != len(output_ids):
+        raise ValueError(
+            "output_token_logprobs length mismatch "
+            f"(got {len(raw_token_lps)}, expected {len(output_ids)})."
+        )
+    token_logprobs: list[float] = []
+    for pos, entry in enumerate(raw_token_lps):
+        lp, token_id = _parse_logprob(entry, topk=False)
+        token_logprobs.append(lp)
+        if token_id is not None and token_id != output_ids[pos]:
+            raise ValueError(
+                f"output_token_logprobs[{pos}] belongs to token {token_id}, "
+                f"expected output_ids[{pos}]={output_ids[pos]}."
+            )
+    return token_logprobs
+
+
 def extract_topk_logprobs(
     meta_info: dict[str, Any],
     output_ids: list[int],
@@ -904,28 +933,9 @@ def extract_topk_logprobs(
     ``(logprob, token_id[, text])`` tuples or dicts with
     ``logprob``/``token_id`` keys.
     """
-    raw_token_lps = meta_info.get("output_token_logprobs")
-    token_logprobs: Optional[list[float]] = None
-    if raw_token_lps is not None:
-        if not isinstance(raw_token_lps, list):
-            raise ValueError(
-                "output_token_logprobs must be a list, "
-                f"got {type(raw_token_lps).__name__}."
-            )
-        if len(raw_token_lps) != len(output_ids):
-            raise ValueError(
-                "output_token_logprobs length mismatch "
-                f"(got {len(raw_token_lps)}, expected {len(output_ids)})."
-            )
-        token_logprobs = []
-        for pos, entry in enumerate(raw_token_lps):
-            lp, token_id = _parse_logprob(entry, topk=False)
-            token_logprobs.append(lp)
-            if token_id is not None and token_id != output_ids[pos]:
-                raise ValueError(
-                    f"output_token_logprobs[{pos}] belongs to token {token_id}, "
-                    f"expected output_ids[{pos}]={output_ids[pos]}."
-                )
+    token_logprobs = parse_token_logprobs(
+        meta_info.get("output_token_logprobs"), output_ids
+    )
 
     if topk <= 0:
         return token_logprobs, None, None

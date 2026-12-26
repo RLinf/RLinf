@@ -36,7 +36,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
 
 from omegaconf import DictConfig
 
@@ -47,6 +47,11 @@ from rlinf.data.schema.reasoning_results import (
 )
 from rlinf.scheduler import Channel
 from rlinf.utils.logging import get_logger
+from rlinf.workers.rollout.session_server.agentic_adapter import (
+    AgenticTurnError,
+    AgenticTurnRequest,
+    AgenticTurnResult,
+)
 from rlinf.workers.rollout.session_server.chat_completions import (
     ChatCheckpoint,
     ChatCompletions,
@@ -64,7 +69,6 @@ from rlinf.workers.rollout.session_server.payload import (
     PayloadDiscard,
     PayloadPart,
     PayloadWriter,
-    extract_topk_logprobs,
     payload_key_for,
     payload_locator_for,
     routing_key_for,
@@ -76,6 +80,11 @@ from rlinf.workers.rollout.session_server.turns import (
     kept_len,
     new_turn_record,
 )
+
+if TYPE_CHECKING:
+    from rlinf.workers.rollout.session_server.agentic_adapter import (
+        AgenticSessionAdapter,
+    )
 
 logger = get_logger()
 
@@ -178,10 +187,10 @@ class _GroupState:
     finalize consults; it is recorded whatever the group's state, because a
     settlement can fail while finalize is already waiting. ``finalized``
     marks finalize as started (one-shot guard), ``reported`` as completion
-    metadata actually sent; the state is dropped once reported, a discarded
-    group keeps its record — without the token buffers — until its TTL
-    (``rollout.router.max_idle_secs``) expires. ``payload_bytes`` counts the
-    bytes this group has written to the payload channel, accumulated over
+    metadata actually sent. Completed groups release their state once reported.
+    Discarded groups release token buffers and keep their records until
+    the TTL set by the backend adapter expires. ``payload_bytes`` counts
+    the bytes this group has written to the payload channel, accumulated over
     the per-turn parts only (the finalize part is small and not counted);
     it rides on the finalize put's weight for the payload_queued_bytes
     gauge. ``verify_result`` is the agent's assembly-verification
@@ -279,6 +288,7 @@ class AgenticEntry:
         self,
         cfg: DictConfig,
         *,
+        adapter: AgenticSessionAdapter,
         rank: int,
         select_backend_client: Callable[[Optional[int]], Any],
         get_min_loaded_version: Callable[[], Optional[int]],
@@ -291,6 +301,7 @@ class AgenticEntry:
         get_media_base_url: Optional[Callable[[], str]] = None,
     ) -> None:
         self._cfg = cfg
+        self.adapter: AgenticSessionAdapter = adapter
         self._rank = rank
         self._select_backend_client = select_backend_client
         self._get_min_loaded_version = get_min_loaded_version
@@ -307,12 +318,11 @@ class AgenticEntry:
             for task_name, settings in session_server_cfg.per_task.items()
         }
         self._expected_group_size = int(cfg.algorithm.group_size)
-        if sampling_params is not None:
-            self._sampling_params = copy.deepcopy(sampling_params)
-        else:
-            from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
-
-            self._sampling_params = SGLangWorker.get_default_sampling_params(cfg)
+        self._sampling_params = (
+            copy.deepcopy(sampling_params)
+            if sampling_params is not None
+            else self.adapter.default_sampling_params(cfg)
+        )
         self._return_logprob = bool(cfg.rollout.return_logprobs)
         self._topk_log_probs = int(session_server_cfg.get("topk_log_probs", 0))
         self._detokenize = bool(cfg.rollout.get("detokenize", True))
@@ -320,7 +330,7 @@ class AgenticEntry:
         self._visual_placeholder_ids = _visual_placeholder_ids(
             model.get("model_path") if model else None
         )
-        self._discard_record_ttl_s = float(cfg.rollout.router.max_idle_secs)
+        self._discard_record_ttl_s = self.adapter.discard_record_ttl_s()
         self._verify_assembly = bool(session_server_cfg.verify_assembly)
         self._use_media_urls = bool(session_server_cfg.get("use_media_urls", True))
         max_media_store_bytes = (
@@ -610,10 +620,8 @@ class AgenticEntry:
     def expire_discard_records(self) -> None:
         """Drop discard records older than their TTL.
 
-        The sweep piggybacks on the runner's metrics polling. The TTL matches
-        the router's routing-key idle timeout: past it the group's prefix
-        affinity is gone anyway, and any straggler still holding the group is
-        older than any request the run will ever send for it.
+        The runner's metrics poll triggers the sweep. Each backend adapter
+        sets the retention period for discarded groups.
         """
         now = time.monotonic()
         expired = [
@@ -907,11 +915,10 @@ class AgenticEntry:
                     key: value for key, value in body.items() if key not in excluded
                 }
                 session.generate_attempts += 1
-                passthrough.setdefault(
-                    "rid",
+                turn_request_id = (
                     f"ss{self._rank}-g{session.group_id}"
                     f"-t{session.traj_index}-k{len(session.turns)}"
-                    f"-a{session.generate_attempts}",
+                    f"-a{session.generate_attempts}"
                 )
                 sampling_overrides = dict(body.get("sampling_params") or {})
                 sampling_overrides.setdefault("no_stop_trim", True)
@@ -925,6 +932,7 @@ class AgenticEntry:
                     passthrough,
                     prepared_images=prepared_images,
                     entry="multimodal",
+                    request_id=turn_request_id,
                 )
                 if error is not None:
                     return self._error(*error)
@@ -979,15 +987,16 @@ class AgenticEntry:
         body_fields: Optional[dict] = None,
         *,
         prepared_images: Optional[_PreparedTurnImages] = None,
-        entry: str = "generate",
+        entry: Literal["generate", "multimodal", "chat"] = "generate",
+        request_id: Optional[str] = None,
     ) -> tuple[Optional[dict], Optional[tuple[int, str]]]:
         """Run one generation turn for ``session``; all entries share it.
 
         Validates the inputs, records the prefix bookkeeping, forwards to
-        the router (serving multimodal turn images via content-addressed
-        ``/media/<digest>`` URLs when enabled), checks the abort /
-        weight-version contracts, writes the payload part, and updates the
-        metrics and versions. The caller has already checked with
+        the backend adapter (serving multimodal turn images via
+        content-addressed ``/media/<digest>`` URLs when enabled), checks the
+        abort / weight-version contracts, writes the payload part, and updates
+        the metrics and versions. The caller has already checked with
         :meth:`_turn_refusal` that the trajectory may take a turn, before
         changing any session state.
         """
@@ -999,6 +1008,8 @@ class AgenticEntry:
             )
         if not isinstance(input_ids, list) or not input_ids:
             return None, (400, "input_ids must be a non-empty list")
+        if sampling_overrides is not None and not isinstance(sampling_overrides, dict):
+            return None, (400, "sampling_params must be an object when provided")
         if prev_kept_len is not None and (
             not isinstance(prev_kept_len, int) or prev_kept_len < 0
         ):
@@ -1012,8 +1023,21 @@ class AgenticEntry:
             )
 
         group = self._groups[session.group_id]
-        forwarded = dict(body_fields or {})
-        forwarded["sampling_params"] = self._merged_sampling_params(sampling_overrides)
+        extra_fields = dict(body_fields or {})
+        raw_image_data = extra_fields.pop("image_data", None)
+        merged_sampling_params = self._merged_sampling_params(sampling_overrides)
+        has_images = bool(prepared_images and prepared_images.image_hashes) or (
+            raw_image_data is not None
+        )
+        error = self.adapter.validate_turn(
+            input_ids,
+            merged_sampling_params,
+            entry=entry,
+            extra_fields=extra_fields,
+            has_images=has_images,
+        )
+        if error is not None:
+            return None, (400, error)
         routing_key = routing_key_for(session.group_id)
         owner = self._media_owner_key(session)
         added_digests: set[str] = set()
@@ -1027,27 +1051,23 @@ class AgenticEntry:
                 image_hashes = list(prepared_images.image_hashes)
                 prior_image_data = list(prepared_images.prior_image_data)
                 current_images = list(prepared_images.current_images)
-        else:
-            raw_image_data = forwarded.get("image_data")
-            if raw_image_data is not None:
-                if not isinstance(raw_image_data, list):
-                    return None, (400, "image_data must be a list when provided")
-                try:
-                    prepared_tok = await asyncio.to_thread(
-                        self._prepare_token_id_images,
-                        raw_image_data,
-                        None,
-                        set(session.sent_image_hashes),
-                        use_media,
-                    )
-                except ValueError as exc:
-                    return None, (400, str(exc))
-                if prepared_tok.image_hashes:
-                    image_hashes = prepared_tok.image_hashes
-                    prior_image_data = prepared_tok.prior_image_data
-                    current_images = prepared_tok.current_images
-                else:
-                    forwarded.pop("image_data", None)
+        elif raw_image_data is not None:
+            if not isinstance(raw_image_data, list):
+                return None, (400, "image_data must be a list when provided")
+            try:
+                prepared_tok = await asyncio.to_thread(
+                    self._prepare_token_id_images,
+                    raw_image_data,
+                    None,
+                    set(session.sent_image_hashes),
+                    use_media,
+                )
+            except ValueError as exc:
+                return None, (400, str(exc))
+            if prepared_tok.image_hashes:
+                image_hashes = prepared_tok.image_hashes
+                prior_image_data = prepared_tok.prior_image_data
+                current_images = prepared_tok.current_images
 
         group = self._groups.get(session.group_id)
         if group is None or group.discard_reason is not None:
@@ -1072,7 +1092,7 @@ class AgenticEntry:
         )
 
         committed_turn_refs: list[tuple[str, str]] = []
-        forwarded["input_ids"] = input_ids
+        forwarded_images: Optional[list[str]] = None
         if image_hashes is not None:
             if use_media and current_images:
                 try:
@@ -1094,7 +1114,7 @@ class AgenticEntry:
                             else base64.b64encode(raw).decode("ascii")
                         )
                     committed_turn_refs.append((img_hash, url))
-                forwarded["image_data"] = prior_image_data + current_data
+                forwarded_images = prior_image_data + current_data
             elif current_images:
                 current_data = [
                     b64 if b64 is not None else base64.b64encode(raw).decode("ascii")
@@ -1106,23 +1126,30 @@ class AgenticEntry:
                         current_images, current_data
                     )
                 ]
-                forwarded["image_data"] = prior_image_data + current_data
+                forwarded_images = prior_image_data + current_data
             else:
-                forwarded["image_data"] = list(prior_image_data)
+                forwarded_images = list(prior_image_data)
         topk_num = self._topk_log_probs
         need_topk = topk_num > 0
-        forwarded["return_logprob"] = self._return_logprob or need_topk
-        if need_topk:
-            forwarded["top_logprobs_num"] = topk_num
+        turn_request = AgenticTurnRequest(
+            input_ids=input_ids,
+            sampling_params=merged_sampling_params,
+            return_logprobs=self._return_logprob,
+            top_logprobs_k=topk_num,
+            images=forwarded_images,
+            extra_fields=extra_fields,
+            entry=entry,
+            routing_key=routing_key,
+            version_start=version_start,
+            request_id=request_id,
+        )
 
         turn_committed = False
         try:
             if group.discard_reason is not None:
                 return None, (410, f"group {session.group_id} was discarded")
             try:
-                result = await self._forward_generate(
-                    forwarded, routing_key, group.task_name
-                )
+                turn_out = await self._forward_generate(turn_request, group.task_name)
             except Exception as exc:
                 logger.error(
                     "Session server generate forward failed (group %d, traj %d): %r",
@@ -1130,40 +1157,14 @@ class AgenticEntry:
                     session.traj_index,
                     exc,
                 )
-                return None, (500, f"forwarding to the router failed: {exc!r}")
+                return None, (500, f"backend generation failed: {exc!r}")
 
-            meta_info = result.get("meta_info") or {}
-            output_ids = result.get("output_ids")
-            if not isinstance(output_ids, list):
-                return None, (
-                    500,
-                    f"the router response has no output_ids; got keys {sorted(result)}",
-                )
-            finish_reason = meta_info.get("finish_reason") or {}
-            if finish_reason.get("type") == "abort":
-                # HTTP 200 with a truncated output is how an engine-side abort
-                # surfaces; half a turn must never reach the payload.
-                return None, (
-                    503,
-                    "the engine aborted this generation; the turn failed and "
-                    "no payload was written",
-                )
-            if any(type(token) is not int or token < 0 for token in output_ids):
-                return None, (500, "engine output_ids must be non-negative integers")
-            weight_version = meta_info.get("weight_version")
-            if weight_version == "default":
-                return None, (
-                    500,
-                    'the engine reported weight_version "default": it has not '
-                    "been written a version yet; staleness cannot be computed",
-                )
-            try:
-                weight_version = int(weight_version)
-            except (TypeError, ValueError):
-                return None, (
-                    500,
-                    f"the engine reported a non-integer weight_version {weight_version!r}",
-                )
+            if isinstance(turn_out, AgenticTurnError):
+                return None, (turn_out.status_code, turn_out.message)
+
+            output_ids = turn_out.output_ids
+            finish_reason = dict(turn_out.finish_reason)
+            weight_version = turn_out.weight_version
 
             # The group may have been discarded while this request was in
             # flight; a late response writes neither payload nor state.
@@ -1195,32 +1196,22 @@ class AgenticEntry:
             logprobs = None
             topk_ids = None
             topk_logprobs = None
-            if need_topk or self._return_logprob:
-                try:
-                    token_lps, topk_ids, topk_logprobs = extract_topk_logprobs(
-                        meta_info, output_ids, topk_num
-                    )
-                except ValueError as exc:
-                    return None, (500, f"invalid engine logprobs: {exc}")
-                if self._return_logprob:
-                    if len(output_ids) == 0 and token_lps is None:
-                        logprobs = []
-                    elif token_lps is None:
-                        return None, (500, "engine omitted output_token_logprobs")
-                    else:
-                        logprobs = token_lps
-
-            output_text = result.get("text")
-            prompt_tokens = meta_info.get("prompt_tokens")
-            if isinstance(prompt_tokens, str) and prompt_tokens.isdecimal():
-                prompt_tokens = int(prompt_tokens)
-            if prompt_tokens is not None and (
-                type(prompt_tokens) is not int or prompt_tokens < 0
-            ):
-                return None, (
-                    500,
-                    "engine prompt_tokens must be a non-negative integer",
+            if self._return_logprob:
+                logprobs = (
+                    []
+                    if (not output_ids and turn_out.token_logprobs is None)
+                    else turn_out.token_logprobs
                 )
+                if logprobs is None:
+                    return None, (500, "engine omitted output_token_logprobs")
+            if need_topk:
+                if turn_out.top_logprob_ids is None or turn_out.top_logprobs is None:
+                    return None, (500, "engine omitted top-k output logprobs")
+                topk_ids = turn_out.top_logprob_ids
+                topk_logprobs = turn_out.top_logprobs
+
+            output_text = turn_out.text
+            prompt_tokens = turn_out.prompt_tokens
             turn.output_len = len(output_ids)
             new_images: dict[str, bytes] = {}
             for img_hash, img_bytes, _, _ in current_images:
@@ -1290,7 +1281,7 @@ class AgenticEntry:
                 self._append_history(session, committed_turn_refs)
             session.last_output = list(output_ids)
             if self._verify_assembly:
-                turn.merged_sampling_params = forwarded["sampling_params"]
+                turn.merged_sampling_params = merged_sampling_params
             group.num_gen_tokens += len(output_ids)
             group.num_generate_calls += 1
             self._apply_version(group, version_start)
@@ -1303,7 +1294,7 @@ class AgenticEntry:
                     "output_ids": list(output_ids),
                     "finish_reason": dict(finish_reason),
                     "weight_version": weight_version,
-                    "cached_tokens": meta_info.get("cached_tokens", 0),
+                    "cached_tokens": turn_out.cached_tokens,
                     "prompt_tokens": prompt_tokens or 0,
                     "logprobs": logprobs if self._verify_assembly else None,
                 },
@@ -1328,9 +1319,9 @@ class AgenticEntry:
         return params
 
     async def _forward_generate(
-        self, body: dict, routing_key: int, task_name: str
-    ) -> dict:
-        """POST to the router's /generate; connect failures are retried.
+        self, request: AgenticTurnRequest, task_name: str
+    ) -> AgenticTurnResult | AgenticTurnError:
+        """POST one backend request, retrying connection failures.
 
         Only ``ClientConnectorError`` is retried: the connection was never
         established, so the request was never sent and resending draws no new
@@ -1344,35 +1335,30 @@ class AgenticEntry:
         timeout_s = self._per_task_generate_timeout_s.get(
             task_name, self._generate_timeout_s
         )
-        headers = {"X-SMG-Routing-Key": str(routing_key)}
         max_retries = 3
         for attempt in range(max_retries):
             try:
-                return await self._post_generate(body, headers, routing_key, timeout_s)
+                return await self._post_generate(request, timeout_s)
             except aiohttp.ClientConnectorError as exc:
                 logger.warning(
-                    "Router connection error on generate attempt %d/%d (%s: %s), retrying",
+                    "Backend connection error on generate attempt %d/%d (%s: %s), retrying",
                     attempt + 1,
                     max_retries + 1,
                     type(exc).__name__,
                     exc,
                 )
                 await asyncio.sleep(0.5 * (attempt + 1))
-        return await self._post_generate(body, headers, routing_key, timeout_s)
+        return await self._post_generate(request, timeout_s)
 
     async def _post_generate(
         self,
-        body: dict,
-        headers: dict[str, str],
-        routing_key: int,
+        request: AgenticTurnRequest,
         timeout_s: float,
-    ) -> dict:
-        """One /generate POST, with the forward-time metrics accounted."""
+    ) -> AgenticTurnResult | AgenticTurnError:
+        """One generation POST, with the forward-time metrics accounted."""
         started = asyncio.get_running_loop().time()
-        client = self._select_backend_client(routing_key)
-        result = await client.async_post(
-            "/generate", body, headers=headers, timeout_s=timeout_s
-        )
+        client = self._select_backend_client(request.routing_key)
+        result = await self.adapter.generate(client, request, timeout_s=timeout_s)
         elapsed = asyncio.get_running_loop().time() - started
         self._record_forward(elapsed, 1)
         return result
@@ -1491,6 +1477,10 @@ class AgenticEntry:
                 int(merged_params["max_new_tokens"]),
                 max_len - prompt_len,
             )
+            if "min_new_tokens" in merged_params:
+                overrides["min_new_tokens"] = min(
+                    merged_params["min_new_tokens"], overrides["max_new_tokens"]
+                )
             if not self._detokenize and not merged_params.get("stop_token_ids"):
                 default_stop_ids = self._chat_entry.default_stop_token_ids()
                 if default_stop_ids:

@@ -1,7 +1,7 @@
 Session Server
 ==============
 
-Session Server 在 rollout 节点保存多轮 Agent 轨迹。节点 0 上的 Buffer Worker 只接收组元数据，Actor 取回各轮输入、回复和 logprob 后组装训练序列。Session Server 通过 SGLang Router 转发生成请求，也提供兼容 OpenAI 的 ``/v1/chat/completions`` 接口。
+Session Server 在 rollout 节点保存多轮 Agent 轨迹。节点 0 上的 Buffer Worker 只接收组元数据，Actor 取回各轮输入、回复和 logprob 后组装训练序列。Session Server 通过共享 Router 或直连地址代理 HTTP 推理服务，并提供兼容 OpenAI 的 ``/v1/chat/completions`` 接口。
 
 多轮图文任务可直接查看 :ref:`在自定义 Agent 中逐轮传图 <session-server-images>`。了解数据流和训练流程，参见 :doc:`Session Server 架构 <../concepts/session_server_architecture>` 与 :doc:`异步 Agent RL <async_agentic>`。具身 SGLang 评测与 RL 训练（使用 ``session_server.transport: channel``）见 :doc:`具身 Rollout 模型（SGLang） <../extending/sglang_embodied_model>`。
 
@@ -19,7 +19,7 @@ Session Server 在 rollout 节点保存多轮 Agent 轨迹。节点 0 上的 Buf
    * - **保持默认**
      - Agentic 任务使用同步或评测 Runner、需要 ``pause_mode: drain``，或小规模训练不希望额外部署服务进程时保持关闭；具身 SGLang 训练与评测默认通过 ``transport: channel`` 自动启用。
    * - **启动组件**
-     - Agentic 任务在 rollout 节点上启动 HTTP session server、每个服务对应的 payload channel 以及 1 个共享 SGLang Router；具身 SGLang 任务通过 RLinf channel（``transport: channel``，不启动 HTTP 服务）运行 session server，Router 按需启用。
+     - Agentic 任务在 rollout 节点上启动 HTTP session server、每个服务对应的 payload channel 以及可选的共享 Router；具身 SGLang 任务通过 RLinf channel（``transport: channel``，不启动 HTTP 服务）运行 session server，Router 按需启用。
 
 开启与启动
 ----------
@@ -31,28 +31,42 @@ Session Server 在 rollout 节点保存多轮 Agent 轨迹。节点 0 上的 Buf
    session_server:
      enable: true
 
-Agentic 任务启动校验要求满足以下条件：
+Agentic 任务启动校验要求开启异步模式（``runner.async_mode: true``）、HTTP 传输（``session_server.transport: http``）、server 模式推理后端（``backend_type: server``）、``retract`` 或 ``in_place`` 暂停模式，且关闭自动调度。
+
+SGLang 会话需要使用停止字符串或设置最少生成 token 数时，请开启 ``rollout.detokenize: true``。关闭反分词后，SGLang 会话会忽略配置中的 ``min_new_tokens``，并拒绝在单轮请求中将其设为正数。此时可用 ``stop_token_ids`` 指定停止条件。
+
+托管的 vLLM 服务始终启用分词器。即使设置 ``rollout.detokenize: false``，配置中的 ``stop`` 和 ``min_new_tokens`` 仍然生效。
+
+vLLM 使用 ``rollout.pause_mode: in_place`` 时，暂停的请求在权重更新后会继续使用旧权重计算的 KV 缓存。如需重新计算，请使用 ``retract``。
+
+后端支持
+~~~~~~~~
 
 .. list-table::
    :header-rows: 1
-   :widths: 38 62
+   :widths: 22 39 39
 
-   * - 配置项 / 依赖
-     - 要求
-   * - ``runner.async_mode`` 与 Actor
-     - ``True``，且 Actor 使用 Megatron 或 FSDP
-   * - ``session_server.transport``
-     - ``http``\ （Agentic 任务须为 ``http``；具身任务须为 ``channel``）
-   * - ``rollout.router.enable``
-     - ``True``\ （Agentic 任务默认开启）
-   * - ``rollout.sglang.backend_type``
-     - ``server``
-   * - ``rollout.pause_mode``
-     - ``retract`` 或 ``in_place``\ （不支持 ``drain``）
-   * - ``cluster.auto_scheduler``
-     - ``False``
-   * - Python 包
-     - 已安装 ``sglang_router``
+   * - 能力项
+     - SGLang（``server``）
+     - vLLM 0.34.0（``server``，CUDA 13）
+   * - **安装命令**
+     - ``rlinf install agentic``\ （含 ``sglang_router``）
+     - ``rlinf install agentic --engine vllm --vllm 0.34.0``
+   * - **Actor 后端**
+     - Megatron 或 FSDP
+     - FSDP（``algorithm.kl_beta: 0``、``algorithm.reinpp_kl_beta: 0``）
+   * - **Agent 接口**
+     - token-ID ``generate``、多模态轮次与 OpenAI ``/v1/chat/completions``
+     - 仅 token-ID 纯文本 ``generate``\ （使用默认 ``agentloop.agentic_tokenizer``）
+   * - **请求路由**
+     - 共享 SGLang Router（``rollout.router.enable: true``）
+     - 直连推理服务地址（``rollout.router.enable: false``）
+   * - **部署与权重同步**
+     - 训推分离；RLinf P2P 权重同步
+     - 训推分离（NCCL WTE）或单机 TP=PP=1 共置（CUDA IPC WTE）；单个实例须位于同一节点内
+   * - **Rollout logprob**
+     - 完整支持，包括 ``topk_log_probs``
+     - 须设 ``topk_log_probs: 0``；策略温度为 ``1.0`` 时可逐轮覆盖采样参数，其余 ``[0.01, 2]`` 取值须保持温度一致且关闭截断、惩罚与 token 屏蔽
 
 示例：Search-R1
 ~~~~~~~~~~~~~~~
@@ -77,6 +91,14 @@ Agentic 任务启动校验要求满足以下条件：
      rollout.model.model_path=./Qwen2.5-3B-Instruct \
      tools.search.server_addr=localhost:8000
 
+在 CUDA 13 上使用 vLLM 0.34.0 时，``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml`` 从上述基础配置 ``train_qwen2.5_fsdp_async_session_server.yaml`` 继承 GPU 分配、模型和数据路径以及检索服务地址。
+
+先在基础配置中将 ``rollout.model.model_path`` 和 ``data.train_data_paths`` 里的 ``/path/to/...`` 占位符分别替换为模型目录和训练文件路径。将 ``tools.search.server_addr`` 设为检索服务地址（如 ``localhost:8000``），再启动训练。
+
+.. code-block:: bash
+
+   rlinf train searchr1/train_qwen2.5_fsdp_async_vllm
+
 工作原理
 --------
 
@@ -94,23 +116,25 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
      - Buffer Worker（准入、丢弃、交付）与 Runner（训练、权重同步）
    * - **数据面**
      - Generate 请求与记录的多轮轨迹 payload
-     - session server、SGLang Router、推理引擎与 payload channel（直到 Actor 拉取）
+     - session server、推理引擎、可选 Router 与 payload channel（直到 Actor 拉取）
 
 每个组依次经过四个步骤：
 
 1. **建立会话：** Agent Loop 为每条轨迹打开一个 session，同组全部 session 固定路由到同一个 session server。
 
-2. **生成记录：** session server 经 Router 转发每轮请求，记录 token、logprob 与权重版本，先回复 Agent，再在后台写入 payload channel。
+2. **生成记录：** session server 将每轮请求转发到推理后端，记录 token、logprob 与权重版本，先回复 Agent，再在后台写入 payload channel。
 
 3. **结束会话：** Agent Loop 关闭轨迹、上报 reward，并记录每轮保留的 token 长度（例如 Search-R1 在 ``</search>`` 处截断）。
 
 4. **组装训练样本：** 整组完成后元数据发往 Buffer Worker；交付时 Actor 按引用拉取 payload 并组装训练序列。
 
-权重同步等控制调用仍由各 Rollout Worker 直接发给对应引擎，不经过 Router。
+暂停、恢复与权重同步等控制调用不经过 Router，由 Rollout Worker 协调暂停窗口，权重直接从 Actor 同步到各推理引擎。
+
+vLLM 训推分离时，所有 FSDP Actor 进程都参与权重收集，只有 rank 0 通过 NCCL 将每个权重桶广播给 Rollout 服务。增加 Rollout 实例不会增加发送端。模型较大或副本较多时，rank 0 可能成为瓶颈，建议按实际部署规模测量权重同步耗时。
 
 .. note::
 
-   **故障语义：** 仅连不上 Router 时才会重试（请求尚未到达引擎）。单次 payload 写入失败或超时只会作废并丢弃当前组；generate 超时、引擎中止或 payload channel 崩溃会直接终止训练。
+   **故障语义：** 仅连不上 Router 或推理服务时才会重试（请求尚未到达引擎）。单次 payload 写入失败或超时只会作废并丢弃当前组；generate 超时、引擎中止或 payload channel 崩溃会直接终止训练。
 
 .. _session-server-images:
 
@@ -183,7 +207,7 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
 选择路由策略
 ------------
 
-通过 ``rollout.router.policy`` 指定 Router 的实例分配策略。``cache_aware`` 并不总是负载均衡的最优选择：如果各任务的 prompt 共享相同的长系统指令前缀（例如 Search-R1），前缀匹配会持续把新任务组发往最先缓存该前缀的单个服务，造成明显热点，而其余服务长期处于低负载。
+启用共享 Router 后，通过 ``rollout.router.policy`` 指定 Router 的实例分配策略。``cache_aware`` 并不总是负载均衡的最优选择：如果各任务的 prompt 共享相同的长系统指令前缀（例如 Search-R1），前缀匹配会持续把新任务组发往最先缓存该前缀的单个服务，造成明显热点，而其余服务长期处于低负载。
 
 - ``manual``\ （默认）：为每个组的首轮请求选择负载最低的实例，同组后续轮次固定发往同一实例。**所有 prompt 共享长前缀时应保持此默认项。**
 - ``cache_aware``：按 KV cache 前缀匹配选择实例，仅适合不同任务组前缀差异较大的场景。
@@ -200,13 +224,17 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
 多节点部署
 ----------
 
-- **网络访问控制：** Rollout 引擎监听 ``0.0.0.0`` 供跨节点 Router 访问。非本机请求仅放行 ``/generate``、``/health``、``/server_info`` 与 ``/model_info``，其余控制接口直接返回 HTTP 403（回环地址不受限）。
+- **网络访问控制（SGLang）：** Rollout 引擎监听 ``0.0.0.0`` 供跨节点 Router 访问。非本机请求仅放行 ``/generate``、``/health``、``/server_info`` 与 ``/model_info``，其余控制接口直接返回 HTTP 403（回环地址不受限）。
+
+- **网络访问控制（vLLM）：** 单机只监听回环地址，多机 NCCL 部署时各服务监听本机 Ray 节点 IP，按 TCP 对端 IP 控制访问。本机请求不受限，暂停或恢复生成、查询权重版本仅限本机操作。所有远端主机都能访问 ``/v1/completions``，只有 Actor rank 0 所在的主机能跨节点更新权重。
 
 - **空闲连接保活：** 客户端必须先于服务端关闭空闲连接；配置校验会检查 ``keep_alive_s`` 与 ``engine_keep_alive_s``，通常保持默认值即可。
 
 .. warning::
 
    执行 ``ray start`` 与启动 ``train.py`` 的两个 shell 中必须设置相同的 ``NCCL_IB_HCA``，因为 RLinf 会把 ``train.py`` 的环境变量同步到各 Worker。
+
+   启用 vLLM 权重传输时请在隔离网络的可信主机上运行：权重传输会开启 vLLM 开发接口，CUDA IPC 会接收序列化 Python 对象，且对端 IP 过滤按主机粒度授权。
 
 监控与配置参考
 --------------
@@ -302,13 +330,13 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
         - session server 空闲连接保活秒数（整数）。
       * - ``engine_keep_alive_s``
         - ``120``
-        - 推理服务空闲连接保活秒数（须大于 Router 的 50 秒连接池超时）。
+        - 推理服务的 HTTP 空闲连接保活时长（整数秒）。直连 vLLM 等推理服务时，须大于 4 秒。通过 SGLang Router 转发时，须大于 ``rollout.router.pool_idle_timeout_secs``\ （默认 50 秒）。
       * - ``verify_assembly``
         - ``False``
         - 逐项比对纯文本轨迹与直连 channel 的组装结果。
       * - ``topk_log_probs``
         - ``0``
-        - 为 Agentic score centering 采集的每 token top-K 候选对数概率数量（``0`` 表示不采集）。
+        - 为 Agentic score centering 采集的每 token top-K 候选对数概率数量（``0`` 表示不采集，vLLM 要求设为 ``0``）。
       * - ``chat_template_kwargs``
         - ``{}``
         - 固定传给 ``/v1/chat/completions`` 模板的参数（如 ``clear_thinking``）。
@@ -360,7 +388,7 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
         - 说明
       * - ``enable``
         - ``True``\ （Agentic）/ ``False``\ （具身）
-        - 是否启动共享 SGLang Router（Agentic 任务须保持为 ``True``；具身任务开启时需安装包含具身路由支持的 Router 版本）。
+        - 是否启动共享 SGLang Router（SGLang Agent 必须开启，vLLM 不启用；具身任务开启时需安装包含具身路由支持的 Router 版本）。
       * - ``type``
         - ``sglang``
         - Router 后端类型（须为 ``sglang``）。
@@ -395,7 +423,7 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
       * - 维度
         - 限制说明
       * - Runner 与后端
-        - Agentic 任务仅支持异步 Runner、Megatron 或 FSDP Actor 与 SGLang Server 后端（具身 SGLang 训练与评测通过 ``transport: channel`` 运行在同步 RL 与独立评测 Runner 中）；接入自定义 Runner 见 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。
+        - Agentic 任务使用异步 Runner，支持 SGLang 或 vLLM Server 后端（具身 SGLang 训练与评测通过 ``transport: channel`` 运行在同步 RL 与独立评测 Runner 中）；接入自定义 Runner 见 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。
       * - 多模态 Actor
         - 内置多模态 session server 训练支持 FSDP Actor 与 Megatron-Bridge Qwen3-VL / Qwen3.5-VL Actor（解冻视觉模块时需设 ``actor.optim.overlap_grad_reduce: False``）；其他 Megatron 模型在收到多模态 payload 时会直接报错退出。
       * - 流式输出

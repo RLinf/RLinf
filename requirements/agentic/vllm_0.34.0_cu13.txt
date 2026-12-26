@@ -1,0 +1,17 @@
+# engine: vllm==0.34.0
+# vllm 0.34.0 on CUDA 13 (torch 2.14.0 cu130, driver >= 580).
+# Upstream vllm 0.34.0 publishes CUDA 13 wheels only; used for server mode + WTE.
+-r vllm_0.34.0_common.txt
+
+PyNvVideoCodec==2.0.4
+apache-tvm-ffi==0.1.11
+fastsafetensors>=0.3.3
+flashinfer-python==0.7.3
+humming-kernels[cu13]==0.1.19
+instanttensor>=0.2.2
+nvidia-cudnn-frontend>=1.31.0
+nvidia-cutlass-dsl[cu13]==4.8.0
+nvtx==0.2.15
+quack-kernels==0.6.5
+tilelang==0.1.12
+tokenspeed-mla==2.0.3; platform_system == "Linux"

@@ -72,10 +72,9 @@ class OnlineRouterWorker(Worker):
             for i in range(self._rollout_instance_num)
         ]
         self._sampling_params = SGLangWorker.get_sampling_param_from_config(
-            self._cfg.algorithm.sampling_params
+            self._cfg.algorithm.sampling_params,
+            detokenize=self._cfg.rollout.detokenize,
         )
-        if "stop" in self._cfg.algorithm.sampling_params:
-            self._sampling_params["stop"] = self._cfg.algorithm.sampling_params["stop"]
 
         # Sync weight state management
         self._sync_model_lock = asyncio.Lock()

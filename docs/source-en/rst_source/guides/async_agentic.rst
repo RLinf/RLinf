@@ -13,11 +13,11 @@ Turning It On
 -------------
 
 Asynchronous training is a runner switch on top of an agentic configuration,
-plus two requirements on how the job is deployed. The actor and the rollout
-must sit on separate GPUs, because both run at the same time, and the rollout
-must use the SGLang server backend, because the weight sync pauses and resumes
-generation through the server's HTTP routes. Starting from a synchronous
-Search-R1 configuration, these are the lines that change:
+plus two deployment requirements. The actor and the rollout run concurrently
+(typically on separate GPUs), and the rollout must use a server backend
+(``backend_type: server`` on SGLang or vLLM), because weight sync pauses and
+resumes generation through the server's HTTP routes. Starting from a
+synchronous Search-R1 configuration, these are the lines that change:
 
 .. code-block:: yaml
 
@@ -101,8 +101,8 @@ How It Fits Together
 
 Four components take part:
 
-- the **rollout worker**, which runs the SGLang server backend and holds the
-  generation engines;
+- the **rollout worker**, which runs the HTTP server backend (SGLang or vLLM)
+  and holds the generation engines;
 - the **agent loop**, which drives each multi-turn trajectory: it sends
   generation requests, parses tool calls, queries the tools, and appends the
   tool responses until the trajectory ends;
@@ -245,6 +245,13 @@ old-version prefix KV cache against the new weights, and that staleness is
 invisible to the scheduler. ``retract`` pays a re-prefill per request and in
 exchange gives every request a clear version boundary.
 
+With the session server, both backends support ``retract`` and ``in_place``.
+For vLLM, ``retract`` keeps requests queued during the update and clears
+the KV cache. With ``in_place``, running requests keep their KV cache, but
+vLLM disables prefix sharing across requests to avoid reusing stale entries.
+A turn can span versions, so the session records the version
+at admission and the version of the final output token.
+
 What Asynchrony Cannot Fix
 --------------------------
 
@@ -259,8 +266,9 @@ rollout, giving the rollout more capacity or generating with a smaller model.
 Limitations
 -----------
 
-Asynchronous agentic RL requires a Megatron or FSDP actor, the multi-turn
-agent loop, the SGLang server backend, and a disaggregated placement of
-actor and rollout. There is no off-policy
-correction: the rollout logprob is used directly as the PPO old logprob, so
-the staleness bounds above keep the training data close to the current policy.
+Asynchronous agentic RL uses a multi-turn agent loop with a server rollout
+backend (see the backend support table in :doc:`Session Server
+<session_server>` for per-backend actor, placement, and feature support). There
+is no off-policy correction: the rollout logprob is used directly as the PPO
+old logprob, so the staleness bounds above keep the training data close to the
+current policy.

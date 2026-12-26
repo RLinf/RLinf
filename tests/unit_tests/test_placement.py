@@ -2421,11 +2421,210 @@ class TestSearchr1AsyncAdmissionCfg:
             ("rollout.rollout_backend", "vllm"),
         ],
     )
-    def test_non_sglang_server_backends_are_rejected(self, key, value):
-        """Async training pauses generation through the SGLang server HTTP
-        interface, so the engine backend and vLLM are rejected."""
-        with pytest.raises(ValueError, match="requires.{0,20}rollout_backend: sglang"):
+    def test_engine_backends_are_rejected(self, key, value):
+        """An async runner needs a server to pause and resume generation."""
+        with pytest.raises(ValueError, match="requires an SGLang or vLLM server"):
             self._validate(self._make_cfg(**{key: value}))
+
+    @classmethod
+    def _vllm_config(cls):
+        cfg = cls._make_cfg(
+            **{
+                "cluster.component_placement": {"actor,rollout,reward": "0-1"},
+                "actor.training_backend": "fsdp",
+                "actor.model": {},
+                "rollout.model": {"model_type": "qwen2.5", "model_path": "/model"},
+                "rollout.rollout_backend": "vllm",
+                "rollout.vllm": {"backend_type": "server"},
+                "algorithm.kl_beta": 0.0,
+                "algorithm.sampling_params": {"do_sample": True, "temperature": 1.0},
+                "session_server.enable": True,
+            }
+        )
+        del cfg.rollout.sglang
+        del cfg.rollout.pause_mode
+        return cfg
+
+    @staticmethod
+    def _validate_vllm(cfg):
+        import rlinf.config as cfg_mod
+
+        cluster = create_fake_cluster(
+            num_nodes=cfg.cluster.num_nodes, accelerators_per_node=4
+        )
+        with mock.patch.object(cfg_mod, "Cluster", return_value=cluster):
+            cfg_mod.validate_rollout_cfg(cfg.rollout, cfg.algorithm, cfg.actor)
+            cfg_mod.validate_async_agent_cfg(cfg)
+            cfg_mod.validate_session_server_cfg(cfg)
+
+    def test_vllm_server_uses_colocated_workers_without_router(self):
+        from rlinf.workers.rollout.session_server.server_worker import (
+            SessionServerWorker,
+        )
+        from rlinf.workers.rollout.utils import (
+            get_rollout_backend_worker,
+            launch_session_server,
+        )
+        from rlinf.workers.rollout.vllm.server_worker import VLLMServerWorker
+
+        cfg = self._vllm_config()
+        self._validate_vllm(cfg)
+        assert cfg.rollout.pause_mode == "retract"
+        assert "router" not in cfg.rollout
+        assert get_rollout_backend_worker(cfg) is VLLMServerWorker
+        cluster = create_fake_cluster(num_nodes=1, accelerators_per_node=2)
+        placement = ModelParallelComponentPlacement(cfg, cluster)
+        with mock.patch.object(SessionServerWorker, "create_group") as create:
+            session, router = launch_session_server(
+                cfg, cluster, placement.get_strategy("rollout")
+            )
+        assert router is None
+        assert session is create.return_value.launch.return_value
+        strategy = create.return_value.launch.call_args.kwargs["placement_strategy"]
+        assert isinstance(strategy, NodePlacementStrategy)
+        assert len(strategy.get_placement(cluster)) == 1
+
+    @pytest.mark.parametrize(
+        ("key", "value", "error"),
+        [
+            ("cluster.num_nodes", 2, "one node"),
+            ("rollout.tensor_parallel_size", 2, "one server per actor rank"),
+            ("rollout.pause_mode", "drain", "pause_mode"),
+            ("rollout.vllm.backend_type", "unknown", "backend_type"),
+            ("actor.training_backend", "megatron", "fsdp"),
+            ("algorithm.kl_beta", 0.001, "kl_beta=0.*reference policy"),
+            ("algorithm.kl_beta", None, "kl_beta=0"),
+            ("session_server.enable", False, "session_server.enable"),
+            ("session_server.topk_log_probs", 3, "topk_log_probs"),
+            ("session_server.engine_keep_alive_s", 4, "engine_keep_alive_s"),
+            ("agentloop.agentic_tokenizer", "qwen", "agentic_tokenizer"),
+            ("algorithm.reinpp_kl_beta", 0.01, "reinpp_kl_beta"),
+            ("rollout.router.enable", True, "rollout.router.enable"),
+            ("actor.enable_offload", True, "enable_offload=false"),
+            ("runner.async_mode", False, "async_mode"),
+        ],
+    )
+    def test_vllm_server_rejects_unsupported_layout(self, key, value, error):
+        cfg = self._vllm_config()
+        OmegaConf.update(cfg, key, value, merge=False)
+        with pytest.raises(ValueError, match=error):
+            self._validate_vllm(cfg)
+
+    def test_vllm_server_requires_explicit_zero_kl_beta(self):
+        cfg = self._vllm_config()
+        del cfg.algorithm.kl_beta
+        with pytest.raises(ValueError, match="kl_beta=0"):
+            self._validate_vllm(cfg)
+
+    @pytest.mark.parametrize(
+        "temperature", [None, 0, 0.001, 2.1, float("nan"), float("inf")]
+    )
+    def test_vllm_rejects_invalid_policy_temperature(self, temperature):
+        cfg = self._vllm_config()
+        cfg.rollout.return_logprobs = True
+        cfg.algorithm.sampling_params.temperature = temperature
+        with pytest.raises(ValueError, match="temperature"):
+            self._validate_vllm(cfg)
+
+    @pytest.mark.parametrize(
+        ("params", "error"),
+        [
+            ({"unknown": 1}, "Unsupported vLLM sampling"),
+            ({"max_new_tokens": 0}, "max_new_tokens"),
+            ({"max_new_tokens": None}, "max_new_tokens"),
+            ({"max_new_tokens": True}, "max_new_tokens"),
+            ({"min_new_tokens": -1}, "min_new_tokens"),
+            ({"min_new_tokens": 1.5}, "min_new_tokens"),
+            ({"min_new_tokens": 3, "max_new_tokens": 2}, "min_new_tokens"),
+        ],
+    )
+    def test_vllm_rejects_invalid_sampling_defaults(self, params, error):
+        cfg = self._vllm_config()
+        cfg.algorithm.sampling_params.update(params)
+        with pytest.raises(ValueError, match=error):
+            self._validate_vllm(cfg)
+
+    def test_vllm_rollout_defaults_allow_per_turn_limit(self):
+        cfg = self._vllm_config()
+        cfg.algorithm.sampling_params.max_new_tokens = 0
+        cfg.rollout.sampling_params = {"min_new_tokens": 2}
+        self._validate_vllm(cfg)
+
+    def test_vllm_checks_sampling_temperature_without_rollout_logprobs(self):
+        cfg = self._vllm_config()
+        cfg.rollout.return_logprobs = False
+        cfg.algorithm.sampling_params.temperature = 3.0
+        with pytest.raises(ValueError, match="sampling temperature"):
+            self._validate_vllm(cfg)
+        cfg.algorithm.sampling_params.do_sample = False
+        self._validate_vllm(cfg)
+
+    def test_vllm_policy_logprobs_require_matching_temperature(self):
+        cfg = self._vllm_config()
+        cfg.rollout.return_logprobs = True
+        cfg.algorithm.sampling_params = {
+            "temperature": 0.7,
+            "do_sample": True,
+            "top_k": 1,
+        }
+        with pytest.raises(ValueError, match="full vocabulary"):
+            self._validate_vllm(cfg)
+        cfg.algorithm.sampling_params.top_k = -1
+        self._validate_vllm(cfg)
+
+    def test_vllm_async_validation_uses_agentloop_for_other_task_types(self):
+        # Check the shared validator in isolation from task-specific actor constraints.
+        cfg = self._vllm_config()
+        cfg.runner.task_type = "coding_online_rl"
+        self._validate(cfg)
+        assert cfg.rollout_buffer.max_inflight_groups > 0
+
+    def test_vllm_server_rejects_sync_without_sessions(self):
+        cfg = self._vllm_config()
+        cfg.runner.async_mode = False
+        del cfg.session_server
+        with pytest.raises(ValueError, match="session_server.enable"):
+            self._validate_vllm(cfg)
+
+    def test_vllm_server_requires_fsdp_even_without_agentloop(self):
+        cfg = self._vllm_config()
+        cfg.runner.task_type = "coding_online_rl"
+        cfg.actor.training_backend = "megatron"
+        del cfg.agentloop
+        with pytest.raises(ValueError, match="fsdp"):
+            self._validate_vllm(cfg)
+
+    def test_vllm_disaggregated_placement_uses_server(self):
+        cfg = self._vllm_config()
+        cfg.cluster.component_placement = {"actor": "0-1", "rollout,reward": "2-3"}
+        self._validate_vllm(cfg)
+        assert cfg.rollout.pause_mode == "retract"
+
+    @pytest.mark.parametrize("collocated", [True, False])
+    def test_vllm_in_place_warns_about_inflight_kv(self, collocated, caplog):
+        cfg = self._vllm_config()
+        if not collocated:
+            cfg.cluster.component_placement = {"actor": "0-1", "rollout,reward": "2-3"}
+        cfg.rollout.pause_mode = "in_place"
+        cfg.rollout.vllm.enable_prefix_caching = False
+        self._validate_vllm(cfg)
+        assert any(
+            record.levelname == "WARNING"
+            and "rollout.pause_mode=in_place" in record.message
+            and "in-flight requests" in record.message
+            and "KV" in record.message
+            and "older weights" in record.message
+            for record in caplog.records
+        )
+
+    def test_vllm_defaults_to_native_engine(self):
+        from rlinf.config import validate_rollout_cfg
+
+        cfg = self._vllm_config()
+        cfg.rollout.vllm = {}
+        validate_rollout_cfg(cfg.rollout, cfg.algorithm, cfg.actor)
+        assert "backend_type" not in cfg.rollout.vllm
+        assert cfg.rollout.vllm.enable_chunked_prefill
 
     def test_defaults_are_derived(self):
         """Unset caps derive from engine capacity and batch size."""

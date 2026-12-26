@@ -14,10 +14,10 @@
 
 import asyncio
 import copy
+import logging
 import sys
 import traceback
-from collections.abc import Iterable, Mapping
-from typing import Any, Literal, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 from omegaconf import DictConfig, OmegaConf
 
@@ -37,6 +37,7 @@ from rlinf.workers.rollout.sglang.rendezvous import (
     wait_for_instance_readiness,
     wait_for_rollout_finished,
 )
+from rlinf.workers.rollout.sglang.sampling import to_sglang_sampling_params
 from rlinf.workers.rollout.sglang.server_args import (
     build_server_args,
     get_server_args_fields,
@@ -47,6 +48,10 @@ from rlinf.workers.rollout.utils import (
     RunningStatusManager,
     print_sglang_outputs,
 )
+
+if TYPE_CHECKING:
+    from rlinf.scheduler import Cluster
+    from rlinf.utils.placement import ModelParallelComponentPlacement
 
 
 class SGLangWorker(Worker):
@@ -209,49 +214,34 @@ class SGLangWorker(Worker):
         sampling_params = config_rollout.get("sampling_params", None)
         if sampling_params is None:
             sampling_params = cfg.algorithm.sampling_params
-        return SGLangWorker.get_sampling_param_from_config(sampling_params)
+        detokenize = bool(config_rollout.get("detokenize", True))
+        fallback_temp = OmegaConf.select(
+            cfg, "algorithm.sampling_params.temperature", default=None
+        )
+        return SGLangWorker.get_sampling_param_from_config(
+            sampling_params,
+            detokenize=detokenize,
+            fallback_temperature=fallback_temp,
+        )
 
     @staticmethod
-    def get_sampling_param_from_config(cfg_sampling_params: DictConfig) -> dict:
-        """
-        Get sampling parameters from the configuration.
-        """
-        if not cfg_sampling_params.do_sample:
-            sampling_params = {
-                "temperature": 0,
-                "max_new_tokens": cfg_sampling_params.max_new_tokens,
-            }
-        else:
-            sampling_params = {
-                "temperature": cfg_sampling_params.temperature,
-                "top_k": cfg_sampling_params.top_k,
-                "top_p": cfg_sampling_params.top_p,
-                "repetition_penalty": cfg_sampling_params.repetition_penalty,
-                "max_new_tokens": cfg_sampling_params.max_new_tokens,
-            }
-            presence_penalty = cfg_sampling_params.get("presence_penalty", None)
-            if presence_penalty is not None and float(presence_penalty) != 0.0:
-                sampling_params["presence_penalty"] = float(presence_penalty)
-        stop_token_ids = cfg_sampling_params.get("stop_token_ids", None)
-        if stop_token_ids is not None:
-            if isinstance(stop_token_ids, (str, bytes, Mapping)) or not isinstance(
-                stop_token_ids, Iterable
-            ):
-                raise TypeError(
-                    "sampling_params.stop_token_ids must be a sequence of token IDs, "
-                    f"got {type(stop_token_ids).__name__}."
-                )
-            parsed_stop_token_ids: list[int] = []
-            for tid in stop_token_ids:
-                if isinstance(tid, bool) or tid is None:
-                    raise TypeError(
-                        "sampling_params.stop_token_ids entries must be integers, "
-                        f"got {tid!r}."
-                    )
-                parsed_stop_token_ids.append(int(tid))
-            if parsed_stop_token_ids:
-                sampling_params["stop_token_ids"] = parsed_stop_token_ids
-        return sampling_params
+    def get_sampling_param_from_config(
+        cfg_sampling_params: DictConfig,
+        *,
+        detokenize: bool = True,
+        fallback_temperature: Any = None,
+    ) -> dict:
+        """Get sampling parameters from the configuration."""
+        from rlinf.workers.rollout.session_server.agentic_adapter import (
+            parse_sampling_params_from_config,
+        )
+
+        params = parse_sampling_params_from_config(
+            cfg_sampling_params,
+            fallback_temperature=fallback_temperature,
+            include_tokenizer_controls=detokenize,
+        )
+        return to_sglang_sampling_params(params)
 
     def _build_server_args(self) -> dict:
         """Build the shared sglang ServerArgs kwargs for the SRT rollout backend.
@@ -494,6 +484,10 @@ class SGLangWorker(Worker):
         Returns:
             Tuple[Dict, Any | None]: A tuple containing the engine result and the original request_info.
         """
+        if isinstance(sampling_params, list):
+            sampling_params = [to_sglang_sampling_params(p) for p in sampling_params]
+        elif sampling_params is not None:
+            sampling_params = to_sglang_sampling_params(sampling_params)
         result = await self._backend.async_generate(
             prompt=prompt,
             sampling_params=sampling_params,
@@ -915,6 +909,10 @@ class SGLangWorker(Worker):
                 input_batch.append(seq_group_info.input_ids + generated_ids)
                 params = self._sampling_params.copy()
                 params["max_new_tokens"] -= len(generated_ids)
+                if "min_new_tokens" in params:
+                    params["min_new_tokens"] = max(
+                        0, params["min_new_tokens"] - len(generated_ids)
+                    )
                 sampling_params_list.append(params)
                 image_data_list.append(seq_group_info.image_data)
 
@@ -1057,10 +1055,9 @@ class SGLangWorker(Worker):
         if not self._is_model_instance_entry:
             return
         final_sampling_params = self._sampling_params
-        if sampling_params is not None and len(sampling_params) > 0:
+        if sampling_params:
             final_sampling_params = copy.deepcopy(self._sampling_params)
-            for key, value in sampling_params.items():
-                final_sampling_params[key] = value
+            final_sampling_params.update(to_sglang_sampling_params(sampling_params))
 
         # Fire-and-forget: on failure, put an error payload on the same
         # channel key so the requesting agent loop raises instead of
@@ -1128,3 +1125,53 @@ class SGLangWorker(Worker):
             )
             self._inflight_generates.add(task)
             task.add_done_callback(self._inflight_generates.discard)
+
+    @classmethod
+    def validate_runner_placement(
+        cls, placement: "ModelParallelComponentPlacement"
+    ) -> None:
+        """Require disaggregated placement for async SGLang rollout."""
+        assert placement.is_disaggregated, (
+            "AsyncAgentRunner: rollout and actor must be deployed "
+            "separately (disaggregated placement); with a shared placement "
+            "the runner does not manage weight offload / onload."
+        )
+
+    @classmethod
+    def validate_async_placement(
+        cls,
+        cfg: DictConfig,
+        placement: "ModelParallelComponentPlacement",
+        cluster: "Cluster",
+    ) -> None:
+        """Require disaggregated placement and warn on in-place prefix reuse."""
+        del cluster
+        if not placement.is_disaggregated:
+            raise ValueError(
+                "Async agent training requires the actor and the rollout "
+                "to be deployed on separate GPUs (disaggregated placement); "
+                "the current placement mode is "
+                f"{placement.placement_mode.name}."
+            )
+        if OmegaConf.select(cfg, "rollout.pause_mode", default="retract") == "in_place":
+            logging.warning(
+                "rollout.pause_mode=in_place keeps the prefix cache across "
+                "weight syncs, so later requests reuse prefix KV computed "
+                "with older weights; this staleness is not reflected in "
+                "version_start/version_end. retract is recommended for "
+                "training."
+            )
+
+    @classmethod
+    def pause_before_initial_sync(cls) -> bool:
+        """SGLang does not need a pause before generation starts."""
+        return False
+
+    @classmethod
+    def sync_weights_from_actor(
+        cls, actor: Any, rollout_target: Any, version: int
+    ) -> None:
+        """Run RLinf's concurrent actor-send / rollout-receive handshake."""
+        actor.sync_model_to_rollout()
+        rollout_target.sync_model_from_actor(version=version).wait()
+        actor.del_reshard_state_dict().wait()

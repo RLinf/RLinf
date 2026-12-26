@@ -33,6 +33,10 @@ from rlinf.workers.agent.agent_loop import AgentLoopWorker
 from rlinf.workers.agent.tool_worker import ToolWorker, ToolWorkerInfo
 from rlinf.workers.reward.reward_worker import RewardWorker
 from rlinf.workers.rollout.session_server.payload import create_payload_channels
+from rlinf.workers.rollout.utils import (
+    get_agentic_session_backend_cls,
+    get_server_rollout_worker_cls,
+)
 from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBufferWorker
 
 if typing.TYPE_CHECKING:
@@ -45,6 +49,7 @@ if typing.TYPE_CHECKING:
     from rlinf.workers.rollout.session_server.server_worker import SessionServerGroup
     from rlinf.workers.rollout.sglang.router_worker import SGLangRouterWorker
     from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+    from rlinf.workers.rollout.vllm.server_worker import VLLMServerWorker
     from rlinf.workers.rollout.vllm.vllm_worker import VLLMWorker
 
 logging.getLogger().setLevel(logging.INFO)
@@ -63,9 +68,9 @@ class AsyncAgentRunner(AgentRunner):
 
     With `session_server` the data plane changes: the agent loop generates
     through a `SessionProxy` against the session server group, which forwards
-    to the engines through the router and writes the payload itself, so no
-    `rollout_serverless` loop runs and the buffer worker and actor consume
-    payload channels instead of inline results.
+    through the SGLang router or directly to vLLM servers. The
+    session servers write payload channels for the buffer worker and actor,
+    so no `rollout_serverless` loop runs.
     """
 
     def __init__(
@@ -85,11 +90,10 @@ class AsyncAgentRunner(AgentRunner):
         session_server: Optional["SessionServerGroup"] = None,
         session_router: Optional["SGLangRouterWorker"] = None,
     ):
-        assert placement.is_disaggregated, (
-            "AsyncAgentRunner: rollout and actor must be deployed "
-            "separately (disaggregated placement); with a shared placement "
-            "the runner does not manage weight offload / onload."
+        self._rollout_worker_cls: type["SGLangWorker | VLLMServerWorker"] = (
+            get_server_rollout_worker_cls(cfg)
         )
+        self._rollout_worker_cls.validate_runner_placement(placement)
         assert reward is None, (
             "AsyncAgentRunner: reward workers are invoked once per training "
             "step by the synchronous runner and are not supported here; "
@@ -115,7 +119,7 @@ class AsyncAgentRunner(AgentRunner):
         self.rollout_buffer = rollout_buffer
         self.pause_mode = cfg.rollout.pause_mode
         # With the session server: the entry script (which owns placement)
-        # launches a single multi-rank SessionServerGroup plus the router
+        # launches a multi-rank SessionServerGroup and an optional router
         # group. Per-rank payload channels are created on each rank's node
         # during _start_session_servers.
         self._session_server = session_server
@@ -165,8 +169,8 @@ class AsyncAgentRunner(AgentRunner):
         Order: pause -> transfer (actor pushes, rollout pulls with `version`,
         actor drops the reshard buffers) -> continue. `instance_ids` selects
         the rollout instances to sync; pause and continue target the same
-        ones. `pause_generation=False` skips the pause/continue pair: before
-        the rollout serverless loop starts there is no generation to pause.
+        ones. SGLang can skip the initial pause before generation starts.
+        vLLM requires a pause even for the initial weight transfer.
         """
         assert instance_ids is None, (
             "Syncing a subset of rollout instances is not supported: the "
@@ -180,11 +184,11 @@ class AsyncAgentRunner(AgentRunner):
                     self.pause_mode
                 ).wait()
         with self.timer("sync/transfer"):
-            self.actor.sync_model_to_rollout()
-            self._rollout_target(instance_ids).sync_model_from_actor(
-                version=version
-            ).wait()
-            self.actor.del_reshard_state_dict().wait()
+            self._rollout_worker_cls.sync_weights_from_actor(
+                self.actor,
+                self._rollout_target(instance_ids),
+                version=version,
+            )
         if pause_generation:
             with self.timer("sync/continue"):
                 self._rollout_target(instance_ids).continue_generation().wait()
@@ -198,18 +202,16 @@ class AsyncAgentRunner(AgentRunner):
         return instance_ids
 
     def _start_session_servers(self) -> Optional["SessionProxy"]:
-        """Initialize the session server group, attach the router, and start serving.
+        """Initialize the session server group, bind the endpoints, and start serving.
 
         Runs once the rollout engines are up: initializes ``AgenticEntry`` on
         every rank, creates per-rank local-node payload channels, registers
-        every rollout instance with the router, starts non-blocking serving,
+        the router or direct server endpoints, starts non-blocking serving,
         attaches the liveness monitor handle, and returns the serializable
         :class:`SessionProxy` for the agent loop.
         """
         if self._session_server is None:
             return None
-        from rlinf.workers.rollout.sglang import attach_workers_to_router
-
         self._session_server.init_worker().wait()
         node_ranks = self._session_server.get_node_rank().wait()
         self._session_payload_channels = [
@@ -220,8 +222,11 @@ class AsyncAgentRunner(AgentRunner):
             )
             for server_index, node_rank in enumerate(node_ranks)
         ]
-        router_url = attach_workers_to_router(
-            self._session_router, self.rollout, init_router=True
+        router_url = get_agentic_session_backend_cls(self.cfg).connect_endpoints(
+            self._session_server,
+            self.rollout,
+            self._session_router,
+            self.component_placement,
         )
         self._session_server.serve(
             router_url,
@@ -331,13 +336,11 @@ class AsyncAgentRunner(AgentRunner):
 
         self.run_timer.start_time()
 
-        # First weight sync, with the version at the resume point. No
-        # pause/continue: neither the rollout serverless loop nor the
-        # session servers have started yet, so there is no generation to
-        # pause. Its timing is discarded so it does not add to the first
-        # step's.
+        # First weight sync, with the version at the resume point. Its timing
+        # is discarded so it does not add to the first step's.
         self._sync_weights_for_instances(
-            version=self.global_steps, pause_generation=False
+            version=self.global_steps,
+            pause_generation=self._rollout_worker_cls.pause_before_initial_sync(),
         )
         self.rollout_buffer.set_loaded_versions(self._rollout_loaded_versions).wait()
         self._push_loaded_versions_to_session_servers()

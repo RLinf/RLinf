@@ -33,8 +33,9 @@ import pytest
 
 from rlinf.hybrid_engines.sglang.common.peer_whitelist import (
     EMBODIED_WHITELISTED_PATHS,
-    PeerWhitelistMiddleware,
+    WHITELISTED_PATHS,
 )
+from rlinf.workers.rollout.peer_whitelist import PeerWhitelistMiddleware
 
 # The three pickled control routes plus an arbitrary other endpoint.
 LOCAL_ONLY_PATHS = [
@@ -60,7 +61,9 @@ PATH_DEFORMATIONS = [
 ]
 
 
-def _drive(path: str, client: Any, allowed_paths: Any = None) -> tuple[bool, int]:
+def _drive(
+    path: str, client: Any, allowed_paths: Any = None
+) -> tuple[bool, int, bytes]:
     """Run one request through the middleware over a counting inner app.
 
     Args:
@@ -71,8 +74,8 @@ def _drive(path: str, client: Any, allowed_paths: Any = None) -> tuple[bool, int
         allowed_paths: Optional override allowlist passed to the middleware.
 
     Returns:
-        ``(handler_ran, status)`` — whether the inner app was reached and
-        the HTTP status it (or the middleware) produced.
+        ``(handler_ran, status, body)`` — whether the inner app was reached,
+        the HTTP status it (or the middleware) produced, and the response body.
     """
     handler_ran = False
 
@@ -104,45 +107,51 @@ def _drive(path: str, client: Any, allowed_paths: Any = None) -> tuple[bool, int
         "client": client,
         "server": ("10.0.0.1", 80),
     }
-    middleware = PeerWhitelistMiddleware(app, allowed_paths=allowed_paths)
+    paths = WHITELISTED_PATHS if allowed_paths is None else allowed_paths
+    middleware = PeerWhitelistMiddleware(app, allowed_paths=paths)
     asyncio.run(middleware(scope, receive, send))
     status = next(m["status"] for m in messages if m["type"] == "http.response.start")
-    return handler_ran, status
+    body = b"".join(
+        m.get("body", b"") for m in messages if m["type"] == "http.response.body"
+    )
+    return handler_ran, status, body
 
 
 class TestPeerWhitelistMiddleware:
     def test_local_peer_reaches_everything(self):
         for host in ("127.0.0.1", "::1"):
             for path in ["/generate", "/health", *LOCAL_ONLY_PATHS]:
-                handler_ran, status = _drive(path, (host, 40000))
+                handler_ran, status, _ = _drive(path, (host, 40000))
                 assert handler_ran, f"{host} {path}: handler must run"
                 assert status == 200, f"{host} {path}: got {status}"
 
     def test_remote_peer_passes_only_the_whitelisted_paths(self):
         peer = ("10.208.10.188", 40000)
         for path in ("/generate", "/health", "/server_info", "/model_info"):
-            handler_ran, status = _drive(path, peer)
+            handler_ran, status, _ = _drive(path, peer)
             assert handler_ran, f"{path}: handler must run"
             assert status == 200, f"{path}: got {status}"
         for path in LOCAL_ONLY_PATHS:
-            handler_ran, status = _drive(path, peer)
+            handler_ran, status, body = _drive(path, peer)
             assert not handler_ran, f"{path}: handler must not run"
             assert status == 403, f"{path}: got {status}"
+            assert b"permitted paths" in body
+            assert b"router-facing" not in body
 
     def test_remote_peer_path_deformations_stay_denied(self):
         peer = ("10.208.10.188", 40000)
         for path in PATH_DEFORMATIONS:
-            handler_ran, status = _drive(path, peer)
+            handler_ran, status, _ = _drive(path, peer)
             assert not handler_ran, f"{path}: handler must not run"
             assert status == 403, f"{path}: got {status}"
 
     def test_scope_without_client_address_is_treated_as_remote(self):
         # An address we cannot verify gets the untrusted treatment: the
         # whitelist applies even though the peer is unknown.
-        handler_ran, status = _drive("/rlinf/run_task_method", None)
+        handler_ran, status, _ = _drive("/rlinf/run_task_method", None)
         assert not handler_ran
         assert status == 403
-        handler_ran, status = _drive("/generate", None)
+        handler_ran, status, _ = _drive("/generate", None)
         assert handler_ran
         assert status == 200
 
@@ -155,13 +164,13 @@ class TestPeerWhitelistMiddleware:
             "/server_info",
             "/model_info",
         ):
-            handler_ran, status = _drive(
+            handler_ran, status, _ = _drive(
                 path, peer, allowed_paths=EMBODIED_WHITELISTED_PATHS
             )
             assert handler_ran, f"{path}: handler must run"
             assert status == 200, f"{path}: got {status}"
         for path in LOCAL_ONLY_PATHS:
-            handler_ran, status = _drive(
+            handler_ran, status, _ = _drive(
                 path, peer, allowed_paths=EMBODIED_WHITELISTED_PATHS
             )
             assert not handler_ran, f"{path}: handler must not run"
@@ -181,8 +190,59 @@ class TestPeerWhitelistMiddleware:
             raise AssertionError("middleware must not answer lifespan itself")
 
         scope = {"type": "lifespan", "asgi": {"version": "3.0"}}
-        asyncio.run(PeerWhitelistMiddleware(app)(scope, receive, send))
+        asyncio.run(
+            PeerWhitelistMiddleware(app, allowed_paths=WHITELISTED_PATHS)(
+                scope, receive, send
+            )
+        )
         assert handler_ran
+
+    def test_wte_peer_whitelist_tiers_owner_sender_and_remote_peers(self):
+        from types import SimpleNamespace
+
+        from rlinf.workers.rollout.vllm.process import WtePeerWhitelist
+
+        async def run(peer_ip: str, path: str) -> tuple[bool, int]:
+            reached = False
+            messages: list[MutableMapping[str, Any]] = []
+
+            async def app(scope, receive, send):
+                nonlocal reached
+                reached = True
+                await send(
+                    {"type": "http.response.start", "status": 200, "headers": []}
+                )
+                await send({"type": "http.response.body", "body": b"ok"})
+
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(message):
+                messages.append(message)
+
+            scope = {
+                "type": "http",
+                "path": path,
+                "client": (peer_ip, 40000),
+                "app": SimpleNamespace(
+                    state=SimpleNamespace(
+                        args=SimpleNamespace(
+                            host="10.0.0.1", rlinf_wte_sender_ip="10.0.0.2"
+                        )
+                    )
+                ),
+            }
+            await WtePeerWhitelist(app)(scope, receive, send)
+            status = next(
+                m["status"] for m in messages if m["type"] == "http.response.start"
+            )
+            return reached, status
+
+        assert asyncio.run(run("10.0.0.1", "/pause")) == (True, 200)
+        assert asyncio.run(run("10.0.0.2", "/update_weights")) == (True, 200)
+        assert asyncio.run(run("10.0.0.2", "/pause")) == (False, 403)
+        assert asyncio.run(run("10.0.0.3", "/v1/completions")) == (True, 200)
+        assert asyncio.run(run("10.0.0.3", "/update_weights")) == (False, 403)
 
 
 class TestControlPlaneUrl:
