@@ -781,6 +781,20 @@ class AscendNPUManager(AcceleratorManager):
         return "hccl"
 
     @staticmethod
+    @cache
+    def supports_native_ccl() -> bool:
+        """Whether the installed torch-npu build exposes HCCL."""
+        import torch.distributed as dist
+
+        probe = getattr(dist, "is_hccl_available", None)
+        return bool(probe()) if probe is not None else False
+
+    @staticmethod
+    def get_ccl_disable_config_field() -> str:
+        """``disable_npu_ccl`` forces host staging even when HCCL is available."""
+        return "disable_npu_ccl"
+
+    @staticmethod
     def supports_tensor_ipc() -> bool:
         """Return whether native NPU tensor IPC handles are supported."""
         return _probe_npu_tensor_ipc()
