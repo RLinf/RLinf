@@ -26,20 +26,20 @@ FSDP checkpoint 文件结构如下：
    └── global_step_20/
        └── …
 
-RLinf 在保存 checkpoint 时会同时保存一份完整的模型权重，例如 ``global_step_10/actor/model_state_dict/full_weights.pt``。该 pt 文件可直接用于评估 checkpoint（将 ``runner.ckpt_path`` 设为该文件路径），或继续转换为 safetensors 格式。
+如果 checkpoint 目录里已有 ``actor/model_state_dict/full_weights.pt``，直接把 ``runner.ckpt_path`` 指向它用于评估，或继续转换为 safetensors 格式。开启 EMA 时，这个文件存放平均权重；完整权重导出配置项见 :doc:`resume`。
 
 
-distcp 格式转换到 pt 格式
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+将 DCP 分片转换为权重文件
+~~~~~~~~~~~~~~~~~~~~~~~~~
 
-如果使用最新代码保存 checkpoint，目录中已包含 ``model_state_dict/full_weights.pt`` 文件，可跳过此步骤。如需将已保存的 ``.distcp`` 文件转换为 ``.pt`` 格式，或旧版本代码仅保存了 ``.distcp`` 文件，可先运行 DCP 转 PT 脚本将 ``.distcp`` 转换为 ``.pt``，再执行后续操作。
+目录中缺少 ``model_state_dict/full_weights.pt``\ （例如临时 checkpoint 或关闭了 ``actor.fsdp_config.save_full_model_weights``）时，先从 ``dcp_checkpoint/`` 提取当前模型权重。这个脚本仅支持 DCP 分片，不支持按 rank 保存的文件和 EMA 分片。
+
+在仓库根目录执行以下命令，将 ``<dcp_path>`` 替换为 ``dcp_checkpoint/`` 目录，``<output_path>`` 替换为目标 ``.pt`` 文件路径：
 
 .. code-block:: bash
 
-   python convert_dcp_to_pt.py [-h] --dcp_path DCP_PATH --output_path OUTPUT_PATH
-
-
-其中 ``DCP_PATH`` 是包含 DCP 文件的目录，``OUTPUT_PATH`` 是保存转换后模型 State Dict 文件的路径。
+   python rlinf/utils/ckpt_convertor/fsdp_convertor/convert_dcp_to_pt.py \
+       --dcp_path <dcp_path> --output_path <output_path>
 
 
 
@@ -96,6 +96,8 @@ pt 格式转换到 safetensors 格式
 
 Megatron 转换脚本
 ---------------------
+
+使用 Megatron-Bridge 且 ``actor.megatron.save_hf_ckpt: true`` 时，定期保存已将 Hugging Face 模型文件直接写入 ``actor/hf_checkpoint/``。只有在关闭自动导出、转换临时 checkpoint 或未使用 Megatron-Bridge 时，才需要手动转换。
 
 Megatron checkpoint 文件结构如下：
 

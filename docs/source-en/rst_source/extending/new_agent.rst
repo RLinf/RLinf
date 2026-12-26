@@ -26,136 +26,15 @@ At a Glance
 Overall Call Flow
 -----------------
 
-``AgentRunner`` creates all channels and drives the training loop. You only implement the highlighted ``AgentLoopWorker`` and ``ToolWorker``; Rollout / Session Server and Reward / Actor stay built-in.
+``AgentRunner`` creates all channels and drives the training loop. You only implement the highlighted ``AgentLoopWorker`` and ``ToolWorker``; Rollout and Reward / Actor stay built-in.
 
-.. raw:: html
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/white_box_agent_flow_en.svg
+   :align: center
+   :width: 100%
+   :class: no-dark-invert
+   :alt: AgentRunner full training call flow highlighting AgentLoopWorker and ToolWorker interfaces and channels
 
-   <div style="margin: 1.25rem 0;">
-     <svg viewBox="0 0 940 426" width="100%" role="img" aria-label="AgentRunner full training call flow highlighting AgentLoopWorker and ToolWorker interfaces and channels" style="display:block;max-width:940px;margin:0 auto;background:transparent;font-family:var(--pst-font-family-base,Inter,sans-serif);">
-       <defs>
-         <marker id="ar-pur-en" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-           <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--pst-color-primary, #6d28d9)"/>
-         </marker>
-         <marker id="ar-grn-en" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-           <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#10b981"/>
-         </marker>
-         <marker id="ar-blu-en" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-           <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#3b82f6"/>
-         </marker>
-       </defs>
-
-       <!-- Top legend -->
-       <line x1="364" y1="14" x2="390" y2="14" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1.6" stroke-dasharray="4 3"/>
-       <text x="396" y="18" font-size="11" font-weight="600" fill="var(--pst-color-text-muted, #64748b)">Runner control call</text>
-       <line x1="518" y1="14" x2="544" y2="14" stroke="#10b981" stroke-width="2"/>
-       <text x="550" y="18" font-size="11" font-weight="600" fill="var(--pst-color-text-muted, #64748b)">Data channel</text>
-       <rect x="638" y="7" width="14" height="14" rx="3" fill="var(--rlinf-surface, #ffffff)" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="2"/>
-       <text x="658" y="18" font-size="11" font-weight="600" fill="var(--pst-color-text-muted, #64748b)">Custom code</text>
-       <rect x="746" y="7" width="14" height="14" rx="3" fill="var(--rlinf-code-bg, #f8fafc)" stroke="var(--rlinf-border-strong, #cbd5e1)" stroke-width="1.5"/>
-       <text x="766" y="18" font-size="11" font-weight="600" fill="var(--pst-color-text-muted, #64748b)">Built-in (details omitted)</text>
-
-       <!-- AgentRunner Control Plane Bar -->
-       <rect x="16" y="30" width="908" height="56" rx="12" fill="var(--rlinf-nav-active-bg, rgba(109,40,217,0.10))" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1.6"/>
-       <text x="34" y="51" font-size="13" font-weight="700" fill="var(--pst-color-primary, #6d28d9)">AgentRunner (Training Orchestrator)</text>
-       <text x="34" y="72" font-size="10.8" font-weight="500" fill="var(--pst-color-text-base, #0f172a)">① init_workers() creates channels   →   ② start_server()   →   ③ Per step: _put_batch() → _sync_weights() → run_agentloop_rollout() → _run_training()   →   ④ stop_server()</text>
-
-       <!-- Dashed control arrows from AgentRunner -->
-       <line x1="84" y1="86" x2="84" y2="128" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#ar-pur-en)"/>
-       <text x="92" y="112" font-size="10.5" font-weight="600" fill="var(--pst-color-primary, #6d28d9)">_put_batch()</text>
-
-       <line x1="430" y1="86" x2="430" y2="122" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#ar-pur-en)"/>
-       <text x="438" y="109" font-size="10.5" font-weight="600" fill="var(--pst-color-primary, #6d28d9)">init_worker() · run_agentloop_rollout()</text>
-
-       <path d="M 914 86 L 914 268 L 812 268 L 812 288" fill="none" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#ar-pur-en)"/>
-       <text x="812" y="261" text-anchor="middle" font-size="10" font-weight="600" fill="var(--pst-color-primary, #6d28d9)">init_worker · start_server · stop_server</text>
-
-       <!-- Left Column: Built-in Dataset & Reward/Actor -->
-       <rect x="16" y="132" width="136" height="72" rx="12" fill="var(--rlinf-code-bg, #f8fafc)" stroke="var(--rlinf-border-strong, #cbd5e1)" stroke-width="1.5"/>
-       <text x="84" y="160" text-anchor="middle" font-size="13" font-weight="700" fill="var(--pst-color-text-base, #0f172a)">Dataloader</text>
-       <text x="84" y="180" text-anchor="middle" font-size="10.5" fill="var(--pst-color-text-muted, #64748b)">Feeds query batches</text>
-
-       <rect x="16" y="294" width="136" height="86" rx="12" fill="var(--rlinf-code-bg, #f8fafc)" stroke="var(--rlinf-border-strong, #cbd5e1)" stroke-width="1.5"/>
-       <text x="84" y="324" text-anchor="middle" font-size="13" font-weight="700" fill="var(--pst-color-text-base, #0f172a)">Reward / Actor</text>
-       <text x="84" y="344" text-anchor="middle" font-size="10.5" fill="var(--pst-color-text-muted, #64748b)">Scoring &amp; policy update</text>
-       <text x="84" y="362" text-anchor="middle" font-size="10" fill="var(--pst-color-text-muted, #64748b)">(details omitted)</text>
-
-       <!-- Channels: Left <-> Center -->
-       <line x1="152" y1="168" x2="270" y2="168" stroke="#10b981" stroke-width="2" marker-end="url(#ar-grn-en)"/>
-       <text x="212" y="159" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="10" font-weight="700" fill="#10b981">dataloader_channel</text>
-       <text x="212" y="184" text-anchor="middle" font-size="10" fill="var(--pst-color-text-muted, #64748b)">RolloutRequest</text>
-
-       <line x1="274" y1="337" x2="156" y2="337" stroke="#10b981" stroke-width="2" marker-end="url(#ar-grn-en)"/>
-       <text x="214" y="328" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="10" font-weight="700" fill="#10b981">rollout_channel</text>
-       <text x="214" y="353" text-anchor="middle" font-size="10" fill="var(--pst-color-text-muted, #64748b)">RolloutResult</text>
-
-       <!-- Center Column: AgentLoopWorker (Highlighted Purple) -->
-       <rect x="274" y="126" width="312" height="284" rx="14" fill="var(--rlinf-surface, #ffffff)" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="2.2"/>
-       <text x="292" y="150" font-size="14" font-weight="700" fill="var(--pst-color-primary, #6d28d9)">AgentLoopWorker</text>
-       <rect x="508" y="135" width="64" height="20" rx="10" fill="rgba(124,58,237,0.14)"/>
-       <text x="540" y="149" text-anchor="middle" font-size="10" font-weight="700" fill="var(--pst-color-primary, #6d28d9)">Custom</text>
-       <text x="292" y="167" font-size="10.5" fill="var(--pst-color-text-muted, #64748b)">Runs run_one_query() per trajectory</text>
-
-       <!-- Step 1: pre_process -->
-       <rect x="290" y="176" width="280" height="26" rx="7" fill="rgba(124,58,237,0.08)" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1"/>
-       <text x="430" y="193" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="11" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">1. pre_process(prompt_ids)</text>
-
-       <!-- Turn Loop Frame -->
-       <rect x="290" y="210" width="280" height="150" rx="10" fill="none" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1.2" stroke-dasharray="4 3"/>
-       <text x="302" y="226" font-size="10.5" font-weight="700" fill="var(--pst-color-primary, #6d28d9)">2. Turn loop: run_one_query_turn()</text>
-
-       <!-- Turn 2a: generate_llm_response -->
-       <rect x="302" y="234" width="256" height="46" rx="8" fill="rgba(124,58,237,0.10)" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1.3"/>
-       <text x="430" y="253" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="11" font-weight="700" fill="var(--pst-color-primary, #6d28d9)">generate_llm_response()</text>
-       <text x="430" y="271" text-anchor="middle" font-size="10.5" fill="var(--pst-color-text-muted, #64748b)">Calls self.generate() · mask = 1</text>
-
-       <!-- Vertical arrow 2a -> 2b -->
-       <line x1="430" y1="280" x2="430" y2="298" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1.5" marker-end="url(#ar-pur-en)"/>
-
-       <!-- Turn 2b: generate_tool_response -->
-       <rect x="302" y="302" width="256" height="48" rx="8" fill="rgba(59,130,246,0.10)" stroke="#3b82f6" stroke-width="1.3"/>
-       <text x="430" y="321" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="11" font-weight="700" fill="#2563eb">generate_tool_response()</text>
-       <text x="430" y="339" text-anchor="middle" font-size="10.5" fill="var(--pst-color-text-muted, #64748b)">toolcall_parser() + self.tool_call() · mask = 0</text>
-
-       <!-- Step 3: post_process -->
-       <rect x="290" y="368" width="280" height="28" rx="7" fill="rgba(124,58,237,0.08)" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1"/>
-       <text x="430" y="386" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="11" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">3. post_process(ctx, output)</text>
-
-       <!-- Right-Top: Rollout / Session Server (Built-in, Muted) -->
-       <rect x="726" y="158" width="172" height="82" rx="12" fill="var(--rlinf-code-bg, #f8fafc)" stroke="var(--rlinf-border-strong, #cbd5e1)" stroke-width="1.5"/>
-       <text x="812" y="186" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--pst-color-text-base, #0f172a)">Rollout / Session Server</text>
-       <text x="812" y="206" text-anchor="middle" font-size="10.5" fill="var(--pst-color-text-muted, #64748b)">Generates tokens</text>
-       <text x="812" y="224" text-anchor="middle" font-size="10" fill="var(--pst-color-text-muted, #64748b)">(details omitted)</text>
-
-       <!-- Channels: AgentLoopWorker <-> Rollout -->
-       <line x1="586" y1="184" x2="722" y2="184" stroke="#10b981" stroke-width="1.8" marker-end="url(#ar-grn-en)"/>
-       <text x="656" y="176" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="9.5" font-weight="700" fill="#10b981">generate_input_channel</text>
-
-       <line x1="726" y1="218" x2="590" y2="218" stroke="#10b981" stroke-width="1.8" marker-end="url(#ar-grn-en)"/>
-       <text x="656" y="210" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="9.5" font-weight="700" fill="#10b981">generate_output_channel</text>
-       <text x="656" y="233" text-anchor="middle" font-size="9.5" fill="var(--pst-color-text-muted, #64748b)">or Session Server HTTP</text>
-
-       <!-- Right-Bottom: ToolWorker (Highlighted Blue) -->
-       <rect x="726" y="292" width="172" height="118" rx="14" fill="var(--rlinf-surface, #ffffff)" stroke="#3b82f6" stroke-width="2.2"/>
-       <text x="742" y="316" font-size="13.5" font-weight="700" fill="#2563eb">ToolWorker</text>
-       <rect x="826" y="302" width="60" height="18" rx="9" fill="rgba(59,130,246,0.14)"/>
-       <text x="856" y="314.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#2563eb">Custom</text>
-       <rect x="738" y="328" width="148" height="22" rx="6" fill="rgba(59,130,246,0.08)"/>
-       <text x="812" y="343" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="10" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">start_server()</text>
-       <rect x="738" y="355" width="148" height="22" rx="6" fill="rgba(59,130,246,0.08)"/>
-       <text x="812" y="370" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="10" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">_process_requests()</text>
-       <rect x="738" y="382" width="148" height="20" rx="6" fill="rgba(59,130,246,0.08)"/>
-       <text x="812" y="395.5" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="10" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">stop_server()</text>
-
-       <!-- Channels: AgentLoopWorker <-> ToolWorker -->
-       <line x1="586" y1="322" x2="722" y2="322" stroke="#3b82f6" stroke-width="2" marker-end="url(#ar-blu-en)"/>
-       <text x="656" y="313" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="9.8" font-weight="700" fill="#2563eb">Tool-&lt;group&gt;</text>
-       <text x="656" y="336" text-anchor="middle" font-size="9.5" fill="var(--pst-color-text-muted, #64748b)">ToolChannelRequest</text>
-
-       <line x1="726" y1="368" x2="590" y2="368" stroke="#3b82f6" stroke-width="2" marker-end="url(#ar-blu-en)"/>
-       <text x="656" y="359" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="9.8" font-weight="700" fill="#2563eb">tool_output_channel</text>
-       <text x="656" y="383" text-anchor="middle" font-size="9.5" fill="var(--pst-color-text-muted, #64748b)">ToolChannelResponse (key=session_id)</text>
-     </svg>
-   </div>
+   AgentRunner call flow highlighting the custom AgentLoopWorker and ToolWorker interfaces.
 
 1. Parse Tool Calls
 -------------------
@@ -428,8 +307,8 @@ Call Flow
 
 4. **Hand-off:** After ``post_process()``, the completed group is packed and written to the output channel for Reward and Actor workers.
 
-4. Configure, Launch, and Verify
---------------------------------
+4. Configure and Launch
+-----------------------
 
 Select your registered parser under ``agentloop`` in YAML (starting from ``examples/agent/searchr1/config/train_qwen2.5.yaml``):
 

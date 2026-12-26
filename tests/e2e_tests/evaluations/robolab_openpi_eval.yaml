@@ -17,6 +17,7 @@ cluster:
     env,rollout: 0
 
 runner:
+  type: embodied
   task_type: embodied_eval
   logger:
     log_path: ./logs/robolab_openpi_eval

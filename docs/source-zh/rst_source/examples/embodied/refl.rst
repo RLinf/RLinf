@@ -128,7 +128,7 @@ ReFL 先采样到去噪后期，再用一步预测得到干净图像。冻结的
 
       .. code-block:: bash
 
-         bash examples/diffusion/run_diffusion.sh sd3_refl_imagereward
+         rlinf train sd3_refl_imagereward
 
 默认 ``algorithm.refl_pre_loss_weight=0.0``，只使用奖励损失。每 10 步评估并保存一次 checkpoint，评估分数记录为 ``eval/image_reward``。日志和 checkpoint 写入 ``logs/<timestamp>-sd3_refl_imagereward/``。actor checkpoint 位于其中的 ``<experiment_name>/checkpoints/global_step_<N>/actor/``，每份约占 9.4 GiB。将 ``runner.resume_dir`` 设为上一级 ``global_step_<N>`` 目录，即可恢复训练状态，包括数据位置和采样随机状态。
 
@@ -235,7 +235,7 @@ ReFL 先采样到去噪后期，再用一步预测得到干净图像。冻结的
 
 .. code-block:: bash
 
-   bash examples/diffusion/run_diffusion.sh sd3_refl_imagereward
+   rlinf train sd3_refl_imagereward
 
 每步包含 8 次监督更新和 8 次奖励更新。建议使用 Lpre 权重 ``0.01``。下方实验中，这组的评估分数比 ``0.1`` 组高。
 

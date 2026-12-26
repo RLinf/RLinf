@@ -1377,9 +1377,9 @@ class LeRobotChunk:
         # A shortened chunk's last observation is the next pre-action state;
         # completion metadata carries its terminal outcome separately.
         has_final_observation = (
-            self.valid_action_mask is None
-            and isinstance(step_info, dict)
+            isinstance(step_info, dict)
             and "final_observation" in step_info
+            and "final_info" in step_info
         )
         if has_final_observation and done:
             info_without_reset = copy.deepcopy(step_info)
@@ -1530,7 +1530,7 @@ class LeRobotFrame:
 
     # Proprioceptive state, float32 [state_dim].
     state: np.ndarray
-    # Actual executed action after intervention, float32 [A].
+    # Training action, including expert relabels, float32 [A].
     action: np.ndarray
     # Language task description associated with this frame.
     task: str
@@ -1538,6 +1538,8 @@ class LeRobotFrame:
     images: dict[str, np.ndarray] = field(default_factory=dict)
     # Whether an expert action replaced the policy action.
     intervene_flag: bool = False
+    # Acting policy for online video windows, independent of expert relabeling.
+    expert_executed: bool | None = None
     # Real-world recording segment local to the current episode.
     segment_id: int = 0
     # Success reported by this frame, or ``None`` when unavailable.
@@ -1606,7 +1608,7 @@ class LeRobotFrame:
 
     def to_dict(self, *, episode_success: bool, done: bool) -> dict[str, Any]:
         """Return the frame schema consumed by the LeRobot dataset writer."""
-        return {
+        frame = {
             "state": self.state,
             "actions": self.action,
             "task": self.task,
@@ -1616,6 +1618,9 @@ class LeRobotFrame:
             "segment_id": np.array([self.segment_id], dtype=np.uint8),
             **self.images,
         }
+        if self.expert_executed is not None:
+            frame["expert_executed"] = np.array([self.expert_executed], dtype=bool)
+        return frame
 
     @staticmethod
     def success_from_info(info: Any) -> bool | None:
@@ -1664,11 +1669,13 @@ class LeRobotFrame:
     def _executed_action(
         action: np.ndarray, info: Any, action_dim: int
     ) -> tuple[np.ndarray, bool]:
-        """Apply an environment-recorded expert action when intervention is active."""
-        if not isinstance(info, dict) or not {
-            "intervene_action",
-            "intervene_flag",
-        }.issubset(info):
+        """Resolve the executed action and whether it came from an expert."""
+        if not isinstance(info, dict):
+            return action, False
+        executed_action = LeRobotChunk._to_numpy(info.get("executed_action"))
+        if executed_action is not None:
+            action = executed_action.reshape(-1)[:action_dim]
+        if not {"intervene_action", "intervene_flag"}.issubset(info):
             return action, False
 
         intervention_action = LeRobotChunk._to_numpy(info["intervene_action"])
@@ -1781,11 +1788,11 @@ class EnvOutput:
         return self.transition.rlt_switch_flags
 
     def prepare_observations(self, obs: dict[str, Any]) -> dict[str, Any]:
-        """Select policy inputs and normalize task descriptions."""
+        """Select observations, including optional policy-owned input tensors."""
         prepared = {key: obs.get(key) for key in PolicyObsSpec.KEYS}
         if obs.get("active_mask") is not None:
             prepared["active_mask"] = obs["active_mask"]
-        for key in ("reset_mask", "history"):
+        for key in ("reset_mask", "history", "policy_inputs"):
             if key in obs:
                 prepared[key] = obs[key]
         task_descriptions = prepared["task_descriptions"]

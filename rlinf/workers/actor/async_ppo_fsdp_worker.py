@@ -22,7 +22,7 @@ import numpy as np
 import torch
 
 from rlinf.algorithms.registry import policy_loss
-from rlinf.algorithms.utils import compute_entropy_loss
+from rlinf.algorithms.utils import build_policy_loss_kwargs, compute_entropy_loss
 from rlinf.config import SupportedModel
 from rlinf.data.schema.embodied_types import Trajectory
 from rlinf.data.storage.replay import PriorityStore
@@ -227,10 +227,12 @@ class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
         assert not self.is_weight_offloaded, (
             "Weight offloading is not supported when recomputing proximal logprobs."
         )
-        for batch in self.env_batches.values():
-            self._compute_proximal_logprobs(batch)
+        for name, batch in self.env_batches.items():
+            self._compute_proximal_logprobs(batch, env_name=self._model_env_name(name))
 
-    def _compute_proximal_logprobs(self, batch: dict[str, Any]) -> None:
+    def _compute_proximal_logprobs(
+        self, batch: dict[str, Any], *, env_name: str | None = None
+    ) -> None:
         t_dim = batch["prev_logprobs"].shape[0]
         b_dim = batch["prev_logprobs"].shape[1]
 
@@ -253,7 +255,9 @@ class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
                     "This usually means batch splitting dropped nested dict fields."
                 )
 
-            model_kwargs = {}
+            model_kwargs: dict[str, Any] = {}
+            if env_name is not None:
+                model_kwargs["env_name"] = env_name
             if SupportedModel(self.cfg.actor.model.model_type) in [
                 SupportedModel.OPENVLA,
                 SupportedModel.OPENVLA_OFT,
@@ -331,13 +335,13 @@ class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
         update_epoch = int(self.cfg.algorithm.get("update_epoch", 1))
 
         for _ in range(update_epoch):
-            for micro_batch_iter in self._global_batches():
+            for micro_batch_iter in self._global_batch_entries():
                 global_batch_rows = sum(
-                    batch["prev_logprobs"].shape[0] for batch in micro_batch_iter
+                    batch["prev_logprobs"].shape[0] for _, batch in micro_batch_iter
                 )
                 self.optimizer.zero_grad()
 
-                for mb_idx, data in enumerate(micro_batch_iter):
+                for mb_idx, (env_name, data) in enumerate(micro_batch_iter):
                     micro_batch_rows = data["prev_logprobs"].shape[0]
                     data = put_tensor_device(
                         data,
@@ -367,7 +371,9 @@ class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
                             "This usually means batch splitting dropped nested dict fields."
                         )
 
-                    model_kwargs = {}
+                    model_kwargs: dict[str, Any] = {}
+                    if env_name is not None:
+                        model_kwargs["env_name"] = env_name
                     if SupportedModel(self.cfg.actor.model.model_type) in [
                         SupportedModel.OPENVLA,
                         SupportedModel.OPENVLA_OFT,
@@ -400,36 +406,35 @@ class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
                     ]:
                         old_logprobs = out["prev_logprobs"]
 
-                    loss_kwargs = {
-                        "loss_type": self.cfg.algorithm.loss_type,
-                        "logprob_type": self.cfg.algorithm.logprob_type,
-                        "reward_type": self.cfg.algorithm.reward_type,
-                        "single_action_dim": self.cfg.actor.model.get("action_dim", 7),
-                        "logprobs": out["logprobs"],
-                        "values": out.get("values", None),
-                        "old_logprobs": old_logprobs,
-                        "advantages": advantages,
-                        "returns": returns,
-                        "prev_values": proximal_values
-                        if proximal_values is not None
-                        else prev_values,
-                        "proximal_logprobs": proximal_logprobs,
-                        "versions": versions,
-                        "current_version": current_version,
-                        "behave_weight_threshold": self.cfg.algorithm.get(
+                    loss_kwargs = build_policy_loss_kwargs(
+                        task_type=self.cfg.runner.task_type,
+                        algorithm_cfg=self.cfg.algorithm,
+                        logprobs=out["logprobs"],
+                        old_logprobs=old_logprobs,
+                        advantages=advantages,
+                        loss_mask=loss_mask,
+                        fast_path_zero_loss_mask=False,
+                        logprob_type=self.cfg.algorithm.logprob_type,
+                        reward_type=self.cfg.algorithm.reward_type,
+                        single_action_dim=self.cfg.actor.model.get("action_dim", 7),
+                        values=out.get("values", None),
+                        returns=returns,
+                        prev_values=(
+                            proximal_values
+                            if proximal_values is not None
+                            else prev_values
+                        ),
+                        proximal_logprobs=proximal_logprobs,
+                        versions=versions,
+                        current_version=current_version,
+                        behave_weight_threshold=self.cfg.algorithm.get(
                             "behave_weight_threshold", None
                         ),
-                        "clip_ratio_c": self.cfg.algorithm.get("clip_ratio_c", 3.0),
-                        "clip_ratio_high": self.cfg.algorithm.clip_ratio_high,
-                        "clip_ratio_low": self.cfg.algorithm.clip_ratio_low,
-                        "value_clip": self.cfg.algorithm.get("value_clip", None),
-                        "huber_delta": self.cfg.algorithm.get("huber_delta", None),
-                        "loss_mask": loss_mask,
-                        "loss_mask_ratio": loss_mask_ratio,
-                        "task_type": self.cfg.runner.task_type,
-                        "critic_warmup": self.optimizer_steps
-                        < self.critic_warmup_steps,
-                    }
+                        value_clip=self.cfg.algorithm.get("value_clip", None),
+                        huber_delta=self.cfg.algorithm.get("huber_delta", None),
+                        loss_mask_ratio=loss_mask_ratio,
+                        critic_warmup=self.optimizer_steps < self.critic_warmup_steps,
+                    )
 
                     loss, metrics_data = policy_loss(**loss_kwargs)
 
@@ -460,12 +465,7 @@ class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
                 torch.cuda.empty_cache()
 
                 grad_norm, lr_list = self.optimizer_step()
-                extra_metrics = {
-                    "actor/grad_norm": grad_norm,
-                    "actor/lr": lr_list[0],
-                }
-                if len(lr_list) > 1:
-                    extra_metrics["critic/lr"] = lr_list[1]
+                extra_metrics = self.build_optimizer_step_metrics(grad_norm, lr_list)
                 append_to_dict(metrics, extra_metrics)
 
         self.lr_scheduler.step()

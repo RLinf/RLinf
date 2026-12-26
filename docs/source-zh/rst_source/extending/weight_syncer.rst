@@ -139,12 +139,12 @@ State Dict 设备要求
        compression: none
 
 ``use_ring_sync``
-  设为 ``true`` 时，强制权重同步 broadcast 使用 ``CollectiveGroupOptions`` 中的 ring broadcast 路径。
+  设为 ``true`` 时，传给 ``ConnectionOptions.use_ring_broadcast``，强制权重同步 broadcast 使用 ring broadcast 路径。
 
 ``nccl_max_ctas`` / ``nccl_min_ctas``
-  分别传给 ``CollectiveGroupOptions.accel_max_ctas`` 和 ``CollectiveGroupOptions.accel_min_ctas``，用于调整权重同步期间 accelerator 通信占用的计算资源。
+  分别传给 ``ConnectionOptions.accel_max_ctas`` 和 ``ConnectionOptions.accel_min_ctas``，用于调整权重同步期间 accelerator 通信占用的计算资源。
 
-这些选项对两种 syncer 类型通用，因此必须直接放在 ``weight_syncer`` 下，而不是 ``patch`` 或 ``bucket`` 子节点下。它们只改变传给 broadcast/send/recv 调用的 collective options，不改变 bucket 或 patch payload 的格式。
+这些选项对两种 syncer 类型通用，因此必须直接放在 ``weight_syncer`` 下，而不是 ``patch`` 或 ``bucket`` 子节点下。它们只改变传给 broadcast/send/recv 调用的 connection options，不改变 bucket 或 patch payload 的格式。
 
 
 Patch 模式
@@ -300,7 +300,7 @@ Patch 模式的压缩只作用于后续的增量 patch 本身，而不是完整�
 - ``transport_device: cuda``
 - 运行环境已安装 ``nvidia-nvcomp-cu12``
 
-如果你是通过 ``bash requirements/install.sh embodied ...`` 安装具身环境，该依赖会自动随具身公共依赖安装。
+如果你是通过 ``rlinf install embodied ...`` 安装具身环境，该依赖会自动随具身公共依赖安装。
 
 
 什么时候 patch 不合适

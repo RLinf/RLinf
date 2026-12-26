@@ -37,7 +37,7 @@ ABot-M0 强化学习
 
       1 节点 · GPU
 
-| **你将完成：** 安装 → 下载 ABot-M0 checkpoint 与骨干权重 → 设置 ``model_path`` → 启动 ``run_embodiment.sh`` → 观察 ``env/success_once``。
+| **你将完成：** 安装 → 下载 ABot-M0 checkpoint 与骨干权重 → 设置 ``model_path`` → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 一个 ABot-M0 LIBERO checkpoint 及其骨干权重（见下文）。
 
 ABot-M0 作为 VLA 策略接入 RLinf：适配层冻结预训练感知模块，通过 RL objective 训练动作模型，并额外加入 value head 以支持 actor-critic PPO（GAE 估计 advantage/return、ratio clipping、value clipping、可选 entropy 正则）。
@@ -99,7 +99,8 @@ ABot-M0 作为 VLA 策略接入 RLinf：适配层冻结预训练感知模块，�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model abot_m0 --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model abot_m0 --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载资源与模型**
 
@@ -123,7 +124,7 @@ ABot-M0 作为 VLA 策略接入 RLinf：适配层冻结预训练感知模块，�
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_10_ppo_abot_m0 \
+         rlinf train libero_10_ppo_abot_m0 \
            actor.model.model_path=./ABot-m0-LIBERO-10k-step/checkpoints/steps_10000_pytorch_model.pt
 
       .. dropdown:: 进阶配置（可选）
@@ -151,7 +152,8 @@ ABot-M0 作为 VLA 策略接入 RLinf：适配层冻结预训练感知模块，�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model abot_m0 --env liberoplus && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model abot_m0 --env liberoplus && source .venv/bin/activate
 
       **2. 下载资源与模型**
 
@@ -193,7 +195,7 @@ ABot-M0 作为 VLA 策略接入 RLinf：适配层冻结预训练感知模块，�
       .. code-block:: bash
 
          export LIBERO_TYPE=plus
-         bash examples/embodiment/run_embodiment.sh libero_10_plus_ppo_abot_m0 \
+         rlinf train libero_10_plus_ppo_abot_m0 \
            actor.model.model_path=./ABot-m0-LIBERO-10k-step/checkpoints/steps_10000_pytorch_model.pt
 
       .. dropdown:: 进阶配置（可选）

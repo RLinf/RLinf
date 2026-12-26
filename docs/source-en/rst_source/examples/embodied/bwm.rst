@@ -35,7 +35,7 @@ Train a single-view pi0.5 policy with PPO on RoboTwin ``adjust_bottle`` simulate
 
       1 node · 8 GPUs
 
-| **You'll do:** install BWM next to the openpi + RoboTwin environment → download the assets → launch ``run_embodiment.sh`` → score the checkpoint in RoboTwin.
+| **You'll do:** install BWM next to the openpi + RoboTwin environment → download the assets → run ``rlinf train`` → score the checkpoint in RoboTwin.
 | **Prerequisites:** :doc:`RoboTwin <robotwin>` installation · the pi0.5 SFT checkpoint · BWM weights, reward classifier and initial frames (steps below).
 
 Tasks
@@ -133,7 +133,7 @@ Install the openpi model and the RoboTwin environment as in :doc:`RoboTwin <robo
       .. code-block:: bash
 
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
-         bash examples/embodiment/run_embodiment.sh bwm_robotwin_adjust_bottle_ppo_openpi_pi05
+         rlinf train bwm_robotwin_adjust_bottle_ppo_openpi_pi05
 
       The recipe runs PPO with GAE (gamma 1.0), 48 envs x 2 rollout epochs per step, for 14 steps: 4 critic-only, then 10 joint updates. The critic reads the VLM features (``value_after_vlm``). It uses FSDP ``no_shard`` (required by openpi). On ROCm builds whose Triton lacks ``triton_key``, add ``actor.model.openpi.torch_compile=False``.
 
@@ -150,7 +150,7 @@ Install the openpi model and the RoboTwin environment as in :doc:`RoboTwin <robo
       .. code-block:: bash
 
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
-         bash evaluations/run_eval.sh robotwin robotwin_adjust_bottle_openpi_pi05_eval \
+         rlinf eval robotwin_adjust_bottle_openpi_pi05_eval \
            rollout.model.model_path=./WorldArena \
            runner.ckpt_path=./logs/checkpoints/global_step_14/actor/model_state_dict/full_weights.pt \
            env.eval.assets_path="${ROBOTWIN_PATH}"

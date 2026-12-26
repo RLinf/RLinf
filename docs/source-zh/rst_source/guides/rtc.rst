@@ -31,7 +31,8 @@ RTC 使用 ``软重叠引导``\ （soft overlap guidance）来平滑 chunk 边�
 .. code-block:: bash
 
    # 安装依赖
-   bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+   pip install rlinf-cli
+   rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
    # 下载模型
    hf download RLinf/RLinf-Pi05-LIBERO-SFT --local-dir ./RLinf-Pi05-LIBERO-SFT
@@ -40,13 +41,13 @@ RTC 使用 ``软重叠引导``\ （soft overlap guidance）来平滑 chunk 边�
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero_spatial_eval_pi05_RTC
+   rlinf eval libero_spatial_eval_pi05_RTC
 
 启用 / 禁用 RTC 通过 YAML 中 ``runner.rtc.enabled`` 控制（默认 ``True``）：
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero_spatial_eval_pi05_RTC \
+   rlinf eval libero_spatial_eval_pi05_RTC \
        'runner.rtc.enabled=True'
 
 .. note::
@@ -129,13 +130,13 @@ RTC 将 ``wait_inference_time`` 从数秒降至约 2ms（接近零），几乎�
 
 .. code-block:: bash
 
-   bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+   rlinf install embodied --env franka && source .venv/bin/activate
 
 训练节点安装
 
 .. code-block:: bash
 
-   bash requirements/install.sh embodied --model openpi --env franka && source .venv/bin/activate
+   rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
 下载模型
 
@@ -165,7 +166,7 @@ RTC 将 ``wait_inference_time`` 从数秒降至约 2ms（接近零），几乎�
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh realworld_pnp_eval_pi05_sft_RTC
+   rlinf eval realworld_pnp_eval_pi05_sft_RTC
 
 实验结果
 ~~~~~~~~

@@ -39,7 +39,7 @@ Fine-tune a WAN-based DreamZero world model into a manipulation policy on LeRobo
 
       1+ nodes · NVIDIA CUDA · :ref:`Huawei Ascend CANN <sft-dreamzero-hardware>` (SFT)
 
-| **You'll do:** install → prepare model + LeRobot data → generate ``metadata.json`` → launch ``run_vla_sft.sh`` → evaluate in sim or on Franka.
+| **You'll do:** install → prepare model + LeRobot data → generate ``metadata.json`` → launch ``rlinf train`` → evaluate in sim or on Franka.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · the `DreamZero repo <https://github.com/RLinf/dreamzero>`_ (``DREAMZERO_PATH``) · a LeRobot dataset.
 
 **Supported setups**
@@ -83,12 +83,13 @@ Reference SFT configs under ``examples/sft/config/``:
 
       **1. Install**
 
-      Install RLinf with DreamZero and LIBERO evaluation dependencies (omit ``--env libero`` for SFT-only runs), clone the DreamZero package alongside it, and export ``DREAMZERO_PATH`` (read by ``examples/sft/run_vla_sft.sh``):
+      Install RLinf with DreamZero and LIBERO evaluation dependencies (omit ``--env libero`` for SFT-only runs), clone the DreamZero package alongside it, and export ``DREAMZERO_PATH`` (read by ``rlinf train``):
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model dreamzero --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model dreamzero --env libero && source .venv/bin/activate
          git clone https://github.com/RLinf/dreamzero.git ../dreamzero
          export DREAMZERO_PATH="$(realpath ../dreamzero)"
 
@@ -170,7 +171,7 @@ Reference SFT configs under ``examples/sft/config/``:
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh libero_sft_dreamzero_14b
+         rlinf train libero_sft_dreamzero_14b
 
       Swap the config suffix for other recipes: ``libero_sft_dreamzero_5b``, ``droid_sft_dreamzero_14b``, or ``libero_franka_mix_sft_dreamzero_5b``.
 
@@ -190,7 +191,8 @@ Reference SFT configs under ``examples/sft/config/``:
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh --platform ascend embodied --model dreamzero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform ascend embodied --model dreamzero && source .venv/bin/activate
          git clone https://github.com/RLinf/dreamzero.git ../dreamzero
          export DREAMZERO_PATH="$(realpath ../dreamzero)"
 
@@ -204,7 +206,7 @@ Reference SFT configs under ``examples/sft/config/``:
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh libero_sft_dreamzero_5b
+         rlinf train libero_sft_dreamzero_5b
 
       When an actor or rollout worker runs on an NPU, RLinf redirects CUDA calls inside the DreamZero package to NPU and runs compiled kernels eagerly across that worker process.
 

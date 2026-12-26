@@ -21,6 +21,7 @@ cluster:
     actor,env,rollout: 0-1
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: /workspace/results/liberoplus_grpo_openvlaoft
@@ -48,7 +49,7 @@ algorithm:
   entropy_bonus: 0
   clip_ratio_high: 0.28
   clip_ratio_low: 0.2
-  clip_ratio_c: 3.0
+  clip_ratio_c: null
   value_clip: 0.2
   huber_delta: 10.0
   gamma: 0.99

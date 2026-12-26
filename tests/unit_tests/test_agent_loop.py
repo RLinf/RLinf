@@ -64,7 +64,7 @@ class _QueueChannel:
 def _make_worker() -> AgentLoopWorker:
     """An AgentLoopWorker with the loop state but no Worker init."""
     worker = AgentLoopWorker.__new__(AgentLoopWorker)
-    worker.session_server_client = None
+    worker.session_proxy = None
     worker._agentloop_task = None
     worker._agent_metric_channel = None
     worker._producer_error = None
@@ -87,7 +87,7 @@ def _request(n_groups=1, group_size=2, group_ids=None, task_names=None):
 def _make_group_worker(worker_cls=AgentLoopWorker):
     """A group-method worker: enough state to build one group result."""
     worker = worker_cls.__new__(worker_cls)
-    worker.session_server_client = None
+    worker.session_proxy = None
     worker.print_outputs = False
     worker.return_logprobs = False
     worker.cfg = OmegaConf.create(
@@ -420,7 +420,7 @@ class TestGroupDiscarded:
         from rlinf.workers.agent.agent_loop import AgentLoopWorker
 
         worker = AgentLoopWorker.__new__(AgentLoopWorker)
-        worker.session_server_client = None
+        worker.session_proxy = None
         worker.print_outputs = False
         worker.return_logprobs = False
         worker.cfg = OmegaConf.create(
@@ -619,7 +619,7 @@ def _single_turn_output(
 
 def _make_multi_worker():
     worker = MultiAgentLoopWorker.__new__(MultiAgentLoopWorker)
-    worker.session_server_client = None
+    worker.session_proxy = None
     worker.print_outputs = False
     worker.return_logprobs = True
     return worker
@@ -686,7 +686,7 @@ class TestIdleStats:
     @staticmethod
     def _make_worker():
         worker = AgentLoopWorker.__new__(AgentLoopWorker)
-        worker.session_server_client = None
+        worker.session_proxy = None
         worker._agentloop_task = None
         worker._agent_metric_channel = None
         worker._producer_error = None
@@ -909,3 +909,131 @@ class TestTaskNamePassthrough:
             assert seen == [(None, None), (None, None)]
 
         asyncio.run(run())
+
+
+def test_agent_http_clients_use_pooled_http_client(monkeypatch):
+    """Search-R1, WideSeek-R1, and rStar2 HTTP tool clients reuse HTTPClient and bypass proxies."""
+    from aiohttp import web
+    from omegaconf import OmegaConf
+
+    from rlinf.agents.rstar2.http_tool_worker import HttpToolWorker
+    from rlinf.agents.searchr1.search_tool_worker import (
+        AsyncSearchClient as SearchR1Client,
+    )
+    from rlinf.agents.wideseek_r1.tools import (
+        AsyncSearchClient as WideSeekSearchClient,
+    )
+    from rlinf.agents.wideseek_r1.wideseek_r1 import WideSeekR1AgentLoopWorker
+    from rlinf.utils.http_client import InferenceHTTPClient
+
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+
+    async def run():
+        async def handle_retrieve(request):
+            body = await request.json()
+            return web.json_response(
+                {
+                    "result": [
+                        [
+                            {
+                                "contents": f"doc for {q}",
+                                "url": f"https://example.com/{i}",
+                            }
+                            for i, q in enumerate(body["queries"])
+                        ]
+                    ]
+                }
+            )
+
+        async def handle_access(request):
+            body = await request.json()
+            return web.json_response(
+                {"result": [{"contents": f"page:{u}"} for u in body["urls"]]}
+            )
+
+        async def handle_judge(request):
+            body = await request.json()
+            return web.json_response({"results": [{"echo": body["type"]}]})
+
+        async def handle_chat(request):
+            body = await request.json()
+            return web.json_response(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": f"{body['model']}:{body['messages'][0]['content']}"
+                            }
+                        }
+                    ]
+                }
+            )
+
+        app = web.Application()
+        app.router.add_post("/retrieve", handle_retrieve)
+        app.router.add_post("/access", handle_access)
+        app.router.add_post("/run/long-batch", handle_judge)
+        app.router.add_post("/v1/chat/completions", handle_chat)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        port = runner.addresses[0][1]
+
+        cfg = OmegaConf.create(
+            {
+                "tools": {
+                    "search": {"server_addr": f"127.0.0.1:{port}", "topk": 2},
+                    "codejudge": {
+                        "host_addr": "127.0.0.1",
+                        "host_port": port,
+                        "concurrency_limit": 4,
+                    },
+                }
+            }
+        )
+        search_r1 = SearchR1Client(cfg)
+        wideseek = WideSeekSearchClient(cfg)
+        http_worker = HttpToolWorker.__new__(HttpToolWorker)
+        http_worker._http_clients = {}
+        http_worker.concurrency_limit = 4
+        http_worker.active_tasks = set()
+        http_worker.request_processor_task = None
+        http_worker._logger = None
+        http_worker._stacklevel = 1
+        http_worker.is_running = False
+        ws_agent = WideSeekR1AgentLoopWorker.__new__(WideSeekR1AgentLoopWorker)
+        ws_agent._agentloop_task = None
+        ws_agent.llm_type = "qwen3-judge"
+        ws_agent.sgl_client = InferenceHTTPClient(f"http://127.0.0.1:{port}")
+        try:
+            r1 = await search_r1.query_async({"queries": ["q1"]})
+            assert r1[0]["documents"] == ["doc for q1"]
+
+            ws_q = await wideseek.query_async({"queries": ["q2"]})
+            assert ws_q[0]["documents"] == ["doc for q2"]
+            ws_a = await wideseek.access_async(["https://example.com/0"])
+            assert ws_a[0]["page"] == "page:https://example.com/0"
+
+            judge_resp = await http_worker._send_request(
+                f"http://127.0.0.1:{port}/run/long-batch", {"type": "batch"}
+            )
+            assert judge_resp == {"results": [{"echo": "batch"}]}
+
+            chat_reply = await ws_agent._call_judge_api(
+                [{"role": "user", "content": "score"}]
+            )
+            assert chat_reply == "qwen3-judge:score"
+            judge_client = ws_agent.sgl_client._async_http
+            assert judge_client is not None
+            ws_agent.stop()
+            await asyncio.sleep(0)
+            assert judge_client.closed
+        finally:
+            await search_r1.aclose()
+            await wideseek.aclose()
+            http_worker.stop_server()
+            await asyncio.sleep(0)
+            await runner.cleanup()
+
+    asyncio.run(run())

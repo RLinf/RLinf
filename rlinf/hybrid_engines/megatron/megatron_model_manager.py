@@ -12,24 +12,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import argparse
 import gc
 import importlib.util
 import inspect
 import itertools
 import os
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import replace
 from functools import partial
-from typing import TYPE_CHECKING, Iterator, Optional
+from pathlib import Path
+from typing import TYPE_CHECKING, Optional
 
 import megatron
 import torch
 from megatron.core import tensor_parallel
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from rlinf.config import build_config, build_transformer_config
 from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Worker
 from rlinf.utils.attention import resolve_attn_implementation
+from rlinf.utils.checkpoint import CheckpointTask
 from rlinf.utils.flops import FLOPSCalculator, ModelConfig
 from rlinf.utils.initialize import initialize_megatron, set_megatron_args
 from rlinf.utils.logging import get_logger
@@ -48,6 +53,15 @@ from .utils import (
 
 try:
     from megatron.core import parallel_state
+    from megatron.core.dist_checkpointing.dict_utils import dict_list_map_outplace
+    from megatron.core.dist_checkpointing.mapping import ShardedTensor
+    from megatron.core.dist_checkpointing.strategies.async_utils import AsyncRequest
+    from megatron.core.dist_checkpointing.strategies.fully_parallel import (
+        FullyParallelSaveStrategyWrapper,
+    )
+    from megatron.core.dist_checkpointing.strategies.torch import (
+        TorchDistSaveShardedStrategy,
+    )
     from megatron.core.distributed import DistributedDataParallel as DDP
     from megatron.core.enums import ModelType
     from megatron.core.model_parallel_config import ModelParallelConfig
@@ -74,6 +88,11 @@ except ImportError:
     except ImportError as e:
         raise ImportError("Could not import Float16Module from megatron") from e
 from megatron.core.optimizer import get_megatron_optimizer
+from megatron.training import async_utils
+from megatron.training.async_utils import (
+    is_empty_async_queue,
+    maybe_finalize_async_save,
+)
 from megatron.training.checkpointing import load_checkpoint, save_checkpoint
 from megatron.training.training import (
     get_args,
@@ -243,6 +262,104 @@ def _bridge_shared_embeddings():
         MegatronModelBridge._broadcast_shared_embeddings = original
 
 
+@contextmanager
+def _patch_mcore_cpu_offload_checkpoint_load(enable: bool):
+    """Work around Megatron-Core 0.18 CPU-offload optimizer checkpoint resume bugs.
+
+    1. ``HybridDeviceOptimizer`` omits native-fp32 parameters (e.g. Qwen3.5
+       GatedDeltaNet parameters) from ``param_to_fp32_param``, causing
+       ``_update_fp32_params_by_new_state`` to raise ``KeyError``.
+    2. ``DistributedOptimizer._set_main_param_and_optimizer_states`` indexes
+       ``tensors[key]`` for every tensor key in ``optim_state`` (including
+       ``step`` and ``master_param``), whereas DP-zero scatter only delivers
+       ``('param', 'exp_avg', 'exp_avg_sq')`` and does not mirror ``main_param``
+       back to ``param_to_inner_param``.
+    """
+    if not enable:
+        yield
+        return
+
+    hdo_cls = None
+    orig_hdo_update = None
+    dist_opt_cls = None
+    orig_set_states = None
+    try:
+        from megatron.core.optimizer.cpu_offloading.hybrid_optimizer import (
+            HybridDeviceOptimizer,
+        )
+
+        hdo_cls = HybridDeviceOptimizer
+        orig_hdo_update = hdo_cls._update_fp32_params_by_new_state
+
+        def _safe_update_fp32_params_by_new_state(hdo_self):
+            if not hdo_self.param_update_in_fp32:
+                return
+            for param, param_state in hdo_self.state.items():
+                if "master_param" not in param_state:
+                    continue
+                fp32_param = hdo_self.param_to_fp32_param.get(
+                    param, hdo_self.param_to_inner_param.get(param)
+                )
+                if fp32_param is not None:
+                    fp32_param.data.copy_(param_state["master_param"])
+
+        hdo_cls._update_fp32_params_by_new_state = _safe_update_fp32_params_by_new_state
+    except ImportError:
+        pass
+    try:
+        from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+
+        dist_opt_cls = DistributedOptimizer
+        orig_set_states = dist_opt_cls._set_main_param_and_optimizer_states
+
+        def _safe_set_main_param_and_optimizer_states(
+            dist_opt_self, model_param, tensors
+        ):
+            if (
+                getattr(dist_opt_self.ddp_config, "use_custom_fsdp", False)
+                or dist_opt_self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+            ):
+                return orig_set_states(dist_opt_self, model_param, tensors)
+            group_index, group_order = dist_opt_self.model_param_group_index_map[
+                model_param
+            ]
+            main_param = dist_opt_self.optimizer.param_groups[group_index]["params"][
+                group_order
+            ]
+            optim_state = dist_opt_self.optimizer.state[main_param]
+            dst_tensors = {"param": main_param}
+            for state_key, state_tensor in optim_state.items():
+                if isinstance(state_tensor, torch.Tensor):
+                    dst_tensors[state_key] = state_tensor
+            with torch.no_grad():
+                for key, dst in dst_tensors.items():
+                    if key == "step":
+                        continue
+                    if key == "master_param":
+                        dst.data.copy_(tensors["param"])
+                        continue
+                    dst.data.copy_(tensors[key])
+                if hasattr(dist_opt_self.optimizer, "param_to_inner_param"):
+                    inner_param = dist_opt_self.optimizer.param_to_inner_param.get(
+                        main_param
+                    )
+                    if inner_param is not None and inner_param is not main_param:
+                        inner_param.data.copy_(main_param.data)
+
+        dist_opt_cls._set_main_param_and_optimizer_states = (
+            _safe_set_main_param_and_optimizer_states
+        )
+    except ImportError:
+        pass
+    try:
+        yield
+    finally:
+        if hdo_cls is not None and orig_hdo_update is not None:
+            hdo_cls._update_fp32_params_by_new_state = orig_hdo_update
+        if dist_opt_cls is not None and orig_set_states is not None:
+            dist_opt_cls._set_main_param_and_optimizer_states = orig_set_states
+
+
 def _mtp_logits_output_processor(
     hidden_states, output_layer, output_weight, runtime_gather_output, scale_logits, **_
 ):
@@ -269,10 +386,109 @@ def _install_mtp_logits_processor(model):
             )
 
 
+def _preprocess_common_state_dict(common_state_dict: dict) -> dict:
+    """Convert OmegaConf args to Namespace before Megatron's vars(args) check."""
+    args = common_state_dict.get("args")
+    if OmegaConf.is_config(args):
+        common_state_dict = dict(common_state_dict)
+        common_state_dict["args"] = argparse.Namespace(
+            **OmegaConf.to_container(args, resolve=False)
+        )
+    return preprocess_common_state_dict(common_state_dict)
+
+
+class _OffloadSaveStrategy(TorchDistSaveShardedStrategy):
+    """Borrow CPU weight buffers after Megatron has matched optimizer shards."""
+
+    def __init__(
+        self,
+        strategy: TorchDistSaveShardedStrategy | FullyParallelSaveStrategyWrapper,
+        buffers: dict[tuple[torch.device, int], tuple[int, torch.Tensor]],
+    ) -> None:
+        super().__init__("torch_dist", 1)
+        self._strategy = strategy
+        self._buffers = buffers
+
+    def _map_weight(self, shard):
+        if not isinstance(shard, ShardedTensor):
+            return shard
+        tensor = shard.data
+        if (
+            type(tensor) not in (torch.Tensor, torch.nn.Parameter)
+            or tensor.device.type == "cpu"
+            or not tensor.is_contiguous()
+            or tensor.is_neg()
+            or tensor.is_conj()
+            or not tensor.numel()
+        ):
+            return shard
+        key = (tensor.device, tensor.untyped_storage().data_ptr())
+        if key not in self._buffers:
+            return shard
+        start, cpu = self._buffers[key]
+        offset = tensor.storage_offset() - start
+        if (
+            cpu.dtype != tensor.dtype
+            or offset < 0
+            or offset + tensor.numel() > cpu.numel()
+        ):
+            return shard
+
+        # A tensor slice still exposes the whole flat storage to torch.save.
+        # Bound the storage itself so MCore can use it without cloning it.
+        begin = (cpu.storage_offset() + offset) * tensor.element_size()
+        storage = cpu.untyped_storage()[begin : begin + tensor.nbytes]
+        view = cpu.new_empty(0).set_(storage, 0, tensor.size(), tensor.stride())
+        return replace(shard, data=view)
+
+    def async_save(
+        self, sharded_state_dict: dict, checkpoint_dir: Path, *args, **kwargs
+    ) -> AsyncRequest:
+        """Keep live parameters on device and pass CPU views to the native writer."""
+        payload = dict_list_map_outplace(self._map_weight, sharded_state_dict)
+        return self._strategy.async_save(payload, checkpoint_dir, *args, **kwargs)
+
+
+class MegatronCheckpointTask(CheckpointTask):
+    """Drive Megatron's process-local distributed checkpoint queue."""
+
+    def _drain(self, blocking: bool) -> bool:
+        maybe_finalize_async_save(blocking=blocking)
+        return is_empty_async_queue()
+
+    def _release(self) -> None:
+        maybe_finalize_async_save(blocking=True, terminate=True)
+
+    def abort(self) -> None:
+        """Stop local writers without running collective finalizers."""
+        self.pending = False
+        # Megatron exposes no public API to discard temporal requests.
+        queue = async_utils._async_calls_queue
+        if queue is None:
+            return
+        while queue.async_calls:
+            request = queue.async_calls.popleft()
+            if not queue.persistent:
+                close = request.async_caller.close
+                # Megatron-Core 0.18.3 needs abort=True to kill a stuck writer.
+                # In 0.13.2, close() takes no arguments and waits for the writer.
+                if "abort" in inspect.signature(close).parameters:
+                    close(abort=True)
+                else:
+                    close()
+        if hasattr(async_utils, "reset_persistent_async_worker"):
+            async_utils.reset_persistent_async_worker("mcore")
+        else:
+            # In 0.13 close() only runs collectives for queued requests.
+            queue.close()
+
+
 class MegatronModelManager:
     """
     Megatron Model Manager for RL training
     """
+
+    megatron_type: str | None = None
 
     def __init__(self, cfg: DictConfig):
         if not HAVE_MEGATRON_CORE:
@@ -298,11 +514,11 @@ class MegatronModelManager:
         if torch.distributed.get_rank() == 0:
             self._logger.info(f"{self.transformer_config}")
 
-        self.checkpoint_context = self._get_checkpoint_context()
+        self.checkpoint_context = {}
 
         if self._cfg.megatron.use_hf_ckpt:
             if self.mbridge:
-                if hasattr(self, "megatron_type") and self.megatron_type == "sft":
+                if self.megatron_type == "sft":
                     self._cfg.megatron.load = self._cfg.model.model_path
                 else:
                     self._cfg.megatron.load = (
@@ -318,10 +534,20 @@ class MegatronModelManager:
         self.is_running = True
 
         self.is_dedicated_critic_model = self._cfg.get("use_critic_model", False)
+        self.lm_head_chunk_size = (
+            0
+            if self.is_dedicated_critic_model
+            else self._cfg.model.get("lm_head_chunk_size", 0)
+        )
 
         self.is_weight_offloaded = False
         self.is_grad_offloaded = False
         self.is_optimizer_offloaded = False
+        self._cpu_staging = _CpuOffloadStaging()
+        self._checkpoint_task = MegatronCheckpointTask()
+        self.offload_weight = bool(self._cfg.get("offload_weight", False))
+        self.offload_grad = bool(self._cfg.get("offload_grad", False))
+        self.offload_optimizer = bool(self._cfg.get("offload_optimizer", False))
 
         # Patch Megatron MoE token dispatcher if FUSCO is available and conditions are met
         self.patch_megatron_moe_dispatcher()
@@ -362,6 +588,10 @@ class MegatronModelManager:
                         checkpointing_context=self.checkpoint_context,
                     )
                 )
+        self._cpu_staging.invalidate()
+
+    def _validate_mbridge_provider(self, provider) -> None:
+        pass
 
     def setup_mbridge_model_and_optimizer(self):
         # Init megatron bridge
@@ -386,6 +616,15 @@ class MegatronModelManager:
         self.trains_mtp = _model_type == "qwen3_5" and bool(
             self._cfg.model.get("load_mtp", False)
         )
+        custom_override_keys = set(
+            (self._cfg.model.get("mcore_customization_config") or {}).keys()
+        )
+        unknown_provider_keys = sorted(custom_override_keys - provider_field_names)
+        if unknown_provider_keys:
+            raise ValueError(
+                f"mcore_customization_config field(s) {unknown_provider_keys} are "
+                f"not supported by {type(provider).__name__}."
+            )
         if _model_type in ("deepseek_v3", "glm4_moe_lite", "qwen3_5"):
             _mbridge_user_override_fields = {
                 "fp16",
@@ -462,11 +701,15 @@ class MegatronModelManager:
                 self._cfg.model.decoder_last_pipeline_num_layers
             )
 
+        for name in custom_override_keys:
+            setattr(provider, name, getattr(self.transformer_config, name))
+
         if self._rank == 0:
             self._logger.info(f"Mbridge Set Provider: {provider}")
 
         provider.finalize()
         self.provider = provider
+        self._validate_mbridge_provider(provider)
         ddp_config = DistributedDataParallelConfig(
             use_distributed_optimizer=self._cfg.optim.use_distributed_optimizer,
             overlap_grad_reduce=self._cfg.optim.get("overlap_grad_reduce", False),
@@ -477,6 +720,17 @@ class MegatronModelManager:
         ddp_config.finalize()
 
         # Get Megatron Model
+        if self.lm_head_chunk_size and not self.is_dedicated_critic_model:
+            from rlinf.hybrid_engines.megatron.output_projection import (
+                install_chunked_projection,
+            )
+
+            def prepare(models):
+                for m in models:
+                    install_chunked_projection(m, bridge=True)
+                return models
+
+            self.provider.register_pre_wrap_hook(prepare)
         with _bridge_shared_embeddings():
             model = self.provider.provide_distributed_model(ddp_config=ddp_config)
         if self.trains_mtp:
@@ -565,11 +819,21 @@ class MegatronModelManager:
                 weight_init=self._cfg.get("value_head_init", "normal"),
                 init_std=self._cfg.model.get("init_method_std", 0.02),
             )
+        elif self.lm_head_chunk_size and post_process:
+            from rlinf.hybrid_engines.megatron.output_projection import (
+                install_chunked_projection,
+            )
+
+            install_chunked_projection(model)
 
         return model
 
     def optimizer_step(self, increment):
+        if self._checkpoint_task.pending and self._has_cpu_resident_optimizer():
+            self.wait_checkpoint()
+
         success, grad_norm, num_zeros_in_grad = self.optimizer.step()
+        self._cpu_staging.invalidate()
 
         self.lr_scheduler.step(increment=increment)
 
@@ -634,68 +898,99 @@ class MegatronModelManager:
             batch_generator = iter(data_iterator)
         return batch_generator
 
-    def _get_checkpoint_context(self):
-        if self._cfg.megatron.non_persistent_ckpt_type == "local":
-            try:
-                from nvidia_resiliency_ext.checkpointing.local.ckpt_managers.local_manager import (  # type: ignore
-                    LocalCheckpointManager,
-                )
-                from nvidia_resiliency_ext.checkpointing.local.replication.strategies import (  # type: ignore
-                    CliqueReplicationStrategy,
-                )
-            except ModuleNotFoundError:
-                raise RuntimeError(
-                    "The 'nvidia_resiliency_ext' module is required for local "
-                    "checkpointing but was not found. Please ensure it is installed."
-                )
+    def _checkpoint_offload_flags(self) -> tuple[bool, bool, bool]:
+        """Return which weights, gradients and optimizer states to offload after I/O."""
+        if self.megatron_type == "sft":
+            return False, False, False
+        return self.offload_weight, self.offload_grad, self.offload_optimizer
 
-            if self._cfg.megatron.replication:
-                repl_strategy = CliqueReplicationStrategy.from_replication_params(
-                    self._cfg.megatron.replication_jump,
-                    self._cfg.megatron.replication_factor,
-                )
-            else:
-                repl_strategy = None
+    def _wait_for_in_flight_async_save(self) -> None:
+        if self._checkpoint_task.pending:
+            self.wait_checkpoint()
 
-            checkpointing_context = {
-                "local_checkpoint_manager": LocalCheckpointManager(
-                    self._cfg.megatron.non_persistent_local_ckpt_dir,
-                    repl_strategy=repl_strategy,
-                )
-            }
-        else:
-            checkpointing_context = {}
-        return checkpointing_context
+    def _has_cpu_resident_optimizer(self) -> bool:
+        for opt in _CpuOffloadStaging.iter_optimizers(self.optimizer):
+            inner = getattr(opt, "optimizer", None)
+            if (
+                inner is not None
+                and inner.__class__.__name__ == "HybridDeviceOptimizer"
+                and getattr(inner, "cpu_optimizers", None)
+            ):
+                return True
+        return False
+
+    def poll_checkpoint(self) -> bool:
+        """Return whether writes have finished, propagating any write error."""
+        return not self.is_running or self._checkpoint_task.poll()
+
+    def wait_checkpoint(self) -> None:
+        """Wait for outstanding writes before reusing checkpoint storage."""
+        if self.is_running:
+            self._checkpoint_task.wait()
+
+    def close_checkpoint(self) -> None:
+        """Wait for outstanding writes and release the checkpoint queue."""
+        if self.is_running:
+            self._checkpoint_task.close()
+
+    def abort_checkpoint(self) -> None:
+        """Discard a failed save without publishing Megatron's iteration tracker."""
+        if self.is_running:
+            self._checkpoint_task.abort()
 
     @contextmanager
-    def ensure_onloaded_and_then_offload(self):
-        # if weights and opt states are offloaded, recover them first
+    def ensure_onloaded_and_then_offload(
+        self, *, onload_optimizer: bool = True
+    ) -> Iterator[None]:
+        """Keep weights on device during I/O and leave gradients untouched on entry."""
+        weight, grad, optimizer = self._checkpoint_offload_flags()
         if self.is_weight_offloaded:
-            self.onload_model_weights_and_grad()
-        if self.is_optimizer_offloaded:
+            self.onload_model_weights_and_grad(load_grad=False)
+        if onload_optimizer and self.is_optimizer_offloaded:
             self.onload_megatron_optimizer()
 
-        yield
-
-        # Now sft don't need to offload the weight, grad and optimizer
-        if hasattr(self, "megatron_type") and self.megatron_type == "sft":
-            return
-
-        self.offload_model_weights_and_grad()
-        self.offload_megatron_optimizer()
+        try:
+            yield
+        finally:
+            # A collocated critic needs the actor's memory even when training
+            # left the actor on device before the save.
+            if weight or grad:
+                self.offload_model_weights_and_grad(
+                    offload_grad=grad, offload_weight=weight
+                )
+            if optimizer:
+                self.offload_megatron_optimizer()
 
     def save_checkpoint(
         self,
         save_path: str,
         step: int,
         num_floating_point_operations_so_far: int = 0,
-    ) -> None:
+        is_temporary: bool = False,
+    ) -> bool:
         if not self.is_running:
-            return
+            return False
 
-        with self.ensure_onloaded_and_then_offload():
-            if self.mbridge:
-                # save mbridge checkpoint to hf checkpoint
+        self.wait_checkpoint()
+
+        args = get_args()
+        checkpoint_context = self.checkpoint_context
+        export_hf = (
+            self.mbridge and self._cfg.megatron.save_hf_ckpt and not is_temporary
+        )
+        use_cpu_staging = args.use_dist_ckpt and not (
+            self.is_weight_offloaded
+            and _CpuOffloadStaging.has_fp32_model_params(self.optimizer)
+        )
+        with ExitStack() as stack:
+            # Moving live parameters across devices detaches Megatron DDP's
+            # AccumulateGrad hooks. Restore the original weight storage instead.
+            stack.enter_context(
+                self.ensure_onloaded_and_then_offload(
+                    onload_optimizer=not use_cpu_staging
+                )
+            )
+            if export_hf:
                 hf_save_path = os.path.join(save_path, "hf_checkpoint")
                 self.bridge.save_hf_pretrained(
                     self.model,
@@ -704,21 +999,51 @@ class MegatronModelManager:
                     show_progress=(torch.distributed.get_rank() == 0),
                     strict=True,
                 )
-            # for the next training, we also need to save the megatron checkpoint
 
-            args = get_args()
             args.save = save_path
+            if use_cpu_staging:
+                use_weight_buf, _, use_optim_buf = self._checkpoint_offload_flags()
+                if use_weight_buf:
+                    self._cpu_staging.sync_weights(
+                        self.model,
+                        is_weight_offloaded=self.is_weight_offloaded,
+                        before_overwrite=self._wait_for_in_flight_async_save,
+                    )
+                    if args.async_save:
+                        checkpoint_context = self._cpu_staging.weight_save_context(
+                            self.model, args, self.checkpoint_context
+                        )
+                if use_optim_buf:
+                    self._cpu_staging.sync_optimizer(
+                        self.optimizer,
+                        self._optimizer_tensors_to_cycle(include_scales=True),
+                        is_optimizer_offloaded=self.is_optimizer_offloaded,
+                        before_overwrite=self._wait_for_in_flight_async_save,
+                    )
+                if self.is_optimizer_offloaded or self._cpu_staging.optimizer_synced:
+                    stack.enter_context(
+                        self._cpu_staging.expose_optimizer_for_checkpoint(
+                            self.optimizer,
+                            self._optimizer_tensors_to_cycle(include_scales=True),
+                        )
+                    )
+
             save_checkpoint(
                 iteration=step,
                 model=self.model,
                 optimizer=self.optimizer,
                 opt_param_scheduler=self.lr_scheduler,
                 num_floating_point_operations_so_far=num_floating_point_operations_so_far,
-                checkpointing_context=self.checkpoint_context,
-                preprocess_common_state_dict_fn=preprocess_common_state_dict,
+                checkpointing_context=checkpoint_context,
+                preprocess_common_state_dict_fn=_preprocess_common_state_dict,
             )
+        is_async = bool(args.use_dist_ckpt and args.async_save)
+        if is_async:
+            self._checkpoint_task.pending = True
+        return is_async
 
     def load_checkpoint(self, load_path):
+        self.wait_checkpoint()
         with self.ensure_onloaded_and_then_offload():
             args = get_args()
             args.load = load_path
@@ -732,15 +1057,18 @@ class MegatronModelManager:
                 return original_torch_load(*load_args, **load_kwargs)
 
             torch.load = trusted_torch_load
+            cpu_offload_enabled = bool(getattr(args, "optimizer_cpu_offload", False))
             try:
-                load_checkpoint(
-                    self.model,
-                    self.optimizer,
-                    self.lr_scheduler,
-                    checkpointing_context=self.checkpoint_context,
-                )
+                with _patch_mcore_cpu_offload_checkpoint_load(cpu_offload_enabled):
+                    load_checkpoint(
+                        self.model,
+                        self.optimizer,
+                        self.lr_scheduler,
+                        checkpointing_context=self.checkpoint_context,
+                    )
             finally:
                 torch.load = original_torch_load
+            self._cpu_staging.invalidate()
 
     def load_state_dict(self, state_dict, strict=True):
         if len(self.model) == 1:
@@ -749,6 +1077,7 @@ class MegatronModelManager:
             for i in range(len(self.model)):
                 parallel_state.set_virtual_pipeline_model_parallel_rank(i)
                 self.model[i].load_state_dict(state_dict["model%d" % i], strict=strict)
+        self._cpu_staging.invalidate(weights=True, optimizer=False)
 
     def get_model_module_list(self):
         def extract_module(model):
@@ -761,6 +1090,48 @@ class MegatronModelManager:
             return list(map(extract_module, self.model))
         else:
             return [extract_module(self.model)]
+
+    @staticmethod
+    def _chunked_model_forward(
+        model,
+        *,
+        input_ids,
+        attention_mask,
+        position_ids,
+        packed_seq_params,
+        label,
+        label_mask,
+        temperature,
+        chunk_size,
+        calculate_entropy,
+        model_forward_kwargs,
+    ):
+        from rlinf.hybrid_engines.megatron.output_projection import chunked_scoring
+
+        ddp_config = getattr(model, "ddp_config", None)
+        need_dummy_grad = (
+            bool(ddp_config.overlap_grad_reduce) if ddp_config is not None else True
+        )
+        with chunked_scoring(
+            unwrap_model(model),
+            labels=label,
+            label_mask=label_mask,
+            temperature=temperature,
+            chunk_size=chunk_size,
+            calculate_entropy=calculate_entropy,
+            need_dummy_grad=need_dummy_grad,
+        ) as captured:
+            scores = model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                packed_seq_params=packed_seq_params,
+                **model_forward_kwargs,
+            )
+        output = {"log_probs": scores.squeeze(-1).contiguous()}
+        if calculate_entropy:
+            output["entropy"] = captured["entropy"].detach().contiguous()
+        return output
 
     @staticmethod
     def custom_forward(
@@ -780,6 +1151,8 @@ class MegatronModelManager:
         packed_seq_params: Optional[PackedSeqParams] = None,
         mtp_labels: Optional[torch.Tensor] = None,
         mtp_loss_mask: Optional[torch.Tensor] = None,
+        lm_head_chunk_size: int = 0,
+        calculate_entropy: bool = False,
         **model_forward_kwargs,
     ):
         """Default forward pass for GPT models with optional sequence packing."""
@@ -791,6 +1164,28 @@ class MegatronModelManager:
                 model_forward_kwargs["labels"] = mtp_labels
                 if mtp_loss_mask is not None:
                     model_forward_kwargs["loss_mask"] = mtp_loss_mask.float()
+            if lm_head_chunk_size and post_process:
+                if (
+                    logits_processor_args is None
+                    or "label" not in logits_processor_args
+                    or "label_mask" not in logits_processor_args
+                ):
+                    raise ValueError(
+                        "Chunked LM head requires label and label_mask in logits_processor_args"
+                    )
+                return MegatronModelManager._chunked_model_forward(
+                    model,
+                    input_ids=input_ids.contiguous(),
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    packed_seq_params=packed_seq_params,
+                    label=logits_processor_args["label"],
+                    label_mask=logits_processor_args["label_mask"],
+                    temperature=temperature,
+                    chunk_size=lm_head_chunk_size,
+                    calculate_entropy=calculate_entropy,
+                    model_forward_kwargs=model_forward_kwargs,
+                )
             output = model(
                 input_ids=input_ids.contiguous(),
                 attention_mask=attention_mask,
@@ -835,6 +1230,51 @@ class MegatronModelManager:
                 )
                 model_attention_mask = None
             input_ids_rmpad = input_ids_rmpad.contiguous()
+            if lm_head_chunk_size and post_process:
+                if (
+                    logits_processor_args is None
+                    or "label" not in logits_processor_args
+                    or "label_mask" not in logits_processor_args
+                ):
+                    raise ValueError(
+                        "Chunked LM head requires label and label_mask in logits_processor_args"
+                    )
+                packed_label = preprocess_packed_seqs(
+                    logits_processor_args["label"],
+                    attention_mask,
+                    pre_process=True,
+                    padding_seqlen=padding_seqlen,
+                )[0]
+                packed_label_mask = preprocess_packed_seqs(
+                    logits_processor_args["label_mask"],
+                    attention_mask,
+                    pre_process=True,
+                    padding_seqlen=padding_seqlen,
+                )[0]
+                output_dict = MegatronModelManager._chunked_model_forward(
+                    model,
+                    input_ids=input_ids_rmpad,
+                    attention_mask=model_attention_mask,
+                    position_ids=position_ids,
+                    packed_seq_params=packed_seq_params,
+                    label=packed_label,
+                    label_mask=packed_label_mask,
+                    temperature=temperature,
+                    chunk_size=lm_head_chunk_size,
+                    calculate_entropy=calculate_entropy,
+                    model_forward_kwargs=model_forward_kwargs,
+                )
+                return {
+                    k: postprocess_packed_seqs(
+                        v,
+                        packed_seq_params,
+                        attention_mask,
+                        batch_size,
+                        seq_len,
+                        post_process=post_process,
+                    )
+                    for k, v in output_dict.items()
+                }
             output_orig = model(
                 input_ids=input_ids_rmpad,
                 attention_mask=model_attention_mask,
@@ -876,6 +1316,8 @@ class MegatronModelManager:
                     post_process=post_process,
                 )
         else:
+            if lm_head_chunk_size:
+                raise ValueError("Chunked LM head requires pack_seqs=True")
             batch_size, sequence_length = attention_mask.shape
             # if keep_left_padding is True, we will handle new_input_ids of all pp stages
             new_input_ids, new_attention_mask, new_position_ids = remove_left_padding(
@@ -934,67 +1376,38 @@ class MegatronModelManager:
             output = output[..., 0]
         return output
 
-    def _get_pinned_buffer(self, tensor: torch.Tensor) -> torch.Tensor:
-        """
-        Get or create a pinned CPU buffer for the given tensor.
-        Creates a pinned memory buffer on first call and caches it as `cpu_data` on `tensor`.
-        Subsequent calls return the cached buffer for efficient DMA transfers.
-        Args:
-            tensor: The GPU tensor to create a pinned buffer for.
-        Returns:
-            A pinned CPU tensor with the same size, dtype, and layout as the input.
-        """
-
-        needed_size = tensor.untyped_storage().size()
-
-        # check if there is a reusable buffer
-        if hasattr(tensor, "cpu_data"):
-            existing = getattr(tensor, "cpu_data")
-            if (
-                existing is not None
-                and existing.untyped_storage().size() >= needed_size
-            ):
-                return existing
-
-        # create new buffer (slightly larger to reuse)
-        new_buffer = torch.empty(
-            tensor.shape,
-            dtype=tensor.dtype,
-            pin_memory=True,
-            device="cpu",
-        )
-
-        setattr(tensor, "cpu_data", new_buffer)
-        return new_buffer
-
     def offload_model_weights_and_grad(self, offload_grad=True, offload_weight=True):
         if (not offload_grad or self.is_grad_offloaded) and (
             not offload_weight or self.is_weight_offloaded
         ):
             return
 
+        if offload_weight and not self.is_weight_offloaded:
+            self._cpu_staging.sync_weights(
+                self.model,
+                is_weight_offloaded=self.is_weight_offloaded,
+                before_overwrite=self._wait_for_in_flight_async_save,
+            )
+
         for model_chunk in self.model:
             if isinstance(model_chunk, DDP):
                 # All bf16 weights live in two flat _ParamAndGradBuffer groups,
                 # model_chunk.buffers and model_chunk.expert_parallel_buffers.
                 # Every parameter is a view into one of their param_data
-                # tensors, so offloading those frees the whole model weight.
-                param_grad_buffers = list(model_chunk.buffers) + list(
-                    getattr(model_chunk, "expert_parallel_buffers", [])
-                )
-                for buffer in param_grad_buffers:
+                # tensors, so freeing those releases the whole model weight.
+                for buffer in _CpuOffloadStaging.iter_ddp_buffers(model_chunk):
                     if (
                         offload_weight
                         and not self.is_weight_offloaded
+                        and buffer.param_data is not None
                         and buffer.param_data.untyped_storage().size() > 0
                     ):
                         param_size = buffer.param_data.untyped_storage().size()
-                        cpu_data = self._get_pinned_buffer(buffer.param_data)
-                        cpu_data.copy_(buffer.param_data, non_blocking=True)
                         buffer.param_data_size = param_size
                         buffer.param_data.untyped_storage().resize_(0)
                         assert (
-                            buffer.param_data_size == cpu_data.untyped_storage().size()
+                            buffer.param_data_size
+                            == buffer.param_data.cpu_data.untyped_storage().size()
                         )
 
                     if (
@@ -1010,21 +1423,13 @@ class MegatronModelManager:
                         buffer.grad_data.untyped_storage().resize_(0)
 
             else:
-                for param_name, param in model_chunk.named_parameters():
-                    if (
-                        offload_weight
-                        and not self.is_weight_offloaded
-                        and param.data is not None
-                    ):
-                        cpu_data = self._get_pinned_buffer(param.data)
-                        cpu_data.copy_(param.data, non_blocking=True)
-
+                for _, param in model_chunk.named_parameters():
                     if (
                         offload_grad
                         and not self.is_grad_offloaded
                         and param.grad is not None
                     ):
-                        cpu_data = self._get_pinned_buffer(param.grad)
+                        cpu_data = _CpuOffloadStaging.get_pinned_buffer(param.grad)
                         cpu_data.copy_(param.grad, non_blocking=True)
 
         clear_memory()
@@ -1046,10 +1451,7 @@ class MegatronModelManager:
             if isinstance(model_chunk, DDP):
                 # Restore the two flat param_data groups (dense + expert) freed in
                 # offload. Symmetric to offload_model_weights_and_grad.
-                param_grad_buffers = list(model_chunk.buffers) + list(
-                    getattr(model_chunk, "expert_parallel_buffers", [])
-                )
-                for buffer in param_grad_buffers:
+                for buffer in _CpuOffloadStaging.iter_ddp_buffers(model_chunk):
                     # sometimes, we don't want to load grad for pure inference
                     if load_grad and self.is_grad_offloaded:
                         if hasattr(buffer, "grad_data_size"):
@@ -1058,7 +1460,7 @@ class MegatronModelManager:
                             )
                             buffer.grad_data.zero_()
 
-                    if self.is_weight_offloaded:
+                    if self.is_weight_offloaded and buffer.param_data is not None:
                         if buffer.param_data.untyped_storage().size() == 0:
                             buffer.param_data.untyped_storage().resize_(
                                 buffer.param_data_size
@@ -1090,36 +1492,11 @@ class MegatronModelManager:
         Args:
             optimizers: The optimizer or ChainedOptimizer instance.
         """
-
-        def _iter_opts(opt):
-            if isinstance(opt, ChainedOptimizer):
-                return opt.chained_optimizers
-            return [opt]
-
-        def offload_tensor_to_cpu(tensor):
-            if tensor is None:
-                return
-            tensor.data = tensor.data.to("cpu", non_blocking=True)
-
-        def offload_group_to_cpu(group):
-            if group is None:
-                return
-
-            if isinstance(group, list):
-                for param_group in group:
-                    if isinstance(param_group, list):
-                        for param in param_group:
-                            offload_tensor_to_cpu(param)
-                    else:
-                        offload_tensor_to_cpu(param_group)
-            else:
-                offload_tensor_to_cpu(group)
-
-        # Offload all parameter groups to CPU for each underlying optimizer
-
-        for _opt in _iter_opts(optimizers):
-            if hasattr(_opt, "shard_fp32_from_float16_groups"):
-                offload_group_to_cpu(_opt.shard_fp32_from_float16_groups)
+        for param in _CpuOffloadStaging.iter_shard_fp32_params(optimizers):
+            if hasattr(param, "cpu_data"):
+                param.data = param.cpu_data
+            elif param.device.type != "cpu":
+                param.data = param.data.to("cpu", non_blocking=True)
 
     def load_megatron_copy_params(self, optimizers):
         """
@@ -1128,106 +1505,93 @@ class MegatronModelManager:
         Args:
             optimizers: Optimizer or ChainedOptimizer instance.
         """
+        device_id = Worker.torch_platform.current_device()
+        for param in _CpuOffloadStaging.iter_shard_fp32_params(optimizers):
+            if hasattr(param, "cpu_data"):
+                param.data = param.cpu_data.to(device_id, non_blocking=True)
+            elif param.device.type == "cpu":
+                param.data = param.data.to(device_id, non_blocking=True)
 
-        def _iter_opts(opt):
-            if isinstance(opt, ChainedOptimizer):
-                return opt.chained_optimizers
-            return [opt]
-
-        def load_tensor_to_gpu(tensor):
-            if tensor is None:
+    @staticmethod
+    def optimizer_states_to_cycle(
+        inner_optimizer: torch.optim.Optimizer, *, include_scales: bool = False
+    ) -> Iterator[dict[str, torch.Tensor]]:
+        """Yield GPU optimizer state and, for checkpoint staging, its scale tensors."""
+        if inner_optimizer.__class__.__name__ == "HybridDeviceOptimizer":
+            # The CPU optimizers stay resident throughout training.
+            inner_optimizer = getattr(inner_optimizer, "gpu_optimizer", None)
+            if inner_optimizer is None:
                 return
-            device_id = Worker.torch_platform.current_device()
-            tensor.data = tensor.data.to(device_id, non_blocking=True)
 
-        def load_group_to_gpu(group):
-            if group is None:
-                return
+        # FusedAdam reads scales on the same device as its FP16 states.
+        # Offload keeps the original scales on device for the next optimizer step.
+        scales = getattr(inner_optimizer, "_scales", {}) if include_scales else {}
+        for param, state in inner_optimizer.state.items():
+            yield state
+            if param in scales:
+                yield scales[param]
 
-            if isinstance(group, list):
-                for param_group in group:
-                    if isinstance(param_group, list):
-                        for param in param_group:
-                            load_tensor_to_gpu(param)
-                    else:
-                        load_tensor_to_gpu(param_group)
-            else:
-                load_tensor_to_gpu(group)
+    def _ddp_param_storage_ids(self) -> set[int]:
+        """Return untyped storage identities owned by DDP ``param_data`` buffers."""
+        storage_ids: set[int] = set()
+        for model_chunk in self.model or ():
+            if not isinstance(model_chunk, DDP):
+                continue
+            for buffer in _CpuOffloadStaging.iter_ddp_buffers(model_chunk):
+                if buffer.param_data is not None:
+                    storage_ids.add(buffer.param_data.untyped_storage()._cdata)
+        return storage_ids
 
-        # Load all parameter groups to GPU for each underlying optimizer
-
-        for _opt in _iter_opts(optimizers):
-            if hasattr(_opt, "shard_fp32_from_float16_groups"):
-                load_group_to_gpu(_opt.shard_fp32_from_float16_groups)
-
-    def optimizer_states_to_cycle(self, inner_optimizer):
-        """Per-param state dicts that RLinf cycles between GPU and CPU.
-
-        With mcore optimizer_cpu_offload, inner_optimizer is a
-        HybridDeviceOptimizer that splits state by offload_fraction into
-        gpu_optimizer (resident on GPU) and cpu_optimizers (resident on CPU).
-        Only the gpu_optimizer portion needs cycling; the cpu_optimizers
-        portion must stay on CPU.
-        """
-        is_hdo = inner_optimizer.__class__.__name__ == "HybridDeviceOptimizer"
-        if not is_hdo:
-            return list(inner_optimizer.state.values())
-        gpu_opt = getattr(inner_optimizer, "gpu_optimizer", None)
-        if gpu_opt is None:
-            # offload_fraction == 1.0: all state is CPU-resident.
-            return []
-        return list(gpu_opt.state.values())
+    def _optimizer_tensors_to_cycle(
+        self, *, include_scales: bool = False
+    ) -> Iterator[tuple[dict[str, torch.Tensor], str, torch.Tensor]]:
+        """Yield state entries owned by the optimizer, excluding views of DDP weights."""
+        ddp_param_storages = self._ddp_param_storage_ids()
+        for opt in _CpuOffloadStaging.iter_optimizers(self.optimizer):
+            for state in self.optimizer_states_to_cycle(
+                opt.optimizer, include_scales=include_scales
+            ):
+                for key in ("exp_avg", "exp_avg_sq", "master_param"):
+                    tensor = state.get(key)
+                    if not torch.is_tensor(tensor):
+                        continue
+                    # DDP may already have released this native FP32 parameter.
+                    if (
+                        key == "master_param"
+                        and tensor.untyped_storage()._cdata in ddp_param_storages
+                    ):
+                        continue
+                    yield state, key, tensor
 
     def offload_megatron_optimizer(self):
         if self.is_optimizer_offloaded:
             return
 
-        def iter_opts(opt):
-            if isinstance(opt, ChainedOptimizer):
-                return opt.chained_optimizers
-            return [opt]
+        self._cpu_staging.sync_optimizer(
+            self.optimizer,
+            self._optimizer_tensors_to_cycle(include_scales=True),
+            is_optimizer_offloaded=self.is_optimizer_offloaded,
+            before_overwrite=self._wait_for_in_flight_async_save,
+        )
 
-        for opt in iter_opts(self.optimizer):
-            self.offload_megatron_copy_params(opt)
-            for v in self.optimizer_states_to_cycle(opt.optimizer):
-                # Offloading through resetting the storage size can ensure that
-                # the tensor can be offloaded correctly even when it has tensor
-                # views. Mirrors the onload path: same three keys.
-                for k in ("exp_avg", "exp_avg_sq", "master_param"):
-                    if k not in v:
-                        continue
-                    t = v[k]
-                    if torch.is_tensor(t) and t.is_cuda:
-                        cpu_data = self._get_pinned_buffer(t)
-                        cpu_data.copy_(t.data, non_blocking=True)
-                        t.storage().resize_(0)
+        self.offload_megatron_copy_params(self.optimizer)
+        for _, _, tensor in self._optimizer_tensors_to_cycle():
+            if tensor.device.type != "cpu":
+                tensor.untyped_storage().resize_(0)
         clear_memory()
-
         self.is_optimizer_offloaded = True
 
     def onload_megatron_optimizer(self):
         if not self.is_optimizer_offloaded:
             return
 
-        def iter_opts(opt):
-            if isinstance(opt, ChainedOptimizer):
-                return opt.chained_optimizers
-            return [opt]
-
-        for opt in iter_opts(self.optimizer):
-            self.load_megatron_copy_params(opt)
-            for v in self.optimizer_states_to_cycle(opt.optimizer):
-                # support resuming training w/o precision aware optimizer
-                dev = Worker.torch_platform.current_device()
-                for k in ("exp_avg", "exp_avg_sq", "master_param"):
-                    if k not in v:
-                        continue
-                    t = v[k]
-                    has_cd = hasattr(t, "cpu_data")
-                    if has_cd:
-                        t.data = t.cpu_data.to(dev, non_blocking=True)
-                    elif not t.is_cuda:
-                        t.data = t.to(dev)
+        dev = Worker.torch_platform.current_device()
+        self.load_megatron_copy_params(self.optimizer)
+        for _, _, tensor in self._optimizer_tensors_to_cycle():
+            if hasattr(tensor, "cpu_data"):
+                tensor.data = tensor.cpu_data.to(dev, non_blocking=True)
+            elif tensor.device.type == "cpu":
+                tensor.data = tensor.to(dev)
         clear_memory()
         self.is_optimizer_offloaded = False
 
@@ -1255,3 +1619,207 @@ class MegatronModelManager:
         self.megatron_forward_backward_record = PyTorchProfilerFunc(
             "megatron_forward_backward"
         )
+
+
+class _CpuOffloadStaging:
+    """Manage pinned CPU shadow buffers shared between offload and dist_ckpt."""
+
+    def __init__(self) -> None:
+        self.weight_synced = False
+        self.optimizer_synced = False
+
+    def invalidate(self, *, weights: bool = True, optimizer: bool = True) -> None:
+        """Mark cached CPU buffers stale after in-place parameter or state updates."""
+        if weights:
+            self.weight_synced = False
+        if optimizer:
+            self.optimizer_synced = False
+
+    @staticmethod
+    def iter_ddp_buffers(model_chunk) -> list:
+        """Return flat DDP parameter/grad buffers for ``model_chunk``."""
+        return list(model_chunk.buffers) + list(
+            getattr(model_chunk, "expert_parallel_buffers", [])
+        )
+
+    @staticmethod
+    def iter_optimizers(optimizers) -> list:
+        """Unwrap a ``ChainedOptimizer`` or single optimizer into a flat list."""
+        if optimizers is None:
+            return []
+        if isinstance(optimizers, ChainedOptimizer):
+            return optimizers.chained_optimizers
+        return [optimizers]
+
+    @staticmethod
+    def _iter_group_tensors(group):
+        if group is None:
+            return
+        if isinstance(group, list):
+            for param_group in group:
+                if isinstance(param_group, list):
+                    for param in param_group:
+                        if param is not None:
+                            yield param
+                elif param_group is not None:
+                    yield param_group
+        else:
+            yield group
+
+    @classmethod
+    def iter_shard_fp32_params(cls, optimizers):
+        """Yield FP32 master parameter shards held by Megatron optimizers."""
+        for opt in cls.iter_optimizers(optimizers):
+            yield from cls._iter_group_tensors(
+                getattr(opt, "shard_fp32_from_float16_groups", None)
+            )
+
+    @classmethod
+    def has_fp32_model_params(cls, optimizers) -> bool:
+        """Return whether any optimizer holds native FP32 model parameter shards."""
+        for opt in cls.iter_optimizers(optimizers):
+            for _ in cls._iter_group_tensors(getattr(opt, "shard_fp32_groups", None)):
+                return True
+        return False
+
+    @staticmethod
+    def get_pinned_buffer(tensor: torch.Tensor) -> torch.Tensor:
+        """Get or allocate a reusable pinned CPU buffer attached as ``tensor.cpu_data``."""
+        needed_size = tensor.untyped_storage().size()
+        existing = getattr(tensor, "cpu_data", None)
+        if existing is not None and existing.untyped_storage().size() >= needed_size:
+            return existing
+
+        new_buffer = torch.empty(
+            tensor.shape,
+            dtype=tensor.dtype,
+            pin_memory=tensor.device.type != "cpu",
+            device="cpu",
+        )
+        setattr(tensor, "cpu_data", new_buffer)
+        return new_buffer
+
+    def sync_weights(
+        self,
+        model,
+        *,
+        is_weight_offloaded: bool,
+        before_overwrite: Callable[[], None],
+    ) -> None:
+        """Copy model weights into pinned CPU buffers without freeing device storage."""
+        if is_weight_offloaded or self.weight_synced:
+            return
+        before_overwrite()
+
+        copied_from_device = False
+        for model_chunk in model:
+            if isinstance(model_chunk, DDP):
+                for buffer in self.iter_ddp_buffers(model_chunk):
+                    if (
+                        buffer.param_data is not None
+                        and buffer.param_data.untyped_storage().size() > 0
+                    ):
+                        cpu_data = self.get_pinned_buffer(buffer.param_data)
+                        cpu_data.copy_(buffer.param_data, non_blocking=True)
+                        copied_from_device |= buffer.param_data.device.type != "cpu"
+            else:
+                for _, param in model_chunk.named_parameters():
+                    if param.data is not None:
+                        cpu_data = self.get_pinned_buffer(param)
+                        cpu_data.copy_(param.data, non_blocking=True)
+                        copied_from_device |= param.device.type != "cpu"
+
+        if copied_from_device:
+            Worker.torch_platform.synchronize()
+        self.weight_synced = True
+
+    def weight_save_context(
+        self, model: list[torch.nn.Module], args: DictConfig, context: dict
+    ) -> dict:
+        """Bind this save's DDP storage addresses without caching them across onloads."""
+        buffers = {}
+        for chunk in model:
+            if not isinstance(chunk, DDP):
+                continue
+            for buffer in self.iter_ddp_buffers(chunk):
+                flat = buffer.param_data
+                if flat is not None and flat.untyped_storage().nbytes():
+                    key = (flat.device, flat.untyped_storage().data_ptr())
+                    buffers[key] = (flat.storage_offset(), flat.cpu_data)
+        if not buffers:
+            return context
+
+        strategy = context.get("save_strategy")
+        if strategy is None:
+            # With structure caching, MCore validates only the first save and
+            # treats a supplied strategy as evidence that validation already ran.
+            if args.ckpt_assume_constant_structure:
+                return context
+            strategy = TorchDistSaveShardedStrategy("torch_dist", 1)
+            if args.ckpt_fully_parallel_save:
+                group = (
+                    parallel_state.get_expert_data_parallel_group()
+                    if args.ckpt_fully_parallel_save_process_group == "ep_dp"
+                    else parallel_state.get_data_parallel_group(
+                        with_context_parallel=True
+                    )
+                )
+                strategy = FullyParallelSaveStrategyWrapper(strategy, group)
+            context["save_strategy"] = strategy
+        return {**context, "save_strategy": _OffloadSaveStrategy(strategy, buffers)}
+
+    def sync_optimizer(
+        self,
+        optimizer,
+        tensors: Iterator[tuple[dict[str, torch.Tensor], str, torch.Tensor]],
+        *,
+        is_optimizer_offloaded: bool,
+        before_overwrite: Callable[[], None],
+    ) -> None:
+        """Copy optimizer states into pinned CPU buffers without freeing device storage."""
+        if is_optimizer_offloaded or self.optimizer_synced:
+            return
+        before_overwrite()
+
+        copied_from_device = False
+        for param in self.iter_shard_fp32_params(optimizer):
+            if param.device.type != "cpu":
+                cpu_data = self.get_pinned_buffer(param)
+                cpu_data.copy_(param.data, non_blocking=True)
+                copied_from_device = True
+
+        for _, _, tensor in tensors:
+            if tensor.device.type != "cpu":
+                cpu_data = self.get_pinned_buffer(tensor)
+                cpu_data.copy_(tensor.data, non_blocking=True)
+                copied_from_device = True
+
+        if copied_from_device:
+            Worker.torch_platform.synchronize()
+        self.optimizer_synced = True
+
+    @contextmanager
+    def expose_optimizer_for_checkpoint(
+        self,
+        optimizer,
+        tensors: Iterator[tuple[dict[str, torch.Tensor], str, torch.Tensor]],
+    ) -> Iterator[None]:
+        """Let Megatron save optimizer shards from the synced CPU buffers."""
+        saved_shard_fp32_data = []
+        saved_opt_states = []
+        try:
+            for param in self.iter_shard_fp32_params(optimizer):
+                if param.device.type != "cpu" and hasattr(param, "cpu_data"):
+                    saved_shard_fp32_data.append((param, param.data))
+                    param.data = param.cpu_data
+            for state, key, tensor in tensors:
+                if hasattr(tensor, "cpu_data"):
+                    saved_opt_states.append((state, key, tensor))
+                    state[key] = tensor.cpu_data
+
+            yield
+        finally:
+            for state, key, orig_tensor in reversed(saved_opt_states):
+                state[key] = orig_tensor
+            for param, orig_data in reversed(saved_shard_fp32_data):
+                param.data = orig_data

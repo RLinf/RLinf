@@ -21,7 +21,7 @@ suite below, then follow its installation and configuration steps:
 - :ref:`LIBERO-Pro / LIBERO-Plus <liberopro-plus-benchmark>` — harder suites that stress generalization with anti-memorization perturbations.
 - :ref:`LIBERO-Mem <libero-mem-benchmark>` — ordered manipulation tasks with explicit observation history for OpenPI short memory.
 
-For backend setup, open the model instructions: :ref:`OpenVLA-OFT on AMD / Ascend <openvla-oft-hardware>`, :ref:`GR00T N1.5 on Ascend <gr00t-hardware>`, or :ref:`π₀.₅ on Moore Threads MUSA <pi0-hardware>`. These combinations cover standard LIBERO suites; LIBERO-Pro, LIBERO-Plus, and LIBERO-Mem require separate validation.
+For backend setup, open the model instructions: :ref:`OpenVLA-OFT on AMD / Ascend / Kunlunxin XPU <openvla-oft-hardware>`, :ref:`GR00T N1.5 on Ascend / Kunlunxin XPU <gr00t-hardware>`, or :ref:`π₀.₅ on Moore Threads MUSA / Kunlunxin XPU <pi0-hardware>`. These combinations cover standard LIBERO suites; LIBERO-Pro, LIBERO-Plus, and LIBERO-Mem require separate validation.
 
 Overview
 --------
@@ -49,9 +49,9 @@ RL-finetune a VLA on the LIBERO suites; OpenVLA-OFT + GRPO reaches ~98–99% suc
    .. grid-item-card:: Hardware
       :text-align: center
 
-      NVIDIA CUDA · AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA
+      NVIDIA CUDA · AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA · Kunlunxin XPU
 
-| **You'll do:** install deps → download the base model → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install deps → download the base model → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a downloaded base checkpoint (steps below).
 
 Tasks
@@ -131,7 +131,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -158,11 +159,11 @@ Setup and Run
          * - LIBERO-130
            - ``libero_130_grpo_openvlaoft.yaml``
 
-      Launch training with ``run_embodiment.sh``, passing ``actor.model.model_path`` on the command line (rollout inherits it automatically):
+      Launch training with ``rlinf train``, passing ``actor.model.model_path`` on the command line (rollout inherits it automatically):
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_10_grpo_openvlaoft \
+         rlinf train libero_10_grpo_openvlaoft \
            actor.model.model_path=./RLinf-OpenVLAOFT-LIBERO-130-Base-Lora
 
    .. tab-item:: LIBERO-Pro
@@ -192,7 +193,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env liberopro && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env liberopro && source .venv/bin/activate
 
       **2. Download**
 
@@ -204,12 +206,12 @@ Setup and Run
 
       **3. Launch**
 
-      LIBERO-Pro reuses the standard LIBERO configs and selects the suite via ``LIBERO_TYPE=pro``. Launch training with ``run_embodiment.sh`` (for standalone evaluation such as ``libero_10_openvlaoft_eval``, see :doc:`LIBERO evaluation guide <../../evaluations/guides/libero>`):
+      LIBERO-Pro reuses the standard LIBERO configs and selects the suite via ``LIBERO_TYPE=pro``. Launch training with ``rlinf train`` (for standalone evaluation such as ``libero_10_openvlaoft_eval``, see :doc:`LIBERO evaluation guide <../../evaluations/guides/libero>`):
 
       .. code-block:: bash
 
          export LIBERO_TYPE=pro
-         bash examples/embodiment/run_embodiment.sh libero_10_grpo_openvlaoft \
+         rlinf train libero_10_grpo_openvlaoft \
            actor.model.model_path=./RLinf-OpenVLAOFT-LIBERO-130-Base-Lora
 
    .. tab-item:: LIBERO-Plus
@@ -243,7 +245,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env liberoplus && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env liberoplus && source .venv/bin/activate
 
       **2. Download**
 
@@ -258,12 +261,12 @@ Setup and Run
 
       **3. Launch**
 
-      LIBERO-Plus reuses the standard LIBERO configs and selects the suite via ``LIBERO_TYPE=plus``. Launch training with ``run_embodiment.sh`` (for standalone evaluation such as ``libero_10_openvlaoft_eval``, see :doc:`LIBERO evaluation guide <../../evaluations/guides/libero>`):
+      LIBERO-Plus reuses the standard LIBERO configs and selects the suite via ``LIBERO_TYPE=plus``. Launch training with ``rlinf train`` (for standalone evaluation such as ``libero_10_openvlaoft_eval``, see :doc:`LIBERO evaluation guide <../../evaluations/guides/libero>`):
 
       .. code-block:: bash
 
          export LIBERO_TYPE=plus
-         bash examples/embodiment/run_embodiment.sh libero_10_grpo_openvlaoft \
+         rlinf train libero_10_grpo_openvlaoft \
            actor.model.model_path=./RLinf-OpenVLAOFT-LIBERO-130-Base-Lora
 
    .. tab-item:: LIBERO-Mem
@@ -280,7 +283,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env libero && source .venv/bin/activate
          git clone https://github.com/libero-mem/libero-mem.git ../LIBERO-Mem
          git -C ../LIBERO-Mem checkout 0eee0defa4024e51511b6e15a79f30e9620209de
          uv pip uninstall rlinf-libero
@@ -319,7 +323,7 @@ Setup and Run
       .. code-block:: bash
 
          export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1
-         bash evaluations/run_eval.sh libero libero_mem_openpi_pi05_eval
+         rlinf eval libero_mem_openpi_pi05_eval
 
       .. dropdown:: Observation history and success metrics
 
@@ -348,6 +352,12 @@ Setup and Run
               - Seconds relative to the current frame, whose offset is zero. Padding also uses zero and is excluded by the mask.
 
          **Interpreting success:** completing the ordered sequence and retaining the final goal are both required. ``strict_success`` reports that condition at the current step (including the fork's overshoot check), and per-task evaluation statistics use ``strict_success`` at episode completion (``success_at_end`` records the same condition). ``success_once`` stays latched after any successful step even if the final condition is later lost. For diagnostics, inspect ``subgoals_completed``, ``subgoals_total``, ``subgoal_progress`` (completed / total), and ``overshot`` in episode info; progress advances once per control step and resets on episode reset (reset settling steps do not count).
+
+.. note::
+
+   LIBERO skips intermediate camera renders inside each action chunk during training (``skip_intermediate_renders: True``) and turns skipping off automatically for ``short_memory``, data collection, or evaluation video recording. Set ``skip_intermediate_renders: False`` explicitly for ``online_lerobot`` or full-frame training videos.
+
+   On hosts without hardware graphics (such as AMD CDNA or Huawei Ascend), RLinf configures OSMesa, Mesa shader caching, single-threaded numeric workers, and NUMA-local core affinity automatically. Set ``rollout.pipeline_stage_num=2`` to overlap simulation with policy inference, and keep ``runner.overlap_env_bootstrap=True`` to hide episode resets behind actor updates.
 
 **Other Supported Models on LIBERO:** :doc:`OpenPI π₀ / π₀.₅ <pi0>` · :doc:`GR00T <gr00t>` · :doc:`Dexbotic <dexbotic>` · :doc:`ABot-M0 <abot_m0>` · :doc:`StarVLA <starvla>`
 

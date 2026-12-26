@@ -12,7 +12,7 @@ The docs have eight top-level chapters in the sidebar, in this order: **Get Star
 | Embodied AI | overview, simulators, embodied models, SFT & imitation, RL recipes, world models, embodied evaluation (quick tour, benchmark guides, eval reference) |
 | Real-World Robots | overview, shared real-world workflows (multi-node robot launch, teleoperation, data collection), and per-robot bring-up / SFT / RL pages |
 | Agent & LLM | overview, Reasoning (math GRPO/PPO, Moonlight MoE, Qwen3-VL Geo3K), Agentic RL (Search-R1, WideSeek-R1, rStar2, AgentLightning, Coding Online RL), Image & Video Generation |
-| Guides | workflow-ordered operational how-tos: Configure & Run, Scale to a Cluster, Profile & Speed Up, Rollout Backends |
+| Guides | workflow-ordered operational how-tos: Configure & Run, Scale to a Cluster, Profile & Speed Up, Agentic Workflows, Rollout Backends |
 | Extending | goal-grouped contributor how-tos: Add a Model (all model paths & weight sync), Add an Env or Robot, Add an Algorithm, Add a Reward, Add an Agent, Add a Hardware Backend |
 | Concepts & Reference | concepts (overview, execution, scheduling, robotics), algorithm specs, config & metrics, Python API |
 | Resources | why RLinf, release notes, blog, publications, contributor policy |
@@ -25,8 +25,8 @@ The docs have eight top-level chapters in the sidebar, in this order: **Get Star
 - **Sidebar grouping.** When a section's sidebar grows long and flat, group its children under small intent-based sub-indexes, each a short landing page of cards or tables. Keep file names when regrouping, and update the EN and ZH toctrees together. The groupings are:
   - **Embodied AI → Evaluation**: `Quick Tour · Benchmarks · Eval Reference` (`start/installation.rst` is the single installation hub).
   - **Real-World Robots → Workflows**: `Multi-Node Robot Launch · Teleoperation · Data Collection`.
-  - **Guides**: `Overview · Configure & Run · Scale to a Cluster · Profile & Speed Up · Rollout Backends`.
-  - **Extending**: `Overview · Add a Model · Add an Env or Robot · Add an Algorithm · Add a Reward · Add an Agent · Add a Hardware Backend`.
+  - **Guides**: `Overview · Configure & Run · Scale to a Cluster · Profile & Speed Up · Agentic Workflows · Rollout Backends`.
+  - **Extending**: `Overview · Add a Hardware Backend · Add an Env or Robot · Add an Agent · Add a Model · Add a Reward · Add an Algorithm`.
   - **Concepts & Reference**: `Concepts` (`Overview · Execution · Scheduling · Robotics`), `Algorithms`, `Config & Metrics` (owns `Training Configuration`, `Training Metrics`, and the 3 full schema reference pages: `basic_config`, `embodiment_config`, `agentic_config`), and `Python API`.
 
 ## Landing and index pages
@@ -42,7 +42,7 @@ The docs have eight top-level chapters in the sidebar, in this order: **Get Star
 - **Keep sibling titles parallel.** Sibling entries under the same parent must follow the same grammatical pattern and naming symmetry—for example:
   - **Add a Reward / 新增 Reward**: `Rule-Based Reward` · `Model-Based Reward` (`基于规则的 Reward` · `基于模型的 Reward`)
   - **Add an Agent / 新增 Agent**: `White-Box Agent` · `Black-Box Agent` (`白盒 Agent` · `黑盒 Agent`)
-  - **Add an Env or Robot / 新增 Env 与真机**: `Simulator Env` · `Real-World Hardware` · `Real-World Task` (`仿真 Env` · `真机硬件` · `真机任务`)
+  - **Add an Env or Robot / 新增 Env 与真机**: `Add an Env` · `Sandbox Backend` · `Real-World Hardware` · `Real-World Task` (`新增 Env` · `沙箱后端` · `真机硬件` · `真机任务`)
   - **Add a Model / 新增模型**: `<Domain> Model (<Backend>)` (`具身 RL 模型（FSDP）` · `具身 SFT 模型（FSDP）` · `具身 Rollout 模型（SGLang）` · `LLM 模型（Megatron-Bridge）` · `LLM 模型（手动 Megatron）`)
 - **Toctree captions on recipe galleries are bare names**, with no "Benchmark", "Models", "World Model", "Simulation Platform", "RL with …", "Training", 评测平台, 仿真平台, or 模型 around them: `LIBERO <embodied/libero>`, `MLP <embodied/mlp>`, `π₀ / π₀.₅ <embodied/pi0>`.
 - **Gallery category captions** in `examples/index.rst` are one word; the category pages keep descriptive H1s.

@@ -26,7 +26,7 @@ from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
 from rlinf.utils.distributed import ScopedTimer
 from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.placement import ModelParallelComponentPlacement
-from rlinf.utils.runner_utils import check_progress
+from rlinf.utils.runner_utils import check_progress, cleanup_old_checkpoints
 from rlinf.utils.timers import Timer
 from rlinf.workers.actor.megatron_actor_worker import MegatronActor
 from rlinf.workers.inference.megatron_inference_worker import MegatronInference
@@ -50,10 +50,15 @@ class CodingOnlineRLRunner:
         online_router: OnlineRouterWorker,
         server_rollout: ServerRolloutWorker,
     ):
-        """"""
+        assert not cfg.actor.megatron.get("async_save", False), (
+            "CodingOnlineRLRunner requires actor.megatron.async_save=False, got True."
+        )
+        assert not cfg.runner.get("enable_per_step_save", False), (
+            "CodingOnlineRLRunner requires runner.enable_per_step_save=False, got True."
+        )
+
         self.cfg = cfg
         self.component_placement = placement
-        self.is_pipeline = self.component_placement.is_disaggregated
         self.has_dedicated_inference = inference is not None
 
         # Workers
@@ -181,6 +186,11 @@ class CodingOnlineRLRunner:
 
         # actor
         self.actor.save_checkpoint(actor_save_path, self.global_steps).wait()
+        cleanup_old_checkpoints(
+            os.path.dirname(base_output_dir),
+            self.cfg.runner.get("max_ckpt_to_keep", None),
+            keep_steps={self.global_steps},
+        )
 
     def _sync_weights(self):
         self.online_router.sync_model_start()

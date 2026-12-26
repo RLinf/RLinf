@@ -26,10 +26,12 @@ registers that robot's tasks on its own.
 import importlib
 from typing import TYPE_CHECKING, Any
 
+from rlinf.envs.registry import register_env
+
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .env import RealWorldEnv
 
-__all__ = ["RealWorldEnv", "load_tasks"]
+__all__ = ["RealWorldEnv", "load_real", "load_tasks"]
 
 #: Robot packages whose import registers their Gymnasium tasks.
 _ROBOT_PACKAGES = (
@@ -41,6 +43,7 @@ _ROBOT_PACKAGES = (
     ".piper",
     ".r2",
     ".so101",
+    ".ur5e",
     ".xsquare",
     ".yam",
 )
@@ -60,8 +63,13 @@ def load_tasks() -> None:
     _loaded = True
     for module in _ROBOT_PACKAGES:
         importlib.import_module(module, __name__)
-    env_module = importlib.import_module(".env", __name__)
-    env_module.RealWorldEnv.realworld_setup()
+
+
+@register_env("real", batched=True, lazy=True, physical=True)
+def load_real(_env_cfg: Any = None) -> type[Any]:
+    """Lazily load :class:`RealWorldEnv` and register all robot tasks."""
+    load_tasks()
+    return importlib.import_module(".env", __name__).RealWorldEnv
 
 
 def __getattr__(name: str) -> Any:

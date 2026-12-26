@@ -61,7 +61,7 @@ RealWorld 评测
 安装与运行
 ----------
 
-中国大陆用户在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
+中国大陆用户在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
 
 .. tab-set::
 
@@ -74,13 +74,14 @@ RealWorld 评测
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
       **2. 在 GPU head 节点启动评测**
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh realworld realworld_pnp_eval \
+         rlinf eval realworld_pnp_eval \
            rollout.model.model_path=./pi0-model \
            runner.ckpt_path=./full_weights.pt
 
@@ -93,13 +94,14 @@ RealWorld 评测
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
       **2. 启动评测**
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh realworld realworld_eval \
+         rlinf eval realworld_eval \
            rollout.model.model_path=./pi0-sft-model
 
    .. tab-item:: 单机双臂 RTC（π₀.₅）
@@ -111,13 +113,14 @@ RealWorld 评测
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
       **2. 启动评测**
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh realworld realworld_dual_franka_pi05_RTC \
+         rlinf eval realworld_dual_franka_pi05_RTC \
            rollout.model.model_path=./pi05-dual-franka
 
 .. _realworld-eval-config:
@@ -148,8 +151,14 @@ RealWorld 评测
       * - ``realworld_dual_franka_pi05_RTC.yaml``
         - Dual Franka RTC（单机）
         - π₀.₅
+      * - ``realworld_dual_arx5_openpi_pi05_eval.yaml``
+        - Dual ARX X5（单机或双节点）
+        - π₀.₅
       * - ``realworld_dual_yam_openpi_pi05_eval.yaml``
         - Dual YAM（双节点）
+        - π₀.₅
+      * - ``realworld_ur5e_openpi_pi05_eval.yaml``
+        - :doc:`UR5e <../../examples/embodied/ur5e>`\ （单机）
         - π₀.₅
 
    真机配置需重点核对以下字段：
@@ -161,17 +170,17 @@ RealWorld 评测
       * - 字段
         - 说明
       * - ``cluster.node_groups`` / ``component_placement``
-        - 填写 ``robot_ip`` 并让 ``node_ranks`` 与各节点的 ``RLINF_NODE_RANK`` 对齐（``env`` 在控制节点，``rollout`` 在 GPU 节点）。
+        - 将 ``node_ranks`` 与各主机的 ``RLINF_NODE_RANK`` 对齐。UR5e 的 ``robot_ip`` 和 ``camera_serials`` 填在节点组的 ``hardware.configs`` 条目中。
       * - ``env.eval.override_cfg``
-        - 设置 ``camera_serials``、``task_description``\ （须与 SFT 一致）与 ``target_ee_pose``\ （``FrankaEnv-v1`` 还需 ``reset_ee_pose`` 与位姿限位）。
+        - ``task_description`` 与 SFT 保持一致。相机映射、复位位姿和工作空间范围按对应任务指南填写。
       * - ``rollout.model.model_path`` / ``runner.ckpt_path``
-        - 含 ``norm_stats.json`` 的基座模型目录与可选 SFT ``full_weights.pt``；``rollout.model.openpi.config_name`` 须与训练一致。
+        - PnP 可通过 ``runner.ckpt_path`` 为基座模型加载 SFT 权重。UR5e 的 ``rollout.model.model_path`` 指向 SFT checkpoint 目录。两者都可通过 ``rollout.model.openpi_data.norm_stats_path`` 指定训练时使用的归一化统计文件。
       * - ``env.eval.rollout_epoch`` / ``max_steps_per_rollout_epoch``
         - 评测轮数与每轮步数上限；``max_steps_per_rollout_epoch`` 须为 ``rollout.model.num_action_chunks`` 的整数倍。
       * - ``env.eval.teleop``
         - 评测时设为 ``none``，真机 ``total_num_envs`` 通常保持 ``1``。
 
-   自定义 ``FrankaEnv-v1`` 的采集与 SFT 见 :doc:`../../examples/embodied/franka_pi0_sft_deploy`；双节点 Dual Franka 回退配置与采集流程见 :doc:`../../examples/embodied/dual_franka` 与 :doc:`../../examples/embodied/dual_franka_pico_dagger`；DreamZero 真机依赖与权重见 :doc:`../../examples/embodied/sft_dreamzero`。
+   自定义 ``FrankaEnv-v1`` 的采集与 SFT 见 :doc:`../../examples/embodied/franka_pi0_sft_deploy`；双节点 Dual Franka 回退配置与采集流程见 :doc:`../../examples/embodied/dual_franka` 与 :doc:`../../examples/embodied/dual_franka_pico_dagger`；双臂 ARX X5 配置、SFT 与 PICO 评测见 :doc:`../../examples/embodied/arx5`；DreamZero 真机依赖与权重见 :doc:`../../examples/embodied/sft_dreamzero`。
 
 结果与常见问题
 --------------
@@ -186,7 +195,7 @@ RealWorld 评测
      - 处理
    * - 节点拓扑或 rank 不匹配
      - ``env`` worker 须运行在直连 Franka 的节点，且 ``node_ranks`` 与 ``RLINF_NODE_RANK`` 一致。
-   * - 相机未检测到
+   * - Franka 相机未检测到
      - 在控制节点运行 ``python -m toolkits.realworld_check.test_franka_camera``，核对 ``env.eval.override_cfg.camera_serials``。
    * - 机械臂动作异常
      - 确认 ``norm_stats.json`` 与训练一致，并核对 ``rollout.model.openpi.config_name`` 匹配对应权重。

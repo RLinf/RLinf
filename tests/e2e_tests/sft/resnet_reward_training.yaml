@@ -12,6 +12,7 @@ cluster:
     actor: 0-0
 
 runner:
+  type: reward
   task_type: sft  # Use SFT runner for reward training
   logger:
     log_path: "/workspace/results/resnet_reward_training"

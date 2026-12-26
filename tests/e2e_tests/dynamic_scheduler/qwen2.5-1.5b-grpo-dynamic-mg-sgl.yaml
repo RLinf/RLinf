@@ -19,6 +19,7 @@ cluster:
     reward: all
 
 runner:
+  type: reasoning
   task_type: reasoning
   logger:
     log_path: ${runner.output_dir}/${runner.experiment_name}

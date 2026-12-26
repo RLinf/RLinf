@@ -19,6 +19,7 @@ cluster:
     env,rollout: 0
 
 runner:
+  type: embodied
   task_type: embodied_eval
   logger:
     log_path: /workspace/results/libero_10_molmoact2_eval

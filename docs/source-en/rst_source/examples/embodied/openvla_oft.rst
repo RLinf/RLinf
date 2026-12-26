@@ -9,7 +9,7 @@ OpenVLA-OFT RL
 
 Fine-tune OpenVLA-OFT with reinforcement learning in RLinf. This recipe trains
 OpenVLA-OFT on LIBERO with GRPO on NVIDIA CUDA, and covers LIBERO and ManiSkill
-on AMD ROCm, Huawei Ascend CANN, and Moore Threads MUSA. For the original
+on AMD ROCm, Huawei Ascend CANN, Moore Threads MUSA, and Kunlunxin XPU. For the original
 OpenVLA model, see :doc:`maniskill`.
 
 Overview
@@ -39,7 +39,7 @@ The linked simulator pages cover its other environments.
    .. grid-item-card:: Hardware
       :text-align: center
 
-      NVIDIA CUDA · :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA <openvla-oft-hardware>` (LIBERO · ManiSkill)
+      NVIDIA CUDA · :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA · Kunlunxin XPU <openvla-oft-hardware>` (LIBERO · ManiSkill)
 
 | **You'll do:** install → download a LIBERO-Goal checkpoint → set model paths → launch GRPO → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · hardware and drivers for your selected backend.
@@ -109,7 +109,7 @@ Setup and Run
 
 .. include:: _setup_common.rst
 
-NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei Ascend CANN, and Moore Threads MUSA support OpenVLA-OFT on LIBERO and ManiSkill through the shared platform installer and scheduler device API; other environments have separate hardware requirements.
+NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei Ascend CANN, Moore Threads MUSA, and Kunlunxin XPU support OpenVLA-OFT on LIBERO and ManiSkill through the shared platform installer and scheduler device API; other environments have separate hardware requirements.
 
 .. tab-set::
 
@@ -121,7 +121,8 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -139,7 +140,7 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_goal_grpo_openvlaoft
+         rlinf train libero_goal_grpo_openvlaoft
 
       The script loads the named YAML, creates actor, rollout, and environment workers according to ``cluster.component_placement``, and starts GRPO. Adjust placement and batch sizes for your devices; see :doc:`../../concepts/placement` and :doc:`../../resources/faq`.
 
@@ -162,7 +163,8 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform amd --rocm 6.4 embodied --model openvla-oft --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform amd --rocm 6.4 embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -182,7 +184,7 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_goal_grpo_openvlaoft
+         rlinf train libero_goal_grpo_openvlaoft
 
       **ManiSkill on AMD ROCm**
 
@@ -190,7 +192,8 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform amd --rocm 6.4 embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform amd --rocm 6.4 embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
       Configure CPU simulation:
 
@@ -200,7 +203,7 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openvlaoft
+         rlinf train maniskill_ppo_openvlaoft
 
    .. tab-item:: Huawei Ascend CANN
       :sync: ascend
@@ -221,7 +224,8 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform ascend embodied --model openvla-oft --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform ascend embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       .. include:: _ascend_torch.rst
 
@@ -243,7 +247,7 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_goal_grpo_openvlaoft
+         rlinf train libero_goal_grpo_openvlaoft
 
       **ManiSkill on Huawei Ascend CANN**
 
@@ -251,7 +255,8 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform ascend embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform ascend embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
       Configure CPU simulation:
 
@@ -261,7 +266,7 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openvlaoft
+         rlinf train maniskill_ppo_openvlaoft
 
    .. tab-item:: Moore Threads MUSA
       :sync: musa
@@ -276,7 +281,8 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform musa embodied --model openvla-oft --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform musa embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       RLinf detects MUSA devices and assigns them through the same placement configuration used on other GPU backends.
 
@@ -298,7 +304,7 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_goal_grpo_openvlaoft
+         rlinf train libero_goal_grpo_openvlaoft
 
       **ManiSkill on Moore Threads MUSA**
 
@@ -308,7 +314,8 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform musa embodied --venv openvla-oft --model openvla-oft --env libero && source openvla-oft/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform musa embodied --venv openvla-oft --model openvla-oft --env libero && source openvla-oft/bin/activate
 
       Configure CPU simulation:
 
@@ -318,7 +325,74 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openvlaoft
+         rlinf train maniskill_ppo_openvlaoft
+
+   .. tab-item:: Kunlunxin XPU
+      :sync: kunlun
+
+      **1. Install**
+
+      .. include:: _kunlun_libero.rst
+         :end-before: .. model-image
+
+      Inside the container, create and activate the OpenVLA-OFT environment.
+
+      .. code-block:: bash
+
+         pip install rlinf-cli
+         rlinf install --platform kunlun embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
+
+      .. include:: _kunlun_libero.rst
+         :start-after: .. model-image
+
+      The model image includes a preconfigured OpenVLA-OFT environment. Inside the container, activate the environment and install the RLinf CLI.
+
+      .. code-block:: bash
+
+         source switch_env openvla-oft
+         pip install rlinf-cli
+
+      **2. Download**
+
+      Download the OpenVLA-OFT SFT checkpoint for LIBERO-10.
+
+      .. code-block:: bash
+
+         hf download Haozhan72/Openvla-oft-SFT-libero10-traj1 --local-dir ./Openvla-oft-SFT-libero10-traj1
+
+      In ``examples/embodiment/config/libero_10_grpo_openvlaoft.yaml``, set ``actor.model.model_path`` to the downloaded checkpoint directory.
+
+      **3. Launch LIBERO**
+
+      .. include:: _libero_osmesa.rst
+         :end-before: .. end-osmesa-env
+
+      Start GRPO training.
+
+      .. code-block:: bash
+
+         rlinf train libero_10_grpo_openvlaoft
+
+      **ManiSkill on Kunlunxin XPU**
+
+      ManiSkill and LIBERO share the OpenVLA-OFT environment from step 1. Make sure the environment is active before running the commands below.
+
+      Download the OpenVLA-OFT base model and LoRA weights for ManiSkill.
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-OpenVLAOFT-ManiSkill-Base-Main --local-dir ./RLinf-OpenVLAOFT-ManiSkill-Base-Main
+         hf download RLinf/RLinf-OpenVLAOFT-ManiSkill-Base-Lora --local-dir ./RLinf-OpenVLAOFT-ManiSkill-Base-Lora
+
+      In ``examples/embodiment/config/maniskill_ppo_openvlaoft.yaml``, set ``actor.model.model_path`` to the base model directory and ``actor.model.lora_path`` to the directory containing the LoRA weights.
+
+      .. include:: _kunlun_maniskill.rst
+
+      Launch PPO training.
+
+      .. code-block:: bash
+
+         rlinf train maniskill_ppo_openvlaoft
 
 Visualization and Results
 -------------------------

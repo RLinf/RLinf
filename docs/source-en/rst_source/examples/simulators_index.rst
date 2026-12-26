@@ -130,6 +130,14 @@ For model-centric workflows (π₀ / π₀.₅, GR00T, …), see :doc:`vla_wam_i
 
       Inject observation delay and network emulation into simulated training to test deployment robustness.
 
+   .. grid-item-card:: RMBench
+      :img-top: https://rmbench.github.io/images/rmbench_tasks.jpg
+      :img-alt: RMBench
+      :link: embodied/rmbench
+      :link-type: doc
+
+      Fine-tune π₀.₅ with Short Memory and run closed-loop evaluation on bimanual tasks.
+
    .. grid-item-card:: RoboCasa
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/robocasa.jpeg
       :img-alt: RoboCasa benchmark
@@ -146,21 +154,21 @@ For model-centric workflows (π₀ / π₀.₅, GR00T, …), see :doc:`vla_wam_i
 
       Train π₀ with PPO on the RoboCasa365 benchmark suite.
 
-   .. grid-item-card:: RoboDojo (Eval Only)
+   .. grid-item-card:: RoboDojo
       :img-top: https://media.luminis-sim.com/media/home/teaser.png
       :img-alt: RoboDojo benchmark
       :link: embodied/robodojo
       :link-type: doc
 
-      Evaluate π₀.₅ checkpoints on the RoboDojo manipulation benchmark.
+      Train and evaluate π₀.₅ with PPO on the RoboDojo dual-arm manipulation benchmark.
 
-   .. grid-item-card:: RoboLab (Eval Only)
+   .. grid-item-card:: RoboLab
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/robolab.png
       :img-alt: RoboLab manipulation benchmark
       :link: embodied/robolab
       :link-type: doc
 
-      Evaluate π₀.₅ across 120 DROID manipulation tasks on RoboLab.
+      Train and evaluate π₀.₅ with PPO across 120 DROID manipulation tasks on RoboLab.
 
    .. grid-item-card:: RoboTwin
       :img-top: https://raw.githubusercontent.com/RoboTwin-Platform/RoboTwin/main/assets/files/50_tasks.gif
@@ -198,9 +206,10 @@ For model-centric workflows (π₀ / π₀.₅, GR00T, …), see :doc:`vla_wam_i
    MuJoCo Warp <embodied/mujoco_warp>
    PolaRiS <embodied/polaris>
    Real-World Simulator <embodied/real_simulator>
+   RMBench <embodied/rmbench>
    RoboCasa <embodied/robocasa>
    RoboCasa365 <embodied/robocasa365>
-   RoboDojo (Eval Only) <embodied/robodojo>
-   RoboLab (Eval Only) <embodied/robolab>
+   RoboDojo <embodied/robodojo>
+   RoboLab <embodied/robolab>
    RoboTwin <embodied/robotwin>
    RoboVerse <embodied/roboverse>

@@ -126,6 +126,12 @@ runner
      - How often to launch a validation rollout (``-1`` to disable).
    * - ``runner.save_interval``
      - Checkpoint frequency in trainer steps.
+   * - ``runner.enable_per_step_save``
+     - Boolean, default ``false``. Save a temporary checkpoint on each step between periodic saves (requires ``runner.task_type: reasoning``).
+   * - ``runner.max_ckpt_to_keep``
+     - Integer or ``null``. Maximum number of complete periodic checkpoints to keep. ``null`` and non-positive integers keep all checkpoints.
+   * - ``runner.resume_dir``
+     - Path to a complete step directory, or ``auto`` (Reasoning, Agent, and SuperMimic) to load the latest complete step. Leave unset to start from scratch. See :doc:`resume`.
    * - ``runner.seq_length``
      - Total sequence length (prompt + generated response) fed into models.
 
@@ -178,7 +184,7 @@ algorithm
    * - ``algorithm.loss_type``
      - Policy loss type (e.g., ``ppo``).
    * - ``algorithm.loss_agg_func``
-     - How to aggregate token losses (e.g., ``token-mean``).
+     - How to aggregate token losses: ``token-mean`` weights all valid tokens equally across the minibatch (unchanged by dynamic batching), while ``seq-mean-token-mean`` weights each sequence equally.
    * - ``algorithm.kl_beta``
      - Weight of the KL penalty added to rewards.
    * - ``algorithm.kl_penalty_type``
@@ -190,7 +196,7 @@ algorithm
    * - ``algorithm.calculate_entropy``
      - Whether to compute/persist entropy terms.
    * - ``algorithm.clip_ratio_c``
-     - Dual-clip constant for the pessimistic PPO bound (``null`` disables it).
+     - Dual-clip constant for the pessimistic PPO bound (``null`` or omitted disables it; set a finite number ``> 1.0`` to enable).
    * - ``algorithm.adv_type``
      - Advantage estimator type (e.g., ``grpo``).
    * - ``algorithm.normalize_advantages``
@@ -200,7 +206,7 @@ algorithm
    * - ``algorithm.early_stop_imp_ratio``
      - Stop an update early if ratios exceed this threshold.
    * - ``algorithm.use_valid_token_scale``
-     - Scale losses/advantages by valid-token masks.
+     - Enable token-budget micro-batch scaling in streaming pipeline mode, or use uniform token weights when multi-agent trajectory packing (``actor.pack_traj``) is enabled. Supported on Megatron and FSDP for non-embodied tasks; requires ``token-mean`` and empty ``algorithm.loss_scales`` (see :doc:`agentic_config`).
    * - ``algorithm.sampling_params.do_sample``
      - Deterministic decoding if False.
    * - ``algorithm.sampling_params.temperature``

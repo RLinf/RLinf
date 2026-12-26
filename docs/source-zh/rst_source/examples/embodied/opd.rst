@@ -81,7 +81,8 @@ OPD 以 teacher 与 student 在同一条 student 动作 token 序列上的 log-p
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
          hf download RLinf/RLinf-OpenVLAOFT-LIBERO-130-Base-Lora --local-dir ./RLinf-OpenVLAOFT-LIBERO-130-Base-Lora
          hf download RLinf/RLinf-OpenVLAOFT-LIBERO-130 --local-dir ./RLinf-OpenVLAOFT-LIBERO-130
 
@@ -101,7 +102,7 @@ OPD 以 teacher 与 student 在同一条 student 动作 token 序列上的 log-p
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_spatial_opd_openvlaoft
+         rlinf train libero_spatial_opd_openvlaoft
 
 .. note::
 

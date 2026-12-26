@@ -16,7 +16,7 @@
 
 import logging
 import os
-from typing import Optional, Union
+from typing import Any, Callable, Optional, Union
 
 import imageio
 import numpy as np
@@ -353,3 +353,65 @@ def save_rollout_video(
     for img in rollout_images:
         video_writer.append_data(img)
     video_writer.close()
+
+
+class RobocasaWorkerEnv:
+    """Single Robocasa/Robosuite instance hosted inside a :class:`BatchVectorEnv` worker."""
+
+    def __init__(self, env_fn: Callable[[], Any]) -> None:
+        self.env = env_fn()
+        self._saved_camera_sensors: dict[str, tuple[Any, Any]] = {}
+
+    @staticmethod
+    def _unwrap_robosuite(env: Any) -> Any:
+        cur = env
+        while hasattr(cur, "env"):
+            cur = cur.env
+        return cur
+
+    def set_camera_rendering(self, enabled: bool) -> None:
+        from rlinf.envs.utils import set_robosuite_camera_rendering
+
+        observables = getattr(self._unwrap_robosuite(self.env), "_observables", None)
+        if observables is None:
+            return
+        names = tuple(
+            name for name in observables if name.endswith(("_image", "_depth"))
+        )
+        set_robosuite_camera_rendering(
+            observables, names, enabled, self._saved_camera_sensors
+        )
+
+    def reset(self, **kwargs: Any) -> tuple[Any, dict[str, Any]]:
+        retval = self.env.reset(**kwargs)
+        if (
+            isinstance(retval, (tuple, list))
+            and len(retval) == 2
+            and isinstance(retval[1], dict)
+        ):
+            obs, info = retval[0], dict(retval[1])
+        else:
+            obs, info = retval, {}
+        get_ep_meta = getattr(self.env, "get_ep_meta", None)
+        if callable(get_ep_meta):
+            info["ep_meta"] = get_ep_meta()
+        return obs, info
+
+    def step(self, action: Any) -> tuple[Any, Any, Any, dict[str, Any]]:
+        obs, reward, done, info = self.env.step(action)
+        info = dict(info)
+        check_success = getattr(self.env, "_check_success", None)
+        if callable(check_success):
+            info["success"] = check_success()
+        get_ep_meta = getattr(self.env, "get_ep_meta", None)
+        if callable(get_ep_meta):
+            info["ep_meta"] = get_ep_meta()
+        return obs, reward, done, info
+
+    def reconfigure(self, env_fn: Callable[[], Any]) -> None:
+        self.env.close()
+        self.env = env_fn()
+        self._saved_camera_sensors.clear()
+
+    def close(self) -> None:
+        self.env.close()

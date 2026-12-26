@@ -121,7 +121,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env dosw1 && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env dosw1 && source .venv/bin/activate
 
       **2. Start AirBot services and calibrate target joints**
 
@@ -169,7 +170,7 @@ Setup and Run
 
          .. code-block:: bash
 
-            bash examples/embodiment/collect_data.sh dosw1_collect_data
+            rlinf collect dosw1_collect_data
 
          Position the follower arms via the leader arms, press ``s`` to start, teleoperate grasp and lift, then press ``d`` to save or ``r`` to discard. The script exits after ``runner.num_data_episodes`` (default ``20``) and writes ``<log_path>/demo_buffer/`` (and raw episodes in ``<log_path>/pickle_episode/``). Point RLPD training at the saved buffer:
 
@@ -188,7 +189,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env dosw1 && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env dosw1 && source .venv/bin/activate
          hf download RLinf/RLinf-ResNet10-pretrained --local-dir ./RLinf-ResNet10-pretrained
 
       **2. Start the Ray head**
@@ -288,16 +290,13 @@ Setup and Run
       .. code-block:: bash
 
          # Optional single-node dummy self-check (no hardware or cameras)
-         PYTHONPATH=$PWD python examples/embodiment/train_embodied_agent.py \
-             --config-path "$PWD/tests/e2e_tests/embodied" \
-             --config-name dosw1_dummy_sac_mlp_pick \
-             runner.max_epochs=1
+         rlinf train tests/e2e_tests/embodied/dosw1_dummy_sac_mlp_pick.yaml runner.max_epochs=1
 
          # Synchronous real-world training
-         bash examples/embodiment/run_realworld.sh dosw1_pick_sac_flow
+         rlinf train dosw1_pick_sac_flow
 
          # Asynchronous real-world training
-         bash examples/embodiment/run_realworld_async.sh dosw1_pick_sac_flow_async
+         rlinf train dosw1_pick_sac_flow_async
 
 Results and Troubleshooting
 ---------------------------
@@ -311,7 +310,7 @@ Monitor training on the Ray head node with ``tensorboard --logdir ./logs --port 
    * - Symptom
      - Fix
    * - ``ImportError: airbot_sdk is not installed`` on robot node
-     - Export ``DOSW1_SDK_WHEEL`` and ``DOSW1_API_PATH`` pointing to your SDK files and re-run ``install.sh``; for hardware-free checks set ``is_dummy: true``.
+     - Export ``DOSW1_SDK_WHEEL`` and ``DOSW1_API_PATH`` pointing to your SDK files and re-run ``rlinf install``; for hardware-free checks set ``is_dummy: true``.
    * - ``TimeoutError`` waiting for DOS-W1 state (5 s)
      - Confirm AirBot services are running (``sh ~/dos_w1/airbot/whole_start.sh``), verify ``robot_url`` and ports 50050–50053, and test TCP connectivity from the GPU node.
    * - ``RuntimeError: DOSW1Connection is not connected``

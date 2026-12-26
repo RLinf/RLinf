@@ -18,6 +18,7 @@ cluster:
     actor,env,rollout: 0
 
 runner:
+  type: embodied
   logger:
     log_path: /workspace/results/g1_mimic_supermimic
     experiment_name: ci-test

@@ -7,7 +7,7 @@ DAgger
 
    一个 DAgger 训练循环。
 
-**DAgger** （Dataset Aggregation）是一种模仿学习算法：它让学生策略与环境交互，再让专家策略对访问到的状态重新标注，并持续聚合这些带专家标签的轨迹用于后续训练。本页介绍 RLinf 中基于模拟器的具身 DAgger 工作流，支持 MLP 和 Pi0 模型，以及 **同步** 和 **异步** 两种训练流程。
+**DAgger** （Dataset Aggregation）是一种模仿学习算法：它让学生策略与环境交互，再让专家策略对访问到的状态重新标注，并持续聚合这些带专家标签的轨迹用于后续训练。RLinf 的 MLP 和 Pi0 示例支持同步与异步 DAgger，下面的 Cosmos3-Edge LIBERO-10 示例使用异步训练和在线 LeRobot 数据采集。
 
 真实世界中 Franka 的 HG-DAgger 全流程请参考 :doc:`hg-dagger`。
 
@@ -27,7 +27,7 @@ DAgger
    .. grid-item-card:: 模型
       :text-align: center
 
-      MLP · π₀
+      MLP · π₀ · Cosmos3-Edge
 
    .. grid-item-card:: 环境 / 数据
       :text-align: center
@@ -39,7 +39,7 @@ DAgger
 
       Sync · Async
 
-| **你将完成：** 安装 → 设置学生/专家检查点 → 运行 ``run_embodiment.sh``\ （或 ``run_async.sh``）→ 观察 ``env/success_once``。
+| **你将完成：** 安装 → 设置学生/专家检查点 → 运行 ``rlinf train``\ （或加 ``--async``）→ 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 学生与专家检查点（见下文步骤）。
 
 支持的配置
@@ -64,6 +64,9 @@ DAgger
    * - π₀
      - LIBERO-Spatial（在线 LeRobot）
      - ``libero_spatial_dagger_openpi_lerobot.yaml``
+   * - Cosmos3-Edge
+     - LIBERO-10（异步，在线 LeRobot）
+     - ``libero_10_dagger_cosmos3.yaml``
 
 DAgger 工作原理
 ----------------------------------------
@@ -106,7 +109,8 @@ DAgger 工作原理
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
          hf download RLinf/RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT --local-dir ./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT
 
       在 ``examples/embodiment/config/libero_spatial_dagger_openpi.yaml``\ （在线 LeRobot 对应 ``libero_spatial_dagger_openpi_lerobot.yaml``）中填写学生和专家路径（rollout 会自动沿用 ``actor.model.model_path``）：
@@ -126,12 +130,12 @@ DAgger 工作原理
       .. code-block:: bash
 
          # 同步模式
-         bash examples/embodiment/run_embodiment.sh libero_spatial_dagger_openpi
-         bash examples/embodiment/run_embodiment.sh libero_spatial_dagger_openpi_lerobot
+         rlinf train libero_spatial_dagger_openpi
+         rlinf train libero_spatial_dagger_openpi_lerobot
 
          # 异步模式
-         bash examples/embodiment/run_async.sh libero_spatial_dagger_openpi
-         bash examples/embodiment/run_async.sh libero_spatial_dagger_openpi_lerobot
+         rlinf train --async libero_spatial_dagger_openpi
+         rlinf train --async libero_spatial_dagger_openpi_lerobot
 
    .. tab-item:: RoboTwin（Pi0）
       :sync: robotwin
@@ -141,7 +145,8 @@ DAgger 工作原理
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robotwin && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env robotwin && source .venv/bin/activate
          hf download RLinf/RLinf-Pi0-RoboTwin-SFT-adjust_bottle --local-dir ./RLinf-Pi0-RoboTwin-SFT-adjust_bottle
 
       在 ``examples/embodiment/config/robotwin_adjust_bottle_dagger_openpi.yaml`` 中填写学生模型、专家模型和 RoboTwin 资产路径：
@@ -167,8 +172,8 @@ DAgger 工作原理
       .. code-block:: bash
 
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
-         # 同步模式（异步模式换为 run_async.sh）
-         bash examples/embodiment/run_embodiment.sh robotwin_adjust_bottle_dagger_openpi
+         # 同步模式（异步模式追加 --async）
+         rlinf train robotwin_adjust_bottle_dagger_openpi
 
    .. tab-item:: ManiSkill（MLP）
       :sync: maniskill
@@ -178,7 +183,8 @@ DAgger 工作原理
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       在 ``examples/embodiment/config/maniskill_dagger_mlp.yaml`` 中配置专家 checkpoint（可来自 :doc:`mlp` 的 PPO 训练结果）和可选学生 warm start：
 
@@ -192,8 +198,47 @@ DAgger 工作原理
 
       .. code-block:: bash
 
-         # 同步模式（异步模式换为 run_async.sh）
-         bash examples/embodiment/run_embodiment.sh maniskill_dagger_mlp
+         # 同步模式（异步模式追加 --async）
+         rlinf train maniskill_dagger_mlp
+
+   .. tab-item:: LIBERO-10（Cosmos3-Edge）
+      :sync: cosmos3-libero
+
+      在 RLinf 仓库中安装 Cosmos3 和 LIBERO 环境。
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         rlinf install embodied --model cosmos3 --env libero && source .venv/bin/activate
+
+      按 :doc:`sft_cosmos3` 准备 PyTorch Distributed Checkpoint（DCP）格式的 Cosmos3-Edge 基座权重、tokenizer 和 Wan2.2 VAE。选取两份 LIBERO SFT 权重，用 ``ckpt_path`` 初始化学生模型，用 ``expert_ckpt_path`` 加载专家模型。专家模型负责重新标注学生采集的轨迹。
+
+      在 ``examples/embodiment/config/libero_10_dagger_cosmos3.yaml`` 中填写下列路径。学生和专家默认共用同一个 DCP 目录。为在线采集的 LeRobot 数据指定一个可写目录。
+
+      .. code-block:: yaml
+
+         runner:
+           ckpt_path: /path/to/student/actor/model_state_dict/full_weights.pt
+           expert_ckpt_path: /path/to/expert/actor/model_state_dict/full_weights.pt
+         actor:
+           model:
+             model_path: /path/to/Cosmos3-Edge-DCP
+             tokenizer_path: /path/to/Cosmos3-Edge
+             wan_vae_path: /path/to/Wan2.2_VAE.pth
+             action_stats_path: null
+         algorithm:
+           dagger:
+             online_lerobot:
+               data_path: /path/to/dataset
+
+      保留 ``action_stats_path: null`` 即可使用 ``cosmos-framework`` 自带的 LIBERO 动作归一化统计。运行以下命令启动单节点异步训练。
+
+      .. code-block:: bash
+
+         rlinf train --async libero_10_dagger_cosmos3
+
+      默认每 100 个训练步在 LIBERO-10 上评估一次学生模型。在 TensorBoard 中查看 ``eval/success_once`` 成功率曲线。
 
 .. dropdown:: 在线 LeRobot DAgger
 

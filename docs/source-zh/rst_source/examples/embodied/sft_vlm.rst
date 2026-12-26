@@ -37,10 +37,10 @@ Qwen-VL 监督微调
 
       1–2 节点 · GPU
 
-| **你将完成：** 安装环境 → 下载模型与 Robo2VLM → 修改配置 → 启动 ``run_vlm_sft.sh`` → 观察 loss 与评估准确率。
+| **你将完成：** 安装环境 → 下载模型与 Robo2VLM → 修改配置 → 运行 ``rlinf train`` → 观察 loss 与评估准确率。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · Qwen-VL 权重 · Robo2VLM 数据集。
 
-本示例围绕启动脚本 ``examples/sft/run_vlm_sft.sh`` 和训练配置 ``examples/sft/config/qwen2_5_vl_sft_vlm.yaml`` 展开。
+本示例通过 ``rlinf train`` 启动训练配置 ``examples/sft/config/qwen2_5_vl_sft_vlm.yaml``。
 
 安装与运行
 ----------
@@ -58,7 +58,8 @@ Qwen-VL 监督微调
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic --engine sglang && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install agentic --engine sglang && source .venv/bin/activate
          hf download Qwen/Qwen2.5-VL-3B-Instruct --local-dir ./Qwen2.5-VL-3B-Instruct
          hf download keplerccc/Robo2VLM-1 --repo-type dataset --local-dir ./Robo2VLM-1
 
@@ -90,7 +91,7 @@ Qwen-VL 监督微调
 
       .. code-block:: bash
 
-         bash examples/sft/run_vlm_sft.sh qwen2_5_vl_sft_vlm
+         rlinf train qwen2_5_vl_sft_vlm
 
 .. dropdown:: 进阶配置与字段说明
 

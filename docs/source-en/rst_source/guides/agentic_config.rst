@@ -8,6 +8,8 @@ configuration described in :doc:`basic_config`.
 runner
 ---------------
 
+Sequence lengths vary widely in reasoning and multi-turn agent training, so fixed micro-batches either waste GPU memory or trigger OOM. Set ``runner.enable_dynamic_batch_size: True`` and tune ``runner.max_tokens_per_mbs`` to fit GPU memory—RLinf packs variable-length sequences dynamically on both Megatron and FSDP without changing built-in loss objectives or monitoring metrics.
+
 .. code:: yaml
 
   runner:
@@ -21,10 +23,18 @@ runner
    * - Parameter
      - Description
    * - ``runner.enable_dynamic_batch_size``
-     - Whether to use dynamic batch size when training with Megatron.
+     - Pack variable-length sequences dynamically into micro-batches (supported by Megatron actors/critics and FSDP actors).
    * - ``runner.max_tokens_per_mbs``
-     - Upper limit of tokens in a Megatron micro-batch when dynamic batching is
-       enabled.
+     - Maximum number of tokens packed into one micro-batch when dynamic batching is enabled.
+
+.. dropdown:: Choosing Loss Weighting and Allowed Config Combinations
+
+   Dynamic batching is purely a memory and throughput optimization—switching it on does not change any built-in ``algorithm.loss_agg_func`` objective:
+
+   - **Single-turn actors and critics**: ``token-mean`` weights every valid token equally across the minibatch, while ``seq-mean-*`` weights each sequence equally. Set ``algorithm.loss_agg_func: "seq-mean-token-mean"`` if you want per-sequence GRPO weighting.
+   - **Multi-agent training**: When ``algorithm.loss_scales`` is configured, or when ``actor.pack_traj`` packs multiple turns into one sequence (without a critic model), RLinf keeps per-sequence and per-turn weights intact under dynamic batching.
+   - **Uniform token weights with trajectory packing**: To weight every action token equally even with ``actor.pack_traj: True``, leave ``algorithm.loss_scales`` empty and set ``algorithm.use_valid_token_scale: True``.
+   - **Unsupported combinations**: ``algorithm.use_valid_token_scale: True`` requires ``token-mean``, a non-embodied ``runner.task_type``, and empty ``algorithm.loss_scales``; enabling ``critic.use_critic_model`` also rejects non-empty loss scales.
 
 algorithm
 ---------------
@@ -105,6 +115,7 @@ rollout
     cuda_graph_max_bs: 128
 
     sglang:
+      backend_type: server        # [server, engine]
       attention_backend: triton   # [flashinfer, triton]
       decode_log_interval: 500000
       use_torch_compile: False
@@ -164,6 +175,8 @@ rollout
 
    * - Parameter
      - Description
+   * - ``rollout.sglang.backend_type``
+     - Launch SGLang as a managed HTTP subprocess (``server``, recommended) or in-process (``engine``, default for legacy synchronous configs). Required to be ``server`` for async training, :doc:`session_server`, and ``rollout.sglang.env``.
    * - ``rollout.sglang.attention_backend``
      - Attention kernel backend (``flashinfer`` or ``triton``).
    * - ``rollout.sglang.decode_log_interval``
@@ -172,6 +185,37 @@ rollout
      - Enable ``torch.compile`` inside SGLang.
    * - ``rollout.sglang.torch_compile_max_bs``
      - Max batch size eligible for ``torch.compile``.
+   * - ``rollout.sglang.env``
+     - String key-value environment variables for ``server`` subprocesses (quote numbers such as ``"1"`` in YAML). When :doc:`session_server` is enabled, set ``session_server.engine_keep_alive_s`` instead of ``SGLANG_TIMEOUT_KEEP_ALIVE``.
+   * - ``rollout.sglang.<option>``
+     - Additional SGLang options, forwarded in both ``engine`` and ``server`` modes and checked against the installed SGLang version when rollout workers initialize.
+
+Example ``rollout.sglang`` tuning block:
+
+.. code:: yaml
+
+  rollout:
+    sglang:
+      backend_type: server
+      attention_backend: flashinfer
+      # Speculative decoding (checkpoints with NEXTN / MTP draft heads only)
+      # speculative_algorithm: NEXTN
+      # speculative_eagle_topk: 1
+      # speculative_num_steps: 3
+      # speculative_num_draft_tokens: 4
+      # speculative_attention_mode: decode
+      # Hybrid Mamba cache tuning (hybrid Mamba models only)
+      # max_mamba_cache_size: 160
+      # mamba_scheduler_strategy: extra_buffer   # mamba_radix_cache_strategy on SGLang 0.5.22+
+      # Subprocess environment variables (supported with backend_type: server)
+      # env:
+      #   SGLANG_MM_PRECOMPUTE_HASH: "1"
+
+Do not set runtime-assigned or RLinf-managed fields (such as ``host``, ``port``, ``pp_size``, or ``load_format``) or options already managed at the top level of ``rollout`` (such as tensor parallelism, GPU memory utilization, or CUDA graph batch size).
+
+.. note::
+
+   For speculative decoding in RL training, leave SGLang's acceptance thresholds unset or set them to ``1.0``; RLinf rejects other values to keep rollout sampling unbiased. Only Megatron Qwen3.5 with ``actor.model.load_mtp: true`` syncs draft weights from the actor. For other models, RLinf loads draft weights from the checkpoint and preserves them across GPU memory offload and resume.
 
 **vLLM backend (``rollout.vllm``):**
 
@@ -303,6 +347,7 @@ actor
       gradient_accumulation_fusion: False
       moe_token_dispatcher_type: alltoall
       use_cpu_initialization: False
+      lm_head_chunk_size: 0
 
     optim:
       optimizer: adam
@@ -466,6 +511,8 @@ actor
      - MoE token dispatcher (e.g., ``alltoall``).
    * - ``actor.model.use_cpu_initialization``
      - Initialize weights on CPU to reduce GPU spikes.
+   * - ``actor.model.lm_head_chunk_size``
+     - Tokens per LM head chunk to lower peak GPU memory during actor log-prob and training passes (positive integer, e.g., ``256``, or CLI ``++actor.model.lm_head_chunk_size=256``; ``0`` disables). Megatron RL actors only (single-turn reasoning and multi-turn agents); requires ``algorithm.entropy_bonus=0``.
 
 **Optimizer**
 
@@ -556,9 +603,21 @@ actor
    * - ``actor.megatron.distributed_timeout_minutes``
      - Backend communication timeout.
    * - ``actor.megatron.ckpt_format``
-     - Checkpoint format (e.g., ``torch``).
+     - Checkpoint format: defaults to ``torch_dist`` when ``use_dist_ckpt`` is ``true`` and ``torch`` otherwise. If set explicitly, it must match ``use_dist_ckpt``.
    * - ``actor.megatron.use_dist_ckpt``
      - Use distributed (sharded) checkpointing.
+   * - ``actor.megatron.async_save``
+     - Boolean, default ``false``. Write checkpoints in the background (requires ``runner.task_type: reasoning`` and ``use_dist_ckpt: true``). See :doc:`resume`.
+   * - ``actor.megatron.async_strategy``
+     - Async queue strategy. RLinf supports only ``mcore`` (default).
+   * - ``actor.megatron.ckpt_fully_parallel_save``
+     - Boolean, default ``false``. Distribute checkpoint writes across data-parallel ranks.
+   * - ``actor.megatron.ckpt_fully_parallel_save_process_group``
+     - With fully parallel saves enabled, the data-parallel group (``dp``) shares the writes by default. Set ``ep_dp`` to use the expert data-parallel group on Megatron-Core 0.17 or later.
+   * - ``actor.megatron.dist_ckpt_strictness``
+     - Controls how Megatron handles key mismatches when loading distributed checkpoints. The default ``assume_ok_unexpected`` skips the upfront key check. Use ``raise_all`` to fail on missing or extra keys.
+   * - ``actor.megatron.save_hf_ckpt``
+     - Boolean, default ``true``. Export Hugging Face weights with Megatron-Bridge on periodic saves.
    * - ``actor.megatron.tp_comm_bootstrap_backend``
      - Backend used for TP bootstrap (e.g., ``nccl``).
    * - ``actor.megatron.tp_comm_overlap_cfg``
@@ -605,6 +664,14 @@ Used when ``actor.training_backend`` is ``fsdp``.
      - Description
    * - ``actor.fsdp_config.strategy``
      - FSDP strategy: ``fsdp`` or ``fsdp2`` (case-insensitive).
+   * - ``actor.fsdp_config.async_save``
+     - Boolean, default ``false``. Write actor DCP checkpoints in the background (requires ``runner.task_type: reasoning``; falls back to synchronous saves when EMA is enabled). See :doc:`resume`.
+   * - ``actor.fsdp_config.async_save_pinned_memory``
+     - Boolean, default ``true``. Use pinned CPU memory for async checkpoint staging buffers.
+   * - ``actor.fsdp_config.async_save_thread_count``
+     - Integer >= 1, default ``1``. Number of writer threads per rank for asynchronous DCP saves.
+   * - ``actor.fsdp_config.save_full_model_weights``
+     - Boolean, default ``true``. Export full model weights on periodic saves.
    * - ``actor.fsdp_config.sharding_strategy``
      - Sharding strategy: ``full_shard``, ``shard_grad_op``, ``hybrid_shard``, or
        ``no_shard``.

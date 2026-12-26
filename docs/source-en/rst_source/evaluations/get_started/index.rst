@@ -18,7 +18,7 @@ Pick this section to understand RLinf's embodied evaluation layout, install depe
       :link: ../../start/installation
       :link-type: doc
 
-      Install embodied dependencies with ``requirements/install.sh`` and configure benchmark variables.
+      Install embodied dependencies with ``rlinf install`` and configure benchmark variables.
 
    .. grid-item-card:: Quick Tour
       :link: quick_tour

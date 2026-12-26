@@ -23,7 +23,11 @@ from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
 from rlinf.utils.distributed import ScopedTimer
 from rlinf.utils.metric_logger import MetricLogger
-from rlinf.utils.runner_utils import EarlyStopController, check_progress
+from rlinf.utils.runner_utils import (
+    EarlyStopController,
+    check_progress,
+    cleanup_old_checkpoints,
+)
 
 if TYPE_CHECKING:
     from rlinf.workers.reward.reward_worker import FSDPRewardWorker
@@ -195,6 +199,12 @@ class SFTRunner:
         if is_best and self.early_stop is not None:
             logger.info(
                 f"Saved best model (val_acc={self.early_stop.best_val_acc:.4f}) to {base_output_dir}"
+            )
+        if not is_best:
+            cleanup_old_checkpoints(
+                os.path.dirname(base_output_dir),
+                self.cfg.runner.get("max_ckpt_to_keep", None),
+                keep_steps={self.global_step},
             )
 
     def set_max_steps(self) -> None:

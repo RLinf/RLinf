@@ -33,9 +33,8 @@ from rlinf.data.schema.embodied_types import (
     RTCActionResponse,
     RTCRequest,
 )
-from rlinf.envs import SupportedEnvType
-from rlinf.envs.action_utils import prepare_actions
 from rlinf.envs.layout import EnvLayout
+from rlinf.envs.utils import get_env_attr
 from rlinf.scheduler import Channel
 from rlinf.workers.env.env_worker import EnvWorker
 
@@ -75,12 +74,20 @@ class RTCEnvWorker(EnvWorker):
             f"{list(self.cfg.env.eval.envs)}."
         )
 
+        from rlinf.envs import EnvRegistry
+
         env_type = self.eval_assignment.cfg.env_type
+        env_dir = (
+            self.eval_assignment.cfg.get("dir", None)
+            or self.cfg.env.eval.get("dir", None)
+            or self.cfg.env.get("dir", None)
+            or ".rlinf"
+        )
         chunk_pause_seconds = float(rtc_cfg.get("chunk_pause_seconds", 0.0))
         inject_delay_ms = float(rtc_cfg.get("inject_delay_ms", 0.0))
         fixed_delay_steps = int(rtc_cfg.get("fixed_delay_steps", 0))
 
-        if SupportedEnvType(env_type) is SupportedEnvType.REAL:
+        if EnvRegistry.get(env_type, env_dir=env_dir).physical:
             assert chunk_pause_seconds == 0.0, (
                 f"RTC real-world evaluation: chunk_pause_seconds must be 0.0 "
                 f"(real robot has real execution time), got {chunk_pause_seconds}."
@@ -214,14 +221,9 @@ class RTCEnvWorker(EnvWorker):
 
     def _prepare_rtc_actions(self, rtc_response: RTCActionResponse):
         """Prepare and optionally rewrite gripper actions from an RTC response."""
-        chunk_actions = prepare_actions(
-            raw_chunk_actions=rtc_response.actions,
-            env_type=self.eval_assignment.cfg.env_type,
-            model_type=self.model_cfg.model_type,
-            num_action_chunks=self.model_cfg.num_action_chunks,
-            action_dim=self.model_cfg.action_dim,
-            policy=self.model_cfg.get("policy_setup", None),
-            wm_env_type=self.eval_assignment.cfg.get("wm_env_type", None),
+        ctx = self._build_action_context(self.eval_assignment)
+        chunk_actions = self._prepare_actions(
+            self.eval_env_list[0], rtc_response.actions, ctx
         )
         return self._maybe_rewrite_eval_chunk_gripper(chunk_actions)
 
@@ -246,9 +248,7 @@ class RTCEnvWorker(EnvWorker):
         )
 
         for eval_rollout_epoch in range(self.eval_rollout_epoch):
-            self.eval_env_list[stage_id].is_start = True
-
-            extracted_obs, infos = self.eval_env_list[stage_id].reset()
+            extracted_obs, infos = self._reset_env_start(self.eval_env_list[stage_id])
             env_output = EnvOutput(
                 obs=extracted_obs,
                 final_obs=(
@@ -386,10 +386,10 @@ class RTCEnvWorker(EnvWorker):
         )
 
         for stage_id in range(self.stage_num):
-            if self.eval_enable_offload and hasattr(
-                self.eval_env_list[stage_id], "offload"
-            ):
-                self.eval_env_list[stage_id].offload()
+            if self.eval_enable_offload:
+                offload_fn = get_env_attr(self.eval_env_list[stage_id], "offload")
+                if callable(offload_fn):
+                    offload_fn()
 
         for key, value in eval_metrics.items():
             eval_metrics[key] = torch.cat(value, dim=0).contiguous().cpu()

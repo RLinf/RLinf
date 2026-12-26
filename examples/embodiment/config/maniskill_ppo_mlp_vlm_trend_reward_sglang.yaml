@@ -70,7 +70,7 @@ algorithm:
   entropy_bonus: 0
   clip_ratio_high: 0.1
   clip_ratio_low: 0.1
-  clip_ratio_c: 3.0
+  clip_ratio_c: null
   value_clip: 1.0
   huber_delta: 10.0
   gamma: 0.99

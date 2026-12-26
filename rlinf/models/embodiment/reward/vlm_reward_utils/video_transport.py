@@ -15,11 +15,13 @@
 """Lossless transport of single-sample VLM processor outputs."""
 
 import base64
-import io
+import importlib.util
 from typing import Any
 
 import numpy as np
 import torch
+
+from rlinf.scheduler.transport.codec import BinaryFrameCodec
 
 VIDEO_INPUT_KEY = "rlinf_video_inputs_v1"
 _VIDEO_FIELDS = {
@@ -33,29 +35,53 @@ _VIDEO_FIELDS = {
 }
 
 
+def _build_video_codec() -> BinaryFrameCodec:
+    has_lz4 = (
+        BinaryFrameCodec._load_native_tensor_codec("lz4") is not None
+        or importlib.util.find_spec("lz4.block") is not None
+    )
+    return BinaryFrameCodec(
+        compression="lz4" if has_lz4 else "none",
+        strict_types=True,
+    )
+
+
+_VIDEO_CODEC = _build_video_codec()
+
+
 def encode_video_inputs(inputs: dict[str, Any]) -> dict[str, str]:
     """Encode one unpadded processor sample without changing pixels or tokens."""
     unexpected = set(inputs) - _VIDEO_FIELDS
     if unexpected:
         raise ValueError(f"Unsupported video processor fields: {sorted(unexpected)}")
-    arrays = {
-        key: value.detach().cpu().numpy()
-        if isinstance(value, torch.Tensor)
-        else np.asarray(value)
-        for key, value in inputs.items()
-    }
-    stream = io.BytesIO()
-    np.savez_compressed(stream, **arrays)
-    return {VIDEO_INPUT_KEY: base64.b64encode(stream.getvalue()).decode("ascii")}
+    tensors: dict[str, torch.Tensor] = {}
+    for key, value in inputs.items():
+        if isinstance(value, torch.Tensor):
+            tensors[key] = value.detach().cpu().contiguous()
+        else:
+            arr = np.asarray(value)
+            if arr.dtype.hasobject:
+                raise ValueError(
+                    f"Video field {key!r} has object dtype; allow_pickle=False."
+                )
+            tensors[key] = torch.from_numpy(np.ascontiguousarray(arr).copy())
+    frame = _VIDEO_CODEC.encode(tensors)
+    return {VIDEO_INPUT_KEY: base64.b64encode(frame).decode("ascii")}
 
 
 def decode_video_inputs(payload: dict[str, str]) -> dict[str, torch.Tensor]:
     """Decode and validate one sample; object arrays and pickle are disallowed."""
     raw = base64.b64decode(payload[VIDEO_INPUT_KEY], validate=True)
-    with np.load(io.BytesIO(raw), allow_pickle=False) as archive:
-        if set(archive.files) - _VIDEO_FIELDS:
-            raise ValueError("Unsupported video processor fields")
-        tensors = {key: torch.from_numpy(archive[key].copy()) for key in archive.files}
+    decoded = _VIDEO_CODEC.decode(raw)
+    if not isinstance(decoded, dict) or set(decoded) - _VIDEO_FIELDS:
+        raise ValueError("Unsupported video processor fields")
+    tensors: dict[str, torch.Tensor] = {}
+    for key, value in decoded.items():
+        if not isinstance(value, torch.Tensor):
+            raise ValueError(
+                f"Expected torch.Tensor for video field {key!r}, got {type(value).__name__}."
+            )
+        tensors[key] = value
     for name in ("input_ids", "pixel_values_videos", "video_grid_thw"):
         if name not in tensors:
             raise ValueError(f"Missing video processor field: {name}")

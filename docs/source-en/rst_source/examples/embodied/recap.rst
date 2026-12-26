@@ -66,7 +66,8 @@ Installation
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
 
 Download the Model
@@ -76,7 +77,7 @@ The RECAP pipeline requires the following pretrained models:
 
 - **SigLIP2-so400m**: Vision encoder for Step 2 value model training
 - **Gemma3-270M**: Language model for Step 2 value model training
-- **pi0.5 base (PyTorch)**: Policy model for Step 4 CFG training. Refer to `openpi <https://github.com/Physical-Intelligence/openpi>`_ for obtaining model weights and converting to PyTorch format
+- **π₀.₅ base (PyTorch)**: Policy model for Step 4 CFG training. Supports RLinf OpenPI PyTorch checkpoints (see :doc:`OpenPI SFT <sft_openpi>`) as well as official `openpi <https://github.com/Physical-Intelligence/openpi>`_ PyTorch checkpoints (auto-mapped in memory on load)
 
 .. tab-set::
 
@@ -277,7 +278,7 @@ The training script automatically initializes the Ray cluster:
 
 .. code-block:: bash
 
-   bash examples/offline_rl/advantage_labeling/recap/run_value_sft.sh recap_value_model_sft
+   rlinf train recap_value_model_sft
 
 .. dropdown:: Advanced configuration (optional)
 
@@ -477,11 +478,11 @@ Set ``data.advantage_tag``, dataset paths, and ``actor.model.model_path`` in ``e
 
 .. code-block:: bash
 
-   bash examples/offline_rl/policy_optimization/cfg_rl/run_cfg_rl.sh cfg_rl_openpi
+   rlinf train cfg_rl_openpi
 
 .. dropdown:: Advanced configuration (optional)
 
-   The shipped config already sets CFG conditioning, batch size, and optimizer defaults:
+   The shipped config uses ``hybrid_engines/openpi_fsdp`` (FP32 master weights with BF16 compute) alongside the CFG conditioning, batch size, and optimizer defaults:
 
    .. code-block:: yaml
 
@@ -492,8 +493,13 @@ Set ``data.advantage_tag``, dataset paths, and ``actor.model.model_path`` in ``e
         micro_batch_size: 32
         global_batch_size: 512
         model:
+          model_type: "openpi"
+          precision: fp32
           openpi:
+            embed_dtype: bf16
+            task: "cfg"
             config_name: "pi05_libero"
+            guidance_type: "positive"
             positive_only_conditional: true
             unconditional_prob: 0.1
             cfgrl_guidance_scale: 1.0
@@ -502,6 +508,15 @@ Set ``data.advantage_tag``, dataset paths, and ``actor.model.model_path`` in ``e
           lr_scheduler: cosine
           lr_warmup_steps: 5000
           total_training_steps: 30000
+        fsdp_config:
+          sharding_strategy: "full_shard"
+          use_orig_params: true
+          gradient_checkpointing: true
+          gradient_checkpointing_use_reentrant: false
+          mixed_precision:
+            param_dtype: bf16
+            reduce_dtype: fp32
+            buffer_dtype: fp32
 
    .. list-table::
       :header-rows: 1
@@ -513,6 +528,12 @@ Set ``data.advantage_tag``, dataset paths, and ``actor.model.model_path`` in ``e
       * - ``data.advantage_tag``
         - ``null``
         - Matches Step 3's ``advantage.tag`` for reading advantage labels
+      * - ``actor.model.openpi.task``
+        - ``cfg``
+        - Selects the OpenPI CFG task wrapper (``Pi0CFG``) on ``model_type: openpi``
+      * - ``actor.model.openpi.guidance_type``
+        - ``positive``
+        - Guidance branch at inference (``positive``, ``negative``, or ``no_guide``). ``negative`` requires ``positive_only_conditional: false``
       * - ``actor.model.openpi.positive_only_conditional``
         - ``true``
         - Only positive samples serve as conditional inputs. When ``false``, both positive and negative samples are conditional
@@ -525,6 +546,9 @@ Set ``data.advantage_tag``, dataset paths, and ``actor.model.model_path`` in ``e
       * - ``actor.model.openpi.config_name``
         - ``pi05_libero``
         - Data transform config. Use ``pi05_libero`` for LIBERO, ``pi05_maniskill_sim_real_co_training`` for Franka
+      * - ``actor.model.openpi_data.norm_stats_path``
+        - ``null``
+        - Optional explicit path to ``norm_stats.json`` when starting from an RLinf FSDP checkpoint that does not bundle normalization stats
       * - ``data.balance_dataset_weights``
         - ``true``
         - Balance sampling weights by dataset size
@@ -533,6 +557,33 @@ Set ``data.advantage_tag``, dataset paths, and ``actor.model.model_path`` in ``e
 
 - ``train/actor/loss``: Policy training loss
 - ``train/actor/grad_norm``: Gradient norm
+
+.. _recap-cfg-eval:
+
+**Evaluating CFG Checkpoints**
+
+Standard OpenPI evaluation YAMLs default to unguided sampling (``task: eval``) and omit CFG keys. To evaluate a Step 4 checkpoint directly from ``full_weights.pt`` with CFG guidance, copy ``evaluations/libero/libero_10_openpi_pi05_eval.yaml`` and configure the runner type, timestamped checkpoint path, guidance parameters, and normalization stats:
+
+.. code-block:: yaml
+
+   runner:
+     type: embodied
+
+   rollout:
+     model:
+       model_path: "/path/to/logs/<YYYYMMDD-HH:MM:SS>-cfg_rl_openpi/cfg_sft/checkpoints/global_step_30000"
+       openpi:
+         task: "cfg"
+         guidance_type: "positive"     # use "no_guide" for an unguided baseline
+         cfgrl_guidance_scale: 1.5
+       openpi_data:
+         norm_stats_path: "/path/to/pi05_base/physical-intelligence/libero/norm_stats.json"
+
+Then launch evaluation with:
+
+.. code-block:: bash
+
+   rlinf eval ./libero_10_openpi_pi05_cfg_eval.yaml
 
 
 .. dropdown:: Visualize Advantages (optional)

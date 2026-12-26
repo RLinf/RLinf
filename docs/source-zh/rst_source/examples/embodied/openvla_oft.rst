@@ -7,7 +7,7 @@ OpenVLA-OFT 强化学习
 
    原始 OFT 微调研究的 LIBERO 结果（图片来源：`OpenVLA-OFT 项目 <https://openvla-oft.github.io/>`__）。
 
-使用 RLinf 对 OpenVLA-OFT 做强化学习微调。本页介绍 NVIDIA CUDA 上的 LIBERO + GRPO 训练流程，以及 AMD ROCm、华为昇腾 CANN 和摩尔线程 MUSA 上的 LIBERO 与 ManiSkill 运行步骤。原始 OpenVLA 模型的训练流程见 :doc:`maniskill`。
+使用 RLinf 对 OpenVLA-OFT 做强化学习微调。本页介绍 NVIDIA CUDA 上的 LIBERO + GRPO 训练流程，以及 AMD ROCm、华为昇腾 CANN、摩尔线程 MUSA 和昆仑芯 XPU 上的 LIBERO 与 ManiSkill 运行步骤。原始 OpenVLA 模型的训练流程见 :doc:`maniskill`。
 
 概览
 ----
@@ -35,7 +35,7 @@ OpenVLA-OFT 强化学习
    .. grid-item-card:: 硬件
       :text-align: center
 
-      NVIDIA CUDA · :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <openvla-oft-hardware>`\ （LIBERO · ManiSkill）
+      NVIDIA CUDA · :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA · 昆仑芯 XPU <openvla-oft-hardware>`\ （LIBERO · ManiSkill）
 
 | **你将完成：** 安装 → 下载 LIBERO-Goal checkpoint → 设置模型路径 → 启动 GRPO → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 所选后端的硬件和驱动。
@@ -105,7 +105,7 @@ LIBERO 训练流程根据图像和任务提示生成动作块。
 
 .. include:: _setup_common.rst
 
-NVIDIA CUDA 支持概览中的全部环境。AMD ROCm、华为昇腾 CANN 和摩尔线程 MUSA 通过共用平台安装器与 scheduler 设备 API 支持 OpenVLA-OFT 在 LIBERO 和 ManiSkill 上运行，其他环境有各自的硬件要求。
+NVIDIA CUDA 支持概览中的全部环境。AMD ROCm、华为昇腾 CANN、摩尔线程 MUSA 和昆仑芯 XPU 通过共用平台安装器与 scheduler 设备 API 支持 OpenVLA-OFT 在 LIBERO 和 ManiSkill 上运行，其他环境有各自的硬件要求。
 
 .. tab-set::
 
@@ -117,7 +117,8 @@ NVIDIA CUDA 支持概览中的全部环境。AMD ROCm、华为昇腾 CANN 和摩
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -135,7 +136,7 @@ NVIDIA CUDA 支持概览中的全部环境。AMD ROCm、华为昇腾 CANN 和摩
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_goal_grpo_openvlaoft
+         rlinf train libero_goal_grpo_openvlaoft
 
       脚本加载指定的 YAML，按 ``cluster.component_placement`` 创建 actor、rollout 和环境 worker，然后启动 GRPO。按设备资源调整 placement 和 batch size，参见 :doc:`../../concepts/placement` 与 :doc:`../../resources/faq`。
 
@@ -158,7 +159,8 @@ NVIDIA CUDA 支持概览中的全部环境。AMD ROCm、华为昇腾 CANN 和摩
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform amd --rocm 6.4 embodied --model openvla-oft --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform amd --rocm 6.4 embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -178,7 +180,7 @@ NVIDIA CUDA 支持概览中的全部环境。AMD ROCm、华为昇腾 CANN 和摩
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_goal_grpo_openvlaoft
+         rlinf train libero_goal_grpo_openvlaoft
 
       **在 AMD ROCm 上运行 ManiSkill**
 
@@ -186,7 +188,8 @@ NVIDIA CUDA 支持概览中的全部环境。AMD ROCm、华为昇腾 CANN 和摩
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform amd --rocm 6.4 embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform amd --rocm 6.4 embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
       配置 CPU simulation：
 
@@ -196,7 +199,7 @@ NVIDIA CUDA 支持概览中的全部环境。AMD ROCm、华为昇腾 CANN 和摩
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openvlaoft
+         rlinf train maniskill_ppo_openvlaoft
 
    .. tab-item:: 华为昇腾 CANN
       :sync: ascend
@@ -217,7 +220,8 @@ NVIDIA CUDA 支持概览中的全部环境。AMD ROCm、华为昇腾 CANN 和摩
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform ascend embodied --model openvla-oft --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform ascend embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       .. include:: _ascend_torch.rst
 
@@ -239,7 +243,7 @@ NVIDIA CUDA 支持概览中的全部环境。AMD ROCm、华为昇腾 CANN 和摩
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_goal_grpo_openvlaoft
+         rlinf train libero_goal_grpo_openvlaoft
 
       **在华为昇腾 CANN 上运行 ManiSkill**
 
@@ -247,7 +251,8 @@ NVIDIA CUDA 支持概览中的全部环境。AMD ROCm、华为昇腾 CANN 和摩
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform ascend embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform ascend embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
       配置 CPU simulation：
 
@@ -257,7 +262,7 @@ NVIDIA CUDA 支持概览中的全部环境。AMD ROCm、华为昇腾 CANN 和摩
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openvlaoft
+         rlinf train maniskill_ppo_openvlaoft
 
    .. tab-item:: 摩尔线程 MUSA
       :sync: musa
@@ -272,7 +277,8 @@ NVIDIA CUDA 支持概览中的全部环境。AMD ROCm、华为昇腾 CANN 和摩
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform musa embodied --model openvla-oft --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform musa embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       RLinf 会检测 MUSA 设备，并沿用其他 GPU 后端的 placement 配置完成分配。
 
@@ -294,7 +300,7 @@ NVIDIA CUDA 支持概览中的全部环境。AMD ROCm、华为昇腾 CANN 和摩
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_goal_grpo_openvlaoft
+         rlinf train libero_goal_grpo_openvlaoft
 
       **在摩尔线程 MUSA 上运行 ManiSkill**
 
@@ -304,7 +310,8 @@ NVIDIA CUDA 支持概览中的全部环境。AMD ROCm、华为昇腾 CANN 和摩
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform musa embodied --venv openvla-oft --model openvla-oft --env libero && source openvla-oft/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform musa embodied --venv openvla-oft --model openvla-oft --env libero && source openvla-oft/bin/activate
 
       配置 CPU simulation：
 
@@ -314,7 +321,74 @@ NVIDIA CUDA 支持概览中的全部环境。AMD ROCm、华为昇腾 CANN 和摩
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openvlaoft
+         rlinf train maniskill_ppo_openvlaoft
+
+   .. tab-item:: 昆仑芯 XPU
+      :sync: kunlun
+
+      **1. 安装环境**
+
+      .. include:: _kunlun_libero.rst
+         :end-before: .. model-image
+
+      进入容器后，创建并激活 OpenVLA-OFT 环境：
+
+      .. code-block:: bash
+
+         pip install rlinf-cli
+         rlinf install --platform kunlun embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
+
+      .. include:: _kunlun_libero.rst
+         :start-after: .. model-image
+
+      模型镜像已预装 OpenVLA-OFT 环境。进入容器后，激活该环境并安装 RLinf CLI。
+
+      .. code-block:: bash
+
+         source switch_env openvla-oft
+         pip install rlinf-cli
+
+      **2. 下载模型**
+
+      下载 LIBERO-10 的 OpenVLA-OFT SFT checkpoint。
+
+      .. code-block:: bash
+
+         hf download Haozhan72/Openvla-oft-SFT-libero10-traj1 --local-dir ./Openvla-oft-SFT-libero10-traj1
+
+      在 ``examples/embodiment/config/libero_10_grpo_openvlaoft.yaml`` 中，将 ``actor.model.model_path`` 设为下载的 checkpoint 目录。
+
+      **3. 启动 LIBERO 训练**
+
+      .. include:: _libero_osmesa.rst
+         :end-before: .. end-osmesa-env
+
+      启动 GRPO 训练：
+
+      .. code-block:: bash
+
+         rlinf train libero_10_grpo_openvlaoft
+
+      **在昆仑芯 XPU 上运行 ManiSkill**
+
+      ManiSkill 和 LIBERO 共用第 1 步配置的 OpenVLA-OFT 环境。运行以下命令前，确认环境已激活。
+
+      下载 OpenVLA-OFT 的 ManiSkill 基础模型和 LoRA 权重：
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-OpenVLAOFT-ManiSkill-Base-Main --local-dir ./RLinf-OpenVLAOFT-ManiSkill-Base-Main
+         hf download RLinf/RLinf-OpenVLAOFT-ManiSkill-Base-Lora --local-dir ./RLinf-OpenVLAOFT-ManiSkill-Base-Lora
+
+      在 ``examples/embodiment/config/maniskill_ppo_openvlaoft.yaml`` 中，将 ``actor.model.model_path`` 和 ``actor.model.lora_path`` 分别设为基础模型目录和 LoRA 权重目录。
+
+      .. include:: _kunlun_maniskill.rst
+
+      启动 PPO 训练。
+
+      .. code-block:: bash
+
+         rlinf train maniskill_ppo_openvlaoft
 
 可视化与结果
 ------------

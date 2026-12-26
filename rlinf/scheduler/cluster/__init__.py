@@ -12,20 +12,46 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .cluster import Cluster, ClusterEnvVar
-from .config import ClusterConfig, NodeGroupConfig
-from .node import NodeGroupInfo, NodeInfo
-from .utils import (
-    dataclass_arg_check,
-    get_group_world_size,
-    load_user_extension_module,
-    parse_rank_config,
-    resolve_colocation_node_rank,
-    resolve_group_names,
-    resolve_group_sizes,
-    resolve_worker_names,
-    without_http_proxies,
-)
+"""Cluster configuration, node topology, and Ray cluster bootstrap exports."""
+
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .cluster import Cluster, ClusterEnvVar
+    from .config import ClusterConfig, NodeGroupConfig
+    from .node import NodeGroupInfo, NodeInfo
+    from .utils import (
+        dataclass_arg_check,
+        get_group_world_size,
+        load_user_extension_module,
+        parse_rank_config,
+        resolve_colocation_node_rank,
+        resolve_group_names,
+        resolve_group_sizes,
+        resolve_worker_names,
+        without_http_proxies,
+    )
+
+_EXPORTS: dict[str, str] = {
+    "Cluster": ".cluster",
+    "ClusterEnvVar": ".cluster",
+    "ClusterConfig": ".config",
+    "NodeGroupConfig": ".config",
+    "NodeGroupInfo": ".node",
+    "NodeInfo": ".node",
+    "dataclass_arg_check": ".utils",
+    "get_group_world_size": ".utils",
+    "load_user_extension_module": ".utils",
+    "parse_rank_config": ".utils",
+    "resolve_colocation_node_rank": ".utils",
+    "resolve_group_names": ".utils",
+    "resolve_group_sizes": ".utils",
+    "resolve_worker_names": ".utils",
+    "without_http_proxies": ".utils",
+}
 
 __all__ = [
     "Cluster",
@@ -44,3 +70,14 @@ __all__ = [
     "parse_rank_config",
     "without_http_proxies",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve cluster exports so ``cluster.config`` imports stay Ray-free."""
+    mod_name = _EXPORTS.get(name)
+    if mod_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = importlib.import_module(mod_name, __name__)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value
