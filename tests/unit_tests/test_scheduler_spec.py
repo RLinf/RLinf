@@ -2082,9 +2082,8 @@ class TestSchedulerRuntimeVerification:
         )
         assert total_events > 20
 
-    def test_detects_ar_and_co_invariant_violations(self):
-        """Negative mutation tests for AR-1..AR-4 and CO-1..CO-3."""
-        # AR-1: recovery after group_shutdown
+    def test_detects_ar1_to_ar4_recovery_invariant_violations(self):
+        """Negative mutation tests for AR-1..AR-4."""
         with pytest.raises(SpecViolationError, match=r"\[AR-1\]"):
             validate_scheduler_trace(
                 [
@@ -2097,7 +2096,6 @@ class TestSchedulerRuntimeVerification:
                 ]
             )
 
-        # AR-2: budget overflow
         with pytest.raises(SpecViolationError, match=r"\[AR-2\]"):
             validate_scheduler_trace(
                 [
@@ -2128,7 +2126,6 @@ class TestSchedulerRuntimeVerification:
                 ]
             )
 
-        # AR-3: duplicate concurrent replay on same rank
         with pytest.raises(SpecViolationError, match=r"\[AR-3\]"):
             validate_scheduler_trace(
                 [
@@ -2159,7 +2156,6 @@ class TestSchedulerRuntimeVerification:
                 ]
             )
 
-        # AR-4: leaked pending_recovery_ranks on ar_recovery_end
         with pytest.raises(SpecViolationError, match=r"\[AR-4\]"):
             validate_scheduler_trace(
                 [
@@ -2174,7 +2170,8 @@ class TestSchedulerRuntimeVerification:
                 ]
             )
 
-        # AR-5: recovery-enabled or on_error="raise" call ending "ok" with unresolved target
+    def test_detects_ar5_and_ar6_call_completion_and_scaling_collision_violations(self):
+        """Negative mutation tests for AR-5 and AR-6 (plus permitted prune/rollback traces)."""
         with pytest.raises(SpecViolationError, match=r"\[AR-5\]"):
             validate_scheduler_trace(
                 [
@@ -2220,7 +2217,6 @@ class TestSchedulerRuntimeVerification:
                     },
                 ]
             )
-        # Pruning calls (on_error="prune", recovery disabled) may end "ok" after pruning.
         validate_scheduler_trace(
             [
                 {
@@ -2247,22 +2243,15 @@ class TestSchedulerRuntimeVerification:
             ]
         )
 
-        # AR-6: scale_down or scale_up colliding with in-flight auto-recovery
-        with pytest.raises(SpecViolationError, match=r"\[AR-6\]"):
-            validate_scheduler_trace(
-                [
-                    {"event": "ar_recovery_start", "group_name": "g", "ranks": [1]},
-                    {"event": "scale_down_start", "group_name": "g", "ranks": [1]},
-                ]
-            )
-        with pytest.raises(SpecViolationError, match=r"\[AR-6\]"):
-            validate_scheduler_trace(
-                [
-                    {"event": "ar_recovery_start", "group_name": "g", "ranks": [1]},
-                    {"event": "scale_up_start", "group_name": "g", "ranks": [1]},
-                ]
-            )
-        # Rollback cleanup inside a failed recovery launch is explicitly allowed.
+        for scale_evt in ("scale_down_start", "scale_up_start"):
+            with pytest.raises(SpecViolationError, match=r"\[AR-6\]"):
+                validate_scheduler_trace(
+                    [
+                        {"event": "ar_recovery_start", "group_name": "g", "ranks": [1]},
+                        {"event": scale_evt, "group_name": "g", "ranks": [1]},
+                    ]
+                )
+
         validate_scheduler_trace(
             [
                 {"event": "ar_recovery_start", "group_name": "g", "ranks": [1]},
@@ -2284,7 +2273,8 @@ class TestSchedulerRuntimeVerification:
             ]
         )
 
-        # CO-1: out-of-order async requeue
+    def test_detects_co1_to_co3_work_queue_and_death_notify_violations(self):
+        """Negative mutation tests for CO-1..CO-3."""
         with pytest.raises(SpecViolationError, match=r"\[CO-1\]"):
             validate_scheduler_trace(
                 [
@@ -2312,7 +2302,6 @@ class TestSchedulerRuntimeVerification:
                 ]
             )
 
-        # CO-2: unsettled async work on PG shutdown
         with pytest.raises(SpecViolationError, match=r"\[CO-2\]"):
             validate_scheduler_trace(
                 [
@@ -2331,7 +2320,6 @@ class TestSchedulerRuntimeVerification:
                 ]
             )
 
-        # CO-3: over-flushing deferred death notifications
         with pytest.raises(SpecViolationError, match=r"\[CO-3\]"):
             validate_scheduler_trace(
                 [
@@ -5130,11 +5118,11 @@ class TestSchedulerRuntimeVerification:
                 torch.zeros(1), device="cuda", channel_id=0, src=0, async_op=False
             )
 
-    def test_detects_hardened_spec_rejections_tr1_and_http1_violations(self):
-        """Negative mutation tests for biconditional rejections, post-shutdown CO-2, TR-1, and HTTP-1."""
-        # False worker_update_rejected for live incarnation
-        with pytest.raises(SpecViolationError, match=r"\[T1\]"):
-            validate_scheduler_trace(
+    def test_detects_t1_t2_and_gen2_worker_and_command_rejection_violations(self):
+        """Negative mutation tests for biconditional T1/T2/GEN-2 rejections and orphan commands."""
+        cases = [
+            (
+                r"\[T1\]",
                 [
                     {
                         "event": "worker_register",
@@ -5148,11 +5136,10 @@ class TestSchedulerRuntimeVerification:
                         "unique_id": "u1",
                         "generation": 1,
                     },
-                ]
-            )
-        # False cmd_register_rejected for valid generation
-        with pytest.raises(SpecViolationError, match=r"\[GEN-2\]"):
-            validate_scheduler_trace(
+                ],
+            ),
+            (
+                r"\[GEN-2\]",
                 [
                     {
                         "event": "cmd_register_worker",
@@ -5166,11 +5153,10 @@ class TestSchedulerRuntimeVerification:
                         "unique_id": "u2",
                         "generation": 2,
                     },
-                ]
-            )
-        # False cmd_rejected for live incarnation
-        with pytest.raises(SpecViolationError, match=r"\[T2\]"):
-            validate_scheduler_trace(
+                ],
+            ),
+            (
+                r"\[T2\]",
                 [
                     {
                         "event": "cmd_register_worker",
@@ -5185,11 +5171,10 @@ class TestSchedulerRuntimeVerification:
                         "target_unique_id": "u1",
                         "target_generation": 1,
                     },
-                ]
-            )
-        # T2 supersede without draining pending command
-        with pytest.raises(SpecViolationError, match=r"\[T2\]"):
-            validate_scheduler_trace(
+                ],
+            ),
+            (
+                r"\[T2\]",
                 [
                     {
                         "event": "cmd_register_worker",
@@ -5211,11 +5196,10 @@ class TestSchedulerRuntimeVerification:
                         "unique_id": "u2",
                         "generation": 2,
                     },
-                ]
-            )
-        # T2/GEN-2 unregistered-slot command enqueue must be rejected by spec
-        with pytest.raises(SpecViolationError, match=r"\[T2\]"):
-            validate_scheduler_trace(
+                ],
+            ),
+            (
+                r"\[T2\]",
                 [
                     {
                         "event": "cmd_enqueued",
@@ -5223,11 +5207,11 @@ class TestSchedulerRuntimeVerification:
                         "req_id": "r-unreg",
                         "target_unique_id": "u1",
                         "no_return": True,
-                    }
-                ]
-            )
-        with pytest.raises(SpecViolationError, match=r"\[GEN-2\]"):
-            validate_scheduler_trace(
+                    },
+                ],
+            ),
+            (
+                r"\[GEN-2\]",
                 [
                     {
                         "event": "cmd_enqueued",
@@ -5235,12 +5219,19 @@ class TestSchedulerRuntimeVerification:
                         "req_id": "r-unreg-gen",
                         "target_generation": 1,
                         "no_return": True,
-                    }
-                ]
-            )
-        # T3 dead member UID recorded in ConnectionManager & false rejection
-        with pytest.raises(SpecViolationError, match=r"\[T3\]"):
-            validate_scheduler_trace(
+                    },
+                ],
+            ),
+        ]
+        for pattern, trace in cases:
+            with pytest.raises(SpecViolationError, match=pattern):
+                validate_scheduler_trace(trace)
+
+    def test_detects_t3_collective_registration_violations(self):
+        """Negative mutation tests for T3 dead member UIDs and collective port rejections."""
+        cases = [
+            (
+                r"\[T3\]",
                 [
                     {
                         "event": "coll_dead_uid_recorded",
@@ -5253,22 +5244,51 @@ class TestSchedulerRuntimeVerification:
                         "epoch": 1,
                         "members": [["w:0", "u-dead"]],
                     },
-                ]
-            )
-        with pytest.raises(SpecViolationError, match=r"\[T3\]"):
-            validate_scheduler_trace(
+                ],
+            ),
+            (
+                r"\[T3\]",
                 [
                     {
                         "event": "coll_group_register_rejected",
                         "pg_name": "pg-live",
                         "dead_unique_id": "u-never-died",
                     }
-                ]
-            )
-        # CH-1 close-exclusivity: ch_close while tracked ch_recovering_ranks is non-empty
-        # must fail even if the event's self-reported recovering_ranks is [].
-        with pytest.raises(SpecViolationError, match=r"\[CH-1\]"):
-            validate_scheduler_trace(
+                ],
+            ),
+            (
+                r"\[T3\]",
+                [
+                    {
+                        "event": "coll_port_set",
+                        "pg_name": "pg-unregistered",
+                        "epoch": 0,
+                        "port": 25001,
+                    }
+                ],
+            ),
+            (
+                r"\[T3\]",
+                [
+                    {
+                        "event": "coll_group_register",
+                        "pg_name": "pg-ok",
+                        "epoch": 1,
+                        "members": [],
+                    },
+                    {"event": "coll_port_rejected", "pg_name": "pg-ok", "epoch": 1},
+                ],
+            ),
+        ]
+        for pattern, trace in cases:
+            with pytest.raises(SpecViolationError, match=pattern):
+                validate_scheduler_trace(trace)
+
+    def test_detects_ch1_gen3_and_shutdown_dangling_violations(self):
+        """Negative mutation tests for CH-1, GEN-3, and dangling recovery/scaling on shutdown."""
+        cases = [
+            (
+                r"\[CH-1\]",
                 [
                     {"event": "ch_recovery_start", "channel_name": "ch1", "rank": 0},
                     {
@@ -5282,11 +5302,10 @@ class TestSchedulerRuntimeVerification:
                         "rank": 0,
                         "recovered": False,
                     },
-                ]
-            )
-        # GEN-3 fabricated ch_put_fenced (no preceding ch_sender_fenced) must fail GEN-3
-        with pytest.raises(SpecViolationError, match=r"\[GEN-3\]"):
-            validate_scheduler_trace(
+                ],
+            ),
+            (
+                r"\[GEN-3\]",
                 [
                     {
                         "event": "ch_put_fenced",
@@ -5295,10 +5314,45 @@ class TestSchedulerRuntimeVerification:
                         "sender_addr": "s:0",
                         "sender_generation": 1,
                         "min_valid_generation": 2,
-                    }
-                ]
-            )
-        # GEN-3 multi-rank channel isolation: rank 0 fence must not falsely flag rank 1
+                    },
+                ],
+            ),
+            (
+                r"\[AR-2\]",
+                [
+                    {
+                        "event": "ar_recovery_start",
+                        "group_name": "g-leak",
+                        "ranks": [0],
+                    },
+                    {
+                        "event": "group_shutdown",
+                        "group_name": "g-leak",
+                        "pending_recovery_ranks": [],
+                    },
+                ],
+            ),
+            (
+                r"\[T5\]",
+                [
+                    {
+                        "event": "scale_down_start",
+                        "group_name": "g-scale",
+                        "ranks": [1],
+                    },
+                    {
+                        "event": "group_shutdown",
+                        "group_name": "g-scale",
+                        "pending_recovery_ranks": [],
+                    },
+                ],
+            ),
+        ]
+        for pattern, trace in cases:
+            with pytest.raises(SpecViolationError, match=pattern):
+                validate_scheduler_trace(trace)
+
+        # GEN-3 multi-rank channel isolation: rank 0 fence must not falsely flag rank 1.
         assert (
             validate_scheduler_trace(
                 [
@@ -5320,63 +5374,12 @@ class TestSchedulerRuntimeVerification:
             )
             == []
         )
-        # group_shutdown with dangling recovery / scaling must violate AR-2 / T5
-        with pytest.raises(SpecViolationError, match=r"\[AR-2\]"):
-            validate_scheduler_trace(
-                [
-                    {
-                        "event": "ar_recovery_start",
-                        "group_name": "g-leak",
-                        "ranks": [0],
-                    },
-                    {
-                        "event": "group_shutdown",
-                        "group_name": "g-leak",
-                        "pending_recovery_ranks": [],
-                    },
-                ]
-            )
-        with pytest.raises(SpecViolationError, match=r"\[T5\]"):
-            validate_scheduler_trace(
-                [
-                    {
-                        "event": "scale_down_start",
-                        "group_name": "g-scale",
-                        "ranks": [1],
-                    },
-                    {
-                        "event": "group_shutdown",
-                        "group_name": "g-scale",
-                        "pending_recovery_ranks": [],
-                    },
-                ]
-            )
-        with pytest.raises(SpecViolationError, match=r"\[T3\]"):
-            validate_scheduler_trace(
-                [
-                    {
-                        "event": "coll_port_set",
-                        "pg_name": "pg-unregistered",
-                        "epoch": 0,
-                        "port": 25001,
-                    }
-                ]
-            )
-        with pytest.raises(SpecViolationError, match=r"\[T3\]"):
-            validate_scheduler_trace(
-                [
-                    {
-                        "event": "coll_group_register",
-                        "pg_name": "pg-ok",
-                        "epoch": 1,
-                        "members": [],
-                    },
-                    {"event": "coll_port_rejected", "pg_name": "pg-ok", "epoch": 1},
-                ]
-            )
-        # CO-2 post-shutdown init/enqueue and settling un-enqueued work
-        with pytest.raises(SpecViolationError, match=r"\[CO-2\]"):
-            validate_scheduler_trace(
+
+    def test_detects_co2_tr1_http1_and_quiescent_leak_violations(self):
+        """Negative mutation tests for post-shutdown CO-2, TR-1, HTTP-1, and quiescent leak checks."""
+        cases = [
+            (
+                r"\[CO-2\]",
                 [
                     {
                         "event": "pg_shutdown_complete",
@@ -5391,10 +5394,10 @@ class TestSchedulerRuntimeVerification:
                         "pg_name": "pg-sd",
                         "epoch": 2,
                     },
-                ]
-            )
-        with pytest.raises(SpecViolationError, match=r"\[CO-2\]"):
-            validate_scheduler_trace(
+                ],
+            ),
+            (
+                r"\[CO-2\]",
                 [
                     {
                         "event": "wq_settle",
@@ -5405,32 +5408,34 @@ class TestSchedulerRuntimeVerification:
                         "comm_id": 99,
                         "status": "ok",
                     }
-                ]
-            )
-        # TR-1: Transport init after abort
-        with pytest.raises(SpecViolationError, match=r"\[TR-1\]"):
-            validate_scheduler_trace(
+                ],
+            ),
+            (
+                r"\[TR-1\]",
                 [
                     {"event": "tr_abort", "transport_id": "t1", "group_name": "g"},
                     {"event": "tr_init", "transport_id": "t1", "group_name": "g"},
-                ]
-            )
-        # HTTP-1: HTTPServer closed with leaked open connection or WebSocket,
-        # and assert_shutdown_quiescent(check_all_closed=True) catches leaked clients/transports.
-        with pytest.raises(SpecViolationError, match=r"\[HTTP-1\]"):
-            validate_scheduler_trace(
+                ],
+            ),
+            (
+                r"\[HTTP-1\]",
                 [
                     {"event": "http_conn_open", "server_id": "s1", "conn_id": "c1"},
                     {"event": "http_server_close", "server_id": "s1"},
-                ]
-            )
-        with pytest.raises(SpecViolationError, match=r"\[HTTP-1\]"):
-            validate_scheduler_trace(
+                ],
+            ),
+            (
+                r"\[HTTP-1\]",
                 [
                     {"event": "http_ws_open", "server_id": "s2", "ws_id": "ws-1"},
                     {"event": "http_server_close", "server_id": "s2"},
-                ]
-            )
+                ],
+            ),
+        ]
+        for pattern, trace in cases:
+            with pytest.raises(SpecViolationError, match=pattern):
+                validate_scheduler_trace(trace)
+
         q_spec = SchedulerSpec()
         q_spec.step({"event": "tr_init", "transport_id": "tr-leak", "group_name": "g"})
         with pytest.raises(SpecViolationError, match="transport"):
@@ -9046,22 +9051,18 @@ class TestSchedulerRuntimeVerification:
             )
         assert wait_calls == 1
 
-    def test_live_recovery_rollback_prekill_unregister_and_non_owner_policy(
+    def test_live_ar6_recovery_rollback_and_prekill_unregister_noop(
         self, cluster, monkeypatch, tmp_path
     ):
-        """Live Ray & RV tests for AR-6 recovery rollback, T1/T2 pre-reg unregister, AR-5 non-owner policy, and AR-4 shutdown snapshot."""
+        """Failed replacement __init__ emits scale_up_rollback (AR-6); pre-reg unregister is a no-op."""
         import uuid
 
-        import ray
-
-        from rlinf.scheduler import ErrorPolicy, WorkerGroupFuncExecutionError
-        from rlinf.scheduler.worker.worker_group import WorkerGroup
+        from rlinf.scheduler import WorkerGroupFuncExecutionError
 
         tag = uuid.uuid4().hex[:8]
-        trace_path = str(tmp_path / f"recovery_policy_trace_{tag}.jsonl")
+        trace_path = str(tmp_path / f"ar6_trace_{tag}.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
 
-        # Failed replacement __init__ during auto-recovery emits scale_up_rollback before pruning (AR-6).
         fail_file = tmp_path / f"fail_rank_{tag}.txt"
         wg_ar6 = _DelayedRecoveryProbeWorker.create_group(
             fail_rank_file=str(fail_file)
@@ -9080,8 +9081,6 @@ class TestSchedulerRuntimeVerification:
         finally:
             wg_ar6.shutdown()
 
-        # unregister_worker(addr, unique_id=uid) on an unregistered slot is a no-op so later register_worker keeps T1/T2 intact.
-        monkeypatch.setattr(WorkerManager, "manager", WorkerManager.manager)
         wm = WorkerManager(start_liveness_thread=False)
         addr_f2 = WorkerAddress(f"prekill_{tag}", 0)
         assert (
@@ -9110,8 +9109,22 @@ class TestSchedulerRuntimeVerification:
         assert info_f2.alive is True and info_f2.generation == 1
         wm.unregister_worker(addr_f2, unique_id="u-prekill", clear_auto_recovery=True)
         assert info_f2.alive is False
+        validate_scheduler_trace(load_scheduler_trace(trace_path))
 
-        # Unpickled non-owner failover=False handles reject explicit PRUNE and normalize implicit calls to RAISE (AR-5).
+    def test_live_non_owner_policy_rejects_prune_and_normalizes_to_raise(
+        self, cluster, monkeypatch, tmp_path
+    ):
+        """Unpickled non-owner handles reject explicit PRUNE and normalize implicit calls to RAISE."""
+        import uuid
+
+        import ray
+
+        from rlinf.scheduler import ErrorPolicy, WorkerGroupFuncExecutionError
+
+        tag = uuid.uuid4().hex[:8]
+        trace_path = str(tmp_path / f"non_owner_trace_{tag}.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
         wg_prune = _DelayedRecoveryProbeWorker.create_group().launch(
             cluster=cluster,
             placement_strategy=NodePlacementStrategy([0, 0]),
@@ -9142,8 +9155,18 @@ class TestSchedulerRuntimeVerification:
                 non_owner_ar.fail_on_rank_one("r").wait()
         finally:
             wg_ar.shutdown()
+        validate_scheduler_trace(load_scheduler_trace(trace_path))
 
-        # 3-rank tensor-list broadcast rebuilds cleanly after replacing a non-last rank (no cascading sub-group reset deadlock).
+    def test_live_three_rank_tensor_list_broadcast_rebuilds_after_non_last_kill(
+        self, cluster, monkeypatch, tmp_path
+    ):
+        """3-rank tensor-list broadcast rebuilds cleanly after replacing a non-last rank."""
+        import uuid
+
+        tag = uuid.uuid4().hex[:8]
+        trace_path = str(tmp_path / f"bcast3_trace_{tag}.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
         wg_bcast3 = ElasticProbeWorker.create_group().launch(
             cluster=cluster,
             placement_strategy=NodePlacementStrategy([0, 0, 0]),
@@ -9159,28 +9182,38 @@ class TestSchedulerRuntimeVerification:
 
             rank1_pid = wg_bcast3.execute_on(1).get_pid().wait()[0]
             os.kill(rank1_pid, signal.SIGKILL)
+            pace = threading.Event()
             deadline = time.monotonic() + 10.0
             pruned = []
             while time.monotonic() < deadline:
                 pruned = wg_bcast3.sync_worker_state(force=True)
                 if pruned:
                     break
-                time.sleep(0.1)
+                pace.wait(0.1)
             assert pruned == [1]
-            added = wg_bcast3.scale_up(NodePlacementStrategy([0]))
-            assert added == [1]
+            assert wg_bcast3.scale_up(NodePlacementStrategy([0])) == [1]
 
-            b2_res = wg_bcast3.broadcast_catch(
+            b2 = wg_bcast3.broadcast_catch(
                 f"bcast3_tl_{tag}", [0, 1, 2], [torch.tensor([2.0])]
-            )
-            b2 = b2_res.wait()
+            ).wait()
             assert [s for s, _, _ in b2] == ["returned", "returned", "returned"]
             assert [float(out[0].item()) for _, _, out in b2] == [2.0, 2.0, 2.0]
         finally:
             wg_bcast3.shutdown()
+        validate_scheduler_trace(load_scheduler_trace(trace_path))
 
-        # Post-prune refresh must NOT prune unrelated dead ranks from concurrent RAISE
-        # calls or clear auto_recovery on unrelated dead ranks owned by auto-recovery.
+    def test_live_prune_isolates_unrelated_dead_and_auto_recovery_ranks(
+        self, cluster, monkeypatch, tmp_path
+    ):
+        """Post-prune refresh does not prune unrelated dead ranks or clear their auto_recovery flag."""
+        import uuid
+
+        from rlinf.scheduler import ErrorPolicy, WorkerGroupFuncExecutionError
+
+        tag = uuid.uuid4().hex[:8]
+        trace_path = str(tmp_path / f"prune_iso_trace_{tag}.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
         wg_iso = _DelayedRecoveryProbeWorker.create_group().launch(
             cluster=cluster,
             placement_strategy=NodePlacementStrategy([0, 0, 0]),
@@ -9196,15 +9229,12 @@ class TestSchedulerRuntimeVerification:
                 wg_iso.execute_on(1, on_error=ErrorPolicy.RAISE).get_pid().wait()
             assert wg_iso._active_ranks() == [0, 1, 2]
 
-            # Pruning rank 0 must not prune rank 1.
             os.kill(iso_pids[0], signal.SIGKILL)
             wg_iso.execute_on(0, on_error=ErrorPolicy.PRUNE).get_pid().wait()
             assert wg_iso._active_ranks() == [1, 2]
         finally:
             wg_iso.shutdown()
 
-        # When rank 1 is dead with auto_recovery=True (not yet recovered),
-        # pruning rank 0 via ErrorPolicy.PRUNE must neither prune rank 1 nor clear its auto_recovery.
         wg_iso_ar = _DelayedRecoveryProbeWorker.create_group().launch(
             cluster=cluster,
             placement_strategy=NodePlacementStrategy([0, 0, 0]),
@@ -9218,13 +9248,14 @@ class TestSchedulerRuntimeVerification:
             wm_proxy = WorkerManager.get_proxy()
             r1_addr = WorkerAddress(f"prune_iso_ar_{tag}", 1)
             os.kill(ar_pids[1], signal.SIGKILL)
+            pace = threading.Event()
             deadline = time.monotonic() + 10.0
             r1_info = None
             while time.monotonic() < deadline:
                 r1_info = wm_proxy.get_worker_info(r1_addr)
                 if r1_info is not None and not r1_info.alive:
                     break
-                time.sleep(0.05)
+                pace.wait(0.05)
             assert r1_info is not None and not r1_info.alive and r1_info.auto_recovery
 
             os.kill(ar_pids[0], signal.SIGKILL)
@@ -9234,8 +9265,21 @@ class TestSchedulerRuntimeVerification:
             assert r1_after is not None and r1_after.auto_recovery is True
         finally:
             wg_iso_ar.shutdown()
+        validate_scheduler_trace(load_scheduler_trace(trace_path))
 
-        # Concurrent _dispatch between scale_down entry and _workers removal must still be cancelled before actor kill.
+    def test_live_scale_down_dispatch_race_and_shutdown_pending_recovery_snapshot(
+        self, cluster, monkeypatch, tmp_path
+    ):
+        """Pre-scale_down dispatch fails instead of replaying; shutdown snapshots pending recovery leaks."""
+        import uuid
+
+        from rlinf.scheduler import WorkerGroupFuncExecutionError
+        from rlinf.scheduler.worker.worker_group import WorkerGroup
+
+        tag = uuid.uuid4().hex[:8]
+        trace_path = str(tmp_path / f"sd_race_trace_{tag}.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
         wg_sd_race = ElasticProbeWorker.create_group().launch(
             cluster=cluster,
             placement_strategy=NodePlacementStrategy([0, 0]),
@@ -9261,7 +9305,6 @@ class TestSchedulerRuntimeVerification:
             )
             t_sd.start()
             assert in_sync.wait(timeout=5.0)
-            # Dispatch while scale_down holds _lifecycle_lock before removing rank 1 from _workers.
             stale_call = wg_sd_race.block_until_killed(duration_s=1.0)
             release_sync.set()
             t_sd.join(timeout=15.0)
@@ -9270,17 +9313,13 @@ class TestSchedulerRuntimeVerification:
             assert wg_sd_race.scale_up(NodePlacementStrategy([0])) == [1]
             new_pids = wg_sd_race.get_pid().wait()
             assert new_pids[1] != old_pids[1]
-            # The pre-scale_down call must fail on rank 1 instead of replaying onto new rank 1.
             with pytest.raises(WorkerGroupFuncExecutionError) as exc_info:
                 stale_call.wait()
             assert 1 in exc_info.value.failed_ranks
         finally:
             wg_sd_race.shutdown()
-
-        # Verify all live trace invariants (AR-6, T1/T2, AR-5, AR-4, T4) hold cleanly.
         validate_scheduler_trace(load_scheduler_trace(trace_path))
 
-        # shutdown() snapshots _pending_recovery_ranks BEFORE clearing under _lifecycle_lock so AR-4 catches concurrent leaks.
         leak_trace = str(tmp_path / f"shutdown_leak_{tag}.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, leak_trace)
         wg_leak = WorkerGroup(Worker, (), {})
@@ -9290,13 +9329,14 @@ class TestSchedulerRuntimeVerification:
         wg_leak._placements_by_rank = {}
 
         lock_held = threading.Event()
+        pace = threading.Event()
 
         def _simulate_concurrent_recovery_leak():
             with wg_leak._lifecycle_lock:
                 lock_held.set()
                 deadline = time.monotonic() + 5.0
                 while not wg_leak._is_shut_down and time.monotonic() < deadline:
-                    time.sleep(0.005)
+                    pace.wait(0.005)
                 with wg_leak._recovery_state_lock:
                     wg_leak._pending_recovery_ranks.add(7)
 
