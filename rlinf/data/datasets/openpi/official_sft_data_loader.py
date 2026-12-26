@@ -17,9 +17,12 @@
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Iterator
 from typing import Any
 
 from omegaconf import OmegaConf
+from torch.utils.data import DataLoader, RandomSampler
+from torchdata.stateful_dataloader import StatefulDataLoader
 
 from rlinf.data.storage.lerobot import resolve_lerobot_repo_id
 from rlinf.models.embodiment.openpi.transforms.pipeline import (
@@ -81,15 +84,61 @@ class _EpochAwareOpenPIDataLoader:
             )
         return len(self._torch_loader)
 
+    def _iter_torch_batches(self) -> Iterator:
+        return iter(self._torch_loader)
+
     def __iter__(self):
         if self._torch_loader is None:
             yield from self._wrapped
             return
         import openpi.models.model as openpi_model
 
-        for batch in self._torch_loader:
+        for batch in self._iter_torch_batches():
             batch = _to_tensor_tree(batch)
             yield openpi_model.Observation.from_dict(batch), batch["actions"]
+
+
+class _StatefulOpenPIDataLoader(_EpochAwareOpenPIDataLoader):
+    """Expose the OpenPI training loader's batch position for checkpointing."""
+
+    def __init__(self, openpi_data_loader: Any, torch_loader: DataLoader) -> None:
+        super().__init__(openpi_data_loader)
+        shuffle = isinstance(torch_loader.sampler, RandomSampler)
+        self._torch_loader = StatefulDataLoader(
+            torch_loader.dataset,
+            batch_size=torch_loader.batch_size,
+            shuffle=shuffle,
+            sampler=None if shuffle else torch_loader.sampler,
+            num_workers=torch_loader.num_workers,
+            collate_fn=torch_loader.collate_fn,
+            drop_last=torch_loader.drop_last,
+            generator=torch_loader.generator,
+            worker_init_fn=torch_loader.worker_init_fn,
+            multiprocessing_context=torch_loader.multiprocessing_context,
+            persistent_workers=torch_loader.persistent_workers,
+            prefetch_factor=torch_loader.prefetch_factor,
+        )
+        self._resume_generator_state = None
+
+    def _iter_torch_batches(self) -> Iterator:
+        batches = super()._iter_torch_batches()
+        if self._resume_generator_state is not None:
+            # Iterator creation consumes a seed even when restoring a snapshot.
+            self._torch_loader.generator.set_state(self._resume_generator_state)
+            self._resume_generator_state = None
+        return batches
+
+    def state_dict(self) -> dict[str, Any]:
+        """Save the underlying loader's progress."""
+        return {
+            "loader": self._torch_loader.state_dict(),
+            "generator": self._torch_loader.generator.get_state(),
+        }
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        """Restore progress before creating the next iterator."""
+        self._torch_loader.load_state_dict(state_dict["loader"])
+        self._resume_generator_state = state_dict["generator"]
 
 
 def build_official_openpi_sft_dataloader(
@@ -107,7 +156,14 @@ def build_official_openpi_sft_dataloader(
     raw_loader = openpi_data_loader.create_data_loader(
         config, framework="pytorch", shuffle=not eval_dataset
     )
-    data_loader = _EpochAwareOpenPIDataLoader(raw_loader)
+    if not eval_dataset and isinstance(
+        raw_loader._data_loader, openpi_data_loader.TorchDataLoader
+    ):
+        data_loader = _StatefulOpenPIDataLoader(
+            raw_loader, raw_loader._data_loader.torch_loader
+        )
+    else:
+        data_loader = _EpochAwareOpenPIDataLoader(raw_loader)
     return data_loader, data_loader.data_config()
 
 
