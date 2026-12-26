@@ -43,6 +43,7 @@ from rlinf.models.embodiment.gr00t.utils import (
     unsqueeze_dict_values,
 )
 from rlinf.models.embodiment.modules.explore_noise_net import ExploreNoiseNet
+from rlinf.models.embodiment.modules.kv_reuse import reuse_kv_projections
 from rlinf.models.embodiment.modules.value_head import ValueHead
 
 
@@ -278,35 +279,36 @@ class FlowMatchingActionHeadForRLActionPrediction(FlowmatchingActionHead):
         denoise_inds = denoise_inds[None].repeat(batch_size, 1)
 
         # Run denoising steps.
-        for idx in range(num_steps):
-            if idx == denoise_inds[0][idx]:
-                x_t_mean, x_t_std = self.sample_mean_var_val(
-                    vl_embs=vl_embs,
-                    idx=idx,
-                    x_t=x_t,
-                    embodiment_id=embodiment_id,
-                    state_features=state_features,
-                    mode="train",
-                    denoise_steps=num_steps,
-                    compute_values=compute_values,
-                )
-            else:
-                x_t_mean, x_t_std = self.sample_mean_var_val(
-                    vl_embs=vl_embs,
-                    idx=idx,
-                    x_t=x_t,
-                    embodiment_id=embodiment_id,
-                    state_features=state_features,
-                    mode="eval",
-                    denoise_steps=num_steps,
-                    compute_values=compute_values,
-                )
+        with reuse_kv_projections(self.model, num_calls=num_steps):
+            for idx in range(num_steps):
+                if idx == denoise_inds[0][idx]:
+                    x_t_mean, x_t_std = self.sample_mean_var_val(
+                        vl_embs=vl_embs,
+                        idx=idx,
+                        x_t=x_t,
+                        embodiment_id=embodiment_id,
+                        state_features=state_features,
+                        mode="train",
+                        denoise_steps=num_steps,
+                        compute_values=compute_values,
+                    )
+                else:
+                    x_t_mean, x_t_std = self.sample_mean_var_val(
+                        vl_embs=vl_embs,
+                        idx=idx,
+                        x_t=x_t,
+                        embodiment_id=embodiment_id,
+                        state_features=state_features,
+                        mode="eval",
+                        denoise_steps=num_steps,
+                        compute_values=compute_values,
+                    )
 
-            x_t = x_t_mean + self.sample_noise(x_t.shape, device) * x_t_std
-            log_prob = self.get_logprob_norm(x_t, x_t_mean, x_t_std)
+                x_t = x_t_mean + self.sample_noise(x_t.shape, device) * x_t_std
+                log_prob = self.get_logprob_norm(x_t, x_t_mean, x_t_std)
 
-            chains.append(x_t)
-            log_probs.append(log_prob)
+                chains.append(x_t)
+                log_probs.append(log_prob)
 
         x_0 = x_t
         chains = torch.stack(chains, dim=1)
