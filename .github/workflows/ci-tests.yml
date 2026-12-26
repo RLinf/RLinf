@@ -159,6 +159,7 @@ jobs:
               - *shared
               - 'rlinf/envs/__init__.py'
               - 'rlinf/envs/env.py'
+              - 'rlinf/envs/host.py'
               - 'rlinf/envs/manifest.py'
               - 'rlinf/envs/shell/**'
               - 'rlinf/envs/install/**'

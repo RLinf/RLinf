@@ -22,6 +22,7 @@ import numpy as np
 import torch
 
 from rlinf.envs.env import ActionContext
+from rlinf.envs.process import ProcessConfig
 
 __all__ = ["FrankaSimEnv"]
 
@@ -166,7 +167,8 @@ class FrankaSimEnv(gym.Env):
         """
         super().__init__()
         env_seed = int(_cfg_get(cfg, "seed", 0))
-        self.seed = env_seed + int(seed_offset)
+        self.seed_offset = int(seed_offset)
+        self.seed = env_seed + self.seed_offset
 
         self.total_num_processes = int(total_num_processes)
         self.worker_info = worker_info
@@ -273,6 +275,19 @@ class FrankaSimEnv(gym.Env):
     def _configure_mujoco(self) -> None:
         if self.obs_mode != "rgb":
             self.video_cfg = None
+            return
+        # FrankaSimEnv steps self.envs serially inside one process, so pass 1
+        # local worker per process instead of num_envs.
+        _, total_local_workers = ProcessConfig.local_worker_layout(
+            1,
+            seed_offset=self.seed_offset,
+            total_num_processes=self.total_num_processes,
+            worker_info=self.worker_info,
+        )
+        ProcessConfig.apply_software_render_env(
+            "opengl",
+            total_local_workers=total_local_workers,
+        )
 
     def _make_env(self, env_idx: int) -> gym.Env:
         kwargs = {}

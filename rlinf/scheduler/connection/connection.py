@@ -760,15 +760,12 @@ class Connection:
     def _bind_active_work(
         self,
         work: Optional[AsyncFuncWork],
-        pinned_transports: Optional[dict[int, Any]] = None,
     ) -> Iterator[None]:
-        """Bind ``work`` (and optional inherited transport pins) to this thread."""
+        """Bind ``work`` and a scoped transport pin table to this thread."""
         prev_work = _ACTIVE_WORK_CTX.work
         prev_pinned = _ACTIVE_WORK_CTX.pinned_transports
         _ACTIVE_WORK_CTX.work = work
-        _ACTIVE_WORK_CTX.pinned_transports = (
-            dict(pinned_transports) if pinned_transports is not None else {}
-        )
+        _ACTIVE_WORK_CTX.pinned_transports = {}
         try:
             yield
         finally:
@@ -3312,6 +3309,11 @@ class Connection:
         if src_dev.type != "cpu":
             AccelPlane.set_current_device(src_dev)
 
+        non_cpu = [t for t in tensors if t.device.type != "cpu"]
+        has_async_work = (
+            bool(non_cpu) and not same_device_ipc and transport.has_accel_ccl
+        )
+        pending_slabs: list[torch.Tensor] = []
         last_idx = len(plan) - 1
         for chunk_idx, (kind, payload, _) in enumerate(plan):
             is_last = chunk_idx == last_idx
@@ -3334,16 +3336,25 @@ class Connection:
                 src_rank=src_rank,
                 sync_ack=self._require_delivery_ack and is_last,
             )
-            del slab
+            if has_async_work:
+                # Keep packed slabs alive until async CCL finishes reading them.
+                # Intermediate chunks sync before release to bound peak HBM; the
+                # final chunk stays referenced until the end-of-send sync below.
+                if not is_last or not sync_after:
+                    self._sync_and_check_abort(src_dev)
+                    del slab
+                else:
+                    pending_slabs.append(slab)
+            else:
+                del slab
 
-        non_cpu = [t for t in tensors if t.device.type != "cpu"]
-        has_async_work = (
-            bool(non_cpu) and not same_device_ipc and transport.has_accel_ccl
-        )
         if not has_async_work:
             return False
         if sync_after:
-            self._sync_accel_devices(non_cpu)
+            try:
+                self._sync_accel_devices(non_cpu)
+            finally:
+                pending_slabs.clear()
             return False
         return True
 
@@ -3990,7 +4001,6 @@ class Connection:
                 for (shape, dtype), is_cpu in zip(tensor_specs, cpu_tensor_mask)
             ]
 
-        sub_conn_to_sync: Optional[tuple[Connection, list[torch.Tensor]]] = None
         with self._track_payload_time(work):
             accel_tensors: list[torch.Tensor] = [
                 t
@@ -4073,8 +4083,9 @@ class Connection:
                             broadcast_slots, cpu_tensor_mask, received
                         )
             elif self._rank == src_rank:
-                # Pre-initialize all sub-connections on the caller thread before
-                # running same-device IPC/SHM and cross-device CCL broadcast.
+                # Pre-initialize all sub-connections on the caller thread and run
+                # cross-device CCL before same-device IPC so remote peers waiting
+                # on CCL init's bounded handshake never stall behind local IPC.
                 # Reuse parent ``comm_id`` across sub-connections so retries and
                 # concurrent collective queues always map to matching channels.
                 same_jobs: list[tuple[Connection, int]] = []
@@ -4087,135 +4098,29 @@ class Connection:
                     sub = self._get_or_create_sub_connection(src_rank, dst)
                     sub._ensure_initialized(options=options)
                     uncertain_jobs.append((sub, comm_id))
-                diff_sub_info: Optional[tuple[Connection, int, int]] = None
                 if diff_dev_repr:
                     diff_sub, sub_src = self._get_or_create_diff_dev_sub_connection(
                         src_rank, diff_dev_repr
                     )
                     diff_sub._ensure_initialized(options=options)
-                    diff_sub_info = (diff_sub, sub_src, comm_id)
-
-                def _run_same_device_fanout(
-                    src_dev: Optional[torch.device], *, use_dedicated_stream: bool
-                ) -> None:
-                    if src_dev is not None and src_dev.type != "cpu":
-                        AccelPlane.set_current_device(src_dev)
-                    stream_guard = (
-                        AccelPlane.dedicated_stream(src_dev)
-                        if (
-                            use_dedicated_stream
-                            and src_dev is not None
-                            and src_dev.type != "cpu"
-                        )
-                        else nullcontext()
+                    diff_sub._send_accel_list(
+                        accel_tensors,
+                        comm_id,
+                        collective=True,
+                        src_rank=sub_src,
+                        slab_bytes=slab_bytes,
                     )
-                    with stream_guard:
-                        for sub, cid in same_jobs:
-                            sub._send_accel_list(
-                                accel_tensors,
-                                cid,
-                                same_device_ipc=True,
-                                slab_bytes=slab_bytes,
-                            )
-                        for sub, cid in uncertain_jobs:
-                            sub._send_accel_list_uncertain(
-                                accel_tensors, cid, slab_bytes=slab_bytes
-                            )
-
-                diff_sub_ccl_uninitialized = False
-                if diff_sub_info is not None:
-                    diff_sub_transport = diff_sub_info[0]._get_ready_transport()
-                    diff_sub_ccl_uninitialized = (
-                        diff_sub_transport.has_accel_ccl
-                        and not diff_sub_transport.accel_plane.is_initialized
+                for sub, cid in same_jobs:
+                    sub._send_accel_list(
+                        accel_tensors,
+                        cid,
+                        same_device_ipc=True,
+                        slab_bytes=slab_bytes,
                     )
-                can_overlap_fanout = (
-                    bool(same_jobs or uncertain_jobs)
-                    and diff_sub_info is not None
-                    and not diff_sub_ccl_uninitialized
-                )
-                if can_overlap_fanout:
-                    assert diff_sub_info is not None
-                    if accel_tensors:
-                        self._sync_accel_devices(accel_tensors)
-                    src_dev = (
-                        accel_tensors[0].device
-                        if accel_tensors and accel_tensors[0].device.type != "cpu"
-                        else None
+                for sub, cid in uncertain_jobs:
+                    sub._send_accel_list_uncertain(
+                        accel_tensors, cid, slab_bytes=slab_bytes
                     )
-                    diff_sub, sub_src, sub_cid = diff_sub_info
-                    # Propagate the parent thread's active work and pinned
-                    # transports so a timed-out fanout thread honors reset fences.
-                    parent_work = _ACTIVE_WORK_CTX.work
-                    parent_pinned = (
-                        dict(_ACTIVE_WORK_CTX.pinned_transports)
-                        if _ACTIVE_WORK_CTX.pinned_transports is not None
-                        else None
-                    )
-                    same_err: list[Optional[BaseException]] = [None]
-
-                    def _fanout_worker() -> None:
-                        try:
-                            with self._bind_active_work(parent_work, parent_pinned):
-                                _run_same_device_fanout(
-                                    src_dev, use_dedicated_stream=True
-                                )
-                        except BaseException as exc:
-                            same_err[0] = exc
-                            with contextlib.suppress(Exception):
-                                diff_sub.abort_local(
-                                    reason=f"same-device broadcast fanout failed: {exc}"
-                                )
-
-                    fanout_thread = threading.Thread(
-                        target=_fanout_worker,
-                        name=f"rlinf-bcast-fanout-{self._name}",
-                        daemon=True,
-                    )
-                    fanout_thread.start()
-                    diff_err: Optional[BaseException] = None
-                    try:
-                        if diff_sub._send_accel_list(
-                            accel_tensors,
-                            sub_cid,
-                            collective=True,
-                            src_rank=sub_src,
-                            slab_bytes=slab_bytes,
-                            sync_after=False,
-                        ):
-                            sub_conn_to_sync = (diff_sub, accel_tensors)
-                    except BaseException as exc:
-                        diff_err = exc
-                        # Wake same-device fanout peers before joining so a
-                        # cross-device failure never deadlocks fanout_thread.join().
-                        for sub, _ in (*same_jobs, *uncertain_jobs):
-                            with contextlib.suppress(Exception):
-                                sub.abort_local(
-                                    reason=f"cross-device broadcast fanout failed: {exc}"
-                                )
-                        raise
-                    finally:
-                        fanout_thread.join()
-                    if diff_err is None and same_err[0] is not None:
-                        raise same_err[0]
-                else:
-                    # Run cross-device CCL before same-device IPC when serialized
-                    # so diff-device peers waiting on CCL init's bounded handshake
-                    # timeout do not stall behind a slow same-device fanout.
-                    has_same_fanout = bool(same_jobs or uncertain_jobs)
-                    if diff_sub_info is not None:
-                        diff_sub, sub_src, sub_cid = diff_sub_info
-                        if diff_sub._send_accel_list(
-                            accel_tensors,
-                            sub_cid,
-                            collective=True,
-                            src_rank=sub_src,
-                            slab_bytes=slab_bytes,
-                            sync_after=has_same_fanout,
-                        ):
-                            sub_conn_to_sync = (diff_sub, accel_tensors)
-                    if has_same_fanout:
-                        _run_same_device_fanout(None, use_dedicated_stream=False)
             elif self._rank in definitely_same:
                 sub = self._get_or_create_sub_connection(src_rank, self._rank)
                 sub._ensure_initialized(options=options)
@@ -4243,7 +4148,7 @@ class Connection:
                 )
                 sub._ensure_initialized(options=options)
                 same_peers = next(g[1:] for g in diff_dev_groups if g[0] == self._rank)
-                _, needs_sync = sub._recv_accel_list(
+                sub._recv_accel_list(
                     accel_specs,
                     recv_accel_dev,
                     comm_id,
@@ -4251,7 +4156,6 @@ class Connection:
                     src_rank=sub_src,
                     out_tensors=accel_tensors,
                     slab_bytes=slab_bytes,
-                    sync_after=bool(same_peers),
                 )
                 if same_peers:
                     if not accel_tensors:
@@ -4265,8 +4169,6 @@ class Connection:
                             same_device_ipc=True,
                             slab_bytes=slab_bytes,
                         )
-                elif needs_sync:
-                    sub_conn_to_sync = (sub, accel_tensors)
             else:
                 repr_rank = next(g[0] for g in diff_dev_groups if self._rank in g)
                 ipc_sub = self._get_or_create_sub_connection(repr_rank, self._rank)
@@ -4292,9 +4194,6 @@ class Connection:
                         src_rank,
                         sync_ack=self._require_delivery_ack and idx == last_cpu_idx,
                     )
-
-        if sub_conn_to_sync is not None:
-            sub_conn_to_sync[0]._sync_accel_devices(sub_conn_to_sync[1])
 
         return self._finalize_broadcast_slots(broadcast_slots)
 
