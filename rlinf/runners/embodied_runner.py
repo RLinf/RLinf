@@ -41,6 +41,8 @@ from rlinf.utils.runner_utils import (
 )
 from rlinf.utils.timers import Timer
 
+from .hardware_stats_mixin import HardwareStatsMixin
+
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
@@ -61,7 +63,7 @@ if TYPE_CHECKING:
     from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 
 
-class EmbodiedRunner:
+class EmbodiedRunner(HardwareStatsMixin):
     def __init__(
         self,
         cfg: DictConfig,
@@ -166,6 +168,7 @@ class EmbodiedRunner:
         self.enable_per_worker_metric_log = bool(
             self.cfg.runner.get("per_worker_log", False)
         )
+        self._setup_worker_stats()
 
         # Async logging setup
         self.log_queue = queue.Queue()
@@ -195,6 +198,7 @@ class EmbodiedRunner:
         start_step: int = 0,
     ):
         """Async version that puts table printing in queue."""
+        metrics = {**metrics, **self._last_stats_metrics}
         self.log_queue.put(
             (
                 print_metrics_table,
@@ -208,6 +212,15 @@ class EmbodiedRunner:
                 ),
             )
         )
+
+    def _hw_candidate_groups(self) -> list[tuple[str, object]]:
+        return [
+            ("actor", self.actor),
+            ("rollout", self.rollout),
+            ("env", self.env),
+            ("reward", self.reward),
+            ("critic", self.critic),
+        ]
 
     def init_workers(self):
         # create worker in order to decrease the maximum memory usage
@@ -615,6 +628,9 @@ class EmbodiedRunner:
 
     def _finish_run(self, *, close_env_proxy: bool = True) -> None:
         errors: list[BaseException] = []
+        # Env workers are shut down below, so stop sampling while their RPC is
+        # still reachable. The run wrapper's stop is then a no-op.
+        self._stop_worker_stats()
         if self.session_server is not None and not self._session_stopped:
             from rlinf.workers.rollout.sglang.launcher import (
                 stop_embodied_session_server,

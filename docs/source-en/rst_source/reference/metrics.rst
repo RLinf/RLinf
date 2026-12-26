@@ -3,6 +3,8 @@ Training Metrics
 
 RLinf logs scalar metrics through :doc:`MetricLogger <../guides/logger>` under five core namespaces: ``train/``, ``rollout/``, ``env/``, ``eval/``, and ``time/``. This page defines each namespace once and lists what to watch when debugging a run.
 
+Enabling hardware-stat sampling adds one more namespace, ``hw/``.
+
 .. tip::
 
    For embodied tasks, track **``env/success_once``** (training) and **``eval/success_once``** (validation). Under sparse rewards, per-step ``env/reward`` is normalized by episode length and is less direct than episodic success rate.
@@ -194,6 +196,72 @@ Wall-clock durations (in seconds) collected by runner and worker timers to diagn
    * - ``time/env/*``, ``time/rollout/*``, ``time/actor/*``, ``time/reward/*``
      - Per-component worker breakdown aggregated across ranks (and per rank when ``runner.per_worker_log: True``).
      - Pinpoint straggler ranks or imbalanced GPU placement.
+
+``hw/``
+-------
+
+Accelerator load sampled by each worker in the background while ``cluster.hardware_stats.enable`` is on, aggregated over the sampling window and reported once per logging step. Metrics are grouped by the worker label that owns the device (such as ``actor``, ``rollout``, or ``critic``), so ``hw/actor/util/mean`` is the actor group's AI Core utilization. :doc:`../guides/profile` covers the configuration and the full list of labels.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 38 34
+
+   * - Metric
+     - Meaning
+     - What to watch
+   * - ``hw/<label>/util/mean`` / ``/max`` / ``/min``
+     - AI Core (NPU) utilization percentage over the sampling window.
+     - A low mean with a high ``max`` means the device sits idle most of the step; check data loading or rollout batching.
+   * - ``hw/<label>/mem/mean`` / ``/max`` / ``/min``
+     - Device memory occupancy percentage, computed as ``(total - free) / total``.
+     - Approaching 100% risks out-of-memory; compare with ``mem_reserved_gib`` to see allocator caching.
+   * - ``hw/<label>/hbm_used_gib/mean`` / ``/max`` / ``/min`` and ``hbm_total_gib/mean`` / ``/max`` / ``/min``
+     - Absolute HBM usage and capacity in GiB (Ascend, from DCMI or ``npu-smi``). Capacity is constant within a window, so its ``max`` and ``min`` equal ``mean``.
+     - Compare ``hbm_used_gib/max`` against card capacity across steps; this is the card-level HBM view, separate from the per-process allocator metrics below.
+   * - ``hw/<label>/mem_allocated_gib/mean`` / ``/max`` / ``/min`` and ``hw/<label>/mem_reserved_gib/mean`` / ``/max`` / ``/min``
+     - Memory held by live tensors and reserved by the caching allocator, in GiB.
+     - A large gap between reserved and allocated is allocator fragmentation, not live usage.
+   * - ``hw/<label>/samples``
+     - Number of raw samples collected on one rank; the group aggregate sums it across ranks.
+     - Check it against ``interval`` and the step duration; the key is absent when no rank collected a sample.
+
+Each ``mean/max/min`` triple is computed per rank and then reduced across ranks: ``max`` and ``min`` take the extreme, ``mean`` averages, and ``samples`` sums. When several ranks share a device, each rank contributes its own samples. A worker group exposed under several labels is drained once and published under each selected label.
+
+With ``runner.per_worker_log: True`` each rank's own aggregate is logged too. Utilization needs a vendor probe (DCMI or ``npu-smi`` on Ascend); backends without one report only the memory metrics.
+
+Process metrics (``runner.perf_monitor: True``)
+-----------------------------------------------
+
+When ``runner.perf_monitor`` is enabled, FSDP embodied actors, SFT actors, Reasoning actors, PPO critics, HF rollout, and env workers sample process resources on every step. Memory values are in GiB, CPU time in seconds, and ``cpu_cores`` is CPU time divided by wall-clock time.
+
+The env worker's CPU time covers its whole process tree (including simulator and rendering children); actor and rollout count only their own process. RSS is the resident memory of the process tree in each case. Reasoning critics in PPO runs report the same metric shapes under ``train/critic/``.
+
+In collocated Reasoning runs, the shared actor and critic groups are also published through the ``train/actor_inference/`` and ``train/critic_inference/`` aliases. SGLang/vLLM rollout workers do not report these metrics.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 34 36 30
+
+   * - Metric
+     - Meaning
+     - What to watch
+   * - ``train/actor/mem_allocated_gb`` / ``train/actor/mem_reserved_gb`` / ``train/actor/mem_peak_gb``
+     - Actor allocator memory in GiB; ``train/actor/mem_peak_gb`` is the peak since the start of the step.
+     - Large gaps between reserved and allocated indicate allocator caching; rising peak can precede OOM.
+   * - ``train/actor/mem_cpu_rss_gb`` / ``train/actor/cpu_time_s`` / ``train/actor/cpu_cores``
+     - Actor process RSS, CPU seconds consumed during training, and average CPU cores used.
+     - Low ``cpu_cores`` with long step time points at device or synchronization stalls.
+   * - ``rollout/memory/allocated_gb`` / ``reserved_gb`` / ``peak_gb`` / ``cpu_rss_gb``
+     - Rollout worker allocator memory and process RSS in GiB.
+     - Watch ``rollout/memory/peak_gb`` against the device capacity during long rollouts.
+   * - ``rollout/cpu_time_s`` / ``cpu_cores``
+     - Rollout process CPU seconds and average cores over the generate phase.
+     - High CPU with low device utilization indicates host-side data preparation or inference overhead.
+   * - ``env/cpu_time_s`` / ``cpu_cores`` / ``cpu_rss_gb``
+     - Environment worker process-tree CPU seconds, average cores, and RSS in GiB.
+     - Rising ``env/cpu_rss_gb`` across steps can reveal simulator or rendering leaks; high ``env/cpu_cores`` means env stepping is CPU-bound.
+
+When several worker steps are buffered between logging points, each rank's scalar process metrics are averaged over those steps and ``*_peak_gb`` takes their maximum; the per-rank values are then reduced across ranks with the same rule. With ``runner.per_worker_log: True`` the same metrics are also logged per rank under ``worker_logs/``. Ascend hardware utilization remains in the ``hw/`` namespace; process metrics do not sample device HBM.
 
 Off-Policy and SAC
 ------------------

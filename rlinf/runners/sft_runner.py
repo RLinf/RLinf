@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Optional, Union
 from omegaconf.dictconfig import DictConfig
 from tqdm import tqdm
 
+from rlinf.runners.hardware_stats_mixin import HardwareStatsMixin
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
 from rlinf.utils.distributed import ScopedTimer
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-class SFTRunner:
+class SFTRunner(HardwareStatsMixin):
     def __init__(
         self,
         cfg: DictConfig,
@@ -63,6 +64,13 @@ class SFTRunner:
         self.timer = ScopedTimer(reduction="max", sync_cuda=False)
 
         self.metric_logger = MetricLogger(cfg)
+        self.enable_per_worker_metric_log = bool(
+            cfg.runner.get("per_worker_log", False)
+        )
+        self._setup_worker_stats()
+
+    def _hw_candidate_groups(self) -> list[tuple[str, object]]:
+        return [("actor", self.actor)]
 
     def init_workers(self) -> None:
         # create worker in order to decrease the maximum memory usage
@@ -141,6 +149,7 @@ class SFTRunner:
 
             logging_metrics = time_metrics
             logging_metrics.update(training_metrics)
+            logging_metrics.update(self._last_stats_metrics)
 
             if eval_model:
                 evaluate_metrics = {f"eval/{k}": v for k, v in eval_metrics[0].items()}

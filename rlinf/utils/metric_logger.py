@@ -14,6 +14,7 @@
 
 import os
 import sys
+from collections.abc import Callable
 
 from omegaconf import DictConfig, OmegaConf
 
@@ -93,6 +94,7 @@ class MetricLogger:
         self.config = OmegaConf.to_container(cfg, resolve=True)
         self._all_loggers = []
         self._worker_loggers: dict[tuple[str, int], dict] = {}
+        self._log_hooks: list[Callable[[int], dict[str, float]]] = []
         self.logger = self._create_logger_bundle(
             log_path=self.log_path,
             experiment_name=self.experiment_name,
@@ -171,6 +173,11 @@ class MetricLogger:
         self._worker_loggers[key] = scoped_logger
         return scoped_logger
 
+    def add_log_hook(self, hook: Callable[[int], dict[str, float]]) -> None:
+        """Register a callback that adds metrics to every global log call."""
+        if hook not in self._log_hooks:
+            self._log_hooks.append(hook)
+
     def log(
         self,
         data,
@@ -179,6 +186,11 @@ class MetricLogger:
         worker_group_name: str | None = None,
         rank: int | None = None,
     ):
+        if worker_group_name is None and rank is None and self._log_hooks:
+            merged = dict(data)
+            for hook in self._log_hooks:
+                merged.update(hook(step))
+            data = merged
         target_logger = self.logger
         if self.per_worker_log and worker_group_name is not None and rank is not None:
             target_logger = self._get_scoped_logger(

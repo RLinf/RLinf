@@ -5162,6 +5162,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
 
     with open_dict(cfg):
         cfg.runner.per_worker_log = cfg.runner.get("per_worker_log", False)
+        cfg.runner.perf_monitor = bool(cfg.runner.get("perf_monitor", False))
         cfg.runner.per_worker_log_path = None
         if cfg.runner.per_worker_log:
             cfg.runner.per_worker_log_path = os.path.join(
@@ -5239,6 +5240,17 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
     ):
         raise ValueError("FSDP async_save is supported only for the actor, got critic.")
     cfg = validate_score_centering_cfg(cfg)
+
+    # Hardware-stat sampling defaults. Off unless `cluster.hardware_stats` opts in.
+    with open_dict(cfg):
+        if cfg.cluster.get("hardware_stats") is None:
+            cfg.cluster.hardware_stats = {}
+        hw_stats = cfg.cluster.hardware_stats
+        hw_stats.enable = bool(hw_stats.get("enable", False))
+        if "interval" not in hw_stats:
+            hw_stats.interval = 1.0
+        if "worker_groups" not in hw_stats:
+            hw_stats.worker_groups = "all"
 
     # Init cluster
     Cluster(

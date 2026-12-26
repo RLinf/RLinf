@@ -15,7 +15,9 @@
 import asyncio
 import copy
 import gc
+import os
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import Any, Callable, Collection, Hashable, Iterable, Literal, Optional
 
@@ -59,6 +61,7 @@ from rlinf.scheduler import (
 from rlinf.utils.obs_compression import decompress_obs, infer_obs_batch_size
 from rlinf.utils.pinned_offload import pinned_offload_context
 from rlinf.utils.placement import HybridComponentPlacement
+from rlinf.utils.profiler import PyTorchProfiler
 
 
 class MultiStepRolloutWorker(Worker):
@@ -69,9 +72,8 @@ class MultiStepRolloutWorker(Worker):
     updated weights from the actor and emits trajectory segments for training.
     """
 
-    # Class-level defaults for unit tests built with ``object.__new__``.
-    _model_env_names: frozenset[str] = frozenset()
-    _evaluate_task: asyncio.Task | None = None
+    _process_step_methods = ("generate_one_step",)
+    _process_monitor_kwargs = {"memory_prefix": "memory/", "cpu_prefix": ""}
 
     def __init__(self, cfg: DictConfig, placement: Optional[ComponentPlacement] = None):
         Worker.__init__(self)
@@ -174,7 +176,21 @@ class MultiStepRolloutWorker(Worker):
         self.version = 0
         self.policy_step = 0
         self.global_step = 0
+        self._profile_step = 0
         self.finished_episodes = None
+        self.perf_monitor = bool(cfg.runner.get("perf_monitor", False))
+        self.profiler = None
+        if cfg.rollout.get("use_profiler", False):
+            self.profiler = PyTorchProfiler.from_config(
+                cfg.rollout.profiler,
+                default_output_dir=os.path.join(
+                    cfg.runner.logger.log_path,
+                    cfg.runner.logger.experiment_name,
+                    "profiling",
+                    "rollout",
+                ),
+                role="rollout",
+            )
 
         self.weight_syncer = None
         self._sync_weight_comm_options = None
@@ -866,6 +882,7 @@ class MultiStepRolloutWorker(Worker):
 
         self.version = await self.weight_syncer.apply(self.hf_model, recv_func)
         self.policy_step = self.weight_syncer.last_policy_step
+        self._profile_step = self.version
         if self.finished_episodes is None:
             self.finished_episodes = self.policy_step * self.train_trajectories_per_step
         if hasattr(self.hf_model, "set_global_step"):
@@ -1662,13 +1679,20 @@ class MultiStepRolloutWorker(Worker):
         else:
             await self._serve_step(input_channel, output_channel, actor_channel)
 
+    def _step_profiler_context(self):
+        """Return the profiler window context for one rollout step."""
+        profiler = self.profiler
+        if profiler is None:
+            return nullcontext()
+        return profiler.window(step=self._profile_step, rank=self._rank)
+
     @Worker.timer("rollout/generate")
     async def generate(
         self,
         input_channel: Channel,
         output_channel: Channel,
         actor_channel: Channel,
-    ):
+    ) -> None:
         if self.enable_offload:
             self.reload_model()
         await self.generate_one_step(input_channel, output_channel, actor_channel)
@@ -2065,5 +2089,6 @@ class MultiStepRolloutWorker(Worker):
     def set_global_step(self, global_step: int):
         self.global_step = global_step
         self._decoupled_step = global_step
+        self._profile_step = global_step
         if hasattr(self.hf_model, "set_global_step"):
             self.hf_model.set_global_step(global_step)

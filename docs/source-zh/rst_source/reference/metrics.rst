@@ -3,6 +3,8 @@
 
 RLinf 通过 :doc:`MetricLogger <../guides/logger>` 在五个核心命名空间下记录标量指标：``train/``、``rollout/``、``env/``、``eval/`` 与 ``time/``。本页统一给出各指标的含义和排障关注点，示例页面直接链接到此页。
 
+开启硬件指标采样后会新增 ``hw/`` 命名空间。
+
 .. tip::
 
    具身任务优先关注 **``env/success_once``**\ （训练）与 **``eval/success_once``**\ （验证）。稀疏奖励下，步级 ``env/reward`` 会被回合长度稀释，不如回合成功率直观。
@@ -194,6 +196,72 @@ Runner 与 worker 计时器上报的阶段耗时（单位：秒），用于定�
    * - ``time/env/*``、``time/rollout/*``、``time/actor/*``、``time/reward/*``
      - 按组件汇总的 worker 细粒度耗时（开启 ``runner.per_worker_log: True`` 时同时记录各 rank 耗时）。
      - 用于排查慢节点或 GPU 分配不均。
+
+``hw/``
+-------
+
+开启 ``cluster.hardware_stats.enable`` 后，每个 worker 在后台采样本设备的负载，按采样窗口聚合后随每个日志步上报。指标以持有设备的 worker 标签分组（如 ``actor``、``rollout``、``critic``），例如 ``hw/actor/util/mean`` 是 actor 组的 AI Core 利用率。配置与完整标签列表见 :doc:`../guides/profile`。
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 38 34
+
+   * - 指标
+     - 含义
+     - 排障关注点
+   * - ``hw/<label>/util/mean`` / ``/max`` / ``/min``
+     - 采样窗口内的 AI Core（NPU）利用率百分比。
+     - 均值低而 ``max`` 高说明设备大部分时间空闲，应检查数据加载或 rollout 批次。
+   * - ``hw/<label>/mem/mean`` / ``/max`` / ``/min``
+     - 显存占用率百分比，按 ``(total - free) / total`` 计算。
+     - 接近 100% 有 OOM 风险；结合 ``mem_reserved_gib`` 查看分配器缓存。
+   * - ``hw/<label>/hbm_used_gib/mean`` / ``/max`` / ``/min`` 与 ``hbm_total_gib/mean`` / ``/max`` / ``/min``
+     - HBM 绝对使用量与总容量，单位 GiB（昇腾，来自 DCMI 或 ``npu-smi``）；容量在窗口内不变，``max`` 与 ``min`` 等于 ``mean``。
+     - 跨步对比 ``hbm_used_gib/max`` 与单卡容量；这是卡级 HBM 口径，区别于下方进程内分配器指标。
+   * - ``hw/<label>/mem_allocated_gib/mean`` / ``/max`` / ``/min`` 与 ``hw/<label>/mem_reserved_gib/mean`` / ``/max`` / ``/min``
+     - 活跃 tensor 占用与分配器预留的显存，单位 GiB。
+     - 预留远大于占用是分配器碎片，而非真实使用。
+   * - ``hw/<label>/samples``
+     - 单个 rank 在该窗口内累计的原始采样数；组级聚合值为各 rank 之和。
+     - 对照 ``interval`` 与步长核对；该键缺失说明没有任何 rank 采到数据。
+
+每个 ``mean/max/min`` 三元组先在每个 rank 内计算，再跨 rank 归约：``max`` 与 ``min`` 取极值，``mean`` 取平均，``samples`` 求和。多个 rank 共享同一设备时，各自独立计数。同一个 worker group 以多个标签出现时只采集一次，并在每个被选中的标签下发布同一窗口。
+
+开启 ``runner.per_worker_log: True`` 时同时记录各 rank 自身的聚合值。利用率依赖厂商探针（昇腾上是 DCMI 或 ``npu-smi``），没有探针的后端只会上报显存指标。
+
+进程指标（``runner.perf_monitor: True``）
+-----------------------------------------
+
+开启 ``runner.perf_monitor`` 后，FSDP 具身 actor、SFT actor、Reasoning actor、PPO critic、HF rollout 与 env worker 会在每一步采样进程资源。显存单位为 GiB，CPU 时间为秒，``cpu_cores`` 为 CPU 时间除以墙钟时间。
+
+env worker 的 CPU 时间覆盖整棵进程树（含仿真器与渲染子进程）；actor 与 rollout 只统计自身进程。所有上报 worker 的 RSS 都按进程树统计。Reasoning 的 PPO critic 会在 ``train/critic/`` 下上报相同结构的指标。
+
+共置的 Reasoning 运行还会通过 ``train/actor_inference/`` 与 ``train/critic_inference/`` 别名发布共享 actor 与 critic 组的数值。SGLang/vLLM rollout worker 不上报这些指标。
+
+.. list-table::
+   :header-rows: 1
+   :widths: 34 36 30
+
+   * - 指标
+     - 含义
+     - 排障关注点
+   * - ``train/actor/mem_allocated_gb`` / ``train/actor/mem_reserved_gb`` / ``train/actor/mem_peak_gb``
+     - actor 分配器显存，单位 GiB；``train/actor/mem_peak_gb`` 为当前步内的峰值。
+     - reserved 与 allocated 差距大说明分配器缓存较多；峰值持续上升可能触发 OOM。
+   * - ``train/actor/mem_cpu_rss_gb`` / ``train/actor/cpu_time_s`` / ``train/actor/cpu_cores``
+     - actor 进程 RSS、训练阶段消耗的 CPU 秒数与平均占用核数。
+     - 步耗时高但 ``cpu_cores`` 低，说明瓶颈在设备或同步等待。
+   * - ``rollout/memory/allocated_gb`` / ``reserved_gb`` / ``peak_gb`` / ``cpu_rss_gb``
+     - rollout worker 分配器显存与进程 RSS，单位 GiB。
+     - 长 rollout 时关注 ``rollout/memory/peak_gb`` 是否接近设备容量。
+   * - ``rollout/cpu_time_s`` / ``cpu_cores``
+     - rollout 生成阶段的进程 CPU 秒数与平均占用核数。
+     - CPU 占用高而设备利用率低，说明瓶颈在主机侧数据准备或推理开销。
+   * - ``env/cpu_time_s`` / ``cpu_cores`` / ``cpu_rss_gb``
+     - env worker 进程树 CPU 秒数、平均核数与 RSS（GiB）。
+     - ``env/cpu_rss_gb`` 随步数持续上涨提示仿真器或渲染泄漏；``env/cpu_cores`` 高说明环境步进是 CPU 瓶颈。
+
+如果两次日志之间缓冲了多个 worker step，每个 rank 的标量进程指标取这些 step 的平均值，``*_peak_gb`` 取其中的最大值；跨 rank 归约也采用同样规则。开启 ``runner.per_worker_log: True`` 时，同样的指标还会按 rank 写入 ``worker_logs/``。昇腾硬件利用率仍记录在 ``hw/`` 命名空间；进程指标不采样设备 HBM。
 
 Off-Policy 与 SAC
 -----------------

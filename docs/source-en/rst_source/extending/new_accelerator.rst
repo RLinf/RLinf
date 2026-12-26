@@ -142,7 +142,21 @@ Each static method answers one scheduler or runtime query:
 - ``get_torch_platform()`` returns the PyTorch backend module bound to ``self.torch_platform``.
 - ``get_device_type()`` returns the exact ``tensor.device.type`` string reported by PyTorch on your hardware (RLinf compares ``tensor.device.type`` against this value during weight sync and utilities).
 
-Override optional hooks on ``AcceleratorManager`` only when your platform needs them: ``get_worker_local_env_var()`` for node-local values resolved inside the worker (such as EGL or oneCCL topology in ``intel_gpu.py``), ``setup_worker_torch()`` for per-worker PyTorch patches, and the profiling methods (``modify_profiling_context()``, ``start_profiling()``, ``stop_profiling()``, ``profiling_range()``, ``get_profiling_env_vars()``) when adding profiler support. For shipped compact implementations, compare ``rlinf/scheduler/hardware/accelerators/biren_supa.py`` and ``rlinf/scheduler/hardware/accelerators/musa_gpu.py``.
+Override optional hooks on ``AcceleratorManager`` only when your platform needs them:
+
+- ``get_worker_local_env_var()`` resolves node-local values inside the worker, such as EGL or oneCCL topology in ``intel_gpu.py``.
+- ``setup_worker_torch()`` applies per-worker PyTorch patches.
+- ``get_hardware_stats(device_id)`` reports live device load.
+- ``supports_background_memory_stats()`` returns whether allocator memory queries are safe from the background sampler thread. Return ``False`` when an allocator query can deadlock against a concurrent ``empty_cache`` call; the sampler then omits the allocator-level memory metrics. The default is ``True``.
+- The profiling methods ``modify_profiling_context()``, ``start_profiling()``, ``stop_profiling()``, ``profiling_range()``, and ``get_profiling_env_vars()`` add profiler support.
+
+For shipped compact implementations, compare ``rlinf/scheduler/hardware/accelerators/biren_supa.py`` and ``rlinf/scheduler/hardware/accelerators/musa_gpu.py``.
+
+``get_hardware_stats(device_id)`` feeds the optional ``cluster.hardware_stats`` sampler:
+
+- The argument is the process-local logical accelerator index; the return value is a ``dict[str, float]`` keyed by metric name.
+- Use ``util`` for compute-unit utilization as a percentage. ``AscendNPUManager`` also reports absolute HBM via ``hbm_used_gib`` and ``hbm_total_gib`` from DCMI, falling back to ``npu-smi``. The worker reads memory occupancy itself through the platform module.
+- Do not raise. Return ``{}`` on any failure so sampling degrades to "no data" instead of stopping the worker. Backends without a probe keep the base implementation, which returns ``{}``.
 
 2. Register the Hardware Type and Discovery
 -------------------------------------------

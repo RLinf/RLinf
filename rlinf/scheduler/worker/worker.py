@@ -18,6 +18,7 @@ import ctypes
 import functools
 import inspect
 import logging
+import math
 import os
 import signal
 import sys
@@ -26,7 +27,7 @@ import time
 import traceback
 import uuid
 import warnings
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import (
@@ -53,6 +54,7 @@ from ..cluster import (
 )
 from ..hardware import AcceleratorType, AcceleratorUtil, HardwareInfo
 from ..manager import WorkerAddress
+from .hardware_monitor import HardwareMonitor
 from .routing import split_channel_message
 
 if TYPE_CHECKING:
@@ -74,7 +76,7 @@ if TYPE_CHECKING:
 WorkerClsType = TypeVar("WorkerClsType")
 _T = TypeVar("_T")
 
-
+# Upper bound on buffered hardware samples per worker between logging steps.
 class _TrackedRLock:
     """Reentrant lock that tracks whether the calling thread currently owns it."""
 
@@ -153,6 +155,17 @@ class WorkerMeta(type):
                 attrs[attr_name] = cls._catch_failure_for_cls_func(
                     name, attr_name, attr_value
                 )
+        step_methods = set(attrs.get("_process_step_methods", ()))
+        for base in bases:
+            for ancestor in base.__mro__:
+                methods = ancestor.__dict__.get("_process_step_methods")
+                if methods is not None:
+                    step_methods.update(methods)
+                    break
+        for method_name in step_methods:
+            method = attrs.get(method_name)
+            if callable(method):
+                attrs[method_name] = cls._wrap_step_method(method)
         return super().__new__(cls, name, bases, attrs)
 
     @classmethod
@@ -200,6 +213,30 @@ class WorkerMeta(type):
                 return sync_func
 
         return func_wrapper(func)
+
+    @classmethod
+    def _wrap_step_method(cls, func: Callable):
+        """Run a declared worker step method inside its step-monitoring scope."""
+
+        if inspect.iscoroutinefunction(func):
+
+            @functools.wraps(func)
+            async def async_wrapper(self, *args, **kwargs):
+                with self._step_scope() as result_box:
+                    result = await func(self, *args, **kwargs)
+                    result_box["result"] = result
+                return result
+
+            return async_wrapper
+
+        @functools.wraps(func)
+        def wrapper(self, *args, **kwargs):
+            with self._step_scope() as result_box:
+                result = func(self, *args, **kwargs)
+                result_box["result"] = result
+            return result
+
+        return wrapper
 
 
 class Worker(metaclass=WorkerMeta):
@@ -414,6 +451,14 @@ class Worker(metaclass=WorkerMeta):
     """
 
     PID = None
+    cfg: Any = None
+    perf_monitor: bool | None = None
+    _process_step_methods: tuple[str, ...] = ("run_training",)
+    _process_monitor_kwargs: dict[str, Any] = {
+        "memory_prefix": "mem_",
+        "cpu_prefix": "",
+    }
+    _step_scope_depth: int = 0
     current_worker = None
     logging.basicConfig()
     logger = logging.getLogger(Cluster.SYS_NAME)
@@ -614,6 +659,21 @@ class Worker(metaclass=WorkerMeta):
         self._cmd_dispatcher_lock = threading.Lock()
         self._cmd_dispatcher_stop_event = threading.Event()
         self._cmd_dispatcher_thread: Optional[threading.Thread] = None
+
+        # Hardware-stats sampler, started on demand by the runner via group RPC.
+        # Captured on the caller's thread before the sampler starts because
+        # current_device() is thread-local; a later sampler thread would see 0.
+        self._hardware_sample_device: Optional[int] = None
+        self._hardware_monitor = HardwareMonitor(
+            sample_fn=lambda: self._sample_hardware_once(),
+            log_warning=self.log_warning,
+            name=f"{self._worker_name}-hw-monitor",
+        )
+        self._step_scope_depth = 0
+        self._process_metrics_lock = threading.Lock()
+        self._process_metrics: collections.deque[dict[str, float]] = collections.deque(
+            maxlen=4096
+        )
 
         Worker.current_worker = self
         self._start_cmd_dispatcher()
@@ -2277,6 +2337,58 @@ class Worker(metaclass=WorkerMeta):
             if Tracer is not None:
                 Tracer.trace_end(tag, cat=self._trace_category)
 
+    def _step_profiler_context(self):
+        """Return a context manager that opens the profiler window for a step."""
+        return nullcontext()
+
+    def _process_monitoring_enabled(self) -> bool:
+        """Return whether this worker should collect process metrics per step."""
+        if self.perf_monitor is not None:
+            return bool(self.perf_monitor)
+        if self.cfg is None:
+            return False
+        runner_cfg = self.cfg.get("runner")
+        return bool(runner_cfg.get("perf_monitor", False)) if runner_cfg else False
+
+    def _create_process_step_monitor(self):
+        """Return a started process monitor for one step, or ``None``."""
+        if not self._process_monitoring_enabled():
+            return None
+        from ...utils.perf_monitor import ProcessStepMonitor
+
+        return ProcessStepMonitor(**self._process_monitor_kwargs).start()
+
+    def _record_process_metrics(self, metrics: dict[str, float]) -> None:
+        """Buffer one step's local process metrics for the runner to drain."""
+        if not metrics:
+            return
+        with self._process_metrics_lock:
+            self._process_metrics.append(metrics)
+
+    def pop_process_metrics(self) -> list[dict[str, float]]:
+        """Drain one process-metrics sample per buffered worker step."""
+        with self._process_metrics_lock:
+            samples = list(self._process_metrics)
+            self._process_metrics.clear()
+        return samples
+
+    @contextmanager
+    def _step_scope(self):
+        """Wrap one worker step with profiler and process monitoring."""
+        if self._step_scope_depth:
+            yield {}
+            return
+        self._step_scope_depth = 1
+        try:
+            with self._step_profiler_context():
+                monitor = self._create_process_step_monitor()
+                result_box: dict[str, Any] = {}
+                yield result_box
+                if monitor is not None:
+                    self._record_process_metrics(monitor.finish())
+        finally:
+            self._step_scope_depth = 0
+
     @staticmethod
     def timer(tag: Optional[str] = None, trace: bool = True):
         """Decorator to time a worker function, emitting a profiling annotation and optionally a trace event."""
@@ -2312,6 +2424,67 @@ class Worker(metaclass=WorkerMeta):
     def stop_profile(self) -> None:
         """Close the current profiling capture window on this worker."""
         AcceleratorUtil.stop_profiling(self._accelerator_type)
+
+    def _hw_local_device(self) -> int:
+        """Return the process-local logical device index for sampling."""
+        try:
+            if self.torch_platform is not None:
+                return int(self.torch_platform.current_device())
+        except Exception:  # noqa: BLE001 - fall back to the Ray rank
+            pass
+        rank = self._local_accelerator_rank
+        return rank if rank >= 0 else 0
+
+    def _sample_hardware_once(self) -> dict[str, float]:
+        """Collect one device sample from the vendor hook and torch memory APIs."""
+        device = self._hardware_sample_device
+        if device is None:
+            device = self._hw_local_device()
+        sample: dict[str, float] = {}
+        if self.has_accelerator:
+            vendor = AcceleratorUtil.get_hardware_stats(
+                self._accelerator_type, device
+            )
+            sample.update({key: float(value) for key, value in vendor.items()})
+        try:
+            platform = self.torch_platform
+            if platform is not None:
+                free, total = platform.mem_get_info(device)
+                if total:
+                    sample["mem"] = (float(total) - float(free)) / float(total) * 100.0
+                if AcceleratorUtil.supports_background_memory_stats(
+                    self._accelerator_type
+                ):
+                    allocated = getattr(platform, "memory_allocated", None)
+                    reserved = getattr(platform, "memory_reserved", None)
+                    if callable(allocated):
+                        sample["mem_allocated_gib"] = float(allocated(device)) / 2**30
+                    if callable(reserved):
+                        sample["mem_reserved_gib"] = float(reserved(device)) / 2**30
+        except Exception:  # noqa: BLE001 - memory APIs may be absent
+            pass
+        return {key: value for key, value in sample.items() if math.isfinite(value)}
+
+    def start_hardware_monitor(self, interval: float = 1.0) -> None:
+        """Start sampling this worker's device in a background thread.
+
+        Idempotent: a second call while the thread is alive is a no-op. Workers
+        without an accelerator return immediately.
+        """
+        if not self.has_accelerator:
+            return
+        if self._hardware_monitor.running:
+            return
+        self._hardware_sample_device = self._hw_local_device()
+        self._hardware_monitor.start(interval)
+
+    def stop_hardware_monitor(self) -> None:
+        """Stop the hardware monitor thread if it is running."""
+        self._hardware_monitor.stop()
+
+    def pop_hardware_metrics(self) -> dict[str, float]:
+        """Drain and aggregate the samples buffered since the last call."""
+        return self._hardware_monitor.pop()
 
     @staticmethod
     def _check_worker_alive_via_gcs(worker_name: str) -> bool:
@@ -2637,6 +2810,13 @@ class Worker(metaclass=WorkerMeta):
         except Exception:
             self.log_warning(
                 f"Failed to stop command dispatcher during shutdown:\n{traceback.format_exc()}"
+            )
+
+        try:
+            self.stop_hardware_monitor()
+        except Exception:
+            self.log_warning(
+                f"Failed to stop hardware monitor during shutdown:\n{traceback.format_exc()}"
             )
 
         for client_name, client in list(self._http_clients.items()):

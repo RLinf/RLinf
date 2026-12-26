@@ -55,6 +55,7 @@ from rlinf.models.embodiment.openpi.kl import (
     compute_kl_clip_scale,
     gaussian_transition_kl,
 )
+from rlinf.runners.hardware_stats_mixin import HardwareStatsMixin
 from rlinf.runners.reasoning_runner import ReasoningRunner
 from rlinf.utils.distributed import balance_rollout_groups
 from rlinf.utils.metric_utils import (
@@ -63,6 +64,7 @@ from rlinf.utils.metric_utils import (
     compute_evaluate_metrics,
     compute_rollout_metrics,
     compute_staleness_metrics,
+    print_metrics_table,
 )
 from rlinf.utils.runner_utils import (
     CheckpointManager,
@@ -1494,7 +1496,7 @@ def test_parse_global_step_rejects_invalid_checkpoint_directories(checkpoint_pat
         checkpoint_utils.parse_global_step_from_checkpoint_path(checkpoint_path)
 
 
-class _StubRunner:
+class _StubRunner(HardwareStatsMixin):
     """Expose only the checkpoint helpers and state used by these tests."""
 
     def __init__(self, critic=None):
@@ -8645,3 +8647,966 @@ def test_actor_batch_ops_receive_prepare_split_and_restore(tmp_path):
             rollout_batch_size=None,
             loss_scale_fns=get_loss_scales(["group_level"]),
         )
+
+
+def _install_fake_torch_npu(monkeypatch, *, support_with_flops=True):
+    import types
+
+    records = {
+        "cpu_activity": object(),
+        "npu_activity": object(),
+        "profile_calls": [],
+        "handler_dirs": [],
+        "contexts": [],
+    }
+    npu_profiler = types.ModuleType("torch_npu.profiler")
+
+    class _FakeProfile:
+        def __init__(self, on_trace_ready=None):
+            self.on_trace_ready = on_trace_ready
+            self.entered = 0
+            self.exited = 0
+            self.started = 0
+            self.stopped = 0
+            self._traced = False
+
+        def _ready(self):
+            if self.on_trace_ready is not None and not self._traced:
+                self._traced = True
+                self.on_trace_ready(self)
+
+        def __enter__(self):
+            self.entered += 1
+            self.started += 1
+            return self
+
+        def __exit__(self, *exc):
+            self.exited += 1
+            self.stopped += 1
+            self._ready()
+            return False
+
+        def start(self):
+            self.started += 1
+
+        def stop(self):
+            self.stopped += 1
+            self._ready()
+
+    def _make_profile(**kwargs):
+        records["profile_calls"].append(kwargs)
+        context = _FakeProfile(kwargs.get("on_trace_ready"))
+        records["contexts"].append(context)
+        return context
+
+    if support_with_flops:
+
+        def profile(
+            *,
+            activities,
+            on_trace_ready=None,
+            record_shapes=False,
+            profile_memory=False,
+            with_stack=False,
+            with_flops=False,
+            with_modules=False,
+            experimental_config=None,
+        ):
+            return _make_profile(
+                activities=activities,
+                on_trace_ready=on_trace_ready,
+                record_shapes=record_shapes,
+                profile_memory=profile_memory,
+                with_stack=with_stack,
+                with_flops=with_flops,
+                with_modules=with_modules,
+                experimental_config=experimental_config,
+            )
+
+    else:
+
+        def profile(
+            *,
+            activities,
+            on_trace_ready=None,
+            record_shapes=False,
+            profile_memory=False,
+            with_stack=False,
+            with_modules=False,
+            experimental_config=None,
+        ):
+            return _make_profile(
+                activities=activities,
+                on_trace_ready=on_trace_ready,
+                record_shapes=record_shapes,
+                profile_memory=profile_memory,
+                with_stack=with_stack,
+                with_modules=with_modules,
+                experimental_config=experimental_config,
+            )
+
+    class _ExperimentalConfig:
+        def __init__(self, *, profiler_level=None, aic_metrics=None):
+            self.profiler_level = profiler_level
+            self.aic_metrics = aic_metrics
+
+    def tensorboard_trace_handler(dir_name):
+        records["handler_dirs"].append(dir_name)
+        return lambda p: None
+
+    npu_profiler.ProfilerActivity = SimpleNamespace(
+        CPU=records["cpu_activity"], NPU=records["npu_activity"]
+    )
+    npu_profiler.ProfilerLevel = SimpleNamespace(Level1="Level1", Level2="Level2")
+    npu_profiler.AiCMetrics = SimpleNamespace(
+        PipeUtilization="PipeUtilization", Memory="Memory"
+    )
+    npu_profiler._ExperimentalConfig = _ExperimentalConfig
+    npu_profiler.profile = profile
+    npu_profiler.tensorboard_trace_handler = tensorboard_trace_handler
+
+    torch_npu = types.ModuleType("torch_npu")
+    torch_npu.__path__ = []
+    torch_npu.profiler = npu_profiler
+    monkeypatch.setitem(sys.modules, "torch_npu", torch_npu)
+    monkeypatch.setitem(sys.modules, "torch_npu.profiler", npu_profiler)
+    monkeypatch.setattr(
+        torch, "npu", SimpleNamespace(is_available=lambda: True), raising=False
+    )
+    from rlinf.scheduler import Worker
+
+    monkeypatch.setattr(Worker, "torch_device_type", "npu")
+    monkeypatch.setattr(
+        Worker, "torch_platform", SimpleNamespace(is_available=lambda: True)
+    )
+    return records
+
+
+class _RecordingBackend:
+    """Fake profiler backend that records the calls PyTorchProfiler makes."""
+
+    name = "fake"
+
+    def __init__(self):
+        self.handler_dirs = []
+        self.profile_calls = []
+        self.exported_paths = []
+
+    def resolve_activities(self, names):
+        return list(names)
+
+    def make_profile(
+        self, *, activities=None, trace_dir=None, chrome_path=None, **kwargs
+    ):
+        del activities
+        if trace_dir is not None:
+            self.handler_dirs.append(trace_dir)
+        record = SimpleNamespace(
+            kwargs=kwargs,
+            trace_dir=trace_dir,
+            chrome_path=chrome_path,
+            entered=0,
+            exited=0,
+            traced=0,
+        )
+        backend = self
+
+        class _Context:
+            def __enter__(self):
+                record.entered += 1
+                return self
+
+            def __exit__(self, *exc):
+                record.exited += 1
+                self._ready()
+                return False
+
+            def _ready(self):
+                if record.traced:
+                    return
+                record.traced += 1
+                if record.chrome_path is not None:
+                    backend.export_chrome_trace(self, record.chrome_path)
+
+            def start(self):
+                pass
+
+            def stop(self):
+                self._ready()
+
+        self.profile_calls.append(record)
+        return _Context()
+
+    def export_chrome_trace(self, profiler, path):
+        self.exported_paths.append(path)
+        return True
+
+    def sanitize_output_dir(self, path):
+        return path
+
+
+def test_profiler_resolves_cpu_backend(tmp_path, monkeypatch):
+    from torch.profiler import ProfilerActivity
+
+    import rlinf.utils.profiler as profiler_mod
+    from rlinf.scheduler import Worker
+
+    monkeypatch.setattr(Worker, "torch_device_type", None)
+    monkeypatch.setattr(Worker, "torch_platform", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    profiler = profiler_mod.PyTorchProfiler.from_config(
+        {"activities": ["cpu"]}, default_output_dir=str(tmp_path)
+    )
+    assert profiler.device == "cpu"
+    assert profiler._activities == [ProfilerActivity.CPU]
+
+
+def test_profiler_rejects_npu_activity_on_torch_backend(tmp_path, monkeypatch):
+    import rlinf.utils.profiler as profiler_mod
+    from rlinf.scheduler import Worker
+
+    monkeypatch.setattr(Worker, "torch_device_type", None)
+    monkeypatch.setattr(Worker, "torch_platform", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(ValueError, match="Unsupported profiler activity"):
+        profiler_mod.PyTorchProfiler.from_config(
+            {"activities": ["cpu", "npu"]}, default_output_dir=str(tmp_path)
+        )
+
+
+def test_profiler_remaps_cuda_activity_on_npu(tmp_path, monkeypatch):
+    import rlinf.utils.profiler as profiler_mod
+
+    messages = []
+    monkeypatch.setattr(
+        profiler_mod.backend, "logger", SimpleNamespace(warning=messages.append)
+    )
+    monkeypatch.setattr(os, "makedirs", lambda *args, **kwargs: None)
+    records = _install_fake_torch_npu(monkeypatch)
+    profiler = profiler_mod.PyTorchProfiler.from_config(
+        {"activities": ["cpu", "cuda"], "device": "npu"},
+        default_output_dir=str(tmp_path),
+    )
+    assert profiler.device == "npu"
+    assert profiler._activities == [records["cpu_activity"], records["npu_activity"]]
+    assert sum("mapped to 'npu'" in message for message in messages) == 1
+
+    profiler._backend.resolve_activities(["cuda"])
+    assert sum("mapped to 'npu'" in message for message in messages) == 1
+
+
+def test_profiler_schedule_mode_actions(tmp_path, monkeypatch):
+    from torch.profiler import ProfilerAction
+
+    import rlinf.utils.profiler as profiler_mod
+
+    backend = _RecordingBackend()
+    monkeypatch.setattr(
+        profiler_mod.backend, "_resolve_backend", lambda *a, **kw: backend
+    )
+    profiler = profiler_mod.PyTorchProfiler.from_config(
+        {
+            "steps": None,
+            "schedule_warmup": 1,
+            "schedule_active": 2,
+            "schedule_repeat": 2,
+        },
+        default_output_dir=str(tmp_path),
+    )
+    profiler.init_fwd_bwd_schedule(num_minibatches=5)
+    schedule = profiler.fwd_bwd_schedule
+    expected = [
+        ProfilerAction.NONE,
+        ProfilerAction.NONE,
+        ProfilerAction.WARMUP,
+        ProfilerAction.RECORD,
+        ProfilerAction.RECORD_AND_SAVE,
+        ProfilerAction.NONE,
+        ProfilerAction.NONE,
+        ProfilerAction.WARMUP,
+        ProfilerAction.RECORD,
+        ProfilerAction.RECORD_AND_SAVE,
+        ProfilerAction.NONE,
+        ProfilerAction.NONE,
+        ProfilerAction.NONE,
+    ]
+    assert [schedule(step) for step in range(13)] == expected
+
+
+def test_profiler_window_mode_output_layout(tmp_path, monkeypatch):
+    import rlinf.utils.profiler as profiler_mod
+
+    backend = _RecordingBackend()
+    monkeypatch.setattr(
+        profiler_mod.backend, "_resolve_backend", lambda *a, **kw: backend
+    )
+    profiler = profiler_mod.PyTorchProfiler.from_config(
+        {"steps": [1, 5], "max_calls": None}, default_output_dir=str(tmp_path)
+    )
+    assert profiler.should_profile(1)
+    assert not profiler.should_profile(0)
+
+    with profiler.window(step=1, rank=3) as active:
+        assert active is True
+    assert backend.handler_dirs == [str(tmp_path / "rank3" / "step1")]
+    assert profiler._calls == 1
+    assert backend.profile_calls[0].entered == 1
+    assert backend.profile_calls[0].exited == 1
+
+    with profiler.window(step=2, rank=3) as active:
+        assert active is False
+    assert len(backend.profile_calls) == 1
+
+    with profiler.window(step=5, rank=0) as active:
+        assert active is True
+    assert backend.handler_dirs[-1] == str(tmp_path / "rank0" / "step5")
+    assert profiler._calls == 2
+
+
+def test_profiler_window_respects_max_calls(tmp_path, monkeypatch):
+    import rlinf.utils.profiler as profiler_mod
+
+    backend = _RecordingBackend()
+    monkeypatch.setattr(
+        profiler_mod.backend, "_resolve_backend", lambda *a, **kw: backend
+    )
+    profiler = profiler_mod.PyTorchProfiler.from_config(
+        {"steps": [1, 5], "max_calls": 1}, default_output_dir=str(tmp_path)
+    )
+    with profiler.window(step=1, rank=0) as active:
+        assert active is True
+    with profiler.window(step=5, rank=0) as active:
+        assert active is False
+    assert profiler._calls == 1
+    assert len(backend.profile_calls) == 1
+
+
+def test_profiler_window_does_not_nest(tmp_path, monkeypatch):
+    import rlinf.utils.profiler as profiler_mod
+
+    backend = _RecordingBackend()
+    monkeypatch.setattr(
+        profiler_mod.backend, "_resolve_backend", lambda *a, **kw: backend
+    )
+    profiler = profiler_mod.PyTorchProfiler.from_config(
+        {"steps": [1]}, default_output_dir=str(tmp_path)
+    )
+
+    with profiler.window(step=1, rank=0) as outer:
+        assert outer is True
+        with profiler.window(step=1, rank=0) as inner:
+            assert inner is False
+
+    assert profiler._calls == 1
+    assert len(backend.profile_calls) == 1
+
+
+def test_profiler_window_noops_when_step_not_listed(tmp_path, monkeypatch):
+    import rlinf.utils.profiler as profiler_mod
+
+    backend = _RecordingBackend()
+    monkeypatch.setattr(
+        profiler_mod.backend, "_resolve_backend", lambda *a, **kw: backend
+    )
+    profiler = profiler_mod.PyTorchProfiler.from_config(
+        {"steps": [1]}, default_output_dir=str(tmp_path)
+    )
+    with profiler.window(step=7, rank=0) as active:
+        assert active is False
+    assert backend.profile_calls == []
+    assert backend.handler_dirs == []
+    assert profiler._calls == 0
+
+
+def test_profiler_window_warns_when_calls_exceed_steps(tmp_path, monkeypatch):
+    import rlinf.utils.profiler as profiler_mod
+
+    messages = []
+    monkeypatch.setattr(
+        profiler_mod.core, "logger", SimpleNamespace(warning=messages.append)
+    )
+    backend = _RecordingBackend()
+    monkeypatch.setattr(
+        profiler_mod.backend, "_resolve_backend", lambda *a, **kw: backend
+    )
+    profiler = profiler_mod.PyTorchProfiler.from_config(
+        {"steps": [1]}, default_output_dir=str(tmp_path)
+    )
+    for _ in range(3):
+        with profiler.window(step=1, rank=0):
+            pass
+    assert profiler._calls == 3
+    assert sum("listed step" in message for message in messages) == 1
+
+
+def test_profiler_async_window_records_layout(tmp_path, monkeypatch):
+    import asyncio
+
+    import rlinf.utils.profiler as profiler_mod
+
+    backend = _RecordingBackend()
+    monkeypatch.setattr(
+        profiler_mod.backend, "_resolve_backend", lambda *a, **kw: backend
+    )
+    profiler = profiler_mod.PyTorchProfiler.from_config(
+        {"steps": [2]}, default_output_dir=str(tmp_path)
+    )
+
+    async def _run():
+        async with profiler.async_window(step=2, rank=1):
+            assert backend.profile_calls[0].entered == 1
+
+    asyncio.run(_run())
+    assert backend.handler_dirs == [str(tmp_path / "rank1" / "step2")]
+    assert backend.profile_calls[0].exited == 1
+
+
+def test_torch_npu_backend_wires_profile(tmp_path, monkeypatch):
+    import rlinf.utils.profiler as profiler_mod
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(os, "makedirs", lambda *args, **kwargs: None)
+    records = _install_fake_torch_npu(monkeypatch)
+    output_dir = tmp_path / "actor"
+    output_dir.mkdir()
+    profiler = profiler_mod.PyTorchProfiler.from_config(
+        {
+            "activities": ["cpu", "npu"],
+            "device": "npu",
+            "steps": [1],
+            "profiler_level": "Level1",
+            "aic_metrics": "PipeUtilization",
+            "record_shapes": True,
+            "profile_memory": False,
+            "with_stack": True,
+            "with_flops": True,
+            "with_modules": False,
+        },
+        default_output_dir=str(output_dir),
+    )
+    with profiler.window(step=1, rank=2) as active:
+        assert active is True
+
+    call = records["profile_calls"][0]
+    assert call["activities"] == [records["cpu_activity"], records["npu_activity"]]
+    assert call["record_shapes"] is True
+    assert call["profile_memory"] is False
+    assert call["with_stack"] is True
+    assert call["with_flops"] is True
+    assert call["with_modules"] is False
+    assert call["experimental_config"].profiler_level == "Level1"
+    assert call["experimental_config"].aic_metrics == "PipeUtilization"
+    assert call["on_trace_ready"] is not None
+    expected_dir = profiler_mod.backend._TorchNpuBackend._INVALID_PATH_CHARS.sub(
+        "_", str(output_dir / "rank2" / "step1")
+    )
+    assert records["handler_dirs"] == [expected_dir]
+    assert records["contexts"][0].entered == 1
+    assert records["contexts"][0].exited == 1
+
+
+def test_torch_npu_backend_sanitizes_caller_path():
+    import rlinf.utils.profiler as profiler_mod
+
+    backend = profiler_mod.backend._TorchNpuBackend.__new__(
+        profiler_mod.backend._TorchNpuBackend
+    )
+    sanitized = backend.sanitize_output_dir(
+        "/workspace/RLinf/logs/20261216-08:57:02-exp/profiling/actor/rank0"
+    )
+    assert sanitized == (
+        "/workspace/RLinf/logs/20261216-08_57_02-exp/profiling/actor/rank0"
+    )
+
+
+def test_torch_npu_backend_drops_unsupported_kwargs(tmp_path, monkeypatch):
+    import rlinf.utils.profiler as profiler_mod
+
+    messages = []
+    monkeypatch.setattr(
+        profiler_mod.backend, "logger", SimpleNamespace(warning=messages.append)
+    )
+    monkeypatch.setattr(os, "makedirs", lambda *args, **kwargs: None)
+    records = _install_fake_torch_npu(monkeypatch, support_with_flops=False)
+    output_dir = tmp_path / "rollout"
+    output_dir.mkdir()
+    profiler = profiler_mod.PyTorchProfiler.from_config(
+        {
+            "activities": ["npu"],
+            "device": "npu",
+            "steps": [1, 2],
+            "with_flops": True,
+        },
+        default_output_dir=str(output_dir),
+    )
+    with profiler.window(step=1, rank=0):
+        pass
+    with profiler.window(step=2, rank=0):
+        pass
+
+    assert all("with_flops" not in call for call in records["profile_calls"])
+    assert sum("with_flops" in message for message in messages) == 1
+
+
+def test_torch_npu_schedule_mode_saves_after_warmup(tmp_path, monkeypatch):
+    import rlinf.utils.profiler as profiler_mod
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(os, "makedirs", lambda *args, **kwargs: None)
+    records = _install_fake_torch_npu(monkeypatch)
+    output_dir = tmp_path / "supermimic"
+    output_dir.mkdir()
+    profiler = profiler_mod.PyTorchProfiler.from_config(
+        {
+            "activities": ["cpu", "npu"],
+            "device": "npu",
+            "steps": None,
+            "schedule_warmup": 1,
+            "schedule_active": 1,
+            "schedule_repeat": 1,
+            "export_tensorboard": True,
+            "export_chrome_trace": False,
+        },
+        default_output_dir=str(output_dir),
+    )
+    profiler.init_fwd_bwd_schedule(num_minibatches=2)
+
+    for _ in range(2):
+        profiler.start()
+        profiler.stop()
+
+    assert len(records["profile_calls"]) == 1
+    expected_dir = profiler_mod.backend._TorchNpuBackend._INVALID_PATH_CHARS.sub(
+        "_", str(output_dir / "tensorboard" / "fwd_bwd")
+    )
+    assert records["handler_dirs"] == [expected_dir]
+    assert records["profile_calls"][0]["on_trace_ready"] is not None
+    assert records["contexts"][0].started == 1
+    assert records["contexts"][0].stopped == 1
+
+
+def test_profiler_from_config_defaults_and_unknown_keys(tmp_path, monkeypatch):
+    import rlinf.utils.profiler as profiler_mod
+
+    backend = _RecordingBackend()
+    with monkeypatch.context() as mp:
+        mp.setattr(profiler_mod.backend, "_resolve_backend", lambda *a, **kw: backend)
+        profiler = profiler_mod.PyTorchProfiler.from_config(
+            None, default_output_dir=str(tmp_path)
+        )
+        assert profiler.output_dir == tmp_path
+        assert profiler.steps is None
+        assert profiler.max_calls is None
+        assert profiler.schedule_warmup == 1
+        assert profiler.schedule_active == 3
+        assert profiler.schedule_repeat == 2
+        assert profiler.record_shapes is False
+        assert profiler.profile_memory is True
+        assert profiler.with_stack is False
+        assert profiler.with_flops is True
+        assert profiler.with_modules is False
+        assert profiler.chrome_filename_prefix == "chrome_trace"
+
+        with pytest.raises(ValueError, match="Unknown profiler parameters"):
+            profiler_mod.PyTorchProfiler.from_config(
+                {"bogus": 1}, default_output_dir=str(tmp_path)
+            )
+        for bad_steps in ([], "1", [-1], [True], 3):
+            with pytest.raises(ValueError, match="profiler steps"):
+                profiler_mod.PyTorchProfiler.from_config(
+                    {"steps": bad_steps}, default_output_dir=str(tmp_path)
+                )
+        for bad_max_calls in (0, -1, True):
+            with pytest.raises(ValueError, match="max_calls"):
+                profiler_mod.PyTorchProfiler.from_config(
+                    {"steps": [1], "max_calls": bad_max_calls},
+                    default_output_dir=str(tmp_path),
+                )
+        with pytest.raises(ValueError, match="output_dir"):
+            profiler_mod.PyTorchProfiler.from_config({"steps": [1]})
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    from rlinf.scheduler import Worker
+
+    monkeypatch.setattr(Worker, "torch_device_type", None)
+    monkeypatch.setattr(Worker, "torch_platform", None)
+    with pytest.raises(ValueError, match=r"actor\.profiler.*device 'npu'"):
+        profiler_mod.PyTorchProfiler.from_config(
+            {"device": "npu"}, default_output_dir=str(tmp_path), role="actor"
+        )
+    with pytest.raises(ValueError, match="Unknown profiler device"):
+        profiler_mod.PyTorchProfiler.from_config(
+            {"device": "tpu"}, default_output_dir=str(tmp_path)
+        )
+
+
+def test_profiler_validates_npu_enums_when_torch_npu_importable(tmp_path, monkeypatch):
+    import rlinf.utils.profiler as profiler_mod
+
+    _install_fake_torch_npu(monkeypatch)
+    base = {"activities": ["cpu"], "device": "cpu"}
+    profiler = profiler_mod.PyTorchProfiler.from_config(
+        {**base, "profiler_level": "Level2", "aic_metrics": "Memory"},
+        default_output_dir=str(tmp_path),
+    )
+    assert profiler.device == "cpu"
+    with pytest.raises(ValueError, match="Unknown profiler profiler_level"):
+        profiler_mod.PyTorchProfiler.from_config(
+            {**base, "profiler_level": "Bogus"},
+            default_output_dir=str(tmp_path),
+        )
+    with pytest.raises(ValueError, match="Unknown profiler aic_metrics"):
+        profiler_mod.PyTorchProfiler.from_config(
+            {**base, "aic_metrics": "Bogus"},
+            default_output_dir=str(tmp_path),
+        )
+
+
+def test_profiler_deduplicates_activities(tmp_path, monkeypatch):
+    import rlinf.utils.profiler as profiler_mod
+
+    backend = _RecordingBackend()
+    monkeypatch.setattr(
+        profiler_mod.backend, "_resolve_backend", lambda *a, **kw: backend
+    )
+    profiler = profiler_mod.PyTorchProfiler.from_config(
+        {"activities": ["cpu", "cuda", "cpu"]}, default_output_dir=str(tmp_path)
+    )
+    assert profiler._activities == ["cpu", "cuda"]
+
+
+def test_rollout_generate_one_step_profiles_the_whole_step():
+    import asyncio
+    from contextlib import contextmanager
+
+    from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+
+    calls = []
+
+    class _FakeProfiler:
+        @contextmanager
+        def window(self, step, rank=0):
+            calls.append(("enter", step, rank))
+            yield True
+            calls.append(("exit", step, rank))
+
+    rollout = object.__new__(MultiStepRolloutWorker)
+    rollout.profiler = _FakeProfiler()
+    rollout._profile_step = 3
+    rollout._rank = 1
+    rollout.env_decoupled_mode = False
+
+    async def serve_step(input_channel, output_channel, actor_channel):
+        calls.append(("serve", input_channel, output_channel, actor_channel))
+
+    rollout._serve_step = serve_step
+
+    asyncio.run(rollout.generate_one_step("in", "out", "actor"))
+
+    assert calls == [
+        ("enter", 3, 1),
+        ("serve", "in", "out", "actor"),
+        ("exit", 3, 1),
+    ]
+
+
+def test_schedule_mode_chrome_export_writes_expected_path(tmp_path, monkeypatch):
+    import rlinf.utils.profiler as profiler_mod
+
+    backend = _RecordingBackend()
+    monkeypatch.setattr(
+        profiler_mod.backend, "_resolve_backend", lambda *a, **kw: backend
+    )
+    profiler = profiler_mod.PyTorchProfiler.from_config(
+        {
+            "activities": ["cpu"],
+            "steps": None,
+            "schedule_warmup": 0,
+            "schedule_active": 1,
+            "schedule_repeat": 1,
+            "export_tensorboard": False,
+            "export_chrome_trace": True,
+        },
+        default_output_dir=str(tmp_path),
+    )
+    profiler.init_fwd_bwd_schedule(num_minibatches=1)
+    profiler.start(forward_only=False)
+    profiler.stop(forward_only=False)
+
+    assert backend.exported_paths == [str(tmp_path / "fwd_bwd" / "chrome_trace_0.json")]
+
+
+def test_actor_create_profiler_respects_use_profiler_flag(tmp_path, monkeypatch):
+    import rlinf.utils.profiler as profiler_mod
+
+    backend = _RecordingBackend()
+    monkeypatch.setattr(
+        profiler_mod.backend, "_resolve_backend", lambda *a, **kw: backend
+    )
+    cfg = OmegaConf.create(
+        {
+            "actor": {"use_profiler": True, "profiler": {"steps": [1]}},
+            "runner": {
+                "logger": {
+                    "log_path": str(tmp_path),
+                    "experiment_name": "exp",
+                }
+            },
+        }
+    )
+
+    worker = object.__new__(EmbodiedFSDPActor)
+    assert worker._create_profiler(cfg) is not None
+
+    disabled_cfg = OmegaConf.create(
+        {
+            "actor": {"use_profiler": False, "profiler": {"steps": [1]}},
+            "runner": {
+                "logger": {
+                    "log_path": str(tmp_path),
+                    "experiment_name": "exp",
+                }
+            },
+        }
+    )
+    assert worker._create_profiler(disabled_cfg) is None
+
+
+def test_rollout_profile_step_follows_weight_version():
+    import asyncio
+
+    from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+
+    class _WeightSyncer:
+        last_policy_step = 3
+
+        def receiver_initialized(self):
+            return True
+
+        async def apply(self, model, recv_func):
+            return 4
+
+    worker = object.__new__(MultiStepRolloutWorker)
+    worker.weight_syncer = _WeightSyncer()
+    worker.hf_model = SimpleNamespace(state_dict=lambda: {})
+    worker.actor_group_name = "ActorGroup"
+    worker.actor_weight_src_rank = 0
+    worker._group_name = "RolloutGroup"
+    worker._weight_sync_rollout_ranks = [0]
+    worker._sync_weight_comm_options = None
+    worker._weight_sync_is_sender = True
+    worker.placement = SimpleNamespace(get_world_size=lambda name: 1)
+    worker.gc_after_weight_sync = False
+    worker.finished_episodes = None
+    worker.train_trajectories_per_step = 2
+    worker.version = 0
+    worker.policy_step = 0
+    worker._profile_step = 0
+    worker._decoupled_step = 0
+
+    sync = inspect.unwrap(MultiStepRolloutWorker.sync_model_from_actor)
+    asyncio.run(sync(worker))
+    assert worker.version == 4
+    assert worker.policy_step == 3
+    assert worker._profile_step == 4
+
+    worker.set_global_step(7)
+    assert worker.global_step == 7
+    assert worker._decoupled_step == 7
+    assert worker._profile_step == 7
+
+
+def test_pytorch_profiler_func_unchanged():
+    from rlinf.utils.profiler import PyTorchProfilerFunc
+
+    func = PyTorchProfilerFunc("test_profiler_func")
+    func.start()
+    func.stop()
+
+
+def test_worker_meta_wraps_run_training_in_step_scope():
+    from contextlib import contextmanager
+
+    from rlinf.scheduler import Worker
+
+    calls = []
+
+    class _ScopeWorker(Worker):
+        _process_step_methods = ("run_training",)
+
+        @contextmanager
+        def _step_scope(self):
+            calls.append("enter")
+            box = {}
+            try:
+                yield box
+                calls.append(("exit", box.get("result")))
+            finally:
+                calls.append("leave")
+
+        def run_training(self):
+            calls.append("train")
+            return {"metric": 1.0}
+
+    worker = object.__new__(_ScopeWorker)
+    assert worker.run_training() == {"metric": 1.0}
+    assert calls == ["enter", "train", ("exit", {"metric": 1.0}), "leave"]
+
+
+def test_worker_meta_wraps_async_run_training_in_step_scope():
+    import asyncio
+    from contextlib import contextmanager
+
+    from rlinf.scheduler import Worker
+
+    calls = []
+
+    class _AsyncScopeWorker(Worker):
+        _process_step_methods = ("run_training",)
+
+        @contextmanager
+        def _step_scope(self):
+            calls.append("enter")
+            box = {}
+            try:
+                yield box
+                calls.append(("exit", box.get("result")))
+            finally:
+                calls.append("leave")
+
+        async def run_training(self):
+            calls.append("train")
+            return {"metric": 2.0}
+
+    worker = object.__new__(_AsyncScopeWorker)
+    assert asyncio.run(worker.run_training()) == {"metric": 2.0}
+    assert calls == ["enter", "train", ("exit", {"metric": 2.0}), "leave"]
+
+
+def test_worker_step_scope_buffers_process_metrics_for_drain():
+    import collections
+    import threading
+
+    from rlinf.scheduler import Worker
+
+    class _FakeMonitor:
+        def finish(self):
+            return {"cpu_time_s": 1.5}
+
+    class _StepWorker(Worker):
+        _process_step_methods = ("do_step",)
+        perf_monitor = True
+
+        def _create_process_step_monitor(self):
+            return _FakeMonitor()
+
+        def do_step(self):
+            return "ok"
+
+    worker = object.__new__(_StepWorker)
+    worker._step_scope_depth = 0
+    worker._process_metrics_lock = threading.Lock()
+    worker._process_metrics = collections.deque()
+
+    assert worker.do_step() == "ok"
+    assert worker.do_step() == "ok"
+    assert worker.pop_process_metrics() == [
+        {"cpu_time_s": 1.5},
+        {"cpu_time_s": 1.5},
+    ]
+    assert worker.pop_process_metrics() == []
+
+
+def test_print_metrics_table_renders_hardware_category(capsys):
+    print_metrics_table(
+        step=0,
+        total_steps=10,
+        start_time=0.0,
+        metrics={"hw/actor/util/mean": 42.0},
+    )
+
+    out = capsys.readouterr().out
+    assert "Hardware" in out
+    assert "actor/util/mean=42.000" in out
+
+
+def test_perf_monitor_reports_process_metrics():
+    from rlinf.utils.perf_monitor import collect_cpu_time_s, collect_memory_metrics
+
+    metrics = collect_memory_metrics("probe/")
+    assert "probe/cpu_rss_gb" in metrics
+    assert all(isinstance(value, float) for value in metrics.values())
+    assert metrics["probe/cpu_rss_gb"] > 0.0
+    assert collect_cpu_time_s() >= 0.0
+    assert collect_cpu_time_s(include_children=True) >= 0.0
+
+
+def test_process_step_monitor_collects_prefixed_metrics(monkeypatch):
+    from rlinf.utils import perf_monitor
+
+    resets: list[str] = []
+    monkeypatch.setattr(
+        perf_monitor, "reset_peak_memory_stats", lambda: resets.append("reset")
+    )
+    monkeypatch.setattr(
+        perf_monitor,
+        "collect_memory_metrics",
+        lambda prefix="": {f"{prefix}allocated_gb": 1.5},
+    )
+    monkeypatch.setattr(perf_monitor, "collect_process_tree_rss_gb", lambda: 2.0)
+
+    cpu_values = iter([10.0, 12.5])
+    clock_values = iter([100.0, 102.5])
+    monkeypatch.setattr(
+        perf_monitor,
+        "collect_cpu_time_s",
+        lambda include_children=False: next(cpu_values),
+    )
+    monkeypatch.setattr(perf_monitor.time, "perf_counter", lambda: next(clock_values))
+
+    actor_metrics = (
+        perf_monitor.ProcessStepMonitor(memory_prefix="actor/mem_", cpu_prefix="actor/")
+        .start()
+        .finish()
+    )
+    assert actor_metrics == {
+        "actor/mem_allocated_gb": 1.5,
+        "actor/cpu_time_s": 2.5,
+        "actor/cpu_cores": 1.0,
+    }
+    assert resets == ["reset"]
+
+    cpu_args: list[bool] = []
+    cpu_values = iter([5.0, 7.0])
+    clock_values = iter([10.0, 12.0])
+
+    def fake_cpu_time(include_children=False):
+        cpu_args.append(include_children)
+        return next(cpu_values)
+
+    monkeypatch.setattr(perf_monitor, "collect_cpu_time_s", fake_cpu_time)
+    env_metrics = (
+        perf_monitor.ProcessStepMonitor(include_children=True, include_rss=True)
+        .start()
+        .finish()
+    )
+    assert env_metrics == {"cpu_rss_gb": 2.0, "cpu_time_s": 2.0, "cpu_cores": 1.0}
+    assert cpu_args == [True, True]
+    assert resets == ["reset"]
+
+
+def test_process_step_monitor_rejects_invalid_lifecycle():
+    from rlinf.utils import perf_monitor
+
+    with pytest.raises(ValueError, match="include_rss is redundant"):
+        perf_monitor.ProcessStepMonitor(memory_prefix="memory/", include_rss=True)
+
+    monitor = perf_monitor.ProcessStepMonitor()
+    with pytest.raises(RuntimeError, match="before start"):
+        monitor.finish()
+    monitor.start()
+    with pytest.raises(RuntimeError, match="more than once"):
+        monitor.start()
+    monitor.finish()
+    with pytest.raises(RuntimeError, match="more than once"):
+        monitor.finish()

@@ -142,7 +142,21 @@ worker 启动时，已注册的后端通过 ``AcceleratorUtil.get_torch_platform
 - ``get_torch_platform()`` 返回绑定到 ``self.torch_platform`` 的 PyTorch 平台模块。
 - ``get_device_type()`` 返回 PyTorch 在该硬件上实际报告的 ``tensor.device.type`` 字符串（权重同步与工具函数会据此比对设备类型）。
 
-如果平台还有额外需求，再按需覆写 ``AcceleratorManager`` 的可选钩子：在 worker 本地解析节点相关环境变量（如 ``intel_gpu.py`` 中的 EGL 或 oneCCL 拓扑）可覆写 ``get_worker_local_env_var()``；需要安装进程级 PyTorch 补丁可覆写 ``setup_worker_torch()``；接入性能分析工具则覆写 ``modify_profiling_context()``、``start_profiling()``、``stop_profiling()``、``profiling_range()`` 与 ``get_profiling_env_vars()``。简洁的内置实现可参考 ``rlinf/scheduler/hardware/accelerators/biren_supa.py`` 和 ``rlinf/scheduler/hardware/accelerators/musa_gpu.py``。
+平台还有额外需求时，再按需覆写 ``AcceleratorManager`` 的可选钩子：
+
+- ``get_worker_local_env_var()`` 在 worker 内解析节点相关环境变量，例如 ``intel_gpu.py`` 中的 EGL 或 oneCCL 拓扑。
+- ``setup_worker_torch()`` 安装进程级 PyTorch 补丁。
+- ``get_hardware_stats(device_id)`` 上报设备实时负载。
+- ``supports_background_memory_stats()`` 决定后台采样线程能否安全查询 allocator 内存。如果分配器查询可能与并发的 ``empty_cache`` 调用死锁，就返回 ``False``；采样器随后省略 allocator 级的显存指标。默认返回 ``True``。
+- 性能分析钩子 ``modify_profiling_context()``、``start_profiling()``、``stop_profiling()``、``profiling_range()`` 与 ``get_profiling_env_vars()`` 用于接入 profiler。
+
+简洁的内置实现可参考 ``rlinf/scheduler/hardware/accelerators/biren_supa.py`` 和 ``rlinf/scheduler/hardware/accelerators/musa_gpu.py``。
+
+``get_hardware_stats(device_id)`` 为可选的 ``cluster.hardware_stats`` 采样提供数据：
+
+- 入参是进程本地逻辑设备索引，返回以指标名为键的 ``dict[str, float]``。
+- 计算单元利用率使用 ``util`` 键，取值为百分比；``AscendNPUManager`` 还会通过 DCMI 上报绝对 HBM 用量 ``hbm_used_gib`` 与容量 ``hbm_total_gib``，失败时回退到 ``npu-smi``。显存占用率由 worker 经平台模块读取。
+- 不得抛出异常。任何失败都返回 ``{}``，使采样退化为“无数据”而不是中断 worker；没有探针的后端沿用基类实现，同样返回 ``{}``。
 
 2. 注册硬件类型与设备发现
 -------------------------

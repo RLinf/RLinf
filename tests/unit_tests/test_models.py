@@ -11229,6 +11229,8 @@ def test_prefix_rollout_preserves_steam_sources_and_epoch_resets():
     rollout = object.__new__(MultiStepRolloutWorker)
     rollout.version = 0
     rollout.policy_step = 0
+    rollout.profiler = None
+    rollout._model_env_names = frozenset()
     rollout.prefix_runtime = PrefixRolloutRuntime(
         OmegaConf.create(
             {

@@ -78,7 +78,11 @@ class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
                 for key, value in self.pop_execution_times().items()
             }
             metric_channel.put(
-                {"rank": self._rank, "time": rollout_metrics}, async_op=True
+                {
+                    "rank": self._rank,
+                    "time": rollout_metrics,
+                },
+                async_op=True,
             )
 
     async def wait_if_stale(self) -> None:

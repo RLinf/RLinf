@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import math
+import os
 from collections import defaultdict
 from contextlib import nullcontext
 from functools import cached_property
@@ -67,6 +68,7 @@ from rlinf.utils.nested_dict_process import (
     trim_nested_tensor_time_dim,
 )
 from rlinf.utils.placement import EmbodiedComponentPlacement
+from rlinf.utils.profiler import PyTorchProfiler
 from rlinf.utils.utils import (
     add_loss_weights,
     clear_memory,
@@ -94,6 +96,13 @@ def _reshape_recompute_logprob_gap(
     return logprob_gap
 
 
+def _window_profiler(worker) -> PyTorchProfiler | None:
+    profiler = worker.profiler
+    if profiler is None or profiler.steps is None:
+        return None
+    return profiler
+
+
 class EmbodiedFSDPActor(FSDPModelManager, Worker):
     """FSDP-backed actor worker for embodied RL policy training.
 
@@ -104,6 +113,8 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
     # Class-level default for unit tests built with ``object.__new__``.
     _kl_controller: Any = None
+    _process_step_methods = ("run_training",)
+    _process_monitor_kwargs = {"memory_prefix": "mem_", "cpu_prefix": ""}
 
     def __init__(self, cfg: DictConfig):
         Worker.__init__(self)
@@ -137,6 +148,9 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             self.weight_syncer = WeightSyncer.create(weight_syncer_cfg)
         else:
             self.weight_syncer = None
+
+        self.profiler = self._create_profiler(cfg)
+        self.perf_monitor = bool(cfg.runner.get("perf_monitor", False))
 
         assert (
             self.cfg.actor.global_batch_size
@@ -178,6 +192,27 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 for instance in range(placement.get_world_size("rollout"))
                 for rank in range(placement.rollout_gpus_per_process)
             ]
+
+    def _create_profiler(self, cfg: DictConfig) -> PyTorchProfiler | None:
+        if not cfg.actor.get("use_profiler", False):
+            return None
+        return PyTorchProfiler.from_config(
+            cfg.actor.profiler,
+            default_output_dir=os.path.join(
+                cfg.runner.logger.log_path,
+                cfg.runner.logger.experiment_name,
+                "profiling",
+                "actor",
+            ),
+            role="actor",
+        )
+
+    def _step_profiler_context(self):
+        """Return the profiler window context for one training update."""
+        profiler = _window_profiler(self)
+        if profiler is None:
+            return nullcontext()
+        return profiler.window(step=self.version, rank=self._rank)
 
     # Built on first use: offline actors have no env.train and never read them.
     @cached_property
@@ -1118,7 +1153,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             return self.model(forward_inputs=forward_inputs, **kwargs)
 
     @Worker.timer("run_training")
-    def run_training(self) -> None:
+    def run_training(self) -> dict[str, float]:
         """
         Run the training process using the received rollout batch.
         """

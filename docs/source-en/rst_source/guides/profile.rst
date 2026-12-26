@@ -1,7 +1,7 @@
 Performance Profiling
 =====================
 
-RLinf offers two complementary tools for understanding performance, aimed at
+RLinf offers complementary tools for understanding performance, aimed at
 different levels:
 
 - **GPU profiling** (``cluster.profiling``): low-level, system profiling of
@@ -9,14 +9,28 @@ different levels:
   backend-specific profiler (``nsys``/``rocprof-sys``/``xprofiler``) to capture
   accelerator kernels, memory traffic, NVTX ranges, and CPU activity. Use it to
   answer "what is one device/process doing, kernel by kernel?".
+- **PyTorch Profiler** (``use_profiler`` + ``profiler``): in-process operator
+  traces for CPU, CUDA, and Ascend NPU, shared by Megatron, FSDP, and HF
+  rollout workers. Record a few listed steps to answer "what do the kernels and
+  AI Core metrics of this step look like?". See `PyTorch Profiler`_ below.
 - **Tracing** (``cluster.tracer``): a lightweight, high-level timeline of RLinf's
   own timed sections *across all workers and the runner* — steps, phases, and
   worker RPCs such as ``generate``, ``run_training``, and ``interact``. It has
   negligible overhead and answers "how do the stages across workers overlap, and
   where is the critical path?". See `Tracing`_ below.
+- **Hardware statistics** (``cluster.hardware_stats``): per-worker sampling of
+  device load — AI Core utilization on Ascend and memory occupancy — aggregated
+  per training step under the ``hw/`` metric namespace. It answers "how busy
+  are the compute cards over a step?" at negligible overhead. See
+  `Hardware Statistics`_ below.
+- **Process metrics** (``runner.perf_monitor``): per-step CPU time, average
+  cores, memory, and allocator usage for FSDP and SFT actors, Reasoning
+  actors and PPO critics, HF rollout, and env workers. See `Process Metrics`_
+  below.
 
-The two are independent and can be enabled together. The rest of this page
-covers GPU profiling; see `Tracing`_ at the end for tracing.
+The tools are independent and can be enabled together. The rest of this page
+covers GPU profiling first, then PyTorch Profiler, tracing, hardware statistics,
+and process metrics.
 
 RLinf supports wrapping selected worker groups with a backend-specific profiler
 command. The backend is selected by the required ``backend`` field:
@@ -550,6 +564,183 @@ If multiple workers share an XPU, run XProfiler on only one of them at a time.
          worker_groups: [ActorGroup, RolloutGroup, EnvGroup]
 
 
+PyTorch Profiler
+------------------------------
+
+RLinf's in-process profiler supports CPU, CUDA, and Ascend NPU. It selects a
+backend (``torch.profiler`` on CPU/CUDA, ``torch_npu.profiler`` on NPU) so all
+components share one config, one schedule, and one output convention.
+
+Coverage:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 30 42
+
+   * - Component
+     - Config
+     - Backend and mode
+   * - Megatron actor/critic
+     - ``use_profiler`` and ``profiler`` under ``actor.megatron`` or
+       ``critic.megatron``
+     - CUDA, schedule mode. On Ascend the NPU backend is wired, but the Megatron
+       stack is not ported yet, so only CUDA is supported today.
+   * - FSDP supermimic
+     - ``actor.use_profiler`` + ``actor.profiler``
+     - CUDA and NPU, schedule mode.
+   * - FSDP embodied actor
+     - ``actor.use_profiler`` + ``actor.profiler``
+     - CUDA and NPU, step-window mode. Each training update records one window.
+   * - HF rollout
+     - ``rollout.use_profiler`` + ``rollout.profiler``
+     - CUDA and NPU, step-window mode.
+   * - SGLang/vLLM rollout
+     - —
+     - Not supported; those engines run their profiler in a separate process.
+
+``profiler`` fields:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 24 54
+
+   * - Field
+     - Default
+     - Description
+   * - ``output_dir``
+     - required or derived
+     - Trace directory. Set it for Megatron and FSDP supermimic. When omitted,
+       the FSDP embodied actor and HF rollout use
+       ``<log_path>/<experiment_name>/profiling/actor`` and ``.../rollout``.
+   * - ``activities``
+     - ``["cpu", "cuda"]``
+     - Activities to collect: ``"cpu"``, ``"cuda"``, or ``"npu"``. On the NPU
+       backend ``"cuda"`` is mapped to NPU with one warning; on the torch backend
+       ``"npu"`` raises an error at startup.
+   * - ``device``
+     - ``"auto"``
+     - Backend: ``"auto"``, ``"cuda"``, ``"npu"``, or ``"cpu"``. ``auto``
+       selects NPU for NPU workers, CUDA for other accelerator workers, and CPU
+       otherwise.
+   * - ``steps``
+     - ``null``
+     - Steps to record. ``null`` selects schedule mode; a non-empty list of
+       non-negative ints selects step-window mode.
+   * - ``max_calls``
+     - ``null``
+     - Cap on recorded windows in step-window mode. Rollout records one window
+       per training step, so use this only to limit the total number of windows.
+   * - ``profiler_level``
+     - ``"Level1"``
+     - ``torch_npu`` ``ProfilerLevel`` member name (NPU only).
+   * - ``aic_metrics``
+     - ``"PipeUtilization"``
+     - ``torch_npu`` ``AiCMetrics`` member name (NPU only).
+   * - ``record_shapes``
+     - ``false``
+     - Record operator input shapes.
+   * - ``profile_memory``
+     - ``true``
+     - Record memory allocation.
+   * - ``with_stack``
+     - ``false``
+     - Record Python call stacks for operators.
+   * - ``with_flops``
+     - ``true``
+     - Estimate FLOPs. Dropped with a warning when the ``torch_npu`` version
+       does not accept it.
+   * - ``with_modules``
+     - ``false``
+     - Associate operators with the ``nn.Module`` hierarchy.
+   * - ``export_tensorboard``
+     - ``true``
+     - Write TensorBoard-format traces (schedule mode).
+   * - ``export_chrome_trace``
+     - ``true``
+     - Write a Chrome trace JSON file (schedule mode).
+   * - ``chrome_filename_prefix``
+     - ``"chrome_trace"``
+     - Prefix of the Chrome trace file.
+   * - ``schedule_warmup``
+     - ``1``
+     - Warmup steps per cycle (schedule mode).
+   * - ``schedule_active``
+     - ``3``
+     - Recorded steps per cycle (schedule mode).
+   * - ``schedule_repeat``
+     - ``2``
+     - Number of cycles (schedule mode).
+
+Unknown keys and invalid ``steps`` or ``max_calls`` values fail at construction.
+
+Two modes
+~~~~~~~~~~~~~~~~~~
+
+**Schedule mode** (``steps: null``): the profiler repeats the configured
+warmup and recording cycle; the wait length is derived from the micro-batch
+count. Megatron and FSDP supermimic use this mode. Output goes to
+``<output_dir>/tensorboard/fwd`` and ``.../fwd_bwd``, or to
+``<output_dir>/fwd`` and ``.../fwd_bwd`` when Chrome export is selected instead
+of TensorBoard.
+
+**Step-window mode** (``steps`` non-empty): the worker records one window around
+each selected training update (FSDP embodied actor) or rollout step (HF
+rollout). Each recorded window writes under
+``<output_dir>/rank<rank>/step<step>`` so several steps do not overwrite each
+other. In async or decoupled runs, rollout ``steps`` refer to the weight version
+the worker is serving, which can differ from the runner's global step between
+syncs.
+
+Ascend NPU output
+~~~~~~~~~~~~~~~~~~
+
+On Ascend, ``torch_npu`` writes the trace itself; open ``trace_view.json`` in
+the step directory with MindStudio Insight or TensorBoard. Characters that
+``torch_npu`` rejects, such as ``:`` in timestamped log directories, are
+replaced with an underscore. Keep async profiling windows short and avoid
+``with_stack: true`` for long runs.
+
+Preset and enabling
+~~~~~~~~~~~~~~~~~~~
+
+The preset ``examples/embodiment/config/profile/profiler.yaml`` holds the
+common fields with NPU-oriented defaults. Add it to ``defaults``:
+
+.. code-block:: yaml
+
+   defaults:
+     - profile/profiler@actor.profiler
+     - profile/profiler@rollout.profiler
+
+After adding the preset to ``defaults``, enable the switches and list the steps
+to record in your YAML:
+
+.. code-block:: yaml
+
+   actor:
+     use_profiler: true
+     profiler:
+       steps: [1]
+   rollout:
+     use_profiler: true
+     profiler:
+       steps: [1]
+       max_calls: 1
+
+Or enable them from the Hydra CLI:
+
+.. code-block:: bash
+
+   rlinf train libero_goal_grpo_openvlaoft \
+       +actor.use_profiler=true actor.profiler.steps=[3,10] \
+       +rollout.use_profiler=true rollout.profiler.steps=[3,10]
+
+The preset uses ``activities: ["cpu", "npu"]``. On CUDA set
+``activities: ["cpu", "cuda"]``; requesting an activity the resolved backend
+does not support fails at startup. Profiling adds overhead and writes large
+traces, so record a few steps.
+
+
 Recommended Workflow
 ------------------------------
 
@@ -595,6 +786,13 @@ Kunlunxin first pass:
 - Before starting Ray, check that ``xprofiler`` is on each node's ``PATH``.
   Use ``steps`` to select the training steps to investigate.
 - After the run, check each worker's ``.json`` and ``.csv`` files in ``output_dir``.
+
+Ascend first pass:
+
+- Add both profiler presets to ``defaults``, set ``steps`` to the step you
+  want to inspect, and enable ``actor.use_profiler`` and
+  ``rollout.use_profiler``.
+- Enable ``cluster.hardware_stats`` when you also want device load.
 
 
 Tracing
@@ -685,3 +883,145 @@ Once your run completes or during execution, you can visualize the trace data:
 You will see an interactive Gantt chart visualizing execution layers, actor
 wait times, and system bottlenecks, with each process labeled by its worker name
 (e.g. ``ActorGroup:0``) or ``driver``.
+
+
+Hardware Statistics
+------------------------------
+
+``cluster.hardware_stats`` samples each compute worker's device in a background
+thread and reports windowed aggregates (mean, max, min) under the ``hw/`` metric
+namespace once per logging step. Use it to check whether actor, rollout, or
+critic workers keep the accelerators busy. Sampling is off by default and runs
+in a background thread. The metrics themselves are defined in
+:doc:`../reference/metrics`.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 20 60
+
+   * - Field
+     - Default
+     - Description
+   * - ``enable``
+     - ``false``
+     - Master switch. Sampling starts only when this is ``true``.
+   * - ``interval``
+     - ``1.0``
+     - Seconds between samples on each worker. Values below ``0.05`` are raised to ``0.05``.
+   * - ``worker_groups``
+     - ``"all"``
+     - Worker labels to sample: ``"all"``, one label, or a list. Valid labels are ``actor``, ``rollout``, ``env``, ``reward``, ``critic``, ``actor_inference``, and ``critic_inference``; matching is case-insensitive.
+
+Embodied runs sample the ``actor``, ``rollout``, ``env``, ``reward``, and
+``critic`` groups.
+
+SFT runs sample the ``actor`` group.
+
+Reasoning and agent runs also expose ``actor_inference`` and
+``critic_inference``.
+
+In a collocated run the inference aliases reuse the ``actor`` and ``critic``
+groups. A shared group is sampled once and the same window is published under
+every selected label, so selecting only an alias still records its metrics
+under that alias; selecting both labels publishes the same window twice. With
+dedicated inference groups the aliases are separate groups and can be selected
+directly.
+
+Minimal configuration:
+
+.. code-block:: yaml
+
+   cluster:
+     hardware_stats:
+       enable: true
+
+Or from the Hydra CLI:
+
+.. code-block:: bash
+
+   rlinf train libero_spatial_ppo_openpi \
+       +cluster.hardware_stats.enable=true
+
+Sample only the actor and critic groups at a faster cadence:
+
+.. code-block:: yaml
+
+   cluster:
+     hardware_stats:
+       enable: true
+       interval: 0.5
+       worker_groups: [actor, critic]
+
+Reading utilization on Ascend NPU
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Utilization is read through DCMI (``libdcmi.so`` under ``$ASCEND_HOME_PATH/driver``
+or ``/usr/local/Ascend/driver``), falling back to the ``npu-smi`` CLI when the
+library is missing or returns an error. When neither is available — for example
+in a container without the driver mount — utilization is omitted and only the
+memory metrics are reported. A failed probe never raises.
+
+Memory occupancy is read through ``torch_platform``. Only utilization needs a
+vendor probe, so a non-Ascend run (or an Ascend run without DCMI or
+``npu-smi``) still reports ``hw/<label>/mem/*``.
+
+On Ascend the sampler also reports absolute card HBM as ``hbm_used_gib`` and
+``hbm_total_gib``. It reports ``mem/*`` but omits the allocator-level
+``mem_allocated_gib`` and ``mem_reserved_gib``.
+
+Where to Read the Metrics
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The console table and ``metrics.log`` print ``hw/`` values under the
+``Hardware`` category once per logging step.
+
+TensorBoard writes to ``<log_path>/tensorboard/``. With
+``runner.per_worker_log: true``, the global log lands in ``tensorboard/all/``
+and per-rank logs land in
+``<log_path>/worker_logs/<worker_group_name>/rank_<i>/tensorboard/``. WandB
+and SwanLab report the same ``hw/`` metrics.
+
+.. warning::
+
+   On Ascend, if ``hw/`` reports memory but no ``util``, neither DCMI nor
+   ``npu-smi`` answered; check that the container mounts the Ascend driver or
+   run on the host. CUDA and other backends without a vendor probe report only
+   memory metrics, so a missing ``util`` is expected there. A missing
+   ``samples`` key means the window collected nothing, which happens when the
+   sampler thread was not started or every sample failed.
+
+Process Metrics
+---------------
+
+Set ``runner.perf_monitor: true`` to record per-step CPU time, average CPU
+cores, process RSS, and torch allocator memory. FSDP embodied actors, SFT
+actors, Reasoning actors, PPO critics, HF rollout, and env workers report
+these metrics. In collocated Reasoning runs, the shared actor and critic groups
+are also published under the inference aliases. The env worker's CPU time
+includes its simulator and rendering children; the actor and rollout workers
+count only their own process. RSS is summed over the process tree in each
+case. :doc:`../reference/metrics` lists the metric names and aggregation rules.
+
+.. code-block:: yaml
+
+   runner:
+     perf_monitor: true
+
+Complete observability configuration
+------------------------------------
+
+Enable process metrics, per-rank logs, hardware sampling, and tracing together
+to collect a full performance picture in one run:
+
+.. code-block:: yaml
+
+   runner:
+     perf_monitor: true
+     per_worker_log: true
+   cluster:
+     hardware_stats:
+       enable: true
+       interval: 0.5
+       worker_groups: [actor, rollout]
+     tracer:
+       enable: true

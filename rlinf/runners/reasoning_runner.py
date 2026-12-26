@@ -39,6 +39,8 @@ from rlinf.utils.runner_utils import (
 )
 from rlinf.utils.timers import Timer
 
+from .hardware_stats_mixin import HardwareStatsMixin
+
 if typing.TYPE_CHECKING:
     from rlinf.utils.placement import ModelParallelComponentPlacement
     from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
@@ -57,7 +59,7 @@ if typing.TYPE_CHECKING:
 logging.getLogger().setLevel(logging.INFO)
 
 
-class ReasoningRunner:
+class ReasoningRunner(HardwareStatsMixin):
     """Runner for reasoning task RL training."""
 
     def __init__(
@@ -163,6 +165,10 @@ class ReasoningRunner:
         self.run_timer = Timer(None)  # Timer that checks if we should stop training
 
         self.metric_logger = MetricLogger(cfg)
+        self.enable_per_worker_metric_log = bool(
+            self.cfg.runner.get("per_worker_log", False)
+        )
+        self._setup_worker_stats()
 
     def _build_dataloader(self, train_dataset, val_dataset, collate_fn=None):
         """
@@ -296,6 +302,16 @@ class ReasoningRunner:
             logging.warning(
                 f"Warning: No dataloader state found at {dataloader_local_path}, will start from scratch"
             )
+
+    def _hw_candidate_groups(self) -> list[tuple[str, object]]:
+        return [
+            ("actor", self.actor),
+            ("actor_inference", self.actor_inference),
+            ("rollout", self.rollout),
+            ("critic", self.critic),
+            ("critic_inference", self.critic_inference),
+            ("reward", self.reward),
+        ]
 
     def init_workers(self):
         if self.cfg.runner.resume_dir == "auto":
@@ -726,6 +742,7 @@ class ReasoningRunner:
                         logging_metrics.update(actor_training_metrics[-1])
                     if critic_training_metrics is not None:
                         logging_metrics.update(critic_training_metrics[-1])
+                    logging_metrics.update(self._last_stats_metrics)
 
                     global_pbar.set_postfix(logging_metrics, refresh=False)
                     global_pbar.update(1)
