@@ -377,11 +377,14 @@ class HTTPServer:
     _DEFAULT_COALESCE_THRESHOLD_BYTES: ClassVar[int] = 256 * 1024
     _DEFAULT_DIRECT_THRESHOLD_BYTES: ClassVar[int] = 64 * 1024
     _DEFAULT_MAX_PENDING_HANDSHAKES: ClassVar[int] = 16
+    _DEFAULT_HANDSHAKE_TIMEOUT_S: ClassVar[float] = 30.0
+    _MIN_HANDSHAKE_TIMEOUT_S: ClassVar[float] = 15.0
 
     _server_counter: ClassVar[itertools.count] = itertools.count(1)
     _tcpstore_supports_use_libuv: ClassVar[bool] = True
     _tcpstore_init_releases_gil: ClassVar[bool | None] = None
     _tcpstore_init_lock: ClassVar[threading.Lock] = threading.Lock()
+    _ipv6_loopback_supported: ClassVar[bool | None] = None
 
     @staticmethod
     def has_torch() -> bool:
@@ -474,6 +477,25 @@ class HTTPServer:
             return result
 
         return _invoke
+
+    @classmethod
+    def _supports_ipv6_loopback(cls) -> bool:
+        """Return whether dual-stack ``[::]`` accepts both ``::1`` and ``127.0.0.1``."""
+        if cls._ipv6_loopback_supported is None:
+            try:
+                with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as srv:
+                    srv.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                    srv.bind(("::", 0))
+                    srv.listen(2)
+                    port = int(srv.getsockname()[1])
+                    with socket.create_connection(("::1", port), timeout=1.0):
+                        pass
+                    with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+                        pass
+                cls._ipv6_loopback_supported = True
+            except OSError:
+                cls._ipv6_loopback_supported = False
+        return cls._ipv6_loopback_supported
 
     @classmethod
     def _create_tcp_store(
@@ -1098,15 +1120,6 @@ class HTTPServer:
                     )
                 advertised_ip = self._resolve_advertised_ip(request)
                 conn_id = uuid.uuid4().hex[:16]
-                store_bind = (
-                    "127.0.0.1"
-                    if self._host in ("127.0.0.1", "localhost")
-                    else "::1"
-                    if self._host == "::1"
-                    else "0.0.0.0"
-                    if ":" not in self._host
-                    else "::"
-                )
                 io_timeout = (
                     timedelta(seconds=self._connection_timeout_s)
                     if self._connection_timeout_s is not None
@@ -1114,9 +1127,15 @@ class HTTPServer:
                 )
                 handshake_timeout = timedelta(
                     seconds=(
-                        min(max(self._connection_timeout_s, 5.0), 15.0)
+                        min(
+                            max(
+                                self._connection_timeout_s,
+                                self._MIN_HANDSHAKE_TIMEOUT_S,
+                            ),
+                            self._DEFAULT_HANDSHAKE_TIMEOUT_S,
+                        )
                         if self._connection_timeout_s is not None
-                        else 15.0
+                        else self._DEFAULT_HANDSHAKE_TIMEOUT_S
                     )
                 )
 
@@ -1125,6 +1144,22 @@ class HTTPServer:
                 def _prepare_handshake() -> tuple[PeerSpec, TCPStore]:
                     srv_peer = self._build_local_peer_spec(
                         advertised_ip, local_device=effective_device
+                    )
+                    # PyTorch's TCPStore(is_master=True) binds dual-stack [::]:0
+                    # when IPv6 is enabled, but maps IPv4 host_name values to
+                    # ::ffff:<ipv4> on its internal self-connect, bypassing
+                    # /etc/hosts in glibc getnameinfo() and sending UDP DNS PTR
+                    # queries. Use "::1" whenever dual-stack IPv6 loopback works.
+                    store_bind = (
+                        "::1"
+                        if self._supports_ipv6_loopback()
+                        else "127.0.0.1"
+                        if self._host in ("127.0.0.1", "localhost")
+                        else "::1"
+                        if self._host == "::1"
+                        else "0.0.0.0"
+                        if ":" not in self._host
+                        else "::"
                     )
                     tcp_store = self._create_tcp_store(
                         host_name=store_bind,
@@ -2838,7 +2873,9 @@ class HTTPClient:
             if self._timeout_s is not None
             else timedelta(days=1)
         )
-        timeout = timedelta(seconds=min(remaining, 15.0))
+        timeout = timedelta(
+            seconds=min(remaining, HTTPServer._DEFAULT_HANDSHAKE_TIMEOUT_S)
+        )
         hs_cancel = threading.Event()
         conn_box: list[Connection | None] = [None]
 
@@ -2855,15 +2892,32 @@ class HTTPClient:
         def _connect_client() -> Connection:
             if combined_abort.is_set():
                 raise RuntimeError("HTTPClient handshake cancelled before connect.")
-            probe_timeout = min(1.0, remaining)
-            with socket.create_connection(
-                (connect_host, store_port), timeout=probe_timeout
+            probe_deadline = time.monotonic() + min(1.0, remaining)
+            store_host = connect_host
+            if (
+                connect_host in ("127.0.0.1", "localhost")
+                and HTTPServer._supports_ipv6_loopback()
             ):
-                pass
+                rem = probe_deadline - time.monotonic()
+                if rem > 0:
+                    try:
+                        with socket.create_connection(("::1", store_port), timeout=rem):
+                            pass
+                        store_host = "::1"
+                    except OSError:
+                        store_host = connect_host
+            if store_host == connect_host:
+                rem = probe_deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(
+                        f"Connection handshake to {connect_host}:{store_port} timed out"
+                    )
+                with socket.create_connection((connect_host, store_port), timeout=rem):
+                    pass
             if combined_abort.is_set():
                 raise RuntimeError("HTTPClient handshake cancelled before connect.")
             store = HTTPServer._create_tcp_store(
-                host_name=connect_host,
+                host_name=store_host,
                 port=store_port,
                 world_size=2,
                 is_master=False,

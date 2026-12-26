@@ -1676,7 +1676,7 @@ def test_http_connection_idle_does_not_exhaust_executor_or_timeout():
                         cli = HTTPClient(
                             srv.url,
                             transport="connection",
-                            timeout_s=5.0,
+                            timeout_s=15.0,
                         )
                         clients.append(cli)
                         res = await cli.post("/ping", {"id": i})
@@ -2554,7 +2554,7 @@ def test_http_concurrent_handshakes_short_timeout_and_cached_accel_model(monkeyp
             srv.post("/echo", _echo)
             async with srv:
                 clients = [
-                    HTTPClient(srv.url, transport="connection", timeout_s=5.0)
+                    HTTPClient(srv.url, transport="connection", timeout_s=15.0)
                     for _ in range(12)
                 ]
                 try:
@@ -2569,7 +2569,7 @@ def test_http_concurrent_handshakes_short_timeout_and_cached_accel_model(monkeyp
                     for server_conn in srv._connections.values():
                         server_cpu = server_conn._transport._cpu_plane
                         assert server_cpu._timeout_s == 1.0
-                        assert server_cpu._connect_timeout_s == 5.0
+                        assert server_cpu._connect_timeout_s == 15.0
                 finally:
                     await asyncio.gather(*(cli.close() for cli in clients))
 
