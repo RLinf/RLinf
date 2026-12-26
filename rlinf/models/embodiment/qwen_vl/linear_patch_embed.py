@@ -18,7 +18,10 @@ Qwen-VL's patch embedding is a Conv3d whose kernel covers a whole patch
 (``kernel_size == stride``). That is mathematically a matmul, but the Conv3d
 form breaks on some accelerators:
 
-* ROCm 6.4 segfaults in the Conv3d kernel.
+* ROCm 6.4 segfaults in the Conv3d kernel. Later ROCm releases search for a
+  backward solver for every new input shape, with several small im2col and
+  GEMM launches per patch; the patch count changes with every training row,
+  so this search dominates the step on image-heavy rows.
 * Ascend Conv3DBackpropFilter requires 5D NCDHW; the 2D view after the conv
   makes filter backward fail with ``format size must be 5``.
 
@@ -49,7 +52,7 @@ def _linear_patch_embed_reason() -> str:
 
     if Worker.accelerator_type == AcceleratorType.NPU:
         return "Ascend Conv3DBackpropFilter requires 5D NCDHW"
-    return "ROCm segfaults on its Conv3d"
+    return "ROCm Conv3d segfaults or re-searches its backward per input shape"
 
 
 def _is_patch_embed(module: nn.Module) -> bool:
