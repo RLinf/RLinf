@@ -4791,30 +4791,13 @@ def test_fsdp_actors_forward_ref_rollout_logprobs_and_handle_is_fix(monkeypatch)
         LOSS_REGISTRY.pop("test_fsdp_stage2_capture", None)
 
 
-def test_embodied_and_fsdp_actors_unify_clip_ratio_c_without_model_allowlist(
-    monkeypatch,
-):
-    from contextlib import nullcontext
-    from types import SimpleNamespace
-
-    import rlinf.workers.actor.async_ppo_fsdp_worker as async_ppo_mod
-    from rlinf.algorithms.registry import (
-        LOSS_REGISTRY,
-        get_loss_agg_func,
-        register_policy_loss,
-    )
-    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
-    from rlinf.scheduler import Worker
-    from rlinf.workers.actor.async_ppo_fsdp_worker import AsyncPPOEmbodiedFSDPActor
-    from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
-    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
-
-    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
-    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+@contextmanager
+def _capture_policy_loss_clip_kwargs(loss_name: str):
+    from rlinf.algorithms.registry import LOSS_REGISTRY, register_policy_loss
 
     seen: list[dict] = []
 
-    @register_policy_loss("test_unified_clip_ratio_c_capture")
+    @register_policy_loss(loss_name)
     def _capture_loss(
         logprobs,
         advantages,
@@ -4838,58 +4821,64 @@ def test_embodied_and_fsdp_actors_unify_clip_ratio_c_without_model_allowlist(
         loss = (-logprobs * advantages).mean()
         return loss, {"actor/policy_loss": loss.detach()}
 
-    class _TinyEmbodiedPolicy(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.w = torch.nn.Parameter(torch.zeros((2, 1, 2)))
-
-        def forward(self, **kwargs):
-            return {"logprobs": self.w, "prev_logprobs": torch.zeros((2, 1, 2))}
-
     try:
-        # 1. EmbodiedFSDPActor honors clip_ratio_c, log-ratio clip, and
-        # ratio_clip_eps fallback uniformly across all model types.
-        for model_type, alg_overrides, expected in (
-            (
-                "mlp_policy",
-                {"clip_ratio_low": 0.2, "clip_ratio_high": 0.2},
-                (0.2, 0.2, None, None, None),
-            ),
-            (
-                "mlp_policy",
-                {"ratio_clip_eps": 0.15},
-                (0.15, 0.15, None, None, None),
-            ),
-            (
-                "openpi",
-                {
-                    "clip_ratio_low": 0.2,
-                    "clip_ratio_high": 0.2,
-                    "clip_ratio_c": 3.0,
-                    "clip_log_ratio_min": -20.0,
-                    "clip_log_ratio_max": 20.0,
-                },
-                (0.2, 0.2, 3.0, -20.0, 20.0),
-            ),
-            (
-                "gr00t_n1d6",
-                {
-                    "clip_ratio_low": 0.2,
-                    "clip_ratio_high": 0.2,
-                    "clip_ratio_c": None,
-                },
-                (0.2, 0.2, None, None, None),
-            ),
-            (
-                "gr00t_n1d6",
-                {
-                    "clip_ratio_low": 0.2,
-                    "clip_ratio_high": 0.2,
-                    "clip_ratio_c": 2.5,
-                },
-                (0.2, 0.2, 2.5, None, None),
-            ),
-        ):
+        yield seen
+    finally:
+        LOSS_REGISTRY.pop(loss_name, None)
+
+
+class _TinyEmbodiedClipPolicy(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.w = torch.nn.Parameter(torch.zeros((2, 1, 2)))
+
+    def forward(self, **kwargs):
+        return {"logprobs": self.w, "prev_logprobs": torch.zeros((2, 1, 2))}
+
+
+def test_embodied_fsdp_actor_honors_clip_ratio_c_and_fallback_across_models(
+    monkeypatch,
+):
+    from contextlib import nullcontext
+
+    from rlinf.scheduler import Worker
+    from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+
+    loss_name = "test_unified_clip_ratio_c_capture"
+    cases = (
+        (
+            "mlp_policy",
+            {"clip_ratio_low": 0.2, "clip_ratio_high": 0.2},
+            (0.2, 0.2, None, None, None),
+        ),
+        ("mlp_policy", {"ratio_clip_eps": 0.15}, (0.15, 0.15, None, None, None)),
+        (
+            "openpi",
+            {
+                "clip_ratio_low": 0.2,
+                "clip_ratio_high": 0.2,
+                "clip_ratio_c": 3.0,
+                "clip_log_ratio_min": -20.0,
+                "clip_log_ratio_max": 20.0,
+            },
+            (0.2, 0.2, 3.0, -20.0, 20.0),
+        ),
+        (
+            "gr00t_n1d6",
+            {"clip_ratio_low": 0.2, "clip_ratio_high": 0.2, "clip_ratio_c": None},
+            (0.2, 0.2, None, None, None),
+        ),
+        (
+            "gr00t_n1d6",
+            {"clip_ratio_low": 0.2, "clip_ratio_high": 0.2, "clip_ratio_c": 2.5},
+            (0.2, 0.2, 2.5, None, None),
+        ),
+    )
+    with _capture_policy_loss_clip_kwargs(loss_name) as seen:
+        for model_type, alg_overrides, expected in cases:
             actor = object.__new__(EmbodiedFSDPActor)
             actor.device = torch.device("cpu")
             actor.amp_context = nullcontext()
@@ -4899,14 +4888,14 @@ def test_embodied_and_fsdp_actors_unify_clip_ratio_c_without_model_allowlist(
             actor.optimizer_steps = 0
             actor.critic_warmup_steps = 0
             actor.enable_sft_co_train = False
-            actor.model = _TinyEmbodiedPolicy()
+            actor.model = _TinyEmbodiedClipPolicy()
             actor.cfg = OmegaConf.create(
                 {
                     "runner": {"task_type": "embodied"},
                     "actor": {"model": {"model_type": model_type, "action_dim": 2}},
                     "algorithm": {
                         "adv_type": "grpo",
-                        "loss_type": "test_unified_clip_ratio_c_capture",
+                        "loss_type": loss_name,
                         "logprob_type": "chunk_level",
                         "reward_type": "chunk_level",
                         "entropy_bonus": 0.0,
@@ -4930,8 +4919,20 @@ def test_embodied_and_fsdp_actors_unify_clip_ratio_c_without_model_allowlist(
                 "clip_log_ratio_max": expected[4],
             }
 
-        # 2. FSDPActor and MAFSDPActor default omitted clip_ratio_c to None
-        # instead of silently defaulting to 3.0.
+
+def test_fsdp_and_ma_fsdp_actors_default_omitted_clip_ratio_c_to_none(monkeypatch):
+    from contextlib import nullcontext
+
+    from rlinf.algorithms.registry import get_loss_agg_func
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
+    from rlinf.scheduler import Worker
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+
+    loss_name = "test_unified_clip_ratio_c_capture"
+    with _capture_policy_loss_clip_kwargs(loss_name) as seen:
         st_actor = object.__new__(FSDPActor)
         st_actor.torch_platform = torch.cpu
         st_actor.amp_context = nullcontext()
@@ -4939,7 +4940,7 @@ def test_embodied_and_fsdp_actors_unify_clip_ratio_c_without_model_allowlist(
         st_actor.cfg = OmegaConf.create(
             {
                 "algorithm": {
-                    "loss_type": "test_unified_clip_ratio_c_capture",
+                    "loss_type": loss_name,
                     "loss_agg_func": "token-mean",
                     "clip_ratio_low": 0.2,
                     "clip_ratio_high": 0.2,
@@ -5000,7 +5001,7 @@ def test_embodied_and_fsdp_actors_unify_clip_ratio_c_without_model_allowlist(
         )
         ma_actor.cfg.algorithm.update(
             {
-                "loss_type": "test_unified_clip_ratio_c_capture",
+                "loss_type": loss_name,
                 "loss_agg_func": "token-mean",
                 "clip_ratio_low": 0.2,
                 "clip_ratio_high": 0.2,
@@ -5016,40 +5017,48 @@ def test_embodied_and_fsdp_actors_unify_clip_ratio_c_without_model_allowlist(
         ma_actor.forward_backward_batch(0, ma_batch, 1)
         assert seen[-1]["clip_ratio_c"] is None
 
-        # 3. AsyncPPOEmbodiedFSDPActor delegates PPO clipping kwargs through
-        # build_policy_loss_kwargs (including ratio_clip_eps fallback).
-        monkeypatch.setenv("LOCAL_RANK", "0")
-        monkeypatch.setattr(async_ppo_mod, "put_tensor_device", lambda data, _dev: data)
-        monkeypatch.setattr(async_ppo_mod, "clear_memory", lambda: None)
-        monkeypatch.setattr(async_ppo_mod, "all_reduce_dict", lambda d, **_kwargs: d)
-        monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
-        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
 
-        async_micro_batch = {
-            "prev_logprobs": torch.zeros((2, 1, 2)),
-            "advantages": torch.ones((2,)),
-            "loss_mask": torch.ones((2,), dtype=torch.bool),
-            "loss_mask_ratio": torch.ones((2,)),
-            "forward_inputs": {},
-        }
-        for model_type, alg_overrides, expected in (
-            (
-                "mlp_policy",
-                {"ratio_clip_eps": 0.15},
-                (0.15, 0.15, None, None, None),
-            ),
-            (
-                "openpi",
-                {
-                    "clip_ratio_low": 0.1,
-                    "clip_ratio_high": 0.2,
-                    "clip_ratio_c": 3.0,
-                    "clip_log_ratio_min": -20.0,
-                    "clip_log_ratio_max": 20.0,
-                },
-                (0.1, 0.2, 3.0, -20.0, 20.0),
-            ),
-        ):
+def test_async_ppo_embodied_fsdp_actor_delegates_clip_kwargs(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    import rlinf.workers.actor.async_ppo_fsdp_worker as async_ppo_mod
+    from rlinf.scheduler import Worker
+    from rlinf.workers.actor.async_ppo_fsdp_worker import AsyncPPOEmbodiedFSDPActor
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setattr(async_ppo_mod, "put_tensor_device", lambda data, _dev: data)
+    monkeypatch.setattr(async_ppo_mod, "clear_memory", lambda: None)
+    monkeypatch.setattr(async_ppo_mod, "all_reduce_dict", lambda d, **_kwargs: d)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    loss_name = "test_unified_clip_ratio_c_capture"
+    async_micro_batch = {
+        "prev_logprobs": torch.zeros((2, 1, 2)),
+        "advantages": torch.ones((2,)),
+        "loss_mask": torch.ones((2,), dtype=torch.bool),
+        "loss_mask_ratio": torch.ones((2,)),
+        "forward_inputs": {},
+    }
+    cases = (
+        ("mlp_policy", {"ratio_clip_eps": 0.15}, (0.15, 0.15, None, None, None)),
+        (
+            "openpi",
+            {
+                "clip_ratio_low": 0.1,
+                "clip_ratio_high": 0.2,
+                "clip_ratio_c": 3.0,
+                "clip_log_ratio_min": -20.0,
+                "clip_log_ratio_max": 20.0,
+            },
+            (0.1, 0.2, 3.0, -20.0, 20.0),
+        ),
+    )
+    with _capture_policy_loss_clip_kwargs(loss_name) as seen:
+        for model_type, alg_overrides, expected in cases:
             async_actor = object.__new__(AsyncPPOEmbodiedFSDPActor)
             async_actor.is_weight_offloaded = False
             async_actor.is_optimizer_offloaded = False
@@ -5066,14 +5075,14 @@ def test_embodied_and_fsdp_actors_unify_clip_ratio_c_without_model_allowlist(
             async_actor.optimizer_steps = 0
             async_actor.critic_warmup_steps = 0
             async_actor.version = 0
-            async_actor.model = _TinyEmbodiedPolicy()
+            async_actor.model = _TinyEmbodiedClipPolicy()
             async_actor.cfg = OmegaConf.create(
                 {
                     "runner": {"task_type": "embodied"},
                     "actor": {"model": {"model_type": model_type, "action_dim": 2}},
                     "algorithm": {
                         "adv_type": "grpo",
-                        "loss_type": "test_unified_clip_ratio_c_capture",
+                        "loss_type": loss_name,
                         "logprob_type": "chunk_level",
                         "reward_type": "chunk_level",
                         "normalize_advantages": False,
@@ -5090,8 +5099,91 @@ def test_embodied_and_fsdp_actors_unify_clip_ratio_c_without_model_allowlist(
                 "clip_log_ratio_min": expected[3],
                 "clip_log_ratio_max": expected[4],
             }
-    finally:
-        LOSS_REGISTRY.pop("test_unified_clip_ratio_c_capture", None)
+
+
+def test_build_policy_loss_kwargs_clip_precedence_property() -> None:
+    """Property test: build_policy_loss_kwargs resolves clip precedence and optional dual-clip."""
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.algorithms.utils import build_policy_loss_kwargs
+
+    opt_pos = st.none() | st.floats(
+        min_value=0.01, max_value=0.9, allow_nan=False, allow_infinity=False
+    )
+    opt_c = st.none() | st.floats(
+        min_value=1.01, max_value=10.0, allow_nan=False, allow_infinity=False
+    )
+    opt_bound = st.none() | st.floats(
+        min_value=-30.0, max_value=30.0, allow_nan=False, allow_infinity=False
+    )
+
+    @settings(max_examples=40, deadline=None)
+    @given(
+        ratio_eps=opt_pos,
+        cfg_low=opt_pos,
+        cfg_high=opt_pos,
+        arg_low=opt_pos,
+        arg_high=opt_pos,
+        cfg_c=opt_c,
+        arg_c=opt_c,
+        log_min=opt_bound,
+        log_max=opt_bound,
+        is_fix=st.booleans(),
+    )
+    def _check(
+        ratio_eps,
+        cfg_low,
+        cfg_high,
+        arg_low,
+        arg_high,
+        cfg_c,
+        arg_c,
+        log_min,
+        log_max,
+        is_fix,
+    ) -> None:
+        alg_cfg = {
+            "loss_type": "actor",
+            "ratio_clip_eps": ratio_eps,
+            "clip_ratio_low": cfg_low,
+            "clip_ratio_high": cfg_high,
+            "clip_ratio_c": cfg_c,
+            "clip_log_ratio_min": log_min,
+            "clip_log_ratio_max": log_max,
+            "importance_sampling_fix": is_fix,
+        }
+        t = torch.zeros(2)
+        kwargs = build_policy_loss_kwargs(
+            task_type="embodied",
+            algorithm_cfg=alg_cfg,
+            logprobs=t,
+            old_logprobs=t,
+            advantages=t,
+            loss_mask=torch.ones(2, dtype=torch.bool),
+            clip_ratio_low=arg_low,
+            clip_ratio_high=arg_high,
+            clip_ratio_c=arg_c,
+        )
+        exp_low = (
+            arg_low
+            if arg_low is not None
+            else (cfg_low if cfg_low is not None else ratio_eps)
+        )
+        exp_high = (
+            arg_high
+            if arg_high is not None
+            else (cfg_high if cfg_high is not None else ratio_eps)
+        )
+        exp_c = arg_c if arg_c is not None else cfg_c
+        assert kwargs["clip_ratio_low"] == exp_low
+        assert kwargs["clip_ratio_high"] == exp_high
+        assert kwargs["clip_ratio_c"] == exp_c
+        assert kwargs["clip_log_ratio_min"] == log_min
+        assert kwargs["clip_log_ratio_max"] == log_max
+        assert kwargs["importance_sampling_fix"] is is_fix
+
+    _check()
 
 
 def test_composite_optimizer_shares_param_groups_and_checkpoint_roundtrip(monkeypatch):
@@ -9338,10 +9430,13 @@ def _require_cpu_fsdp2_qwen3_vl():
     try:
         from torch.distributed.device_mesh import init_device_mesh
         from torch.distributed.fsdp import fully_shard
-        from transformers import Qwen3VLConfig
+        from transformers import Qwen3VLConfig, Qwen3VLForConditionalGeneration
     except ImportError:
-        pytest.skip("requires FSDP2 fully_shard, init_device_mesh, and Qwen3VLConfig")
-    del fully_shard, init_device_mesh, Qwen3VLConfig
+        pytest.skip(
+            "requires FSDP2 fully_shard, init_device_mesh, Qwen3VLConfig, "
+            "and Qwen3VLForConditionalGeneration"
+        )
+    del fully_shard, init_device_mesh, Qwen3VLConfig, Qwen3VLForConditionalGeneration
 
 
 def _ma_fsdp2_multimodal_visual_sync_worker(rank, dynamic, rendezvous):
