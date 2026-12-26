@@ -36,6 +36,7 @@ openpi:
   action_expert_variant: "gemma_300m"
   max_token_len: 200
   torch_compile: True
+  batch_invariant_ops: False
 
   # CFG specific parameters
   cfgrl_guidance_scale: 1.0

@@ -18,6 +18,7 @@ import functools
 import importlib.util
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 from rlinf.scheduler import AcceleratorType, Worker
@@ -87,6 +88,15 @@ def gelu_glu(
     else:
         fn = _gelu_glu_compiled
     return fn(gate_input, value_input)
+
+
+def linear_cls_for_ops(batch_invariant_ops: bool) -> type[nn.Linear]:
+    """Return ``BatchInvariantLinear`` when enabled, otherwise ``nn.Linear``."""
+    if not batch_invariant_ops:
+        return nn.Linear
+    from .batch_invariant import BatchInvariantLinear
+
+    return BatchInvariantLinear
 
 
 def _str_to_dtype(dtype_str: str) -> torch.dtype:

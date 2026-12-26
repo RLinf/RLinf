@@ -40,6 +40,7 @@ from .lora import FeedForward as LoRAFeedForward
 from .utils import (
     _str_to_dtype,
     gelu_glu,
+    linear_cls_for_ops,
     sdpa_attention_enabled,
     torch_compile_enabled,
 )
@@ -142,15 +143,21 @@ class RMSNorm(nn.Module):
         dim: int,
         adaptive: bool = False,
         rms_var_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        batch_invariant_ops: bool = False,
     ):
         super().__init__()
         self.dim = dim
         self.adaptive = adaptive
+        if batch_invariant_ops and rms_var_fn is None:
+            from .batch_invariant import batch_invariant_rms_var
+
+            rms_var_fn = batch_invariant_rms_var
         self.rms_var_fn = rms_var_fn
         if not self.adaptive:
             self.scale = nn.Parameter(torch.zeros(dim))
         else:
-            self.ada_modulation = nn.Linear(dim, dim * 3)
+            linear_cls = linear_cls_for_ops(batch_invariant_ops)
+            self.ada_modulation = linear_cls(dim, dim * 3)
             nn.init.zeros_(self.ada_modulation.weight)
             nn.init.zeros_(self.ada_modulation.bias)
 
@@ -223,17 +230,23 @@ class Attention(nn.Module):
         self,
         configs: Sequence[Config],
         pytorch_numerics: bool = False,
-        batch_invariant_attention: bool = False,
+        batch_invariant_ops: bool = False,
+        batch_invariant_attention: bool | None = None,
     ):
         super().__init__()
         self.expert_configs = configs
         self.pytorch_numerics = pytorch_numerics
-        self.batch_invariant_attention = batch_invariant_attention
+        self.batch_invariant_attention = (
+            batch_invariant_ops
+            if batch_invariant_attention is None
+            else batch_invariant_attention
+        )
         self.num_heads = configs[0].num_heads
         self.num_kv_heads = configs[0].num_kv_heads
         self.head_dim = configs[0].head_dim
         self.num_query_groups = self.num_heads // self.num_kv_heads
 
+        linear_cls = linear_cls_for_ops(batch_invariant_ops)
         # Q projections per expert
         self.q_proj = nn.ModuleList()
         self.k_proj = nn.ModuleList()
@@ -248,7 +261,7 @@ class Attention(nn.Module):
             if config.num_kv_heads == config.num_heads:
                 # Combined QKV projection
                 self.q_proj.append(
-                    nn.Linear(
+                    linear_cls(
                         config.width, 3 * config.num_heads * config.head_dim, bias=False
                     )
                 )
@@ -256,23 +269,23 @@ class Attention(nn.Module):
                 self.v_proj.append(None)
             else:
                 self.q_proj.append(
-                    nn.Linear(
+                    linear_cls(
                         config.width, config.num_heads * config.head_dim, bias=False
                     )
                 )
                 self.k_proj.append(
-                    nn.Linear(
+                    linear_cls(
                         config.width, config.num_kv_heads * config.head_dim, bias=False
                     )
                 )
                 self.v_proj.append(
-                    nn.Linear(
+                    linear_cls(
                         config.width, config.num_kv_heads * config.head_dim, bias=False
                     )
                 )
 
             self.o_proj.append(
-                nn.Linear(config.num_heads * config.head_dim, config.width, bias=False)
+                linear_cls(config.num_heads * config.head_dim, config.width, bias=False)
             )
 
         # Initialize weights
@@ -452,10 +465,16 @@ class FeedForward(nn.Module):
         features: int,
         hidden_dim: int,
         pytorch_numerics: bool = False,
+        batch_invariant_ops: bool = False,
         linear_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ):
         super().__init__()
         self.pytorch_numerics = pytorch_numerics
+        self.batch_invariant_ops = batch_invariant_ops
+        if batch_invariant_ops and linear_fn is None:
+            from .batch_invariant import batch_invariant_linear
+
+            linear_fn = batch_invariant_linear
         self.linear_fn = linear_fn
         self.features = features
         self.hidden_dim = hidden_dim
@@ -473,7 +492,7 @@ class FeedForward(nn.Module):
         if self.linear_fn is not None:
             gate = self.linear_fn(x, self.w_gating[0].T.to(dtype))
             value = self.linear_fn(x, self.w_gating[1].T.to(dtype))
-            activations = gelu_glu(gate, value, dynamic=True)
+            activations = gelu_glu(gate, value, dynamic=self.batch_invariant_ops)
             return self.linear_fn(activations, self.w_linear.T.to(dtype))
         if self.pytorch_numerics:
             gate = F.linear(x, self.w_gating[0].T.contiguous().to(dtype))
@@ -484,7 +503,7 @@ class FeedForward(nn.Module):
             )
         ff_gate = torch.matmul(x, self.w_gating[0].to(dtype))
         ff1 = torch.matmul(x, self.w_gating[1].to(dtype))
-        activations = gelu_glu(ff_gate, ff1)
+        activations = gelu_glu(ff_gate, ff1, dynamic=self.batch_invariant_ops)
         outputs = torch.matmul(activations, self.w_linear.to(dtype))
         return outputs
 
@@ -498,31 +517,56 @@ class Block(nn.Module):
         pytorch_numerics: bool = False,
         adarms: Sequence[bool] | bool = False,
         dropout: float = 0.0,
+        batch_invariant_ops: bool = False,
     ):
         super().__init__()
         self.configs = configs
+        self.batch_invariant_ops = batch_invariant_ops
         self.dropout = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
 
         if isinstance(adarms, bool):
             adarms = [adarms] * len(configs)
         self.adarms = list(adarms)
 
-        self.attn = Attention(configs, pytorch_numerics=pytorch_numerics)
+        self.attn = Attention(
+            configs,
+            pytorch_numerics=pytorch_numerics,
+            batch_invariant_ops=batch_invariant_ops,
+        )
         self.pre_attention_norms = nn.ModuleList(
-            [RMSNorm(c.width, adaptive=adarms[i]) for i, c in enumerate(configs)]
+            [
+                RMSNorm(
+                    c.width,
+                    adaptive=adarms[i],
+                    batch_invariant_ops=batch_invariant_ops,
+                )
+                for i, c in enumerate(configs)
+            ]
         )
         self.pre_ffw_norms = nn.ModuleList(
-            [RMSNorm(c.width, adaptive=adarms[i]) for i, c in enumerate(configs)]
+            [
+                RMSNorm(
+                    c.width,
+                    adaptive=adarms[i],
+                    batch_invariant_ops=batch_invariant_ops,
+                )
+                for i, c in enumerate(configs)
+            ]
         )
 
         # FFN: use LoRA version if lora config is present, else standard
         self.mlps = nn.ModuleList()
-        for config in configs:
+        for expert_index, config in enumerate(configs):
             lora_cfg = config.lora_configs.get("ffn")
             if lora_cfg is not None:
                 if pytorch_numerics:
                     raise ValueError(
                         "OpenPI PyTorch numerics currently requires a non-LoRA model"
+                    )
+                if batch_invariant_ops:
+                    raise ValueError(
+                        "batch_invariant_ops requires standard Gemma FeedForward for "
+                        f"expert {expert_index}, got LoRA FeedForward."
                     )
                 self.mlps.append(
                     LoRAFeedForward(config.width, config.mlp_dim, lora_cfg)
@@ -530,7 +574,10 @@ class Block(nn.Module):
             else:
                 self.mlps.append(
                     FeedForward(
-                        config.width, config.mlp_dim, pytorch_numerics=pytorch_numerics
+                        config.width,
+                        config.mlp_dim,
+                        pytorch_numerics=pytorch_numerics,
+                        batch_invariant_ops=batch_invariant_ops,
                     )
                 )
 
@@ -575,7 +622,7 @@ class Block(nn.Module):
         post_attn = [self.dropout(p) if p is not None else None for p in post_attn]
 
         # Gated residual for attention
-        dynamic_residual = self.attn.batch_invariant_attention
+        dynamic_residual = self.batch_invariant_ops
         xs = [
             _gated_residual(x, y, gate, dynamic=dynamic_residual)
             for x, y, gate in zip(xs, post_attn, gates, strict=True)
@@ -623,6 +670,7 @@ class Module(nn.Module):
         adarms: Sequence[bool] | bool = False,
         dropout: float = 0.0,
         use_gradient_checkpointing: bool = True,
+        batch_invariant_ops: bool = False,
     ):
         super().__init__()
         self.configs = configs
@@ -643,13 +691,21 @@ class Module(nn.Module):
                     adarms=self.adarms,
                     pytorch_numerics=pytorch_numerics,
                     dropout=dropout,
+                    batch_invariant_ops=batch_invariant_ops,
                 )
                 for _ in range(configs[0].depth)
             ]
         )
 
         self.final_norms = nn.ModuleList(
-            [RMSNorm(c.width, adaptive=self.adarms[i]) for i, c in enumerate(configs)]
+            [
+                RMSNorm(
+                    c.width,
+                    adaptive=self.adarms[i],
+                    batch_invariant_ops=batch_invariant_ops,
+                )
+                for i, c in enumerate(configs)
+            ]
         )
 
         self.gradient_checkpointing = use_gradient_checkpointing

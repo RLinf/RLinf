@@ -1779,6 +1779,7 @@ def test_batch_invariant_ops_cpu_guards_and_config(monkeypatch):
 
     from rlinf.models.embodiment.openpi import get_model
     from rlinf.models.embodiment.openpi.modules import batch_invariant
+    from rlinf.models.embodiment.openpi.modules import gemma as gemma_mod
     from rlinf.models.embodiment.openpi.modules import siglip as siglip_mod
     from rlinf.models.embodiment.openpi.modules.batch_invariant import (
         BatchInvariantLinear,
@@ -1787,12 +1788,8 @@ def test_batch_invariant_ops_cpu_guards_and_config(monkeypatch):
         batch_invariant_rms_var,
         replace_linear_modules,
     )
-    from rlinf.models.embodiment.openpi.modules.lora import (
-        FeedForward as LoRAFeedForward,
-    )
     from rlinf.models.embodiment.openpi.modules.lora import LoRAConfig
     from rlinf.models.embodiment.openpi.modules.siglip import Float32Conv2d
-    from rlinf.models.embodiment.openpi.pi0 import Pi0
     from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
 
     cpu_x, cpu_w = torch.randn(2, 4), torch.randn(3, 4)
@@ -1879,22 +1876,42 @@ def test_batch_invariant_ops_cpu_guards_and_config(monkeypatch):
             type(replace_linear_modules(torch.nn.Linear(4, 2))) is BatchInvariantLinear
         )
 
-        pi0 = Pi0(
-            Pi0Config(
-                paligemma_variant="dummy",
-                action_expert_variant="dummy",
-                batch_invariant_ops=False,
-            )
-        )
-        pi0.llm.layers[0].mlps[1] = LoRAFeedForward(64, 128, LoRAConfig(rank=4))
+    lora_block_cfg = gemma_mod.Config(
+        width=64,
+        depth=1,
+        mlp_dim=128,
+        num_heads=8,
+        num_kv_heads=1,
+        head_dim=16,
+        lora_configs={"ffn": LoRAConfig(rank=4)},
+    )
     with pytest.raises(ValueError, match="standard Gemma FeedForward"):
-        pi0._enable_batch_invariant_ops()
+        gemma_mod.Block([lora_block_cfg], batch_invariant_ops=True)
     with pytest.raises(ValueError, match="pytorch_numerics"):
         Pi0Config(batch_invariant_ops=True, pytorch_numerics=True)
 
-    # Wrapped attn.out_proj (e.g. PEFT LoRA) must be called rather than bypassed.
-    block = siglip_mod.Encoder1DBlock(dim=16, num_heads=2, mlp_dim=32)
-    block.linear_fn = torch.nn.functional.linear
+    # Decouple SigLIP linear_fn from SDPBackend.EFFICIENT_ATTENTION, and keep
+    # wrapped attn.out_proj (e.g. PEFT LoRA) called rather than bypassed.
+    sdpa_backends = []
+    monkeypatch.setattr(
+        siglip_mod,
+        "sdpa_kernel",
+        lambda backend, *a, **kw: (sdpa_backends.append(backend), nullcontext())[1],
+    )
+    plain_linear_block = siglip_mod.Encoder1DBlock(
+        dim=16, num_heads=2, mlp_dim=32, linear_fn=torch.nn.functional.linear
+    )
+    with torch.no_grad():
+        plain_linear_block(torch.randn(2, 4, 16))
+    assert sdpa_backends == []
+
+    block = siglip_mod.Encoder1DBlock(
+        dim=16,
+        num_heads=2,
+        mlp_dim=32,
+        linear_fn=torch.nn.functional.linear,
+        batch_invariant_attention=True,
+    )
     called = []
 
     class _WrappedOutProj(torch.nn.Module):
@@ -1907,10 +1924,69 @@ def test_batch_invariant_ops_cpu_guards_and_config(monkeypatch):
             return torch.nn.functional.linear(inp, self.weight, self.bias) + 1.0
 
     block.attn.out_proj = _WrappedOutProj(block.attn.out_proj)
-    monkeypatch.setattr(siglip_mod, "sdpa_kernel", lambda *a, **kw: nullcontext())
     with torch.no_grad():
         block(torch.randn(2, 4, 16))
     assert called == [torch.Size([2, 4, 16])]
+    assert sdpa_backends == [siglip_mod.SDPBackend.EFFICIENT_ATTENTION]
+
+    # Decouple Gemma FeedForward linear_fn from dynamic gelu_glu and Block
+    # residual dynamics from attn.batch_invariant_attention.
+    gelu_dynamic_flags = []
+    orig_gelu_glu = gemma_mod.gelu_glu
+    monkeypatch.setattr(
+        gemma_mod,
+        "gelu_glu",
+        lambda gate, value, *, dynamic=False: (
+            gelu_dynamic_flags.append(dynamic),
+            orig_gelu_glu(gate, value, dynamic=dynamic),
+        )[1],
+    )
+    plain_ffn = gemma_mod.FeedForward(16, 32, linear_fn=torch.nn.functional.linear)
+    bi_ffn = gemma_mod.FeedForward(
+        16,
+        32,
+        batch_invariant_ops=True,
+        linear_fn=torch.nn.functional.linear,
+    )
+    with torch.no_grad():
+        plain_ffn(torch.randn(2, 4, 16))
+        bi_ffn(torch.randn(2, 4, 16))
+    assert gelu_dynamic_flags == [False, True]
+
+    residual_dynamic_flags = []
+    orig_gated_residual = gemma_mod._gated_residual
+    monkeypatch.setattr(gemma_mod, "sdpa_kernel", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(
+        gemma_mod,
+        "_gated_residual",
+        lambda x, y, gate, *, dynamic=False: (
+            residual_dynamic_flags.append(dynamic),
+            orig_gated_residual(x, y, gate, dynamic=dynamic),
+        )[1],
+    )
+    block_cfg = gemma_mod.Config(
+        width=16, depth=1, mlp_dim=32, num_heads=2, num_kv_heads=1, head_dim=8
+    )
+    gemma_block = gemma_mod.Block([block_cfg], adarms=True, batch_invariant_ops=False)
+    gemma_block.attn.batch_invariant_attention = True
+    with torch.no_grad():
+        gemma_block(
+            [torch.randn(1, 3, 16)],
+            None,
+            torch.arange(3)[None],
+            torch.ones(1, 1, 3, 3, dtype=torch.bool),
+            [torch.randn(1, 16)],
+        )
+        gemma_block.batch_invariant_ops = True
+        gemma_block.attn.batch_invariant_attention = False
+        gemma_block(
+            [torch.randn(1, 3, 16)],
+            None,
+            torch.arange(3)[None],
+            torch.ones(1, 1, 3, 3, dtype=torch.bool),
+            [torch.randn(1, 16)],
+        )
+    assert residual_dynamic_flags == [False, False, True, True]
 
     for invalid_value in ("true", 1, None):
         with pytest.raises(ValueError, match="openpi.batch_invariant_ops"):
@@ -1956,9 +2032,11 @@ def test_batch_invariant_ops_cpu_guards_and_config(monkeypatch):
         "examples/embodiment/config/model/pi0_5.yaml",
         "examples/sft/config/model/pi0.yaml",
         "examples/sft/config/model/pi0_5.yaml",
+        "examples/offline_rl/config/model/pi0_5.yaml",
     ):
         assert OmegaConf.load(repo_root / rel_path).openpi.batch_invariant_ops is False
     monkeypatch.setenv("EMBODIED_PATH", str(repo_root / "examples/embodiment"))
+    monkeypatch.setenv("REPO_PATH", str(repo_root))
     with initialize_config_dir(
         version_base="1.1", config_dir=str(repo_root / "examples/embodiment/config")
     ):
@@ -1967,6 +2045,131 @@ def test_batch_invariant_ops_cpu_guards_and_config(monkeypatch):
             overrides=["actor.model.openpi.batch_invariant_ops=true"],
         )
     assert override_cfg.actor.model.openpi.batch_invariant_ops is True
+    with initialize_config_dir(
+        version_base="1.1", config_dir=str(repo_root / "examples/offline_rl/config")
+    ):
+        offline_override_cfg = compose(
+            config_name="cfg_rl_openpi",
+            overrides=["actor.model.openpi.batch_invariant_ops=true"],
+        )
+    assert offline_override_cfg.actor.model.openpi.batch_invariant_ops is True
+
+
+def test_openpi_batch_invariant_validate_cfg(caplog, monkeypatch, openwam_eval_cluster):
+    del openwam_eval_cluster
+    import logging
+
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.config import validate_cfg
+
+    repo_root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("EMBODIED_PATH", str(repo_root / "examples/embodiment"))
+    monkeypatch.setenv("REPO_PATH", str(repo_root))
+
+    def _compose_ppo(overrides):
+        with initialize_config_dir(
+            version_base="1.1", config_dir=str(repo_root / "examples/embodiment/config")
+        ):
+            return compose(
+                config_name="libero_spatial_ppo_openpi",
+                overrides=overrides,
+            )
+
+    def _make_eval_cfg(rollout_value):
+        eval_cfg = _compose_ppo([])
+        OmegaConf.set_struct(eval_cfg, False)
+        eval_cfg.runner.task_type = "embodied_eval"
+        eval_cfg.runner.only_eval = True
+        eval_cfg.rollout.model = OmegaConf.create(
+            OmegaConf.to_container(eval_cfg.actor.model, resolve=False)
+        )
+        eval_cfg.rollout.model.openpi.task = "eval"
+        eval_cfg.rollout.model.openpi.batch_invariant_ops = rollout_value
+        OmegaConf.set_struct(eval_cfg, True)
+        return eval_cfg
+
+    for invalid_value in ("true", 1, None):
+        cfg = _compose_ppo([])
+        OmegaConf.update(
+            cfg, "actor.model.openpi.batch_invariant_ops", invalid_value, force_add=True
+        )
+        with pytest.raises(ValueError, match="actor.model.openpi.batch_invariant_ops"):
+            validate_cfg(cfg)
+
+        cfg = _compose_ppo([])
+        OmegaConf.update(
+            cfg,
+            "rollout.model.openpi.batch_invariant_ops",
+            invalid_value,
+            force_add=True,
+        )
+        with pytest.raises(
+            ValueError, match="rollout.model.openpi.batch_invariant_ops"
+        ):
+            validate_cfg(cfg)
+
+        with pytest.raises(
+            ValueError, match="rollout.model.openpi.batch_invariant_ops"
+        ):
+            validate_cfg(_make_eval_cfg(invalid_value))
+
+    with pytest.raises(ValueError, match="rollout_backend='phyai'"):
+        validate_cfg(
+            _compose_ppo(
+                [
+                    "actor.model.openpi.batch_invariant_ops=true",
+                    "rollout.rollout_backend=phyai",
+                ]
+            )
+        )
+
+    with caplog.at_level(logging.WARNING):
+        caplog.clear()
+        validate_cfg(_compose_ppo(["actor.model.openpi.batch_invariant_ops=true"]))
+        assert caplog.records == []
+
+        validate_cfg(
+            _compose_ppo(
+                [
+                    "actor.model.openpi.batch_invariant_ops=true",
+                    "+rollout.model.openpi.batch_invariant_ops=true",
+                ]
+            )
+        )
+        assert caplog.records == []
+
+        validate_cfg(_make_eval_cfg(True))
+        assert caplog.records == []
+
+        validate_cfg(
+            _compose_ppo(
+                [
+                    "actor.model.openpi.batch_invariant_ops=true",
+                    "+rollout.model.openpi.batch_invariant_ops=false",
+                ]
+            )
+        )
+        assert any(
+            "rollout.model.openpi.batch_invariant_ops=False overrides "
+            "actor.model.openpi.batch_invariant_ops=True" in rec.message
+            for rec in caplog.records
+        )
+
+        caplog.clear()
+        validate_cfg(
+            _compose_ppo(
+                [
+                    "actor.model.openpi.batch_invariant_ops=false",
+                    "+rollout.model.openpi.batch_invariant_ops=true",
+                ]
+            )
+        )
+        assert any(
+            "rollout.model.openpi.batch_invariant_ops=True overrides "
+            "actor.model.openpi.batch_invariant_ops=False" in rec.message
+            for rec in caplog.records
+        )
 
 
 @_requires_batch_invariant_cuda
@@ -2094,9 +2297,9 @@ def test_batch_invariant_linear_torch_compile():
         def compiled_transposed(inp, weight_t, bias_t):
             return batch_invariant_linear(inp, weight_t.T, bias_t)
 
-        ffn = FeedForward(64, 128, linear_fn=batch_invariant_linear).to(
-            device="cuda", dtype=torch.bfloat16
-        )
+        ffn = FeedForward(
+            64, 128, batch_invariant_ops=True, linear_fn=batch_invariant_linear
+        ).to(device="cuda", dtype=torch.bfloat16)
         compiled_ffn = torch.compile(ffn, fullgraph=True, dynamic=True)
 
         for batch in (2, 5):
@@ -2204,26 +2407,45 @@ def test_batch_invariant_patch_embedding():
 
 
 @pytest.mark.parametrize("pi05", [False, True])
-def test_openpi_batch_invariant_wiring_and_state_dict(pi05):
+def test_openpi_batch_invariant_wiring_and_state_dict(pi05, monkeypatch):
+    import sys
+
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL, Pi0RLConfig
+
+    bi_module_name = "rlinf.models.embodiment.openpi.modules.batch_invariant"
+    rl_cfg = Pi0RLConfig(add_value_head=True, noise_method="flow_noise")
+    # Default batch_invariant_ops=False must never import batch_invariant.py.
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, bi_module_name, None)
+        with torch.device("meta"):
+            baseline = Pi0(
+                Pi0Config(
+                    paligemma_variant="dummy",
+                    action_expert_variant="dummy",
+                    pi05=pi05,
+                    batch_invariant_ops=False,
+                )
+            )
+            baseline_rl = Pi0RL(
+                Pi0Config(
+                    paligemma_variant="dummy",
+                    action_expert_variant="dummy",
+                    pi05=pi05,
+                    batch_invariant_ops=False,
+                ),
+                rl_cfg=rl_cfg,
+            )
+
     from rlinf.models.embodiment.openpi.modules.batch_invariant import (
         BatchInvariantLinear,
         batch_invariant_linear,
         batch_invariant_patch_embedding,
         batch_invariant_rms_var,
     )
-    from rlinf.models.embodiment.openpi.pi0 import Pi0
-    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
-    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL, Pi0RLConfig
 
     with torch.device("meta"):
-        baseline = Pi0(
-            Pi0Config(
-                paligemma_variant="dummy",
-                action_expert_variant="dummy",
-                pi05=pi05,
-                batch_invariant_ops=False,
-            )
-        )
         invariant = Pi0(
             Pi0Config(
                 paligemma_variant="dummy",
@@ -2235,11 +2457,14 @@ def test_openpi_batch_invariant_wiring_and_state_dict(pi05):
 
     assert list(invariant.state_dict().keys()) == list(baseline.state_dict().keys())
     assert all(
-        layer.linear_fn is None and layer.attn.batch_first is True
+        layer.linear_fn is None
+        and layer.batch_invariant_attention is False
+        and layer.attn.batch_first is True
         for layer in baseline.img.encoder.layers
     )
     assert all(
         layer.linear_fn is batch_invariant_linear
+        and layer.batch_invariant_attention is True
         and type(layer.mlp.fc1) is BatchInvariantLinear
         and type(layer.mlp.fc2) is BatchInvariantLinear
         for layer in invariant.img.encoder.layers
@@ -2267,7 +2492,15 @@ def test_openpi_batch_invariant_wiring_and_state_dict(pi05):
     assert all(
         norm.rms_var_fn is batch_invariant_rms_var for norm in invariant.llm.final_norms
     )
+    assert all(
+        layer.batch_invariant_ops is False
+        and layer.attn.batch_invariant_attention is False
+        and layer.mlps[0].batch_invariant_ops is False
+        and layer.mlps[1].batch_invariant_ops is False
+        for layer in baseline.llm.layers
+    )
     for layer in invariant.llm.layers:
+        assert layer.batch_invariant_ops is True
         assert layer.attn.batch_invariant_attention is True
         for proj in (
             layer.attn.q_proj,
@@ -2279,6 +2512,8 @@ def test_openpi_batch_invariant_wiring_and_state_dict(pi05):
             assert type(proj[1]) is BatchInvariantLinear
         assert layer.mlps[0].linear_fn is batch_invariant_linear
         assert layer.mlps[1].linear_fn is batch_invariant_linear
+        assert layer.mlps[0].batch_invariant_ops is True
+        assert layer.mlps[1].batch_invariant_ops is True
         assert all(
             norm.rms_var_fn is batch_invariant_rms_var
             for norm in (*layer.pre_attention_norms, *layer.pre_ffw_norms)
@@ -2290,17 +2525,7 @@ def test_openpi_batch_invariant_wiring_and_state_dict(pi05):
             )
             assert type(layer.pre_ffw_norms[1].ada_modulation) is BatchInvariantLinear
 
-    rl_cfg = Pi0RLConfig(add_value_head=True, noise_method="flow_noise")
     with torch.device("meta"):
-        baseline_rl = Pi0RL(
-            Pi0Config(
-                paligemma_variant="dummy",
-                action_expert_variant="dummy",
-                pi05=pi05,
-                batch_invariant_ops=False,
-            ),
-            rl_cfg=rl_cfg,
-        )
         invariant_rl = Pi0RL(
             Pi0Config(
                 paligemma_variant="dummy",
@@ -2347,9 +2572,9 @@ def test_openpi_action_expert_batch_invariant_ffn_and_adarms(dtype):
     torch.set_float32_matmul_precision("highest")
     try:
         torch.manual_seed(0)
-        ffn = FeedForward(64, 128, linear_fn=batch_invariant_linear).to(
-            device="cuda", dtype=dtype
-        )
+        ffn = FeedForward(
+            64, 128, batch_invariant_ops=True, linear_fn=batch_invariant_linear
+        ).to(device="cuda", dtype=dtype)
         ref_ffn = FeedForward(64, 128).to(device="cuda", dtype=dtype)
         ref_ffn.load_state_dict(ffn.state_dict())
 
