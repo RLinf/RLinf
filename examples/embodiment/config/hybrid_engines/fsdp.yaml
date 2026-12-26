@@ -19,13 +19,17 @@ backward_prefetch: null             # options are null, 'pre', 'post'. if 'pre',
 use_orig_params: False              # if True, FSDP will use module's original parameters, it means it will expose nn.Module.named_parameters rather than FlatParameter
 use_liger_kernel: False             # if True, liger_kernel will be used for FSDP, note that currently supported models in RLinf are [qwen2.5, qwen2.5-vl], for more details, see liger_kernel's doc
 
-mixed_precision:            # mixed precision settings for fsdp/fsdp2
+mixed_precision:            # mixed precision settings for fsdp/fsdp2 (supports optional cast_forward_inputs; FSDP2 ignores buffer_dtype here and supports optional output_dtype)
   param_dtype: null
   reduce_dtype: null
-  buffer_dtype: null
+  buffer_dtype: null        # FSDP1 only; ignored by global FSDP2 config
 
-# FSDP1: select named wrappers, define complete precision policies, then bind
-# wrapper_name: policy_name. wrap_mode: individual (default), subtree, or combined.
+# FSDP1 / FSDP2: select named wrappers, define complete precision policies
+# (FSDP1 requires param_dtype/reduce_dtype/buffer_dtype; FSDP2 requires
+# param_dtype/reduce_dtype with optional output_dtype and no buffer_dtype;
+# both support optional cast_forward_inputs), then bind wrapper_name: policy_name
+# (requires amp_autocast.enabled=false).
+# wrap_mode: individual (default), subtree, or combined.
 wrappers: {}
 mixed_precision_policies: {}
 mixed_precision_rules: {}
