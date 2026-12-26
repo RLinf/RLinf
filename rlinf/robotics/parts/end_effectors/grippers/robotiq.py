@@ -143,21 +143,26 @@ class RobotiqGripper(BaseGripper):
     def _open(self) -> Any:
         """Open the serial link and run the activation sequence."""
         self._claim.acquire()
-        client = _create_modbus_client(self._port, self._baudrate)
-        client.connect()
-        self._client = client
-
-        # pymodbus >=3.10 renamed "slave" to "device_id"
-        sig = inspect.signature(client.write_registers)
-        self._slave_kwarg = "device_id" if "device_id" in sig.parameters else "slave"
-
+        client = None
         try:
+            client = _create_modbus_client(self._port, self._baudrate)
+            client.connect()
+            self._client = client
+
+            # pymodbus >=3.10 renamed "slave" to "device_id"
+            sig = inspect.signature(client.write_registers)
+            self._slave_kwarg = (
+                "device_id" if "device_id" in sig.parameters else "slave"
+            )
             self._activate()
-        except Exception:
-            # Release the serial port if activation fails after opening it.
-            client.close()
-            self._client = None
-            self._claim.release()
+        except BaseException:
+            # Release the serial port if opening or activation fails.
+            try:
+                if client is not None:
+                    client.close()
+            finally:
+                self._client = None
+                self._claim.release()
             raise
 
         self._logger.info(
