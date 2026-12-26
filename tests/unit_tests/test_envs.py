@@ -326,24 +326,12 @@ def test_removed_env_python_interpreter_path_fails_fast():
         validate_env_sandbox_cfg(full_cfg)
 
 
-def test_unified_env_registry_builtins_actions_and_hooks():
-    from pathlib import Path
+def test_env_registry_autodiscovery_and_no_eager_torch_ray():
+    import subprocess
+    import sys
 
-    import yaml
+    from rlinf.envs import EnvRegistry, LazyEnvLoader, ShellEnv
 
-    from rlinf.envs import (
-        ActionContext,
-        EnvRegistry,
-        LazyEnvLoader,
-        ShellEnv,
-        VectorEnv,
-        register_env,
-    )
-    from rlinf.envs.sim.libero.libero_env import LiberoEnv
-    from rlinf.envs.sim.robolab.robolab_env import RoboLabEnv
-    from rlinf.envs.sim.world_model.env import WorldModelEnv
-
-    # Every in-tree environment auto-discovers via @register_env without a central catalog.
     discovered = EnvRegistry.list_envs()
     assert len(discovered) >= 28
     expected_builtins = {
@@ -381,16 +369,10 @@ def test_unified_env_registry_builtins_actions_and_hooks():
         manifest = EnvRegistry.get(name)
         assert manifest.name == name
         if name == "shell":
-            assert manifest.batched is False
-            assert manifest.resolve_env_cls() is ShellEnv
+            assert manifest.batched is False and manifest.resolve_env_cls() is ShellEnv
         else:
             assert manifest.batched is True
             assert isinstance(manifest.loader, LazyEnvLoader)
-
-    # Auto-discovery imports zero torch/ray modules and stays order-invariant when a
-    # built-in package is imported directly before EnvRegistry.get(..., env_dir=...).
-    import subprocess
-    import sys
 
     probe = subprocess.run(
         [
@@ -419,14 +401,19 @@ def test_unified_env_registry_builtins_actions_and_hooks():
     assert probe.returncode == 0, f"stdout={probe.stdout}\nstderr={probe.stderr}"
     assert "AUTODISCOVERY_OK" in probe.stdout
 
-    # Canonical names resolve cleanly; retired aliases are rejected.
+
+def test_env_registry_aliases_config_policies_and_hetero_yaml():
+    from pathlib import Path
+
+    import yaml
+
+    from rlinf.envs import EnvRegistry
+
     real_manifest = EnvRegistry.get("real")
-    assert real_manifest.name == "real"
-    assert real_manifest.physical is True
-    with pytest.raises(KeyError):
-        EnvRegistry.get("realworld")
-    with pytest.raises(KeyError):
-        EnvRegistry.get("wan_wm")
+    assert real_manifest.name == "real" and real_manifest.physical is True
+    for retired in ("realworld", "wan_wm"):
+        with pytest.raises(KeyError):
+            EnvRegistry.get(retired)
 
     assert EnvRegistry.get_config_policy("robodojo").supports_offload is False
     assert EnvRegistry.get_config_policy("robolab").supports_offload is False
@@ -443,7 +430,6 @@ def test_unified_env_registry_builtins_actions_and_hooks():
         is False
     )
 
-    # Config policies derive defaults cleanly for dict configs (from_yaml path).
     ms_dict = {"use_fixed_reset_state_ids": True, "init_params": {"control_mode": None}}
     resolve_embodied_env_defaults(
         "maniskill",
@@ -460,7 +446,27 @@ def test_unified_env_registry_builtins_actions_and_hooks():
             "behavior", {"base_config_name": "wrong_robot"}, {}, mode="train"
         )
 
-    # Action preparation lives on each simulator env class via prepare_actions(raw, context).
+    repo_root = Path(__file__).resolve().parents[2]
+    hetero_yaml = yaml.safe_load(
+        (
+            repo_root
+            / "examples/embodiment/config/libero_robodojo_robolab_ppo_openpi_pi05.yaml"
+        ).read_text(encoding="utf-8")
+    )
+    assert "sandboxes" not in hetero_yaml
+    for split in ("train", "eval"):
+        for env_name, block in hetero_yaml["env"][split]["envs"].items():
+            assert "python_interpreter_path" not in block
+            assert "sandbox" not in block
+            assert env_name in block["python"]
+
+
+def test_env_registry_prepare_actions_and_custom_registration():
+    from rlinf.envs import ActionContext, EnvRegistry, VectorEnv, register_env
+    from rlinf.envs.sim.libero.libero_env import LiberoEnv
+    from rlinf.envs.sim.robolab.robolab_env import RoboLabEnv
+    from rlinf.envs.sim.world_model.env import WorldModelEnv
+
     raw = np.array([[[0.1, 0.2, 0.3, 0.0, 0.0, 0.0, 0.8]]], dtype=np.float32)
     libero_act = LiberoEnv.prepare_actions(
         raw.copy(),
@@ -485,10 +491,7 @@ def test_unified_env_registry_builtins_actions_and_hooks():
     )
     assert wm_act[0, 0, -1] == pytest.approx(-1.0)
 
-    @register_env(
-        "unit_registry_action_env",
-        override=True,
-    )
+    @register_env("unit_registry_action_env", override=True)
     class _DummyRegisteredEnv(VectorEnv):
         def reset(self, *, seed=None, options=None, env_ids=None):
             return {}, {}
@@ -512,21 +515,6 @@ def test_unified_env_registry_builtins_actions_and_hooks():
         np.testing.assert_allclose(doubled, raw * 2.0)
     finally:
         EnvRegistry.unregister("unit_registry_action_env")
-
-    # Migrated multi-env config declares per-env python without env-level python_interpreter_path.
-    repo_root = Path(__file__).resolve().parents[2]
-    hetero_yaml = yaml.safe_load(
-        (
-            repo_root
-            / "examples/embodiment/config/libero_robodojo_robolab_ppo_openpi_pi05.yaml"
-        ).read_text(encoding="utf-8")
-    )
-    assert "sandboxes" not in hetero_yaml
-    for split in ("train", "eval"):
-        for env_name, block in hetero_yaml["env"][split]["envs"].items():
-            assert "python_interpreter_path" not in block
-            assert "sandbox" not in block
-            assert env_name in block["python"]
 
 
 def test_simulator_prepare_actions_accepts_unregistered_out_of_tree_model(
@@ -2643,3 +2631,110 @@ def test_preinsert_sft_config_matches_eef_data_contract(monkeypatch):
     data = get_openpi_config(cfg.actor.model.openpi.config_name).data
     assert data.eef_rot6d and data.output_action_dim == 10
     assert not data.extra_delta_transform
+
+
+@pytest.mark.cpu_only
+def test_policy_obs_spec_conformance_and_idempotence_property() -> None:
+    """Hypothesis property test: PolicyObsSpec projects keys, resizes images idempotently, and never mutates input."""
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.envs.policy_obs import PolicyObsSpec
+
+    @settings(
+        max_examples=80,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        selected_keys=st.one_of(
+            st.none(),
+            st.lists(
+                st.sampled_from(PolicyObsSpec.KEYS),
+                min_size=0,
+                max_size=len(PolicyObsSpec.KEYS),
+                unique=True,
+            ),
+        ),
+        target_hw=st.one_of(
+            st.none(),
+            st.tuples(
+                st.integers(min_value=2, max_value=12),
+                st.integers(min_value=2, max_value=12),
+            ),
+        ),
+        src_h=st.integers(min_value=2, max_value=10),
+        src_w=st.integers(min_value=2, max_value=10),
+        batch_size=st.integers(min_value=1, max_value=3),
+        use_uint8=st.booleans(),
+        const_val=st.integers(min_value=0, max_value=255),
+    )
+    def _check(
+        selected_keys: list[str] | None,
+        target_hw: tuple[int, int] | None,
+        src_h: int,
+        src_w: int,
+        batch_size: int,
+        use_uint8: bool,
+        const_val: int,
+    ) -> None:
+        dtype = torch.uint8 if use_uint8 else torch.float32
+        fill = const_val if use_uint8 else float(const_val) / 255.0
+        main_img = torch.full((batch_size, src_h, src_w, 3), fill, dtype=dtype)
+        wrist_img = torch.full((batch_size, 2, src_h, src_w, 3), fill, dtype=dtype)
+        states = torch.ones((batch_size, 7), dtype=torch.float32)
+        active_mask = torch.ones((batch_size,), dtype=torch.bool)
+        obs = {
+            "main_images": main_img,
+            "wrist_images": wrist_img,
+            "states": states,
+            "task_descriptions": [f"t-{i}" for i in range(batch_size)],
+            "active_mask": active_mask,
+            "history": {
+                "main_images": main_img.unsqueeze(1),
+                "states": states.unsqueeze(1),
+            },
+        }
+        spec = PolicyObsSpec(keys=selected_keys, image_size=target_hw)
+        out = spec.apply(obs)
+        out2 = spec.apply(out)
+
+        # Control keys always pass through unchanged.
+        assert torch.equal(out["active_mask"], active_mask)
+        assert obs["main_images"].shape == (batch_size, src_h, src_w, 3)
+
+        expected_hw = target_hw if target_hw is not None else (src_h, src_w)
+        if selected_keys is not None:
+            for k in PolicyObsSpec.KEYS:
+                if k not in selected_keys:
+                    assert out[k] is None and out2[k] is None
+
+        if selected_keys is None or "main_images" in selected_keys:
+            assert out["main_images"].shape == (batch_size, *expected_hw, 3)
+            assert out["main_images"].dtype == dtype
+            assert torch.allclose(
+                out["main_images"].float(),
+                torch.full_like(out["main_images"].float(), float(fill)),
+                atol=1e-4,
+            )
+            assert torch.equal(out2["main_images"], out["main_images"])
+            assert out["history"]["main_images"].shape == (
+                batch_size,
+                1,
+                *expected_hw,
+                3,
+            )
+            assert torch.equal(
+                out2["history"]["main_images"], out["history"]["main_images"]
+            )
+
+        if selected_keys is None or "wrist_images" in selected_keys:
+            assert out["wrist_images"].shape == (batch_size, 2, *expected_hw, 3)
+            assert torch.equal(out2["wrist_images"], out["wrist_images"])
+
+    _check()
+
+    with pytest.raises(ValueError, match="unknown keys"):
+        PolicyObsSpec(keys=["not_a_key"])
+    with pytest.raises(ValueError, match=r"\[height, width\]"):
+        PolicyObsSpec(image_size=[64])
