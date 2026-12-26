@@ -98,7 +98,8 @@ Franka 灵巧手
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env franka && source .venv/bin/activate
 
       **2. 遥操作与目标位姿配置**
 
@@ -122,20 +123,20 @@ Franka 灵巧手
       .. code-block:: bash
 
          # 采集专家示教
-         bash examples/embodiment/collect_data.sh realworld_collect_dexhand_data
+         rlinf collect realworld_collect_dexhand_data
 
-         # 采集奖励模型原始轨迹（增大 success_hold_steps 并使用独立 RLINF_LOG_DIR）
-         RLINF_LOG_DIR="$PWD/logs/dexhand-reward-raw" \
-           bash examples/embodiment/collect_data.sh realworld_collect_dexhand_data \
+         # 采集奖励模型原始轨迹（增大 success_hold_steps 并使用独立 --log-dir）
+         rlinf collect realworld_collect_dexhand_data \
+           --log-dir "$PWD/logs/dexhand-reward-raw" \
            "env.eval.override_cfg.success_hold_steps=20"
 
-      将奖励原始数据复制到训练节点（或提前写入共享存储），按 :doc:`franka_reward_model` 使用 ``examples/reward/preprocess_reward_dataset.py`` 预处理并用 ``examples/reward/run_reward_training.sh`` 训练奖励模型。
+      将奖励原始数据复制到训练节点（或提前写入共享存储），按 :doc:`franka_reward_model` 使用 ``examples/reward/preprocess_reward_dataset.py`` 预处理并用 ``rlinf train reward_training`` 训练奖励模型。
 
       ``realworld_dexpnp_rlpd_cnn_async.yaml`` 默认使用 **2 节点**\ （``cluster.num_nodes: 2``：GPU 训练节点为 head，Franka 控制节点为 worker）。按 :doc:`franka` 启动 2 节点 Ray 集群后，在训练节点启动异步 RLPD：
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_realworld_async.sh realworld_dexpnp_rlpd_cnn_async
+         rlinf train realworld_dexpnp_rlpd_cnn_async
 
       .. dropdown:: 进阶配置（可选）
 

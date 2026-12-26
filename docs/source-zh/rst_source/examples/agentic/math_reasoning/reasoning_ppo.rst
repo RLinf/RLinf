@@ -29,13 +29,13 @@ Qwen2.5 数学推理（PPO）
 
       单机（1–8 张 GPU）
 
-| **你将完成：** 安装 ``agentic`` 依赖 → 下载模型与 AReaL-boba 数据集 → 使用 PPO 配置运行 ``run_main_grpo_math.sh`` → 观察 Reward 曲线。
+| **你将完成：** 安装 ``agentic`` 依赖 → 下载模型与 AReaL-boba 数据集 → 使用 PPO 配置运行 ``rlinf train`` → 观察 Reward 曲线。
 | **前置条件：** :doc:`安装与硬件参考 </rst_source/start/installation>` · 支持 SGLang 与 Megatron 的 NVIDIA GPU 节点。
 
 安装与运行
 ----------
 
-中国大陆用户可在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__。
+中国大陆用户可在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__。
 
 .. tab-set::
 
@@ -46,7 +46,8 @@ Qwen2.5 数学推理（PPO）
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install agentic && source .venv/bin/activate
 
       **2. 下载模型与数据**
 
@@ -59,11 +60,11 @@ Qwen2.5 数学推理（PPO）
 
       **3. 启动训练**
 
-      PPO 复用 ``run_main_grpo_math.sh``，由 ``examples/reasoning/config/math/qwen2.5-1.5b-ppo-megatron.yaml`` 中的 ``critic.use_critic_model: true`` 与 ``algorithm.adv_type: gae`` 开启 critic 与 GAE。通过 Hydra 参数指定本地模型、数据与输出目录：
+      PPO 直接通过 ``rlinf train`` 启动，由 ``examples/reasoning/config/math/qwen2.5-1.5b-ppo-megatron.yaml`` 中的 ``critic.use_critic_model: true`` 与 ``algorithm.adv_type: gae`` 开启 critic 与 GAE。通过 Hydra 参数指定本地模型、数据与输出目录：
 
       .. code-block:: bash
 
-         bash examples/reasoning/run_main_grpo_math.sh qwen2.5-1.5b-ppo-megatron \
+         rlinf train qwen2.5-1.5b-ppo-megatron \
            rollout.model.model_path=./Qwen2.5-1.5B-Instruct \
            data.train_data_paths='["./AReaL-boba-Data/AReaL-boba-106k.jsonl"]' \
            data.val_data_paths='["./AReaL-boba-Data/AReaL-boba-106k.jsonl"]' \

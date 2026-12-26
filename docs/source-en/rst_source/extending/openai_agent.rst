@@ -17,7 +17,7 @@ At a Glance
    * - Extension point
      - Subclass ``MultiAgentLoopWorker`` and override ``run_session_trajectory(self, binding, input_ids, answer)``
    * - Endpoint
-     - ``/sessions/<session id>/v1/chat/completions`` (returned via ``self.session_server_client.session_base_url(...)``)
+     - ``/sessions/<session id>/v1/chat/completions`` (returned via ``self.session_proxy.session_base_url(...)``)
    * - Required config
      - ``session_server.enable: true``, ``agentloop.agentic_tokenizer``, and matching ``rollout.sglang.tool_call_parser``
    * - Prerequisites
@@ -33,13 +33,15 @@ Enable the Session Server, select the model family in ``agentloop.agentic_tokeni
    session_server:
      enable: true
    agentloop:
-     agentic_tokenizer: qwen     # glm47 for GLM-4.7; default for no tool parsing
+     agentic_tokenizer: qwen     # qwen35 for Qwen3.5; glm47 for GLM-4.7; default for no tool parsing
    rollout:
      sglang:
-       tool_call_parser: qwen25  # glm47 for GLM-4.7; omit for default
+       tool_call_parser: qwen25  # qwen3_coder for Qwen3.5; glm47 for GLM-4.7; omit for default
 
 - Responses use OpenAI's ``chat.completion`` format, parsing reasoning into ``reasoning_content`` (for models with reasoning markers such as Qwen3 and GLM-4.7) and tool calls into ``tool_calls``.
 - Set ``agentic_tokenizer: default`` for other models to render messages without tool-call parsing. Leaving ``agentloop.agentic_tokenizer`` unset causes chat requests to return HTTP 500.
+- Multimodal chat agents can send base64 ``data:`` URLs in ``image_url`` user message parts. The session server discovers the chat template's image placeholder tokens dynamically (for example ``<|vision_start|><|image_pad|><|vision_end|>`` on Qwen-VL); read-side multimodal assembly supports Qwen-VL ``image_grid_thw`` processors. Under the default ``session_server.merge_continuous_turns: "auto"``, consecutive turns merge into one training sequence; rewriting or dropping earlier messages starts a separate sequence.
+- To enable pre-flight visual length checks for additional ``image_grid_thw`` processor variants or custom multimodal adapters, register a ``(preprocessor_cfg: dict) -> Callable[[bytes], int]`` builder with ``rlinf.utils.multimodal.register_image_token_estimator`` (or through ``RLINF_EXT_MODULE``).
 
 2. Drive a Session with AsyncOpenAI
 -----------------------------------
@@ -55,7 +57,7 @@ Subclass ``MultiAgentLoopWorker`` and override ``run_session_trajectory`` to run
 
    class MyChatAgentLoopWorker(MultiAgentLoopWorker):
        async def run_session_trajectory(self, binding, input_ids, answer):
-           base_url = self.session_server_client.session_base_url(
+           base_url = self.session_proxy.session_base_url(
                binding.group_id, binding.session_id
            )
            prompt = self.tokenizer.decode(input_ids, skip_special_tokens=True)
@@ -118,7 +120,7 @@ Client contract:
 3. Launch and Verify
 --------------------
 
-Launch your chat agent loop class in your entry script the same way ``examples/agent/searchr1/train.py`` launches its agent loop worker, and keep ``reward.reward_type: searchr1`` in the config to satisfy startup validation (even when your worker scores trajectories itself).
+Launch your chat agent loop class in your entry script the same way ``examples/agent/searchr1/train.py`` launches its agent loop worker.
 
 Monitor training under ``rollout/session_server/`` (see :ref:`Metrics to Watch <session-server-metrics>`):
 
@@ -156,3 +158,7 @@ Monitor training under ``rollout/session_server/`` (see :ref:`Metrics to Watch <
         - Any value (unsupported)
       * - ``chat_template_kwargs``
         - Different from configured values
+      * - ``image_url``
+        - ``http`` / ``https`` URLs (use base64 ``data:`` URLs)
+      * - ``messages``
+        - Literal visual special tokens on a vision-language checkpoint

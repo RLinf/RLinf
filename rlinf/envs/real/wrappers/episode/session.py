@@ -44,11 +44,16 @@ class KeyboardSession(gym.Wrapper):
     def presses(self) -> Iterator[str]:
         """Yield each key pressed since the last call, debounced."""
         for key in self.listener.pop_pressed_keys():
-            now = time.monotonic()
-            if now - self._last_press.get(key, -math.inf) < self.DEBOUNCE_S:
-                continue
-            self._last_press[key] = now
-            yield key
+            if self._accept_press(key):
+                yield key
+
+    def _accept_press(self, key: str) -> bool:
+        """Debounce an episode key against its last accepted press."""
+        now = time.monotonic()
+        if now - self._last_press.get(key, -math.inf) < self.DEBOUNCE_S:
+            return False
+        self._last_press[key] = now
+        return True
 
     def drain(self) -> None:
         """Discard key presses queued by the previous episode."""

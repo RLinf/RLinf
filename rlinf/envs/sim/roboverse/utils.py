@@ -22,7 +22,14 @@ import torch
 import torch.nn.functional as F
 from metasim.scenario.cameras import PinholeCameraCfg
 from metasim.utils.ik_solver import process_gripper_command
-from pytorch3d import transforms
+from metasim.utils.math import (
+    axis_angle_from_quat,
+    matrix_from_euler,
+    quat_apply,
+    quat_from_matrix,
+    quat_inv,
+    quat_mul,
+)
 
 from rlinf.utils.logging import get_logger
 
@@ -288,9 +295,7 @@ def build_policy_states(
 
     ee_pos_world = body_state[:, ee_body_idx, 0:3]
     ee_quat_world = body_state[:, ee_body_idx, 3:7]
-    ee_rot_world = transforms.quaternion_to_axis_angle(ee_quat_world).to(
-        dtype=torch.float32
-    )
+    ee_rot_world = axis_angle_from_quat(ee_quat_world).to(dtype=torch.float32)
 
     if inverse_reorder_idx is None:
         msg = "inverse_reorder_idx must be provided by RoboVerseEnv to build policy states."
@@ -437,13 +442,11 @@ def convert_roboverse_action(
 
     robot_pos = robot_root_state[:, 0:3]
     robot_quat = robot_root_state[:, 3:7]
-    inv_base_q = transforms.quaternion_invert(robot_quat).to(dtype=torch.float32)
-    curr_ee_pos_local = transforms.quaternion_apply(
-        inv_base_q, ee_p_world - robot_pos
-    ).to(dtype=torch.float32)
-    curr_ee_quat_local = transforms.quaternion_multiply(inv_base_q, ee_q_world).to(
+    inv_base_q = quat_inv(robot_quat).to(dtype=torch.float32)
+    curr_ee_pos_local = quat_apply(inv_base_q, ee_p_world - robot_pos).to(
         dtype=torch.float32
     )
+    curr_ee_quat_local = quat_mul(inv_base_q, ee_q_world).to(dtype=torch.float32)
 
     action = action.to(device).float()
     ee_pos_delta_raw, ee_rot_delta_raw, gripper_open = apply_action_guard(
@@ -454,28 +457,24 @@ def convert_roboverse_action(
     )
 
     if action_coordinate_frame == "world":
-        ee_pos_delta = transforms.quaternion_apply(inv_base_q, ee_pos_delta_raw).to(
+        ee_pos_delta = quat_apply(inv_base_q, ee_pos_delta_raw).to(dtype=torch.float32)
+        ee_rot_matrix_world = matrix_from_euler(ee_rot_delta_raw, "XYZ")
+        ee_rot_quat_world = quat_from_matrix(ee_rot_matrix_world).to(
             dtype=torch.float32
         )
-        ee_rot_matrix_world = transforms.euler_angles_to_matrix(ee_rot_delta_raw, "XYZ")
-        ee_rot_quat_world = transforms.matrix_to_quaternion(ee_rot_matrix_world).to(
-            dtype=torch.float32
-        )
-        ee_quat_delta = transforms.quaternion_multiply(
-            inv_base_q, ee_rot_quat_world
-        ).to(dtype=torch.float32)
+        ee_quat_delta = quat_mul(inv_base_q, ee_rot_quat_world).to(dtype=torch.float32)
     else:
         ee_pos_delta = ee_pos_delta_raw
-        ee_quat_delta = transforms.matrix_to_quaternion(
-            transforms.euler_angles_to_matrix(ee_rot_delta_raw, "XYZ")
-        ).to(dtype=torch.float32)
+        ee_quat_delta = quat_from_matrix(matrix_from_euler(ee_rot_delta_raw, "XYZ")).to(
+            dtype=torch.float32
+        )
 
     ee_pos_target = (curr_ee_pos_local + ee_pos_delta).to(
         device=device, dtype=torch.float32
     )
-    ee_quat_target = transforms.quaternion_multiply(
-        curr_ee_quat_local, ee_quat_delta
-    ).to(device=device, dtype=torch.float32)
+    ee_quat_target = quat_mul(curr_ee_quat_local, ee_quat_delta).to(
+        device=device, dtype=torch.float32
+    )
     curr_robot_q = curr_robot_q.to(device=device, dtype=torch.float32)
 
     q_solution, _ik_succ = ik_solver.solve_ik_batch(

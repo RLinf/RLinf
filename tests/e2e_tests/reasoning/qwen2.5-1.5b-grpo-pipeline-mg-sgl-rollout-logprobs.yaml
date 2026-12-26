@@ -14,6 +14,7 @@ cluster:
     reward: 0-3
 
 runner:
+  type: reasoning
   task_type: reasoning
   logger:
     log_path: /workspace/results/

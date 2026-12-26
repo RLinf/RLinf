@@ -26,14 +26,16 @@ from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.utils.runner_utils import check_progress
-from rlinf.workers.actor.megatron_actor_worker import MegatronActor
 from rlinf.workers.agent.agent_loop import AgentLoopWorker
 from rlinf.workers.agent.tool_worker import ToolChannelInfo, ToolWorker, ToolWorkerInfo
-from rlinf.workers.critic.ma_megatron_critic_worker import MAMegatronCritic
-from rlinf.workers.inference.megatron_inference_worker import MegatronInference
 from rlinf.workers.reward.reward_worker import RewardWorker
 
 if typing.TYPE_CHECKING:
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+    from rlinf.workers.actor.megatron_actor_worker import MegatronActor
+    from rlinf.workers.critic.ma_megatron_critic_worker import MAMegatronCritic
+    from rlinf.workers.inference.megatron_inference_worker import MegatronInference
+    from rlinf.workers.rollout.session_server.proxy import SessionProxy
     from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
     from rlinf.workers.rollout.vllm.vllm_worker import VLLMWorker
 
@@ -50,13 +52,13 @@ class AgentRunner(ReasoningRunner):
         train_dataset: Dataset,
         val_dataset: Optional[Dataset],
         rollout: Union["SGLangWorker", "VLLMWorker"],
-        inference: Optional[MegatronInference],
-        actor: MegatronActor,
+        inference: Optional["MegatronInference"],
+        actor: Union["MegatronActor", "FSDPActor"],
         reward: Optional[RewardWorker],
         agent_loop: AgentLoopWorker,
         tool_workers: dict[ToolWorker, ToolWorkerInfo] = {},
         solid_rollouts: dict[str, Union["SGLangWorker", "VLLMWorker"]] = {},
-        critic: MAMegatronCritic | None = None,
+        critic: Optional["MAMegatronCritic"] = None,
     ):
         super().__init__(
             cfg,
@@ -156,11 +158,8 @@ class AgentRunner(ReasoningRunner):
         if self.use_pre_process_policy:
             self.rollout.offload_engine().wait()
 
-        # Session server URLs exist only on the async runner with the
-        # session server enabled.
-        session_server_urls, session_server_generate_timeout_s, session_keepalive = (
-            self._start_session_servers()
-        )
+        # A SessionProxy exists only on runners launched with a session server.
+        session_proxy = self._start_session_servers()
         self.agent_loop.init_worker(
             self.generate_input_channel,
             self.generate_output_channel,
@@ -168,26 +167,20 @@ class AgentRunner(ReasoningRunner):
             self.tool_name_map,
             self.tool_output_channel,
             self.solid_generate_input_channels,
-            session_server_urls=session_server_urls,
-            session_server_generate_timeout_s=session_server_generate_timeout_s,
-            session_server_keepalive_timeout_s=session_keepalive,
+            session_proxy=session_proxy,
         ).wait()
 
-    def _start_session_servers(
-        self,
-    ) -> tuple[Optional[list[str]], Optional[float], Optional[float]]:
-        """Start the session servers, if this runner has any.
+    def _start_session_servers(self) -> Optional["SessionProxy"]:
+        """Start the session server group, if this runner has one.
 
-        Returns the URLs the agent loop's transport connects to, the
-        generate timeout for its HTTP client, and its keepalive timeout,
-        or ``(None, None, None)`` when the run uses the generate channel
-        pair instead.
+        Returns the serializable :class:`SessionProxy` passed to the agent loop,
+        or ``None`` when the run uses the generate channel pair instead.
         """
-        return None, None, None
+        return None
 
     def _sync_weights(self):
         super()._sync_weights()
-        if not self.is_pipeline:
+        if self.component_placement.is_collocated:
             onload_handles = []
             for solid_rollout in self.solid_rollouts.values():
                 onload_handles.append(solid_rollout.onload_engine())
@@ -212,7 +205,7 @@ class AgentRunner(ReasoningRunner):
                 compute_ref_logprobs=self.compute_ref_logprobs,
             )
             input_channel = self.inference_channel
-        if self.is_pipeline:
+        if not self.component_placement.is_collocated:
             rollout_handle.wait()
         handles["training"] = self.actor.run_training(input_channel=input_channel)
         rollout_metrics, training_metrics = handles["training"].wait()[0]
@@ -265,7 +258,7 @@ class AgentRunner(ReasoningRunner):
                             output_channel=self.rollout_channel,
                         )
 
-                        if not self.is_pipeline:
+                        if self.component_placement.is_collocated:
                             agent_metrics = rollout_handle.wait()[0]
                             offload_handles = [self.rollout.offload_engine()]
                             for solid_rollout in self.solid_rollouts.values():

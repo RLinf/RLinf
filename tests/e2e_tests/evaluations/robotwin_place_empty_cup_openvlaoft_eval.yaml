@@ -16,6 +16,7 @@ cluster:
     env,rollout: 0-1
 
 runner:
+  type: embodied
   task_type: embodied_eval
   logger:
     log_path: "../results/robotwin_place_empty_cup_openvlaoft_eval"

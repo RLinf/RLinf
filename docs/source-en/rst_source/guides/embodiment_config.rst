@@ -88,7 +88,7 @@ algorithm
     entropy_bonus: 0.0
     clip_ratio_low: 0.2
     clip_ratio_high: 0.28
-    clip_ratio_c: 3.0
+    clip_ratio_c: null
     value_clip: 0.2
     huber_delta: 10.0
 
@@ -129,7 +129,13 @@ algorithm
    * - ``algorithm.clip_ratio_low`` / ``clip_ratio_high``
      - Lower/upper PPO clipping bounds for the importance ratio (asymmetric clip).
    * - ``algorithm.clip_ratio_c``
-     - Dual-clip constant for the pessimistic PPO bound.
+     - Dual-clip constant for the pessimistic PPO bound (``null`` or omitted disables
+       dual-clip; set a finite number ``> 1.0``, e.g. ``3.0``, to enable it).
+   * - ``algorithm.kl_clip_target``
+     - Target per-chunk conditional KL for tightening PPO/GRPO ratio clip bounds in
+       synchronous FSDP OpenPI training (``null`` or omitted disables; pass
+       ``+algorithm.kl_clip_target=0.05`` on the CLI). See
+       :ref:`KL-Adaptive Clip Bounds <kl-adaptive-clip-bounds>`.
    * - ``algorithm.value_clip``
      - Value-function clipping threshold (PPO value loss).
    * - ``algorithm.huber_delta``
@@ -142,10 +148,57 @@ algorithm
      - With ``algorithm.recompute_logprobs``, stop training when the summed
        log-probability of any sample differs between rollout and actor by more
        than this value. ``null`` (default) only logs the largest difference as
-       ``actor/rollout_train_joint_logprob_gap_max``.
+       ``actor/rollout_train_joint_logprob_gap_max``. For OpenPI batch-size
+       parity options, see :ref:`Align rollout and actor log-probabilities with
+       batch-invariant kernels <openpi-batch-invariant>`.
 
 ``algorithm.group_size`` (responses per prompt; always > 1 for GRPO) is shared and
 documented in :doc:`basic_config`.
+
+Stop Actor Updates at a KL Target
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Reusing one rollout batch across multiple updates can move the policy too far in a single round. KL early stopping skips the remaining actor updates for that batch once the mean conditional KL reaches the target. Before the first optimizer step, the actor records the denoising transition distributions for a fixed set of action chunks. After each step, it compares the updated distributions with those recorded for the same transitions. The step that reaches the target still takes effect.
+
+Supported only for synchronous FSDP OpenPI PPO or GRPO (see :doc:`../examples/embodied/pi0` for OpenPI setup). The training config must set:
+
+- ``algorithm.reward_type: chunk_level`` and ``algorithm.logprob_type: chunk_level``
+- ``actor.model.openpi.noise_method: flow_sde`` and ``actor.model.openpi.noise_level > 0``
+- ``actor.model.openpi.joint_logprob: false`` and ``actor.model.openpi.is_nft: false``
+
+Add these keys to a matching config, such as ``examples/embodiment/config/libero_object_ppo_openpi.yaml``:
+
+.. code:: yaml
+
+  algorithm:
+    kl_stop:
+      enabled: true
+      target_kl: 0.05
+
+You can also pass them on the Hydra command line (the leading ``+`` is required when ``algorithm.kl_stop`` is absent from the base config):
+
+.. code:: bash
+
+  +algorithm.kl_stop.enabled=true +algorithm.kl_stop.target_kl=0.05
+
+.. list-table::
+   :header-rows: 1
+   :widths: 32 68
+
+   * - Parameter
+     - Description
+   * - ``algorithm.kl_stop.enabled``
+     - Enable KL early stopping across optimizer updates for each rollout batch. Off by default (``false``). When enabled, the actor still runs the configured update budget if there are no valid chunks to score.
+   * - ``algorithm.kl_stop.target_kl``
+     - Finite positive KL threshold at which the actor stops remaining updates for the current batch. Required when ``algorithm.kl_stop.enabled`` is ``true``.
+   * - ``algorithm.kl_stop.cache_prefix``
+     - Reuse the frozen VLM prefix attention KV cache across KL checks to avoid recomputing the prefix at the cost of GPU memory. Requires ``actor.model.openpi.train_expert_only: true`` and a dropout-free VLM; startup fails with a ``ValueError`` if any VLM parameter is trainable or uses dropout. Off by default (``false``).
+
+When enabled, the actor logs KL early-stopping metrics under ``train/actor/kl_stop/`` (see :doc:`../reference/metrics` for the full list):
+
+- ``train/actor/kl_stop/first_kl`` and ``train/actor/kl_stop/last_kl``: mean conditional KL after the first and last optimizer steps of the round.
+- ``train/actor/kl_stop/used_frac`` and ``train/actor/kl_stop/steps_used``: fraction and count of scheduled optimizer steps that ran.
+
 
 env
 ---------------
@@ -229,6 +282,7 @@ rollout
     enable_offload: True
     pipeline_stage_num: 1
     rollout_queue_size: 0
+    match_actor_precision: False
 
     model:
       model_path: "/path/to/hf_model"
@@ -265,6 +319,12 @@ OpenPI, GR00T, etc.) do not use ``rollout.sampling_params``.
        ``ceil(env_world_size // rollout_world_size)``; a smaller value reduces
        waiting time, a larger value improves inference batch utilization. See
        :doc:`env_decoupled_mode`.
+   * - ``rollout.match_actor_precision``
+     - Mirror the OpenPI actor's FSDP1 mixed-precision policies onto the
+       unsharded Hugging Face rollout model so rollout numerics match actor
+       training (training only, default ``False``). See :ref:`Align rollout
+       and actor FSDP mixed precision <openpi-rollout-precision>` for
+       prerequisites and the OpenPI overlay.
    * - ``rollout.model.model_path``
      - Model checkpoint path used by rollout (may match the actor).
    * - ``rollout.model.precision``
@@ -365,6 +425,13 @@ actor
        **not** the network horizon: that comes from ``openpi.action_horizon``
        when set, otherwise the official OpenPI ``TrainConfig.model.action_horizon``
        for ``openpi.config_name``. See :doc:`../examples/embodied/pi0`.
+   * - ``actor.model.openpi.batch_invariant_ops``
+     - Use batch-invariant Triton kernels and memory-efficient SDPA for OpenPI's
+       patch embedding, linear layers, feed-forward layers, RMSNorm reductions,
+       and RL heads to reduce log-prob differences across batch sizes. Defaults
+       to ``False``; requires an NVIDIA Ampere (SM80+) or newer GPU, PyTorch
+       2.6+, and Triton. See :ref:`Align rollout and actor log-probabilities
+       with batch-invariant kernels <openpi-batch-invariant>`.
    * - ``actor.model.use_proprio``
      - Whether to feed proprioceptive state to the model.
    * - ``actor.model.use_film``

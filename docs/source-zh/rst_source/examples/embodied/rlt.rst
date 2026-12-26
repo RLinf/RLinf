@@ -84,7 +84,8 @@ RLT 将表示学习和在线 RL 控制拆开。
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
 下面的 RLT 配置使用 ``model_type: openpi``。安装命令仍使用 ``--model openpi``，因为 vendored PyTorch 模型复用 OpenPI 运行环境，并且 RLT Stage 1 dataloader 为了保持 ManiSkill 和真机行为一致，仍使用 OpenPI 数据管线。
 
@@ -287,7 +288,7 @@ Stage 1 需要 LeRobot 格式的 Franka 示范数据，数据目录应直接包�
 
 .. code-block:: bash
 
-   bash examples/embodiment/collect_data.sh realworld_collect_data
+   rlinf collect realworld_collect_data
 
 LeRobot shard 位于 ``logs/<timestamp>/lerobot_dataset/rank_0/id_0/``，其中直接包含 ``data/`` 和 ``meta/``。采集完成后，将该 shard 放到训练节点，并为当前 RLT OpenPI dataconfig 计算归一化统计。``repo_id`` 需要与 Stage 1 / Stage 2 配置中的 ``actor.openpi_data.repo_id`` 和 ``rollout.rlt_feature_model.openpi_data.repo_id`` 保持一致：
 
@@ -320,7 +321,7 @@ Stage 1：训练 RLT 特征模型
 
 .. code-block:: bash
 
-   bash examples/sft/run_vla_sft.sh realworld_rlt_stage1_sft_openpi_pi05
+   rlinf train realworld_rlt_stage1_sft_openpi_pi05
 
 保存出的检查点目录通常形如：
 
@@ -352,7 +353,7 @@ Stage 2：运行 RLT Actor-Critic
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_realworld_async.sh realworld_rlt_stage2_ac_mlp
+   rlinf train --async realworld_rlt_stage2_ac_mlp
 
 当前默认键盘模块实现了 RLT 的关键阶段切换：按 ``b`` 进入 Stage 2 actor 控制阶段。其他功能可在真机 policy-switch wrapper 中按任务定制。
 
@@ -365,7 +366,7 @@ Stage 2：运行 RLT Actor-Critic
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_realworld_async.sh realworld_dual_franka_rlt_stage2_ac_mlp
+   rlinf train --async realworld_dual_franka_rlt_stage2_ac_mlp
 
 运行 ManiSkill Joint 示例
 -------------------------
@@ -455,7 +456,7 @@ Stage 1：联合训练 ManiSkill OpenPI + RLT 特征模型
 
 .. code-block:: bash
 
-   bash examples/sft/run_vla_sft.sh maniskill_rlt_stage1_sft_openpi_pi05
+   rlinf train maniskill_rlt_stage1_sft_openpi_pi05
 
 保存出的 FSDP 检查点通常形如：
 
@@ -482,13 +483,13 @@ Stage 2：运行 ManiSkill RLT Actor-Critic
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_embodiment.sh maniskill_rlt_stage2_ac_mlp
+   rlinf train maniskill_rlt_stage2_ac_mlp
 
 如需运行 TD3-MLP 变体，在 ``maniskill_rlt_stage2_td3_mlp.yaml`` 中配置相同的 Stage 1 checkpoint，然后执行：
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_embodiment.sh maniskill_rlt_stage2_td3_mlp
+   rlinf train maniskill_rlt_stage2_td3_mlp
 
 该变体面向 ManiSkill 仿真配置，保留冻结的 Stage 1 特征和 transition replay 路径，将 Stage 2 策略和更新目标替换为直接 TD3 actor 与 twin-Q critic。
 

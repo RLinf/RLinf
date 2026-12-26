@@ -173,7 +173,7 @@ algorithm
    * - ``algorithm.loss_type``
      - 策略损失类型（如 ``ppo``）。
    * - ``algorithm.loss_agg_func``
-     - token 损失的聚合方式（如 ``token-mean``）。
+     - token 损失的聚合方式：``token-mean`` 按整个 minibatch 的有效 token 等权平均（静态批与动态批结果一致），``seq-mean-token-mean`` 按每条序列等权平均。
    * - ``algorithm.kl_beta``
      - 加入到奖励中的 KL 权重。
    * - ``algorithm.kl_penalty_type``
@@ -185,7 +185,7 @@ algorithm
    * - ``algorithm.calculate_entropy``
      - 是否计算/记录熵项。
    * - ``algorithm.clip_ratio_c``
-     - 悲观 PPO 界的 dual-clip 常数（``null`` 表示禁用）。
+     - PPO 的 dual-clip 边界常数（``null`` 或省略表示禁用；设为大于 ``1.0`` 的有限数值即可启用）。
    * - ``algorithm.adv_type``
      - 优势函数估计类型（如 ``grpo``）。
    * - ``algorithm.normalize_advantages``
@@ -195,7 +195,7 @@ algorithm
    * - ``algorithm.early_stop_imp_ratio``
      - 当重要性比超出阈值时提前终止本次更新。
    * - ``algorithm.use_valid_token_scale``
-     - 是否按有效 token 掩码缩放损失/优势。
+     - 在流式 pipeline 模式下按有效 token 预算缩放微批损失，或在多智能体开启 ``actor.pack_traj`` 拼接多轮轨迹时改用均匀 token 权重。仅推理与 Agent 任务的 Megatron / FSDP 支持，需配合 ``token-mean`` 且 ``algorithm.loss_scales`` 为空，详见 :doc:`agentic_config`。
    * - ``algorithm.sampling_params.do_sample``
      - False 时使用贪心解码。
    * - ``algorithm.sampling_params.temperature``

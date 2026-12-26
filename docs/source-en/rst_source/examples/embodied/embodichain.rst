@@ -39,7 +39,7 @@ Train a state-based MLP policy on EmbodiChain CartPole.
 
       1 node · 4 GPUs
 
-| **You'll do:** install → launch ``run_embodiment.sh`` → watch rollout rewards.
+| **You'll do:** install → run ``rlinf train`` → watch rollout rewards.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · EmbodiChain package and task resources.
 
 Tasks
@@ -88,7 +88,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env embodichain && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env embodichain && source .venv/bin/activate
 
       Use the installed package configs by default. To point at a local EmbodiChain checkout, set ``export EMBODICHAIN_PATH=/path/to/EmbodiChain``.
 
@@ -117,13 +118,13 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh embodichain_ppo_cart_pole
+         rlinf train embodichain_ppo_cart_pole
 
 .. warning::
 
    EmbodiChain's ``dexsim`` dependency needs ``libpython3.xx.so``. If you hit
    ``libpython3.11.so`` runtime errors with UV's Python layout, use a Conda
-   environment and rerun ``bash requirements/install.sh embodied --env embodichain --no-root``.
+   environment and rerun ``rlinf install embodied --env embodichain --no-root``.
 
 .. note::
 

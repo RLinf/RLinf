@@ -40,7 +40,7 @@ RL-finetune a VLA on BEHAVIOR household tasks with PPO.
 
       1 node · ray-tracing GPUs
 
-| **You'll do:** install IsaacSim deps → download assets + base model → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install IsaacSim deps → download assets + base model → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · IsaacSim 4.5 + BEHAVIOR-1K assets (>30 GB) · a base checkpoint (steps below).
 
 Tasks
@@ -97,7 +97,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env behavior && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env behavior && source .venv/bin/activate
 
       **2. Download**
 
@@ -130,11 +131,11 @@ Setup and Run
            - PPO
            - ``behavior_ppo_openvlaoft.yaml``
 
-      Launch training with ``run_embodiment.sh``, passing ``actor.model.model_path`` on the command line (rollout inherits it automatically):
+      Launch training with ``rlinf train``, passing ``actor.model.model_path`` on the command line (rollout inherits it automatically):
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh behavior_ppo_openvlaoft \
+         rlinf train behavior_ppo_openvlaoft \
            actor.model.model_path=./RLinf-OpenVLAOFT-Behavior
 
    .. tab-item:: OpenPI
@@ -145,7 +146,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env behavior && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env behavior && source .venv/bin/activate
 
       **2. Download**
 
@@ -181,11 +183,11 @@ Setup and Run
            - PPO
            - ``behavior_ppo_openpi_pi05.yaml``
 
-      Launch training with ``run_embodiment.sh``, passing ``actor.model.model_path`` on the command line (rollout inherits it automatically):
+      Launch training with ``rlinf train``, passing ``actor.model.model_path`` on the command line (rollout inherits it automatically):
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh behavior_ppo_openpi \
+         rlinf train behavior_ppo_openpi \
            actor.model.model_path=./RLinf-Pi0-Behavior
 
 .. warning::

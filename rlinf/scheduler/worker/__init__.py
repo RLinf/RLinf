@@ -34,7 +34,13 @@ from .routing import (
     validate_batch_size,
 )
 from .worker import Worker, WorkerAddress
-from .worker_group import WorkerGroup, WorkerGroupFunc, WorkerGroupFuncResult
+from .worker_group import (
+    ErrorPolicy,
+    WorkerGroup,
+    WorkerGroupFunc,
+    WorkerGroupFuncExecutionError,
+    WorkerGroupFuncResult,
+)
 
 __all__ = [
     "CommMapper",
@@ -56,9 +62,11 @@ __all__ = [
     "merge_batches",
     "split_batch",
     "validate_batch_size",
+    "ErrorPolicy",
     "Worker",
     "WorkerAddress",
     "WorkerGroup",
     "WorkerGroupFunc",
+    "WorkerGroupFuncExecutionError",
     "WorkerGroupFuncResult",
 ]

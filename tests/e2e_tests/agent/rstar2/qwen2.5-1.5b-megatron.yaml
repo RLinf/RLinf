@@ -16,6 +16,7 @@ cluster:
 
 
 runner:
+  type: agent/rstar2
   task_type: reasoning
   logger:
     log_path: ${runner.output_dir}/${runner.experiment_name}

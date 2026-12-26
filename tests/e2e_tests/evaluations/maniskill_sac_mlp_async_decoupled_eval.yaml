@@ -18,6 +18,7 @@ cluster:
     env: 0:0-1, 1:2-4
 
 runner:
+  type: embodied
   task_type: embodied_eval
   # When decoupled mode is enabled, the communication mechanism between the env
   # worker and the rollout worker changes. The rollout and env workers are fully

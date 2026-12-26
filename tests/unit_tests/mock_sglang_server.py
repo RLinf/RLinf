@@ -164,46 +164,46 @@ class MockSGLangServer:
         input_ids = body.get("input_ids", [])
         sampling_params = body.get("sampling_params") or {}
         max_new_tokens = int(sampling_params.get("max_new_tokens", 8))
-        seed = input_ids[0] if input_ids else 0
-        output_ids = [
-            (seed + 1000 + index * 7) % 30000 for index in range(max_new_tokens)
-        ]
+        text: str | None = None
+        if self.scripted_output_ids:
+            # An engine without a tokenizer answers ids only: no "text" key
+            # at all, which is what a caller decoding them itself must see.
+            output_ids = list(self.scripted_output_ids)
+        elif self.scripted_by_turn is not None:
+            first_text, later_text = self.scripted_by_turn
+            input_len = len(input_ids)
+            if self._scripted_first_len is None:
+                self._scripted_first_len = input_len
+            text = first_text if input_len <= self._scripted_first_len else later_text
+            output_ids = self._ids_for_text(text, input_ids)
+        elif self.scripted_texts:
+            index = min(self._generated_calls, len(self.scripted_texts) - 1)
+            text = self.scripted_texts[index]
+            self._generated_calls += 1
+            # Keep the ids consistent with the text for callers that use
+            # them (the chat entry parses the text and reports lengths from
+            # the ids).
+            output_ids = self._ids_for_text(text, input_ids)
+        else:
+            seed = input_ids[0] if input_ids else 0
+            output_ids = [
+                (seed + 1000 + index * 7) % 30000 for index in range(max_new_tokens)
+            ]
+
         meta_info = {
-            "finish_reason": {"type": "stop", "length": max_new_tokens},
+            "finish_reason": {"type": "stop", "length": len(output_ids)},
             "weight_version": self.weight_version,
             "cached_tokens": 0,
             "prompt_tokens": len(input_ids),
-            "completion_tokens": max_new_tokens,
+            "completion_tokens": len(output_ids),
         }
         if body.get("return_logprob"):
             meta_info["output_token_logprobs"] = [
                 [-0.01 * index, token_id] for index, token_id in enumerate(output_ids)
             ]
         response = {"output_ids": output_ids, "meta_info": meta_info}
-        if self.scripted_output_ids:
-            # An engine without a tokenizer answers ids only: no "text" key
-            # at all, which is what a caller decoding them itself must see.
-            response["output_ids"] = list(self.scripted_output_ids)
-            return response
-        if self.scripted_by_turn is not None:
-            first_text, later_text = self.scripted_by_turn
-            input_len = len(body.get("input_ids", []))
-            if self._scripted_first_len is None:
-                self._scripted_first_len = input_len
-            text = first_text if input_len <= self._scripted_first_len else later_text
+        if text is not None:
             response["text"] = text
-            response["output_ids"] = self._ids_for_text(text, body.get("input_ids", []))
-            return response
-        if self.scripted_texts:
-            index = min(self._generated_calls, len(self.scripted_texts) - 1)
-            text = self.scripted_texts[index]
-            self._generated_calls += 1
-            response["text"] = text
-            # Keep the ids consistent with the text for callers that use
-            # them (the chat entry parses the text and reports lengths from
-            # the ids).
-            tokenizer_args = body.get("input_ids", [])
-            response["output_ids"] = self._ids_for_text(text, tokenizer_args)
         return response
 
     def _ids_for_text(self, text: str, input_ids: list[int]) -> list[int]:

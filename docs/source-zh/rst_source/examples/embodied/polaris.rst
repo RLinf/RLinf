@@ -37,7 +37,7 @@ PolaRiS 强化学习
 
       1 节点 · 1 GPU
 
-| **你将完成：** 安装 → 下载 Isaac Sim + 数据集 + 模型 → 启动 ``run_embodiment.sh`` → 观察 ``env/success_once``。
+| **你将完成：** 安装 → 下载 Isaac Sim + 数据集 + 模型 → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · Isaac Sim · PolaRiS-Hub · OpenPI 检查点。
 
 任务
@@ -104,7 +104,8 @@ PolaRiS 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env polaris && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env polaris && source .venv/bin/activate
 
       下载 Isaac Sim 5.1.0 并初始化其 shell 环境：
 
@@ -141,7 +142,7 @@ PolaRiS 强化学习
 
          source ./isaac_sim/setup_conda_env.sh
          export POLARIS_DATA_PATH="$PWD/PolaRiS-Hub"
-         bash examples/embodiment/run_embodiment.sh polaris_tapeintocontainer_ppo_openpi_pi05
+         rlinf train polaris_tapeintocontainer_ppo_openpi_pi05
 
       独立评估请走 :doc:`PolaRiS 评测指南 <../../evaluations/guides/polaris>`\ （``polaris_tapeintocontainer_openpi_pi05_eval``）。
 
@@ -155,7 +156,8 @@ PolaRiS 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env polaris && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env polaris && source .venv/bin/activate
 
       下载 Isaac Sim 5.1.0 并初始化其 shell 环境：
 
@@ -192,7 +194,7 @@ PolaRiS 强化学习
 
          source ./isaac_sim/setup_conda_env.sh
          export POLARIS_DATA_PATH="$PWD/PolaRiS-Hub"
-         bash examples/embodiment/run_embodiment.sh polaris_tapeintocontainer_ppo_openpi
+         rlinf train polaris_tapeintocontainer_ppo_openpi
 
       独立评估请走 :doc:`PolaRiS 评测指南 <../../evaluations/guides/polaris>`\ （``polaris_movelattecup_openpi_eval``）。
 

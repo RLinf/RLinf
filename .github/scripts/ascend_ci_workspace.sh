@@ -53,7 +53,7 @@ case "${1:-}" in
                "${GITHUB_WORKSPACE:?}/.venv" "${GITHUB_WORKSPACE}/../results"
         mkdir -p "$RAY_TMPDIR"
 
-        unset UV_DEFAULT_INDEX
+        unset UV_DEFAULT_INDEX PYTHONPATH
         export UV_PATH=/workspace/dataset/.uv
 
         avail_kb=$(df -Pk /var/tmp | awk 'NR==2 {print $4}')

@@ -27,6 +27,7 @@ from rlinf.hybrid_engines.fsdp import (
     MixedPrecisionPolicy,
     OffloadPolicy,
 )
+from rlinf.hybrid_engines.fsdp.optim import unwrap_optimizers
 from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
 from rlinf.hybrid_engines.fsdp.utils import (
     FSDPVersion,
@@ -42,6 +43,10 @@ class FSDP2Strategy(FSDPStrategyBase):
         """
         Wrap the model with FSDP2's fully_shard.
 
+        If ``model`` implements ``apply_fsdp2(device_mesh, fsdp_config)``, that
+        hook may return an ``FSDPModule`` on ``device_mesh`` or ``None`` to fall
+        back to RLinf's generic FSDP2 wrapping.
+
         Args:
             - model (nn.Module): The model to be wrapped.
             - device_mesh (DeviceMesh): The device mesh for FSDP2.
@@ -49,6 +54,17 @@ class FSDP2Strategy(FSDPStrategyBase):
         Returns:
             - FSDPModule: The FSDP2 wrapped model.
         """
+        apply_fsdp2 = getattr(model, "apply_fsdp2", None)
+        if callable(apply_fsdp2):
+            wrapped = apply_fsdp2(device_mesh, self.cfg.fsdp_config)
+            if wrapped is not None:
+                if not isinstance(wrapped, FSDPModule):
+                    raise TypeError(
+                        f"{type(model).__name__}.apply_fsdp2 must return an "
+                        f"FSDPModule or None, got {type(wrapped).__name__}."
+                    )
+                return wrapped
+
         mixed_precision_config = self.cfg.fsdp_config.mixed_precision
         param_dtype = torch_dtype_from_precision(mixed_precision_config.param_dtype)
         reduce_dtype = torch_dtype_from_precision(mixed_precision_config.reduce_dtype)
@@ -125,14 +141,15 @@ class FSDP2Strategy(FSDPStrategyBase):
         Args:
             - optimizer (Optimizer): The optimizer.
         """
-        for st in optimizer.state.values():
-            if not isinstance(st, dict):
-                continue
-            for k, v in list(st.items()):
-                if torch.is_tensor(v):
-                    if v.device.type != "cpu":
-                        st[k] = v.detach().to("cpu", non_blocking=True)
-                        del v
+        for opt in unwrap_optimizers(optimizer):
+            for st in opt.state.values():
+                if not isinstance(st, dict):
+                    continue
+                for k, v in list(st.items()):
+                    if torch.is_tensor(v):
+                        if v.device.type != "cpu":
+                            st[k] = v.detach().to("cpu", non_blocking=True)
+                            del v
         clear_memory()
 
     @torch.no_grad()
@@ -144,14 +161,15 @@ class FSDP2Strategy(FSDPStrategyBase):
             - optimizer (Optimizer): The optimizer.
             - device (torch.device): The target device.
         """
-        for st in optimizer.state.values():
-            if not isinstance(st, dict):
-                continue
-            for k, v in list(st.items()):
-                if torch.is_tensor(v):
-                    if v.device != device:
-                        st[k] = v.detach().to(device, non_blocking=True)
-                        del v
+        for opt in unwrap_optimizers(optimizer):
+            for st in opt.state.values():
+                if not isinstance(st, dict):
+                    continue
+                for k, v in list(st.items()):
+                    if torch.is_tensor(v):
+                        if v.device != device:
+                            st[k] = v.detach().to(device, non_blocking=True)
+                            del v
         clear_memory()
 
     def clip_grad_norm_(

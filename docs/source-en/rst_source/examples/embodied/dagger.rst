@@ -10,8 +10,9 @@ DAgger
 **DAgger** (Dataset Aggregation) is an imitation-learning algorithm that lets
 the student policy interact with the environment, asks an expert policy to
 relabel the visited states, and aggregates those expert-labeled trajectories
-for further training. This page documents RLinf's simulator-based embodied DAgger workflow. Current DAgger support covers MLP and Pi0 models, and both
-**sync** and **async** training pipelines.
+for further training. RLinf provides synchronous and asynchronous DAgger for MLP
+and Pi0. The Cosmos3-Edge LIBERO-10 example below uses asynchronous training
+with online LeRobot collection.
 
 For the real-world Franka pipeline, see :doc:`hg-dagger`.
 
@@ -31,7 +32,7 @@ DAgger-finetune an embodied policy: the student acts, an expert relabels visited
    .. grid-item-card:: Models
       :text-align: center
 
-      MLP · π₀
+      MLP · π₀ · Cosmos3-Edge
 
    .. grid-item-card:: Environments / Data
       :text-align: center
@@ -43,7 +44,7 @@ DAgger-finetune an embodied policy: the student acts, an expert relabels visited
 
       Sync · Async
 
-| **You'll do:** install → set student/expert checkpoints → launch ``run_embodiment.sh`` (or ``run_async.sh``) → watch ``env/success_once``.
+| **You'll do:** install → set student/expert checkpoints → run ``rlinf train`` (add ``--async`` for async mode) → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a student and an expert checkpoint (steps below).
 
 Supported Configurations
@@ -68,6 +69,9 @@ Supported Configurations
    * - π₀
      - LIBERO-Spatial (online LeRobot)
      - ``libero_spatial_dagger_openpi_lerobot.yaml``
+   * - Cosmos3-Edge
+     - LIBERO-10 (async, online LeRobot)
+     - ``libero_10_dagger_cosmos3.yaml``
 
 How DAgger Works
 ----------------
@@ -113,7 +117,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
          hf download RLinf/RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT --local-dir ./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT
 
       Set the student and expert paths in ``examples/embodiment/config/libero_spatial_dagger_openpi.yaml`` (or ``libero_spatial_dagger_openpi_lerobot.yaml`` for online LeRobot; rollout inherits ``actor.model.model_path`` automatically):
@@ -133,12 +138,12 @@ Setup and Run
       .. code-block:: bash
 
          # Sync mode
-         bash examples/embodiment/run_embodiment.sh libero_spatial_dagger_openpi
-         bash examples/embodiment/run_embodiment.sh libero_spatial_dagger_openpi_lerobot
+         rlinf train libero_spatial_dagger_openpi
+         rlinf train libero_spatial_dagger_openpi_lerobot
 
          # Async mode
-         bash examples/embodiment/run_async.sh libero_spatial_dagger_openpi
-         bash examples/embodiment/run_async.sh libero_spatial_dagger_openpi_lerobot
+         rlinf train --async libero_spatial_dagger_openpi
+         rlinf train --async libero_spatial_dagger_openpi_lerobot
 
    .. tab-item:: RoboTwin (Pi0)
       :sync: robotwin
@@ -148,7 +153,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robotwin && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env robotwin && source .venv/bin/activate
          hf download RLinf/RLinf-Pi0-RoboTwin-SFT-adjust_bottle --local-dir ./RLinf-Pi0-RoboTwin-SFT-adjust_bottle
 
       Set the student, expert, and RoboTwin asset paths in ``examples/embodiment/config/robotwin_adjust_bottle_dagger_openpi.yaml``:
@@ -174,8 +180,8 @@ Setup and Run
       .. code-block:: bash
 
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
-         # Sync mode (or use run_async.sh for async mode)
-         bash examples/embodiment/run_embodiment.sh robotwin_adjust_bottle_dagger_openpi
+         # Sync mode (or pass --async for async mode)
+         rlinf train robotwin_adjust_bottle_dagger_openpi
 
    .. tab-item:: ManiSkill (MLP)
       :sync: maniskill
@@ -185,7 +191,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       Set the expert checkpoint (from a PPO run in :doc:`mlp`) and optional student warm start in ``examples/embodiment/config/maniskill_dagger_mlp.yaml``:
 
@@ -199,8 +206,55 @@ Setup and Run
 
       .. code-block:: bash
 
-         # Sync mode (or use run_async.sh for async mode)
-         bash examples/embodiment/run_embodiment.sh maniskill_dagger_mlp
+         # Sync mode (or pass --async for async mode)
+         rlinf train maniskill_dagger_mlp
+
+   .. tab-item:: LIBERO-10 (Cosmos3-Edge)
+      :sync: cosmos3-libero
+
+      Install Cosmos3 and LIBERO from the RLinf repository.
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         rlinf install embodied --model cosmos3 --env libero && source .venv/bin/activate
+
+      Follow :doc:`sft_cosmos3` to prepare the Cosmos3-Edge base checkpoint in
+      PyTorch Distributed Checkpoint (DCP) format, the tokenizer, and the Wan2.2
+      VAE. Choose two LIBERO SFT checkpoints. Set ``ckpt_path`` to the student's
+      initial weights and ``expert_ckpt_path`` to the expert weights used to
+      relabel the student's rollouts.
+
+      In ``examples/embodiment/config/libero_10_dagger_cosmos3.yaml``, set the
+      paths below. The student and expert share the DCP directory by default.
+      Choose a writable directory for online LeRobot episodes.
+
+      .. code-block:: yaml
+
+         runner:
+           ckpt_path: /path/to/student/actor/model_state_dict/full_weights.pt
+           expert_ckpt_path: /path/to/expert/actor/model_state_dict/full_weights.pt
+         actor:
+           model:
+             model_path: /path/to/Cosmos3-Edge-DCP
+             tokenizer_path: /path/to/Cosmos3-Edge
+             wan_vae_path: /path/to/Wan2.2_VAE.pth
+             action_stats_path: null
+         algorithm:
+           dagger:
+             online_lerobot:
+               data_path: /path/to/dataset
+
+      Leave ``action_stats_path`` set to ``null`` to use the LIBERO action statistics
+      bundled with ``cosmos-framework``. Start asynchronous training on one node.
+
+      .. code-block:: bash
+
+         rlinf train --async libero_10_dagger_cosmos3
+
+      RLinf evaluates the student on LIBERO-10 every 100 training steps by
+      default. Track ``eval/success_once`` in TensorBoard to see the success rate.
 
 .. dropdown:: Online LeRobot DAgger
 

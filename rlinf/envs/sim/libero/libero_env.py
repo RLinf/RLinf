@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import glob
 import importlib
 import os
@@ -25,11 +26,14 @@ from collections.abc import Callable, Iterable
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
-import gym
+import gymnasium as gym
 import numpy as np
 import torch
 from omegaconf import DictConfig, OmegaConf
 
+from rlinf.envs.env import ActionContext
+from rlinf.envs.process import ProcessConfig, per_env
+from rlinf.envs.sim.libero.art_state import ART_PHASES, cluster_features, object_state
 from rlinf.envs.sim.libero.utils import (
     build_interleaved_eval_reset_state_ids,
     distribute_reset_state_ids_round_robin,
@@ -37,15 +41,22 @@ from rlinf.envs.sim.libero.utils import (
     get_libero_image,
     get_libero_type,
     get_libero_wrist_image,
+    import_libero_module,
     quat2axisangle,
     record_completed_episode_task_stats,
 )
-from rlinf.envs.sim.libero.venv import ReconfigureSubprocEnv
 from rlinf.envs.utils import (
     list_of_dict_to_dict_of_list,
+    parse_short_memory_config,
+    resolve_skip_intermediate_renders,
+    restore_camera_rendering,
+    sample_short_memory_frames,
+    set_robosuite_camera_rendering,
+    short_memory_window_capacity,
     to_tensor,
     valid_action_mask_from_counts,
 )
+from rlinf.envs.vector_env import BatchVectorEnv
 from rlinf.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -72,6 +83,173 @@ def _repoint_libero_config(libero_module: ModuleType) -> None:
 
 
 logger = get_logger()
+
+
+class _LiberoWorkerEnv:
+    """Single LIBERO simulator instance hosted inside a :class:`BatchVectorEnv` worker."""
+
+    CAMERA_OBS_NAMES: tuple[str, ...] = (
+        "agentview_image",
+        "robot0_eye_in_hand_image",
+    )
+
+    def __init__(
+        self,
+        env_fn: Callable[[], gym.Env],
+        *,
+        is_libero_mem: bool = False,
+    ) -> None:
+        self.env = env_fn()
+        self.is_libero_mem = is_libero_mem
+        # Reset settling steps must not advance LIBERO-Mem subgoals.
+        self._track_subgoals = False
+        self._last_seed: int | None = None
+        self._last_hard_seed: int | None = None
+        self._saved_camera_sensors: dict[str, tuple[Any, Any]] = {}
+
+    @staticmethod
+    def _update_subgoal_progress(env: Any) -> dict[str, float | int | bool]:
+        """Advance the ordered goals once per control step."""
+        core = env.env
+        core._check_success(inc=True)
+        completed = len(core._satisfied_subgoals)
+        total = core.get_goal_sequence_len()
+        return {
+            "strict_success": completed >= total and bool(core._check_success()),
+            "subgoals_completed": completed,
+            "subgoals_total": total,
+            "subgoal_progress": completed / total,
+            "overshot": bool(core._overshot),
+        }
+
+    @staticmethod
+    def _unwrap_robosuite(env: Any) -> Any:
+        rob = getattr(env, "env", env)
+        while hasattr(rob, "env"):
+            rob = rob.env
+        return rob
+
+    def step(self, action: Any) -> tuple[Any, Any, Any, dict[str, Any]]:
+        env_return = self.env.step(action)
+        if self.is_libero_mem and self._track_subgoals:
+            obs, reward, _done, info = env_return
+            progress = self._update_subgoal_progress(self.env)
+            return (
+                obs,
+                reward,
+                progress["strict_success"],
+                {**info, **progress},
+            )
+        return env_return
+
+    def reset(self, **kwargs: Any) -> Any:
+        self._track_subgoals = False
+        # After the first seeded hard_reset builds static fixtures for this
+        # (task, seed), subsequent resets with the same seed are bit-exact with
+        # hard_reset=False and avoid rebuilding the MuJoCo XML and GL context.
+        rob = self._unwrap_robosuite(self.env)
+        need_hard_reset = False
+        if hasattr(rob, "hard_reset"):
+            need_hard_reset = (
+                self._last_seed is None or self._last_seed != self._last_hard_seed
+            )
+            rob.hard_reset = need_hard_reset
+        res = self.env.reset(**kwargs)
+        if need_hard_reset:
+            self._last_hard_seed = self._last_seed
+            self._saved_camera_sensors.clear()
+        return res
+
+    def seed(self, seed: int) -> Any:
+        self._last_seed = seed
+        return self.env.seed(seed)
+
+    def set_init_state(self, state: Any) -> Any:
+        return self.env.set_init_state(state)
+
+    def get_sim_state(self) -> Any:
+        return self.env.get_sim_state()
+
+    def reconfigure(self, params: dict[str, Any]) -> None:
+        OffScreenRenderEnv = import_libero_module("envs").OffScreenRenderEnv
+        self.env.close()
+        init_params = dict(params)
+        seed = init_params.pop("seed")
+        self.env = OffScreenRenderEnv(**init_params)
+        self.env.seed(seed)
+        self._track_subgoals = False
+        self._last_seed = seed
+        self._last_hard_seed = None
+        self._saved_camera_sensors.clear()
+
+    def reset_memory_progress(self) -> None:
+        core = self.env.env
+        core.reset_subgoal_progress()
+        # LIBERO-Mem 0eee0def workaround: reset leaves the overshoot latch set.
+        core._overshot = False
+        self._track_subgoals = True
+
+    def object_state(self) -> dict[str, Any]:
+        return object_state(self.env)
+
+    def get_camera_meta(
+        self,
+        camera_name: str = "agentview",
+        height: int = 256,
+        width: int = 256,
+    ) -> dict[str, Any]:
+        from robosuite.utils import camera_utils
+
+        sim = self._unwrap_robosuite(self.env).sim
+        h, w = int(height), int(width)
+        K = camera_utils.get_camera_intrinsic_matrix(sim, camera_name, h, w)
+        E = camera_utils.get_camera_extrinsic_matrix(sim, camera_name)
+        extent = float(sim.model.stat.extent)
+        near = float(sim.model.vis.map.znear) * extent
+        far = float(sim.model.vis.map.zfar) * extent
+        return {
+            "camera_name": camera_name,
+            "height": h,
+            "width": w,
+            "intrinsic_K": K.tolist(),
+            "extrinsic_cam2world": E.tolist(),
+            "depth_near": near,
+            "depth_far": far,
+        }
+
+    def render_camera(
+        self,
+        camera_name: str = "agentview",
+        height: int = 1024,
+        width: int = 1024,
+        depth: bool = False,
+    ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+        sim = self._unwrap_robosuite(self.env).sim
+        return sim.render(
+            width=int(width),
+            height=int(height),
+            camera_name=camera_name,
+            depth=bool(depth),
+        )
+
+    def set_camera_rendering(self, enabled: bool) -> None:
+        observables = getattr(self._unwrap_robosuite(self.env), "_observables", None)
+        if observables is None:
+            return
+        # LIBERO-Plus ControlEnv.step() reads obs[0]["agentview_image"] whenever
+        # self.noise != 0, so keep agentview enabled on noise-perturbed tasks.
+        keep_agentview = not enabled and bool(getattr(self.env, "noise", 0))
+        names = tuple(
+            name
+            for name in self.CAMERA_OBS_NAMES
+            if not (keep_agentview and name == "agentview_image")
+        )
+        set_robosuite_camera_rendering(
+            observables, names, enabled, self._saved_camera_sensors
+        )
+
+    def close(self) -> None:
+        self.env.close()
 
 
 def _read_bddl_language_and_goal(
@@ -161,6 +339,7 @@ class LiberoEnv(gym.Env):
         self._is_start = True
         self.num_envs = num_envs
         self.group_size = self.cfg.group_size
+        self.art_cluster_states = cfg.get("art_grouping", "index") == "cluster"
         self.num_group = self.num_envs // self.group_size
         self.use_fixed_reset_state_ids = cfg.use_fixed_reset_state_ids
         self.specific_reset_id = cfg.get("specific_reset_id", None)
@@ -185,11 +364,10 @@ class LiberoEnv(gym.Env):
             self._eval_reset_pool = pool[pool >= 0].copy()
         else:
             self._eval_reset_pool = np.array([], dtype=np.int64)
+        self.task_ids: np.ndarray | None = None
         self.update_reset_state_ids()
         self._init_task_and_trial_ids()
-        self.skip_intermediate_renders = bool(
-            OmegaConf.select(cfg, "skip_intermediate_renders", default=False)
-        )
+        self.skip_intermediate_renders = resolve_skip_intermediate_renders(cfg)
         self._init_history()
 
         self._init_env()
@@ -206,24 +384,12 @@ class LiberoEnv(gym.Env):
 
     def _init_history(self) -> None:
         self.short_memory = self.cfg.get("short_memory")
-        if self.short_memory is not None:
-            self.history_length = int(self.short_memory.num_frames)
-            self.history_stride = int(self.short_memory.stride)
-            self.history_fps = float(self.short_memory.fps)
-            if (
-                self.history_length < 1
-                or self.history_stride < 1
-                or self.history_fps <= 0
-            ):
-                raise ValueError(
-                    "short_memory requires num_frames >= 1, stride >= 1, and fps > 0."
-                )
-            if self.skip_intermediate_renders:
-                raise ValueError(
-                    "short_memory requires skip_intermediate_renders=False "
-                    "to record every control step."
-                )
-            capacity = (self.history_length - 1) * self.history_stride + 1
+        parsed = parse_short_memory_config(self.short_memory)
+        if parsed is not None:
+            self.history_length, self.history_stride, self.history_fps = parsed
+            capacity = short_memory_window_capacity(
+                self.history_length, self.history_stride
+            )
             self._observation_history = [
                 deque(maxlen=capacity) for _ in range(self.num_envs)
             ]
@@ -244,7 +410,24 @@ class LiberoEnv(gym.Env):
 
     def _init_env(self) -> None:
         env_fns = self.get_env_fns()
-        self.env = ReconfigureSubprocEnv(env_fns, is_libero_mem=self.is_libero_mem)
+        worker_offset, total_local_workers = ProcessConfig.local_worker_layout(
+            self.num_envs,
+            seed_offset=self.seed_offset,
+            total_num_processes=self.total_num_processes,
+            worker_info=self.worker_info,
+        )
+        self.env = BatchVectorEnv(
+            [
+                functools.partial(
+                    _LiberoWorkerEnv, fn, is_libero_mem=self.is_libero_mem
+                )
+                for fn in env_fns
+            ],
+            process=ProcessConfig.from_cfg(self.cfg),
+            worker_offset=worker_offset,
+            total_local_workers=total_local_workers,
+            render_api="opengl",
+        )
 
     def get_env_fns(self) -> list[Callable[[], gym.Env]]:
         """Return simulator constructors for the current task assignments."""
@@ -316,9 +499,7 @@ class LiberoEnv(gym.Env):
 
         variant = os.environ.get(
             "LIBERO_TYPE",
-            self.cfg.get("libero_variant", "standard")
-            if hasattr(self.cfg, "get")
-            else "standard",
+            self.cfg.get("libero_variant", "standard"),
         )
         raw_suffix = os.environ.get(
             "LIBERO_SUFFIX",
@@ -567,12 +748,51 @@ class LiberoEnv(gym.Env):
         else:
             self._valid_reset_state_ids = None
 
+    def _match_task_affinity_groups(self, reset_state_ids: np.ndarray) -> np.ndarray:
+        """Permute sampled groups onto slots already holding the same task_id.
+
+        Preserves the exact multiset of sampled reset states, the RNG draw
+        sequence, and contiguous ``group_size`` blocks while avoiding scene
+        rebuilds for slots whose task does not change across epochs.
+        """
+        if (
+            self.is_eval
+            or self.task_ids is None
+            or len(self.task_ids) != self.num_envs
+            or len(reset_state_ids) != self.num_group
+        ):
+            return reset_state_ids
+
+        new_tasks, _ = self._get_task_and_trial_ids_from_reset_state_ids(
+            reset_state_ids
+        )
+        by_task: dict[int, deque[int]] = {}
+        for rsid, tid in zip(reset_state_ids, new_tasks):
+            by_task.setdefault(int(tid), deque()).append(int(rsid))
+
+        matched = np.empty(self.num_group, dtype=reset_state_ids.dtype)
+        unmatched_groups: list[int] = []
+        for group_idx in range(self.num_group):
+            cur_tid = int(self.task_ids[group_idx * self.group_size])
+            bucket = by_task.get(cur_tid)
+            if bucket:
+                matched[group_idx] = bucket.popleft()
+            else:
+                unmatched_groups.append(group_idx)
+
+        leftovers = [rsid for bucket in by_task.values() for rsid in bucket]
+        for group_idx, rsid in zip(unmatched_groups, leftovers):
+            matched[group_idx] = rsid
+        return matched
+
     def update_reset_state_ids(self) -> None:
         """Assign one reset state per group, shared by its environments."""
         if self.is_eval or self.cfg.use_ordered_reset_state_ids:
             reset_state_ids = self._get_ordered_reset_state_ids(self.num_group)
         else:
             reset_state_ids = self._get_random_reset_state_ids(self.num_group)
+        if not self.is_eval and not self.cfg.use_ordered_reset_state_ids:
+            reset_state_ids = self._match_task_affinity_groups(reset_state_ids)
         self.reset_state_ids = reset_state_ids.repeat(self.group_size)
 
     def _init_task_and_trial_ids(self) -> None:
@@ -678,9 +898,7 @@ class LiberoEnv(gym.Env):
 
         variant = os.environ.get(
             "LIBERO_TYPE",
-            self.cfg.get("libero_variant", "standard")
-            if hasattr(self.cfg, "get")
-            else "standard",
+            self.cfg.get("libero_variant", "standard"),
         )
         # LIBERO-PRO: load pruned_init from the selected perturbation folder
         # (e.g. libero_object_task/), not the original suite folder.
@@ -881,10 +1099,13 @@ class LiberoEnv(gym.Env):
             "time_offsets": torch.zeros(batch_shape, dtype=torch.float32),
         }
         for env_index, frames in enumerate(self._observation_history):
-            selected = list(frames)[:: -self.history_stride][: self.history_length]
-            selected.reverse()
-            missing = self.history_length - len(selected)
-            current = selected[-1]
+            selected, missing, frame_mask, time_offsets = sample_short_memory_frames(
+                frames,
+                self.history_length,
+                self.history_stride,
+                self.history_fps,
+                step_fn=lambda frame: frame[2],
+            )
             for key, image_index in (
                 ("main_images", 0),
                 ("wrist_images", 1),
@@ -895,42 +1116,56 @@ class LiberoEnv(gym.Env):
                     [frame[image_index] for frame in selected],
                     out=images[missing:],
                 )
-            history["frame_mask"][env_index, missing:] = True
-            history["time_offsets"][env_index, missing:] = torch.tensor(
-                [(frame[2] - current[2]) / self.history_fps for frame in selected],
-                dtype=torch.float32,
-            )
+            history["frame_mask"][env_index] = torch.from_numpy(frame_mask)
+            history["time_offsets"][env_index] = torch.from_numpy(time_offsets)
         return history
 
     def _reconfigure(
         self,
         reset_state_ids: list[int] | np.ndarray,
         env_idx: list[int] | np.ndarray,
+        *,
+        disable_render: bool = False,
     ) -> None:
         reconfig_env_idx = []
         task_ids, trial_ids = self._get_task_and_trial_ids_from_reset_state_ids(
             reset_state_ids
         )
+        variant = os.environ.get(
+            "LIBERO_TYPE",
+            self.cfg.get("libero_variant", "standard"),
+        )
         for j, env_id in enumerate(env_idx):
             task_changed = self.task_ids[env_id] != task_ids[j]
             self.task_ids[env_id] = task_ids[j]
             self.trial_ids[env_id] = trial_ids[j]
-            if task_changed or not self.is_eval:
+            # LIBERO-PRO / LIBERO-Plus resample perturbation BDDL files on every
+            # training reset; standard LIBERO keeps the same BDDL for a task.
+            if task_changed or (not self.is_eval and variant in ("pro", "plus")):
                 reconfig_env_idx.append(env_id)
         if reconfig_env_idx:
             env_fn_params = self.get_env_fn_params(reconfig_env_idx)
-            self.env.reconfigure_env_fns(env_fn_params, reconfig_env_idx)
-        self.env.seed(self.seed * len(env_idx))
-        self.env.reset(id=env_idx)
-        variant = os.environ.get(
-            "LIBERO_TYPE",
-            self.cfg.get("libero_variant", "standard")
-            if hasattr(self.cfg, "get")
-            else "standard",
-        )
+            self.env.on(reconfig_env_idx).reconfigure(per_env(env_fn_params))
+        base_seed = self.seed * len(env_idx)
+        if self.cfg.get("art_grouped_reset", False) and not self.is_eval:
+            # Saved MuJoCo states omit static fixture poses sampled by reset.
+            # Match simulator seeds within each ART group, not policy noise.
+            reset_seeds = [
+                base_seed + (env_id // self.group_size) * self.group_size
+                for env_id in range(self.num_envs)
+            ]
+        else:
+            reset_seeds = [base_seed + env_id for env_id in range(self.num_envs)]
+        self.env.seed(per_env(reset_seeds))
+        if disable_render:
+            self.env.on(env_idx).set_camera_rendering(False)
+        self.env.on(env_idx).reset()
+        if disable_render:
+            # A hard_reset rebuilds robosuite observables with rendering enabled.
+            self.env.on(env_idx).set_camera_rendering(False)
         if variant != "plus":
             init_state = self._get_reset_states(env_idx=env_idx)
-            self.env.set_init_state(init_state=init_state, id=env_idx)
+            self.env.on(env_idx).set_init_state(per_env(init_state))
 
     def reset(
         self,
@@ -958,17 +1193,30 @@ class LiberoEnv(gym.Env):
             num_reset_states = len(env_idx)
             reset_state_ids = self._get_random_reset_state_ids(num_reset_states)
 
-        self._reconfigure(reset_state_ids, env_idx)
         # Preserve LIBERO's existing 15-step settling behavior unless a model
         # explicitly requests a different reset wait (FastWAM uses 30).
+        # Intermediate settling frames are always discarded, so camera rendering
+        # only needs to be active on the final settling step.
         num_steps_wait = int(self.cfg.get("num_steps_wait", 15))
-        for _ in range(num_steps_wait):
-            zero_actions = np.zeros((len(env_idx), 7))
-            if self.cfg.reset_gripper_open:
-                zero_actions[:, -1] = -1
-            raw_obs, _reward, terminations, info_lists = self.env.step(
-                zero_actions, env_idx
+        skip_settling_renders = num_steps_wait > 0 and self.skip_intermediate_renders
+        rendering_disabled = False
+        try:
+            rendering_disabled = skip_settling_renders
+            self._reconfigure(
+                reset_state_ids, env_idx, disable_render=skip_settling_renders
             )
+            for step_i in range(num_steps_wait):
+                if rendering_disabled and step_i == num_steps_wait - 1:
+                    self.env.on(env_idx).set_camera_rendering(True)
+                    rendering_disabled = False
+                zero_actions = np.zeros((len(env_idx), 7))
+                if self.cfg.reset_gripper_open:
+                    zero_actions[:, -1] = -1
+                step_results = self.env.on(env_idx).step(per_env(zero_actions))
+                raw_obs = [r[0] for r in step_results]
+        finally:
+            if rendering_disabled:
+                restore_camera_rendering(self.env.on(env_idx))
         if self.current_raw_obs is None:
             self.current_raw_obs = [None] * self.num_envs
         for i, idx in enumerate(env_idx):
@@ -976,15 +1224,42 @@ class LiberoEnv(gym.Env):
 
         self._reset_metrics(env_idx)
         if self.is_libero_mem:
-            self.env.reset_memory_progress(id=env_idx)
+            self.env.on(env_idx).reset_memory_progress()
         obs = self._wrap_obs(self.current_raw_obs)
         if self.short_memory is not None:
             for index in env_idx:
                 self._observation_history[index].clear()
             self._append_history(obs, env_idx)
             obs["history"] = self._get_history_obs()
+        if self.art_cluster_states:
+            self._add_art_cluster_states(obs)
         infos = {}
         return obs, infos
+
+    def _add_art_cluster_states(self, obs: dict) -> None:
+        """Attach ART cluster coordinates and task-phase buckets at a decision."""
+        states = self.env.object_state()
+        remaining = self.cfg.max_episode_steps - self.elapsed_steps
+        features = torch.from_numpy(
+            np.stack(
+                [
+                    cluster_features(state, raw["robot0_gripper_qpos"], steps)
+                    for state, raw, steps in zip(
+                        states, self.current_raw_obs, remaining
+                    )
+                ]
+            )
+        ).float()
+        buckets = torch.tensor(
+            [
+                task_id * len(ART_PHASES) + ART_PHASES.index(state["phase"])
+                for task_id, state in zip(self.task_ids, states)
+            ]
+        )
+        obs["policy_inputs"] = {
+            "art_cluster_features": features,
+            "art_cluster_bucket": buckets,
+        }
 
     def get_camera_meta(
         self, camera_name: str = "agentview", height: int = 256, width: int = 256
@@ -995,7 +1270,7 @@ class LiberoEnv(gym.Env):
         matrix, cam-to-world transform, and depth near/far.  The agentview
         camera is fixed in the world, so this is constant per episode.
         """
-        return self.env.workers[0].get_camera_meta(
+        return self.env[0].get_camera_meta(
             camera_name=camera_name, height=height, width=width
         )
 
@@ -1012,7 +1287,7 @@ class LiberoEnv(gym.Env):
             The rendered RGB image, or a ``(rgb, depth)`` tuple when
             *depth* is True.
         """
-        return self.env.workers[0].render_camera(
+        return self.env[0].render_camera(
             camera_name=camera_name,
             height=height,
             width=width,
@@ -1034,7 +1309,10 @@ class LiberoEnv(gym.Env):
             actions = actions.detach().cpu().numpy()
 
         self._elapsed_steps += 1
-        raw_obs, _reward, terminations, info_lists = self.env.step(actions)
+        step_results = self.env.call("step", per_env(actions))
+        raw_obs = [r[0] for r in step_results]
+        terminations = np.asarray([r[2] for r in step_results], dtype=bool)
+        info_lists = [r[3] for r in step_results]
         self.current_raw_obs = raw_obs
         infos = list_of_dict_to_dict_of_list(info_lists)
         truncations = self.elapsed_steps >= self.cfg.max_episode_steps
@@ -1125,7 +1403,7 @@ class LiberoEnv(gym.Env):
                 raw_chunk_truncations.append(truncations)
         finally:
             if rendering_disabled:
-                self.env.set_camera_rendering(True)
+                restore_camera_rendering(self.env)
 
         chunk_rewards = torch.stack(chunk_rewards, dim=1)  # [num_envs, chunk_steps]
         raw_chunk_terminations = torch.stack(
@@ -1180,6 +1458,8 @@ class LiberoEnv(gym.Env):
             chunk_truncations = raw_chunk_truncations.clone()
         if not self.is_eval:
             infos_list[-1]["valid_action_mask"] = valid_action_mask
+        if self.art_cluster_states:
+            self._add_art_cluster_states(obs_list[-1])
         return (
             obs_list,
             chunk_rewards,
@@ -1273,3 +1553,58 @@ class LiberoEnv(gym.Env):
             return reward_diff
         else:
             return reward
+
+    def close(self) -> None:
+        """Close simulator worker processes."""
+        self.env.close()
+
+    @staticmethod
+    def _openwam_eef10_to_libero7(raw_chunk_actions: np.ndarray) -> np.ndarray:
+        """Convert native OpenWAM EEF10 deltas to LIBERO's 7-D OSC action."""
+        from scipy.spatial.transform import Rotation
+
+        from rlinf.utils.rot6d import rot6d_to_quat_xyzw_safe
+
+        raw = np.asarray(raw_chunk_actions, dtype=np.float32)
+        if raw.shape[-1] != 10:
+            raise ValueError(
+                f"OpenWAM LIBERO rollout expects 10-D EEF actions, got {raw.shape}"
+            )
+        if not np.all(np.isfinite(raw)):
+            raise ValueError(
+                "OpenWAM EEF action contains non-finite values; refusing to send "
+                "NaN or Inf into the LIBERO controller."
+            )
+        rotations = raw[..., 3:9].reshape(-1, 6)
+        identity = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+        quaternions = np.stack(
+            [rot6d_to_quat_xyzw_safe(rotation, identity) for rotation in rotations]
+        )
+        rotvec = Rotation.from_quat(quaternions).as_rotvec().astype(np.float32)
+        output = np.concatenate(
+            [raw[..., :3], rotvec.reshape(raw.shape[:-1] + (3,)), -raw[..., 9:10]],
+            axis=-1,
+        )
+        return np.clip(output, -1.0, 1.0).astype(np.float32)
+
+    @classmethod
+    def prepare_actions(
+        cls, raw_chunk_actions: Any, context: ActionContext
+    ) -> np.ndarray:
+        """Adapt policy action chunks for LIBERO controllers."""
+        from rlinf.config import SupportedModel
+
+        chunk_actions = context.to_numpy(raw_chunk_actions, copy=True)
+        model_type = SupportedModel.models.get(context.model_type)
+        if model_type == SupportedModel.OPENWAM:
+            return cls._openwam_eef10_to_libero7(chunk_actions)
+        if model_type in (
+            SupportedModel.OPENVLA,
+            SupportedModel.OPENVLA_OFT,
+            SupportedModel.GR00T_N1D6,
+            SupportedModel.GR00T_N1D7,
+            SupportedModel.COSMOS3,
+        ):
+            chunk_actions[..., -1] = 2 * chunk_actions[..., -1] - 1
+            chunk_actions[..., -1] = np.sign(chunk_actions[..., -1]) * -1.0
+        return chunk_actions

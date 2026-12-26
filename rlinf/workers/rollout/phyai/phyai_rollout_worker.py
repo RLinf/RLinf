@@ -54,7 +54,7 @@ from rlinf.models.embodiment.openpi.transforms.env import repack_env_obs
 from rlinf.models.embodiment.openpi.transforms.pipeline import (
     build_openpi_transforms,
 )
-from rlinf.scheduler import Channel, Cluster, Worker
+from rlinf.scheduler import Channel, Cluster, ComponentPlacement, Worker
 from rlinf.utils.ckpt_convertor.openpi.openpi_to_openpi_pytorch import (
     new_to_old_state_dict,
 )
@@ -134,7 +134,9 @@ class PhyAIRolloutWorker(Worker):
             overrides; evaluation reads ``rollout.model``.
     """
 
-    def __init__(self, cfg: DictConfig) -> None:
+    def __init__(
+        self, cfg: DictConfig, placement: ComponentPlacement | None = None
+    ) -> None:
         Worker.__init__(self)
 
         self._phyai_cfg = cfg.rollout.get("phyai", {})
@@ -155,7 +157,11 @@ class PhyAIRolloutWorker(Worker):
         )
         self.num_pipeline_stages = int(cfg.rollout.pipeline_stage_num)
         self.enable_offload = bool(cfg.rollout.get("enable_offload", False))
-        self.placement = HybridComponentPlacement(cfg, Cluster())
+        self.placement = (
+            placement
+            if placement is not None
+            else HybridComponentPlacement(cfg, Cluster())
+        )
 
         rollout_world_size = self.placement.get_world_size("rollout")
         self.actor_weight_src_rank = 0
@@ -207,6 +213,7 @@ class PhyAIRolloutWorker(Worker):
         )
         self.collect_prev_infos = bool(cfg.rollout.get("collect_prev_infos", True))
         self.version = 0
+        self.policy_step = 0
         self.weight_syncer = None
         self._sync_weight_comm_options = None
         if not self.only_eval:
@@ -835,7 +842,7 @@ class PhyAIRolloutWorker(Worker):
             intervene_flags=None,
             forward_inputs=result["forward_inputs"],
             versions=torch.full_like(
-                result["prev_logprobs"], float(self.version), dtype=torch.float32
+                result["prev_logprobs"], float(self.policy_step), dtype=torch.float32
             )
             if self.collect_prev_infos
             else None,
@@ -1054,13 +1061,16 @@ class PhyAIRolloutWorker(Worker):
                     )
 
     @Worker.timer("sync_model_from_actor")
-    async def sync_model_from_actor(self) -> None:
+    async def sync_model_from_actor(self) -> int:
         """Receive the actor's weights and load them into the PhyAI engine.
 
         The update is opened before the first bucket arrives and finished after
         the last one. If receiving or applying any bucket fails, the update is
         aborted, the error propagates to the runner, and ``self.version`` keeps
         its previous value.
+
+        Returns:
+            The applied weight version.
 
         Raises:
             RuntimeError: If ``init_worker`` has not run or no weight syncer is
@@ -1122,6 +1132,7 @@ class PhyAIRolloutWorker(Worker):
             self._engine.abort_weight_update()
             raise
         self.version = applied_version
+        self.policy_step = self.weight_syncer.last_policy_step
         self.log_info(
             "PhyAI hot weight update applied: "
             f"version={self.version}, loaded={len(report.loaded)}."
@@ -1129,6 +1140,7 @@ class PhyAIRolloutWorker(Worker):
         gc.collect()
         if self.torch_platform is not None:
             self.torch_platform.empty_cache()
+        return int(self.version)
 
     def set_global_step(self, global_step: int) -> None:
         """Ignore the step; PhyAI sampling has no step-dependent schedule.

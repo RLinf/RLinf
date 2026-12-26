@@ -24,8 +24,8 @@ Choose a Reference Area
 
       Check optimization objectives and implementation notes for RL algorithms.
 
-   .. grid-item-card:: Configuration
+   .. grid-item-card:: CLI, Config & Metrics
       :link: training/index
       :link-type: doc
 
-      Look up training config keys and metric namespaces.
+      Look up ``rlinf`` CLI commands, training config keys, and metric namespaces.

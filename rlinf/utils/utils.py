@@ -15,19 +15,22 @@
 import atexit
 import gc
 import importlib
+import math
 import os
 import random
 import sys
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import partial, wraps
-from typing import Any, Callable, Iterable, Literal, Optional
+from typing import Any, Callable, Iterable, Literal, NamedTuple, Optional, overload
 
 import numpy as np
 import torch
+import torch.distributed
 import torch.nn.functional as F
-from torch.optim import Optimizer
 
-from rlinf.hybrid_engines.fsdp import DTensor
+from rlinf.hybrid_engines.fsdp import DTensor, Replicate, Shard
 from rlinf.scheduler import Worker
 from rlinf.utils.metric_utils import compute_loss_mask
 
@@ -55,12 +58,484 @@ cpu_dict = partial(apply_func_to_dict, partial(move_to_device_if_tensor, "cpu"))
 _UINT32_MOD = 2**32
 
 
+_COALESCE_ALIGN = 16
+_COALESCE_DIRECT_BYTES = 32 * 1024 * 1024
+_COALESCE_MAX_RECV_BYTES = 256 * 1024 * 1024
+
+
+class _DirectShardSpec(NamedTuple):
+    idx: int
+    shape: tuple[int, ...]
+    chunk_len: int
+    local: torch.Tensor
+    out_dtype: torch.dtype
+    pg: torch.distributed.ProcessGroup
+    device: torch.device
+
+
+class _CoalescedShardSpec(NamedTuple):
+    idx: int
+    shape: tuple[int, ...]
+    shard_dim: int
+    chunk_len: int
+    outer: int
+    inner: int
+    local: torch.Tensor
+    out_dtype: torch.dtype
+    padded_bytes: int
+
+
+class _CoalescedSlot(NamedTuple):
+    spec: _CoalescedShardSpec
+    offset: int
+
+
+def _align_up(offset: int) -> int:
+    return (offset + _COALESCE_ALIGN - 1) & ~(_COALESCE_ALIGN - 1)
+
+
+def _copy_tensors_batched(dsts: list[torch.Tensor], srcs: list[torch.Tensor]) -> None:
+    """Copy paired tensors via fused ``_foreach_copy_`` launches grouped by dtype."""
+    if not dsts:
+        return
+    if len(dsts) == 1:
+        dsts[0].copy_(srcs[0])
+        return
+    groups: dict[
+        tuple[torch.dtype, torch.dtype],
+        tuple[list[torch.Tensor], list[torch.Tensor]],
+    ] = {}
+    for dst, src in zip(dsts, srcs):
+        key = (dst.dtype, src.dtype)
+        pair = groups.get(key)
+        if pair is None:
+            groups[key] = ([dst], [src])
+        else:
+            pair[0].append(dst)
+            pair[1].append(src)
+    for g_dsts, g_srcs in groups.values():
+        if len(g_dsts) == 1:
+            g_dsts[0].copy_(g_srcs[0])
+            continue
+        try:
+            torch._foreach_copy_(g_dsts, g_srcs)  # pyright: ignore[reportPrivateImportUsage]
+        except RuntimeError:
+            for dst, src in zip(g_dsts, g_srcs):
+                dst.copy_(src)
+
+
+def _gather_direct_shard0(
+    entries: Sequence[_DirectShardSpec],
+    results: list[torch.Tensor | None],
+    *,
+    discard_output: bool,
+) -> None:
+    """Gather large ``Shard(0)`` tensors directly into their output tensors."""
+    for entry in entries:
+        group_size = torch.distributed.get_world_size(entry.pg)
+        dim_len = entry.shape[0]
+        local_det = entry.local.detach()
+        if local_det.shape[0] == entry.chunk_len:
+            send_tensor = (
+                local_det
+                if local_det.dtype == entry.out_dtype and local_det.is_contiguous()
+                else local_det.to(dtype=entry.out_dtype).contiguous()
+            )
+        else:
+            send_tensor = torch.empty(
+                (entry.chunk_len, *entry.shape[1:]),
+                dtype=entry.out_dtype,
+                device=entry.device,
+            )
+            if local_det.shape[0] > 0:
+                send_tensor[: local_det.shape[0]].copy_(local_det)
+        recv_full = torch.empty(
+            (group_size * entry.chunk_len, *entry.shape[1:]),
+            dtype=entry.out_dtype,
+            device=entry.device,
+        )
+        # View as 1-D uint8 so NCCL, Gloo, and HCCL accept all dtypes (including FP8 on sm80).
+        torch.distributed.all_gather_into_tensor(
+            recv_full.reshape(-1).view(torch.uint8),
+            send_tensor.reshape(-1).view(torch.uint8),
+            group=entry.pg,
+        )
+        del send_tensor
+        if discard_output:
+            del recv_full
+            continue
+        results[entry.idx] = (
+            recv_full
+            if group_size * entry.chunk_len == dim_len
+            else recv_full[:dim_len]
+        )
+
+
+def _plan_coalesced_batches(
+    entries: Sequence[_CoalescedShardSpec],
+    group_size: int,
+) -> list[tuple[int, list[_CoalescedSlot]]]:
+    """Split coalesced shard entries into aligned sub-batches capped by receive bytes."""
+    sub_batches: list[tuple[int, list[_CoalescedSlot]]] = []
+    cur_layout: list[_CoalescedSlot] = []
+    offset = 0
+    for spec in entries:
+        aligned_off = _align_up(offset)
+        next_per_rank = _align_up(aligned_off + spec.padded_bytes)
+        if cur_layout and group_size * next_per_rank > _COALESCE_MAX_RECV_BYTES:
+            sub_batches.append((_align_up(offset), cur_layout))
+            cur_layout = []
+            offset = 0
+            aligned_off = 0
+        cur_layout.append(_CoalescedSlot(spec=spec, offset=aligned_off))
+        offset = aligned_off + spec.padded_bytes
+    if cur_layout:
+        sub_batches.append((_align_up(offset), cur_layout))
+    return sub_batches
+
+
+def _gather_coalesced_batch(
+    pg: torch.distributed.ProcessGroup,
+    device: torch.device,
+    group_size: int,
+    per_rank_bytes: int,
+    layout: Sequence[_CoalescedSlot],
+    results: list[torch.Tensor | None],
+    *,
+    discard_output: bool,
+) -> None:
+    """Pack one sub-batch into a uint8 buffer, all-gather, and unpack in O(N)."""
+    send_buf = torch.empty((per_rank_bytes,), dtype=torch.uint8, device=device)
+    pack_dsts: list[torch.Tensor] = []
+    pack_srcs: list[torch.Tensor] = []
+    for spec, off in layout:
+        local_det = spec.local.detach()
+        if local_det.numel() == 0:
+            continue
+        if spec.shard_dim == 0 or local_det.shape[spec.shard_dim] == spec.chunk_len:
+            src = local_det if local_det.is_contiguous() else local_det.contiguous()
+            local_bytes = src.numel() * spec.out_dtype.itemsize
+            dst = (
+                send_buf[off : off + local_bytes]
+                .view(spec.out_dtype)
+                .reshape(src.shape)
+            )
+            pack_dsts.append(dst)
+            pack_srcs.append(src)
+        else:
+            local_len = local_det.shape[spec.shard_dim]
+            slot = (
+                send_buf[off : off + spec.padded_bytes]
+                .view(spec.out_dtype)
+                .reshape(spec.outer, spec.chunk_len, spec.inner)
+            )
+            slot[:, :local_len, :].copy_(
+                local_det.reshape(spec.outer, local_len, spec.inner)
+            )
+    _copy_tensors_batched(pack_dsts, pack_srcs)
+    del pack_dsts, pack_srcs
+
+    # Keep recv_buf 1-D for all_gather_into_tensor so both NCCL and Gloo accept it.
+    recv_buf = torch.empty(
+        (group_size * per_rank_bytes,), dtype=torch.uint8, device=device
+    )
+    torch.distributed.all_gather_into_tensor(recv_buf, send_buf, group=pg)
+    del send_buf
+    if discard_output:
+        del recv_buf
+        return
+
+    recv_2d = recv_buf.view(group_size, per_rank_bytes)
+    unpack_dsts: list[torch.Tensor] = []
+    unpack_srcs: list[torch.Tensor] = []
+    for spec, off in layout:
+        dim_len = spec.shape[spec.shard_dim]
+        if spec.shard_dim == 0:
+            full = torch.empty(spec.shape, dtype=spec.out_dtype, device=device)
+            results[spec.idx] = full
+            full_u8 = full.reshape(-1).view(torch.uint8)
+            row_bytes = spec.inner * spec.out_dtype.itemsize
+            # At most 2 views per tensor (all full-chunk ranks + optional tail rank),
+            # keeping unpack O(N) even at large world_size.
+            num_full_ranks = dim_len // spec.chunk_len
+            full_bytes = num_full_ranks * spec.padded_bytes
+            if num_full_ranks > 0:
+                unpack_dsts.append(
+                    full_u8[:full_bytes].view(num_full_ranks, spec.padded_bytes)
+                )
+                unpack_srcs.append(
+                    recv_2d[:num_full_ranks, off : off + spec.padded_bytes]
+                )
+            rem_len = dim_len - num_full_ranks * spec.chunk_len
+            if rem_len > 0:
+                rem_bytes = rem_len * row_bytes
+                unpack_dsts.append(full_u8[full_bytes:])
+                unpack_srcs.append(recv_2d[num_full_ranks, off : off + rem_bytes])
+        else:
+            gathered = (
+                recv_2d[:, off : off + spec.padded_bytes]
+                .contiguous()
+                .view(spec.out_dtype)
+                .reshape(group_size, spec.outer, spec.chunk_len, spec.inner)
+            )
+            results[spec.idx] = (
+                gathered.transpose(0, 1)
+                .reshape(spec.outer, group_size * spec.chunk_len, spec.inner)[
+                    :, :dim_len, :
+                ]
+                .contiguous()
+                .reshape(spec.shape)
+            )
+    _copy_tensors_batched(unpack_dsts, unpack_srcs)
+    del unpack_dsts, unpack_srcs, recv_2d, recv_buf
+
+
+def _gather_coalesced_shards(
+    coalesced_groups: Mapping[
+        tuple[torch.distributed.ProcessGroup, torch.device],
+        Sequence[_CoalescedShardSpec],
+    ],
+    results: list[torch.Tensor | None],
+    *,
+    discard_output: bool,
+) -> None:
+    """Coalesce and gather each ``(process_group, device)`` shard group in sub-batches."""
+    for (pg, device), entries in coalesced_groups.items():
+        group_size = torch.distributed.get_world_size(pg)
+        for per_rank_bytes, layout in _plan_coalesced_batches(entries, group_size):
+            _gather_coalesced_batch(
+                pg,
+                device,
+                group_size,
+                per_rank_bytes,
+                layout,
+                results,
+                discard_output=discard_output,
+            )
+
+
 def materialize_tensor(tensor: torch.Tensor | DTensor) -> torch.Tensor:
     """Materialize a DTensor into a dense tensor, or return tensors as-is."""
     if isinstance(tensor, DTensor):
         return tensor.full_tensor()
     assert isinstance(tensor, torch.Tensor), "Expected a torch.Tensor or DTensor"
     return tensor
+
+
+@overload
+def materialize_tensors(
+    tensors: Sequence[torch.Tensor | DTensor],
+    *,
+    dtypes: Sequence[torch.dtype | None] | None = None,
+    discard_output: Literal[False] = False,
+) -> list[torch.Tensor]: ...
+
+
+@overload
+def materialize_tensors(
+    tensors: Sequence[torch.Tensor | DTensor],
+    *,
+    dtypes: Sequence[torch.dtype | None] | None = None,
+    discard_output: Literal[True],
+) -> list[None]: ...
+
+
+@overload
+def materialize_tensors(
+    tensors: Sequence[torch.Tensor | DTensor],
+    *,
+    dtypes: Sequence[torch.dtype | None] | None = None,
+    discard_output: bool,
+) -> list[torch.Tensor | None]: ...
+
+
+@torch.no_grad()
+def materialize_tensors(
+    tensors: Sequence[torch.Tensor | DTensor],
+    *,
+    dtypes: Sequence[torch.dtype | None] | None = None,
+    discard_output: bool = False,
+) -> list[torch.Tensor | None]:
+    """Materialize a sequence of tensors/DTensors with coalesced FSDP2 all-gather.
+
+    Small/medium single-dimension ``Shard`` DTensors sharing a process group and
+    device are cast to their target floating-point dtypes on local shards,
+    packed into bounded 16-byte-aligned buffers (capped at 256 MiB per receive
+    buffer), gathered with ``all_gather_into_tensor``, and unpacked in O(N)
+    batched copies. Large ``Shard(0)`` DTensors (>= 32 MiB target size) gather
+    directly into their output tensors after pre-gather casting to avoid extra
+    ``recv_buf`` memory and unpack D2D copies. Plain, replicated, and size-1
+    sharded tensors avoid collective traffic; multi-dim, partial, or
+    non-standard placements fall back to ``DTensor.full_tensor()``.
+
+    Args:
+        tensors: Tensors or DTensors to materialize in order. All ranks in a
+            DTensor's process group must pass entries in the same order.
+        dtypes: Optional per-tensor target dtype applied to floating-point
+            tensors before gathering. Non-floating tensors keep their dtype.
+        discard_output: When ``True``, still participate in all required
+            collectives but skip allocating and unpacking dense outputs.
+
+    Returns:
+        Dense tensors matching ``tensors`` order (or ``None`` entries when
+        ``discard_output=True``).
+    """
+    if not tensors:
+        return []
+    if dtypes is not None and len(dtypes) != len(tensors):
+        raise ValueError(
+            f"Expected dtypes length {len(tensors)} to match tensors, got {len(dtypes)}."
+        )
+
+    results: list[torch.Tensor | None] = [None] * len(tensors)
+    direct_entries: list[_DirectShardSpec] = []
+    # Coalesced single-shard groups keyed by (process_group, device) in first-seen order.
+    coalesced_groups: dict[
+        tuple[torch.distributed.ProcessGroup, torch.device],
+        list[_CoalescedShardSpec],
+    ] = {}
+    fallback_entries: list[tuple[int, DTensor, torch.dtype]] = []
+
+    # Phase 1: Classify tensors into zero-comm fast paths, coalesced 1-D Shard
+    # groups, and generic DTensor.full_tensor() fallbacks.
+    for idx, tensor in enumerate(tensors):
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(
+                f"Expected torch.Tensor or DTensor at index {idx}, got {type(tensor).__name__}."
+            )
+        req_dtype = dtypes[idx] if dtypes is not None else None
+        out_dtype = (
+            req_dtype
+            if req_dtype is not None and tensor.is_floating_point()
+            else tensor.dtype
+        )
+        if not isinstance(tensor, DTensor):
+            if not discard_output:
+                results[idx] = (
+                    tensor.to(out_dtype)
+                    if tensor.dtype != out_dtype
+                    else (tensor.detach() if tensor.requires_grad else tensor)
+                )
+            continue
+
+        mesh = tensor.device_mesh
+        placements = tensor.placements
+        active_shards: list[tuple[int, int, int]] = []
+        supported = True
+        for mesh_dim, placement in enumerate(placements):
+            dim_size = mesh.size(mesh_dim)
+            if isinstance(placement, Replicate):
+                continue
+            # Exact type check excludes _StridedShard (which subclasses Shard on PyTorch < 2.11).
+            if type(placement) is Shard:
+                if dim_size > 1:
+                    active_shards.append((mesh_dim, placement.dim, dim_size))
+                continue
+            supported = False
+            break
+
+        if not supported or len(active_shards) > 1:
+            fallback_entries.append((idx, tensor, out_dtype))
+            continue
+
+        local = tensor.to_local()
+        global_shape = tuple(tensor.shape)
+        if len(active_shards) == 0:
+            if tuple(local.shape) != global_shape:
+                raise ValueError(
+                    f"Replicated DTensor at index {idx} has local shape {tuple(local.shape)}, "
+                    f"expected {global_shape}."
+                )
+            if not discard_output:
+                results[idx] = (
+                    local.to(out_dtype)
+                    if local.dtype != out_dtype
+                    else (local.detach() if local.requires_grad else local)
+                )
+            continue
+
+        if tensor.numel() == 0:
+            if not discard_output:
+                results[idx] = torch.empty(
+                    global_shape, dtype=out_dtype, device=local.device
+                )
+            continue
+
+        if (
+            local.device.type == "meta"
+            or local.device.type != mesh.device_type
+            or local.is_conj()
+            or local.is_neg()
+        ):
+            fallback_entries.append((idx, tensor, out_dtype))
+            continue
+
+        mesh_dim, shard_dim, group_size = active_shards[0]
+        if shard_dim < 0:
+            shard_dim += len(global_shape)
+        dim_len = global_shape[shard_dim]
+        chunk_len = (dim_len + group_size - 1) // group_size
+        local_rank = mesh.get_local_rank(mesh_dim)
+        expected_local_len = max(0, min(chunk_len, dim_len - local_rank * chunk_len))
+        expected_local_shape = (
+            global_shape[:shard_dim]
+            + (expected_local_len,)
+            + global_shape[shard_dim + 1 :]
+        )
+        if tuple(local.shape) != expected_local_shape:
+            raise ValueError(
+                f"Sharded DTensor at index {idx} has local shape {tuple(local.shape)}, "
+                f"expected {expected_local_shape} for global shape {global_shape} "
+                f"sharded on dim {shard_dim} across {group_size} ranks (local_rank={local_rank})."
+            )
+
+        pg = mesh.get_group(mesh_dim)
+        full_bytes = math.prod(global_shape) * out_dtype.itemsize
+        if shard_dim == 0 and full_bytes >= _COALESCE_DIRECT_BYTES:
+            direct_entries.append(
+                _DirectShardSpec(
+                    idx=idx,
+                    shape=global_shape,
+                    chunk_len=chunk_len,
+                    local=local,
+                    out_dtype=out_dtype,
+                    pg=pg,
+                    device=local.device,
+                )
+            )
+            continue
+
+        outer = math.prod(global_shape[:shard_dim])
+        inner = math.prod(global_shape[shard_dim + 1 :])
+        coalesced_groups.setdefault((pg, local.device), []).append(
+            _CoalescedShardSpec(
+                idx=idx,
+                shape=global_shape,
+                shard_dim=shard_dim,
+                chunk_len=chunk_len,
+                outer=outer,
+                inner=inner,
+                local=local,
+                out_dtype=out_dtype,
+                padded_bytes=outer * chunk_len * inner * out_dtype.itemsize,
+            )
+        )
+
+    # Phase 2: Materialize Shard DTensors with pre-gather dtype casting.
+    _gather_direct_shard0(direct_entries, results, discard_output=discard_output)
+    _gather_coalesced_shards(coalesced_groups, results, discard_output=discard_output)
+
+    # Phase 3: Fall back to PyTorch's full_tensor() for unsupported placements.
+    for idx, tensor, out_dtype in fallback_entries:
+        full = tensor.full_tensor()
+        if not discard_output:
+            results[idx] = (
+                full.to(out_dtype)
+                if full.dtype != out_dtype
+                else (full.detach() if full.requires_grad else full)
+            )
+
+    return results
 
 
 _TORCH_STR_DTYPE_MAPPING = {
@@ -139,7 +614,11 @@ def collect_param_names_need_sync(module: torch.nn.Module) -> list[str]:
             )
             persistent_buffer_names.append(full_name)
 
-    return trainable_param_names + persistent_buffer_names
+    # Distributed state dicts omit activation-checkpoint and compile wrappers.
+    return [
+        name.replace("_checkpoint_wrapped_module.", "").replace("_orig_mod.", "")
+        for name in trainable_param_names + persistent_buffer_names
+    ]
 
 
 def tensors_record_stream(
@@ -415,20 +894,81 @@ def masked_reduce(
     return torch.where(mask.any(), value, empty_value)
 
 
+def sequence_masked_sum(
+    values: torch.Tensor,
+    mask: torch.Tensor,
+    dim: int = -1,
+    keepdim: bool = False,
+) -> torch.Tensor:
+    """Sum masked values along ``dim`` safely against masked non-finite entries."""
+    mask_bool = torch.broadcast_to(mask.bool(), values.shape)
+    return torch.where(mask_bool, values, 0.0).sum(dim=dim, keepdim=keepdim)
+
+
+def sequence_masked_mean(
+    values: torch.Tensor,
+    mask: torch.Tensor,
+    dim: int = -1,
+    keepdim: bool = False,
+) -> torch.Tensor:
+    """Mean masked values along ``dim``, returning differentiable zero for empty rows."""
+    mask_bool = torch.broadcast_to(mask.bool(), values.shape)
+    masked_sum = torch.where(mask_bool, values, 0.0).sum(dim=dim, keepdim=keepdim)
+    denom = mask_bool.sum(dim=dim, keepdim=keepdim).clamp_min(1)
+    return masked_sum / denom
+
+
 def seq_mean_token_sum(
     values: torch.Tensor, mask: torch.Tensor, dim: int = -1
 ) -> torch.Tensor:
     """Average token sums over sequences with at least one valid token."""
-    seq_losses = torch.sum(values * mask, dim=-1)
-    return masked_mean(seq_losses, mask.any(dim=-1))
+    mask_bool = torch.broadcast_to(mask.bool(), values.shape)
+    seq_losses = sequence_masked_sum(values, mask_bool, dim=dim)
+    return masked_mean(seq_losses, mask_bool.any(dim=dim))
 
 
 def seq_mean_token_mean(
     values: torch.Tensor, mask: torch.Tensor, dim: int = -1
 ) -> torch.Tensor:
     """Average token means over sequences with at least one valid token."""
-    seq_losses = torch.sum(values * mask, dim=-1) / torch.sum(mask, dim=-1).clamp_min(1)
-    return masked_mean(seq_losses, mask.any(dim=-1))
+    mask_bool = torch.broadcast_to(mask.bool(), values.shape)
+    seq_losses = sequence_masked_mean(values, mask_bool, dim=dim)
+    return masked_mean(seq_losses, mask_bool.any(dim=dim))
+
+
+def validate_positive_norm_constant(
+    value: Any, field_name: str = "norm_constant"
+) -> float:
+    """Validate and convert a positive finite normalization constant."""
+    if isinstance(value, bool):
+        raise ValueError(f"Expected a positive finite {field_name}, got {value!r}.")
+    try:
+        const = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Expected a positive finite {field_name}, got {value!r}."
+        ) from exc
+    if not math.isfinite(const) or const <= 0:
+        raise ValueError(f"Expected a positive finite {field_name}, got {value!r}.")
+    return const
+
+
+def seq_mean_token_sum_norm(
+    values: torch.Tensor,
+    mask: torch.Tensor,
+    dim: int = -1,
+    *,
+    norm_constant: Optional[float] = None,
+) -> torch.Tensor:
+    """Average constant-normalized token sums over sequences with valid tokens."""
+    denom = (
+        float(max(values.shape[dim], 1))
+        if norm_constant is None
+        else validate_positive_norm_constant(norm_constant, "norm_constant")
+    )
+    mask_bool = torch.broadcast_to(mask.bool(), values.shape)
+    seq_losses = sequence_masked_sum(values, mask_bool, dim=dim) / denom
+    return masked_mean(seq_losses, mask_bool.any(dim=dim))
 
 
 def masked_mean_ratio(
@@ -440,27 +980,359 @@ def masked_mean_ratio(
 
 def get_loss_agg_func(
     loss_agg: str,
-) -> Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor]:
-    """
-    Get loss aggregation function based on the loss_agg string.
+    *,
+    algorithm_cfg: Optional[Mapping[str, Any]] = None,
+    default_norm_constant: Optional[float] = None,
+) -> Callable[..., torch.Tensor]:
+    """Resolve a registered loss aggregation function by name.
 
-    Args:
-        loss_agg (str): The loss aggregation method. Options are:
-            - "seq-mean-token-sum": Sequence mean of token sums.
-            - "seq-mean-token-mean": Sequence mean of token means.
-            - "token-mean": Mean over tokens.
-
-    Returns:
-        Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor]: A function that takes values, mask, and dim as inputs and returns the aggregated
+    Built-in options are ``"token-mean"``, ``"seq-mean-token-sum"``,
+    ``"seq-mean-token-mean"``, and ``"seq-mean-token-sum-norm"``. Custom
+    aggregators can be registered with :func:`rlinf.algorithms.registry.register_loss_agg`.
     """
-    if loss_agg == "seq-mean-token-sum":
-        return seq_mean_token_sum
-    elif loss_agg == "seq-mean-token-mean":
-        return seq_mean_token_mean
-    elif loss_agg == "token-mean":
-        return masked_mean
+    from rlinf.algorithms.registry import (
+        get_loss_agg_func as registry_get_loss_agg_func,
+    )
+
+    return registry_get_loss_agg_func(
+        loss_agg,
+        algorithm_cfg=algorithm_cfg,
+        default_norm_constant=default_norm_constant,
+    )
+
+
+def get_packed_row_sum_agg_func(
+    loss_agg_func: Callable[..., torch.Tensor],
+) -> Optional[Callable[..., torch.Tensor]]:
+    """Return a per-row sum equivalent for a built-in loss aggregator.
+
+    When dynamic batching packs variable numbers of sequences into each
+    microbatch, reducing each sequence independently and summing across rows
+    (paired with a ``num_microbatches / num_rows`` microbatch scale) matches
+    single-sequence (``mbs=1``) aggregation across all built-in modes.
+
+    Returns ``None`` for custom aggregators so callers leave them unchanged.
+    """
+    if loss_agg_func in (masked_mean, seq_mean_token_mean):
+
+        def _packed_row_mean_sum(
+            values: torch.Tensor, mask: torch.Tensor
+        ) -> torch.Tensor:
+            return sequence_masked_mean(values, mask, dim=-1).sum()
+
+        return _packed_row_mean_sum
+
+    if loss_agg_func is seq_mean_token_sum:
+
+        def _packed_row_token_sum(
+            values: torch.Tensor, mask: torch.Tensor
+        ) -> torch.Tensor:
+            return sequence_masked_sum(values, mask, dim=-1).sum()
+
+        return _packed_row_token_sum
+
+    if loss_agg_func is seq_mean_token_sum_norm or (
+        isinstance(loss_agg_func, partial)
+        and loss_agg_func.func is seq_mean_token_sum_norm
+    ):
+        norm_constant = (
+            loss_agg_func.keywords.get("norm_constant")
+            if isinstance(loss_agg_func, partial)
+            else None
+        )
+
+        def _packed_row_token_sum_norm(
+            values: torch.Tensor, mask: torch.Tensor
+        ) -> torch.Tensor:
+            denom = (
+                float(max(values.shape[-1], 1))
+                if norm_constant is None
+                else validate_positive_norm_constant(norm_constant, "norm_constant")
+            )
+            return sequence_masked_sum(values, mask, dim=-1).sum() / denom
+
+        return _packed_row_token_sum_norm
+
+    return None
+
+
+DEFAULT_SCALED_LOSS_METRIC_KEYS: tuple[str, ...] = (
+    "actor/policy_loss",
+    "actor/policy_loss_abs",
+    "actor/kl_loss",
+    "actor/entropy_loss",
+    "critic/value_loss",
+)
+
+
+def validate_valid_token_scale_cfg(algorithm_cfg: Any) -> bool:
+    """Validate ``algorithm.use_valid_token_scale`` and reject incompatible ``loss_scales``."""
+    raw = algorithm_cfg.get("use_valid_token_scale", False)
+    if raw is None:
+        use_valid_token_scale = False
+    elif isinstance(raw, bool):
+        use_valid_token_scale = raw
     else:
-        raise ValueError(f"Unsupported loss aggregation method: {loss_agg}")
+        raise ValueError(
+            f"Expected algorithm.use_valid_token_scale to be a bool, got {raw!r}."
+        )
+    if use_valid_token_scale and algorithm_cfg.get("loss_scales"):
+        raise ValueError(
+            "algorithm.use_valid_token_scale=True cannot be combined with "
+            f"non-empty algorithm.loss_scales={algorithm_cfg.get('loss_scales')!r}."
+        )
+    return use_valid_token_scale
+
+
+def count_valid_tokens(
+    mask: torch.Tensor | Sequence[torch.Tensor],
+    device: Optional[torch.device | str] = None,
+) -> torch.Tensor:
+    """Count valid tokens in a dense tensor or ragged sequence of mask rows."""
+    if isinstance(mask, torch.Tensor):
+        count = mask.bool().sum().to(dtype=torch.float32)
+        return count if device is None else count.to(device=device)
+    if len(mask) == 0:
+        return torch.tensor(
+            0.0, device="cpu" if device is None else device, dtype=torch.float32
+        )
+    count = (
+        torch.stack([row.bool().sum() for row in mask]).sum().to(dtype=torch.float32)
+    )
+    return count if device is None else count.to(device=device)
+
+
+def all_reduce_valid_tokens(
+    mask: torch.Tensor | Sequence[torch.Tensor],
+    dp_size: int,
+    *,
+    dp_group: Any = None,
+    torch_platform: Any = None,
+) -> torch.Tensor:
+    """Count valid tokens in ``mask`` and sum across data-parallel ranks."""
+    if dp_size <= 1:
+        return count_valid_tokens(mask)
+    device = (
+        "cpu"
+        if torch.distributed.get_backend(dp_group) == "gloo" or torch_platform is None
+        else torch_platform.current_device()
+    )
+    total = count_valid_tokens(mask, device=device)
+    torch.distributed.all_reduce(
+        total,
+        op=torch.distributed.ReduceOp.SUM,
+        group=dp_group,
+    )
+    return total
+
+
+@dataclass(frozen=True)
+class MicrobatchLossContext:
+    """Stateless per-minibatch loss aggregation and microbatch-scaling context.
+
+    Centralizes dynamic-batching and valid-token loss normalization across
+    Megatron actors/critics and FSDP actors without mutable worker attributes:
+
+    - ``"packed_row_sum"``: reduce each sequence independently via
+      :func:`get_packed_row_sum_agg_func` and rescale loss and loss metrics by
+      ``num_microbatches / num_rows`` (matches ``mbs=1`` across dynamic packing
+      and static ``micro_batch_size > 1`` for ``seq-mean-*`` or
+      ``preserve_row_mean=True``).
+    - ``"token_mean"``: rescale loss and loss metrics by
+      ``mask.bool().sum() / global_valid_tokens * dp_world_size * num_microbatches``
+      so ``token-mean`` objectives stay unbiased and invariant across static
+      micro-batches, dynamic packing, and DP ranks (used for full-minibatch
+      ``token-mean`` when ``preserve_row_mean=False``, and whenever
+      ``use_valid_token_scale=True``).
+    - ``"passthrough"``: keep aggregator and loss scale unchanged.
+    """
+
+    agg_func: Callable[..., torch.Tensor]
+    mode: Literal["passthrough", "packed_row_sum", "token_mean"] = "passthrough"
+    num_microbatches: int = 1
+    num_rows: int = 1
+    global_valid_tokens: Optional[float | torch.Tensor] = None
+    dp_world_size: int = 1
+    weight_token_metrics: bool = False
+
+    def scale_loss_and_metrics(
+        self,
+        loss: torch.Tensor,
+        metrics_data: dict[str, Any],
+        mask: torch.Tensor,
+        *,
+        scaled_metric_keys: tuple[str, ...] = DEFAULT_SCALED_LOSS_METRIC_KEYS,
+    ) -> torch.Tensor:
+        """Apply the microbatch loss scale to ``loss`` and matching loss metrics."""
+        if self.mode == "passthrough":
+            return loss
+        if self.mode == "packed_row_sum":
+            scale: float | torch.Tensor = self.num_microbatches / self.num_rows
+        else:
+            denom = torch.as_tensor(
+                self.global_valid_tokens
+                if self.global_valid_tokens is not None
+                else 0.0,
+                device=loss.device,
+                dtype=torch.float32,
+            )
+            scale = torch.where(
+                denom > 0.0,
+                mask.to(device=loss.device, dtype=torch.bool).sum().float()
+                / denom.clamp_min(1.0)
+                * (self.dp_world_size * self.num_microbatches),
+                loss.new_zeros((), dtype=torch.float32),
+            )
+        loss = loss * scale
+        for key in scaled_metric_keys:
+            val = metrics_data.get(key)
+            if val is not None:
+                if isinstance(scale, torch.Tensor) and isinstance(val, torch.Tensor):
+                    scale_on_dev = scale.to(device=val.device)
+                    metrics_data[key] = torch.where(
+                        scale_on_dev > 0.0,
+                        val * scale_on_dev,
+                        val.new_zeros(()),
+                    )
+                else:
+                    metrics_data[key] = val * scale
+        return loss
+
+
+def _resolve_global_valid_tokens(
+    global_valid_tokens: Optional[
+        float | torch.Tensor | Callable[[], float | torch.Tensor]
+    ],
+    reason: str,
+) -> float | torch.Tensor:
+    resolved = (
+        global_valid_tokens() if callable(global_valid_tokens) else global_valid_tokens
+    )
+    if resolved is None:
+        raise ValueError(f"{reason} requires global_valid_tokens.")
+    return resolved
+
+
+def build_microbatch_loss_context(
+    loss_agg_func: Callable[..., torch.Tensor],
+    *,
+    enable_dynamic_batch_size: bool,
+    num_microbatches: int,
+    num_rows: int = 0,
+    use_valid_token_scale: bool = False,
+    global_valid_tokens: Optional[
+        float | torch.Tensor | Callable[[], float | torch.Tensor]
+    ] = None,
+    dp_world_size: int = 1,
+    preserve_row_mean: bool = False,
+    weight_token_metrics: bool = True,
+) -> MicrobatchLossContext:
+    """Resolve the stateless loss normalization context for one minibatch.
+
+    ``global_valid_tokens`` may be a scalar/tensor or a zero-argument callable
+    that is evaluated lazily only when ``mode="token_mean"`` is selected.
+    """
+    if use_valid_token_scale:
+        if loss_agg_func is not masked_mean:
+            raise ValueError(
+                "use_valid_token_scale=True requires loss_agg_func='token-mean' (masked_mean)."
+            )
+        return MicrobatchLossContext(
+            agg_func=loss_agg_func,
+            mode="token_mean",
+            num_microbatches=num_microbatches,
+            num_rows=max(num_rows, 1),
+            global_valid_tokens=_resolve_global_valid_tokens(
+                global_valid_tokens, "use_valid_token_scale=True"
+            ),
+            dp_world_size=dp_world_size,
+            weight_token_metrics=weight_token_metrics,
+        )
+    if num_rows > 0 and loss_agg_func is masked_mean and not preserve_row_mean:
+        if num_microbatches > 1 or dp_world_size > 1:
+            return MicrobatchLossContext(
+                agg_func=loss_agg_func,
+                mode="token_mean",
+                num_microbatches=num_microbatches,
+                num_rows=num_rows,
+                global_valid_tokens=_resolve_global_valid_tokens(
+                    global_valid_tokens, "Token-mean normalization"
+                ),
+                dp_world_size=dp_world_size,
+                weight_token_metrics=weight_token_metrics,
+            )
+        return MicrobatchLossContext(
+            agg_func=loss_agg_func,
+            mode="passthrough",
+            num_microbatches=num_microbatches,
+            num_rows=num_rows,
+            dp_world_size=dp_world_size,
+            weight_token_metrics=weight_token_metrics,
+        )
+    if (enable_dynamic_batch_size or num_rows > num_microbatches) and num_rows > 0:
+        packed_agg_func = get_packed_row_sum_agg_func(loss_agg_func)
+        if packed_agg_func is not None:
+            return MicrobatchLossContext(
+                agg_func=packed_agg_func,
+                mode="packed_row_sum",
+                num_microbatches=num_microbatches,
+                num_rows=num_rows,
+                dp_world_size=dp_world_size,
+                weight_token_metrics=weight_token_metrics,
+            )
+    return MicrobatchLossContext(
+        agg_func=loss_agg_func,
+        mode="passthrough",
+        num_microbatches=num_microbatches,
+        num_rows=max(num_rows, 1),
+        dp_world_size=dp_world_size,
+        weight_token_metrics=weight_token_metrics,
+    )
+
+
+def build_worker_microbatch_loss_context(
+    *,
+    algorithm_cfg: Any,
+    loss_agg_func: Callable[..., torch.Tensor],
+    batch: Optional[Mapping[str, Any]],
+    num_microbatches: int,
+    enable_dynamic_batch_size: bool,
+    dp_size: int,
+    get_response_mask: Callable[[Any], torch.Tensor | Sequence[torch.Tensor]],
+    pipeline_tokens_per_mbs: Optional[float] = None,
+    preserve_row_mean: bool = False,
+    dp_group: Any = None,
+    torch_platform: Any = None,
+    weight_token_metrics: bool = True,
+) -> MicrobatchLossContext:
+    """Build a worker's stateless minibatch loss context with lazy DP token counting."""
+    use_valid_token_scale = validate_valid_token_scale_cfg(algorithm_cfg)
+
+    def _count_global_tokens() -> float | torch.Tensor:
+        if batch is None:
+            if pipeline_tokens_per_mbs is None:
+                raise ValueError(
+                    "Pipeline mode (batch=None) requires pipeline_tokens_per_mbs."
+                )
+            return float(pipeline_tokens_per_mbs * num_microbatches * dp_size)
+        return all_reduce_valid_tokens(
+            get_response_mask(batch),
+            dp_size,
+            dp_group=dp_group,
+            torch_platform=torch_platform,
+        )
+
+    return build_microbatch_loss_context(
+        loss_agg_func,
+        enable_dynamic_batch_size=enable_dynamic_batch_size and batch is not None,
+        num_microbatches=num_microbatches,
+        num_rows=len(batch["input_ids"]) if batch is not None else 0,
+        use_valid_token_scale=use_valid_token_scale,
+        global_valid_tokens=_count_global_tokens,
+        dp_world_size=dp_size,
+        preserve_row_mean=preserve_row_mean,
+        weight_token_metrics=weight_token_metrics,
+    )
 
 
 def logprobs_from_logits_flash_attn(
@@ -658,77 +1530,6 @@ def output_redirector(func):
         os._exit(0)
 
     return wrapper
-
-
-def warmup_optimizer_state(optimizer: Optimizer) -> None:
-    """
-    pre initialize optimizer.state to avoid KeyError during subsequent load_state_dict/set_optimizer_state_dict.
-    This function does not modify parameter values (by temporarily setting lr to zero + using zero gradients
-    to achieve this).
-    Suitable for mainstream optimizers such as Adam/AdamW/SGD/RMSprop/Adagrad/Adamax/Adadelta (including fused/foreach variants).
-    Not suitable for LBFGS (requires closure and multiple forward/backward passes);
-    if using LBFGS, please manually initialize or switch to another optimizer and then switch back.
-    """
-    if isinstance(optimizer, torch.optim.LBFGS):
-        raise RuntimeError("fake_optimizer_step does not support LBFGS")
-
-    def zero_grad_like(p):
-        if getattr(p, "is_meta", False) or (
-            hasattr(p, "device") and p.device.type == "meta"
-        ):
-            return None  # skip meta
-        try:
-            if p.layout is torch.strided and not isinstance(p, DTensor):
-                return torch.zeros_like(p, memory_format=torch.preserve_format)
-        except Exception:
-            pass
-        return p.detach().new_zeros(p.shape)
-
-    # backup every param group's lr
-    saved_lrs = []
-    for g in optimizer.param_groups:
-        saved_lrs.append(g.get("lr", None))
-        g["lr"] = 0.0
-
-    # backup every param's grad, and fill zero grad (ensure every param will init state during step())
-    saved_grads = {}
-    all_params = []
-    for g in optimizer.param_groups:
-        for p in g.get("params", []):
-            if p is None:
-                continue
-            all_params.append(p)
-            saved_grads[p] = p.grad  # may be None, save as is
-            if p.grad is None:
-                p.grad = zero_grad_like(p)
-
-    # step to create optimizer.state entries
-    # use torch.no_grad to avoid any unexpected side effects from custom optimizers
-    with torch.no_grad():
-        optimizer.step()
-
-    # restore every param group's lr
-    for g, lr in zip(optimizer.param_groups, saved_lrs):
-        if lr is not None:
-            g["lr"] = lr
-
-    for p in all_params:
-        p.grad = saved_grads[p]
-
-    # The empty step above advances each Adam param's step counter to 1, which biases
-    # the first real update through bias correction and diverges from a freshly-built
-    # optimizer. Reset the step counter to 0 so this state initialization is a true
-    # no-op for training dynamics, while preserving the already-zeroed exp_avg/exp_avg_sq
-    # entries so load_state_dict still finds initialized state.
-    for p in all_params:
-        st = optimizer.state.get(p, {})
-        step = st.get("step", None)
-        if step is None:
-            continue
-        if torch.is_tensor(step):
-            step.zero_()
-        else:
-            st["step"] = 0
 
 
 def get_rng_state() -> dict:

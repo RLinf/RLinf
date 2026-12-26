@@ -13,20 +13,78 @@
 # limitations under the License.
 
 import copy
-from typing import Optional, Union
+import functools
+from typing import Any, Callable, Optional, Union
 
+# Import torch before habitat so accelerator extensions (e.g. torch_npu on
+# aarch64) initialize before habitat_sim/scipy C++ libraries consume glibc TLS.
+import torch  # isort: skip
 import gym
 import habitat
 import numpy as np
-import torch
+from habitat.config.default import get_config
 from habitat.core.embodied_task import SimulatorTaskAction
+from habitat.core.env import RLEnv
 from habitat.core.registry import registry
-from habitat_baselines.config.default import get_config
 from hydra.core.global_hydra import GlobalHydra
 
+from rlinf.envs.process import ProcessConfig, per_env
 from rlinf.envs.sim.habitat.extensions.utils import observations_to_image
-from rlinf.envs.sim.habitat.venv import HabitatRLEnv, ReconfigureSubprocEnv
 from rlinf.envs.utils import list_of_dict_to_dict_of_list, to_tensor
+from rlinf.envs.vector_env import BatchVectorEnv
+
+
+class HabitatRLEnv(RLEnv):
+    """Habitat RLEnv subclass computing geodesic progress reward and collision done."""
+
+    def __init__(self, config, dataset):
+        super().__init__(config, dataset)
+
+    def reset(self):
+        observations = super().reset()
+        metrics = self.habitat_env.get_metrics()
+        self.previous_distance = metrics.get("geodesic_to_goal", 0)
+        return observations
+
+    def step(self, *args, **kwargs):
+        return super().step(*args, **kwargs)
+
+    def get_reward_range(self):
+        return (-np.inf, np.inf)
+
+    def get_reward(self, observations):
+        metrics = self.habitat_env.get_metrics()
+        current_distance = metrics.get("geodesic_to_goal", 0)
+        reward = self.previous_distance - current_distance - 0.01
+        if metrics.get("success", False):
+            reward += 10.0
+        self.previous_distance = current_distance
+        return reward
+
+    def get_done(self, observations):
+        if self.habitat_env.episode_over:
+            return True
+        metrics = self.habitat_env.get_metrics()
+        return metrics.get("collisions", 0) > 0
+
+    def get_info(self, observations):
+        return self.habitat_env.get_metrics()
+
+
+class _HabitatWorkerEnv:
+    """Single Habitat simulator instance hosted inside a :class:`BatchVectorEnv` worker."""
+
+    def __init__(self, env_fn: Callable[[], Any]) -> None:
+        self.env = env_fn()
+
+    def reset(self) -> Any:
+        return self.env.reset()
+
+    def step(self, action: Any) -> Any:
+        return self.env.step(action)
+
+    def close(self) -> None:
+        self.env.close()
 
 
 @registry.register_task_action
@@ -38,10 +96,13 @@ class NoOpAction(SimulatorTaskAction):
 
 
 class HabitatEnv(gym.Env):
-    def __init__(self, cfg, num_envs, seed_offset, total_num_processes):
+    def __init__(
+        self, cfg, num_envs, seed_offset, total_num_processes, worker_info=None
+    ):
         self.cfg = cfg
         self.seed_offset = seed_offset
         self.total_num_processes = total_num_processes
+        self.worker_info = worker_info
         self.seed = self.cfg.seed + seed_offset
         self._is_start = True
         self.start_idx = 0
@@ -154,7 +215,10 @@ class HabitatEnv(gym.Env):
         is_stop = actions == "stop"
         actions[is_stop] = "no_op"
 
-        raw_obs, _reward, terminations, info_lists = self.env.step(actions)
+        step_results = self.env.call("step", per_env(actions))
+        raw_obs = [r[0] for r in step_results]
+        terminations = np.asarray([r[2] for r in step_results], dtype=bool)
+        info_lists = [r[3] for r in step_results]
         terminations[is_stop] = True
         self.current_raw_obs = raw_obs
         obs = self._wrap_obs(raw_obs)
@@ -183,7 +247,7 @@ class HabitatEnv(gym.Env):
         if env_idx is None:
             env_idx = np.arange(self.num_envs)
 
-        raw_obs = self.env.reset(env_idx)
+        raw_obs = self.env.on(env_idx).reset()
         self._elapsed_steps[env_idx] = 0
         infos = {}
 
@@ -245,7 +309,22 @@ class HabitatEnv(gym.Env):
 
     def _init_env(self):
         env_fns = self._get_env_fns()
-        self.env = ReconfigureSubprocEnv(env_fns)
+        worker_offset, total_local_workers = ProcessConfig.local_worker_layout(
+            self.num_envs,
+            seed_offset=self.seed_offset,
+            total_num_processes=self.total_num_processes,
+            worker_info=self.worker_info,
+        )
+        self.env = BatchVectorEnv(
+            [functools.partial(_HabitatWorkerEnv, fn) for fn in env_fns],
+            process=ProcessConfig.from_cfg(self.cfg),
+            worker_offset=worker_offset,
+            total_local_workers=total_local_workers,
+            render_api="opengl",
+        )
+
+    def close(self):
+        self.env.close()
 
     def _get_env_fns(self):
         env_fn_params = self._get_env_fn_params()
@@ -259,6 +338,16 @@ class HabitatEnv(gym.Env):
                 seed = p["seed"]
 
                 config = get_config(config_path)
+                # Magnum's WindowlessEglApplication maps non-negative gpu_device_id
+                # values to CUDA EGL devices and aborts on compute-only hosts.
+                # Setting -1 lets Magnum select the available Mesa software EGL device.
+                from habitat.config import read_write
+
+                from rlinf.envs.host import HostCapabilities
+
+                if not HostCapabilities.probe().has_hardware_graphics:
+                    with read_write(config):
+                        config.habitat.simulator.habitat_sim_v0.gpu_device_id = -1
 
                 dataset = habitat.datasets.make_dataset(
                     config.habitat.dataset.type,

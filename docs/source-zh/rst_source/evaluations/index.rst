@@ -30,7 +30,7 @@ RLinf 提供统一的具身智能评测入口，支持在仿真或真机环境�
 支持的评测基准
 --------------
 
-下表汇总了 ``evaluations/`` 中可通过 ``evaluations/run_eval.sh`` 直接启动的具身评测基准。
+下表汇总了 ``evaluations/`` 中可通过 ``rlinf eval`` 直接启动的具身评测基准。
 
 .. list-table::
    :header-rows: 1
@@ -52,6 +52,10 @@ RLinf 提供统一的具身智能评测入口，支持在仿真或真机环境�
      - ``behavior_r1pro``\ （50 个家居任务）
      - ``behavior/behavior_openpi_pi05_eval.yaml``
      - :doc:`BEHAVIOR-1K <../examples/embodied/behavior>`
+   * - :doc:`RMBench <guides/rmbench>`
+     - ``observe_and_pickup``
+     - ``rmbench/rmbench_openpi_pi05_eval.yaml``
+     - :doc:`RMBench <../examples/embodied/rmbench>`
    * - :doc:`RoboTwin <guides/robotwin>`
      - ``robotwin_place_empty_cup``、``robotwin_adjust_bottle``、``robotwin_place_shoe``、``robotwin_click_bell``
      - ``robotwin/robotwin_place_empty_cup_openvlaoft_eval.yaml`` 等
@@ -107,17 +111,19 @@ SGLang 服务评测指南
      - 示例配置
      - 训练指南
    * - :doc:`Cosmos3（SGLang） <guides/cosmos3_sglang>`
-     - LIBERO-Spatial（SGLang 具身推理服务）
-     - ``libero/libero_spatial_cosmos3_eval_sglang.yaml``
-     - :doc:`Cosmos3 SFT <../examples/embodied/sft_cosmos3>`
+     - LIBERO-Spatial（SGLang rollout 后端）
+     - ``libero/libero_spatial_cosmos3_edge_eval_sglang.yaml``、``libero/libero_spatial_cosmos3_nano_eval_sglang.yaml``
+     - :doc:`Cosmos3 SFT <../examples/embodied/sft_cosmos3>` · :ref:`Diffusion-NFT <diffusion-nft-cosmos3>`
    * - :doc:`DreamZero（SGLang） <guides/dreamzero_sglang>`
-     - LIBERO-Spatial（SGLang 具身推理服务）
+     - LIBERO-Spatial（SGLang rollout 后端）
      - ``libero/libero_spatial_dreamzero_eval_sglang.yaml``
      - :doc:`DreamZero SFT <../examples/embodied/sft_dreamzero>`
 
 .. note::
 
-   **配置回退：** 若 ``evaluations/<benchmark>/<config>.yaml`` 不存在，``run_eval.sh`` 仅对 ``examples/embodiment/config/`` 中已定义 ``rollout.model``\ （含 ``model_type`` 与 ``num_action_chunks``）的评测就绪配置生效。若要评测只定义了 ``actor.model`` 的训练配置，请按 :doc:`reference/configuration` 将模型预设重绑定到 ``@rollout.model``。标准 LIBERO、LIBERO-PRO 与 LIBERO-PLUS 通过环境变量切换（见 :doc:`guides/libero`）。
+   **配置回退：** 若 ``evaluations/<benchmark>/<config>.yaml`` 不存在，``rlinf eval`` 仅对 ``examples/embodiment/config/`` 中已定义 ``rollout.model`` 的评测就绪配置生效。
+
+   若要评测只定义了 ``actor.model`` 的训练配置，请按 :doc:`reference/configuration` 将模型预设重绑定到 ``@rollout.model``。标准 LIBERO、LIBERO-PRO 与 LIBERO-PLUS 通过环境变量切换（见 :doc:`guides/libero`）。
 
 评测架构
 --------
@@ -145,6 +151,8 @@ SGLang 服务评测指南
         - 统一启动脚本，负责推断 benchmark、准备日志目录与初始化仿真环境。
       * - ``evaluations/behavior/``
         - BEHAVIOR-1K 家居任务评测配置。
+      * - ``evaluations/dexjoco/``
+        - DexJoCo 灵巧操作评测配置。
       * - ``evaluations/geniesim/``
         - GenieSim 服务化仿真评测配置。
       * - ``evaluations/libero/``
@@ -155,6 +163,8 @@ SGLang 服务评测指南
         - PolaRiS 桌面操作评测配置。
       * - ``evaluations/realworld/``
         - Franka 单臂、Dual Franka RTC 与 Dual YAM 真机评测配置。
+      * - ``evaluations/rmbench/``
+        - RMBench 双臂 Aloha 评测配置。
       * - ``evaluations/robocasa365/``
         - RoboCasa365 pretrain 任务切片评测配置。
       * - ``evaluations/robodojo/``
@@ -184,7 +194,7 @@ SGLang 服务评测指南
       :link: reference/cli
       :link-type: doc
 
-      ``run_eval.sh`` 用法与 Hydra 覆盖。
+      ``rlinf eval`` 用法与 Hydra 覆盖。
 
    .. grid-item-card:: 模型
       :link: reference/models

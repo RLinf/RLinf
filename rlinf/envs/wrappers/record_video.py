@@ -15,12 +15,14 @@
 import numbers
 import os
 import warnings
+from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Optional
 
 import gymnasium as gym
 import imageio
 import numpy as np
+from omegaconf import OmegaConf
 
 try:
     import torch
@@ -62,7 +64,13 @@ class RecordVideo(gym.Wrapper):
             ``video_cfg.fps``, environment config/metadata, then fallback ``30``.
     """
 
-    def __init__(self, env: gym.Env, video_cfg, fps: Optional[int] = None):
+    def __init__(
+        self,
+        env: gym.Env,
+        video_cfg,
+        fps: Optional[int] = None,
+        video_sub_dir: Optional[str] = None,
+    ):
         """Initialize the wrapper and set FPS/config."""
         if isinstance(env, gym.Env):
             super().__init__(env)
@@ -72,7 +80,11 @@ class RecordVideo(gym.Wrapper):
         if not hasattr(env, "seed"):
             raise AttributeError("Environment must have 'seed' attribute")
 
+        if isinstance(video_cfg, Mapping) and not OmegaConf.is_config(video_cfg):
+            video_cfg = OmegaConf.create(dict(video_cfg))
         self.video_cfg = video_cfg
+        self._video_sub_dir = video_sub_dir
+        self._closed = False
         self.render_images: list[np.ndarray] = []
         self.video_cnt = 0
         self._num_envs = getattr(env, "num_envs", 1)
@@ -83,6 +95,18 @@ class RecordVideo(gym.Wrapper):
             self._fps = fps
         else:
             self._fps = self._get_fps_from_env(env)
+
+    @classmethod
+    def from_cfg(
+        cls,
+        env: gym.Env,
+        video_cfg: Any,
+        *,
+        fps: Optional[int] = None,
+        video_sub_dir: Optional[str] = None,
+    ) -> "RecordVideo":
+        """Construct :class:`RecordVideo` from a Hydra or plain-dict ``video_cfg`` block."""
+        return cls(env, video_cfg, fps=fps, video_sub_dir=video_sub_dir)
 
     @property
     def is_start(self):
@@ -388,18 +412,47 @@ class RecordVideo(gym.Wrapper):
                     obs_list = [obs_list[i] for i in valid_indices]
                     if isinstance(infos_list, (list, tuple)):
                         infos_list = [infos_list[i] for i in valid_indices]
+                    spans: list[tuple[int, int]] = []
+                    start = 0
+                    for idx in valid_indices:
+                        spans.append((start, idx + 1))
+                        start = idx + 1
                     if (
                         torch is not None
                         and isinstance(rewards, torch.Tensor)
                         and rewards.ndim == 2
                     ):
-                        rewards = rewards[:, valid_indices]
+                        rewards = torch.stack(
+                            [rewards[:, lo:hi].sum(dim=1) for lo, hi in spans],
+                            dim=1,
+                        )
+                    elif isinstance(rewards, np.ndarray) and rewards.ndim == 2:
+                        rewards = np.stack(
+                            [rewards[:, lo:hi].sum(axis=1) for lo, hi in spans],
+                            axis=1,
+                        )
                     if (
                         torch is not None
                         and isinstance(terminations, torch.Tensor)
                         and terminations.ndim == 2
                     ):
-                        terminations = terminations[:, valid_indices]
+                        terminations = torch.stack(
+                            [
+                                terminations[:, lo:hi].bool().any(dim=1)
+                                for lo, hi in spans
+                            ],
+                            dim=1,
+                        )
+                    elif (
+                        isinstance(terminations, np.ndarray) and terminations.ndim == 2
+                    ):
+                        terminations = np.stack(
+                            [
+                                terminations[:, lo:hi].astype(bool).any(axis=1)
+                                for lo, hi in spans
+                            ],
+                            axis=1,
+                        )
 
             final_obs = None
             last_info = None
@@ -435,7 +488,7 @@ class RecordVideo(gym.Wrapper):
         self.record_video_in_result(result)
         return result
 
-    def flush_video(self, video_sub_dir: Optional[str] = None):
+    def flush_video(self, video_sub_dir: Optional[str] = None, *, _seed: Any = None):
         """Write buffered frames to an MP4 file.
 
         The encode happens on the background thread pool, but we wait for the
@@ -449,11 +502,11 @@ class RecordVideo(gym.Wrapper):
         if not self.render_images:
             return
 
-        output_dir = os.path.join(
-            self.video_cfg.video_base_dir, f"seed_{self.env.seed}"
-        )
-        if video_sub_dir is not None:
-            output_dir = os.path.join(output_dir, f"{video_sub_dir}")
+        seed = self.env.seed if _seed is None else _seed
+        sub_dir = self._video_sub_dir if video_sub_dir is None else video_sub_dir
+        output_dir = os.path.join(self.video_cfg.video_base_dir, f"seed_{seed}")
+        if sub_dir is not None:
+            output_dir = os.path.join(output_dir, f"{sub_dir}")
 
         os.makedirs(output_dir, exist_ok=True)
         mp4_path = os.path.join(output_dir, f"{self.video_cnt}.mp4")
@@ -490,10 +543,19 @@ class RecordVideo(gym.Wrapper):
         self._save_futures = [f for f in self._save_futures if not f.done()]
 
     def close(self):
-        """Wait for pending video writes before closing."""
-        self._executor.shutdown(wait=True)
-        self._save_futures = []
-        return super().close()
+        """Close the wrapped environment, flush buffered frames, and shut down the encoder."""
+        if self._closed:
+            return None
+        self._closed = True
+        seed = self.env.seed
+        try:
+            return super().close()
+        finally:
+            try:
+                self.flush_video(_seed=seed)
+            finally:
+                self._executor.shutdown(wait=True)
+                self._save_futures = []
 
     def update_reset_state_ids(self):
         if hasattr(self.env, "update_reset_state_ids"):

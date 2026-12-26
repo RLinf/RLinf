@@ -17,7 +17,6 @@ import atexit
 import contextlib
 import copy
 import dataclasses
-import importlib
 import logging
 import os
 import re
@@ -27,6 +26,10 @@ from pathlib import Path
 from typing import Any, Callable, Optional, Protocol, TextIO
 
 import torch
+
+from rlinf.utils.ext_module import (
+    load_user_extension_module as _load_user_extension_module,
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -75,35 +78,13 @@ def without_http_proxies():
 
 
 def load_user_extension_module(logger: Optional[logging.Logger] = None) -> None:
-    """Import ``RLINF_EXT_MODULE`` and call ``register()`` when defined."""
+    """Import ``RLINF_EXT_MODULE`` and call ``register()`` once per module."""
     from .cluster import Cluster, ClusterEnvVar
 
-    ext_module_name = Cluster.get_sys_env_var(ClusterEnvVar.EXT_MODULE)
-    if ext_module_name is None:
+    ext_module_spec = Cluster.get_sys_env_var(ClusterEnvVar.EXT_MODULE)
+    if not ext_module_spec:
         return
-
-    log = logger or logging.getLogger(__name__)
-    try:
-        ext_module = importlib.import_module(ext_module_name)
-        if hasattr(ext_module, "register"):
-            ext_module.register()
-            log.debug(
-                "Loaded extension module '%s' and called register()",
-                ext_module_name,
-            )
-        else:
-            log.warning(
-                "Extension module '%s' has no register() function",
-                ext_module_name,
-            )
-    except ImportError as e:
-        log.warning(
-            "Failed to import extension module '%s': %s",
-            ext_module_name,
-            e,
-        )
-    except Exception:
-        log.exception("Error loading extension module '%s'", ext_module_name)
+    _load_user_extension_module(logger=logger, ext_module_spec=ext_module_spec)
 
 
 class DistributedRayLogCollector:

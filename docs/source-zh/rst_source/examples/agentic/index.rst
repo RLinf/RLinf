@@ -3,7 +3,7 @@ Agent 与 LLM
 
 基于 RLinf 的分布式 worker 运行时、Megatron / FSDP 训练后端与 SGLang / vLLM 推理引擎，覆盖 **推理训练**\ （文本与多模态）、**Agent 训练**\ （多轮工具调用、多 Agent 与在线代码补全）以及 **图像与视频生成**。
 
-运行推理或 Agent 示例前，先按 :doc:`安装 <../../start/installation>` 执行 ``bash requirements/install.sh agentic``；图像与视频生成示例使用 ``bash requirements/install.sh embodied --model diffusion``。
+运行推理或 Agent 示例前，先按 :doc:`安装 <../../start/installation>` 执行 ``rlinf install agentic``；图像与视频生成示例使用 ``rlinf install embodied --model diffusion``。
 
 按方向选择
 ----------

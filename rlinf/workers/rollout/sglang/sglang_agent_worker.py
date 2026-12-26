@@ -12,15 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import asyncio
 import time
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
-import uvicorn
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from aiohttp import web
 from omegaconf import DictConfig
-from starlette.responses import Response
 
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
@@ -71,28 +67,33 @@ class SGLangAgentWorkerWithHTTPServer(SGLangWorker):
         self._http_server_port = (
             int(server_cfg.get("port", http_server_port)) + self._rank
         )
+        self._http_server_name = f"agent_http_{self._rank}"
         self._http_server = None
-        self._http_server_task = None
-        self._http_app = None
+        self._http_server_started = False
         self._openai_serving_chat = None
 
         self._setup_http_routes()
 
     def _setup_http_routes(self):
-        app = FastAPI(title="SGLangWorker-HTTP", version="1.0.0")
+        server = self.create_http_server(
+            self._http_server_name,
+            host=self._http_server_host,
+            port=self._http_server_port,
+            register=True,
+        )
 
-        @app.post("/v1/chat/completions")
-        async def handle_chat_completion(raw_request: Request):
-            body = await raw_request.json()
-            _patch_chat_body_assistant_content(body)
-            request = ChatCompletionRequest.model_validate(body)
+        @server.post("/v1/chat/completions")
+        async def handle_chat_completion(body: Any):
+            payload = body if isinstance(body, dict) else {}
+            _patch_chat_body_assistant_content(payload)
+            request = ChatCompletionRequest.model_validate(payload)
             return await self._handle_chat_completion(request)
 
-        @app.get("/health")
+        @server.get("/health")
         async def handle_health():
             return {"status": "healthy", "model": "sglang-model"}
 
-        @app.get("/")
+        @server.get("/")
         async def handle_root():
             return {
                 "service": "SGLang HTTP Server",
@@ -100,16 +101,7 @@ class SGLangAgentWorkerWithHTTPServer(SGLangWorker):
                 "endpoints": ["/v1/chat/completions", "/health"],
             }
 
-        self._http_app = app
-        self._http_server = uvicorn.Server(
-            uvicorn.Config(
-                app,
-                host=self._http_server_host,
-                port=self._http_server_port,
-                log_level="warning",
-                access_log=False,
-            )
-        )
+        self._http_server = server
 
     def _init_openai_serving(self) -> None:
         if _LEGACY_OPENAI:
@@ -187,7 +179,7 @@ class SGLangAgentWorkerWithHTTPServer(SGLangWorker):
             # Align SGLang 0.4.x behavior with 0.5.2: tool-call parse failure should not
             # fail the entire request. Legacy adapter returns ORJSONResponse(400) for this
             # specific case; we downgrade it to a normal chat completion response.
-            if isinstance(response, Response):
+            if not hasattr(response, "model_dump"):
                 body = getattr(response, "body", b"") or b""
                 status_code = int(getattr(response, "status_code", 0) or 0)
                 if (
@@ -226,35 +218,37 @@ class SGLangAgentWorkerWithHTTPServer(SGLangWorker):
             return response_dict
 
         except Exception as e:
-            return JSONResponse(
-                status_code=500,
-                content={"error": {"message": str(e), "type": type(e).__name__}},
+            return web.json_response(
+                {"error": {"message": str(e), "type": type(e).__name__}},
+                status=500,
             )
 
-    def http_server_start(self):
-        if self._http_server_task is not None:
+    async def http_server_start(self):
+        if self._http_server_started:
             self.log_warning("HTTP server is already running")
             return
-
-        self._http_server_task = asyncio.create_task(self._http_server.serve())
+        if self._http_server is None:
+            self._setup_http_routes()
+        await self._http_server.start()
+        self._http_server_port = self._http_server.port
+        self._http_server_started = True
         self.log_info(
             f"HTTP server started on {self._http_server_host}:{self._http_server_port}"
         )
 
     async def http_server_stop(self):
-        if self._http_server_task is None:
+        if not self._http_server_started and self._http_server is None:
             return
-
-        self._http_server.should_exit = True
-        await self._http_server_task
-        self._http_server_task = None
+        await self.close_http_server(self._http_server_name)
+        self._http_server = None
+        self._http_server_started = False
         self.log_info("HTTP server stopped")
 
     async def init_worker(self):
         await super().init_worker()
 
         self._init_openai_serving()
-        self.http_server_start()
+        await self.http_server_start()
 
     def get_server_address(self) -> str:
         host = self._http_server_host

@@ -34,13 +34,13 @@ Overview
 
       16 nodes default (single-node quick start ≥ 2 / 4 GPUs)
 
-| **What you'll do:** install ``agentic`` deps → download model and AReaL-boba data → launch ``run_main_grpo_math.sh`` → track curves and evaluate.
+| **What you'll do:** install ``agentic`` deps → download model and AReaL-boba data → launch ``rlinf train`` → track curves and evaluate.
 | **Prerequisites:** :doc:`Installation & Hardware </rst_source/start/installation>` · 2+ GPUs (1.5B) or 4+ GPUs (7B) for single-node quick start; 16 nodes for the default config.
 
 Setup and Run
 -------------
 
-In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images are available on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__.
+In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images are available on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__.
 
 .. tab-set::
 
@@ -51,7 +51,8 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install agentic && source .venv/bin/activate
 
       **2. Download**
 
@@ -70,7 +71,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash examples/reasoning/run_main_grpo_math.sh qwen2.5-1.5b-grpo-megatron \
+         rlinf train qwen2.5-1.5b-grpo-megatron \
            cluster.num_nodes=1 \
            rollout.model.model_path=./DeepSeek-R1-Distill-Qwen-1.5B \
            actor.tokenizer.tokenizer_model=./DeepSeek-R1-Distill-Qwen-1.5B \
@@ -84,7 +85,8 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install agentic && source .venv/bin/activate
 
       **2. Download**
 
@@ -103,7 +105,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash examples/reasoning/run_main_grpo_math.sh qwen2.5-7b-grpo-megatron \
+         rlinf train qwen2.5-7b-grpo-megatron \
            cluster.num_nodes=1 \
            rollout.model.model_path=./DeepSeek-R1-Distill-Qwen-7B \
            actor.tokenizer.tokenizer_model=./DeepSeek-R1-Distill-Qwen-7B \
@@ -114,7 +116,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
    - **Full 16-node run:** start a Ray cluster following :doc:`/rst_source/guides/multi_node`, then run the launch command on the head node without ``cluster.num_nodes=1`` using shared storage paths.
 
-   - **vLLM rollout backend:** install with ``bash requirements/install.sh agentic --engine vllm`` and append ``rollout.rollout_backend=vllm``. See :doc:`Rollout Engine Versions </rst_source/guides/version>` and :doc:`Training configuration </rst_source/reference/configuration>`.
+   - **vLLM rollout backend:** install with ``rlinf install agentic --engine vllm`` and append ``rollout.rollout_backend=vllm``. See :doc:`Rollout Engine Versions </rst_source/guides/version>` and :doc:`Training configuration </rst_source/reference/configuration>`.
 
    - **Custom dataset format:** the default config reads ``prompt`` and ``solutions`` (boxed answers, rewarded +5 / -5). Override ``data.prompt_key`` and ``data.answer_key`` for other schemas, and set ``data.apply_chat_template=True`` when prompts are chat message lists.
 

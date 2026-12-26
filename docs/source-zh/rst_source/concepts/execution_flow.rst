@@ -16,7 +16,7 @@ RLinf 的每次训练任务都按四个运行时阶段推进：入口脚本加�
 阶段 1：配置加载与集群启动
 --------------------------
 
-启动脚本（例如具身训练的 ``examples/embodiment/run_embodiment.sh`` 或数学推理的 ``examples/reasoning/run_main_grpo_math.sh``）调用对应的 Python 入口脚本（``examples/embodiment/train_embodied_agent.py`` 或 ``examples/reasoning/main_grpo.py``）。入口脚本校验 Hydra YAML 配置后，初始化全局单例 ``Cluster``。
+``rlinf train`` / ``rlinf eval``\ （或对应的启动脚本，例如 ``examples/embodiment/run_embodiment.sh``）调用 Python 入口脚本（``examples/embodiment/train_embodied_agent.py`` 或 ``examples/reasoning/main_grpo.py``）。入口脚本校验 Hydra YAML 配置后，初始化全局单例 ``Cluster``。
 
 ``Cluster`` 连接 Ray、探测各节点的 CPU 与加速器拓扑，并拉起负责节点管理、worker 生命周期管理与集合通信的全局服务。多节点运行时，需先在每个节点导出唯一的 ``RLINF_NODE_RANK`` 并启动 Ray，再仅在头节点运行入口脚本。
 

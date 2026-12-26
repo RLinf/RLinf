@@ -13,7 +13,8 @@
 # limitations under the License.
 
 import os
-from collections.abc import Callable
+import sys
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Optional, Protocol, Union
 
 import numpy as np
@@ -441,3 +442,185 @@ def partition_success_seeds(
 
     keep_count = (worker_seeds.numel() // num_group) * num_group
     return worker_seeds[:keep_count]
+
+
+def parse_short_memory_config(
+    short_memory: Mapping[str, Any] | None,
+) -> tuple[int, int, float] | None:
+    """Validate ``short_memory`` settings and return ``(num_frames, stride, fps)``."""
+    if short_memory is None:
+        return None
+    num_frames = int(short_memory["num_frames"])
+    stride = int(short_memory["stride"])
+    fps = float(short_memory["fps"])
+    if num_frames < 1 or stride < 1 or fps <= 0:
+        raise ValueError(
+            "short_memory requires num_frames >= 1, stride >= 1, and fps > 0, "
+            f"got {short_memory}."
+        )
+    return num_frames, stride, fps
+
+
+def resolve_skip_intermediate_renders(
+    cfg: Any,
+    *,
+    default: bool = True,
+) -> bool:
+    """Resolve ``skip_intermediate_renders`` for a chunk-stepped simulator.
+
+    Defaults to ``False`` when per-step observations are required by
+    ``data_collection.enabled``, ``short_memory``, or eval video recording
+    (``is_eval=True`` with ``video_cfg.save_video=True``). Raises
+    ``ValueError`` if ``skip_intermediate_renders`` is explicitly set to
+    ``True`` alongside ``data_collection.enabled`` or ``short_memory``.
+    """
+    from omegaconf import OmegaConf
+
+    def _select(key: str) -> Any:
+        if OmegaConf.is_config(cfg):
+            return OmegaConf.select(cfg, key, default=None)
+        if isinstance(cfg, Mapping):
+            cur: Any = cfg
+            for part in key.split("."):
+                if not isinstance(cur, Mapping) or part not in cur:
+                    return None
+                cur = cur[part]
+            return cur
+        return None
+
+    explicit = _select("skip_intermediate_renders")
+    collect_enabled = bool(_select("data_collection.enabled") or False)
+    short_memory = _select("short_memory")
+    is_eval = bool(_select("is_eval") or False)
+    save_video = bool(_select("video_cfg.save_video") or False)
+    if explicit is not None:
+        skip = bool(explicit)
+        if skip and collect_enabled:
+            raise ValueError(
+                "data_collection.enabled requires skip_intermediate_renders=False "
+                "to record observations for every control step."
+            )
+        if skip and short_memory is not None:
+            raise ValueError(
+                "short_memory requires skip_intermediate_renders=False "
+                "to record every control step."
+            )
+        return skip
+    if collect_enabled or short_memory is not None or (is_eval and save_video):
+        return False
+    return bool(default)
+
+
+def disable_skip_intermediate_renders(env: Any) -> bool:
+    """Disable intermediate render skipping on ``env`` or its wrapped base env.
+
+    Walks the wrapper chain so wrappers that require per-step observations
+    (such as :class:`CollectEpisode`) disable render skipping directly through
+    the environment contract regardless of config flags.
+
+    Returns:
+        ``True`` if an underlying environment exposed ``skip_intermediate_renders``
+        and it was updated to ``False``; ``False`` otherwise.
+    """
+    inner = env
+    while inner is not None:
+        if "skip_intermediate_renders" in getattr(inner, "__dict__", ()):
+            inner.skip_intermediate_renders = False
+            return True
+        inner = getattr(inner, "env", None)
+    return False
+
+
+def _make_noop_robosuite_sensor(orig_sensor: Any) -> Callable[[Any], np.ndarray]:
+    """Return a no-op robosuite sensor callable preserving ``__modality__``."""
+
+    def _noop_sensor(_obs_cache: Any) -> np.ndarray:
+        return np.empty((0,), dtype=np.uint8)
+
+    modality = getattr(orig_sensor, "__modality__", None)
+    if modality is not None:
+        _noop_sensor.__modality__ = modality
+    return _noop_sensor
+
+
+def set_robosuite_camera_rendering(
+    observables: Mapping[str, Any] | None,
+    names: Sequence[str],
+    enabled: bool,
+    saved_sensors: dict[str, tuple[Any, Any]],
+) -> None:
+    """Toggle robosuite camera rendering without freezing observable clocks.
+
+    Keeping ``obs._enabled = True`` and swapping ``obs._sensor`` to a no-op
+    lets robosuite's ``Observable.update()`` keep advancing its internal
+    sampling timer identically to baseline, so re-enabling on the target step
+    renders at the exact same MuJoCo substep. Entries are keyed by observable
+    object identity so a ``hard_reset`` that rebuilds observables never
+    restores a stale sensor closure.
+    """
+    if observables is None:
+        return
+    for name in names:
+        obs = observables.get(name)
+        if obs is None:
+            continue
+        orig_sensor = getattr(obs, "_sensor", None)
+        if callable(orig_sensor):
+            if not enabled:
+                saved = saved_sensors.get(name)
+                if saved is None or saved[0] is not obs:
+                    saved_sensors[name] = (obs, orig_sensor)
+                    obs._sensor = _make_noop_robosuite_sensor(orig_sensor)
+            else:
+                saved = saved_sensors.pop(name, None)
+                if saved is not None and saved[0] is obs:
+                    obs._sensor = saved[1]
+        else:
+            obs._enabled = enabled
+
+
+def restore_camera_rendering(env_target: Any) -> None:
+    """Re-enable camera rendering in ``finally`` without masking an active error.
+
+    When an exception is already unwinding (for example, a worker crash or RPC
+    timeout that faulted the ``BatchVectorEnv`` pool), secondary errors from
+    restoring rendering are suppressed so the original failure propagates.
+    """
+    if sys.exc_info()[0] is None:
+        env_target.set_camera_rendering(True)
+        return
+    try:
+        env_target.set_camera_rendering(True)
+    except Exception:
+        pass
+
+
+def short_memory_window_capacity(num_frames: int, stride: int) -> int:
+    """Return the ring-buffer capacity needed for ``num_frames`` at ``stride``."""
+    return (num_frames - 1) * stride + 1
+
+
+def sample_short_memory_frames(
+    frames: Sequence[Any],
+    num_frames: int,
+    stride: int,
+    fps: float,
+    step_fn: Callable[[Any], int | float] | None = None,
+) -> tuple[list[Any], int, np.ndarray, np.ndarray]:
+    """Sample oldest-to-current strided frames with left-padding mask and offsets."""
+    selected = list(frames)[::-stride][:num_frames]
+    selected.reverse()
+    missing = num_frames - len(selected)
+    frame_mask = np.arange(num_frames) >= missing
+    time_offsets = np.zeros(num_frames, dtype=np.float32)
+    if selected:
+        if step_fn is not None:
+            current_step = step_fn(selected[-1])
+            deltas = np.array(
+                [step_fn(frame) - current_step for frame in selected],
+                dtype=np.float32,
+            )
+        else:
+            deltas = np.arange(-(len(selected) - 1), 1, dtype=np.float32) * stride
+        time_offsets[missing:] = deltas / fps
+    return selected, missing, frame_mask, time_offsets

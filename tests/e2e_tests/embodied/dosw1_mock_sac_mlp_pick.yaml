@@ -41,6 +41,7 @@ cluster:
             camera_serials: [MOCK0001, MOCK0002, MOCK0003]
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: /workspace/results/dosw1_mock_sac_mlp_pick

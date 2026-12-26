@@ -259,11 +259,8 @@ def abandon(group: "WorkerGroup") -> None:
     Used while rolling back a failed connect, so a teardown problem must not
     replace the failure being reported.
     """
-    close = getattr(group, "_close", None)
-    if not callable(close):
-        return
     try:
-        close()
+        group.shutdown()
     except Exception as teardown:
         get_logger().warning(
             "Could not release the worker for a connection that failed to open: %s",
@@ -276,6 +273,4 @@ def shutdown(group: "WorkerGroup") -> None:
     try:
         group.disconnect().wait()
     finally:
-        close = getattr(group, "_close", None)
-        if callable(close):
-            close()
+        group.shutdown()
