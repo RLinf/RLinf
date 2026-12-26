@@ -8,10 +8,6 @@ to reallocate GPU resources without stopping training.
 
 For general runtime worker-group scaling, dynamic node joining, and worker fault tolerance across any backend, see :doc:`elastic_scaling`.
 
-.. warning::
-
-   **Legacy environment prerequisite:** Dynamic scheduling requires a dedicated **Megatron-LM 0.11** checkout plus the external prebuilt resharding package (``params_resharding_release``), which is incompatible with the default ``rlinf install agentic`` environment (Megatron-LM 0.18). For a runnable reference config, see ``examples/reasoning/config/math/qwen2.5-1.5b-grpo-megatron-dynamic.yaml`` (launch with ``rlinf train qwen2.5-1.5b-grpo-megatron-dynamic`` after preparing the prerequisites below).
-
 Online Scaling Mechanism
 ------------------------
 
@@ -76,37 +72,22 @@ How to Use Dynamic Scheduling
 Prerequisites
 ^^^^^^^^^^^^^
 
-.. warning::
-
-   Online scaling requires a dedicated **Megatron-LM 0.11** environment rather than the default ``rlinf install agentic`` virtual environment (which installs Megatron-LM 0.18).
-
-1) Prepare Megatron-LM online scaling dependency (prebuilt):
+Dynamic scheduling requires ElasticMegatron and NVIDIA's **Megatron-LM 0.11**.
+Run these commands from the RLinf root to put version 0.11 ahead of the
+Megatron-LM 0.18 installation that ships with ``rlinf install agentic``.
 
 .. code-block:: bash
 
-    WORKSPACE=YourWorkspace
-    cd $WORKSPACE
-    git clone https://github.com/i-Taozi/params_resharding_release.git
-    export PYTHONPATH=$PYTHONPATH:$WORKSPACE/params_resharding_release
+    git clone -b core_r0.11.0 https://github.com/NVIDIA/Megatron-LM.git ../Megatron-LM-011
+    git clone https://github.com/infinigence/ElasticMegatron.git ../ElasticMegatron
+    export PYTHONPATH="$PWD/../Megatron-LM-011:$PWD/../ElasticMegatron${PYTHONPATH:+:$PYTHONPATH}"
 
-This repository provides the compiled artifacts for Megatron-LM online scaling. The source code will be released in future.
-
-2) Megatron must be version 0.11. Fetch 0.11 separately:
+Set the model and dataset paths in ``examples/reasoning/config/math/qwen2.5-1.5b-grpo-megatron-dynamic.yaml``,
+then start training in the same shell.
 
 .. code-block:: bash
 
-    WORKSPACE=YourWorkspace
-    cd $WORKSPACE
-    git clone -b core_r0.11.0 https://github.com/NVIDIA/Megatron-LM.git
-    export PYTHONPATH=$PYTHONPATH:$WORKSPACE/Megatron-LM
-
-.. important::
-    If you use ``torch >= 2.6.0``, Megatron-LM 0.11 may raise errors due to the default ``torch.load`` behavior.
-    Clone the modified Megatron-LM 0.11 branch instead:
-
-    .. code-block:: bash
-
-        git clone -b core_v0.11.0_rlinf https://github.com/RLinf/Megatron-LM.git
+    rlinf train qwen2.5-1.5b-grpo-megatron-dynamic
 
 Configuration Example
 ^^^^^^^^^^^^^^^^^^^^^

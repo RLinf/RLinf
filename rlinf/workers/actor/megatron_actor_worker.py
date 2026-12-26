@@ -46,13 +46,6 @@ from rlinf.workers.rollout.utils import (
     instance_ids_to_entry_process_ranks,
 )
 
-try:
-    from params_resharding import nccl_group_recreate
-
-    HAVE_RESHARDING = True
-except ImportError:
-    HAVE_RESHARDING = False
-
 
 class MegatronActor(MegatronWorker):
     """Megatron-backed actor worker for distributed policy training.
@@ -460,6 +453,8 @@ class MegatronActor(MegatronWorker):
         Sync the model's full state dict to the rollout worker.
         """
         if self.recreate_nccl_groups:
+            from elastic_megatron import nccl_group_recreate
+
             nccl_group_recreate()
         if not self.is_running:
             return

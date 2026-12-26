@@ -17,7 +17,7 @@ import importlib.util
 import inspect
 import itertools
 import os
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, Iterator, Optional
 
@@ -180,19 +180,31 @@ class LinearForLastLayer(torch.nn.Linear):
         return logits, None
 
 
-def patch_load_checkpoint_to_be_non_strict(enable: bool):
-    @contextmanager
-    def context():
-        load_checkpoint_orig = megatron.training.training.load_checkpoint
-        load_checkpoint_patched = partial(load_checkpoint_orig, strict=False)
-        megatron.training.training.load_checkpoint = load_checkpoint_patched
-        yield
-        megatron.training.training.load_checkpoint = load_checkpoint_orig
+def _load_trusted_checkpoint(*args, **kwargs):
+    """Load Megatron training metadata with PyTorch 2.6+ from a trusted checkpoint."""
+    original_load = torch.load
+    torch.load = partial(original_load, weights_only=False)
+    try:
+        return load_checkpoint(*args, **kwargs)
+    finally:
+        torch.load = original_load
 
-    if enable:
-        return context()
-    else:
-        return nullcontext()
+
+@contextmanager
+def _patch_initial_checkpoint_load(is_critic: bool) -> Iterator[None]:
+    """Route Megatron's internal checkpoint read through the same loader as resume."""
+    training = megatron.training.training
+    original_load = training.load_checkpoint
+    # The critic replaces the checkpoint's output layer with a value head.
+    training.load_checkpoint = (
+        partial(_load_trusted_checkpoint, strict=False)
+        if is_critic
+        else _load_trusted_checkpoint
+    )
+    try:
+        yield
+    finally:
+        training.load_checkpoint = original_load
 
 
 @torch.no_grad()
@@ -455,12 +467,7 @@ class MegatronModelManager:
                 self.setup_mbridge_model_and_optimizer()
             )
         else:
-            # if it is the critic model, then we must set the strict parameter
-            # of load_checkpoint to false, because we replaced
-            # the output layer of the critic model to value head,
-            # resulting in a mismatch with the checkpoint.
-            enable_none_strict = self.is_dedicated_critic_model
-            with patch_load_checkpoint_to_be_non_strict(enable=enable_none_strict):
+            with _patch_initial_checkpoint_load(self.is_dedicated_critic_model):
                 self.model, self.optimizer, self.lr_scheduler = (
                     setup_model_and_optimizer(
                         model_provider_func=self.model_provider_func,
@@ -869,25 +876,14 @@ class MegatronModelManager:
             args.load = load_path
             if self.mbridge:
                 args.phase_transition_iterations = None
-            # [torch>=2.6 defaults torch.load to weights_only=True
-            original_torch_load = torch.load
-
-            def trusted_torch_load(*load_args, **load_kwargs):
-                load_kwargs.setdefault("weights_only", False)
-                return original_torch_load(*load_args, **load_kwargs)
-
-            torch.load = trusted_torch_load
             cpu_offload_enabled = bool(getattr(args, "optimizer_cpu_offload", False))
-            try:
-                with _patch_mcore_cpu_offload_checkpoint_load(cpu_offload_enabled):
-                    load_checkpoint(
-                        self.model,
-                        self.optimizer,
-                        self.lr_scheduler,
-                        checkpointing_context=self.checkpoint_context,
-                    )
-            finally:
-                torch.load = original_torch_load
+            with _patch_mcore_cpu_offload_checkpoint_load(cpu_offload_enabled):
+                _load_trusted_checkpoint(
+                    self.model,
+                    self.optimizer,
+                    self.lr_scheduler,
+                    checkpointing_context=self.checkpoint_context,
+                )
 
     def load_state_dict(self, state_dict, strict=True):
         if len(self.model) == 1:
