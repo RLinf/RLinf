@@ -4675,25 +4675,20 @@ class TestSchedulerRuntimeVerification:
         spec = SchedulerSpec()
         assert spec.consume_trace_file(trace_path) > 0
 
-    def test_command_supersede_epoch_guard_and_scale_down_recheck(
+    def test_command_manager_supersede_fails_orphaned_requests(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
-        """Regression tests for CommandManager supersede T2, expected_epoch guard, rendezvous abort epoch advance, _init_group T4 balance, and scale_down re-cancel."""
+        """CommandManager.register_worker superseding an active incarnation fails orphaned pending requests."""
         import asyncio
-        from unittest import mock
 
-        trace_path = str(tmp_path / "r8_regressions.jsonl")
+        trace_path = str(tmp_path / "cmd_supersede.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
 
-        from rlinf.scheduler.connection.rendezvous import ClusterRendezvous
-        from rlinf.scheduler.connection.spec import ConnectionOptions, ConnectionSpec
         from rlinf.scheduler.manager.command_manager import CommandManager
-        from rlinf.scheduler.manager.connection_manager import ConnectionManager
         from rlinf.scheduler.worker.worker import WorkerCMD
-        from rlinf.scheduler.worker.worker_group import WorkerGroup
 
-        # 1. CommandManager.register_worker superseding an active incarnation must
-        #    fail orphaned pending requests and clear owned response queues (T2).
+        # CommandManager.register_worker superseding an active incarnation must
+        # fail orphaned pending requests and clear owned response queues (T2).
         async def _check_cmd_supersede():
             cm = CommandManager()
             addr = WorkerAddress("w_sup", 0)
@@ -4788,10 +4783,22 @@ class TestSchedulerRuntimeVerification:
                 await cm.get_response("req-mt-1", nowait=True)
 
         asyncio.run(_check_cmd_supersede())
+        spec = SchedulerSpec()
+        assert spec.consume_trace_file(trace_path) > 0
 
-        # 2. ConnectionManager.advance_connection_epoch(expected_epoch=...)
-        #    advances only when current epoch matches, and raise_if_rendezvous_should_abort
-        #    clears ghost barrier membership at barrier_epoch without disturbing newer epochs.
+    def test_connection_manager_expected_epoch_and_rendezvous_abort_guard(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """expected_epoch guards advance_connection_epoch and rendezvous abort clears ghost barriers."""
+        from unittest import mock
+
+        trace_path = str(tmp_path / "epoch_guard.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        from rlinf.scheduler.connection.rendezvous import ClusterRendezvous
+        from rlinf.scheduler.connection.spec import ConnectionOptions, ConnectionSpec
+        from rlinf.scheduler.manager.connection_manager import ConnectionManager
+
         conn_mgr = ConnectionManager()
         pg_name = "cg-epoch-guard"
         conn_mgr.join_connection_barrier(pg_name, 0, "w0:0")
@@ -4873,11 +4880,20 @@ class TestSchedulerRuntimeVerification:
         with pytest.raises(TransportError, match="aborted before init"):
             cg._ensure_initialized(ConnectionOptions(retry_on_peer_death=False))
         assert not cg._aborted_event.is_set()
+        spec = SchedulerSpec()
+        assert spec.consume_trace_file(trace_path) > 0
 
-        # 4. An active in-flight call marked cancelled by scale_down(force=True)
-        #    must fail terminally rather than replaying onto a subsequent
-        #    scale_up replacement actor.
+    def test_cancelled_inflight_call_does_not_replay_after_scale_up(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """An in-flight call cancelled by force scale_down fails terminally even after scale_up."""
+        from unittest import mock
+
+        trace_path = str(tmp_path / "cancel_no_replay.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
         from rlinf.scheduler.worker.worker_group import (
+            WorkerGroup,
             WorkerGroupFuncExecutionError,
             WorkerGroupFuncResult,
         )
@@ -4924,9 +4940,19 @@ class TestSchedulerRuntimeVerification:
                 res_c.wait()
             actor_b.step.remote.assert_not_called()
             assert wg_c._workers == [WorkerGroup.WorkerRank(actor_b, 0)]
+        spec = SchedulerSpec()
+        assert spec.consume_trace_file(trace_path) > 0
 
-        # 5. Worker.broadcast with >=11 ranks passes numeric-sorted conn_name to
-        #    _run_connection_op_with_retry so liveness checks match connect.
+    def test_worker_broadcast_numeric_conn_name_and_recovery_budget_guards(self):
+        """Broadcast uses numeric-sorted conn_name and recovery guards prevent unbudgeted or cancelled replay."""
+        from unittest import mock
+
+        from rlinf.scheduler.connection.rendezvous import ClusterRendezvous
+        from rlinf.scheduler.manager.connection_manager import ConnectionManager
+        from rlinf.scheduler.worker.worker_group import WorkerGroup
+
+        # Worker.broadcast with >=11 ranks passes numeric-sorted conn_name to
+        # _run_connection_op_with_retry so liveness checks match connect.
         w_bcast = Worker.__new__(Worker)
         w_bcast._worker_address = WorkerAddress("rollout", 2)
         w_bcast._lock = threading.Lock()
@@ -4975,8 +5001,70 @@ class TestSchedulerRuntimeVerification:
         wg_bud._recover_failed_workers.assert_not_called()
         c_exhausted._mark_ranks_terminal_if_exhausted.assert_called_once_with([0])
 
-        # 8. _is_transport_ready_locked rejects uncommitted (_initialized_epoch=None) or
-        #    aborted transports, and _get_ready_transport raises retryable TransportError.
+        # commit_scheduled_replays drops replay if rank became cancelled/terminal
+        # while popped for scheduling (AR-3), both when failed and wait-only.
+        rec_term = CallRecoveryState(
+            [0], max_restarts=2, max_func_retries=2, initial_dispatched_ranks=[]
+        )
+        rec_term.restart_counts[0] = 1
+        rec_term.failed_ranks.add(0)
+        claimed = rec_term.claim_replayable_ranks([0])
+        assert claimed == [0]
+        rec_term.mark_ranks_terminal_forced([0])
+        replayed, newly_terminal = rec_term.commit_scheduled_replays(
+            claimed, {0: object()}
+        )
+        assert replayed == []
+        assert newly_terminal == [] or 0 in rec_term.terminal_ranks
+        assert rec_term.pending_replay_refs == {}
+        assert rec_term.func_retry_counts[0] == 0
+        assert 0 in rec_term.terminal_ranks
+
+        rec_wait_only = CallRecoveryState(
+            [0], max_restarts=2, max_func_retries=2, initial_dispatched_ranks=[]
+        )
+        claimed_wait = rec_wait_only.claim_replayable_ranks([0])
+        assert claimed_wait == [0]
+        rec_wait_only.mark_ranks_terminal_forced([0])
+        replayed_w, newly_term_w = rec_wait_only.commit_scheduled_replays(
+            claimed_wait, {0: object()}
+        )
+        assert replayed_w == []
+        assert newly_term_w == [0]
+        assert rec_wait_only.pending_replay_refs == {}
+        assert 0 in rec_wait_only.terminal_ranks
+
+    def test_transport_ready_check_and_broadcast_retryable_error(self):
+        """Uncommitted/aborted transports and unregistered accel PGs raise retryable TransportError."""
+        from datetime import timedelta
+        from unittest import mock
+
+        from rlinf.scheduler.connection.rendezvous import ClusterRendezvous
+        from rlinf.scheduler.connection.spec import ConnectionSpec, PeerSpec
+        from rlinf.scheduler.hardware import AcceleratorType
+        from rlinf.scheduler.manager.connection_manager import ConnectionManager
+        from rlinf.scheduler.transport.accel_plane import AccelPlane
+        from rlinf.scheduler.transport.transport import Transport
+
+        w0_addr = WorkerAddress("w0", 0)
+        w1_addr = WorkerAddress("w1", 0)
+        rendezvous = ClusterRendezvous(
+            cur_worker_address=w0_addr,
+            conn_manager=ConnectionManager(),
+            worker_manager=WorkerManager(start_liveness_thread=False),
+            logger=logging.getLogger("test_transport_ready"),
+        )
+        cg = Connection(
+            spec=ConnectionSpec(
+                name="cg-ready-check", master_addr="127.0.0.1", peers=(), epoch=1
+            ),
+            name="cg-ready-check",
+            worker_addresses=[w0_addr, w1_addr],
+            cur_worker_address=w0_addr,
+            rendezvous=rendezvous,
+            logger=logging.getLogger("test_transport_ready"),
+            start_work_queues=False,
+        )
         cg._transport = mock.Mock(is_initialized=True, is_aborted=False)
         cg._initialized_epoch = None
         cg._aborted_event.clear()
@@ -4991,15 +5079,6 @@ class TestSchedulerRuntimeVerification:
         cg._spec = None
         with pytest.raises(TransportError, match="metadata was reset"):
             cg._get_ready_spec()
-
-        # 9. Transport.broadcast raises retryable TransportError even when the
-        #    underlying accel PG was already unregistered (KeyError in _get_process_group_name).
-        from datetime import timedelta
-
-        from rlinf.scheduler.connection.spec import PeerSpec
-        from rlinf.scheduler.hardware import AcceleratorType
-        from rlinf.scheduler.transport.accel_plane import AccelPlane
-        from rlinf.scheduler.transport.transport import Transport
 
         destroyed_spec = ConnectionSpec(
             name="cg-destroyed",
@@ -5050,45 +5129,6 @@ class TestSchedulerRuntimeVerification:
             t_destroyed.broadcast(
                 torch.zeros(1), device="cuda", channel_id=0, src=0, async_op=False
             )
-
-        # 10. commit_scheduled_replays drops replay if rank became cancelled/terminal
-        #     while popped for scheduling (AR-3), both when failed and wait-only.
-        rec_term = CallRecoveryState(
-            [0], max_restarts=2, max_func_retries=2, initial_dispatched_ranks=[]
-        )
-        rec_term.restart_counts[0] = 1
-        rec_term.failed_ranks.add(0)
-        claimed = rec_term.claim_replayable_ranks([0])
-        assert claimed == [0]
-        rec_term.mark_ranks_terminal_forced([0])
-        replayed, newly_terminal = rec_term.commit_scheduled_replays(
-            claimed, {0: object()}
-        )
-        assert replayed == []
-        assert newly_terminal == [] or 0 in rec_term.terminal_ranks
-        assert rec_term.pending_replay_refs == {}
-        assert rec_term.func_retry_counts[0] == 0
-        assert 0 in rec_term.terminal_ranks
-
-        # Same cancellation race when rank was ONLY in ranks_waiting_for_replay
-        # (dispatched during pending recovery, failed_ranks empty): must transition
-        # to terminal_ranks instead of stranding wait().
-        rec_wait_only = CallRecoveryState(
-            [0], max_restarts=2, max_func_retries=2, initial_dispatched_ranks=[]
-        )
-        claimed_wait = rec_wait_only.claim_replayable_ranks([0])
-        assert claimed_wait == [0]
-        rec_wait_only.mark_ranks_terminal_forced([0])
-        replayed_w, newly_term_w = rec_wait_only.commit_scheduled_replays(
-            claimed_wait, {0: object()}
-        )
-        assert replayed_w == []
-        assert newly_term_w == [0]
-        assert rec_wait_only.pending_replay_refs == {}
-        assert 0 in rec_wait_only.terminal_ranks
-
-        spec = SchedulerSpec()
-        assert spec.consume_trace_file(trace_path) > 0
 
     def test_detects_hardened_spec_rejections_tr1_and_http1_violations(self):
         """Negative mutation tests for biconditional rejections, post-shutdown CO-2, TR-1, and HTTP-1."""
@@ -5507,35 +5547,18 @@ class TestSchedulerRuntimeVerification:
             p_conc.close()
             assert not unexpected, f"Concurrent copy_into/close failed: {unexpected}"
 
-    def test_round1_concurrency_and_lifecycle_regressions(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ):
-        """Real-object concurrency regressions for all Round 1 Critical/Major findings."""
+    def test_channel_worker_put_comm_lock_and_settle_exception_lock_order(self):
+        """ChannelWorker.put under _comm_lock and concurrent AsyncChannelWork failure cannot deadlock."""
         from concurrent.futures import Future as ConcurrentFuture
-        from datetime import timedelta
-        from unittest import mock
 
-        import torch.distributed as dist
-
-        from rlinf.scheduler.channel import Channel
-        from rlinf.scheduler.channel.channel_worker import ChannelWorker
-        from rlinf.scheduler.channel.hooks import resolve_collector
         from rlinf.scheduler.connection.async_work import (
             AsyncChannelCommWork,
             AsyncChannelWork,
         )
-        from rlinf.scheduler.connection.http import HTTPClient, HTTPServer, RPCError
-        from rlinf.scheduler.connection.rendezvous import ClusterRendezvous
-        from rlinf.scheduler.connection.spec import ConnectionSpec, PeerSpec
-        from rlinf.scheduler.manager.connection_manager import ConnectionManager
-        from rlinf.scheduler.transport.transport import Transport
         from rlinf.scheduler.worker.worker import _TrackedRLock
 
-        trace_path = str(tmp_path / "round1_regressions.jsonl")
-        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
-
-        # 1. CRITICAL-1: ChannelWorker.put() holding _comm_lock must not deadlock
-        #    with concurrent on_concerned_worker_death incrementing _pending_death_peers.
+        # ChannelWorker.put() holding _comm_lock must not deadlock with
+        # concurrent on_concerned_worker_death incrementing _pending_death_peers.
         w_deadlock = Worker.__new__(Worker)
         w_deadlock._comm_lock = _TrackedRLock()
         w_deadlock._death_handler_lock = threading.Lock()
@@ -5605,8 +5628,19 @@ class TestSchedulerRuntimeVerification:
                 pass
             AsyncChannelCommWork.clear_peer_failure(peer)
 
-        # 3. CRITICAL-3: Channel._abort_send_on_put_error delegates to
-        #    worker.abort_peer_connection with canonical WorkerAddress ordering.
+    def test_channel_abort_send_delegates_and_close_races_reset(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Channel put-error abort delegates canonically and Connection.close serializes with reset."""
+        from unittest import mock
+
+        from rlinf.scheduler.channel import Channel
+        from rlinf.scheduler.connection.rendezvous import ClusterRendezvous
+        from rlinf.scheduler.manager.connection_manager import ConnectionManager
+
+        trace_path = str(tmp_path / "close_race.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
         w_abort = Worker.__new__(Worker)
         w_abort._worker_address = WorkerAddress("prod", 10)
         ch_addr = WorkerAddress("prod", 2)
@@ -5667,9 +5701,22 @@ class TestSchedulerRuntimeVerification:
         tc.join(timeout=5.0)
         assert cg_race._closed is True and cg_race._shut_down is True
         assert all(w.done() for w in race_works)
+        spec_race = SchedulerSpec()
+        assert spec_race.consume_trace_file(trace_path) > 0
 
-        # 5. CRITICAL-5: Broadcast sub-connections use dedicated non-aliasing names
-        #    with start_work_queues=False instead of aliasing user P2P connections.
+    def test_broadcast_subconn_naming_and_retire_epoch_advance(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Broadcast sub-connections use dedicated names and retiring an aborted transport advances epoch."""
+        from unittest import mock
+
+        from rlinf.scheduler.connection.rendezvous import ClusterRendezvous
+        from rlinf.scheduler.connection.spec import ConnectionSpec, PeerSpec
+        from rlinf.scheduler.manager.connection_manager import ConnectionManager
+
+        trace_path = str(tmp_path / "subconn_retire.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
         a0, a1, a2 = (
             WorkerAddress("bc", 0),
             WorkerAddress("bc", 1),
@@ -5745,10 +5792,24 @@ class TestSchedulerRuntimeVerification:
                 cg_ep._ensure_initialized()
         assert cm_ep.get_connection_epoch("cg-ep-adv") == 1
         cg_ep.close()
+        spec_retire = SchedulerSpec()
+        assert spec_retire.consume_trace_file(trace_path) > 0
 
-        # 7. MAJOR-2 & Round 2 FV-M3: check_connection_liveness uses real Connection +
-        #    ConnectionManager, executes epoch-fenced Phase A abort_local() before
-        #    _comm_lock, and skips aborting a concurrently rebuilt higher-epoch connection.
+    def test_check_connection_liveness_epoch_fenced_abort(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """check_connection_liveness executes epoch-fenced abort_local without touching rebuilt epochs."""
+        from unittest import mock
+
+        from rlinf.scheduler.connection.rendezvous import ClusterRendezvous
+        from rlinf.scheduler.connection.spec import ConnectionSpec, PeerSpec
+        from rlinf.scheduler.manager.connection_manager import ConnectionManager
+        from rlinf.scheduler.worker.worker import _TrackedRLock
+
+        trace_path = str(tmp_path / "liveness_abort.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        a0 = WorkerAddress("bc", 0)
         b0 = WorkerAddress("b", 0)
         cm_live = ConnectionManager()
         spec_live = cm_live.register_connection(
@@ -5815,9 +5876,33 @@ class TestSchedulerRuntimeVerification:
         assert not t_live.is_alive()
         assert conn_live._initialized_epoch is None
         conn_live.close(peer_dead=True)
+        spec_live_rv = SchedulerSpec()
+        assert spec_live_rv.consume_trace_file(trace_path) > 0
 
-        # 8. MAJOR-3 & Round 2 TR-1: Transport.init() rejects pre-init abort, concurrent
-        #    mid-init abort (via abort-aware store polling), and double-init.
+    def test_transport_init_rejects_pre_mid_abort_and_double_init(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Transport.init rejects pre-init abort, concurrent mid-init abort, and double init."""
+        from datetime import timedelta
+
+        import torch.distributed as dist
+
+        from rlinf.scheduler.connection.spec import ConnectionSpec, PeerSpec
+        from rlinf.scheduler.transport.transport import Transport
+
+        trace_path = str(tmp_path / "transport_init.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        a0, a1 = WorkerAddress("bc", 0), WorkerAddress("bc", 1)
+        spec_ep = ConnectionSpec(
+            name="cg-ep-adv",
+            master_addr="127.0.0.1",
+            peers=(
+                PeerSpec(rank=0, name="bc:0", ip="127.0.0.1", address=a0),
+                PeerSpec(rank=1, name="bc:1", ip="127.0.0.1", address=a1),
+            ),
+            epoch=0,
+        )
         tr_ab = Transport(rank=0, num_channels=1, spec=spec_ep)
         tr_ab.abort("pre-init abort")
         with pytest.raises(TransportError, match="aborted"):
@@ -5871,9 +5956,17 @@ class TestSchedulerRuntimeVerification:
                 handshake_timeout=timedelta(seconds=2),
             )
         tr_once.shutdown()
+        spec_tr = SchedulerSpec()
+        assert spec_tr.consume_trace_file(trace_path) > 0
 
-        # 8b. Round 2 R2-C2: Detached-queue per-slot FIFO gate (CO-1) + lock-free
-        #     Future settlement in _late_replay_handler.
+    def test_detached_queue_fifo_gate_and_sync_waiter_ordering(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Detached-queue timeout fails wedged work and preserves FIFO ordering for sync callers."""
+        trace_path = str(tmp_path / "detached_fifo.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        a0 = WorkerAddress("bc", 0)
         cg_fifo = Connection(
             spec=None,
             name="cg-detached-fifo",
@@ -5945,10 +6038,21 @@ class TestSchedulerRuntimeVerification:
         assert exec_order == [1, 2], f"FIFO violated on replacement queue: {exec_order}"
         w0_release.set()
         cg_fifo.close(peer_dead=True)
+        spec_fifo = SchedulerSpec()
+        assert spec_fifo.consume_trace_file(trace_path) > 0
 
-        # 8c. Round 2/3 FV-M1 & R3-ST-M2: ConnectionManager rejects dead-UID registration
-        #     after BOTH unregister_connections_for_dead_worker AND direct
-        #     unregister_connection_if_stale, without disrupting a live replacement spec/epoch/port!
+    def test_connection_manager_dead_uid_fencing_and_port_preservation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """ConnectionManager fences dead-UID registration and preserves live master_port on re-register."""
+        from rlinf.scheduler.connection.spec import ConnectionSpec, PeerSpec
+        from rlinf.scheduler.manager.connection_manager import ConnectionManager
+
+        trace_path = str(tmp_path / "dead_uid_fence.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        a0 = WorkerAddress("bc", 0)
+        b0 = WorkerAddress("b", 0)
         cm_dead = ConnectionManager()
         cm_dead.unregister_connections_for_dead_worker(b0, dead_unique_id="u-gone")
         rejected = cm_dead.register_connection(
@@ -6053,9 +6157,16 @@ class TestSchedulerRuntimeVerification:
         assert (
             cm_dead.get_master_port("cg-live-keep", expected_epoch=fresh_epoch) == 32123
         )
+        spec_dead = SchedulerSpec()
+        assert spec_dead.consume_trace_file(trace_path) > 0
 
-        # 9. MAJOR-4: ChannelWorker.put() propagates TransportError instead of
-        #    returning None (silent item drop).
+    def test_channel_worker_put_propagates_transport_error(self):
+        """ChannelWorker.put propagates TransportError instead of silently dropping the item."""
+        from rlinf.scheduler.channel.channel_worker import ChannelWorker
+        from rlinf.scheduler.channel.hooks import resolve_collector
+        from rlinf.scheduler.worker.worker import _TrackedRLock
+
+        src_addr = WorkerAddress("prod", 0)
         cw_err = ChannelWorker.__new__(ChannelWorker)
         cw_err._group_name = "ch_err"
         cw_err._rank = 0
@@ -6081,9 +6192,15 @@ class TestSchedulerRuntimeVerification:
         with pytest.raises(TransportError, match="link dropped"):
             asyncio.run(cw_err.put(src_addr, nowait=False, src_generation=1))
 
-        # 10. MAJOR-5 & HTTP-1: HTTPServer/HTTPClient lifecycle, transient-error
-        #     auto negotiation (does NOT latch http-json), and clean connection
-        #     conservation across close().
+    def test_http_transport_negotiation_rpc_error_and_active_ws_close(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """HTTPClient auto negotiation, 4-transport RPCError, stalled close, and active WS close."""
+        from rlinf.scheduler.connection.http import HTTPClient, HTTPServer, RPCError
+
+        trace_path = str(tmp_path / "http_negotiation.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
         async def _check_http_lifecycle() -> None:
             # Unreachable port in auto mode must raise TransportError without latching http-json.
             bad_client = HTTPClient(
@@ -6177,8 +6294,21 @@ class TestSchedulerRuntimeVerification:
             assert srv_same_loop._closed is True
             assert len(srv_same_loop._ws_connections) == 0
 
-            # Round 6 R6-M1: Cancelling one caller awaiting HTTPServer.close() or
-            # HTTPClient.close() must NOT cancel or poison the underlying teardown task.
+        asyncio.run(_check_http_lifecycle())
+        spec_http = SchedulerSpec()
+        assert spec_http.consume_trace_file(trace_path) > 0
+        spec_http.assert_shutdown_quiescent(check_all_closed=True)
+
+    def test_http_close_cancellation_shield_and_start_close_race(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Cancelling a close waiter does not cancel teardown and start/close races leave no open socket."""
+        from rlinf.scheduler.connection.http import HTTPClient, HTTPServer
+
+        trace_path = str(tmp_path / "http_shield_race.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        async def _check_shield_and_race() -> None:
             close_entered = asyncio.Event()
             close_release = asyncio.Event()
             on_close_count = [0]
@@ -6248,10 +6378,21 @@ class TestSchedulerRuntimeVerification:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
                 assert probe.connect_ex(("127.0.0.1", race_port_box[0])) != 0
 
-        asyncio.run(_check_http_lifecycle())
+        asyncio.run(_check_shield_and_race())
+        spec_shield = SchedulerSpec()
+        assert spec_shield.consume_trace_file(trace_path) > 0
+        spec_shield.assert_shutdown_quiescent(check_all_closed=True)
 
-        # Cross-loop close_sync() on HTTPServer and HTTPClient running on background loop (R2-M5),
-        # AND close_sync() from a DIFFERENT active event loop after owner_loop stopped (R3-ST-M3).
+    def test_http_cross_loop_and_stopped_loop_teardown_quiescence(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Cross-loop and stopped-loop HTTPServer/HTTPClient teardown closes sockets and satisfies HTTP-1."""
+        from rlinf.scheduler.connection.http import HTTPClient, HTTPServer
+
+        trace_path = str(tmp_path / "http_cross_loop.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        # Cross-loop close_sync() on HTTPServer and HTTPClient running on background loop.
         bg_loop = asyncio.new_event_loop()
         bg_ready = threading.Event()
 
@@ -6348,11 +6489,19 @@ class TestSchedulerRuntimeVerification:
             assert closed_on_close_count[0] == 1
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
                 assert probe.connect_ex(("127.0.0.1", stopped_port)) != 0
+        spec_cross = SchedulerSpec()
+        assert spec_cross.consume_trace_file(trace_path) > 0
+        spec_cross.assert_shutdown_quiescent(check_all_closed=True)
 
-        # Round 7 R7-M1: Same-loop close_sync() followed by immediate asyncio.run() exit
-        # cancels _close_task mid-flight; finally safety net must still close listening
-        # sockets, 2-rank Connection transports (TR-1), ClientSession, and flush HTTP-1
-        # conn/ws close traces strictly before http_server_close.
+    def test_http_cancelled_close_task_and_foreign_loop_teardown(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Mid-flight cancelled _close_task and foreign-loop async close still close sockets and traces."""
+        from rlinf.scheduler.connection.http import HTTPClient, HTTPServer
+
+        trace_path = str(tmp_path / "http_cancel_foreign.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
         for cancel_mode in ("connection", "ws-stream"):
             port_box: list[int] = []
             session_box: list = []
@@ -6410,9 +6559,19 @@ class TestSchedulerRuntimeVerification:
         assert srv_foreign._site is None and cli_foreign._handles.session is None
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             assert probe.connect_ex(("127.0.0.1", foreign_port)) != 0
+        spec_cross = SchedulerSpec()
+        assert spec_cross.consume_trace_file(trace_path) > 0
+        spec_cross.assert_shutdown_quiescent(check_all_closed=True)
 
-        # Round 8 R8-M1: Concurrent HTTPServer.start() must NOT bypass _start_lock
-        # while on_start is still awaiting.
+    def test_http_concurrent_start_and_stalled_ws_sync_close(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Concurrent start serializes behind on_start and stalled ws-stream closes promptly in async/sync."""
+        from rlinf.scheduler.connection.http import HTTPClient, HTTPServer
+
+        trace_path = str(tmp_path / "http_concurrent_start.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
         async def _check_concurrent_start_and_sync_close() -> None:
             on_start_entered = asyncio.Event()
             on_start_release = asyncio.Event()
@@ -6467,11 +6626,40 @@ class TestSchedulerRuntimeVerification:
             assert cli_sync_async_close._sync_thread is None
             assert not sync_thread.is_alive()
             assert sync_loop.is_closed()
+            await asyncio.wait_for(srv_conc.close(), timeout=3.0)
 
-            # Round 9 R9-M1 & R9-M2: Stalled ws-stream RPC closed via BOTH async
-            # await cli.close() and sync cli.sync().close() must finish promptly (< 3s,
-            # not 10s ws_close stall) and wake any blocked sync().post() caller
-            # instead of deadlocking on _sync_loop teardown.
+        asyncio.run(_check_concurrent_start_and_sync_close())
+        spec_conc = SchedulerSpec()
+        assert spec_conc.consume_trace_file(trace_path) > 0
+        spec_conc.assert_shutdown_quiescent(check_all_closed=True)
+
+    def test_http_stalled_ws_stream_async_sync_close_and_quick_exit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Stalled ws-stream closes promptly in async/sync modes and quick-exit WS does not stall close."""
+        from rlinf.scheduler.connection.http import HTTPClient, HTTPServer
+
+        trace_path = str(tmp_path / "http_stalled_ws.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        async def _check_stalled_ws() -> None:
+            ws_slow_entered = asyncio.Event()
+            ws_slow_release = asyncio.Event()
+
+            async def _ws_slow(_p):
+                ws_slow_entered.set()
+                await ws_slow_release.wait()
+                return {"done": True}
+
+            async def _ws_quick_exit(_stream) -> None:
+                return
+
+            srv_conc = HTTPServer(host="127.0.0.1", port=0)
+            srv_conc.post("/ping", lambda p: asyncio.sleep(0, result=p))
+            srv_conc.post("/ws_slow", _ws_slow)
+            srv_conc.websocket("/quick_exit_ws", _ws_quick_exit)
+            url_a = await srv_conc.start()
+
             cli_ws_async = HTTPClient(url_a, transport="ws-stream", timeout_s=30.0)
             assert await cli_ws_async.post("/ping", {"ws": 1}) == {"ws": 1}
             t_ws_slow = asyncio.create_task(cli_ws_async.post("/ws_slow", {}))
@@ -6521,7 +6709,7 @@ class TestSchedulerRuntimeVerification:
             await idle_ws.close()
             await cli_quick_ws.close()
 
-        asyncio.run(_check_concurrent_start_and_sync_close())
+        asyncio.run(_check_stalled_ws())
 
         spec_final = SchedulerSpec()
         assert spec_final.consume_trace_file(trace_path) > 0
@@ -8113,26 +8301,15 @@ class TestSchedulerRuntimeVerification:
         finally:
             wg_p2p.shutdown()
 
-    def test_control_and_data_plane_concurrency_and_fencing(
-        self, monkeypatch, tmp_path
-    ):
-        """Concurrency and fencing tests for shutdown ordering, stale PRUNE/RAISE, wedged queues, sync abort, chain executor, and sub-group OOB abort."""
-        from types import SimpleNamespace
+    def test_concurrent_shutdown_waits_and_stale_prune_isolation(self, monkeypatch):
+        """Concurrent shutdown waits for teardown and stale PRUNE/RAISE failures cannot poison replacement ranks."""
         from unittest import mock
 
-        from rlinf.scheduler.channel.channel_worker import ChannelWorker
-        from rlinf.scheduler.connection.async_work import (
-            AsyncChannelWork,
-            AsyncFuncWork,
-        )
         from rlinf.scheduler.worker.worker_group import (
-            CallRecoveryState,
-            ErrorPolicy,
             WorkerGroup,
-            WorkerGroupFuncResult,
         )
 
-        # 1. Concurrent shutdown() waits for teardown and cannot AB-BA deadlock with _dispatch().
+        # Concurrent shutdown() waits for teardown and cannot AB-BA deadlock with _dispatch().
         wg = WorkerGroup(Worker, (), {})
         wg._worker_group_name = "shutdown_lock_grp"
         wg._cluster = object()
@@ -8150,29 +8327,43 @@ class TestSchedulerRuntimeVerification:
         wg._shutdown_worker = _slow_shutdown
         wg._clear_dead_ranks_auto_recovery = lambda _ranks: None
 
-        t1 = threading.Thread(target=wg.shutdown, daemon=True)
-        t1.start()
-        assert teardown_entered.wait(timeout=5.0)
+        with mock.patch(
+            "rlinf.scheduler.worker.worker_group.ray.is_initialized",
+            return_value=True,
+        ):
+            t1 = threading.Thread(target=wg.shutdown, daemon=True)
+            t1.start()
+            assert teardown_entered.wait(timeout=5.0)
 
-        second_returned = threading.Event()
+            second_returned = threading.Event()
 
-        def _second_shutdown():
-            wg.shutdown()
-            second_returned.set()
+            def _second_shutdown():
+                wg.shutdown()
+                second_returned.set()
 
-        t2 = threading.Thread(target=_second_shutdown, daemon=True)
-        t2.start()
-        # Concurrent shutdown must wait for the first teardown rather than returning early.
-        assert not second_returned.wait(timeout=0.05)
-        # Concurrent _active_ranks / _snapshot_pending_recovery_ranks must never AB-BA deadlock.
-        assert wg._active_ranks() == []
-        teardown_release.set()
-        t1.join(timeout=5.0)
-        t2.join(timeout=5.0)
+            t2 = threading.Thread(target=_second_shutdown, daemon=True)
+            t2.start()
+            # Concurrent shutdown must wait for the first teardown rather than returning early.
+            assert not second_returned.wait(timeout=0.05)
+            # Concurrent _active_ranks / _snapshot_pending_recovery_ranks must never AB-BA deadlock.
+            assert wg._active_ranks() == []
+            teardown_release.set()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
         assert not t1.is_alive() and not t2.is_alive()
         assert teardown_finished.is_set() and second_returned.is_set()
 
-        # 2. Stale ErrorPolicy.PRUNE failure after replacement must not poison _cancelled_recovery_ranks or sibling calls.
+    def test_stale_prune_and_raise_fencing_preserve_replacement_rank(self, monkeypatch):
+        """Stale PRUNE/RAISE failures after replacement cannot poison sibling calls or WorkerManager."""
+        from unittest import mock
+
+        from rlinf.scheduler.worker.worker_group import (
+            CallRecoveryState,
+            ErrorPolicy,
+            WorkerGroup,
+            WorkerGroupFuncResult,
+        )
+
         wg2 = WorkerGroup(Worker, (), {})
         wg2._worker_group_name = "stale_prune_grp"
         wg2._cluster = None
@@ -8247,8 +8438,14 @@ class TestSchedulerRuntimeVerification:
             wg3._unregister_dead_rank_on_raise(0, expected_worker=w1)
         assert w2_info.alive is True and w2_info.auto_recovery is True
 
-        # 4. Wedged queue timeout settles comm_id=0 BEFORE replacement runs comm_id=1,
-        #    detached thread blocked on _init_lock never touches new transport, and sync wait aborts on _aborted_event.
+    def test_wedged_queue_timeout_settles_before_replacement_comm_id(
+        self, monkeypatch, tmp_path
+    ):
+        """Wedged queue timeout settles comm_id=0 before replacement runs comm_id=1 and sync wait aborts promptly."""
+        from unittest import mock
+
+        from rlinf.scheduler.connection.async_work import AsyncFuncWork
+
         trace_path = str(tmp_path / "bf1_trace.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
         cg = Connection(
@@ -8336,8 +8533,22 @@ class TestSchedulerRuntimeVerification:
         assert not t_det.is_alive()
         assert len(detached_exc) == 1 and isinstance(detached_exc[0], TransportError)
         new_pg.recv.assert_not_called()
+        cg.reset_on_failure(drain_timeout=1.0, peer_dead=True, recreate_queues=False)
 
-        # _wait_for_sync_queue_idle aborts promptly when _aborted_event is set.
+    def test_sync_queue_idle_wait_aborts_promptly_on_abort_event(self):
+        """_wait_for_sync_queue_idle aborts promptly with TransportError when _aborted_event is set."""
+        from unittest import mock
+
+        from rlinf.scheduler.connection.async_work import AsyncFuncWork
+
+        cg = Connection(
+            spec=None,
+            name="cg-sync-abort",
+            worker_addresses=[WorkerAddress("w", 0), WorkerAddress("w", 1)],
+            cur_worker_address=WorkerAddress("w", 0),
+            logger=mock.Mock(),
+            start_work_queues=True,
+        )
         busy_started = threading.Event()
         busy_release = threading.Event()
         busy_work = AsyncFuncWork(
@@ -8363,8 +8574,12 @@ class TestSchedulerRuntimeVerification:
         assert len(sync_exc) == 1 and isinstance(sync_exc[0], TransportError)
         cg.reset_on_failure(drain_timeout=1.0, peer_dead=True, recreate_queues=False)
 
-        # 5. Saturated _retry_executor on a dead recovering channel must not starve chained healthy channel puts.
+    def test_saturated_retry_executor_does_not_starve_healthy_channel(self):
+        """Saturated _retry_executor on a dead channel must not starve chained puts on a healthy channel."""
         from concurrent.futures import Future as ConcurrentFuture
+        from unittest import mock
+
+        from rlinf.scheduler.connection.async_work import AsyncChannelWork
 
         block_recovery = threading.Event()
         recovery_entered = threading.Barrier(5)
@@ -8447,7 +8662,14 @@ class TestSchedulerRuntimeVerification:
                 with pytest.raises(RuntimeError):
                     dw.wait()
 
-        # 6. Cold gen-1 validation does not call fence_sender; AsyncFuncWork._reset_for_retry keeps _next_work.
+    def test_cold_gen1_and_abort_for_dead_peer_membership_fencing(self):
+        """Cold gen-1 skips fence_sender, retry preserves _next_work, and abort_for_dead_peer checks membership."""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from rlinf.scheduler.channel.channel_worker import ChannelWorker
+        from rlinf.scheduler.connection.async_work import AsyncFuncWork
+
         cw_gen1 = ChannelWorker.__new__(ChannelWorker)
         cw_gen1._group_name = "ch_gen1"
         cw_gen1._rank = 0
@@ -8520,8 +8742,13 @@ class TestSchedulerRuntimeVerification:
         assert healthy_sub._aborted_event.is_set()
         healthy_sub._transport.abort.assert_called_once()
 
-        # 8. Concurrent scale_down([1]) vs scale_up(1) with rank 1 in _pending_recovery_ranks
-        #    must preserve linearizability and never kill a freshly scaled-up rank 1.
+    def test_concurrent_scale_down_vs_scale_up_pending_recovery_fencing(self):
+        """Concurrent scale_down vs scale_up preserves _pending_recovery_ranks linearizability."""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from rlinf.scheduler.worker.worker_group import WorkerGroup
+
         wg_race = WorkerGroup(Worker, (), {})
         wg_race._worker_group_name = "sd_su_linear"
         wg_race._cluster = object()
@@ -8581,9 +8808,13 @@ class TestSchedulerRuntimeVerification:
         assert killed_ranks == []
         assert wg_race._active_ranks() == [0, 2]
 
-        # 9. Channel._abort_send_on_put_error wraps raw remote errors as TransportError
-        #    so Connection._direction_failures["send"] is not permanently poisoned.
+    def test_channel_abort_send_wraps_remote_error_as_transport_error(self):
+        """Channel._abort_send_on_put_error wraps raw remote errors as TransportError without poisoning direction."""
+        from types import SimpleNamespace
+        from unittest import mock
+
         from rlinf.scheduler.channel.channel import Channel
+        from rlinf.scheduler.connection.async_work import AsyncFuncWork
 
         ch_group = Connection(
             spec=None,
@@ -8616,8 +8847,13 @@ class TestSchedulerRuntimeVerification:
         assert ch_group._direction_failures["send"] is None
         ch_group.abort_local.assert_called_once()
 
-        # 10. Parent death aborts and CAS-unregisters cached child broadcast sub-connections
-        #     even when the dead peer is not directly a member of the child sub-connection.
+    def test_parent_death_cascades_abort_to_cached_broadcast_subconns(self):
+        """Parent death cascades abort and CAS-unregister to cached child broadcast sub-connections."""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from rlinf.scheduler.worker.worker_group import WorkerGroup
+
         w0 = WorkerAddress("hb_grp", 0)
         w1 = WorkerAddress("hb_grp", 1)
         w2 = WorkerAddress("hb_grp", 2)
@@ -8711,15 +8947,16 @@ class TestSchedulerRuntimeVerification:
         assert not t_stale_sd.is_alive()
         assert 1 in wg_stale._pending_recovery_ranks
 
-        # 12. ClusterRendezvous.connect_store TCPStore connect & store.wait abort promptly on
-        #     abort_event instead of hanging for the full rendezvous timeout, while failing fast
-        #     on DistNetworkError.
+    def test_rendezvous_connect_store_aborts_promptly_on_wait_slice(self):
+        """ClusterRendezvous.connect_store aborts promptly on abort_event and fails fast on DistNetworkError."""
         from datetime import timedelta as _timedelta
 
         import torch.distributed as _dist
 
         from rlinf.scheduler import ClusterRendezvous, ConnectionSpec, PeerSpec
 
+        w0 = WorkerAddress("hb_grp", 0)
+        w1 = WorkerAddress("hb_grp", 1)
         sock = socket.socket()
         sock.bind(("127.0.0.1", 0))
         closed_port = sock.getsockname()[1]
