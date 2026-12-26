@@ -211,6 +211,10 @@ def down_sample_batch(rollout_result: RolloutResult, down_sampling_config: dict)
         rr.response_texts = _apply_mask_to_list(rr.response_texts, idx_mask)
     if rr.answers is not None:
         rr.answers = _apply_mask_to_list(rr.answers, idx_mask)
+    if rr.image_data is not None:
+        rr.image_data = _apply_mask_to_list(rr.image_data, idx_mask)
+    if rr.multi_modal_inputs is not None:
+        rr.multi_modal_inputs = _apply_mask_to_list(rr.multi_modal_inputs, idx_mask)
     if rr.response_mask is not None:
         rr.response_mask = _apply_mask_to_list(rr.response_mask, idx_mask)
     if rr.rollout_logprobs is not None:
@@ -219,7 +223,18 @@ def down_sample_batch(rollout_result: RolloutResult, down_sampling_config: dict)
         rr.ref_logprobs = _apply_mask_to_tensor(rr.ref_logprobs, idx_mask)
     if rr.recomputed_logprobs is not None:
         rr.recomputed_logprobs = _apply_mask_to_tensor(rr.recomputed_logprobs, idx_mask)
+    if rr.advantages is not None:
+        rr.advantages = (
+            _apply_mask_to_tensor(rr.advantages, idx_mask)
+            if isinstance(rr.advantages, torch.Tensor)
+            else _apply_mask_to_list(rr.advantages, idx_mask)
+        )
+    if rr.values is not None:
+        rr.values = _apply_mask_to_tensor(rr.values, idx_mask)
+    if rr.returns is not None:
+        rr.returns = _apply_mask_to_tensor(rr.returns, idx_mask)
 
+    rr.num_sequence = len(rr.response_ids)
     _dsn = int(down_sampling_config.get("down_sample_to_n", -1))
     if _dsn > 0:
         rr.group_size = _dsn
