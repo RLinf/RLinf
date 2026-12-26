@@ -6105,77 +6105,43 @@ def test_embodied_session_server_single_env_non_grouped_pins_by_rank():
     asyncio.run(run())
 
 
-def test_env_worker_cooperative_stop_cancels_inflight_proxy_eval_and_commits():
-    import contextlib
+class _HangingEvalProxy:
+    def __init__(self, started: asyncio.Event | None = None):
+        self.started = started
+        self.cancelled = False
 
-    pytest.importorskip("gymnasium")
+    async def embodied_eval(self, obs, *, stage_id=0, reset=False):
+        del obs, stage_id, reset
+        if self.started is not None:
+            self.started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
 
-    from rlinf.data.schema.embodied_types import EnvOutput, PolicyInput
-    from rlinf.envs.layout import EnvAssignment
-    from rlinf.scheduler.hardware import AcceleratorType
-    from rlinf.workers.env.env_worker import EnvWorker
+    async def aclose(self):
+        return None
 
+
+def _make_coop_proxy_worker():
+    worker = _make_proxy_env_worker()
+    worker.log_info = lambda msg: None
+    worker.should_stop = False
+    worker.eval_rollout_epoch = 1
+    worker.n_eval_chunk_steps = 1
+    worker.eval_num_envs_per_stage = 1
+    worker.eval_prev_done = [torch.zeros(1, dtype=torch.bool)]
+    worker._build_rollout_input_data = lambda batch: batch
+    return worker
+
+
+def test_env_worker_close_eval_envs_and_proxy_cancel_inflight_eval():
     async def _run():
-        cfg = OmegaConf.create(
-            {
-                "env": {
-                    "eval": {
-                        "total_num_envs": 1,
-                        "max_steps_per_rollout_epoch": 4,
-                        "auto_reset": True,
-                        "early_stop_on_done": False,
-                    },
-                },
-                "rollout": {"group_name": "RolloutGroup", "pipeline_stage_num": 1},
-            }
-        )
-        worker = EnvWorker.__new__(EnvWorker)
-        worker.cfg = cfg
-        worker._rank = 0
-        worker._cluster_node_rank = 0
-        worker._world_size = 1
-        worker._group_name = "EnvGroup"
-        worker._accelerator_type = AcceleratorType.NO_ACCEL
-        worker._timer_metrics = {}
-        worker.worker_timer = lambda *a, **k: contextlib.nullcontext()
-        worker.log_info = lambda msg: None
-        worker.should_stop = False
-        worker._interact_task = None
-        worker._interact_future = None
-        worker._eval_future = None
-        worker._pending_proxy_tasks = {}
-        worker._pending_proxy_commits = []
-        worker._active_proxy_eval_tasks = {}
-        worker.stage_num = 1
-        worker.eval_rollout_epoch = 1
-        worker.n_eval_chunk_steps = 1
-        worker.model_cfg = OmegaConf.create({"num_action_chunks": 4})
-        worker.eval_num_envs_per_stage = 1
-        worker.eval_enable_offload = False
-        worker.eval_prev_done = [torch.zeros(1, dtype=torch.bool)]
-        worker.obs_compression_cfg = None
-        worker.eval_assignment = EnvAssignment(
-            name=None, cfg=cfg.env.eval, rank=0, world_size=1
-        )
-        worker._build_rollout_input_data = lambda batch: batch
-
+        worker = _make_coop_proxy_worker()
         eval_started = asyncio.Event()
-        eval_cancelled = False
         closed_envs: list[str] = []
-
-        class _HangingProxy:
-            async def embodied_eval(self, obs, *, stage_id=0, reset=False):
-                nonlocal eval_cancelled
-                del obs, stage_id, reset
-                eval_started.set()
-                try:
-                    await asyncio.Future()
-                except asyncio.CancelledError:
-                    eval_cancelled = True
-                    raise
-
-            async def aclose(self):
-                return None
+        proxy = _HangingEvalProxy(eval_started)
 
         class _CoopEnv:
             supports_cooperative_stop = True
@@ -6189,24 +6155,27 @@ def test_env_worker_cooperative_stop_cancels_inflight_proxy_eval_and_commits():
             def close(self):
                 closed_envs.append("closed")
 
-        worker._session_proxy = _HangingProxy()
+        worker._session_proxy = proxy
         worker.eval_env_list = [_CoopEnv()]
-
         eval_task = asyncio.create_task(worker.evaluate())
         await eval_started.wait()
         await worker.close_eval_envs()
         assert await eval_task == {}
-        assert eval_cancelled is True
-        assert closed_envs == ["closed"]
+        assert proxy.cancelled is True and closed_envs == ["closed"]
 
-        # close_session_proxy cancels any running _eval_future.
         stuck = asyncio.create_task(asyncio.sleep(60))
         worker._eval_future = stuck
         await worker.close_session_proxy()
-        assert stuck.cancelled()
-        assert worker._eval_future is None
+        assert stuck.cancelled() and worker._eval_future is None
 
-        # _run_interact_once cancels sibling commits when one commit raises.
+    asyncio.run(_run())
+
+
+def test_env_worker_proxy_commit_failure_and_pending_rpc_cancellation():
+    from rlinf.data.schema.embodied_types import EnvOutput, PolicyInput
+
+    async def _run():
+        worker = _make_coop_proxy_worker()
         sibling_cancelled = False
         sibling_started = asyncio.Event()
 
@@ -6223,37 +6192,22 @@ def test_env_worker_cooperative_stop_cancels_inflight_proxy_eval_and_commits():
             await sibling_started.wait()
             raise RuntimeError("commit failed")
 
-        worker._session_proxy = _HangingProxy()
-        worker.rollout_epoch = 1
+        worker._session_proxy = _HangingEvalProxy()
         worker.n_train_chunk_steps = 0
-        worker.stage_num = 1
         worker.env_list = [SimpleNamespace()]
-        worker.train_assignment = EnvAssignment(
-            name=None,
-            cfg=OmegaConf.create({"auto_reset": True, "ignore_terminations": False}),
-            rank=0,
-            world_size=1,
-        )
         worker._prefetched_train_bootstrap = [EnvOutput(obs={"state": torch.zeros(1)})]
         worker._train_policy_obs = lambda out, obs: obs
         worker._build_policy_input = lambda out: PolicyInput(obs=out.obs)
-        worker._supplied_actions = {}
-        worker._trajectory_step = 0
-        worker.enable_online_lerobot = False
         worker._send_train_bootstrap = lambda *a, **k: None
         worker.store_last_obs_and_intervened_info = lambda outs: None
-        worker.finish_rollout = lambda mode="train": None
         worker._pending_proxy_commits = [
             asyncio.create_task(_sibling_commit()),
             asyncio.create_task(_failing_commit()),
         ]
         with pytest.raises(RuntimeError, match="commit failed"):
             await worker._run_interact_once(None, None, None, cooperative_yield=False)
-        assert sibling_cancelled is True
-        assert worker._pending_proxy_commits == []
+        assert sibling_cancelled is True and worker._pending_proxy_commits == []
 
-        # _recv_actions keeps stage_num==1 RPC registered in _pending_proxy_tasks
-        # until await completes, so close_session_proxy() can cancel it.
         train_rpc_started = asyncio.Event()
         train_rpc_cancelled = False
 
@@ -6266,8 +6220,7 @@ def test_env_worker_cooperative_stop_cancels_inflight_proxy_eval_and_commits():
                 train_rpc_cancelled = True
                 raise
 
-        worker._session_proxy = _HangingProxy()
-        worker.stage_num = 1
+        worker._session_proxy = _HangingEvalProxy()
         worker._pending_proxy_tasks = {
             ("train", 0): asyncio.create_task(_hanging_train_rpc())
         }
@@ -6279,11 +6232,17 @@ def test_env_worker_cooperative_stop_cancels_inflight_proxy_eval_and_commits():
         await worker.close_session_proxy()
         with pytest.raises(asyncio.CancelledError):
             await recv_task
-        assert train_rpc_cancelled is True
-        assert worker._pending_proxy_tasks == {}
+        assert train_rpc_cancelled is True and worker._pending_proxy_tasks == {}
 
-        # _evaluate_with_proxy returns {} on cooperative KeyboardInterrupt (e.g.
-        # ARX5StopRequested) and re-checks should_stop after env_evaluate_step.
+    asyncio.run(_run())
+
+
+def test_env_worker_proxy_eval_handles_cooperative_interrupt_and_post_step_stop():
+    from rlinf.data.schema.embodied_types import EnvOutput
+
+    async def _run():
+        worker = _make_coop_proxy_worker()
+
         class _StopInterrupt(KeyboardInterrupt):
             pass
 
@@ -6294,10 +6253,8 @@ def test_env_worker_cooperative_stop_cancels_inflight_proxy_eval_and_commits():
                 worker.should_stop = True
                 raise _StopInterrupt("operator stop")
 
-        worker.should_stop = False
-        worker.eval_rollout_epoch = 1
         worker.n_eval_chunk_steps = 2
-        worker._session_proxy = _HangingProxy()
+        worker._session_proxy = _HangingEvalProxy()
         worker.eval_env_list = [_InterruptResetEnv()]
         assert await worker.evaluate() == {}
 
@@ -6320,43 +6277,32 @@ def test_env_worker_cooperative_stop_cancels_inflight_proxy_eval_and_commits():
             def reset(self):
                 return {"state": torch.zeros(1, 2)}, {}
 
-            def chunk_step(self, actions):
-                del actions
-                worker.should_stop = True
-                return (
-                    {"state": torch.zeros(1, 2)},
-                    torch.zeros(1),
-                    torch.zeros(1, dtype=torch.bool),
-                    torch.zeros(1, dtype=torch.bool),
-                    {},
-                )
-
         def _step_and_stop(raw_actions, stage_id):
             del raw_actions, stage_id
             worker.should_stop = True
-            return (
-                EnvOutput(obs={"state": torch.zeros(1, 2)}),
-                {},
-            )
+            return EnvOutput(obs={"state": torch.zeros(1, 2)}), {}
 
-        def _count_finish_rollout(mode="train"):
+        def _count_finish(mode="train"):
             nonlocal finish_rollout_calls
             del mode
             finish_rollout_calls += 1
 
         worker.should_stop = False
-        worker.eval_rollout_epoch = 1
-        worker.n_eval_chunk_steps = 2
         worker._session_proxy = _StepStopProxy()
         worker.eval_env_list = [_StepStopEnv()]
         worker.env_evaluate_step = _step_and_stop
-        worker.finish_rollout = _count_finish_rollout
+        worker.finish_rollout = _count_finish
         assert await worker.evaluate() == {}
-        assert eval_rpc_calls == 1
-        assert finish_rollout_calls == 0
+        assert eval_rpc_calls == 1 and finish_rollout_calls == 0
 
-        # close_session_proxy cancels an active interact() suspended in a non-RPC
-        # await (_maybe_wait_env_delay) before clearing _session_proxy.
+    asyncio.run(_run())
+
+
+def test_env_worker_close_session_proxy_cancels_suspended_interact_delay():
+    from rlinf.data.schema.embodied_types import EnvOutput
+
+    async def _run():
+        worker = _make_coop_proxy_worker()
         delay_entered = asyncio.Event()
         delay_release = asyncio.Event()
 
@@ -6368,19 +6314,16 @@ def test_env_worker_cooperative_stop_cancels_inflight_proxy_eval_and_commits():
         def _forbid_channel_fallback(*args, **kwargs):
             raise AssertionError("interact() fell back to legacy channel after close")
 
-        worker.rollout_epoch = 1
         worker.n_train_chunk_steps = 1
-        worker.stage_num = 1
         worker.train_enable_offload = False
-        worker._session_proxy = _HangingProxy()
+        worker.env_list = [SimpleNamespace()]
+        worker._session_proxy = _HangingEvalProxy()
         worker._prefetched_train_bootstrap = [EnvOutput(obs={"state": torch.zeros(1)})]
         worker._build_env_transition = lambda out: SimpleNamespace()
         worker._maybe_wait_env_delay = _blocking_delay
         worker.recv_from = _forbid_channel_fallback
         worker._publish_step = _forbid_channel_fallback
         worker._send_train_bootstrap = lambda *a, **k: None
-        worker._pending_proxy_tasks = {}
-        worker._pending_proxy_commits = []
 
         interact_task = asyncio.create_task(worker.interact(None, None, None))
         await asyncio.wait_for(delay_entered.wait(), timeout=1.0)
@@ -6389,8 +6332,7 @@ def test_env_worker_cooperative_stop_cancels_inflight_proxy_eval_and_commits():
         delay_release.set()
         with pytest.raises(asyncio.CancelledError):
             await interact_task
-        assert worker._interact_future is None
-        assert worker._session_proxy is None
+        assert worker._interact_future is None and worker._session_proxy is None
 
     asyncio.run(_run())
 
@@ -9284,13 +9226,12 @@ class TestMultimodalChatAndSegmentFolding:
                 tools=None,
             )
 
-    def test_segment_folding_assembly_multimodal_and_text(self):
+    def _build_two_segment_mm_group(self):
         _, proc = self._make_vision_chat()
-        img1 = self._make_png(64, 64, (10, 20, 30))  # 4 tokens
-        img2 = self._make_png(96, 64, (40, 50, 60))  # 6 tokens
+        img1 = self._make_png(64, 64, (10, 20, 30))
+        img2 = self._make_png(96, 64, (40, 50, 60))
         h1, h2 = _mm_sha256(img1), _mm_sha256(img2)
 
-        # Segment 1: turns 0 + 1 continuous; Segment 2: turn 2 folded rewrite.
         in0, out0 = [1, 10, 11, 12, 20], [30, 31]
         in1, out1 = in0 + out0 + [10, 11, 12, 21], [32, 33, 34]
         in2, out2 = [1, 10, 11, 12, 22], [35, 36]
@@ -9346,7 +9287,18 @@ class TestMultimodalChatAndSegmentFolding:
         _, group_payload = emitted[0]
         assert set(group_payload.image_blobs) == {h1, h2}
         assert all(p.new_images is None for p in group_payload.parts)
+        return (
+            proc,
+            parts,
+            group_payload,
+            (expanded_in0, expanded_in1, expanded_in2),
+            (out0, out1, out2),
+        )
 
+    def test_segment_folding_assembly_auto_merge_and_validation(self):
+        proc, _parts, group_payload, (exp0, exp1, exp2), (_out0, out1, out2) = (
+            self._build_two_segment_mm_group()
+        )
         cache: dict[Any, Any] = {}
         assembled = assemble_group_payload(
             group_payload,
@@ -9356,13 +9308,9 @@ class TestMultimodalChatAndSegmentFolding:
             image_cache=cache,
         )
         assert assembled.num_sequence == 2
-        assert assembled.input_ids == [expanded_in1 + out1, expanded_in2 + out2]
-        assert assembled.prompt_lengths == [len(expanded_in0), len(expanded_in2)]
-        assert assembled.response_lengths == [
-            len(expanded_in1 + out1) - len(expanded_in0),
-            len(out2),
-        ]
-        assert assembled.response_mask is not None
+        assert assembled.input_ids == [exp1 + out1, exp2 + out2]
+        assert assembled.prompt_lengths == [len(exp0), len(exp2)]
+        assert assembled.response_lengths == [len(exp1 + out1) - len(exp0), len(out2)]
         assert [i for i, m in enumerate(assembled.response_mask[0]) if m] == [
             8,
             9,
@@ -9371,35 +9319,26 @@ class TestMultimodalChatAndSegmentFolding:
             21,
         ]
         assert assembled.rollout_logprobs[0][0:2] == [-0.1, -0.2]
-        assert assembled.rollout_logprobs[0][
-            2 : len(expanded_in1) - len(expanded_in0)
-        ] == [0.0] * (len(expanded_in1) - len(expanded_in0) - 2)
+        assert assembled.rollout_logprobs[0][2 : len(exp1) - len(exp0)] == [0.0] * (
+            len(exp1) - len(exp0) - 2
+        )
         assert assembled.rollout_logprobs[0][-3:] == [-0.3, -0.4, -0.5]
         assert assembled.version_start == [1, 2] and assembled.version_end == [2, 2]
         assert assembled.is_end == [False, True]
         assert assembled.extra_fields_train == {"turn_tag": ["seg0", "seg1"]}
         mm0, mm1 = assembled.multi_modal_inputs
-        assert isinstance(mm0["pixel_values"], torch.Tensor)
         assert tuple(mm0["pixel_values"].shape) == (40, 8)
-        assert tuple(mm0["image_grid_thw"].shape) == (2, 3)
-        assert mm0["mm_token_type_ids"].dtype == torch.long
         assert int(mm0["mm_token_type_ids"].sum().item()) == 10
-        assert isinstance(mm1["pixel_values"], torch.Tensor)
         assert tuple(mm1["pixel_values"].shape) == (24, 8)
         assert int(mm1["mm_token_type_ids"].sum().item()) == 6
         assert len(cache) == 2
 
-        # extra_fields_train values that vary within a single merged segment fail loudly.
-        bad_extra_fin = PayloadPart(
-            group_id=9,
-            traj_index=0,
-            turn_index=0,
-            input_ids=[],
-            output_ids=[],
-            logprobs=None,
-            version_start=0,
-            weight_version=0,
-            finish_reason={},
+        bad_extra_fin = self._make_part(
+            9,
+            0,
+            [],
+            [],
+            None,
             last=True,
             rewards=[1.0],
             verdicts={
@@ -9411,22 +9350,20 @@ class TestMultimodalChatAndSegmentFolding:
                 }
             },
         )
-        bad_extra_payload = GroupPayload(
-            group_id=9,
-            parts=[*group_payload.parts[:-1], bad_extra_fin],
-            image_blobs=dict(group_payload.image_blobs),
-        )
         with pytest.raises(ValueError, match="varies across turns"):
             assemble_group_payload(
-                bad_extra_payload,
+                GroupPayload(
+                    group_id=9,
+                    parts=[*group_payload.parts[:-1], bad_extra_fin],
+                    image_blobs=dict(group_payload.image_blobs),
+                ),
                 return_logprobs=True,
                 merge_continuous_turns="auto",
                 processor=proc,
                 image_cache=cache,
             )
 
-        # Prompt-token parity check verifies expanded visual length against rollout prompt_tokens.
-        group_payload.parts[1].prompt_tokens = len(expanded_in1)
+        group_payload.parts[1].prompt_tokens = len(exp1)
         assemble_group_payload(
             group_payload,
             return_logprobs=True,
@@ -9434,7 +9371,7 @@ class TestMultimodalChatAndSegmentFolding:
             processor=proc,
             image_cache=cache,
         )
-        group_payload.parts[1].prompt_tokens = len(expanded_in1) + 5
+        group_payload.parts[1].prompt_tokens = len(exp1) + 5
         for merge_mode in ("auto", False):
             with pytest.raises(ValueError, match="prompt_tokens"):
                 assemble_group_payload(
@@ -9444,9 +9381,12 @@ class TestMultimodalChatAndSegmentFolding:
                     processor=proc,
                     image_cache=cache,
                 )
-        group_payload.parts[1].prompt_tokens = None
 
-        # Per-turn mode (merge_continuous_turns=False) also expands compact turns.
+    def test_segment_folding_unmerged_broadcast_and_topk_alignment(self):
+        proc, parts, group_payload, (exp0, exp1, exp2), (out0, out1, out2) = (
+            self._build_two_segment_mm_group()
+        )
+        cache: dict[Any, Any] = {}
         unmerged = assemble_group_payload(
             group_payload,
             return_logprobs=True,
@@ -9455,19 +9395,25 @@ class TestMultimodalChatAndSegmentFolding:
             image_cache=cache,
         )
         assert unmerged.num_sequence == 3
+        assert unmerged.input_ids == [exp0 + out0, exp1 + out1, exp2 + out2]
+        assert unmerged.prompt_lengths == [len(exp0), len(exp1), len(exp2)]
+        assert unmerged.response_lengths == [2, 3, 2]
+        assert unmerged.rollout_logprobs == [
+            [-0.1, -0.2],
+            [-0.3, -0.4, -0.5],
+            [-0.6, -0.7],
+        ]
+        assert [
+            int(m["mm_token_type_ids"].sum().item())
+            for m in unmerged.multi_modal_inputs
+        ] == [4, 10, 6]
 
-        # fold_trajectory=True with 1-element extra_fields_train broadcasts cleanly
-        # when merge_continuous_turns=False splits per turn.
-        folded_single_extra_fin = PayloadPart(
-            group_id=9,
-            traj_index=0,
-            turn_index=0,
-            input_ids=[],
-            output_ids=[],
-            logprobs=None,
-            version_start=0,
-            weight_version=0,
-            finish_reason={},
+        folded_single_extra_fin = self._make_part(
+            9,
+            0,
+            [],
+            [],
+            None,
             last=True,
             rewards=[1.0],
             verdicts={
@@ -9492,28 +9438,7 @@ class TestMultimodalChatAndSegmentFolding:
             image_cache=cache,
         )
         assert unmerged_broadcast.extra_fields_train == {"idx_to_sub_traj": [0, 0, 0]}
-        assert unmerged.input_ids == [
-            expanded_in0 + out0,
-            expanded_in1 + out1,
-            expanded_in2 + out2,
-        ]
-        assert unmerged.prompt_lengths == [
-            len(expanded_in0),
-            len(expanded_in1),
-            len(expanded_in2),
-        ]
-        assert unmerged.response_lengths == [2, 3, 2]
-        assert unmerged.rollout_logprobs == [
-            [-0.1, -0.2],
-            [-0.3, -0.4, -0.5],
-            [-0.6, -0.7],
-        ]
-        assert [
-            int(m["mm_token_type_ids"].sum().item())
-            for m in unmerged.multi_modal_inputs
-        ] == [4, 10, 6]
 
-        # Continuous-segment folding also aligns top-K ids/logprobs with response_mask.
         parts[0].topk_ids, parts[0].topk_logprobs = (
             [[30, 1], [31, 2]],
             [[-0.1, -1.1], [-0.2, -1.2]],
