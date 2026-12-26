@@ -8943,3 +8943,296 @@ def test_http_client_normalizes_timeout_errors(monkeypatch):
                 assert update_hits == 0
 
     asyncio.run(_run_deadline_checks())
+
+
+@pytest.mark.cpu_only
+def test_slab_codec_plan_pack_unpack_roundtrip_property() -> None:
+    """Hypothesis property test for SlabCodec.plan_chunks, pack_slab, and unpack_slab_batched."""
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.scheduler.transport.slab import SlabCodec
+
+    dtypes = (
+        torch.uint8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+        torch.bool,
+    )
+
+    @settings(
+        max_examples=80,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        num_tensors=st.integers(min_value=1, max_value=10),
+        max_chunk_bytes=st.sampled_from([0, 1, 16, 48, 128, 1024]),
+        seed=st.integers(min_value=0, max_value=10_000),
+        data=st.data(),
+    )
+    def _check(
+        num_tensors: int,
+        max_chunk_bytes: int,
+        seed: int,
+        data: st.DataObject,
+    ) -> None:
+        gen = torch.Generator().manual_seed(seed)
+        tensors: list[torch.Tensor] = []
+        specs: list[tuple[tuple[int, ...], torch.dtype]] = []
+        for _ in range(num_tensors):
+            dtype = data.draw(st.sampled_from(dtypes))
+            shape = tuple(
+                data.draw(
+                    st.lists(
+                        st.integers(min_value=0, max_value=4), min_size=0, max_size=3
+                    )
+                )
+            )
+            numel = 1
+            for d in shape:
+                numel *= d
+            if dtype is torch.bool:
+                t = torch.randint(0, 2, shape, generator=gen, dtype=torch.uint8).bool()
+            else:
+                raw = torch.randint(
+                    0, 256, (numel * dtype.itemsize,), generator=gen, dtype=torch.uint8
+                )
+                t = raw.view(dtype).reshape(shape)
+            if len(shape) == 2 and data.draw(st.booleans()):
+                t = t.t()
+                shape = tuple(t.shape)
+            tensors.append(t)
+            specs.append((shape, dtype))
+
+        chunks = SlabCodec.plan_chunks(specs, max_chunk_bytes)
+        expected_nonzero = {
+            idx for idx, t in enumerate(tensors) if t.numel() * t.element_size() > 0
+        }
+        seen_indices: list[int] = []
+        fresh_out: list[torch.Tensor | None] = [None] * num_tensors
+        reuse_out: list[torch.Tensor | None] = [
+            torch.zeros(shape, dtype=dtype) for shape, dtype in specs
+        ]
+
+        for kind, payload, total in chunks:
+            if kind == "direct":
+                idx = payload
+                assert total == tensors[idx].numel() * tensors[idx].element_size()
+                seen_indices.append(idx)
+                fresh_out[idx] = tensors[idx].clone()
+                reuse_out[idx].copy_(tensors[idx])
+            else:
+                assert kind == "slab"
+                assert len(payload) >= 2
+                assert total <= max_chunk_bytes
+                prev_end = 0
+                for idx, off, nbytes in payload:
+                    assert off % SlabCodec.ALIGN == 0
+                    assert off >= prev_end
+                    assert off + nbytes <= total
+                    assert nbytes == tensors[idx].numel() * tensors[idx].element_size()
+                    prev_end = off + nbytes
+                    seen_indices.append(idx)
+                slab = SlabCodec.pack_slab(payload, tensors, torch.device("cpu"))
+                assert slab.numel() == total
+                SlabCodec.unpack_slab_batched(
+                    slab, payload, specs, torch.device("cpu"), fresh_out
+                )
+                SlabCodec.unpack_slab_batched(
+                    slab, payload, specs, torch.device("cpu"), reuse_out
+                )
+
+        assert len(seen_indices) == len(set(seen_indices))
+        assert set(seen_indices) == expected_nonzero
+        for idx in expected_nonzero:
+            expected_bytes = SlabCodec.as_contiguous_u8(tensors[idx])
+            assert fresh_out[idx] is not None
+            assert reuse_out[idx] is not None
+            assert torch.equal(
+                SlabCodec.as_contiguous_u8(fresh_out[idx]), expected_bytes
+            )
+            assert torch.equal(
+                SlabCodec.as_contiguous_u8(reuse_out[idx]), expected_bytes
+            )
+
+    _check()
+
+
+@pytest.mark.cpu_only
+def test_tensor_buffer_pool_and_staging_ring_state_machine() -> None:
+    """Hypothesis stateful model for TensorBufferPool memory budget and StagingRingBuffer non-overlap."""
+    from hypothesis import HealthCheck, settings
+    from hypothesis import strategies as st
+    from hypothesis.stateful import (
+        RuleBasedStateMachine,
+        invariant,
+        rule,
+        run_state_machine_as_test,
+    )
+
+    from rlinf.scheduler.cluster.config import TensorBufferPoolConfig
+    from rlinf.scheduler.transport.buffer_pool import BufferLease, TensorBufferPool
+    from rlinf.scheduler.transport.ring import RingBufferLease, StagingRingBuffer
+
+    pool_budget = 256
+    ring_cap = 256
+
+    class _PoolAndRingMachine(RuleBasedStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.pool = TensorBufferPool(TensorBufferPoolConfig(max_bytes=pool_budget))
+            self.pool_leases: list[tuple[BufferLease, int]] = []
+            self.ring = StagingRingBuffer(capacity_bytes=ring_cap, pinned=False)
+            self.ring_leases: list[tuple[RingBufferLease, bytes]] = []
+            self.seq = 0
+
+        @rule(size=st.integers(min_value=1, max_value=320))
+        def pool_acquire(self, size: int) -> None:
+            lease = self.pool.try_acquire(size)
+            if size > pool_budget:
+                assert lease is None
+                return
+            if lease is not None:
+                assert lease.tensor.numel() >= size
+                self.pool_leases.append((lease, lease.tensor.numel()))
+
+        @rule(pick=st.integers(min_value=0, max_value=20), cache=st.booleans())
+        def pool_release(self, pick: int, cache: bool) -> None:
+            if not self.pool_leases:
+                return
+            lease, _ = self.pool_leases.pop(pick % len(self.pool_leases))
+            lease.release(cache=cache)
+            # Double release must be a safe no-op.
+            lease.release(cache=not cache)
+
+        @rule(size=st.integers(min_value=0, max_value=300))
+        def ring_acquire(self, size: int) -> None:
+            lease = self.ring.try_acquire(size)
+            if size > ring_cap:
+                assert lease is None
+                return
+            if lease is not None:
+                assert lease.nbytes == size
+                self.seq = (self.seq + 1) % 251 + 1
+                pattern = bytes([self.seq]) * size
+                if size > 0:
+                    lease.view[:] = pattern
+                self.ring_leases.append((lease, pattern))
+
+        @rule(pick=st.integers(min_value=0, max_value=20))
+        def ring_release(self, pick: int) -> None:
+            if not self.ring_leases:
+                return
+            lease, pattern = self.ring_leases.pop(pick % len(self.ring_leases))
+            assert bytes(lease.view) == pattern
+            lease.release()
+            lease.release()
+
+        @invariant()
+        def check_pool_and_ring_invariants(self) -> None:
+            active_pool_bytes = sum(sz for _, sz in self.pool_leases)
+            assert (
+                0 <= self.pool.cached_bytes <= self.pool.allocated_bytes <= pool_budget
+            )
+            assert (
+                self.pool.allocated_bytes - self.pool.cached_bytes == active_pool_bytes
+            )
+            assert self.pool._available_sizes == sorted(self.pool._buffers_by_size)
+
+            # No active ring lease bytes may ever be corrupted by another lease.
+            for lease, pattern in self.ring_leases:
+                assert bytes(lease.view) == pattern
+
+            if not self.ring_leases:
+                full = self.ring.try_acquire(ring_cap)
+                assert full is not None and full.nbytes == ring_cap
+                full.release()
+
+        def teardown(self) -> None:
+            for lease, _ in self.pool_leases:
+                lease.release(cache=False)
+            for lease, _ in self.ring_leases:
+                lease.release()
+
+    run_state_machine_as_test(
+        _PoolAndRingMachine,
+        settings=settings(
+            max_examples=80,
+            stateful_step_count=30,
+            deadline=None,
+            suppress_health_check=[HealthCheck.too_slow],
+        ),
+    )
+
+
+@pytest.mark.cpu_only
+def test_binary_frame_codec_roundtrip_property() -> None:
+    """Hypothesis roundtrip test for BinaryFrameCodec across nested payloads and compression modes."""
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    @settings(
+        max_examples=60,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        compression=st.sampled_from(["none", "lz4"]),
+        min_compress_bytes=st.sampled_from([0, 32, 4096]),
+        step=st.integers(min_value=-1000, max_value=1000),
+        flag=st.booleans(),
+        text=st.text(max_size=40),
+        raw=st.binary(max_size=128),
+        rows=st.integers(min_value=0, max_value=5),
+        cols=st.integers(min_value=0, max_value=5),
+        transpose=st.booleans(),
+        seed=st.integers(min_value=0, max_value=10_000),
+    )
+    def _check(
+        compression: str,
+        min_compress_bytes: int,
+        step: int,
+        flag: bool,
+        text: str,
+        raw: bytes,
+        rows: int,
+        cols: int,
+        transpose: bool,
+        seed: int,
+    ) -> None:
+        gen = torch.Generator().manual_seed(seed)
+        t_f32 = torch.randn((rows, cols), generator=gen, dtype=torch.float32)
+        if transpose:
+            t_f32 = t_f32.t()
+        t_bf16 = torch.randn((rows, cols), generator=gen, dtype=torch.float32).to(
+            torch.bfloat16
+        )
+        arr = np.arange(rows * cols, dtype=np.int32).reshape(rows, cols)
+        payload = {
+            "meta": (step, flag, None, text),
+            "raw": raw,
+            "tensors": [t_f32, t_bf16, torch.tensor(step, dtype=torch.int64)],
+            "arr": arr,
+        }
+        codec = BinaryFrameCodec(
+            compression=compression, min_compress_bytes=min_compress_bytes
+        )
+        decoded = codec.decode(codec.encode(payload))
+        assert decoded["meta"] == payload["meta"]
+        assert decoded["raw"] == payload["raw"]
+        assert np.array_equal(decoded["arr"], payload["arr"])
+        assert decoded["arr"].dtype == payload["arr"].dtype
+        for actual, expected in zip(
+            decoded["tensors"], payload["tensors"], strict=True
+        ):
+            assert actual.dtype == expected.dtype
+            assert actual.shape == expected.shape
+            assert torch.equal(actual, expected)
+
+    _check()
