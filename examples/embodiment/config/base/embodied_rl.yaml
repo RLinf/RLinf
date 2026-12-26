@@ -26,6 +26,8 @@ runner:
   val_check_interval: -1
   save_interval: 40
 
+  perf_monitor: False
+
   resume_dir: null
   ckpt_path: null
 

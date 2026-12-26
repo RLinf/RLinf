@@ -72,6 +72,8 @@ class MultiStepRolloutWorker(Worker):
     # Class-level defaults for unit tests built with ``object.__new__``.
     _model_env_names: frozenset[str] = frozenset()
     _evaluate_task: asyncio.Task | None = None
+    _process_step_methods = ("generate_one_step",)
+    _process_monitor_kwargs = {"memory_prefix": "memory/", "cpu_prefix": ""}
 
     def __init__(self, cfg: DictConfig, placement: Optional[ComponentPlacement] = None):
         Worker.__init__(self)
@@ -175,6 +177,7 @@ class MultiStepRolloutWorker(Worker):
         self.policy_step = 0
         self.global_step = 0
         self.finished_episodes = None
+        self.perf_monitor = bool(cfg.runner.get("perf_monitor", False))
 
         self.weight_syncer = None
         self._sync_weight_comm_options = None
@@ -1668,7 +1671,7 @@ class MultiStepRolloutWorker(Worker):
         input_channel: Channel,
         output_channel: Channel,
         actor_channel: Channel,
-    ):
+    ) -> None:
         if self.enable_offload:
             self.reload_model()
         await self.generate_one_step(input_channel, output_channel, actor_channel)

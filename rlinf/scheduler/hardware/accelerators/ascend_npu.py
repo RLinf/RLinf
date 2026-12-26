@@ -829,3 +829,31 @@ class AscendNPUManager(AcceleratorManager):
     def get_accel_pg_options(options: Optional["ConnectionOptions"]):
         """Get the accelerator CCL process group options."""
         return None
+
+    @staticmethod
+    def get_hardware_stats(device_id: Optional[int] = None) -> dict[str, float]:
+        """Return device-level NPU statistics via DCMI or ``npu-smi``.
+
+        Args:
+            device_id: Process-local logical device index; ``None`` means 0.
+
+        Returns:
+            ``util`` (AI Core utilization percent) plus ``hbm_used_gib`` and
+            ``hbm_total_gib`` when the source reports them; an empty dict when
+            no source answers. Never raises.
+        """
+        try:
+            from . import ascend_dcmi
+
+            visible_devices = AscendNPUManager.get_visible_devices()
+            return ascend_dcmi.query_npu_stats(
+                0 if device_id is None else int(device_id),
+                visible_devices=visible_devices,
+            )
+        except Exception:  # noqa: BLE001 - hardware stats are best-effort
+            return {}
+
+    @staticmethod
+    def supports_background_memory_stats() -> bool:
+        """torch_npu allocator stats can deadlock against concurrent empty_cache."""
+        return False

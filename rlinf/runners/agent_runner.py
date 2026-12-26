@@ -317,6 +317,7 @@ class AgentRunner(ReasoningRunner):
                     if actor_rollout_metrics is not None:
                         logging_metrics.update(actor_rollout_metrics)
                     logging_metrics.update(actor_training_metrics[-1])
+                    logging_metrics.update(self._last_stats_metrics)
 
                     global_pbar.set_postfix(logging_metrics, refresh=False)
                     global_pbar.update(1)

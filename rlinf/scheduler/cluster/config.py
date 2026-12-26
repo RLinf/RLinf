@@ -382,6 +382,60 @@ class CollectiveConfig:
 
 
 @dataclass
+class HardwareStatsConfig:
+    """Periodic per-worker hardware-stat sampling.
+
+    Each worker samples its own accelerator while a run is active; the runner
+    aggregates the window into the ``hw/`` metric namespace at each logging
+    step. Disabled by default.
+    """
+
+    enable: bool = False
+    """Master switch. When ``False`` no sampler thread is started."""
+
+    interval: float = 1.0
+    """Seconds between samples in each worker's monitor thread."""
+
+    worker_groups: Optional[list[str] | str] = "all"
+    """Worker group labels to sample. ``"all"`` monitors every compute group."""
+
+    def __post_init__(self) -> None:
+        """Normalize selector fields and validate bounds."""
+        if self.worker_groups is not None:
+            if isinstance(self.worker_groups, str):
+                self.worker_groups = [self.worker_groups]
+            else:
+                assert isinstance(self.worker_groups, (list, ListConfig)), (
+                    "hardware_stats.worker_groups must be a list of strings or a "
+                    f"single string. But got {type(self.worker_groups)}: "
+                    f"{self.worker_groups}"
+                )
+                self.worker_groups = [str(g) for g in self.worker_groups]
+        self.interval = float(self.interval)
+        assert self.interval > 0, (
+            f"hardware_stats.interval must be positive. But got {self.interval}."
+        )
+
+    def profiles_worker_group(self, worker_group_name: str) -> bool:
+        """Return whether the given worker group should be sampled."""
+        if not self.enable or not self.worker_groups:
+            return False
+        normalized = {g.lower() for g in self.worker_groups}
+        return "all" in normalized or worker_group_name.lower() in normalized
+
+    @classmethod
+    def from_dict_cfg(cls, cfg_dict) -> "HardwareStatsConfig":
+        """Build from a YAML dict."""
+        _, _, valid_args = dataclass_arg_check(
+            cls,
+            cfg_dict,
+            error_suffix="in cluster hardware_stats yaml config",
+        )
+        valid_cfg_dict = {key: cfg_dict[key] for key in valid_args if key in cfg_dict}
+        return cls(**valid_cfg_dict)
+
+
+@dataclass
 class ClusterConfig:
     """Configuration for the entire cluster.
 
@@ -526,6 +580,9 @@ class ClusterConfig:
     collective: Optional[CollectiveConfig] = None
     """Optional job-wide configuration for collective communication."""
 
+    hardware_stats: Optional[HardwareStatsConfig] = None
+    """Optional periodic hardware-stat sampling configuration."""
+
     @staticmethod
     def from_dict_cfg(cfg_dict: DictConfig) -> "ClusterConfig":
         """Create a ClusterConfig instance from a dictionary configuration.
@@ -645,6 +702,20 @@ class ClusterConfig:
                 error_suffix="in cluster collective yaml config",
             )
             self.collective = CollectiveConfig(**self.collective)
+
+        if isinstance(self.hardware_stats, HardwareStatsConfig):
+            pass
+        elif self.hardware_stats is not None:
+            assert hasattr(self.hardware_stats, "keys"), (
+                "cluster.hardware_stats must be a dictionary. "
+                f"But got {type(self.hardware_stats)}: {self.hardware_stats}"
+            )
+            dataclass_arg_check(
+                HardwareStatsConfig,
+                self.hardware_stats,
+                error_suffix="in cluster hardware_stats yaml config",
+            )
+            self.hardware_stats = HardwareStatsConfig(**self.hardware_stats)
 
         if self.node_groups is not None:
             # Arg check

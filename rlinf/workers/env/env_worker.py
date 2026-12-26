@@ -67,6 +67,7 @@ class EnvWorker(Worker):
     # unit tests). ``None`` means "use the scheduler's default split"; when
     # ``env.obs_compression`` is enabled, ``__init__`` installs the compressing
     # ``split_fn`` (see ``_split_and_compress_obs``).
+    perf_monitor: bool = False
     _obs_split_fn = None
     _policy_input_split_fn = None
     obs_compression_cfg = None
@@ -75,6 +76,8 @@ class EnvWorker(Worker):
     _eval_policy_obs_spec = PolicyObsSpec()
     collect_final_values = True
     should_stop = False
+    _process_step_methods = ("interact",)
+    _process_monitor_kwargs = {"include_children": True, "include_rss": True}
     _session_proxy = None
     _root_env_clients: list[SyncEnvClient] | None = None
 
@@ -82,6 +85,7 @@ class EnvWorker(Worker):
         Worker.__init__(self)
 
         self.cfg = cfg
+        self.perf_monitor = bool(cfg.runner.get("perf_monitor", False))
         self._session_proxy = None
         self._pending_proxy_tasks: dict[tuple[str, int], asyncio.Task] = {}
         self._pending_proxy_commits: list[asyncio.Task] = []

@@ -104,6 +104,8 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
     # Class-level default for unit tests built with ``object.__new__``.
     _kl_controller: Any = None
+    _process_step_methods = ("run_training",)
+    _process_monitor_kwargs = {"memory_prefix": "mem_", "cpu_prefix": ""}
 
     def __init__(self, cfg: DictConfig):
         Worker.__init__(self)
@@ -137,6 +139,8 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             self.weight_syncer = WeightSyncer.create(weight_syncer_cfg)
         else:
             self.weight_syncer = None
+
+        self.perf_monitor = bool(cfg.runner.get("perf_monitor", False))
 
         assert (
             self.cfg.actor.global_batch_size
@@ -1118,7 +1122,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             return self.model(forward_inputs=forward_inputs, **kwargs)
 
     @Worker.timer("run_training")
-    def run_training(self) -> None:
+    def run_training(self) -> dict[str, float]:
         """
         Run the training process using the received rollout batch.
         """

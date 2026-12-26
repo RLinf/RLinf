@@ -38,7 +38,7 @@ from rlinf.scheduler import (
     Worker,
 )
 from rlinf.scheduler.cluster.cluster import ClusterEnvVar, PathEnvMergeMode
-from rlinf.scheduler.cluster.config import ClusterConfig
+from rlinf.scheduler.cluster.config import ClusterConfig, HardwareStatsConfig
 from rlinf.scheduler.hardware.accelerators.amd_gpu import RocprofSysConfig
 from rlinf.scheduler.hardware.accelerators.kunlun_xpu import XprofilerConfig
 from rlinf.scheduler.hardware.accelerators.nvidia_gpu import NsightConfig
@@ -604,6 +604,71 @@ def test_cluster_config_parses_profiling_flags():
     assert cluster_cfg.profiling is not None
     assert isinstance(cluster_cfg.profiling, NsightConfig)
     assert cluster_cfg.profiling.flags == ["python-backtrace"]
+
+
+def test_cluster_config_parses_hardware_stats_settings():
+    config = DictConfig(
+        {
+            "num_nodes": 1,
+            "component_placement": {},
+            "hardware_stats": {
+                "enable": True,
+                "interval": 2.5,
+                "worker_groups": ["Actor", "rollout"],
+            },
+        }
+    )
+
+    cluster_cfg = ClusterConfig.from_dict_cfg(config)
+
+    assert isinstance(cluster_cfg.hardware_stats, HardwareStatsConfig)
+    assert cluster_cfg.hardware_stats.enable is True
+    assert cluster_cfg.hardware_stats.interval == 2.5
+    assert cluster_cfg.hardware_stats.worker_groups == ["Actor", "rollout"]
+    assert cluster_cfg.hardware_stats.profiles_worker_group("actor")
+    assert cluster_cfg.hardware_stats.profiles_worker_group("ROLLOUT")
+    assert not cluster_cfg.hardware_stats.profiles_worker_group("env")
+
+
+def test_cluster_config_hardware_stats_defaults_to_none():
+    config = DictConfig({"num_nodes": 1, "component_placement": {}})
+
+    cluster_cfg = ClusterConfig.from_dict_cfg(config)
+
+    assert cluster_cfg.hardware_stats is None
+
+
+def test_hardware_stats_config_normalizes_single_group_string():
+    cfg = HardwareStatsConfig(enable=True, worker_groups="actor")
+
+    assert cfg.worker_groups == ["actor"]
+    assert cfg.profiles_worker_group("actor")
+    assert not cfg.profiles_worker_group("rollout")
+
+
+def test_hardware_stats_config_all_matches_every_group_case_insensitively():
+    cfg = HardwareStatsConfig(enable=True)
+
+    assert cfg.worker_groups == ["all"]
+    assert cfg.profiles_worker_group("anything")
+
+
+def test_hardware_stats_config_disabled_matches_nothing():
+    cfg = HardwareStatsConfig(enable=False)
+
+    assert not cfg.profiles_worker_group("all")
+
+
+def test_hardware_stats_config_rejects_unknown_fields():
+    with pytest.raises(AssertionError, match="Unknown fields"):
+        HardwareStatsConfig.from_dict_cfg(
+            DictConfig({"enable": True, "interval": 0.5, "unexpected": "value"})
+        )
+
+
+def test_hardware_stats_config_rejects_non_positive_interval():
+    with pytest.raises(AssertionError, match="interval must be positive"):
+        HardwareStatsConfig(interval=0.0)
 
 
 def test_cluster_config_rejects_duplicate_profiling_flag_and_option():

@@ -63,6 +63,7 @@ from rlinf.scheduler.manager.command_manager import CommandManager
 from rlinf.scheduler.manager.manager import Manager
 from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
 from rlinf.scheduler.transport import TransportError
+from rlinf.scheduler.worker.hardware_monitor import HardwareMonitor
 from rlinf.scheduler.worker.worker import (
     WorkerCMD,
     WorkerCMDResponse,
@@ -774,6 +775,11 @@ class TestWorkerShutdown:
         worker._http_clients = {}
         worker._stop_cmd_dispatcher = mock.Mock()
         worker.log_warning = mock.Mock()
+        worker._hardware_monitor = HardwareMonitor(
+            sample_fn=lambda: {},
+            log_warning=worker.log_warning,
+            name="shutdown-test",
+        )
 
         worker._shutdown()
 

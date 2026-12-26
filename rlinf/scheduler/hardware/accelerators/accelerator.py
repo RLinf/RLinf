@@ -336,6 +336,27 @@ class AcceleratorManager:
         raise NotImplementedError
 
     @staticmethod
+    def get_hardware_stats(device_id: Optional[int] = None) -> dict[str, float]:
+        """Return instantaneous device-level hardware statistics.
+
+        ``device_id`` is the process-local logical accelerator index. Backends
+        that cannot report device metrics return an empty dict; this method
+        must never raise.
+        """
+        return {}
+
+    @staticmethod
+    def supports_background_memory_stats() -> bool:
+        """Whether allocator memory queries are safe from a background thread.
+
+        The hardware monitor samples in a background thread while the worker's
+        main thread may call ``empty_cache``. Backends whose allocator query
+        deadlocks against a concurrent ``empty_cache`` return ``False``, and
+        the sampler skips the allocator-level memory metrics.
+        """
+        return True
+
+    @staticmethod
     def get_accel_pg_options(options: Optional["ConnectionOptions"]):
         """Get the accelerator CCL process group options.
 
@@ -681,6 +702,28 @@ class AcceleratorUtil:
             manager = AcceleratorManager.manager_register[accelerator_type]
             return manager.get_accel_pg_options(options=options)
         raise ValueError(f"Unsupported accelerator type: {accelerator_type}")
+
+    @staticmethod
+    def get_hardware_stats(
+        accelerator_type: AcceleratorType, device_id: Optional[int] = None
+    ) -> dict[str, float]:
+        """Return device-level hardware statistics for the given accelerator.
+
+        Returns an empty dict when the accelerator has no registered manager or
+        the manager does not implement ``get_hardware_stats``.
+        """
+        if accelerator_type in AcceleratorManager.manager_register:
+            manager = AcceleratorManager.manager_register[accelerator_type]
+            return manager.get_hardware_stats(device_id)
+        return {}
+
+    @staticmethod
+    def supports_background_memory_stats(accelerator_type: AcceleratorType) -> bool:
+        """Whether background allocator memory sampling is safe on this accelerator."""
+        if accelerator_type in AcceleratorManager.manager_register:
+            manager = AcceleratorManager.manager_register[accelerator_type]
+            return manager.supports_background_memory_stats()
+        return True
 
     @staticmethod
     def start_profiling(

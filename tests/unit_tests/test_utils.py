@@ -55,6 +55,7 @@ from rlinf.models.embodiment.openpi.kl import (
     compute_kl_clip_scale,
     gaussian_transition_kl,
 )
+from rlinf.runners.hardware_stats_mixin import HardwareStatsMixin
 from rlinf.runners.reasoning_runner import ReasoningRunner
 from rlinf.utils.distributed import balance_rollout_groups
 from rlinf.utils.metric_utils import (
@@ -63,6 +64,7 @@ from rlinf.utils.metric_utils import (
     compute_evaluate_metrics,
     compute_rollout_metrics,
     compute_staleness_metrics,
+    print_metrics_table,
 )
 from rlinf.utils.runner_utils import (
     CheckpointManager,
@@ -1494,7 +1496,7 @@ def test_parse_global_step_rejects_invalid_checkpoint_directories(checkpoint_pat
         checkpoint_utils.parse_global_step_from_checkpoint_path(checkpoint_path)
 
 
-class _StubRunner:
+class _StubRunner(HardwareStatsMixin):
     """Expose only the checkpoint helpers and state used by these tests."""
 
     def __init__(self, critic=None):
@@ -8645,3 +8647,191 @@ def test_actor_batch_ops_receive_prepare_split_and_restore(tmp_path):
             rollout_batch_size=None,
             loss_scale_fns=get_loss_scales(["group_level"]),
         )
+
+
+def test_worker_meta_wraps_run_training_in_step_scope():
+    from contextlib import contextmanager
+
+    from rlinf.scheduler import Worker
+
+    calls = []
+
+    class _ScopeWorker(Worker):
+        _process_step_methods = ("run_training",)
+
+        @contextmanager
+        def _step_scope(self):
+            calls.append("enter")
+            box = {}
+            try:
+                yield box
+                calls.append(("exit", box.get("result")))
+            finally:
+                calls.append("leave")
+
+        def run_training(self):
+            calls.append("train")
+            return {"metric": 1.0}
+
+    worker = object.__new__(_ScopeWorker)
+    assert worker.run_training() == {"metric": 1.0}
+    assert calls == ["enter", "train", ("exit", {"metric": 1.0}), "leave"]
+
+
+def test_worker_meta_wraps_async_run_training_in_step_scope():
+    import asyncio
+    from contextlib import contextmanager
+
+    from rlinf.scheduler import Worker
+
+    calls = []
+
+    class _AsyncScopeWorker(Worker):
+        _process_step_methods = ("run_training",)
+
+        @contextmanager
+        def _step_scope(self):
+            calls.append("enter")
+            box = {}
+            try:
+                yield box
+                calls.append(("exit", box.get("result")))
+            finally:
+                calls.append("leave")
+
+        async def run_training(self):
+            calls.append("train")
+            return {"metric": 2.0}
+
+    worker = object.__new__(_AsyncScopeWorker)
+    assert asyncio.run(worker.run_training()) == {"metric": 2.0}
+    assert calls == ["enter", "train", ("exit", {"metric": 2.0}), "leave"]
+
+
+def test_worker_step_scope_buffers_process_metrics_for_drain():
+    import collections
+    import threading
+
+    from rlinf.scheduler import Worker
+
+    class _FakeMonitor:
+        def finish(self):
+            return {"cpu_time_s": 1.5}
+
+    class _StepWorker(Worker):
+        _process_step_methods = ("do_step",)
+        perf_monitor = True
+
+        def _create_process_step_monitor(self):
+            return _FakeMonitor()
+
+        def do_step(self):
+            return "ok"
+
+    worker = object.__new__(_StepWorker)
+    worker._step_scope_depth = 0
+    worker._process_metrics_lock = threading.Lock()
+    worker._process_metrics = collections.deque()
+
+    assert worker.do_step() == "ok"
+    assert worker.do_step() == "ok"
+    assert worker.pop_process_metrics() == [
+        {"cpu_time_s": 1.5},
+        {"cpu_time_s": 1.5},
+    ]
+    assert worker.pop_process_metrics() == []
+
+
+def test_print_metrics_table_renders_hardware_category(capsys):
+    print_metrics_table(
+        step=0,
+        total_steps=10,
+        start_time=0.0,
+        metrics={"hw/actor/util/mean": 42.0},
+    )
+
+    out = capsys.readouterr().out
+    assert "Hardware" in out
+    assert "actor/util/mean=42.000" in out
+
+
+def test_perf_monitor_reports_process_metrics():
+    from rlinf.utils.perf_monitor import collect_cpu_time_s, collect_memory_metrics
+
+    metrics = collect_memory_metrics("probe/")
+    assert "probe/cpu_rss_gb" in metrics
+    assert all(isinstance(value, float) for value in metrics.values())
+    assert metrics["probe/cpu_rss_gb"] > 0.0
+    assert collect_cpu_time_s() >= 0.0
+    assert collect_cpu_time_s(include_children=True) >= 0.0
+
+
+def test_process_step_monitor_collects_prefixed_metrics(monkeypatch):
+    from rlinf.utils import perf_monitor
+
+    resets: list[str] = []
+    monkeypatch.setattr(
+        perf_monitor, "reset_peak_memory_stats", lambda: resets.append("reset")
+    )
+    monkeypatch.setattr(
+        perf_monitor,
+        "collect_memory_metrics",
+        lambda prefix="": {f"{prefix}allocated_gb": 1.5},
+    )
+    monkeypatch.setattr(perf_monitor, "collect_process_tree_rss_gb", lambda: 2.0)
+
+    cpu_values = iter([10.0, 12.5])
+    clock_values = iter([100.0, 102.5])
+    monkeypatch.setattr(
+        perf_monitor,
+        "collect_cpu_time_s",
+        lambda include_children=False: next(cpu_values),
+    )
+    monkeypatch.setattr(perf_monitor.time, "perf_counter", lambda: next(clock_values))
+
+    actor_metrics = (
+        perf_monitor.ProcessStepMonitor(memory_prefix="actor/mem_", cpu_prefix="actor/")
+        .start()
+        .finish()
+    )
+    assert actor_metrics == {
+        "actor/mem_allocated_gb": 1.5,
+        "actor/cpu_time_s": 2.5,
+        "actor/cpu_cores": 1.0,
+    }
+    assert resets == ["reset"]
+
+    cpu_args: list[bool] = []
+    cpu_values = iter([5.0, 7.0])
+    clock_values = iter([10.0, 12.0])
+
+    def fake_cpu_time(include_children=False):
+        cpu_args.append(include_children)
+        return next(cpu_values)
+
+    monkeypatch.setattr(perf_monitor, "collect_cpu_time_s", fake_cpu_time)
+    env_metrics = (
+        perf_monitor.ProcessStepMonitor(include_children=True, include_rss=True)
+        .start()
+        .finish()
+    )
+    assert env_metrics == {"cpu_rss_gb": 2.0, "cpu_time_s": 2.0, "cpu_cores": 1.0}
+    assert cpu_args == [True, True]
+    assert resets == ["reset"]
+
+
+def test_process_step_monitor_rejects_invalid_lifecycle():
+    from rlinf.utils import perf_monitor
+
+    with pytest.raises(ValueError, match="include_rss is redundant"):
+        perf_monitor.ProcessStepMonitor(memory_prefix="memory/", include_rss=True)
+
+    monitor = perf_monitor.ProcessStepMonitor()
+    with pytest.raises(RuntimeError, match="before start"):
+        monitor.finish()
+    monitor.start()
+    with pytest.raises(RuntimeError, match="more than once"):
+        monitor.start()
+    monitor.finish()
+    with pytest.raises(RuntimeError, match="more than once"):
+        monitor.finish()
