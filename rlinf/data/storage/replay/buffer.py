@@ -304,8 +304,8 @@ class TrajectoryReplayBuffer:
 
         # Async save executor for add_trajectories
         self._save_executor = ThreadPoolExecutor(max_workers=20)
-        # Trajectory-file writes keyed by trajectory ID. Checkpoint saving waits
-        # only for files in its snapshot.
+        # Pending trajectory-file writes keyed by trajectory ID. Disk loads and
+        # checkpoint saves wait on the matching future before reading the file.
         self._auto_save_futures: dict[int, Future] = {}
         # Separate executor for checkpoint saves
         self._checkpoint_executor = ThreadPoolExecutor(max_workers=20)
@@ -426,17 +426,23 @@ class TrajectoryReplayBuffer:
 
     def _load_trajectory(self, trajectory_id: int, model_weights_id: str) -> Trajectory:
         """Load a trajectory from disk and reconstruct Trajectory object."""
+        with self._index_lock:
+            if trajectory_id not in self._trajectory_index:
+                raise ValueError(f"Trajectory {trajectory_id} not found in index")
+            trajectory_info = self._trajectory_index[trajectory_id]
+            source_dir = self._trajectory_file_path[trajectory_id]
+            pending_save = self._auto_save_futures.get(trajectory_id)
 
-        # Get trajectory info from index
-        if trajectory_id not in self._trajectory_index:
-            raise ValueError(f"Trajectory {trajectory_id} not found in index")
-
-        trajectory_info = self._trajectory_index[trajectory_id]
+        if pending_save is not None:
+            pending_save.result()
+            with self._index_lock:
+                if self._auto_save_futures.get(trajectory_id) is pending_save:
+                    del self._auto_save_futures[trajectory_id]
 
         trajectory_path = self._get_trajectory_path(
             trajectory_id,
             model_weights_id,
-            base_dir=self._trajectory_file_path[trajectory_id],
+            base_dir=source_dir,
         )
 
         if not os.path.exists(trajectory_path):
