@@ -57,6 +57,9 @@ class VLMBaseDataset(Dataset):
 
         self.system_prompt = config.data.get("system_prompt", None)
         self.use_chat_template = bool(config.data.use_chat_template)
+        self.apply_chat_template_kwargs = config.data.get(
+            "apply_chat_template_kwargs", {}
+        )
         self.image_keys = list(config.data.image_keys or [])
         self.prompt_key = config.data.prompt_key
         self.choice_key = config.data.get("choice_key", None)
@@ -141,6 +144,7 @@ class VLMBaseDataset(Dataset):
         use_chat_template: bool,
         prompt_texts: list[str],
         images,
+        apply_chat_template_kwargs: Optional[dict[str, Any]] = None,
     ) -> tuple[str, dict[str, Any]]:
         """Shared helper to build chat-template text and processor inputs for VLM.
 
@@ -178,7 +182,10 @@ class VLMBaseDataset(Dataset):
 
         if use_chat_template:
             rendered = processor.apply_chat_template(
-                messages, tokenize=False, add_generation_prompt=True
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                **(apply_chat_template_kwargs or {}),
             )
         else:
             rendered = prompt_text
@@ -222,6 +229,7 @@ class VLMBaseDataset(Dataset):
                 use_chat_template=self.use_chat_template,
                 prompt_texts=[prompt_text],
                 images=images,
+                apply_chat_template_kwargs=self.apply_chat_template_kwargs,
             )
 
             inputs.pop("attention_mask", None)
