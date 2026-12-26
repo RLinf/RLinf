@@ -3036,10 +3036,29 @@ def test_openpi_env_io_dispatches_per_env_pipelines_by_env_name():
         adapter._env_io("unknown")
 
 
-def test_openpi_shared_network_slices_each_env_action():
-    transforms = pytest.importorskip("openpi.transforms")
+def _stub_openpi_tokenizer(monkeypatch):
+    class _DummyTokenizer:
+        def __init__(self, max_len: int = 200):
+            self._max_len = max_len
+
+        def tokenize(self, prompt: str, state=None):
+            del prompt, state
+            tokens = np.zeros((self._max_len,), dtype=np.int64)
+            mask = np.zeros((self._max_len,), dtype=bool)
+            tokens[0], mask[0] = 1, True
+            return tokens, mask
+
+    monkeypatch.setattr(
+        "rlinf.models.embodiment.openpi.transforms.tokenizer.PaligemmaTokenizer",
+        _DummyTokenizer,
+    )
+
+
+def test_openpi_shared_network_slices_each_env_action(monkeypatch):
+    _stub_openpi_tokenizer(monkeypatch)
     from rlinf.models.embodiment.openpi import _shared_openpi_model_overrides
     from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi.transforms import core as transforms
     from rlinf.models.embodiment.openpi.transforms.pipeline import (
         build_openpi_transforms,
     )
@@ -4539,9 +4558,7 @@ def test_apxinf_close_delegates_to_model():
 
 def test_so101_openpi_transforms_pad_six_joint_contract():
     np = pytest.importorskip("numpy")
-    pytest.importorskip("openpi")
-    from openpi.models import model as openpi_model
-
+    from rlinf.models.embodiment.openpi.modules import model as openpi_model
     from rlinf.models.embodiment.openpi.policies.so101_policy import SO101Inputs
 
     image = np.zeros((8, 8, 3), dtype=np.uint8)
@@ -4561,7 +4578,6 @@ def test_so101_openpi_transforms_pad_six_joint_contract():
 
 def test_aloha_inputs_mask_wrist_views_missing_from_a_head_only_observation():
     np = pytest.importorskip("numpy")
-    pytest.importorskip("openpi")
     from rlinf.models.embodiment.openpi.policies.aloha_policy import AlohaInputs
 
     image = np.zeros((8, 8, 3), dtype=np.uint8)
@@ -4579,14 +4595,13 @@ def test_aloha_inputs_mask_wrist_views_missing_from_a_head_only_observation():
         assert result["image"][view].shape == image.shape
 
 
-def test_so101_dataconfig_repacks_lerobot_task_as_prompt():
+def test_so101_dataconfig_repacks_lerobot_task_as_prompt(monkeypatch):
     np = pytest.importorskip("numpy")
-    pytest.importorskip("openpi")
-    from openpi.models.pi0_config import Pi0Config
-
+    _stub_openpi_tokenizer(monkeypatch)
     from rlinf.models.embodiment.openpi.dataconfig.so101_dataconfig import (
         SO101JointDataConfig,
     )
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
 
     data_config = SO101JointDataConfig(repo_id="so101_joint").create(
         assets_dirs=Path("/tmp/nonexistent-openpi-assets"),
@@ -12431,7 +12446,6 @@ def test_openpi_replay_cache_capture_score_parity(replay_cache):
 @pytest.mark.parametrize("main_key", ["base_0_rgb", "left_wrist_0_rgb"])
 @pytest.mark.parametrize("stacked", [False, True])
 def test_arx5_sft_and_eval_preserve_camera_identity(main_key, stacked):
-    pytest.importorskip("openpi")
     from rlinf.models.embodiment.openpi.policies.dual_arm_tcp_rot6d_policy import (
         DualArmTcpRot6dInputs,
     )
@@ -12471,15 +12485,14 @@ def test_arx5_sft_and_eval_preserve_camera_identity(main_key, stacked):
 
 
 def test_arx5_sft_delta_normalization_round_trips_to_eval_actions():
-    pytest.importorskip("openpi")
-    from openpi import transforms
-    from openpi.shared.normalize import NormStats
     from scipy.spatial.transform import Rotation
 
     from rlinf.models.embodiment.openpi.policies.dual_arm_tcp_rot6d_policy import (
         DualArmTcpRot6dInputs,
         DualArmTcpRot6dOutputs,
     )
+    from rlinf.models.embodiment.openpi.transforms import core as transforms
+    from rlinf.models.embodiment.openpi.transforms.normalize import NormStats
     from rlinf.models.embodiment.openpi.transforms.rigid_body_delta import (
         DUAL_ARM_ROT6D_LAYOUT,
         RigidBodyAbsoluteActions,
@@ -13797,3 +13810,216 @@ def test_openpi_prefix_rejects_unknown_action_coordinates():
     )
     with pytest.raises(ValueError, match="prefix.action_space"):
         build_rlt_config(cfg.openpi, parent_cfg=cfg)
+
+
+def test_openpi_builtin_transforms_configs_and_download(tmp_path, monkeypatch):
+    from rlinf.models.embodiment.openpi.dataconfig import (
+        _CONFIGS_DICT,
+        get_openpi_config,
+    )
+    from rlinf.models.embodiment.openpi.dataconfig.base import load_norm_stats
+    from rlinf.models.embodiment.openpi.modules import model as rlinf_model
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi.transforms import (
+        core as rlinf_transforms,
+    )
+    from rlinf.models.embodiment.openpi.transforms import (
+        download as rlinf_download,
+    )
+    from rlinf.models.embodiment.openpi.transforms import (
+        normalize as rlinf_normalize,
+    )
+    from rlinf.models.embodiment.openpi.transforms.pipeline import (
+        build_openpi_transforms,
+        split_short_memory_transforms,
+    )
+
+    # Flatten/unflatten & repack
+    nested = {
+        "observation": {
+            "images": {"top": np.zeros((4, 4, 3), dtype=np.uint8)},
+            "state": np.arange(7, dtype=np.float32),
+        },
+        "action": np.ones((4, 7), dtype=np.float32),
+    }
+    flat = rlinf_transforms.flatten_dict(nested)
+    assert set(flat) == {"observation/images/top", "observation/state", "action"}
+    assert np.array_equal(
+        rlinf_transforms.unflatten_dict(flat)["observation"]["state"],
+        nested["observation"]["state"],
+    )
+    repacked = rlinf_transforms.RepackTransform(
+        {"cam": "observation/images/top", "actions": "action"}
+    )(nested)
+    assert np.array_equal(repacked["actions"], nested["action"])
+
+    # RunningStats, norm_stats I/O, z-score/quantile Normalize & DeltaActions roundtrip
+    rng = np.random.default_rng(0)
+    running = rlinf_normalize.RunningStats()
+    for _ in range(4):
+        running.update(rng.normal(size=(32, 7)))
+    st = running.get_statistics()
+    stats = {"state": st, "actions": st}
+    rlinf_normalize.save(tmp_path / "physical-intelligence" / "libero", stats)
+    loaded = load_norm_stats(tmp_path, "physical-intelligence/libero")
+    assert np.allclose(loaded["state"].mean, st.mean)
+    assert np.allclose(loaded["state"].q99, st.q99)
+
+    sample = {
+        "state": np.linspace(-0.5, 0.5, 7, dtype=np.float32),
+        "actions": np.linspace(-0.4, 0.4, 28, dtype=np.float32).reshape(4, 7),
+    }
+    for use_quantiles in (False, True):
+        enc = rlinf_transforms.Normalize(stats, use_quantiles=use_quantiles)(
+            dict(sample)
+        )
+        dec = rlinf_transforms.Unnormalize(stats, use_quantiles=use_quantiles)(
+            dict(enc)
+        )
+        assert np.allclose(dec["state"], sample["state"], atol=1e-5)
+        assert np.allclose(dec["actions"], sample["actions"], atol=1e-5)
+
+    mask = rlinf_transforms.make_bool_mask(6, -1)
+    assert mask == (True, True, True, True, True, True, False)
+    delta = rlinf_transforms.DeltaActions(mask)(
+        {"state": sample["state"].copy(), "actions": sample["actions"].copy()}
+    )
+    assert np.allclose(delta["actions"][:, 6], sample["actions"][:, 6])
+    assert np.allclose(
+        rlinf_transforms.AbsoluteActions(mask)(delta)["actions"], sample["actions"]
+    )
+
+    # PromptFromLeRobotTask handles both LeRobot v2 dicts and v3 DataFrames.
+    assert (
+        rlinf_transforms.PromptFromLeRobotTask({0: "pick cube"})({"task_index": 0})[
+            "prompt"
+        ]
+        == "pick cube"
+    )
+    try:
+        import pandas as pd
+    except ImportError:
+        pd = None
+    if pd is not None:
+        v3_tasks = pd.DataFrame({"task_index": [1]}, index=["open drawer"])
+        assert (
+            rlinf_transforms.PromptFromLeRobotTask(v3_tasks)({"task_index": 1})[
+                "prompt"
+            ]
+            == "open drawer"
+        )
+
+    # Lazy sentencepiece import: missing sentencepiece only fails on instantiation.
+    from rlinf.models.embodiment.openpi.transforms import tokenizer as rlinf_tokenizer
+
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "sentencepiece", None)
+        with pytest.raises(ImportError, match="openpi.txt"):
+            rlinf_tokenizer.PaligemmaTokenizer(max_len=48)
+
+    # Registry & pipeline split (with stubbed tokenizer so fresh CI needs no GCS/cache)
+    _stub_openpi_tokenizer(monkeypatch)
+    assert _CONFIGS_DICT
+    for name in _CONFIGS_DICT:
+        cfg = get_openpi_config(name)
+        assert cfg.name == name and isinstance(cfg.model, Pi0Config)
+        assert cfg.model.model_type in (
+            rlinf_model.ModelType.PI0,
+            rlinf_model.ModelType.PI05,
+        )
+    in_tf, out_tf = build_openpi_transforms(str(tmp_path), "pi05_libero")
+    frame_tf, sample_tf = split_short_memory_transforms(in_tf)
+    assert callable(frame_tf) and callable(sample_tf) and len(out_tf) > 0
+
+    # Download symlink outside cache_dir & missing filelock ImportError
+    cache_root = tmp_path / "openpi_cache"
+    target = tmp_path / "external_tok.model"
+    target.write_bytes(b"tok")
+    link = cache_root / "big_vision" / "paligemma_tokenizer.model"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(target)
+    monkeypatch.setenv("OPENPI_DATA_HOME", str(cache_root))
+    assert (
+        rlinf_download.maybe_download("gs://big_vision/paligemma_tokenizer.model")
+        == target.resolve()
+    )
+    monkeypatch.setitem(sys.modules, "filelock", None)
+    with pytest.raises(ImportError, match="filelock"):
+        rlinf_download.maybe_download("gs://big_vision/missing_asset.bin")
+
+
+def test_standalone_openpi_eval_policy_without_external_openpi(tmp_path, monkeypatch):
+    for mod in ("openpi", "openpi_client", "flax", "jax", "orbax"):
+        monkeypatch.setitem(sys.modules, mod, None)
+    _stub_openpi_tokenizer(monkeypatch)
+
+    from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
+    from rlinf.models.embodiment.openpi.transforms import normalize as rlinf_normalize
+    from toolkits.standalone_eval_scripts import openpi as standalone_openpi
+
+    class _DummyPi0:
+        def __init__(self, config):
+            self.action_horizon = config.action_horizon
+            self.action_dim = config.action_dim
+            self.selected_precision = None
+            self.seen_sample_kwargs = None
+
+        def to_bfloat16_for_selected_params(self, precision: str):
+            self.selected_precision = precision
+
+        def to(self, device=None):
+            return self
+
+        def eval(self):
+            return self
+
+        def sample_actions(self, observation, **kwargs):
+            self.seen_sample_kwargs = kwargs
+            assert observation.state.shape[0] == 1
+            return torch.zeros(
+                (1, self.action_horizon, self.action_dim), dtype=torch.float32
+            )
+
+    train_cfg = get_openpi_config("pi05_libero")
+    dummy_model = _DummyPi0(train_cfg.model)
+    load_calls = []
+    monkeypatch.setattr(standalone_openpi, "Pi0", lambda config: dummy_model)
+    monkeypatch.setattr(
+        standalone_openpi,
+        "load_full_weights",
+        lambda model, path, *, expect_rlt: load_calls.append((path, expect_rlt)),
+    )
+
+    stats = {
+        k: rlinf_normalize.NormStats(
+            mean=np.zeros((d,), dtype=np.float64),
+            std=np.ones((d,), dtype=np.float64),
+            q01=-np.ones((d,), dtype=np.float64),
+            q99=np.ones((d,), dtype=np.float64),
+        )
+        for k, d in (("state", 8), ("actions", 7))
+    }
+    rlinf_normalize.save(tmp_path / "physical-intelligence" / "libero", stats)
+    weight_file = tmp_path / "full_weights.pt"
+    weight_file.write_bytes(b"")
+
+    policy = standalone_openpi.create_trained_policy(
+        train_cfg,
+        weight_file,
+        sample_kwargs={"num_steps": 5},
+        pytorch_device="cpu",
+    )
+    assert load_calls == [(weight_file.resolve(), False)]
+    assert dummy_model.selected_precision == "bfloat16"
+    policy.reset()
+
+    obs = {
+        "observation/image": np.zeros((224, 224, 3), dtype=np.uint8),
+        "observation/wrist_image": np.zeros((224, 224, 3), dtype=np.uint8),
+        "observation/state": np.zeros((8,), dtype=np.float32),
+        "prompt": "pick up the bowl",
+    }
+    out = policy.infer(obs)
+    assert dummy_model.seen_sample_kwargs == {"num_steps": 5}
+    assert out["actions"].shape == (train_cfg.model.action_horizon, 7)
+    assert "prompt" in obs

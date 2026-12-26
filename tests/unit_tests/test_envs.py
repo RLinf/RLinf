@@ -3610,7 +3610,6 @@ def test_eef_network_input_preserves_bfloat16(eef_stats, key):
 
 
 def test_eef_decoder_matches_dataset_output_and_normalization(eef_stats):
-    pytest.importorskip("openpi")
     from rlinf.models.embodiment.openpi.policies.maniskill_policy import (
         ManiSkillEEFRot6dOutputs,
     )
@@ -3939,7 +3938,6 @@ def test_preinsert_sft_config_matches_eef_data_contract(monkeypatch):
     assert cfg.actor.model.prefix.pool == "masked_mean"
     assert cfg.actor.optim.total_training_steps == 3000
     assert cfg.actor.optim.lr_warmup_steps == 1000
-    pytest.importorskip("openpi")
     from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
 
     data = get_openpi_config(cfg.actor.model.openpi.config_name).data

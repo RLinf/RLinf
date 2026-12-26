@@ -1284,6 +1284,24 @@ def test_episode_boundaries_rejects_v30_meta_without_the_columns():
         episode_boundaries(_Partial())
 
 
+def _stub_openpi_tokenizer(monkeypatch):
+    class _DummyTokenizer:
+        def __init__(self, max_len: int = 200):
+            self._max_len = max_len
+
+        def tokenize(self, prompt: str, state=None):
+            del prompt, state
+            tokens = np.zeros((self._max_len,), dtype=np.int64)
+            mask = np.zeros((self._max_len,), dtype=bool)
+            tokens[0], mask[0] = 1, True
+            return tokens, mask
+
+    monkeypatch.setattr(
+        "rlinf.models.embodiment.openpi.transforms.tokenizer.PaligemmaTokenizer",
+        _DummyTokenizer,
+    )
+
+
 @pytest.mark.parametrize(
     "config_name,image_key,wrist_key,state_key,action_key",
     [
@@ -1298,9 +1316,9 @@ def test_episode_boundaries_rejects_v30_meta_without_the_columns():
     ],
 )
 def test_openpi_libero_config_maps_dataset_fields(
-    config_name, image_key, wrist_key, state_key, action_key
+    config_name, image_key, wrist_key, state_key, action_key, monkeypatch
 ):
-    pytest.importorskip("openpi")
+    _stub_openpi_tokenizer(monkeypatch)
     from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
 
     config = get_openpi_config(config_name)
@@ -4493,11 +4511,12 @@ def test_ur_collection_writes_rgb_state_and_executed_actions_to_lerobot(
     )
 
 
-def test_ur_openpi_transforms_preserve_tcp_state_and_cartesian_delta_actions():
-    pytest.importorskip("openpi")
-    from openpi import transforms
-
+def test_ur_openpi_transforms_preserve_tcp_state_and_cartesian_delta_actions(
+    monkeypatch,
+):
+    _stub_openpi_tokenizer(monkeypatch)
     from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
+    from rlinf.models.embodiment.openpi.transforms import core as transforms
 
     config = get_openpi_config("pi05_ur5e")
     data = config.data.create(config.assets_dirs, config.model)
@@ -8761,14 +8780,18 @@ def test_dataset_factory_import_does_not_require_gym():
 
 
 def test_epoch_aware_openpi_dataloader_advances_distributed_sampler(monkeypatch):
-    import types
-
-    from torch.utils.data import DataLoader, DistributedSampler
+    from torch.utils.data import DistributedSampler
 
     from rlinf.data.datasets.common.epoch import forward_set_epoch
     from rlinf.data.datasets.openpi.official_sft_data_loader import (
-        _EpochAwareOpenPIDataLoader,
+        get_official_openpi_sft_num_batches,
+        is_official_openpi_sft_dataloader,
     )
+    from rlinf.data.datasets.openpi.torch_data_loader import (
+        DataLoaderImpl,
+        TorchDataLoader,
+    )
+    from rlinf.models.embodiment.openpi.dataconfig.base import DataConfig
 
     class _IndexDataset(torch.utils.data.Dataset):
         def __len__(self):
@@ -8782,27 +8805,22 @@ def test_epoch_aware_openpi_dataloader_advances_distributed_sampler(monkeypatch)
         def from_dict(d):
             return d["idx"]
 
-    fake_openpi_model = types.ModuleType("openpi.models.model")
-    fake_openpi_model.Observation = _FakeObservation
-    fake_openpi_models = types.ModuleType("openpi.models")
-    fake_openpi_models.model = fake_openpi_model
-    fake_openpi = types.ModuleType("openpi")
-    fake_openpi.models = fake_openpi_models
-    monkeypatch.setitem(sys.modules, "openpi", fake_openpi)
-    monkeypatch.setitem(sys.modules, "openpi.models", fake_openpi_models)
-    monkeypatch.setitem(sys.modules, "openpi.models.model", fake_openpi_model)
+    from rlinf.models.embodiment.openpi.modules import model as openpi_model
+
+    monkeypatch.setattr(openpi_model, "Observation", _FakeObservation)
 
     dataset = _IndexDataset()
     sampler = DistributedSampler(dataset, num_replicas=2, rank=0, shuffle=True, seed=0)
-    torch_loader = DataLoader(dataset, batch_size=2, sampler=sampler)
-    inner = types.SimpleNamespace(_data_loader=torch_loader)
-    raw = types.SimpleNamespace(_data_loader=inner, data_config=lambda: "cfg")
-
-    wrapped = _EpochAwareOpenPIDataLoader(raw)
+    torch_loader = TorchDataLoader(
+        dataset, local_batch_size=2, sampler=sampler, infinite=False
+    )
+    wrapped = DataLoaderImpl(DataConfig(repo_id="cfg"), torch_loader)
     assert len(wrapped) == 2
+    assert is_official_openpi_sft_dataloader(wrapped) is True
+    assert get_official_openpi_sft_num_batches(wrapped) == 2
     assert wrapped.sampler is sampler
     assert wrapped.dataset is dataset
-    assert wrapped.data_config() == "cfg"
+    assert wrapped.data_config().repo_id == "cfg"
 
     forward_set_epoch(wrapped, 0)
     epoch0 = [int(x) for obs, _ in wrapped for x in obs.tolist()]
@@ -8810,6 +8828,23 @@ def test_epoch_aware_openpi_dataloader_advances_distributed_sampler(monkeypatch)
     epoch1 = [int(x) for obs, _ in wrapped for x in obs.tolist()]
     assert len(epoch0) == 4 and len(epoch1) == 4
     assert epoch0 != epoch1
+
+    # Infinite mode advances sampler epochs automatically across cycles.
+    inf_loader = TorchDataLoader(
+        dataset, local_batch_size=2, sampler=sampler, num_batches=4
+    )
+    inf_batches = [b["idx"].tolist() for b in inf_loader]
+    assert [x for b in inf_batches[:2] for x in b] != [
+        x for b in inf_batches[2:] for x in b
+    ]
+
+    too_few = DistributedSampler(
+        dataset, num_replicas=8, rank=0, shuffle=True, drop_last=True
+    )
+    with pytest.raises(ValueError, match="0 batches per rank"):
+        TorchDataLoader(dataset, local_batch_size=2, sampler=too_few)
+    with pytest.raises(ValueError, match="local_batch_size must be positive"):
+        TorchDataLoader(dataset, local_batch_size=0)
 
 
 def test_openpi_model_overrides_shared_between_sft_and_eval(monkeypatch):
@@ -8898,17 +8933,8 @@ def test_openpi_model_overrides_shared_between_sft_and_eval(monkeypatch):
         assets_dirs="assets",
         data=_FakeDataFactory(),
     )
-    fake_transforms = types.ModuleType("openpi.transforms")
-    fake_transforms.InjectDefaultPrompt = lambda x: ("inject", x)
-    fake_transforms.Normalize = lambda stats, use_quantiles=False: ("norm", stats)
-    fake_transforms.Unnormalize = lambda stats, use_quantiles=False: ("unnorm", stats)
-    fake_openpi = types.ModuleType("openpi")
-    fake_openpi.__path__ = []
-    fake_openpi.transforms = fake_transforms
     fake_dataconfig = types.ModuleType("rlinf.models.embodiment.openpi.dataconfig")
     fake_dataconfig.get_openpi_config = lambda *args, **kwargs: fake_train_cfg
-    monkeypatch.setitem(sys.modules, "openpi", fake_openpi)
-    monkeypatch.setitem(sys.modules, "openpi.transforms", fake_transforms)
     monkeypatch.setitem(
         sys.modules, "rlinf.models.embodiment.openpi.dataconfig", fake_dataconfig
     )
@@ -9260,33 +9286,11 @@ def test_rmbench_prepare_data_contract(tmp_path, monkeypatch):
 
     from toolkits.rmbench.prepare_data import CAMERAS, FEATURES, prepare_data
 
-    # Stub optional lerobot, openpi, and h5py so this test runs in CPU-only CI.
+    # Stub optional lerobot and h5py so this test runs in CPU-only CI.
     h5py = _install_fake_h5py(monkeypatch)
     _install_fake_lerobot_modules(monkeypatch, CAMERAS, include_action=True)
 
-    class _RunningStats:
-        def __init__(self):
-            self._chunks: list[np.ndarray] = []
-
-        def update(self, batch: np.ndarray) -> None:
-            self._chunks.append(np.asarray(batch, dtype=np.float64))
-
-        def get_statistics(self) -> dict[str, list[float]]:
-            stacked = np.concatenate(self._chunks, axis=0)
-            return {
-                "mean": stacked.mean(axis=0).tolist(),
-                "min": stacked.min(axis=0).tolist(),
-                "max": stacked.max(axis=0).tolist(),
-            }
-
     requested_configs: list[str] = []
-    transforms_mod = ModuleType("openpi.transforms")
-    transforms_mod.compose = lambda _fns: lambda item: item
-    normalize_mod = ModuleType("openpi.shared.normalize")
-    normalize_mod.RunningStats = _RunningStats
-    normalize_mod.save = lambda out_dir, norm_stats: (
-        Path(out_dir) / "norm_stats.json"
-    ).write_text(json.dumps({"norm_stats": norm_stats}))
     dataconfig_mod = ModuleType("rlinf.models.embodiment.openpi.dataconfig")
     dataconfig_mod.get_openpi_config = lambda name: (
         requested_configs.append(name)
@@ -9295,14 +9299,9 @@ def test_rmbench_prepare_data_contract(tmp_path, monkeypatch):
             model=SimpleNamespace(action_horizon=4),
         )
     )
-    for mod_name, mod in (
-        ("openpi", ModuleType("openpi")),
-        ("openpi.transforms", transforms_mod),
-        ("openpi.shared", ModuleType("openpi.shared")),
-        ("openpi.shared.normalize", normalize_mod),
-        ("rlinf.models.embodiment.openpi.dataconfig", dataconfig_mod),
-    ):
-        monkeypatch.setitem(sys.modules, mod_name, mod)
+    monkeypatch.setitem(
+        sys.modules, "rlinf.models.embodiment.openpi.dataconfig", dataconfig_mod
+    )
 
     raw_red = _encode_image((255, 0, 0), "JPEG", quality=95)
     xpl_red = (
@@ -9536,10 +9535,8 @@ def test_collect_launcher_skips_cooperative_stop_for_blocking_envs(monkeypatch):
 def test_arx5_sft_public_builder_reads_export_and_applies_full_pipeline(
     tmp_path, monkeypatch
 ):
-    pytest.importorskip("openpi")
     pytest.importorskip("lerobot")
     import sentencepiece
-    from openpi.shared import download, normalize
 
     try:
         from lerobot.datasets.lerobot_dataset import LeRobotDataset
@@ -9548,6 +9545,7 @@ def test_arx5_sft_public_builder_reads_export_and_applies_full_pipeline(
 
     from rlinf.data.datasets.openpi import build_openpi_sft_dataloader
     from rlinf.data.storage.lerobot.compat import add_frame_to_dataset
+    from rlinf.models.embodiment.openpi.transforms import download, normalize
 
     # Replace only the remote tokenizer asset with a real, small SentencePiece model.
     corpus = tmp_path / "corpus.txt"
@@ -10725,3 +10723,77 @@ def test_unified_advantage_estimators_token_rows_match_dense():
     )
     for row in interleaved_reinpp:
         torch.testing.assert_close(row, torch.zeros_like(row))
+
+
+def test_openpi_fake_torch_data_loader_yields_observation_and_actions(
+    tmp_path, monkeypatch
+):
+    import types
+
+    from rlinf.data.datasets.openpi import torch_data_loader as rlinf_loader
+    from rlinf.models.embodiment.openpi.dataconfig.base import DataConfig, TrainConfig
+    from rlinf.models.embodiment.openpi.modules import model as rlinf_model
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    config = TrainConfig(
+        name="fake_test",
+        model=Pi0Config(pi05=True, action_horizon=8, action_dim=14, max_token_len=32),
+        batch_size=4,
+        num_workers=0,
+    )
+    loader = rlinf_loader.create_data_loader(
+        config, num_batches=2, skip_norm_stats=True
+    )
+    batches = list(loader)
+    assert len(batches) == 2
+    obs, actions = batches[0]
+    assert isinstance(obs, rlinf_model.Observation)
+    assert actions.shape == (4, 8, 14)
+    assert obs.state.shape == (4, 14)
+    assert obs.tokenized_prompt.shape == (4, 32)
+    assert set(obs.images.keys()) == set(rlinf_model.IMAGE_KEYS)
+    for img in obs.images.values():
+        assert img.shape == (4, 3, *rlinf_model.IMAGE_RESOLUTION)
+        assert img.dtype == torch.float32
+
+    # Uncached Hub repo IDs pass root=None (use HF_LEROBOT_HOME); local datasets pass resolved root.
+    seen_roots = []
+
+    class _StubMeta:
+        def __init__(self, repo_id, root=None):
+            seen_roots.append(("meta", repo_id, root))
+            self.fps = 10
+            self.tasks = {0: "task"}
+
+    class _StubDS:
+        def __init__(self, repo_id, root=None, delta_timestamps=None):
+            seen_roots.append(("ds", repo_id, root))
+
+    monkeypatch.setenv("HF_LEROBOT_HOME", str(tmp_path / "empty_hf_home"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        rlinf_loader,
+        "_import_lerobot_dataset",
+        lambda: types.SimpleNamespace(
+            LeRobotDatasetMetadata=_StubMeta, LeRobotDataset=_StubDS
+        ),
+    )
+    rlinf_loader.create_torch_dataset(
+        DataConfig(repo_id="physical-intelligence/libero", prompt_from_task=False),
+        action_horizon=4,
+        model_config=config.model,
+    )
+    local_ds = tmp_path / "local_ds"
+    (local_ds / "meta").mkdir(parents=True)
+    (local_ds / "meta" / "info.json").write_text("{}")
+    rlinf_loader.create_torch_dataset(
+        DataConfig(repo_id=str(local_ds), prompt_from_task=False),
+        action_horizon=4,
+        model_config=config.model,
+    )
+    assert seen_roots == [
+        ("meta", "physical-intelligence/libero", None),
+        ("ds", "physical-intelligence/libero", None),
+        ("meta", str(local_ds), local_ds.resolve()),
+        ("ds", str(local_ds), local_ds.resolve()),
+    ]

@@ -112,7 +112,7 @@ except ModuleNotFoundError:  # lerobot < 0.2
 
 from torch.utils.data import Dataset, get_worker_info
 
-from rlinf.data.datasets.openpi.transform_fn import DataTransformFn
+from rlinf.models.embodiment.openpi.transforms.core import DataTransformFn
 
 logger = logging.getLogger("BehaviorSftDataset")
 

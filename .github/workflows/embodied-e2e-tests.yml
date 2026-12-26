@@ -289,7 +289,7 @@ jobs:
         run: |
           export PYTHONPATH=$(pwd):$(pwd)/tests/unit_tests
           source .venv/bin/activate
-          python -c "import lerobot, openpi"
+          python -c "import lerobot, rlinf.models.embodiment.openpi"
           pytest tests/unit_tests/test_data.py -q -k 'test_ur_collection_writes_rgb_state_and_executed_actions_to_lerobot or test_ur_openpi_transforms_preserve_tcp_state_and_cartesian_delta_actions'
 
       - name: UR5e data collection mock-robot test
