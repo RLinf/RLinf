@@ -41,8 +41,6 @@ from ..hardware import AcceleratorType, AcceleratorUtil
 from .codec import BinaryFrameCodec
 
 if TYPE_CHECKING:
-    from contextlib import AbstractContextManager
-
     from torch._C._distributed_c10d import Backend as C10dBackend
     from torch._C._distributed_c10d import ProcessGroup, Store, Work
     from torch.distributed.distributed_c10d import Backend
@@ -54,12 +52,6 @@ class _AccelEvent(Protocol):
     """Minimal stream event protocol shared across accelerator runtimes."""
 
     def record(self, stream: Any = None) -> None: ...
-    def synchronize(self) -> None: ...
-
-
-class _AccelStream(Protocol):
-    """Minimal stream protocol shared across accelerator runtimes."""
-
     def synchronize(self) -> None: ...
 
 
@@ -110,6 +102,8 @@ class AccelPlane:
     _host_ccl_lock: ClassVar[threading.Lock] = threading.Lock()
     _accel_model_cache: ClassVar[dict[tuple[int, AcceleratorType], str | None]] = {}
     _accel_model_lock: ClassVar[threading.Lock] = threading.Lock()
+    _aborted_pg_quarantine: ClassVar[list[ProcessGroup]] = []
+    _aborted_pg_quarantine_lock: ClassVar[threading.Lock] = threading.Lock()
 
     @classmethod
     def get_accelerator_model(cls, accel_type: AcceleratorType) -> str | None:
@@ -381,38 +375,6 @@ class AccelPlane:
             if callable(event_cls):
                 return event_cls()
         return None
-
-    @classmethod
-    @contextlib.contextmanager
-    def dedicated_stream(cls, device: torch.device) -> Iterator[None]:
-        """Run body on a fresh non-default accelerator stream for ``device`` when supported."""
-        if device.type == "cpu":
-            yield
-            return
-        mod = cls.torch_platform_for(device.type)
-        stream_cls: Callable[..., _AccelStream] | None = (
-            getattr(mod, "Stream", None) if mod is not None else None
-        )
-        stream_ctx: Callable[[_AccelStream], AbstractContextManager[Any]] | None = (
-            getattr(mod, "stream", None) if mod is not None else None
-        )
-        if not callable(stream_cls) or not callable(stream_ctx):
-            yield
-            return
-        stream = stream_cls(device=device)
-        exc_raised = False
-        try:
-            with stream_ctx(stream):
-                yield
-        except BaseException:
-            exc_raised = True
-            raise
-        finally:
-            if exc_raised:
-                with contextlib.suppress(Exception):
-                    stream.synchronize()
-            else:
-                stream.synchronize()
 
     @classmethod
     def ipc_collect(cls, device: torch.device | str | None = None) -> None:
@@ -1112,14 +1074,27 @@ class AccelPlane:
         cls, pg: ProcessGroup, device_type: str | None
     ) -> None:
         """Abort the accelerator backend locally and remove ``pg`` from c10d registries."""
-        with contextlib.suppress(Exception):
-            if hasattr(pg, "abort"):
-                pg.abort()
-            elif device_type and hasattr(pg, "_get_backend"):
-                backend = pg._get_backend(torch.device(device_type))
-                if hasattr(backend, "abort"):
-                    backend.abort()
+        abort_failed = False
+        try:
+            abort_fn = getattr(pg, "abort", None)
+            if callable(abort_fn):
+                abort_fn()
+            elif device_type is not None:
+                get_backend = getattr(pg, "_get_backend", None)
+                if callable(get_backend):
+                    backend = get_backend(torch.device(device_type))
+                    backend_abort = getattr(backend, "abort", None)
+                    if callable(backend_abort):
+                        backend_abort()
+        except Exception:
+            abort_failed = True
         cls._unregister_c10d_entries(pg)
+        if abort_failed:
+            # Keep the unregistered PG alive when abort() itself failed: some
+            # backends (e.g. ProcessGroupMCCL) call abort() again inside their
+            # C++ destructor, which throws and triggers std::terminate().
+            with cls._aborted_pg_quarantine_lock:
+                cls._aborted_pg_quarantine.append(pg)
 
     @staticmethod
     def _unregister_c10d_entries(pg: ProcessGroup) -> None:

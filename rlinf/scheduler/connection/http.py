@@ -89,6 +89,7 @@ if TYPE_CHECKING:
     from ..transport.cpu_plane import SocketStreamIO
     from .connection import Connection
     from .spec import ConnectionSpec, PeerSpec
+    from .tcp_store import TcpKvStore
 
 logger = logging.getLogger(__name__)
 
@@ -379,7 +380,6 @@ class HTTPServer:
     _DEFAULT_MAX_PENDING_HANDSHAKES: ClassVar[int] = 16
 
     _server_counter: ClassVar[itertools.count] = itertools.count(1)
-    _tcpstore_supports_use_libuv: ClassVar[bool] = True
 
     @staticmethod
     def has_torch() -> bool:
@@ -483,30 +483,19 @@ class HTTPServer:
         is_master: bool,
         timeout: timedelta,
         wait_for_workers: bool = False,
-    ) -> TCPStore:
-        """Create a ``TCPStore`` preferring ``use_libuv=False`` to avoid libuv stalls."""
-        import torch.distributed as dist
+        force_python_store: bool = False,
+    ) -> TcpKvStore | TCPStore:
+        """Create a TCP-backed store via the shared connection store factory."""
+        from .tcp_store import create_tcp_store
 
-        if cls._tcpstore_supports_use_libuv:
-            try:
-                return dist.TCPStore(  # pyright: ignore[reportPrivateImportUsage]
-                    host_name=host_name,
-                    port=port,
-                    world_size=world_size,
-                    is_master=is_master,
-                    timeout=timeout,
-                    wait_for_workers=wait_for_workers,
-                    use_libuv=False,
-                )
-            except TypeError:
-                cls._tcpstore_supports_use_libuv = False
-        return dist.TCPStore(  # pyright: ignore[reportPrivateImportUsage]
+        return create_tcp_store(
             host_name=host_name,
             port=port,
             world_size=world_size,
             is_master=is_master,
             timeout=timeout,
             wait_for_workers=wait_for_workers,
+            force_python_store=force_python_store,
         )
 
     @classmethod
@@ -1102,8 +1091,13 @@ class HTTPServer:
                 )
 
                 effective_device = self._resolve_local_device()
+                from .tcp_store import uses_python_tcp_store
 
-                def _prepare_handshake() -> tuple[PeerSpec, TCPStore]:
+                use_python_store = (
+                    uses_python_tcp_store() or body.get("store_protocol") == "pytcp"
+                )
+
+                def _prepare_handshake() -> tuple[PeerSpec, TcpKvStore | TCPStore]:
                     srv_peer = self._build_local_peer_spec(
                         advertised_ip, local_device=effective_device
                     )
@@ -1114,6 +1108,7 @@ class HTTPServer:
                         is_master=True,
                         timeout=handshake_timeout,
                         wait_for_workers=False,
+                        force_python_store=use_python_store,
                     )
                     return srv_peer, tcp_store
 
@@ -1149,13 +1144,14 @@ class HTTPServer:
                     )
                 )
                 self._connection_tasks[conn_id] = task
-                return web.json_response(
-                    {
-                        "conn_id": conn_id,
-                        "store_port": store_port,
-                        "spec": spec.to_wire_dict(),
-                    }
-                )
+                response_payload: dict[str, Any] = {
+                    "conn_id": conn_id,
+                    "store_port": store_port,
+                    "spec": spec.to_wire_dict(),
+                }
+                if use_python_store:
+                    response_payload["store_protocol"] = "pytcp"
+                return web.json_response(response_payload)
             except BaseException:
                 _release_handshake_slot()
                 raise
@@ -2793,9 +2789,14 @@ class HTTPClient:
         post_timeout = _remaining_or_timeout(
             deadline, f"HTTP POST {url} timed out during connection handshake"
         )
+        from .tcp_store import uses_python_tcp_store
+
+        handshake_body: dict[str, Any] = {"client_peer": client_peer.to_wire_dict()}
+        if uses_python_tcp_store():
+            handshake_body["store_protocol"] = "pytcp"
         async with session.post(
             url,
-            json={"client_peer": client_peer.to_wire_dict()},
+            json=handshake_body,
             timeout=self._build_timeout(post_timeout),
         ) as resp:
             if resp.status != 200:
@@ -2807,6 +2808,7 @@ class HTTPClient:
 
         conn_id = str(data["conn_id"])
         store_port = int(data["store_port"])
+        use_python_store = data.get("store_protocol") == "pytcp"
         spec = ConnectionSpec.from_wire_dict(data["spec"])
         parsed = urlsplit(self._base_url)
         connect_host = parsed.hostname or spec.master_addr
@@ -2850,6 +2852,7 @@ class HTTPClient:
                 is_master=False,
                 timeout=timeout,
                 wait_for_workers=False,
+                force_python_store=use_python_store,
             )
             created = ConnectionCls(
                 spec,

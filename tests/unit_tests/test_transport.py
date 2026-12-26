@@ -9213,3 +9213,203 @@ def test_http_client_normalizes_timeout_errors(monkeypatch):
                 assert update_hits == 0
 
     asyncio.run(_run_deadline_checks())
+
+
+def test_tcp_kv_store_contract_prefix_store_and_http_negotiation(monkeypatch):
+    """TcpKvStore matches c10d Store semantics, works with PrefixStore, and negotiates over HTTP."""
+    import asyncio
+    import threading
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from rlinf.scheduler.connection import tcp_store as tcp_store_mod
+    from rlinf.scheduler.connection.tcp_store import TcpKvStore, create_tcp_store
+
+    master = create_tcp_store(
+        host_name="127.0.0.1",
+        port=0,
+        world_size=2,
+        is_master=True,
+        timeout=timedelta(seconds=2),
+        force_python_store=True,
+    )
+    assert isinstance(master, TcpKvStore)
+    client = create_tcp_store(
+        host_name="127.0.0.1",
+        port=master.port,
+        world_size=2,
+        is_master=False,
+        timeout=timedelta(seconds=2),
+        force_python_store=True,
+    )
+    try:
+        # Basic KV, add, append, compare_set, check, delete_key, num_keys.
+        master.set("k0", "v0")
+        assert client.get("k0") == b"v0"
+        assert client.add("counter", 2) == 2
+        assert master.add("counter", 3) == 5
+        assert client.get("counter") == b"5"
+        assert client.compare_set("cas", b"", b"first") == b"first"
+        assert client.compare_set("cas", b"wrong", b"second") == b"first"
+        assert client.compare_set("cas", b"first", b"second") == b"second"
+        assert client.compare_set("missing", b"exp", b"new") == b"exp"
+        assert not client.check(["missing"])
+        client.append("app", b"ab")
+        master.append("app", b"cd")
+        assert client.get("app") == b"abcd"
+        assert client.delete_key("app") is True
+        assert client.delete_key("app") is False
+        assert client.num_keys() == 3
+
+        # PrefixStore forwarding and timeout propagation.
+        prefixed = dist.PrefixStore("grp", client)
+        prefixed.set_timeout(timedelta(milliseconds=80))
+        with pytest.raises(dist.DistStoreError):
+            prefixed.wait(["never_set"], timedelta(milliseconds=60))
+        with pytest.raises(dist.DistStoreError):
+            prefixed.get("never_set")
+
+        # Concurrent wait unblocks when peer sets the key.
+        ready_err: list[BaseException] = []
+
+        def _waiter() -> None:
+            try:
+                prefixed.wait(["go"], timedelta(seconds=2))
+            except BaseException as exc:
+                ready_err.append(exc)
+
+        wait_thread = threading.Thread(target=_waiter, daemon=True)
+        wait_thread.start()
+        master.set("grp/go", b"ok")
+        wait_thread.join(timeout=5)
+        assert not wait_thread.is_alive()
+        assert not ready_err
+
+        # Closing master raises DistNetworkError promptly on blocked client wait.
+        net_err: list[BaseException] = []
+
+        def _blocked_wait() -> None:
+            try:
+                client.wait(["after_close"], timedelta(seconds=5))
+            except BaseException as exc:
+                net_err.append(exc)
+
+        t_net = threading.Thread(target=_blocked_wait, daemon=True)
+        t_net.start()
+        master.close()
+        t_net.join(timeout=5)
+        assert not t_net.is_alive()
+        assert len(net_err) == 1 and isinstance(net_err[0], dist.DistNetworkError)
+    finally:
+        client.close()
+        master.close()
+
+    # HTTPServer <-> HTTPClient negotiates store_protocol="pytcp" cleanly.
+    monkeypatch.setattr(tcp_store_mod, "uses_python_tcp_store", lambda: True)
+
+    async def _run_http() -> None:
+        srv = HTTPServer(host="127.0.0.1", port=0, timeout_s=5.0)
+        srv.post("/echo", lambda payload: payload)
+        async with srv:
+            async with HTTPClient(
+                srv.url, transport="connection", timeout_s=5.0
+            ) as cli:
+                tensor = torch.arange(16, dtype=torch.float32)
+                reply = await cli.post("/echo", {"t": tensor, "ok": True})
+                assert reply["ok"] is True
+                assert torch.equal(reply["t"], tensor)
+
+    asyncio.run(_run_http())
+
+
+def test_force_unregister_process_group_quarantines_failed_abort():
+    """Failed pg.abort() quarantines the PG so its C++ destructor is not invoked immediately."""
+    import gc
+    import weakref
+
+    from rlinf.scheduler.transport.accel_plane import AccelPlane
+
+    class _FakePG:
+        def __init__(self, *, fail_abort: bool) -> None:
+            self.group_name = "fake_pg_quarantine_test"
+            self._fail_abort = fail_abort
+
+        def abort(self) -> None:
+            if self._fail_abort:
+                raise RuntimeError("backend abort failed")
+
+    before_len = len(AccelPlane._aborted_pg_quarantine)
+    try:
+        healthy_pg = _FakePG(fail_abort=False)
+        healthy_ref = weakref.ref(healthy_pg)
+        AccelPlane._force_unregister_process_group(healthy_pg, None)
+        del healthy_pg
+        gc.collect()
+        assert healthy_ref() is None
+        assert len(AccelPlane._aborted_pg_quarantine) == before_len
+
+        broken_pg = _FakePG(fail_abort=True)
+        broken_ref = weakref.ref(broken_pg)
+        AccelPlane._force_unregister_process_group(broken_pg, None)
+        del broken_pg
+        gc.collect()
+        assert broken_ref() is not None
+        assert len(AccelPlane._aborted_pg_quarantine) == before_len + 1
+    finally:
+        del AccelPlane._aborted_pg_quarantine[before_len:]
+
+
+def test_send_accel_list_keeps_slab_alive_until_async_ccl_sync():
+    """Packed slabs stay referenced until _sync_accel_devices finishes on async CCL sends."""
+    import gc
+    import weakref
+
+    from rlinf.scheduler import Worker
+    from rlinf.scheduler.connection.connection import Connection
+
+    if Worker.torch_platform is None or not Worker.torch_platform.is_available():
+        pytest.skip(
+            "Requires an accelerator device to exercise async CCL slab lifetime."
+        )
+
+    slab_refs: list[weakref.ref[torch.Tensor]] = []
+    alive_at_sync: list[bool] = []
+
+    class _StubTransport:
+        has_accel_ccl = True
+
+        def send_accel_tensor(self, tensor: torch.Tensor, *_args, **_kwargs) -> None:
+            slab_refs.append(weakref.ref(tensor))
+
+    class _ProbeConnection(Connection):
+        def __init__(self) -> None:
+            self._require_delivery_ack = False
+            self._stub_transport = _StubTransport()
+
+        def _get_ready_transport(self):
+            return self._stub_transport
+
+        def _sync_accel_devices(self, _tensors: list[torch.Tensor]) -> None:
+            gc.collect()
+            alive_at_sync.extend(ref() is not None for ref in slab_refs)
+
+    conn = _ProbeConnection()
+    dev = torch.device(f"{Worker.torch_device_type}:0")
+    tensors = [
+        torch.arange(64, dtype=torch.float32, device=dev),
+        torch.arange(64, dtype=torch.float32, device=dev),
+    ]
+    pending = conn._send_accel_list(
+        tensors,
+        comm_id=0,
+        collective=True,
+        src_rank=0,
+        slab_bytes=1024 * 1024,
+        sync_after=True,
+    )
+    assert pending is False
+    assert len(slab_refs) == 1
+    assert alive_at_sync == [True]
+    gc.collect()
+    assert slab_refs[0]() is None

@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 
 import torch
@@ -24,7 +24,9 @@ from torch.distributed.tensor.placement_types import Replicate
 
 from rlinf.scheduler import Cluster, Worker
 from rlinf.utils.utils import (
+    dtype_size,
     materialize_tensor,
+    materialize_tensors,
     normalize_device,
     tensors_record_stream,
 )
@@ -270,6 +272,8 @@ WeightPatchTransport = EmptyWeightPatch | WeightPatch | CompressedWeightPatch
 
 
 class PatchBuilder(ABC):
+    DEFAULT_MATERIALIZE_BUCKET_SIZE: int = 128 * 1024 * 1024
+
     def __init__(
         self,
         snapshot: dict[str, torch.Tensor] | None,
@@ -278,6 +282,8 @@ class PatchBuilder(ABC):
         original_shapes: dict[str, torch.Size],
         transport_device: torch.device,
         delta_encoding: bool,
+        receiver_dtypes: dict[str, torch.dtype] | None = None,
+        materialize_bucket_size: int = DEFAULT_MATERIALIZE_BUCKET_SIZE,
     ):
         self.snapshot = snapshot
         self.ordered_keys = ordered_keys
@@ -286,6 +292,16 @@ class PatchBuilder(ABC):
         self.original_shapes = original_shapes
         self.transport_device = transport_device
         self.delta_encoding = delta_encoding
+        self.receiver_dtypes = (
+            receiver_dtypes
+            if receiver_dtypes is not None
+            else (
+                {key: value.dtype for key, value in snapshot.items()}
+                if snapshot is not None
+                else None
+            )
+        )
+        self.materialize_bucket_size = materialize_bucket_size
         self.param_names_need_sync_ordinals: dict[str, int] = {
             name: ordinal
             for ordinal, name in enumerate(self.ordered_keys)
@@ -297,6 +313,82 @@ class PatchBuilder(ABC):
 
         if not self.ordered_keys:
             raise ValueError("ordered_keys must not be empty")
+
+    @staticmethod
+    def plan_materialize_chunks(
+        keys: list[str],
+        state_dict: dict[str, torch.Tensor | DTensor],
+        dtypes: dict[str, torch.dtype] | None,
+        bucket_size: int,
+    ) -> list[list[str]]:
+        """Group ``keys`` into ordered chunks bounded by ``bucket_size`` bytes."""
+        chunks: list[list[str]] = []
+        current: list[str] = []
+        current_bytes = 0
+        for key in keys:
+            tensor = state_dict[key]
+            target_dtype = dtypes[key] if dtypes is not None else tensor.dtype
+            tensor_bytes = tensor.numel() * dtype_size(target_dtype)
+            if current and current_bytes + tensor_bytes > bucket_size:
+                chunks.append(current)
+                current = []
+                current_bytes = 0
+            current.append(key)
+            current_bytes += tensor_bytes
+            if current_bytes >= bucket_size:
+                chunks.append(current)
+                current = []
+                current_bytes = 0
+        if current:
+            chunks.append(current)
+        return chunks
+
+    def _iter_materialized_chunks(
+        self,
+        state_dict: dict[str, torch.Tensor | DTensor],
+    ) -> Iterator[list[tuple[int, str, torch.Tensor | None]]]:
+        """Materialize ``param_names_need_sync`` in coalesced, bounded chunks.
+
+        All sender ranks follow identical chunk boundaries and target dtypes so
+        sharded DTensor collectives stay aligned even on non-active ranks where
+        ``self.snapshot is None`` and ``discard_output=True``.
+        """
+        chunks = self.plan_materialize_chunks(
+            self.param_names_need_sync,
+            state_dict,
+            self.receiver_dtypes,
+            self.materialize_bucket_size,
+        )
+        discard_output = self.snapshot is None
+        ordinal_base = 0
+        for chunk in chunks:
+            if not discard_output:
+                for key in chunk:
+                    raw = state_dict[key]
+                    expected_shape = self.original_shapes[key]
+                    if raw.shape != expected_shape:
+                        raise ValueError(
+                            f"Shape mismatch for key {key}: "
+                            f"expected {expected_shape}, got {raw.shape}"
+                        )
+                    if not isinstance(raw, DTensor):
+                        as_coo_2d_view(raw)
+            chunk_dtypes = (
+                [self.receiver_dtypes[key] for key in chunk]
+                if self.receiver_dtypes is not None
+                else None
+            )
+            gathered = materialize_tensors(
+                [state_dict[key] for key in chunk],
+                dtypes=chunk_dtypes,
+                discard_output=discard_output,
+            )
+            yield [
+                (ordinal_base + offset, key, tensor)
+                for offset, (key, tensor) in enumerate(zip(chunk, gathered))
+            ]
+            del gathered
+            ordinal_base += len(chunk)
 
     @staticmethod
     def delta_encode(
@@ -389,6 +481,8 @@ class PatchBuilder(ABC):
         snapshot_device: torch.device,
         transport_device: torch.device,
         delta_encoding: bool,
+        receiver_dtypes: dict[str, torch.dtype] | None = None,
+        materialize_bucket_size: int = DEFAULT_MATERIALIZE_BUCKET_SIZE,
     ) -> PatchBuilder:
         if snapshot_device.type == "cpu":
             return CPUSnapshotPatchBuilder(
@@ -398,6 +492,8 @@ class PatchBuilder(ABC):
                 original_shapes,
                 transport_device,
                 delta_encoding,
+                receiver_dtypes=receiver_dtypes,
+                materialize_bucket_size=materialize_bucket_size,
             )
         elif snapshot_device.type == Worker.torch_device_type:
             return GPUSnapshotPatchBuilder(
@@ -407,6 +503,8 @@ class PatchBuilder(ABC):
                 original_shapes,
                 transport_device,
                 delta_encoding,
+                receiver_dtypes=receiver_dtypes,
+                materialize_bucket_size=materialize_bucket_size,
             )
         else:
             raise ValueError(f"Unsupported snapshot device: {snapshot_device}")
@@ -440,6 +538,8 @@ class CPUSnapshotPatchBuilder(PatchBuilder):
         original_shapes: dict[str, torch.Size],
         transport_device: torch.device,
         delta_encoding: bool,
+        receiver_dtypes: dict[str, torch.dtype] | None = None,
+        materialize_bucket_size: int = PatchBuilder.DEFAULT_MATERIALIZE_BUCKET_SIZE,
     ):
         super().__init__(
             snapshot=snapshot,
@@ -448,6 +548,8 @@ class CPUSnapshotPatchBuilder(PatchBuilder):
             original_shapes=original_shapes,
             transport_device=transport_device,
             delta_encoding=delta_encoding,
+            receiver_dtypes=receiver_dtypes,
+            materialize_bucket_size=materialize_bucket_size,
         )
         self._copy_streams: dict[torch.device, torch.Stream] = {}
 
@@ -464,8 +566,8 @@ class CPUSnapshotPatchBuilder(PatchBuilder):
         if self.snapshot is None:
             if set(state_dict.keys()) != set(self.ordered_keys):
                 raise ValueError("State dict keys do not match snapshot keys")
-            for key in self.param_names_need_sync:
-                _ = materialize_tensor(state_dict[key])
+            for _ in self._iter_materialized_chunks(state_dict):
+                pass
             return EmptyWeightPatch(
                 policy_step=torch.as_tensor(
                     policy_step,
@@ -489,85 +591,87 @@ class CPUSnapshotPatchBuilder(PatchBuilder):
         value_byte_chunks: list[torch.Tensor] = []
         patch_device: torch.device | None = None
 
-        prefetched = self._prefetch_snapshot(state_dict, 0)
-        for ordinal in range(len(self.param_names_need_sync)):
-            current = prefetched
-            prefetched = (
-                self._prefetch_snapshot(state_dict, ordinal + 1)
-                if ordinal + 1 < len(self.param_names_need_sync)
-                else None
-            )
+        for chunk in self._iter_materialized_chunks(state_dict):
+            prefetched = self._prefetch_materialized(*chunk[0])
+            for idx in range(len(chunk)):
+                current = prefetched
+                prefetched = (
+                    self._prefetch_materialized(*chunk[idx + 1])
+                    if idx + 1 < len(chunk)
+                    else None
+                )
+                chunk[idx] = (0, "", None)
 
-            if patch_device is None:
-                patch_device = current.state_2dview.device
-            elif patch_device != current.state_2dview.device:
-                raise ValueError(
-                    "CPUSnapshotPatchBuilder requires all sender state_dict tensors "
-                    "to be on the same accelerator. "
-                    f"Expected {patch_device}, got {current.state_2dview.device} "
-                    f"for key={current.key}."
+                if patch_device is None:
+                    patch_device = current.state_2dview.device
+                elif patch_device != current.state_2dview.device:
+                    raise ValueError(
+                        "CPUSnapshotPatchBuilder requires all sender state_dict tensors "
+                        "to be on the same accelerator. "
+                        f"Expected {patch_device}, got {current.state_2dview.device} "
+                        f"for key={current.key}."
+                    )
+
+                compute_stream = Worker.torch_platform.current_stream(
+                    current.state_2dview.device
+                )
+                compute_stream.wait_event(current.copy_done)
+                current.snapshot_on_state_device.record_stream(compute_stream)
+
+                compare_value = current.state_2dview.to(
+                    device=current.state_2dview.device,
+                    dtype=current.snapshot_value.dtype,
+                    non_blocking=True,
+                    copy=False,
+                )
+                changed = compare_value.ne(current.snapshot_on_state_device)
+                rows, cols = changed.nonzero(as_tuple=True)
+                if rows.numel() == 0:
+                    continue
+
+                rows = rows.to(torch.int64)
+                cols = cols.to(torch.int64)
+                values = compare_value[rows, cols]
+
+                self._update_snapshot(
+                    snapshot_value=current.snapshot_value,
+                    rows=rows,
+                    cols=cols,
+                    values=values,
                 )
 
-            compute_stream = Worker.torch_platform.current_stream(
-                current.state_2dview.device
-            )
-            compute_stream.wait_event(current.copy_done)
-            current.snapshot_on_state_device.record_stream(compute_stream)
+                if self.delta_encoding:
+                    patch_rows, patch_cols = self.delta_encode(rows, cols)
+                else:
+                    patch_rows, patch_cols = rows, cols
 
-            compare_value = current.state_2dview.to(
-                device=current.state_2dview.device,
-                dtype=current.snapshot_value.dtype,
-                non_blocking=True,
-                copy=False,
-            )
-            changed = compare_value.ne(current.snapshot_on_state_device)
-            rows, cols = changed.nonzero(as_tuple=True)
-            if rows.numel() == 0:
-                continue
-
-            rows = rows.to(torch.int64)
-            cols = cols.to(torch.int64)
-            values = compare_value[rows, cols]
-
-            self._update_snapshot(
-                snapshot_value=current.snapshot_value,
-                rows=rows,
-                cols=cols,
-                values=values,
-            )
-
-            if self.delta_encoding:
-                patch_rows, patch_cols = self.delta_encode(rows, cols)
-            else:
-                patch_rows, patch_cols = rows, cols
-
-            ordinals.append(
-                torch.tensor(
-                    current.global_ordinal,
-                    dtype=torch.int32,
-                    device=self.transport_device,
+                ordinals.append(
+                    torch.tensor(
+                        current.global_ordinal,
+                        dtype=torch.int32,
+                        device=self.transport_device,
+                    )
                 )
-            )
-            nnz_per_tensor.append(
-                torch.tensor(
-                    values.numel(), dtype=torch.int32, device=self.transport_device
+                nnz_per_tensor.append(
+                    torch.tensor(
+                        values.numel(), dtype=torch.int32, device=self.transport_device
+                    )
                 )
-            )
-            row_chunks.append(
-                patch_rows.contiguous().to(
-                    device=self.transport_device, non_blocking=False
+                row_chunks.append(
+                    patch_rows.contiguous().to(
+                        device=self.transport_device, non_blocking=False
+                    )
                 )
-            )
-            col_chunks.append(
-                patch_cols.contiguous().to(
-                    device=self.transport_device, non_blocking=False
+                col_chunks.append(
+                    patch_cols.contiguous().to(
+                        device=self.transport_device, non_blocking=False
+                    )
                 )
-            )
-            value_byte_chunks.append(
-                values.contiguous()
-                .view(torch.uint8)
-                .to(device=self.transport_device, non_blocking=False)
-            )
+                value_byte_chunks.append(
+                    values.contiguous()
+                    .view(torch.uint8)
+                    .to(device=self.transport_device, non_blocking=False)
+                )
 
         if row_chunks:
             rows_tensor = downscale_nonnegative_indices(torch.cat(row_chunks, dim=0))
@@ -612,13 +716,13 @@ class CPUSnapshotPatchBuilder(PatchBuilder):
             self._copy_streams[device] = copy_stream
         return copy_stream
 
-    def _prefetch_snapshot(
+    def _prefetch_materialized(
         self,
-        state_dict: dict[str, torch.Tensor | DTensor],
         ordinal: int,
+        key: str,
+        value: torch.Tensor | None,
     ) -> _PrefetchedCPUSnapshot:
-        key = self.param_names_need_sync[ordinal]
-        value = materialize_tensor(state_dict[key])
+        assert value is not None and self.snapshot is not None
         expected_shape = self.original_shapes[key]
         if value.shape != expected_shape:
             raise ValueError(
@@ -686,8 +790,8 @@ class GPUSnapshotPatchBuilder(PatchBuilder):
         if self.snapshot is None:
             if set(state_dict.keys()) != set(self.ordered_keys):
                 raise ValueError("State dict keys do not match snapshot keys")
-            for param_name in self.param_names_need_sync:
-                _ = materialize_tensor(state_dict[param_name])
+            for _ in self._iter_materialized_chunks(state_dict):
+                pass
             return EmptyWeightPatch(
                 policy_step=torch.as_tensor(
                     policy_step,
@@ -711,76 +815,84 @@ class GPUSnapshotPatchBuilder(PatchBuilder):
         value_byte_chunks: list[torch.Tensor] = []
         patch_device: torch.device | None = None
 
-        for param_name in self.param_names_need_sync:
-            ordinal = self.param_names_need_sync_ordinals[param_name]
-            value = materialize_tensor(state_dict[param_name])
-            expected_shape = self.original_shapes[param_name]
-            if value.shape != expected_shape:
-                raise ValueError(
-                    f"Shape mismatch for key {param_name}: "
-                    f"expected {expected_shape}, got {value.shape}"
+        for chunk in self._iter_materialized_chunks(state_dict):
+            for idx, (_local_ordinal, param_name, value) in enumerate(chunk):
+                chunk[idx] = (0, "", None)
+                assert value is not None
+                ordinal = self.param_names_need_sync_ordinals[param_name]
+                expected_shape = self.original_shapes[param_name]
+                if value.shape != expected_shape:
+                    raise ValueError(
+                        f"Shape mismatch for key {param_name}: "
+                        f"expected {expected_shape}, got {value.shape}"
+                    )
+                value_2dview, _ = as_coo_2d_view(value)
+                if value_2dview.device.type != Worker.torch_device_type:
+                    raise ValueError(
+                        "GPUSnapshotPatchBuilder requires sender state_dict tensors "
+                        f"to be on accelerator. Got key={param_name}, device={value_2dview.device}."
+                    )
+
+                snapshot_value = self.snapshot[param_name]
+                if snapshot_value.device.type != Worker.torch_device_type:
+                    raise ValueError(
+                        "GPUSnapshotPatchBuilder requires snapshots to be on accelerator. "
+                        f"Got key={param_name}, device={snapshot_value.device}."
+                    )
+                if snapshot_value.device != value_2dview.device:
+                    raise ValueError(
+                        "GPU snapshot and state tensor must be on the same accelerator. "
+                        f"Got key={param_name}, snapshot={snapshot_value.device}, "
+                        f"state={value_2dview.device}."
+                    )
+                if patch_device is None:
+                    patch_device = snapshot_value.device
+
+                compare_value = value_2dview.to(
+                    device=snapshot_value.device,
+                    dtype=snapshot_value.dtype,
+                    non_blocking=True,
+                    copy=False,
                 )
-            value_2dview, _ = as_coo_2d_view(value)
-            if value_2dview.device.type != Worker.torch_device_type:
-                raise ValueError(
-                    "GPUSnapshotPatchBuilder requires sender state_dict tensors "
-                    f"to be on accelerator. Got key={param_name}, device={value_2dview.device}."
+                changed = compare_value.ne(snapshot_value)
+                rows, cols = changed.nonzero(as_tuple=True)
+                if rows.numel() == 0:
+                    continue
+
+                rows = rows.to(torch.int64)
+                cols = cols.to(torch.int64)
+                values = compare_value[rows, cols]
+
+                snapshot_value[rows, cols] = values
+
+                if self.delta_encoding:
+                    rows, cols = self.delta_encode(rows, cols)
+
+                ordinals.append(
+                    torch.tensor(
+                        ordinal, dtype=torch.int32, device=self.transport_device
+                    )
                 )
-
-            snapshot_value = self.snapshot[param_name]
-            if snapshot_value.device.type != Worker.torch_device_type:
-                raise ValueError(
-                    "GPUSnapshotPatchBuilder requires snapshots to be on accelerator. "
-                    f"Got key={param_name}, device={snapshot_value.device}."
+                nnz_per_tensor.append(
+                    torch.tensor(
+                        values.numel(), dtype=torch.int32, device=self.transport_device
+                    )
                 )
-            if snapshot_value.device != value_2dview.device:
-                raise ValueError(
-                    "GPU snapshot and state tensor must be on the same accelerator. "
-                    f"Got key={param_name}, snapshot={snapshot_value.device}, "
-                    f"state={value_2dview.device}."
+                row_chunks.append(
+                    rows.contiguous().to(
+                        device=self.transport_device, non_blocking=False
+                    )
                 )
-            if patch_device is None:
-                patch_device = snapshot_value.device
-
-            compare_value = value_2dview.to(
-                device=snapshot_value.device,
-                dtype=snapshot_value.dtype,
-                non_blocking=True,
-                copy=False,
-            )
-            changed = compare_value.ne(snapshot_value)
-            rows, cols = changed.nonzero(as_tuple=True)
-            if rows.numel() == 0:
-                continue
-
-            rows = rows.to(torch.int64)
-            cols = cols.to(torch.int64)
-            values = compare_value[rows, cols]
-
-            snapshot_value[rows, cols] = values
-
-            if self.delta_encoding:
-                rows, cols = self.delta_encode(rows, cols)
-
-            ordinals.append(
-                torch.tensor(ordinal, dtype=torch.int32, device=self.transport_device)
-            )
-            nnz_per_tensor.append(
-                torch.tensor(
-                    values.numel(), dtype=torch.int32, device=self.transport_device
+                col_chunks.append(
+                    cols.contiguous().to(
+                        device=self.transport_device, non_blocking=False
+                    )
                 )
-            )
-            row_chunks.append(
-                rows.contiguous().to(device=self.transport_device, non_blocking=False)
-            )
-            col_chunks.append(
-                cols.contiguous().to(device=self.transport_device, non_blocking=False)
-            )
-            value_byte_chunks.append(
-                values.contiguous()
-                .view(torch.uint8)
-                .to(device=self.transport_device, non_blocking=False)
-            )
+                value_byte_chunks.append(
+                    values.contiguous()
+                    .view(torch.uint8)
+                    .to(device=self.transport_device, non_blocking=False)
+                )
 
         if row_chunks:
             rows_tensor = downscale_nonnegative_indices(torch.cat(row_chunks, dim=0))
@@ -929,6 +1041,8 @@ class PatchWeightSyncer(WeightSyncer):
         state_dict: dict[str, torch.Tensor | DTensor],
         receiver_dtypes: dict[str, torch.dtype],
         send: SendFn,
+        *,
+        on_bucket: Callable[[dict[str, torch.Tensor]], None] | None = None,
     ) -> None:
         selected_weights = self._select_init_sync_weights(state_dict)
         for key, _ in selected_weights:
@@ -949,6 +1063,8 @@ class PatchWeightSyncer(WeightSyncer):
             dtype_resolver=lambda key, _dtype: receiver_dtypes[key],
         ):
             await send(bucket)
+            if on_bucket is not None:
+                on_bucket(bucket)
             if not lockstep:
                 continue
             # `send` returns once the broadcast is enqueued. Drain it on the
@@ -1035,46 +1151,90 @@ class PatchWeightSyncer(WeightSyncer):
         if set(state_dict.keys()) != set(self.ordered_keys):
             raise ValueError("Sender state dict keys do not match receiver keys")
 
-        if self.init_sync_enabled:
-            await self._sync_init_weights(state_dict, receiver_dtypes, send)
+        for key in self.param_names_need_sync:
+            raw = state_dict[key]
+            if raw.shape != self.original_shapes[key]:
+                raise ValueError(
+                    f"Shape mismatch for key {key}: "
+                    f"expected {self.original_shapes[key]}, got {raw.shape}"
+                )
+            if (
+                self.snapshot_device.type == "cpu"
+                and raw.device.type != Worker.torch_device_type
+            ):
+                raise ValueError(
+                    "CPU snapshot patch sync requires sender state_dict tensors "
+                    f"to be on accelerator. Got key={key}, device={raw.device}."
+                )
+            if not isinstance(raw, DTensor):
+                as_coo_2d_view(raw)
 
+        param_names_set = set(self.param_names_need_sync)
+        captured_keys: set[str] = set()
+        snapshot: dict[str, torch.Tensor] = {}
+
+        def _store_snapshot(key: str, tensor: torch.Tensor) -> None:
+            value_2dview, original_shape = as_coo_2d_view(tensor)
+            if original_shape != self.original_shapes[key]:
+                raise ValueError(
+                    f"Shape mismatch for key {key}: "
+                    f"expected {self.original_shapes[key]}, got {original_shape}"
+                )
+            if not self._active_sender:
+                return
+            snapshot_device = (
+                state_dict[key].device
+                if self.snapshot_device.type == Worker.torch_device_type
+                and self.snapshot_device.index is None
+                else self.snapshot_device
+            )
+            snapshot_value = value_2dview.detach().to(
+                device=snapshot_device,
+                dtype=receiver_dtypes[key],
+                copy=True,
+            )
+            snapshot[key] = (
+                snapshot_value.pin_memory()
+                if self.snapshot_device.type == "cpu"
+                else snapshot_value
+            )
+
+        def _capture_init_bucket(bucket: dict[str, torch.Tensor]) -> None:
+            with torch.no_grad():
+                for key, value in bucket.items():
+                    if key not in param_names_set:
+                        continue
+                    captured_keys.add(key)
+                    _store_snapshot(key, value)
+
+        if self.init_sync_enabled:
+            await self._sync_init_weights(
+                state_dict,
+                receiver_dtypes,
+                send,
+                on_bucket=_capture_init_bucket,
+            )
+
+        remaining_keys = [
+            key for key in self.param_names_need_sync if key not in captured_keys
+        ]
         with torch.no_grad():
-            snapshot: dict[str, torch.Tensor] = {}
-            for key in self.param_names_need_sync:
-                value_2dview, original_shape = as_coo_2d_view(
-                    materialize_tensor(state_dict[key])
+            for chunk in PatchBuilder.plan_materialize_chunks(
+                remaining_keys,
+                state_dict,
+                receiver_dtypes,
+                self.init_sync_bucket_size,
+            ):
+                gathered = materialize_tensors(
+                    [state_dict[key] for key in chunk],
+                    dtypes=[receiver_dtypes[key] for key in chunk],
+                    discard_output=not self._active_sender,
                 )
-                if original_shape != self.original_shapes[key]:
-                    raise ValueError(
-                        f"Shape mismatch for key {key}: "
-                        f"expected {self.original_shapes[key]}, got {original_shape}"
-                    )
-                if (
-                    self.snapshot_device.type == "cpu"
-                    and value_2dview.device.type != Worker.torch_device_type
-                ):
-                    raise ValueError(
-                        "CPU snapshot patch sync requires sender state_dict tensors "
-                        f"to be on accelerator. Got key={key}, device={value_2dview.device}."
-                    )
-                if not self._active_sender:
-                    continue
-                snapshot_device = (
-                    value_2dview.device
-                    if self.snapshot_device.type == Worker.torch_device_type
-                    and self.snapshot_device.index is None
-                    else self.snapshot_device
-                )
-                snapshot_value = value_2dview.detach().to(
-                    device=snapshot_device,
-                    dtype=receiver_dtypes[key],
-                    copy=True,
-                )
-                snapshot[key] = (
-                    snapshot_value.pin_memory()
-                    if self.snapshot_device.type == "cpu"
-                    else snapshot_value
-                )
+                if self._active_sender:
+                    for key, tensor in zip(chunk, gathered):
+                        assert tensor is not None
+                        _store_snapshot(key, tensor)
+                del gathered
 
         self.snapshot = snapshot if self._active_sender else None
         self.patch_builder = PatchBuilder.create(
@@ -1085,6 +1245,8 @@ class PatchWeightSyncer(WeightSyncer):
             self.snapshot_device,
             self.transport_device,
             self.delta_encoding,
+            receiver_dtypes=receiver_dtypes,
+            materialize_bucket_size=self.init_sync_bucket_size,
         )
         self._sender_initialized = True
 
