@@ -521,16 +521,53 @@ def _is_stateful_model_test(node: ast.FunctionDef | ast.AsyncFunctionDef) -> boo
     return False
 
 
+def _count_dunder_new_targets(tree: ast.AST) -> dict[str, int]:
+    """Count ``.__new__(...)`` calls outside ``def __new__`` bodies, keyed by target class."""
+    counts: dict[str, int] = {}
+
+    def _walk(node: ast.AST, in_dunder_new: bool) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+            node.name == "__new__"
+        ):
+            in_dunder_new = True
+        elif (
+            not in_dunder_new
+            and isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "__new__"
+        ):
+            key = _dunder_new_target_key(node)
+            counts[key] = counts.get(key, 0) + 1
+        for child in ast.iter_child_nodes(node):
+            _walk(child, in_dunder_new)
+
+    _walk(tree, False)
+    return counts
+
+
+def _dunder_new_target_key(node: ast.Call) -> str:
+    """Return canonical target-class name for ``object.__new__(Cls)`` or ``Cls.__new__(Cls)``."""
+    fn = node.func
+    assert isinstance(fn, ast.Attribute)
+    if isinstance(fn.value, ast.Name) and fn.value.id == "object" and node.args:
+        return ast.unparse(node.args[0])
+    return ast.unparse(fn.value)
+
+
 def scan_test_hygiene(
     source: str,
     tree: ast.AST,
     lines: set[int] | None,
     *,
     is_unit_test: bool,
+    base_new_counts: dict[str, int] | None = None,
 ) -> list[tuple[str, str, int, str]]:
     """Return ``(severity, rule, lineno, message)`` hits for brittle test patterns."""
     hits: list[tuple[str, str, int, str]] = []
     seen: set[tuple[str, int]] = set()
+    head_new_counts = (
+        _count_dunder_new_targets(tree) if base_new_counts is not None else None
+    )
 
     def _add(sev: str, rule: str, node: ast.AST, msg: str) -> None:
         lineno = getattr(node, "lineno", 0)
@@ -550,7 +587,12 @@ def scan_test_hygiene(
     def _is_private_name(name: str) -> bool:
         return name.startswith("_") and not name.startswith("__")
 
-    for node in ast.walk(tree):
+    def _walk(node: ast.AST, in_dunder_new: bool) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+            node.name == "__new__"
+        ):
+            in_dunder_new = True
+
         # 1. Review-round / PR grab-bag test names and mega-test functions.
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
             node.name.startswith("test_")
@@ -573,112 +615,133 @@ def scan_test_hygiene(
                     "split into focused contract tests or replace with a Hypothesis model",
                 )
 
-        if not isinstance(node, ast.Call):
-            continue
-        fn = node.func
+        if isinstance(node, ast.Call):
+            fn = node.func
 
-        # 2. object.__new__(...) and inspect.unwrap(...) bypassing real initialization.
-        if (
-            isinstance(fn, ast.Attribute)
-            and fn.attr == "__new__"
-            and isinstance(fn.value, ast.Name)
-            and fn.value.id == "object"
-        ):
-            _add(
-                "major",
-                "code/test-object-new",
-                node,
-                f"added `{_snippet(node)}`; construct the real object or extract a "
-                "pure core class instead of bypassing `__init__`",
-            )
-        if (
-            is_unit_test
-            and isinstance(fn, ast.Attribute)
-            and isinstance(fn.value, ast.Name)
-            and fn.value.id == "inspect"
-            and fn.attr == "unwrap"
-        ):
-            _add(
-                "major",
-                "code/test-object-new",
-                node,
-                f"added `{_snippet(node)}`; test through the public contract or a "
-                "pure core class instead of unwrapping worker decorators",
-            )
+            # 2. object.__new__(...) / Cls.__new__(...) and inspect.unwrap(...) bypassing real initialization.
+            if (
+                not in_dunder_new
+                and isinstance(fn, ast.Attribute)
+                and fn.attr == "__new__"
+            ):
+                target_key = _dunder_new_target_key(node)
+                if (
+                    base_new_counts is None
+                    or head_new_counts is None
+                    or head_new_counts.get(target_key, 0)
+                    > base_new_counts.get(target_key, 0)
+                ):
+                    _add(
+                        "major",
+                        "code/test-object-new",
+                        node,
+                        f"added `{_snippet(node)}`; construct the real object or extract a "
+                        "pure core class instead of bypassing `__init__`",
+                    )
+            if (
+                is_unit_test
+                and isinstance(fn, ast.Attribute)
+                and isinstance(fn.value, ast.Name)
+                and fn.value.id == "inspect"
+                and fn.attr == "unwrap"
+            ):
+                _add(
+                    "major",
+                    "code/test-object-new",
+                    node,
+                    f"added `{_snippet(node)}`; test through the public contract or a "
+                    "pure core class instead of unwrapping worker decorators",
+                )
 
-        # 3. Patching RLinf private methods/attributes via monkeypatch or mock.patch.
-        if (
-            isinstance(fn, ast.Attribute)
-            and isinstance(fn.value, ast.Name)
-            and fn.value.id == "monkeypatch"
-            and fn.attr == "setattr"
-            and len(node.args) >= 2
-            and isinstance(node.args[1], ast.Constant)
-            and isinstance(node.args[1].value, str)
-            and _is_private_name(node.args[1].value)
-        ):
-            _add(
-                "major",
-                "code/test-private-patch",
-                node,
-                f"patching private member `{_snippet(node)}`; test through the public "
-                "contract and fake only external boundaries",
-            )
-        if (
-            isinstance(fn, ast.Attribute)
-            and fn.attr == "object"
-            and (
-                (isinstance(fn.value, ast.Name) and fn.value.id == "patch")
-                or (isinstance(fn.value, ast.Attribute) and fn.value.attr == "patch")
-            )
-            and len(node.args) >= 2
-            and isinstance(node.args[1], ast.Constant)
-            and isinstance(node.args[1].value, str)
-            and _is_private_name(node.args[1].value)
-        ):
-            _add(
-                "major",
-                "code/test-private-patch",
-                node,
-                f"patching private member `{_snippet(node)}`; test through the public "
-                "contract and fake only external boundaries",
-            )
-        if (
-            (
-                (isinstance(fn, ast.Name) and fn.id == "patch")
-                or (isinstance(fn, ast.Attribute) and fn.attr == "patch")
-            )
-            and node.args
-            and isinstance(node.args[0], ast.Constant)
-            and isinstance(node.args[0].value, str)
-            and node.args[0].value.startswith("rlinf.")
-            and _is_private_name(node.args[0].value.rsplit(".", 1)[-1])
-        ):
-            _add(
-                "major",
-                "code/test-private-patch",
-                node,
-                f"patching private RLinf symbol `{_snippet(node)}`; test through the "
-                "public contract and fake only external boundaries",
-            )
+            # 3. Patching RLinf private methods/attributes via monkeypatch or mock.patch.
+            if (
+                isinstance(fn, ast.Attribute)
+                and isinstance(fn.value, ast.Name)
+                and fn.value.id == "monkeypatch"
+                and fn.attr == "setattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+                and _is_private_name(node.args[1].value)
+            ):
+                _add(
+                    "major",
+                    "code/test-private-patch",
+                    node,
+                    f"patching private member `{_snippet(node)}`; test through the public "
+                    "contract and fake only external boundaries",
+                )
+            if (
+                isinstance(fn, ast.Attribute)
+                and fn.attr == "object"
+                and (
+                    (isinstance(fn.value, ast.Name) and fn.value.id == "patch")
+                    or (
+                        isinstance(fn.value, ast.Attribute) and fn.value.attr == "patch"
+                    )
+                )
+                and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+                and _is_private_name(node.args[1].value)
+            ):
+                _add(
+                    "major",
+                    "code/test-private-patch",
+                    node,
+                    f"patching private member `{_snippet(node)}`; test through the public "
+                    "contract and fake only external boundaries",
+                )
+            if (
+                (
+                    (isinstance(fn, ast.Name) and fn.id == "patch")
+                    or (isinstance(fn, ast.Attribute) and fn.attr == "patch")
+                )
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+                and node.args[0].value.startswith("rlinf.")
+                and _is_private_name(node.args[0].value.rsplit(".", 1)[-1])
+            ):
+                _add(
+                    "major",
+                    "code/test-private-patch",
+                    node,
+                    f"patching private RLinf symbol `{_snippet(node)}`; test through the "
+                    "public contract and fake only external boundaries",
+                )
 
-        # 4. time.sleep(...) in unit tests (prefer Events, Barriers, or virtual time).
-        if (
-            is_unit_test
-            and isinstance(fn, ast.Attribute)
-            and isinstance(fn.value, ast.Name)
-            and fn.value.id == "time"
-            and fn.attr == "sleep"
-        ):
-            _add(
-                "minor",
-                "code/test-sleep-sync",
-                node,
-                f"added `{_snippet(node)}` in unit tests; prefer `Event`/`Barrier` "
-                "synchronization or explicit timestamps over sleep-based timing",
-            )
+            # 4. time.sleep(...) in unit tests (prefer Events, Barriers, or virtual time).
+            if (
+                is_unit_test
+                and isinstance(fn, ast.Attribute)
+                and isinstance(fn.value, ast.Name)
+                and fn.value.id == "time"
+                and fn.attr == "sleep"
+            ):
+                _add(
+                    "minor",
+                    "code/test-sleep-sync",
+                    node,
+                    f"added `{_snippet(node)}` in unit tests; prefer `Event`/`Barrier` "
+                    "synchronization or explicit timestamps over sleep-based timing",
+                )
 
+        for child in ast.iter_child_nodes(node):
+            _walk(child, in_dunder_new)
+
+    _walk(tree, False)
     return hits
+
+
+def _base_dunder_new_counts(base: str, path: str) -> dict[str, int] | None:
+    """Count ``.__new__`` calls in ``path`` at the merge base of ``base``."""
+    try:
+        base_src = route.git("show", f"{route.merge_base(base)}:{path}")
+        base_tree = ast.parse(base_src, filename=path)
+    except (subprocess.CalledProcessError, SyntaxError):
+        return None
+    return _count_dunder_new_targets(base_tree)
 
 
 def check_test_hygiene(selection: route.Selection) -> list[route.Finding]:
@@ -699,8 +762,17 @@ def check_test_hygiene(selection: route.Selection) -> list[route.Finding]:
             continue
         lines = selection.lines(change)
         is_unit_test = change.path.startswith("tests/unit_tests/")
+        base_new_counts = (
+            None
+            if (selection.all_lines or change.status == "A")
+            else _base_dunder_new_counts(selection.base, change.path)
+        )
         for sev, rule, lineno, msg in scan_test_hygiene(
-            source, tree, lines, is_unit_test=is_unit_test
+            source,
+            tree,
+            lines,
+            is_unit_test=is_unit_test,
+            base_new_counts=base_new_counts,
         ):
             findings.append(route.Finding(sev, change.path, lineno, rule, msg))
     return findings
