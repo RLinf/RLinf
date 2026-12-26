@@ -452,6 +452,10 @@ actor
      - Offload gradients to CPU to reduce GPU memory.
    * - ``actor.enable_dp_load_balance``
      - Enable data-parallel load balancing.
+   * - ``actor.longest_first``
+     - MA-FSDP only, off by default. Assign the longest trajectories to different ranks in the first round.
+       Each rank must start with the same number of rows. Use one minibatch and one row per microbatch.
+       Disable trajectory packing, rollout shuffling, dynamic batching and ``actor.enable_dp_load_balance``.
    * - ``actor.calculate_flops``
      - Compute and log FLOPs for profiling.
    * - ``actor.seed``

@@ -7940,6 +7940,24 @@ def _worker_balance_ragged_samples(rank: int, world_size: int, init_file: str):
             assert adv[0].item() == float(len(row_ids))
             assert topk_ids.shape == (resp_len, 2)
 
+        # Put both long rows on the second rank, after the shorter global indices.
+        lengths = [4, 2] if rank == 0 else [18, 20]
+        skewed = {
+            "input_ids": [torch.arange(n) for n in lengths],
+            "advantages": [torch.full((n,), float(-n)) for n in lengths],
+            "loss_scales": [torch.full((n,), n / 10) for n in lengths],
+            "multi_modal_inputs": [
+                {"pixel_values": torch.tensor([n])} for n in lengths
+            ],
+        }
+        ordered = balance_ragged_samples(skewed, pg, longest_first=True)
+        expected = [20, 2] if rank == 0 else [18, 4]
+        assert [len(row) for row in ordered["input_ids"]] == expected
+        for i, n in enumerate(expected):
+            assert ordered["advantages"][i].eq(-n).all()
+            assert ordered["loss_scales"][i].eq(n / 10).all()
+            assert ordered["multi_modal_inputs"][i]["pixel_values"].item() == n
+
         # Uneven total rows (3 rows across 2 ranks, with rank 1 starting empty).
         if rank == 0:
             uneven_batch = {
@@ -7962,6 +7980,8 @@ def _worker_balance_ragged_samples(rank: int, world_size: int, init_file: str):
                 outgoing, group, chunk_bytes=32
             )
         )
+        with pytest.raises(ValueError, match="equal row counts"):
+            balance_ragged_samples(uneven_batch, pg, longest_first=True)
         balanced_uneven = balance_ragged_samples(uneven_batch, pg)
         assert sum(len(row) for row in balanced_uneven["input_ids"]) == 10
 
