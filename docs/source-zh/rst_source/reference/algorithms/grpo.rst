@@ -71,6 +71,8 @@ RLinf 在具身操作、数学推理、VQA 与智能体任务中均支持 GRPO�
 - **具身（VLA）**：:doc:`LIBERO <../../examples/embodied/libero>` 与 :doc:`π₀ / π₀.₅ <../../examples/embodied/pi0>`\ （``examples/embodiment/config/libero_10_grpo_openpi.yaml``、``examples/embodiment/config/libero_10_grpo_openvlaoft.yaml``，算法预设位于 ``examples/embodiment/config/algorithm/grpo.yaml``）。
 - **数学推理**：:doc:`数学推理 <../../examples/agentic/math_reasoning/reasoning>`\ （``examples/reasoning/config/math/qwen2.5-1.5b-grpo-megatron.yaml``、``examples/reasoning/config/math/qwen2.5-1.5b-grpo-fsdp.yaml``）。
 
+同步 FSDP OpenPI GRPO 也支持按 KL 收紧 clip 范围（``algorithm.kl_clip_target``），配置方式见 :ref:`按 KL 收紧概率比的 clip 范围 <kl-adaptive-clip-bounds>`。
+
 下面给出 LLM 数学推理任务的核心配置片段：  
 
 .. code-block:: yaml
@@ -102,3 +104,4 @@ RLinf 在具身操作、数学推理、VQA 与智能体任务中均支持 GRPO�
 - 始终为每个提示批量生成多个完成（≥ 2 个回答）。  
 - 使用较高的采样温度（0.7–1.0）以鼓励生成多样化候选回答。  
 - 奖励必须在同一提示组内可比，因为优势是相对计算的。  
+- 多轮采样场景下，可通过 ``algorithm.advantage_mode`` 选择组内归一化粒度：``"turn"``\ （默认）直接对同组全部轮次的奖励统一计算均值和标准差，轮数更多的轨迹在组统计中占比更大；``"trajectory"`` 会先按轨迹聚合奖励，使每条轨迹等权参与归一化，再广播回该轨迹的各轮。单轮任务中两种模式结果完全一致。

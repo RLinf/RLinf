@@ -14,7 +14,9 @@
 
 import math
 from collections import defaultdict
+from contextlib import nullcontext
 from functools import cached_property
+from itertools import chain
 from typing import Any, Callable, Iterator
 
 import numpy as np
@@ -38,7 +40,7 @@ from rlinf.data.storage.replay import EnvReplayBuffer, TrajectoryReplayBuffer
 from rlinf.envs.layout import EnvSpec
 from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
 from rlinf.hybrid_engines.weight_syncer import WeightSyncer
-from rlinf.models import get_model
+from rlinf.models import build_model_kl_controller, get_model
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.scheduler import Channel, Cluster, Worker
 from rlinf.utils.distributed import (
@@ -100,10 +102,14 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
     updates, and broadcasts updated parameters to rollout workers.
     """
 
+    # Class-level default for unit tests built with ``object.__new__``.
+    _kl_controller: Any = None
+
     def __init__(self, cfg: DictConfig):
         Worker.__init__(self)
         super().__init__(cfg.actor, self._world_size, self._rank)
         self.cfg = cfg
+        self._kl_controller = None
         self._pool_env_names: list[str | None] = []
         self._env_group_name = cfg.env.group_name
         self.rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
@@ -233,16 +239,29 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             model_dict = torch.load(self.cfg.runner.ckpt_path)
             model.load_state_dict(model_dict)
 
+        self._kl_controller = build_model_kl_controller(
+            self.cfg,
+            model,
+            score_fn=self._score_kl_probe,
+            group=torch.distributed.group.WORLD,
+        )
         return model
 
-    def get_rollout_sync_version(self) -> int:
-        return self.version
+    def get_rollout_policy_step(self) -> int:
+        """Return the learner step associated with the current actor weights."""
+        return int(self.version)
 
     def get_rollout_state_dict(self) -> dict:
         return self.get_model_state_dict(cpu_offload=False, full_state_dict=False)
 
     @Worker.timer("actor/sync_model_to_rollout")
-    async def sync_model_to_rollout(self) -> None:
+    async def sync_model_to_rollout(self, publication_version: int) -> None:
+        """Send actor weights to the rollout workers.
+
+        Args:
+            publication_version: Weight publication version reserved by the
+                runner.
+        """
         if self.enable_offload:
             if not self.is_optimizer_offloaded:
                 self.offload_optimizer()
@@ -262,7 +281,12 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 if adapter_cls.map_weight_name(name) is not None
             }
             if self.weight_syncer is not None:
-                await self._sync_sglang_patch_weights(serving_state, adapter_cls)
+                await self._sync_sglang_patch_weights(
+                    serving_state,
+                    adapter_cls,
+                    self.get_rollout_policy_step(),
+                    publication_version,
+                )
             else:
                 precision = self.cfg.actor.get("sync_precision") or OmegaConf.select(
                     self.cfg,
@@ -280,7 +304,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     self._sglang_weight_targets,
                     dtype=rollout_dtype,
                     cpu_offload=True,
-                    version=self.get_rollout_sync_version(),
+                    version=publication_version,
                 )
         elif self.rollout_backend in ("huggingface", "phyai"):
 
@@ -316,7 +340,10 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 )
 
             await self.weight_syncer.sync(
-                state_dict, send_func, version=self.get_rollout_sync_version()
+                state_dict,
+                send_func,
+                policy_step=self.get_rollout_policy_step(),
+                version=publication_version,
             )
         else:
             raise ValueError(
@@ -345,7 +372,11 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         return prepared
 
     async def _sync_sglang_patch_weights(
-        self, state_dict: dict[str, torch.Tensor], adapter_cls: type
+        self,
+        state_dict: dict[str, torch.Tensor],
+        adapter_cls: type,
+        policy_step: int,
+        version: int,
     ) -> None:
         """Send one patch to all server ranks in serving checkpoint names."""
         serving_state = {
@@ -398,7 +429,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         else:
             serving_state = self._prepare_sglang_patch_state(serving_state)
         await self.weight_syncer.sync(
-            serving_state, send, version=self.get_rollout_sync_version()
+            serving_state, send, policy_step=policy_step, version=version
         )
 
     @Worker.timer("actor/recv_traj")
@@ -1006,10 +1037,15 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     "LeRobot repo id when enable_sft_co_train=True."
                 )
 
-            import openpi.training.data_loader as _data
+            import dataclasses
 
+            from rlinf.data.datasets.openpi import torch_data_loader as _data
             from rlinf.models.embodiment.openpi.dataconfig import (
                 get_openpi_config,
+            )
+            from rlinf.models.embodiment.openpi.transforms.pipeline import (
+                apply_openpi_model_overrides,
+                extract_openpi_model_overrides,
             )
 
             training_config_name = OmegaConf.select(
@@ -1025,8 +1061,18 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 repo_id=repo_id,
                 data_kwargs=getattr(self.cfg.actor.model, "openpi_data", None),
             )
+            model_overrides = extract_openpi_model_overrides(
+                OmegaConf.select(self.cfg.actor.model, "openpi", default=None)
+            )
+            overridden_model = apply_openpi_model_overrides(
+                data_loader_config.model, model_overrides
+            )
+            if overridden_model is not data_loader_config.model:
+                data_loader_config = dataclasses.replace(
+                    data_loader_config, model=overridden_model
+                )
             self.data_loader = _data.create_data_loader(
-                data_loader_config, framework="pytorch", shuffle=True
+                data_loader_config, shuffle=True
             )
             self.sft_iterator = iter(self.data_loader)
             self.train_epoch = 0
@@ -1076,6 +1122,16 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             )
         return loss
 
+    @torch.no_grad()
+    def _score_kl_probe(self, forward_inputs: Any, **kwargs: Any) -> dict[str, Any]:
+        with (
+            torch.random.fork_rng(
+                devices=[self.device], device_type=self.torch_device_type
+            ),
+            self.amp_context,
+        ):
+            return self.model(forward_inputs=forward_inputs, **kwargs)
+
     @Worker.timer("run_training")
     def run_training(self) -> None:
         """
@@ -1097,40 +1153,20 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 append_to_dict(
                     metrics, self.recompute_prev_logprobs(pool, env_name=env_name)
                 )
-        update_epoch = self.cfg.algorithm.get("update_epoch", 1)
-        for _ in range(update_epoch):
-            # See PPO paper for details. https://arxiv.org/abs/1707.06347
-            for micro_batch_entries in self._global_batch_entries():
-                global_batch_rows = sum(
-                    batch["prev_logprobs"].shape[0] for _, batch in micro_batch_entries
-                )
-                self.optimizer.zero_grad()
-                for idx, (env_name, batch) in enumerate(micro_batch_entries):
-                    self.train_micro_batch(
-                        micro_batch=batch,
-                        metrics=metrics,
-                        is_last=(idx + 1) == len(micro_batch_entries),
-                        global_batch_rows=global_batch_rows,
-                        env_name=env_name,
-                    )
-                    # avoid gpu memory leak
-                    micro_batch_entries[idx] = None
-                    del batch
+        self._run_policy_updates(metrics)
 
-                self.torch_platform.empty_cache()
-
-                grad_norm, lr_list = self.optimizer_step()
-                data = self.build_optimizer_step_metrics(grad_norm, lr_list)
-                append_to_dict(metrics, data)
         # put LR scheduler step here
         self.lr_scheduler.step()
-        self.optimizer.zero_grad()
         clear_memory()
         explained_variance_stats = pop_critic_explained_variance_stats(metrics)
         mean_metric_dict = {key: np.mean(value) for key, value in metrics.items()}
         mean_metric_dict = all_reduce_dict(
             mean_metric_dict, op=torch.distributed.ReduceOp.AVG
         )
+        if self._kl_controller is not None:
+            mean_metric_dict.update(
+                self._kl_controller.reduce_round_metrics(all_reduce_dict)
+            )
         if explained_variance_stats:
             reduced_stats = all_reduce_dict(
                 explained_variance_stats, op=torch.distributed.ReduceOp.SUM
@@ -1140,6 +1176,58 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             )
 
         return mean_metric_dict
+
+    def _run_policy_updates(self, metrics: dict[str, list[float]]) -> None:
+        kl_controller = self._kl_controller
+        if kl_controller is not None:
+            kl_controller.begin_round(
+                self.cfg.actor.global_batch_size // self._world_size
+            )
+
+        try:
+            updates_used = 0
+            self.optimizer.zero_grad()
+            global_batches = chain.from_iterable(
+                self._global_batch_entries() for _ in range(self.update_epoch)
+            )
+            for micro_batch_entries in global_batches:
+                global_batch_rows = sum(
+                    batch["prev_logprobs"].shape[0] for _, batch in micro_batch_entries
+                )
+                for idx, (env_name, batch) in enumerate(micro_batch_entries):
+                    self.train_micro_batch(
+                        micro_batch=batch,
+                        metrics=metrics,
+                        is_last=(idx + 1) == len(micro_batch_entries),
+                        global_batch_rows=global_batch_rows,
+                        env_name=env_name,
+                    )
+                    # Drop device tensors before staging the next microbatch.
+                    micro_batch_entries[idx] = None
+                    del batch
+
+                if (
+                    kl_controller is not None
+                    and kl_controller.has_step_check
+                    and updates_used == 0
+                ):
+                    with self.worker_timer("update_kl_reference"):
+                        kl_controller.finish_reference()
+
+                self.finish_global_batch(metrics)
+                updates_used += 1
+                if kl_controller is not None and kl_controller.stopped:
+                    break
+
+            if kl_controller is not None:
+                round_metrics = kl_controller.round_metrics(
+                    updates_used, len(self._global_batch_plan) * self.update_epoch
+                )
+                if round_metrics:
+                    append_to_dict(metrics, round_metrics)
+        finally:
+            if kl_controller is not None:
+                kl_controller.end_round()
 
     def train_micro_batch(
         self,
@@ -1173,7 +1261,14 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         loss_mask_ratio = micro_batch.get("loss_mask_ratio", None)
         forward_inputs = micro_batch.get("forward_inputs", None)
 
+        kl_controller = self._kl_controller
+        kl_state = None
         kwargs: dict[str, Any] = {}
+        if kl_controller is not None:
+            forward_inputs, kl_kwargs, kl_state = kl_controller.before_forward(
+                forward_inputs
+            )
+            kwargs.update(kl_kwargs)
         if env_name is not None:
             kwargs["env_name"] = env_name
         if SupportedModel(self.cfg.actor.model.model_type) in [
@@ -1250,9 +1345,11 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 "log_logprob_diagnostics", False
             ),
         )
+        if kl_controller is not None:
+            kl_controller.after_forward(output_dict, loss_kwargs, kl_state)
 
         loss, metrics_data = policy_loss(**loss_kwargs)
-        entropy_loss = torch.tensor(0.0, device=Worker.torch_platform.current_device())
+        entropy_loss = torch.tensor(0.0, device=self.device)
         if compute_entropy and not loss_kwargs["critic_warmup"]:
             entropy = output_dict.get("entropy", None)
             if entropy is not None and self.cfg.algorithm.entropy_bonus <= 0:
@@ -1308,8 +1405,16 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             self.model.set_global_step(global_step)
 
     def finish_global_batch(self, metrics: dict[str, list[float]]) -> None:
+        """Apply the optimizer step and optionally check the updated policy."""
         self.torch_platform.empty_cache()
         grad_norm, lr_list = self.optimizer_step()
         self.optimizer.zero_grad()
-        metric_data = self.build_optimizer_step_metrics(grad_norm, lr_list)
-        append_to_dict(metrics, metric_data)
+        kl_controller = self._kl_controller
+        with (
+            self.worker_timer("update_kl_probe")
+            if kl_controller is not None and kl_controller.has_step_check
+            else nullcontext(),
+            kl_controller.check_step() if kl_controller is not None else nullcontext(),
+        ):
+            metric_data = self.build_optimizer_step_metrics(grad_norm, lr_list)
+            append_to_dict(metrics, metric_data)

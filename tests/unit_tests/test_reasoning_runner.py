@@ -36,6 +36,7 @@ def _make_runner(monkeypatch, *, actor_inference, critic_inference, critic):
     cfg = OmegaConf.create(
         {
             "cluster": {},
+            "runner": {},
             "algorithm": {"kl_beta": 0.0, "recompute_logprobs": True},
         }
     )

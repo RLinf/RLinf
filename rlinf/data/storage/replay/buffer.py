@@ -755,16 +755,19 @@ class TrajectoryReplayBuffer:
         for field in tensor_fields:
             tensor = getattr(trajectory, field)
             if isinstance(tensor, torch.Tensor) and tensor.dim() >= 2:
-                if field in ["dones", "terminations", "truncations"]:
+                if field in ("dones", "terminations", "truncations", "prev_values"):
                     extra = int(tensor.shape[0] - traj_len)
                     if extra > 0:
                         assert traj_len % extra == 0, (
                             f"Trajectory length {traj_len} is not divisible by extra {extra} for field {field}"
                         )
                         epoch_len = traj_len // extra
-                        tensor = tensor.reshape(
-                            extra, epoch_len + 1, *tensor.shape[1:]
-                        )[:, 1:]
+                        tensor = tensor.reshape(extra, epoch_len + 1, *tensor.shape[1:])
+                        # Each epoch starts with a done boundary and ends with a bootstrap value.
+                        if field == "prev_values":
+                            tensor = tensor[:, :-1]
+                        else:
+                            tensor = tensor[:, 1:]
                         tensor = tensor.reshape(traj_len, *tensor.shape[2:])
                 flat[field] = tensor.reshape(-1, *tensor.shape[2:])
 

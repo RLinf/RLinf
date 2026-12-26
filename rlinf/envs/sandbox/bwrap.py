@@ -16,19 +16,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from ..install.manifest import EnvManifest
+from ..manifest import EnvManifest
 from .base import (
     CoWWorkspaceMixin,
     ExecResult,
-    LeaseSpec,
+    IsolationLevel,
     LocalWorkspaceSandbox,
     SandboxCapabilities,
+    SandboxSpec,
 )
 from .registry import SandboxRegistry
 
@@ -98,8 +100,7 @@ class BwrapSandbox(LocalWorkspaceSandbox):
         bwrap_bin = shutil.which("bwrap")
         if bwrap_bin is None:
             return SandboxCapabilities(
-                isolation="os",
-                supports_fork=True,
+                isolation=IsolationLevel.OS,
                 available=False,
                 reason="`bwrap` binary not found in PATH",
             )
@@ -120,30 +121,28 @@ class BwrapSandbox(LocalWorkspaceSandbox):
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout).strip()
             return SandboxCapabilities(
-                isolation="os",
-                supports_fork=True,
+                isolation=IsolationLevel.OS,
                 available=False,
                 reason=f"bwrap namespace check failed: {err}",
             )
         return SandboxCapabilities(
-            isolation="os",
-            supports_fork=True,
+            isolation=IsolationLevel.OS,
             available=True,
         )
 
     async def start(
         self,
         manifest: EnvManifest | None = None,
-        lease: LeaseSpec | None = None,
+        spec: SandboxSpec | None = None,
     ) -> BwrapSandbox:
         self._require_unstarted()
-        caps = self.probe()
+        caps = await asyncio.to_thread(self.probe)
         if not caps.available:
             raise RuntimeError(f"bwrap sandbox unavailable: {caps.reason}")
         bwrap_bin = shutil.which("bwrap")
         if bwrap_bin is None:
             raise RuntimeError("`bwrap` binary not found in PATH.")
-        resolved = self._resolve_lease(manifest, lease)
+        resolved = self._resolve_spec(manifest, spec)
         self._init_local_workspace(resolved)
         self._bwrap_bin = bwrap_bin
         self._effective_network = self._resolve_network(manifest, resolved)
@@ -151,7 +150,7 @@ class BwrapSandbox(LocalWorkspaceSandbox):
             home_dir="/workspace",
             manifest_env=manifest.env_vars if manifest is not None else None,
             sandbox_env=self.env_vars,
-            lease_env=resolved.env_vars,
+            spec_env=resolved.env_vars,
         )
         return self
 
@@ -159,7 +158,7 @@ class BwrapSandbox(LocalWorkspaceSandbox):
         self,
         command: str | Sequence[str],
         *,
-        timeout_s: float = 30.0,
+        timeout_s: float | None = None,
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
@@ -183,6 +182,9 @@ class BwrapSandbox(LocalWorkspaceSandbox):
         merged_env = dict(self._runtime_env)
         if env:
             merged_env.update(env)
-        return await self.run_subprocess_exec(
-            argv, cwd=self.workdir, env=merged_env, timeout_s=timeout_s
+        return await self._exec_tracked(
+            argv,
+            cwd=self.workdir,
+            env=merged_env,
+            timeout_s=timeout_s,
         )

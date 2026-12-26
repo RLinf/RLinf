@@ -45,6 +45,11 @@ from rlinf.hybrid_engines.megatron.megatron_model_manager import (
 from rlinf.hybrid_engines.megatron.utils import collect_mtp_loss
 from rlinf.scheduler import Channel, Worker
 from rlinf.scheduler.worker.routing import get_group_world_size
+from rlinf.utils.actor_batch_ops import (
+    receive_step_groups,
+    restore_ragged_order,
+    split_ragged_microbatches,
+)
 from rlinf.utils.data_iter_utils import (
     get_iterator_k_split,
     get_last_rank,
@@ -58,7 +63,6 @@ from rlinf.utils.distributed import (
     broadcast_tensor_within_pp,
     compute_rollout_metrics,
     masked_normalization,
-    receive_balanced_groups,
 )
 from rlinf.utils.metric_utils import (
     CRITIC_EXPLAINED_VARIANCE_KEY,
@@ -233,13 +237,38 @@ class MegatronWorker(MegatronModelManager, Worker):
             self.onload_megatron_optimizer()
 
     def _offload_weight_and_optimizer(self):
+        self.offload_weight_and_optimizer()
+
+    def offload_weight_and_optimizer(
+        self,
+        offload_weight: bool = True,
+        offload_optimizer: bool = True,
+        offload_grad: bool = True,
+    ) -> None:
+        """Offload configured model weights, gradients, and optimizer states to CPU."""
         if not self.is_running:
             return
         with self.device_lock:
-            if self.offload_weight:
-                self.offload_model_weights_and_grad(offload_grad=self.offload_grad)
-            if self.offload_optimizer:
+            if offload_weight or offload_grad:
+                self.offload_model_weights_and_grad(
+                    offload_grad=offload_grad and self.offload_grad,
+                    offload_weight=offload_weight and self.offload_weight,
+                )
+            if offload_optimizer and self.offload_optimizer:
                 self.offload_megatron_optimizer()
+
+    def _checkpoint_offload_flags(self) -> tuple[bool, bool, bool]:
+        """Preserve residency on dedicated GPUs and free shared GPUs after I/O."""
+        if (
+            self.placement_mode == PlacementMode.COLLOCATED
+            or self.use_pre_process_policy
+        ):
+            return super()._checkpoint_offload_flags()
+        return (
+            self.is_weight_offloaded,
+            self.is_grad_offloaded,
+            self.is_optimizer_offloaded,
+        )
 
     # will be overrided in subclasses
     def init_worker_customize(self):
@@ -280,9 +309,12 @@ class MegatronWorker(MegatronModelManager, Worker):
             )
             self._setup_inference_weight_dst_ranks()
 
-        # offload weights and optimizers after initialization if offload is enabled
-        # this is necessary if actor and critic are colocated
-        self._offload_weight_and_optimizer()
+        # Offload after init only when GPUs are shared with rollout or critic.
+        if (
+            self.placement_mode == PlacementMode.COLLOCATED
+            or self.use_pre_process_policy
+        ):
+            self.offload_weight_and_optimizer()
         torch.distributed.barrier()
 
     def get_batch(
@@ -1178,6 +1210,7 @@ class MegatronWorker(MegatronModelManager, Worker):
             self.log_info(
                 f"[ElasticMegatron-Info] start resharing with new_parallel_strategy = {new_parallel_strategy}"
             )
+        self.wait_checkpoint()
         training_states, _ = self.trainer_resharding_func(
             new_parallel_strategy=new_parallel_strategy
         )
@@ -1189,6 +1222,7 @@ class MegatronWorker(MegatronModelManager, Worker):
             self.is_running = True
         else:
             self.is_running = False
+        self._cpu_staging.invalidate()
 
     def broadcast_obj(self, obj):
         parallel_state.global_barrier_by_gloo()
@@ -1568,21 +1602,21 @@ class DynamicMegatronBatchMixin:
         )
         results = None
         if channel.is_local or self.is_data_io_rank:
-            results = receive_balanced_groups(
-                lambda: self._receive_rollout_result(channel),
+            results = receive_step_groups(
+                channel,
                 count,
-                is_local=channel.is_local,
-                source_rank=(
-                    None
-                    if channel.is_local
-                    else parallel_state.get_data_parallel_rank()
-                ),
+                receive_fn=lambda: self._receive_rollout_result(channel),
                 dp_group=(
                     None
                     if channel.is_local
                     else parallel_state.get_data_parallel_group()
                 ),
-                balance=self.enable_dp_load_balance,
+                dp_rank=(
+                    None
+                    if channel.is_local
+                    else parallel_state.get_data_parallel_rank()
+                ),
+                dp_balance_mode=("group" if self.enable_dp_load_balance else "none"),
                 timer_ctx=self.worker_timer,
             )
         if not channel.is_local:
@@ -1650,36 +1684,27 @@ class DynamicMegatronBatchMixin:
                 parallel_state.get_data_parallel_group(),
                 self.torch_platform.current_device(),
             )
-        if self.enable_dynamic_batch_size:
-            alignment = parallel_state.get_tensor_model_parallel_world_size() * (
-                2 * parallel_state.get_context_parallel_world_size()
-                if parallel_state.get_context_parallel_world_size() > 1
-                else 1
+        cp_size = parallel_state.get_context_parallel_world_size()
+        alignment = parallel_state.get_tensor_model_parallel_world_size() * (
+            2 * cp_size if cp_size > 1 else 1
+        )
+        split_num = (
+            1
+            if self.enable_dynamic_batch_size
+            else self._get_num_microbatches(batch, forward_only)
+        )
+        batch_iter, total_seqlen, num_microbatches, self.dbs_indices = (
+            split_ragged_microbatches(
+                batch,
+                enable_dynamic_batch_size=self.enable_dynamic_batch_size,
+                max_tokens_per_mbs=self.max_tokens_per_mbs,
+                split_num=split_num,
+                cp_world_size=cp_size,
+                vpp_world_size=parallel_state.get_virtual_pipeline_model_parallel_world_size(),
+                microbatch_group_size_per_vp_stage=self.transformer_config.microbatch_group_size_per_vp_stage,
+                alignment=alignment,
             )
-            batch_iter, total_seqlen, num_microbatches, self.dbs_indices = (
-                split_dynamic_batch_size(
-                    batch=batch,
-                    cp_world_size=parallel_state.get_context_parallel_world_size(),
-                    vpp_world_size=parallel_state.get_virtual_pipeline_model_parallel_world_size(),
-                    max_tokens_per_mbs=self.max_tokens_per_mbs,
-                    microbatch_group_size_per_vp_stage=self.transformer_config.microbatch_group_size_per_vp_stage,
-                    seq_len_effective=(
-                        (
-                            torch.tensor(list(map(len, batch["input_ids"])))
-                            + alignment
-                            - 1
-                        )
-                        // alignment
-                        * alignment
-                    ),
-                )
-            )
-        else:
-            total_seqlen = sum(map(len, batch["input_ids"]))
-            num_microbatches = self._get_num_microbatches(batch, forward_only)
-            batch_iter = get_iterator_k_split(
-                batch, num_splits=num_microbatches, enforce_divisible_batch=False
-            )
+        )
 
         fwd_bwd_function = get_forward_backward_func()
         self.num_microbatches = num_microbatches
@@ -1720,12 +1745,8 @@ class DynamicMegatronBatchMixin:
         if not forward_only:
             return super()._process_fwd_bwd_outputs(forward_outputs, forward_only)
         rows = [row for microbatch in forward_outputs for row in microbatch]
-        if self.enable_dynamic_batch_size:
-            indices = sum(self.dbs_indices, [])
-            restored = [None] * len(rows)
-            for index, row in zip(indices, rows):
-                restored[index] = row
-            rows = restored
+        if self.enable_dynamic_batch_size and rows:
+            rows = restore_ragged_order(rows, self.dbs_indices)
         if parallel_state.get_pipeline_model_parallel_world_size() == 1:
             return rows
         lengths = broadcast_tensor_within_pp(

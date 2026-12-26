@@ -15,6 +15,7 @@
 import math
 import os
 import warnings
+from contextlib import ExitStack
 from typing import ContextManager, Optional, Union
 
 import torch
@@ -55,7 +56,11 @@ from rlinf.hybrid_engines.fsdp.optim import (
     warmup_optimizer_state,
 )
 from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
+from rlinf.hybrid_engines.fsdp.strategy.checkpoint import (
+    FSDPCheckpointTask,
+)
 from rlinf.hybrid_engines.fsdp.utils import (
+    FSDPVersion,
     create_device_mesh,
     get_lr_scheduler,
     gradient_reduction_group,
@@ -64,7 +69,7 @@ from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Worker
 from rlinf.utils.attention import resolve_attn_implementation
 from rlinf.utils.logging import get_logger
-from rlinf.utils.utils import collect_param_names_need_sync
+from rlinf.utils.utils import collect_param_names_need_sync, materialize_tensors
 
 warnings.filterwarnings(
     "ignore",
@@ -145,11 +150,16 @@ class FSDPModelManager:
         self.is_weight_offloaded = False
         self.is_optimizer_offloaded = False
 
-        # Bucket capacity for weight sync (in bytes), default 128MB
-        self.bucket_capacity = cfg.get("sync_bucket_capacity", 128 * 1024 * 1024)
+        # Bucket capacity for weight sync (in bytes), default 512 MiB
+        self.bucket_capacity = cfg.get("sync_bucket_capacity", 512 * 1024 * 1024)
 
         self.param_names_need_sync: list[str] = None
         self.ema: Optional[FSDPEMA] = None
+
+        self._checkpoint_task = FSDPCheckpointTask(
+            pin_memory=cfg.fsdp_config.get("async_save_pinned_memory", True),
+            thread_count=cfg.fsdp_config.get("async_save_thread_count", 1),
+        )
 
     def _create_amp_context(self) -> ContextManager:
         """
@@ -328,6 +338,10 @@ class FSDPModelManager:
         self.ema = FSDPEMA.from_config(
             self.model, self._cfg.get("optim"), logger=self._logger
         )
+        if self.ema is not None and self._cfg.fsdp_config.get("async_save", False):
+            self._logger.warning(
+                "FSDP will save checkpoints synchronously because EMA is enabled."
+            )
         self.optimizer = self.build_optimizer(
             model=self.model, enable_critic_warmup=self.critic_warmup_steps > 0
         )
@@ -468,6 +482,7 @@ class FSDPModelManager:
         Args:
             load_path: the directory to load checkpoint.
         """
+        self.wait_checkpoint()
         if self.is_weight_offloaded:
             self.load_param_and_grad(self.device)
             self.is_weight_offloaded = False
@@ -488,45 +503,69 @@ class FSDPModelManager:
         if self.ema is not None:
             self.ema.load_checkpoint(self.model, load_path)
 
-    def save_checkpoint(self, save_path: str, step: int = 0) -> None:
-        """
-        Save checkpoint to local path.
-        Every rank will save its own model and optim shard.
+    def poll_checkpoint(self) -> bool:
+        """Return whether writes have finished, propagating any write error."""
+        return self._checkpoint_task.poll()
 
-        Args:
-            save_path: the directory to save checkpoint.
-        """
-        restore_weight_offload = self.is_weight_offloaded
-        restore_optimizer_offload = self.is_optimizer_offloaded
+    def wait_checkpoint(self) -> None:
+        """Wait for outstanding writes before reusing checkpoint storage."""
+        self._checkpoint_task.wait()
 
-        if restore_weight_offload:
-            self.load_param_and_grad(self.device)
-        if restore_optimizer_offload:
-            self.load_optimizer(self.device)
+    def close_checkpoint(self) -> None:
+        """Wait for outstanding writes and release the checkpoint queue."""
+        self._checkpoint_task.close()
 
+    def abort_checkpoint(self) -> None:
+        """Release the write queue after a failed checkpoint."""
+        self._checkpoint_task.abort()
+
+    def save_checkpoint(
+        self, save_path: str, step: int = 0, is_temporary: bool = False
+    ) -> bool:
+        """Save training state and return whether any writes are pending."""
+        self.wait_checkpoint()
+        config = self._cfg.fsdp_config
+        async_task = (
+            self._checkpoint_task
+            if config.get("async_save", False) and self.ema is None
+            else None
+        )
+        export = config.get("save_full_model_weights", True) and not is_temporary
         try:
-            save_full_model_weights = self._cfg.fsdp_config.get(
-                "save_full_model_weights", True
-            )
-            self._strategy.save_checkpoint(
-                self.model,
-                self.optimizer,
-                self.lr_scheduler,
-                save_path,
-                save_full_model_weights=save_full_model_weights,
-            )
-            if self.ema is not None:
-                self.ema.save_checkpoint(
+            with ExitStack() as stack:
+                if self.is_weight_offloaded and (
+                    async_task is None
+                    or export
+                    or self._strategy.get_fsdp_version() != FSDPVersion.FSDP2
+                ):
+                    self.load_param_and_grad(self.device)
+                    stack.callback(self.offload_param_and_grad)
+                if self.is_optimizer_offloaded and async_task is None:
+                    self.load_optimizer(self.device)
+                    stack.callback(self.offload_optimizer)
+
+                self._strategy.save_checkpoint(
                     self.model,
-                    self._strategy,
+                    self.optimizer,
+                    self.lr_scheduler,
                     save_path,
-                    save_full_model_weights=save_full_model_weights,
+                    save_full_model_weights=export,
+                    async_task=async_task,
                 )
-        finally:
-            if restore_weight_offload:
-                self.offload_param_and_grad()
-            if restore_optimizer_offload:
-                self.offload_optimizer()
+                if self.ema is not None:
+                    self.ema.save_checkpoint(
+                        self.model,
+                        self._strategy,
+                        save_path,
+                        save_full_model_weights=export,
+                    )
+        except BaseException:
+            try:
+                self.abort_checkpoint()
+            except BaseException:
+                get_logger().exception("Failed to abort the FSDP checkpoint.")
+            raise
+        return self._checkpoint_task.pending
 
     def offload_param_and_grad(self, offload_grad: bool = False) -> None:
         """
@@ -594,6 +633,9 @@ class FSDPModelManager:
                 f"[FSDP] Non-finite grad norm {grad_norm} detected. Skipping optimizer step."
             )
         else:
+            # StreamedAdamW updates the host tensors borrowed by the DCP write.
+            if isinstance(self.optimizer, StreamedAdamW):
+                self.wait_checkpoint()
             self.grad_scaler.step(optimizer=self.optimizer)
             if self.ema is not None:
                 self.ema.update(self.model)
@@ -965,26 +1007,28 @@ class FSDPModelManager:
         The first bucket carries its count and an optional policy version.
         """
         has_visual = rename_vlm_keys and any("visual." in name for name in state_dict)
-        buckets = self.divide_model_to_bucket(state_dict, has_visual)
+        buckets = self.divide_model_to_bucket(state_dict, has_visual, dtype=dtype)
         if not buckets:
             raise ValueError("Server weight synchronization requires nonempty state")
         if use_cuda_ipc and cpu_offload:
             raise ValueError("CUDA IPC weight synchronization requires GPU tensors")
         handles = []
         for index, bucket in enumerate(buckets):
+            names = list(bucket.keys())
+            gathered = materialize_tensors(
+                list(bucket.values()),
+                dtypes=[dtype] * len(names) if dtype is not None else None,
+                discard_output=not dst_ranks,
+            )
+            if not dst_ranks:
+                continue
             buffer = {}
-            for name, tensor in bucket.items():
-                if isinstance(tensor, DTensor):
-                    tensor = tensor.full_tensor()
-                if not dst_ranks:
-                    continue
-                if dtype is not None and tensor.is_floating_point():
-                    tensor = tensor.to(dtype)
+            for name, tensor in zip(names, gathered):
+                assert tensor is not None
                 if cpu_offload:
                     tensor = tensor.cpu()
                 buffer[name] = reduce_tensor(tensor) if use_cuda_ipc else tensor
-            if not dst_ranks:
-                continue
+            del gathered
             if index == 0:
                 buffer["bucket_length"] = torch.tensor(
                     [len(buckets)], device="cpu" if cpu_offload else self.device
@@ -1000,7 +1044,12 @@ class FSDPModelManager:
         for handle in handles:
             handle.wait()
 
-    def divide_model_to_bucket(self, state_dict, agent_and_has_visual=False):
+    def divide_model_to_bucket(
+        self,
+        state_dict: dict[str, torch.Tensor | DTensor],
+        agent_and_has_visual: bool = False,
+        dtype: torch.dtype | None = None,
+    ) -> list[dict[str, torch.Tensor | DTensor]]:
         bucket_capacity = self.bucket_capacity
         model_bucket_list = []
         current_capacity = 0
@@ -1014,15 +1063,20 @@ class FSDPModelManager:
                 if name.startswith("model.language_model."):
                     name = "model." + name[21:]
 
+            elem_size = (
+                dtype.itemsize
+                if dtype is not None and val.is_floating_point()
+                else val.element_size()
+            )
+            # DTensor.numel() already reports the global element count.
+            tensor_bytes = val.numel() * elem_size
+            if model_bucket and current_capacity + tensor_bytes > bucket_capacity:
+                model_bucket_list.append(model_bucket)
+                current_capacity = 0
+                model_bucket = {}
+
             model_bucket[name] = val
-            if isinstance(val, DTensor):
-                current_capacity += (
-                    val.numel()
-                    * val.element_size()
-                    * torch.distributed.get_world_size()
-                )
-            else:
-                current_capacity += val.numel() * val.element_size()
+            current_capacity += tensor_bytes
 
             if current_capacity >= bucket_capacity:
                 model_bucket_list.append(model_bucket)

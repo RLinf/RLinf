@@ -80,18 +80,33 @@ class _RLInfOpenPITransforms:
     """Build and run RLinf's native OpenPI transforms without PyTorch weights."""
 
     def __init__(self, model_cfg: DictConfig | Mapping[str, Any]) -> None:
-        import openpi.shared.download as download
-        import openpi.transforms as transforms
-        from openpi.models.model import IMAGE_KEYS
-        from openpi.shared import normalize as normalize_lib
-        from openpi.training import checkpoints
-
-        from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
+        from rlinf.models.embodiment.openpi.dataconfig import (
+            base as checkpoints,
+        )
+        from rlinf.models.embodiment.openpi.dataconfig import (
+            get_openpi_config,
+        )
+        from rlinf.models.embodiment.openpi.modules.model import IMAGE_KEYS
+        from rlinf.models.embodiment.openpi.transforms import (
+            core as transforms,
+        )
+        from rlinf.models.embodiment.openpi.transforms import (
+            download,
+        )
+        from rlinf.models.embodiment.openpi.transforms import (
+            normalize as normalize_lib,
+        )
 
         self.model_cfg = model_cfg
         self.num_action_chunks = int(model_cfg.get("num_action_chunks"))
         self.action_dim = int(model_cfg.get("action_dim"))
         openpi_cfg = model_cfg.get("openpi", {})
+        openpi_task = str(openpi_cfg.get("task", "sft") or "sft").lower()
+        if openpi_task == "cfg":
+            raise ValueError(
+                "ApxInf rollout does not support OpenPI CFG guidance "
+                "(openpi.task='cfg'); use rollout_backend='huggingface'."
+            )
         config_name = str(openpi_cfg.get("config_name", "pi05_libero"))
         data_kwargs = model_cfg.get("openpi_data", None)
         train_config = get_openpi_config(
@@ -350,6 +365,12 @@ class OpenPIApxInfAdapter:
             )
 
         openpi_cfg = self.model_cfg.get("openpi", {})
+        openpi_task = str(openpi_cfg.get("task", "sft") or "sft").lower()
+        if openpi_task == "cfg":
+            raise ValueError(
+                "ApxInf rollout does not support OpenPI CFG guidance "
+                "(openpi.task='cfg'); use rollout_backend='huggingface'."
+            )
         config_name = str(openpi_cfg.get("config_name", "pi05_libero"))
         if not config_name.startswith("pi05_"):
             raise ValueError(

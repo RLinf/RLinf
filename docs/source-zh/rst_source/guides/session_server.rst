@@ -121,7 +121,7 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
 
 多轮训练建议使用 SGLang 0.5.22，每轮同时传入新增文本的 ``input_ids``。这样 Session Server 可以直接复用模型生成的 token ID。每张图只放一个图片占位符，无需自行展开。
 
-如果 Agent 没有分词器，可设置 ``rollout.detokenize=true``，每轮都省略 ``input_ids``。此时推理端会对历史文本重新分词，得到的 token ID 可能与模型生成时不同。同一会话中不能切换这两种方式。
+如果 Agent 没有分词器，可以省略 ``input_ids``，只传本轮新增的 ``text``。Session Server 会编码新增文本并拼接到历史生成 token ID 之后，保留前几轮回复的原始 token ID。需要读取解码后的回复文本时，开启 ``rollout.detokenize=true``。黑盒 OpenAI Agent 发送 Base64 ``image_url`` 消息时，参见 :doc:`黑盒 Agent </rst_source/extending/openai_agent>`。
 
 下例在 ``run_session_trajectory`` 中发送一张 Base64 编码的图片 ``image_b64``，再追问图片中物体的颜色。首轮文本 ``first_text`` 已套用对话模板，包含问题和图片标记 ``<|vision_start|><|image_pad|><|vision_end|>``。追问时根据首轮回复是否已有结束符选择分隔方式，避免重复添加结束符。
 
@@ -156,6 +156,29 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
    - 确认推理端和训练端使用相同的图片缩放与归一化参数。
    - 使用 SGLang 0.5.12.post1 时，推理端即使收到了 ``input_ids``，也可能对历史回复重新分词。请逐个核对 token ID，只比较总长度可能漏掉差异。
    - 如果回复中出现模型配置里保留的图片或视频占位符 ID，Session Server 会丢弃该组，避免 Actor 将回复中的 token 当作视觉特征处理。
+
+.. _session-server-disk-offload:
+
+将大 payload 落盘
+-----------------
+
+多轮图文轨迹或大体积逐 token 张量在缓冲区堆积时，容易撑满 rollout 节点内存。设置 ``session_server.disk_offload.dir`` 后，排队内存超过水位线的大块数据会自动落盘：
+
+.. code-block:: yaml
+
+   session_server:
+     enable: true
+     disk_offload:
+       dir: /mnt/shared/rlinf_offload
+
+单 server 排队与在途数据低于 ``session_server.disk_offload.max_memory_bytes`` 时，轨迹留在 payload channel 内存中；超过上限后，session server 会在后台将不小于 ``session_server.disk_offload.min_offload_bytes`` 的图像、top-K logprob 表与张量写入按组隔离的临时文件，运行中的组跨过上限时也能中途切换。Actor 消费释放足够内存后，后续轮次自动回到内存路径。
+
+按集群存储条件选择对应模式：
+
+- **共享文件系统**\ （``shared_storage: true``\ ，默认）：rollout、Actor 与 Buffer Worker 所在节点挂载同一目录（如 Lustre 或 GPFS）。Actor 直接读盘并在消费后删除，Buffer Worker 直接删除丢弃的组。
+- **本地盘**\ （``shared_storage: false``）：写入 rollout 节点本地盘（如 NVMe）。Actor 从 rollout 侧 session server 拉取数据并在读取后删除，Buffer Worker 通过 HTTP 删除丢弃的组。
+
+设置 ``disk_offload.compression`` 为 ``"lz4"`` 或 ``"zstd"`` 可压缩落盘体积，设置 ``disk_offload.max_disk_bytes`` 可按单 server 限制实时磁盘占用并施加反压。完整配置见下文参考，磁盘占用监控见 :ref:`session-server-metrics`。
 
 选择路由策略
 ------------
@@ -215,6 +238,10 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
      - 队列中待拉取的数据。``payload_queued_groups`` 应与 ``rollout/buffer/size`` 基本一致，差值持续扩大说明存在未释放数据。
    * - ``chat_reasoning_responses``、``chat_tool_call_responses``、``chat_tool_call_parse_failed``
      - 解析出推理内容、工具调用及解析失败的 chat completions 响应数。
+   * - ``offloaded_bytes``、``offloaded_blobs_count``
+     - 设置 ``session_server.disk_offload.dir`` 后，单步写入磁盘的字节数与落盘数据块数。
+   * - ``offloaded_disk_bytes``、``offloaded_groups_active``
+     - 磁盘上实时占用的字节数与活跃落盘组文件数；缓冲排空后两者均应归零。
 
 配置与限制
 ~~~~~~~~~~
@@ -291,6 +318,36 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
       * - ``max_media_store_bytes``
         - 8 GiB
         - 内容寻址 ``/media/<sha256>`` 图像缓存的内存上限（正整数，单位字节；设为 ``null`` 不限制）。新增图像超出上限时返回 HTTP 503。
+      * - ``max_image_cache_bytes``
+        - 2 GiB
+        - 每个 Actor 进程读侧多模态图像预处理 CPU LRU 缓存的字节上限（设为 ``0`` 禁用缓存，设为 ``null`` 不限制字节数）。可配置 ``data.pixel_dtype``\ （如 ``bf16`` 或 ``fp16``）将缓存与传输中的像素张量体积减半。
+      * - ``merge_continuous_turns``
+        - ``"auto"``
+        - 将连续扩展前缀的多轮对话合并为一条训练序列：``"auto"`` 仅合并多模态轨迹，``True`` 合并所有连续轮次，``False`` 按轮次拆分训练。
+      * - ``suppress_visual_special_tokens``
+        - ``False``
+        - 采样时对视觉特殊 token 施加 ``-100.0`` logit bias（与 ``algorithm.score_centering: true`` 及 ``session_server.verify_assembly: true`` 不兼容）。
+      * - ``disk_offload.dir``
+        - ``null``
+        - 按组临时落盘文件的根目录（仅限 Agentic HTTP session server；设为 ``null`` 关闭落盘）。
+      * - ``disk_offload.shared_storage``
+        - ``True``
+        - 设为 ``True`` 时在 rollout、Actor 与 Buffer Worker 所在节点共同挂载的共享文件系统上直接读写并删除；设为 ``False`` 时写入本地盘，通过 session server HTTP 端口拉取并删除。
+      * - ``disk_offload.max_memory_bytes``
+        - 4 GiB
+        - 单个 server 触发落盘的内存水位线，单位字节（计入排队与在途数据；设为 ``0`` 时所有达到大小阈值的数据块立即落盘）。
+      * - ``disk_offload.min_offload_bytes``
+        - 64 KiB
+        - 允许落盘的单个数据块或 top-K 表最小字节数；小于该值的数据留在内存中。
+      * - ``disk_offload.max_disk_bytes``
+        - ``0``
+        - 单个 server 的实时落盘磁盘占用上限，单位字节（``0`` 表示不限制）；满盘时写入反压等待空间释放，超时后报错。
+      * - ``disk_offload.io_threads``
+        - ``4``
+        - 单个 server 后台落盘写池与读控池各自使用的线程数（``>= 1``）。
+      * - ``disk_offload.compression``
+        - ``"none"``
+        - 压缩算法：``"none"``、``"lz4"`` 或 ``"zstd"``\ （压缩后未变小时自动按原始字节存储）。
 
    ``rollout.router``\ （与 :doc:`SGLang 服务与路由 <sglang_server>` 中的 ``router_server_args`` 相互独立）：
 
@@ -351,6 +408,8 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
         - 仅允许 ``extra_fields_train``；``agentloop.print_outputs`` 仅在开启 ``verify_assembly`` 时生效。
       * - 容错
         - 任一 session server 异常退出时训练直接结束，不自动重启。
+      * - payload 落盘
+        - ``session_server.disk_offload.dir`` 仅支持 Agentic HTTP session server；落盘文件为临时数据，停止服务后自动清理。
 
 相关扩展
 --------

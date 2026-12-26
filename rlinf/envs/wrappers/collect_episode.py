@@ -32,7 +32,8 @@ import numpy as np
 import torch
 
 from rlinf.data.schema.embodied_types import LeRobotFrame
-from rlinf.envs.utils import get_env_attr
+from rlinf.envs.utils import disable_skip_intermediate_renders, get_env_attr
+from rlinf.envs.wrappers.spec import WrapperContext, cfg_get
 from rlinf.utils.logging import get_logger
 
 #: Per-episode stores CollectEpisode writes, each into its own subdirectory.
@@ -178,7 +179,7 @@ class CollectEpisode(gym.Wrapper):
         env: gym.Env,
         save_dir: str,
         rank: int = 0,
-        num_envs: int = 1,
+        num_envs: int | None = None,
         show_goal_site: bool = True,
         export_format: str = "pickle_episode",
         robot_type: str = "panda",
@@ -192,6 +193,14 @@ class CollectEpisode(gym.Wrapper):
             super().__init__(env)
         else:
             self.env = env
+        # Episode collection records every control step's observation, even when
+        # CollectEpisode wraps a base env directly without data_collection.enabled.
+        disable_skip_intermediate_renders(self.env)
+
+        resolved_num_envs = (
+            int(num_envs) if num_envs is not None else int(getattr(env, "num_envs", 1))
+        )
+        num_envs = resolved_num_envs
 
         (export_format,) = resolve_export_formats(export_format)
         if export_format not in EPISODE_FORMATS:
@@ -281,6 +290,40 @@ class CollectEpisode(gym.Wrapper):
 
         os.makedirs(self.save_dir, exist_ok=True)
         atexit.register(self._finalize_on_exit)
+
+    @classmethod
+    def from_cfg(
+        cls,
+        env: gym.Env,
+        data_collection: Any,
+        *,
+        rank: int | None = None,
+        wrapper_ctx: WrapperContext | None = None,
+    ) -> "CollectEpisode":
+        """Construct :class:`CollectEpisode` from a ``data_collection`` config block."""
+        resolved_rank = (
+            int(rank)
+            if rank is not None
+            else (wrapper_ctx.rank if wrapper_ctx is not None else 0)
+        )
+        resolved_num_envs = (
+            wrapper_ctx.num_envs
+            if wrapper_ctx is not None
+            else int(getattr(env, "num_envs", 1))
+        )
+        return cls(
+            env,
+            save_dir=cfg_get(data_collection, "save_dir"),
+            rank=resolved_rank,
+            num_envs=resolved_num_envs,
+            export_format=cfg_get(data_collection, "export_format", "pickle_episode"),
+            robot_type=cfg_get(data_collection, "robot_type", "panda"),
+            fps=cfg_get(data_collection, "fps", 10),
+            only_success=cfg_get(data_collection, "only_success", False),
+            finalize_interval=cfg_get(data_collection, "finalize_interval", 100),
+            resume=bool(cfg_get(data_collection, "resume", False)),
+            streaming=bool(cfg_get(data_collection, "streaming", False)),
+        )
 
     @property
     def preexisting_episode_count(self) -> int:

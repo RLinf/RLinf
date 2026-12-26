@@ -191,8 +191,8 @@ def compute_decoupled_ppo_actor_loss(
 def compute_ppo_actor_loss(
     logprobs: torch.Tensor,
     old_logprobs: torch.Tensor,
-    clip_ratio_low: float,
-    clip_ratio_high: float,
+    clip_ratio_low: float | torch.Tensor,
+    clip_ratio_high: float | torch.Tensor,
     advantages: torch.Tensor,
     loss_mask: Optional[torch.Tensor] = None,
     clip_ratio_c: Optional[float] = None,
@@ -214,8 +214,10 @@ def compute_ppo_actor_loss(
     Args:
         logprobs (torch.FloatTensor): Log probabilities of actions.
         old_logprobs (torch.FloatTensor): Old log probabilities of actions.
-        clip_ratio_low (float): Lower bound of clipping ratio.
-        clip_ratio_high (float): Upper bound of clipping ratio.
+        clip_ratio_low (float | torch.Tensor): Lower bound of clipping ratio
+            (scalar or per-entry tensor matching ``logprobs``).
+        clip_ratio_high (float | torch.Tensor): Upper bound of clipping ratio
+            (scalar or per-entry tensor matching ``logprobs``).
         advantages (torch.FloatTensor): GAE (normalized) advantages.
         loss_mask (Optional[torch.BoolTensor], optional): Mask for valid entries. Defaults to None.
         clip_ratio_c (Optional[float], optional): Optional clipping coefficient. Defaults to None.

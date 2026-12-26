@@ -21,7 +21,8 @@ import dataclasses
 
 import einops
 import numpy as np
-from openpi import transforms
+
+from rlinf.models.embodiment.openpi.transforms import core as transforms
 
 
 def _parse_image(image: np.ndarray) -> np.ndarray:

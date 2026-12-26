@@ -15,11 +15,15 @@
 """Tests for FSDP meshes, wrapping, precision policies, and optimizer dtypes."""
 
 import copy
+import gc
 import logging
 import os
 import socket
+import sys
+import time
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
+from threading import Event
 
 import pytest
 import torch
@@ -40,6 +44,7 @@ from rlinf.hybrid_engines.fsdp.mixed_precision import (
     build_mixed_precision,
     get_mixed_precision_wrap_policy,
 )
+from rlinf.hybrid_engines.fsdp.strategy.checkpoint import FSDPCheckpointTask
 from rlinf.hybrid_engines.fsdp.utils import (
     apply_fsdp2_to_model,
     clip_grad_by_total_norm_,
@@ -70,6 +75,55 @@ def free_port() -> str:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         return str(probe.getsockname()[1])
+
+
+def _run_spawn_target(rank: int, fn, args) -> None:
+    """Invoke a spawned worker target and guard against NPU/Ray exit deadlocks."""
+    fn(rank, *args)
+    if "torch_npu" in sys.modules and "ray._raylet" in sys.modules:
+        ray_mod = sys.modules.get("ray")
+        if (
+            ray_mod is not None
+            and hasattr(ray_mod, "is_initialized")
+            and ray_mod.is_initialized()
+        ):
+            ray_mod.shutdown(_exiting_interpreter=True)
+        logging.shutdown()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
+
+
+def _spawn_with_timeout(
+    fn, *, args=(), nprocs: int = 1, timeout_s: float = 120.0
+) -> None:
+    """Run ``torch.multiprocessing.spawn`` with a bounded wall-clock deadline."""
+    ctx = torch.multiprocessing.spawn(
+        _run_spawn_target, args=(fn, args), nprocs=nprocs, join=False
+    )
+    deadline = time.monotonic() + timeout_s
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            alive = [
+                (i, p.pid, p.exitcode)
+                for i, p in enumerate(ctx.processes)
+                if p.is_alive()
+            ]
+            for p in ctx.processes:
+                if p.is_alive():
+                    p.terminate()
+            for p in ctx.processes:
+                p.join(timeout=5)
+                if p.is_alive():
+                    p.kill()
+                    p.join(timeout=5)
+            raise TimeoutError(
+                f"Spawned worker {fn.__name__} timed out after {timeout_s:.0f}s "
+                f"(still alive: {alive})."
+            )
+        if ctx.join(timeout=min(remaining, 1.0)):
+            return
 
 
 @pytest.fixture
@@ -465,15 +519,17 @@ def _check_fp32_master_fsdp2_checkpoint(
             rtol=0,
             atol=0,
         )
+        dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("reshard_after_forward", [True, False])
 def test_fp32_master_adamw_fsdp2_checkpoint_on_two_cpu_ranks(
     tmp_path, reshard_after_forward
 ):
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _check_fp32_master_fsdp2_checkpoint,
         args=(
             str(tmp_path / "rendezvous"),
@@ -481,7 +537,6 @@ def test_fp32_master_adamw_fsdp2_checkpoint_on_two_cpu_ranks(
             reshard_after_forward,
         ),
         nprocs=2,
-        join=True,
     )
 
 
@@ -1229,11 +1284,10 @@ def _check_sharded_retained_gradients(rank, init_file):
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires two CUDA GPUs")
 def test_sharded_retained_gradient_dtype(tmp_path):
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _check_sharded_retained_gradients,
         args=(str(tmp_path / "init"),),
         nprocs=2,
-        join=True,
     )
 
 
@@ -2086,12 +2140,14 @@ def _check_dagger_lerobot_ranks(rank, root):
             actor._skip_lerobot_training()
         if rank == 1:
             assert isinstance(error.value.__cause__, ConnectionError)
+        dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_dagger_lerobot_distributed_metrics_and_checkpoint_failure(tmp_path):
-    torch.multiprocessing.spawn(_check_dagger_lerobot_ranks, args=(tmp_path,), nprocs=2)
+    _spawn_with_timeout(_check_dagger_lerobot_ranks, args=(tmp_path,), nprocs=2)
 
 
 def test_preprocess_loss_inputs_reads_trailing_action_dim_for_3d_logprobs():
@@ -2197,7 +2253,10 @@ def _multi_turn_actor(dynamic):
 
     actor = object.__new__(MAFSDPActor)
     actor._payload_channels = None
+    actor._mm_image_cache = {}
+    actor._blob_client_pool = None
     actor.torch_platform = torch.cpu
+    actor.reinpp_kl_beta = 0.0
     actor.enable_dynamic_batch_size = dynamic
     actor.max_tokens_per_mbs = 20
     actor.tokenizer = SimpleNamespace(eos_token_id=0)
@@ -2346,17 +2405,22 @@ def _multi_turn_fsdp_uneven_inference(rank, dynamic, rendezvous):
         assert len(batch["input_ids"]) == len(actual) == count
         for row, expected_row in zip(actual, expected, strict=True):
             torch.testing.assert_close(row, expected_row)
+        dist.barrier()
     finally:
+        # Release DDP's strong reference to ProcessGroupGloo before destroying the
+        # group so Gloo tears down synchronously while both ranks are still alive.
+        actor.model = None
+        gc.collect()
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_multi_turn_fsdp_inference_aligns_uneven_dp_forwards(tmp_path, dynamic):
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _multi_turn_fsdp_uneven_inference,
         args=(dynamic, str(tmp_path / "rendezvous")),
         nprocs=2,
-        join=True,
     )
 
 
@@ -2826,18 +2890,128 @@ def _prefix_async_uneven_replay(rank, rendezvous):
                 dist.barrier()
                 metrics = worker.replay_service.collect_metrics()
                 assert metrics["replay/actor_switch_rate"] == 1.0
+        dist.barrier()
     finally:
         dist.destroy_process_group()
         worker.replay_service.replay_buffer.close()
 
 
+@pytest.mark.cpu_only
 def test_prefix_async_replay_drains_without_rank_collectives(tmp_path):
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _prefix_async_uneven_replay,
         args=(str(tmp_path / "prefix-replay"),),
         nprocs=2,
-        join=True,
     )
+
+
+@pytest.mark.parametrize(
+    "option,value",
+    [
+        ("async_save", "false"),
+        ("async_save_pinned_memory", 1),
+        ("async_save_thread_count", True),
+        ("async_save_thread_count", 0),
+    ],
+)
+def test_fsdp_rejects_invalid_async_checkpoint_options(option, value):
+    cfg = OmegaConf.create({"fsdp_config": {"mixed_precision": {}, option: value}})
+    with pytest.raises(ValueError, match=option):
+        validate_fsdp_cfg(cfg)
+
+
+@pytest.mark.parametrize("temporary", [False, True])
+def test_async_checkpoint_restores_state_at_submission(
+    tmp_path, single_rank_env, monkeypatch, temporary
+):
+    import torch.distributed.checkpoint as dcp
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+    dist.init_process_group("gloo")
+    cfg = validate_fsdp_cfg(
+        OmegaConf.create(
+            {
+                "model": {"precision": "fp32"},
+                "fsdp_config": {
+                    "strategy": "fsdp2",
+                    "mixed_precision": {},
+                    "async_save": True,
+                },
+            }
+        )
+    )
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+    manager = FSDPModelManager(cfg, world_size=1, rank=0)
+    # Keep accelerator RNG state out of the CPU checkpoint on GPU runners.
+    monkeypatch.setattr(Worker, "torch_platform", None)
+    monkeypatch.setattr(
+        "rlinf.hybrid_engines.fsdp.strategy.base.clear_memory", lambda: None
+    )
+    model = manager.model = nn.Linear(2, 1, bias=False)
+    fully_shard(model, mesh=init_device_mesh("cpu", (1,)))
+    optimizer = manager.optimizer = torch.optim.AdamW(model.parameters(), lr=0.1)
+    scheduler = manager.lr_scheduler = torch.optim.lr_scheduler.StepLR(optimizer, 1)
+    model.weight.grad = torch.ones_like(model.weight)
+    optimizer.step()
+    scheduler.step()
+    expected_weight = model.weight.full_tensor().detach().clone()
+    expected_optimizer = copy.deepcopy(optimizer.state_dict())
+    expected_scheduler = copy.deepcopy(scheduler.state_dict())
+    expected_rng = torch.get_rng_state()
+
+    # Hold disk I/O until the next update has modified the live tensors.
+    write_allowed = Event()
+    save = dcp.save
+
+    def delayed_save(*args, **kwargs):
+        assert write_allowed.wait(timeout=30)
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(dcp, "save", delayed_save)
+    try:
+        assert manager.save_checkpoint(str(tmp_path), step=1, is_temporary=temporary)
+        assert not manager.poll_checkpoint()
+        full_weights = tmp_path / "model_state_dict" / "full_weights.pt"
+        if temporary:
+            assert not full_weights.exists()
+        else:
+            exported = torch.load(full_weights, weights_only=True)
+            torch.testing.assert_close(exported["weight"], expected_weight)
+        model.weight.grad.fill_(torch.rand(()).item())
+        optimizer.step()
+        scheduler.step()
+        assert not torch.equal(model.weight.full_tensor(), expected_weight)
+    finally:
+        write_allowed.set()
+        manager.close_checkpoint()
+
+    manager.load_checkpoint(str(tmp_path))
+    torch.testing.assert_close(
+        model.weight.full_tensor(), expected_weight, rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        optimizer.state_dict(), expected_optimizer, rtol=0, atol=0
+    )
+    assert scheduler.state_dict() == expected_scheduler
+    assert torch.equal(torch.get_rng_state(), expected_rng)
+
+
+def test_async_checkpoint_write_failure_reaches_every_waiter():
+    def fail_write():
+        raise OSError("disk full")
+
+    task = FSDPCheckpointTask()
+    task.start()
+    task.submit(fail_write)
+    try:
+        for finish in (task.wait, task.poll, task.close):
+            with pytest.raises(OSError, match="disk full"):
+                finish()
+    finally:
+        task.abort()
 
 
 def _make_ema_model_manager(
@@ -2851,6 +3025,7 @@ def _make_ema_model_manager(
 
     from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
     from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
 
     cfg = OmegaConf.create(
         {
@@ -2871,45 +3046,33 @@ def _make_ema_model_manager(
     mgr.optimizer = torch.optim.SGD(
         [p for p in model.parameters() if p.requires_grad], lr=0.1
     )
-    mgr.lr_scheduler = MagicMock()
+    mgr.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(mgr.optimizer, lambda _: 1.0)
     mgr.grad_scaler = torch.amp.GradScaler(enabled=False)
     mgr.optimizer_steps = 0
     mgr.critic_warmup_steps = 0
     mgr.is_weight_offloaded = False
     mgr.is_optimizer_offloaded = False
     mgr.ema = FSDPEMA.from_config(model, cfg.optim, logger=mgr._logger)
+    mgr._checkpoint_task = FSDPCheckpointTask()
 
-    strategy = MagicMock()
-    strategy.offload_param_and_grad.side_effect = lambda m, offload_grad=False: None
-    strategy.onload_param_and_grad.side_effect = (
-        lambda m, device, onload_grad=False: None
-    )
-    strategy.offload_optimizer.side_effect = lambda opt: None
-    strategy.onload_optimizer.side_effect = lambda opt, device: None
-    strategy.get_model_state_dict.side_effect = (
-        lambda m, cpu_offload, full_state_dict: {
-            k: v.detach().cpu().clone() for k, v in m.state_dict().items()
-        }
-    )
-    strategy.save_npu_weight.side_effect = lambda obj, path: torch.save(obj, path)
-
-    def _fake_save_checkpoint(
-        m, opt, sched, save_path, save_full_model_weights=True, **kwargs
-    ):
-        if save_full_model_weights:
-            sd_dir = os.path.join(save_path, "model_state_dict")
-            os.makedirs(sd_dir, exist_ok=True)
-            torch.save(m.state_dict(), os.path.join(sd_dir, "full_weights.pt"))
-
-    strategy.save_checkpoint.side_effect = _fake_save_checkpoint
-    strategy.load_checkpoint.side_effect = lambda *args, **kwargs: None
+    strategy = FSDP2Strategy(cfg, world_size=1)
+    strategy.clip_grad_norm_ = MagicMock()
+    strategy.offload_param_and_grad = MagicMock()
+    strategy.onload_param_and_grad = MagicMock()
+    strategy.load_checkpoint = MagicMock()
     mgr._strategy = strategy
     return mgr
 
 
-def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch):
+def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch, single_rank_env):
+    from unittest.mock import MagicMock
+
     from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
 
+    dist.init_process_group("gloo")
+    monkeypatch.setattr(
+        "rlinf.hybrid_engines.fsdp.strategy.base.clear_memory", lambda: None
+    )
     torch.manual_seed(0)
     model = torch.nn.Sequential(torch.nn.Linear(4, 3), torch.nn.Linear(3, 2))
     model[1].bias.requires_grad_(False)
@@ -2942,7 +3105,8 @@ def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch):
     # while preserving raw weights in raw_full_weights.pt.
     ckpt_dir = tmp_path / "ckpt_step_1"
     mgr.is_weight_offloaded = True
-    mgr.save_checkpoint(str(ckpt_dir))
+    mgr._cfg.fsdp_config.async_save = True
+    assert mgr.save_checkpoint(str(ckpt_dir)) is False
 
     assert mgr.is_weight_offloaded is True
     torch.testing.assert_close(model[0].weight, live_w0)
@@ -2958,8 +3122,11 @@ def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch):
     # NPU path delegates full_weights save to strategy.save_npu_weight.
     npu_ckpt = tmp_path / "ckpt_npu"
     monkeypatch.setattr(Worker, "torch_device_type", "npu")
+    npu_save = MagicMock(side_effect=torch.save)
+    monkeypatch.setattr(type(mgr._strategy), "save_npu_weight", npu_save)
     mgr.save_checkpoint(str(npu_ckpt))
-    assert mgr._strategy.save_npu_weight.called
+    full_path = npu_ckpt / "model_state_dict" / "full_weights.pt"
+    assert [call.args[1] for call in npu_save.call_args_list] == [str(full_path)] * 2
 
     # load_checkpoint restores exact EMA weights without mutating live weights.
     with torch.no_grad():
@@ -3059,45 +3226,42 @@ def _ema_reshard_worker(rank, world_size, rendezvous, ckpt_dir, mode, expected_w
         elif mode == "missing":
             # Must not deadlock when ema_checkpoint/ is absent on multi-rank resume.
             ema.load_checkpoint(model, ckpt_dir)
+        dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_fsdp_ema_checkpoint_reshard_across_world_sizes(tmp_path):
     ckpt_2_to_1 = str(tmp_path / "ema_reshard_2_to_1")
     # Save on 2 ranks (FSDP2 sharded DTensor), load on 1 rank (scale-down reshard).
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _ema_reshard_worker,
         args=(2, str(tmp_path / "r_save_2"), ckpt_2_to_1, "save", 3.25),
         nprocs=2,
-        join=True,
     )
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _ema_reshard_worker,
         args=(1, str(tmp_path / "r_load_1"), ckpt_2_to_1, "load", 3.25),
         nprocs=1,
-        join=True,
     )
     # Save on 1 rank, load on 2 ranks (scale-up reshard).
     ckpt_1_to_2 = str(tmp_path / "ema_reshard_1_to_2")
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _ema_reshard_worker,
         args=(1, str(tmp_path / "r_save_1"), ckpt_1_to_2, "save", -1.75),
         nprocs=1,
-        join=True,
     )
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _ema_reshard_worker,
         args=(2, str(tmp_path / "r_load_2"), ckpt_1_to_2, "load", -1.75),
         nprocs=2,
-        join=True,
     )
     # Missing-EMA multi-rank resume must not deadlock.
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _ema_reshard_worker,
         args=(2, str(tmp_path / "r_missing"), str(tmp_path / "absent"), "missing", 0.0),
         nprocs=2,
-        join=True,
     )
 
 
@@ -3496,7 +3660,9 @@ def test_apply_mixed_precision_bucket_weight_sync_roundtrip():
             load_instant=True,
         )
         await bucket_syncer.init_sender(actor.state_dict(), param_names, _noop_send)
-        await bucket_syncer.sync(actor.state_dict(), b_queue.put, version=1)
+        await bucket_syncer.sync(
+            actor.state_dict(), b_queue.put, policy_step=0, version=1
+        )
         await bucket_syncer.apply(rollout_bucket, b_queue.get)
 
     asyncio.run(_run_bucket_sync())
@@ -3538,7 +3704,7 @@ def test_apply_mixed_precision_patch_weight_sync_roundtrip():
             actor.backbone.weight.add_(0.25)
             actor.head.weight.add_(-0.125)
         await asyncio.gather(
-            sender_patch.sync(actor.state_dict(), s2r.put, version=1),
+            sender_patch.sync(actor.state_dict(), s2r.put, policy_step=0, version=1),
             receiver_patch.apply(rollout_patch, s2r.get),
         )
 
@@ -5428,24 +5594,24 @@ def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
             w0 = muon_sub.param_groups[0]["params"][0]
             assert muon_sub.state[w0]["momentum_buffer"].full_tensor().norm() > 0
             assert opt.param_groups[0]["lr"] == pytest.approx(2.5e-3)
+        dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_fsdp2_muon_dcp_checkpoint_reshard_and_offload_multi_rank(tmp_path):
     ckpt_dir = str(tmp_path / "muon_dcp_ckpt")
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _fsdp2_muon_dcp_worker,
         args=(2, str(tmp_path / "r_2"), ckpt_dir, "save_and_resume"),
         nprocs=2,
-        join=True,
     )
     # Cross-world-size reshard: load 2-rank Muon DCP checkpoint on 1 rank.
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _fsdp2_muon_dcp_worker,
         args=(1, str(tmp_path / "r_1"), ckpt_dir, "reshard_load"),
         nprocs=1,
-        join=True,
     )
 
 
@@ -7148,6 +7314,7 @@ def test_fsdp_model_manager_load_checkpoint_preserves_streamed_adamw(monkeypatch
     mgr.is_optimizer_offloaded = False
     mgr.model = torch.nn.Module()
     mgr.optimizer = opt
+    mgr._checkpoint_task = FSDPCheckpointTask()
     mgr.lr_scheduler = MagicMock()
     mgr.ema = None
 
@@ -7226,6 +7393,7 @@ def test_fsdp_model_manager_streamed_adamw_ema_and_critic_warmup():
     mgr.store_requires_grad_param_name = []
     mgr.optimizer_steps = 0
     mgr.critic_warmup_steps = 1
+    mgr._checkpoint_task = FSDPCheckpointTask()
     mgr.ema = MagicMock()
     mgr._strategy = MagicMock()
     mgr._strategy.clip_grad_norm_.return_value = 0.5
@@ -7644,7 +7812,6 @@ def test_ma_fsdp_run_training_pack_traj_valid_token_scale_reset(tmp_path, monkey
                 return None
 
             actor._load_weight_and_optimizer = _noop
-            actor._compute_rollout_metrics = _noop
             actor.get_rollout_metrics_group = _noop
             actor.get_step_batch = lambda ch: (copy.deepcopy(folded), [])
             seen_scales = []
@@ -8000,10 +8167,12 @@ def _check_fsdp_cross_dp_dynamic_batch_parity(rank: int, init_file: str, ref_pat
                 atol=1e-5,
                 rtol=1e-5,
             )
+            dist.barrier()
         finally:
             dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_fsdp_actor_dynamic_batch_cross_dp_rank_parity(tmp_path, monkeypatch):
     from rlinf.data.schema.reasoning_results import DynamicRolloutResult
     from rlinf.workers.actor.fsdp_actor_worker import compute_rollout_train_kl
@@ -8075,11 +8244,10 @@ def test_fsdp_actor_dynamic_batch_cross_dp_rank_parity(tmp_path, monkeypatch):
         },
         ref_path,
     )
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _check_fsdp_cross_dp_dynamic_batch_parity,
         args=(str(tmp_path / "fsdp_dp2"), ref_path),
         nprocs=2,
-        join=True,
     )
 
 
@@ -8664,11 +8832,21 @@ def test_ma_fsdp_forward_batch_multimodal_none_rows_and_mm_token_type_ids(dynami
     orig_model = actor.model
 
     class _CapturingModel(nn.Module):
-        def forward(self, input_ids, position_ids, attention_mask=None, **kwargs):
+        def forward(
+            self,
+            input_ids,
+            position_ids,
+            attention_mask=None,
+            mm_token_type_ids=None,
+            **kwargs,
+        ):
+            captured = dict(kwargs)
+            if mm_token_type_ids is not None:
+                captured["mm_token_type_ids"] = mm_token_type_ids
             captured_kwargs.append(
                 {
                     "input_ids_shape": tuple(input_ids.shape),
-                    "kwargs": dict(kwargs),
+                    "kwargs": captured,
                 }
             )
             return orig_model(
@@ -8732,7 +8910,7 @@ def test_ma_fsdp_forward_batch_multimodal_none_rows_and_mm_token_type_ids(dynami
 def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch, image_device):
     """MAFSDPActor._receive_rollout_result skips AutoProcessor on text payloads
     and lazily loads it once when a multimodal GroupDelivery arrives."""
-    import base64
+    import hashlib
     import io
 
     from PIL import Image
@@ -8742,20 +8920,20 @@ def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch, image_
 
     load_calls: list[tuple[str, bool]] = []
 
+    class _FakeImageProcessor:
+        merge_size = 2
+
+        def __call__(self, *, images, return_tensors="pt", device=None):
+            del return_tensors
+            assert device == image_device
+            return {
+                "pixel_values": torch.ones((len(images), 3), dtype=torch.float32),
+                "image_grid_thw": torch.tensor([[1, 2, 2]] * len(images)),
+            }
+
     class _FakeProcessor:
-        def __call__(
-            self, *, text, images=None, return_tensors="pt", padding=True, **kw
-        ):
-            if image_device is None:
-                assert "images_kwargs" not in kw
-            else:
-                assert kw["images_kwargs"] == {"device": image_device}
-            toks = [ord(ch) for ch in text[0]]
-            out = {"input_ids": torch.tensor([toks], dtype=torch.long)}
-            if images:
-                out["pixel_values"] = torch.ones((len(images), 3), dtype=torch.float32)
-                out["image_grid_thw"] = torch.tensor([[1, 2, 2]] * len(images))
-            return out
+        image_token_id = 65
+        image_processor = _FakeImageProcessor()
 
     fake_proc = _FakeProcessor()
     import transformers
@@ -8772,6 +8950,8 @@ def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch, image_
 
     actor = _multi_turn_actor(False)
     actor._mm_processor = None
+    actor._mm_image_cache = {}
+    actor._blob_client_pool = None
     actor.cfg = OmegaConf.create(
         {
             "algorithm": {"recompute_logprobs": False},
@@ -8805,9 +8985,10 @@ def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch, image_
         def get(self):
             return self._item
 
-    def _make_group(group_id: int, **turn_kwargs) -> GroupPayload:
+    def _make_group(group_id: int, *, image_blobs=None, **turn_kwargs) -> GroupPayload:
         return GroupPayload(
             group_id=group_id,
+            image_blobs=image_blobs,
             parts=[
                 PayloadPart(
                     group_id=group_id,
@@ -8867,15 +9048,15 @@ def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch, image_
     # 2. Multimodal GroupDelivery lazily loads AutoProcessor once and applies cfg.data.pixel_dtype.
     buf = io.BytesIO()
     Image.new("RGB", (4, 4), color=(1, 2, 3)).save(buf, format="PNG")
-    img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    img_bytes = buf.getvalue()
+    img_hash = hashlib.sha256(img_bytes).hexdigest()
     mm_payload = _make_group(
         2,
-        input_ids=[],
+        image_blobs={img_hash: img_bytes},
+        input_ids=[65, 66],
         output_ids=[99],
         logprobs=[-0.2],
-        delta_text="AB",
-        image_data=[img_b64],
-        output_text="ok",
+        image_hashes=[img_hash],
         prompt_tokens=2,
     )
     actor._payload_channels = [_PayloadCh({2: mm_payload})]
@@ -9133,20 +9314,21 @@ def _ma_fsdp2_multimodal_visual_sync_worker(rank, dynamic, rendezvous):
             if ".visual." in name:
                 checked_visual += 1
         assert checked_visual > 0
+        dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_ma_fsdp2_multimodal_visual_sync_no_deadlock(tmp_path, dynamic):
     """Multi-rank FSDP2 VLM forward+backward succeeds when rank 0 runs an image
     micro-batch and rank 1 runs a DP-padded all-None micro-batch."""
     _require_cpu_fsdp2_qwen3_vl()
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _ma_fsdp2_multimodal_visual_sync_worker,
         args=(dynamic, str(tmp_path / "rendezvous")),
         nprocs=2,
-        join=True,
     )
 
 
@@ -9256,6 +9438,29 @@ def test_ma_fsdp_multimodal_transformers_4x_without_mm_token_type_ids(dynamic):
         assert torch.equal(pos[1:, 0, : len(img_ids)][1], torch.arange(5) + 10)
     else:
         assert forward_calls[-1]["position_ids"] is None
+
+    # 1b. Read-side assembled rows carrying mm_token_type_ids (for example from
+    # expand_segment_multimodal_inputs) drop mm_token_type_ids before calling a
+    # Transformers 4.x model that does not accept it.
+    batch_with_mm_types = {
+        "input_ids": [img_ids, txt_ids],
+        "position_ids": [
+            torch.arange(img_ids.numel(), dtype=torch.long),
+            torch.arange(txt_ids.numel(), dtype=torch.long),
+        ],
+        "multi_modal_inputs": [
+            {
+                "pixel_values": torch.zeros((4, 96)),
+                "image_grid_thw": torch.tensor([[1, 2, 2]], dtype=torch.long),
+                "mm_token_type_ids": torch.tensor([0, 0, 1, 0, 0], dtype=torch.long),
+            },
+            None,
+        ],
+    }
+    with torch.no_grad():
+        out_with_types = actor.forward_batch(batch_with_mm_types)
+    assert [len(row) for row in out_with_types] == [len(img_ids), len(txt_ids)]
+    assert forward_calls[-1]["pixel_values"].shape == (4, 96)
 
     # 2. Dummy visual row omits mm_token_type_ids and includes vision_start_token_id.
     actor._dummy_visual_modalities = lambda *args, **kwargs: ("image",)
@@ -9448,17 +9653,18 @@ def _ma_fsdp2_mixed_image_video_sync_worker(rank, rendezvous):
         lps = actor.forward_batch(batch)
         assert len(lps) == 1 and len(lps[0]) == len(batch["input_ids"][0])
         (lps[0][-1] if rank == 0 else lps[0].sum() * 0.0).backward()
+        dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_ma_fsdp2_multimodal_mixed_image_video_sync_no_deadlock(tmp_path):
     """FSDP2 visual sync matches collective counts when rank 0 has both image
     and video (2 visual calls) while rank 1 has image-only (1 visual call)."""
     _require_cpu_fsdp2_qwen3_vl()
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _ma_fsdp2_mixed_image_video_sync_worker,
         args=(str(tmp_path / "rendezvous"),),
         nprocs=2,
-        join=True,
     )
