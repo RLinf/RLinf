@@ -1047,8 +1047,8 @@ def test_patch_weight_syncer_init_sync_lockstep_uses_full_state_dict(monkeypatch
     asyncio.run(syncer._sync_init_weights(state_dict, receiver_dtypes, _send))
 
     assert events.count("send") > 1
-    assert events == ["send", "barrier"] * events.count("send")
-    assert barrier_groups == [cpu_group] * events.count("send")
+    assert events == ["barrier", "send", "barrier"] * events.count("send")
+    assert barrier_groups == [cpu_group] * (2 * events.count("send"))
 
 
 def test_patch_weight_syncer_ensure_sender_cpu_group_uses_gloo(monkeypatch):
@@ -1075,13 +1075,13 @@ def test_patch_weight_syncer_init_sync_cpu_lockstep_after_every_bucket(monkeypat
         monkeypatch,
         lockstep=True,
         active_sender=True,
-        # Transport stays CPU, so the source rank must not drain an accelerator stream.
+        # Transport stays CPU, so sender ranks must not drain an accelerator stream.
         torch_device_type="musa",
     )
     # The wait itself must still be a Gloo group, not the default NCCL/MCCL/HCCL group.
     assert events.count("send") > 1
-    assert events == ["send", "barrier"] * events.count("send")
-    assert barrier_groups == [cpu_group] * events.count("send")
+    assert events == ["barrier", "send", "barrier"] * events.count("send")
+    assert barrier_groups == [cpu_group] * (2 * events.count("send"))
 
 
 def test_patch_weight_syncer_init_sync_drains_when_transport_matches_device(
@@ -1094,20 +1094,81 @@ def test_patch_weight_syncer_init_sync_drains_when_transport_matches_device(
         torch_device_type="cpu",
     )
     assert events.count("send") > 1
-    assert events == ["send", "drain", "barrier"] * events.count("send")
-    assert barrier_groups == [cpu_group] * events.count("send")
+    assert events == ["drain", "barrier", "send", "drain", "barrier"] * events.count(
+        "send"
+    )
+    assert barrier_groups == [cpu_group] * (2 * events.count("send"))
 
 
-def test_patch_weight_syncer_init_sync_does_not_drain_on_inactive_sender(monkeypatch):
+def test_patch_weight_syncer_init_sync_drains_pre_send_only_on_inactive_sender(
+    monkeypatch,
+):
     events, barrier_groups, cpu_group = _run_init_sync_with_lockstep(
         monkeypatch,
         lockstep=True,
         active_sender=False,
         torch_device_type="cpu",
     )
-    assert "drain" not in events
-    assert events.count("barrier") == events.count("send")
-    assert barrier_groups == [cpu_group] * events.count("send")
+    assert events.count("send") > 1
+    assert events == ["drain", "barrier", "send", "barrier"] * events.count("send")
+    assert barrier_groups == [cpu_group] * (2 * events.count("send"))
+
+
+def test_patch_weight_syncer_sync_uses_symmetric_sender_lockstep(monkeypatch):
+    """PatchWeightSyncer.sync drains and barriers on cpu_group before and after send."""
+    model = _make_value_head_model(torch.device("cpu"))
+    dense_state = model.state_dict()
+    state_dict = {**dense_state, "sharded_untracked.weight": _FakeDTensor((Shard(0),))}
+    cpu_group = object()
+
+    for active_sender, expected_events in (
+        (True, ["create_patch", "drain", "barrier", "send", "drain", "barrier"]),
+        (False, ["create_patch", "drain", "barrier", "send", "barrier"]),
+    ):
+        syncer = PatchWeightSyncer(
+            snapshot_device="cpu",
+            transport_device="cpu",
+            delta_encoding=True,
+            compression_algorithm="none",
+            init_sync_enabled=False,
+        )
+        syncer._active_sender = active_sender
+        events: list[str] = []
+        barrier_groups: list[object] = []
+
+        def _create_patch(_self, _state_dict, policy_step, version):
+            events.append("create_patch")
+            return EmptyWeightPatch(
+                policy_step=torch.as_tensor(policy_step, dtype=torch.int64),
+                version=torch.as_tensor(version, dtype=torch.int64),
+            )
+
+        async def _send(_payload):
+            events.append("send")
+
+        def _barrier(group=None):
+            events.append("barrier")
+            barrier_groups.append(group)
+
+        monkeypatch.setattr(
+            "rlinf.hybrid_engines.weight_syncer.patch_syncer.DTensor",
+            _FakeDTensor,
+        )
+        monkeypatch.setattr(PatchWeightSyncer, "create_patch", _create_patch)
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+        monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 8)
+        monkeypatch.setattr(torch.distributed, "new_group", lambda **_kwargs: cpu_group)
+        monkeypatch.setattr(torch.distributed, "barrier", _barrier)
+        monkeypatch.setattr(Worker, "torch_device_type", "cpu", raising=False)
+        stream = MagicMock()
+        stream.synchronize.side_effect = lambda: events.append("drain")
+        platform = MagicMock()
+        platform.current_stream.return_value = stream
+        monkeypatch.setattr(Worker, "torch_platform", platform, raising=False)
+
+        asyncio.run(syncer.sync(state_dict, _send, policy_step=1, version=1))
+        assert events == expected_events
+        assert barrier_groups == [cpu_group, cpu_group]
 
 
 def test_patch_weight_syncer_init_sync_bootstraps_full_state_dict():
@@ -7992,3 +8053,167 @@ def test_prefix_expo_ft_patch_sync_publishes_online_editor_and_target_critics():
             torch.testing.assert_close(value, state[name])
 
     asyncio.run(run())
+
+
+def test_patch_weight_syncer_reuses_full_init_buckets_and_coalesces_create_patch(
+    monkeypatch,
+):
+    """Full init_sync reuses bucket tensors and create_patch coalesces materialize_tensors."""
+    import gc
+    import weakref
+
+    from rlinf.hybrid_engines.weight_syncer import patch_syncer as patch_syncer_mod
+
+    device = _get_cuda_device()
+    materialize_batches: list[int] = []
+    uncoalesced_sender_calls: list[int] = []
+    sender_model = _make_value_head_model(device)
+    receiver_model = _make_value_head_model(device)
+    sender_state = sender_model.state_dict()
+    sender_tensor_ids = {id(t) for t in sender_state.values()}
+    orig_materialize_tensors = patch_syncer_mod.materialize_tensors
+    orig_materialize_tensor = patch_syncer_mod.materialize_tensor
+
+    def _recording_materialize_tensors(tensors, **kwargs):
+        materialize_batches.append(len(tensors))
+        return orig_materialize_tensors(tensors, **kwargs)
+
+    def _recording_materialize_tensor(tensor):
+        if id(tensor) in sender_tensor_ids:
+            uncoalesced_sender_calls.append(id(tensor))
+        return orig_materialize_tensor(tensor)
+
+    monkeypatch.setattr(
+        patch_syncer_mod, "materialize_tensors", _recording_materialize_tensors
+    )
+    monkeypatch.setattr(
+        patch_syncer_mod, "materialize_tensor", _recording_materialize_tensor
+    )
+
+    transport = _InMemoryDuplexTransport()
+    sender_syncer = PatchWeightSyncer(
+        snapshot_device="cpu",
+        transport_device="cpu",
+        init_sync_enabled=True,
+        init_sync_prefixes=None,
+    )
+    receiver_syncer = PatchWeightSyncer(
+        snapshot_device="cpu",
+        transport_device="cpu",
+        init_sync_enabled=True,
+        init_sync_prefixes=None,
+    )
+
+    async def _run() -> None:
+        await asyncio.gather(
+            sender_syncer.init_sender(
+                sender_state,
+                list(sender_state.keys()),
+                transport.sender_send,
+                transport.sender_recv,
+            ),
+            receiver_syncer.init_receiver(
+                receiver_model.state_dict(),
+                transport.receiver_recv,
+                transport.receiver_send,
+            ),
+        )
+        assert materialize_batches == []
+        assert uncoalesced_sender_calls == []
+        for k, v in sender_state.items():
+            torch.testing.assert_close(receiver_model.state_dict()[k], v)
+
+        with torch.no_grad():
+            for p in sender_model.parameters():
+                p.add_(1.5)
+        await sender_syncer.sync(
+            sender_state, transport.sender_send, policy_step=3, version=3
+        )
+        assert await receiver_syncer.apply(receiver_model, transport.receiver_recv) == 3
+        assert materialize_batches == [len(sender_state)]
+        assert uncoalesced_sender_calls == []
+        for k, v in sender_state.items():
+            torch.testing.assert_close(receiver_model.state_dict()[k], v)
+
+    asyncio.run(_run())
+
+    # Suspended _iter_materialized_chunks must not retain gathered tensors across yield.
+    assert sender_syncer.patch_builder is not None
+    clone_state = {k: v.clone() for k, v in sender_state.items()}
+    gen = sender_syncer.patch_builder._iter_materialized_chunks(clone_state)
+    chunk = next(gen)
+    ref0 = weakref.ref(chunk[0][2])
+    del clone_state[chunk[0][1]]
+    chunk[0] = (0, "", None)
+    gc.collect()
+    assert ref0() is None
+    gen.close()
+
+
+def test_patch_weight_syncer_partial_init_prefixes_coalesce_remaining_keys(monkeypatch):
+    """Partial init_sync_prefixes reuses synced keys and coalesces only remaining keys."""
+    from rlinf.hybrid_engines.weight_syncer import patch_syncer as patch_syncer_mod
+
+    device = _get_cuda_device()
+    materialize_batches: list[int] = []
+    uncoalesced_sender_calls: list[int] = []
+    sender_model = _make_value_head_model(device)
+    receiver_model = copy.deepcopy(sender_model)
+    sender_state = sender_model.state_dict()
+    sender_tensor_ids = {id(t) for t in sender_state.values()}
+    orig_materialize_tensors = patch_syncer_mod.materialize_tensors
+    orig_materialize_tensor = patch_syncer_mod.materialize_tensor
+
+    def _recording_materialize_tensors(tensors, **kwargs):
+        materialize_batches.append(len(tensors))
+        return orig_materialize_tensors(tensors, **kwargs)
+
+    def _recording_materialize_tensor(tensor):
+        if id(tensor) in sender_tensor_ids:
+            uncoalesced_sender_calls.append(id(tensor))
+        return orig_materialize_tensor(tensor)
+
+    monkeypatch.setattr(
+        patch_syncer_mod, "materialize_tensors", _recording_materialize_tensors
+    )
+    monkeypatch.setattr(
+        patch_syncer_mod, "materialize_tensor", _recording_materialize_tensor
+    )
+
+    transport = _InMemoryDuplexTransport()
+    sender_partial = PatchWeightSyncer(
+        snapshot_device="cpu",
+        transport_device="cpu",
+        init_sync_enabled=True,
+        init_sync_prefixes=["value_head"],
+    )
+    receiver_partial = PatchWeightSyncer(
+        snapshot_device="cpu",
+        transport_device="cpu",
+        init_sync_enabled=True,
+        init_sync_prefixes=["value_head"],
+    )
+
+    async def _run() -> None:
+        await asyncio.gather(
+            sender_partial.init_sender(
+                sender_state,
+                list(sender_state.keys()),
+                transport.sender_send,
+                transport.sender_recv,
+            ),
+            receiver_partial.init_receiver(
+                receiver_model.state_dict(),
+                transport.receiver_recv,
+                transport.receiver_send,
+            ),
+        )
+        expected_remaining = sum(
+            1
+            for k in sender_state
+            if not (k == "value_head" or k.startswith("value_head."))
+        )
+        assert materialize_batches == [expected_remaining]
+        assert uncoalesced_sender_calls == []
+
+    asyncio.run(_run())
