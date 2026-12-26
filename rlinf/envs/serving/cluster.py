@@ -34,7 +34,7 @@ from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
 from ..manifest import EnvManifest
 from ..sandbox import SandboxRegistry
 from ..wrappers.spec import WrapperSpec
-from .topology import merge_env_meta
+from .topology import _ShardHeadAggregator, merge_env_meta
 
 
 class EnvServerShardWorker(Worker):
@@ -87,8 +87,8 @@ class EnvServerShardWorker(Worker):
             WrapperSpec.from_dict(item)
             for item in (raw_wrappers if isinstance(raw_wrappers, Sequence) else ())
         ]
-        raw_ttl = spec.get("lease_ttl_s")
-        lease_ttl_s = float(raw_ttl) if raw_ttl is not None else None
+        raw_timeout = spec.get("idle_timeout_s")
+        idle_timeout_s = float(raw_timeout) if raw_timeout is not None else None
         server = EnvServer.from_manifest(
             manifest,
             num_envs=shard_num_envs,
@@ -101,7 +101,7 @@ class EnvServerShardWorker(Worker):
             env_cfg=env_cfg,
             compression=spec["compression"],
             device=shard_device,
-            lease_ttl_s=lease_ttl_s,
+            idle_timeout_s=idle_timeout_s,
             shard=ShardConfig(
                 seed_offset=base_seed_offset,
                 total_num_processes=total_procs,
@@ -268,8 +268,6 @@ class ClusterShardManager:
                 device=None,
             )
 
-            from .server import _ShardHeadAggregator
-
             aggregator = _ShardHeadAggregator(
                 shard_urls,
                 env_name=env_name,
@@ -278,7 +276,7 @@ class ClusterShardManager:
                 methods=sorted(methods_union),
                 wrappers=list(wrappers),
                 meta=merged_meta,
-                lease_ttl_s=shard_spec.get("lease_ttl_s"),
+                idle_timeout_s=shard_spec.get("idle_timeout_s"),
                 probe_timeout_s=10.0,
             )
 

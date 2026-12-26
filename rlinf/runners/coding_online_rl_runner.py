@@ -50,7 +50,13 @@ class CodingOnlineRLRunner:
         online_router: OnlineRouterWorker,
         server_rollout: ServerRolloutWorker,
     ):
-        """"""
+        assert not cfg.actor.megatron.get("async_save", False), (
+            "CodingOnlineRLRunner requires actor.megatron.async_save=False, got True."
+        )
+        assert not cfg.runner.get("enable_per_step_save", False), (
+            "CodingOnlineRLRunner requires runner.enable_per_step_save=False, got True."
+        )
+
         self.cfg = cfg
         self.component_placement = placement
         self.has_dedicated_inference = inference is not None

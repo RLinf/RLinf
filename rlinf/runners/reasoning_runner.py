@@ -31,8 +31,10 @@ from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
 from rlinf.utils.distributed import ScopedTimer
 from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.runner_utils import (
+    CheckpointManager,
     check_progress,
-    cleanup_old_checkpoints,
+    checkpoint_resume_step,
+    is_incomplete_checkpoint,
     local_mkdir_safe,
 )
 from rlinf.utils.timers import Timer
@@ -143,6 +145,10 @@ class ReasoningRunner:
         self.recompute_logprobs = self.cfg.algorithm.recompute_logprobs
         self.consumed_samples = 0
         self.global_steps = 0
+        self._checkpoint_manager = CheckpointManager(
+            max_ckpt_to_keep=self.cfg.runner.get("max_ckpt_to_keep", None),
+            is_complete_fn=self._is_complete_checkpoint,
+        )
 
         # Build dataloader and compute `max_steps`
         self._build_dataloader(train_dataset, val_dataset)
@@ -269,9 +275,7 @@ class ReasoningRunner:
         # Resume from checkpoint
         logging.info(f"Load from checkpoint folder: {self.cfg.runner.resume_dir}")
         # set global step
-        self.global_steps = parse_global_step_from_checkpoint_path(
-            self.cfg.runner.resume_dir
-        )
+        self.global_steps = checkpoint_resume_step(self.cfg.runner.resume_dir)
         logging.info(f"Setting global step to {self.global_steps}")
 
         actor_checkpoint_path = os.path.join(self.cfg.runner.resume_dir, "actor")
@@ -367,12 +371,9 @@ class ReasoningRunner:
         return flops_metrics
 
     def _is_complete_checkpoint(self, checkpoint_dir: str) -> bool:
-        """Return whether a ``global_step_<N>`` directory finished writing.
-
-        ``_save_checkpoint`` writes the actor, then the optional critic, and
-        publishes the dataloader state last with an atomic rename, so the
-        presence of ``data/data.pt`` marks the whole checkpoint as complete.
-        """
+        """Return whether a ``global_step_<N>`` directory finished writing."""
+        if is_incomplete_checkpoint(checkpoint_dir):
+            return False
         if not os.path.isdir(os.path.join(checkpoint_dir, "actor")):
             return False
         if self.critic is not None and not os.path.isdir(
@@ -381,43 +382,48 @@ class ReasoningRunner:
             return False
         return os.path.isfile(os.path.join(checkpoint_dir, "data", "data.pt"))
 
-    def _save_checkpoint(self):
+    def _maybe_save_checkpoint(self, save_model: bool) -> None:
+        self._checkpoint_manager.poll()
+        if save_model:
+            self._save_checkpoint()
+        elif self.cfg.runner.get("enable_per_step_save", False):
+            self._save_checkpoint(is_temporary=True)
+
+    def _save_checkpoint(self, is_temporary: bool = False) -> None:
         base_output_dir = os.path.join(
             self.cfg.runner.output_dir,
             self.cfg.runner.experiment_name,
             f"checkpoints/global_step_{self.global_steps}",
         )
 
-        # actor
-        actor_save_path = os.path.join(base_output_dir, "actor")
-        self.actor.save_checkpoint(actor_save_path, self.global_steps).wait()
+        with self._checkpoint_manager.begin_save(
+            base_output_dir, self.global_steps, is_temporary=is_temporary
+        ) as checkpoint:
+            # actor
+            checkpoint.save_worker(self.actor, "actor")
 
-        # critic
-        if self.critic:
-            critic_save_path = os.path.join(base_output_dir, "critic")
-            self.critic.save_checkpoint(critic_save_path, self.global_steps).wait()
+            # critic
+            if self.critic:
+                if self.component_placement.is_collocated:
+                    # The critic may need to reload its weights on the actor's GPUs.
+                    self.actor.offload_weight_and_optimizer().wait()
+                checkpoint.save_worker(self.critic, "critic")
 
-        # data
-        data_save_path = os.path.join(base_output_dir, "data")
-        local_mkdir_safe(data_save_path)
-        dataloader_local_path = os.path.join(data_save_path, "data.pt")
-        dataloader_tmp_path = f"{dataloader_local_path}.tmp"
-        dataloader_state_dict = self.train_dataloader.state_dict()
-        # Publish atomically so an interrupted save cannot leave a truncated
-        # data.pt behind, which auto resume reads as a complete checkpoint.
-        try:
-            torch.save(dataloader_state_dict, dataloader_tmp_path)
-            os.replace(dataloader_tmp_path, dataloader_local_path)
-        except BaseException:
-            if os.path.exists(dataloader_tmp_path):
-                os.remove(dataloader_tmp_path)
-            raise
-
-        cleanup_old_checkpoints(
-            os.path.dirname(base_output_dir),
-            self.cfg.runner.get("max_ckpt_to_keep", None),
-            keep_steps={self.global_steps},
-        )
+            # data
+            data_save_path = os.path.join(base_output_dir, "data")
+            local_mkdir_safe(data_save_path)
+            dataloader_local_path = os.path.join(data_save_path, "data.pt")
+            dataloader_tmp_path = f"{dataloader_local_path}.tmp"
+            dataloader_state_dict = self.train_dataloader.state_dict()
+            # Publish atomically so an interrupted save cannot leave a truncated
+            # data.pt behind, which auto resume reads as a complete checkpoint.
+            try:
+                torch.save(dataloader_state_dict, dataloader_tmp_path)
+                os.replace(dataloader_tmp_path, dataloader_local_path)
+            except BaseException:
+                if os.path.exists(dataloader_tmp_path):
+                    os.remove(dataloader_tmp_path)
+                raise
 
     def _set_max_steps(self):
         self.num_steps_per_epoch = len(self.train_dataloader)
@@ -476,9 +482,11 @@ class ReasoningRunner:
 
     def run(self):
         epoch_iter = range(self.epoch, self.cfg.runner.max_epochs)
-        if len(epoch_iter) <= 0:
+        if len(epoch_iter) <= 0 or self.global_steps >= self.max_steps:
             # epoch done
+            self._checkpoint_manager.close()
             self._stop_rollouts()
+            self.metric_logger.finish()
             return
 
         global_pbar = tqdm(
@@ -489,224 +497,244 @@ class ReasoningRunner:
         )
 
         self.run_timer.start_time()
-        for _ in epoch_iter:
-            for batch in self.train_dataloader:
-                with self.timer("step"):
-                    with self.timer("prepare_data"):
-                        self._put_batch(batch)
+        try:
+            for _ in epoch_iter:
+                for batch in self.train_dataloader:
+                    with self.timer("step"):
+                        with self.timer("prepare_data"):
+                            self._put_batch(batch)
 
-                    with self.timer("sync_weights"):
-                        self._sync_weights()
+                        with self.timer("sync_weights"):
+                            self._sync_weights()
 
-                    if self.scheduler is not None:
-                        scheduler_handle = self.scheduler.schedule()
+                        if self.scheduler is not None:
+                            scheduler_handle = self.scheduler.schedule()
 
-                    # Rollout
-                    rollout_handle: Handle = self.rollout.rollout(
-                        input_channel=self.dataloader_channel,
-                        output_channel=self.rollout_channel,
-                    )
-
-                    # Rewards
-                    reward_handle: Handle = self.reward.compute_rewards(
-                        input_channel=self.rollout_channel,
-                        output_channel=self.reward_channel,
-                    )
-
-                    if self.recompute_logprobs:
-                        # Inference prev/ref logprobs
-                        actor_infer_handle: Handle = self.actor_inference.run_inference(
-                            input_channel=self.reward_channel,
-                            output_channel=self.actor_inference_channel,
-                            compute_ref_logprobs=self.compute_ref_logprobs,
-                            do_offload=self.critic is not None,
-                        )
-                        actor_inference_channel = self.actor_inference_channel
-                    else:
-                        actor_infer_handle = None
-                        actor_inference_channel = self.reward_channel
-
-                    if self.critic:
-                        critic_infer_handle: Handle = self.critic_inference.run_inference(
-                            input_channel=actor_inference_channel,  # TODO the channel contains generated trajetories
-                            output_channel=self.value_channel,
-                            do_offload=False,
-                        )
-                        training_input_channel = self.value_channel
-                    else:
-                        critic_infer_handle = None
-                        training_input_channel = actor_inference_channel
-
-                    critic_warmup_steps = self.cfg.algorithm.get(
-                        "critic_warmup_steps", 0
-                    )
-                    critic_warmup = (
-                        critic_warmup_steps > 0
-                        and self.global_steps < critic_warmup_steps
-                    )
-                    if critic_warmup:
-                        assert False, "critic warm up is not implemented yet"
-                        assert self.critic is not None, (
-                            "critic_warmup_steps is configured but no critic model is provided"
-                        )
-                        logging.info(
-                            f"critic model is warming up at step {self.global_steps}"
+                        # Rollout
+                        rollout_handle: Handle = self.rollout.rollout(
+                            input_channel=self.dataloader_channel,
+                            output_channel=self.rollout_channel,
                         )
 
-                    if self.is_pipeline:
-                        if self.critic:
-                            actor_training_input_channel = training_input_channel[0]
-                            critic_training_input_channel = training_input_channel[1]
+                        # Rewards
+                        reward_handle: Handle = self.reward.compute_rewards(
+                            input_channel=self.rollout_channel,
+                            output_channel=self.reward_channel,
+                        )
+
+                        if self.recompute_logprobs:
+                            # Inference prev/ref logprobs
+                            actor_infer_handle: Handle = (
+                                self.actor_inference.run_inference(
+                                    input_channel=self.reward_channel,
+                                    output_channel=self.actor_inference_channel,
+                                    compute_ref_logprobs=self.compute_ref_logprobs,
+                                    do_offload=self.critic is not None,
+                                )
+                            )
+                            actor_inference_channel = self.actor_inference_channel
                         else:
-                            actor_training_input_channel = training_input_channel
-                    else:
+                            actor_infer_handle = None
+                            actor_inference_channel = self.reward_channel
+
                         if self.critic:
-                            critic_training_input_channel = training_input_channel
-                            critic_training_output_channel = self.critic_output_channel
-                            actor_training_input_channel = (
-                                critic_training_output_channel
+                            critic_infer_handle: Handle = self.critic_inference.run_inference(
+                                input_channel=actor_inference_channel,  # TODO the channel contains generated trajetories
+                                output_channel=self.value_channel,
+                                do_offload=False,
+                            )
+                            training_input_channel = self.value_channel
+                        else:
+                            critic_infer_handle = None
+                            training_input_channel = actor_inference_channel
+
+                        critic_warmup_steps = self.cfg.algorithm.get(
+                            "critic_warmup_steps", 0
+                        )
+                        critic_warmup = (
+                            critic_warmup_steps > 0
+                            and self.global_steps < critic_warmup_steps
+                        )
+                        if critic_warmup:
+                            assert False, "critic warm up is not implemented yet"
+                            assert self.critic is not None, (
+                                "critic_warmup_steps is configured but no critic model is provided"
+                            )
+                            logging.info(
+                                f"critic model is warming up at step {self.global_steps}"
+                            )
+
+                        critic_training_output_channel = None
+                        if self.is_pipeline:
+                            if self.critic:
+                                actor_training_input_channel = training_input_channel[0]
+                                critic_training_input_channel = training_input_channel[
+                                    1
+                                ]
+                            else:
+                                actor_training_input_channel = training_input_channel
+                        else:
+                            if self.critic:
+                                critic_training_input_channel = training_input_channel
+                                critic_training_output_channel = (
+                                    self.critic_output_channel
+                                )
+                                actor_training_input_channel = (
+                                    critic_training_output_channel
+                                )
+                            else:
+                                actor_training_input_channel = training_input_channel
+
+                        # Critic training
+                        if self.critic:
+                            critic_train_handle: Handle = self.critic.run_training(
+                                input_channel=critic_training_input_channel,
+                                output_channel=critic_training_output_channel,
+                                compute_rollout_metrics=False,
                             )
                         else:
-                            actor_training_input_channel = training_input_channel
+                            critic_train_handle = None
 
-                    # Critic training
-                    if self.critic:
-                        critic_train_handle: Handle = self.critic.run_training(
-                            input_channel=critic_training_input_channel,
-                            output_channel=critic_training_output_channel,
-                            compute_rollout_metrics=False,
+                        # actor training
+                        if not critic_warmup:
+                            actor_handle: Handle = self.actor.run_training(
+                                input_channel=actor_training_input_channel,
+                                do_offload=False,
+                            )
+                        else:
+                            actor_handle = None
+
+                        actor_metrics = None
+                        if actor_handle:
+                            actor_metrics = actor_handle.wait()
+                        critic_training_metrics = None
+                        if critic_train_handle is not None:
+                            critic_metrics = critic_train_handle.wait()
+                            _, critic_training_metrics = critic_metrics[0]
+
+                        if self.scheduler is not None:
+                            scheduler_handle.wait()
+                        actor_rollout_metrics = actor_metrics[0][0]
+                        actor_training_metrics = actor_metrics[0][1]
+                        self.global_steps += 1
+
+                        run_time_exceeded = self.run_timer.is_finished()
+                        _, save_model, is_train_end = check_progress(
+                            self.global_steps,
+                            self.max_steps,
+                            self.cfg.runner.val_check_interval,
+                            self.cfg.runner.save_interval,
+                            1.0,
+                            run_time_exceeded=run_time_exceeded,
                         )
-                    else:
-                        critic_train_handle = None
 
-                    # actor training
-                    if not critic_warmup:
-                        actor_handle: Handle = self.actor.run_training(
-                            input_channel=actor_training_input_channel, do_offload=False
-                        )
-                    else:
-                        actor_handle = None
+                        # Drain this step's handles before any early return:
+                        # the rollout worker may still be offloading its engine
+                        # after the training result is consumed, and stopping
+                        # the rollout engines first would abort that offload.
+                        reward_duration = reward_handle.consume_duration()
+                        rollout_duration = rollout_handle.consume_duration()
+                        actor_training_duration = actor_handle.consume_duration()
+                        if actor_infer_handle is not None:
+                            actor_infer_handle.wait()
+                            # Inference time should be the min time across ranks, because different DP receive the rollout results differently
+                            # But at the begin of the pp schedule, there is a timer barrier
+                            # This makes all DP end at the same time, while they start at differnt times, and thus only the min time is correct
+                            actor_inference_duration = (
+                                actor_infer_handle.consume_duration(
+                                    reduction_type="min"
+                                )
+                            )
+                        else:
+                            actor_inference_duration = None
+                        if critic_infer_handle is not None:
+                            critic_infer_handle.wait()
+                            critic_inference_duration = (
+                                critic_infer_handle.consume_duration()
+                            )
+                        else:
+                            critic_inference_duration = None
 
-                    actor_metrics = None
-                    if actor_handle:
-                        actor_metrics = actor_handle.wait()
-                    critic_training_metrics = None
+                        self._maybe_save_checkpoint(save_model)
+
+                        if is_train_end:
+                            logging.info(
+                                f"Step limit given by max_steps={self.max_steps} reached. Stopping run"
+                            )
+                            self._checkpoint_manager.close()
+                            self._stop_rollouts()
+                            return
+
+                        if run_time_exceeded:
+                            logging.info(
+                                f"Time limit given by run_timer={self.run_timer} reached. Stopping run"
+                            )
+                            self._checkpoint_manager.close()
+                            self._stop_rollouts()
+                            return
+
+                    time_metrics = self.timer.consume_durations()
+
+                    time_metrics["actor/training"] = actor_training_duration
+                    time_metrics["rollout"] = rollout_duration
+                    time_metrics["reward"] = reward_duration
+                    if actor_inference_duration is not None:
+                        time_metrics["actor/inference"] = actor_inference_duration
+                    if critic_inference_duration is not None:
+                        time_metrics["critic/inference"] = critic_inference_duration
                     if critic_train_handle is not None:
-                        critic_metrics = critic_train_handle.wait()
-                        _, critic_training_metrics = critic_metrics[0]
-
-                    if self.scheduler is not None:
-                        scheduler_handle.wait()
-                    actor_rollout_metrics = actor_metrics[0][0]
-                    actor_training_metrics = actor_metrics[0][1]
-                    self.global_steps += 1
-
-                    run_time_exceeded = self.run_timer.is_finished()
-                    _, save_model, is_train_end = check_progress(
-                        self.global_steps,
-                        self.max_steps,
-                        self.cfg.runner.val_check_interval,
-                        self.cfg.runner.save_interval,
-                        1.0,
-                        run_time_exceeded=run_time_exceeded,
-                    )
-
-                    # Drain this step's handles before any early return:
-                    # the rollout worker may still be offloading its engine
-                    # after the training result is consumed, and stopping
-                    # the rollout engines first would abort that offload.
-                    reward_duration = reward_handle.consume_duration()
-                    rollout_duration = rollout_handle.consume_duration()
-                    actor_training_duration = actor_handle.consume_duration()
-                    if actor_infer_handle is not None:
-                        actor_infer_handle.wait()
-                        # Inference time should be the min time across ranks, because different DP receive the rollout results differently
-                        # But at the begin of the pp schedule, there is a timer barrier
-                        # This makes all DP end at the same time, while they start at differnt times, and thus only the min time is correct
-                        actor_inference_duration = actor_infer_handle.consume_duration(
-                            reduction_type="min"
+                        time_metrics["critic/training"] = (
+                            critic_train_handle.consume_duration()
                         )
-                    else:
-                        actor_inference_duration = None
-                    if critic_infer_handle is not None:
-                        critic_infer_handle.wait()
-                        critic_inference_duration = (
-                            critic_infer_handle.consume_duration()
+
+                    logging_steps = (
+                        self.global_steps - 1
+                    ) * self.cfg.algorithm.n_minibatches
+                    # add prefix to the metrics
+                    log_time_metrics = {f"time/{k}": v for k, v in time_metrics.items()}
+                    rollout_metrics = {
+                        f"rollout/{k}": v for k, v in actor_rollout_metrics.items()
+                    }
+
+                    self.metric_logger.log(log_time_metrics, logging_steps)
+                    self.metric_logger.log(rollout_metrics, logging_steps)
+                    for i in range(self.cfg.algorithm.n_minibatches):
+                        training_metrics = {}
+                        if actor_training_metrics is not None:
+                            for k, v in actor_training_metrics[i].items():
+                                training_metrics[f"actor/training/{k}"] = v
+                        if critic_training_metrics is not None:
+                            for k, v in critic_training_metrics[i].items():
+                                training_metrics[f"critic/training/{k}"] = v
+
+                        self.metric_logger.log(training_metrics, logging_steps + i)
+
+                    logging_metrics = {f"{k}_time": v for k, v in time_metrics.items()}
+
+                    if self.cfg.actor.get("calculate_flops", False):
+                        flops_metrics = self._compute_flops_metrics(
+                            time_metrics, actor_rollout_metrics
                         )
-                    else:
-                        critic_inference_duration = None
+                        flops_metrics = {
+                            f"flops/{k}": v for k, v in flops_metrics.items()
+                        }
+                        self.metric_logger.log(flops_metrics, logging_steps)
+                        logging_metrics.update(flops_metrics)
 
-                    if save_model:
-                        self._save_checkpoint()
-
-                    if is_train_end:
-                        logging.info(
-                            f"Step limit given by max_steps={self.max_steps} reached. Stopping run"
-                        )
-                        self._stop_rollouts()
-                        return
-
-                    if run_time_exceeded:
-                        logging.info(
-                            f"Time limit given by run_timer={self.run_timer} reached. Stopping run"
-                        )
-                        self._stop_rollouts()
-                        return
-
-                time_metrics = self.timer.consume_durations()
-
-                time_metrics["actor/training"] = actor_training_duration
-                time_metrics["rollout"] = rollout_duration
-                time_metrics["reward"] = reward_duration
-                if actor_inference_duration is not None:
-                    time_metrics["actor/inference"] = actor_inference_duration
-                if critic_inference_duration is not None:
-                    time_metrics["critic/inference"] = critic_inference_duration
-                if critic_train_handle is not None:
-                    time_metrics["critic/training"] = (
-                        critic_train_handle.consume_duration()
-                    )
-
-                logging_steps = (
-                    self.global_steps - 1
-                ) * self.cfg.algorithm.n_minibatches
-                # add prefix to the metrics
-                log_time_metrics = {f"time/{k}": v for k, v in time_metrics.items()}
-                rollout_metrics = {
-                    f"rollout/{k}": v for k, v in actor_rollout_metrics.items()
-                }
-
-                self.metric_logger.log(log_time_metrics, logging_steps)
-                self.metric_logger.log(rollout_metrics, logging_steps)
-                for i in range(self.cfg.algorithm.n_minibatches):
-                    training_metrics = {}
+                    logging_metrics.update(actor_rollout_metrics)
                     if actor_training_metrics is not None:
-                        for k, v in actor_training_metrics[i].items():
-                            training_metrics[f"actor/training/{k}"] = v
+                        logging_metrics.update(actor_training_metrics[-1])
                     if critic_training_metrics is not None:
-                        for k, v in critic_training_metrics[i].items():
-                            training_metrics[f"critic/training/{k}"] = v
+                        logging_metrics.update(critic_training_metrics[-1])
 
-                    self.metric_logger.log(training_metrics, logging_steps + i)
+                    global_pbar.set_postfix(logging_metrics, refresh=False)
+                    global_pbar.update(1)
 
-                logging_metrics = {f"{k}_time": v for k, v in time_metrics.items()}
-
-                if self.cfg.actor.get("calculate_flops", False):
-                    flops_metrics = self._compute_flops_metrics(
-                        time_metrics, actor_rollout_metrics
-                    )
-                    flops_metrics = {f"flops/{k}": v for k, v in flops_metrics.items()}
-                    self.metric_logger.log(flops_metrics, logging_steps)
-                    logging_metrics.update(flops_metrics)
-
-                logging_metrics.update(actor_rollout_metrics)
-                if actor_training_metrics is not None:
-                    logging_metrics.update(actor_training_metrics[-1])
-                if critic_training_metrics is not None:
-                    logging_metrics.update(critic_training_metrics[-1])
-
-                global_pbar.set_postfix(logging_metrics, refresh=False)
-                global_pbar.update(1)
-
-        self._stop_rollouts()
-        self.metric_logger.finish()
+            self._checkpoint_manager.close()
+            self._stop_rollouts()
+        except BaseException:
+            self._checkpoint_manager.abort()
+            raise
+        finally:
+            global_pbar.close()
+            self.metric_logger.finish()

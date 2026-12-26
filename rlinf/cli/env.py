@@ -216,11 +216,11 @@ class EnvCLI:
             help="Binary frame compression codec (default: none).",
         )
         p_serve.add_argument(
-            "--lease-ttl",
-            dest="lease_ttl_s",
+            "--idle-timeout",
+            dest="idle_timeout_s",
             type=float,
             default=None,
-            help="Optional idle lease expiry in seconds for automatic reclamation (default: unlimited).",
+            help="Optional idle timeout in seconds for automatic instance reclamation (default: unlimited).",
         )
         p_serve.add_argument(
             "--dir",
@@ -500,12 +500,12 @@ class EnvCLI:
             if has_backends and (
                 args.cluster
                 or args.device is not None
-                or args.lease_ttl_s is not None
+                or args.idle_timeout_s is not None
                 or bool(args.overrides)
             ):
                 raise ValueError(
                     "'--backends' cannot be combined with '--cluster', '--device', "
-                    "'--lease-ttl', or positional overrides."
+                    "'--idle-timeout', or positional overrides."
                 )
             parsed_device: str | list[str] | None = None
             if args.device is not None:
@@ -543,7 +543,7 @@ class EnvCLI:
                     cluster=cluster_obj,
                     compression=args.compression,
                     device=parsed_device,
-                    lease_ttl_s=args.lease_ttl_s,
+                    idle_timeout_s=args.idle_timeout_s,
                     overrides=args.overrides,
                 )
             if not args.cluster and not has_backends:

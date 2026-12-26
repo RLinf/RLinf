@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -47,7 +48,7 @@ def merge_env_meta(
     - ``supports_cooperative_stop``: boolean OR across shards.
     - ``device`` / ``devices``: preserves a scalar ``device`` when all known devices
       agree; switches to ``device=None`` with a ``devices`` list when multiple
-      devices exist across slots or shards.
+      devices exist across instances or shards.
     """
     merged: dict[str, Any] = dict(base) if base else {}
     if not incoming:
@@ -191,7 +192,7 @@ class TopologySnapshot:
     methods: frozenset[str]
     wrappers: tuple[str, ...]
     meta: dict[str, Any]
-    lease_ttl_s: float | None
+    idle_timeout_s: float | None
     healthy_endpoints: int
 
     def to_health_payload(self) -> dict[str, Any]:
@@ -213,7 +214,7 @@ class TopologySnapshot:
             "methods": sorted(self.methods),
             "wrappers": list(self.wrappers),
             "meta": dict(self.meta),
-            "lease_ttl_s": self.lease_ttl_s,
+            "idle_timeout_s": self.idle_timeout_s,
         }
         if self.unreachable_shards:
             payload["unreachable_shards"] = list(self.unreachable_shards)
@@ -239,7 +240,7 @@ class ShardTopologyAggregator:
         methods: Sequence[str] = (),
         wrappers: Sequence[str] = (),
         meta: Mapping[str, Any] | None = None,
-        lease_ttl_s: float | None = None,
+        idle_timeout_s: float | None = None,
     ) -> None:
         self._endpoints: tuple[str, ...] = tuple(
             str(u).strip().rstrip("/") for u in endpoints if str(u).strip()
@@ -249,8 +250,8 @@ class ShardTopologyAggregator:
         self._methods: set[str] = set(methods)
         self._wrappers: list[str] = [str(w) for w in wrappers]
         self._meta: dict[str, Any] = dict(meta) if meta is not None else {}
-        self._lease_ttl_s: float | None = (
-            float(lease_ttl_s) if lease_ttl_s is not None else None
+        self._idle_timeout_s: float | None = (
+            float(idle_timeout_s) if idle_timeout_s is not None else None
         )
         self._envs_by_shard: dict[str, list[dict[str, Any]]] = {}
         if static_envs:
@@ -285,7 +286,7 @@ class ShardTopologyAggregator:
         wrappers: list[str] = list(self._wrappers)
         discovered_name: str | None = self._env_name
         discovered_batched: bool | None = self._batched
-        lease_ttl_s: float | None = self._lease_ttl_s
+        idle_timeout_s: float | None = self._idle_timeout_s
         active_total = 0
         free_total = 0
         unhealthy_total = 0
@@ -349,11 +350,13 @@ class ShardTopologyAggregator:
                 wrappers = [str(w) for w in data["wrappers"]]
             if isinstance(data.get("meta"), Mapping):
                 merged_meta = merge_env_meta(merged_meta, data["meta"])
-            raw_ttl = data.get("lease_ttl_s")
-            if raw_ttl is not None:
-                ttl_val = float(raw_ttl)
-                lease_ttl_s = (
-                    ttl_val if lease_ttl_s is None else min(lease_ttl_s, ttl_val)
+            raw_timeout = data.get("idle_timeout_s")
+            if raw_timeout is not None:
+                timeout_val = float(raw_timeout)
+                idle_timeout_s = (
+                    timeout_val
+                    if idle_timeout_s is None
+                    else min(idle_timeout_s, timeout_val)
                 )
 
             backend_envs = normalize_shard_envs(endpoint_url, data)
@@ -427,7 +430,7 @@ class ShardTopologyAggregator:
             self._wrappers = list(wrappers)
             merged_meta["num_envs"] = total_num_envs
             self._meta = dict(merged_meta)
-            self._lease_ttl_s = lease_ttl_s
+            self._idle_timeout_s = idle_timeout_s
 
         if not unreachable_shards:
             status = "ok"
@@ -457,6 +460,70 @@ class ShardTopologyAggregator:
             methods=frozenset(self._methods),
             wrappers=tuple(self._wrappers),
             meta=dict(self._meta),
-            lease_ttl_s=self._lease_ttl_s,
+            idle_timeout_s=self._idle_timeout_s,
             healthy_endpoints=healthy_endpoints,
         )
+
+
+class _ShardHeadAggregator:
+    """Aggregate ``GET /health`` across remote ``EnvServer`` shards behind one head URL.
+
+    Shared by both Ray-managed :class:`ClusterShardManager` heads and Ray-free
+    :meth:`EnvServer.from_endpoints` heads so topology stability, degraded shard
+    reporting, and ``free_envs`` / ``shards`` metadata stay identical.
+    """
+
+    def __init__(
+        self,
+        endpoints: Sequence[str],
+        *,
+        env_name: str | None = None,
+        batched: bool | None = None,
+        static_envs: Sequence[Mapping[str, Any]] | None = None,
+        methods: Sequence[str] = (),
+        wrappers: Sequence[str] = (),
+        meta: Mapping[str, Any] | None = None,
+        idle_timeout_s: float | None = None,
+        probe_timeout_s: float = 5.0,
+    ) -> None:
+        self._topology = ShardTopologyAggregator(
+            endpoints,
+            env_name=env_name,
+            batched=batched,
+            static_envs=static_envs,
+            methods=methods,
+            wrappers=wrappers,
+            meta=meta,
+            idle_timeout_s=idle_timeout_s,
+        )
+        self._probe_timeout_s: float = float(probe_timeout_s)
+
+    async def _probe(self, url: str) -> dict[str, Any] | None:
+        from rlinf.scheduler.connection.http import HTTPClient
+
+        try:
+            async with HTTPClient(
+                url, transport="http-json", timeout_s=self._probe_timeout_s
+            ) as http:
+                data = await http.get("/health", timeout_s=self._probe_timeout_s)
+            if (
+                isinstance(data, Mapping)
+                and str(data.get("status") or "ok") != "unhealthy"
+            ):
+                return dict(data)
+        except Exception:
+            pass
+        return None
+
+    async def collect(
+        self, *, strict_consistency: bool = False
+    ) -> tuple[dict[str, Any], int]:
+        """Probe all shards concurrently and build the aggregated ``/health`` payload."""
+        endpoints = self._topology.endpoints
+        responses = await asyncio.gather(*(self._probe(u) for u in endpoints))
+        snapshot = self._topology.aggregate(
+            list(zip(endpoints, responses)),
+            strict_consistency=strict_consistency,
+            strict_batched=strict_consistency,
+        )
+        return snapshot.to_health_payload(), snapshot.healthy_endpoints

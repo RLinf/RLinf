@@ -72,8 +72,20 @@ def make_env(**kwargs):
             Path(ENV_CFG_DIR) / ".hydra" / f"{kwargs['scene']}.yaml"
         )
         render_conf.scene = scene_cfg
+    if "use_egl" in kwargs:
+        use_egl = bool(kwargs["use_egl"])
+    else:
+        from rlinf.envs.host import HostCapabilities
+
+        use_egl = bool(render_conf.env.get("use_egl", True)) and (
+            HostCapabilities.probe().has_hardware_graphics
+        )
     env = hydra.utils.instantiate(
-        render_conf.env, show_gui=False, use_vr=False, use_scene_info=True
+        render_conf.env,
+        show_gui=False,
+        use_vr=False,
+        use_scene_info=True,
+        use_egl=use_egl,
     )
     return env
 

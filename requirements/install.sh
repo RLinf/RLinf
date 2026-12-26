@@ -2659,6 +2659,140 @@ EOF
     uv pip install "$decord_path/python" --no-build-isolation
 }
 
+sapien_aarch64_wheel_url() {
+    local py_tag
+    py_tag=$(python -c 'import sys; print(f"cp{sys.version_info.major}{sys.version_info.minor}")')
+    printf '%s\n' "${GITHUB_PREFIX}https://github.com/haosulab/SAPIEN/releases/download/3.0.3/sapien-3.0.3-${py_tag}-${py_tag}-linux_aarch64.whl"
+}
+
+fix_sapien_aarch64_librt() {
+    is_aarch64_platform || return 0
+    # The aarch64 wheel bundles librt from glibc 2.28, which needs private
+    # symbols from a libpthread of the same release and fails to load on
+    # newer glibc. The system librt provides the same public symbols.
+    local sapien_libs system_librt bundled_librt libdir
+    sapien_libs=$(python -c 'import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec("sapien").origin).parents[1] / "sapien.libs")')
+    # Look the library up by path: ldconfig is statically linked and crashes
+    # intermittently under QEMU user-mode emulation during arm64 cross-builds.
+    system_librt=""
+    for libdir in "/lib/$(uname -m)-linux-gnu" "/usr/lib/$(uname -m)-linux-gnu" /lib64 /usr/lib64; do
+        if [ -e "$libdir/librt.so.1" ]; then
+            system_librt="$libdir/librt.so.1"
+            break
+        fi
+    done
+    if [ -n "$system_librt" ]; then
+        for bundled_librt in "$sapien_libs"/librt-*.so; do
+            [ -f "$bundled_librt" ] && [ ! -L "$bundled_librt" ] && ln -sf "$system_librt" "$bundled_librt"
+        done
+    fi
+}
+
+maybe_build_mplib_from_source() {
+    is_aarch64_platform || return 0
+
+    local installed_version
+    installed_version=$(python - <<'EOF'
+try:
+    import importlib.metadata as metadata
+    print(metadata.version("mplib"))
+except Exception:
+    pass
+EOF
+)
+    if [ -n "$installed_version" ]; then
+        echo "[install.sh] mplib ${installed_version} already installed; skipping source build."
+        return 0
+    fi
+
+    # PyPI ships no aarch64 wheel for mplib. Building Pinocchio + MPlib needs
+    # C++ geometry/planning development libraries from the system package manager.
+    local tool
+    for tool in cmake c++ pkg-config; do
+        if ! command -v "$tool" &>/dev/null; then
+            echo "[install.sh] '$tool' not found, required to build mplib from source on $(uname -m)." >&2
+            echo "[install.sh] Install the C++ build dependencies (on Debian/Ubuntu: libeigen3-dev libboost-system-dev libboost-filesystem-dev libboost-serialization-dev libompl-dev libfcl-dev libassimp-dev liborocos-kdl-dev liburdfdom-dev liboctomap-dev libccd-dev libtinyxml2-dev libconsole-bridge-dev libcppad-dev libclang-dev ninja-build pkg-config)." >&2
+            return 1
+        fi
+    done
+    local pkg
+    for pkg in eigen3 fcl ompl urdfdom assimp; do
+        if ! pkg-config --exists "$pkg" 2>/dev/null; then
+            echo "[install.sh] Missing pkg-config package '$pkg', required to build mplib from source on $(uname -m)." >&2
+            echo "[install.sh] On Debian/Ubuntu install: libeigen3-dev libboost-system-dev libboost-filesystem-dev libboost-serialization-dev libompl-dev libfcl-dev libassimp-dev liborocos-kdl-dev liburdfdom-dev liboctomap-dev libccd-dev libtinyxml2-dev libconsole-bridge-dev libcppad-dev libclang-dev ninja-build pkg-config" >&2
+            return 1
+        fi
+    done
+
+    echo "[install.sh] Building mplib==0.2.1 (with Pinocchio v2.6.21) from source on $(uname -m)..."
+    local pinocchio_dir pinocchio_prefix pinocchio_build_dir mplib_dir mplib_build_src
+    pinocchio_prefix="$(realpath "$VENV_DIR")/pinocchio-install"
+    pinocchio_build_dir="$VENV_DIR/.pinocchio-build"
+    mplib_build_src="$VENV_DIR/.mplib-build-src"
+    pinocchio_dir=$(clone_or_reuse_repo PINOCCHIO_PATH "$VENV_DIR/pinocchio" https://github.com/stack-of-tasks/pinocchio.git -b v2.6.21 --depth 1 --recurse-submodules --shallow-submodules)
+    if [ ! -f "$pinocchio_dir/cmake/base.cmake" ] && [ -d "$pinocchio_dir/.git" ]; then
+        git -C "$pinocchio_dir" submodule update --init --recursive --depth 1
+    fi
+    mplib_dir=$(clone_or_reuse_repo MPLIB_PATH "$VENV_DIR/mplib" https://github.com/haosulab/MPlib.git -b v0.2.1 --depth 1 --recurse-submodules --shallow-submodules)
+    if [ ! -f "$mplib_dir/third_party/pybind11/CMakeLists.txt" ] && [ -d "$mplib_dir/.git" ]; then
+        git -C "$mplib_dir" submodule update --init --recursive --depth 1
+    fi
+    (
+        trap 'rm -rf -- "$pinocchio_build_dir" "$mplib_build_src"' EXIT
+        if [ ! -f "$pinocchio_prefix/lib/cmake/pinocchio/pinocchioConfig.cmake" ]; then
+            generator_args=()
+            command -v ninja &>/dev/null && generator_args=(-G Ninja)
+            rm -rf -- "$pinocchio_build_dir"
+            cmake -S "$pinocchio_dir" -B "$pinocchio_build_dir" "${generator_args[@]}" \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="$pinocchio_prefix" \
+                -DCMAKE_INSTALL_LIBDIR=lib \
+                -DBUILD_TESTING=OFF \
+                -DBUILD_PYTHON_INTERFACE=OFF \
+                -DBUILD_WITH_AUTODIFF_SUPPORT=ON \
+                -DBUILD_WITH_URDF_SUPPORT=ON
+            cmake --build "$pinocchio_build_dir" -j"$(nproc)"
+            cmake --install "$pinocchio_build_dir"
+        fi
+
+        # Stage a scratch copy so caller-supplied MPLIB_PATH stays clean and free of
+        # venv-specific Pinocchio include paths.
+        rm -rf -- "$mplib_build_src"
+        cp -a "$mplib_dir" "$mplib_build_src"
+        # Apply minimal aarch64 CMake adjustments in the scratch build tree:
+        # extend Boost.MPL sequence limits for Pinocchio headers, drop -Werror for
+        # newer GCC/Clang, and link the locally built Pinocchio C++ library.
+        python - "$mplib_build_src/CMakeLists.txt" "$pinocchio_prefix" <<'PY'
+import pathlib, sys
+cmake_path = pathlib.Path(sys.argv[1])
+prefix = sys.argv[2]
+text = cmake_path.read_text()
+mpl_def = "add_compile_definitions(BOOST_MPL_CFG_NO_PREPROCESSED_HEADERS BOOST_MPL_LIMIT_LIST_SIZE=30 BOOST_MPL_LIMIT_VECTOR_SIZE=30)"
+if mpl_def not in text:
+    text = text.replace("set(CMAKE_CXX_STANDARD 17)", f"set(CMAKE_CXX_STANDARD 17)\n{mpl_def}", 1)
+text = text.replace(" -Werror", "")
+if "pinocchio::pinocchio" not in text:
+    text = text.replace("set(LIBS ompl ", "set(LIBS pinocchio::pinocchio ompl ", 1)
+if f"{prefix}/include" not in text:
+    text = text.replace(
+        "target_include_directories(mp PUBLIC ${OMPL_INCLUDE_DIRS} ${urdfdom_INCLUDE_DIRS})",
+        f"target_include_directories(mp PUBLIC ${{OMPL_INCLUDE_DIRS}} ${{urdfdom_INCLUDE_DIRS}} {prefix}/include)",
+        1,
+    )
+cmake_path.write_text(text)
+PY
+
+        uv pip install "libclang>=18" "setuptools-git-versioning" "pybind11" "cmake" "ninja" "toppra" "transforms3d"
+        CMAKE_PREFIX_PATH="$pinocchio_prefix${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}" \
+        CMAKE_ARGS="-DCMAKE_PREFIX_PATH=$pinocchio_prefix -DCMAKE_INSTALL_RPATH=$pinocchio_prefix/lib -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON" \
+            uv pip install "$mplib_build_src" --no-build-isolation
+    )
+
+    if ! grep -q "pinocchio-install/lib" "$VENV_DIR/bin/activate" 2>/dev/null; then
+        echo "export LD_LIBRARY_PATH=\"${pinocchio_prefix}/lib:\$LD_LIBRARY_PATH\"" >> "$VENV_DIR/bin/activate"
+    fi
+}
+
 install_openvla_model() {
     case "$ENV_NAME" in
         maniskill_libero|libero)
@@ -4049,12 +4183,12 @@ install_maniskill_libero_extras() {
         # PyPI has no aarch64 wheels for ManiSkill's mplib==0.1.1 or for sapien.
         # mplib is only used by ManiSkill's motion-planning examples, and SAPIEN
         # publishes aarch64 wheels on its GitHub releases.
-        local py_tag override_file
-        py_tag=$(python -c 'import sys; print(f"cp{sys.version_info.major}{sys.version_info.minor}")')
+        local override_file sapien_wheel_url
+        sapien_wheel_url=$(sapien_aarch64_wheel_url)
         override_file=$(mktemp)
         cat > "$override_file" <<EOF
 mplib; platform_machine != 'aarch64'
-sapien @ ${GITHUB_PREFIX}https://github.com/haosulab/SAPIEN/releases/download/3.0.3/sapien-3.0.3-${py_tag}-${py_tag}-linux_aarch64.whl
+sapien @ ${sapien_wheel_url}
 EOF
         maniskill_overrides=(--override "$override_file")
     fi
@@ -4062,26 +4196,7 @@ EOF
     retry_cmd uv pip install git+${GITHUB_PREFIX}https://github.com/haosulab/ManiSkill.git@v3.0.0b22 "$SAPIEN_SPEC" "${maniskill_overrides[@]}"
     if [ ${#maniskill_overrides[@]} -gt 0 ]; then
         rm -f "${maniskill_overrides[1]}"
-        # The aarch64 wheel bundles librt from glibc 2.28, which needs private
-        # symbols from a libpthread of the same release and fails to load on
-        # newer glibc. The system librt provides the same public symbols.
-        local sapien_libs system_librt bundled_librt
-        sapien_libs=$(python -c 'import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec("sapien").origin).parents[1] / "sapien.libs")')
-        # Look the library up by path: ldconfig is statically linked and crashes
-        # intermittently under QEMU user-mode emulation during arm64 cross-builds.
-        local libdir
-        system_librt=""
-        for libdir in "/lib/$(uname -m)-linux-gnu" "/usr/lib/$(uname -m)-linux-gnu" /lib64 /usr/lib64; do
-            if [ -e "$libdir/librt.so.1" ]; then
-                system_librt="$libdir/librt.so.1"
-                break
-            fi
-        done
-        if [ -n "$system_librt" ]; then
-            for bundled_librt in "$sapien_libs"/librt-*.so; do
-                [ -f "$bundled_librt" ] && [ ! -L "$bundled_librt" ] && ln -sf "$system_librt" "$bundled_librt"
-            done
-        fi
+        fix_sapien_aarch64_librt
     fi
 
     bash $SCRIPT_DIR/embodied/download_assets.sh --assets maniskill
@@ -4107,21 +4222,28 @@ install_d4rl_env() {
     uv pip install "gym==0.23.1"
     uv pip install "d4rl @ git+${GITHUB_PREFIX}https://github.com/Dps799/D4RL@master"
 
-    # Install MuJoCo 2.1.0 native library (mujoco-py only provides Python bindings).
+    # Install MuJoCo 2.1 native library (mujoco-py only provides Python bindings).
+    # Upstream 2.1.0 ships x86_64 binaries only; on aarch64 use DeepMind's
+    # official 2.1.1 aarch64 release with the mujoco210 layout mujoco-py expects.
     local mujoco_root="${MUJOCO_PATH:-$HOME/.mujoco}"
     local mujoco_dir="$mujoco_root/mujoco210"
     if [ -f "$mujoco_dir/bin/libmujoco210.so" ]; then
         echo "[install_d4rl_env] MuJoCo 2.1.0 already installed at $mujoco_dir, skipping download."
     else
-        echo "[install_d4rl_env] Downloading and extracting MuJoCo 2.1.0..."
+        echo "[install_d4rl_env] Downloading and extracting MuJoCo 2.1..."
         mkdir -p "$mujoco_root"
-        local tmpdir archive url extracted
+        local tmpdir archive url extracted rel_path
         tmpdir=$(mktemp -d)
         archive="$tmpdir/mujoco210.tar.gz"
-        if [ -n "$GITHUB_PREFIX" ]; then
-            url="${GITHUB_PREFIX}github.com/google-deepmind/mujoco/releases/download/2.1.0/mujoco210-linux-x86_64.tar.gz"
+        if is_aarch64_platform; then
+            rel_path="google-deepmind/mujoco/releases/download/2.1.1/mujoco-2.1.1-linux-aarch64.tar.gz"
         else
-            url="https://github.com/google-deepmind/mujoco/releases/download/2.1.0/mujoco210-linux-x86_64.tar.gz"
+            rel_path="google-deepmind/mujoco/releases/download/2.1.0/mujoco210-linux-x86_64.tar.gz"
+        fi
+        if [ -n "$GITHUB_PREFIX" ]; then
+            url="${GITHUB_PREFIX}github.com/${rel_path}"
+        else
+            url="https://github.com/${rel_path}"
         fi
         echo "[install_d4rl_env] URL: $url"
         download_ok=0
@@ -4150,8 +4272,17 @@ install_d4rl_env() {
             rm -rf "$tmpdir"
             exit 1
         fi
+        if is_aarch64_platform; then
+            mkdir -p "$mujoco_dir/bin"
+            cp -a "$mujoco_dir/lib/." "$mujoco_dir/bin/"
+            ln -sf libmujoco.so.2.1.1 "$mujoco_dir/bin/libmujoco210.so"
+            ln -sf libmujoco_nogl.so.2.1.1 "$mujoco_dir/bin/libmujoco210nogl.so"
+            if [ -d "$mujoco_dir/include/mujoco" ] && [ ! -e "$mujoco_dir/include/mujoco.h" ]; then
+                ln -sf "$mujoco_dir/include/mujoco/"*.h "$mujoco_dir/include/"
+            fi
+        fi
         rm -rf "$tmpdir"
-        echo "[install_d4rl_env] MuJoCo 2.1.0 installed at $mujoco_dir"
+        echo "[install_d4rl_env] MuJoCo 2.1 installed at $mujoco_dir"
     fi
     if ! grep -q "mujoco210/bin" "$VENV_DIR/bin/activate" 2>/dev/null; then
         echo "export LD_LIBRARY_PATH=\"${mujoco_dir}/bin:\$LD_LIBRARY_PATH\"" >> "$VENV_DIR/bin/activate"
@@ -4744,8 +4875,18 @@ install_robotwin_env() {
     fi
 
     # RoboTwin imports trimesh and h5py directly. curobo also depends on trimesh,
-    # but curobo is installed on NVIDIA only.
-    uv pip install mplib==0.2.1 gymnasium==0.29.1 av open3d zarr openai trimesh h5py "$SAPIEN_SPEC"
+    # but curobo is installed on NVIDIA only. On aarch64, SAPIEN comes from
+    # GitHub releases and mplib is built from source.
+    if is_aarch64_platform; then
+        local sapien_wheel_url
+        sapien_wheel_url=$(sapien_aarch64_wheel_url)
+        retry_cmd uv pip install "sapien @ ${sapien_wheel_url}"
+        fix_sapien_aarch64_librt
+        maybe_build_mplib_from_source
+        uv pip install gymnasium==0.29.1 av open3d zarr openai trimesh h5py
+    else
+        uv pip install mplib==0.2.1 gymnasium==0.29.1 av open3d zarr openai trimesh h5py "$SAPIEN_SPEC"
+    fi
 
     if [ "$build_curobo_stack" -eq 1 ]; then
         uv pip install git+${GITHUB_PREFIX}https://github.com/facebookresearch/pytorch3d.git@v0.7.9  --no-build-isolation
@@ -4941,7 +5082,11 @@ install_roboverse_env() {
     local roboverse_dir
     roboverse_dir=$(clone_or_reuse_repo ROBOVERSE_PATH "$VENV_DIR/roboverse" https://github.com/tiny-xie/roboverse.git)
     uv pip install -e "${roboverse_dir}[mujoco]"
-    uv pip install git+${GITHUB_PREFIX}https://github.com/facebookresearch/pytorch3d.git@v0.7.9 --no-build-isolation
+    if [ "$PLATFORM" = "nvidia" ]; then
+        uv pip install git+${GITHUB_PREFIX}https://github.com/facebookresearch/pytorch3d.git@v0.7.9 --no-build-isolation
+    else
+        echo "[install.sh] Skipping CUDA-only pytorch3d on platform=${PLATFORM}; RoboVerse uses metasim.utils.math."
+    fi
     uv pip install -e "${roboverse_dir}[sapien3]"
     uv pip install -e "${roboverse_dir}[genesis]"
     

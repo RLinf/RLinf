@@ -859,6 +859,9 @@ class PayloadRef:
     # Channel location, "channel://<channel-name>".
     locator: str
     key: int
+    # Optional locator ("file://..." or "http://...") for disk-offloaded group
+    # blobs so RolloutBufferWorker can release disk storage directly on drops.
+    blob_locator: Optional[str] = None
 
 
 @dataclass(kw_only=True)

@@ -6963,8 +6963,22 @@ def test_robotwin_env_passes_its_camera_near_to_robotwin(
         "robotwin.envs.vector_env",
         types.SimpleNamespace(VectorEnv=FakeVectorEnv),
     )
+    sapien_render = types.ModuleType("sapien.render")
+    sapien_render.set_camera_shader_dir = lambda shader_dir: None
+    sapien_pkg = types.ModuleType("sapien")
+    sapien_pkg.render = sapien_render
+    monkeypatch.setitem(sys.modules, "sapien", sapien_pkg)
+    monkeypatch.setitem(sys.modules, "sapien.render", sapien_render)
     monkeypatch.setattr(robotwin_env.mp, "set_start_method", lambda *a, **k: None)
     monkeypatch.setenv("ASSETS_PATH", "unused")
+    for key in (
+        "VK_ICD_FILENAMES",
+        "VK_DRIVER_FILES",
+        "MESA_SHADER_CACHE_DIR",
+        "LP_NUM_THREADS",
+        "RLINF_MANAGED_LP_NUM_THREADS",
+    ):
+        monkeypatch.delenv(key, raising=False)
 
     env = robotwin_env.RoboTwinEnv.__new__(robotwin_env.RoboTwinEnv)
     env.cfg = OmegaConf.create(
@@ -6975,6 +6989,9 @@ def test_robotwin_env_passes_its_camera_near_to_robotwin(
         }
     )
     env.num_envs = 2
+    env.seed_offset = 0
+    env.total_num_processes = 1
+    env.worker_info = None
     env.reset_state_ids = torch.tensor([7, 8])
     env._init_env()
 
