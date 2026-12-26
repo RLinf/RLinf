@@ -426,6 +426,7 @@ def test_robodojo_chunk_exposes_execution_mask_and_auto_reset():
     env = object.__new__(RoboDojoEnv)
     env.num_envs = 2
     env.auto_reset = True
+    env.ignore_terminations = False
     env._done = torch.zeros(2, dtype=torch.bool)
     env.cfg = OmegaConf.create({"video_cfg": {"save_video": False}, "is_eval": False})
     obs = {"states": torch.zeros(2, 14)}
@@ -455,14 +456,13 @@ def test_robodojo_chunk_exposes_execution_mask_and_auto_reset():
         np.zeros((2, 3, 14), dtype=np.float32)
     )
 
-    assert rewards.tolist() == [[0, 0, 1], [0, 0, 0]]
+    assert rewards.tolist() == [[0, 1, 0], [0, 0, 0]]
     assert terminations.tolist() == [
-        [False, False, True],
+        [False, True, False],
         [False, False, False],
     ]
     assert not truncations.any()
     assert observations[0]["states"].eq(1).all()
-    assert "executed_mask" not in infos[0]
     assert infos[0]["valid_action_mask"].tolist() == [
         [True, True, False],
         [True, True, True],
@@ -533,12 +533,20 @@ def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot():
     assert calls["n"] == 3
     assert len(obs_list) == len(infos) == 3
     assert infos[:-1] == [{}, {}]
-    assert rewards[:, -1].tolist() == [1.0, 0.0]
-    assert terminations[:, -1].tolist() == [True, False]
-    assert truncations[:, -1].tolist() == [False, True]
+    assert rewards.tolist() == [
+        [0.0, 1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0],
+    ]
+    assert terminations.tolist() == [
+        [False, True, False, False, False],
+        [False, False, False, False, False],
+    ]
+    assert truncations.tolist() == [
+        [False, False, False, False, False],
+        [False, False, True, False, False],
+    ]
     assert infos[-1]["episode"]["return"].tolist() == [1.0, 0.0]
     assert infos[-1]["episode"]["episode_len"].tolist() == [2, 3]
-    assert "executed_mask" not in infos[-1]
     assert infos[-1]["valid_action_mask"].tolist() == [
         [True, True, False, False, False],
         [True, True, True, False, False],
@@ -586,7 +594,10 @@ def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot():
         np.zeros((2, 5, 14), dtype=np.float32)
     )
     assert len(obs_ign) == len(infos_ign) == 5
-    assert rew_ign[:, -1].tolist() == [1.0, 0.0]
+    assert rew_ign.tolist() == [
+        [0.0, 1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0],
+    ]
     assert not term_ign.any()
     assert trunc_ign[:, -1].tolist() == [True, True]
     assert infos_ign[-1]["episode"]["return"].tolist() == [1.0, 0.0]
@@ -689,8 +700,8 @@ def test_robodojo_no_video_separates_natural_termination_from_timeout():
     _, _, terminations, truncations, infos = env_train.chunk_step(
         np.zeros((1, 5, 14), dtype=np.float32)
     )
-    assert terminations[:, -1].tolist() == [True]
-    assert truncations[:, -1].tolist() == [False]
+    assert terminations.tolist() == [[False, True, False, False, False]]
+    assert not truncations.any()
     assert infos[0]["episode"]["episode_len"].tolist() == [2]
 
     # save_video=False, ignore_terminations=True (eval): after success, elapsed_steps still
@@ -704,3 +715,152 @@ def test_robodojo_no_video_separates_natural_termination_from_timeout():
     assert eval_trunc[:, -1].tolist() == [True]
     assert eval_infos[0]["episode"]["episode_len"].tolist() == [5]
     assert eval_infos[0]["episode"]["success_once"].tolist() == [True]
+
+    # ignore_terminations=True with mid-chunk truncation matches identically
+    # between save_video=False and save_video=True and emits valid_action_mask.
+    for save_video in (False, True):
+        env_trunc = _make_env(ignore_terminations=True, max_episode_steps=10)
+        env_trunc.use_custom_reward = False
+        env_trunc.cfg.video_cfg.save_video = save_video
+
+        class _MidChunkTruncVenv:
+            def __init__(self):
+                self.calls = 0
+
+            def step(self, actions):
+                self.calls += 1
+                if save_video:
+                    done_now = self.calls >= 2
+                    return (
+                        raw_obs,
+                        [1.0 if done_now else 0.0],
+                        [False],
+                        [done_now],
+                        [{"success": False, "executed_steps": 1}],
+                    )
+                return (
+                    raw_obs,
+                    [1.0],
+                    [False],
+                    [True],
+                    [{"success": False, "executed_steps": 2}],
+                )
+
+        env_trunc.venv = _MidChunkTruncVenv()
+        _, rew_t, term_t, trunc_t, infos_t = env_trunc.chunk_step(
+            np.zeros((1, 4, 14), dtype=np.float32)
+        )
+        assert rew_t.tolist() == [[0.0, 1.0, 0.0, 0.0]]
+        assert not term_t.any()
+        assert trunc_t.tolist() == [[False, True, False, False]]
+        assert infos_t[-1]["valid_action_mask"].tolist() == [[True, True, False, False]]
+
+    # Simultaneous terminated=True and truncated=True under ignore_terminations=True
+    # must still keep save_video=False and save_video=True in parity.
+    for save_video in (False, True):
+        env_both = _make_env(ignore_terminations=True, max_episode_steps=10)
+        env_both.use_custom_reward = False
+        env_both.cfg.video_cfg.save_video = save_video
+
+        class _SimulTermTruncVenv:
+            def __init__(self):
+                self.calls = 0
+
+            def step(self, actions):
+                self.calls += 1
+                if save_video:
+                    done_now = self.calls >= 2
+                    return (
+                        raw_obs,
+                        [1.0 if done_now else 0.0],
+                        [done_now],
+                        [done_now],
+                        [{"success": done_now, "executed_steps": 1}],
+                    )
+                return (
+                    raw_obs,
+                    [1.0],
+                    [True],
+                    [True],
+                    [{"success": True, "executed_steps": 2}],
+                )
+
+        env_both.venv = _SimulTermTruncVenv()
+        _, rew_b, term_b, trunc_b, infos_b = env_both.chunk_step(
+            np.zeros((1, 4, 14), dtype=np.float32)
+        )
+        assert rew_b.tolist() == [[0.0, 1.0, 0.0, 0.0]]
+        assert not term_b.any()
+        assert trunc_b.tolist() == [[False, True, False, False]]
+        assert env_both.elapsed_steps.tolist() == [2]
+        assert infos_b[-1]["valid_action_mask"].tolist() == [[True, True, False, False]]
+
+
+def test_robodojo_eval_collect_episode_flushes_mid_chunk_done(tmp_path):
+    import pickle
+
+    from rlinf.envs.wrappers.collect_episode import CollectEpisode
+
+    env = object.__new__(RoboDojoEnv)
+    env.num_envs = 1
+    env.auto_reset = True
+    env.ignore_terminations = False
+    env.use_custom_reward = True
+    env.use_rel_reward = False
+    env.record_metrics = True
+    env._action_perm = None
+    env._state_perm = None
+    env.center_crop = False
+    env.cfg = OmegaConf.create(
+        {
+            "reward_coef": 1.0,
+            "max_episode_steps": 10,
+            "video_cfg": {"save_video": False},
+            "is_eval": True,
+        }
+    )
+    env._elapsed_steps = torch.zeros(1, dtype=torch.long)
+    env.prev_step_reward = torch.zeros(1)
+    env._done = torch.zeros(1, dtype=torch.bool)
+    env._init_metrics()
+
+    raw_term_obs = [
+        {
+            "full_image": np.full((4, 4, 3), 2, dtype=np.uint8),
+            "state": np.array([2.0], dtype=np.float32),
+            "instruction": "task",
+        }
+    ]
+    env.venv = SimpleNamespace(
+        step=lambda actions: (
+            raw_term_obs,
+            [1.0],
+            [True],
+            [False],
+            [{"success": True, "executed_steps": 2}],
+        ),
+        close=lambda *args, **kwargs: None,
+    )
+    env.reset = lambda: ({"states": torch.tensor([[0.0]])}, {})
+    env._auto_reset = lambda dones, final_obs, infos: (
+        {"states": torch.tensor([[99.0]])},
+        {
+            "final_observation": final_obs,
+            "final_info": {"episode": infos["episode"], "success": np.array([True])},
+        },
+    )
+
+    collector = CollectEpisode(env, str(tmp_path), num_envs=1)
+    collector.reset()
+    actions = np.array([[[1.0], [2.0], [3.0], [4.0]]], dtype=np.float32)
+    _, _, _, _, infos = collector.chunk_step(actions)
+    collector.close()
+
+    assert infos[-1]["valid_action_mask"].tolist() == [[True, True, False, False]]
+    files = sorted(tmp_path.rglob("*_env_0_*.pkl"))
+    assert len(files) == 1
+    ep = pickle.loads(files[0].read_bytes())
+    assert np.asarray(ep["actions"]).ravel().tolist() == [2.0]
+    assert [o["states"].item() for o in ep["observations"]] == [0.0, 2.0]
+    assert ep["terminated"] == [False, True]
+    assert ep["rewards"] == [0.0, 1.0]

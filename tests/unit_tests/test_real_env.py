@@ -1950,12 +1950,14 @@ def test_realworld_chunk_retains_the_actual_terminal_step(timeout, stop_chunk):
     env.step = lambda *args, **kwargs: next(results)
     env.reset = lambda **kwargs: ({"states": torch.tensor([[99.0]])}, {})
     obs, _, term, trunc, infos = env.chunk_step(np.zeros((1, 4, 1)))
-    assert term.tolist() == [[False, False, False, not timeout]]
-    assert trunc.tolist() == [[False, False, False, timeout]]
     if not stop_chunk:
+        assert term.tolist() == [[False, False, False, not timeout]]
+        assert trunc.tolist() == [[False, False, False, timeout]]
         assert infos[-1]["final_observation"]["states"].item() == 3
         assert "valid_action_mask" not in infos[-1]
         return
+    assert term.tolist() == [[False, not timeout, False, False]]
+    assert trunc.tolist() == [[False, timeout, False, False]]
     assert bool(infos[-1]["final_info"]["success"])
     assert infos[-1]["final_observation"]["states"].item() == 1
     assert infos[-1]["valid_action_mask"].tolist() == [[True, True, False, False]]
@@ -1981,6 +1983,66 @@ def test_realworld_chunk_retains_the_actual_terminal_step(timeout, stop_chunk):
     else:
         [episode] = episodes
         assert [frame["state"].item() for frame in episode] == [-1.0, 0.0]
+
+
+def test_real_world_env_multi_env_early_stop_aligns_valid_action_mask_and_dones():
+    from rlinf.envs.real.env import RealWorldEnv
+
+    # Env 0 terminates on step 0 (with overlapping truncation) without end_action_chunk;
+    # Env 1 triggers end_action_chunk on step 2 via a per-env array flag.
+    multi_env = object.__new__(RealWorldEnv)
+    multi_env.num_envs = 2
+    multi_env.auto_reset = True
+    multi_env.ignore_terminations = False
+    multi_env.use_fixed_reset_state_ids = False
+    multi_env._notify_action_chunk_begin = lambda: None
+    multi_results = iter(
+        [
+            (
+                {"states": torch.full((2, 1), 0.0)},
+                torch.tensor([1.0, 0.0]),
+                torch.tensor([True, False]),
+                torch.tensor([True, False]),
+                {"end_action_chunk": np.array([False, False])},
+            ),
+            (
+                {"states": torch.full((2, 1), 1.0)},
+                torch.tensor([-1.0, 0.0]),
+                torch.tensor([True, False]),
+                torch.tensor([False, False]),
+                {"end_action_chunk": np.array([False, False])},
+            ),
+            (
+                {"states": torch.full((2, 1), 2.0)},
+                torch.tensor([0.0, 2.0]),
+                torch.tensor([True, True]),
+                torch.tensor([False, False]),
+                {"end_action_chunk": np.array([False, True])},
+            ),
+        ]
+    )
+    multi_env.step = lambda *args, **kwargs: next(multi_results)
+    multi_env.reset = lambda **kwargs: ({"states": torch.full((2, 1), 99.0)}, {})
+
+    _, rewards, terminations, truncations, multi_infos = multi_env.chunk_step(
+        np.zeros((2, 4, 1))
+    )
+    assert multi_infos[-1]["valid_action_mask"].tolist() == [
+        [True, False, False, False],
+        [True, True, True, False],
+    ]
+    assert rewards.tolist() == [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 2.0, 0.0],
+    ]
+    assert terminations.tolist() == [
+        [True, False, False, False],
+        [False, False, True, False],
+    ]
+    assert truncations.tolist() == [
+        [False, False, False, False],
+        [False, False, False, False],
+    ]
 
 
 @pytest.fixture

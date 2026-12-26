@@ -1906,7 +1906,6 @@ def test_robolab_chunk_exposes_terminal_data_and_execution_mask(monkeypatch):
 
     assert len(observations) == len(infos) == 1
     assert rewards.shape == terminations.shape == truncations.shape == (2, 3)
-    assert "executed_mask" not in infos[0]
     assert infos[0]["valid_action_mask"].tolist() == [
         [True, True, False],
         [True, True, True],
@@ -1915,6 +1914,14 @@ def test_robolab_chunk_exposes_terminal_data_and_execution_mask(monkeypatch):
     assert infos[0]["final_info"]["episode"]["return"].tolist() == [1, 0]
     assert observations[0]["states"][0, 0].item() == 1
     assert infos[0]["final_observation"]["states"][0, 0].item() == 0
+
+    # Eval envs must still emit valid_action_mask so CollectEpisode stays aligned.
+    env.cfg.is_eval = True
+    _, _, _, _, eval_infos = env.chunk_step(np.zeros((2, 3, 8), dtype=np.float32))
+    assert eval_infos[0]["valid_action_mask"].tolist() == [
+        [True, True, False],
+        [True, True, True],
+    ]
 
 
 def test_robolab_process_done_flags_and_partial_reset_contract():
@@ -2028,14 +2035,15 @@ def test_robolab_process_done_flags_and_partial_reset_contract():
     assert eval_res["final_mask"] is None
     assert pack_calls["n"] == 1
 
-    # Training (auto_reset=True) timeout: done folds cleanly to -1, recorder exports before reset,
-    # public env.reset(env_ids=...) supplies fresh post-reset obs, and episode index advances after.
+    # Training (auto_reset=True) timeout: done stays on the real finishing step,
+    # recorder exports before reset, public env.reset(env_ids=...) supplies fresh
+    # post-reset obs, and episode index advances after.
     train_proc, events = _make_process(
         auto_reset=True, max_steps=2, finish_on_step=None
     )
     train_res = train_proc.chunk_step(np.zeros((1, 4, 8), dtype=np.float32))
     assert not train_res["terminations"].any()
-    assert train_res["truncations"].tolist() == [[False, False, False, True]]
+    assert train_res["truncations"].tolist() == [[False, True, False, False]]
     assert train_res["observation"]["states"][0, 0].item() == 99.0
     assert train_res["final_observation"]["states"][0, 0].item() == 2.0
     assert events == [
@@ -2044,15 +2052,15 @@ def test_robolab_process_done_flags_and_partial_reset_contract():
         ("set_episode_index", 1, [0]),
     ]
 
-    # Training (auto_reset=True) mid-chunk success folds rewards alongside terminations onto -1.
+    # Training (auto_reset=True) mid-chunk success keeps rewards and terminations on the real step.
     train_success_proc, _ = _make_process(
         auto_reset=True, max_steps=10, finish_on_step=2
     )
     train_success_res = train_success_proc.chunk_step(
         np.zeros((1, 4, 8), dtype=np.float32)
     )
-    assert train_success_res["rewards"].tolist() == [[0.0, 0.0, 0.0, 1.0]]
-    assert train_success_res["terminations"].tolist() == [[False, False, False, True]]
+    assert train_success_res["rewards"].tolist() == [[0.0, 1.0, 0.0, 0.0]]
+    assert train_success_res["terminations"].tolist() == [[False, True, False, False]]
     assert not train_success_res["truncations"].any()
 
     # Multi-env mid-chunk timeout: slot 0 times out at step 2 while slot 1 stays active to step 4.
@@ -4387,3 +4395,350 @@ def test_apply_in_child_caps_mkl_via_c_abi(tmp_path):
         ProcessConfig._apply_runtime_blas_thread_limits(1)
         assert tpc_calls == [1]
         assert opened_libs == []
+
+
+def test_robotwin_chunk_rewards_and_dones_align_with_valid_action_mask(monkeypatch):
+    from types import SimpleNamespace
+
+    from rlinf.envs.sim.robotwin.robotwin_env import RoboTwinEnv
+
+    monkeypatch.setattr(
+        RoboTwinEnv, "device", property(lambda self: torch.device("cpu"))
+    )
+    env = object.__new__(RoboTwinEnv)
+    env.num_envs = 2
+    env.auto_reset = True
+    env.ignore_terminations = False
+    env.use_custom_reward = True
+    env.use_rel_reward = False
+    env.record_metrics = True
+    env.skip_intermediate_renders = True
+    env.cfg = OmegaConf.create(
+        {
+            "reward_coef": 2.0,
+            "max_episode_steps": 2,
+            "is_eval": False,
+        }
+    )
+    env.prev_step_reward = torch.zeros(2, dtype=torch.float32)
+    env._elapsed_steps = torch.zeros(2, dtype=torch.long)
+    env._init_metrics()
+    env._extract_obs_image = lambda raw_obs: {"states": torch.zeros(2, 1)}
+    env._handle_auto_reset = lambda dones, obs, infos: (
+        {"states": torch.ones(2, 1)},
+        {**infos, "final_observation": obs, "final_info": infos},
+    )
+    env.venv = SimpleNamespace(
+        step=lambda actions: (
+            [{} for _ in range(2)],
+            [np.array([0], dtype=np.float32), np.array([0], dtype=np.float32)],
+            [np.array([1], dtype=np.int32), np.array([0], dtype=np.int32)],
+            [np.array([0], dtype=np.int32), np.array([0], dtype=np.int32)],
+            [
+                {"success": True, "executed_action_count": 2},
+                {"success": False, "executed_action_count": 4},
+            ],
+        )
+    )
+
+    _, rewards, terminations, truncations, infos = env.chunk_step(
+        np.zeros((2, 4, 7), dtype=np.float32)
+    )
+
+    assert rewards.tolist() == [[0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+    assert terminations.tolist() == [
+        [False, True, False, False],
+        [False, False, False, False],
+    ]
+    # Natural termination on slot 0 at max_episode_steps must not also set truncation.
+    assert truncations.tolist() == [
+        [False, False, False, False],
+        [False, False, False, True],
+    ]
+    assert infos[-1]["final_info"]["episode"]["episode_len"].tolist() == [2, 4]
+    assert infos[-1]["valid_action_mask"].tolist() == [
+        [True, True, False, False],
+        [True, True, True, True],
+    ]
+
+    # use_custom_reward=False with NumPy step_reward and ignore_terminations=True with
+    # mid-chunk truncation must not crash and must retain truncated executed_action_count.
+    env_np = object.__new__(RoboTwinEnv)
+    env_np.num_envs = 2
+    env_np.auto_reset = False
+    env_np.ignore_terminations = True
+    env_np.use_custom_reward = False
+    env_np.use_rel_reward = False
+    env_np.record_metrics = True
+    env_np.skip_intermediate_renders = True
+    env_np.cfg = OmegaConf.create(
+        {
+            "reward_coef": 1.0,
+            "max_episode_steps": 10,
+            "is_eval": True,
+        }
+    )
+    env_np.prev_step_reward = torch.zeros(2, dtype=torch.float32)
+    env_np._elapsed_steps = torch.zeros(2, dtype=torch.long)
+    env_np._init_metrics()
+    env_np._extract_obs_image = lambda raw_obs: {"states": torch.zeros(2, 1)}
+    env_np.venv = SimpleNamespace(
+        step=lambda actions: (
+            [{} for _ in range(2)],
+            np.array([1.5, 0.0], dtype=np.float32),
+            np.array([1, 0], dtype=np.int32),
+            np.array([1, 0], dtype=np.int32),
+            [
+                {"success": True, "executed_action_count": 2},
+                {"success": False, "executed_action_count": 4},
+            ],
+        )
+    )
+    _, np_rewards, np_terms, np_truncs, np_infos = env_np.chunk_step(
+        np.zeros((2, 4, 7), dtype=np.float32)
+    )
+    assert np_rewards.tolist() == [[0.0, 1.5, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+    assert not np_terms.any()
+    assert np_truncs.tolist() == [
+        [False, True, False, False],
+        [False, False, False, False],
+    ]
+    assert env_np._elapsed_steps.tolist() == [2, 4]
+    assert np_infos[-1]["valid_action_mask"].tolist() == [
+        [True, True, False, False],
+        [True, True, True, True],
+    ]
+
+    # scatter_at_last_valid_step branchless edge cases: zero counts and zero chunk_size.
+    from rlinf.envs.utils import scatter_at_last_valid_step
+
+    scattered = scatter_at_last_valid_step(
+        torch.tensor([5.0, 1.0, 3.0]), 4, counts=[0, 2, 4]
+    )
+    assert scattered.tolist() == [
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 3.0],
+    ]
+    assert scatter_at_last_valid_step(
+        torch.tensor([1.0, 2.0]), 0, counts=[0, 0]
+    ).shape == (
+        2,
+        0,
+    )
+
+
+def test_dexjoco_chunk_dones_align_with_valid_action_mask(tmp_path):
+    import pickle
+    from types import SimpleNamespace
+
+    from rlinf.envs.sim.dexjoco.dexjoco_env import DexJoCoEnv
+    from rlinf.envs.wrappers.collect_episode import CollectEpisode
+
+    env = object.__new__(DexJoCoEnv)
+    env.num_envs = 2
+    env.auto_reset = True
+    env.ignore_terminations = False
+    env.cfg = OmegaConf.create(
+        {"is_eval": False, "data_collection": {"enabled": False}}
+    )
+    env.video_cfg = OmegaConf.create({"save_video": False})
+    env.env = SimpleNamespace(
+        set_render_countdown=lambda *args, **kwargs: None,
+        is_closed=True,
+        close=lambda: None,
+    )
+    env._terminated = np.array([False, False], dtype=bool)
+    env._truncated = np.array([False, False], dtype=bool)
+
+    step_idx = {"n": 0}
+
+    def fake_step(actions, auto_reset=False):
+        del actions, auto_reset
+        step_idx["n"] += 1
+        if step_idx["n"] == 2:
+            env._terminated[0] = True
+        reward = torch.tensor([1.0 if step_idx["n"] == 2 else 0.0, 0.0])
+        return (
+            {"states": torch.zeros(2, 1)},
+            reward,
+            torch.as_tensor(env._terminated.copy()),
+            torch.as_tensor(env._truncated.copy()),
+            {},
+        )
+
+    env.step = fake_step
+    env._handle_auto_reset = lambda dones, obs, infos: (obs, infos)
+
+    _, rewards, terminations, truncations, infos = env.chunk_step(
+        np.zeros((2, 4, 7), dtype=np.float32)
+    )
+
+    assert rewards.tolist() == [[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+    assert terminations.tolist() == [
+        [False, True, False, False],
+        [False, False, False, False],
+    ]
+    assert not truncations.any()
+    assert infos[-1]["valid_action_mask"].tolist() == [
+        [True, True, False, False],
+        [True, True, True, True],
+    ]
+
+    # Eval DexJoCo wrapped in CollectEpisode must emit valid_action_mask so mid-chunk
+    # auto-reset does not leak discarded tail actions into the next episode.
+    eval_env = object.__new__(DexJoCoEnv)
+    eval_env.num_envs = 1
+    eval_env.auto_reset = True
+    eval_env.ignore_terminations = False
+    eval_env.cfg = OmegaConf.create(
+        {"is_eval": True, "data_collection": {"enabled": True}}
+    )
+    eval_env.video_cfg = OmegaConf.create({"save_video": False})
+    eval_env.env = SimpleNamespace(
+        set_render_countdown=lambda *args, **kwargs: None,
+        is_closed=True,
+        close=lambda: None,
+    )
+    eval_env._terminated = np.array([False], dtype=bool)
+    eval_env._truncated = np.array([False], dtype=bool)
+    eval_state = {"chunk": 0, "step": 0}
+
+    def eval_reset():
+        eval_env._terminated[:] = False
+        eval_env._truncated[:] = False
+        return {"states": torch.tensor([[0.0]])}, {}
+
+    def eval_step(actions, auto_reset=False):
+        del actions, auto_reset
+        eval_state["step"] += 1
+        step_in_chunk = eval_state["step"]
+        if eval_state["chunk"] == 0:
+            if step_in_chunk == 2:
+                eval_env._terminated[0] = True
+            obs_val = float(min(step_in_chunk, 3))
+        else:
+            if step_in_chunk == 4:
+                eval_env._terminated[0] = True
+            obs_val = float(100 + step_in_chunk)
+        return (
+            {"states": torch.tensor([[obs_val]])},
+            torch.tensor([1.0 if eval_env._terminated[0] else 0.0]),
+            torch.as_tensor(eval_env._terminated.copy()),
+            torch.as_tensor(eval_env._truncated.copy()),
+            {},
+        )
+
+    def eval_auto_reset(dones, obs, infos):
+        del dones, obs, infos
+        eval_env._terminated[:] = False
+        eval_env._truncated[:] = False
+        if eval_state["chunk"] == 0:
+            final_obs = {"states": torch.tensor([[2.0]])}
+            reset_obs = {"states": torch.tensor([[99.0]])}
+        else:
+            final_obs = {"states": torch.tensor([[104.0]])}
+            reset_obs = {"states": torch.tensor([[199.0]])}
+        eval_state["chunk"] += 1
+        eval_state["step"] = 0
+        return (
+            reset_obs,
+            {
+                "final_observation": final_obs,
+                "final_info": {"success": np.array([True])},
+            },
+        )
+
+    eval_env.reset = eval_reset
+    eval_env.step = eval_step
+    eval_env._handle_auto_reset = eval_auto_reset
+
+    collector = CollectEpisode(eval_env, str(tmp_path), num_envs=1)
+    collector.reset()
+    _, _, _, _, eval_infos0 = collector.chunk_step(
+        np.array([[[1.0], [2.0], [3.0], [4.0]]], dtype=np.float32)
+    )
+    assert eval_infos0[-1]["valid_action_mask"].tolist() == [[True, True, False, False]]
+    collector.chunk_step(np.array([[[11.0], [12.0], [13.0], [14.0]]], dtype=np.float32))
+    collector.close()
+
+    files = sorted(tmp_path.rglob("*_env_0_*.pkl"))
+    assert len(files) == 2
+    ep0 = pickle.loads(files[0].read_bytes())
+    ep1 = pickle.loads(files[1].read_bytes())
+    assert np.asarray(ep0["actions"]).ravel().tolist() == [1.0, 2.0]
+    assert [o["states"].item() for o in ep0["observations"]] == [0.0, 1.0, 2.0]
+    assert np.asarray(ep1["actions"]).ravel().tolist() == [11.0, 12.0, 13.0, 14.0]
+    assert [o["states"].item() for o in ep1["observations"]] == [
+        99.0,
+        101.0,
+        102.0,
+        103.0,
+        104.0,
+    ]
+
+
+def test_simple_process_chunk_step_emits_aligned_valid_action_mask():
+    from types import SimpleNamespace
+
+    from rlinf.envs.sim.simple.simple_env import SimpleProcess
+    from rlinf.envs.sim.simple.utils import (
+        SIMPLE_ACTION_CHUNK_SHAPE,
+        SIMPLE_ACTION_CHUNK_SIZE,
+    )
+
+    process_cls = SimpleProcess.__ray_metadata__.modified_class
+    proc = object.__new__(process_cls)
+    proc.auto_reset = False
+    proc.ignore_terminations = False
+    proc._elapsed_steps = 0
+    proc._return = 0.0
+    proc._frames = None
+    proc._terminal_episode = None
+    proc._last_observation = {"step": 0}
+    proc._native_env = SimpleNamespace(_success=True)
+    proc._controller = SimpleNamespace(
+        action=lambda obs, high_level: high_level,
+    )
+    proc._wrap_observation = lambda obs, *, reset: {
+        "states": torch.tensor([[float(obs["step"])]]),
+        "reset_mask": torch.tensor([reset], dtype=torch.bool),
+    }
+
+    calls = {"n": 0}
+
+    def fake_step(low_level_action):
+        del low_level_action
+        calls["n"] += 1
+        truncated = calls["n"] == 3
+        reward = 2.0 if truncated else 0.5
+        return {"step": calls["n"]}, reward, False, truncated, {"step": calls["n"]}
+
+    proc._raw_env = SimpleNamespace(step=fake_step)
+
+    actions = np.zeros((1, *SIMPLE_ACTION_CHUNK_SHAPE), dtype=np.float32)
+    obs_list, rewards, terminations, truncations, infos = proc.chunk_step(actions)
+
+    assert len(obs_list) == len(infos) == SIMPLE_ACTION_CHUNK_SIZE
+    assert calls["n"] == 3
+    expected_mask = torch.zeros((1, SIMPLE_ACTION_CHUNK_SIZE), dtype=torch.bool)
+    expected_mask[0, :3] = True
+    assert torch.equal(infos[-1]["valid_action_mask"], expected_mask)
+
+    expected_rewards = torch.zeros((1, SIMPLE_ACTION_CHUNK_SIZE), dtype=torch.float32)
+    expected_rewards[0, 0] = 0.5
+    expected_rewards[0, 1] = 0.5
+    expected_rewards[0, 2] = 2.0
+    assert torch.equal(rewards, expected_rewards)
+    assert not terminations.any()
+    expected_truncs = torch.zeros((1, SIMPLE_ACTION_CHUNK_SIZE), dtype=torch.bool)
+    expected_truncs[0, 2] = True
+    assert torch.equal(truncations, expected_truncs)
+
+    # Subsequent padding chunk when auto_reset=False emits an all-False mask.
+    _, pad_rewards, pad_terms, pad_truncs, pad_infos = proc.chunk_step(actions)
+    assert not pad_infos[-1]["valid_action_mask"].any()
+    assert pad_infos[-1]["valid_action_mask"].shape == (1, SIMPLE_ACTION_CHUNK_SIZE)
+    assert not pad_rewards.any()
+    assert not pad_terms.any()
+    assert not pad_truncs.any()
