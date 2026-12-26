@@ -220,6 +220,8 @@ async def verify_answer_with_llm_judge(
     ]
     # Use provided judge_llm_generator function to get judge response
     judge_response_text = await judge_llm_generator(judge_messages)
+    if judge_response_text is None:
+        return 0.0
 
     judge_response_clean = judge_response_text.strip().lower()
     if "correct" in judge_response_clean and "incorrect" not in judge_response_clean:
