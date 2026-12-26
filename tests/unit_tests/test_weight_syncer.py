@@ -7986,3 +7986,204 @@ def test_prefix_expo_ft_patch_sync_publishes_online_editor_and_target_critics():
             torch.testing.assert_close(value, state[name])
 
     asyncio.run(run())
+
+
+@pytest.mark.cpu_only
+def test_bucket_weight_syncer_differential_property() -> None:
+    """Hypothesis differential test: BucketWeightSyncer matches direct state_dict cast copy."""
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    @settings(
+        max_examples=50,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        bucket_size=st.sampled_from([1, 8, 16, 32, 64, 128, 4096]),
+        bucket_dtype=st.sampled_from([None, torch.float32, torch.bfloat16]),
+        load_instant=st.booleans(),
+        version=st.integers(min_value=1, max_value=100),
+        seed=st.integers(min_value=0, max_value=10_000),
+    )
+    def _check(
+        bucket_size: int,
+        bucket_dtype: torch.dtype | None,
+        load_instant: bool,
+        version: int,
+        seed: int,
+    ) -> None:
+        gen = torch.Generator().manual_seed(seed)
+        sender = _BucketDtypeWeightSyncModel()
+        receiver = _BucketDtypeWeightSyncModel()
+        with torch.no_grad():
+            sender.fp32_param.copy_(
+                torch.randn((2, 3), generator=gen, dtype=torch.float32)
+            )
+            sender.bf16_param.copy_(
+                torch.randn((2, 3), generator=gen, dtype=torch.float32).to(
+                    torch.bfloat16
+                )
+            )
+            sender.int64_buf.copy_(
+                torch.randint(-(2**38), 2**38, (2,), generator=gen, dtype=torch.int64)
+            )
+            sender.bool_buf.copy_(torch.randint(0, 2, (3,), generator=gen).bool())
+            receiver.fp32_param.zero_()
+            receiver.bf16_param.zero_()
+            receiver.int64_buf.zero_()
+            receiver.bool_buf.fill_(False)
+
+        syncer = BucketWeightSyncer(
+            bucket_size=bucket_size,
+            bucket_dtype=bucket_dtype,
+            bucket_device="cpu",
+            load_instant=load_instant,
+        )
+        transport = _InMemoryTransport()
+
+        async def _run() -> int:
+            await _init_bucket_syncer(syncer, sender)
+            await syncer.sync(
+                sender.state_dict(),
+                transport.send,
+                policy_step=version,
+                version=version,
+            )
+            return await syncer.apply(receiver, transport.recv)
+
+        got_version = asyncio.run(_run())
+        assert got_version == version
+        for name, src_val in sender.state_dict().items():
+            dst_val = receiver.state_dict()[name]
+            expected = (
+                src_val.to(bucket_dtype).to(dst_val.dtype)
+                if bucket_dtype is not None and src_val.is_floating_point()
+                else src_val
+            )
+            assert torch.equal(dst_val, expected), (
+                f"Mismatch on {name} (bucket_size={bucket_size}, dtype={bucket_dtype})"
+            )
+
+    _check()
+
+
+@pytest.mark.parametrize("delta_encoding", [False, True])
+def test_patch_weight_syncer_multi_step_state_machine(delta_encoding: bool) -> None:
+    """Hypothesis stateful model verifying PatchWeightSyncer exactness across multi-step updates."""
+    from hypothesis import HealthCheck, settings
+    from hypothesis import strategies as st
+    from hypothesis.stateful import (
+        RuleBasedStateMachine,
+        invariant,
+        rule,
+        run_state_machine_as_test,
+    )
+
+    device = _get_cuda_device()
+
+    class _PatchSyncMachine(RuleBasedStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sender = _TinyWeightSyncModel().to(device)
+            self.receiver = copy.deepcopy(self.sender)
+            self.transport = _InMemoryDuplexTransport()
+            self.sender_syncer = PatchWeightSyncer(
+                snapshot_device="cpu",
+                transport_device="cpu",
+                delta_encoding=delta_encoding,
+                compression_algorithm="none",
+            )
+            self.receiver_syncer = PatchWeightSyncer(
+                snapshot_device="cpu",
+                transport_device="cpu",
+                delta_encoding=delta_encoding,
+                compression_algorithm="none",
+            )
+            self.version = 0
+            self.dirty = False
+            asyncio.run(
+                _init_patch_syncers(
+                    self.sender_syncer,
+                    self.receiver_syncer,
+                    self.sender,
+                    self.receiver,
+                    self.transport,
+                )
+            )
+
+        @rule(
+            param_slot=st.sampled_from(
+                ["linear_w", "linear_b", "tensor3d", "scalar", "vector"]
+            ),
+            val=st.floats(
+                min_value=-50.0, max_value=50.0, allow_nan=False, allow_infinity=False
+            ),
+            idx=st.integers(min_value=0, max_value=23),
+        )
+        def mutate_single_element(self, param_slot: str, val: float, idx: int) -> None:
+            with torch.no_grad():
+                if param_slot == "linear_w":
+                    flat = self.sender.linear.weight.view(-1)
+                    flat[idx % flat.numel()] = val
+                elif param_slot == "linear_b":
+                    flat = self.sender.linear.bias.view(-1)
+                    flat[idx % flat.numel()] = val
+                elif param_slot == "tensor3d":
+                    flat = self.sender.tensor3d.view(-1)
+                    flat[idx % flat.numel()] = val
+                elif param_slot == "scalar":
+                    self.sender.scalar_buf.fill_(val)
+                else:
+                    flat = self.sender.vector_buf.view(-1)
+                    flat[idx % flat.numel()] = val
+            self.dirty = True
+
+        @rule(seed=st.integers(min_value=0, max_value=1000))
+        def mutate_dense_linear(self, seed: int) -> None:
+            gen = torch.Generator().manual_seed(seed)
+            with torch.no_grad():
+                self.sender.linear.weight.copy_(
+                    torch.randn(self.sender.linear.weight.shape, generator=gen)
+                )
+            self.dirty = True
+
+        @rule()
+        def sync_and_apply(self) -> None:
+            self.version += 1
+            ver = self.version
+
+            async def _step() -> int:
+                await self.sender_syncer.sync(
+                    self.sender.state_dict(),
+                    self.transport.sender_send,
+                    policy_step=ver,
+                    version=ver,
+                )
+                return await self.receiver_syncer.apply(
+                    self.receiver, self.transport.receiver_recv
+                )
+
+            applied_ver = asyncio.run(_step())
+            assert applied_ver == ver
+            self.dirty = False
+
+        @invariant()
+        def check_synced_weights_exact(self) -> None:
+            if self.dirty:
+                return
+            for name, src in self.sender.state_dict().items():
+                dst = self.receiver.state_dict()[name]
+                assert torch.equal(dst, src), (
+                    f"PatchWeightSyncer diverged on {name} at version {self.version}"
+                )
+
+    run_state_machine_as_test(
+        _PatchSyncMachine,
+        settings=settings(
+            max_examples=40,
+            stateful_step_count=15,
+            deadline=None,
+            suppress_health_check=[HealthCheck.too_slow],
+        ),
+    )
