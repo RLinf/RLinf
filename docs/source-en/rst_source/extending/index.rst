@@ -44,7 +44,7 @@ Which Guide Should I Read?
      - ``register_model`` + ``BasePolicy``
      - :doc:`Embodied RL Model (FSDP) <new_model_fsdp>`
    * - New supervised fine-tuning model & dataset
-     - ``register_model`` + ``FSDPSftWorker``
+     - ``register_model`` + ``register_vla_sft_dataloader`` / ``FSDPSftWorker``
      - :doc:`Embodied SFT Model (FSDP) <new_model_sft>`
    * - New embodied rollout model on SGLang
      - SGLang embodied adapter registry
@@ -70,7 +70,7 @@ Which Guide Should I Read?
 
 .. tip::
 
-   **No fork needed:** To register a custom env, sandbox, model, advantage, policy loss, rule reward, or tool-call parser from your own repository, expose a ``register()`` hook and export ``RLINF_EXT_MODULE=<your_pkg.module>`` before launching (see :doc:`Add an Env <new_env>` and :ref:`out-of-tree-extensions` in :doc:`Embodied RL Model (FSDP) <new_model_fsdp>`).
+   **No fork needed:** To register a custom env, sandbox, model, VLA SFT dataloader, advantage, policy loss, rule reward, or tool-call parser from your own repository, expose a ``register()`` hook and export ``RLINF_EXT_MODULE=<your_pkg.module>`` before launching (see :doc:`Add an Env <new_env>`, :ref:`out-of-tree-extensions` in :doc:`Embodied RL Model (FSDP) <new_model_fsdp>`, and :doc:`Embodied SFT Model (FSDP) <new_model_sft>`).
 
 Choose an Extension Area
 ------------------------
