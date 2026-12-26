@@ -3151,53 +3151,6 @@ def test_collocated_placement_container_isolation_teardown_shield_phase_and_asyn
     monkeypatch.setattr(ContainerSandbox, "_run_cli", _fake_run_cli)
     monkeypatch.setattr(ContainerSandbox, "run_subprocess_exec", _fake_exec)
 
-    # 3. EnvServer.close() drains in-flight reaper teardowns instead of cancelling them (F4).
-    teardown_state = {"started": False, "completed": False, "cancelled": False}
-
-    # 4. Unpinned EnvClient.pause()/resume() scopes to the caller's active allocation (F5).
-    phase_log: list[tuple[int, str]] = []
-    next_eid = {"val": 0}
-
-    class _TrackOffloadEnv(Env):
-        def __init__(self) -> None:
-            next_eid["val"] += 1
-            self.eid = next_eid["val"]
-
-        def reset(self, *, seed=None, options=None):
-            del seed, options
-            return {"eid": self.eid}, {}
-
-        def step(self, action):
-            return {"eid": self.eid, "a": action}, 0.0, False, False, {}
-
-        async def offload(self) -> None:
-            phase_log.append((self.eid, "offload"))
-
-        async def onload(self) -> None:
-            phase_log.append((self.eid, "onload"))
-
-    # 5. Async get_state()/load_state() work seamlessly in _handle_fork() (F7).
-    class _AsyncStateEnv(Env):
-        def __init__(self) -> None:
-            self.pos = 0
-
-        def reset(self, *, seed=None, options=None):
-            del options
-            self.pos = int(seed or 0)
-            return {"pos": self.pos}, {}
-
-        def step(self, action):
-            self.pos += int(action)
-            return {"pos": self.pos}, 0.0, False, False, {}
-
-        async def get_state(self) -> dict[str, int]:
-            await asyncio.sleep(0)
-            return {"pos": self.pos}
-
-        async def load_state(self, state: dict[str, int]) -> None:
-            await asyncio.sleep(0)
-            self.pos = int(state["pos"])
-
     async def _run_async():
         # F3: executed ContainerSandbox is healthy mid-episode, not recycled on release/reset
         c_manifest = EnvManifest(
@@ -3235,40 +3188,61 @@ def test_collocated_placement_container_isolation_teardown_shield_phase_and_asyn
             assert len(srv._runtime.warm_sandboxes) == 1
             assert srv._runtime.warm_sandboxes[0].container_id not in removed_cids
 
-        # F4: EnvServer.close() shields and awaits in-flight reaper teardown
-        close_started = asyncio.Event()
+        # F6: EnvInstaller.verify() succeeds for templated container images without task keys
+        installer = EnvInstaller(env_dir=tmp_path / "inst_root")
+        tpl_manifest = EnvManifest(
+            name="templated_verify_demo",
+            loader=ShellEnv,
+            sandbox="container",
+            image="python:{ver}-slim",
+        )
+        report = await installer.verify(
+            "templated_verify_demo",
+            sandbox=ContainerSandbox(image="python:{ver}-slim"),
+            manifest=tpl_manifest,
+        )
+        assert report.passed is True and "deferred" in report.detail
 
-        class _SlowCloseSandbox(LocalWorkspaceSandbox):
-            name = "slow_close_reap_sb"
+    asyncio.run(_run_async())
 
-            @classmethod
-            def probe(cls):
-                return SandboxCapabilities(
-                    isolation="none",
-                    supports_pause=False,
-                    available=True,
-                )
 
-            async def start(self, manifest=None, spec=None):
-                self._require_unstarted()
-                self._init_local_workspace(self._resolve_spec(manifest, spec))
-                return self
+def test_env_server_close_shields_inflight_reaper_teardown():
+    """EnvServer.close() drains in-flight reaper teardowns instead of cancelling them."""
+    teardown_state = {"started": False, "completed": False, "cancelled": False}
+    close_started = asyncio.Event()
 
-            async def exec(self, command, *, timeout_s=30.0, cwd=None, env=None):
-                del command, timeout_s, cwd, env
-                return ExecResult(exit_code=0, stdout="", stderr="")
+    class _SlowCloseSandbox(LocalWorkspaceSandbox):
+        name = "slow_close_reap_sb"
 
-            async def close(self) -> None:
-                teardown_state["started"] = True
-                close_started.set()
-                try:
-                    await asyncio.sleep(0.15)
-                except asyncio.CancelledError:
-                    teardown_state["cancelled"] = True
-                    raise
-                await super().close()
-                teardown_state["completed"] = True
+        @classmethod
+        def probe(cls):
+            return SandboxCapabilities(
+                isolation="none",
+                supports_pause=False,
+                available=True,
+            )
 
+        async def start(self, manifest=None, spec=None):
+            self._require_unstarted()
+            self._init_local_workspace(self._resolve_spec(manifest, spec))
+            return self
+
+        async def exec(self, command, *, timeout_s=30.0, cwd=None, env=None):
+            del command, timeout_s, cwd, env
+            return ExecResult(exit_code=0, stdout="", stderr="")
+
+        async def close(self) -> None:
+            teardown_state["started"] = True
+            close_started.set()
+            try:
+                await asyncio.sleep(0.15)
+            except asyncio.CancelledError:
+                teardown_state["cancelled"] = True
+                raise
+            await super().close()
+            teardown_state["completed"] = True
+
+    async def _run() -> None:
         reap_manifest = EnvManifest(
             name="reap_shield_demo",
             loader=ShellEnv,
@@ -3292,8 +3266,54 @@ def test_collocated_placement_container_isolation_teardown_shield_phase_and_asyn
         }
         await c_reap.close()
 
-        # F5: unpinned pause()/resume() scopes to caller's active allocation; unallocated admin broadcasts
-        phase_log.clear()
+    asyncio.run(_run())
+
+
+def test_env_client_unpinned_pause_scope_and_async_state_fork():
+    """Unpinned pause/resume scopes to caller's slot; admin broadcasts; fork awaits async state."""
+    phase_log: list[tuple[int, str]] = []
+    next_eid = {"val": 0}
+
+    class _TrackOffloadEnv(Env):
+        def __init__(self) -> None:
+            next_eid["val"] += 1
+            self.eid = next_eid["val"]
+
+        def reset(self, *, seed=None, options=None):
+            del seed, options
+            return {"eid": self.eid}, {}
+
+        def step(self, action):
+            return {"eid": self.eid, "a": action}, 0.0, False, False, {}
+
+        async def offload(self) -> None:
+            phase_log.append((self.eid, "offload"))
+
+        async def onload(self) -> None:
+            phase_log.append((self.eid, "onload"))
+
+    class _AsyncStateEnv(Env):
+        def __init__(self) -> None:
+            self.pos = 0
+
+        def reset(self, *, seed=None, options=None):
+            del options
+            self.pos = int(seed or 0)
+            return {"pos": self.pos}, {}
+
+        def step(self, action):
+            self.pos += int(action)
+            return {"pos": self.pos}, 0.0, False, False, {}
+
+        async def get_state(self) -> dict[str, int]:
+            await asyncio.sleep(0)
+            return {"pos": self.pos}
+
+        async def load_state(self, state: dict[str, int]) -> None:
+            await asyncio.sleep(0)
+            self.pos = int(state["pos"])
+
+    async def _run() -> None:
         async with EnvServer(_TrackOffloadEnv, num_envs=2) as srv_phase:
             async with (
                 srv_phase.client() as c1,
@@ -3314,23 +3334,6 @@ def test_collocated_placement_container_isolation_teardown_shield_phase_and_asyn
                     (o2["eid"], "offload"),
                 ]
 
-        # F6: EnvInstaller.verify() succeeds for templated container images without task keys
-        installer = EnvInstaller(env_dir=tmp_path / "inst_root")
-        tpl_manifest = EnvManifest(
-            name="templated_verify_demo",
-            loader=ShellEnv,
-            sandbox="container",
-            image="python:{ver}-slim",
-        )
-        report = await installer.verify(
-            "templated_verify_demo",
-            sandbox=ContainerSandbox(image="python:{ver}-slim"),
-            manifest=tpl_manifest,
-        )
-        assert report.passed is True
-        assert "deferred" in report.detail
-
-        # F7: _handle_fork() awaits async get_state()/load_state()
         async with EnvServer(_AsyncStateEnv, num_envs=3) as srv_fork:
             async with srv_fork.client() as c:
                 await c.reset(seed=7)
@@ -3340,7 +3343,7 @@ def test_collocated_placement_container_isolation_teardown_shield_phase_and_asyn
                 assert obs == {"pos": 15}
                 await b0.close()
 
-    asyncio.run(_run_async())
+    asyncio.run(_run())
 
 
 def test_unbounded_timeout_and_nested_omegaconf_interpolation(monkeypatch):
