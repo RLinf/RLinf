@@ -92,9 +92,11 @@ This logic is largely copied from the Hendrycks' MATH release (math_equivalence)
 - https://github.com/openai/prm800k
 """
 
+import ast
 import contextlib
 import math
 import multiprocessing
+import operator
 import os
 import queue
 import re
@@ -154,6 +156,52 @@ def handle_base(x) -> str:
     return x
 
 
+_ARITH_BINARY_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.Pow: operator.pow,
+}
+_ARITH_UNARY_OPS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+_ARITH_MAX_EXPONENT = 1000
+
+
+def _safe_arith_eval(expr: str) -> float:
+    """Evaluate a numeric expression made only of literals and + - * / **.
+
+    Raises ValueError for anything else, so model-authored text is never executed.
+    """
+
+    def _eval(node: ast.AST) -> float:
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, (int, float))
+            and not isinstance(node.value, bool)
+        ):
+            return node.value
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _ARITH_UNARY_OPS:
+            return _ARITH_UNARY_OPS[type(node.op)](_eval(node.operand))
+        if isinstance(node, ast.BinOp) and type(node.op) in _ARITH_BINARY_OPS:
+            left, right = _eval(node.left), _eval(node.right)
+            if isinstance(node.op, ast.Pow) and abs(right) > _ARITH_MAX_EXPONENT:
+                raise ValueError("exponent too large")
+            return _ARITH_BINARY_OPS[type(node.op)](left, right)
+        raise ValueError(f"unsupported expression: {expr!r}")
+
+    return _eval(ast.parse(expr.strip(), mode="eval"))
+
+
+def _literal_list(text: str) -> Any:
+    """Parse a Python literal without executing it; return None if not a literal."""
+    try:
+        return ast.literal_eval(text)
+    except (ValueError, SyntaxError, MemoryError, RecursionError):
+        return None
+
+
 def handle_pi(string, pi):
     if isinstance(string, str) and r"\pi" in string:
         # Find the first occurrence of "\pi"
@@ -171,9 +219,9 @@ def handle_pi(string, pi):
             # Find the next occurrence of "\pi"
             idx = string.find(r"\pi", idx + 1)
 
-        # Evaluate the expression using eval() function
+        # Evaluate as plain arithmetic; anything else is left unevaluated
         with contextlib.suppress(Exception):
-            string = eval(string)
+            string = _safe_arith_eval(string)
 
     return string
 
@@ -313,9 +361,9 @@ def math_equal(
         and prediction.startswith("[")
         and prediction.endswith("]")
     ):
-        if isinstance(eval(prediction), list):
+        if isinstance(_literal_list(prediction), list):
             try:
-                pred_matrix = eval(prediction)
+                pred_matrix = _literal_list(prediction)
                 # ref_matrix_items = reference.split()[1:-1:2]
                 ref_matrix_items = (
                     reference.lstrip("\\begin{pmatrix}")  # noqa: B005
