@@ -302,6 +302,15 @@ EGL Device ID Out of Range (MUJOCO_EGL_DEVICE_ID)
 
    * Use **osmesa** for rendering by setting ``MUJOCO_GL=osmesa`` and ``PYOPENGL_PLATFORM=osmesa`` in your running script. CPU rendering with osmesa is roughly 10× slower than EGL.
 
+Black Frames in LIBERO
+~~~~~~~~~~~~~~~~~~~~~~
+
+If LIBERO returns black frames only when multiple EGL processes share a GPU, assign one environment worker per GPU. Remove any custom ``process`` settings from the affected environment configs.
+
+Add ``+env.train.use_subproc_vector_env=false`` for training and ``+env.eval.use_subproc_vector_env=false`` for evaluation. Use both if you evaluate during training.
+
+Each worker uses one rendering subprocess across training, evaluation, and all pipeline stages. It steps environments one at a time, which can reduce throughput. To keep separate simulator processes, follow the OSMesa instructions above to render on the CPU.
+
 Vulkan Incompatible GPU Driver
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
