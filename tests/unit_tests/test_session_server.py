@@ -13808,6 +13808,7 @@ class TestTieredPayloadOffload:
         from types import SimpleNamespace
 
         from rlinf.runners.async_agent_runner import AsyncAgentRunner
+        from rlinf.utils.runner_utils import CheckpointManager
 
         class _NoopTimer:
             def __call__(self, _name):
@@ -13819,6 +13820,7 @@ class TestTieredPayloadOffload:
         for fail_in_stop_rollouts in (False, True):
             events: list[str] = []
             runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
+            runner._checkpoint_manager = CheckpointManager()
             runner.global_steps = 0
             runner.max_steps = 1
             runner.run_timer = SimpleNamespace(
