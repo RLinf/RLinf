@@ -70,6 +70,19 @@ from rlinf.scheduler.worker.worker_group import (
     WorkerGroupFuncResult,
 )
 
+
+def _wait_until(predicate, timeout: float = 2.0, poll_interval: float = 0.005) -> bool:
+    """Wait until ``predicate()`` returns truthy without using ``time.sleep``."""
+    waiter = threading.Event()
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        waiter.wait(min(poll_interval, remaining))
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -2940,7 +2953,7 @@ class TestConnectionWorkQueueShutdown:
         shutdown_thread = threading.Thread(target=do_shutdown, daemon=True)
         shutdown_thread.start()
 
-        time.sleep(0.1)
+        assert _wait_until(lambda: wq.shutting_down, timeout=2.0)
         can_finish.set()
         shutdown_thread.join(timeout=5)
 
@@ -3005,7 +3018,6 @@ class TestConnectionWorkQueueShutdown:
         with pytest.raises(TransportError, match="shutting down"):
             wq.enqueue(work, comm_id=0)
 
-        time.sleep(0.1)
         assert result_holder.get("ran") is not True
         assert wq._work_queue.empty()
 
@@ -3013,18 +3025,22 @@ class TestConnectionWorkQueueShutdown:
         """discard_and_shutdown returns False if work doesn't complete in time."""
         wq = self._make_queue()
         started = threading.Event()
+        release = threading.Event()
 
         def hang_work(*_args, **_kwargs):
             started.set()
-            time.sleep(10)
+            release.wait(timeout=5.0)
 
         work = AsyncFuncWork(hang_work)
         wq.enqueue(work, comm_id=0)
         started.wait(timeout=2)
 
-        shutdown_complete, replay_items = wq.discard_and_shutdown(timeout=0.2)
-        assert shutdown_complete is False
-        assert replay_items == []
+        try:
+            shutdown_complete, replay_items = wq.discard_and_shutdown(timeout=0.2)
+            assert shutdown_complete is False
+            assert replay_items == []
+        finally:
+            release.set()
 
     def test_shutdown_returns_pending_work_for_replay(self):
         """Queued work items are returned in comm_id order for replay."""
@@ -3051,7 +3067,7 @@ class TestConnectionWorkQueueShutdown:
 
         shutdown_thread = threading.Thread(target=do_shutdown, daemon=True)
         shutdown_thread.start()
-        time.sleep(0.05)
+        assert _wait_until(lambda: wq.shutting_down, timeout=2.0)
         can_finish.set()
         shutdown_thread.join(timeout=5)
 
@@ -3062,11 +3078,10 @@ class TestConnectionWorkQueueShutdown:
     def test_shutdown_interrupts_retrying_work_for_replay(self):
         """Retrying in-flight work is returned for replay when shutdown starts."""
         wq = self._make_queue()
-        attempt_count = 0
+        attempted = threading.Event()
 
         def retrying_work():
-            nonlocal attempt_count
-            attempt_count += 1
+            attempted.set()
             raise RuntimeError("retry me")
 
         work = AsyncFuncWork(
@@ -3077,9 +3092,7 @@ class TestConnectionWorkQueueShutdown:
         )
         wq.enqueue(work, comm_id=4)
 
-        timeout = time.time() + 2
-        while attempt_count == 0 and time.time() < timeout:
-            time.sleep(0.01)
+        assert attempted.wait(timeout=2.0)
 
         shutdown_complete, replay_items = wq.discard_and_shutdown(timeout=5.0)
         assert shutdown_complete is True
@@ -3248,7 +3261,10 @@ class TestConnectionRaceGuardsDuringScaling:
             return_value=conn_manager,
         )
 
+        notify_started = threading.Event()
+
         def notify_death():
+            notify_started.set()
             try:
                 worker.on_concerned_worker_death(dead_addr)
             finally:
@@ -3259,10 +3275,10 @@ class TestConnectionRaceGuardsDuringScaling:
         try:
             t = threading.Thread(target=notify_death, daemon=True)
             t.start()
-            time.sleep(0.05)
-            # Death notification should be blocked
+            assert notify_started.wait(timeout=2.0)
+            # Death notification should remain blocked while _comm_lock is held.
+            assert not death_finished.wait(timeout=0.05)
             conn_manager.unregister_connection.assert_not_called()
-            assert not death_finished.is_set()
         finally:
             worker._comm_lock.release()
 
@@ -3315,6 +3331,7 @@ class TestConnectionRaceGuardsDuringScaling:
         addrs = [WorkerAddress("self", 0), WorkerAddress("peer", 1)]
         first_failure = threading.Event()
         reset_holds_lock = threading.Event()
+        release_reset = threading.Event()
         done = threading.Event()
         call_count = 0
 
@@ -3331,7 +3348,7 @@ class TestConnectionRaceGuardsDuringScaling:
             first_failure.wait(timeout=2)
             with worker._comm_lock:
                 reset_holds_lock.set()
-                time.sleep(0.1)
+                release_reset.wait(timeout=2.0)
 
         reset_thread = threading.Thread(target=simulated_reset, daemon=True)
         reset_thread.start()
@@ -3344,10 +3361,12 @@ class TestConnectionRaceGuardsDuringScaling:
         op_thread = threading.Thread(target=run_op, daemon=True)
         op_thread.start()
 
-        assert first_failure.wait(timeout=2)
-        assert reset_holds_lock.wait(timeout=2)
-        time.sleep(0.05)
-        assert not done.is_set()
+        try:
+            assert first_failure.wait(timeout=2)
+            assert reset_holds_lock.wait(timeout=2)
+            assert not done.wait(timeout=0.05)
+        finally:
+            release_reset.set()
 
         op_thread.join(timeout=2)
         reset_thread.join(timeout=2)
@@ -3502,13 +3521,14 @@ class TestConnectionResetAndReuse:
         def track_work(*_a, **_kw):
             results.append(True)
 
+        works = []
         for wq in conn._send_work_queues:
             work = AsyncFuncWork(track_work)
+            works.append(work)
             wq.enqueue(work, comm_id=0)
 
-        timeout = time.time() + 2
-        while len(results) < len(conn._send_work_queues) and time.time() < timeout:
-            time.sleep(0.01)
+        for work in works:
+            work.wait()
 
         assert len(results) == len(conn._send_work_queues)
 
@@ -3547,19 +3567,19 @@ class TestConnectionResetAndReuse:
 
         first_queue.enqueue(AsyncFuncWork(blocker), comm_id=6)
         assert started.wait(timeout=2.0)
-        pending_work = AsyncFuncWork(lambda: replayed.append(True))
+        replayed_event = threading.Event()
+        pending_work = AsyncFuncWork(
+            lambda: (replayed.append(True), replayed_event.set())
+        )
         first_queue.enqueue(pending_work, comm_id=7)
 
         t = threading.Thread(target=conn.reset_on_failure, daemon=True)
         t.start()
-        time.sleep(0.05)
+        assert _wait_until(lambda: first_queue.shutting_down, timeout=2.0)
         release.set()
         t.join(timeout=5.0)
 
-        timeout = time.time() + 2
-        while not replayed and time.time() < timeout:
-            time.sleep(0.01)
-
+        assert replayed_event.wait(timeout=2.0)
         assert replayed == [True]
 
 
@@ -3614,6 +3634,7 @@ class TestWorkQueueConcurrency:
         wq = self._make_queue()
         results = []
         lock = threading.Lock()
+        all_done = threading.Event()
         n_threads = 4
         n_items = 10
 
@@ -3624,6 +3645,8 @@ class TestWorkQueueConcurrency:
                 def work_fn(_tid=thread_id, _i=i):
                     with lock:
                         results.append((_tid, _i))
+                        if len(results) == n_threads * n_items:
+                            all_done.set()
 
                 work = AsyncFuncWork(work_fn)
                 wq.enqueue(work, comm_id=comm_id)
@@ -3637,32 +3660,33 @@ class TestWorkQueueConcurrency:
         for t in threads:
             t.join(timeout=5)
 
-        timeout = time.time() + 5
-        while len(results) < n_threads * n_items and time.time() < timeout:
-            time.sleep(0.01)
-
+        assert all_done.wait(timeout=5.0)
         assert len(results) == n_threads * n_items
 
     def test_shutdown_during_enqueue(self):
         """discard_and_shutdown called while items are being enqueued."""
         wq = self._make_queue()
+        first_enqueued = threading.Event()
         enqueue_done = threading.Event()
+        pace = threading.Event()
 
         def enqueue_loop():
             for i in range(20):
                 try:
-                    work = AsyncFuncWork(lambda: time.sleep(0.001))
+                    work = AsyncFuncWork(lambda: pace.wait(0.001))
                     wq.enqueue(work, comm_id=i)
+                    first_enqueued.set()
                 except Exception:
                     break
-                time.sleep(0.005)
+                pace.wait(0.005)
             enqueue_done.set()
 
         t = threading.Thread(target=enqueue_loop, daemon=True)
         t.start()
 
-        time.sleep(0.05)
+        assert first_enqueued.wait(timeout=2.0)
         shutdown_complete, replay_items = wq.discard_and_shutdown(timeout=5.0)
+        pace.set()
         enqueue_done.wait(timeout=5)
         # Should complete without deadlock
         assert shutdown_complete is True
@@ -5862,10 +5886,12 @@ class TestDynamicNodeJoinDiscovery:
             t1.start()
             assert entered_init.wait(timeout=5.0)
 
-            t2 = threading.Thread(target=run_init)
+            t2_started = threading.Event()
+            t2 = threading.Thread(target=lambda: (t2_started.set(), run_init()))
             t2.start()
-            # Give t2 a moment to contend on the init path while t1 is outside _lock.
-            time.sleep(0.05)
+            assert t2_started.wait(timeout=2.0)
+            # Let t2 contend on _init_lock while t1 is blocked inside init.
+            threading.Event().wait(0.05)
             release_init.set()
             t1.join(timeout=5.0)
             t2.join(timeout=5.0)
@@ -5972,8 +5998,10 @@ class TestDynamicNodeJoinDiscovery:
         assert started.wait(timeout=2.0)
 
         wait_exc: list[BaseException] = []
+        waiter_started = threading.Event()
 
         def run_wait():
+            waiter_started.set()
             try:
                 wq.wait_idle()
             except BaseException as exc:
@@ -5981,7 +6009,8 @@ class TestDynamicNodeJoinDiscovery:
 
         waiter = threading.Thread(target=run_wait, daemon=True)
         waiter.start()
-        time.sleep(0.02)
+        assert waiter_started.wait(timeout=2.0)
+        threading.Event().wait(0.02)
         conn.abort_for_dead_peer()
         waiter.join(timeout=2.0)
         release.set()

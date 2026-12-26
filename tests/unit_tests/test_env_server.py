@@ -7219,11 +7219,12 @@ def test_cancel_during_env_build_restart_closed_poisoned_send_fault_and_spec_dir
         monkeypatch.setattr(ProcessSandbox, "clone", _tracking_clone)
 
         host_entered = threading.Event()
+        release_host = threading.Event()
         orig_host_env = ProcessSandbox.host_env
 
         def _slow_host_env(self: ProcessSandbox, factory, **kwargs):
             host_entered.set()
-            time.sleep(0.2)
+            release_host.wait(timeout=2.0)
             return orig_host_env(self, factory, **kwargs)
 
         monkeypatch.setattr(ProcessSandbox, "host_env", _slow_host_env)
@@ -7240,6 +7241,8 @@ def test_cancel_during_env_build_restart_closed_poisoned_send_fault_and_spec_dir
             while not host_entered.is_set():
                 await asyncio.sleep(0.01)
             reset_task.cancel()
+            await asyncio.sleep(0)
+            release_host.set()
             with pytest.raises(asyncio.CancelledError):
                 await reset_task
             assert cloned_sandboxes

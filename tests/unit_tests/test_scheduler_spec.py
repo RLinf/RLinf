@@ -2059,9 +2059,10 @@ class TestSchedulerRuntimeVerification:
                 self.release_blocking.set()
                 # Every enqueued work MUST settle (either ok or TransportError), never hang.
                 deadline = time.monotonic() + 3.0
+                waiter = threading.Event()
                 for _, work in self.works:
                     while not work.done() and time.monotonic() < deadline:
-                        time.sleep(0.01)
+                        waiter.wait(0.005)
                     assert work.done(), "AsyncFuncWork was stranded after PG shutdown!"
                     try:
                         work.wait()
