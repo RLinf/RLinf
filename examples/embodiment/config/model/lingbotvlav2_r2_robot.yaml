@@ -1,0 +1,39 @@
+# Robbyant R2 real-robot LeRobot data and live rollout mapping.
+#   observation.state (34): sorted state keys -- arm joints L[0:7) R[7:14),
+#     base pose [14:17), base velocity [17:20), grippers L[20] R[21], TCP [22:34)
+#   action (16): L arm [0:7), L gripper [7], R arm [8:15), R gripper [15]
+#     (the env's 3 base-velocity dims are appended as zeros by the adapter)
+# Arm actions are positions relative to the current arm state. Effector
+# commands stay absolute. Inference adds the state back before the robot runs.
+states:
+  - observation.state.arm.position:
+      origin_keys:
+        - observation.state: {start: 0, end: 7}
+        - observation.state: {start: 7, end: 14}
+  - observation.state.effector.position:
+      origin_keys:
+        - observation.state: {start: 20, end: 21}
+        - observation.state: {start: 21, end: 22}
+
+actions:
+  - action.arm.position:
+      origin_keys:
+        - action: {start: 0, end: 7}
+        - action: {start: 8, end: 15}
+      subtract_state: true
+      relative_type: delta
+  - action.effector.position:
+      origin_keys:
+        - action: {start: 7, end: 8}
+        - action: {start: 15, end: 16}
+      subtract_state: false
+
+images:
+  - observation.images.camera_top:
+      origin_keys: observation.images.cam_high
+  - observation.images.camera_wrist_left:
+      origin_keys: observation.images.cam_left_wrist
+  - observation.images.camera_wrist_right:
+      origin_keys: observation.images.cam_right_wrist
+
+norm_stats: /path/to/r2_norm_stats.json

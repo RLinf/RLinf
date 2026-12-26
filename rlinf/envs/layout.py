@@ -35,6 +35,12 @@ def _scope_metrics(name: str | None, metrics: dict[str, Any]) -> dict[str, Any]:
     return {f"{name}/{key}": value for key, value in metrics.items()}
 
 
+def env_chunk_steps(env_cfg: DictConfig, num_action_chunks: int) -> int:
+    """Return the number of action chunks in one rollout epoch of ``env_cfg``."""
+    executed = env_cfg.get("execute_steps", None) or int(num_action_chunks)
+    return int(env_cfg.max_steps_per_rollout_epoch) // int(executed)
+
+
 @dataclass(frozen=True)
 class EnvSpec:
     """One env config of a mode and the env worker ranks that host it.
@@ -97,8 +103,12 @@ class EnvSpec:
         return _scope_metrics(self.name, metrics)
 
     def chunk_steps(self, num_action_chunks: int) -> int:
-        """Return the number of action chunks in one rollout epoch."""
-        return self.cfg.max_steps_per_rollout_epoch // num_action_chunks
+        """Return the number of action chunks in one rollout epoch.
+
+        An env that sets ``execute_steps`` runs only that many steps of each
+        chunk, so a rollout epoch holds more chunks.
+        """
+        return env_chunk_steps(self.cfg, num_action_chunks)
 
     def algorithm_cfg(self, algorithm_cfg: DictConfig) -> DictConfig:
         """Return ``algorithm_cfg`` as it applies to this env's data.
@@ -139,6 +149,10 @@ class EnvAssignment:
     def scoped(self, metrics: dict[str, Any]) -> dict[str, Any]:
         """Return ``metrics`` as this env reports them, as :meth:`EnvSpec.scoped`."""
         return _scope_metrics(self.name, metrics)
+
+    def chunk_steps(self, num_action_chunks: int) -> int:
+        """Return the number of action chunks in one rollout epoch."""
+        return env_chunk_steps(self.cfg, num_action_chunks)
 
 
 class EnvLayout:

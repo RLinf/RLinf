@@ -1,0 +1,38 @@
+# Robbyant R2 simulation-collected LeRobot v3.0 dataset mapping.
+#   state (16): interleaved L arm [0:7), L gripper [7], R arm [8:15), R gripper [15]
+#   actions (16): interleaved L arm [0:7), L gripper [7], R arm [8:15), R gripper [15]
+#   cameras: image (head), extra_view_image-0 (left wrist), extra_view_image-1 (right wrist)
+# Maps into the same 55D latent slots as lingbotvlav2_r2_robot.yaml so checkpoints
+# trained on simulation demonstrations deploy directly on the real R2 robot.
+states:
+  - observation.state.arm.position:
+      origin_keys:
+        - state: {start: 0, end: 7}
+        - state: {start: 8, end: 15}
+  - observation.state.effector.position:
+      origin_keys:
+        - state: {start: 7, end: 8}
+        - state: {start: 15, end: 16}
+
+actions:
+  - action.arm.position:
+      origin_keys:
+        - actions: {start: 0, end: 7}
+        - actions: {start: 8, end: 15}
+      subtract_state: true
+      relative_type: delta
+  - action.effector.position:
+      origin_keys:
+        - actions: {start: 7, end: 8}
+        - actions: {start: 15, end: 16}
+      subtract_state: false
+
+images:
+  - observation.images.camera_top:
+      origin_keys: image
+  - observation.images.camera_wrist_left:
+      origin_keys: extra_view_image-0
+  - observation.images.camera_wrist_right:
+      origin_keys: extra_view_image-1
+
+norm_stats: /path/to/r2_sim_norm_stats.json

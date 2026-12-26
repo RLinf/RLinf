@@ -68,6 +68,27 @@ def resolve_image_size(data_config: dict[str, Any]) -> int:
     return int(data_config.get("img_size", _DEFAULT_IMAGE_SIZE))
 
 
+def parse_vision_lr_multiplier(
+    value: Any, *, field_name: str = "vision_lr_multiplier"
+) -> float:
+    """Validate and coerce ``vision_lr_multiplier`` to a positive finite float."""
+    if value is None or isinstance(value, bool):
+        raise ValueError(
+            f"LingBot-VLA V2 SFT requires {field_name} > 0, got {value!r}."
+        )
+    try:
+        multiplier = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"LingBot-VLA V2 SFT requires {field_name} > 0, got {value!r}."
+        ) from exc
+    if not (multiplier > 0.0 and multiplier != float("inf")):
+        raise ValueError(
+            f"LingBot-VLA V2 SFT requires {field_name} > 0, got {value!r}."
+        )
+    return multiplier
+
+
 _TRAINABLE_PARTS = (
     ".qwen_expert.",
     ".state_proj.",
@@ -248,6 +269,10 @@ def validate_lingbotvlav2_sft_cfg(cfg: DictConfig) -> None:
         raise ValueError(
             "LingBot-VLA V2 SFT does not support data.val_data_paths; keep it null."
         )
+    parse_vision_lr_multiplier(
+        model_cfg.get("vision_lr_multiplier", 1.0),
+        field_name="actor.model.vision_lr_multiplier",
+    )
     if cfg.actor.get("enable_offload", False):
         raise ValueError(
             "LingBot-VLA V2 SFT does not support actor.enable_offload=true."
@@ -370,8 +395,21 @@ def build_vla_policy(
     latent_dim = int(model_config.max_action_dim)
     if config.num_action_chunks != horizon:
         raise ValueError("num_action_chunks must match the V2 checkpoint horizon")
-    if config.action_dim != 14 or model_config.max_state_dim != 55:
-        raise ValueError("This V2 adapter requires RoboTwin 14D controls and 55D state")
+    pad_action_dim = int(
+        OmegaConf.select(config, "lingbotvlav2.pad_action_dim", default=0)
+    )
+    decoded_action_dim = int(config.action_dim) - pad_action_dim
+    if pad_action_dim < 0 or decoded_action_dim <= 0:
+        raise ValueError(
+            "Expected 0 <= lingbotvlav2.pad_action_dim < action_dim "
+            f"{config.action_dim}, got {pad_action_dim}."
+        )
+    if decoded_action_dim > latent_dim or model_config.max_state_dim != 55:
+        raise ValueError(
+            f"Expected decoded action dim <= max_action_dim={latent_dim} "
+            f"and max_state_dim=55, got {decoded_action_dim} and "
+            f"max_state_dim={model_config.max_state_dim}."
+        )
 
     apply_lingbot_qwen3_vl_patch()
     apply_lingbot_qwen2_patch()

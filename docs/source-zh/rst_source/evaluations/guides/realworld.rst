@@ -17,7 +17,7 @@ RealWorld 评测
    .. grid-item-card:: 支持模型
       :text-align: center
 
-      OpenPI π₀ / π₀.₅ · DreamZero
+      OpenPI π₀ / π₀.₅ · DreamZero · LingbotVLA 2.0
 
    .. grid-item-card:: 配置目录
       :text-align: center
@@ -160,6 +160,9 @@ RealWorld 评测
       * - ``realworld_ur5e_openpi_pi05_eval.yaml``
         - :doc:`UR5e <../../examples/embodied/ur5e>`\ （单机）
         - π₀.₅
+      * - ``realworld_r2_lingbotvlav2_eval.yaml``
+        - :doc:`Robbyant R2 <../../examples/embodied/sft_lingbotvlav2>`\ （单机或双节点）
+        - LingbotVLA 2.0
 
    真机配置需重点核对以下字段：
 

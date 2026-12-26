@@ -802,12 +802,18 @@ jobs:
             # -------------------- Unit Test Sub-filters --------------------
             unit_all: &unit_all
               - *shared
-              - 'examples/embodiment/config/model/lingbotvlav2.yaml'
+              - 'examples/embodiment/config/env/realworld_r2_joint.yaml'
+              - 'examples/embodiment/config/model/lingbotvlav2*.yaml'
+              - 'examples/sft/config/lingbotvlav2_r2_real.yaml'
               - 'examples/sft/config/model/lingbotvlav2.yaml'
+              - 'examples/sft/config/realworld_r2_sft_lingbotvlav2.yaml'
               - 'examples/sft/config/robotwin_sft_lingbotvlav2.yaml'
+              - 'evaluations/realworld/realworld_r2_lingbotvlav2_eval.yaml'
               - 'evaluations/robotwin/robotwin_click_bell_lingbotvlav2*eval.yaml'
               - 'rlinf/models/embodiment/lingbotvlav2/**'
+              - 'toolkits/lerobot/compute_lingbotvlav2_norm_stats.py'
               - 'toolkits/lerobot/convert_robotwin_to_lerobot.py'
+              - 'toolkits/lerobot/replay_lingbotvlav2.py'
               - 'cli/**'
               - 'rlinf/workers/actor/fsdp_prefix_off_policy_worker.py'
               - 'rlinf/workers/sft/fsdp_steam_sft_worker.py'

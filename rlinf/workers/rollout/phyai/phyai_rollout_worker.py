@@ -194,15 +194,15 @@ class PhyAIRolloutWorker(Worker):
         self.per_node_eval_batch_size = (
             self.eval_batch_size // self._world_size if self.enable_eval else 0
         )
+        from rlinf.envs.layout import env_chunk_steps
+
         self.n_train_chunk_steps = (
-            int(train_env_cfg.max_steps_per_rollout_epoch)
-            // int(self.model_cfg.num_action_chunks)
+            env_chunk_steps(train_env_cfg, self.model_cfg.num_action_chunks)
             if self.enable_train
             else 0
         )
         self.n_eval_chunk_steps = (
-            int(eval_env_cfg.max_steps_per_rollout_epoch)
-            // int(self.model_cfg.num_action_chunks)
+            env_chunk_steps(eval_env_cfg, self.model_cfg.num_action_chunks)
             if self.enable_eval
             else 0
         )

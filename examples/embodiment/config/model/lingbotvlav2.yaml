@@ -15,3 +15,4 @@ value_head:
   activation: relu
 lingbotvlav2:
   attention_implementation: eager
+  eval_zero_noise: false

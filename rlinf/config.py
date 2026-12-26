@@ -1849,9 +1849,29 @@ def validate_eval_env_cfg(
             "env.eval.total_num_envs // env_world_size // rollout.pipeline_stage_num "
             f"must be divisible by {env_path}.group_size"
         )
-        assert eval_env_cfg.max_steps_per_rollout_epoch % num_action_chunks == 0, (
+        execute_steps = eval_env_cfg.get("execute_steps", None)
+        if execute_steps is not None:
+            if eval_env_cfg.get("env_type", None) != "real":
+                raise ValueError(
+                    f"{env_path}.execute_steps is only supported when "
+                    f"{env_path}.env_type='real', got "
+                    f"{eval_env_cfg.get('env_type', None)!r}."
+                )
+            if (
+                isinstance(execute_steps, bool)
+                or not isinstance(execute_steps, int)
+                or not (1 <= execute_steps <= num_action_chunks)
+            ):
+                raise ValueError(
+                    f"{env_path}.execute_steps must be an int in [1, "
+                    f"actor.model.num_action_chunks ({num_action_chunks})], "
+                    f"got {execute_steps!r}."
+                )
+        epoch_chunk_steps = execute_steps or num_action_chunks
+        assert eval_env_cfg.max_steps_per_rollout_epoch % epoch_chunk_steps == 0, (
             f"{env_path}.max_steps_per_rollout_epoch must be divisible by "
-            f"actor.model.num_action_chunks ({num_action_chunks}), got "
+            f"{env_path}.execute_steps, or by actor.model.num_action_chunks "
+            f"({num_action_chunks}) when it is unset, got "
             f"{eval_env_cfg.max_steps_per_rollout_epoch}."
         )
     return eval_envs_per_stage
@@ -2762,6 +2782,14 @@ def validate_embodied_cfg(cfg):
         assert cfg.env.train.total_num_envs // env_world_size // stage_num > 0, (
             "env.train.total_num_envs // env_world_size // rollout.pipeline_stage_num must be greater than 0"
         )
+        for env_path, train_env_cfg in EnvLayout.env_cfgs(
+            cfg.env.train, "env.train"
+        ).items():
+            if train_env_cfg.get("execute_steps", None) is not None:
+                raise ValueError(
+                    f"{env_path}.execute_steps is only supported under env.eval "
+                    "with env_type='real', not in training environments."
+                )
         train_layout = EnvLayout(cfg.env.train, env_world_size, "env.train")
         actor_world_size = component_placement.get_world_size("actor")
         if model_type == SupportedModel.LINGBOTVLAV2 and algorithm_cfg.get(

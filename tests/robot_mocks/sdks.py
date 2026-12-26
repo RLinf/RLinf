@@ -332,6 +332,52 @@ def airbot() -> dict[str, types.ModuleType]:
     }
 
 
+def nominal_r2_urdf() -> str:
+    """Return a URDF holding the waist and arm joints at their nominal values."""
+    from rlinf.robotics.parts.arms import r2 as r2_driver
+    from rlinf.robotics.parts.arms.r2_urdf import R2_WAIST_JOINTS, r2_arm_joints
+
+    def joint(name, parent, child, kind, xyz, rpy, axis):
+        tail = "" if kind == "fixed" else f'<axis xyz="{" ".join(map(str, axis))}"/>'
+        return (
+            f'<joint name="{name}" type="{kind}"><parent link="{parent}"/>'
+            f'<child link="{child}"/><origin xyz="{" ".join(map(str, xyz))}" '
+            f'rpy="{" ".join(map(str, rpy))}"/>{tail}</joint>'
+        )
+
+    joints, link = [], "base_link"
+    for index, (name, (xyz, axis)) in enumerate(
+        zip(R2_WAIST_JOINTS, r2_driver._R2_WAIST_URDF_CHAIN)
+    ):
+        joints.append(
+            joint(name, link, f"waist_{index}", "revolute", xyz, (0, 0, 0), axis)
+        )
+        link = f"waist_{index}"
+    top = link
+    for side, chain in (
+        ("left", r2_driver._R2_LEFT_ARM_URDF_CHAIN),
+        ("right", r2_driver._R2_RIGHT_ARM_URDF_CHAIN),
+    ):
+        link = top
+        for index, (name, (kind, xyz, rpy, axis)) in enumerate(
+            zip(r2_arm_joints(side), chain)
+        ):
+            child = f"{side}_{index}"
+            joints.append(
+                joint(
+                    name,
+                    link,
+                    child,
+                    "revolute" if kind == "rev" else "fixed",
+                    xyz,
+                    rpy,
+                    axis,
+                )
+            )
+            link = child
+    return '<robot name="R2">' + "".join(joints) + "</robot>"
+
+
 class R2Controller:
     """A simulated R2 motion controller behind the robot's RFrame/ROS 2 interface.
 
@@ -368,6 +414,8 @@ class R2Controller:
         self.shut_down = False
         #: Set to make every send fail while ROS 2 stays up.
         self.send_fails = False
+        #: URDF text published on ``/robot_description``; empty publishes none.
+        self.robot_description = nominal_r2_urdf()
         #: Clear to make clearing faults leave the controller's fault in place.
         self.clearable = True
         #: Set to publish no joint states, as a robot whose motion node is down.
@@ -648,6 +696,16 @@ def r2(controller: Optional[R2Controller] = None) -> dict[str, types.ModuleType]
         def create_client(self, srv_cls: Any, name: str) -> _Client:
             return _Client(name)
 
+        def create_subscription(
+            self, _msg_cls: Any, topic: str, callback: Any, _qos: Any
+        ) -> str:
+            if topic == "/robot_description" and controller.robot_description:
+                callback(types.SimpleNamespace(data=controller.robot_description))
+            return topic
+
+        def destroy_subscription(self, _subscription: Any) -> None:
+            return None
+
         def destroy_node(self) -> None:
             controller.stop()
 
@@ -689,16 +747,29 @@ def r2(controller: Optional[R2Controller] = None) -> dict[str, types.ModuleType]
     diag_srv = module("rdiagnostic_msgs.srv", ClearFaults=_service())
     std_srv = module("std_srvs.srv", Trigger=_service(), SetBool=_service(data=False))
     system_srv = module("system_msgs.srv", PowerCtrl=_service(cmd=0))
+    qos_mod = module(
+        "rclpy.qos",
+        QoSProfile=lambda **fields: types.SimpleNamespace(**fields),
+        DurabilityPolicy=types.SimpleNamespace(TRANSIENT_LOCAL=1),
+        ReliabilityPolicy=types.SimpleNamespace(RELIABLE=1),
+    )
+    std_msg = module("std_msgs.msg", String=_message("String"))
     rclpy_mod = module(
         "rclpy",
         ok=lambda: not controller.shut_down,
         init=lambda *_a, **_k: None,
         create_node=lambda _name: _Node(),
         spin_until_future_complete=lambda *_a, **_k: None,
+        spin_once=lambda *_a, **_k: None,
+        qos=qos_mod,
     )
+    rclpy_mod.__path__ = []
     return {
         "rframe": rframe_mod,
         "rclpy": rclpy_mod,
+        "rclpy.qos": qos_mod,
+        "std_msgs": module("std_msgs", msg=std_msg),
+        "std_msgs.msg": std_msg,
         "r2_motion_msgs": module("r2_motion_msgs", msg=r2_msg, srv=r2_srv),
         "r2_motion_msgs.msg": r2_msg,
         "r2_motion_msgs.srv": r2_srv,

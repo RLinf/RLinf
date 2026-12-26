@@ -6836,6 +6836,46 @@ def test_lekiwi_stops_before_camera_retries_and_error(monkeypatch):
             env.close()
 
 
+def _chunk_env(execute_steps):
+    """A RealEnv whose step() is the only stand-in, so chunk_step runs as shipped."""
+    from rlinf.envs.real.env import RealWorldEnv
+
+    env = object.__new__(RealWorldEnv)
+    env.cfg = OmegaConf.create(
+        {} if execute_steps is None else {"execute_steps": execute_steps}
+    )
+    env.num_envs = 1
+    env.auto_reset = False
+    env.ignore_terminations = False
+    env.env = SimpleNamespace(envs=[])
+    env.stepped = []
+
+    def step(actions, auto_reset=False):
+        env.stepped.append(np.asarray(actions).copy())
+        return (
+            {"main_images": None},
+            torch.zeros(1),
+            torch.zeros(1, dtype=torch.bool),
+            torch.zeros(1, dtype=torch.bool),
+            {},
+        )
+
+    env.step = step
+    return env
+
+
+@pytest.mark.parametrize(("execute_steps", "expected"), [(None, 8), (3, 3), (20, 8)])
+def test_real_env_chunk_step_executes_only_the_configured_head(execute_steps, expected):
+    env = _chunk_env(execute_steps)
+    chunk = np.arange(8, dtype=np.float32).reshape(1, 8, 1).repeat(2, axis=2)
+
+    obs_list, rewards, terminations, truncations, infos_list = env.chunk_step(chunk)
+
+    assert [float(a[0, 0]) for a in env.stepped] == list(range(expected))
+    assert len(obs_list) == len(infos_list) == expected
+    assert rewards.shape == terminations.shape == truncations.shape == (1, expected)
+
+
 def test_record_video_skips_frames_a_chunk_did_not_render(tmp_path):
     from rlinf.envs.wrappers.record_video import RecordVideo
 
@@ -8409,3 +8449,338 @@ def test_ur_collection_binary_gripper_buttons_and_reset(
             assert opened["state"]["gripper_position"][0] == pytest.approx(0.085)
         finally:
             env.close()
+
+
+def test_r2_policy_max_joint_step_bounds_each_commanded_step():
+    """A policy's absolute joint targets advance at most the bound per step.
+
+    The streamed setpoints that reach the controller never run further from
+    the starting joints than the steps sent so far allow, however far away
+    the policy's target is.
+    """
+    import time
+
+    from robot_mocks import mocked_sdks
+
+    from rlinf.envs.real.r2 import R2ReachEnv
+    from rlinf.robotics import R2Config
+
+    step, steps = 0.02, 3
+    with mocked_sdks() as made:
+        controller = made["rframe"].controller
+        env = R2ReachEnv(
+            override_cfg={
+                "is_dummy": False,
+                "enable_camera_player": False,
+                "step_frequency": 10000.0,
+                "policy_max_joint_step": step,
+                "reset_on_init": False,
+            },
+            worker_info=None,
+            robot_info=_robot_info(R2Config(enable_base=False, cameras=[])),
+            env_idx=0,
+        )
+        try:
+            q0 = env._get_observation()["state"]["arm_joint_position"].copy()
+            action = np.zeros(env.action_space.shape, dtype=np.float32)
+            action[0:7] = q0[0:7] + 0.3
+            action[8:15] = q0[7:14] - 0.3
+            action[7] = action[15] = 1.0
+            with controller.lock:
+                controller.frames.clear()
+            for _ in range(steps):
+                env.step(action)
+                time.sleep(0.2)
+            with controller.lock:
+                frames = [np.asarray(f[1], dtype=np.float64) for f in controller.frames]
+            arm = slice(len(controller.WAIST), len(controller.WAIST) + 14)
+            moved = np.stack([f[arm] for f in frames]) - q0
+            assert np.abs(moved).max() <= steps * step + 1e-4
+            assert moved[-1, 0] > 0 and moved[-1, 7] < 0
+        finally:
+            env.close()
+
+
+def test_r2_policy_max_joint_offset_keeps_arms_near_the_episode_start():
+    """However many steps a far target gets, the arms stay in the start band."""
+    import time
+
+    from robot_mocks import mocked_sdks
+
+    from rlinf.envs.real.r2 import R2ReachEnv
+    from rlinf.robotics import R2Config
+
+    band = 0.05
+    with mocked_sdks() as made:
+        controller = made["rframe"].controller
+        env = R2ReachEnv(
+            override_cfg={
+                "is_dummy": False,
+                "enable_camera_player": False,
+                "step_frequency": 10000.0,
+                "policy_max_joint_step": 0.02,
+                "policy_max_joint_offset": band,
+                "reset_on_init": False,
+                "reset_on_episode": False,
+            },
+            worker_info=None,
+            robot_info=_robot_info(R2Config(enable_base=False, cameras=[])),
+            env_idx=0,
+        )
+        try:
+            q0 = env.reset()[0]["state"]["arm_joint_position"].copy()
+            action = np.zeros(env.action_space.shape, dtype=np.float32)
+            action[0:7] = q0[0:7] + 0.3
+            action[8:15] = q0[7:14] - 0.3
+            action[7] = action[15] = 1.0
+            for _ in range(6):
+                env.step(action)
+                time.sleep(0.1)
+            with controller.lock:
+                frames = [np.asarray(f[1], dtype=np.float64) for f in controller.frames]
+            arm = slice(len(controller.WAIST), len(controller.WAIST) + 14)
+            moved = np.stack([f[arm] for f in frames]) - q0
+            # The setpoint stream may overshoot a target by less than one
+            # step while it settles; it never runs on toward the far target.
+            assert np.abs(moved).max() <= band + 0.02
+            assert np.abs(moved[-1]).max() <= band + 0.02
+            assert moved[-1, 0] > band / 2 and moved[-1, 7] < -band / 2
+        finally:
+            env.close()
+
+
+def test_r2_reset_moves_arms_head_and_grippers_to_the_start_pose():
+    """A reset brings the arms, the head, and the grippers to the start pose."""
+    from robot_mocks import mocked_sdks
+
+    from rlinf.envs.real.r2 import R2ReachEnv
+    from rlinf.robotics import R2Config
+
+    arms = [-0.5864, 1.0891, 0.4922, -1.0769, -0.9303, 0.843, -0.6004]
+    arms += [-0.6353, -1.2008, 0.4904, 1.0751, -1.124, 0.8674, 0.5986]
+    neck = [0.007, -0.6824]
+    with mocked_sdks() as made:
+        controller = made["rframe"].controller
+        env = R2ReachEnv(
+            override_cfg={
+                "is_dummy": False,
+                "enable_camera_player": False,
+                "step_frequency": 10000.0,
+                "reset_on_init": False,
+                "reset_on_episode": True,
+                "reset_joint_qpos": arms,
+                "reset_neck_qpos": neck,
+                "reset_gripper_position": 1.0,
+                "reset_duration": 0.2,
+                "task_description": "pick up the rubik's cube and place it in the bowl",
+            },
+            worker_info=None,
+            robot_info=_robot_info(R2Config(enable_base=False, cameras=[])),
+            env_idx=0,
+        )
+        try:
+            assert (
+                env.task_description
+                == "pick up the rubik's cube and place it in the bowl"
+            )
+            with controller.lock:
+                for name in ("J_LeftGripper", "J_RightGripper"):
+                    controller.joints[name] = 0.0
+            obs, _ = env.reset()
+            state = obs["state"]
+            assert np.allclose(state["arm_joint_position"], arms, atol=1e-3)
+            # Fully open, as far as each gripper's minimum closure allows.
+            host = env.robot.child("left").child("arm").owner
+            widest = 1.0 - np.asarray(host.gripper_min_closure)
+            assert np.allclose(state["gripper_position"], widest, atol=1e-3)
+            with controller.lock:
+                measured_neck = [controller.joints[j] for j in controller.neck]
+            assert np.allclose(measured_neck, neck, atol=1e-3)
+        finally:
+            env.close()
+
+
+def test_r2_policy_limits_use_feedback_received_after_the_observation():
+    """Both the held arm and the moving arm use feedback at dispatch."""
+    from robot_mocks import mocked_sdks
+
+    from rlinf.envs.real.r2 import R2ReachEnv
+    from rlinf.robotics import R2Config
+
+    with mocked_sdks() as made:
+        controller = made["rframe"].controller
+        hardware = R2Config(
+            enable_base=False, cameras=[], motion_profile={"max_extrapolation_s": 0.0}
+        )
+        env = R2ReachEnv(
+            override_cfg={
+                "enable_camera_player": False,
+                "step_frequency": 4.0,
+                "policy_max_joint_step": 0.03,
+                "policy_max_joint_offset": 1.3,
+                "hold_arms": ["left"],
+                "reset_on_init": False,
+                "reset_on_episode": False,
+            },
+            robot_info=_robot_info(hardware),
+        )
+        try:
+            env.reset()
+            with controller.lock:
+                controller.joints[controller.LEFT[0]] = 0.12
+                controller.joints[controller.RIGHT[-1]] = 0.64
+                controller.joints[controller.GRIPPERS[0]] = 0.57
+                controller.frames.clear()
+            controller.deliver("/robotic/joint_states", controller.joint_state)
+            action = np.ones(env.action_space.shape, dtype=np.float32)
+            env.step(action)
+            with controller.lock:
+                frames = list(controller.frames)
+            assert frames
+            start = len(controller.WAIST)
+            for _, joints, left_closure, _ in frames:
+                assert joints[start] == pytest.approx(0.12, abs=1e-5)
+                assert left_closure == pytest.approx(0.57, abs=1e-5)
+                assert abs(joints[start + 13] - 0.64) <= 0.03001
+            assert frames[-1][1][start + 13] > 0.66
+        finally:
+            env.close()
+
+
+def test_r2_hold_arms_keeps_a_held_arm_at_its_measured_pose():
+    """A held arm ignores policy joint and gripper targets; the other arm follows them."""
+    import time
+
+    from robot_mocks import mocked_sdks
+
+    from rlinf.envs.real.r2 import R2ReachEnv
+    from rlinf.robotics import R2Config
+
+    with mocked_sdks() as made:
+        controller = made["rframe"].controller
+        env = R2ReachEnv(
+            override_cfg={
+                "is_dummy": False,
+                "enable_camera_player": False,
+                "step_frequency": 10000.0,
+                "policy_max_joint_step": 0.05,
+                "reset_on_init": False,
+                "reset_on_episode": False,
+                "hold_arms": ["left"],
+            },
+            worker_info=None,
+            robot_info=_robot_info(R2Config(enable_base=False, cameras=[])),
+            env_idx=0,
+        )
+        try:
+            q0 = env._get_observation()["state"]["arm_joint_position"].copy()
+            action = np.zeros(env.action_space.shape, dtype=np.float32)
+            action[0:7] = q0[0:7] + 0.4
+            action[8:15] = q0[7:14] - 0.4
+            action[7] = 0.0
+            action[15] = 1.0
+            for _ in range(4):
+                env.step(action)
+                time.sleep(0.1)
+            with controller.lock:
+                frames = [np.asarray(f[1], dtype=np.float64) for f in controller.frames]
+            arm = slice(len(controller.WAIST), len(controller.WAIST) + 14)
+            moved = np.stack([f[arm] for f in frames]) - q0
+            # Left arm never moved toward the policy's +0.4 target.
+            assert np.abs(moved[:, :7]).max() <= 1e-3
+            # Right arm followed its -0.4 target.
+            assert moved[-1, 7:].min() <= -0.05
+            assert moved[-1, 7:].mean() <= -0.05
+        finally:
+            env.close()
+
+
+def test_r2_step_paces_before_observing_and_disables_extrapolation():
+    """step() waits for the control period before observing and keeps monotonic moves oscillation-free."""
+    from robot_mocks import mocked_sdks
+
+    from rlinf.envs.real.r2 import R2ReachEnv
+    from rlinf.robotics import R2Config
+
+    with mocked_sdks():
+        env = R2ReachEnv(
+            override_cfg={
+                "is_dummy": False,
+                "enable_camera_player": False,
+                "step_frequency": 5.0,
+                "policy_max_joint_step": 0.03,
+                "reset_on_init": False,
+                "reset_on_episode": False,
+            },
+            worker_info=None,
+            robot_info=_robot_info(R2Config(enable_base=False, cameras=[])),
+            env_idx=0,
+        )
+        try:
+            owner = env.robot.owners()[0]
+            assert owner.motion_profile.max_extrapolation_s == 0.0
+
+            obs0, _ = env.reset()
+            q_prev = obs0["state"]["arm_joint_position"].copy()
+            action = np.zeros(env.action_space.shape, dtype=np.float32)
+            action[0:7] = q_prev[0:7]
+            action[8:15] = q_prev[7:14] - 0.5
+            action[7] = action[15] = 1.0
+
+            r7_history = [float(q_prev[13])]
+            for _ in range(4):
+                obs, _, _, _, _ = env.step(action)
+                r7_now = float(obs["state"]["arm_joint_position"][13])
+                # Returned observation reflects post-pace motion, advancing monotonically.
+                assert r7_now < r7_history[-1] - 0.015
+                assert r7_history[-1] - r7_now <= 0.031
+                r7_history.append(r7_now)
+        finally:
+            env.close()
+
+
+def test_r2_camera_image_size_and_center_crop():
+    """R2Env defaults to full-FOV 256x256 frames and optionally center-crops."""
+    from rlinf.envs.real.r2 import R2ReachEnv
+    from rlinf.robotics import R2Config
+
+    # Rectangular 480x640 image with bright markers only in the left/right outer margins.
+    raw = np.zeros((480, 640, 3), dtype=np.uint8)
+    raw[:, :40] = 255
+    raw[:, -40:] = 255
+
+    env_full = R2ReachEnv(
+        override_cfg={"is_dummy": True, "enable_camera_player": False},
+        worker_info=None,
+        robot_info=_robot_info(R2Config(enable_base=False, cameras=["head"])),
+        env_idx=0,
+    )
+    try:
+        assert env_full.observation_space["frames"]["head"].shape == (256, 256, 3)
+        full_frame = env_full._crop_frame(raw, (256, 256))
+        assert full_frame.shape == (256, 256, 3)
+        # Outer margin markers are preserved without center-cropping.
+        assert full_frame[:, 0, 0].mean() > 200
+        assert full_frame[:, -1, 0].mean() > 200
+    finally:
+        env_full.close()
+
+    env_crop = R2ReachEnv(
+        override_cfg={
+            "is_dummy": True,
+            "enable_camera_player": False,
+            "camera_image_size": [128, 128],
+            "camera_center_crop": True,
+        },
+        worker_info=None,
+        robot_info=_robot_info(R2Config(enable_base=False, cameras=["head"])),
+        env_idx=0,
+    )
+    try:
+        assert env_crop.observation_space["frames"]["head"].shape == (128, 128, 3)
+        cropped = env_crop._crop_frame(raw, (128, 128))
+        assert cropped.shape == (128, 128, 3)
+        # Center-crop removes the outer 80 px on each side, leaving an all-black square.
+        assert cropped.max() == 0
+    finally:
+        env_crop.close()

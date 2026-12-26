@@ -3848,6 +3848,292 @@ def test_lingbotvlav2_sft_dataloader_validation(tmp_path):
         build_lingbotvlav2_sft_dataloader(cfg, 1, 0, "manifest.txt")
 
 
+def test_lingbotvlav2_step_aligned_sampler_truncates_and_resumes():
+    from rlinf.data.datasets.lingbotvlav2 import _StepAlignedDistributedSampler
+
+    dataset = torch.arange(17)
+    rank0 = _StepAlignedDistributedSampler(
+        dataset,
+        num_replicas=2,
+        rank=0,
+        shuffle=False,
+        seed=42,
+        step_batch_size=4,
+    )
+    rank1 = _StepAlignedDistributedSampler(
+        dataset,
+        num_replicas=2,
+        rank=1,
+        shuffle=False,
+        seed=42,
+        step_batch_size=4,
+    )
+    assert len(rank0) == 8
+    assert len(rank1) == 8
+    full_rank0 = list(rank0)
+    assert len(full_rank0) == 8
+    assert set(full_rank0).isdisjoint(set(rank1))
+
+    it = iter(rank0)
+    prefix = [next(it), next(it), next(it)]
+    saved = rank0.state_dict()
+    resumed = _StepAlignedDistributedSampler(
+        dataset,
+        num_replicas=2,
+        rank=0,
+        shuffle=False,
+        seed=42,
+        step_batch_size=4,
+    )
+    resumed.load_state_dict(saved)
+    assert prefix + list(resumed) == full_rank0
+
+
+def test_compute_lingbotvlav2_norm_stats_chunks_relative_and_floors_narrow_dims(
+    tmp_path,
+):
+    import subprocess
+    import sys
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    root = Path(__file__).resolve().parents[2]
+    script = root / "toolkits/lerobot/compute_lingbotvlav2_norm_stats.py"
+
+    dataset_root = tmp_path / "r2_dataset"
+    parquet_dir = dataset_root / "data/chunk-000"
+    parquet_dir.mkdir(parents=True)
+    # Out-of-order frames across two episodes; dim 1 of state/actions is constant (gripper).
+    table = pa.table(
+        {
+            "episode_index": [0, 0, 1],
+            "frame_index": [1, 0, 0],
+            "state": [[10.0, 0.5], [0.0, 0.5], [20.0, 0.5]],
+            "actions": [[13.0, 0.5], [2.0, 0.5], [25.0, 0.5]],
+        }
+    )
+    pq.write_table(table, parquet_dir / "file-000.parquet")
+
+    stats_path = tmp_path / "stats/norm_stats.json"
+    robot_cfg_path = tmp_path / "r2.yaml"
+    robot_cfg_path.write_text(
+        "\n".join(
+            [
+                "states:",
+                "  - observation.state.arm.position:",
+                "      origin_keys:",
+                "        - state: {start: 0, end: 1}",
+                "  - observation.state.effector.position:",
+                "      origin_keys:",
+                "        - state: {start: 1, end: 2}",
+                "actions:",
+                "  - action.arm.position:",
+                "      origin_keys:",
+                "        - actions: {start: 0, end: 1}",
+                "      subtract_state: true",
+                "      relative_type: delta",
+                "  - action.effector.position:",
+                "      origin_keys:",
+                "        - actions: {start: 1, end: 2}",
+                "      subtract_state: false",
+                f"norm_stats: {stats_path}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        filter(None, [str(root), env.get("PYTHONPATH")])
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--dataset-root",
+            str(dataset_root),
+            "--robot-config",
+            str(robot_cfg_path),
+            "--chunk-size",
+            "2",
+            "--min-range",
+            "0.2",
+        ],
+        cwd=root,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(stats_path.read_text(encoding="utf-8"))
+    assert payload["count"] == 3
+    norm_stats = payload["norm_stats"]
+
+    # Episode 0 sorted frames: state=[0, 10], actions=[2, 13] -> windows [[2, 13], [13, 13]]
+    # minus state [[0], [10]] => [[2, 13], [3, 3]]. Episode 1: [[25, 25]] - [[20]] => [[5, 5]].
+    expected_arm_deltas = np.array([2.0, 13.0, 3.0, 3.0, 5.0, 5.0])
+    assert norm_stats["action.arm.position"]["mean"] == pytest.approx(
+        [float(expected_arm_deltas.mean())]
+    )
+    assert norm_stats["action.arm.position"]["std"] == pytest.approx(
+        [float(expected_arm_deltas.std())]
+    )
+    # Constant effector=0.5 has 0 range < min_range=0.2, so std is floored to 0.05
+    # and q01/q99 widen to 0.5 +/- 0.1.
+    assert norm_stats["action.effector.position"]["std"] == pytest.approx([0.05])
+    assert norm_stats["action.effector.position"]["q01"] == pytest.approx([0.4])
+    assert norm_stats["action.effector.position"]["q99"] == pytest.approx([0.6])
+
+
+def test_replay_lingbotvlav2_supports_real_and_sim_robot_configs_and_writes_summary(
+    tmp_path,
+):
+    import io
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from PIL import Image
+
+    from rlinf.models.embodiment.lingbotvlav2.utils import EvalNoiseSampler
+    from toolkits.lerobot.replay_lingbotvlav2 import (
+        load_action_names,
+        load_episodes,
+        load_model_config,
+        load_tasks,
+        parse_robot_schema,
+        run_replay,
+    )
+
+    root = Path(__file__).resolve().parents[2]
+    real_robot_cfg = (
+        root / "examples/embodiment/config/model/lingbotvlav2_r2_robot.yaml"
+    )
+    sim_robot_cfg = (
+        root / "examples/embodiment/config/model/lingbotvlav2_r2_sim_robot.yaml"
+    )
+    assert parse_robot_schema(real_robot_cfg) == (
+        "observation.state",
+        "action",
+        16,
+        (
+            "observation.images.cam_high",
+            "observation.images.cam_left_wrist",
+            "observation.images.cam_right_wrist",
+        ),
+    )
+    state_col, action_col, action_dim, cameras = parse_robot_schema(sim_robot_cfg)
+    assert (state_col, action_col, action_dim, cameras) == (
+        "state",
+        "actions",
+        16,
+        ("image", "extra_view_image-0", "extra_view_image-1"),
+    )
+
+    dataset_root = tmp_path / "sim_dataset"
+    (dataset_root / "data/chunk-000").mkdir(parents=True)
+    (dataset_root / "meta").mkdir(parents=True)
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), color=(64, 128, 192)).save(buf, format="PNG")
+    img_cell = {"bytes": buf.getvalue(), "path": "frame.png"}
+    pq.write_table(
+        pa.table({"task_index": [0], "task": ["twist top +90"]}),
+        dataset_root / "meta/tasks.parquet",
+    )
+    (dataset_root / "meta/info.json").write_text(
+        json.dumps(
+            {"features": {"actions": {"names": [f"J_{idx}" for idx in range(16)]}}}
+        ),
+        encoding="utf-8",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "episode_index": [0, 0, 0],
+                "frame_index": [2, 0, 1],
+                "task_index": [0, 0, 0],
+                "state": [[float(f)] * 16 for f in (2, 0, 1)],
+                "actions": [[float(f) + 1.0] * 16 for f in (2, 0, 1)],
+                "image": [img_cell] * 3,
+                "extra_view_image-0": [img_cell] * 3,
+                "extra_view_image-1": [img_cell] * 3,
+            }
+        ),
+        dataset_root / "data/chunk-000/file-000.parquet",
+    )
+
+    tasks = load_tasks(dataset_root)
+    episodes = load_episodes(dataset_root, [0], state_col, action_col, cameras)
+    joint_names = load_action_names(dataset_root, action_col, action_dim)
+    assert tasks == {0: "twist top +90"}
+    assert joint_names[0] == "J_0" and len(joint_names) == 16
+
+    class FakeModel:
+        def predict_action_batch(self, batch, mode="eval"):
+            # Return exact ground truth + 0.5 offset on the 16 controls plus 3 padded zeros.
+            t0 = float(batch["states"][0, 0].item())
+            steps = torch.arange(2, dtype=torch.float32).unsqueeze(-1) + t0 + 1.5
+            pred16 = steps.expand(2, 16)
+            padded = torch.nn.functional.pad(pred16, (0, 3)).unsqueeze(0)
+            return padded, {}
+
+    model_cfg_path = root / "examples/embodiment/config/model/lingbotvlav2_r2.yaml"
+    cfg_seed7 = load_model_config(
+        model_cfg_path,
+        SimpleNamespace(
+            model_path=None,
+            tokenizer_path=None,
+            stats=Path("/tmp/stats.json"),
+            robot_config=None,
+            training_config=None,
+            seed=7,
+            zero_noise=False,
+        ),
+    )
+    cfg_seed42 = load_model_config(
+        model_cfg_path,
+        SimpleNamespace(
+            model_path=None,
+            tokenizer_path=None,
+            stats=Path("/tmp/stats.json"),
+            robot_config=None,
+            training_config=None,
+            seed=42,
+            zero_noise=True,
+        ),
+    )
+    assert cfg_seed7.eval_seed == 7
+    assert cfg_seed7.lingbotvlav2.eval_zero_noise is False
+    assert cfg_seed42.eval_seed == 42
+    assert cfg_seed42.lingbotvlav2.eval_zero_noise is True
+    assert not torch.equal(
+        EvalNoiseSampler(cfg_seed7.eval_seed).sample((1, 4, 6), torch.device("cpu")),
+        EvalNoiseSampler(cfg_seed42.eval_seed).sample((1, 4, 6), torch.device("cpu")),
+    )
+
+    out_dir = tmp_path / "replay_out"
+    payload = run_replay(
+        FakeModel(),
+        OmegaConf.create({"num_action_chunks": 2}),
+        episodes,
+        tasks,
+        cameras,
+        action_dim,
+        joint_names,
+        stride=2,
+        prompt_override=None,
+        out_dir=out_dir,
+        save_plots=True,
+    )
+    assert payload["overall"]["episodes"] == 1
+    assert payload["overall"]["mae_all_steps"] == pytest.approx(0.5)
+    assert payload["overall"]["mae_step1"] == pytest.approx(0.5)
+    assert (out_dir / "summary.json").is_file()
+    assert (out_dir / "episode_000.npz").is_file()
+    assert (out_dir / "episode_000.png").is_file()
+
+
 @pytest.mark.parametrize(
     "align_params",
     [

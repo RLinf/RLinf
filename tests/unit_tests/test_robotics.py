@@ -8946,6 +8946,20 @@ def test_r2_robot_variants_read_and_command_the_robot_interface():
             hand_robot.disconnect()
 
 
+def test_r2_gripper_is_detected_under_either_joint_name():
+    from rlinf.robotics.parts.arms.r2 import (
+        R2_LEFT_ARM_JOINTS,
+        R2_NECK_JOINTS,
+        R2_WAIST_JOINTS,
+        infer_r2_hardware,
+    )
+
+    body = [*R2_WAIST_JOINTS, *R2_LEFT_ARM_JOINTS, *R2_NECK_JOINTS]
+    for grippers in (("J_LeftGripper", "J_RightGripper"), ("GripperL", "GripperR")):
+        assert infer_r2_hardware([*body, *grippers]) == (21, "gripper")
+    assert infer_r2_hardware(body) == (21, "none")
+
+
 def test_r2_streams_commands_from_a_fixed_rate_servo_loop():
     """Commands only move a goal; a 100 Hz loop streams limited setpoints."""
     from robot_mocks import mocked_sdks
@@ -9947,3 +9961,115 @@ def test_ur_rejects_invalid_camera_capture_settings(settings):
 
     with pytest.raises(ValueError, match="camera_"):
         UR5eConfig(node_rank=0, **settings)
+
+
+def test_r2_gripper_opening_is_read_under_either_joint_name(monkeypatch):
+    """The controller reports closure; the state reports opening, for both names."""
+    import time
+
+    from robot_mocks import mocked_sdks
+    from robot_mocks.sdks import R2Controller
+
+    from rlinf.robotics.parts.arms.r2 import R2Connection
+
+    for names in (("J_LeftGripper", "J_RightGripper"), ("GripperL", "GripperR")):
+        monkeypatch.setattr(R2Controller, "GRIPPERS", names)
+        with mocked_sdks() as made:
+            controller = made["rframe"].controller
+            controller.configure(body_dof=21, end_effector_type="gripper")
+            with controller.lock:
+                controller.joints[names[0]] = 0.0
+                controller.joints[names[1]] = 0.25
+            conn = R2Connection(enable_base=False, cameras=[])
+            conn.connect()
+            try:
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    state = conn.get_state()
+                    if state.right_gripper_position[0] < 0.9:
+                        break
+                    time.sleep(0.02)
+                assert state.left_gripper_position[0] == pytest.approx(1.0)
+                assert state.right_gripper_position[0] == pytest.approx(0.75)
+            finally:
+                conn.disconnect()
+
+
+def _r2_urdf_with_offset(urdf_xml: str, joint: str, xyz: str, rpy: str) -> str:
+    """Return ``urdf_xml`` with the origin of ``joint`` replaced."""
+    import xml.etree.ElementTree as ET
+
+    root = ET.fromstring(urdf_xml)
+    for element in root.iter("joint"):
+        if element.get("name") == joint:
+            origin = element.find("origin")
+            origin.set("xyz", xyz)
+            origin.set("rpy", rpy)
+    return ET.tostring(root, encoding="unicode")
+
+
+def test_r2_kinematics_follow_the_urdf_the_robot_publishes():
+    """FK uses the calibrated joint origins of /robot_description without mutating globals."""
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics.parts.arms import r2
+    from rlinf.robotics.parts.arms.r2 import R2_RIGHT_READY_QPOS, R2Connection
+    from rlinf.robotics.parts.arms.r2_urdf import parse_r2_urdf_chains
+
+    nominal, _, _, _ = r2.compute_r2_arm_fk_and_jacobian(
+        "right", R2_RIGHT_READY_QPOS, np.zeros(5)
+    )
+    with mocked_sdks() as made:
+        controller = made["rframe"].controller
+        base_urdf = controller.robot_description
+        urdf = _r2_urdf_with_offset(
+            base_urdf,
+            "J_RightArm2",
+            "-0.0594 -0.0580 0.0",
+            "0.0 0.0 0.0",
+        )
+        controller.robot_description = _r2_urdf_with_offset(
+            urdf, "J_HipPitch", "0 0 0.3", "0 0 0.01"
+        )
+        conn = R2Connection(enable_base=False, cameras=[])
+        conn.connect()
+        try:
+            calibrated, _, _, _ = r2.compute_r2_arm_fk_and_jacobian(
+                "right",
+                R2_RIGHT_READY_QPOS,
+                np.zeros(5),
+                kinematics=conn.get_kinematics(),
+            )
+            fk_pose = conn.forward_kinematics(
+                np.concatenate([np.zeros(5), np.zeros(7), R2_RIGHT_READY_QPOS])
+            )["right_tcp_pose"][:3]
+            assert np.allclose(fk_pose, calibrated)
+            # Module-level default nominal kinematics stay unchanged.
+            still_nominal, _, _, _ = r2.compute_r2_arm_fk_and_jacobian(
+                "right", R2_RIGHT_READY_QPOS, np.zeros(5)
+            )
+            assert np.allclose(still_nominal, nominal)
+        finally:
+            conn.disconnect()
+    assert np.linalg.norm(calibrated - nominal) > 1e-3
+
+    # Malformed URDF missing <parent> or <child> raises ValueError, not AttributeError.
+    broken = base_urdf.replace('<parent link="base_link"/>', "", 1)
+    with pytest.raises(ValueError, match="parent"):
+        parse_r2_urdf_chains(broken)
+
+
+def test_r2_connect_fails_without_a_robot_description_while_probe_falls_back():
+    """Connecting requires /robot_description, while probe_hardware() falls back cleanly."""
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics.parts.arms.r2 import R2Connection
+
+    with mocked_sdks() as made:
+        made["rframe"].controller.robot_description = ""
+        assert R2Connection.probe_hardware(timeout=0.05) == (21, "gripper")
+        conn = R2Connection(
+            enable_base=False, cameras=[], robot_description_timeout=0.05
+        )
+        with pytest.raises(RuntimeError, match="robot_description"):
+            conn.connect()

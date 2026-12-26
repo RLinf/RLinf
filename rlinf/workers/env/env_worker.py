@@ -212,15 +212,13 @@ class EnvWorker(Worker):
             self.eval_batch_size = self.cfg.env.eval.total_num_envs // self.stage_num
         self.n_train_chunk_steps = 0
         if self.enable_train:
-            self.n_train_chunk_steps = (
-                self.train_assignment.cfg.max_steps_per_rollout_epoch
-                // self.model_cfg.num_action_chunks
+            self.n_train_chunk_steps = self.train_assignment.chunk_steps(
+                self.model_cfg.num_action_chunks
             )
         self.n_eval_chunk_steps = 0
         if self.enable_eval:
-            self.n_eval_chunk_steps = (
-                self.eval_assignment.cfg.max_steps_per_rollout_epoch
-                // self.model_cfg.num_action_chunks
+            self.n_eval_chunk_steps = self.eval_assignment.chunk_steps(
+                self.model_cfg.num_action_chunks
             )
         if self.enable_train:
             self.train_prev_done: list[torch.Tensor] = [
@@ -1841,15 +1839,17 @@ class EnvWorker(Worker):
                     self._eval_future = None
         return result
 
+    def _eval_budget_steps(self) -> int:
+        """Return total executed environment steps across all evaluation epochs."""
+        return self.eval_rollout_epoch * int(
+            self.eval_assignment.cfg.max_steps_per_rollout_epoch
+        )
+
     async def _evaluate_with_proxy(self):
         eval_metrics = defaultdict(list)
         early_stop_on_done = self.eval_assignment.cfg.get("early_stop_on_done", False)
         if self.eval_rollout_epoch > 0:
-            eval_budget_steps = (
-                self.eval_rollout_epoch
-                * self.n_eval_chunk_steps
-                * self.model_cfg.num_action_chunks
-            )
+            eval_budget_steps = self._eval_budget_steps()
             for stage_id in range(self.stage_num):
                 set_budget = get_env_attr(
                     self.eval_env_list[stage_id], "set_eval_budget_steps"
@@ -2051,11 +2051,7 @@ class EnvWorker(Worker):
         eval_metrics = defaultdict(list)
         early_stop_on_done = self.eval_assignment.cfg.get("early_stop_on_done", False)
         if self.eval_rollout_epoch > 0:
-            eval_budget_steps = (
-                self.eval_rollout_epoch
-                * self.n_eval_chunk_steps
-                * self.model_cfg.num_action_chunks
-            )
+            eval_budget_steps = self._eval_budget_steps()
             for stage_id in range(self.stage_num):
                 set_budget = get_env_attr(
                     self.eval_env_list[stage_id], "set_eval_budget_steps"
