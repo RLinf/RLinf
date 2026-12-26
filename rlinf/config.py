@@ -1478,6 +1478,34 @@ def _validate_psi0_train_cfg(cfg, model_cfg, only_eval: bool) -> None:
     )
 
 
+def _validate_gr00t_sequence_eval(cfg: DictConfig, only_eval: bool) -> None:
+    """Keep a single recurrent policy stream per rollout worker."""
+    model = cfg.rollout.model
+    if not only_eval or model.get("sequence_training", False):
+        raise ValueError("GR00T sequence evaluation requires a dedicated eval run")
+    if model.get("model_type") != "gr00t_n1d7" or not cfg.runner.get("ckpt_path"):
+        raise ValueError("GR00T sequence evaluation requires N1.7 and runner.ckpt_path")
+    if cfg.rollout.rollout_backend != "huggingface" or cfg.rollout.get(
+        "enable_offload", False
+    ):
+        raise ValueError("Use the Hugging Face rollout worker with offload disabled")
+    env = cfg.env.eval
+    if env.get("env_type") != "robocasa365" or not env.get("early_stop_on_done", False):
+        raise ValueError(
+            "GR00T sequence evaluation requires RoboCasa365 with early_stop_on_done=true"
+        )
+    if env.rollout_epoch != 1 or env.get("seed_strategy") != "same":
+        raise ValueError(
+            "Use one rollout epoch and seed_strategy=same for a single scene"
+        )
+    if not 0 <= env.seed < 1_000_000 or not 1 <= env.total_num_envs <= 10:
+        raise ValueError("Expected a scene seed in [0, 1000000) and 1 to 10 trials")
+    if model.num_action_chunks != model.memory_action_horizon:
+        raise ValueError(
+            "Execution and memory horizons must match for sequence evaluation"
+        )
+
+
 def validate_only_eval_rollout_model(model_cfg) -> None:
     """Fail fast when ``runner.only_eval`` uses a stub ``rollout.model``.
 
@@ -2164,6 +2192,8 @@ def validate_embodied_cfg(cfg):
         f"Supported embodied models: {sorted([x.value for x in EMBODIED_MODEL])}; "
         f"supported diffusion models: {sorted([x.value for x in DIFFUSION_MODELS])}."
     )
+    if OmegaConf.select(cfg, "rollout.model.sequence_eval", default=False):
+        _validate_gr00t_sequence_eval(cfg, only_eval)
     if model_type == SupportedModel.OPENWAM:
         if not only_eval:
             raise ValueError(
@@ -3327,6 +3357,46 @@ def validate_sft_cfg(cfg: DictConfig) -> DictConfig:
                 assert not openpi_cfg.get("use_rlt", False), (
                     "OpenPI use_rlt=True requires the RLT loader; "
                     "got short_memory enabled in the model or data configuration."
+                )
+        elif SupportedModel(model_type) == SupportedModel.GR00T_N1D7:
+            model = cfg.actor.model
+            if not model.get("sequence_training", False) or model.get(
+                "sequence_eval", False
+            ):
+                raise ValueError("GR00T N1.7 SFT requires sequence_training=true")
+            if not cfg.actor.fsdp_config.get("save_full_model_weights", False):
+                raise ValueError(
+                    "Sequence checkpoints require save_full_model_weights=true"
+                )
+            windows = cfg.data.robottt
+            if (
+                windows.sampling_mode != "sequence_windows"
+                or windows.stride != windows.action_horizon
+            ):
+                raise ValueError(
+                    "Use complete sequence windows with stride equal to the action horizon"
+                )
+            if (
+                model.tbptt_segment_length <= 0
+                or windows.max_anchors <= 0
+                or windows.max_anchors % model.tbptt_segment_length
+            ):
+                raise ValueError(
+                    "max_anchors must be a positive multiple of tbptt_segment_length"
+                )
+            if model.rl_head_config.use_ttt and (
+                model.memory_action_horizon != windows.action_horizon
+                or not model.padding_aware_ttt
+                or not model.mask_padded_action_dims
+            ):
+                raise ValueError(
+                    "TTT writes must match the supervised, unpadded action prefix"
+                )
+            if not model.rl_head_config.use_ttt and (
+                model.padding_aware_ttt or model.rl_head_config.ttt.num_register_tokens
+            ):
+                raise ValueError(
+                    "Disable padding_aware_ttt and registers for the native SFT baseline"
                 )
         elif SupportedModel(model_type) == SupportedModel.DREAMZERO:
             from rlinf.models.embodiment.dreamzero.dreamzero_config import (

@@ -3,6 +3,8 @@ SFT & Imitation
 
 Pick this section to cold-start a VLA, WAM, or VLM checkpoint with supervised fine-tuning or online imitation learning. For π₀ and π₀.₅ SFT, see :doc:`OpenPI SFT <embodied/sft_openpi>`. After SFT, continue to :doc:`vla_wam_index` or :doc:`simulators_index` for RL fine-tuning.
 
+For recurrent GR00T N1.7 fine-tuning, see :ref:`robottt-bowlandcup`.
+
 .. grid:: 1 2 3 3
    :gutter: 3
 

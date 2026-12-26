@@ -519,6 +519,64 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
 
       For GR00T N1.7 on ManiSkill, set ``model_type: gr00t_n1d7`` and point ``backbone_model_path`` at your local ``Cosmos-Reason2-2B`` snapshot as shown in the **GR00T N1.7** tab.
 
+.. _robottt-bowlandcup:
+
+RoboTTT on BowlAndCup
+-----------------------------
+
+Train a recurrent policy on 104 BowlAndCup demonstrations and evaluate the saved checkpoint in RoboCasa365.
+Use an unmodified Isaac-GR00T checkout at commit ``23ace64f17aa5015259b8609d371eb61a357c776``.
+Set these variables to the same shared paths on both nodes.
+The LeRobot directory must contain ``data/``, ``videos/``, and ``meta/`` with the GR00T modality and embodiment descriptions.
+
+Check the dataset metadata in ``meta/``.
+
+- Episode and task lists use ``episodes.jsonl`` and ``tasks.jsonl``.
+- The loader also reads ``info.json``, ``stats.json``, ``modality.json``, and ``embodiment.json``.
+
+Each demonstration needs at least 512 frames, three camera views, a 16-dimensional state, and 12-dimensional actions.
+
+.. tab-set::
+
+   .. tab-item:: CUDA
+      :sync: cuda
+
+      .. code-block:: bash
+
+         export ROBOCASA_ASSETS_PATH="$PWD/robocasa_assets"
+         export GR00T_PATH="$PWD/data/Isaac-GR00T"
+         export GR00T_MODEL_PATH="$PWD/data/GR00T-N1.7-3B"
+         export GR00T_BACKBONE_PATH="$PWD/data/Cosmos-Reason2-2B"
+         export ROBOTTT_DATA_PATH="$PWD/data/BowlAndCup/lerobot"
+         rlinf install embodied --model gr00t_n1d7 --env robocasa365 && source .venv/bin/activate
+
+This recipe requires two nodes with eight GPUs each. After installation, follow :doc:`Multi-node training </rst_source/guides/multi_node>` to set ``RLINF_NODE_RANK`` and start Ray.
+Run the training command on the head node.
+The global batch contains 32 windows, two per GPU.
+Each window has 32 observations spaced 16 frames apart. Each observation supervises 16 actions.
+The sampler shuffles every complete window start once per epoch and carries the tail into the next batch.
+Fast weights persist within a window. Gradients stop at each four-observation boundary.
+The processor normalizes actions without clipping them and preserves the original state transform.
+
+.. code-block:: bash
+
+   rlinf train robocasa365_bowlandcup_robottt_sft --log-dir ./data/runs/robottt
+
+Training runs for 20,000 steps and saves every 2,000.
+Wait for ``_SUCCESS`` in the step directory. To resume, set ``runner.resume_dir`` to that directory.
+Keep the processor, metadata, and training state together. Loading checks the implementation and configuration recorded at save time.
+
+Keep the model, backbone, and Isaac-GR00T paths identical to those used for training.
+Before evaluation, download and extract the scene assets as described in :doc:`RoboCasa365 <robocasa365>`.
+Evaluate one scene on eight GPUs with eight distinct policy seeds.
+The policy updates its memory once per 16-action chunk. Each worker stops at the end of its episode.
+Choose a fresh output directory per scene and inspect the success metrics and videos there.
+
+.. code-block:: bash
+
+   export ROBOTTT_CHECKPOINT="$PWD/data/runs/robottt/robocasa365_bowlandcup_robottt/checkpoints/global_step_14000/actor/model_state_dict/full_weights.pt"
+   rlinf eval robocasa365_bowlandcup_robottt_eval --log-dir ./data/runs/eval_7 env.eval.seed=7
+
 Visualization and Results
 -------------------------
 

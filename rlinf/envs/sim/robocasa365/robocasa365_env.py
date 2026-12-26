@@ -367,7 +367,15 @@ class Robocasa365Env(gym.Env):
                 render_onscreen=has_renderer,
                 extra_env_kwargs=env_kwargs,
                 split_name=env_split,
+                seed_fixtures=self.cfg.get("seed_fixture_rng", False),
             ):
+                if seed_fixtures:
+                    # Some fixtures draw from process-local RNGs during construction.
+                    import random
+
+                    random.seed(seed)
+                    np.random.seed(seed)
+
                 import robocasa  # noqa: F401 Robocasa must be imported to register envs
                 from robocasa.utils.env_utils import create_env
 
@@ -700,11 +708,14 @@ class Robocasa365Env(gym.Env):
 
         raw_chunk_terminations = []
         raw_chunk_truncations = []
+        # With early stopping, any step can supply the final observation.
+        stop_on_done = self.cfg.get("early_stop_on_done", False)
         rendering_disabled = False
         try:
             for i in range(chunk_size):
                 skip_this_step = (
                     self.skip_intermediate_renders
+                    and not stop_on_done
                     and (i < chunk_size - 1)
                     and not self.is_start
                 )
@@ -729,6 +740,8 @@ class Robocasa365Env(gym.Env):
                 chunk_rewards.append(step_reward)
                 raw_chunk_terminations.append(terminations)
                 raw_chunk_truncations.append(truncations)
+                if stop_on_done and (terminations | truncations).all():
+                    break
         finally:
             if rendering_disabled:
                 restore_camera_rendering(self.env)
