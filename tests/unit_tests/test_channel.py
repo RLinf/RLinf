@@ -3001,3 +3001,145 @@ def test_channel_close_stops_recovery_thread_and_shuts_down_owner_group():
     )
     non_owner.close()
     non_owner._channel_worker_group.shutdown.assert_not_called()
+
+
+def test_local_channel_and_dispatchers_state_machine() -> None:
+    """Stateful model: LocalChannel FIFO/weight accounting and per-key dispatcher fairness."""
+    from collections import deque
+
+    from hypothesis import settings
+    from hypothesis import strategies as st
+    from hypothesis.stateful import (
+        RuleBasedStateMachine,
+        invariant,
+        rule,
+        run_state_machine_as_test,
+    )
+
+    from rlinf.scheduler.channel.channel_worker import LocalChannel
+
+    class LocalChannelAndDispatcherStateMachine(RuleBasedStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.keys = ("k0", "k1", "k2")
+            self.maxsize = 4
+            self.ch = LocalChannel(maxsize=self.maxsize)
+            self.ref: dict[str, deque[tuple[int, int]]] = {
+                k: deque() for k in self.keys
+            }
+            self.seq = 0
+            consumers = ["w:0", "w:1", "w:2"]
+            ctx = ChannelContext(
+                name="prop_ch",
+                consumers=consumers,
+                producers=["p:0"],
+            )
+            self.rr = RoundRobinDispatcher()
+            self.ll = LeastLoadedDispatcher()
+            self.steal = LeastLoadedStealingDispatcher()
+            for d in (self.rr, self.ll, self.steal):
+                d.setup(ctx)
+            self.rr_counts: dict[str, dict[str, int]] = {}
+            self.ll_counts: dict[tuple[str, int], dict[str, int]] = {}
+            self.consumers = list(consumers)
+
+        @rule(
+            key=st.sampled_from(["k0", "k1", "k2"]),
+            weight=st.integers(min_value=1, max_value=5),
+        )
+        def put_item(self, key: str, weight: int) -> None:
+            self.seq += 1
+            if len(self.ref[key]) >= self.maxsize:
+                with pytest.raises(asyncio.QueueFull):
+                    self.ch.put(self.seq, weight=weight, key=key, nowait=True)
+            else:
+                self.ch.put(self.seq, weight=weight, key=key, nowait=True)
+                self.ref[key].append((self.seq, weight))
+
+        @rule(key=st.sampled_from(["k0", "k1", "k2"]))
+        def get_item(self, key: str) -> None:
+            if not self.ref[key]:
+                with pytest.raises(asyncio.QueueEmpty):
+                    self.ch.get(key=key, nowait=True)
+            else:
+                got = self.ch.get(key=key, nowait=True)
+                exp, _ = self.ref[key].popleft()
+                assert got == exp
+
+        @rule(
+            key=st.sampled_from(["k0", "k1", "k2"]),
+            target_weight=st.integers(min_value=1, max_value=10),
+        )
+        def get_batch(self, key: str, target_weight: int) -> None:
+            got = asyncio.run(self.ch.get_batch(target_weight=target_weight, key=key))
+            exp = []
+            acc = 0
+            while self.ref[key] and acc + self.ref[key][0][1] <= target_weight:
+                item, w = self.ref[key].popleft()
+                exp.append(item)
+                acc += w
+                if acc >= target_weight:
+                    break
+            assert got == exp
+
+        @rule(key=st.sampled_from(["k0", "k1", "k2"]))
+        def clear_key(self, key: str) -> None:
+            self.ch.clear(key=key)
+            self.ref[key].clear()
+
+        @rule(
+            key=st.sampled_from(["k0", "k1"]),
+            group=st.integers(min_value=0, max_value=1),
+        )
+        def route_dispatchers(self, key: str, group: int) -> None:
+            item = SimpleNamespace(dispatch_group=group)
+            c_rr = self.rr.route(item, key)
+            c_ll = self.ll.route(item, key)
+            assert c_rr in self.consumers and c_ll in self.consumers
+            rk = self.rr_counts.setdefault(key, dict.fromkeys(self.consumers, 0))
+            rk[c_rr] += 1
+            lk = self.ll_counts.setdefault(
+                (key, group), dict.fromkeys(self.consumers, 0)
+            )
+            lk[c_ll] += 1
+
+        @rule(
+            depths=st.dictionaries(
+                st.sampled_from(["w:0", "w:1", "w:2"]),
+                st.integers(min_value=0, max_value=5),
+                min_size=3,
+                max_size=3,
+            ),
+            starved=st.sampled_from(["w:0", "w:1", "w:2"]),
+        )
+        def check_stealing_rebalance(
+            self, depths: dict[str, int], starved: str
+        ) -> None:
+            depths = {**depths, starved: 0}
+            victim = self.steal.rebalance("k0", starved, depths)
+            peers = {k: v for k, v in depths.items() if k != starved and v > 0}
+            if not peers:
+                assert victim is None
+            else:
+                assert victim is not None
+                assert depths[victim] == max(peers.values())
+
+        @invariant()
+        def channel_and_dispatcher_invariants(self) -> None:
+            total_items = 0
+            total_weight = 0
+            for k in self.keys:
+                q = self.ref[k]
+                assert self.ch.qsize(k) == len(q)
+                assert self.ch.empty(k) is (len(q) == 0)
+                assert self.ch.full(k) is (len(q) == self.maxsize)
+                total_items += len(q)
+                total_weight += sum(w for _, w in q)
+            assert self.ch.queued_summary() == (total_items, total_weight)
+            for counts in (*self.rr_counts.values(), *self.ll_counts.values()):
+                assert max(counts.values()) - min(counts.values()) <= 1
+
+    run_state_machine_as_test(
+        LocalChannelAndDispatcherStateMachine,
+        settings=settings(max_examples=25, stateful_step_count=18, deadline=None),
+    )

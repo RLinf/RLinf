@@ -10076,3 +10076,129 @@ def test_rot6d_and_se3_lie_group_invariants_property() -> None:
         )
 
     _check()
+
+
+def test_pico_transport_clutch_and_calibration_state_machine() -> None:
+    """Stateful model: PicoExpert clutch epoch, anchor reset, and active-control calibration lock."""
+    import json
+    import threading
+
+    from hypothesis import settings
+    from hypothesis import strategies as st
+    from hypothesis.stateful import (
+        RuleBasedStateMachine,
+        invariant,
+        rule,
+        run_state_machine_as_test,
+    )
+    from robot_mocks import mocked_sdks
+    from robot_mocks.teleop import pico_packet
+
+    with mocked_sdks():
+        from rlinf.robotics.parts.transports import pico as transport_mod
+        from rlinf.robotics.parts.transports.pico import PicoExpert
+
+        class PicoClutchStateMachine(RuleBasedStateMachine):
+            def __init__(self) -> None:
+                super().__init__()
+                self.zmq = transport_mod.zmq
+                self.pico = PicoExpert(
+                    zmq_addr="tcp://x:1",
+                    hand="right",
+                    control_trigger="grip",
+                    gripper_trigger="trigger",
+                    calibration={
+                        "enabled": True,
+                        "auto_calibrate_on_start": True,
+                        "required": True,
+                        "button": "trigger",
+                        "allow_while_active": False,
+                    },
+                )
+                self.ts = 1
+                self.prev_held = False
+                self.prev_epoch = 0
+                self._wait = threading.Event()
+                self.zmq.frame = json.dumps(
+                    {
+                        **json.loads(pico_packet(right={"grip": 0.0, "trigger": 0.0})),
+                        "timestamp_ns": self.ts,
+                    }
+                )
+                self.pico.start()
+                self._deliver(pico_packet(right={"grip": 0.0, "trigger": 0.0}))
+
+            def teardown(self) -> None:
+                self.pico.stop()
+
+            def _deliver(self, packet_json: str) -> dict:
+                self.ts += 1
+                payload = json.loads(packet_json)
+                payload["timestamp_ns"] = self.ts
+                self.zmq.frame = json.dumps(payload)
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if self.pico._last_timestamp_ns == self.ts:
+                        return self.pico.get_reading()
+                    self._wait.wait(0.001)
+                raise AssertionError("Timed out delivering PICO packet")
+
+            @rule(
+                grip=st.sampled_from([0.0, 1.0]),
+                trigger=st.sampled_from([0.0, 0.9]),
+                dx=st.floats(min_value=-0.2, max_value=0.2),
+                dy=st.floats(min_value=-0.2, max_value=0.2),
+                dz=st.floats(min_value=-0.2, max_value=0.2),
+                valid_pose=st.booleans(),
+            )
+            def send_packet(
+                self,
+                grip: float,
+                trigger: float,
+                dx: float,
+                dy: float,
+                dz: float,
+                valid_pose: bool,
+            ) -> None:
+                right: dict = {
+                    "grip": grip,
+                    "trigger": trigger,
+                    "position": [dx, dy, dz],
+                }
+                if not valid_pose:
+                    right["orientation"] = [0.0, 0.0, 0.0, 0.0]
+                reading = self._deliver(pico_packet(right=right))
+                assert reading["ready"] is True
+                assert reading["calibrated"] is True
+
+                if not valid_pose:
+                    assert reading["held"] is False
+                    assert reading.get("invalid_pose") is True
+                    assert reading["grip_epoch"] == self.prev_epoch
+                elif grip > 0.5:
+                    assert reading["held"] is True
+                    if not self.prev_held:
+                        assert reading["grip_epoch"] == self.prev_epoch + 1
+                        np.testing.assert_allclose(
+                            reading["position_delta"], np.zeros(3), atol=1e-6
+                        )
+                    else:
+                        assert reading["grip_epoch"] == self.prev_epoch
+                else:
+                    assert reading["held"] is False
+                    assert reading["grip_epoch"] == self.prev_epoch
+
+                self.prev_held = bool(reading["held"])
+                self.prev_epoch = int(reading["grip_epoch"])
+
+            @invariant()
+            def finite_deltas_and_monotonic_epoch(self) -> None:
+                r = self.pico.last_reading
+                assert np.all(np.isfinite(r["position_delta"]))
+                assert np.all(np.isfinite(r["rotation_delta"]))
+                assert r.get("grip_epoch", 0) >= self.prev_epoch
+
+        run_state_machine_as_test(
+            PicoClutchStateMachine,
+            settings=settings(max_examples=15, stateful_step_count=12, deadline=None),
+        )

@@ -11508,3 +11508,282 @@ def test_embodied_batch_merge_split_roundtrip_property() -> None:
         )
 
     _check()
+
+
+def test_reinpp_advantages_token_rows_invariants_property() -> None:
+    """Property test: REINFORCE++ TokenRows masking, baseline shift invariance, and dense parity."""
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.algorithms.advantages import compute_reinpp_advantages
+
+    @settings(max_examples=30, deadline=None)
+    @given(
+        num_groups=st.integers(min_value=1, max_value=3),
+        group_size=st.integers(min_value=2, max_value=4),
+        seq_len=st.integers(min_value=3, max_value=8),
+        use_baseline=st.booleans(),
+        normalize=st.booleans(),
+        seed=st.integers(min_value=0, max_value=10_000),
+    )
+    def _check(
+        num_groups: int,
+        group_size: int,
+        seq_len: int,
+        use_baseline: bool,
+        normalize: bool,
+        seed: int,
+    ) -> None:
+        gen = torch.Generator().manual_seed(seed)
+        bsz = num_groups * group_size
+        resp_lens = torch.randint(1, seq_len + 1, (bsz,), generator=gen).tolist()
+        seq_rewards = torch.randn((bsz,), generator=gen, dtype=torch.float32)
+
+        row_masks = []
+        for rl in resp_lens:
+            m = torch.zeros(seq_len, dtype=torch.bool)
+            m[:rl] = True
+            row_masks.append(m)
+
+        row_advs, _ = compute_reinpp_advantages(
+            rewards=seq_rewards,
+            loss_mask=row_masks,
+            group_size=group_size,
+            use_reinpp_baseline=use_baseline,
+            normalize_advantages=normalize,
+        )
+        for adv, m in zip(row_advs, row_masks, strict=True):
+            assert torch.isfinite(adv).all()
+            assert torch.equal(adv[~m], torch.zeros_like(adv[~m]))
+
+        if not normalize:
+            expected_r = seq_rewards.clone()
+            if use_baseline:
+                g = expected_r.view(num_groups, group_size)
+                expected_r = (g - g.mean(dim=1, keepdim=True)).view(-1)
+            for adv, m, r in zip(row_advs, row_masks, expected_r, strict=True):
+                assert torch.allclose(
+                    adv[m], torch.full_like(adv[m], r.item()), atol=1e-5
+                )
+
+        if use_baseline:
+            shifts = torch.randn((num_groups,), generator=gen).repeat_interleave(
+                group_size
+            )
+            shifted_advs, _ = compute_reinpp_advantages(
+                rewards=seq_rewards + shifts,
+                loss_mask=row_masks,
+                group_size=group_size,
+                use_reinpp_baseline=True,
+                normalize_advantages=normalize,
+            )
+            for a, b in zip(row_advs, shifted_advs, strict=True):
+                assert torch.allclose(a, b, atol=1e-4, rtol=1e-4)
+
+        full_mask_tb = torch.ones((seq_len, bsz), dtype=torch.bool)
+        dense_adv, _ = compute_reinpp_advantages(
+            rewards=seq_rewards.unsqueeze(0),
+            loss_mask=full_mask_tb,
+            group_size=group_size,
+            use_reinpp_baseline=use_baseline,
+        )
+        full_row_advs, _ = compute_reinpp_advantages(
+            rewards=seq_rewards,
+            loss_mask=[torch.ones(seq_len, dtype=torch.bool) for _ in range(bsz)],
+            group_size=group_size,
+            use_reinpp_baseline=use_baseline,
+            normalize_advantages=True,
+        )
+        for i in range(bsz):
+            assert torch.allclose(
+                full_row_advs[i], dense_adv[:, i], atol=1e-4, rtol=1e-4
+            )
+
+    _check()
+
+
+def test_ppo_critic_loss_bounds_and_mask_invariants_property() -> None:
+    """Property test: PPO critic loss upper-bounds unclipped Huber loss and ignores masked entries."""
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.algorithms.losses import compute_ppo_critic_loss
+    from rlinf.algorithms.utils import huber_loss
+
+    @settings(max_examples=30, deadline=None)
+    @given(
+        bsz=st.integers(min_value=2, max_value=8),
+        seq_len=st.integers(min_value=2, max_value=8),
+        value_clip=st.floats(min_value=0.0, max_value=2.0),
+        huber_delta=st.floats(min_value=0.2, max_value=5.0),
+        seed=st.integers(min_value=0, max_value=10_000),
+    )
+    def _check(
+        bsz: int, seq_len: int, value_clip: float, huber_delta: float, seed: int
+    ) -> None:
+        gen = torch.Generator().manual_seed(seed)
+        resp_lens = torch.randint(1, seq_len + 1, (bsz,), generator=gen).tolist()
+        critic_mask = torch.zeros((bsz, seq_len), dtype=torch.bool)
+        for i, rl in enumerate(resp_lens):
+            critic_mask[i, :rl] = True
+
+        values = torch.randn((bsz, seq_len), generator=gen, requires_grad=True)
+        prev_values = torch.randn((bsz, seq_len), generator=gen)
+        returns = torch.randn((bsz, seq_len), generator=gen)
+        loss, metrics = compute_ppo_critic_loss(
+            values=values,
+            returns=returns,
+            prev_values=prev_values,
+            value_clip=value_clip,
+            huber_delta=huber_delta,
+            loss_mask=critic_mask,
+        )
+        unclipped = huber_loss(returns - values.detach(), huber_delta)
+        assert torch.isfinite(loss)
+        assert loss.item() + 1e-5 >= unclipped[critic_mask].mean().item()
+        assert 0.0 <= metrics["critic/value_clip_ratio"].item() <= 1.0
+
+        if (~critic_mask).any():
+            values_mut = values.detach().clone()
+            values_mut[~critic_mask] = 999.0
+            loss_mut, _ = compute_ppo_critic_loss(
+                values=values_mut,
+                returns=returns,
+                prev_values=prev_values,
+                value_clip=value_clip,
+                huber_delta=huber_delta,
+                loss_mask=critic_mask,
+            )
+            assert torch.allclose(loss.detach(), loss_mut, atol=1e-6)
+
+    _check()
+
+
+def test_smooth_intervene_controller_state_machine() -> None:
+    """Stateful model: SmoothInterveneController isolates stages, honors dones, and forwards hold actions."""
+    from hypothesis import settings
+    from hypothesis import strategies as st
+    from hypothesis.stateful import (
+        RuleBasedStateMachine,
+        invariant,
+        rule,
+        run_state_machine_as_test,
+    )
+
+    class _FakeSmoothEnv:
+        def __init__(self, active_override: bool | None, action_dim: int) -> None:
+            self._active_override = active_override
+            self._action_dim = action_dim
+            self.seen_fallback: np.ndarray | None = None
+
+        def smooth_intervention_active(self) -> bool | None:
+            return self._active_override
+
+        def get_hold_actions(self, fallback: np.ndarray | None) -> np.ndarray:
+            self.seen_fallback = fallback
+            if fallback is not None:
+                return fallback
+            return np.zeros((1, self._action_dim), dtype=np.float32)
+
+    class SmoothInterveneStateMachine(RuleBasedStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stage_num = 3
+            self.chunks = 4
+            self.action_dim = 5
+            self.ctrl = SmoothInterveneController(
+                stage_num=self.stage_num,
+                num_envs_per_stage=1,
+                num_action_chunks=self.chunks,
+                action_dim=self.action_dim,
+                enabled=True,
+            )
+            self.disabled = SmoothInterveneController(
+                stage_num=self.stage_num,
+                num_envs_per_stage=1,
+                num_action_chunks=self.chunks,
+                action_dim=self.action_dim,
+                enabled=False,
+            )
+            self.expected_active = [False] * self.stage_num
+            self.expected_last_step: list[np.ndarray | None] = [None] * self.stage_num
+
+        @rule(
+            stage_id=st.integers(min_value=0, max_value=2),
+            is_flat=st.booleans(),
+            seed=st.integers(min_value=0, max_value=10_000),
+        )
+        def remember_actions(self, stage_id: int, is_flat: bool, seed: int) -> None:
+            gen = torch.Generator().manual_seed(seed)
+            act_3d = torch.randn((1, self.chunks, self.action_dim), generator=gen)
+            act = act_3d.reshape(1, -1) if is_flat else act_3d
+            self.ctrl.remember_actions(stage_id, act)
+            self.disabled.remember_actions(stage_id, act)
+            self.expected_last_step[stage_id] = act_3d[:, -1, :].numpy()
+
+        @rule(
+            stage_id=st.integers(min_value=0, max_value=2),
+            last_intervene=st.booleans(),
+            done=st.booleans(),
+            env_override=st.sampled_from([None, False, True]),
+            flags_none=st.booleans(),
+        )
+        def on_chunk_done(
+            self,
+            stage_id: int,
+            last_intervene: bool,
+            done: bool,
+            env_override: bool | None,
+            flags_none: bool,
+        ) -> None:
+            flags = (
+                None
+                if flags_none
+                else torch.tensor([[not last_intervene, last_intervene]])
+            )
+            dones = torch.tensor([[done]], dtype=torch.bool)
+            env = _FakeSmoothEnv(env_override, self.action_dim)
+            got = self.ctrl.on_chunk_done(stage_id, flags, dones, env=env)
+            got_disabled = self.disabled.on_chunk_done(stage_id, flags, dones, env=env)
+            assert got_disabled is False
+            if done:
+                exp = False
+            elif env_override is not None:
+                exp = bool(env_override)
+            else:
+                exp = False if flags is None else bool(last_intervene)
+            assert got is exp
+            self.expected_active[stage_id] = exp
+
+        @rule(stage_id=st.integers(min_value=0, max_value=2))
+        def build_external_input(self, stage_id: int) -> None:
+            env = _FakeSmoothEnv(None, self.action_dim)
+            obs = {"state": torch.zeros(1, 2)}
+            policy_in = self.ctrl.build_external_policy_input(
+                stage_id, env=env, obs=obs
+            )
+            exp_fb = self.expected_last_step[stage_id]
+            if exp_fb is None:
+                assert env.seen_fallback is None
+                exp_hold = np.zeros((1, self.action_dim), dtype=np.float32)
+            else:
+                assert env.seen_fallback is not None
+                np.testing.assert_allclose(env.seen_fallback, exp_fb, atol=1e-6)
+                exp_hold = exp_fb
+            assert policy_in.external_actions is not None
+            assert policy_in.external_actions.shape == (1, self.chunks, self.action_dim)
+            for t in range(self.chunks):
+                np.testing.assert_allclose(
+                    policy_in.external_actions[:, t, :].numpy(), exp_hold, atol=1e-6
+                )
+
+        @invariant()
+        def stage_state_matches_model(self) -> None:
+            for s in range(self.stage_num):
+                assert self.ctrl.is_active(s) is self.expected_active[s]
+                assert self.disabled.is_active(s) is False
+
+    run_state_machine_as_test(
+        SmoothInterveneStateMachine,
+        settings=settings(max_examples=25, stateful_step_count=15, deadline=None),
+    )

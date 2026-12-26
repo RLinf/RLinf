@@ -4837,3 +4837,129 @@ def test_policy_obs_spec_conformance_and_idempotence_property() -> None:
         PolicyObsSpec(keys=["not_a_key"])
     with pytest.raises(ValueError, match=r"\[height, width\]"):
         PolicyObsSpec(image_size=[64])
+
+
+def test_batch_vector_env_differential_state_machine() -> None:
+    """Differential stateful model: BatchVectorEnv matches a reference list of single Envs."""
+    from hypothesis import settings
+    from hypothesis import strategies as st
+    from hypothesis.stateful import (
+        RuleBasedStateMachine,
+        invariant,
+        rule,
+        run_state_machine_as_test,
+    )
+
+    from rlinf.envs import BatchVectorEnv, Env
+
+    class _ProbeEnv(Env):
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.pos = 0
+            self.steps = 0
+
+        def reset(self, *, seed=None, options=None):
+            self.pos = int(seed or 0)
+            self.steps = 0
+            return (
+                {"pos": np.array([self.pos, self.idx], dtype=np.int64)},
+                {"reset_seed": self.pos},
+            )
+
+        def step(self, action):
+            delta = int(action)
+            self.pos += delta
+            self.steps += 1
+            terminated = self.steps >= 5
+            truncated = self.pos > 50
+            return (
+                {"pos": np.array([self.pos, self.idx], dtype=np.int64)},
+                float(delta),
+                terminated,
+                truncated,
+                {"steps": self.steps},
+            )
+
+        def read_state(self) -> tuple[int, int, int]:
+            return (self.idx, self.pos, self.steps)
+
+    class BatchVectorEnvStateMachine(RuleBasedStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.n = 4
+            self.refs = [_ProbeEnv(i) for i in range(self.n)]
+            self.vec = BatchVectorEnv(
+                [lambda i=i: _ProbeEnv(i) for i in range(self.n)],
+                in_process=True,
+            )
+            self.reset_all(seed=10)
+
+        def teardown(self) -> None:
+            self.vec.close()
+
+        @rule(seed=st.integers(min_value=0, max_value=20))
+        def reset_all(self, seed: int) -> None:
+            obs, _ = self.vec.reset(seed=seed)
+            ref_obs = [self.refs[i].reset(seed=seed + i)[0] for i in range(self.n)]
+            np.testing.assert_array_equal(
+                obs["pos"], np.stack([o["pos"] for o in ref_obs], axis=0)
+            )
+
+        @rule(
+            subset=st.lists(
+                st.integers(min_value=0, max_value=3),
+                min_size=1,
+                max_size=4,
+                unique=True,
+            ),
+            base_seed=st.integers(min_value=0, max_value=20),
+        )
+        def reset_subset(self, subset: list[int], base_seed: int) -> None:
+            seeds = [base_seed + k for k in range(len(subset))]
+            obs, _ = self.vec.reset(seed=seeds, env_ids=subset)
+            ref_obs = [
+                self.refs[idx].reset(seed=s)[0]
+                for idx, s in zip(subset, seeds, strict=True)
+            ]
+            np.testing.assert_array_equal(
+                obs["pos"], np.stack([o["pos"] for o in ref_obs], axis=0)
+            )
+
+        @rule(
+            actions=st.lists(
+                st.integers(min_value=-5, max_value=15), min_size=4, max_size=4
+            )
+        )
+        def step_all(self, actions: list[int]) -> None:
+            obs, rewards, terms, truncs, _ = self.vec.step(actions)
+            ref_res = [self.refs[i].step(actions[i]) for i in range(self.n)]
+            np.testing.assert_array_equal(
+                obs["pos"], np.stack([r[0]["pos"] for r in ref_res], axis=0)
+            )
+            assert list(rewards) == [r[1] for r in ref_res]
+            assert list(terms) == [r[2] for r in ref_res]
+            assert list(truncs) == [r[3] for r in ref_res]
+
+        @rule(
+            subset=st.lists(
+                st.integers(min_value=0, max_value=3),
+                min_size=1,
+                max_size=4,
+                unique=True,
+            )
+        )
+        def query_subset_and_index(self, subset: list[int]) -> None:
+            assert self.vec.on(subset).read_state() == [
+                self.refs[i].read_state() for i in subset
+            ]
+            first = subset[0]
+            assert self.vec[first].read_state() == self.refs[first].read_state()
+
+        @invariant()
+        def all_worker_states_match_reference(self) -> None:
+            assert self.vec.read_state() == [r.read_state() for r in self.refs]
+
+    run_state_machine_as_test(
+        BatchVectorEnvStateMachine,
+        settings=settings(max_examples=20, stateful_step_count=15, deadline=None),
+    )
