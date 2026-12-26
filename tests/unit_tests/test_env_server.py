@@ -6082,62 +6082,39 @@ class _NativePhaseCounterEnv(Env):
         return self.offload_count, self.onload_count
 
 
-def test_hosted_sandbox_ownership_install_validation_and_env_hygiene(
-    tmp_path: Path, monkeypatch
+class _HostedStatefulEnv(Env):
+    def __init__(self) -> None:
+        self.value = 0
+        self.env_offloads = 0
+        self.closed = False
+
+    def reset(self, *, seed: int | None = None, options: Any = None):
+        del options
+        self.value = int(seed or 0)
+        return {"value": self.value}, {}
+
+    def step(self, action: Any):
+        self.value += int(action)
+        return {"value": self.value}, 1.0, False, False, {}
+
+    def get_state(self) -> dict[str, int]:
+        return {"value": self.value}
+
+    def load_state(self, state: dict[str, int]) -> None:
+        self.value = int(state["value"])
+
+    def offload(self) -> None:
+        self.env_offloads += 1
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _make_endpoint_host_sandbox_cls(
+    host_events: list[tuple[str, str]],
+    probe_counter: dict[str, int],
 ):
-    """Verify hosted Sandbox lifecycle/endpoints, single-source install validation,
-    isolated subprocess env hygiene, single-probe resolution, and IsolationLevel str."""
-    import threading
-
-    from rlinf.envs.install.installer import EnvInstaller
-    from rlinf.envs.sandbox import (
-        BwrapSandbox,
-        ContainerSandbox,
-        IsolationLevel,
-        LocalSandbox,
-        ProcessSandbox,
-        Sandbox,
-        SandboxCapabilities,
-    )
-    from rlinf.envs.serving.process import IsolatedVenvProcess
-
-    # F5: IsolationLevel formats as its lowercase value under Python 3.11+.
-    assert f"{IsolationLevel.OS}" == "os"
-    assert f"{IsolationLevel.CONTAINER}" == "container"
-    assert f"{IsolationLevel.NONE}" == "none"
-
-    # F1a: Custom hosted Sandbox (supports_env_host=True, supports_pause=True)
-    #      retains ownership in EnvServer across endpoints, pause/resume, fork,
-    #      wrapper-failure rollback, and close.
-    host_events: list[tuple[str, str]] = []
-    probe_counter = {"count": 0}
-
-    class _HostedStatefulEnv(Env):
-        def __init__(self) -> None:
-            self.value = 0
-            self.env_offloads = 0
-            self.closed = False
-
-        def reset(self, *, seed: int | None = None, options: Any = None):
-            del options
-            self.value = int(seed or 0)
-            return {"value": self.value}, {}
-
-        def step(self, action: Any):
-            self.value += int(action)
-            return {"value": self.value}, 1.0, False, False, {}
-
-        def get_state(self) -> dict[str, int]:
-            return {"value": self.value}
-
-        def load_state(self, state: dict[str, int]) -> None:
-            self.value = int(state["value"])
-
-        def offload(self) -> None:
-            self.env_offloads += 1
-
-        def close(self) -> None:
-            self.closed = True
+    from rlinf.envs.sandbox import IsolationLevel, Sandbox, SandboxCapabilities
 
     class _EndpointHostSandbox(Sandbox):
         name = "endpoint_host_test"
@@ -6203,9 +6180,22 @@ def test_hosted_sandbox_ownership_install_validation_and_env_hygiene(
             if self.instance_id is not None:
                 host_events.append(("close", self.instance_id))
 
-    async def _run_async() -> None:
-        # F4a: EnvServer.from_manifest probes Sandbox exactly once.
-        probe_counter["count"] = 0
+    return _EndpointHostSandbox
+
+
+def test_hosted_sandbox_endpoint_ownership_pause_fork_and_reuse():
+    """Hosted Sandbox keeps single ownership across endpoints, pause/resume, fork, reuse, and close."""
+    from rlinf.envs.sandbox import IsolationLevel
+
+    assert f"{IsolationLevel.OS}" == "os"
+    assert f"{IsolationLevel.CONTAINER}" == "container"
+    assert f"{IsolationLevel.NONE}" == "none"
+
+    host_events: list[tuple[str, str]] = []
+    probe_counter = {"count": 0}
+    sandbox_cls = _make_endpoint_host_sandbox_cls(host_events, probe_counter)
+
+    async def _run() -> None:
         hosted_manifest = EnvManifest(
             name="endpoint_hosted_demo",
             loader=_HostedStatefulEnv,
@@ -6213,7 +6203,7 @@ def test_hosted_sandbox_ownership_install_validation_and_env_hygiene(
         async with EnvServer.from_manifest(
             hosted_manifest,
             num_envs=2,
-            sandbox=_EndpointHostSandbox(),
+            sandbox=sandbox_cls(),
         ) as srv:
             assert probe_counter["count"] == 1
             async with srv.client() as c:
@@ -6223,24 +6213,20 @@ def test_hosted_sandbox_ownership_install_validation_and_env_hygiene(
                 assert len(host_starts) == 1
                 first_id = host_starts[0]
 
-                # Hosted sandbox does not expose exec/put_file/get_file.
                 with pytest.raises(RPCError) as exec_err:
                     await c.exec("echo hi")
                 assert exec_err.value.status == 400
 
-                # Second reset keeps the hosted sandbox warm instead of replacing it.
                 await c.reset(seed=10)
                 assert len([e for e in host_events if e[0] == "host_env"]) == 1
                 assert len([e for e in host_events if e[0] == "close"]) == 0
 
-                # Pause/resume routes through host_sandbox (single owner, no env.offload).
                 await c.pause()
                 await c.resume()
                 assert ("pause", first_id) in host_events
                 assert ("resume", first_id) in host_events
                 assert srv._pool.envs[0].env.env_offloads == 0
 
-                # Fork creates a fresh hosted branch and closes it on release.
                 await c.step(4)
                 (branch,) = await c.fork(1)
                 branch_starts = [e[1] for e in host_events if e[0] == "host_env"]
@@ -6253,30 +6239,36 @@ def test_hosted_sandbox_ownership_install_validation_and_env_hygiene(
                 assert ("close", branch_id) in host_events
                 assert ("close", first_id) not in host_events
 
-                # Release keeps the non-forked hosted slot warm for reuse.
                 await c.release()
                 assert ("close", first_id) not in host_events
                 obs_reused, _ = await c.reset(seed=1)
                 assert obs_reused == {"value": 1}
                 assert len([e for e in host_events if e[0] == "host_env"]) == 2
 
-        # Closing EnvServer closes the primary hosted sandbox too.
         assert ("close", first_id) in host_events
 
-        # F1b: Wrapper-init failure rolls back and closes the newly created host_sandbox.
-        rollback_events: list[str] = []
+    asyncio.run(_run())
 
-        class _RollbackHostSandbox(_EndpointHostSandbox):
-            name = "rollback_host_test"
 
-            async def close(self) -> None:
-                rollback_events.append("closed")
-                await super().close()
+def test_hosted_sandbox_wrapper_init_failure_rolls_back():
+    """Wrapper-init failure rolls back and closes the newly created host_sandbox."""
+    host_events: list[tuple[str, str]] = []
+    probe_counter = {"count": 0}
+    base_cls = _make_endpoint_host_sandbox_cls(host_events, probe_counter)
+    rollback_events: list[str] = []
 
-        def _failing_wrapper(env: Any) -> Any:
-            del env
-            raise RuntimeError("wrapper boom")
+    class _RollbackHostSandbox(base_cls):
+        name = "rollback_host_test"
 
+        async def close(self) -> None:
+            rollback_events.append("closed")
+            await super().close()
+
+    def _failing_wrapper(env: Any) -> Any:
+        del env
+        raise RuntimeError("wrapper boom")
+
+    async def _run() -> None:
         async with EnvServer(
             _HostedStatefulEnv,
             num_envs=1,
@@ -6286,10 +6278,16 @@ def test_hosted_sandbox_ownership_install_validation_and_env_hygiene(
             async with fail_srv.client() as fc:
                 with pytest.raises(RPCError, match="wrapper boom"):
                     await fc.reset()
-        assert rollback_events == ["closed"]
 
-        # F1c: ProcessSandbox preserves blueprint env_vars, rejects post-close host/pause/resume,
-        #      and invokes native offload/onload exactly once per /phase transition in EnvServer.
+    asyncio.run(_run())
+    assert rollback_events == ["closed"]
+
+
+def test_process_sandbox_blueprint_env_post_close_and_phase_counts():
+    """ProcessSandbox preserves blueprint env_vars, rejects post-close calls, and runs phase hooks once."""
+    from rlinf.envs.sandbox import ProcessSandbox
+
+    async def _run() -> None:
         proc_sb = ProcessSandbox(env_vars={"PROC_BLUEPRINT": "1"})
         await proc_sb.start(
             manifest=EnvManifest(
@@ -6319,8 +6317,15 @@ def test_hosted_sandbox_ownership_install_validation_and_env_hygiene(
                 await nc.resume()
                 assert await nc.phase_counts() == (1, 1)
 
-        # F2: OpenEnvAdapter installs a servable ShellEnv manifest, while EnvInstaller
-        #     rejects loaderless and sandbox-incompatible manifests across plan/verify/doctor.
+    asyncio.run(_run())
+
+
+def test_env_installer_openenv_adapter_and_manifest_validation(tmp_path: Path):
+    """OpenEnvAdapter installs a servable ShellEnv manifest while EnvInstaller rejects incompatible ones."""
+    from rlinf.envs.install.installer import EnvInstaller
+    from rlinf.envs.sandbox import LocalSandbox, ProcessSandbox
+
+    async def _run() -> None:
         inst_root = tmp_path / "inst_validate"
         installer = EnvInstaller(env_dir=inst_root)
 
@@ -6375,164 +6380,165 @@ def test_hosted_sandbox_ownership_install_validation_and_env_hygiene(
         finally:
             EnvRegistry.unregister("bad_host_combo")
 
-        # F3: Isolated subprocess env activates the target venv and preserves
-        #     manifest_env_vars without injecting host PYTHONPATH or sandbox.env_vars.
-        fake_py = tmp_path / "iso_venv" / "bin" / "python"
-        fake_py.parent.mkdir(parents=True)
-        fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
-        iso_env = IsolatedVenvProcess.build_env(
-            fake_py,
-            manifest_env_vars={"PYTHONPATH": "/custom/pkg", "MF_VAR": "ok"},
+    asyncio.run(_run())
+
+
+def test_isolated_venv_env_hygiene_and_pep610_resolution(tmp_path: Path, monkeypatch):
+    """Isolated venv env hygiene preserves manifest vars without leaking sandbox vars; PEP 610 args resolve."""
+    import importlib.metadata as _imeta
+
+    from rlinf.envs.install.installer import EnvInstaller
+    from rlinf.envs.sandbox import LocalSandbox
+    from rlinf.envs.serving.process import IsolatedVenvProcess
+
+    fake_py = tmp_path / "iso_venv" / "bin" / "python"
+    fake_py.parent.mkdir(parents=True)
+    fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    iso_env = IsolatedVenvProcess.build_env(
+        fake_py,
+        manifest_env_vars={"PYTHONPATH": "/custom/pkg", "MF_VAR": "ok"},
+    )
+    assert iso_env["PYTHONPATH"] == "/custom/pkg"
+    assert iso_env["MF_VAR"] == "ok"
+
+    class _FakeDist:
+        def __init__(self, version: str, direct_url: dict[str, Any] | None) -> None:
+            self.version = version
+            self._direct = json.dumps(direct_url) if direct_url is not None else None
+
+        def read_text(self, filename: str) -> str | None:
+            return self._direct if filename == "direct_url.json" else None
+
+    with monkeypatch.context() as mp_meta:
+        mp_meta.setattr(
+            _imeta,
+            "distribution",
+            lambda name: _FakeDist(
+                "0.5.0",
+                {"url": "file:///workspace/RLinf", "dir_info": {"editable": True}},
+            ),
         )
-        assert iso_env["PYTHONPATH"] == "/custom/pkg"
-        assert iso_env["MF_VAR"] == "ok"
-
-        # EnvInstaller resolves --no-deps rlinf install args from PEP 610 / package metadata.
-        import importlib.metadata as _imeta
-
-        class _FakeDist:
-            def __init__(self, version: str, direct_url: dict[str, Any] | None) -> None:
-                self.version = version
-                self._direct = (
-                    json.dumps(direct_url) if direct_url is not None else None
-                )
-
-            def read_text(self, filename: str) -> str | None:
-                return self._direct if filename == "direct_url.json" else None
-
-        with monkeypatch.context() as mp_meta:
-            mp_meta.setattr(
-                _imeta,
-                "distribution",
-                lambda name: _FakeDist(
-                    "0.5.0",
-                    {"url": "file:///workspace/RLinf", "dir_info": {"editable": True}},
-                ),
-            )
-            assert EnvInstaller._resolve_rlinf_install_args() == [
-                "-e",
-                "/workspace/RLinf",
-            ]
-            mp_meta.setattr(
-                _imeta,
-                "distribution",
-                lambda name: _FakeDist(
-                    "0.5.0",
-                    {
-                        "url": "https://github.com/RLinf/RLinf.git",
-                        "vcs_info": {"vcs": "git", "commit_id": "abc1234"},
-                    },
-                ),
-            )
-            assert EnvInstaller._resolve_rlinf_install_args() == [
-                "git+https://github.com/RLinf/RLinf.git@abc1234"
-            ]
-            mp_meta.setattr(
-                _imeta,
-                "distribution",
-                lambda name: _FakeDist("0.5.0", None),
-            )
-            assert EnvInstaller._resolve_rlinf_install_args() == ["rlinf==0.5.0"]
-
-            def _missing_dist(name: str) -> Any:
-                raise _imeta.PackageNotFoundError(name)
-
-            mp_meta.setattr(_imeta, "distribution", _missing_dist)
-            assert EnvInstaller._resolve_rlinf_install_args() is None
-
-        # EnvCLI._maybe_delegate_to_venv works outside any git checkout (installed package mode).
-        from rlinf.cli.env import EnvCLI
-
-        standalone_dir = tmp_path / "standalone_pkg_cwd"
-        standalone_dir.mkdir()
-        standalone_venv = standalone_dir / "custom_venv"
-        standalone_py = standalone_venv / "bin" / "python"
-        standalone_py.parent.mkdir(parents=True)
-        standalone_py.write_text("#!/bin/sh\n", encoding="utf-8")
-        standalone_py.chmod(0o755)
-        captured_delegated: list[tuple[list[str], dict[str, str]]] = []
-        with monkeypatch.context() as mp_cli:
-            mp_cli.delenv("_RLINF_ENV_CLI_DELEGATED", raising=False)
-            mp_cli.delenv("REPO_PATH", raising=False)
-            mp_cli.delenv("RLINF_REPO_PATH", raising=False)
-            mp_cli.delenv("PYTHONPATH", raising=False)
-            mp_cli.chdir(standalone_dir)
-            mp_cli.setattr(
-                subprocess,
-                "run",
-                lambda cmd, **kw: (
-                    captured_delegated.append((list(cmd), dict(kw["env"]))),
-                    subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
-                )[1],
-            )
-            no_venv_args = type(
-                "Args",
-                (),
+        assert EnvInstaller._resolve_rlinf_install_args() == ["-e", "/workspace/RLinf"]
+        mp_meta.setattr(
+            _imeta,
+            "distribution",
+            lambda name: _FakeDist(
+                "0.5.0",
                 {
-                    "env_command": "serve",
-                    "venv": None,
-                    "env_dir": None,
-                    "cluster": False,
+                    "url": "https://github.com/RLinf/RLinf.git",
+                    "vcs_info": {"vcs": "git", "commit_id": "abc1234"},
                 },
-            )()
-            assert (
-                EnvCLI._maybe_delegate_to_venv(
-                    no_venv_args,
-                    raw_env_args=["serve", "shell"],
-                    repo_root=standalone_dir,
-                    stream=io.StringIO(),
-                    err_stream=io.StringIO(),
-                )
-                is None
-            )
-            with_venv_args = type(
-                "Args",
-                (),
-                {
-                    "env_command": "serve",
-                    "venv": standalone_venv,
-                    "env_dir": None,
-                    "cluster": False,
-                },
-            )()
-            rc_pkg = EnvCLI._maybe_delegate_to_venv(
-                with_venv_args,
+            ),
+        )
+        assert EnvInstaller._resolve_rlinf_install_args() == [
+            "git+https://github.com/RLinf/RLinf.git@abc1234"
+        ]
+        mp_meta.setattr(_imeta, "distribution", lambda name: _FakeDist("0.5.0", None))
+        assert EnvInstaller._resolve_rlinf_install_args() == ["rlinf==0.5.0"]
+
+        def _missing_dist(name: str) -> Any:
+            raise _imeta.PackageNotFoundError(name)
+
+        mp_meta.setattr(_imeta, "distribution", _missing_dist)
+        assert EnvInstaller._resolve_rlinf_install_args() is None
+
+    sb_env_manifest = EnvManifest(
+        name="sb_leak_check",
+        loader=ShellEnv,
+        env_vars={"MF_ONLY": "yes"},
+    )
+    sb_srv = EnvServer.from_manifest(
+        sb_env_manifest,
+        num_envs=1,
+        sandbox=LocalSandbox(env_vars={"SB_ONLY": "secret"}),
+    )
+    srv_sub_env = sb_srv.build_subprocess_env()
+    assert srv_sub_env["MF_ONLY"] == "yes"
+    assert "SB_ONLY" not in srv_sub_env
+
+
+def test_env_cli_delegates_to_venv_outside_git_checkout(tmp_path: Path, monkeypatch):
+    """EnvCLI._maybe_delegate_to_venv works in installed package mode without injecting repo env."""
+    from rlinf.cli.env import EnvCLI
+
+    standalone_dir = tmp_path / "standalone_pkg_cwd"
+    standalone_dir.mkdir()
+    standalone_venv = standalone_dir / "custom_venv"
+    standalone_py = standalone_venv / "bin" / "python"
+    standalone_py.parent.mkdir(parents=True)
+    standalone_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    standalone_py.chmod(0o755)
+    captured_delegated: list[tuple[list[str], dict[str, str]]] = []
+    with monkeypatch.context() as mp_cli:
+        mp_cli.delenv("_RLINF_ENV_CLI_DELEGATED", raising=False)
+        mp_cli.delenv("REPO_PATH", raising=False)
+        mp_cli.delenv("RLINF_REPO_PATH", raising=False)
+        mp_cli.delenv("PYTHONPATH", raising=False)
+        mp_cli.chdir(standalone_dir)
+        mp_cli.setattr(
+            subprocess,
+            "run",
+            lambda cmd, **kw: (
+                captured_delegated.append((list(cmd), dict(kw["env"]))),
+                subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+            )[1],
+        )
+        no_venv_args = type(
+            "Args",
+            (),
+            {"env_command": "serve", "venv": None, "env_dir": None, "cluster": False},
+        )()
+        assert (
+            EnvCLI._maybe_delegate_to_venv(
+                no_venv_args,
                 raw_env_args=["serve", "shell"],
                 repo_root=standalone_dir,
                 stream=io.StringIO(),
                 err_stream=io.StringIO(),
             )
-            assert rc_pkg == 0
-            assert len(captured_delegated) == 1
-            del_cmd, del_env = captured_delegated[0]
-            assert del_cmd[:4] == [
-                str(standalone_py.resolve()),
-                "-m",
-                "rlinf.cli",
-                "env",
-            ]
-            assert "PYTHONPATH" not in del_env
-            assert "REPO_PATH" not in del_env
-
-        sb_env_manifest = EnvManifest(
-            name="sb_leak_check",
-            loader=ShellEnv,
-            env_vars={"MF_ONLY": "yes"},
+            is None
         )
-        sb_srv = EnvServer.from_manifest(
-            sb_env_manifest,
-            num_envs=1,
-            sandbox=LocalSandbox(env_vars={"SB_ONLY": "secret"}),
+        with_venv_args = type(
+            "Args",
+            (),
+            {
+                "env_command": "serve",
+                "venv": standalone_venv,
+                "env_dir": None,
+                "cluster": False,
+            },
+        )()
+        rc_pkg = EnvCLI._maybe_delegate_to_venv(
+            with_venv_args,
+            raw_env_args=["serve", "shell"],
+            repo_root=standalone_dir,
+            stream=io.StringIO(),
+            err_stream=io.StringIO(),
         )
-        srv_sub_env = sb_srv.build_subprocess_env()
-        assert srv_sub_env["MF_ONLY"] == "yes"
-        assert "SB_ONLY" not in srv_sub_env
+        assert rc_pkg == 0
+        assert len(captured_delegated) == 1
+        del_cmd, del_env = captured_delegated[0]
+        assert del_cmd[:4] == [str(standalone_py.resolve()), "-m", "rlinf.cli", "env"]
+        assert "PYTHONPATH" not in del_env
+        assert "REPO_PATH" not in del_env
 
-        # F4b: BwrapSandbox.start() and ContainerSandbox.start() offload probe/_detect_cli
-        #      off the asyncio event loop thread.
+
+def test_bwrap_and_container_sandbox_start_offload_probes_off_event_loop(monkeypatch):
+    """BwrapSandbox.start() and ContainerSandbox.start() run CLI/probe checks off the event loop."""
+    import shutil
+    import threading
+
+    from rlinf.envs.sandbox import (
+        BwrapSandbox,
+        ContainerSandbox,
+        IsolationLevel,
+        SandboxCapabilities,
+    )
+
+    async def _run() -> None:
         loop_tid = threading.get_ident()
         bwrap_probe_tids: list[int] = []
-        container_detect_tids: list[int] = []
+        container_which_tids: list[int] = []
 
         def _fake_bwrap_probe(cls_or_self: Any = None) -> SandboxCapabilities:
             del cls_or_self
@@ -6543,22 +6549,21 @@ def test_hosted_sandbox_ownership_install_validation_and_env_hygiene(
                 reason="probe_thread_check",
             )
 
-        def _fake_container_detect() -> tuple[str | None, str]:
-            container_detect_tids.append(threading.get_ident())
-            return None, "detect_thread_check"
+        def _fake_which(cmd: str) -> str | None:
+            del cmd
+            container_which_tids.append(threading.get_ident())
+            return None
 
         monkeypatch.setattr(BwrapSandbox, "probe", classmethod(_fake_bwrap_probe))
-        monkeypatch.setattr(
-            ContainerSandbox, "_detect_cli", staticmethod(_fake_container_detect)
-        )
+        monkeypatch.setattr(shutil, "which", _fake_which)
         with pytest.raises(RuntimeError, match="probe_thread_check"):
             await BwrapSandbox().start()
-        with pytest.raises(RuntimeError, match="detect_thread_check"):
+        with pytest.raises(RuntimeError, match="Neither `docker` nor `podman`"):
             await ContainerSandbox(image="python:3.11-slim").start()
         assert bwrap_probe_tids and bwrap_probe_tids[0] != loop_tid
-        assert container_detect_tids and container_detect_tids[0] != loop_tid
+        assert container_which_tids and container_which_tids[0] != loop_tid
 
-    asyncio.run(_run_async())
+    asyncio.run(_run())
 
 
 def test_serving_config_batch_lease_phase_reinstall_and_writable_actions(
