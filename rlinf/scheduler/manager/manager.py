@@ -118,6 +118,7 @@ class Manager:
     """Ray-style global manager, which is launched from the driver process and offers a proxy singleton per worker process to access the global manager."""
 
     MANAGER_NAME = ""
+    MAX_CONCURRENCY: int | None = None
     proxy: ManagerProxy = None
     PID = None
     ENV_LIST = [

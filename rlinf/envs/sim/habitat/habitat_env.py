@@ -16,14 +16,16 @@ import copy
 import functools
 from typing import Any, Callable, Optional, Union
 
+# Import torch before habitat so accelerator extensions (e.g. torch_npu on
+# aarch64) initialize before habitat_sim/scipy C++ libraries consume glibc TLS.
+import torch  # isort: skip
 import gym
 import habitat
 import numpy as np
-import torch
+from habitat.config.default import get_config
 from habitat.core.embodied_task import SimulatorTaskAction
 from habitat.core.env import RLEnv
 from habitat.core.registry import registry
-from habitat_baselines.config.default import get_config
 from hydra.core.global_hydra import GlobalHydra
 
 from rlinf.envs.process import ProcessConfig, per_env
@@ -94,10 +96,13 @@ class NoOpAction(SimulatorTaskAction):
 
 
 class HabitatEnv(gym.Env):
-    def __init__(self, cfg, num_envs, seed_offset, total_num_processes):
+    def __init__(
+        self, cfg, num_envs, seed_offset, total_num_processes, worker_info=None
+    ):
         self.cfg = cfg
         self.seed_offset = seed_offset
         self.total_num_processes = total_num_processes
+        self.worker_info = worker_info
         self.seed = self.cfg.seed + seed_offset
         self._is_start = True
         self.start_idx = 0
@@ -304,9 +309,18 @@ class HabitatEnv(gym.Env):
 
     def _init_env(self):
         env_fns = self._get_env_fns()
+        worker_offset, total_local_workers = ProcessConfig.local_worker_layout(
+            self.num_envs,
+            seed_offset=self.seed_offset,
+            total_num_processes=self.total_num_processes,
+            worker_info=self.worker_info,
+        )
         self.env = BatchVectorEnv(
             [functools.partial(_HabitatWorkerEnv, fn) for fn in env_fns],
             process=ProcessConfig.from_cfg(self.cfg),
+            worker_offset=worker_offset,
+            total_local_workers=total_local_workers,
+            render_api="opengl",
         )
 
     def close(self):
@@ -324,6 +338,16 @@ class HabitatEnv(gym.Env):
                 seed = p["seed"]
 
                 config = get_config(config_path)
+                # Magnum's WindowlessEglApplication maps non-negative gpu_device_id
+                # values to CUDA EGL devices and aborts on compute-only hosts.
+                # Setting -1 lets Magnum select the available Mesa software EGL device.
+                from habitat.config import read_write
+
+                from rlinf.envs.host import HostCapabilities
+
+                if not HostCapabilities.probe().has_hardware_graphics:
+                    with read_write(config):
+                        config.habitat.simulator.habitat_sim_v0.gpu_device_id = -1
 
                 dataset = habitat.datasets.make_dataset(
                     config.habitat.dataset.type,

@@ -2548,7 +2548,7 @@ class Worker(metaclass=WorkerMeta):
             if request is None:
                 try:
                     request = self._cmd_manager.get_command(
-                        self._worker_address, nowait=True
+                        self._worker_address, timeout=0.25
                     )
                 except asyncio.QueueEmpty:
                     time.sleep(0.01)
@@ -2558,6 +2558,8 @@ class Worker(metaclass=WorkerMeta):
                         f"Worker command dispatcher failed to fetch requests:\n{traceback.format_exc()}"
                     )
                     self._cmd_dispatcher_stop_event.wait(0.1)
+                    continue
+                if request is None:
                     continue
 
             if request.type == WorkerCMDType.SHUTDOWN:

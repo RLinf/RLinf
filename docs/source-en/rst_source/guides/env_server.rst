@@ -159,7 +159,7 @@ Caveats
 
    Do not share one top-level ``env.endpoint`` when both training and evaluation are enabled in the same run. Set ``env.train.endpoint`` and ``env.eval.endpoint`` separately so training and evaluation clients never contend for the same hosted instances.
 
-Training runs close env workers on both normal and failed exits and release resident instances immediately. By default, resident servers do not expire idle instances automatically; if you need automatic reclamation after a crash or SIGKILL, configure the TTL on the server via ``rlinf env serve --lease-ttl <seconds>``, ``EnvServer(..., lease_ttl_s=...)``, or ``env.<split>.lease_ttl_s`` in the server's YAML config.
+Training runs close env workers on both normal and failed exits and release resident instances immediately. By default, resident servers keep idle instances until released; to reclaim instances automatically after a crash or SIGKILL, set an idle timeout on the server via ``rlinf env serve --idle-timeout <seconds>``, ``EnvServer(..., idle_timeout_s=...)``, or ``env.<split>.idle_timeout_s`` in the server's YAML config.
 
 See Also
 --------

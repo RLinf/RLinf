@@ -32,7 +32,7 @@ import numpy as np
 import torch
 
 from rlinf.data.schema.embodied_types import LeRobotFrame
-from rlinf.envs.utils import get_env_attr
+from rlinf.envs.utils import disable_skip_intermediate_renders, get_env_attr
 from rlinf.envs.wrappers.spec import WrapperContext, cfg_get
 from rlinf.utils.logging import get_logger
 
@@ -193,6 +193,9 @@ class CollectEpisode(gym.Wrapper):
             super().__init__(env)
         else:
             self.env = env
+        # Episode collection records every control step's observation, even when
+        # CollectEpisode wraps a base env directly without data_collection.enabled.
+        disable_skip_intermediate_renders(self.env)
 
         resolved_num_envs = (
             int(num_envs) if num_envs is not None else int(getattr(env, "num_envs", 1))
