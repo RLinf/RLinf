@@ -6393,14 +6393,13 @@ def _wait_until(predicate: Any, timeout: float = 3.0) -> bool:
     return bool(predicate())
 
 
-def test_r2_reach_env_dummy_and_faked_sdk():
-    """R2ReachEnv supports dummy mode, single/dual arms, hands, mobile base, and faked RFrame SDK."""
+def test_r2_reach_env_dummy_faked_sdk_and_auto_dexterous_hands():
+    """R2ReachEnv supports dummy mode, faked RFrame SDK, and auto-detected 20-DoF dexterous hands."""
     from robot_mocks import mocked_sdks
 
     from rlinf.envs.real.r2 import R2ReachEnv
     from rlinf.robotics import R2Config
 
-    # 1. Dummy mode (no hardware or SDK connection)
     dummy_env = R2ReachEnv(
         override_cfg={
             "is_dummy": True,
@@ -6421,12 +6420,10 @@ def test_r2_reach_env_dummy_and_faked_sdk():
     finally:
         dummy_env.close()
 
-    # 2. Faked RFrame SDK (in-process connection when worker_info is None)
     with mocked_sdks() as made:
         controller = made["rframe"].controller
         cfg = R2Config()
-        assert cfg.node_rank is None
-        assert cfg.enable_base is True
+        assert cfg.node_rank is None and cfg.enable_base is True
         assert cfg.cameras == ["head", "wrist_left", "wrist_right"]
         env = R2ReachEnv(
             override_cfg={
@@ -6451,15 +6448,14 @@ def test_r2_reach_env_dummy_and_faked_sdk():
             assert obs["state"]["base_pose"].shape == (3,)
             assert set(obs["frames"]) == {"head", "wrist_left", "wrist_right"}
 
-            target_action = np.zeros(env.action_space.shape, dtype=np.float32)
-            obs, reward, terminated, truncated, _ = env.step(target_action)
+            obs, reward, _terminated, truncated, _ = env.step(
+                np.zeros(env.action_space.shape, dtype=np.float32)
+            )
             assert env.observation_space.contains(obs)
-            assert np.isfinite(reward)
-            assert not truncated
+            assert np.isfinite(reward) and not truncated
         finally:
             env.close()
 
-        # 3. Auto-detecting 20-DoF + 6-DoF dexterous hands when R2Config leaves them unset
         controller.configure(body_dof=20, end_effector_type="hand")
         try:
             auto_cfg = R2Config(node_rank=0, enable_base=False, cameras=[])
@@ -6476,7 +6472,6 @@ def test_r2_reach_env_dummy_and_faked_sdk():
             try:
                 assert hand_env.hardware.body_dof == 20
                 assert hand_env.hardware.end_effector_type == "hand"
-                # 2 * (7 arm + 6 hand) = 26
                 assert hand_env.action_space.shape == (26,)
                 obs, _ = hand_env.reset(seed=7)
                 assert hand_env.observation_space.contains(obs)
@@ -6486,12 +6481,16 @@ def test_r2_reach_env_dummy_and_faked_sdk():
         finally:
             controller.configure()
 
-        # 4. Fault recovery during step() truncates episode when truncate_on_fault_recovery=True
-        fault_cfg = R2Config(
-            node_rank=0,
-            cameras=[],
-            enable_fault_recovery=True,
-        )
+
+def test_r2_reach_env_fault_recovery_truncation_toggle():
+    """Recoverable faults truncate when truncate_on_fault_recovery=True and report info otherwise."""
+    from robot_mocks import mocked_sdks
+
+    from rlinf.envs.real.r2 import R2ReachEnv
+    from rlinf.robotics import R2Config
+
+    with mocked_sdks() as made:
+        controller = made["rframe"].controller
         fault_env = R2ReachEnv(
             override_cfg={
                 "is_dummy": False,
@@ -6501,7 +6500,9 @@ def test_r2_reach_env_dummy_and_faked_sdk():
                 "truncate_on_fault_recovery": True,
             },
             worker_info=None,
-            robot_info=_robot_info(fault_cfg),
+            robot_info=_robot_info(
+                R2Config(node_rank=0, cameras=[], enable_fault_recovery=True)
+            ),
             env_idx=0,
         )
         try:
@@ -6512,45 +6513,42 @@ def test_r2_reach_env_dummy_and_faked_sdk():
             action = np.full(fault_env.action_space.shape, 0.15, dtype=np.float32)
             obs, _reward, terminated, truncated, info = fault_env.step(action)
             assert fault_env.observation_space.contains(obs)
-            assert not terminated
-            assert truncated is True
+            assert not terminated and truncated is True
             assert info.get("fault_truncated") is True
             assert info["robot_fault"]["level"] == "recoverable_fault"
             assert "M.ARM-E-501" in info["robot_fault"]["error_message"]
             assert fault_env.robot.diagnose().healthy is True
 
-            # Subsequent step after recovery runs normally without truncation
-            obs2, _, _, truncated2, info2 = fault_env.step(action)
-            assert truncated2 is False
-            assert "robot_fault" not in info2
+            _obs2, _, _, truncated2, info2 = fault_env.step(action)
+            assert truncated2 is False and "robot_fault" not in info2
 
-            # When truncate_on_fault_recovery=False, recovery still reports info["robot_fault"] without truncating
             fault_env.config.truncate_on_fault_recovery = False
             conn._recovery_timestamps.clear()
             controller.report_health(
                 "C.MC-E-804", message="GENERAL_ERROR(MOTION,COLLISION_DETECTED,robot)"
             )
             _, _, _, truncated3, info3 = fault_env.step(action)
-            assert truncated3 is False
-            assert "fault_truncated" not in info3
+            assert truncated3 is False and "fault_truncated" not in info3
             assert info3["robot_fault"]["error_code"] == 304
         finally:
             fault_env.close()
 
-        # 5. Dual-arm PICO VR teleoperation via build_stack on R2ReachEnv
-        from robot_mocks.teleop import pico_packet
 
-        from rlinf.envs.real.wrappers import build_stack
-        from rlinf.robotics.parts.arms.r2 import (
-            R2_LEFT_READY_QPOS,
-            R2_RIGHT_READY_QPOS,
-        )
-        from rlinf.robotics.parts.transports import pico as pico_transport
+def test_r2_reach_env_dual_arm_pico_teleop_stack():
+    """Dual-arm PICO VR teleoperation via build_stack drives right arm while keeping left anchored."""
+    from robot_mocks import mocked_sdks
+    from robot_mocks.teleop import pico_packet
 
-        teleop_addr = "tcp://x:1"
+    from rlinf.envs.real.r2 import R2ReachEnv
+    from rlinf.envs.real.wrappers import build_stack
+    from rlinf.robotics import R2Config
+    from rlinf.robotics.parts.arms.r2 import R2_LEFT_READY_QPOS, R2_RIGHT_READY_QPOS
+    from rlinf.robotics.parts.transports import pico as pico_transport
+
+    with mocked_sdks():
         teleop_cfg = {
             "no_gripper": False,
-            "pico": {"zmq_addr": teleop_addr},
+            "pico": {"zmq_addr": "tcp://x:1"},
             "teleop": [
                 {"pico": {"drives": "left"}},
                 {"pico": {"drives": "right"}},
@@ -6574,19 +6572,14 @@ def test_r2_reach_env_dummy_and_faked_sdk():
         try:
             obs, _ = wrapped_r2.reset(seed=5)
             zmq = pico_transport.zmq
+            devices = [entry.device for entry in wrapped_r2.device.group.entries]
 
             def _pub_until(packet: dict, check):
-                devices = [entry.device for entry in wrapped_r2.device.group.entries]
                 zmq.frame = packet
-                deadline = time.monotonic() + 2.0
-                while time.monotonic() < deadline:
-                    readings = [d.get_observation() for d in devices]
-                    if check(readings):
-                        return
-                    time.sleep(0.002)
-                raise AssertionError(f"Timed out waiting for PICO packet: {readings}")
+                assert _wait_until(
+                    lambda: check([d.get_observation() for d in devices]), timeout=2.0
+                )
 
-            # Release grip first to clear startup latch
             _pub_until(
                 pico_packet(),
                 lambda rs: all(r["calibrated"] and not r["held"] for r in rs),
@@ -6594,16 +6587,13 @@ def test_r2_reach_env_dummy_and_faked_sdk():
             policy_zero = np.zeros(wrapped_r2.action_space.shape, dtype=np.float32)
             wrapped_r2.step(policy_zero)
 
-            # Squeeze both grips to anchor current ready pose
             _pub_until(
                 pico_packet(left={"grip": 1.0}, right={"grip": 1.0}),
                 lambda rs: all(r["held"] for r in rs),
             )
             obs, _, _, _, info = wrapped_r2.step(policy_zero)
-            assert "intervene_action" in info
-            assert "intervene_flag" in info
+            assert "intervene_action" in info and "intervene_flag" in info
 
-            # Move right controller 4 cm forward (-Z in PICO -> +X in robot base) and close right gripper (A)
             tcp_before = obs["state"]["tcp_pose"].copy()
             _pub_until(
                 pico_packet(
@@ -6614,7 +6604,6 @@ def test_r2_reach_env_dummy_and_faked_sdk():
                 lambda rs: rs[1]["position_delta"][0] > 0.03 and rs[1]["grip_close"],
             )
             wrapped_r2.step(policy_zero)
-            # The stream carries the right TCP forward while the left stays anchored.
             assert _wait_until(
                 lambda: (
                     raw_r2._get_observation()["state"]["tcp_pose"][6]
@@ -6627,9 +6616,21 @@ def test_r2_reach_env_dummy_and_faked_sdk():
         finally:
             wrapped_r2.close()
 
-        # 6. _run_pico_teleop in test_r2_env drives right arm independently when left controller is untracked
-        from toolkits.realworld_check.test_r2_env import _run_pico_teleop
 
+def test_r2_reach_env_run_pico_teleop_solo_right_when_left_untracked():
+    """_run_pico_teleop drives right arm and base independently when left controller is untracked."""
+    import threading
+
+    from robot_mocks import mocked_sdks
+    from robot_mocks.teleop import pico_packet
+
+    from rlinf.envs.real.r2 import R2ReachEnv
+    from rlinf.robotics import R2Config
+    from rlinf.robotics.parts.arms.r2 import R2_LEFT_READY_QPOS, R2_RIGHT_READY_QPOS
+    from rlinf.robotics.parts.transports import pico as pico_transport
+    from toolkits.realworld_check.test_r2_env import _run_pico_teleop
+
+    with mocked_sdks():
         solo_env = R2ReachEnv(
             override_cfg={
                 "is_dummy": False,
@@ -6648,7 +6649,6 @@ def test_r2_reach_env_dummy_and_faked_sdk():
             solo_obs0, _ = solo_env.reset(seed=6)
             tcp0 = solo_obs0["state"]["tcp_pose"].copy()
             zmq = pico_transport.zmq
-            # Left controller untracked ([0,0,0,0] quat), right controller squeezed and moved forward
             frames = [
                 pico_packet(
                     left={"orientation": [0.0, 0.0, 0.0, 0.0], "grip": 0.0},
@@ -6686,17 +6686,18 @@ def test_r2_reach_env_dummy_and_faked_sdk():
             ]
             step_counter = {"i": 0}
             orig_step = solo_env.step
+            pace = threading.Event()
 
-            def _SteppingWithPackets(action):
+            def _stepping_with_packets(action):
                 idx = min(step_counter["i"], len(frames) - 1)
                 zmq.frame = frames[idx]
-                time.sleep(0.015)
+                pace.wait(0.015)
                 step_counter["i"] += 1
                 return orig_step(action)
 
             zmq.frame = frames[0]
-            solo_env.step = _SteppingWithPackets
-            final_obs = _run_pico_teleop(solo_env, zmq_addr=teleop_addr, max_steps=6)
+            solo_env.step = _stepping_with_packets
+            final_obs = _run_pico_teleop(solo_env, zmq_addr="tcp://x:1", max_steps=6)
             assert _wait_until(
                 lambda: (
                     solo_env._get_observation()["state"]["tcp_pose"][6]
