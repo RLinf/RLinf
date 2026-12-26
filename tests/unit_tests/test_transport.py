@@ -7573,23 +7573,65 @@ def test_codec_preserves_builtin_subclasses_and_rejects_malformed_exttypes():
             codec.decode(frame)
 
 
-def test_codec_and_connection_release_buffer_exports_without_cycles_or_async_races():
-    """Codec encode/decode/frame release and Connection sync/async send never leak buffer exports."""
-    import array
-    import gc
+def _make_pair_connections(*, start_work_queues: bool, name_prefix: str):
     import threading as _threading
-    import warnings as _warnings
-    import weakref as _weakref
-    from datetime import timedelta as _timedelta
 
     from rlinf.scheduler.connection.connection import Connection
     from rlinf.scheduler.connection.spec import ConnectionSpec, PeerSpec
     from rlinf.scheduler.hardware import AcceleratorType
-    from rlinf.scheduler.transport import SocketStreamIO, Transport
+    from rlinf.scheduler.transport import SocketStreamIO
+
+    port, (st0, st1) = _make_tcp_stores(2, timeout_s=20)
+    host_id = SocketStreamIO.get_host_id()
+    spec = ConnectionSpec(
+        name=f"{name_prefix}_{port}",
+        master_addr="127.0.0.1",
+        master_port=port,
+        peers=(
+            PeerSpec(
+                rank=0,
+                name="r0",
+                ip="127.0.0.1",
+                host_id=host_id,
+                pid=1,
+                accelerator_type=AcceleratorType.NO_ACCEL,
+            ),
+            PeerSpec(
+                rank=1,
+                name="r1",
+                ip="127.0.0.1",
+                host_id=host_id,
+                pid=2,
+                accelerator_type=AcceleratorType.NO_ACCEL,
+            ),
+        ),
+    )
+    conns: list[Any] = [None, None]
+    t0 = _threading.Thread(
+        target=lambda: conns.__setitem__(
+            0, Connection(spec, rank=0, store=st0, start_work_queues=start_work_queues)
+        )
+    )
+    t1 = _threading.Thread(
+        target=lambda: conns.__setitem__(
+            1, Connection(spec, rank=1, store=st1, start_work_queues=start_work_queues)
+        )
+    )
+    t0.start()
+    t1.start()
+    t0.join(timeout=20)
+    t1.join(timeout=20)
+    return conns[0], conns[1]
+
+
+def test_codec_releases_buffer_exports_handles_cycles_and_storage_offsets():
+    """Codec encode/split/decode release exports cycle-free, reject cycles, and honor offsets."""
+    import array
+    import gc
+    import warnings as _warnings
+    import weakref as _weakref
 
     codec = BinaryFrameCodec()
-
-    # 1. Cycle-free encode / split_payload / encode_frame / decode release exports deterministically.
     gc.collect()
     gc.disable()
     try:
@@ -7631,61 +7673,38 @@ def test_codec_and_connection_release_buffer_exports_without_cycles_or_async_rac
         gc.enable()
         gc.collect()
 
-    # 2. Thread-safe, warning-free LZ4/Zstd compression on read-only bytes.
     for comp in ("lz4", "zstd"):
         cc = BinaryFrameCodec(compression=comp)
         with _warnings.catch_warnings(record=True) as caught:
             _warnings.simplefilter("always")
             raw = bytes(cc.encode({"b": b"Q" * 100_000, "t": torch.ones(5000)}))
-            dec = cc.decode(raw)
-            assert dec["b"] == b"Q" * 100_000
+            assert cc.decode(raw)["b"] == b"Q" * 100_000
             assert len(caught) == 0
 
-    # 3. Real Connection(start_work_queues=True) sync + async Path 2/3 allow immediate resize & edit.
-    port, (st0, st1) = _make_tcp_stores(2, timeout_s=20)
+    cyc: list[Any] = []
+    cyc.append(cyc)
+    with pytest.raises(RecursionError):
+        codec.encode(cyc)
 
-    host_id = SocketStreamIO.get_host_id()
-    spec = ConnectionSpec(
-        name=f"test_buf_lifecycle_{port}",
-        master_addr="127.0.0.1",
-        master_port=port,
-        peers=(
-            PeerSpec(
-                rank=0,
-                name="r0",
-                ip="127.0.0.1",
-                host_id=host_id,
-                pid=1,
-                accelerator_type=AcceleratorType.NO_ACCEL,
-            ),
-            PeerSpec(
-                rank=1,
-                name="r1",
-                ip="127.0.0.1",
-                host_id=host_id,
-                pid=2,
-                accelerator_type=AcceleratorType.NO_ACCEL,
-            ),
-        ),
+    t_payload = {"kkkk": torch.arange(8, dtype=torch.float32)}
+    t_raw = codec.encode(t_payload)
+    backing = torch.zeros(len(t_raw) + 8, dtype=torch.uint8)
+    for off in range(8):
+        sl = backing[off : off + len(t_raw)]
+        sl.copy_(torch.frombuffer(bytearray(t_raw), dtype=torch.uint8))
+        assert sl.storage_offset() == off
+        assert torch.equal(codec.decode(sl)["kkkk"], t_payload["kkkk"])
+
+
+def test_connection_sync_async_sends_release_mutable_and_readonly_buffers():
+    """Connection sync/async Path 2 & 3 snapshot buffers so callers can resize/release immediately."""
+    import array
+    import threading as _threading
+
+    c0, c1 = _make_pair_connections(
+        start_work_queues=True, name_prefix="test_buf_lifecycle"
     )
-    conns: list[Any] = [None, None]
-    t0 = _threading.Thread(
-        target=lambda: conns.__setitem__(
-            0, Connection(spec, rank=0, store=st0, start_work_queues=True)
-        )
-    )
-    t1 = _threading.Thread(
-        target=lambda: conns.__setitem__(
-            1, Connection(spec, rank=1, store=st1, start_work_queues=True)
-        )
-    )
-    t0.start()
-    t1.start()
-    t0.join(timeout=20)
-    t1.join(timeout=20)
-    c0, c1 = conns
     try:
-        # Sync Path 2
         b_sync = bytearray(b"S" * 100_000)
         a_sync = array.array("i", [5] * 25_000)
         recvd_sync: list[Any] = []
@@ -7697,11 +7716,9 @@ def test_codec_and_connection_release_buffer_exports_without_cycles_or_async_rac
         b_sync.append(1)
         a_sync.append(1)
 
-        # Async Path 2: mutate & resize before receiver reads or work.wait()
         b_async = bytearray(b"A" * 100_000)
         a_async = array.array("i", [9] * 25_000)
-        exp_b = bytes(b_async)
-        exp_a = array.array("i", a_async)
+        exp_b, exp_a = bytes(b_async), array.array("i", a_async)
         w2 = c0.send({"b": b_async, "a": a_async}, async_op=True)
         b_async[:] = b"Z" * 100_000
         b_async.append(1)
@@ -7711,7 +7728,6 @@ def test_codec_and_connection_release_buffer_exports_without_cycles_or_async_rac
         w2.wait()
         assert got2["b"] == exp_b and got2["a"] == exp_a
 
-        # Async Path 3 (mixed tensor + bulk mutable buffers)
         b3 = bytearray(b"P" * 100_000)
         a3 = array.array("i", [3] * 25_000)
         exp_b3 = bytes(b3)
@@ -7722,10 +7738,6 @@ def test_codec_and_connection_release_buffer_exports_without_cycles_or_async_rac
         w3.wait()
         assert got3["b"] == exp_b3 and torch.equal(got3["t"], torch.arange(8))
 
-        # Async read-only memoryview cases (F4):
-        # (a) memoryview(bytearray).toreadonly() mutated after send returns,
-        # (b) memoryview(bytes) released immediately after send returns,
-        # (c) read-only cast("H") SHM view released & pool closed before recv/wait.
         ba_ro = bytearray(b"A" * 300_000)
         mv_ba_ro = memoryview(ba_ro).toreadonly()
         mv_bytes_ro = memoryview(b"B" * 100_000)
@@ -7750,11 +7762,23 @@ def test_codec_and_connection_release_buffer_exports_without_cycles_or_async_rac
         assert got_ro["ba_ro"] == b"A" * 300_000
         assert got_ro["bytes_ro"] == b"B" * 100_000
         assert got_ro["shm_ro"] == b"C" * 300_000
+    finally:
+        c0.close()
+        c1.close()
 
-        # Detaching an in-flight async send on close(drain_timeout=...) must not
-        # mutate presplit[0] underneath the detached worker thread (F5).
+
+def test_connection_close_detach_and_closed_send_release_exports():
+    """Detached async close keeps chunks intact and failed sends on closed Connections release exports."""
+    import array
+    import threading as _threading
+
+    c0, c1 = _make_pair_connections(
+        start_work_queues=True, name_prefix="test_buf_detach"
+    )
+    try:
         entered_send = _threading.Event()
         release_send = _threading.Event()
+        observed_done = _threading.Event()
         observed_lens: list[tuple[int, int]] = []
         tr = c0._transport
         assert tr is not None
@@ -7764,8 +7788,8 @@ def test_codec_and_connection_release_buffer_exports_without_cycles_or_async_rac
             before = len(chunks)
             entered_send.set()
             release_send.wait(timeout=5.0)
-            after = len(chunks)
-            observed_lens.append((before, after))
+            observed_lens.append((before, len(chunks)))
+            observed_done.set()
             orig_send_chunks(chunks, **kwargs)
 
         tr.send_bytes_chunks = _blocking_send_chunks  # type: ignore[method-assign]
@@ -7775,13 +7799,8 @@ def test_codec_and_connection_release_buffer_exports_without_cycles_or_async_rac
             c0.close(drain_timeout=0.05)
             assert w_detach.done()
             release_send.set()
-            # Give the detached thread a moment to observe `chunks` after close().
-            import time as _time
-
-            deadline = _time.monotonic() + 2.0
-            while not observed_lens and _time.monotonic() < deadline:
-                _time.sleep(0.01)
-            assert observed_lens and observed_lens[0][0] == observed_lens[0][1] == 3
+            assert observed_done.wait(timeout=2.0)
+            assert observed_lens == [(3, 3)]
         finally:
             release_send.set()
             tr.send_bytes_chunks = orig_send_chunks  # type: ignore[method-assign]
@@ -7789,74 +7808,37 @@ def test_codec_and_connection_release_buffer_exports_without_cycles_or_async_rac
         c0.close()
         c1.close()
 
-    # Failed sync/async sends on closed Connections still release presplit buffer exports.
     a_fail = array.array("i", [1] * 25_000)
-    try:
+    with pytest.raises(Exception):
         c0.send({"arr": a_fail}, async_op=False)
-        raise AssertionError("expected send failure on closed Connection")
-    except Exception:
-        a_fail.append(2)
+    a_fail.append(2)
 
     with SHMBufferPool.create(size_bytes=400_000) as pool:
         mv_ro = pool._shm.buf[:300_000].cast("H").toreadonly()
         w_fail = c0.send({"mv": mv_ro}, async_op=True)
-        try:
+        with pytest.raises(Exception):
             w_fail.wait()
-            raise AssertionError("expected async send failure on closed Connection")
-        except Exception:
-            mv_ro.release()
-            pool.close()
+        mv_ro.release()
 
-    # Standalone (start_work_queues=False) failed sync send also releases presplit exports.
-    port_sa, (st_sa0, st_sa1) = _make_tcp_stores(2, timeout_s=10)
-    spec_sa = ConnectionSpec(
-        name=f"test_buf_fail_sa_{port_sa}",
-        master_addr="127.0.0.1",
-        master_port=port_sa,
-        peers=spec.peers,
+    sa0, sa1 = _make_pair_connections(
+        start_work_queues=False, name_prefix="test_buf_fail_sa"
     )
-    sa_conns: list[Any] = [None, None]
-    ts0 = _threading.Thread(
-        target=lambda: sa_conns.__setitem__(
-            0, Connection(spec_sa, rank=0, store=st_sa0, start_work_queues=False)
-        )
-    )
-    ts1 = _threading.Thread(
-        target=lambda: sa_conns.__setitem__(
-            1, Connection(spec_sa, rank=1, store=st_sa1, start_work_queues=False)
-        )
-    )
-    ts0.start()
-    ts1.start()
-    ts0.join(timeout=15)
-    ts1.join(timeout=15)
-    sa_conns[0].close()
-    sa_conns[1].close()
+    sa0.close()
+    sa1.close()
     a_sa = array.array("i", [1] * 25_000)
-    try:
-        sa_conns[0].send({"arr": a_sa}, async_op=False)
-        raise AssertionError("expected standalone send failure on closed Connection")
-    except Exception:
-        a_sa.append(2)
+    with pytest.raises(Exception):
+        sa0.send({"arr": a_sa}, async_op=False)
+    a_sa.append(2)
 
-    # Cyclic containers raise RecursionError instead of hanging in _stage_device_tensors.
-    cyc: list[Any] = []
-    cyc.append(cyc)
-    with pytest.raises(RecursionError):
-        codec.encode(cyc)
 
-    # Decoding uncompressed tensors from contiguous uint8 slices with non-zero storage_offset.
-    t_payload = {"kkkk": torch.arange(8, dtype=torch.float32)}
-    t_raw = codec.encode(t_payload)
-    backing = torch.zeros(len(t_raw) + 8, dtype=torch.uint8)
-    for off in range(8):
-        sl = backing[off : off + len(t_raw)]
-        sl.copy_(torch.frombuffer(bytearray(t_raw), dtype=torch.uint8))
-        assert sl.storage_offset() == off
-        dec = codec.decode(sl)
-        assert torch.equal(dec["kkkk"], t_payload["kkkk"])
+def test_transport_ws1_recv_bytes_decode_isolates_decoder_error():
+    """world_size=1 recv_bytes_decode isolates decoder ValueError without aborting Transport."""
+    from datetime import timedelta as _timedelta
 
-    # 4. world_size=1 recv_bytes_decode isolates decoder ValueError without aborting Transport.
+    from rlinf.scheduler.connection.spec import ConnectionSpec, PeerSpec
+    from rlinf.scheduler.hardware import AcceleratorType
+    from rlinf.scheduler.transport import SocketStreamIO, Transport
+
     port1, (st_ws1,) = _make_tcp_stores(1, timeout_s=10)
     spec1 = ConnectionSpec(
         name=f"test_ws1_decode_{port1}",
@@ -7867,7 +7849,7 @@ def test_codec_and_connection_release_buffer_exports_without_cycles_or_async_rac
                 rank=0,
                 name="r0",
                 ip="127.0.0.1",
-                host_id=host_id,
+                host_id=SocketStreamIO.get_host_id(),
                 accelerator_type=AcceleratorType.NO_ACCEL,
             ),
         ),
