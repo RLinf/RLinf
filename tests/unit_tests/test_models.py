@@ -2753,6 +2753,7 @@ def tiny_openpi_eval_graph():
     )
     policy = Pi0.__new__(Pi0)
     model.BaseModel.__init__(policy, 8, 3, 4)
+    policy._quantization_runtime = None
     policy._eval_cuda_graph_enabled = False
     policy._eval_cuda_graph = None
     policy._config = config
