@@ -383,11 +383,16 @@ class PatchBuilder(ABC):
                 dtypes=chunk_dtypes,
                 discard_output=discard_output,
             )
-            yield [
+            items: list[tuple[int, str, torch.Tensor | None]] = [
                 (ordinal_base + offset, key, tensor)
                 for offset, (key, tensor) in enumerate(zip(chunk, gathered))
             ]
             del gathered
+            # Hand off sole ownership before suspending at yield so caller slot
+            # clearing frees each materialized tensor before the chunk completes.
+            pending = [items]
+            del items
+            yield pending.pop()
             ordinal_base += len(chunk)
 
     @staticmethod

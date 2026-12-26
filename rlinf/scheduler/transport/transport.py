@@ -1486,6 +1486,7 @@ class Transport:
             self._is_initialized = False
             cpu_plane = self._cpu_plane
             accel_plane = self._accel_plane
+            store = self._store
             self._cpu_plane = None
             self._accel_plane = None
             self._store = None
@@ -1504,15 +1505,18 @@ class Transport:
                     group_name=self._group_name,
                     peer_dead=peer_dead,
                 )
-        if cpu_plane is not None:
-            cpu_plane.close()
-        if accel_plane is not None:
-            accel_plane.shutdown(peer_dead=peer_dead)
-        for session in sorted(
-            stale_ipc_sessions, key=lambda s: 0 if s.role == "rx" else 1
-        ):
-            with contextlib.suppress(Exception):
-                session.close()
+        try:
+            if cpu_plane is not None:
+                cpu_plane.close()
+            if accel_plane is not None:
+                accel_plane.shutdown(peer_dead=peer_dead)
+            for session in sorted(
+                stale_ipc_sessions, key=lambda s: 0 if s.role == "rx" else 1
+            ):
+                with contextlib.suppress(Exception):
+                    session.close()
+        finally:
+            del store
 
     def close(self) -> None:
         """Alias for :meth:`shutdown` with ``peer_dead=False``."""

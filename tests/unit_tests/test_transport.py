@@ -9286,21 +9286,13 @@ def test_tcp_kv_store_contract_prefix_store_and_http_negotiation(monkeypatch):
         assert not wait_thread.is_alive()
         assert not ready_err
 
-        # Closing master raises DistNetworkError promptly on blocked client wait.
-        net_err: list[BaseException] = []
-
-        def _blocked_wait() -> None:
-            try:
-                client.wait(["after_close"], timedelta(seconds=5))
-            except BaseException as exc:
-                net_err.append(exc)
-
-        t_net = threading.Thread(target=_blocked_wait, daemon=True)
-        t_net.start()
-        master.close()
-        t_net.join(timeout=5)
-        assert not t_net.is_alive()
-        assert len(net_err) == 1 and isinstance(net_err[0], dist.DistNetworkError)
+        # Non-integer add raises DistStoreError without tearing down the connection.
+        master.set("not_int", b"abc")
+        with pytest.raises(dist.DistStoreError):
+            client.add("not_int", 1)
+        with pytest.raises(dist.DistStoreError):
+            master.add("not_int", 1)
+        assert client.get("not_int") == b"abc"
     finally:
         client.close()
         master.close()
@@ -9323,11 +9315,141 @@ def test_tcp_kv_store_contract_prefix_store_and_http_negotiation(monkeypatch):
     asyncio.run(_run_http())
 
 
+def test_tcp_kv_store_retry_disconnect_and_rpc_desync_safety(monkeypatch):
+    """TcpKvStore retries ECONNREFUSED, reports DistNetworkError on close, and closes timed-out sockets."""
+    import contextlib
+    import socket
+    import threading
+    import time
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from rlinf.scheduler.connection.tcp_store import TcpKvStore, _send_reply
+
+    # 1. Server close while client is blocked inside op_wait always raises DistNetworkError.
+    for _ in range(10):
+        master = TcpKvStore(
+            host_name="127.0.0.1",
+            port=0,
+            world_size=2,
+            is_master=True,
+            timeout=timedelta(seconds=5),
+        )
+        client = TcpKvStore(
+            host_name="127.0.0.1",
+            port=master.port,
+            world_size=2,
+            is_master=False,
+            timeout=timedelta(seconds=5),
+        )
+        net_err: list[BaseException] = []
+        entered = threading.Event()
+
+        def _blocked_wait() -> None:
+            entered.set()
+            try:
+                client.wait(["after_close"], timedelta(seconds=5))
+            except BaseException as exc:
+                net_err.append(exc)
+
+        t_net = threading.Thread(target=_blocked_wait, daemon=True)
+        t_net.start()
+        assert entered.wait(timeout=2.0)
+        threading.Event().wait(0.01)
+        master.close()
+        t_net.join(timeout=5.0)
+        client.close()
+        assert not t_net.is_alive()
+        assert len(net_err) == 1 and isinstance(net_err[0], dist.DistNetworkError)
+
+    # 2. Client connect retries ECONNREFUSED up to timeout (delayed master bind succeeds).
+    probe_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe_sock.bind(("127.0.0.1", 0))
+    closed_port = probe_sock.getsockname()[1]
+    probe_sock.close()
+    t0 = time.monotonic()
+    with pytest.raises(dist.DistNetworkError):
+        TcpKvStore(
+            host_name="127.0.0.1",
+            port=closed_port,
+            world_size=2,
+            is_master=False,
+            timeout=timedelta(milliseconds=120),
+        )
+    assert time.monotonic() - t0 >= 0.08
+
+    # 3. Invalid bind host raises DistNetworkError; wait_for_workers timeout closes socket.
+    with pytest.raises(dist.DistNetworkError):
+        TcpKvStore(
+            host_name="nonexistent.invalid.rlinf.local",
+            port=0,
+            world_size=2,
+            is_master=True,
+            timeout=timedelta(milliseconds=100),
+        )
+    with pytest.raises(dist.DistStoreError):
+        TcpKvStore(
+            host_name="127.0.0.1",
+            port=0,
+            world_size=2,
+            is_master=True,
+            timeout=timedelta(milliseconds=50),
+            wait_for_workers=True,
+        )
+
+    # 4. Short wait() bounds socket timeout, and timed-out _rpc closes socket to prevent desync.
+    monkeypatch.setattr(TcpKvStore, "RPC_SOCKET_GRACE_S", 0.05)
+    got_req = threading.Event()
+    release_reply = threading.Event()
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_sock.bind(("127.0.0.1", 0))
+    srv_sock.listen(1)
+    dummy_port = srv_sock.getsockname()[1]
+
+    def _slow_server() -> None:
+        conn, _ = srv_sock.accept()
+        try:
+            conn.recv(4096)
+            got_req.set()
+            release_reply.wait(timeout=2.0)
+            with contextlib.suppress(OSError):
+                _send_reply(conn, 0, b"STALE")
+        finally:
+            conn.close()
+            srv_sock.close()
+
+    t_srv = threading.Thread(target=_slow_server, daemon=True)
+    t_srv.start()
+    cli = TcpKvStore(
+        host_name="127.0.0.1",
+        port=dummy_port,
+        world_size=2,
+        is_master=False,
+        timeout=timedelta(seconds=300),
+    )
+    try:
+        t_start = time.monotonic()
+        with pytest.raises(dist.DistNetworkError):
+            cli.wait(["k1"], timedelta(milliseconds=50))
+        assert time.monotonic() - t_start < 1.0
+        assert got_req.wait(timeout=2.0)
+        release_reply.set()
+        t_srv.join(timeout=2.0)
+        with pytest.raises(dist.DistNetworkError, match="closed"):
+            cli.get("k2")
+    finally:
+        release_reply.set()
+        cli.close()
+
+
 def test_force_unregister_process_group_quarantines_failed_abort():
-    """Failed pg.abort() quarantines the PG so its C++ destructor is not invoked immediately."""
+    """Failed pg.abort() quarantines the PG and closes/retains TcpKvStore without dangling."""
     import gc
     import weakref
+    from datetime import timedelta
 
+    from rlinf.scheduler.connection.tcp_store import TcpKvStore
     from rlinf.scheduler.transport.accel_plane import AccelPlane
 
     class _FakePG:
@@ -9339,7 +9461,8 @@ def test_force_unregister_process_group_quarantines_failed_abort():
             if self._fail_abort:
                 raise RuntimeError("backend abort failed")
 
-    before_len = len(AccelPlane._aborted_pg_quarantine)
+    before_pg = len(AccelPlane._aborted_pg_quarantine)
+    before_store = len(AccelPlane._aborted_store_quarantine)
     try:
         healthy_pg = _FakePG(fail_abort=False)
         healthy_ref = weakref.ref(healthy_pg)
@@ -9347,26 +9470,38 @@ def test_force_unregister_process_group_quarantines_failed_abort():
         del healthy_pg
         gc.collect()
         assert healthy_ref() is None
-        assert len(AccelPlane._aborted_pg_quarantine) == before_len
+        assert len(AccelPlane._aborted_pg_quarantine) == before_pg
 
         broken_pg = _FakePG(fail_abort=True)
         broken_ref = weakref.ref(broken_pg)
-        AccelPlane._force_unregister_process_group(broken_pg, None)
-        del broken_pg
+        backing_store = TcpKvStore(
+            host_name="127.0.0.1",
+            port=0,
+            world_size=2,
+            is_master=True,
+            timeout=timedelta(seconds=2),
+        )
+        store_ref = weakref.ref(backing_store)
+        AccelPlane._force_unregister_process_group(broken_pg, None, store=backing_store)
+        del broken_pg, backing_store
         gc.collect()
         assert broken_ref() is not None
-        assert len(AccelPlane._aborted_pg_quarantine) == before_len + 1
+        assert store_ref() is not None
+        assert len(AccelPlane._aborted_pg_quarantine) == before_pg + 1
+        assert len(AccelPlane._aborted_store_quarantine) == before_store + 1
     finally:
-        del AccelPlane._aborted_pg_quarantine[before_len:]
+        del AccelPlane._aborted_pg_quarantine[before_pg:]
+        del AccelPlane._aborted_store_quarantine[before_store:]
 
 
 def test_send_accel_list_keeps_slab_alive_until_async_ccl_sync():
-    """Packed slabs stay referenced until _sync_accel_devices finishes on async CCL sends."""
+    """Packed slabs stay referenced until sync completes, and intermediate sync routes through abort checks."""
     import gc
     import weakref
 
     from rlinf.scheduler import Worker
     from rlinf.scheduler.connection.connection import Connection
+    from rlinf.scheduler.transport import TransportError
 
     if Worker.torch_platform is None or not Worker.torch_platform.is_available():
         pytest.skip(
@@ -9375,12 +9510,19 @@ def test_send_accel_list_keeps_slab_alive_until_async_ccl_sync():
 
     slab_refs: list[weakref.ref[torch.Tensor]] = []
     alive_at_sync: list[bool] = []
+    intermediate_syncs: list[torch.device] = []
+    fail_intermediate = False
 
     class _StubTransport:
         has_accel_ccl = True
 
         def send_accel_tensor(self, tensor: torch.Tensor, *_args, **_kwargs) -> None:
             slab_refs.append(weakref.ref(tensor))
+
+        def sync_and_check_abort(self, device: torch.device) -> None:
+            intermediate_syncs.append(device)
+            if fail_intermediate:
+                raise TransportError("aborted during intermediate slab sync")
 
     class _ProbeConnection(Connection):
         def __init__(self) -> None:
@@ -9413,3 +9555,16 @@ def test_send_accel_list_keeps_slab_alive_until_async_ccl_sync():
     assert alive_at_sync == [True]
     gc.collect()
     assert slab_refs[0]() is None
+
+    # Multi-slab chunking routes intermediate slab sync through _sync_and_check_abort.
+    fail_intermediate = True
+    with pytest.raises(TransportError, match="intermediate slab sync"):
+        conn._send_accel_list(
+            tensors * 2,
+            comm_id=0,
+            collective=True,
+            src_rank=0,
+            slab_bytes=512,
+            sync_after=True,
+        )
+    assert intermediate_syncs == [dev]

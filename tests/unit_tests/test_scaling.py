@@ -4511,7 +4511,7 @@ class TestMasterPortLifecycleOnFailedInit:
         conn = self._make_connection(rank=0)
 
         with mock.patch(
-            "torch.distributed.TCPStore",
+            "rlinf.scheduler.connection.rendezvous.create_tcp_store",
             return_value=self._fake_tcp_store(),
         ):
             conn._ensure_initialized()
@@ -4533,7 +4533,7 @@ class TestMasterPortLifecycleOnFailedInit:
         )
 
         with mock.patch(
-            "torch.distributed.TCPStore",
+            "rlinf.scheduler.connection.rendezvous.create_tcp_store",
             return_value=self._fake_tcp_store(),
         ):
             with pytest.raises(TransportError):
@@ -4553,7 +4553,7 @@ class TestMasterPortLifecycleOnFailedInit:
         conn._transport.init.side_effect = RuntimeError("nccl init failed")
 
         with mock.patch(
-            "torch.distributed.TCPStore",
+            "rlinf.scheduler.connection.rendezvous.create_tcp_store",
             return_value=self._fake_tcp_store(),
         ):
             with pytest.raises(TransportError, match="nccl init failed"):
@@ -4569,7 +4569,7 @@ class TestMasterPortLifecycleOnFailedInit:
         conn = self._make_connection(rank=0)
 
         with mock.patch(
-            "torch.distributed.TCPStore",
+            "rlinf.scheduler.connection.rendezvous.create_tcp_store",
             side_effect=RuntimeError("no free ports"),
         ):
             with pytest.raises(RuntimeError, match="no free ports"):
@@ -4584,7 +4584,7 @@ class TestMasterPortLifecycleOnFailedInit:
         conn._rendezvous._conn_manager.get_master_port.return_value = 55555
 
         with mock.patch(
-            "torch.distributed.TCPStore",
+            "rlinf.scheduler.connection.rendezvous.create_tcp_store",
             return_value=self._fake_tcp_store(),
         ):
             conn._ensure_initialized()
@@ -5561,7 +5561,7 @@ class TestDynamicNodeJoinDiscovery:
                 errors.append(exc)
 
         with mock.patch(
-            "torch.distributed.TCPStore",
+            "rlinf.scheduler.connection.rendezvous.create_tcp_store",
             side_effect=lambda **_kw: (
                 TestMasterPortLifecycleOnFailedInit._fake_tcp_store()
             ),
@@ -5802,7 +5802,7 @@ class TestDynamicNodeJoinDiscovery:
 
         with (
             mock.patch(
-                "torch.distributed.TCPStore",
+                "rlinf.scheduler.connection.rendezvous.create_tcp_store",
                 return_value=TestMasterPortLifecycleOnFailedInit._fake_tcp_store(),
             ),
             mock.patch.object(Transport, "init", return_value=None),

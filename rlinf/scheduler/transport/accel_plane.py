@@ -103,6 +103,7 @@ class AccelPlane:
     _accel_model_cache: ClassVar[dict[tuple[int, AcceleratorType], str | None]] = {}
     _accel_model_lock: ClassVar[threading.Lock] = threading.Lock()
     _aborted_pg_quarantine: ClassVar[list[ProcessGroup]] = []
+    _aborted_store_quarantine: ClassVar[list[Store]] = []
     _aborted_pg_quarantine_lock: ClassVar[threading.Lock] = threading.Lock()
 
     @classmethod
@@ -865,7 +866,9 @@ class AccelPlane:
                         with contextlib.suppress(ValueError):
                             self._created_groups.remove(pg)
                 for pg in reversed(created):
-                    self._force_unregister_process_group(pg, device_type)
+                    self._force_unregister_process_group(
+                        pg, device_type, store=self._store
+                    )
                 raise
 
             if self._rank == 1 and self._world_size == 2:
@@ -886,7 +889,9 @@ class AccelPlane:
 
             if closed_during_init:
                 for pg in reversed(created):
-                    self._force_unregister_process_group(pg, device_type)
+                    self._force_unregister_process_group(
+                        pg, device_type, store=self._store
+                    )
                 raise RuntimeError(
                     f"AccelPlane for group {self._group_name} was closed or aborted during init."
                 )
@@ -1050,6 +1055,10 @@ class AccelPlane:
                 for idx in range(len(group_list)):
                     group_list[idx] = None
             self._initialized = False
+            # Keep the backing Store alive locally until all ProcessGroups have
+            # been shut down and released, so C++ PrefixStore never observes a
+            # collected Python Store subclass (e.g. TcpKvStore).
+            store = self._store
             self._store = None
 
         device_type = (
@@ -1057,21 +1066,31 @@ class AccelPlane:
             if self._accel_type != AcceleratorType.NO_ACCEL
             else None
         )
-        for pg in groups:
-            if peer_dead:
-                self._force_unregister_process_group(pg, device_type)
-            else:
-                try:
-                    shutdown_fn = getattr(pg, "shutdown", None)
-                    if callable(shutdown_fn):
-                        shutdown_fn()
-                    self._unregister_c10d_entries(pg)
-                except Exception:
-                    self._force_unregister_process_group(pg, device_type)
+        try:
+            for pg in groups:
+                if peer_dead:
+                    self._force_unregister_process_group(pg, device_type, store=store)
+                else:
+                    try:
+                        shutdown_fn = getattr(pg, "shutdown", None)
+                        if callable(shutdown_fn):
+                            shutdown_fn()
+                        self._unregister_c10d_entries(pg)
+                    except Exception:
+                        self._force_unregister_process_group(
+                            pg, device_type, store=store
+                        )
+            groups.clear()
+        finally:
+            del store
 
     @classmethod
     def _force_unregister_process_group(
-        cls, pg: ProcessGroup, device_type: str | None
+        cls,
+        pg: ProcessGroup,
+        device_type: str | None,
+        *,
+        store: Store | None = None,
     ) -> None:
         """Abort the accelerator backend locally and remove ``pg`` from c10d registries."""
         abort_failed = False
@@ -1093,8 +1112,18 @@ class AccelPlane:
             # Keep the unregistered PG alive when abort() itself failed: some
             # backends (e.g. ProcessGroupMCCL) call abort() again inside their
             # C++ destructor, which throws and triggers std::terminate().
+            # If backed by a Python TcpKvStore, close its sockets/threads now
+            # while retaining the Python object so PrefixStore never dangles.
+            from ..connection.tcp_store import TcpKvStore
+
+            if isinstance(store, TcpKvStore):
+                store.close()
             with cls._aborted_pg_quarantine_lock:
                 cls._aborted_pg_quarantine.append(pg)
+                if isinstance(store, TcpKvStore) and (
+                    store not in cls._aborted_store_quarantine
+                ):
+                    cls._aborted_store_quarantine.append(store)
 
     @staticmethod
     def _unregister_c10d_entries(pg: ProcessGroup) -> None:

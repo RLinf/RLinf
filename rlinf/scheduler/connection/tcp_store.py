@@ -168,9 +168,14 @@ class _TcpKvServer:
     @staticmethod
     def _bind_listener(host_name: str, port: int) -> socket.socket:
         """Bind an IPv4 or IPv6 listening socket matching ``host_name``."""
-        infos = socket.getaddrinfo(
-            host_name, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
-        )
+        try:
+            infos = socket.getaddrinfo(
+                host_name, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
+            )
+        except OSError as exc:
+            raise dist.DistNetworkError(
+                f"Failed to resolve TcpKvStore host {host_name!r}:{port}: {exc}"
+            ) from exc
         last_err: OSError | None = None
         for family, socktype, proto, _canon, sockaddr in infos:
             sock: socket.socket | None = None
@@ -194,18 +199,19 @@ class _TcpKvServer:
         ) from last_err
 
     def close(self) -> None:
-        """Stop accepting clients, wake waiters, and close all sockets idempotently."""
+        """Stop accepting clients, close sockets, then wake blocked waiters idempotently."""
         with self._cond:
             if self._closed:
                 return
             self._closed = True
-            self._cond.notify_all()
         _close_socket(self._listen_sock)
         with self._clients_lock:
             clients = list(self._clients)
             self._clients.clear()
         for client_sock in clients:
             _close_socket(client_sock)
+        with self._cond:
+            self._cond.notify_all()
 
     def op_set(self, key: bytes, value: bytes) -> None:
         """Store ``value`` under ``key`` and wake blocked readers."""
@@ -219,7 +225,7 @@ class _TcpKvServer:
         with self._cond:
             while key not in self._data:
                 if self._closed:
-                    return None
+                    raise dist.DistNetworkError("TcpKvStore server is closed.")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return None
@@ -241,7 +247,7 @@ class _TcpKvServer:
         with self._cond:
             while not all(k in self._data for k in keys):
                 if self._closed:
-                    return False
+                    raise dist.DistNetworkError("TcpKvStore server is closed.")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False
@@ -323,17 +329,25 @@ class _TcpKvServer:
                 elif op == _OP_GET:
                     (timeout_ms,) = _U64.unpack(fields[1])
                     val = self.op_get(fields[0], timeout_ms / 1000.0)
+                    if self._closed:
+                        break
                     if val is None:
                         _send_reply(client_sock, _STATUS_TIMEOUT)
                     else:
                         _send_reply(client_sock, _STATUS_OK, val)
                 elif op == _OP_ADD:
                     (delta,) = _I64.unpack(fields[1])
-                    updated = self.op_add(fields[0], delta)
-                    _send_reply(client_sock, _STATUS_OK, _I64.pack(updated))
+                    try:
+                        updated = self.op_add(fields[0], delta)
+                    except (ValueError, UnicodeDecodeError) as exc:
+                        _send_reply(client_sock, _STATUS_ERR, str(exc).encode("utf-8"))
+                    else:
+                        _send_reply(client_sock, _STATUS_OK, _I64.pack(updated))
                 elif op == _OP_WAIT:
                     (timeout_ms,) = _U64.unpack(fields[0])
                     ok = self.op_wait(fields[1:], timeout_ms / 1000.0)
+                    if self._closed:
+                        break
                     _send_reply(client_sock, _STATUS_OK if ok else _STATUS_TIMEOUT)
                 elif op == _OP_CHECK:
                     ok = self.op_check(fields)
@@ -355,7 +369,7 @@ class _TcpKvServer:
                     _send_reply(
                         client_sock, _STATUS_ERR, f"Unknown op {op}".encode("ascii")
                     )
-        except (OSError, EOFError, ValueError, struct.error):
+        except (OSError, EOFError, struct.error, dist.DistNetworkError):
             pass
         finally:
             with self._clients_lock:
@@ -365,6 +379,8 @@ class _TcpKvServer:
 
 class TcpKvStore(dist.Store):
     """Pure-Python TCP-backed ``torch.distributed.Store`` safe across threads on torch < 2.7."""
+
+    RPC_SOCKET_GRACE_S: float = 5.0
 
     def __init__(
         self,
@@ -390,26 +406,55 @@ class TcpKvStore(dist.Store):
             self._finalizer = weakref.finalize(self, server.close)
         else:
             connect_s = max(timeout.total_seconds(), 0.05)
-            try:
-                sock = socket.create_connection((host_name, port), timeout=connect_s)
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError as exc:
+            deadline = time.monotonic() + connect_s
+            sleep_s = 0.01
+            sock: socket.socket | None = None
+            last_err: OSError | None = None
+            while True:
+                remaining = deadline - time.monotonic()
+                attempt_timeout = max(remaining, 0.01)
+                try:
+                    sock = socket.create_connection(
+                        (host_name, port), timeout=attempt_timeout
+                    )
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    break
+                except socket.gaierror as exc:
+                    raise dist.DistNetworkError(
+                        f"Failed to resolve TcpKvStore host {host_name!r}:{port}: {exc}"
+                    ) from exc
+                except OSError as exc:
+                    last_err = exc
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(sleep_s, remaining))
+                    sleep_s = min(sleep_s * 2.0, 0.05)
+            if sock is None:
                 raise dist.DistNetworkError(
-                    f"Failed to connect TcpKvStore at {host_name}:{port}: {exc}"
-                ) from exc
+                    f"Failed to connect TcpKvStore at {host_name}:{port}: {last_err}"
+                ) from last_err
             self._sock = sock
             self.port = port
             self._finalizer = weakref.finalize(self, _close_socket, sock)
 
         if wait_for_workers and world_size is not None and world_size > 1:
-            if self.add("__tcpkv_init_workers__", 1) == world_size:
-                self.set("__tcpkv_init_ready__", b"1")
-            self.wait(["__tcpkv_init_ready__"], timeout)
+            try:
+                if self.add("__tcpkv_init_workers__", 1) == world_size:
+                    self.set("__tcpkv_init_ready__", b"1")
+                self.wait(["__tcpkv_init_ready__"], timeout)
+            except BaseException:
+                self.close()
+                raise
 
     def close(self) -> None:
         """Release underlying server or client sockets idempotently."""
+        sock = self._sock
+        self._sock = None
         if self._finalizer is not None:
             self._finalizer()
+        if sock is not None:
+            _close_socket(sock)
 
     def _timeout_s(self, timeout: timedelta | None = None) -> float:
         """Return the effective timeout in seconds from ``timeout`` or ``self.timeout``."""
@@ -417,22 +462,34 @@ class TcpKvStore(dist.Store):
         return max(effective.total_seconds(), 0.0)
 
     def _rpc(
-        self, op: int, fields: Sequence[bytes], *, op_timeout_s: float = 0.0
+        self,
+        op: int,
+        fields: Sequence[bytes],
+        *,
+        op_timeout_s: float | None = None,
     ) -> tuple[int, bytes]:
         """Send one RPC over the client TCP socket and return ``(status, payload)``."""
-        sock = self._sock
-        if sock is None:
-            raise dist.DistNetworkError("TcpKvStore client socket is closed.")
-        sock_timeout = max(self._timeout_s(), op_timeout_s) + 5.0
+        sock_timeout = (
+            max(op_timeout_s, 0.0) if op_timeout_s is not None else self._timeout_s()
+        ) + self.RPC_SOCKET_GRACE_S
         with self._sock_lock:
+            sock = self._sock
+            if sock is None:
+                raise dist.DistNetworkError("TcpKvStore client socket is closed.")
             try:
                 sock.settimeout(sock_timeout)
                 _send_frame(sock, op, fields)
                 return _recv_reply(sock)
             except (OSError, EOFError, struct.error) as exc:
+                self._sock = None
+                self.close()
                 raise dist.DistNetworkError(
                     f"TcpKvStore RPC failed (op={op}): {exc}"
                 ) from exc
+            except BaseException:
+                self._sock = None
+                self.close()
+                raise
 
     def set(self, key: str, value: str | bytes) -> None:
         """Set ``key`` to ``value``."""
@@ -476,7 +533,12 @@ class TcpKvStore(dist.Store):
         """Atomically increment ``key`` by ``amount`` and return the updated integer."""
         k = _as_bytes(key)
         if self._server is not None:
-            return self._server.op_add(k, int(amount))
+            try:
+                return self._server.op_add(k, int(amount))
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise dist.DistStoreError(
+                    f"TcpKvStore add({key!r}) failed: {exc}"
+                ) from exc
         status, payload = self._rpc(_OP_ADD, (k, _I64.pack(int(amount))))
         if status != _STATUS_OK:
             raise dist.DistStoreError(

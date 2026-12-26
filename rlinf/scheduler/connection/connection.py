@@ -3341,7 +3341,7 @@ class Connection:
                 # Intermediate chunks sync before release to bound peak HBM; the
                 # final chunk stays referenced until the end-of-send sync below.
                 if not is_last or not sync_after:
-                    AccelPlane.sync_current_stream(src_dev)
+                    self._sync_and_check_abort(src_dev)
                     del slab
                 else:
                     pending_slabs.append(slab)

@@ -7988,14 +7988,22 @@ def test_prefix_expo_ft_patch_sync_publishes_online_editor_and_target_critics():
     asyncio.run(run())
 
 
-def test_patch_weight_syncer_reuses_init_buckets_and_coalesces_materialize(monkeypatch):
-    """PatchWeightSyncer.init_sender reuses init-sync buckets and coalesces create_patch."""
+def test_patch_weight_syncer_reuses_full_init_buckets_and_coalesces_create_patch(
+    monkeypatch,
+):
+    """Full init_sync reuses bucket tensors and create_patch coalesces materialize_tensors."""
+    import gc
+    import weakref
+
     from rlinf.hybrid_engines.weight_syncer import patch_syncer as patch_syncer_mod
 
     device = _get_cuda_device()
     materialize_batches: list[int] = []
     uncoalesced_sender_calls: list[int] = []
-    sender_tensor_ids: set[int] = set()
+    sender_model = _make_value_head_model(device)
+    receiver_model = _make_value_head_model(device)
+    sender_state = sender_model.state_dict()
+    sender_tensor_ids = {id(t) for t in sender_state.values()}
     orig_materialize_tensors = patch_syncer_mod.materialize_tensors
     orig_materialize_tensor = patch_syncer_mod.materialize_tensor
 
@@ -8015,11 +8023,6 @@ def test_patch_weight_syncer_reuses_init_buckets_and_coalesces_materialize(monke
         patch_syncer_mod, "materialize_tensor", _recording_materialize_tensor
     )
 
-    # 1. Full init_sync reuses every bucket tensor without a second materialize pass.
-    sender_model = _make_value_head_model(device)
-    receiver_model = _make_value_head_model(device)
-    sender_state = sender_model.state_dict()
-    sender_tensor_ids.update(id(t) for t in sender_state.values())
     transport = _InMemoryDuplexTransport()
     sender_syncer = PatchWeightSyncer(
         snapshot_device="cpu",
@@ -8034,7 +8037,7 @@ def test_patch_weight_syncer_reuses_init_buckets_and_coalesces_materialize(monke
         init_sync_prefixes=None,
     )
 
-    async def _run_full() -> None:
+    async def _run() -> None:
         await asyncio.gather(
             sender_syncer.init_sender(
                 sender_state,
@@ -8053,7 +8056,6 @@ def test_patch_weight_syncer_reuses_init_buckets_and_coalesces_materialize(monke
         for k, v in sender_state.items():
             torch.testing.assert_close(receiver_model.state_dict()[k], v)
 
-        # Mutate and verify coalesced create_patch produces exact updates.
         with torch.no_grad():
             for p in sender_model.parameters():
                 p.add_(1.5)
@@ -8066,15 +8068,52 @@ def test_patch_weight_syncer_reuses_init_buckets_and_coalesces_materialize(monke
         for k, v in sender_state.items():
             torch.testing.assert_close(receiver_model.state_dict()[k], v)
 
-    asyncio.run(_run_full())
+    asyncio.run(_run())
 
-    # 2. Partial init_sync_prefixes reuses synced keys and coalesces only remaining keys.
-    materialize_batches.clear()
-    sender_model2 = _make_value_head_model(device)
-    receiver_model2 = copy.deepcopy(sender_model2)
-    sender_state2 = sender_model2.state_dict()
-    sender_tensor_ids.update(id(t) for t in sender_state2.values())
-    transport2 = _InMemoryDuplexTransport()
+    # Suspended _iter_materialized_chunks must not retain gathered tensors across yield.
+    assert sender_syncer.patch_builder is not None
+    clone_state = {k: v.clone() for k, v in sender_state.items()}
+    gen = sender_syncer.patch_builder._iter_materialized_chunks(clone_state)
+    chunk = next(gen)
+    ref0 = weakref.ref(chunk[0][2])
+    del clone_state[chunk[0][1]]
+    chunk[0] = (0, "", None)
+    gc.collect()
+    assert ref0() is None
+    gen.close()
+
+
+def test_patch_weight_syncer_partial_init_prefixes_coalesce_remaining_keys(monkeypatch):
+    """Partial init_sync_prefixes reuses synced keys and coalesces only remaining keys."""
+    from rlinf.hybrid_engines.weight_syncer import patch_syncer as patch_syncer_mod
+
+    device = _get_cuda_device()
+    materialize_batches: list[int] = []
+    uncoalesced_sender_calls: list[int] = []
+    sender_model = _make_value_head_model(device)
+    receiver_model = copy.deepcopy(sender_model)
+    sender_state = sender_model.state_dict()
+    sender_tensor_ids = {id(t) for t in sender_state.values()}
+    orig_materialize_tensors = patch_syncer_mod.materialize_tensors
+    orig_materialize_tensor = patch_syncer_mod.materialize_tensor
+
+    def _recording_materialize_tensors(tensors, **kwargs):
+        materialize_batches.append(len(tensors))
+        return orig_materialize_tensors(tensors, **kwargs)
+
+    def _recording_materialize_tensor(tensor):
+        if id(tensor) in sender_tensor_ids:
+            uncoalesced_sender_calls.append(id(tensor))
+        return orig_materialize_tensor(tensor)
+
+    monkeypatch.setattr(
+        patch_syncer_mod, "materialize_tensors", _recording_materialize_tensors
+    )
+    monkeypatch.setattr(
+        patch_syncer_mod, "materialize_tensor", _recording_materialize_tensor
+    )
+
+    transport = _InMemoryDuplexTransport()
     sender_partial = PatchWeightSyncer(
         snapshot_device="cpu",
         transport_device="cpu",
@@ -8088,26 +8127,26 @@ def test_patch_weight_syncer_reuses_init_buckets_and_coalesces_materialize(monke
         init_sync_prefixes=["value_head"],
     )
 
-    async def _run_partial() -> None:
+    async def _run() -> None:
         await asyncio.gather(
             sender_partial.init_sender(
-                sender_state2,
-                list(sender_state2.keys()),
-                transport2.sender_send,
-                transport2.sender_recv,
+                sender_state,
+                list(sender_state.keys()),
+                transport.sender_send,
+                transport.sender_recv,
             ),
             receiver_partial.init_receiver(
-                receiver_model2.state_dict(),
-                transport2.receiver_recv,
-                transport2.receiver_send,
+                receiver_model.state_dict(),
+                transport.receiver_recv,
+                transport.receiver_send,
             ),
         )
         expected_remaining = sum(
             1
-            for k in sender_state2
+            for k in sender_state
             if not (k == "value_head" or k.startswith("value_head."))
         )
         assert materialize_batches == [expected_remaining]
         assert uncoalesced_sender_calls == []
 
-    asyncio.run(_run_partial())
+    asyncio.run(_run())
