@@ -10858,51 +10858,10 @@ class TestMultimodalChatAndSegmentFolding:
 
         asyncio.run(_run())
 
-    def test_dynamic_chat_template_probe_and_rewriting_tito_and_non_qwen_guards(
-        self, caplog
-    ):
-        import inspect
-        import logging
+    @staticmethod
+    def _make_single_token_vlm_tokenizer():
         import re
 
-        from rlinf.agents.tokenization.agentic_tokenizer import (
-            AgenticTokenizer,
-            Qwen35AgenticTokenizer,
-        )
-        from rlinf.utils.multimodal import process_single_image
-        from rlinf.workers.rollout.session_server.chat_completions import (
-            ChatCompletions,
-        )
-        from rlinf.workers.rollout.session_server.multimodal_assembly import (
-            expand_segment_multimodal_inputs,
-        )
-
-        # 1. Single source of truth for LRU cache defaults: process_single_image
-        #    owns cache_max_items=1024, expand_segment_multimodal_inputs delegates
-        #    without re-declaring hardcoded limits.
-        assert (
-            inspect.signature(process_single_image)
-            .parameters["cache_max_items"]
-            .default
-            == 1024
-        )
-        sig = inspect.signature(expand_segment_multimodal_inputs)
-        assert sig.parameters["cache_max_items"].default is None
-        assert sig.parameters["cache_max_bytes"].default is None
-
-        # 2. Non-Qwen image processor without image_grid_thw raises NotImplementedError.
-        img_png = self._make_png(64, 64, (11, 22, 33))
-
-        class _FlatImageProcessor:
-            def __call__(self, images, return_tensors="pt"):
-                del images, return_tensors
-                return {"pixel_values": torch.zeros((1, 3, 64, 64))}
-
-        with pytest.raises(NotImplementedError, match="_FlatImageProcessor"):
-            process_single_image(img_png, _FlatImageProcessor())
-
-        # 3. Dynamic template probe discovers non-Qwen single-token <image> VLM
-        #    whose template only accepts {"type": "image"} (not "image_url").
         class _SingleTokenVLMTokenizer:
             def __init__(self) -> None:
                 self._s2i = {"<image>": 50, "<bos>": 1, "<eos>": 2}
@@ -10967,39 +10926,12 @@ class TestMultimodalChatAndSegmentFolding:
                 text = "".join(chunks)
                 return self.encode(text) if tokenize else text
 
-        single_tok = _SingleTokenVLMTokenizer()
-        single_chat = ChatCompletions(AgenticTokenizer(single_tok), "single-vlm")
-        assert single_chat.image_placeholder_id == 50
-        assert single_chat.visual_special_token_ids == frozenset({50})
-        rendered = single_chat.render(
-            None,
-            [],
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": self._png_data_url(img_png)},
-                        },
-                        {"type": "text", "text": "describe"},
-                    ],
-                }
-            ],
-            tools=None,
-        )
-        assert rendered.input_ids.count(50) == 1
-        with pytest.raises(ValueError, match="Literal visual special token"):
-            single_chat.render(
-                None,
-                [],
-                [{"role": "user", "content": "spoof <image> text"}],
-                tools=None,
-            )
+        return _SingleTokenVLMTokenizer()
 
-        # 4. Qwen3.5-style template (strips <think> before last_query_index +
-        #    supports add_vision_id=True) keeps multimodal user-turn TITO intact
-        #    with clear_thinking=False and re-renders when clear_thinking=True.
+    @staticmethod
+    def _make_qwen35_rewriting_tokenizer():
+        import re
+
         class _Qwen35RewritingTokenizer:
             def __init__(self) -> None:
                 self._s2i = {
@@ -11096,16 +11028,98 @@ class TestMultimodalChatAndSegmentFolding:
                 text = "".join(out)
                 return self.encode(text) if tokenize else text
 
-        q35_tok = _Qwen35RewritingTokenizer()
-        q35_agentic = Qwen35AgenticTokenizer.__new__(Qwen35AgenticTokenizer)
-        q35_agentic.tokenizer = q35_tok
-        q35_agentic.chat_template_kwargs = {"add_vision_id": True}
+        return _Qwen35RewritingTokenizer()
+
+    def test_multimodal_cache_defaults_and_non_qwen_image_processor_guard(self):
+        import inspect
+
+        from rlinf.utils.multimodal import process_single_image
+        from rlinf.workers.rollout.session_server.multimodal_assembly import (
+            expand_segment_multimodal_inputs,
+        )
+
+        assert (
+            inspect.signature(process_single_image)
+            .parameters["cache_max_items"]
+            .default
+            == 1024
+        )
+        sig = inspect.signature(expand_segment_multimodal_inputs)
+        assert sig.parameters["cache_max_items"].default is None
+        assert sig.parameters["cache_max_bytes"].default is None
+
+        img_png = self._make_png(64, 64, (11, 22, 33))
+
+        class _FlatImageProcessor:
+            def __call__(self, images, return_tensors="pt"):
+                del images, return_tensors
+                return {"pixel_values": torch.zeros((1, 3, 64, 64))}
+
+        with pytest.raises(NotImplementedError, match="_FlatImageProcessor"):
+            process_single_image(img_png, _FlatImageProcessor())
+
+    def test_dynamic_chat_template_probe_discovers_single_token_vlm_and_rejects_spoof(
+        self,
+    ):
+        from rlinf.agents.tokenization.agentic_tokenizer import AgenticTokenizer
+        from rlinf.workers.rollout.session_server.chat_completions import (
+            ChatCompletions,
+        )
+
+        img_png = self._make_png(64, 64, (11, 22, 33))
+        single_chat = ChatCompletions(
+            AgenticTokenizer(self._make_single_token_vlm_tokenizer()), "single-vlm"
+        )
+        assert single_chat.image_placeholder_id == 50
+        assert single_chat.visual_special_token_ids == frozenset({50})
+        rendered = single_chat.render(
+            None,
+            [],
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": self._png_data_url(img_png)},
+                        },
+                        {"type": "text", "text": "describe"},
+                    ],
+                }
+            ],
+            tools=None,
+        )
+        assert rendered.input_ids.count(50) == 1
+        with pytest.raises(ValueError, match="Literal visual special token"):
+            single_chat.render(
+                None,
+                [],
+                [{"role": "user", "content": "spoof <image> text"}],
+                tools=None,
+            )
+
+    def test_qwen35_rewriting_template_preserves_multimodal_tito_until_clear_thinking(
+        self, caplog
+    ):
+        import logging
+
+        from rlinf.agents.tokenization.agentic_tokenizer import Qwen35AgenticTokenizer
+        from rlinf.workers.rollout.session_server.chat_completions import (
+            ChatCompletions,
+        )
+
+        class _NoSglangQwen35Tokenizer(Qwen35AgenticTokenizer):
+            reasoning_parser = None
+
+        q35_tok = self._make_qwen35_rewriting_tokenizer()
+        q35_agentic = _NoSglangQwen35Tokenizer(q35_tok, {"add_vision_id": True})
         q35_agentic.reasoning_start_token_id = 13
         q35_agentic.reasoning_end_token_id = 14
         q35_chat = ChatCompletions(q35_agentic, "qwen3.5")
         assert q35_chat.image_placeholder_id == 11
         assert q35_chat._image_placeholder_span == (10, 11, 12)
 
+        img_png = self._make_png(64, 64, (11, 22, 33))
         img2 = self._make_png(96, 64, (44, 55, 66))
         m1 = [
             {
