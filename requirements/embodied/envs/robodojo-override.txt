@@ -10,6 +10,8 @@
 #
 # Keep this file, requirements/install.sh, and the runtime metadata in sync.
 numpy==1.26.0
+# Overriding numpy hides ml-dtypes>=0.6's numpy>=2 requirement (0.7+ links NumPy 2.0 C-API).
+ml-dtypes>=0.5.0,<0.6
 isaacsim[all,extscache]==5.1.0
 fastapi==0.115.7
 starlette==0.45.3
