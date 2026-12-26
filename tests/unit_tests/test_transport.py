@@ -3365,31 +3365,34 @@ def test_wave12_shm_spawn_resource_tracker_and_nested_structured_numpy_dtype(tmp
         )
 
 
-@pytest.mark.cpu_only
-def test_http_zero_torch_and_zero_ray_standalone_and_mixed_peers(tmp_path):
-    """HTTPServer/HTTPClient/BinaryFrameCodec run without torch/ray/numpy and interoperate with PyTorch peers."""
+_BLOCK_DEPS_PREAMBLE = [
+    "import sys",
+    "class _BlockDeps:",
+    "    def __init__(self, blocked):",
+    "        self._blocked = blocked",
+    "    def find_spec(self, fullname, path, target=None):",
+    "        top = fullname.split('.', 1)[0]",
+    "        if top in self._blocked:",
+    "            raise ImportError(f'{fullname} intentionally blocked')",
+    "        return None",
+]
+
+
+def _repo_pythonpath_env() -> dict[str, str]:
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     env = dict(os.environ)
     env["PYTHONPATH"] = f"{repo_root}:{env.get('PYTHONPATH', '')}".rstrip(":")
+    return env
 
-    blocker_preamble = [
-        "import sys",
-        "class _BlockDeps:",
-        "    def __init__(self, blocked):",
-        "        self._blocked = blocked",
-        "    def find_spec(self, fullname, path, target=None):",
-        "        top = fullname.split('.', 1)[0]",
-        "        if top in self._blocked:",
-        "            raise ImportError(f'{fullname} intentionally blocked')",
-        "        return None",
-    ]
 
-    # Part A1: Full HTTPServer + HTTPClient + SyncHTTPClient + WebSocket + NumPy + dataclass with NO torch & NO ray.
+@pytest.mark.cpu_only
+def test_http_zero_torch_and_zero_ray_standalone(tmp_path):
+    """HTTPServer, HTTPClient, SyncHTTPClient, WebSocket, and NumPy run with zero torch/ray."""
     no_torch_script = tmp_path / "no_torch_http.py"
     no_torch_script.write_text(
         "\n".join(
             [
-                *blocker_preamble,
+                *_BLOCK_DEPS_PREAMBLE,
                 "sys.meta_path.insert(0, _BlockDeps({'torch', 'ray'}))",
                 "import asyncio, dataclasses, numpy as np",
                 "from rlinf.scheduler import (",
@@ -3405,69 +3408,47 @@ def test_http_zero_torch_and_zero_ray_standalone_and_mixed_peers(tmp_path):
                 "    ring = StagingRingBuffer(1024)",
                 "    with ring.try_acquire(16) as lease:",
                 "        assert lease is not None and lease.tensor is None and len(lease.view) == 16",
-                "    try:",
-                "        HTTPServer(device='cuda:0')",
-                "        raise AssertionError('Expected ImportError for device without torch')",
-                "    except ImportError:",
-                "        pass",
-                "    try:",
-                "        HTTPClient('http://127.0.0.1:1', transport='connection')",
-                "        raise AssertionError('Expected ImportError for connection without torch')",
-                "    except ImportError:",
-                "        pass",
+                "    for fn in (lambda: HTTPServer(device='cuda:0'), lambda: HTTPClient('http://127.0.0.1:1', transport='connection')):",
+                "        try:",
+                "            fn(); raise AssertionError('Expected ImportError')",
+                "        except ImportError:",
+                "            pass",
                 "    server = HTTPServer()",
-                "    @server.get('/health')",
-                "    def health():",
-                "        return {'ok': True}",
-                "    @server.get('/items')",
-                "    def items(params):",
-                "        return {'q': params.get('q', '')}",
+                "    server.get('/health', lambda: {'ok': True})",
+                "    server.get('/items', lambda params: {'q': params.get('q', '')})",
                 "    @server.post('/step')",
                 "    def step(data, params):",
-                "        if data.get('fail'):",
-                "            raise RPCError(422, 'invalid step')",
-                "        scale = int(params.get('scale', '1'))",
-                "        return StepOut(step=data['step'] + 1, obs=data['arr'] * scale)",
-                "    @server.post('/default_arg')",
-                "    def default_arg(data, scale=3):",
-                "        return {'v': data['v'] * scale}",
-                "    @server.delete('/session')",
-                "    async def drop_session(params):",
-                "        return {'dropped': params.get('id')}",
+                "        if data.get('fail'): raise RPCError(422, 'invalid step')",
+                "        return StepOut(step=data['step'] + 1, obs=data['arr'] * int(params.get('scale', '1')))",
+                "    server.post('/default_arg', lambda data, scale=3: {'v': data['v'] * scale})",
+                "    server.delete('/session', lambda params: {'dropped': params.get('id')})",
                 "    @server.websocket('/stream')",
                 "    async def ws_echo(ws: WebSocketStream):",
-                "        msg = await ws.recv()",
-                "        await ws.send({'arr': msg['arr'] + 10})",
+                "        msg = await ws.recv(); await ws.send({'arr': msg['arr'] + 10})",
                 "    async with server:",
                 "        assert 'connection' not in server.transport_capabilities()['protocols']",
                 "        async with HTTPClient(server.url) as client:",
-                "            assert await client.get('/health') == {'ok': True}",
-                "            assert client.transport == 'ws-stream'",
+                "            assert await client.get('/health') == {'ok': True} and client.transport == 'ws-stream'",
                 "            assert await client.get('/items', params={'q': 'hi'}) == {'q': 'hi'}",
                 "            assert await client.delete('/session', params={'id': 's1'}) == {'dropped': 's1'}",
                 "            assert await client.post('/default_arg', {'v': 4}) == {'v': 12}",
                 "            arr = np.arange(12, dtype=np.float32).reshape(3, 4)",
                 "            out = await client.post('/step', {'step': 5, 'arr': arr}, params={'scale': '2'})",
-                "            assert isinstance(out, StepOut) and out.step == 6",
-                "            assert np.array_equal(out.obs, arr * 2)",
+                "            assert isinstance(out, StepOut) and out.step == 6 and np.array_equal(out.obs, arr * 2)",
                 "            try:",
-                "                await client.post('/step', {'fail': True})",
-                "                raise AssertionError('Expected RPCError')",
+                "                await client.post('/step', {'fail': True}); raise AssertionError('Expected RPCError')",
                 "            except RPCError as exc:",
                 "                assert exc.status == 422 and 'invalid step' in exc.message",
                 "            async with client.websocket('/stream') as ws:",
                 "                await ws.send({'arr': arr})",
-                "                ws_rep = await ws.recv()",
-                "                assert np.array_equal(ws_rep['arr'], arr + 10)",
+                "                assert np.array_equal((await ws.recv())['arr'], arr + 10)",
                 "        for mode in ('http-frame', 'http-json'):",
                 "            async with HTTPClient(server.url, transport=mode) as cli_m:",
                 "                assert await cli_m.get('/items', params={'q': mode}) == {'q': mode}",
-                "                rep = await cli_m.post('/default_arg', {'v': 5})",
-                "                assert rep == {'v': 15} and cli_m.transport == mode",
+                "                assert await cli_m.post('/default_arg', {'v': 5}) == {'v': 15} and cli_m.transport == mode",
                 "        def _sync_calls():",
                 "            with SyncHTTPClient(server.url) as scli:",
-                "                assert scli.get('/health') == {'ok': True}",
-                "                assert scli.transport == 'ws-stream'",
+                "                assert scli.get('/health') == {'ok': True} and scli.transport == 'ws-stream'",
                 "                assert scli.post('/default_arg', {'v': 7}) == {'v': 21}",
                 "                assert scli.delete('/session', params={'id': 's2'}) == {'dropped': 's2'}",
                 "        await asyncio.to_thread(_sync_calls)",
@@ -3480,7 +3461,7 @@ def test_http_zero_torch_and_zero_ray_standalone_and_mixed_peers(tmp_path):
     )
     res_a1 = subprocess.run(
         [sys.executable, str(no_torch_script)],
-        env=env,
+        env=_repo_pythonpath_env(),
         capture_output=True,
         text=True,
         timeout=30,
@@ -3488,12 +3469,15 @@ def test_http_zero_torch_and_zero_ray_standalone_and_mixed_peers(tmp_path):
     assert res_a1.returncode == 0, f"stdout={res_a1.stdout}\nstderr={res_a1.stderr}"
     assert "ZERO_TORCH_RAY_OK" in res_a1.stdout
 
-    # Part A2: Pure Python with NO torch, NO ray, AND NO numpy.
+
+@pytest.mark.cpu_only
+def test_http_pure_python_without_torch_ray_or_numpy(tmp_path):
+    """HTTPServer and HTTPClient run in pure Python without torch, ray, or numpy."""
     pure_py_script = tmp_path / "pure_python_http.py"
     pure_py_script.write_text(
         "\n".join(
             [
-                *blocker_preamble,
+                *_BLOCK_DEPS_PREAMBLE,
                 "sys.meta_path.insert(0, _BlockDeps({'torch', 'ray', 'numpy'}))",
                 "import asyncio",
                 "from rlinf.scheduler import HTTPClient, HTTPServer",
@@ -3515,7 +3499,7 @@ def test_http_zero_torch_and_zero_ray_standalone_and_mixed_peers(tmp_path):
     )
     res_a2 = subprocess.run(
         [sys.executable, str(pure_py_script)],
-        env=env,
+        env=_repo_pythonpath_env(),
         capture_output=True,
         text=True,
         timeout=30,
@@ -3523,20 +3507,22 @@ def test_http_zero_torch_and_zero_ray_standalone_and_mixed_peers(tmp_path):
     assert res_a2.returncode == 0, f"stdout={res_a2.stdout}\nstderr={res_a2.stderr}"
     assert "PURE_PYTHON_OK" in res_a2.stdout
 
-    # Part B1: Torch-less HTTPServer subprocess <-> PyTorch HTTPClient(transport="auto").
+
+@pytest.mark.cpu_only
+def test_http_mixed_torchless_and_pytorch_peers(tmp_path):
+    """Torch-less and PyTorch HTTPServer/HTTPClient peers interoperate and isolate tensor errors."""
+    env = _repo_pythonpath_env()
     no_torch_srv = tmp_path / "no_torch_srv.py"
     no_torch_srv.write_text(
         "\n".join(
             [
-                *blocker_preamble,
+                *_BLOCK_DEPS_PREAMBLE,
                 "sys.meta_path.insert(0, _BlockDeps({'torch', 'ray'}))",
                 "import asyncio, json, signal, numpy as np",
                 "from rlinf.scheduler import HTTPServer",
                 "async def main():",
                 "    srv = HTTPServer()",
-                "    @srv.post('/scale')",
-                "    def scale(data):",
-                "        return {'arr': data['arr'] * 3.0, 'tag': data['tag']}",
+                "    srv.post('/scale', lambda d: {'arr': d['arr'] * 3.0, 'tag': d['tag']})",
                 "    stop = asyncio.Event()",
                 "    loop = asyncio.get_running_loop()",
                 "    for s in (signal.SIGTERM, signal.SIGINT):",
@@ -3568,32 +3554,30 @@ def test_http_zero_torch_and_zero_ray_standalone_and_mixed_peers(tmp_path):
             async with HTTPClient(no_torch_url, transport="auto") as cli:
                 arr = np.arange(8, dtype=np.float32)
                 rep = await cli.post("/scale", {"arr": arr, "tag": "mixed-1"})
-                assert cli.transport == "ws-stream"
-                assert rep["tag"] == "mixed-1"
+                assert cli.transport == "ws-stream" and rep["tag"] == "mixed-1"
                 assert np.array_equal(rep["arr"], arr * 3.0)
 
-                # Sending a torch.Tensor to a torch-less server returns RPCError(400)
-                # cleanly without tearing down the WebSocket stream.
                 with pytest.raises(RPCError) as exc_info:
                     await cli.post("/scale", {"arr": torch.ones(4), "tag": "bad"})
-                assert exc_info.value.status == 400
-                assert "PyTorch" in exc_info.value.message
+                assert (
+                    exc_info.value.status == 400 and "PyTorch" in exc_info.value.message
+                )
 
                 rep2 = await cli.post("/scale", {"arr": arr, "tag": "recovered"})
-                assert rep2["tag"] == "recovered"
-                assert np.array_equal(rep2["arr"], arr * 3.0)
+                assert rep2["tag"] == "recovered" and np.array_equal(
+                    rep2["arr"], arr * 3.0
+                )
 
         asyncio.run(_call_no_torch_server())
     finally:
         srv_proc.terminate()
         _cleanup_procs([srv_proc])
 
-    # Part B2: PyTorch HTTPServer in parent <-> Torch-less HTTPClient(transport="auto") subprocess.
     no_torch_cli = tmp_path / "no_torch_cli.py"
     no_torch_cli.write_text(
         "\n".join(
             [
-                *blocker_preamble,
+                *_BLOCK_DEPS_PREAMBLE,
                 "sys.meta_path.insert(0, _BlockDeps({'torch', 'ray'}))",
                 "import asyncio, sys, numpy as np",
                 "from rlinf.scheduler import HTTPClient",
@@ -3601,8 +3585,7 @@ def test_http_zero_torch_and_zero_ray_standalone_and_mixed_peers(tmp_path):
                 "    async with HTTPClient(sys.argv[1], transport='auto') as cli:",
                 "        arr = np.arange(6, dtype=np.int32)",
                 "        rep = await cli.post('/echo_np', {'arr': arr})",
-                "        assert cli.transport == 'ws-stream'",
-                "        assert np.array_equal(rep['arr'], arr + 5)",
+                "        assert cli.transport == 'ws-stream' and np.array_equal(rep['arr'], arr + 5)",
                 "    assert 'torch' not in sys.modules and 'ray' not in sys.modules",
                 "    print('MIXED_CLIENT_OK')",
                 "asyncio.run(main())",
@@ -5178,15 +5161,11 @@ def test_cpu_tensor_group_shm_stream_rejects_excess_chunks():
         assert ovf_rx_trailing == [b""]
 
 
-def test_coalesced_accel_ipc_ccl_and_pipelined_shm_multi_tensor_roundtrip():
-    """Multi-tensor >32 MB payloads round-trip bit-exact over pipelined CPU-SHM, coalesced CUDA IPC, and concurrent 3-rank broadcast."""
+def test_coalesced_two_rank_non_ipc_and_cuda_ipc_roundtrip():
+    """2-process non-IPC CPU-SHM and native CUDA IPC round-trip >64 MB mixed tensor dicts."""
     if not torch.cuda.is_available():
-        pytest.skip(
-            "CUDA device required for accelerator coalescing and SHM pipeline test."
-        )
+        pytest.skip("CUDA device required for accelerator coalescing test.")
 
-    # Subtest A: 2-process non-IPC same-device pipelined flat-slab CPU-SHM (120 mixed tensors + 40 MB oversized tensor)
-    # and native CUDA IPC flat-slab coalescing (120 mixed tensors spanning >64 MB across 2 slabs).
     worker_2rank = "\n".join(
         [
             "import os, sys, torch",
@@ -5196,15 +5175,12 @@ def test_coalesced_accel_ipc_ccl_and_pipelined_shm_multi_tensor_roundtrip():
             "from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec, WorkerAddress",
             "from rlinf.scheduler.hardware import AcceleratorType",
             "from rlinf.scheduler.transport.cpu_plane import SocketStreamIO",
-            "mode = sys.argv[1]",
-            "rank = int(sys.argv[2])",
-            "port = int(sys.argv[3])",
+            "mode, rank, port = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])",
             "torch.cuda.set_device(0)",
             "host_id = SocketStreamIO.get_host_id()",
             "other_pid = os.getpid() + 1",
             "accel_type = AcceleratorType.INTEL_GPU if mode == 'non_ipc' else AcceleratorType.NV_GPU",
-            "addr0 = WorkerAddress(f'Coal_{mode}', 0)",
-            "addr1 = WorkerAddress(f'Coal_{mode}', 1)",
+            "addr0, addr1 = WorkerAddress(f'Coal_{mode}', 0), WorkerAddress(f'Coal_{mode}', 1)",
             "peers = (",
             "    PeerSpec(rank=0, name=addr0.get_name(), ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 1 else os.getpid(), node_rank=0, global_accelerator_ids=(0,), accelerator_type=accel_type, device_uuid='shared-dev-0', address=addr0),",
             "    PeerSpec(rank=1, name=addr1.get_name(), ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 0 else os.getpid(), node_rank=0, global_accelerator_ids=(0,), accelerator_type=accel_type, device_uuid='shared-dev-0', address=addr1),",
@@ -5220,28 +5196,22 @@ def test_coalesced_accel_ipc_ccl_and_pipelined_shm_multi_tensor_roundtrip():
             "    sd['u8'] = torch.arange(17, dtype=torch.uint8, device='cuda:0')",
             "    sd['i64'] = torch.arange(9, dtype=torch.int64, device='cuda:0') * 13",
             "    sd['noncontig'] = torch.arange(120, dtype=torch.float32, device='cuda:0').view(10, 12).t()",
-            "    # Include a 40 MB tensor (> 32 MB SHM pool half) + 115 medium bf16/fp32 tensors (~75 MB total).",
             "    sd['oversized'] = torch.randn((10 * 1024 * 1024,), dtype=torch.float32, device='cuda:0', generator=g)",
             "    for i in range(115):",
             "        dt = torch.bfloat16 if i % 2 == 0 else torch.float32",
             "        sd[f'layer.{i}.w'] = torch.randn((256, 512), dtype=dt, device='cuda:0', generator=g)",
             "    oversized_ref = sd['oversized'] * 2.0",
             "    if rank == 0:",
-            "        conn.send(sd)",
-            "        conn.send_tensor(oversized_ref)",
-            "        conn.broadcast(sd, src_addr=addr0)",
+            "        conn.send(sd); conn.send_tensor(oversized_ref); conn.broadcast(sd, src_addr=addr0)",
             "    else:",
-            "        rx = conn.recv()",
-            "        assert list(rx.keys()) == list(sd.keys())",
+            "        rx = conn.recv(); assert list(rx.keys()) == list(sd.keys())",
             "        for k, exp in sd.items():",
             "            assert rx[k].device == torch.device('cuda:0') and rx[k].dtype == exp.dtype and rx[k].shape == exp.shape",
             "            assert torch.equal(rx[k], exp), f'{mode} P2P mismatch on {k}'",
-            "        dst_oversized = torch.empty_like(oversized_ref)",
-            "        conn.recv_tensor(dst_oversized)",
+            "        dst_oversized = torch.empty_like(oversized_ref); conn.recv_tensor(dst_oversized)",
             "        assert torch.equal(dst_oversized, oversized_ref)",
             "        bc = conn.broadcast(None, src_addr=addr0)",
-            "        for k, exp in sd.items():",
-            "            assert torch.equal(bc[k], exp), f'{mode} bcast mismatch on {k}'",
+            "        for k, exp in sd.items(): assert torch.equal(bc[k], exp), f'{mode} bcast mismatch on {k}'",
             "    print(f'COAL_{mode}_OK_{rank}')",
             "finally:",
             "    conn.close()",
@@ -5262,17 +5232,17 @@ def test_coalesced_accel_ipc_ccl_and_pipelined_shm_multi_tensor_roundtrip():
         try:
             outs = [p.communicate(timeout=60) for p in procs]
             for r, (out, err) in enumerate(outs):
-                assert procs[r].returncode == 0, (
-                    f"{mode} rank {r} failed rc={procs[r].returncode}\n{out}\n{err}"
-                )
+                assert procs[r].returncode == 0, f"{mode} rank {r} failed\n{out}\n{err}"
                 assert f"COAL_{mode}_OK_{r}" in out
         finally:
             _cleanup_procs(procs)
             del _master_store
 
-    # Subtest B: 3-rank concurrent same-GPU IPC + cross-GPU NCCL coalesced broadcast (requires >=2 GPUs).
-    if torch.cuda.device_count() < 2:
-        return
+
+def test_coalesced_three_rank_hybrid_ipc_and_nccl_broadcast():
+    """3-rank concurrent same-GPU IPC + cross-GPU NCCL coalesced broadcast."""
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
+        pytest.skip("Requires >= 2 CUDA GPUs for hybrid IPC + NCCL broadcast test.")
 
     worker_3rank = "\n".join(
         [
@@ -5283,10 +5253,7 @@ def test_coalesced_accel_ipc_ccl_and_pipelined_shm_multi_tensor_roundtrip():
             "from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec, WorkerAddress",
             "from rlinf.scheduler.hardware import AcceleratorType",
             "from rlinf.scheduler.transport.cpu_plane import SocketStreamIO",
-            "rank = int(sys.argv[1])",
-            "port = int(sys.argv[2])",
-            "sub_port_ipc = int(sys.argv[3])",
-            "sub_port_ccl = int(sys.argv[4])",
+            "rank, port, sub_port_ipc, sub_port_ccl = (int(sys.argv[i]) for i in range(1, 5))",
             "dev_idx = 0 if rank in (0, 1) else 1",
             "torch.cuda.set_device(dev_idx)",
             "dev = torch.device(f'cuda:{dev_idx}')",
@@ -5300,36 +5267,28 @@ def test_coalesced_accel_ipc_ccl_and_pipelined_shm_multi_tensor_roundtrip():
             "created_subs = []",
             "def sub_factory(sub_addrs, *, name, start_work_queues=False):",
             "    sub_ranks = [addrs.index(a) for a in sub_addrs]",
-            "    sub_rank = sub_ranks.index(rank)",
             "    sub_peers = tuple(PeerSpec(rank=i, name=peers[r].name, ip=peers[r].ip, host_id=peers[r].host_id, pid=peers[r].pid, node_rank=0, global_accelerator_ids=peers[r].global_accelerator_ids, accelerator_type=AcceleratorType.NV_GPU, device_uuid=peers[r].device_uuid, address=peers[r].address) for i, r in enumerate(sub_ranks))",
             "    use_port = sub_port_ipc if sub_ranks == [0, 1] else sub_port_ccl",
             "    sub_spec = ConnectionSpec(name=name, peers=sub_peers, master_addr='127.0.0.1', master_port=use_port)",
             "    sub_store = dist.TCPStore('127.0.0.1', use_port, None, is_master=False, timeout=timedelta(seconds=30), wait_for_workers=False)",
-            "    sub_c = Connection(sub_spec, rank=sub_rank, store=sub_store, start_work_queues=start_work_queues, local_device=dev)",
-            "    created_subs.append(sub_c)",
-            "    return sub_c",
+            "    sub_c = Connection(sub_spec, rank=sub_ranks.index(rank), store=sub_store, start_work_queues=start_work_queues, local_device=dev)",
+            "    created_subs.append(sub_c); return sub_c",
             "spec = ConnectionSpec(name=f'fanout3_{port}', peers=peers, master_addr='127.0.0.1', master_port=port)",
             "store = dist.TCPStore('127.0.0.1', port, None, is_master=False, timeout=timedelta(seconds=30), wait_for_workers=False)",
             "conn = Connection(spec, rank=rank, store=store, start_work_queues=True, local_device=dev, sub_connection_factory=sub_factory)",
             "try:",
             "    g = torch.Generator(device=dev).manual_seed(777)",
-            "    expected = OrderedDict()",
-            "    expected['empty'] = torch.empty((0, 3), dtype=torch.float32, device=dev)",
+            "    expected = OrderedDict(empty=torch.empty((0, 3), dtype=torch.float32, device=dev))",
             "    for i in range(96):",
-            "        dt = torch.bfloat16 if i % 2 == 0 else torch.float32",
-            "        expected[f'p.{i}'] = torch.randn((256, 512), dtype=dt, device=dev, generator=g)",
+            "        expected[f'p.{i}'] = torch.randn((256, 512), dtype=torch.bfloat16 if i % 2 == 0 else torch.float32, device=dev, generator=g)",
             "    expected['cpu_meta'] = torch.arange(8, dtype=torch.int64)",
             "    out = conn.broadcast(expected if rank == 0 else None, src_addr=addrs[0])",
             "    assert list(out.keys()) == list(expected.keys())",
             "    for k, exp in expected.items():",
-            "        if k == 'cpu_meta':",
-            "            assert out[k].is_cpu and torch.equal(out[k], exp)",
-            "        else:",
-            "            assert out[k].device == dev and torch.equal(out[k], exp), f'rank {rank} mismatch on {k}'",
+            "        assert (out[k].is_cpu if k == 'cpu_meta' else out[k].device == dev) and torch.equal(out[k], exp)",
             "    print(f'FANOUT3_OK_{rank}')",
             "finally:",
-            "    for sc in created_subs:",
-            "        sc.close()",
+            "    for sc in created_subs: sc.close()",
             "    conn.close()",
         ]
     )
@@ -5349,23 +5308,26 @@ def test_coalesced_accel_ipc_ccl_and_pipelined_shm_multi_tensor_roundtrip():
         outs = [p.communicate(timeout=60) for p in procs]
         for r, (out, err) in enumerate(outs):
             assert procs[r].returncode == 0, (
-                f"3-rank fanout rank {r} failed rc={procs[r].returncode}\n{out}\n{err}"
+                f"3-rank fanout rank {r} failed\n{out}\n{err}"
             )
             assert f"FANOUT3_OK_{r}" in out
     finally:
         _cleanup_procs(procs)
         del _master_stores, store_pairs
 
-    # Subtest C: 3-rank non-CCL _broadcast_accel_coalesced(sync_after=False) must
-    # report needs_sync=True on receivers (so diff_dev_repr schedules stream sync).
+
+def test_coalesced_three_rank_non_ccl_broadcast_reports_needs_sync():
+    """3-rank non-CCL coalesced broadcast with sync_after=False reports needs_sync=True on receivers."""
     import threading
 
     from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec, WorkerAddress
     from rlinf.scheduler.hardware import AcceleratorType
     from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
 
-    nccl_port, nccl_stores = _make_tcp_stores(3, timeout_s=20)
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required for non-CCL coalesced broadcast test.")
 
+    nccl_port, nccl_stores = _make_tcp_stores(3, timeout_s=20)
     host_id = SocketStreamIO.get_host_id()
     addrs3 = [WorkerAddress("NonCcl3", i) for i in range(3)]
     peers3 = tuple(
