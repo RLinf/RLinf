@@ -69,6 +69,17 @@ DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile \
     -t rlinf:embodied-maniskill_libero-rocm7.2 .
 ```
 
+ROCm 10 base images are tagged `<major>.<minor>.<patch>-full` instead, so set `AMD_BASE_IMAGE` directly. For ROCm 10 `install.sh` takes PyTorch from AMD's index and installs the GPU kernels for the `ROCM_ARCHS` targets only, so list exactly the GPUs the image will run on. For example, for Radeon PRO W7900 GPUs:
+
+```shell
+DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile \
+    --build-arg BUILD_TARGET=embodied-robotwin \
+    --build-arg PLATFORM=amd \
+    --build-arg AMD_BASE_IMAGE=rocm/dev-ubuntu-22.04:10.2.0-full \
+    --build-arg ROCM_ARCHS=gfx1100 \
+    -t rlinf:embodied-robotwin-rocm10.2 .
+```
+
 Run the image with the AMD kernel and render devices:
 
 ```shell

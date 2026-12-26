@@ -293,29 +293,31 @@ Select a model tab for NVIDIA CUDA, or switch to **AMD ROCm** for AMD GPUs.
 
       **1. Install**
 
-      Install on a host with ROCm available, then clone the ``RLinf_support`` RoboTwin branch and download assets (omit ``--rocm`` to detect the installed version, and replace ``--model`` with ``openvla-oft`` or ``lingbotvla`` if needed):
+      Install on a ROCm 10.2 host, then clone the ``RLinf_support`` RoboTwin branch and download assets (replace ``--model`` with ``openvla-oft`` or ``lingbotvla`` if needed). The installer detects ROCm 10.2, installs PyTorch from `AMD's wheel index <https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/frameworks/pytorch/install.html>`_, and adds the GPU kernels for the GPU it finds:
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
          pip install rlinf-cli
-         rlinf install --platform amd --rocm 6.4 embodied --model openpi --env robotwin && source .venv/bin/activate
+         rlinf install --platform amd embodied --model openpi --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin
          (cd ../RoboTwin && bash script/_download_assets.sh)
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
 
+      OpenVLA-OFT GRPO, LingBotVLA GRPO, and π₀.₅ PPO were verified this way on eight Radeon PRO W7900D GPUs (``gfx1100``); other ROCm 10 releases are untested.
+
       .. dropdown:: Build and run the ROCm Docker image (optional)
 
-         To build the ROCm RoboTwin image from your checkout, run this command on the host with ``ROCM_ARCHS`` set to the ``gfx`` architecture of your GPUs (``gfx1100`` for the Radeon PRO W7900):
+         To build the ROCm RoboTwin image from your checkout, run this command on the host with ``ROCM_ARCHS`` set to the ``gfx`` architecture of your GPUs (``gfx1100`` for the Radeon PRO W7900). ROCm 10 base images are tagged ``<major>.<minor>.<patch>-full``, so pass the base image with ``AMD_BASE_IMAGE``:
 
          .. code-block:: bash
 
             DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile \
                --build-arg PLATFORM=amd \
-               --build-arg ROCM_VER=7.2 \
+               --build-arg AMD_BASE_IMAGE=rocm/dev-ubuntu-22.04:10.2.0-full \
                --build-arg ROCM_ARCHS=gfx1100 \
                --build-arg BUILD_TARGET=embodied-robotwin \
-               -t rlinf:embodied-robotwin-rocm7.2 .
+               -t rlinf:embodied-robotwin-rocm10.2 .
 
          Start the container with the AMD kernel and render devices:
 
@@ -325,11 +327,11 @@ Select a model tab for NVIDIA CUDA, or switch to **AMD ROCm** for AMD GPUs.
                --device=/dev/kfd --device=/dev/dri --group-add video \
                --ipc=host --shm-size 32g --network host \
                -v "$PWD":/workspace/RLinf -w /workspace/RLinf \
-               rlinf:embodied-robotwin-rocm7.2 bash
+               rlinf:embodied-robotwin-rocm10.2 bash
 
          .. warning::
 
-            Match ``ROCM_ARCHS`` to the target GPUs. During Docker builds the devices may be invisible, so extensions such as ``flash-attn`` need explicit architecture values. On GPUs other than ``gfx90a`` and ``gfx942``, the installer also switches ``flash-attn`` to its Triton backend.
+            Match ``ROCM_ARCHS`` to the target GPUs. The GPUs are invisible during Docker builds, so the installer adds the GPU kernels and builds flash-attn for these targets only, and the image runs only on them. On GPUs other than gfx90a and gfx942, flash-attn uses its Triton backend.
 
       **2. Download**
 
