@@ -1501,7 +1501,8 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
     """Require per-step observations when online LeRobot collection is enabled.
 
     The collector stores one observation/action pair per environment step.
-    RoboTwin, LIBERO, and Behavior envs share the field
+    Simulators whose ``EnvConfigPolicy`` declares
+    ``skip_intermediate_renders_default`` share the field
     ``skip_intermediate_renders``; online LeRobot requires it to be false on
     every train env. Eval does not write the dataset.
     """
@@ -1518,6 +1519,7 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
         return
 
     from rlinf.envs import EnvRegistry
+    from rlinf.envs.utils import resolve_skip_intermediate_renders
 
     train_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("train", None), "env.train")
     env_dir = cfg.env.train.get("dir", None) or cfg.env.get("dir", None) or ".rlinf"
@@ -1530,11 +1532,9 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
         policy = EnvRegistry.get_config_policy(manifest.name)
         if policy.skip_intermediate_renders_default is None:
             continue
-        skip_intermediate_renders = bool(
-            train_env.get(
-                "skip_intermediate_renders",
-                policy.skip_intermediate_renders_default,
-            )
+        skip_intermediate_renders = resolve_skip_intermediate_renders(
+            train_env,
+            default=bool(policy.skip_intermediate_renders_default),
         )
         assert not skip_intermediate_renders, (
             "algorithm.dagger.online_lerobot.enabled requires "
@@ -1542,6 +1542,60 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
             f"{manifest.name!r}. Skipped intermediate renders drop the "
             "observation for each action."
         )
+
+
+def validate_env_per_step_obs_cfg(cfg: DictConfig) -> None:
+    """Reject explicit ``skip_intermediate_renders=True`` when per-step obs are required.
+
+    Environments using ``resolve_skip_intermediate_renders`` default
+    ``skip_intermediate_renders`` to ``False`` when ``data_collection.enabled``
+    or ``short_memory`` is set. Fail fast here if a config explicitly forces
+    ``skip_intermediate_renders=True`` alongside either feature.
+    """
+    env_root = cfg.get("env", None)
+    if env_root is None:
+        return
+
+    from rlinf.envs import EnvRegistry
+
+    root_env_dir = env_root.get("dir", None) or ".rlinf"
+    for mode in ("train", "eval"):
+        mode_cfg = env_root.get(mode, None)
+        if mode_cfg is None:
+            continue
+        mode_env_dir = mode_cfg.get("dir", None) or root_env_dir
+        for path, env_cfg in EnvLayout.env_cfgs(mode_cfg, f"env.{mode}").items():
+            explicit_skip = OmegaConf.select(
+                env_cfg, "skip_intermediate_renders", default=None
+            )
+            if not (explicit_skip is not None and bool(explicit_skip)):
+                continue
+            dc_cfg = env_cfg.get("data_collection", None)
+            collect_enabled = bool(
+                dc_cfg.get("enabled", False) if dc_cfg is not None else False
+            )
+            short_memory = env_cfg.get("short_memory", None)
+            if not collect_enabled and short_memory is None:
+                continue
+            manifest = _get_env_manifest(
+                EnvRegistry,
+                env_cfg.env_type,
+                env_dir=env_cfg.get("dir", None) or mode_env_dir,
+            )
+            policy = EnvRegistry.get_config_policy(manifest.name)
+            if policy.skip_intermediate_renders_default is None:
+                continue
+            if collect_enabled:
+                raise AssertionError(
+                    f"{path}.data_collection.enabled requires "
+                    f"{path}.skip_intermediate_renders=False for env_type "
+                    f"{manifest.name!r}."
+                )
+            raise AssertionError(
+                f"{path}.short_memory requires "
+                f"{path}.skip_intermediate_renders=False for env_type "
+                f"{manifest.name!r}."
+            )
 
 
 def resolve_env_mode_cfg(mode_cfg: DictConfig, path: str, env_world_size: int) -> None:
@@ -2779,6 +2833,9 @@ def validate_embodied_cfg(cfg):
         policy_setup = model_cfg.get("policy_setup", None)
         for env_path, env_cfg in {**train_env_cfgs, **eval_env_cfgs}.items():
             is_eval_env = env_path.startswith("env.eval")
+            if is_eval_env and env_cfg.get("is_eval", None) is None:
+                with open_dict(env_cfg):
+                    env_cfg.is_eval = True
             mode_dir = eval_mode_dir if is_eval_env else train_mode_dir
             manifest = _get_env_manifest(
                 EnvRegistry,
@@ -2811,6 +2868,7 @@ def validate_embodied_cfg(cfg):
             check_supermimic_placement(cfg, component_placement)
     validate_env_sandbox_cfg(cfg)
     validate_online_lerobot_env_cfg(cfg)
+    validate_env_per_step_obs_cfg(cfg)
     validate_weight_sync_overlap_cfg(cfg)
     return cfg
 
@@ -2978,6 +3036,8 @@ def resolve_embodied_env_defaults(
         manifest = EnvRegistry.get(env_type, env_dir=env_dir)
     except KeyError:
         return
+    if mode == "eval" and env_cfg.get("is_eval", None) is None:
+        env_cfg["is_eval"] = True
     policy = EnvRegistry.get_config_policy(manifest.name)
     if policy.validate is None:
         return
@@ -4138,6 +4198,126 @@ def _validate_agentic_session_server_cfg(cfg: DictConfig, *, only_eval: bool) ->
         )
 
 
+def normalize_disk_offload_cfg(
+    raw_disk_offload: Any,
+    *,
+    validate_ranges: bool = False,
+) -> dict[str, Any]:
+    """Normalize and validate a ``session_server.disk_offload`` mapping.
+
+    Single source of truth for defaults, unknown-key rejection, strict integer
+    and boolean coercion, and range validation shared by
+    :func:`validate_session_server_cfg` and :class:`SessionServerWorker`.
+    """
+    allowed_keys = (
+        "compression",
+        "dir",
+        "io_threads",
+        "max_disk_bytes",
+        "max_memory_bytes",
+        "min_offload_bytes",
+        "shared_storage",
+    )
+    if raw_disk_offload is None:
+        normalized: dict[str, Any] = {
+            "dir": None,
+            "shared_storage": True,
+            "max_memory_bytes": 4 * 1024**3,
+            "min_offload_bytes": 64 * 1024,
+            "max_disk_bytes": 0,
+            "io_threads": 4,
+            "compression": "none",
+        }
+    elif not isinstance(raw_disk_offload, (dict, DictConfig)):
+        raise ValueError(
+            "session_server.disk_offload must be a mapping of disk offload "
+            f"settings, found {raw_disk_offload!r}."
+        )
+    else:
+        unknown_keys = sorted(set(raw_disk_offload.keys()) - set(allowed_keys))
+        if unknown_keys:
+            raise ValueError(
+                f"Unexpected keys in session_server.disk_offload: {unknown_keys}; "
+                f"expected only {list(allowed_keys)}."
+            )
+        raw_offload_dir = raw_disk_offload.get("dir", None)
+        if raw_offload_dir is not None and not isinstance(raw_offload_dir, str):
+            raise ValueError(
+                "session_server.disk_offload.dir must be a string path or None, "
+                f"found {raw_offload_dir!r}."
+            )
+        raw_shared = raw_disk_offload.get("shared_storage", True)
+        if raw_shared is None:
+            resolved_shared = True
+        elif type(raw_shared) is not bool:
+            raise ValueError(
+                "session_server.disk_offload.shared_storage must be a bool, "
+                f"found {raw_shared!r}."
+            )
+        else:
+            resolved_shared = raw_shared
+        raw_compression = raw_disk_offload.get("compression", "none")
+        normalized = {
+            "dir": raw_offload_dir.strip() or None if raw_offload_dir else None,
+            "shared_storage": resolved_shared,
+            "max_memory_bytes": _coerce_cfg_int(
+                raw_disk_offload,
+                "max_memory_bytes",
+                4 * 1024**3,
+                path="session_server.disk_offload",
+            ),
+            "min_offload_bytes": _coerce_cfg_int(
+                raw_disk_offload,
+                "min_offload_bytes",
+                64 * 1024,
+                path="session_server.disk_offload",
+            ),
+            "max_disk_bytes": _coerce_cfg_int(
+                raw_disk_offload,
+                "max_disk_bytes",
+                0,
+                path="session_server.disk_offload",
+            ),
+            "io_threads": _coerce_cfg_int(
+                raw_disk_offload,
+                "io_threads",
+                4,
+                path="session_server.disk_offload",
+            ),
+            "compression": (
+                "none" if raw_compression is None else str(raw_compression).lower()
+            ),
+        }
+
+    if validate_ranges:
+        if normalized["max_memory_bytes"] < 0:
+            raise ValueError(
+                "session_server.disk_offload.max_memory_bytes must be >= 0, "
+                f"found {normalized['max_memory_bytes']!r}."
+            )
+        if normalized["min_offload_bytes"] < 0:
+            raise ValueError(
+                "session_server.disk_offload.min_offload_bytes must be >= 0, "
+                f"found {normalized['min_offload_bytes']!r}."
+            )
+        if normalized["max_disk_bytes"] < 0:
+            raise ValueError(
+                "session_server.disk_offload.max_disk_bytes must be >= 0, "
+                f"found {normalized['max_disk_bytes']!r}."
+            )
+        if normalized["io_threads"] < 1:
+            raise ValueError(
+                "session_server.disk_offload.io_threads must be >= 1, "
+                f"found {normalized['io_threads']!r}."
+            )
+        if normalized["compression"] not in ("none", "lz4", "zstd"):
+            raise ValueError(
+                "session_server.disk_offload.compression must be 'none', 'lz4', or "
+                f"'zstd', found {normalized['compression']!r}."
+            )
+    return normalized
+
+
 def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
     """Fill the session_server defaults and check the enabled path.
 
@@ -4294,6 +4474,10 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
                 f"template arguments, found {chat_template_kwargs!r}."
             )
         session_cfg.chat_template_kwargs = dict(chat_template_kwargs or {})
+        session_cfg.disk_offload = normalize_disk_offload_cfg(
+            session_cfg.get("disk_offload", None),
+            validate_ranges=False,
+        )
     if not cfg.session_server.enable:
         return cfg
 
@@ -4375,6 +4559,15 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         raise ValueError(
             "session_server.max_media_store_bytes must be a positive int "
             f"or None, found {cfg.session_server.max_media_store_bytes!r}."
+        )
+    normalize_disk_offload_cfg(cfg.session_server.disk_offload, validate_ranges=True)
+    if (
+        cfg.session_server.disk_offload.dir is not None
+        and default_task_type != "agentic"
+    ):
+        raise ValueError(
+            "session_server.disk_offload.dir is currently supported only for agentic "
+            f"session servers, found task_type={default_task_type!r}."
         )
     if (
         cfg.session_server.max_image_cache_bytes is not None

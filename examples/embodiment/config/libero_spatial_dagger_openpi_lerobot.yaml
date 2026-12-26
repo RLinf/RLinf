@@ -82,6 +82,7 @@ env:
     total_num_envs: 8
     max_episode_steps: 240
     max_steps_per_rollout_epoch: 240
+    skip_intermediate_renders: False
   eval:
     rollout_epoch: 1
     total_num_envs: 64

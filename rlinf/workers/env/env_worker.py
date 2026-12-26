@@ -1090,8 +1090,22 @@ class EnvWorker(Worker):
 
         env_outputs: list[EnvOutput] = []
         if not self.train_assignment.cfg.auto_reset:
-            for stage_id in range(self.stage_num):
-                extracted_obs, infos = self._reset_env_start(self.env_list[stage_id])
+            from concurrent.futures import ThreadPoolExecutor
+
+            from rlinf.envs import EnvRegistry
+
+            policy = EnvRegistry.get_config_policy(self.train_assignment.cfg.env_type)
+            if self.stage_num > 1 and policy.supports_concurrent_reset:
+                with ThreadPoolExecutor(max_workers=self.stage_num) as pool:
+                    reset_results = list(
+                        pool.map(self._reset_env_start, self.env_list[: self.stage_num])
+                    )
+            else:
+                reset_results = [
+                    self._reset_env_start(self.env_list[stage_id])
+                    for stage_id in range(self.stage_num)
+                ]
+            for extracted_obs, infos in reset_results:
                 dones = get_zero_dones()
                 terminations = dones.clone()
                 truncations = dones.clone()
@@ -2246,6 +2260,6 @@ class EnvWorker(Worker):
         self.eval_env_list.clear()
 
     def _shutdown(self, unregister: bool = True) -> None:
-        """Release remote leases and shut down owned EnvServers before worker teardown."""
+        """Release remote allocations and shut down owned EnvServers before worker teardown."""
         self._close_env_clients()
         super()._shutdown(unregister=unregister)
