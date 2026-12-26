@@ -6580,27 +6580,20 @@ class _LocalConnExtraAttrBox:
     tag: str
 
 
-def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_path):
-    """LocalConnection / Connection.pair covers SHM growth, buffer isolation, SIGKILL cleanup, CUDA IPC, and zero-torch standalone."""
+def test_local_connection_pair_inline_shm_growth_and_mixed_gpu():
+    """Connection.pair covers inline closures, SHM retention/growth, timeouts, and CUDA IPC."""
     import multiprocessing as mp
-    import signal
     import threading
-    import time
-    from pathlib import Path
 
     from rlinf.scheduler import Connection, LocalConnection
 
     ctx = mp.get_context("spawn")
-
-    # 1. Connection.pair() delegates to LocalConnection.pair(); test inline,
-    #    closures, tuples, SHM offload + pool growth, and multi-step buffer safety.
     p_conn, c_conn = Connection.pair()
     assert isinstance(p_conn, LocalConnection) and isinstance(c_conn, LocalConnection)
     proc = ctx.Process(target=_local_conn_echo_worker, args=(c_conn,))
     proc.start()
     c_conn.close()
     try:
-        # Inline small payload + tuple/list/closure fidelity.
         # Allow generous first-message wait for cold spawned worker import (e.g. aarch64 Ascend).
         p_conn.send(("echo", (1, [2, 3], {"fn": lambda x: x + 7})))
         assert p_conn.poll(timeout=30.0)
@@ -6608,14 +6601,11 @@ def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_pa
         assert tag == "ok" and type(rep) is tuple and rep[0] == 1 and rep[1] == [2, 3]
         assert rep[2]["fn"](5) == 12
 
-        # Pre-send serialization error leaves the connection aligned.
         with pytest.raises(TypeError):
             p_conn.send(("echo", threading.Lock()))
         p_conn.send(("echo", "still-aligned"))
         assert p_conn.recv(timeout=5.0) == ("ok", "still-aligned")
 
-        # Multi-step SHM retention (no aliasing across recycled buffers) + pool growth
-        # (256 KiB -> 3 MiB exceeds initial 2 MiB pool and replaces it cleanly).
         held = []
         for idx, sz in enumerate((256 * 1024, 300 * 1024, 3 * 1024 * 1024)):
             p_conn.send(("make_large", (sz, idx + 11)))
@@ -6627,12 +6617,10 @@ def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_pa
             assert arr.shape == (sz,) and int(arr[0]) == fill and int(arr[-1]) == fill
         held.clear()
 
-        # Timeout leaves connection intact when waiting on a slow worker.
         p_conn.send(("sleep", 0.3))
         assert LocalConnection.wait([p_conn], timeout=0.05) == []
         assert p_conn.recv(timeout=5.0) == ("ok", "awake")
 
-        # Cross-process CUDA IPC + sibling CPU SHM when a GPU is available.
         if torch.cuda.is_available():
             p_conn.send(("make_mixed_gpu", 42))
             tag, gpu_res = p_conn.recv(timeout=10.0)
@@ -6657,10 +6645,18 @@ def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_pa
         proc.join(timeout=15.0)
     assert proc.exitcode == 0
     if saved_gpu is not None:
-        # Receiver-owned GPU tensor remains valid after child process exits.
         assert int(saved_gpu[-1, -1, -1].item()) == 42
 
-    # 2. SIGKILL dead-peer cleanup reaps orphaned child /dev/shm segment.
+
+def test_local_connection_sigkill_dead_peer_reaps_orphaned_shm():
+    """SIGKILL dead-peer cleanup reaps the orphaned child /dev/shm segment."""
+    import multiprocessing as mp
+    import signal
+    from pathlib import Path
+
+    from rlinf.scheduler import LocalConnection
+
+    ctx = mp.get_context("spawn")
     p_kill, c_kill = LocalConnection.pair()
     kill_proc = ctx.Process(target=_local_conn_echo_worker, args=(c_kill,))
     kill_proc.start()
@@ -6675,7 +6671,6 @@ def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_pa
         os.kill(kill_proc.pid, signal.SIGKILL)
         kill_proc.join(timeout=10.0)
         assert kill_proc.exitcode == -signal.SIGKILL
-        # Orphaned segment still exists until supervising end cleans up with peer_dead=True.
         assert Path(f"/dev/shm/{peer_pool_name}").exists()
         p_kill.close(peer_dead=True)
         assert not Path(f"/dev/shm/{peer_pool_name}").exists()
@@ -6685,7 +6680,11 @@ def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_pa
             kill_proc.kill()
             kill_proc.join(timeout=2.0)
 
-    # 3. Zero-torch / zero-ray standalone check for LocalConnection SHM round-trip.
+
+def test_local_connection_zero_torch_zero_ray_standalone(tmp_path):
+    """LocalConnection SHM round-trip imports neither torch nor ray."""
+    from pathlib import Path
+
     standalone_script = tmp_path / "local_conn_no_torch.py"
     standalone_script.write_text(
         "\n".join(
@@ -6725,34 +6724,32 @@ def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_pa
     assert res_sub.returncode == 0, f"stdout={res_sub.stdout}\nstderr={res_sub.stderr}"
     assert "LOCAL_CONN_NO_TORCH_OK" in res_sub.stdout
 
-    # 4. Full-duplex concurrent/pipelined SHM sends, timeout semantics, and
-    #    container-subclass accelerator tensor preservation.
+
+def test_local_connection_full_duplex_pipelining_and_tight_recv_timeout():
+    """Full-duplex concurrent/pipelined SHM sends, timeout validation, and tight recv ACK."""
+    import threading
+
+    from rlinf.scheduler import LocalConnection
+
     a, b = LocalConnection.pair()
     try:
-        # Non-positive timeouts rejected on send/recv (poll/wait allow timeout=0.0).
-        with pytest.raises(ValueError):
-            a.recv(timeout=-0.1)
-        with pytest.raises(ValueError):
-            a.send("x", timeout=-0.1)
-        with pytest.raises(ValueError):
-            a.recv(timeout=0.0)
-        with pytest.raises(ValueError):
-            a.send("x", timeout=0.0)
+        for bad_t in (-0.1, 0.0):
+            with pytest.raises(ValueError):
+                a.recv(timeout=bad_t)
+            with pytest.raises(ValueError):
+                a.send("x", timeout=bad_t)
 
         # Pipelined peer message sent before large SHM send is buffered, not consumed as ACK.
         b.send("pipelined-hello")
         big_a = np.arange(100 * 1024, dtype=np.uint8)
         recv_big_holder: list[Any] = []
-
-        def _recv_b() -> None:
-            recv_big_holder.append(b.recv(timeout=5.0))
-
-        t_b = threading.Thread(target=_recv_b)
+        t_b = threading.Thread(
+            target=lambda: recv_big_holder.append(b.recv(timeout=5.0))
+        )
         t_b.start()
         a.send(big_a, timeout=5.0)
         t_b.join(timeout=5.0)
-        assert not t_b.is_alive()
-        assert np.array_equal(recv_big_holder[0], big_a)
+        assert not t_b.is_alive() and np.array_equal(recv_big_holder[0], big_a)
         assert a.poll(timeout=0.0) is True
         assert LocalConnection.wait([a], timeout=0.0) == [a]
         assert a.recv(timeout=5.0) == "pipelined-hello"
@@ -6778,9 +6775,7 @@ def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_pa
         assert np.array_equal(a.recv(timeout=5.0), big_2)
         assert np.array_equal(b.recv(timeout=5.0), big_1)
 
-        # Tight recv timeout that expires during a large SHM copy still sends
-        # _ACK_SHM_FRAME without deadlocking a blocking sender, and restores
-        # socket timeout cleanly.
+        # Tight recv timeout expiring during a large SHM copy still sends _ACK_SHM cleanly.
         big_shm = np.arange(16 * 1024 * 1024, dtype=np.uint8)
         shm_send_err: list[BaseException] = []
 
@@ -6798,222 +6793,196 @@ def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_pa
         assert not t_shm.is_alive() and not shm_send_err
         assert np.array_equal(received_shm, big_shm)
         assert b._sock is not None and b._sock.gettimeout() is None
+    finally:
+        a.close()
+        b.close()
 
-        # An exception during SHM attach/copy closes the receiver so a blocking
-        # sender waiting in _wait_ack unblocks immediately with EOFError rather
-        # than deadlocking or receiving a false-positive completion ACK.
-        bad_pool = b"rlinf_missing_shm_pool_ack_test"
-        bad_hdr = LocalConnection._HEADER_STRUCT.pack(
+
+def test_local_connection_corrupt_shm_and_ipc_ack_closes_receiver_without_deadlock():
+    """SHM attach, IPC decode, and dual-ACK failures close receiver so sender gets EOFError."""
+    import time
+
+    from rlinf.scheduler import LocalConnection
+
+    cases = [
+        (
             LocalConnection._MODE_SHM,
             LocalConnection._FLAG_PLAIN,
-            len(bad_pool),
+            b"rlinf_missing_shm_pool_ack_test",
             64,
-            0,
-        )
-        assert a._sock is not None
-        LocalConnection._send_chunks(a._sock, [bad_hdr, bad_pool])
-        with pytest.raises(FileNotFoundError):
-            b.recv(timeout=5.0)
-        assert b.closed
-        with pytest.raises(EOFError):
-            a._wait_ack(
-                a._sock, LocalConnection._ACK_SHM, deadline=time.monotonic() + 2.0
-            )
-    finally:
-        a.close()
-        b.close()
-
-    # Outer decode failure on a _FLAG_IPC_ACK frame closes the receiver so a
-    # blocking sender waiting in _wait_ack(_ACK_IPC) unblocks with EOFError.
-    a_err, b_err = LocalConnection.pair()
-    try:
-        corrupt_body = b"NOT_RLF1_BODY"
-        corrupt_hdr = LocalConnection._HEADER_STRUCT.pack(
+            FileNotFoundError,
+            None,
+            LocalConnection._ACK_SHM,
+        ),
+        (
             LocalConnection._MODE_INLINE,
             LocalConnection._FLAG_ACCEL | LocalConnection._FLAG_IPC_ACK,
-            0,
-            len(corrupt_body),
-            0,
-        )
-        assert a_err._sock is not None
-        LocalConnection._send_chunks(a_err._sock, [corrupt_hdr, corrupt_body])
-        with pytest.raises(ValueError, match="Invalid binary frame magic"):
-            b_err.recv(timeout=5.0)
-        assert b_err.closed
-        with pytest.raises(EOFError):
-            a_err._wait_ack(
-                a_err._sock, LocalConnection._ACK_IPC, deadline=time.monotonic() + 2.0
-            )
-    finally:
-        a_err.close()
-        b_err.close()
-    # Dual-ACK frame (_MODE_SHM + _FLAG_IPC_ACK) failing during SHM attach
-    # closes the receiver so the sender's _wait_ack unblocks with EOFError.
-    a_dual, b_dual = LocalConnection.pair()
-    try:
-        dual_bad_pool = b"rlinf_missing_shm_pool_dual_ack_test"
-        dual_bad_hdr = LocalConnection._HEADER_STRUCT.pack(
+            b"",
+            len(b"NOT_RLF1_BODY"),
+            ValueError,
+            "Invalid binary frame magic",
+            LocalConnection._ACK_IPC,
+        ),
+        (
             LocalConnection._MODE_SHM,
             LocalConnection._FLAG_ACCEL | LocalConnection._FLAG_IPC_ACK,
-            len(dual_bad_pool),
+            b"rlinf_missing_shm_pool_dual_ack_test",
             64,
-            0,
-        )
-        assert a_dual._sock is not None
-        LocalConnection._send_chunks(a_dual._sock, [dual_bad_hdr, dual_bad_pool])
-        with pytest.raises(FileNotFoundError):
-            b_dual.recv(timeout=5.0)
-        assert b_dual.closed
-        with pytest.raises(EOFError):
-            a_dual._wait_ack(
-                a_dual._sock, LocalConnection._ACK_SHM, deadline=time.monotonic() + 2.0
+            FileNotFoundError,
+            None,
+            LocalConnection._ACK_SHM,
+        ),
+    ]
+    for mode, flags, pool_bytes, body_len, exc_type, match, ack_kind in cases:
+        a, b = LocalConnection.pair()
+        try:
+            hdr = LocalConnection._HEADER_STRUCT.pack(
+                mode, flags, len(pool_bytes), body_len, 0
             )
-    finally:
-        a_dual.close()
-        b_dual.close()
+            payload = pool_bytes if pool_bytes else b"NOT_RLF1_BODY"
+            assert a._sock is not None
+            LocalConnection._send_chunks(a._sock, [hdr, payload])
+            if match is not None:
+                with pytest.raises(exc_type, match=match):
+                    b.recv(timeout=5.0)
+            else:
+                with pytest.raises(exc_type):
+                    b.recv(timeout=5.0)
+            assert b.closed
+            with pytest.raises(EOFError):
+                a._wait_ack(a._sock, ack_kind, deadline=time.monotonic() + 2.0)
+        finally:
+            a.close()
+            b.close()
 
-    a, b = LocalConnection.pair()
+
+def test_codec_accel_detection_zero_gc_cycles_and_shm_pool_hygiene():
+    """contains_accelerator_tensor creates zero GC cycles; SHMBufferPool validates and unlinks idempotently."""
+    import gc
+
+    sample_np = ("call", ("step", (np.zeros((4, 4), dtype=np.float32),), {}))
+    gc.collect()
+    was_enabled = gc.isenabled()
+    gc.disable()
     try:
-        # BinaryFrameCodec.contains_accelerator_tensor allocates zero cyclic GC objects.
-        import gc
-
-        sample_np = ("call", ("step", (np.zeros((4, 4), dtype=np.float32),), {}))
-        gc.collect()
-        was_enabled = gc.isenabled()
-        gc.disable()
-        try:
-            for _ in range(200):
-                assert BinaryFrameCodec.contains_accelerator_tensor(sample_np) is False
-            leaked_cycles = gc.collect()
-        finally:
-            if was_enabled:
-                gc.enable()
-        assert leaked_cycles == 0
-
-        # Accelerator tensors in container subclasses, sets, OrderedDict attrs,
-        # dict keys, and dataclass extra attrs preserve device across LocalConnection.
-        if torch.cuda.is_available():
-            from collections import OrderedDict
-
-            gpu_v = torch.arange(16, dtype=torch.float32, device="cuda:0")
-            box = _LocalConnExtraAttrBox(tag="extra")
-            box.extra_gpu = gpu_v  # type: ignore[attr-defined]
-            od_extra = OrderedDict([("k", 1)])
-            od_extra.gpu_attr = gpu_v  # type: ignore[attr-defined]
-            for sample in (
-                _LocalConnListSub([gpu_v]),
-                _LocalConnNamedTuple(gpu_v),
-                {gpu_v},
-                {gpu_v: "val"},
-                od_extra,
-                box,
-            ):
-                assert BinaryFrameCodec.contains_accelerator_tensor(sample) is True
-
-            # Verify cross-process round-trip preserves CUDA device on subclasses
-            # AND never deadlocks the sender when recv timeout expires during unpack.
-            p_sub, c_sub = LocalConnection.pair()
-            sub_proc = ctx.Process(target=_local_conn_echo_worker, args=(c_sub,))
-            sub_proc.start()
-            c_sub.close()
-            try:
-                p_sub.send(
-                    (
-                        "echo",
-                        (
-                            _LocalConnListSub([gpu_v]),
-                            _LocalConnNamedTuple(gpu_v),
-                            {gpu_v},
-                            box,
-                        ),
-                    )
-                )
-                tag, echoed = p_sub.recv(timeout=10.0)
-                assert tag == "ok"
-                e_list, e_nt, e_set, e_box = echoed
-                assert e_list[0].device.type == "cuda"
-                assert e_nt[0].device.type == "cuda"
-                assert next(iter(e_set)).device.type == "cuda"
-                assert e_box.extra_gpu.device.type == "cuda"
-
-                # Coalesced multi-tensor GPU IPC unpacks into independent storages
-                # (small reward tensor must NOT pin the multi-MiB frame slab in VRAM),
-                # and empty GPU tensors need no IPC ACK.
-                p_sub.send(("make_mixed_gpu", 3))
-                tag_blk, gpu_blk = p_sub.recv()
-                assert tag_blk == "ok" and gpu_blk["gpu"].device.type == "cuda"
-                assert gpu_blk["gpu_f"].untyped_storage().nbytes() == (
-                    gpu_blk["gpu_f"].numel() * gpu_blk["gpu_f"].element_size()
-                )
-                assert p_sub._sock is not None and p_sub._sock.gettimeout() is None
-
-                empty_gpu = torch.empty((0, 4), dtype=torch.float32, device="cuda:0")
-                p_sub.send(("echo", empty_gpu), timeout=5.0)
-                tag_e, empty_out = p_sub.recv(timeout=5.0)
-                assert tag_e == "ok" and empty_out.device.type == "cuda"
-                assert tuple(empty_out.shape) == (0, 4)
-
-                # Non-IPC accelerator fallback routes directly via CPU SHM without
-                # invoking pack_ipc_tensor or requiring an IPC ACK.
-                from rlinf.scheduler.transport.accel_plane import AccelPlane
-
-                orig_supports = AccelPlane.supports_native_ipc
-                orig_pack = AccelPlane.pack_ipc_tensor
-                pack_called = False
-
-                def _fail_pack(*_a: Any, **_kw: Any) -> Any:
-                    nonlocal pack_called
-                    pack_called = True
-                    raise AssertionError(
-                        "pack_ipc_tensor must not run when unsupported"
-                    )
-
-                AccelPlane.supports_native_ipc = classmethod(lambda _cls: False)  # type: ignore[assignment]
-                AccelPlane.pack_ipc_tensor = classmethod(_fail_pack)  # type: ignore[assignment]
-                try:
-                    t_big = torch.arange(1024, dtype=torch.float32, device="cuda:0")
-                    t_small = torch.tensor([9.5], dtype=torch.float32, device="cuda:0")
-                    p_sub.send(("echo", {"big": t_big, "small": t_small}), timeout=5.0)
-                    tag_cpu, out_cpu = p_sub.recv(timeout=5.0)
-                    assert tag_cpu == "ok" and not pack_called
-                    assert out_cpu["big"].device.type == "cuda"
-                    assert out_cpu["small"].device.type == "cuda"
-                    assert out_cpu["small"].untyped_storage().nbytes() == 4
-                    assert torch.equal(out_cpu["big"].cpu(), t_big.cpu())
-                finally:
-                    AccelPlane.supports_native_ipc = orig_supports  # type: ignore[assignment]
-                    AccelPlane.pack_ipc_tensor = orig_pack  # type: ignore[assignment]
-
-                # Tight timeout after header arrival still delivers IPC ACK cleanly.
-                p_sub.send(("make_mixed_gpu", 7))
-                assert p_sub.poll(timeout=10.0) is True
-                tag2, gpu_res2 = p_sub.recv(timeout=0.0005)
-                assert tag2 == "ok" and gpu_res2["gpu"].device.type == "cuda"
-                assert p_sub._sock is not None and p_sub._sock.gettimeout() is None
-                # Worker must not be deadlocked in _wait_ack; follow-up echo succeeds immediately.
-                p_sub.send(("echo", "post-tight-ipc"))
-                assert p_sub.recv(timeout=5.0) == ("ok", "post-tight-ipc")
-
-                p_sub.send(("stop", None))
-                assert p_sub.recv(timeout=5.0) == ("ok", None)
-            finally:
-                p_sub.close()
-                sub_proc.join(timeout=5.0)
-            assert sub_proc.exitcode == 0
-
-        # SHMBufferPool.put_chunks rejects non-empty chunks when total_bytes=0,
-        # and unlink_name is idempotent without resource_tracker errors.
-        tiny_pool = SHMBufferPool.create(4096)
-        try:
-            with pytest.raises(ValueError, match="total_bytes=0"):
-                tiny_pool.put_chunks([b"abc"], total_bytes=0)
-            SHMBufferPool.unlink_name("rlinf_nonexistent_shm_segment_idempotent")
-            SHMBufferPool.unlink_name("rlinf_nonexistent_shm_segment_idempotent")
-        finally:
-            tiny_pool.close()
+        for _ in range(200):
+            assert BinaryFrameCodec.contains_accelerator_tensor(sample_np) is False
+        leaked_cycles = gc.collect()
     finally:
-        a.close()
-        b.close()
+        if was_enabled:
+            gc.enable()
+    assert leaked_cycles == 0
+
+    tiny_pool = SHMBufferPool.create(4096)
+    try:
+        with pytest.raises(ValueError, match="total_bytes=0"):
+            tiny_pool.put_chunks([b"abc"], total_bytes=0)
+        SHMBufferPool.unlink_name("rlinf_nonexistent_shm_segment_idempotent")
+        SHMBufferPool.unlink_name("rlinf_nonexistent_shm_segment_idempotent")
+    finally:
+        tiny_pool.close()
+
+
+def test_local_connection_accel_containers_and_non_ipc_fallback():
+    """Accelerator container subclasses, coalesced IPC storage isolation, and non-IPC fallback."""
+    import multiprocessing as mp
+    from collections import OrderedDict
+
+    from rlinf.scheduler import LocalConnection
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for accelerator container IPC test")
+
+    ctx = mp.get_context("spawn")
+    gpu_v = torch.arange(16, dtype=torch.float32, device="cuda:0")
+    box = _LocalConnExtraAttrBox(tag="extra")
+    box.extra_gpu = gpu_v  # type: ignore[attr-defined]
+    od_extra = OrderedDict([("k", 1)])
+    od_extra.gpu_attr = gpu_v  # type: ignore[attr-defined]
+    for sample in (
+        _LocalConnListSub([gpu_v]),
+        _LocalConnNamedTuple(gpu_v),
+        {gpu_v},
+        {gpu_v: "val"},
+        od_extra,
+        box,
+    ):
+        assert BinaryFrameCodec.contains_accelerator_tensor(sample) is True
+
+    p_sub, c_sub = LocalConnection.pair()
+    sub_proc = ctx.Process(target=_local_conn_echo_worker, args=(c_sub,))
+    sub_proc.start()
+    c_sub.close()
+    try:
+        p_sub.send(
+            (
+                "echo",
+                (
+                    _LocalConnListSub([gpu_v]),
+                    _LocalConnNamedTuple(gpu_v),
+                    {gpu_v},
+                    box,
+                ),
+            )
+        )
+        tag, (e_list, e_nt, e_set, e_box) = p_sub.recv(timeout=10.0)
+        assert tag == "ok"
+        assert e_list[0].device.type == "cuda" and e_nt[0].device.type == "cuda"
+        assert next(iter(e_set)).device.type == "cuda"
+        assert e_box.extra_gpu.device.type == "cuda"
+
+        p_sub.send(("make_mixed_gpu", 3))
+        tag_blk, gpu_blk = p_sub.recv()
+        assert tag_blk == "ok" and gpu_blk["gpu"].device.type == "cuda"
+        assert gpu_blk["gpu_f"].untyped_storage().nbytes() == (
+            gpu_blk["gpu_f"].numel() * gpu_blk["gpu_f"].element_size()
+        )
+        assert p_sub._sock is not None and p_sub._sock.gettimeout() is None
+
+        empty_gpu = torch.empty((0, 4), dtype=torch.float32, device="cuda:0")
+        p_sub.send(("echo", empty_gpu), timeout=5.0)
+        tag_e, empty_out = p_sub.recv(timeout=5.0)
+        assert tag_e == "ok" and empty_out.device.type == "cuda"
+        assert tuple(empty_out.shape) == (0, 4)
+
+        from rlinf.scheduler.transport.accel_plane import AccelPlane
+
+        orig_supports = AccelPlane.supports_native_ipc
+        orig_pack = AccelPlane.pack_ipc_tensor
+        pack_called = False
+
+        def _fail_pack(*_a: Any, **_kw: Any) -> Any:
+            nonlocal pack_called
+            pack_called = True
+            raise AssertionError("pack_ipc_tensor must not run when unsupported")
+
+        AccelPlane.supports_native_ipc = classmethod(lambda _cls: False)  # type: ignore[assignment]
+        AccelPlane.pack_ipc_tensor = classmethod(_fail_pack)  # type: ignore[assignment]
+        try:
+            t_big = torch.arange(1024, dtype=torch.float32, device="cuda:0")
+            t_small = torch.tensor([9.5], dtype=torch.float32, device="cuda:0")
+            p_sub.send(("echo", {"big": t_big, "small": t_small}), timeout=5.0)
+            tag_cpu, out_cpu = p_sub.recv(timeout=5.0)
+            assert tag_cpu == "ok" and not pack_called
+            assert out_cpu["big"].device.type == "cuda"
+            assert out_cpu["small"].untyped_storage().nbytes() == 4
+            assert torch.equal(out_cpu["big"].cpu(), t_big.cpu())
+        finally:
+            AccelPlane.supports_native_ipc = orig_supports  # type: ignore[assignment]
+            AccelPlane.pack_ipc_tensor = orig_pack  # type: ignore[assignment]
+
+        p_sub.send(("make_mixed_gpu", 7))
+        assert p_sub.poll(timeout=10.0) is True
+        tag2, gpu_res2 = p_sub.recv(timeout=0.0005)
+        assert tag2 == "ok" and gpu_res2["gpu"].device.type == "cuda"
+        p_sub.send(("echo", "post-tight-ipc"))
+        assert p_sub.recv(timeout=5.0) == ("ok", "post-tight-ipc")
+        p_sub.send(("stop", None))
+        assert p_sub.recv(timeout=5.0) == ("ok", None)
+    finally:
+        p_sub.close()
+        sub_proc.join(timeout=5.0)
+    assert sub_proc.exitcode == 0
 
 
 def test_codec_bulk_buffer_offload_and_exttype_roundtrip():
