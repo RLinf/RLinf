@@ -694,3 +694,15 @@ def test_hardware_mixin_wraps_run_and_merges_metrics_through_logger_hook():
     second_data, second_step = runner.logged[1]
     assert second_step == 3
     assert "hw/actor/util/mean" not in second_data
+
+
+def test_sft_runner_uses_shared_worker_stats_lifecycle():
+    from rlinf.runners.hardware_stats_mixin import HardwareStatsMixin
+    from rlinf.runners.sft_runner import SFTRunner
+
+    assert issubclass(SFTRunner, HardwareStatsMixin)
+
+    runner = object.__new__(SFTRunner)
+    actor = object()
+    runner.actor = actor
+    assert runner._hw_candidate_groups() == [("actor", actor)]

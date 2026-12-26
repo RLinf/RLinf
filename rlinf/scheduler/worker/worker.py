@@ -451,9 +451,13 @@ class Worker(metaclass=WorkerMeta):
     """
 
     PID = None
-    perf_monitor: bool = False
-    _process_step_methods: tuple[str, ...] = ()
-    _process_monitor_kwargs: dict[str, Any] = {}
+    cfg: Any = None
+    perf_monitor: bool | None = None
+    _process_step_methods: tuple[str, ...] = ("run_training",)
+    _process_monitor_kwargs: dict[str, Any] = {
+        "memory_prefix": "mem_",
+        "cpu_prefix": "",
+    }
     _step_scope_depth: int = 0
     current_worker = None
     logging.basicConfig()
@@ -2337,9 +2341,18 @@ class Worker(metaclass=WorkerMeta):
         """Return a context manager that opens the profiler window for a step."""
         return nullcontext()
 
+    def _process_monitoring_enabled(self) -> bool:
+        """Return whether this worker should collect process metrics per step."""
+        if self.perf_monitor is not None:
+            return bool(self.perf_monitor)
+        if self.cfg is None:
+            return False
+        runner_cfg = self.cfg.get("runner")
+        return bool(runner_cfg.get("perf_monitor", False)) if runner_cfg else False
+
     def _create_process_step_monitor(self):
         """Return a started process monitor for one step, or ``None``."""
-        if not self.perf_monitor:
+        if not self._process_monitoring_enabled():
             return None
         from ...utils.perf_monitor import ProcessStepMonitor
 
