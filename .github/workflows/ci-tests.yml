@@ -912,6 +912,7 @@ jobs:
               - 'examples/embodiment/config/env/maniskill_peg_preinsert.yaml'
               - 'examples/sft/config/maniskill_peg_preinsert_eef_sft_openpi_pi05.yaml'
               - 'tests/unit_tests/**'
+              - 'tests/parity_tests/check_pi05_omni.py'
             unit_openvla: &unit_openvla
               - 'rlinf/models/embodiment/__init__.py'
               - 'rlinf/models/embodiment/base_policy.py'
