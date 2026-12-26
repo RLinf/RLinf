@@ -4527,22 +4527,10 @@ def test_http_connection_mid_transfer_send_failure_aborts_cleanly(monkeypatch):
     assert tr_ipc.is_aborted and "ipc limit" in (tr_ipc.abort_reason or "")
 
 
-def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
-    """SlabCodec, CPUTensorGroup native MODE_SHM_STREAM, and Transport.preferred_slab_bytes work end to end."""
-    import struct
-    import threading
-    import time
-    from datetime import timedelta
-
-    from rlinf.scheduler import ConnectionSpec, PeerSpec
-    from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
-    from rlinf.scheduler.transport import Transport
-    from rlinf.scheduler.transport.accel_plane import AccelPlane
-    from rlinf.scheduler.transport.cpu_plane import CPUTensorGroup
+def test_slab_codec_plan_chunks_direct_alignment_and_bf16_unpack():
+    """SlabCodec keeps singletons direct, skips empty tensors, aligns to 16B, and casts bf16->fp16."""
     from rlinf.scheduler.transport.slab import SlabCodec
 
-    # 1. SlabCodec.plan_chunks: single tensor stays direct; empty omitted; mixed small dtypes align to 16B;
-    #    max_chunk_bytes <= 0 emits direct for every non-empty tensor.
     assert SlabCodec.plan_chunks([], 1024) == []
     assert SlabCodec.plan_chunks([((0, 4), torch.float32)], 1024) == []
     assert SlabCodec.plan_chunks([((8,), torch.float32)], 1024) == [("direct", 0, 32)]
@@ -4587,7 +4575,14 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
         assert got is not None and got.dtype == torch.float16
         assert torch.equal(got, src.to(torch.float16))
 
-    # 2. Transport.preferred_slab_bytes scales across link classes and HBM capacities/headroom.
+
+def test_transport_preferred_slab_bytes_scales_with_link_and_hbm(monkeypatch):
+    """Transport.preferred_slab_bytes scales across link classes and HBM capacities/headroom."""
+    from rlinf.scheduler import ConnectionSpec, PeerSpec
+    from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
+    from rlinf.scheduler.transport import Transport
+    from rlinf.scheduler.transport.accel_plane import AccelPlane
+
     nv_spec = ConnectionSpec(
         name="slab_sz_nv",
         peers=(
@@ -4647,9 +4642,14 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
         tr_nv._no_accel_ccl = True
         assert tr_nv.preferred_slab_bytes(dev_fake) == 32 * MiB
 
-    # 3. CPUTensorGroup native MODE_SHM_STREAM: tensors and byte frames exceeding
-    #    shm_pool_bytes // 2 stream over POSIX SHM without falling back to UDS and
-    #    release every SHM slot cleanly.
+
+def test_cpu_tensor_group_shm_stream_roundtrip():
+    """CPUTensorGroup native MODE_SHM_STREAM transfers oversized tensors and byte frames cleanly."""
+    import threading
+    from datetime import timedelta
+
+    from rlinf.scheduler.transport.cpu_plane import CPUTensorGroup
+
     port, stream_stores = _make_tcp_stores(2, timeout_s=20)
 
     payloads = [
@@ -4711,8 +4711,16 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
         assert torch.equal(got, exp)
     assert received_bytes == [large_bytes]
 
-    # 4. Peer reset during MODE_SHM_STREAM ACK wait must propagate ConnectionResetError / EOFError
-    #    directly instead of being swallowed by SHM fallback.
+
+def test_cpu_tensor_group_shm_stream_peer_reset_during_ack():
+    """Peer reset during MODE_SHM_STREAM ACK wait propagates ConnectionResetError / EOFError."""
+    import struct
+    import threading
+    import time
+    from datetime import timedelta
+
+    from rlinf.scheduler.transport.cpu_plane import CPUTensorGroup
+
     err_port, err_stores = _make_tcp_stores(2, timeout_s=20)
 
     drain_err: list[BaseException] = []
@@ -4757,8 +4765,14 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
         drain_err[0], (ConnectionResetError, BrokenPipeError, EOFError)
     ), f"Expected peer reset error during MODE_SHM_STREAM, got {drain_err[0]!r}"
 
-    # 5. Chunk-0 SHM contention falls back cleanly to inline socket without corrupting
-    #    the persistent stream, for both broadcast (raw view) and send_stream (iterator).
+
+def test_cpu_tensor_group_shm_stream_chunk0_contention_inline_fallback():
+    """Chunk-0 SHM contention falls back to inline socket without corrupting the persistent stream."""
+    import threading
+    from datetime import timedelta
+
+    from rlinf.scheduler.transport.cpu_plane import CPUTensorGroup
+
     contend_port, contend_stores = _make_tcp_stores(2, timeout_s=20)
 
     contend_t1 = (
@@ -4845,8 +4859,14 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
     assert contend_rx[1] == contend_stream_bytes
     assert torch.equal(contend_rx[2], contend_t2)
 
-    # 6. A non-socket exception mid-send_stream must evict the outgoing socket and
-    #    release SHM slots so the peer unblocks with EOF instead of hanging/desyncing.
+
+def test_cpu_tensor_group_shm_stream_mid_send_exception_evicts_socket():
+    """A non-socket exception mid-send_stream evicts the socket and releases SHM slots cleanly."""
+    import threading
+    from datetime import timedelta
+
+    from rlinf.scheduler.transport.cpu_plane import CPUTensorGroup
+
     mid_port, mid_stores = _make_tcp_stores(2, timeout_s=20)
 
     mid_sender_err: list[BaseException] = []
@@ -4913,8 +4933,14 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
         mid_recv_err[0], (EOFError, ConnectionResetError, BrokenPipeError)
     )
 
-    # 7. Concurrent MODE_SHM_STREAM channels sharing a tight SHMBufferPool reserve
-    #    1-2 fixed slots upfront and reuse them without mid-stream MemoryError.
+
+def test_cpu_tensor_group_shm_stream_concurrent_channels_tight_pool():
+    """Concurrent MODE_SHM_STREAM channels reuse fixed upfront slots in a tight SHMBufferPool."""
+    import threading
+    from datetime import timedelta
+
+    from rlinf.scheduler.transport.cpu_plane import CPUTensorGroup
+
     conc_port, conc_stores = _make_tcp_stores(2, timeout_s=20)
 
     conc_src = [
@@ -5001,8 +5027,14 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
     for ch in (0, 1):
         assert torch.equal(conc_rx[ch], conc_src[ch])
 
-    # 8. MODE_SHM_STREAM receive honors receiver chunk_bytes when sender emits
-    #    larger SHM slices (512 KiB sender vs 256 KiB receiver buffers).
+
+def test_cpu_tensor_group_shm_stream_honors_receiver_chunk_bytes():
+    """MODE_SHM_STREAM receive honors smaller receiver chunk_bytes when sender emits larger slices."""
+    import threading
+    from datetime import timedelta
+
+    from rlinf.scheduler.transport.cpu_plane import CPUTensorGroup
+
     sub_port, sub_stores = _make_tcp_stores(2, timeout_s=20)
 
     sub_payload = bytes(i % 251 for i in range(1024 * 1024))
@@ -5067,8 +5099,14 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
     assert bytes(sub_rx) == sub_payload
     assert sub_seen_takes == [256 * 1024] * 4
 
-    # 9. Stream senders reject excess chunks before writing past total_nbytes
-    #    on both SHM stream and inline paths, leaving no trailing bytes on wire.
+
+def test_cpu_tensor_group_shm_stream_rejects_excess_chunks():
+    """Stream senders reject excess chunks before writing past total_nbytes on SHM and inline paths."""
+    import threading
+    from datetime import timedelta
+
+    from rlinf.scheduler.transport.cpu_plane import CPUTensorGroup
+
     for total_nbytes, chunks_sizes, chunk_bytes in (
         (300 * 1024, (256 * 1024, 94 * 1024), 256 * 1024),
         (1024, (512, 512, 256), 512),
@@ -5418,151 +5456,150 @@ def test_coalesced_accel_ipc_ccl_and_pipelined_shm_multi_tensor_roundtrip():
     assert needs_sync_by_rank == {0: False, 1: True, 2: True}
 
 
-def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypatch):
-    """AscendIpcRuntime manages persistent slabs, copies D2D, falls back cleanly on container import rejection, and honors close order."""
-    import contextlib
+class _FakeAscendCLLib:
+    """In-process CPU-memory fake of libascendcl.so aclrtIpcMem* C ABI with thread-local ACL context."""
+
+    ACL_ERROR_RT_CONTEXT_NULL = 107002
+
+    def __init__(
+        self,
+        *,
+        fail_import: bool = False,
+        fail_set_pid: bool = False,
+        reject_import_flags: set[int] | None = None,
+        max_allocs: int | None = None,
+        on_import: Any = None,
+    ):
+        import threading
+
+        self.fail_import = fail_import
+        self.fail_set_pid = fail_set_pid
+        self.reject_import_flags = set(reject_import_flags or ())
+        self.max_allocs = max_allocs
+        self.on_import = on_import
+        self.allocs: dict[int, Any] = {}
+        self.exported: dict[bytes, tuple[int, int]] = {}
+        self.imported: set[bytes] = set()
+        self.events: list[tuple[str, Any]] = []
+        self.import_flags_seen: list[int] = []
+        self._next_id = 0
+        self._lock = threading.Lock()
+        self._tls = threading.local()
+
+    def set_device(self, dev: torch.device) -> None:
+        self._tls.device = dev
+
+    def _has_ctx(self) -> bool:
+        return getattr(self._tls, "device", None) is not None
+
+    def aclrtMalloc(self, dev_ptr_ref, size, _policy):
+        import ctypes
+
+        if not self._has_ctx():
+            return self.ACL_ERROR_RT_CONTEXT_NULL
+        with self._lock:
+            if self.max_allocs is not None and len(self.allocs) >= self.max_allocs:
+                return 207001
+            buf = (ctypes.c_ubyte * int(size))()
+            addr = ctypes.addressof(buf)
+            self.allocs[addr] = buf
+            dev_ptr_ref._obj.value = addr
+            self.events.append(("malloc", addr))
+        return 0
+
+    def aclrtFree(self, dev_ptr):
+        if not self._has_ctx():
+            return self.ACL_ERROR_RT_CONTEXT_NULL
+        addr = int(dev_ptr.value)
+        with self._lock:
+            # Exporter must not free while an importer still holds a key to this ptr.
+            assert all(
+                not (k in self.imported and p == addr)
+                for k, (p, _) in self.exported.items()
+            ), "aclrtFree called before importer closed IPC key"
+            self.allocs.pop(addr)
+            self.events.append(("free", addr))
+        return 0
+
+    def aclrtIpcMemGetExportKey(self, dev_ptr, size, key_buf, key_len, flag):
+        if not self._has_ctx():
+            return self.ACL_ERROR_RT_CONTEXT_NULL
+        with self._lock:
+            self._next_id += 1
+            key = f"ascend-ipc-key-{self._next_id}-f{int(flag)}".encode("ascii")
+            assert len(key) < int(key_len)
+            key_buf.value = key
+            self.exported[key] = (int(dev_ptr.value), int(size))
+            self.events.append(("export", key))
+        return 0
+
+    def aclrtIpcMemSetImportPid(self, key_buf, pid_arr, num):
+        self.events.append(
+            ("set_pid", (bytes(key_buf.value), int(pid_arr[0]), int(num)))
+        )
+        return 507001 if self.fail_set_pid else 0
+
+    def aclrtIpcMemImportByKey(self, dev_ptr_ref, key, flags):
+        if not self._has_ctx():
+            return self.ACL_ERROR_RT_CONTEXT_NULL
+        if self.on_import is not None:
+            self.on_import()
+        key_b = bytes(key)
+        flag_i = int(flags)
+        with self._lock:
+            self.import_flags_seen.append(flag_i)
+            if self.fail_import or flag_i in self.reject_import_flags:
+                self.events.append(("import_fail", key_b))
+                return 207000 if flag_i in self.reject_import_flags else 507002
+            addr, _ = self.exported[key_b]
+            self.imported.add(key_b)
+            dev_ptr_ref._obj.value = addr
+            self.events.append(("import", key_b))
+        return 0
+
+    def aclrtIpcMemClose(self, key):
+        if not self._has_ctx():
+            return self.ACL_ERROR_RT_CONTEXT_NULL
+        key_b = bytes(key)
+        with self._lock:
+            if key_b in self.imported:
+                self.imported.remove(key_b)
+                self.events.append(("close_rx", key_b))
+            else:
+                self.exported.pop(key_b, None)
+                self.events.append(("close_tx", key_b))
+        return 0
+
+    def aclrtMemcpyAsync(self, dst_ptr, dst_max, src_ptr, count, kind, _stream):
+        import ctypes
+
+        from rlinf.scheduler.hardware.accelerators.ascend_npu import AscendIpcRuntime
+
+        if not self._has_ctx():
+            return self.ACL_ERROR_RT_CONTEXT_NULL
+        assert int(kind) == AscendIpcRuntime.ACL_MEMCPY_DEVICE_TO_DEVICE
+        assert int(count) <= int(dst_max)
+        ctypes.memmove(int(dst_ptr.value), int(src_ptr.value), int(count))
+        return 0
+
+    def aclrtSynchronizeStream(self, _stream):
+        if not self._has_ctx():
+            return self.ACL_ERROR_RT_CONTEXT_NULL
+        return 0
+
+    def aclrtDeviceGetBareTgid(self, pid_ref):
+        pid_ref._obj.value = 42424
+        return 0
+
+
+def test_ascend_ipc_runtime_alignment_flags_and_discovery(monkeypatch):
+    """AscendIpcRuntime aligns slabs to 2 MiB, adapts import flags, discovers libacl_rt, and defers close."""
     import ctypes
     import threading
-    from collections.abc import Callable
-    from datetime import timedelta
 
-    from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec, WorkerAddress
-    from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
     from rlinf.scheduler.hardware.accelerators.ascend_npu import AscendIpcRuntime
-    from rlinf.scheduler.transport import Transport
-    from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
     from rlinf.scheduler.transport.slab import DeviceIpcSlabSession
 
-    class _FakeAscendCLLib:
-        """In-process CPU-memory fake of libascendcl.so aclrtIpcMem* C ABI with thread-local ACL context."""
-
-        ACL_ERROR_RT_CONTEXT_NULL = 107002
-
-        def __init__(
-            self,
-            *,
-            fail_import: bool = False,
-            fail_set_pid: bool = False,
-            reject_import_flags: set[int] | None = None,
-            max_allocs: int | None = None,
-            on_import: Callable[[], None] | None = None,
-        ):
-            self.fail_import = fail_import
-            self.fail_set_pid = fail_set_pid
-            self.reject_import_flags = set(reject_import_flags or ())
-            self.max_allocs = max_allocs
-            self.on_import = on_import
-            self.allocs: dict[int, ctypes.Array] = {}
-            self.exported: dict[bytes, tuple[int, int]] = {}
-            self.imported: set[bytes] = set()
-            self.events: list[tuple[str, Any]] = []
-            self.import_flags_seen: list[int] = []
-            self._next_id = 0
-            self._lock = threading.Lock()
-            self._tls = threading.local()
-
-        def set_device(self, dev: torch.device) -> None:
-            self._tls.device = dev
-
-        def _has_ctx(self) -> bool:
-            return getattr(self._tls, "device", None) is not None
-
-        def aclrtMalloc(self, dev_ptr_ref, size, _policy):
-            if not self._has_ctx():
-                return self.ACL_ERROR_RT_CONTEXT_NULL
-            with self._lock:
-                if self.max_allocs is not None and len(self.allocs) >= self.max_allocs:
-                    return 207001
-                buf = (ctypes.c_ubyte * int(size))()
-                addr = ctypes.addressof(buf)
-                self.allocs[addr] = buf
-                dev_ptr_ref._obj.value = addr
-                self.events.append(("malloc", addr))
-            return 0
-
-        def aclrtFree(self, dev_ptr):
-            if not self._has_ctx():
-                return self.ACL_ERROR_RT_CONTEXT_NULL
-            addr = int(dev_ptr.value)
-            with self._lock:
-                # Exporter must not free while an importer still holds a key to this ptr.
-                assert all(
-                    not (k in self.imported and p == addr)
-                    for k, (p, _) in self.exported.items()
-                ), "aclrtFree called before importer closed IPC key"
-                self.allocs.pop(addr)
-                self.events.append(("free", addr))
-            return 0
-
-        def aclrtIpcMemGetExportKey(self, dev_ptr, size, key_buf, key_len, flag):
-            if not self._has_ctx():
-                return self.ACL_ERROR_RT_CONTEXT_NULL
-            with self._lock:
-                self._next_id += 1
-                key = f"ascend-ipc-key-{self._next_id}-f{int(flag)}".encode("ascii")
-                assert len(key) < int(key_len)
-                key_buf.value = key
-                self.exported[key] = (int(dev_ptr.value), int(size))
-                self.events.append(("export", key))
-            return 0
-
-        def aclrtIpcMemSetImportPid(self, key_buf, pid_arr, num):
-            self.events.append(
-                ("set_pid", (bytes(key_buf.value), int(pid_arr[0]), int(num)))
-            )
-            return 507001 if self.fail_set_pid else 0
-
-        def aclrtIpcMemImportByKey(self, dev_ptr_ref, key, flags):
-            if not self._has_ctx():
-                return self.ACL_ERROR_RT_CONTEXT_NULL
-            if self.on_import is not None:
-                self.on_import()
-            key_b = bytes(key)
-            flag_i = int(flags)
-            with self._lock:
-                self.import_flags_seen.append(flag_i)
-                if self.fail_import or flag_i in self.reject_import_flags:
-                    self.events.append(("import_fail", key_b))
-                    return 207000 if flag_i in self.reject_import_flags else 507002
-                addr, _ = self.exported[key_b]
-                self.imported.add(key_b)
-                dev_ptr_ref._obj.value = addr
-                self.events.append(("import", key_b))
-            return 0
-
-        def aclrtIpcMemClose(self, key):
-            if not self._has_ctx():
-                return self.ACL_ERROR_RT_CONTEXT_NULL
-            key_b = bytes(key)
-            with self._lock:
-                if key_b in self.imported:
-                    self.imported.remove(key_b)
-                    self.events.append(("close_rx", key_b))
-                else:
-                    self.exported.pop(key_b, None)
-                    self.events.append(("close_tx", key_b))
-            return 0
-
-        def aclrtMemcpyAsync(self, dst_ptr, dst_max, src_ptr, count, kind, _stream):
-            if not self._has_ctx():
-                return self.ACL_ERROR_RT_CONTEXT_NULL
-            assert int(kind) == AscendIpcRuntime.ACL_MEMCPY_DEVICE_TO_DEVICE
-            assert int(count) <= int(dst_max)
-            ctypes.memmove(int(dst_ptr.value), int(src_ptr.value), int(count))
-            return 0
-
-        def aclrtSynchronizeStream(self, _stream):
-            if not self._has_ctx():
-                return self.ACL_ERROR_RT_CONTEXT_NULL
-            return 0
-
-        def aclrtDeviceGetBareTgid(self, pid_ref):
-            pid_ref._obj.value = 42424
-            return 0
-
-    # 1. Direct AscendIpcRuntime unit checks: 2 MiB alignment, PID whitelisting,
-    #    export flag fallback, import flag adaptation (0 <-> 1), CANN 9.x
-    #    libacl_rt.so discovery, cross-thread context binding, and deferred close.
     lib_fallback = _FakeAscendCLLib(fail_set_pid=True)
     rt_fb = AscendIpcRuntime(
         lib_fallback,
@@ -5653,200 +5690,213 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
         "/usr/local/Ascend/cann/lib64/libacl_rt.so",
     ]
 
-    # 2. Full Connection P2P round-trip using persistent double-buffered slabs
-    #    (slab size shrunk to 4 KB to exercise multi-chunk ping-pong wraparound).
-    def _run_pair(
-        fake_lib: _FakeAscendCLLib,
-        expect_disabled: bool,
-        *,
-        native_ipc: bool = False,
-    ) -> None:
-        rt = AscendIpcRuntime(
-            fake_lib,
-            stream_provider=lambda _d: 1,
-            device_setter=fake_lib.set_device,
+
+def _run_ascend_ipc_pair(
+    monkeypatch,
+    fake_lib: _FakeAscendCLLib,
+    expect_disabled: bool,
+    *,
+    native_ipc: bool = False,
+) -> None:
+    import threading
+
+    from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec, WorkerAddress
+    from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
+    from rlinf.scheduler.hardware.accelerators.ascend_npu import AscendIpcRuntime
+    from rlinf.scheduler.transport import Transport
+    from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
+
+    rt = AscendIpcRuntime(
+        fake_lib,
+        stream_provider=lambda _d: 1,
+        device_setter=fake_lib.set_device,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(Transport, "DEVICE_IPC_SLAB_BYTES", 4096)
+        mp.setattr(
+            AcceleratorUtil,
+            "get_device_ipc_runtime",
+            staticmethod(lambda _t: rt),
         )
-        with monkeypatch.context() as mp:
-            mp.setattr(Transport, "DEVICE_IPC_SLAB_BYTES", 4096)
+        mp.setattr(
+            AcceleratorUtil,
+            "supports_tensor_ipc",
+            staticmethod(lambda _t: native_ipc),
+        )
+        if native_ipc:
+            from rlinf.scheduler.transport.accel_plane import AccelPlane
+
             mp.setattr(
-                AcceleratorUtil,
-                "get_device_ipc_runtime",
-                staticmethod(lambda _t: rt),
-            )
-            mp.setattr(
-                AcceleratorUtil,
-                "supports_tensor_ipc",
-                staticmethod(lambda _t: native_ipc),
-            )
-            if native_ipc:
-                from rlinf.scheduler.transport.accel_plane import AccelPlane
-
-                mp.setattr(
-                    AccelPlane,
-                    "pack_ipc_tensor",
-                    staticmethod(
-                        lambda _t: (_ for _ in ()).throw(
-                            AssertionError(
-                                "native tensor IPC must not preempt DeviceIpcRuntime"
-                            )
+                AccelPlane,
+                "pack_ipc_tensor",
+                staticmethod(
+                    lambda _t: (_ for _ in ()).throw(
+                        AssertionError(
+                            "native tensor IPC must not preempt DeviceIpcRuntime"
                         )
-                    ),
-                )
-
-            port, pair_stores = _make_tcp_stores(2, timeout_s=20)
-
-            host_id = SocketStreamIO.get_host_id()
-            addr0 = WorkerAddress("AscendIpc", 0)
-            addr1 = WorkerAddress("AscendIpc", 1)
-            peers = (
-                PeerSpec(
-                    rank=0,
-                    name=addr0.get_name(),
-                    ip="127.0.0.1",
-                    host_id=host_id,
-                    pid=1111,
-                    accelerator_type=AcceleratorType.NPU,
-                    device_uuid="npu-0",
-                    address=addr0,
-                ),
-                PeerSpec(
-                    rank=1,
-                    name=addr1.get_name(),
-                    ip="127.0.0.1",
-                    host_id=host_id,
-                    pid=2222,
-                    accelerator_type=AcceleratorType.NPU,
-                    device_uuid="npu-0",
-                    address=addr1,
-                ),
-            )
-            spec = ConnectionSpec(
-                name=f"ascend_ipc_{port}",
-                peers=peers,
-                master_addr="127.0.0.1",
-                master_port=port,
-            )
-
-            # Spans 4 chunks of 4 KB + small mixed dtypes + 0-byte + non-contiguous tensor.
-            tensors_step1 = [
-                torch.empty((0, 2), dtype=torch.float32),
-                torch.tensor([True, False, True], dtype=torch.bool),
-                torch.arange(3500, dtype=torch.float32),  # 14 KB (> 3 x 4 KB slabs)
-                torch.arange(60, dtype=torch.float32).view(5, 12).t(),  # non-contiguous
-            ]
-            tensors_step2 = [
-                torch.arange(1800, dtype=torch.int64) * 3,
-                torch.linspace(-1.0, 1.0, 512, dtype=torch.bfloat16),
-            ]
-            conns: dict[int, Connection] = {}
-            rx_steps: list[list[torch.Tensor]] = []
-            errs: list[BaseException] = []
-
-            def _worker(rank: int) -> None:
-                c = Connection(
-                    spec,
-                    rank=rank,
-                    store=pair_stores[rank],
-                    start_work_queues=False,
-                    local_device=torch.device("cpu"),
-                )
-                conns[rank] = c
-                try:
-                    if rank == 0:
-                        c._send_accel_list(
-                            tensors_step1,
-                            comm_id=0,
-                            same_device_ipc=True,
-                            slab_bytes=4096,
-                        )
-                        c._send_accel_list(
-                            tensors_step2,
-                            comm_id=1,
-                            same_device_ipc=True,
-                            slab_bytes=4096,
-                        )
-                    else:
-                        specs1 = [(tuple(t.shape), t.dtype) for t in tensors_step1]
-                        specs2 = [(tuple(t.shape), t.dtype) for t in tensors_step2]
-                        out1, _ = c._recv_accel_list(
-                            specs1,
-                            torch.device("cpu"),
-                            comm_id=0,
-                            same_device_ipc=True,
-                            slab_bytes=4096,
-                        )
-                        out2 = [torch.empty_like(t) for t in tensors_step2]
-                        c._recv_accel_list(
-                            specs2,
-                            torch.device("cpu"),
-                            comm_id=1,
-                            same_device_ipc=True,
-                            out_tensors=out2,
-                            slab_bytes=4096,
-                        )
-                        rx_steps.extend([out1, out2])
-                except BaseException as exc:
-                    errs.append(exc)
-
-            t0 = threading.Thread(target=_worker, args=(0,))
-            t1 = threading.Thread(target=_worker, args=(1,))
-            t0.start()
-            t1.start()
-            t0.join(timeout=20)
-            t1.join(timeout=20)
-            try:
-                assert not errs, f"Ascend IPC transfer failed: {errs!r}"
-                assert len(rx_steps) == 2
-                for exp_list, got_list in zip((tensors_step1, tensors_step2), rx_steps):
-                    assert len(got_list) == len(exp_list)
-                    for exp, got in zip(exp_list, got_list):
-                        assert got.dtype == exp.dtype and got.shape == exp.shape
-                        assert torch.equal(got, exp)
-
-                assert (
-                    conns[0]._get_ready_transport().supports_native_tensor_ipc is False
-                )
-                assert (
-                    conns[0]
-                    ._get_ready_transport()
-                    .preferred_slab_bytes(
-                        torch.device("privateuseone:0"), same_device_ipc=True
                     )
-                    == 4096
-                )
-                assert (
-                    conns[0]._get_ready_transport().device_ipc_slab_disabled
-                    is expect_disabled
-                )
-                assert (
-                    conns[1]._get_ready_transport().device_ipc_slab_disabled
-                    is expect_disabled
-                )
-                if not expect_disabled:
-                    # Persistent slabs allocated exactly once (2 slabs) and reused on step 2.
-                    malloc_count = sum(1 for ev, _ in fake_lib.events if ev == "malloc")
-                    import_count = sum(1 for ev, _ in fake_lib.events if ev == "import")
-                    assert malloc_count == 2 and import_count == 2
-            finally:
-                # Close importer (rank 1) before exporter (rank 0) from fresh threads
-                # with no pre-bound ACL context to verify close binds device context.
-                for close_rank in (1, 0):
-                    if close_rank in conns:
-                        ct = threading.Thread(target=conns[close_rank].close)
-                        ct.start()
-                        ct.join(timeout=10)
-            assert len(fake_lib.allocs) == 0, (
-                f"Leaked device IPC slabs after close: {fake_lib.allocs}"
+                ),
             )
-            assert len(fake_lib.imported) == 0
 
-    _run_pair(_FakeAscendCLLib(fail_import=False), expect_disabled=False)
-    _run_pair(
+        port, pair_stores = _make_tcp_stores(2, timeout_s=20)
+        host_id = SocketStreamIO.get_host_id()
+        addr0 = WorkerAddress("AscendIpc", 0)
+        addr1 = WorkerAddress("AscendIpc", 1)
+        peers = (
+            PeerSpec(
+                rank=0,
+                name=addr0.get_name(),
+                ip="127.0.0.1",
+                host_id=host_id,
+                pid=1111,
+                accelerator_type=AcceleratorType.NPU,
+                device_uuid="npu-0",
+                address=addr0,
+            ),
+            PeerSpec(
+                rank=1,
+                name=addr1.get_name(),
+                ip="127.0.0.1",
+                host_id=host_id,
+                pid=2222,
+                accelerator_type=AcceleratorType.NPU,
+                device_uuid="npu-0",
+                address=addr1,
+            ),
+        )
+        spec = ConnectionSpec(
+            name=f"ascend_ipc_{port}",
+            peers=peers,
+            master_addr="127.0.0.1",
+            master_port=port,
+        )
+
+        # Spans 4 chunks of 4 KB + small mixed dtypes + 0-byte + non-contiguous tensor.
+        tensors_step1 = [
+            torch.empty((0, 2), dtype=torch.float32),
+            torch.tensor([True, False, True], dtype=torch.bool),
+            torch.arange(3500, dtype=torch.float32),
+            torch.arange(60, dtype=torch.float32).view(5, 12).t(),
+        ]
+        tensors_step2 = [
+            torch.arange(1800, dtype=torch.int64) * 3,
+            torch.linspace(-1.0, 1.0, 512, dtype=torch.bfloat16),
+        ]
+        conns: dict[int, Connection] = {}
+        rx_steps: list[list[torch.Tensor]] = []
+        errs: list[BaseException] = []
+
+        def _worker(rank: int) -> None:
+            c = Connection(
+                spec,
+                rank=rank,
+                store=pair_stores[rank],
+                start_work_queues=False,
+                local_device=torch.device("cpu"),
+            )
+            conns[rank] = c
+            try:
+                if rank == 0:
+                    c._send_accel_list(
+                        tensors_step1,
+                        comm_id=0,
+                        same_device_ipc=True,
+                        slab_bytes=4096,
+                    )
+                    c._send_accel_list(
+                        tensors_step2,
+                        comm_id=1,
+                        same_device_ipc=True,
+                        slab_bytes=4096,
+                    )
+                else:
+                    specs1 = [(tuple(t.shape), t.dtype) for t in tensors_step1]
+                    specs2 = [(tuple(t.shape), t.dtype) for t in tensors_step2]
+                    out1, _ = c._recv_accel_list(
+                        specs1,
+                        torch.device("cpu"),
+                        comm_id=0,
+                        same_device_ipc=True,
+                        slab_bytes=4096,
+                    )
+                    out2 = [torch.empty_like(t) for t in tensors_step2]
+                    c._recv_accel_list(
+                        specs2,
+                        torch.device("cpu"),
+                        comm_id=1,
+                        same_device_ipc=True,
+                        out_tensors=out2,
+                        slab_bytes=4096,
+                    )
+                    rx_steps.extend([out1, out2])
+            except BaseException as exc:
+                errs.append(exc)
+
+        t0 = threading.Thread(target=_worker, args=(0,))
+        t1 = threading.Thread(target=_worker, args=(1,))
+        t0.start()
+        t1.start()
+        t0.join(timeout=20)
+        t1.join(timeout=20)
+        try:
+            assert not errs, f"Ascend IPC transfer failed: {errs!r}"
+            assert len(rx_steps) == 2
+            for exp_list, got_list in zip((tensors_step1, tensors_step2), rx_steps):
+                assert len(got_list) == len(exp_list)
+                for exp, got in zip(exp_list, got_list):
+                    assert got.dtype == exp.dtype and got.shape == exp.shape
+                    assert torch.equal(got, exp)
+            assert conns[0]._get_ready_transport().supports_native_tensor_ipc is False
+            assert (
+                conns[0]
+                ._get_ready_transport()
+                .preferred_slab_bytes(
+                    torch.device("privateuseone:0"), same_device_ipc=True
+                )
+                == 4096
+            )
+            assert (
+                conns[0]._get_ready_transport().device_ipc_slab_disabled
+                is expect_disabled
+            )
+            assert (
+                conns[1]._get_ready_transport().device_ipc_slab_disabled
+                is expect_disabled
+            )
+            if not expect_disabled:
+                malloc_count = sum(1 for ev, _ in fake_lib.events if ev == "malloc")
+                import_count = sum(1 for ev, _ in fake_lib.events if ev == "import")
+                assert malloc_count == 2 and import_count == 2
+        finally:
+            for close_rank in (1, 0):
+                if close_rank in conns:
+                    ct = threading.Thread(target=conns[close_rank].close)
+                    ct.start()
+                    ct.join(timeout=10)
+        assert len(fake_lib.allocs) == 0, (
+            f"Leaked device IPC slabs after close: {fake_lib.allocs}"
+        )
+        assert len(fake_lib.imported) == 0
+
+
+def test_ascend_ipc_p2p_slab_roundtrip_and_fallback(monkeypatch):
+    """Persistent double-buffered Ascend IPC slabs round-trip cleanly and fall back on import rejection."""
+    from rlinf.scheduler import ConnectionSpec, PeerSpec
+    from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
+    from rlinf.scheduler.transport import Transport
+
+    _run_ascend_ipc_pair(
+        monkeypatch, _FakeAscendCLLib(fail_import=False), expect_disabled=False
+    )
+    _run_ascend_ipc_pair(
+        monkeypatch,
         _FakeAscendCLLib(fail_import=False),
         expect_disabled=False,
         native_ipc=True,
     )
-    _run_pair(_FakeAscendCLLib(fail_import=True), expect_disabled=True)
+    _run_ascend_ipc_pair(
+        monkeypatch, _FakeAscendCLLib(fail_import=True), expect_disabled=True
+    )
 
     # Native per-tensor IPC remains the fallback when no DeviceIpcRuntime is available.
     fallback_spec = ConnectionSpec(
@@ -5881,9 +5931,52 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
             is True
         )
 
-    # 2a. Per-lane fallback isolation: OOM on a second lane (rank 1 -> rank 0)
-    #     must fall back only that lane to CPU-SHM while the established lane
-    #     (rank 0 -> rank 1) keeps reusing its 2 HBM slabs instead of orphaning them.
+
+def _make_npu_pair_spec(prefix: str, port: int, pids: tuple[int, int]) -> Any:
+    from rlinf.scheduler import ConnectionSpec, PeerSpec, WorkerAddress
+    from rlinf.scheduler.hardware import AcceleratorType
+    from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
+
+    host_id = SocketStreamIO.get_host_id()
+    a0, a1 = WorkerAddress(prefix, 0), WorkerAddress(prefix, 1)
+    return ConnectionSpec(
+        name=f"{prefix.lower()}_{port}",
+        peers=(
+            PeerSpec(
+                rank=0,
+                name=a0.get_name(),
+                ip="127.0.0.1",
+                host_id=host_id,
+                pid=pids[0],
+                accelerator_type=AcceleratorType.NPU,
+                device_uuid="npu-0",
+                address=a0,
+            ),
+            PeerSpec(
+                rank=1,
+                name=a1.get_name(),
+                ip="127.0.0.1",
+                host_id=host_id,
+                pid=pids[1],
+                accelerator_type=AcceleratorType.NPU,
+                device_uuid="npu-0",
+                address=a1,
+            ),
+        ),
+        master_addr="127.0.0.1",
+        master_port=port,
+    )
+
+
+def test_ascend_ipc_per_lane_oom_fallback_isolation(monkeypatch):
+    """OOM on one Ascend IPC lane falls back only that lane while keeping established lane slabs active."""
+    import threading
+
+    from rlinf.scheduler import Connection
+    from rlinf.scheduler.hardware import AcceleratorUtil
+    from rlinf.scheduler.hardware.accelerators.ascend_npu import AscendIpcRuntime
+    from rlinf.scheduler.transport import Transport
+
     oom_lib = _FakeAscendCLLib(max_allocs=2)
     oom_rt = AscendIpcRuntime(
         oom_lib,
@@ -5899,37 +5992,7 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
             AcceleratorUtil, "supports_tensor_ipc", staticmethod(lambda _t: False)
         )
         oom_port, oom_stores = _make_tcp_stores(2, timeout_s=20)
-
-        host_id = SocketStreamIO.get_host_id()
-        oa0 = WorkerAddress("AscendOom", 0)
-        oa1 = WorkerAddress("AscendOom", 1)
-        oom_spec = ConnectionSpec(
-            name=f"ascend_oom_{oom_port}",
-            peers=(
-                PeerSpec(
-                    rank=0,
-                    name=oa0.get_name(),
-                    ip="127.0.0.1",
-                    host_id=host_id,
-                    pid=5111,
-                    accelerator_type=AcceleratorType.NPU,
-                    device_uuid="npu-0",
-                    address=oa0,
-                ),
-                PeerSpec(
-                    rank=1,
-                    name=oa1.get_name(),
-                    ip="127.0.0.1",
-                    host_id=host_id,
-                    pid=5222,
-                    accelerator_type=AcceleratorType.NPU,
-                    device_uuid="npu-0",
-                    address=oa1,
-                ),
-            ),
-            master_addr="127.0.0.1",
-            master_port=oom_port,
-        )
+        oom_spec = _make_npu_pair_spec("AscendOom", oom_port, (5111, 5222))
         oom_fwd1 = [torch.arange(2048, dtype=torch.float32)]
         oom_rev = [torch.arange(2048, dtype=torch.float32) + 7.0]
         oom_fwd2 = [torch.arange(2048, dtype=torch.float32) + 19.0]
@@ -6014,8 +6077,18 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
         assert len(oom_lib.allocs) == 0
         assert len(oom_lib.imported) == 0
 
-    # 2b. Peer disconnect mid-handshake (after tx exported both slabs) must release both
-    #     exported slabs immediately instead of leaking device HBM.
+
+def test_ascend_ipc_mid_handshake_disconnect_releases_slabs(monkeypatch):
+    """Peer disconnect mid-handshake releases exported Ascend IPC slabs immediately without leaking HBM."""
+    import contextlib
+    import threading
+
+    from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec, WorkerAddress
+    from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
+    from rlinf.scheduler.hardware.accelerators.ascend_npu import AscendIpcRuntime
+    from rlinf.scheduler.transport import Transport
+    from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
+
     drop_conns: dict[int, Connection] = {}
     drop_lib = _FakeAscendCLLib(fail_import=True)
 
@@ -6118,8 +6191,14 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
     )
     assert len(drop_lib.allocs) == 0
 
-    # 2c. Registering a DeviceIpcSlabSession into an already-shutdown Transport must
-    #     immediately close the session and raise TransportError instead of orphaning it.
+
+def test_ascend_ipc_shutdown_registration_and_vendor_reducer_remap(monkeypatch):
+    """Registering a slab session on a shutdown Transport closes it; vendor reducers remap device index."""
+    from rlinf.scheduler import ConnectionSpec, PeerSpec
+    from rlinf.scheduler.hardware import AcceleratorType
+    from rlinf.scheduler.hardware.accelerators.ascend_npu import AscendIpcRuntime
+    from rlinf.scheduler.transport import Transport
+    from rlinf.scheduler.transport.slab import DeviceIpcSlabSession
     from rlinf.scheduler.transport.transport import TransportError
 
     race_lib = _FakeAscendCLLib()
@@ -6226,8 +6305,11 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
 
     assert seen_devices == [2, dev_obj, str(dev_str)]
 
-    # 4. AccelPlane.open_ipc_tensor must synchronize the accelerator stream before
-    #    dropping the remote tensor handle on both normal exit and exception unwind.
+
+def test_open_ipc_tensor_syncs_stream_before_release(monkeypatch):
+    """AccelPlane.open_ipc_tensor synchronizes the accelerator stream before releasing the handle."""
+    from rlinf.scheduler.transport.accel_plane import AccelPlane
+
     if torch.cuda.is_available():
         import weakref
 
@@ -6258,9 +6340,13 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
                     raise ValueError("unpack failed")
             assert events_order == ["sync", "release"]
 
-    # 5. same_device_ipc CPU-bounce fallback preserves delivery sync_ack on <256 KB
-    #    inline payloads; sync non-CCL Transport.broadcast synchronizes staged H2D
-    #    before dropping the host buffer; final-chunk DMA sync faults propagate.
+
+def test_same_device_ipc_cpu_bounce_preserves_sync_ack(monkeypatch):
+    """same_device_ipc CPU-bounce fallback preserves delivery sync_ack on <256 KB inline payloads."""
+    import threading
+
+    from rlinf.scheduler import Connection
+    from rlinf.scheduler.hardware import AcceleratorUtil
     from rlinf.scheduler.transport.cpu_plane import CPUTensorChannel
 
     seen_sync_acks: list[bool] = []
@@ -6279,37 +6365,7 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
         )
         mp.setattr(CPUTensorChannel, "send_stream", _spy_send_stream)
         ack_port, ack_stores = _make_tcp_stores(2, timeout_s=20)
-
-        host_id = SocketStreamIO.get_host_id()
-        aa0 = WorkerAddress("BounceAck", 0)
-        aa1 = WorkerAddress("BounceAck", 1)
-        ack_spec = ConnectionSpec(
-            name=f"bounce_ack_{ack_port}",
-            peers=(
-                PeerSpec(
-                    rank=0,
-                    name=aa0.get_name(),
-                    ip="127.0.0.1",
-                    host_id=host_id,
-                    pid=4111,
-                    accelerator_type=AcceleratorType.NPU,
-                    device_uuid="npu-0",
-                    address=aa0,
-                ),
-                PeerSpec(
-                    rank=1,
-                    name=aa1.get_name(),
-                    ip="127.0.0.1",
-                    host_id=host_id,
-                    pid=4222,
-                    accelerator_type=AcceleratorType.NPU,
-                    device_uuid="npu-0",
-                    address=aa1,
-                ),
-            ),
-            master_addr="127.0.0.1",
-            master_port=ack_port,
-        )
+        ack_spec = _make_npu_pair_spec("BounceAck", ack_port, (4111, 4222))
         small_t = torch.arange(4096, dtype=torch.float32)  # 16 KB (< 256 KB inline)
         ack_rx: list[torch.Tensor] = []
         ack_errs: list[BaseException] = []
@@ -6348,6 +6404,18 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
     assert not ack_errs, f"same_device_ipc bounce sync_ack check failed: {ack_errs!r}"
     assert seen_sync_acks == [True]
     assert len(ack_rx) == 1 and torch.equal(ack_rx[0], small_t)
+
+
+def test_non_ccl_sync_broadcast_and_dma_fault_propagation(monkeypatch):
+    """Sync non-CCL broadcast returns dst and final-chunk DMA sync faults propagate as TransportError."""
+    import threading
+    from datetime import timedelta
+
+    from rlinf.scheduler import ConnectionSpec, PeerSpec
+    from rlinf.scheduler.hardware import AcceleratorType
+    from rlinf.scheduler.transport import Transport, TransportError
+    from rlinf.scheduler.transport.accel_plane import AccelPlane
+    from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
 
     if torch.cuda.is_available():
         bcast_port, bcast_stores = _make_tcp_stores(2, timeout_s=20)
