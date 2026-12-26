@@ -62,7 +62,7 @@ Which Guide Should I Read?
      - ``register_reward``
      - :doc:`Rule-Based Reward <rule_reward>`
    * - New model-based embodied reward
-     - ``BaseRewardModel`` + ``reward.use_reward_model``
+     - ``register_reward_model`` + ``BaseRewardModel``
      - :doc:`Model-Based Reward <reward_model>`
    * - New advantage or policy loss
      - ``@register_advantage`` / ``@register_policy_loss``
@@ -70,7 +70,7 @@ Which Guide Should I Read?
 
 .. tip::
 
-   **No fork needed:** To register a custom env, sandbox, model, advantage, policy loss, rule reward, or tool-call parser from your own repository, expose a ``register()`` hook and export ``RLINF_EXT_MODULE=<your_pkg.module>`` before launching (see :doc:`Add an Env <new_env>` and :ref:`out-of-tree-extensions` in :doc:`Embodied RL Model (FSDP) <new_model_fsdp>`).
+   **No fork needed:** To register a custom env, sandbox, model, advantage, policy loss, rule reward, reward model, or tool-call parser from your own repository, expose a ``register()`` hook and export ``RLINF_EXT_MODULE=<your_pkg.module>`` before launching (see :doc:`Add an Env <new_env>`, :ref:`out-of-tree-extensions` in :doc:`Embodied RL Model (FSDP) <new_model_fsdp>`, and the Out-of-Tree tabs in :doc:`Model-Based Reward <reward_model>` and :doc:`Rule-Based Reward <rule_reward>`).
 
 Choose an Extension Area
 ------------------------

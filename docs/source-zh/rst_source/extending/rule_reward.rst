@@ -15,20 +15,19 @@
      - 配置字段
      - 参考源码
    * - 规则 Reward
-     - ``register_reward(name, cls)``
+     - ``register_reward(name, cls_or_loader)``
      - ``reward.reward_type``
      - ``rlinf/algorithms/rewards/__init__.py``
 
-1. 实现并注册打分类
--------------------
+1. 实现打分类
+-------------
 
-在 ``rlinf/algorithms/rewards/<name>/__init__.py``\ （或外部扩展包）中实现 ``__init__(self, config)`` 与 ``get_reward(self, completions, answers, **kwargs)``，并通过 ``register_reward`` 注册：
+在 ``rlinf/algorithms/rewards/<name>/__init__.py``\ （或外部扩展包）中实现 ``__init__(self, config)`` 与 ``get_reward(self, completions, answers, **kwargs)``：
 
 .. code-block:: python
 
+   # my_pkg/my_rewards.py（或 rlinf/algorithms/rewards/exact_match/__init__.py）
    from omegaconf import DictConfig
-
-   from rlinf.algorithms.rewards import register_reward
 
 
    class ExactMatchReward:
@@ -46,14 +45,11 @@
                for pred, ans in zip(completions, answers)
            ]
 
-
-   register_reward("exact_match", ExactMatchReward)
-
 调用链路说明：
 
 - ``__init__(self, config)`` 接收 Hydra 配置中的 ``cfg.reward`` 节点。
 - ``get_reward(self, completions, answers, **kwargs)`` 按顺序为每条回复返回一个浮点分值；如需同时获取输入 prompt，在 YAML 中设置 ``reward.use_prompt: True`` 即可通过 ``kwargs["prompts"]`` 读取。
-- ``register_reward("exact_match", ExactMatchReward)`` 将类写入 ``reward_registry``，``RewardWorker`` 启动时会通过 ``get_rule_based_reward_class("exact_match")`` 实例化它。
+- ``register_reward("exact_match", ExactMatchReward)`` 将打分类或无参延迟加载函数写入 ``reward_registry``\ （覆盖已有条目时传入 ``force=True``\ ）；``get_rule_based_reward_class`` 查找时会自动加载 ``RLINF_EXT_MODULE``。
 
 2. 在 YAML 中启用并本地验证
 ---------------------------
@@ -67,20 +63,29 @@
      reward_type: exact_match
      reward_scale: 1.0
 
-在本地 CPU 上验证注册与加载（无需启动 Ray）：
+在本地 CPU 上验证注册与打分（无需启动 Ray）：
 
 .. code-block:: bash
 
    python -c '
    from omegaconf import OmegaConf
-   from rlinf.algorithms.rewards import get_rule_based_reward_class
+   from rlinf.algorithms.rewards import get_rule_based_reward_class, register_reward
+   from my_pkg.my_rewards import ExactMatchReward
 
-   reward_cls = get_rule_based_reward_class("math")
+   register_reward("exact_match", ExactMatchReward, force=True)
+   reward_cls = get_rule_based_reward_class("exact_match")
    scorer = reward_cls(OmegaConf.create({"reward_scale": 1.0}))
+   assert scorer.get_reward(["42", "0"], ["42", "42"]) == [1.0, 0.0]
    print("loaded:", type(scorer).__name__)
    '
 
-3. 打包与启动
+预期输出：
+
+.. code-block:: text
+
+   loaded: ExactMatchReward
+
+3. 注册与启动
 -------------
 
 .. tab-set::
@@ -88,18 +93,37 @@
    .. tab-item:: 主仓库内注册（In-Tree）
       :sync: ext-in-tree
 
-      在 ``rlinf/algorithms/rewards/__init__.py`` 中导入你的模块，确保每个 worker 导入时自动生效，启动时指定 ``reward.reward_type`` 即可。
+      在 ``rlinf/algorithms/rewards/__init__.py`` 的 ``_BUILTIN_REWARD_IMPORTS`` 中添加延迟导入项（不要同时在模块顶层调用 ``register_reward``\ ），确保每个 worker 导入时自动生效：
+
+      .. code-block:: python
+
+         _BUILTIN_REWARD_IMPORTS = {
+             # ...
+             "exact_match": (
+                 "rlinf.algorithms.rewards.exact_match",
+                 "ExactMatchReward",
+             ),
+         }
 
    .. tab-item:: 外部仓库注册（Out-of-Tree）
       :sync: ext-out-of-tree
 
-      在外部扩展包的 ``register()`` 中导入你的 Reward 模块，启动前导出 ``RLINF_EXT_MODULE``\ （见 :ref:`out-of-tree-extensions`\ ）：
+      在外部扩展包的 ``register()`` 中调用 ``register_reward``，启动前导出 ``RLINF_EXT_MODULE``\ （见 :ref:`out-of-tree-extensions`\ ）：
 
       .. code-block:: python
 
          # my_pkg/rlinf_ext.py
+         from rlinf.algorithms.rewards import register_reward
+
+
+         def _load_exact_match():
+             from my_pkg.my_rewards import ExactMatchReward
+
+             return ExactMatchReward
+
+
          def register():
-             import my_pkg.my_rewards  # 执行 register_reward(...)
+             register_reward("exact_match", _load_exact_match)
 
       .. code-block:: bash
 

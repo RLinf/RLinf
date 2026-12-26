@@ -89,7 +89,8 @@ Each extension point is a registry or an enum. Register the component, select it
 |---|---|---|---|
 | Advantage | `@register_advantage(name)` in `rlinf/algorithms/registry.py` | `algorithm.adv_type` | `rlinf/algorithms/advantages.py` |
 | Policy loss | `@register_policy_loss(name)` in `rlinf/algorithms/registry.py` | `algorithm.loss_type` | `rlinf/algorithms/losses.py` |
-| Rule-based reward | `register_reward(name, cls)` in `rlinf/algorithms/rewards/__init__.py` | `reward.reward_type` | existing rewards in `rlinf/algorithms/rewards/` |
+| Rule-based reward | `register_reward(name, cls_or_loader)` in `rlinf/algorithms/rewards/__init__.py` | `reward.reward_type` | `extending/rule_reward.rst` |
+| Model-based reward | `register_reward_model(name, cls_or_loader)` in `rlinf/models/embodiment/reward/__init__.py`; subclass `BaseRewardModel` | `reward.model.model_type`, `actor.model.model_type` | `extending/reward_model.rst` |
 | Model | `register_model(model_type, builder, category=...)` in `rlinf/models/__init__.py`; embodied policies subclass `BasePolicy` | `model.model_type` | `extending/new_model_fsdp.rst`, `extending/new_model_megatron.rst` |
 | Visual token estimator | `@register_image_token_estimator(*processor_types)` in `rlinf/utils/multimodal.py` | `preprocessor_config.json` `image_processor_type` / `processor_class` | `extending/openai_agent.rst` |
 | Simulator | `@register_env(name, batched=True, lazy=True)` in `rlinf/envs/sim/<name>/__init__.py` (auto-discovered by `EnvRegistry`, same API as out-of-tree plugins); optional `prepare_actions(raw_chunk_actions, context)` on the env class | `env.train.env_type`, `env.eval.env_type` | `extending/new_env.rst` |

@@ -12,11 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Optional, Union
+from typing import Any, Optional, TypeVar, Union
 
 import torch
 from PIL import Image
+
+from rlinf.utils.registry import LazyClassRegistry
+
+_ClsT = TypeVar("_ClsT", bound=type)
 
 
 def _to_pil_images(
@@ -70,22 +75,32 @@ def extract_images(
     return images
 
 
-INPUT_BUILDER_REGISTRY: dict[str, type] = {}
+INPUT_BUILDER_REGISTRY: LazyClassRegistry[Any] = LazyClassRegistry(
+    kind="InputBuilder", case_insensitive=True
+)
 
 
-def register_input_builder(name: str):
-    def decorator(cls: type):
-        INPUT_BUILDER_REGISTRY[name.lower()] = cls
-        return cls
+def register_input_builder(
+    name: str, *, force: bool = False
+) -> Callable[[_ClsT], _ClsT]:
+    """Register a VLM reward input builder class under ``name``.
 
-    return decorator
+    Args:
+        name: Case-insensitive name selected by ``reward.model.input_builder_name``.
+        force: Replace an existing registration when ``True``.
+
+    Returns:
+        Class decorator registering the decorated class.
+    """
+    return INPUT_BUILDER_REGISTRY.decorator(name, force=force)
 
 
 def get_input_builder(name: str) -> type:
-    name_lower = name.lower()
-    if name_lower not in INPUT_BUILDER_REGISTRY:
-        raise ValueError(f"InputBuilder '{name}' not registered")
-    return INPUT_BUILDER_REGISTRY[name_lower]
+    """Resolve a registered VLM reward input builder class by name.
+
+    Loads ``RLINF_EXT_MODULE`` automatically on lookup when configured.
+    """
+    return INPUT_BUILDER_REGISTRY.resolve(name)
 
 
 @register_input_builder("base_input_builder")
