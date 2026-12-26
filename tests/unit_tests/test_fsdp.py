@@ -3681,7 +3681,56 @@ def test_resolve_openpi_embed_dtype():
     assert resolve_openpi_embed_dtype(torch.float16, "fp32") == torch.float16
 
 
-def test_validate_rollout_match_actor_precision_config(monkeypatch):
+def _make_openpi_precision_cfg(**overrides):
+    base = {
+        "runner": {
+            "task_type": "embodied",
+            "only_eval": False,
+            "val_check_interval": -1,
+        },
+        "env": {"train": {}, "eval": {}},
+        "algorithm": {},
+        "rollout": {
+            "rollout_backend": "huggingface",
+            "match_actor_precision": True,
+            "model": {"precision": "fp32"},
+        },
+        "actor": {
+            "training_backend": "fsdp",
+            "model": {
+                "model_type": "openpi",
+                "precision": "fp32",
+                "openpi": {"embed_dtype": "bf16"},
+            },
+            "fsdp_config": {
+                "strategy": "fsdp",
+                "sharding_strategy": "full_shard",
+                "use_orig_params": True,
+                "amp_autocast": {"enabled": False},
+                "mixed_precision": {
+                    "param_dtype": "bf16",
+                    "reduce_dtype": "fp32",
+                    "buffer_dtype": "fp32",
+                    "cast_forward_inputs": False,
+                    "cast_root_forward_inputs": False,
+                },
+                "wrappers": {"projections": {"module_names": ["action_*proj"]}},
+                "mixed_precision_policies": {
+                    "fp32": {
+                        "param_dtype": "fp32",
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": "fp32",
+                    }
+                },
+                "mixed_precision_rules": {"projections": "fp32"},
+            },
+        },
+        "weight_syncer": {"type": "patch"},
+    }
+    return OmegaConf.merge(OmegaConf.create(base), OmegaConf.create(overrides))
+
+
+def test_validate_rollout_match_actor_precision_hydra_embodied_config(monkeypatch):
     from pathlib import Path
 
     from hydra import compose, initialize_config_dir
@@ -3694,55 +3743,7 @@ def test_validate_rollout_match_actor_precision_config(monkeypatch):
         validate_embodied_cfg,
     )
 
-    def make_cfg(**overrides):
-        base = {
-            "runner": {
-                "task_type": "embodied",
-                "only_eval": False,
-                "val_check_interval": -1,
-            },
-            "env": {"train": {}, "eval": {}},
-            "algorithm": {},
-            "rollout": {
-                "rollout_backend": "huggingface",
-                "match_actor_precision": True,
-                "model": {"precision": "fp32"},
-            },
-            "actor": {
-                "training_backend": "fsdp",
-                "model": {
-                    "model_type": "openpi",
-                    "precision": "fp32",
-                    "openpi": {"embed_dtype": "bf16"},
-                },
-                "fsdp_config": {
-                    "strategy": "fsdp",
-                    "sharding_strategy": "full_shard",
-                    "use_orig_params": True,
-                    "amp_autocast": {"enabled": False},
-                    "mixed_precision": {
-                        "param_dtype": "bf16",
-                        "reduce_dtype": "fp32",
-                        "buffer_dtype": "fp32",
-                        "cast_forward_inputs": False,
-                        "cast_root_forward_inputs": False,
-                    },
-                    "wrappers": {"projections": {"module_names": ["action_*proj"]}},
-                    "mixed_precision_policies": {
-                        "fp32": {
-                            "param_dtype": "fp32",
-                            "reduce_dtype": "fp32",
-                            "buffer_dtype": "fp32",
-                        }
-                    },
-                    "mixed_precision_rules": {"projections": "fp32"},
-                },
-            },
-            "weight_syncer": {"type": "patch"},
-        }
-        return OmegaConf.merge(OmegaConf.create(base), OmegaConf.create(overrides))
-
-    valid_openpi_cfg = make_cfg()
+    valid_openpi_cfg = _make_openpi_precision_cfg()
     validate_fsdp_cfg(valid_openpi_cfg.actor)
     _validate_rollout_precision_cfg(
         valid_openpi_cfg, SupportedModel.OPENPI, only_eval=False
@@ -3804,6 +3805,10 @@ def test_validate_rollout_match_actor_precision_config(monkeypatch):
                 )
             )
 
+
+def test_validate_rollout_match_actor_precision_valid_minimal_and_bucket_configs():
+    from rlinf.config import SupportedModel, _validate_rollout_precision_cfg
+
     minimal_cfg = OmegaConf.create(
         {
             "runner": {"task_type": "embodied", "only_eval": False},
@@ -3825,13 +3830,13 @@ def test_validate_rollout_match_actor_precision_config(monkeypatch):
         only_eval=False,
     )
     _validate_rollout_precision_cfg(
-        make_cfg(rollout={"match_actor_precision": False}),
+        _make_openpi_precision_cfg(rollout={"match_actor_precision": False}),
         SupportedModel.OPENVLA_OFT,
         only_eval=False,
     )
     for valid_bucket_dtype in (None, "fp32", "FP32", "float32"):
         _validate_rollout_precision_cfg(
-            make_cfg(
+            _make_openpi_precision_cfg(
                 weight_syncer={
                     "type": "bucket",
                     "bucket": {"bucket_dtype": valid_bucket_dtype},
@@ -3841,13 +3846,17 @@ def test_validate_rollout_match_actor_precision_config(monkeypatch):
             only_eval=False,
         )
 
+
+def test_validate_rollout_match_actor_precision_rejects_invalid_overrides():
+    from rlinf.config import SupportedModel, _validate_rollout_precision_cfg
+
     with pytest.raises(ValueError, match="not supported when only_eval=True"):
         _validate_rollout_precision_cfg(
-            make_cfg(), SupportedModel.OPENPI, only_eval=True
+            _make_openpi_precision_cfg(), SupportedModel.OPENPI, only_eval=True
         )
     with pytest.raises(ValueError, match="currently only supports openpi"):
         _validate_rollout_precision_cfg(
-            make_cfg(), SupportedModel.OPENVLA_OFT, only_eval=False
+            _make_openpi_precision_cfg(), SupportedModel.OPENVLA_OFT, only_eval=False
         )
 
     invalid_overrides = [
@@ -3903,7 +3912,9 @@ def test_validate_rollout_match_actor_precision_config(monkeypatch):
     for overrides, pattern in invalid_overrides:
         with pytest.raises(ValueError, match=pattern):
             _validate_rollout_precision_cfg(
-                make_cfg(**overrides), SupportedModel.OPENPI, only_eval=False
+                _make_openpi_precision_cfg(**overrides),
+                SupportedModel.OPENPI,
+                only_eval=False,
             )
 
 
@@ -8378,140 +8389,141 @@ def test_selective_gradient_checkpointing_ratios_and_safety():
     assert mgr._logger.warning.called
 
 
-def test_ma_fsdp_actor_reinforce_score_centering_and_valid_token_scale(monkeypatch):
-    import math
-    from unittest.mock import MagicMock
+_MA_FSDP_SCORE_CENTERING_SPECS = [
+    {
+        "ids": [1, 3, 5, 7, 9, 11],
+        "prompt_len": 3,
+        "adv": 1.2,
+        "topk_ids": [[7, 2, 4], [9, 6, 8], [11, 1, 3]],
+        "topk_lps": [[-0.4, -1.3, -2.0], [-0.5, -1.1, -1.9], [-0.3, -1.4, -2.2]],
+    },
+    {
+        "ids": [2, 4, 6, 8, 10, 12, 14, 16, 18, 20],
+        "prompt_len": 3,
+        "adv": -0.7,
+        "topk_ids": [
+            [8, 1, 2],
+            [10, 3, 4],
+            [12, 5, 6],
+            [14, 7, 8],
+            [16, 9, 10],
+            [18, 11, 12],
+            [20, 13, 14],
+        ],
+        "topk_lps": [
+            [-0.6, -1.2, -1.8],
+            [-0.5, -1.4, -2.1],
+            [-0.4, -1.3, -2.0],
+            [-0.7, -1.1, -1.7],
+            [-0.3, -1.5, -2.3],
+            [-0.5, -1.2, -1.9],
+            [-0.4, -1.6, -2.2],
+        ],
+    },
+]
+_MA_FSDP_EMPTY_SPEC = {
+    "ids": [1, 2],
+    "prompt_len": 2,
+    "adv": 0.0,
+    "topk_ids": [],
+    "topk_lps": [],
+}
 
+
+def _build_ma_fsdp_score_centering_actor(
+    monkeypatch,
+    *,
+    dynamic: bool,
+    grad_accum: int,
+    loss_type: str = "reinforce",
+    score_centering: bool = True,
+):
     from rlinf.algorithms.registry import get_loss_agg_func
-    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
-    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
     from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
     from rlinf.scheduler import Worker
-    from rlinf.utils.metric_utils import (
-        append_to_dict,
-        finalize_token_weighted_metrics,
-        pop_token_weighted_metrics,
-    )
-    from rlinf.utils.placement import PlacementMode
-    from rlinf.utils.utils import masked_mean
-    from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
 
     monkeypatch.setattr(Worker, "torch_device_type", "cpu")
     monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 1)
 
-    def _build_actor(
-        *,
-        dynamic: bool,
-        grad_accum: int,
-        loss_type: str = "reinforce",
-        score_centering: bool = True,
-    ):
-        actor = _multi_turn_actor(dynamic=dynamic)
-        actor.task_type = "reasoning"
-        actor.gradient_accumulation = grad_accum
-        actor.calculate_entropy = actor.calculate_entropy_loss = False
-        actor.kl_beta = 0.0
-        actor.kl_penalty_type = "low_var_kl"
-        actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
-        actor._strategy = FSDPStrategy(
-            OmegaConf.create({"fsdp_config": {"enable_gradient_accumulation": False}}),
-            1,
-        )
-        actor.loss_scale_fns = []
-        actor.pack_traj = False
-        actor._score_centering = score_centering
-        actor.cfg.algorithm.update(
-            {
-                "loss_type": loss_type,
-                "loss_agg_func": "token-mean",
-                "score_centering": score_centering,
-                "use_valid_token_scale": True,
-                "loss_scales": [],
-                "ratio_clip_eps": 0.2,
-            }
-        )
-        actor.loss_agg_func = get_loss_agg_func("token-mean")
-        return actor
-
-    def _make_batch(seq_specs, *, include_rollout_lps: bool = False):
-        result = DynamicRolloutResult(
-            num_sequence=len(seq_specs),
-            group_size=1,
-            idx_to_traj=list(range(len(seq_specs))),
-            input_ids=[spec["ids"] for spec in seq_specs],
-            prompt_lengths=[spec["prompt_len"] for spec in seq_specs],
-            response_lengths=[
-                len(spec["ids"]) - spec["prompt_len"] for spec in seq_specs
-            ],
-            is_end=[True] * len(seq_specs),
-            rewards=[spec["adv"] for spec in seq_specs],
-            rollout_logprobs=(
-                [[-0.5] * (len(spec["ids"]) - spec["prompt_len"]) for spec in seq_specs]
-                if include_rollout_lps
-                else None
-            ),
-            rollout_topk_ids=[spec["topk_ids"] for spec in seq_specs],
-            rollout_topk_logprobs=[spec["topk_lps"] for spec in seq_specs],
-        )
-        batch = result.to_actor_batch()
-        batch["advantages"] = [
-            torch.full((len(spec["ids"]),), spec["adv"], dtype=torch.float32)
-            for spec in seq_specs
-        ]
-        batch["loss_scales"] = [
-            torch.ones(len(spec["ids"]), dtype=torch.float32) for spec in seq_specs
-        ]
-        return batch
-
-    specs = [
+    actor = _multi_turn_actor(dynamic=dynamic)
+    actor.task_type = "reasoning"
+    actor.gradient_accumulation = grad_accum
+    actor.calculate_entropy = actor.calculate_entropy_loss = False
+    actor.kl_beta = 0.0
+    actor.kl_penalty_type = "low_var_kl"
+    actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+    actor._strategy = FSDPStrategy(
+        OmegaConf.create({"fsdp_config": {"enable_gradient_accumulation": False}}),
+        1,
+    )
+    actor.loss_scale_fns = []
+    actor.pack_traj = False
+    actor._score_centering = score_centering
+    actor.cfg.algorithm.update(
         {
-            "ids": [1, 3, 5, 7, 9, 11],
-            "prompt_len": 3,
-            "adv": 1.2,
-            "topk_ids": [[7, 2, 4], [9, 6, 8], [11, 1, 3]],
-            "topk_lps": [[-0.4, -1.3, -2.0], [-0.5, -1.1, -1.9], [-0.3, -1.4, -2.2]],
-        },
-        {
-            "ids": [2, 4, 6, 8, 10, 12, 14, 16, 18, 20],
-            "prompt_len": 3,
-            "adv": -0.7,
-            "topk_ids": [
-                [8, 1, 2],
-                [10, 3, 4],
-                [12, 5, 6],
-                [14, 7, 8],
-                [16, 9, 10],
-                [18, 11, 12],
-                [20, 13, 14],
-            ],
-            "topk_lps": [
-                [-0.6, -1.2, -1.8],
-                [-0.5, -1.4, -2.1],
-                [-0.4, -1.3, -2.0],
-                [-0.7, -1.1, -1.7],
-                [-0.3, -1.5, -2.3],
-                [-0.5, -1.2, -1.9],
-                [-0.4, -1.6, -2.2],
-            ],
-        },
+            "loss_type": loss_type,
+            "loss_agg_func": "token-mean",
+            "score_centering": score_centering,
+            "use_valid_token_scale": True,
+            "loss_scales": [],
+            "ratio_clip_eps": 0.2,
+        }
+    )
+    actor.loss_agg_func = get_loss_agg_func("token-mean")
+    return actor
+
+
+def _make_ma_fsdp_score_centering_batch(
+    seq_specs, *, include_rollout_lps: bool = False
+):
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+
+    result = DynamicRolloutResult(
+        num_sequence=len(seq_specs),
+        group_size=1,
+        idx_to_traj=list(range(len(seq_specs))),
+        input_ids=[spec["ids"] for spec in seq_specs],
+        prompt_lengths=[spec["prompt_len"] for spec in seq_specs],
+        response_lengths=[len(spec["ids"]) - spec["prompt_len"] for spec in seq_specs],
+        is_end=[True] * len(seq_specs),
+        rewards=[spec["adv"] for spec in seq_specs],
+        rollout_logprobs=(
+            [[-0.5] * (len(spec["ids"]) - spec["prompt_len"]) for spec in seq_specs]
+            if include_rollout_lps
+            else None
+        ),
+        rollout_topk_ids=[spec["topk_ids"] for spec in seq_specs],
+        rollout_topk_logprobs=[spec["topk_lps"] for spec in seq_specs],
+    )
+    batch = result.to_actor_batch()
+    batch["advantages"] = [
+        torch.full((len(spec["ids"]),), spec["adv"], dtype=torch.float32)
+        for spec in seq_specs
     ]
-    empty_spec = {
-        "ids": [1, 2],
-        "prompt_len": 2,
-        "adv": 0.0,
-        "topk_ids": [],
-        "topk_lps": [],
-    }
+    batch["loss_scales"] = [
+        torch.ones(len(spec["ids"]), dtype=torch.float32) for spec in seq_specs
+    ]
+    return batch
 
-    full_batch = _make_batch(specs)
-    mb0 = _make_batch([specs[0]])
-    mb1 = _make_batch([specs[1]])
-    mb_empty = _make_batch([empty_spec])
 
-    # 1. Two unequal-length micro-batches + an all-empty padded micro-batch match a
-    # single combined pass under use_valid_token_scale=True (REINFORCE + score centering).
-    actor_ref = _build_actor(dynamic=False, grad_accum=1)
+def test_ma_fsdp_reinforce_score_centering_matches_microbatch_accumulation(monkeypatch):
+    import math
+
+    from rlinf.utils.metric_utils import (
+        append_to_dict,
+        finalize_token_weighted_metrics,
+        pop_token_weighted_metrics,
+    )
+
+    full_batch = _make_ma_fsdp_score_centering_batch(_MA_FSDP_SCORE_CENTERING_SPECS)
+    mb0 = _make_ma_fsdp_score_centering_batch([_MA_FSDP_SCORE_CENTERING_SPECS[0]])
+    mb1 = _make_ma_fsdp_score_centering_batch([_MA_FSDP_SCORE_CENTERING_SPECS[1]])
+    mb_empty = _make_ma_fsdp_score_centering_batch([_MA_FSDP_EMPTY_SPEC])
+
+    actor_ref = _build_ma_fsdp_score_centering_actor(
+        monkeypatch, dynamic=False, grad_accum=1
+    )
     loss_ctx_ref = actor_ref._build_microbatch_loss_context(full_batch, 1)
     assert loss_ctx_ref.mode == "token_mean"
     assert float(loss_ctx_ref.global_valid_tokens) == pytest.approx(10.0)
@@ -8519,7 +8531,9 @@ def test_ma_fsdp_actor_reinforce_score_centering_and_valid_token_scale(monkeypat
         0, full_batch, 1, loss_ctx=loss_ctx_ref
     )
 
-    actor_split = _build_actor(dynamic=False, grad_accum=3)
+    actor_split = _build_ma_fsdp_score_centering_actor(
+        monkeypatch, dynamic=False, grad_accum=3
+    )
     loss_ctx_split = actor_split._build_microbatch_loss_context(full_batch, 3)
     m0 = actor_split.forward_backward_batch(0, mb0, 3, loss_ctx=loss_ctx_split)
     m1 = actor_split.forward_backward_batch(1, mb1, 3, loss_ctx=loss_ctx_split)
@@ -8563,20 +8577,35 @@ def test_ma_fsdp_actor_reinforce_score_centering_and_valid_token_scale(monkeypat
             ref_weighted[key], rel=1e-5, abs=1e-5
         )
 
-    # 2. use_valid_token_scale=True also matches global token-mean for PPO/GRPO ("actor").
-    ppo_full = _make_batch(specs, include_rollout_lps=True)
-    ppo_mb0 = _make_batch([specs[0]], include_rollout_lps=True)
-    ppo_mb1 = _make_batch([specs[1]], include_rollout_lps=True)
-    ppo_ref = _build_actor(
-        dynamic=False, grad_accum=1, loss_type="actor", score_centering=False
+
+def test_ma_fsdp_ppo_valid_token_scale_matches_microbatch_accumulation(monkeypatch):
+    ppo_full = _make_ma_fsdp_score_centering_batch(
+        _MA_FSDP_SCORE_CENTERING_SPECS, include_rollout_lps=True
+    )
+    ppo_mb0 = _make_ma_fsdp_score_centering_batch(
+        [_MA_FSDP_SCORE_CENTERING_SPECS[0]], include_rollout_lps=True
+    )
+    ppo_mb1 = _make_ma_fsdp_score_centering_batch(
+        [_MA_FSDP_SCORE_CENTERING_SPECS[1]], include_rollout_lps=True
+    )
+    ppo_ref = _build_ma_fsdp_score_centering_actor(
+        monkeypatch,
+        dynamic=False,
+        grad_accum=1,
+        loss_type="actor",
+        score_centering=False,
     )
     ppo_ctx_ref = ppo_ref._build_microbatch_loss_context(ppo_full, 1)
     ppo_metrics_ref = ppo_ref.forward_backward_batch(
         0, ppo_full, 1, loss_ctx=ppo_ctx_ref
     )
 
-    ppo_split = _build_actor(
-        dynamic=False, grad_accum=2, loss_type="actor", score_centering=False
+    ppo_split = _build_ma_fsdp_score_centering_actor(
+        monkeypatch,
+        dynamic=False,
+        grad_accum=2,
+        loss_type="actor",
+        score_centering=False,
     )
     ppo_ctx_split = ppo_split._build_microbatch_loss_context(ppo_full, 2)
     pm0 = ppo_split.forward_backward_batch(0, ppo_mb0, 2, loss_ctx=ppo_ctx_split)
@@ -8591,9 +8620,23 @@ def test_ma_fsdp_actor_reinforce_score_centering_and_valid_token_scale(monkeypat
         pm0["actor/policy_loss"].item() + pm1["actor/policy_loss"].item()
     ) == pytest.approx(ppo_metrics_ref["actor/policy_loss"].item(), rel=1e-5, abs=1e-5)
 
-    # 3. Packed dynamic_batch_size=True matches padded gradients and loss (with 0-resp row).
-    mixed_batch = _make_batch([empty_spec, *specs])
-    actor_packed = _build_actor(dynamic=True, grad_accum=1)
+
+def test_ma_fsdp_packed_dynamic_batch_matches_padded_score_centering(monkeypatch):
+    full_batch = _make_ma_fsdp_score_centering_batch(_MA_FSDP_SCORE_CENTERING_SPECS)
+    actor_ref = _build_ma_fsdp_score_centering_actor(
+        monkeypatch, dynamic=False, grad_accum=1
+    )
+    loss_ctx_ref = actor_ref._build_microbatch_loss_context(full_batch, 1)
+    metrics_ref = actor_ref.forward_backward_batch(
+        0, full_batch, 1, loss_ctx=loss_ctx_ref
+    )
+
+    mixed_batch = _make_ma_fsdp_score_centering_batch(
+        [_MA_FSDP_EMPTY_SPEC, *_MA_FSDP_SCORE_CENTERING_SPECS]
+    )
+    actor_packed = _build_ma_fsdp_score_centering_actor(
+        monkeypatch, dynamic=True, grad_accum=1
+    )
     loss_ctx_packed = actor_packed._build_microbatch_loss_context(mixed_batch, 1)
     metrics_packed = actor_packed.forward_backward_batch(
         0, mixed_batch, 1, loss_ctx=loss_ctx_packed
@@ -8608,14 +8651,26 @@ def test_ma_fsdp_actor_reinforce_score_centering_and_valid_token_scale(monkeypat
             f"packed vs padded score-centering gradient mismatch on {name}"
         )
 
-    # 4. Multi-rank DP scaling reduces global valid tokens over the default WORLD group.
+
+def test_ma_fsdp_dp_valid_token_scale_reduces_global_world_group(monkeypatch):
+    full_batch = _make_ma_fsdp_score_centering_batch(_MA_FSDP_SCORE_CENTERING_SPECS)
+    actor_ref = _build_ma_fsdp_score_centering_actor(
+        monkeypatch, dynamic=False, grad_accum=1
+    )
+    loss_ctx_ref = actor_ref._build_microbatch_loss_context(full_batch, 1)
+    metrics_ref = actor_ref.forward_backward_batch(
+        0, full_batch, 1, loss_ctx=loss_ctx_ref
+    )
+
     seen_groups = []
 
     def _fake_all_reduce(tensor, op=None, group=None):
         seen_groups.append(group)
         tensor.mul_(2.0)
 
-    actor_dp = _build_actor(dynamic=False, grad_accum=1)
+    actor_dp = _build_ma_fsdp_score_centering_actor(
+        monkeypatch, dynamic=False, grad_accum=1
+    )
     with monkeypatch.context() as mp:
         mp.setattr(
             torch.distributed,
@@ -8628,26 +8683,39 @@ def test_ma_fsdp_actor_reinforce_score_centering_and_valid_token_scale(monkeypat
         assert float(dp_ctx.global_valid_tokens) == pytest.approx(20.0)
         assert seen_groups == [None]
         dp_metrics = actor_dp.forward_backward_batch(0, full_batch, 1, loss_ctx=dp_ctx)
-        # On 2 identical ranks (10 tokens each, 20 global), valid_token_scale = 10/20 * 2 * 1 = 1.0.
+        # On 2 identical ranks (10 tokens each, 20 global), valid_token_scale = 1.0.
         assert dp_metrics["actor/policy_loss"].item() == pytest.approx(
             metrics_ref["actor/policy_loss"].item(), rel=1e-5, abs=1e-5
         )
 
-    # 5. Missing rollout_topk_ids fails fast when score_centering=True.
+
+def test_ma_fsdp_score_centering_missing_topk_and_init_validation(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.scheduler import Worker
+    from rlinf.utils.placement import PlacementMode
+    from rlinf.utils.utils import masked_mean
+    from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
+
+    full_batch = _make_ma_fsdp_score_centering_batch(_MA_FSDP_SCORE_CENTERING_SPECS)
     missing_batch = {
         k: v
         for k, v in full_batch.items()
         if k not in ("rollout_topk_ids", "rollout_topk_logprobs")
     }
-    actor_fail = _build_actor(dynamic=False, grad_accum=1)
+    actor_fail = _build_ma_fsdp_score_centering_actor(
+        monkeypatch, dynamic=False, grad_accum=1
+    )
     with pytest.raises(RuntimeError, match="rollout_topk_ids"):
         actor_fail.forward_backward_batch(0, missing_batch, 1)
 
-    # 6. MAFSDPActor.__init__ accepts configs omitting algorithm.loss_type and
-    # case-insensitive token-mean, while MicrobatchLossContext rejects invalid
-    # use_valid_token_scale + loss_agg_func combinations.
+    def _stub_worker_init(self):
+        self._world_size = 1
+        self._rank = 0
+
     with monkeypatch.context() as mp:
-        mp.setattr(Worker, "__init__", lambda self: None)
+        mp.setattr(Worker, "__init__", _stub_worker_init)
         mp.setattr(FSDPModelManager, "__init__", lambda self, *a, **kw: None)
         placement = MagicMock()
         placement.is_disaggregated = True
@@ -8685,27 +8753,16 @@ def test_ma_fsdp_actor_reinforce_score_centering_and_valid_token_scale(monkeypat
                 }
             )
 
-        actor_no_loss_type = MAFSDPActor.__new__(MAFSDPActor)
-        actor_no_loss_type._world_size = 1
-        actor_no_loss_type._rank = 0
-        MAFSDPActor.__init__(actor_no_loss_type, _init_cfg(), placement)
+        actor_no_loss_type = MAFSDPActor(_init_cfg(), placement)
         assert actor_no_loss_type._score_centering is False
 
-        actor_upper_agg = MAFSDPActor.__new__(MAFSDPActor)
-        actor_upper_agg._world_size = 1
-        actor_upper_agg._rank = 0
-        MAFSDPActor.__init__(
-            actor_upper_agg,
+        actor_upper_agg = MAFSDPActor(
             _init_cfg(use_valid_token_scale=True, loss_agg_func="TOKEN-MEAN"),
             placement,
         )
         assert actor_upper_agg.loss_agg_func is masked_mean
 
-        actor_bad_agg = MAFSDPActor.__new__(MAFSDPActor)
-        actor_bad_agg._world_size = 1
-        actor_bad_agg._rank = 0
-        MAFSDPActor.__init__(
-            actor_bad_agg,
+        actor_bad_agg = MAFSDPActor(
             _init_cfg(
                 use_valid_token_scale=True,
                 loss_agg_func="seq-mean-token-mean",
@@ -9560,3 +9617,173 @@ def test_ma_fsdp2_multimodal_mixed_image_video_sync_no_deadlock(tmp_path):
         args=(str(tmp_path / "rendezvous"),),
         nprocs=2,
     )
+
+
+@pytest.mark.cpu_only
+def test_build_muon_and_lr_grouping_partition_invariants_property() -> None:
+    """Hypothesis property test: build_muon and CompositeOptimizer partition all params cleanly."""
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.hybrid_engines.fsdp.muon import Muon, build_muon
+    from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer, unwrap_optimizers
+
+    param_spec_st = st.tuples(
+        st.sampled_from(["layer", "embed", "norm", "proj", "head"]),
+        st.sampled_from([(3,), (3, 4), (2, 3, 4)]),
+    )
+
+    @settings(
+        max_examples=80,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        specs=st.lists(param_spec_st, min_size=1, max_size=8),
+        include_3d=st.booleans(),
+        exclude_embed=st.booleans(),
+        has_critic=st.booleans(),
+        base_lr=st.floats(min_value=1e-5, max_value=1e-1, allow_nan=False),
+        proj_mult=st.floats(min_value=0.1, max_value=3.0, allow_nan=False),
+    )
+    def _check(
+        specs: list[tuple[str, tuple[int, ...]]],
+        include_3d: bool,
+        exclude_embed: bool,
+        has_critic: bool,
+        base_lr: float,
+        proj_mult: float,
+    ) -> None:
+        named_actor = [
+            (f"{prefix}_{i}.weight", torch.nn.Parameter(torch.randn(shape)))
+            for i, (prefix, shape) in enumerate(specs)
+        ]
+        critic_params = [torch.nn.Parameter(torch.randn(4, 1))] if has_critic else None
+        excludes = ("embed", "norm") if exclude_embed else ("norm",)
+        opt = build_muon(
+            named_actor,
+            lr=base_lr,
+            weight_decay=0.01,
+            critic_params=critic_params,
+            value_lr=base_lr * 2.0 if has_critic else None,
+            lr_multipliers={"proj": proj_mult},
+            exclude_patterns=excludes,
+            include_3d_params=include_3d,
+            require_muon_params=False,
+        )
+
+        allowed_ndims = (2, 3) if include_3d else (2,)
+        expected_muon_ids = {
+            id(p)
+            for name, p in named_actor
+            if p.ndim in allowed_ndims and not any(ex in name for ex in excludes)
+        }
+        expected_adam_ids = {id(p) for _, p in named_actor} - expected_muon_ids
+        if critic_params:
+            expected_adam_ids |= {id(p) for p in critic_params}
+
+        leaves = unwrap_optimizers(opt)
+        muon_ids = {
+            id(p)
+            for leaf in leaves
+            if isinstance(leaf, Muon)
+            for g in leaf.param_groups
+            for p in g["params"]
+        }
+        adam_ids = {
+            id(p)
+            for leaf in leaves
+            if not isinstance(leaf, Muon)
+            for g in leaf.param_groups
+            for p in g["params"]
+        }
+        assert muon_ids.isdisjoint(adam_ids)
+        assert muon_ids == expected_muon_ids
+        assert adam_ids == expected_adam_ids
+
+        if isinstance(opt, CompositeOptimizer):
+            # Shared param_groups keep LRScheduler updates in sync with inner optimizers.
+            inner_groups = [g for sub in opt.optimizers for g in sub.param_groups]
+            assert all(
+                a is b for a, b in zip(opt.param_groups, inner_groups, strict=True)
+            )
+            saved = opt.state_dict()
+            opt.load_state_dict(saved)
+            assert all(
+                a is b
+                for a, b in zip(
+                    opt.param_groups,
+                    [g for sub in opt.optimizers for g in sub.param_groups],
+                    strict=True,
+                )
+            )
+
+    _check()
+
+
+@pytest.mark.cpu_only
+def test_fp32_master_adamw_matches_torch_adamw_differential_property() -> None:
+    """Differential Hypothesis test: FP32MasterAdamW matches torch.optim.AdamW on fp32 params."""
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.hybrid_engines.fsdp.optim import FP32MasterAdamW
+
+    @settings(
+        max_examples=60,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        steps=st.integers(min_value=1, max_value=4),
+        lr=st.floats(min_value=1e-4, max_value=5e-2, allow_nan=False),
+        weight_decay=st.floats(min_value=0.0, max_value=0.1, allow_nan=False),
+        beta1=st.floats(min_value=0.5, max_value=0.95, allow_nan=False),
+        beta2=st.floats(min_value=0.8, max_value=0.999, allow_nan=False),
+        seed=st.integers(min_value=0, max_value=10_000),
+    )
+    def _check(
+        steps: int,
+        lr: float,
+        weight_decay: float,
+        beta1: float,
+        beta2: float,
+        seed: int,
+    ) -> None:
+        gen = torch.Generator().manual_seed(seed)
+        init_w = torch.randn((3, 4), generator=gen, dtype=torch.float32)
+        p_master = torch.nn.Parameter(init_w.clone())
+        p_ref = torch.nn.Parameter(init_w.clone())
+
+        opt_master = FP32MasterAdamW(
+            [p_master], lr=lr, betas=(beta1, beta2), eps=1e-8, weight_decay=weight_decay
+        )
+        opt_ref = torch.optim.AdamW(
+            [p_ref], lr=lr, betas=(beta1, beta2), eps=1e-8, weight_decay=weight_decay
+        )
+        for _ in range(steps):
+            grad = torch.randn((3, 4), generator=gen, dtype=torch.float32)
+            p_master.grad = grad.clone()
+            p_ref.grad = grad.clone()
+            opt_master.step()
+            opt_ref.step()
+            torch.testing.assert_close(
+                p_master.detach(), p_ref.detach(), atol=1e-6, rtol=1e-6
+            )
+
+        # Reloading state_dict continues to match torch.optim.AdamW on subsequent steps.
+        p_reload = torch.nn.Parameter(p_master.detach().clone())
+        opt_reload = FP32MasterAdamW(
+            [p_reload], lr=lr, betas=(beta1, beta2), eps=1e-8, weight_decay=weight_decay
+        )
+        opt_reload.load_state_dict(opt_master.state_dict())
+        next_grad = torch.randn((3, 4), generator=gen, dtype=torch.float32)
+        p_reload.grad = next_grad.clone()
+        p_ref.grad = next_grad.clone()
+        opt_reload.step()
+        opt_ref.step()
+        torch.testing.assert_close(
+            p_reload.detach(), p_ref.detach(), atol=1e-6, rtol=1e-6
+        )
+
+    _check()
