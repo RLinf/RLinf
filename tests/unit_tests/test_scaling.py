@@ -81,6 +81,20 @@ def cluster():
     yield cluster_instance
 
 
+@pytest.fixture
+def track_group():
+    """Register launched WorkerGroups and shut them down at test teardown."""
+    groups = []
+
+    def _track(group):
+        groups.append(group)
+        return group
+
+    yield _track
+    for group in reversed(groups):
+        group.shutdown()
+
+
 # ---------------------------------------------------------------------------
 # Worker subclasses used by integration tests
 # ---------------------------------------------------------------------------
@@ -631,19 +645,25 @@ def _do_tensor_exchange(
 class TestCommunicationAfterScaleTransitions:
     """Verify inter-worker P2P communication stays correct across scale events."""
 
-    def test_object_send_recv_survives_scale_down_and_up(self, cluster: Cluster):
+    def test_object_send_recv_survives_scale_down_and_up(
+        self, cluster: Cluster, track_group
+    ):
         """Send/recv works before, after scale-down, and after scale-up."""
         sender_name = "scl_obj_sender"
         receiver_name = "scl_obj_receiver"
-        sender = PingSender.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0]),
-            name=sender_name,
+        sender = track_group(
+            PingSender.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0]),
+                name=sender_name,
+            )
         )
-        receiver = PingReceiver.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0, 0]),
-            name=receiver_name,
+        receiver = track_group(
+            PingReceiver.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0, 0]),
+                name=receiver_name,
+            )
         )
 
         # 1) Before scaling
@@ -674,7 +694,9 @@ class TestCommunicationAfterScaleTransitions:
         assert r["received"]["payload"] == "post-up"
         assert r["world_size"] == 2
 
-    def test_tensor_send_recv_survives_scale_transitions(self, cluster: Cluster):
+    def test_tensor_send_recv_survives_scale_transitions(
+        self, cluster: Cluster, track_group
+    ):
         """Tensor data is correctly transmitted after scale transitions.
 
         Deliberately communicates with a rank, kills it, then talks to a
@@ -683,15 +705,19 @@ class TestCommunicationAfterScaleTransitions:
         """
         sender_name = "scl_tensor_sender"
         receiver_name = "scl_tensor_receiver"
-        sender = TensorSender.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0]),
-            name=sender_name,
+        sender = track_group(
+            TensorSender.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0]),
+                name=sender_name,
+            )
         )
-        receiver = TensorReceiver.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0, 0]),
-            name=receiver_name,
+        receiver = track_group(
+            TensorReceiver.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0, 0]),
+                name=receiver_name,
+            )
         )
 
         # Before scaling — communicate with rank 0
@@ -720,19 +746,23 @@ class TestCommunicationAfterScaleTransitions:
         )
         assert r["values"] == [30.0, 31.0, 32.0]
 
-    def test_tensor_list_send_recv_after_scaling(self, cluster: Cluster):
+    def test_tensor_list_send_recv_after_scaling(self, cluster: Cluster, track_group):
         """Tensor-list communication works after scale transitions."""
         sender_name = "scl_tl_sender"
         receiver_name = "scl_tl_receiver"
-        sender = TensorListSender.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0]),
-            name=sender_name,
+        sender = track_group(
+            TensorListSender.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0]),
+                name=sender_name,
+            )
         )
-        receiver = TensorListReceiver.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0, 0]),
-            name=receiver_name,
+        receiver = track_group(
+            TensorListReceiver.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0, 0]),
+                name=receiver_name,
+            )
         )
 
         # Before scaling
@@ -754,19 +784,23 @@ class TestCommunicationAfterScaleTransitions:
         recv_result = recv_work.wait()[0]
         assert recv_result["count"] == 3
 
-    def test_communication_with_sender_scaling(self, cluster: Cluster):
+    def test_communication_with_sender_scaling(self, cluster: Cluster, track_group):
         """Communication works when the sender group is scaled."""
         sender_name = "scl_sender_scale"
         receiver_name = "scl_sender_scale_recv"
-        sender = PingSender.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0, 0]),
-            name=sender_name,
+        sender = track_group(
+            PingSender.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0, 0]),
+                name=sender_name,
+            )
         )
-        receiver = PingReceiver.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0]),
-            name=receiver_name,
+        receiver = track_group(
+            PingReceiver.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0]),
+                name=receiver_name,
+            )
         )
 
         # Send from rank 1 of sender
@@ -799,19 +833,23 @@ class TestCommunicationAfterScaleTransitions:
 class TestRepeatedScaleCycles:
     """Verify communication correctness after multiple rapid scale-down/up cycles."""
 
-    def test_multiple_scale_cycles(self, cluster: Cluster):
+    def test_multiple_scale_cycles(self, cluster: Cluster, track_group):
         """Repeated scale-down + scale-up cycles don't break communication."""
         sender_name = "cycle_sender"
         receiver_name = "cycle_receiver"
-        sender = PingSender.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0]),
-            name=sender_name,
+        sender = track_group(
+            PingSender.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0]),
+                name=sender_name,
+            )
         )
-        receiver = PingReceiver.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0, 0]),
-            name=receiver_name,
+        receiver = track_group(
+            PingReceiver.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0, 0]),
+                name=receiver_name,
+            )
         )
 
         for cycle in range(3):
@@ -838,19 +876,23 @@ class TestRepeatedScaleCycles:
         s, r = _do_exchange(sender, receiver, 0, 1, "final", sender_name, receiver_name)
         assert r["received"]["payload"] == "final"
 
-    def test_alternating_rank_scale(self, cluster: Cluster):
+    def test_alternating_rank_scale(self, cluster: Cluster, track_group):
         """Scale different ranks in alternation to exercise group cache invalidation."""
         group_name = "alt_rank_group"
         echo_name = "alt_rank_echo"
-        group = EchoWorker.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0, 0, 0]),
-            name=group_name,
+        group = track_group(
+            EchoWorker.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0, 0, 0]),
+                name=group_name,
+            )
         )
-        echo = EchoWorker.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0]),
-            name=echo_name,
+        echo = track_group(
+            EchoWorker.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0]),
+                name=echo_name,
+            )
         )
 
         # Communicate with rank 2
@@ -888,11 +930,13 @@ class TestRepeatedScaleCycles:
 class TestWorldSizeConsistency:
     """Verify workers report consistent world_size after scaling."""
 
-    def test_world_size_updated_on_all_workers(self, cluster: Cluster):
-        group = EchoWorker.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0, 0]),
-            name="ws_consistency",
+    def test_world_size_updated_on_all_workers(self, cluster: Cluster, track_group):
+        group = track_group(
+            EchoWorker.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0, 0]),
+                name="ws_consistency",
+            )
         )
 
         states = group.get_state().wait()
@@ -907,19 +951,23 @@ class TestWorldSizeConsistency:
         assert all(s["world_size"] == 2 for s in states)
         assert sorted(s["rank"] for s in states) == [0, 2]
 
-    def test_communication_uses_updated_world_size(self, cluster: Cluster):
+    def test_communication_uses_updated_world_size(self, cluster: Cluster, track_group):
         """send_ping / recv_ping report correct world_size in results."""
         sender_name = "ws_comm_sender"
         receiver_name = "ws_comm_receiver"
-        sender = PingSender.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0]),
-            name=sender_name,
+        sender = track_group(
+            PingSender.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0]),
+                name=sender_name,
+            )
         )
-        receiver = PingReceiver.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0]),
-            name=receiver_name,
+        receiver = track_group(
+            PingReceiver.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0]),
+                name=receiver_name,
+            )
         )
 
         s, r = _do_exchange(sender, receiver, 0, 0, "ws-1", sender_name, receiver_name)
@@ -938,18 +986,22 @@ class TestWorldSizeConsistency:
 class TestBidirectionalCommunicationAfterScaling:
     """Verify bidirectional send/recv between two groups after scaling either side."""
 
-    def test_bidirectional_after_receiver_scale(self, cluster: Cluster):
+    def test_bidirectional_after_receiver_scale(self, cluster: Cluster, track_group):
         group_a_name = "bidir_a"
         group_b_name = "bidir_b"
-        group_a = EchoWorker.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0]),
-            name=group_a_name,
+        group_a = track_group(
+            EchoWorker.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0]),
+                name=group_a_name,
+            )
         )
-        group_b = EchoWorker.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0, 0]),
-            name=group_b_name,
+        group_b = track_group(
+            EchoWorker.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0, 0]),
+                name=group_b_name,
+            )
         )
 
         # A -> B
@@ -983,18 +1035,22 @@ class TestBidirectionalCommunicationAfterScaling:
 class TestMultipleExchangesAfterScaling:
     """Verify multiple sequential exchanges work after a single scale event."""
 
-    def test_burst_after_scale_up(self, cluster: Cluster):
+    def test_burst_after_scale_up(self, cluster: Cluster, track_group):
         sender_name = "burst_sender"
         receiver_name = "burst_receiver"
-        sender = PingSender.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0]),
-            name=sender_name,
+        sender = track_group(
+            PingSender.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0]),
+                name=sender_name,
+            )
         )
-        receiver = PingReceiver.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0]),
-            name=receiver_name,
+        receiver = track_group(
+            PingReceiver.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0]),
+                name=receiver_name,
+            )
         )
 
         receiver.scale_up(NodePlacementStrategy([0]))
@@ -1006,18 +1062,22 @@ class TestMultipleExchangesAfterScaling:
             )
             assert r["received"]["payload"] == f"burst-{i}"
 
-    def test_burst_after_scale_down_and_up(self, cluster: Cluster):
+    def test_burst_after_scale_down_and_up(self, cluster: Cluster, track_group):
         sender_name = "burst2_sender"
         receiver_name = "burst2_receiver"
-        sender = PingSender.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0]),
-            name=sender_name,
+        sender = track_group(
+            PingSender.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0]),
+                name=sender_name,
+            )
         )
-        receiver = PingReceiver.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0, 0]),
-            name=receiver_name,
+        receiver = track_group(
+            PingReceiver.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0, 0]),
+                name=receiver_name,
+            )
         )
 
         receiver.scale_down([1])
@@ -1034,20 +1094,24 @@ class TestMultipleExchangesAfterScaling:
 
     @pytest.mark.parametrize("async_op", [False, True], ids=["sync_send", "async_send"])
     def test_send_after_target_rank_scale_down_and_up(
-        self, cluster: Cluster, async_op: bool
+        self, cluster: Cluster, async_op: bool, track_group
     ):
         """Object send survives scaling when the destination rank is recreated."""
         sender_name = f"delayed_object_sender_{'async' if async_op else 'sync'}"
         receiver_name = f"delayed_object_receiver_{'async' if async_op else 'sync'}"
-        sender = DeferredObjectSender.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0]),
-            name=sender_name,
+        sender = track_group(
+            DeferredObjectSender.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0]),
+                name=sender_name,
+            )
         )
-        receiver = DeferredObjectReceiver.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0, 0]),
-            name=receiver_name,
+        receiver = track_group(
+            DeferredObjectReceiver.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0, 0]),
+                name=receiver_name,
+            )
         )
 
         target_rank = 1
@@ -1105,6 +1169,7 @@ class TestMultipleExchangesAfterScaling:
         async_op: bool,
         on_cpu: bool,
         expected_is_cuda: bool,
+        track_group,
     ):
         """send_tensor survives scaling when the destination rank is recreated."""
         if not on_cpu and not torch.cuda.is_available():
@@ -1118,15 +1183,19 @@ class TestMultipleExchangesAfterScaling:
             f"delayed_send_tensor_receiver_{'cpu' if on_cpu else 'gpu'}_"
             f"{'async' if async_op else 'sync'}"
         )
-        sender = DeferredSendTensorSender.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0]),
-            name=sender_name,
+        sender = track_group(
+            DeferredSendTensorSender.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0]),
+                name=sender_name,
+            )
         )
-        receiver = DeferredSendTensorReceiver.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0, 0]),
-            name=receiver_name,
+        receiver = track_group(
+            DeferredSendTensorReceiver.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0, 0]),
+                name=receiver_name,
+            )
         )
 
         target_rank = 1
@@ -1175,22 +1244,26 @@ class TestMultipleExchangesAfterScaling:
 
     @pytest.mark.parametrize("async_op", [False, True], ids=["sync_recv", "async_recv"])
     def test_recv_object_after_target_rank_scale_down_and_up(
-        self, cluster: Cluster, async_op: bool
+        self, cluster: Cluster, async_op: bool, track_group
     ):
         """Object recv survives scaling when the destination rank is recreated."""
         sender_name = f"delayed_recv_object_sender_{'async' if async_op else 'sync'}"
         receiver_name = (
             f"delayed_recv_object_receiver_{'async' if async_op else 'sync'}"
         )
-        sender = DeferredObjectSender.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0]),
-            name=sender_name,
+        sender = track_group(
+            DeferredObjectSender.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0]),
+                name=sender_name,
+            )
         )
-        receiver = DeferredObjectReceiver.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0, 0]),
-            name=receiver_name,
+        receiver = track_group(
+            DeferredObjectReceiver.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0, 0]),
+                name=receiver_name,
+            )
         )
 
         target_rank = 1
@@ -1241,6 +1314,7 @@ class TestMultipleExchangesAfterScaling:
         async_op: bool,
         on_cpu: bool,
         expected_is_cuda: bool,
+        track_group,
     ):
         """recv_tensor survives scaling when the destination rank is recreated."""
         if not on_cpu and not torch.cuda.is_available():
@@ -1254,15 +1328,19 @@ class TestMultipleExchangesAfterScaling:
             f"delayed_recv_tensor_receiver_{'cpu' if on_cpu else 'gpu'}_"
             f"{'async' if async_op else 'sync'}"
         )
-        sender = DeferredSendTensorSender.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0]),
-            name=sender_name,
+        sender = track_group(
+            DeferredSendTensorSender.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0]),
+                name=sender_name,
+            )
         )
-        receiver = DeferredSendTensorReceiver.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0, 0]),
-            name=receiver_name,
+        receiver = track_group(
+            DeferredSendTensorReceiver.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0, 0]),
+                name=receiver_name,
+            )
         )
 
         target_rank = 1
@@ -1306,7 +1384,7 @@ class TestMultipleExchangesAfterScaling:
         ids=["cpu", "gpu"],
     )
     def test_recv_after_target_rank_scale_down_and_up(
-        self, cluster: Cluster, on_cpu: bool, expected_is_cuda: bool
+        self, cluster: Cluster, on_cpu: bool, expected_is_cuda: bool, track_group
     ):
         """Receive data after the destination rank is removed and recreated."""
         if not on_cpu and not torch.cuda.is_available():
@@ -1314,15 +1392,19 @@ class TestMultipleExchangesAfterScaling:
 
         sender_name = f"delayed_sender_{'cpu' if on_cpu else 'gpu'}"
         receiver_name = f"delayed_receiver_{'cpu' if on_cpu else 'gpu'}"
-        sender = DeferredTensorSender.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0]),
-            name=sender_name,
+        sender = track_group(
+            DeferredTensorSender.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0]),
+                name=sender_name,
+            )
         )
-        receiver = DeferredTensorReceiver.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0, 0]),
-            name=receiver_name,
+        receiver = track_group(
+            DeferredTensorReceiver.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0, 0]),
+                name=receiver_name,
+            )
         )
 
         target_rank = 1
@@ -1369,14 +1451,16 @@ class TestMultipleExchangesAfterScaling:
         "async_op", [False, True], ids=["sync_broadcast", "async_broadcast"]
     )
     def test_broadcast_after_target_rank_scale_down_and_up(
-        self, cluster: Cluster, async_op: bool
+        self, cluster: Cluster, async_op: bool, track_group
     ):
         """Broadcast survives scaling when one target rank is recreated."""
         group_name = f"delayed_broadcast_{'async' if async_op else 'sync'}"
-        group = DeferredBroadcastWorker.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0, 0, 0]),
-            name=group_name,
+        group = track_group(
+            DeferredBroadcastWorker.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0, 0, 0]),
+                name=group_name,
+            )
         )
 
         target_rank = 2
@@ -1438,20 +1522,24 @@ class TestMultipleExchangesAfterScaling:
         assert all(result["received"]["from_rank"] == 0 for result in results)
 
     def test_stress_multiple_send_recv_after_target_rank_scale_down_and_up(
-        self, cluster: Cluster
+        self, cluster: Cluster, track_group
     ):
         """Multiple async send/recv calls survive delayed target recreation."""
         sender_name = "stress_delayed_object_sender"
         receiver_name = "stress_delayed_object_receiver"
-        sender = DeferredObjectSender.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0]),
-            name=sender_name,
+        sender = track_group(
+            DeferredObjectSender.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0]),
+                name=sender_name,
+            )
         )
-        receiver = DeferredObjectReceiver.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0, 0]),
-            name=receiver_name,
+        receiver = track_group(
+            DeferredObjectReceiver.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0, 0]),
+                name=receiver_name,
+            )
         )
 
         target_rank = 1
@@ -1497,20 +1585,24 @@ class TestMultipleExchangesAfterScaling:
         assert all(item["from_rank"] == 0 for item in recv_result["received"])
 
     def test_stress_multiple_send_tensor_recv_tensor_after_target_rank_scale_down_and_up(
-        self, cluster: Cluster
+        self, cluster: Cluster, track_group
     ):
         """Multiple async send_tensor/recv_tensor calls survive delayed recreation."""
         sender_name = "stress_delayed_send_tensor_sender"
         receiver_name = "stress_delayed_send_tensor_receiver"
-        sender = DeferredSendTensorSender.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0]),
-            name=sender_name,
+        sender = track_group(
+            DeferredSendTensorSender.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0]),
+                name=sender_name,
+            )
         )
-        receiver = DeferredSendTensorReceiver.create_group().launch(
-            cluster=cluster,
-            placement_strategy=NodePlacementStrategy([0, 0]),
-            name=receiver_name,
+        receiver = track_group(
+            DeferredSendTensorReceiver.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0, 0]),
+                name=receiver_name,
+            )
         )
 
         target_rank = 1
@@ -4511,7 +4603,7 @@ class TestMasterPortLifecycleOnFailedInit:
         conn = self._make_connection(rank=0)
 
         with mock.patch(
-            "rlinf.scheduler.connection.rendezvous.create_tcp_store",
+            "torch.distributed.TCPStore",
             return_value=self._fake_tcp_store(),
         ):
             conn._ensure_initialized()
@@ -4533,7 +4625,7 @@ class TestMasterPortLifecycleOnFailedInit:
         )
 
         with mock.patch(
-            "rlinf.scheduler.connection.rendezvous.create_tcp_store",
+            "torch.distributed.TCPStore",
             return_value=self._fake_tcp_store(),
         ):
             with pytest.raises(TransportError):
@@ -4553,7 +4645,7 @@ class TestMasterPortLifecycleOnFailedInit:
         conn._transport.init.side_effect = RuntimeError("nccl init failed")
 
         with mock.patch(
-            "rlinf.scheduler.connection.rendezvous.create_tcp_store",
+            "torch.distributed.TCPStore",
             return_value=self._fake_tcp_store(),
         ):
             with pytest.raises(TransportError, match="nccl init failed"):
@@ -4569,7 +4661,7 @@ class TestMasterPortLifecycleOnFailedInit:
         conn = self._make_connection(rank=0)
 
         with mock.patch(
-            "rlinf.scheduler.connection.rendezvous.create_tcp_store",
+            "torch.distributed.TCPStore",
             side_effect=RuntimeError("no free ports"),
         ):
             with pytest.raises(RuntimeError, match="no free ports"):
@@ -4584,7 +4676,7 @@ class TestMasterPortLifecycleOnFailedInit:
         conn._rendezvous._conn_manager.get_master_port.return_value = 55555
 
         with mock.patch(
-            "rlinf.scheduler.connection.rendezvous.create_tcp_store",
+            "torch.distributed.TCPStore",
             return_value=self._fake_tcp_store(),
         ):
             conn._ensure_initialized()
@@ -5561,7 +5653,7 @@ class TestDynamicNodeJoinDiscovery:
                 errors.append(exc)
 
         with mock.patch(
-            "rlinf.scheduler.connection.rendezvous.create_tcp_store",
+            "torch.distributed.TCPStore",
             side_effect=lambda **_kw: (
                 TestMasterPortLifecycleOnFailedInit._fake_tcp_store()
             ),
@@ -5802,7 +5894,7 @@ class TestDynamicNodeJoinDiscovery:
 
         with (
             mock.patch(
-                "rlinf.scheduler.connection.rendezvous.create_tcp_store",
+                "torch.distributed.TCPStore",
                 return_value=TestMasterPortLifecycleOnFailedInit._fake_tcp_store(),
             ),
             mock.patch.object(Transport, "init", return_value=None),

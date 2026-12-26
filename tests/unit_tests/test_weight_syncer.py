@@ -1047,8 +1047,8 @@ def test_patch_weight_syncer_init_sync_lockstep_uses_full_state_dict(monkeypatch
     asyncio.run(syncer._sync_init_weights(state_dict, receiver_dtypes, _send))
 
     assert events.count("send") > 1
-    assert events == ["send", "barrier"] * events.count("send")
-    assert barrier_groups == [cpu_group] * events.count("send")
+    assert events == ["barrier", "send", "barrier"] * events.count("send")
+    assert barrier_groups == [cpu_group] * (2 * events.count("send"))
 
 
 def test_patch_weight_syncer_ensure_sender_cpu_group_uses_gloo(monkeypatch):
@@ -1075,13 +1075,13 @@ def test_patch_weight_syncer_init_sync_cpu_lockstep_after_every_bucket(monkeypat
         monkeypatch,
         lockstep=True,
         active_sender=True,
-        # Transport stays CPU, so the source rank must not drain an accelerator stream.
+        # Transport stays CPU, so sender ranks must not drain an accelerator stream.
         torch_device_type="musa",
     )
     # The wait itself must still be a Gloo group, not the default NCCL/MCCL/HCCL group.
     assert events.count("send") > 1
-    assert events == ["send", "barrier"] * events.count("send")
-    assert barrier_groups == [cpu_group] * events.count("send")
+    assert events == ["barrier", "send", "barrier"] * events.count("send")
+    assert barrier_groups == [cpu_group] * (2 * events.count("send"))
 
 
 def test_patch_weight_syncer_init_sync_drains_when_transport_matches_device(
@@ -1094,20 +1094,81 @@ def test_patch_weight_syncer_init_sync_drains_when_transport_matches_device(
         torch_device_type="cpu",
     )
     assert events.count("send") > 1
-    assert events == ["send", "drain", "barrier"] * events.count("send")
-    assert barrier_groups == [cpu_group] * events.count("send")
+    assert events == ["drain", "barrier", "send", "drain", "barrier"] * events.count(
+        "send"
+    )
+    assert barrier_groups == [cpu_group] * (2 * events.count("send"))
 
 
-def test_patch_weight_syncer_init_sync_does_not_drain_on_inactive_sender(monkeypatch):
+def test_patch_weight_syncer_init_sync_drains_pre_send_only_on_inactive_sender(
+    monkeypatch,
+):
     events, barrier_groups, cpu_group = _run_init_sync_with_lockstep(
         monkeypatch,
         lockstep=True,
         active_sender=False,
         torch_device_type="cpu",
     )
-    assert "drain" not in events
-    assert events.count("barrier") == events.count("send")
-    assert barrier_groups == [cpu_group] * events.count("send")
+    assert events.count("send") > 1
+    assert events == ["drain", "barrier", "send", "barrier"] * events.count("send")
+    assert barrier_groups == [cpu_group] * (2 * events.count("send"))
+
+
+def test_patch_weight_syncer_sync_uses_symmetric_sender_lockstep(monkeypatch):
+    """PatchWeightSyncer.sync drains and barriers on cpu_group before and after send."""
+    model = _make_value_head_model(torch.device("cpu"))
+    dense_state = model.state_dict()
+    state_dict = {**dense_state, "sharded_untracked.weight": _FakeDTensor((Shard(0),))}
+    cpu_group = object()
+
+    for active_sender, expected_events in (
+        (True, ["create_patch", "drain", "barrier", "send", "drain", "barrier"]),
+        (False, ["create_patch", "drain", "barrier", "send", "barrier"]),
+    ):
+        syncer = PatchWeightSyncer(
+            snapshot_device="cpu",
+            transport_device="cpu",
+            delta_encoding=True,
+            compression_algorithm="none",
+            init_sync_enabled=False,
+        )
+        syncer._active_sender = active_sender
+        events: list[str] = []
+        barrier_groups: list[object] = []
+
+        def _create_patch(_self, _state_dict, policy_step, version):
+            events.append("create_patch")
+            return EmptyWeightPatch(
+                policy_step=torch.as_tensor(policy_step, dtype=torch.int64),
+                version=torch.as_tensor(version, dtype=torch.int64),
+            )
+
+        async def _send(_payload):
+            events.append("send")
+
+        def _barrier(group=None):
+            events.append("barrier")
+            barrier_groups.append(group)
+
+        monkeypatch.setattr(
+            "rlinf.hybrid_engines.weight_syncer.patch_syncer.DTensor",
+            _FakeDTensor,
+        )
+        monkeypatch.setattr(PatchWeightSyncer, "create_patch", _create_patch)
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+        monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 8)
+        monkeypatch.setattr(torch.distributed, "new_group", lambda **_kwargs: cpu_group)
+        monkeypatch.setattr(torch.distributed, "barrier", _barrier)
+        monkeypatch.setattr(Worker, "torch_device_type", "cpu", raising=False)
+        stream = MagicMock()
+        stream.synchronize.side_effect = lambda: events.append("drain")
+        platform = MagicMock()
+        platform.current_stream.return_value = stream
+        monkeypatch.setattr(Worker, "torch_platform", platform, raising=False)
+
+        asyncio.run(syncer.sync(state_dict, _send, policy_step=1, version=1))
+        assert events == expected_events
+        assert barrier_groups == [cpu_group, cpu_group]
 
 
 def test_patch_weight_syncer_init_sync_bootstraps_full_state_dict():

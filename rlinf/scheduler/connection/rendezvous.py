@@ -36,7 +36,6 @@ from ..manager import ConnectionManager, WorkerInfo
 from ..transport import TransportError
 from .connection import Connection
 from .spec import ConnectionSpec, PeerSpec
-from .tcp_store import create_tcp_store
 
 if TYPE_CHECKING:
     from torch._C._distributed_c10d import Store
@@ -373,7 +372,7 @@ class ClusterRendezvous:
                     joined_barrier=False,
                 )
             if rank == 0:
-                tcp_store = create_tcp_store(
+                tcp_store = dist.TCPStore(  # pyright: ignore[reportPrivateImportUsage]
                     host_name=spec.master_addr,
                     port=0,
                     world_size=spec.world_size,
@@ -550,7 +549,7 @@ class ClusterRendezvous:
                     seconds=min(cls.RENDEZVOUS_STORE_SLICE_TIMEOUT_S, remaining)
                 )
                 try:
-                    store = create_tcp_store(
+                    store = dist.TCPStore(  # pyright: ignore[reportPrivateImportUsage]
                         host_name=spec.master_addr,
                         port=master_port,
                         world_size=spec.world_size,

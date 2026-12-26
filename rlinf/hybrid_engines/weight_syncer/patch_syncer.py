@@ -1041,6 +1041,17 @@ class PatchWeightSyncer(WeightSyncer):
             )
         return self._sender_cpu_group
 
+    @staticmethod
+    def _wait_sender_lockstep(
+        cpu_group: torch.distributed.ProcessGroup,
+        *,
+        drain_stream: bool,
+    ) -> None:
+        """Optionally synchronize the active accelerator stream, then wait on ``cpu_group``."""
+        if drain_stream:
+            Worker.torch_platform.current_stream().synchronize()
+        torch.distributed.barrier(group=cpu_group)
+
     async def _sync_init_weights(
         self,
         state_dict: dict[str, torch.Tensor | DTensor],
@@ -1058,6 +1069,7 @@ class PatchWeightSyncer(WeightSyncer):
 
         lockstep = _init_sync_requires_sender_lockstep(state_dict.values())
         cpu_group = self._ensure_sender_cpu_group() if lockstep else None
+        accel_transport = self.transport_device.type == Worker.torch_device_type
 
         for bucket in iter_named_tensor_buckets(
             selected_weights,
@@ -1067,21 +1079,24 @@ class PatchWeightSyncer(WeightSyncer):
             bucket_device=self.transport_device,
             dtype_resolver=lambda key, _dtype: receiver_dtypes[key],
         ):
+            if lockstep:
+                assert cpu_group is not None
+                # Drain FSDP materialization on every sender rank before the
+                # source rank starts the rollout broadcast so non-source ranks'
+                # FSDP collectives never overlap colocated rollout CCL traffic.
+                self._wait_sender_lockstep(cpu_group, drain_stream=accel_transport)
             await send(bucket)
             if on_bucket is not None:
                 on_bucket(bucket)
             if not lockstep:
                 continue
-            # `send` returns once the broadcast is enqueued. Drain it on the
-            # source rank before the Gloo wait so the next ``full_tensor()``
-            # (next bucket or the snapshot build after this loop) cannot
-            # overlap the actor-to-rollout broadcast.
-            if (
-                self._active_sender
-                and self.transport_device.type == Worker.torch_device_type
-            ):
-                Worker.torch_platform.current_stream().synchronize()
-            torch.distributed.barrier(group=cpu_group)
+            assert cpu_group is not None
+            # Drain the broadcast on the source rank before the Gloo wait so
+            # the next bucket's materialization cannot overlap the broadcast.
+            self._wait_sender_lockstep(
+                cpu_group,
+                drain_stream=self._active_sender and accel_transport,
+            )
 
     @torch.no_grad()
     def _apply_init_weight_bucket(
@@ -1305,15 +1320,28 @@ class PatchWeightSyncer(WeightSyncer):
         policy_step: int | torch.Tensor,
         version: int | torch.Tensor,
     ) -> None:
+        lockstep = _init_sync_requires_sender_lockstep(state_dict.values())
+        cpu_group = self._ensure_sender_cpu_group() if lockstep else None
+        accel_transport = self.transport_device.type == Worker.torch_device_type
+
         patch = self.create_patch(state_dict, policy_step, version)
         transport_patch = patch.to(
             device=self.transport_device,
             non_blocking=self.transport_device.type != "cpu",
         )
+        if lockstep:
+            assert cpu_group is not None
+            self._wait_sender_lockstep(cpu_group, drain_stream=accel_transport)
         if isinstance(transport_patch, EmptyWeightPatch):
             await send(transport_patch)
         else:
             await send(self.compressor.compress(transport_patch))
+        if lockstep:
+            assert cpu_group is not None
+            self._wait_sender_lockstep(
+                cpu_group,
+                drain_stream=self._active_sender and accel_transport,
+            )
 
     @torch.no_grad()
     async def apply(self, model: torch.nn.Module, recv: RecvFn) -> int:
