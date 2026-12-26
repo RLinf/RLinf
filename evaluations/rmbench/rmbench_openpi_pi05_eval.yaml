@@ -29,6 +29,7 @@ env:
   group_name: EnvGroup
   eval:
     env_type: rmbench
+    python: /path/to/.rmbench-venv/bin/python
     rollout_epoch: 100
     total_num_envs: 1
     group_size: 1
@@ -42,7 +43,6 @@ env:
     max_steps_per_rollout_epoch: 256
     init_params:
       rmbench_path: /path/to/RMBench
-      sim_python: /path/to/.rmbench-venv/bin/python
       task_name: observe_and_pickup
       instruction_type: seen
     short_memory:

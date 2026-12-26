@@ -9207,6 +9207,14 @@ def test_rmbench_prepare_data_rgb_image_handles_xpl_rgb1_and_bgr_jpeg():
     marked = raw[:2] + other_com + xpl_com + raw[2:]
     assert _rgb_image(marked) == marked
 
+    # XPL-RGB1 converted to PNG preserves RGB channel order instead of flipping.
+    with Image.open(BytesIO(_rgb_image(marked, image_format="png"))) as img:
+        assert img.format == "PNG"
+        r, g, b = img.getpixel((0, 0))
+        assert r > 240 and g < 15 and b < 15
+    with pytest.raises(ValueError, match="image_format"):
+        _rgb_image(marked, image_format="webp")
+
     # Malformed JPEG segment with seg_len < 2 breaks out cleanly without looping.
     with pytest.raises((UnidentifiedImageError, OSError)):
         _rgb_image(b"\xff\xd8\xff\xfe\x00\x01\xff\xfe\x00\x00")
@@ -9280,6 +9288,7 @@ def test_rmbench_prepare_data_contract(tmp_path, monkeypatch):
             }
 
     requested_configs: list[str] = []
+    create_calls: list[tuple[Path, object]] = []
     transforms_mod = ModuleType("openpi.transforms")
     transforms_mod.compose = lambda _fns: lambda item: item
     normalize_mod = ModuleType("openpi.shared.normalize")
@@ -9287,12 +9296,20 @@ def test_rmbench_prepare_data_contract(tmp_path, monkeypatch):
     normalize_mod.save = lambda out_dir, norm_stats: (
         Path(out_dir) / "norm_stats.json"
     ).write_text(json.dumps({"norm_stats": norm_stats}))
+    fake_assets_dirs = tmp_path / "assets"
+    fake_model = SimpleNamespace(action_horizon=4)
     dataconfig_mod = ModuleType("rlinf.models.embodiment.openpi.dataconfig")
     dataconfig_mod.get_openpi_config = lambda name: (
         requested_configs.append(name)
         or SimpleNamespace(
-            data=SimpleNamespace(policy_transforms=lambda: SimpleNamespace(inputs=[])),
-            model=SimpleNamespace(action_horizon=4),
+            assets_dirs=fake_assets_dirs,
+            data=SimpleNamespace(
+                create=lambda assets_dirs, model: (
+                    create_calls.append((assets_dirs, model))
+                    or SimpleNamespace(data_transforms=SimpleNamespace(inputs=[]))
+                )
+            ),
+            model=fake_model,
         )
     )
     for mod_name, mod in (
@@ -9406,6 +9423,7 @@ def test_rmbench_prepare_data_contract(tmp_path, monkeypatch):
     )
     assert len(all_train_parquets) == 2 and not (out_all_train / "val").exists()
     assert requested_configs[-1] == "custom_rmbench"
+    assert create_calls[-1] == (fake_assets_dirs, fake_model)
     png_cell = (
         pq.read_table(all_train_parquets[0])
         .column("observation.images.cam_high")[0]

@@ -63,7 +63,12 @@ def _read_joints(group: h5py.Group) -> np.ndarray:
 
 
 def _rgb_image(data: bytes, image_format: Literal["jpeg", "png"] = "jpeg") -> bytes:
+    if image_format not in ("jpeg", "png"):
+        raise ValueError(
+            f"Expected image_format in ('jpeg', 'png'), got {image_format!r}."
+        )
     # XPolicyLab marks standard JPEGs with a COM segment before the scan data.
+    is_rgb = False
     if data[:2] == b"\xff\xd8":
         offset = 2
         while offset + 4 <= len(data) and data[offset] == 0xFF:
@@ -78,21 +83,22 @@ def _rgb_image(data: bytes, image_format: Literal["jpeg", "png"] = "jpeg") -> by
                 break
             end = offset + 2 + seg_len
             if marker == 0xFE and data[offset + 4 : end] == b"XPL-RGB1":
-                return data
+                if image_format == "jpeg":
+                    return data
+                is_rgb = True
+                break
             offset = end
 
     # Older RMBench JPEGs have the color channels reversed in the file.
     with Image.open(BytesIO(data)) as image:
-        rgb = np.asarray(image.convert("RGB"))[:, :, ::-1]
+        rgb = np.asarray(image.convert("RGB"))
+    if not is_rgb:
+        rgb = rgb[:, :, ::-1]
     output = BytesIO()
     if image_format == "jpeg":
         Image.fromarray(rgb).save(output, format="JPEG", quality=95, subsampling=0)
-    elif image_format == "png":
-        Image.fromarray(rgb).save(output, format="PNG")
     else:
-        raise ValueError(
-            f"Expected image_format in ('jpeg', 'png'), got {image_format!r}."
-        )
+        Image.fromarray(rgb).save(output, format="PNG")
     return output.getvalue()
 
 
@@ -140,7 +146,9 @@ def prepare_data(
             )
         task_episodes.append((task, paths))
     config = get_openpi_config(config_name)
-    transform = transforms.compose(config.data.policy_transforms().inputs)
+    transform = transforms.compose(
+        config.data.create(config.assets_dirs, config.model).data_transforms.inputs
+    )
     stats = {key: normalize.RunningStats() for key in ("state", "actions")}
     # Use the same Aloha transforms for norm stats without running image preprocessing.
     placeholder = {camera: np.zeros((1, 1, 3), dtype=np.uint8) for camera in CAMERAS}
