@@ -5324,6 +5324,10 @@ def _inference_sync_rank(process_rank, cases, queues, barrier, directory):
     from megatron.core.transformer import TransformerConfig
     from omegaconf import OmegaConf
 
+    from rlinf.hybrid_engines.megatron.megatron_model_manager import (
+        MegatronCheckpointTask,
+        _CpuOffloadStaging,
+    )
     from rlinf.utils.resharding.mcore_weight_reshard import MegatronCoreWeightReshard
     from rlinf.utils.resharding.reshard_config import ReshardConfig
     from rlinf.workers.inference.megatron_inference_worker import MegatronActorInference
@@ -5387,6 +5391,8 @@ def _inference_sync_rank(process_rank, cases, queues, barrier, directory):
             worker._device_lock = nullcontext()
             worker.is_running = True
             worker.is_weight_offloaded = worker.is_grad_offloaded = False
+            worker._cpu_staging = _CpuOffloadStaging()
+            worker._checkpoint_task = MegatronCheckpointTask()
             worker.mbridge = False
             worker.transformer_config = config
             worker._worker_manager = SimpleNamespace(

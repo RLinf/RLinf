@@ -1886,6 +1886,10 @@ def mtp_configured_actor(request, tmp_path, monkeypatch):
     from omegaconf import OmegaConf
     from transformers import DeepseekV3Config, Glm4MoeLiteConfig, Qwen3_5Config
 
+    from rlinf.hybrid_engines.megatron.megatron_model_manager import (
+        MegatronCheckpointTask,
+        _CpuOffloadStaging,
+    )
     from rlinf.workers.actor.megatron_actor_worker import MegatronActor
 
     model_type, load_mtp, loss_scale = request.param
@@ -1923,6 +1927,8 @@ def mtp_configured_actor(request, tmp_path, monkeypatch):
     actor.mbridge = True
     actor.is_dedicated_critic_model = False
     actor.lm_head_chunk_size = 0
+    actor._cpu_staging = _CpuOffloadStaging()
+    actor._checkpoint_task = MegatronCheckpointTask()
 
     class ProviderReady(Exception):
         pass
