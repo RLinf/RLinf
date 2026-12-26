@@ -34,6 +34,12 @@
      - 否
      - 否
      - :doc:`Moonlight-16B <../../examples/agentic/math_reasoning/moonlight>`\ （``examples/reasoning/config/math/moonlight-16b-grpo-megatron.yaml``）、``examples/reasoning/config/vqa/qwen3-vl-2b-grpo-fsdp-geo3k.yaml``
+   * - :doc:`DRPO <drpo>`
+     - 正确性与长度分开加权
+     - 推理
+     - 否
+     - 否
+     - ``examples/reasoning/config/math/qwen2.5-1.5b-drpo-fsdp.yaml``
    * - :doc:`EXPO-FT <expo_ft>`
      - Off-policy 残差 Actor-Critic
      - 具身（ManiSkill）
@@ -89,6 +95,7 @@
    Async PPO <async_ppo>
    CrossQ <crossq>
    DAPO <dapo>
+   DRPO <drpo>
    EXPO-FT <expo_ft>
    GRPO <grpo>
    IQL <iql>
