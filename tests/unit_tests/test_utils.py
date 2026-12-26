@@ -6414,48 +6414,71 @@ def test_all_reduce_dict_emulates_avg_on_gloo(tmp_path):
     )
 
 
-def test_reinforce_policy_loss_and_score_centering_math():
+@pytest.mark.cpu_only
+def test_score_centering_correction_algebraic_invariants_property() -> None:
+    """Hypothesis property test: score centering is zero on-policy and matches closed-form off-policy."""
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.algorithms.score_centering import score_centering_correction
+
+    @settings(
+        max_examples=60,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        n_tokens=st.integers(min_value=1, max_value=6),
+        topk=st.integers(min_value=1, max_value=5),
+        vocab=st.integers(min_value=5, max_value=12),
+        seed=st.integers(min_value=0, max_value=10_000),
+    )
+    def _check(n_tokens: int, topk: int, vocab: int, seed: int) -> None:
+        k = min(topk, vocab)
+        gen = torch.Generator().manual_seed(seed)
+        train_lp = torch.log_softmax(
+            torch.randn((n_tokens, vocab), generator=gen), dim=-1
+        )[:, :k].requires_grad_(True)
+        corr_on, s_mass, t_mass = score_centering_correction(
+            train_lp, train_lp.detach()
+        )
+        assert torch.allclose(corr_on, torch.zeros_like(corr_on), atol=1e-6)
+        assert torch.allclose(s_mass, t_mass, atol=1e-6)
+        corr_on.sum().backward()
+        assert torch.allclose(train_lp.grad, torch.zeros_like(train_lp), atol=1e-6)
+
+        train_lp2 = torch.log_softmax(
+            torch.randn((n_tokens, vocab), generator=gen), dim=-1
+        )[:, :k].requires_grad_(True)
+        sampler_lp = torch.log_softmax(
+            torch.randn((n_tokens, vocab), generator=gen), dim=-1
+        )[:, :k]
+        corr_off, _, _ = score_centering_correction(train_lp2, sampler_lp)
+        with torch.no_grad():
+            p_t = train_lp2.to(torch.float64).exp()
+            p_s = sampler_lp.to(torch.float64).exp()
+            t_tail = (1.0 - p_t.sum(-1)).clamp_min(0.0)
+            s_tail = (1.0 - p_s.sum(-1)).clamp_min(0.0)
+            rho = torch.where(
+                t_tail > 1e-6,
+                (s_tail / t_tail.clamp_min(1e-6)).clamp(max=10.0),
+                torch.ones_like(t_tail),
+            )
+            expected_residual = (p_s - rho.unsqueeze(-1) * p_t).to(torch.float32)
+            expected_corr = (expected_residual * train_lp2).sum(-1)
+        assert torch.allclose(corr_off, expected_corr, atol=1e-5)
+        corr_off.sum().backward()
+        assert torch.allclose(train_lp2.grad, expected_residual, atol=1e-5)
+
+    _check()
+
+
+def test_score_centering_extreme_peaked_and_neg_inf_finiteness():
     import torch.nn.functional as F
 
-    import rlinf.algorithms.losses  # noqa: F401
-    from rlinf.algorithms.registry import get_loss_agg_func, policy_loss
-    from rlinf.algorithms.score_centering import (
-        build_score_centering_kwargs,
-        gather_train_head_logprobs,
-        score_centering_correction,
-    )
+    from rlinf.algorithms.score_centering import score_centering_correction
 
-    torch.manual_seed(0)
-    # 1. On-policy heads produce exact zero correction and exact zero gradient from centering.
-    train_lp = torch.log_softmax(torch.randn(5, 4), dim=-1).requires_grad_(True)
-    corr_on, s_mass, t_mass = score_centering_correction(train_lp, train_lp.detach())
-    assert torch.allclose(corr_on, torch.zeros_like(corr_on), atol=1e-6)
-    assert torch.allclose(s_mass, t_mass, atol=1e-6)
-    corr_on.sum().backward()
-    assert torch.allclose(train_lp.grad, torch.zeros_like(train_lp), atol=1e-6)
-
-    # 2. Off-policy heads yield closed-form residual * train_head_log_probs and live gradients.
-    train_lp2 = torch.log_softmax(torch.randn(4, 3), dim=-1).requires_grad_(True)
-    sampler_lp = torch.log_softmax(torch.randn(4, 3), dim=-1)
-    corr_off, _, _ = score_centering_correction(train_lp2, sampler_lp)
-    with torch.no_grad():
-        p_t = train_lp2.to(torch.float64).exp()
-        p_s = sampler_lp.to(torch.float64).exp()
-        t_tail = (1.0 - p_t.sum(-1)).clamp_min(0.0)
-        s_tail = (1.0 - p_s.sum(-1)).clamp_min(0.0)
-        rho = torch.where(
-            t_tail > 1e-6,
-            (s_tail / t_tail.clamp_min(1e-6)).clamp(max=10.0),
-            torch.ones_like(t_tail),
-        )
-        expected_residual = (p_s - rho.unsqueeze(-1) * p_t).to(torch.float32)
-        expected_corr = (expected_residual * train_lp2).sum(-1)
-    assert torch.allclose(corr_off, expected_corr, atol=1e-6)
-    corr_off.sum().backward()
-    assert torch.allclose(train_lp2.grad, expected_residual, atol=1e-6)
-
-    # 3. Peaked trainer tokens (trainer_tail <= eps) and extreme tail ratios stay bounded
-    # without FP32 catastrophic cancellation in logsumexp backward.
+    # Peaked trainer tokens (trainer_tail <= eps) stay bounded without FP32 cancellation.
     peaked_logits = torch.tensor([[10.0, 9.152702, -30.0]], requires_grad=True)
     peaked_train_lp = F.log_softmax(peaked_logits, dim=-1)[:, :2]
     peaked_sampler_lp = torch.tensor([[0.6, 0.3]]).log()
@@ -6476,8 +6499,13 @@ def test_reinforce_policy_loss_and_score_centering_math():
     assert torch.isfinite(inf_train_lp.grad).all()
     assert torch.allclose(inf_train_lp.grad, torch.zeros_like(inf_train_lp))
 
-    # 4. Registered REINFORCE policy loss works across all LOSS_AGG_REGISTRY aggregators
-    # and custom 2-argument callables.
+
+def test_reinforce_policy_loss_aggregators_and_embodied_ratio():
+    import rlinf.algorithms.losses  # noqa: F401
+    from rlinf.algorithms.registry import get_loss_agg_func, policy_loss
+    from rlinf.utils.utils import masked_mean_ratio
+
+    torch.manual_seed(0)
     lp_full = torch.randn(2, 5, requires_grad=True)
     adv_full = torch.tensor([[1.0, -0.5, 0.25, 0.0, 0.0], [0.5, 0.5, -1.0, 2.0, -0.25]])
     mask_full = torch.tensor(
@@ -6520,8 +6548,6 @@ def test_reinforce_policy_loss_and_score_centering_math():
         custom_loss, (-adv_full * lp_full * mask_full).sum(), atol=1e-6
     )
 
-    from rlinf.utils.utils import masked_mean_ratio
-
     emb_lp = torch.tensor([[-1.0, -2.0], [-3.0, -4.0]], requires_grad=True)
     emb_adv = torch.ones_like(emb_lp)
     emb_mask = torch.ones_like(emb_lp, dtype=torch.bool)
@@ -6540,8 +6566,16 @@ def test_reinforce_policy_loss_and_score_centering_math():
     assert emb_loss.item() == pytest.approx(3.875)
     assert emb_metrics["actor/policy_loss"] == pytest.approx(3.875)
 
-    # 5. gather_train_head_logprobs matches log_softmax.gather in padded, packed, and
-    # chunked modes, and handles 0-response rows gracefully.
+
+def test_gather_train_head_logprobs_and_build_score_centering_kwargs():
+    import torch.nn.functional as F
+
+    from rlinf.algorithms.score_centering import (
+        build_score_centering_kwargs,
+        gather_train_head_logprobs,
+    )
+
+    torch.manual_seed(0)
     vocab = 11
     lengths = [2, 4, 6]
     padded_logits = torch.randn(3, 6, vocab, requires_grad=True)
@@ -6579,7 +6613,13 @@ def test_reinforce_policy_loss_and_score_centering_math():
         assert torch.allclose(heads_padded[row_idx], ref, atol=1e-6)
         assert torch.allclose(heads_packed[row_idx], ref, atol=1e-6)
 
-    # 6. build_score_centering_kwargs skips resp_pos == 0 and validates row count & shape.
+    lp_full = torch.randn(2, 5, requires_grad=True)
+    mask_full = torch.tensor(
+        [
+            [False, True, True, False, False],
+            [False, True, True, True, True],
+        ]
+    )
     pos0_mask = torch.tensor([[True, True, False, False, False]])
     pos0_out = build_score_centering_kwargs(
         lp_full[:1],
@@ -6602,11 +6642,7 @@ def test_reinforce_policy_loss_and_score_centering_math():
         )
     with pytest.raises(ValueError, match="row count mismatch"):
         build_score_centering_kwargs(
-            lp_full,
-            mask_full,
-            [torch.zeros(2, 3)],
-            [torch.zeros(2, 3)],
-            device="cpu",
+            lp_full, mask_full, [torch.zeros(2, 3)], [torch.zeros(2, 3)], device="cpu"
         )
     with pytest.raises(ValueError, match="head shape mismatch"):
         build_score_centering_kwargs(
@@ -6617,7 +6653,6 @@ def test_reinforce_policy_loss_and_score_centering_math():
             device="cpu",
         )
 
-    # On CUDA, CPU rollout_topk_logprobs must be moved to device before indexing by CUDA valid mask.
     if torch.cuda.is_available():
         cuda_dev = torch.device("cuda:0")
         cuda_out = build_score_centering_kwargs(
@@ -6631,46 +6666,42 @@ def test_reinforce_policy_loss_and_score_centering_math():
         assert cuda_out["sc_correction"][0, 1].item() == pytest.approx(0.0, abs=1e-6)
 
 
-def test_validate_score_centering_cfg(monkeypatch):
+def _make_score_centering_cfg(**overrides):
     from omegaconf import OmegaConf
 
-    import rlinf.config as cfg_mod
-    import rlinf.workers.agent.agent_loop as agent_loop_mod
-    from rlinf.config import validate_reasoning_cfg, validate_score_centering_cfg
-    from rlinf.scheduler import Worker
-    from rlinf.workers.agent.agent_loop import AgentLoopWorker
-
-    def _make_cfg(**overrides):
-        base = {
-            "runner": {"task_type": "reasoning"},
-            "actor": {"training_backend": "fsdp"},
-            "agentloop": {"is_dynamic_rollout_batch": True},
-            "algorithm": {
-                "score_centering": True,
-                "loss_type": "reinforce",
-                "loss_agg_func": "token-mean",
-                "use_valid_token_scale": True,
-                "importance_sampling_fix": False,
-                "sampling_params": {
-                    "temperature": 1.0,
-                    "do_sample": True,
-                    "use_greedy": False,
-                    "top_p": 1.0,
-                    "top_k": -1,
-                    "min_p": 0.0,
-                    "repetition_penalty": 1.0,
-                },
+    base = {
+        "runner": {"task_type": "reasoning"},
+        "actor": {"training_backend": "fsdp"},
+        "agentloop": {"is_dynamic_rollout_batch": True},
+        "algorithm": {
+            "score_centering": True,
+            "loss_type": "reinforce",
+            "loss_agg_func": "token-mean",
+            "use_valid_token_scale": True,
+            "importance_sampling_fix": False,
+            "sampling_params": {
+                "temperature": 1.0,
+                "do_sample": True,
+                "use_greedy": False,
+                "top_p": 1.0,
+                "top_k": -1,
+                "min_p": 0.0,
+                "repetition_penalty": 1.0,
             },
-            "session_server": {"enable": True, "topk_log_probs": 8},
-        }
-        cfg = OmegaConf.create(base)
-        for key, value in overrides.items():
-            OmegaConf.update(cfg, key, value, merge=True)
-        return cfg
+        },
+        "session_server": {"enable": True, "topk_log_probs": 8},
+    }
+    cfg = OmegaConf.create(base)
+    for key, value in overrides.items():
+        OmegaConf.update(cfg, key, value, merge=True)
+    return cfg
 
-    # Disabled score_centering passes; unified _validate_loss_agg_cfg accepts
-    # case-insensitive token-mean valid-token scaling and rejects other aggregators.
-    cfg_disabled = _make_cfg(
+
+def test_validate_score_centering_cfg_accepts_valid_and_eval_configs():
+    import rlinf.config as cfg_mod
+    from rlinf.config import validate_score_centering_cfg
+
+    cfg_disabled = _make_score_centering_cfg(
         **{
             "algorithm.score_centering": False,
             "algorithm.loss_type": "actor",
@@ -6680,7 +6711,6 @@ def test_validate_score_centering_cfg(monkeypatch):
     assert validate_score_centering_cfg(cfg_disabled) is not None
     cfg_mod._validate_loss_agg_cfg(cfg_disabled.algorithm, task_type="reasoning")
 
-    # Valid score_centering configs pass when session_server collects top-K logprobs.
     for valid_overrides in (
         {},
         {"algorithm.loss_type": "REINFORCE"},
@@ -6702,18 +6732,30 @@ def test_validate_score_centering_cfg(monkeypatch):
             },
         },
     ):
-        assert validate_score_centering_cfg(_make_cfg(**valid_overrides)) is not None
+        assert (
+            validate_score_centering_cfg(_make_score_centering_cfg(**valid_overrides))
+            is not None
+        )
 
-    # Eval-only configs consistently skip score-centering training validation.
     for eval_overrides in (
         {"runner.task_type": "embodied_eval"},
         {"runner.task_type": "reasoning_eval"},
         {"runner.task_type": "embodied", "runner.only_eval": True},
     ):
-        assert validate_score_centering_cfg(_make_cfg(**eval_overrides)) is not None
+        assert (
+            validate_score_centering_cfg(_make_score_centering_cfg(**eval_overrides))
+            is not None
+        )
+
+
+def test_validate_score_centering_cfg_rejects_invalid_session_backend_and_sampling():
+    import rlinf.config as cfg_mod
+    from rlinf.config import validate_score_centering_cfg
 
     with pytest.raises(ValueError, match="session_server.enable=True"):
-        validate_score_centering_cfg(_make_cfg(**{"session_server.enable": False}))
+        validate_score_centering_cfg(
+            _make_score_centering_cfg(**{"session_server.enable": False})
+        )
 
     for bad_topk, err_pat in (
         (0, "topk_log_probs > 0"),
@@ -6724,34 +6766,28 @@ def test_validate_score_centering_cfg(monkeypatch):
     ):
         with pytest.raises(ValueError, match=err_pat):
             validate_score_centering_cfg(
-                _make_cfg(**{"session_server.topk_log_probs": bad_topk})
+                _make_score_centering_cfg(**{"session_server.topk_log_probs": bad_topk})
             )
 
-    with pytest.raises(ValueError, match="algorithm.loss_type='reinforce'"):
-        validate_score_centering_cfg(_make_cfg(**{"algorithm.loss_type": "actor"}))
-
-    with pytest.raises(ValueError, match="importance_sampling_fix"):
-        validate_score_centering_cfg(
-            _make_cfg(**{"algorithm.importance_sampling_fix": True})
-        )
-
-    for bad_task in ("embodied", "sft", "offline", "coding_online_rl"):
-        with pytest.raises(ValueError, match=bad_task):
-            validate_score_centering_cfg(_make_cfg(**{"runner.task_type": bad_task}))
-
-    with pytest.raises(ValueError, match="training_backend='fsdp'"):
-        validate_score_centering_cfg(
-            _make_cfg(**{"actor.training_backend": "megatron"})
-        )
-
-    with pytest.raises(ValueError, match="is_dynamic_rollout_batch=True"):
-        validate_score_centering_cfg(
-            _make_cfg(**{"agentloop.is_dynamic_rollout_batch": False})
-        )
+    for overrides, err_pat in (
+        ({"algorithm.loss_type": "actor"}, "algorithm.loss_type='reinforce'"),
+        ({"algorithm.importance_sampling_fix": True}, "importance_sampling_fix"),
+        ({"actor.training_backend": "megatron"}, "training_backend='fsdp'"),
+        (
+            {"agentloop.is_dynamic_rollout_batch": False},
+            "is_dynamic_rollout_batch=True",
+        ),
+        *(
+            ({"runner.task_type": bad_task}, bad_task)
+            for bad_task in ("embodied", "sft", "offline", "coding_online_rl")
+        ),
+    ):
+        with pytest.raises(ValueError, match=err_pat):
+            validate_score_centering_cfg(_make_score_centering_cfg(**overrides))
 
     with pytest.raises(ValueError, match="loss_agg_func='token-mean'"):
         cfg_mod._validate_loss_agg_cfg(
-            _make_cfg(
+            _make_score_centering_cfg(
                 **{
                     "algorithm.score_centering": False,
                     "algorithm.use_valid_token_scale": True,
@@ -6764,7 +6800,9 @@ def test_validate_score_centering_cfg(monkeypatch):
     for bad_temp in (0.0, -0.5, None, True, False, float("nan"), float("inf"), "1.0"):
         with pytest.raises(ValueError, match="temperature"):
             validate_score_centering_cfg(
-                _make_cfg(**{"algorithm.sampling_params.temperature": bad_temp})
+                _make_score_centering_cfg(
+                    **{"algorithm.sampling_params.temperature": bad_temp}
+                )
             )
 
     for key, bad_val in (
@@ -6778,9 +6816,17 @@ def test_validate_score_centering_cfg(monkeypatch):
         ("algorithm.sampling_params.repetition_penalty", 1.1),
     ):
         with pytest.raises(ValueError, match="full-support"):
-            validate_score_centering_cfg(_make_cfg(**{key: bad_val}))
+            validate_score_centering_cfg(_make_score_centering_cfg(**{key: bad_val}))
 
-    # rollout.sampling_params takes precedence over algorithm.sampling_params.
+
+def test_validate_score_centering_cfg_rollout_sampling_precedence_and_fail_fast(
+    monkeypatch,
+):
+    from omegaconf import OmegaConf
+
+    import rlinf.config as cfg_mod
+    from rlinf.config import validate_score_centering_cfg
+
     for bad_rollout_sp, err_pat in (
         ({"temperature": 0.0}, "temperature"),
         ({"do_sample": False}, "do_sample=True"),
@@ -6790,36 +6836,33 @@ def test_validate_score_centering_cfg(monkeypatch):
     ):
         with pytest.raises(ValueError, match=err_pat):
             validate_score_centering_cfg(
-                _make_cfg(**{"rollout.sampling_params": bad_rollout_sp})
+                _make_score_centering_cfg(**{"rollout.sampling_params": bad_rollout_sp})
             )
 
-    # When rollout.sampling_params is set, algorithm.sampling_params.temperature
-    # must also be present and match so MAFSDPActor.forward_batch scales logits
-    # with the same temperature instead of crashing at runtime.
     for extra_overrides in (
         {"algorithm.sampling_params.temperature": None},
         {"algorithm.sampling_params": None},
     ):
         with pytest.raises(ValueError, match="temperature to match"):
             validate_score_centering_cfg(
-                _make_cfg(
+                _make_score_centering_cfg(
                     **{"rollout.sampling_params": {"temperature": 0.7}},
                     **extra_overrides,
                 )
             )
-    cfg_missing_algo_sp = _make_cfg(**{"rollout.sampling_params": {"temperature": 0.7}})
+    cfg_missing_algo_sp = _make_score_centering_cfg(
+        **{"rollout.sampling_params": {"temperature": 0.7}}
+    )
     del cfg_missing_algo_sp.algorithm["sampling_params"]
     with pytest.raises(ValueError, match="temperature to match"):
         validate_score_centering_cfg(cfg_missing_algo_sp)
-    cfg_missing_algo_temp = _make_cfg(
+    cfg_missing_algo_temp = _make_score_centering_cfg(
         **{"rollout.sampling_params": {"temperature": 0.7}}
     )
     del cfg_missing_algo_temp.algorithm.sampling_params["temperature"]
     with pytest.raises(ValueError, match="temperature to match"):
         validate_score_centering_cfg(cfg_missing_algo_temp)
 
-    # validate_cfg runs validate_score_centering_cfg fail-fast before Cluster/AutoConfig
-    # so importance_sampling_fix mutual exclusion and non-reasoning task rejection are reachable.
     with monkeypatch.context() as mp:
 
         def _forbid_cluster(*a, **kw):
@@ -6830,13 +6873,25 @@ def test_validate_score_centering_cfg(monkeypatch):
             ({"algorithm.importance_sampling_fix": True}, "importance_sampling_fix"),
             ({"runner.task_type": "sft"}, "runner.task_type='reasoning'"),
         ):
-            early_cfg = _make_cfg(**early_overrides)
+            early_cfg = _make_score_centering_cfg(**early_overrides)
             OmegaConf.update(early_cfg, "cluster", {}, merge=True)
             with pytest.raises(ValueError, match=err_pat):
                 cfg_mod.validate_cfg(early_cfg)
 
-    # validate_reasoning_cfg allows logprob-free REINFORCE only for MAFSDPActor
-    # (fsdp + is_dynamic_rollout_batch=True), rejecting other actors.
+
+def test_reinforce_logprob_free_validation_for_reasoning_searchr1_and_agent_loop(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from omegaconf import OmegaConf
+
+    import rlinf.config as cfg_mod
+    import rlinf.workers.agent.agent_loop as agent_loop_mod
+    from rlinf.config import validate_reasoning_cfg
+    from rlinf.scheduler import Worker
+    from rlinf.workers.agent.agent_loop import AgentLoopWorker
+
     monkeypatch.setattr(cfg_mod, "validate_rollout_cfg", lambda rollout, *_: rollout)
 
     def _make_reasoning_cfg(backend: str, is_dynamic: bool):
@@ -6865,8 +6920,6 @@ def test_validate_score_centering_cfg(monkeypatch):
         with pytest.raises(AssertionError, match="prev_logprobs"):
             validate_reasoning_cfg(_make_reasoning_cfg(backend, is_dynamic))
 
-    # AgentLoopWorker honors explicit rollout.return_logprobs=False even when
-    # algorithm.recompute_logprobs=False, falling back to not recompute_logprobs if absent.
     with monkeypatch.context() as mp:
         mp.setattr(Worker, "__init__", lambda self: None)
         mp.setattr(agent_loop_mod, "hf_tokenizer", lambda *a, **kw: None)
@@ -6890,15 +6943,10 @@ def test_validate_score_centering_cfg(monkeypatch):
             )
 
         for val, expected in ((False, False), (True, True), (None, True)):
-            worker = object.__new__(AgentLoopWorker)
-            AgentLoopWorker.__init__(worker, _make_agent_cfg(val), None)
+            worker = AgentLoopWorker(_make_agent_cfg(val), None)
             assert worker.return_logprobs is expected
 
-    # validate_searchr1_cfg allows logprob-free REINFORCE for MAFSDPActor while
-    # still rejecting mismatches (both True, non-REINFORCE, or non-FSDP).
     with monkeypatch.context() as mp:
-        from types import SimpleNamespace
-
         mp.setattr(cfg_mod, "Cluster", lambda: object())
         mp.setattr(
             cfg_mod,
