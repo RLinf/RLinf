@@ -705,9 +705,22 @@ class MultiStepRolloutWorker(Worker):
                 )
                 expert_label_flag = True
             else:
+                model_rollout_kwargs = (
+                    self.hf_model.rollout_policy_kwargs(
+                        mode=mode,
+                        policy_version=self.version,
+                    )
+                    if isinstance(self.hf_model, BasePolicy)
+                    else {}
+                )
+                predict_kwargs = (
+                    {**model_rollout_kwargs, **kwargs}
+                    if model_rollout_kwargs
+                    else kwargs
+                )
                 actions, result = self.hf_model.predict_action_batch(
                     env_obs=env_obs,
-                    **kwargs,
+                    **predict_kwargs,
                 )
 
             # Decide re-label or not
@@ -729,6 +742,15 @@ class MultiStepRolloutWorker(Worker):
                     result["forward_inputs"]["action"] = expert_action
                     result["forward_inputs"]["model_action"] = expert_target
                 expert_label_flag = True
+
+        # Forward simulator-supplied training metadata (e.g. state-clustering
+        # features) into trajectory forward_inputs for the actor update.
+        if (
+            mode == "train"
+            and "policy_inputs" in env_obs
+            and "forward_inputs" in result
+        ):
+            result["forward_inputs"].update(env_obs["policy_inputs"])
 
         if isinstance(actions, np.ndarray):
             actions = torch.from_numpy(actions)

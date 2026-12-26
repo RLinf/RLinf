@@ -19,6 +19,7 @@ from typing import Any, Literal, Sequence
 
 import torch
 
+from rlinf.models.embodiment.base_policy import BasePolicy
 from rlinf.models.embodiment.openpi.env_io import EnvIO
 from rlinf.models.embodiment.openpi.pi0 import Pi0
 from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
@@ -26,7 +27,7 @@ from rlinf.models.embodiment.openpi.prefix import OpenPiPrefixMixin
 from rlinf.models.embodiment.openpi.rlt_config import OpenPiPytorchRLTConfig
 
 
-class Pi0Eval(OpenPiPrefixMixin, EnvIO, Pi0):
+class Pi0Eval(OpenPiPrefixMixin, EnvIO, Pi0, BasePolicy):
     """Inference-only: deterministic Euler sampling, optional RTC guidance."""
 
     def __init__(
@@ -239,3 +240,9 @@ class Pi0Eval(OpenPiPrefixMixin, EnvIO, Pi0):
             x_t = x_t + dt * v_t
             t += dt
         return x_t
+
+    def default_forward(self, **kwargs):
+        del kwargs
+        raise NotImplementedError(
+            "Pi0Eval is inference-only and does not support default_forward."
+        )

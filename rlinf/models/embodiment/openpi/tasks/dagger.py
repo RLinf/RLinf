@@ -19,7 +19,7 @@ from typing import Any, Literal, Sequence
 import numpy as np
 import torch
 
-from rlinf.models.embodiment.base_policy import ForwardType
+from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
 from rlinf.models.embodiment.openpi.env_io import EnvIO
 from rlinf.models.embodiment.openpi.modules.model import Observation
 from rlinf.models.embodiment.openpi.pi0 import Pi0
@@ -27,7 +27,7 @@ from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
 from rlinf.models.embodiment.openpi.transforms.env import repack_env_obs
 
 
-class Pi0DAgger(EnvIO, Pi0):
+class Pi0DAgger(EnvIO, Pi0, BasePolicy):
     """Imitation: Euler rollout + SFT loss on expert-relabeled chunks."""
 
     def __init__(
@@ -93,6 +93,12 @@ class Pi0DAgger(EnvIO, Pi0):
                 f"got forward_type={forward_type!r}."
             )
         return super().sft_forward(**kwargs)
+
+    def default_forward(self, **kwargs):
+        del kwargs
+        raise NotImplementedError(
+            "Pi0DAgger trains through ForwardType.SFT and does not support default_forward."
+        )
 
     def prepare_dagger_sft_batch(self, batch):
         """Prepare replay-buffer samples for DAgger SFT updates."""

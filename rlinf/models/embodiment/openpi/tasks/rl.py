@@ -21,7 +21,7 @@ from typing import Any, Literal, Sequence
 import numpy as np
 import torch
 
-from rlinf.models.embodiment.base_policy import ForwardType
+from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
 from rlinf.models.embodiment.modules.value_head import ValueHead
 from rlinf.models.embodiment.openpi.env_io import EnvIO
 from rlinf.models.embodiment.openpi.kl import (
@@ -59,6 +59,7 @@ class Pi0RLConfig:
     train_expert_only: bool = False
     is_nft: bool = False
     rl_mode: str = "default"
+    seed: int | None = None
     collect_kl_stats: bool = False
     config_name: str = ""
 
@@ -106,7 +107,7 @@ class _DenoiseProbeInputs:
         self.observation = observation
 
 
-class Pi0RL(EnvIO, Pi0):
+class Pi0RL(EnvIO, Pi0, BasePolicy):
     """Flow RL (PPO / GRPO / NFT / ART) inheriting vendored Pi0."""
 
     def __init__(
@@ -131,6 +132,7 @@ class Pi0RL(EnvIO, Pi0):
         self.model_action_dim = self.action_dim
         self.rl_cfg = rl_cfg
         self.global_step = 0
+        self._art_anchor_cache: tuple[int, torch.Tensor] | None = None
         if rl_cfg.collect_kl_stats:
             self.validate_transition_stats_support()
         paligemma_width = gemma.get_config(config.paligemma_variant).width
@@ -239,6 +241,35 @@ class Pi0RL(EnvIO, Pi0):
             return self.build_prefix_cache(
                 observation, return_prefix=return_prefix, image_features=image_features
             )
+
+    def sample_art_anchor_noise(self, policy_version: int) -> torch.Tensor | None:
+        """Build and cache the shared per-version ODE anchor noise for ART training."""
+        if self.rl_cfg.rl_mode != "art" or self.rl_cfg.seed is None:
+            return None
+        version = int(policy_version)
+        if self._art_anchor_cache is None or self._art_anchor_cache[0] != version:
+            anchor_seed = int(self.rl_cfg.seed) * 1_000_003 + version
+            noise = torch.randn(
+                self.action_horizon,
+                self.model_action_dim,
+                generator=torch.Generator().manual_seed(anchor_seed),
+            )
+            self._art_anchor_cache = (version, noise)
+        return self._art_anchor_cache[1]
+
+    def rollout_policy_kwargs(
+        self,
+        *,
+        mode: str,
+        policy_version: int,
+    ) -> dict[str, Any]:
+        """Attach shared per-version ART anchor noise during rollout training."""
+        if mode != "train":
+            return {}
+        anchor_noise = self.sample_art_anchor_noise(policy_version)
+        if anchor_noise is None:
+            return {}
+        return {"art_anchor_noise": anchor_noise}
 
     @torch.no_grad()
     def predict_action_batch(
@@ -639,10 +670,8 @@ class Pi0RL(EnvIO, Pi0):
     def forward(self, forward_type: ForwardType = ForwardType.DEFAULT, **kwargs):
         if forward_type == ForwardType.DEFAULT:
             return self.default_forward(**kwargs)
-        if forward_type == ForwardType.NFT:
-            return self.nft_forward(**kwargs)
-        if forward_type == ForwardType.ART:
-            return self.art_forward(**kwargs)
+        if forward_type == ForwardType.VELOCITY:
+            return self.velocity_forward(**kwargs)
         if forward_type == ForwardType.SFT:
             return super().sft_forward(**kwargs)
         raise NotImplementedError(
@@ -816,37 +845,33 @@ class Pi0RL(EnvIO, Pi0):
             }
         return result
 
-    def nft_forward(
+    def velocity_forward(
         self,
         forward_inputs: dict[str, torch.Tensor],
+        velocity_inputs: dict[str, torch.Tensor],
         *,
+        executed_only: bool | None = None,
+        compute_values: bool = False,
         env_name: str | None = None,
         **kwargs,
     ) -> dict[str, Any]:
-        """Predict NFT velocities on the configured action chunk."""
+        """Predict velocities over the full denoising state or the executed chunk.
+
+        When ``executed_only`` is omitted, NFT slices to the executed action
+        chunk (``self.rl_cfg.is_nft``) and other modes keep the full horizon.
+        """
+        del kwargs
         result = self._velocity_forward(
             forward_inputs,
-            kwargs["nft_inputs"],
-            kwargs.get("compute_values", False),
+            velocity_inputs,
+            compute_values,
             env_name=env_name,
         )
-        result["v_theta"] = result["v_theta"][:, : self.action_chunk, :]
+        if executed_only is None:
+            executed_only = bool(self.rl_cfg.is_nft)
+        if executed_only:
+            result["v_theta"] = result["v_theta"][:, : self.action_chunk, :]
         return result
-
-    def art_forward(
-        self,
-        forward_inputs: dict[str, torch.Tensor],
-        *,
-        env_name: str | None = None,
-        **kwargs,
-    ) -> dict[str, Any]:
-        """Predict ART velocities over the full cached denoising state."""
-        return self._velocity_forward(
-            forward_inputs,
-            kwargs["art_inputs"],
-            False,
-            env_name=env_name,
-        )
 
     def _velocity_forward(
         self,
