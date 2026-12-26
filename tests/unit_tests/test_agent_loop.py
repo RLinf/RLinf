@@ -554,6 +554,61 @@ class TestGroupDiscarded:
         asyncio.run(run())
 
 
+def test_webpage_cache_serializes_concurrent_saves(tmp_path, monkeypatch):
+    """A slower older save cannot overwrite a newer cache snapshot."""
+    import json
+    import threading
+
+    from rlinf.agents.wideseek_r1.utils import webpage as webpage_module
+    from rlinf.agents.wideseek_r1.utils.webpage import WebPageCache
+
+    cache_path = tmp_path / "cache.json"
+    cache = WebPageCache(max_size=100, cache_file=str(cache_path), save_interval=1000)
+    for index in range(5):
+        cache.put(f"https://example.com/{index}", f"page-{index}")
+
+    first_started = threading.Event()
+    second_started = threading.Event()
+    release_first = threading.Event()
+    real_dump = webpage_module.json.dump
+    calls = 0
+    calls_lock = threading.Lock()
+
+    def controlled_dump(data, file, *args, **kwargs):
+        nonlocal calls
+        with calls_lock:
+            calls += 1
+            call = calls
+        if call == 1:
+            first_started.set()
+            if not release_first.wait(timeout=5):
+                raise RuntimeError("timed out waiting to release first save")
+        elif call == 2:
+            second_started.set()
+        return real_dump(data, file, *args, **kwargs)
+
+    monkeypatch.setattr(webpage_module.json, "dump", controlled_dump)
+
+    first = threading.Thread(target=cache.save_to_file)
+    first.start()
+    try:
+        assert first_started.wait(timeout=5)
+        for index in range(5, 10):
+            cache.put(f"https://example.com/{index}", f"page-{index}")
+        second = threading.Thread(target=cache.save_to_file)
+        second.start()
+        second_started.wait(timeout=1.0)
+        release_first.set()
+        first.join(timeout=5)
+        second.join(timeout=5)
+    finally:
+        release_first.set()
+        first.join(timeout=5)
+
+    saved = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert len(saved["cache_ordered"]) == 10
+
+
 class TestRunnerConstruction:
     """The runner's placement requirement at construction."""
 
