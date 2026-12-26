@@ -72,6 +72,13 @@ jobs:
         run: |
           rlinf train tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-collocated-fsdp-sgl.yaml
 
+      - name: FSDP SGLang GSPO Collocated mode
+        timeout-minutes: 20
+        run: |
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-gspo-collocated-fsdp-sgl
+
       - name: FSDP vLLM Collocated mode
         timeout-minutes: 20
         run: |
