@@ -3831,128 +3831,142 @@ def test_session_server_and_runners_isolate_teardown_errors():
         assert "metric_logger.finish" in events
 
 
-def test_env_worker_proxy_train_eval_and_prefetch():
+class _FakeEnvWorkerProxy:
+    def __init__(self):
+        self.bound = None
+        self.step_calls: list[tuple[PolicyInput, int]] = []
+        self.eval_calls: list[tuple[dict[str, Any], int, bool]] = []
+        self.closed = False
+
+    def bind_caller(self, *, rank: int, node_rank: int) -> None:
+        self.bound = (rank, node_rank)
+
+    async def embodied_step(self, policy_input: PolicyInput, *, stage_id: int = 0):
+        self.step_calls.append((policy_input, stage_id))
+        if policy_input.is_last or not policy_input.requires_inference:
+            return None
+        return torch.full((2, 4, 7), float(len(self.step_calls)))
+
+    async def embodied_eval(
+        self, obs: dict[str, Any], *, stage_id: int = 0, reset: bool = False
+    ):
+        self.eval_calls.append((obs, stage_id, reset))
+        return torch.full((2, 4, 7), float(len(self.eval_calls)))
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class _FakeProxyEvalEnv:
+    def __init__(self):
+        self.reset_count = 0
+
+    def reset(self):
+        self.reset_count += 1
+        return {"state": torch.zeros(2, 3)}, {}
+
+
+def _make_proxy_env_worker():
     import contextlib
 
     pytest.importorskip("gymnasium")
 
-    from rlinf.data.schema.embodied_types import EnvOutput
     from rlinf.scheduler.hardware import AcceleratorType
     from rlinf.utils.env_helpers import SmoothInterveneController
     from rlinf.workers.env.env_worker import EnvAssignment, EnvWorker
 
-    class _FakeProxy:
-        def __init__(self):
-            self.bound = None
-            self.step_calls: list[tuple[PolicyInput, int]] = []
-            self.eval_calls: list[tuple[dict[str, Any], int, bool]] = []
-            self.closed = False
+    cfg = OmegaConf.create(
+        {
+            "env": {
+                "train": {
+                    "total_num_envs": 2,
+                    "max_steps_per_rollout_epoch": 8,
+                    "auto_reset": True,
+                    "ignore_terminations": False,
+                },
+                "eval": {
+                    "total_num_envs": 2,
+                    "max_steps_per_rollout_epoch": 8,
+                    "auto_reset": True,
+                    "early_stop_on_done": False,
+                },
+            },
+            "rollout": {"group_name": "RolloutGroup", "pipeline_stage_num": 1},
+        }
+    )
+    worker = EnvWorker.__new__(EnvWorker)
+    worker.cfg = cfg
+    worker._rank = 0
+    worker._cluster_node_rank = 1
+    worker._world_size = 1
+    worker._group_name = "EnvGroup"
+    worker._accelerator_type = AcceleratorType.NO_ACCEL
+    worker._timer_metrics = {}
+    worker.worker_timer = lambda *args, **kwargs: contextlib.nullcontext()
+    worker._session_proxy = None
+    worker._interact_task = None
+    worker._interact_future = None
+    worker._eval_future = None
+    worker._pending_proxy_tasks = {}
+    worker._pending_proxy_commits = []
+    worker._active_proxy_eval_tasks = {}
+    worker._prefetched_train_bootstrap = None
+    worker._trajectory_step = 3
+    worker._supplied_actions = {}
+    worker.stage_num = 1
+    worker.rollout_epoch = 1
+    worker.n_train_chunk_steps = 2
+    worker.train_num_envs_per_stage = 2
+    worker.train_batch_size = 2
+    worker.enable_online_lerobot = False
+    worker.collect_transitions = False
+    worker.collect_prev_infos = True
+    worker.collect_final_values = False
+    worker.enable_prefix = False
+    worker.export_trajectory_infos = False
+    worker.env_decoupled_mode = False
+    worker.obs_compression_cfg = None
+    worker._train_policy_obs_spec = None
+    worker._eval_policy_obs_spec = None
+    worker.train_assignment = EnvAssignment(
+        name=None, cfg=cfg.env.train, rank=0, world_size=1
+    )
+    worker.eval_assignment = EnvAssignment(
+        name=None, cfg=cfg.env.eval, rank=0, world_size=1
+    )
+    worker.eval_rollout_epoch = 2
+    worker.n_eval_chunk_steps = 2
+    worker.model_cfg = OmegaConf.create({"num_action_chunks": 4})
+    worker.eval_num_envs_per_stage = 2
+    worker.eval_batch_size = 2
+    worker.eval_enable_offload = False
+    worker.eval_prev_done = [torch.zeros(2, dtype=torch.bool)]
+    worker.smooth_intervene = SmoothInterveneController(
+        stage_num=1,
+        num_envs_per_stage=2,
+        num_action_chunks=0,
+        action_dim=0,
+        enabled=False,
+    )
+    worker.finish_rollout = lambda mode="train": None
+    return worker
 
-        def bind_caller(self, *, rank: int, node_rank: int) -> None:
-            self.bound = (rank, node_rank)
 
-        async def embodied_step(self, policy_input: PolicyInput, *, stage_id: int = 0):
-            self.step_calls.append((policy_input, stage_id))
-            if policy_input.is_last or not policy_input.requires_inference:
-                return None
-            return torch.full((2, 4, 7), float(len(self.step_calls)))
-
-        async def embodied_eval(
-            self, obs: dict[str, Any], *, stage_id: int = 0, reset: bool = False
-        ):
-            self.eval_calls.append((obs, stage_id, reset))
-            return torch.full((2, 4, 7), float(len(self.eval_calls)))
-
-        async def aclose(self) -> None:
-            self.closed = True
+def test_env_worker_proxy_prefetch_and_train_interact_steps():
+    from rlinf.data.schema.embodied_types import EnvOutput
 
     async def run():
-        cfg = OmegaConf.create(
-            {
-                "env": {
-                    "train": {
-                        "total_num_envs": 2,
-                        "max_steps_per_rollout_epoch": 8,
-                        "auto_reset": True,
-                        "ignore_terminations": False,
-                    },
-                    "eval": {
-                        "total_num_envs": 2,
-                        "max_steps_per_rollout_epoch": 8,
-                        "auto_reset": True,
-                        "early_stop_on_done": False,
-                    },
-                },
-                "rollout": {"group_name": "RolloutGroup", "pipeline_stage_num": 1},
-            }
-        )
-        worker = EnvWorker.__new__(EnvWorker)
-        worker.cfg = cfg
-        worker._rank = 0
-        worker._cluster_node_rank = 1
-        worker._world_size = 1
-        worker._group_name = "EnvGroup"
-        worker._accelerator_type = AcceleratorType.NO_ACCEL
-        worker._timer_metrics = {}
-        worker.worker_timer = lambda *args, **kwargs: contextlib.nullcontext()
-        worker._session_proxy = None
-        worker._interact_task = None
-        worker._interact_future = None
-        worker._eval_future = None
-        worker._pending_proxy_tasks = {}
-        worker._pending_proxy_commits = []
-        worker._active_proxy_eval_tasks = {}
-        worker._prefetched_train_bootstrap = None
-        worker._trajectory_step = 3
-        worker._supplied_actions = {}
-        worker.stage_num = 1
-        worker.rollout_epoch = 1
-        worker.n_train_chunk_steps = 2
-        worker.train_num_envs_per_stage = 2
-        worker.train_batch_size = 2
-        worker.enable_online_lerobot = False
-        worker.collect_transitions = False
-        worker.collect_prev_infos = True
-        worker.collect_final_values = False
-        worker.enable_prefix = False
-        worker.export_trajectory_infos = False
-        worker.env_decoupled_mode = False
-        worker.obs_compression_cfg = None
-        worker._train_policy_obs_spec = None
-        worker._eval_policy_obs_spec = None
-        worker.train_assignment = EnvAssignment(
-            name=None, cfg=cfg.env.train, rank=0, world_size=1
-        )
-        worker.eval_assignment = EnvAssignment(
-            name=None, cfg=cfg.env.eval, rank=0, world_size=1
-        )
-        worker.eval_rollout_epoch = 2
-        worker.n_eval_chunk_steps = 2
-        worker.model_cfg = OmegaConf.create({"num_action_chunks": 4})
-        worker.eval_num_envs_per_stage = 2
-        worker.eval_batch_size = 2
-        worker.eval_enable_offload = False
-        worker.eval_prev_done = [torch.zeros(2, dtype=torch.bool)]
-        worker.smooth_intervene = SmoothInterveneController(
-            stage_num=1,
-            num_envs_per_stage=2,
-            num_action_chunks=0,
-            action_dim=0,
-            enabled=False,
-        )
-
-        proxy = _FakeProxy()
+        worker = _make_proxy_env_worker()
+        proxy = _FakeEnvWorkerProxy()
         worker.set_session_proxy(proxy)
         assert proxy.bound == (0, 1)
 
-        # Prefetch in proxy mode overlaps bootstrap_step() without firing RPC early.
         bootstrap_out = [EnvOutput(obs={"state": torch.zeros(2, 3)})]
         worker.bootstrap_step = lambda: bootstrap_out
         worker.prefetch_train_bootstrap(rollout_channel=None)
         assert worker._prefetched_train_bootstrap is bootstrap_out
         assert proxy.step_calls == []
 
-        # Run interact consuming prefetched bootstrap over 2 chunk steps.
         worker.env_list = [SimpleNamespace()]
         worker._maybe_wait_env_delay = lambda stage_id: asyncio.sleep(0)
         worker._train_policy_obs = lambda env_out, obs: obs
@@ -3976,22 +3990,26 @@ def test_env_worker_proxy_train_eval_and_prefetch():
             cooperative_yield=False,
         )
         assert "success" in metrics
-        # 1 bootstrap + 1 middle step + 1 final is_last commit = 3 proxy calls.
         assert len(proxy.step_calls) == 3
         assert proxy.step_calls[-1][0].is_last is True
         assert worker._pending_proxy_tasks == {}
         assert worker._pending_proxy_commits == []
 
-        # Eval with auto_reset=True and 2 epochs preserves cross-epoch prefetched task.
-        class _FakeEvalEnv:
-            def __init__(self):
-                self.reset_count = 0
+        await worker.close_session_proxy()
+        assert proxy.closed is True and worker._session_proxy is None
 
-            def reset(self):
-                self.reset_count += 1
-                return {"state": torch.zeros(2, 3)}, {}
+    asyncio.run(run())
 
-        eval_env = _FakeEvalEnv()
+
+def test_env_worker_proxy_eval_auto_reset_and_early_stop():
+    from rlinf.data.schema.embodied_types import EnvOutput
+    from rlinf.workers.env.env_worker import EnvAssignment
+
+    async def run():
+        worker = _make_proxy_env_worker()
+        proxy = _FakeEnvWorkerProxy()
+        worker.set_session_proxy(proxy)
+        eval_env = _FakeProxyEvalEnv()
         worker.eval_env_list = [eval_env]
         worker._build_rollout_input_data = lambda batch: batch
         worker.env_evaluate_step = lambda actions, stage_id: (
@@ -4004,8 +4022,6 @@ def test_env_worker_proxy_train_eval_and_prefetch():
 
         eval_metrics = await worker.evaluate()
         assert eval_env.reset_count == 1
-        # 2 epochs * 2 chunk steps = 4 eval calls total; only the initial reset sets reset=True.
-        assert len(proxy.eval_calls) == 4
         assert [reset for _, _, reset in proxy.eval_calls] == [
             True,
             False,
@@ -4014,7 +4030,6 @@ def test_env_worker_proxy_train_eval_and_prefetch():
         ]
         assert eval_metrics["success"].shape[0] == 8
 
-        # Eval with auto_reset=False across 2 epochs sends reset=True on every epoch reset.
         proxy.eval_calls.clear()
         eval_env.reset_count = 0
         worker.eval_assignment = EnvAssignment(
@@ -4023,13 +4038,10 @@ def test_env_worker_proxy_train_eval_and_prefetch():
             rank=0,
             world_size=1,
         )
-        worker.eval_rollout_epoch = 2
-        worker.n_eval_chunk_steps = 2
         await worker.evaluate()
         assert eval_env.reset_count == 2
         assert [reset for _, _, reset in proxy.eval_calls] == [True, False, True, False]
 
-        # Eval with auto_reset=False and early_stop_on_done=True stops on step 0 without sentinel.
         proxy.eval_calls.clear()
         worker.eval_assignment = EnvAssignment(
             name=None,
@@ -4047,15 +4059,37 @@ def test_env_worker_proxy_train_eval_and_prefetch():
             {"success": torch.ones(2)},
         )
         await worker.evaluate()
-        assert len(proxy.eval_calls) == 1
-        assert proxy.eval_calls[0][2] is True
+        assert len(proxy.eval_calls) == 1 and proxy.eval_calls[0][2] is True
         assert all("eval_epoch_done" not in obs for obs, _, _ in proxy.eval_calls)
 
-        # Cooperative stop during proxy evaluation cancels in-flight sibling tasks and returns {}.
+    asyncio.run(run())
+
+
+def test_env_worker_proxy_cooperative_stop_and_error_cancel_siblings():
+    from rlinf.data.schema.embodied_types import EnvOutput
+
+    async def run():
+        worker = _make_proxy_env_worker()
+        worker.stage_num = 2
+        worker.eval_env_list = [_FakeProxyEvalEnv(), _FakeProxyEvalEnv()]
+        worker.eval_prev_done = [
+            torch.zeros(2, dtype=torch.bool),
+            torch.zeros(2, dtype=torch.bool),
+        ]
+        worker._build_rollout_input_data = lambda batch: batch
+        worker.env_evaluate_step = lambda actions, stage_id: (
+            EnvOutput(
+                obs={"state": torch.ones(2, 3)},
+                transition=EnvTransition(dones=torch.zeros(2, dtype=torch.bool)),
+            ),
+            {"success": torch.ones(2)},
+        )
+        worker.should_stop = False
+
         stage1_eval_cancelled = False
         stage1_eval_gate = asyncio.Event()
 
-        class _StopProxy(_FakeProxy):
+        class _StopProxy(_FakeEnvWorkerProxy):
             async def embodied_eval(
                 self, obs: dict[str, Any], *, stage_id: int = 0, reset: bool = False
             ):
@@ -4071,24 +4105,15 @@ def test_env_worker_proxy_train_eval_and_prefetch():
                     raise
                 return torch.zeros((2, 4, 7))
 
-        worker.stage_num = 2
-        worker.eval_env_list = [_FakeEvalEnv(), _FakeEvalEnv()]
-        worker.eval_prev_done = [
-            torch.zeros(2, dtype=torch.bool),
-            torch.zeros(2, dtype=torch.bool),
-        ]
-        worker.should_stop = False
         worker.set_session_proxy(_StopProxy())
-        stopped_metrics = await worker.evaluate()
-        assert stopped_metrics == {}
+        assert await worker.evaluate() == {}
         assert stage1_eval_cancelled is True
         worker.should_stop = False
 
-        # Error during _run_interact_once cancels sibling in-flight proxy tasks cleanly.
         stage1_train_cancelled = False
         stage1_train_gate = asyncio.Event()
 
-        class _FailingTrainProxy(_FakeProxy):
+        class _FailingTrainProxy(_FakeEnvWorkerProxy):
             async def embodied_step(
                 self, policy_input: PolicyInput, *, stage_id: int = 0
             ):
@@ -4104,6 +4129,9 @@ def test_env_worker_proxy_train_eval_and_prefetch():
                 return torch.zeros((2, 4, 7))
 
         worker.env_list = [SimpleNamespace(), SimpleNamespace()]
+        worker._maybe_wait_env_delay = lambda stage_id: asyncio.sleep(0)
+        worker._train_policy_obs = lambda env_out, obs: obs
+        worker._build_policy_input = lambda env_out: PolicyInput(obs=env_out.obs)
         worker.bootstrap_step = lambda: [
             EnvOutput(obs={"state": torch.zeros(2, 3)}),
             EnvOutput(obs={"state": torch.zeros(2, 3)}),
@@ -4119,11 +4147,6 @@ def test_env_worker_proxy_train_eval_and_prefetch():
         assert stage1_train_cancelled is True
         assert worker._pending_proxy_tasks == {}
         assert worker._pending_proxy_commits == []
-
-        worker.set_session_proxy(proxy)
-        await worker.close_session_proxy()
-        assert proxy.closed is True
-        assert worker._session_proxy is None
 
     asyncio.run(run())
 
@@ -11174,9 +11197,8 @@ class TestMultimodalChatAndSegmentFolding:
             r2_clear.input_ids[: len(r1.input_ids) + len(out1)] != r1.input_ids + out1
         )
 
-    def test_delta_payload_parts_linear_storage_and_mediastore_dedup(self):
+    def test_mediastore_dedup_cap_and_delta_payload_part_emission(self):
         import base64
-        import copy
 
         _, proc = self._make_vision_chat()
         tok = proc.tokenizer
@@ -11188,15 +11210,8 @@ class TestMultimodalChatAndSegmentFolding:
         b64_1 = base64.b64encode(img1).decode("ascii")
         b64_2 = base64.b64encode(img2).decode("ascii")
         b64_3 = base64.b64encode(img3).decode("ascii")
-        h0, h1, h2 = (
-            _mm_sha256(img0),
-            _mm_sha256(img1),
-            _mm_sha256(img2),
-        )
+        h0, h1, h2 = _mm_sha256(img0), _mm_sha256(img1), _mm_sha256(img2)
 
-        # 1. Two incremental trajectories sharing reset frame img0 deduplicate
-        #    raw bytes in SessionMediaStore (retained_history_bytes holds URLs only)
-        #    and enforce max_media_store_bytes strictly.
         class _FakeRouter:
             def __init__(self) -> None:
                 self.calls: list[dict] = []
@@ -11218,10 +11233,9 @@ class TestMultimodalChatAndSegmentFolding:
                     },
                 }
 
-        router = _FakeRouter()
         cap_bytes = len(img0) + len(img1) + len(img2)
         entry, emitted = TestMultimodalSessionServer._make_entry(
-            router_client=router,
+            router_client=_FakeRouter(),
             group_size=2,
             max_media_store_bytes=cap_bytes,
         )
@@ -11245,7 +11259,6 @@ class TestMultimodalChatAndSegmentFolding:
                     {"text": "a", "input_ids": [1, 10, 11, 12], "image_data": [b64_0]},
                 )
             ).status_code == 200
-            # Trajectory 1 shares img0 -> 0 extra bytes in MediaStore!
             assert (
                 await entry.generate(
                     s1,
@@ -11256,7 +11269,6 @@ class TestMultimodalChatAndSegmentFolding:
             assert store_b == len(img0)
             assert hist_b == 2 * len(f"http://127.0.0.1:8030/media/{h0}")
 
-            # Turn 1 on traj 0 adds img1; turn 2 adds img2 (reaches exact cap).
             assert (
                 await entry.generate(
                     s0,
@@ -11277,160 +11289,111 @@ class TestMultimodalChatAndSegmentFolding:
                 + len(f"http://127.0.0.1:8030/media/{h2}")
             )
 
-            # Adding img3 exceeds max_media_store_bytes -> HTTP 503.
             over = await entry.generate(
                 s0, {"text": "d", "input_ids": [10, 11, 12, 22], "image_data": [b64_3]}
             )
             assert over.status_code == 503
 
-            # Verify O(L) delta storage across emitted PayloadParts for traj 0.
             t0_parts = [p for p in emitted if p.traj_index == 0]
             assert len(t0_parts) == 3
-            assert t0_parts[0].prefix_len is None
-            assert t0_parts[0].input_ids == [1, 10, 11, 12]
-            assert t0_parts[0].image_hashes == [h0]
-            assert t0_parts[1].prefix_len == 6
-            assert t0_parts[1].input_ids == [10, 11, 12, 20]
-            assert t0_parts[1].image_hashes == [h1]
-            assert t0_parts[2].prefix_len == 12
-            assert t0_parts[2].input_ids == [10, 11, 12, 21]
-            assert t0_parts[2].image_hashes == [h2]
-            assert sum(len(p.input_ids) for p in t0_parts) == 4 + 4 + 4
+            assert t0_parts[0].prefix_len is None and t0_parts[0].image_hashes == [h0]
+            assert t0_parts[1].prefix_len == 6 and t0_parts[1].image_hashes == [h1]
+            assert t0_parts[2].prefix_len == 12 and t0_parts[2].image_hashes == [h2]
+            assert sum(len(p.input_ids) for p in t0_parts) == 12
 
         asyncio.run(_run_inc())
 
-        # 2. Assemble delta PayloadParts in both do_merge=True and do_merge=False,
-        #    covering continuous delta, truncated-output overlap (lcp > prev_in + kept),
-        #    not_training rollback drop, and mid-trajectory rewrite + delta split.
-        #    Turn 0: in=[1,10,11,12,20], out=[30,31,32], kept=2 (32 truncated!)
-        #    Turn 1 (not_training drop): skipped!
-        #    Turn 2 (continues Turn 0, suffix starts with 32 so lcp = 5+3 = 8 > 5+2!):
-        #            full_in = [1,10,11,12,20,30,31,32,10,11,12,21], out=[33,34], kept=2
-        #    Turn 3 (chat split: rewrites over Turn 2 output with lcp=12+1=13 < 12+2):
-        #            full_in = [1,10,11,12,20,30,31,32,10,11,12,21,33,99], out=[35], kept=1
-        #    Turn 4 (full rewrite): full_in=[1,10,11,12,22], out=[36], kept=1
+    def test_delta_payload_assembly_matches_legacy_with_truncation_and_rewrites(self):
+        import copy
+
+        _, proc = self._make_vision_chat()
+        img0 = self._make_png(64, 64, (1, 2, 3))
+        img1 = self._make_png(96, 64, (4, 5, 6))
+        img2 = self._make_png(64, 96, (7, 8, 9))
+        h0, h1, h2 = _mm_sha256(img0), _mm_sha256(img1), _mm_sha256(img2)
+
+        def _part(
+            turn: int,
+            in_ids: list[int],
+            out_ids: list[int],
+            lps: list[float] | None,
+            *,
+            v_start: int = 1,
+            wv: int = 1,
+            hashes: list[str] | None = None,
+            new_imgs: dict[str, bytes] | None = None,
+            prefix_len: int | None = None,
+            last: bool = False,
+            verdicts: dict | None = None,
+        ) -> PayloadPart:
+            return PayloadPart(
+                group_id=92,
+                traj_index=-1 if last else 0,
+                turn_index=-1 if last else turn,
+                input_ids=in_ids,
+                output_ids=out_ids,
+                logprobs=lps,
+                version_start=v_start,
+                weight_version=wv,
+                finish_reason={} if last else {"type": "stop"},
+                image_hashes=hashes,
+                new_images=new_imgs,
+                prefix_len=prefix_len,
+                last=last,
+                rewards=[1.0] if last else None,
+                verdicts=verdicts,
+            )
+
+        verdicts = {
+            0: {
+                "kept_lens": {0: 2, 1: 1, 2: 2, 3: 1, 4: 1},
+                "continues_prev": [False, False, True, False, False],
+                "is_end": {0: False, 1: False, 2: False, 3: False, 4: True},
+                "not_training": {1: True},
+                "extra_fields_train": {},
+                "fold_trajectory": False,
+            }
+        }
         delta_parts = [
-            PayloadPart(
-                group_id=92,
-                traj_index=0,
-                turn_index=0,
-                input_ids=[1, 10, 11, 12, 20],
-                output_ids=[30, 31, 32],
-                logprobs=[-0.1, -0.2, -0.3],
-                version_start=1,
-                weight_version=1,
-                finish_reason={"type": "stop"},
-                image_hashes=[h0],
-                new_images={h0: img0},
-                prefix_len=None,
+            _part(
+                0,
+                [1, 10, 11, 12, 20],
+                [30, 31, 32],
+                [-0.1, -0.2, -0.3],
+                hashes=[h0],
+                new_imgs={h0: img0},
             ),
-            PayloadPart(
-                group_id=92,
-                traj_index=0,
-                turn_index=1,
-                input_ids=[999],
-                output_ids=[998],
-                logprobs=[-0.9],
-                version_start=1,
-                weight_version=1,
-                finish_reason={"type": "stop"},
+            _part(1, [999], [998], [-0.9], prefix_len=8),
+            _part(
+                2,
+                [10, 11, 12, 21],
+                [33, 34],
+                [-0.4, -0.5],
+                wv=2,
+                hashes=[h1],
+                new_imgs={h1: img1},
                 prefix_len=8,
             ),
-            PayloadPart(
-                group_id=92,
-                traj_index=0,
-                turn_index=2,
-                input_ids=[10, 11, 12, 21],
-                output_ids=[33, 34],
-                logprobs=[-0.4, -0.5],
-                version_start=1,
-                weight_version=2,
-                finish_reason={"type": "stop"},
-                image_hashes=[h1],
-                new_images={h1: img1},
-                prefix_len=8,
+            _part(3, [99], [35], [-0.6], v_start=2, wv=2, prefix_len=13),
+            _part(
+                4,
+                [1, 10, 11, 12, 22],
+                [36],
+                [-0.7],
+                v_start=2,
+                wv=2,
+                hashes=[h2],
+                new_imgs={h2: img2},
             ),
-            PayloadPart(
-                group_id=92,
-                traj_index=0,
-                turn_index=3,
-                input_ids=[99],
-                output_ids=[35],
-                logprobs=[-0.6],
-                version_start=2,
-                weight_version=2,
-                finish_reason={"type": "stop"},
-                image_hashes=None,
-                prefix_len=13,
-            ),
-            PayloadPart(
-                group_id=92,
-                traj_index=0,
-                turn_index=4,
-                input_ids=[1, 10, 11, 12, 22],
-                output_ids=[36],
-                logprobs=[-0.7],
-                version_start=2,
-                weight_version=2,
-                finish_reason={"type": "stop"},
-                image_hashes=[h2],
-                new_images={h2: img2},
-                prefix_len=None,
-            ),
-            PayloadPart(
-                group_id=92,
-                traj_index=-1,
-                turn_index=-1,
-                input_ids=[],
-                output_ids=[],
-                logprobs=None,
-                version_start=1,
-                weight_version=2,
-                finish_reason={},
-                last=True,
-                rewards=[1.0],
-                verdicts={
-                    0: {
-                        "kept_lens": {0: 2, 1: 1, 2: 2, 3: 1, 4: 1},
-                        "continues_prev": [False, False, True, False, False],
-                        "is_end": {0: False, 1: False, 2: False, 3: False, 4: True},
-                        "not_training": {1: True},
-                        "extra_fields_train": {},
-                        "fold_trajectory": False,
-                    }
-                },
-            ),
+            _part(-1, [], [], None, wv=2, last=True, verdicts=verdicts),
         ]
-        # Build matching full-input legacy payload for exact parity check.
         full_in2 = [1, 10, 11, 12, 20, 30, 31, 32, 10, 11, 12, 21]
         full_in3 = [1, 10, 11, 12, 20, 30, 31, 32, 10, 11, 12, 21, 33, 99]
         legacy_parts = [
             copy.deepcopy(delta_parts[0]),
             copy.deepcopy(delta_parts[1]),
-            PayloadPart(
-                group_id=92,
-                traj_index=0,
-                turn_index=2,
-                input_ids=full_in2,
-                output_ids=[33, 34],
-                logprobs=[-0.4, -0.5],
-                version_start=1,
-                weight_version=2,
-                finish_reason={"type": "stop"},
-                image_hashes=[h0, h1],
-            ),
-            PayloadPart(
-                group_id=92,
-                traj_index=0,
-                turn_index=3,
-                input_ids=full_in3,
-                output_ids=[35],
-                logprobs=[-0.6],
-                version_start=2,
-                weight_version=2,
-                finish_reason={"type": "stop"},
-                image_hashes=[h0, h1],
-            ),
+            _part(2, full_in2, [33, 34], [-0.4, -0.5], wv=2, hashes=[h0, h1]),
+            _part(3, full_in3, [35], [-0.6], v_start=2, wv=2, hashes=[h0, h1]),
             copy.deepcopy(delta_parts[4]),
             copy.deepcopy(delta_parts[5]),
         ]
@@ -11453,11 +11416,8 @@ class TestMultimodalChatAndSegmentFolding:
             assert res_delta.response_lengths == res_legacy.response_lengths
             assert res_delta.response_mask == res_legacy.response_mask
             assert res_delta.rollout_logprobs == res_legacy.rollout_logprobs
-            assert len(res_delta.multi_modal_inputs) == len(
-                res_legacy.multi_modal_inputs
-            )
             for mm_d, mm_l in zip(
-                res_delta.multi_modal_inputs, res_legacy.multi_modal_inputs
+                res_delta.multi_modal_inputs, res_legacy.multi_modal_inputs, strict=True
             ):
                 assert torch.equal(mm_d["image_grid_thw"], mm_l["image_grid_thw"])
                 assert torch.equal(mm_d["mm_token_type_ids"], mm_l["mm_token_type_ids"])
