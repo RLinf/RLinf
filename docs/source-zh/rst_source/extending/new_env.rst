@@ -12,7 +12,10 @@
      - 适用场景
    * - 单实例任务
      - ``Env``
-     - Agent 任务、Shell/代码评测或游戏，一个对象负责一条轨迹
+     - 命令行、代码评测或游戏，一个对象负责一条轨迹
+   * - Agent 任务（单沙箱或多沙箱）
+     - ``AgentEnv`` + ``@tool``
+     - 异步 Agent 任务，支持一个或多个具名沙箱、端口映射与自动 MCP 服务
    * - 单场景 CPU 模拟器
      - ``VectorEnv`` + ``BatchVectorEnv``
      - MuJoCo、LIBERO、CALVIN 等单场景 CPU 引擎，需要扩展到 ``N`` 个并行子进程
@@ -161,11 +164,44 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
 
 同时实现 ``get_state`` 与 ``load_state`` 后，客户端调用 ``client.fork(n)`` 时即可将写时复制的工作区克隆与 Python 侧状态一并分叉。内置的 ``ShellEnv``\ （注册名 ``"shell"``）正是按照这一模式实现的开箱即用命令环境。
 
+Agent Env（多沙箱与 MCP 工具）
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+编写异步 Agent 任务（如 Code RLVR、SWE-bench 或多服务应用任务）时，继承 ``AgentEnv``。无论绑定一个还是多个沙箱，都通过 ``self.sandboxes`` 按角色访问，按需设置 ``required_sandboxes`` 校验角色名，并用 ``@tool`` 标记供 Agent 调用的工具：
+
+.. code-block:: python
+
+   from rlinf.envs import AgentEnv, EvalResult, tool
+
+
+   class AppDbAgentEnv(AgentEnv):
+       required_sandboxes = ("app", "db")
+
+       async def setup(self, sample: dict) -> str:
+           db_addr = self.endpoints["db"].get("pg", "")
+           await self.sandboxes["app"].put_file("db.txt", db_addr.encode())
+           return str(sample.get("prompt", "Fix the API endpoint."))
+
+       @tool
+       async def run_app_cmd(self, command: str) -> str:
+           """Run a shell command inside the app sandbox."""
+           res = await self.sandboxes["app"].exec(command, timeout_s=30.0)
+           return res.stdout
+
+       async def evaluate(self, sample: dict | None = None) -> EvalResult:
+           res = await self.sandboxes["app"].exec(["python3", "check.py"], timeout_s=60.0)
+           passed = res.exit_code == 0
+           return EvalResult(reward=1.0 if passed else 0.0, success=passed)
+
+``EnvServer`` 会一次性分配全部沙箱（任一角色启动失败则回滚），并在同一服务地址上通过 MCP Streamable HTTP 暴露 ``@tool`` 方法。客户端在命令和文件接口中传入 ``sandbox="<角色名>"`` 指定目标沙箱，用 ``env.endpoints`` 读取映射端口，用 ``env.mcp_url`` 获取 MCP 地址。
+
+在 ``MultiAgentLoopWorker`` 子类中调用 ``self.open_env()`` 即可直连 runner 管理的环境服务；丢弃分组时，服务端会自动取消该分组的沙箱。完整示例见 ``examples/agent/code_rlvr/code_rlvr_env.py``。
+
 调用流程
 ~~~~~~~~
 
 1. ``EnvServer`` 托管 ``num_envs`` 个单实例环境，并通过 HTTP 暴露类上的公开方法。
-2. 服务端根据环境类继承 ``SandboxedEnv`` 还是普通 ``Env``，自动选择向 ``self.sandbox`` 注入隔离的工作区/容器沙箱，或将整个实例托管进 ``ProcessSandbox``。
+2. 服务端根据环境类继承 ``SandboxedEnv``、``AgentEnv`` 还是普通 ``Env``，自动选择注入单个沙箱、注入具名沙箱，或将整个实例托管进 ``ProcessSandbox``。
 3. ``EnvClient`` 连接后独占一个实例（或用 ``client[i]`` 指定索引），直接调用 ``reset``、``step``、``evaluate`` 及自定义方法。
 4. 关闭或释放客户端后，实例会立即归还供后续轨迹复用：常驻实例自动调用 ``on_release`` 清理状态（失败则淘汰该实例，已卸载的 ``ProcessSandbox`` 实例保持卸载不重启），健康且可复用的沙箱同步回收到预热池。
 

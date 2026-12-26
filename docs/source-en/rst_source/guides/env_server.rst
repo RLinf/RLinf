@@ -62,6 +62,29 @@ To attach a sandbox—either hosting an entire simulator in a child-process sand
        total_num_envs: 8
        sandbox: dev_container
 
+For multi-sandbox agent tasks, enable networking and expose ports under ``sandboxes``, map roles with ``env.train.sandbox``, and place the environment server on dedicated CPU nodes with ``cluster.component_placement.env``:
+
+.. code-block:: yaml
+
+   cluster:
+     component_placement:
+       env: {node_group: sandbox_cpu, placement: all}
+   sandboxes:
+     webapp:
+       type: container
+       image: "my-org/webapp:latest"
+       network: true
+       ports: {http: 8000}
+     postgres:
+       type: container
+       image: "postgres:16-alpine"
+       network: true
+       ports: {pg: 5432}
+   env:
+     train:
+       env_type: fullstack_task
+       sandbox: {app: webapp, db: postgres}
+
 Set ``isolate_device: true`` on a ``process`` sandbox (or under an environment's ``process`` block) when spreading multiple simulator instances across GPUs on one host so each child process sees only its assigned GPU and EGL device.
 
 Use ``rlinf train`` for batched simulator splits such as ``maniskill``; serve single-instance agent splits such as ``shell`` with ``rlinf env serve --config my_config.yaml --split eval`` and connect with the Python client.

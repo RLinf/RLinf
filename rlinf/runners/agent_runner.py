@@ -15,7 +15,7 @@
 import itertools
 import logging
 import typing
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 from omegaconf.dictconfig import DictConfig
 from torch.utils.data import Dataset
@@ -31,6 +31,7 @@ from rlinf.workers.agent.tool_worker import ToolChannelInfo, ToolWorker, ToolWor
 from rlinf.workers.reward.reward_worker import RewardWorker
 
 if typing.TYPE_CHECKING:
+    from rlinf.envs.serving.server import EnvServer
     from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
     from rlinf.workers.actor.megatron_actor_worker import MegatronActor
     from rlinf.workers.critic.ma_megatron_critic_worker import MAMegatronCritic
@@ -112,8 +113,23 @@ class AgentRunner(ReasoningRunner):
                 self.tool_name_map[tool_name] = worker.worker_group_name
 
         self.tool_output_channel = Channel.create("ToolOutput")
+        self._managed_env_server: Optional["EnvServer[Any]"] = None
         if self.recompute_logprobs:
             self.inference_channel = Channel.create("Inference", local=True)
+
+    def _stop_managed_env_server(self) -> None:
+        """Idempotently stop any runner-managed :class:`EnvServer`."""
+        server = self._managed_env_server
+        self._managed_env_server = None
+        if server is not None:
+            server.stop_background(timeout_s=30.0)
+
+    def init_workers(self):
+        try:
+            super().init_workers()
+        except BaseException:
+            self._stop_managed_env_server()
+            raise
 
     def _stop_rollouts(self):
         """Stop the main and solid rollout engines after training finishes."""
@@ -160,15 +176,25 @@ class AgentRunner(ReasoningRunner):
 
         # A SessionProxy exists only on runners launched with a session server.
         session_proxy = self._start_session_servers()
-        self.agent_loop.init_worker(
-            self.generate_input_channel,
-            self.generate_output_channel,
-            self.tool_channel_info_map,
-            self.tool_name_map,
-            self.tool_output_channel,
-            self.solid_generate_input_channels,
-            session_proxy=session_proxy,
-        ).wait()
+        from rlinf.envs.serving.server import EnvServer
+
+        env_endpoint, self._managed_env_server = EnvServer.start_for_runner(
+            self.cfg, split="train", placement=self.component_placement
+        )
+        try:
+            self.agent_loop.init_worker(
+                self.generate_input_channel,
+                self.generate_output_channel,
+                self.tool_channel_info_map,
+                self.tool_name_map,
+                self.tool_output_channel,
+                self.solid_generate_input_channels,
+                session_proxy=session_proxy,
+                env_endpoint=env_endpoint,
+            ).wait()
+        except BaseException:
+            self._stop_managed_env_server()
+            raise
 
     def _start_session_servers(self) -> Optional["SessionProxy"]:
         """Start the session server group, if this runner has one.
@@ -332,6 +358,7 @@ class AgentRunner(ReasoningRunner):
             self._checkpoint_manager.abort()
             raise
         finally:
+            self._stop_managed_env_server()
             for tool_worker in self.tool_workers:
                 tool_worker.stop_server()
             global_pbar.close()

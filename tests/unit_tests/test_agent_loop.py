@@ -23,6 +23,7 @@ skip when those are absent.
 """
 
 import asyncio
+import contextvars
 from types import SimpleNamespace
 from unittest import mock
 
@@ -65,6 +66,11 @@ def _make_worker() -> AgentLoopWorker:
     """An AgentLoopWorker with the loop state but no Worker init."""
     worker = AgentLoopWorker.__new__(AgentLoopWorker)
     worker.session_proxy = None
+    worker.env_endpoint = None
+    worker._env_control_client = None
+    worker._group_id_binding = contextvars.ContextVar(
+        "rlinf_agent_group_id_test", default=None
+    )
     worker._agentloop_task = None
     worker._agent_metric_channel = None
     worker._producer_error = None
@@ -88,6 +94,12 @@ def _make_group_worker(worker_cls=AgentLoopWorker):
     """A group-method worker: enough state to build one group result."""
     worker = worker_cls.__new__(worker_cls)
     worker.session_proxy = None
+    worker.env_endpoint = None
+    worker._env_control_client = None
+    worker._agentloop_task = None
+    worker._group_id_binding = contextvars.ContextVar(
+        "rlinf_agent_group_id_test", default=None
+    )
     worker.print_outputs = False
     worker.return_logprobs = False
     worker.cfg = OmegaConf.create(
@@ -421,6 +433,12 @@ class TestGroupDiscarded:
 
         worker = AgentLoopWorker.__new__(AgentLoopWorker)
         worker.session_proxy = None
+        worker.env_endpoint = None
+        worker._env_control_client = None
+        worker._agentloop_task = None
+        worker._group_id_binding = contextvars.ContextVar(
+            "rlinf_agent_group_id_test", default=None
+        )
         worker.print_outputs = False
         worker.return_logprobs = False
         worker.cfg = OmegaConf.create(
@@ -620,6 +638,12 @@ def _single_turn_output(
 def _make_multi_worker():
     worker = MultiAgentLoopWorker.__new__(MultiAgentLoopWorker)
     worker.session_proxy = None
+    worker.env_endpoint = None
+    worker._env_control_client = None
+    worker._agentloop_task = None
+    worker._group_id_binding = contextvars.ContextVar(
+        "rlinf_agent_group_id_test", default=None
+    )
     worker.print_outputs = False
     worker.return_logprobs = True
     return worker
@@ -687,6 +711,11 @@ class TestIdleStats:
     def _make_worker():
         worker = AgentLoopWorker.__new__(AgentLoopWorker)
         worker.session_proxy = None
+        worker.env_endpoint = None
+        worker._env_control_client = None
+        worker._group_id_binding = contextvars.ContextVar(
+            "rlinf_agent_group_id_test", default=None
+        )
         worker._agentloop_task = None
         worker._agent_metric_channel = None
         worker._producer_error = None
@@ -1037,3 +1066,195 @@ def test_agent_http_clients_use_pooled_http_client(monkeypatch):
             await runner.cleanup()
 
     asyncio.run(run())
+
+
+class TestAgentLoopEnvServerIntegration:
+    """Direct EnvClient usage and GroupDiscarded -> cancel_group() on MultiAgentLoopWorker."""
+
+    def test_open_env_and_group_discard_cancels_inflight_sandbox(self):
+        import sys
+        import time
+
+        from rlinf.envs import AgentEnv, EnvServer, EvalResult, LocalSandbox, tool
+
+        class _CodeTaskEnv(AgentEnv):
+            required_sandboxes = ("code",)
+
+            async def setup(self, sample: dict) -> str:
+                return str(sample.get("prompt", "solve"))
+
+            @tool
+            async def write_solution(self, content: str) -> str:
+                await self.sandboxes["code"].put_file(
+                    "ans.txt", content.encode("utf-8")
+                )
+                return "ok"
+
+            async def evaluate(self, sample: dict | None = None) -> EvalResult:
+                expected = str((sample or {}).get("answer", "42"))
+                actual = (
+                    (await self.sandboxes["code"].get_file("ans.txt"))
+                    .decode("utf-8")
+                    .strip()
+                )
+                return EvalResult(
+                    reward=1.0 if actual == expected else 0.0,
+                    success=actual == expected,
+                )
+
+        async def run():
+            async with EnvServer(
+                _CodeTaskEnv, num_envs=4, sandbox=LocalSandbox()
+            ) as srv:
+                # 1. open_env() requires env_endpoint; once set, drives real AgentEnv end-to-end.
+                worker = _make_group_worker(MultiAgentLoopWorker)
+                worker.log_warning = mock.MagicMock()
+                with pytest.raises(RuntimeError, match="No EnvServer endpoint"):
+                    worker.open_env()
+
+                worker.env_endpoint = srv.url
+                async with worker.open_env() as env:
+                    obs, _ = await env.reset(
+                        options={"prompt": "compute", "answer": "42"}, group_id="g-ok"
+                    )
+                    assert obs == "compute"
+                    assert env.mcp_url is not None
+                    await env.step(
+                        {"tool": "write_solution", "arguments": {"content": "42"}}
+                    )
+                    ev = await env.evaluate({"answer": "42"})
+                    assert ev.success is True and ev.reward == 1.0
+
+                # 2. GroupDiscarded triggers cancel_group(group_id) via automatic ContextVar group_id binding.
+                sibling_started = asyncio.Event()
+                sibling_cancelled_by_server = asyncio.Event()
+                call_idx = 0
+
+                async def _query(input_ids, answer=None):
+                    nonlocal call_idx
+                    del input_ids, answer
+                    idx = call_idx
+                    call_idx += 1
+                    assert worker.current_group_id == 77
+                    if idx == 0:
+                        async with worker.open_env() as env:
+                            # Omit group_id explicitly: open_env() inherits active group_id=77.
+                            await env.reset(options={"prompt": "slow"})
+                            sibling_started.set()
+                            try:
+                                await env.exec(
+                                    [
+                                        sys.executable,
+                                        "-c",
+                                        "import time; time.sleep(30)",
+                                    ]
+                                )
+                            except BaseException:
+                                sibling_cancelled_by_server.set()
+                                raise
+                    await asyncio.wait_for(sibling_started.wait(), timeout=3.0)
+                    await asyncio.sleep(0.15)
+                    raise GroupDiscarded("bad_group")
+
+                worker.run_one_query = _query
+                out_channel = _QueueChannel()
+                t0 = time.monotonic()
+                await worker.run_agentloop_rollout_group(
+                    [1, 2],
+                    "42",
+                    group_size=2,
+                    output_channel=out_channel,
+                    group_id=77,
+                )
+                elapsed = time.monotonic() - t0
+                assert elapsed < 5.0
+                assert sibling_cancelled_by_server.is_set()
+                record = out_channel.get_nowait()
+                assert isinstance(record, DiscardedGroup)
+                assert record.group_id == 77
+                # All EnvServer allocations for group 77 were released.
+                assert srv._pool.allocations == {}
+
+        asyncio.run(run())
+
+    def test_start_for_runner_endpoint_and_managed_server(self):
+        from uuid import uuid4
+
+        from rlinf.envs import AgentEnv, EnvClient, EnvRegistry, EnvServer, register_env
+
+        class _DemoLifecycleAgentEnv(AgentEnv):
+            async def setup(self, sample: dict) -> str:
+                del sample
+                return "ready"
+
+            async def evaluate(self, sample: dict | None = None) -> float:
+                del sample
+                return 1.0
+
+        fake_placement = SimpleNamespace(components=[])
+
+        # 1. Explicit env.train.endpoint returns immediately without starting a server.
+        cfg_ext = OmegaConf.create(
+            {"env": {"train": {"endpoint": "http://127.0.0.1:9999"}}}
+        )
+        ep_ext, srv_ext = EnvServer.start_for_runner(
+            cfg_ext, split="train", placement=fake_placement
+        )
+        assert ep_ext == "http://127.0.0.1:9999"
+        assert srv_ext is None
+
+        # 2. Config with env.train.env_type + sandboxes starts and stops a managed EnvServer cleanly.
+        reg_name = f"demo_lc_agent_{uuid4().hex[:8]}"
+        register_env(reg_name, override=True)(_DemoLifecycleAgentEnv)
+        try:
+            cfg_managed = OmegaConf.create(
+                {
+                    "sandboxes": {"ws": {"type": "local"}},
+                    "env": {
+                        "train": {
+                            "env_type": reg_name,
+                            "total_num_envs": 2,
+                            "sandbox": "ws",
+                        }
+                    },
+                }
+            )
+            endpoint, srv = EnvServer.start_for_runner(
+                cfg_managed, split="train", placement=fake_placement
+            )
+            assert srv is not None
+            try:
+                assert isinstance(endpoint, str) and endpoint.startswith("http://")
+                with EnvClient(endpoint).sync() as client:
+                    obs, _ = client.reset()
+                    assert obs == "ready"
+                    assert client.evaluate().reward == 1.0
+            finally:
+                srv.stop_background()
+
+            # 3. Multi-node cluster.num_nodes > 1 advertises a routable IP instead of 127.0.0.1.
+            cfg_multi = OmegaConf.create(
+                {
+                    "cluster": {"num_nodes": 2},
+                    "sandboxes": {"ws": {"type": "local"}},
+                    "env": {
+                        "train": {
+                            "env_type": reg_name,
+                            "total_num_envs": 2,
+                            "sandbox": "ws",
+                        }
+                    },
+                }
+            )
+            multi_ep, multi_srv = EnvServer.start_for_runner(
+                cfg_multi, split="train", placement=fake_placement
+            )
+            assert multi_srv is not None
+            try:
+                assert isinstance(multi_ep, str)
+                assert multi_ep == multi_srv.routable_url()
+                assert "0.0.0.0" not in multi_ep
+            finally:
+                multi_srv.stop_background()
+        finally:
+            EnvRegistry.unregister(reg_name)

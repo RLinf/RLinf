@@ -35,7 +35,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, ClassVar
@@ -73,15 +73,17 @@ class EnvInstallPlan:
 
     manifest: EnvManifest
     env_dir: Path
-    sandbox: Sandbox | None
+    sandbox: Sandbox | dict[str, Sandbox] | None
     slot_dir: Path
     install_venv_deps: bool = False
     use_mirror: bool = False
     steps: tuple[str, ...] = ()
 
     @property
-    def sandbox_name(self) -> str | None:
-        """Registered name of the selected sandbox, or ``None`` if unsandboxed."""
+    def sandbox_name(self) -> str | dict[str, str] | None:
+        """Registered name(s) of the selected sandbox(es), or ``None`` if unsandboxed."""
+        if isinstance(self.sandbox, Mapping):
+            return {role: sb.name for role, sb in self.sandbox.items()}
         return self.sandbox.name if self.sandbox is not None else None
 
 
@@ -90,7 +92,7 @@ class InstalledEnvRecord:
     """Registry record stored in ``<dir>/registry.json`` after Stage 3."""
 
     name: str
-    sandbox: str | None
+    sandbox: str | dict[str, str] | None
     slot_dir: str
     manifest: dict[str, Any]
     installed_at: float
@@ -202,8 +204,10 @@ class EnvInstaller:
     @staticmethod
     def _validate_manifest_sandbox(
         manifest: EnvManifest,
-        sandbox: Sandbox | None,
-        caps: SandboxCapabilities | None,
+        sandboxes: Mapping[str, Sandbox],
+        caps_map: Mapping[str, SandboxCapabilities],
+        *,
+        named: bool = False,
     ) -> None:
         """Require a declared loader and validate sandbox mode when the loader is importable."""
         if manifest.loader is None:
@@ -218,25 +222,34 @@ class EnvInstaller:
             return
         from ..serving.inspector import _EnvInspector
 
-        _EnvInspector.resolve_sandbox_mode(manifest.name, factory, sandbox, caps)
+        _EnvInspector.resolve_sandboxes(
+            manifest.name, factory, sandboxes, caps_map, named=named
+        )
 
     def resolve_plan(
         self,
         target: str | Path,
         *,
-        sandbox: Sandbox | None = None,
+        sandbox: Sandbox | Mapping[str, Sandbox] | None = None,
         use_mirror: bool = False,
     ) -> EnvInstallPlan:
         """Stage 2 (Resolve): resolve manifest, target sandbox, and install steps."""
         manifest = self._load_target_manifest(target)
-        resolved_sandbox, caps = SandboxRegistry.resolve_with_caps(
+        blueprints, caps_map, named = SandboxRegistry.resolve_with_caps(
             manifest, override=sandbox
         )
-        self._validate_manifest_sandbox(manifest, resolved_sandbox, caps)
-        manifest = replace(
-            manifest,
-            sandbox=resolved_sandbox.name if resolved_sandbox is not None else None,
-        )
+        self._validate_manifest_sandbox(manifest, blueprints, caps_map, named=named)
+        resolved_sandbox: Sandbox | dict[str, Sandbox] | None
+        if not blueprints:
+            resolved_sandbox = None
+            resolved_manifest_sb: str | dict[str, str] | None = None
+        elif named:
+            resolved_sandbox = dict(blueprints)
+            resolved_manifest_sb = {role: sb.name for role, sb in blueprints.items()}
+        else:
+            resolved_sandbox = next(iter(blueprints.values()))
+            resolved_manifest_sb = resolved_sandbox.name
+        manifest = replace(manifest, sandbox=resolved_manifest_sb)
         slot_dir = self.env_dir / "envs" / manifest.name
 
         steps: list[str] = [f"create slot {slot_dir}"]
@@ -358,7 +371,11 @@ class EnvInstaller:
         else:
             plan.slot_dir.mkdir(parents=True, exist_ok=True)
 
-        if plan.sandbox is not None:
+        if isinstance(plan.sandbox, Mapping):
+            artifact = ArtifactRef(path=plan.slot_dir)
+            for sb in plan.sandbox.values():
+                artifact = sb.prepare(plan.manifest, plan.env_dir)
+        elif plan.sandbox is not None:
             artifact = plan.sandbox.prepare(plan.manifest, plan.env_dir)
         else:
             py_candidate = plan.slot_dir / "bin" / "python"
@@ -500,7 +517,7 @@ class EnvInstaller:
         self,
         name: str,
         *,
-        sandbox: Sandbox | None = None,
+        sandbox: Sandbox | Mapping[str, Sandbox] | None = None,
         manifest: EnvManifest | None = None,
     ) -> VerifyReport:
         """Stage 4 (Verify): run a live quick check on an installed environment."""
@@ -510,11 +527,23 @@ class EnvInstaller:
             if manifest is not None
             else EnvRegistry.get(name, env_dir=self.env_dir)
         )
-        inst, inst_caps = SandboxRegistry.resolve_with_caps(
+        blueprints, caps_map, named = SandboxRegistry.resolve_with_caps(
             resolved_manifest, override=sandbox
         )
-        self._validate_manifest_sandbox(resolved_manifest, inst, inst_caps)
-        if inst is None or inst_caps is None or not inst_caps.supports_exec:
+        self._validate_manifest_sandbox(
+            resolved_manifest, blueprints, caps_map, named=named
+        )
+        exec_roles = [
+            (role, sb)
+            for role, sb in blueprints.items()
+            if caps_map[role].supports_exec
+        ]
+        sb_label = (
+            ",".join(f"{r}:{sb.name}" for r, sb in blueprints.items())
+            if named
+            else (next(iter(blueprints.values())).name if blueprints else None)
+        )
+        if not exec_roles:
             py_candidate = (
                 self.env_dir / "envs" / resolved_manifest.name / "bin" / "python"
             )
@@ -542,37 +571,41 @@ class EnvInstaller:
                 detail = "python environment ready"
             return VerifyReport(
                 name=name,
-                sandbox=inst.name if inst is not None else None,
+                sandbox=sb_label,
                 passed=passed,
                 detail=detail,
                 duration_s=time.monotonic() - start,
             )
 
-        if inst.requires_task_start(resolved_manifest):
+        if any(sb.requires_task_start(resolved_manifest) for _, sb in exec_roles):
             return VerifyReport(
                 name=name,
-                sandbox=inst.name,
+                sandbox=sb_label,
                 passed=True,
                 detail="sandbox available; templated runtime startup deferred until reset()",
                 duration_s=time.monotonic() - start,
             )
 
-        spec = SandboxSpec(
-            instance_id=f"verify-{name}-{uuid.uuid4().hex[:8]}",
-            resources=resolved_manifest.resources,
-            env_dir=self.env_dir,
-        )
-        await inst.start(resolved_manifest, spec)
+        started: list[Sandbox] = []
         try:
-            healthy = await inst.health()
-            if not healthy:
-                return VerifyReport(
-                    name=name,
-                    sandbox=inst.name,
-                    passed=False,
-                    detail="sandbox health() returned False",
-                    duration_s=time.monotonic() - start,
+            for role, inst in exec_roles:
+                spec = SandboxSpec(
+                    instance_id=f"verify-{name}-{role}-{uuid.uuid4().hex[:6]}",
+                    resources=resolved_manifest.resources,
+                    env_dir=self.env_dir,
                 )
+                await inst.start(resolved_manifest, spec)
+                started.append(inst)
+                healthy = await inst.health()
+                if not healthy:
+                    return VerifyReport(
+                        name=name,
+                        sandbox=sb_label,
+                        passed=False,
+                        detail=f"sandbox {role!r} health() returned False",
+                        duration_s=time.monotonic() - start,
+                    )
+            primary_inst = exec_roles[0][1]
             if resolved_manifest.verify_import:
                 py_candidate = (
                     self.env_dir / "envs" / resolved_manifest.name / "bin" / "python"
@@ -593,7 +626,7 @@ class EnvInstaller:
                     if host_proc.returncode != 0:
                         return VerifyReport(
                             name=name,
-                            sandbox=inst.name,
+                            sandbox=sb_label,
                             passed=False,
                             detail=(
                                 f"exit={host_proc.returncode}, "
@@ -601,9 +634,9 @@ class EnvInstaller:
                             ),
                             duration_s=time.monotonic() - start,
                         )
-                    res = await inst.exec("echo rlinf-env-ok")
+                    res = await primary_inst.exec("echo rlinf-env-ok")
                 else:
-                    res = await inst.exec(
+                    res = await primary_inst.exec(
                         [
                             "python3",
                             "-c",
@@ -612,7 +645,7 @@ class EnvInstaller:
                         ],
                     )
             else:
-                res = await inst.exec("echo rlinf-env-ok")
+                res = await primary_inst.exec("echo rlinf-env-ok")
             passed = res.exit_code == 0 and not res.timed_out
             detail = (
                 "quick check passed"
@@ -621,19 +654,20 @@ class EnvInstaller:
             )
             return VerifyReport(
                 name=name,
-                sandbox=inst.name,
+                sandbox=sb_label,
                 passed=passed,
                 detail=detail,
                 duration_s=time.monotonic() - start,
             )
         finally:
-            await inst.close()
+            for inst in reversed(started):
+                await inst.close()
 
     def verify_sync(
         self,
         name: str,
         *,
-        sandbox: Sandbox | None = None,
+        sandbox: Sandbox | Mapping[str, Sandbox] | None = None,
         manifest: EnvManifest | None = None,
     ) -> VerifyReport:
         """Synchronous convenience wrapper around :meth:`verify`."""
@@ -693,12 +727,21 @@ class EnvInstaller:
         if name is not None:
             manifest = EnvRegistry.get(name, env_dir=self.env_dir)
             try:
-                chosen, chosen_caps = SandboxRegistry.resolve_with_caps(manifest)
-                self._validate_manifest_sandbox(manifest, chosen, chosen_caps)
+                blueprints, caps_map, named = SandboxRegistry.resolve_with_caps(
+                    manifest
+                )
+                self._validate_manifest_sandbox(
+                    manifest, blueprints, caps_map, named=named
+                )
                 installed_flag = "yes" if name in installed else "no"
-                if chosen is not None:
+                if blueprints:
+                    label = (
+                        ",".join(f"{r}:{sb.name}" for r, sb in blueprints.items())
+                        if named
+                        else next(iter(blueprints.values())).name
+                    )
                     lines.append(
-                        f"Target {name!r}: ready via sandbox={chosen.name} "
+                        f"Target {name!r}: ready via sandbox={label} "
                         f"(installed={installed_flag})"
                     )
                 else:

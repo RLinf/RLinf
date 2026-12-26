@@ -28,16 +28,20 @@ import tempfile
 import textwrap
 import threading
 import time
+import uuid
 import warnings
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import aiohttp
 import numpy as np
 import pytest
 import torch
 from omegaconf import DictConfig, OmegaConf
 
 from rlinf.envs import (
+    AgentEnv,
     BatchVectorEnv,
     BwrapSandbox,
     ContainerSandbox,
@@ -47,6 +51,7 @@ from rlinf.envs import (
     EnvRegistry,
     EnvServer,
     EvalResult,
+    IsolationLevel,
     LocalSandbox,
     LocalWorkspaceSandbox,
     NonoSandbox,
@@ -54,6 +59,7 @@ from rlinf.envs import (
     ProcessConfig,
     ProcessSandbox,
     ResourceSpec,
+    Sandbox,
     SandboxCapabilities,
     SandboxedEnv,
     SandboxRegistry,
@@ -61,8 +67,10 @@ from rlinf.envs import (
     ShardConfig,
     ShellEnv,
     SyncEnvClient,
+    ToolSpec,
     VectorEnv,
     register_env,
+    tool,
 )
 from rlinf.envs.process.host import ProcessEnv
 from rlinf.envs.sandbox import ExecResult
@@ -5079,15 +5087,17 @@ def test_phase2_round2_regressions_dir_registry_builtin_inheritance_and_policy(
     with pytest.raises(TypeError, match="batched"):
         register_env("bad_batched_reg", batched="yes")  # type: ignore[arg-type]
 
-    # Enums are real (str, Enum) subclasses with clear members, and resolve_sandbox_mode returns SandboxMode.
+    # Enums are real (str, Enum) subclasses with clear members, and resolve_sandboxes returns SandboxMode.
     assert issubclass(SandboxMode, str) and SandboxMode("inject") is SandboxMode.INJECT
-    assert _EnvInspector.resolve_sandbox_mode("c", CounterEnv, None) is SandboxMode.NONE
+    assert _EnvInspector.resolve_sandboxes("c", CounterEnv, None)[1] is SandboxMode.NONE
     assert (
-        _EnvInspector.resolve_sandbox_mode("c", CounterEnv, ProcessSandbox())
+        _EnvInspector.resolve_sandboxes("c", CounterEnv, {"default": ProcessSandbox()})[
+            1
+        ]
         is SandboxMode.HOST
     )
     assert (
-        _EnvInspector.resolve_sandbox_mode("s", ShellEnv, LocalSandbox())
+        _EnvInspector.resolve_sandboxes("s", ShellEnv, {"default": LocalSandbox()})[1]
         is SandboxMode.INJECT
     )
     assert issubclass(OffloadMode, str) and OffloadMode("none") is OffloadMode.NONE
@@ -7031,9 +7041,10 @@ def test_launch_spec_sandbox_inheritance_phase_rollback_start_close_race_and_con
         env_cfg=default_spec["env_cfg"],
         dir=tmp_path,
     )
-    eff_sb, eff_mode, _ = rebuilt_default._runtime.resolve_sandbox_mode(
+    eff_sbs, eff_mode, _ = rebuilt_default._runtime.resolve_sandboxes_mode(
         _StateOffloadVectorEnv
     )
+    eff_sb = next(iter(eff_sbs.values()))
     assert eff_mode is SandboxMode.HOST
     assert isinstance(eff_sb, ProcessSandbox)
     assert eff_sb.offload is OffloadMode.PROCESS_RESPAWN
@@ -7056,9 +7067,10 @@ def test_launch_spec_sandbox_inheritance_phase_rollback_start_close_race_and_con
         env_cfg=explicit_spec["env_cfg"],
         dir=tmp_path,
     )
-    exp_sb, exp_mode, _ = rebuilt_explicit._runtime.resolve_sandbox_mode(
+    exp_sbs, exp_mode, _ = rebuilt_explicit._runtime.resolve_sandboxes_mode(
         _StateOffloadVectorEnv
     )
+    exp_sb = next(iter(exp_sbs.values()))
     assert exp_mode is SandboxMode.HOST
     assert isinstance(exp_sb, ProcessSandbox)
     assert exp_sb.offload is OffloadMode.NONE
@@ -12842,7 +12854,8 @@ def test_pr2161_review_regressions(monkeypatch: pytest.MonkeyPatch):
         num_envs=1,
         env_cfg={"process": {"num_threads": 2, "isolate_device": True}},
     )
-    eff_sb, _, _ = srv_yaml_iso._runtime.resolve_sandbox_mode(WarmSessionQueryEnv)
+    eff_sbs, _, _ = srv_yaml_iso._runtime.resolve_sandboxes_mode(WarmSessionQueryEnv)
+    eff_sb = next(iter(eff_sbs.values()))
     assert isinstance(eff_sb, ProcessSandbox)
     assert eff_sb.isolate_device is True
     assert eff_sb.num_threads == 2
@@ -13637,3 +13650,792 @@ def test_explicit_allocate_and_separated_execution_lifecycle() -> None:
         assert obs == {"pos": 4}
         assert sync_c.release() == 1
         assert sync_c.env_index is None
+
+
+def test_phase3_sandbox_ports_and_endpoints(monkeypatch: pytest.MonkeyPatch):
+    """Sandbox.ports validation, LocalSandbox/BwrapSandbox/NonoSandbox behavior, and ContainerSandbox port mapping."""
+    from rlinf.envs.sandbox import (
+        BwrapSandbox,
+        ContainerSandbox,
+        LocalSandbox,
+        NonoSandbox,
+        SandboxCapabilities,
+        SandboxSpec,
+    )
+
+    # 1. Port validation on SandboxSpec and Sandbox constructors.
+    with pytest.raises(ValueError, match="Expected port in"):
+        SandboxSpec(instance_id="bad-port", ports={"http": 0})
+    with pytest.raises(ValueError, match="Expected port in"):
+        SandboxSpec(instance_id="bad-port-hi", ports={"http": 70000})
+    with pytest.raises(ValueError, match="Invalid"):
+        SandboxSpec(instance_id="bad-name", ports={"../evil": 8080})
+
+    # 2. LocalSandbox populates endpoints on start(), preserves config round-trip, and clears on close().
+    sb_local = LocalSandbox(ports={"api": 8080, "metrics": 9090})
+    assert sb_local.to_config()["ports"] == {"api": 8080, "metrics": 9090}
+    cloned_local = LocalSandbox.from_config(sb_local.to_config())
+    assert cloned_local.ports == {"api": 8080, "metrics": 9090}
+
+    async def _run_ports():
+        await cloned_local.start()
+        assert cloned_local.endpoints == {
+            "api": "127.0.0.1:8080",
+            "metrics": "127.0.0.1:9090",
+        }
+        await cloned_local.close()
+        assert cloned_local.endpoints == {}
+
+        # 3. BwrapSandbox & NonoSandbox reject ports when network=False.
+        bwrap_sb = BwrapSandbox(ports={"api": 8080}, network=False)
+        with pytest.raises(ValueError, match="cannot expose ports"):
+            await bwrap_sb.start()
+        nono_sb = NonoSandbox(ports={"api": 8080}, network=False)
+        with pytest.raises(ValueError, match="cannot expose ports"):
+            await nono_sb.start()
+
+        # 4. ContainerSandbox builds -p flags, parses published ports, and rolls back on port-query error.
+        c_net_off = ContainerSandbox(
+            image="python:3.11-slim", ports={"http": 8000}, network=False
+        )
+        manifest_plain = EnvManifest(name="port_test", image="python:3.11-slim")
+        spec_plain = SandboxSpec(instance_id="c-off", ports={"http": 8000})
+        with pytest.raises(ValueError, match="cannot expose ports"):
+            c_net_off.build_run_command(
+                cli="docker",
+                image="python:3.11-slim",
+                workdir=Path("/tmp/ws-test"),
+                spec=spec_plain,
+                network=False,
+                env_vars={},
+            )
+
+        c_net_on = ContainerSandbox(
+            image="python:3.11-slim",
+            ports={"http": 8000, "db": 5432},
+            network=True,
+            publish_host="0.0.0.0",
+        )
+        assert c_net_on.to_config()["publish_host"] == "0.0.0.0"
+        assert c_net_on.to_config()["ports"] == {"http": 8000, "db": 5432}
+        cmd = c_net_on.build_run_command(
+            cli="docker",
+            image="python:3.11-slim",
+            workdir=Path("/tmp/ws-test"),
+            spec=SandboxSpec(instance_id="c-on", ports={"http": 8000, "db": 5432}),
+            network=True,
+            env_vars={},
+        )
+        assert "-p" in cmd
+        assert "0.0.0.0::8000" in cmd
+        assert "0.0.0.0::5432" in cmd
+
+        assert (
+            ContainerSandbox._parse_published_port_line(
+                "0.0.0.0:32768", fallback_host="127.0.0.1"
+            )
+            == "127.0.0.1:32768"
+        )
+        assert (
+            ContainerSandbox._parse_published_port_line(
+                "[::1]:45001", fallback_host="127.0.0.1"
+            )
+            == "[::1]:45001"
+        )
+        assert (
+            ContainerSandbox._parse_published_port_line(
+                "127.0.0.1:41234", fallback_host="127.0.0.1"
+            )
+            == "127.0.0.1:41234"
+        )
+        with pytest.raises(ValueError, match="Expected '<host>:<port>'"):
+            ContainerSandbox._parse_published_port_line(
+                "   ", fallback_host="127.0.0.1"
+            )
+
+        # ContainerSandbox.start() resolves endpoints via `<cli> port` and removes container if port fails.
+        removed_ids: list[str] = []
+
+        async def _fake_cli_ok(
+            self_sb: ContainerSandbox, argv: Sequence[str]
+        ) -> tuple[int, str, str]:
+            del self_sb
+            if argv[1] == "run":
+                return 0, "cid-port-ok\n", ""
+            if argv[1] == "port":
+                port_spec = argv[3]
+                if port_spec == "8000/tcp":
+                    return 0, "127.0.0.1:41001\n", ""
+                if port_spec == "5432/tcp":
+                    return 0, "127.0.0.1:41002\n", ""
+            if argv[1] == "rm":
+                removed_ids.append(argv[-1])
+                return 0, "", ""
+            return 0, "", ""
+
+        monkeypatch.setattr(
+            ContainerSandbox,
+            "probe",
+            classmethod(
+                lambda cls: SandboxCapabilities(
+                    isolation=IsolationLevel.CONTAINER,
+                    available=True,
+                    supports_pause=True,
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            ContainerSandbox, "_detect_cli", lambda self_sb: ("docker", None)
+        )
+        monkeypatch.setattr(ContainerSandbox, "_run_cli", _fake_cli_ok)
+        c_ok = ContainerSandbox(
+            image="python:3.11-slim",
+            ports={"http": 8000, "db": 5432},
+            network=True,
+        )
+        await c_ok.start(manifest_plain)
+        assert c_ok.endpoints == {"http": "127.0.0.1:41001", "db": "127.0.0.1:41002"}
+        await c_ok.close()
+        assert c_ok.endpoints == {}
+        assert "cid-port-ok" in removed_ids
+
+        # Port query failure must roll back the newly created container without leaking it.
+        async def _fake_cli_port_fail(
+            self_sb: ContainerSandbox, argv: Sequence[str]
+        ) -> tuple[int, str, str]:
+            del self_sb
+            if argv[1] == "run":
+                return 0, "cid-port-fail\n", ""
+            if argv[1] == "port":
+                return 1, "", "no port mapped"
+            if argv[1] == "rm":
+                removed_ids.append(argv[-1])
+                return 0, "", ""
+            return 0, "", ""
+
+        monkeypatch.setattr(ContainerSandbox, "_run_cli", _fake_cli_port_fail)
+        c_fail = ContainerSandbox(
+            image="python:3.11-slim", ports={"http": 8000}, network=True
+        )
+        with pytest.raises(RuntimeError, match="Failed resolving published port"):
+            await c_fail.start(manifest_plain)
+        assert "cid-port-fail" in removed_ids
+        assert c_fail.endpoints == {}
+
+    asyncio.run(_run_ports())
+
+
+class _MultiSandboxAppDbEnv(AgentEnv):
+    """Multi-sandbox AgentEnv exercising app + db roles, endpoints, @tool, and fork state."""
+
+    required_sandboxes = ("app", "db")
+
+    def __init__(self) -> None:
+        self.expected_token = "ok"
+
+    async def setup(self, sample: dict[str, Any]) -> dict[str, Any]:
+        self.expected_token = str(sample.get("token", "ok"))
+        await self.sandboxes["db"].put_file(
+            "seed.txt", f"{self.expected_token}\n".encode("utf-8")
+        )
+        await self.sandboxes["app"].put_file(
+            "config.txt", f"db={self.endpoints['db'].get('pg', '')}\n".encode("utf-8")
+        )
+        return {"prompt": f"Copy {self.expected_token} into app/out.txt"}
+
+    @tool
+    async def read_db_seed(self) -> str:
+        """Read the seeded value from the database sandbox."""
+        return (await self.sandboxes["db"].get_file("seed.txt")).decode("utf-8").strip()
+
+    @tool(name="write_app_output", description="Write text into app/out.txt.")
+    async def write_output(self, content: str, repeat: int = 1) -> str:
+        text = content * repeat
+        await self.sandboxes["app"].put_file("out.txt", text.encode("utf-8"))
+        return f"wrote {len(text)} bytes"
+
+    @tool
+    def failing_tool(self, reason: str) -> str:
+        """Raise an error to test MCP isError reporting."""
+        raise RuntimeError(f"boom: {reason}")
+
+    async def evaluate(self, sample: dict[str, Any] | None = None) -> EvalResult:
+        del sample
+        try:
+            actual = (
+                (await self.sandboxes["app"].get_file("out.txt"))
+                .decode("utf-8")
+                .strip()
+            )
+        except FileNotFoundError:
+            return EvalResult(reward=0.0, success=False, info={"reason": "missing"})
+        ok = actual == self.expected_token
+        return EvalResult(
+            reward=1.0 if ok else 0.0, success=ok, info={"actual": actual}
+        )
+
+    def get_state(self) -> dict[str, str]:
+        return {"expected_token": self.expected_token}
+
+    def load_state(self, state: dict[str, str]) -> None:
+        self.expected_token = str(state["expected_token"])
+
+
+class _SingleSandboxCodeRLVREnv(AgentEnv):
+    """Single-sandbox Code RLVR AgentEnv using self.sandboxes only."""
+
+    required_sandboxes = ("code",)
+
+    def __init__(self) -> None:
+        self.tests_code = "assert solve(2, 3) == 5\n"
+
+    async def setup(self, sample: dict[str, Any]) -> str:
+        self.tests_code = str(sample.get("tests", "assert solve(2, 3) == 5\n"))
+        return str(sample.get("prompt", "Implement solve(a, b) in solution.py"))
+
+    @tool
+    async def write_solution(self, code: str) -> str:
+        """Write Python source into solution.py."""
+        await self.sandboxes["code"].put_file("solution.py", code.encode("utf-8"))
+        return "saved"
+
+    @tool
+    async def run_python(self, snippet: str, timeout_s: float = 5.0) -> dict[str, Any]:
+        """Run a short Python snippet in the code sandbox."""
+        res = await self.sandboxes["code"].exec(
+            [sys.executable, "-c", snippet], timeout_s=timeout_s
+        )
+        return res.to_dict()
+
+    async def evaluate(self, sample: dict[str, Any] | None = None) -> EvalResult:
+        tests = str((sample or {}).get("tests", self.tests_code))
+        runner = f"from solution import *\n{tests}\nprint('PASS')\n"
+        res = await self.sandboxes["code"].exec(
+            [sys.executable, "-c", runner], timeout_s=10.0
+        )
+        passed = res.exit_code == 0 and "PASS" in res.stdout
+        return EvalResult(
+            reward=1.0 if passed else 0.0,
+            success=passed,
+            info={"exit_code": res.exit_code, "stderr": res.stderr},
+        )
+
+
+def test_phase3_agent_env_contract_and_multi_sandbox_atomic_lifecycle(tmp_path: Path):
+    """Verify AgentEnv sandboxes-only contract, atomic multi-sandbox rollback, warm pool, fork, YAML, installer, and cancel_group."""
+    from rlinf.envs import (
+        AgentEnv,
+        BwrapSandbox,
+        EnvInstaller,
+        EnvRegistry,
+        LocalSandbox,
+        register_env,
+    )
+
+    # 1. AgentEnv contract: exposes ONLY self.sandboxes (no self.sandbox), forbids sandbox/sandboxes in __init__.
+    with pytest.raises(TypeError, match="must not declare"):
+
+        class _BadAgentInit(AgentEnv):
+            def __init__(self, sandboxes: Any) -> None:
+                self.x = sandboxes
+
+            async def setup(self, sample: dict[str, Any]) -> Any:
+                return sample
+
+            async def evaluate(self, sample: dict[str, Any] | None = None) -> float:
+                return 0.0
+
+    with pytest.raises(TypeError, match="not sandbox="):
+        _MultiSandboxAppDbEnv(sandbox=LocalSandbox())  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="missing required sandbox roles"):
+        _MultiSandboxAppDbEnv(sandboxes={"app": LocalSandbox()})
+
+    direct_env = _MultiSandboxAppDbEnv(
+        sandboxes={"app": LocalSandbox(), "db": LocalSandbox()}
+    )
+    assert not hasattr(direct_env, "sandbox")
+    assert set(direct_env.sandboxes.keys()) == {"app", "db"}
+
+    # 2. Custom failing sandbox to verify atomic rollback leaves zero leaked sandboxes.
+    started_roles: list[str] = []
+    closed_roles: list[str] = []
+
+    class _TrackingLocalSandbox(LocalSandbox):
+        name = "tracking_local_phase3"
+
+        def __init__(
+            self, *, tag: str = "ok", fail_start: bool = False, **kw: Any
+        ) -> None:
+            super().__init__(**kw)
+            self.tag = tag
+            self.fail_start = fail_start
+
+        def to_config(self) -> dict[str, Any]:
+            return {
+                **super().to_config(),
+                "tag": self.tag,
+                "fail_start": self.fail_start,
+            }
+
+        async def start(self, manifest: Any = None, spec: Any = None) -> None:
+            if self.fail_start:
+                raise RuntimeError(f"intentional start failure for {self.tag}")
+            await super().start(manifest, spec)
+            started_roles.append(self.tag)
+
+        async def close(self) -> None:
+            was_started = self.is_started
+            await super().close()
+            if was_started:
+                closed_roles.append(self.tag)
+
+    async def _run():
+        # Atomic allocation rollback: "app" starts first (alphabetical), "db" fails -> "app" is closed!
+        async with EnvServer(
+            _MultiSandboxAppDbEnv,
+            num_envs=1,
+            sandbox={
+                "app": _TrackingLocalSandbox(tag="app"),
+                "db": _TrackingLocalSandbox(tag="db", fail_start=True),
+            },
+        ) as fail_srv:
+            async with fail_srv.client() as c_fail:
+                with pytest.raises(RPCError, match="intentional start failure for db"):
+                    await c_fail.reset(options={"token": "x"})
+            assert started_roles == ["app"]
+            assert closed_roles == ["app"]
+
+        # Full multi-sandbox lifecycle: warm pool, endpoints, exec/put/get, fork, cancel_group, close_env cleanup.
+        async with EnvServer(
+            _MultiSandboxAppDbEnv,
+            num_envs=4,
+            warm_size=2,
+            sandbox={
+                "app": LocalSandbox(ports={"http": 8080}),
+                "db": LocalSandbox(ports={"pg": 5432}),
+            },
+        ) as srv:
+            assert srv.warm_count == 2
+            async with srv.client() as c:
+                obs, info = await c.reset(
+                    options={"token": "alpha"}, group_id="g-multi"
+                )
+                assert "alpha" in obs["prompt"]
+                assert c.endpoints == {
+                    "app": {"http": "127.0.0.1:8080"},
+                    "db": {"pg": "127.0.0.1:5432"},
+                }
+                assert info["endpoints"] == c.endpoints
+
+                # setup() is @local_only and must not be callable over /rpc.
+                assert "setup" not in c._methods
+
+                # Calling exec() without sandbox= on multi-sandbox env fails clearly.
+                with pytest.raises(RPCError, match="multiple sandboxes"):
+                    await c.exec(["echo", "hi"])
+
+                # Per-role get_file / put_file / exec route to the right sandbox.
+                seed_bytes = await c.get_file("seed.txt", sandbox="db")
+                assert seed_bytes.decode("utf-8").strip() == "alpha"
+                await c.put_file("out.txt", seed_bytes, sandbox="app")
+                res_app = await c.exec(["cat", "out.txt"], sandbox="app")
+                assert res_app.exit_code == 0 and res_app.stdout.strip() == "alpha"
+                ev = await c.evaluate()
+                assert ev.success is True and ev.reward == 1.0
+
+                # Multi-sandbox fork clones BOTH sandboxes independently and preserves endpoints/mcp_url.
+                b0, b1 = await c.fork(2)
+                try:
+                    assert b0.endpoints == c.endpoints
+                    assert b0.mcp_url is not None and b0.client_id in b0.mcp_url
+                    await b0.put_file("out.txt", b"wrong\n", sandbox="app")
+                    ev_b0 = await b0.evaluate()
+                    ev_b1 = await b1.evaluate()
+                    assert ev_b0.success is False
+                    assert ev_b1.success is True
+                finally:
+                    await b0.close()
+                    await b1.close()
+
+                # cancel_group terminates an active command inside a named sandbox immediately.
+                sleep_task = asyncio.create_task(
+                    c.exec(
+                        [sys.executable, "-c", "import time; time.sleep(30)"],
+                        sandbox="app",
+                    )
+                )
+                await asyncio.sleep(0.25)
+                t0 = time.monotonic()
+                cancelled_n = await c.cancel_group("g-multi")
+                assert cancelled_n == 1
+                with pytest.raises(RPCError):
+                    await asyncio.wait_for(sleep_task, timeout=3.0)
+                assert time.monotonic() - t0 < 4.0
+
+            # close_env() clears cached endpoints, tools, and mcp_url.
+            c_close = srv.client()
+            await c_close.connect()
+            await c_close.reset(options={"token": "close_clear"})
+            assert c_close.endpoints and c_close.tools and c_close.mcp_url is not None
+            await c_close.close_env()
+            assert c_close.endpoints == {}
+            assert c_close.tools == ()
+            assert c_close.mcp_url is None
+
+        # SyncEnvClient parity for endpoints/tools/mcp_url/exec(sandbox=...).
+        with EnvClient.launch(
+            _MultiSandboxAppDbEnv,
+            num_envs=1,
+            sandbox={
+                "app": LocalSandbox(ports={"http": 8081}),
+                "db": LocalSandbox(ports={"pg": 5433}),
+            },
+        ).sync() as sync_env:
+            sync_env.reset(options={"token": "sync_tok"})
+            assert sync_env.endpoints == {
+                "app": {"http": "127.0.0.1:8081"},
+                "db": {"pg": "127.0.0.1:5433"},
+            }
+            assert sync_env.mcp_url is not None
+            seed_val = (
+                sync_env.get_file("seed.txt", sandbox="db").decode("utf-8").strip()
+            )
+            sync_env.put_file("out.txt", seed_val, sandbox="app")
+            assert sync_env.evaluate().success is True
+
+        # YAML loading with unified env.train.sandbox mapping AND EnvInstaller multi-sandbox manifest check.
+        reg_name = f"phase3_appdb_{uuid.uuid4().hex[:8]}"
+        register_env(reg_name, sandbox={"app": "local", "db": "local"}, override=True)(
+            _MultiSandboxAppDbEnv
+        )
+        try:
+            installer = EnvInstaller(env_dir=tmp_path / "inst")
+            plan = installer.resolve_plan(reg_name)
+            assert plan.manifest.sandbox == {"app": "local", "db": "local"}
+            verify_rep = await installer.verify(reg_name)
+            assert verify_rep.passed is True
+
+            yaml_map = tmp_path / "multi_map.yaml"
+            yaml_map.write_text(
+                textwrap.dedent(
+                    f"""
+                    sandboxes:
+                      webapp:
+                        type: local
+                        ports:
+                          http: 8000
+                      postgres:
+                        type: local
+                        ports:
+                          pg: 5432
+                    env:
+                      train:
+                        env_type: {reg_name}
+                        total_num_envs: 2
+                        sandbox:
+                          app: webapp
+                          db: postgres
+                    """
+                ),
+                encoding="utf-8",
+            )
+            async with EnvServer.from_yaml(yaml_map, split="train") as y_srv:
+                async with y_srv.client() as yc:
+                    await yc.reset(options={"token": "from_yaml"})
+                    assert yc.endpoints["app"] == {"http": "127.0.0.1:8000"}
+                    assert yc.endpoints["db"] == {"pg": "127.0.0.1:5432"}
+        finally:
+            EnvRegistry.unregister(reg_name)
+
+        # Single-sandbox Code RLVR AgentEnv fails fast on fork() without get_state/load_state.
+        code_sb: Sandbox = (
+            BwrapSandbox() if BwrapSandbox.probe().available else LocalSandbox()
+        )
+        async with EnvServer(
+            _SingleSandboxCodeRLVREnv, num_envs=2, sandbox=code_sb
+        ) as code_srv:
+            async with code_srv.client() as cc:
+                obs_code, _ = await cc.reset(
+                    options={
+                        "prompt": "Write solve(a, b) returning a * b",
+                        "tests": "assert solve(6, 7) == 42",
+                    }
+                )
+                assert "solve(a, b)" in obs_code
+                step_out, _, _, _, step_info = await cc.step(
+                    {
+                        "tool": "write_solution",
+                        "arguments": {"code": "def solve(a, b):\n    return a * b\n"},
+                    }
+                )
+                assert step_out == "saved" and step_info["tool"] == "write_solution"
+                ev_code = await cc.evaluate()
+                assert ev_code.success is True and ev_code.reward == 1.0
+                with pytest.raises(RPCError, match="get_state"):
+                    await cc.fork(1)
+
+    asyncio.run(_run())
+
+
+def test_phase3_tool_decorator_and_mcp_streamable_http():
+    """Verify @tool schema generation, MRO shadowing, and live MCP Streamable HTTP (2025-03-26) on EnvServer."""
+    from typing import Literal
+
+    from rlinf.envs import AgentEnv, LocalSandbox, local_only, tool
+    from rlinf.envs.agent_env import collect_tools
+    from rlinf.envs.mcp import MCP_PROTOCOL_VERSION
+
+    class _SchemaEnv(AgentEnv):
+        async def setup(self, sample: dict[str, Any]) -> str:
+            del sample
+            return "ok"
+
+        async def evaluate(self, sample: dict[str, Any] | None = None) -> float:
+            del sample
+            return 1.0
+
+        @tool
+        async def search(
+            self,
+            query: str,
+            limit: int = 5,
+            mode: Literal["fast", "full"] = "fast",
+            tags: list[str] | None = None,
+        ) -> list[str]:
+            """Search items by query."""
+            return [query, str(limit), mode, str(tags)]
+
+    class _OverrideWithoutToolEnv(_SchemaEnv):
+        async def search(self, query: str) -> list[str]:  # type: ignore[override]
+            return [query]
+
+    specs = collect_tools(_SchemaEnv)
+    assert len(specs) == 1
+    spec: ToolSpec = specs[0]
+    assert spec.name == "search"
+    assert spec.description == "Search items by query."
+    assert spec.input_schema["required"] == ["query"]
+    assert spec.input_schema["properties"]["query"] == {"type": "string"}
+    assert spec.input_schema["properties"]["limit"] == {"type": "integer", "default": 5}
+    assert spec.input_schema["properties"]["mode"]["enum"] == ["fast", "full"]
+    assert spec.input_schema["properties"]["tags"] == {
+        "type": ["array", "null"],
+        "items": {"type": "string"},
+        "default": None,
+    }
+    # Subclass overriding a @tool method without re-decorating shadows the base tool.
+    assert collect_tools(_OverrideWithoutToolEnv) == ()
+
+    # Combining @tool with @local_only is rejected immediately.
+    with pytest.raises(ValueError, match="cannot combine @tool with @local_only"):
+
+        class _BadComboEnv(AgentEnv):
+            async def setup(self, sample: dict[str, Any]) -> str:
+                return ""
+
+            async def evaluate(self, sample: dict[str, Any] | None = None) -> float:
+                return 0.0
+
+            @tool
+            @local_only
+            def secret(self) -> str:
+                return "x"
+
+    class _NoToolsEnv(AgentEnv):
+        async def setup(self, sample: dict[str, Any]) -> str:
+            del sample
+            return "no tools"
+
+        async def evaluate(self, sample: dict[str, Any] | None = None) -> float:
+            del sample
+            return 1.0
+
+    async def _run():
+        # Environment without @tool exposes mcp_url=None and empty tools tuple.
+        async with EnvServer(_NoToolsEnv, num_envs=1, sandbox=LocalSandbox()) as nt_srv:
+            async with nt_srv.client() as nt_c:
+                await nt_c.reset()
+                assert nt_c.tools == ()
+                assert nt_c.mcp_url is None
+
+        # Environment with @tool exposes working MCP Streamable HTTP endpoint at /mcp/{client_id}.
+        async with EnvServer(
+            _MultiSandboxAppDbEnv,
+            num_envs=2,
+            sandbox={"app": LocalSandbox(), "db": LocalSandbox()},
+        ) as srv:
+            async with srv.client() as env, aiohttp.ClientSession() as http:
+                await env.reset(options={"token": "mcp_secret"})
+                mcp_url = env.mcp_url
+                assert mcp_url == f"{srv.url}/mcp/{env.client_id}"
+                assert {t["name"] for t in env.tools} == {
+                    "read_db_seed",
+                    "write_app_output",
+                    "failing_tool",
+                }
+
+                # 1. initialize & unknown session check
+                async with http.post(
+                    f"{srv.url}/mcp/nonexistent-client",
+                    json={"jsonrpc": "2.0", "id": 0, "method": "initialize"},
+                ) as resp:
+                    assert resp.status == 404
+
+                async with http.post(
+                    mcp_url,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {},
+                    },
+                ) as resp:
+                    assert resp.status == 200
+                    body = await resp.json()
+                    assert body["result"]["protocolVersion"] == MCP_PROTOCOL_VERSION
+                    assert "tools" in body["result"]["capabilities"]
+
+                # 2. notifications/initialized (no id) -> 202; ID-bearing notifications/* -> -32601
+                async with http.post(
+                    mcp_url,
+                    json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+                ) as resp:
+                    assert resp.status == 202
+
+                async with http.post(
+                    mcp_url,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "notifications/unknown",
+                    },
+                ) as resp:
+                    assert resp.status == 200
+                    assert (await resp.json())["error"]["code"] == -32601
+
+                # 3. ping & tools/list
+                async with http.post(
+                    mcp_url,
+                    json={"jsonrpc": "2.0", "id": 2, "method": "ping"},
+                ) as resp:
+                    assert resp.status == 200
+                    assert (await resp.json())["result"] == {}
+
+                async with http.post(
+                    mcp_url,
+                    json={"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+                ) as resp:
+                    assert resp.status == 200
+                    listed = (await resp.json())["result"]["tools"]
+                    assert {t["name"] for t in listed} == {
+                        "read_db_seed",
+                        "write_app_output",
+                        "failing_tool",
+                    }
+
+                # 4. tools/call chaining read_db_seed -> write_app_output
+                async with http.post(
+                    mcp_url,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {"name": "read_db_seed", "arguments": {}},
+                    },
+                ) as resp:
+                    assert resp.status == 200
+                    res_read = (await resp.json())["result"]
+                    assert res_read["isError"] is False
+                    seed_text = res_read["content"][0]["text"]
+                    assert seed_text == "mcp_secret"
+
+                async with http.post(
+                    mcp_url,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "write_app_output",
+                            "arguments": {"content": seed_text, "repeat": 1},
+                        },
+                    },
+                ) as resp:
+                    assert resp.status == 200
+                    res_write = (await resp.json())["result"]
+                    assert res_write["isError"] is False
+
+                # 5. Tool runtime exception -> isError=True; bad kwargs or unknown tool -> JSON-RPC -32602.
+                async with http.post(
+                    mcp_url,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 6,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "failing_tool",
+                            "arguments": {"reason": "bad"},
+                        },
+                    },
+                ) as resp:
+                    assert resp.status == 200
+                    res_err = (await resp.json())["result"]
+                    assert res_err["isError"] is True
+                    assert "boom: bad" in res_err["content"][0]["text"]
+
+                async with http.post(
+                    mcp_url,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 61,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "write_app_output",
+                            "arguments": {"unknown_arg": 1},
+                        },
+                    },
+                ) as resp:
+                    assert resp.status == 200
+                    assert (await resp.json())["error"]["code"] == -32602
+
+                async with http.post(
+                    mcp_url,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "tools/call",
+                        "params": {"name": "does_not_exist", "arguments": {}},
+                    },
+                ) as resp:
+                    assert resp.status == 200
+                    err_body = await resp.json()
+                    assert err_body["error"]["code"] == -32602
+
+                # 6. JSON-RPC batch request.
+                async with http.post(
+                    mcp_url,
+                    json=[
+                        {"jsonrpc": "2.0", "id": 8, "method": "ping"},
+                        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                        {"jsonrpc": "2.0", "id": 9, "method": "tools/list"},
+                    ],
+                ) as resp:
+                    assert resp.status == 200
+                    batch_resp = await resp.json()
+                    assert [item["id"] for item in batch_resp] == [8, 9]
+
+                # 7. DELETE /mcp/{client_id} returns 204 WITHOUT dropping the allocation so evaluate() works.
+                async with http.delete(mcp_url) as resp:
+                    assert resp.status == 204
+                ev = await env.evaluate()
+                assert ev.success is True and ev.reward == 1.0
+
+            # 8. After EnvClient closes, POST /mcp/{client_id} returns HTTP 404.
+            async with aiohttp.ClientSession() as http2:
+                async with http2.post(
+                    mcp_url,
+                    json={"jsonrpc": "2.0", "id": 10, "method": "tools/list"},
+                ) as resp:
+                    assert resp.status == 404
+
+    asyncio.run(_run())

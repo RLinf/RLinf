@@ -193,6 +193,7 @@ class EnvClient(Generic[EnvT]):
         device: str | torch.device | None = None,
         timeout_s: float | None = None,
         heartbeat_interval_s: float | None = None,
+        default_group_id: str | int | None = None,
     ) -> None:
         """Connect to an existing :class:`EnvServer` at ``endpoint``.
 
@@ -226,6 +227,7 @@ class EnvClient(Generic[EnvT]):
             meta=None,
             target=None,
             allocation=None,
+            default_group_id=default_group_id,
         )
 
     def _init_state(
@@ -250,6 +252,7 @@ class EnvClient(Generic[EnvT]):
         allocation: _ClientAllocation | None,
         server_idle_timeout_s: float | None = None,
         wrappers: Sequence[str] | None = None,
+        default_group_id: str | int | None = None,
     ) -> None:
         self._seed_urls: list[str] = seed_urls
         self._requested_env_index: int | None = (
@@ -265,6 +268,7 @@ class EnvClient(Generic[EnvT]):
         self._heartbeat_interval_s: float | None = (
             float(heartbeat_interval_s) if heartbeat_interval_s is not None else None
         )
+        self._default_group_id: str | int | None = default_group_id
         self._server_idle_timeout_s: float | None = (
             float(server_idle_timeout_s) if server_idle_timeout_s is not None else None
         )
@@ -290,6 +294,9 @@ class EnvClient(Generic[EnvT]):
         self._meta: dict[str, Any] = dict(meta) if meta is not None else {}
         self._target: _ClientTarget | None = target
         self._allocation: _ClientAllocation | None = allocation
+        self._endpoints: dict[str, dict[str, str]] = {}
+        self._tools: tuple[dict[str, Any], ...] = ()
+        self._mcp_path: str | None = None
         self._ordered_shard_urls: list[str] = []
         self._shard_free_envs: dict[str, int] = {}
         self._unhealthy_urls: set[str] = set()
@@ -396,7 +403,7 @@ class EnvClient(Generic[EnvT]):
         num_envs: int | Sequence[int] = 1,
         dir: str | Path = ".rlinf",
         python: str | Path | None = None,
-        sandbox: Sandbox | None = None,
+        sandbox: Sandbox | Mapping[str, Sandbox] | None = None,
         env_cfg: Any = None,
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
@@ -426,7 +433,7 @@ class EnvClient(Generic[EnvT]):
         num_envs: int | Sequence[int] = 1,
         dir: str | Path = ".rlinf",
         python: str | Path | None = None,
-        sandbox: Sandbox | None = None,
+        sandbox: Sandbox | Mapping[str, Sandbox] | None = None,
         env_cfg: Any = None,
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
@@ -455,7 +462,7 @@ class EnvClient(Generic[EnvT]):
         num_envs: int | Sequence[int] = 1,
         dir: str | Path = ".rlinf",
         python: str | Path | None = None,
-        sandbox: Sandbox | None = None,
+        sandbox: Sandbox | Mapping[str, Sandbox] | None = None,
         env_cfg: Any = None,
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
@@ -484,7 +491,7 @@ class EnvClient(Generic[EnvT]):
         num_envs: int | Sequence[int] = 1,
         dir: str | Path = ".rlinf",
         python: str | Path | None = None,
-        sandbox: Sandbox | None = None,
+        sandbox: Sandbox | Mapping[str, Sandbox] | None = None,
         env_cfg: Any = None,
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
@@ -679,6 +686,49 @@ class EnvClient(Generic[EnvT]):
     def supports_cooperative_stop(self) -> bool:
         """Cached cooperative-stop capability flag (zero network RPC)."""
         return bool(self._meta.get("supports_cooperative_stop", False))
+
+    @property
+    def endpoints(self) -> dict[str, dict[str, str]]:
+        """Published ``{role: {port_name: host:port}}`` map for this allocated env."""
+        return {role: dict(ports) for role, ports in self._endpoints.items()}
+
+    @property
+    def tools(self) -> tuple[dict[str, Any], ...]:
+        """MCP tool schemas advertised by the allocated environment."""
+        return tuple(dict(spec) for spec in self._tools)
+
+    @property
+    def mcp_url(self) -> str | None:
+        """Streamable HTTP MCP endpoint URL for this allocation, or ``None`` if no tools."""
+        if self._allocation is None or not self._mcp_path:
+            return None
+        return f"{self._allocation.url}{self._mcp_path}"
+
+    def _update_runtime_info(self, reply: Mapping[str, Any]) -> None:
+        raw_endpoints = reply.get("endpoints")
+        if isinstance(raw_endpoints, Mapping):
+            self._endpoints = {
+                str(role): {str(k): str(v) for k, v in ports.items()}
+                for role, ports in raw_endpoints.items()
+                if isinstance(ports, Mapping)
+            }
+        raw_tools = reply.get("tools")
+        if isinstance(raw_tools, list):
+            self._tools = tuple(
+                dict(item) for item in raw_tools if isinstance(item, Mapping)
+            )
+        if "mcp_path" in reply:
+            raw_mcp = reply.get("mcp_path")
+            self._mcp_path = str(raw_mcp) if raw_mcp else None
+
+    def _clear_runtime_info(self) -> None:
+        self._endpoints = {}
+        self._tools = ()
+        self._mcp_path = None
+
+    def _clear_allocation(self) -> None:
+        self._allocation = None
+        self._clear_runtime_info()
 
     def _bounded_timeout(self, cap_s: float) -> float:
         return cap_s if self._timeout_s is None else min(cap_s, self._timeout_s)
@@ -1167,6 +1217,7 @@ class EnvClient(Generic[EnvT]):
         async with self._alloc_lock:
             if self._allocation is stale:
                 self._allocation = None
+                self._clear_runtime_info()
                 await self._cancel_heartbeat()
 
     async def _post_allocate_attempt(
@@ -1208,7 +1259,7 @@ class EnvClient(Generic[EnvT]):
             raise
 
         if self._is_closing():
-            self._allocation = None
+            self._clear_allocation()
             await self._release_remote_ids(target_url, (self._client_id,))
             raise RuntimeError("EnvClient has been closed.")
         return reply, None, False
@@ -1230,7 +1281,7 @@ class EnvClient(Generic[EnvT]):
             if self._is_closing():
                 raise RuntimeError("EnvClient has been closed.")
             if stale_allocation is not None and self._allocation is stale_allocation:
-                self._allocation = None
+                self._clear_allocation()
                 await self._cancel_heartbeat()
             # Re-route unindexed group_pinned clients when switching to a group_id
             # hashed to a different shard.
@@ -1267,10 +1318,11 @@ class EnvClient(Generic[EnvT]):
                         num_envs=int(confirm_reply.get("num_envs", cached.num_envs)),
                     )
                     self._allocation = refreshed_alloc
+                    self._update_runtime_info(confirm_reply)
                     self._unhealthy_urls.discard(cached.url)
                     self._ensure_heartbeat_running()
                     return refreshed_alloc, False
-                self._allocation = None
+                self._clear_allocation()
                 await self._cancel_heartbeat()
                 if (
                     isinstance(confirm_err, RPCError)
@@ -1355,6 +1407,7 @@ class EnvClient(Generic[EnvT]):
                 ),
             )
             self._allocation = alloc
+            self._update_runtime_info(reply)
             self._unhealthy_urls.discard(chosen_url)
             if chosen_url in self._shard_free_envs:
                 self._shard_free_envs[chosen_url] = max(
@@ -1370,7 +1423,10 @@ class EnvClient(Generic[EnvT]):
     ) -> EnvClient[EnvT]:
         """Explicitly allocate or confirm a hosted environment instance and return ``self``."""
         await self.connect()
-        await self._ensure_allocated(group_id=group_id, refresh_existing=True)
+        effective_group_id = (
+            group_id if group_id is not None else self._default_group_id
+        )
+        await self._ensure_allocated(group_id=effective_group_id, refresh_existing=True)
         return self
 
     async def reset(
@@ -1402,7 +1458,11 @@ class EnvClient(Generic[EnvT]):
                 f"Conflicting group_id ({group_id!r}) and options['group_id'] "
                 f"({opt_group_id!r}) in EnvClient.reset()."
             )
-        effective_group_id = group_id if group_id is not None else opt_group_id
+        effective_group_id = (
+            group_id
+            if group_id is not None
+            else (opt_group_id if opt_group_id is not None else self._default_group_id)
+        )
         effective_options = options
         if (
             self._is_group_pinned()
@@ -1460,6 +1520,7 @@ class EnvClient(Generic[EnvT]):
             self._methods = frozenset(reply["methods"])
         if isinstance(reply.get("meta"), Mapping):
             self._meta = merge_env_meta(self._meta, reply["meta"])
+        self._update_runtime_info(reply)
         return reply["obs"], reply["info"]
 
     async def _post_op(
@@ -1531,15 +1592,18 @@ class EnvClient(Generic[EnvT]):
         self,
         command: str | Sequence[str],
         *,
+        sandbox: str | None = None,
         timeout_s: float | None = None,
         cwd: str | None = None,
         env: Mapping[str, str] | None = None,
     ) -> ExecResult:
-        """Execute a command inside the allocated sandbox."""
+        """Execute a command inside the allocated sandbox (or named ``sandbox`` role)."""
         payload: dict[str, Any] = {
             "command": command,
             "timeout_s": float(timeout_s) if timeout_s is not None else None,
         }
+        if sandbox is not None:
+            payload["sandbox"] = sandbox
         if cwd is not None:
             payload["cwd"] = cwd
         if env is not None:
@@ -1553,14 +1617,22 @@ class EnvClient(Generic[EnvT]):
         reply = await self._post_op("/exec", payload, timeout_s=req_timeout)
         return ExecResult.from_dict(reply)
 
-    async def put_file(self, path: str, content: bytes | str) -> None:
+    async def put_file(
+        self, path: str, content: bytes | str, *, sandbox: str | None = None
+    ) -> None:
         """Write ``content`` to ``path`` relative to the allocated sandbox workspace."""
         raw = content.encode("utf-8") if isinstance(content, str) else bytes(content)
-        await self._post_op("/put_file", {"path": path, "content": raw})
+        payload: dict[str, Any] = {"path": path, "content": raw}
+        if sandbox is not None:
+            payload["sandbox"] = sandbox
+        await self._post_op("/put_file", payload)
 
-    async def get_file(self, path: str) -> bytes:
+    async def get_file(self, path: str, *, sandbox: str | None = None) -> bytes:
         """Read bytes from ``path`` relative to the allocated sandbox workspace."""
-        reply = await self._post_op("/get_file", {"path": path})
+        payload: dict[str, Any] = {"path": path}
+        if sandbox is not None:
+            payload["sandbox"] = sandbox
+        reply = await self._post_op("/get_file", payload)
         data = reply["content"]
         return data.encode("utf-8") if isinstance(data, str) else bytes(data)
 
@@ -1653,7 +1725,7 @@ class EnvClient(Generic[EnvT]):
         # Phase 3: hydrate all allocated branches; on any error or cancellation,
         # release every allocated branch via normal branch.close().
         try:
-            await http.post(
+            fork_reply = await http.post(
                 "/fork",
                 {
                     "client_id": self._client_id,
@@ -1672,6 +1744,17 @@ class EnvClient(Generic[EnvT]):
                 raise KeyboardInterrupt(str(exc)) from None
             raise
 
+        branch_infos = fork_reply.get("branches")
+        if isinstance(branch_infos, list):
+            by_cid = {
+                str(item.get("client_id") or ""): item
+                for item in branch_infos
+                if isinstance(item, Mapping)
+            }
+            for branch in branches:
+                info = by_cid.get(branch.client_id)
+                if info is not None:
+                    branch._update_runtime_info(info)
         return branches
 
     async def _post_pause_resume(self, route: str) -> None:
@@ -1815,7 +1898,7 @@ class EnvClient(Generic[EnvT]):
             except BaseException as exc:
                 close_error.append(exc)
             finally:
-                self._allocation = None
+                self._clear_allocation()
                 await self._close_local_views()
                 await self._cleanup_owned_resources()
 
@@ -1850,6 +1933,7 @@ class EnvClient(Generic[EnvT]):
         http = self._shared_clients.get(alloc.url)
         if http is None:
             self._allocation = None
+            self._clear_runtime_info()
             await self._cancel_heartbeat()
             await self._release_remote_ids(alloc.url, (self._client_id,))
             return 0
@@ -1862,9 +1946,11 @@ class EnvClient(Generic[EnvT]):
         except BaseException as exc:
             if _is_shard_unavailable_error(exc):
                 self._allocation = None
+                self._clear_runtime_info()
                 await self._cancel_heartbeat()
             raise
         self._allocation = None
+        self._clear_runtime_info()
         await self._cancel_heartbeat()
         released = int(reply.get("released", 0))
         if released > 0 and alloc.url in self._shard_free_envs:
@@ -1933,7 +2019,7 @@ class EnvClient(Generic[EnvT]):
                     await self.release()
                 except Exception:
                     if self._allocation is alloc:
-                        self._allocation = None
+                        self._clear_allocation()
                     if self._root_client._closed:
                         await self._release_remote_ids(alloc.url, (self._client_id,))
 
@@ -2152,6 +2238,21 @@ class SyncEnvClient(Generic[EnvT]):
     def supports_cooperative_stop(self) -> bool:
         return self._client.supports_cooperative_stop
 
+    @property
+    def endpoints(self) -> dict[str, dict[str, str]]:
+        """Published ``{role: {port_name: host:port}}`` map for this allocated env."""
+        return self._client.endpoints
+
+    @property
+    def tools(self) -> tuple[dict[str, Any], ...]:
+        """MCP tool schemas advertised by the allocated environment."""
+        return self._client.tools
+
+    @property
+    def mcp_url(self) -> str | None:
+        """Streamable HTTP MCP endpoint URL for this allocation, or ``None`` if no tools."""
+        return self._client.mcp_url
+
     def connect(
         self,
         *,
@@ -2229,19 +2330,24 @@ class SyncEnvClient(Generic[EnvT]):
         self,
         command: str | Sequence[str],
         *,
+        sandbox: str | None = None,
         timeout_s: float | None = None,
         cwd: str | None = None,
         env: Mapping[str, str] | None = None,
     ) -> ExecResult:
         return self._runner.run(
-            self._client.exec(command, timeout_s=timeout_s, cwd=cwd, env=env)
+            self._client.exec(
+                command, sandbox=sandbox, timeout_s=timeout_s, cwd=cwd, env=env
+            )
         )
 
-    def put_file(self, path: str, content: bytes | str) -> None:
-        self._runner.run(self._client.put_file(path, content))
+    def put_file(
+        self, path: str, content: bytes | str, *, sandbox: str | None = None
+    ) -> None:
+        self._runner.run(self._client.put_file(path, content, sandbox=sandbox))
 
-    def get_file(self, path: str) -> bytes:
-        return self._runner.run(self._client.get_file(path))
+    def get_file(self, path: str, *, sandbox: str | None = None) -> bytes:
+        return self._runner.run(self._client.get_file(path, sandbox=sandbox))
 
     def evaluate(self, sample: dict[str, Any] | None = None) -> EvalResult:
         return self._runner.run(self._client.evaluate(sample))

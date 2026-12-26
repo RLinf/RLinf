@@ -62,6 +62,29 @@
        total_num_envs: 8
        sandbox: dev_container
 
+配置多沙箱 Agent 任务时，在 ``sandboxes`` 下开启网络并映射端口，用 ``env.train.sandbox`` 绑定多个角色，并按需通过 ``cluster.component_placement.env`` 将环境服务调度到专用 CPU 节点组：
+
+.. code-block:: yaml
+
+   cluster:
+     component_placement:
+       env: {node_group: sandbox_cpu, placement: all}
+   sandboxes:
+     webapp:
+       type: container
+       image: "my-org/webapp:latest"
+       network: true
+       ports: {http: 8000}
+     postgres:
+       type: container
+       image: "postgres:16-alpine"
+       network: true
+       ports: {pg: 5432}
+   env:
+     train:
+       env_type: fullstack_task
+       sandbox: {app: webapp, db: postgres}
+
 在单机多卡上分布运行多个模拟器实例时，可在 ``process`` 沙箱（或环境块下的 ``process`` 配置）中设置 ``isolate_device: true``，让每个子进程只看到分配给自己的 GPU 与 EGL 设备。
 
 像 ``maniskill`` 这类批量模拟器配置可直接通过 ``rlinf train`` 启动；像 ``shell`` 这类单实例 Agent 配置请用 ``rlinf env serve --config my_config.yaml --split eval`` 启动并通过 Python 客户端连接。

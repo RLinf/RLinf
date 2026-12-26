@@ -69,6 +69,8 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         network: bool | None = None,
         env_vars: Mapping[str, str] | None = None,
         warm_size: int | None = None,
+        ports: Mapping[str, int] | None = None,
+        publish_host: str = "127.0.0.1",
     ) -> None:
         super().__init__(
             cpu=cpu,
@@ -77,12 +79,18 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
             network=network,
             env_vars=env_vars,
             warm_size=warm_size,
+            ports=ports,
         )
         if image is not None:
             if not isinstance(image, str) or not image.strip():
                 raise ValueError(f"Expected non-empty string for image, got {image!r}.")
             image = image.strip()
+        if not isinstance(publish_host, str) or not publish_host.strip():
+            raise ValueError(
+                f"Expected non-empty string for publish_host, got {publish_host!r}."
+            )
         self.image: str | None = image
+        self.publish_host: str = publish_host.strip()
         self.container_id: str | None = None
         self._cli: str = ""
         self._owns_workdir: bool = False
@@ -99,6 +107,8 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         data = super().to_config()
         if self.image is not None:
             data["image"] = self.image
+        if self.publish_host != "127.0.0.1":
+            data["publish_host"] = self.publish_host
         return data
 
     @staticmethod
@@ -192,7 +202,20 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
             ]
         )
         if not network:
+            if spec.ports:
+                raise ValueError(
+                    f"ContainerSandbox cannot expose ports {sorted(spec.ports)} "
+                    "with network=False; set network=True."
+                )
             argv.extend(["--network", "none"])
+        else:
+            host_part = (
+                f"[{self.publish_host}]"
+                if ":" in self.publish_host and not self.publish_host.startswith("[")
+                else self.publish_host
+            )
+            for _name, container_port in sorted(spec.ports.items()):
+                argv.extend(["-p", f"{host_part}::{container_port}"])
         for key, value in sorted(env_vars.items()):
             argv.extend(["-e", f"{key}={value}"])
         argv.extend(["--entrypoint", ""])
@@ -310,6 +333,22 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
                 raise RuntimeError(
                     f"Container startup via {cli} returned no container ID."
                 )
+            created_id = container_id
+            endpoints: dict[str, str] = {}
+            for port_name, container_port in sorted(resolved.ports.items()):
+                prc, pout, perr = await self._run_cli(
+                    [cli, "port", container_id, f"{container_port}/tcp"]
+                )
+                if prc != 0 or not pout.strip():
+                    raise RuntimeError(
+                        f"Failed resolving published port {port_name!r} "
+                        f"({container_port}/tcp) for container {container_id}: "
+                        f"{(perr or pout).strip()}"
+                    )
+                endpoints[port_name] = self._parse_published_port_line(
+                    pout.strip().splitlines()[0],
+                    fallback_host=self.publish_host,
+                )
         except BaseException:
             try:
                 cleanup_target = created_id or (
@@ -333,6 +372,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         self.container_id = container_id
         self.instance_id = resolved.instance_id
         self.workdir = workdir
+        self.endpoints = endpoints
         self._owns_workdir = owns_workdir
         self._started = True
         self._alive = True
@@ -455,10 +495,29 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
             )
         self._paused = False
 
+    @staticmethod
+    def _parse_published_port_line(line: str, *, fallback_host: str) -> str:
+        """Parse ``host:port`` output from ``docker/podman port``."""
+        cleaned = line.strip()
+        if "->" in cleaned:
+            cleaned = cleaned.split("->", 1)[1].strip()
+        host, sep, port_str = cleaned.rpartition(":")
+        if not sep or not port_str.isdigit():
+            raise ValueError(
+                f"Expected '<host>:<port>' from container port lookup, got {line!r}."
+            )
+        host = host.strip()
+        if host in ("", "0.0.0.0", "[::]", "::"):
+            host = (
+                "127.0.0.1" if fallback_host in ("0.0.0.0", "::", "") else fallback_host
+            )
+        return f"{host}:{int(port_str)}"
+
     async def close(self) -> None:
         self._alive = False
         self._paused = False
         self._tainted = False
+        self.endpoints = {}
         await self.terminate_active_execs()
         cid = self.container_id
         self.container_id = None

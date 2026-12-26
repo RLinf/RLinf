@@ -411,17 +411,21 @@ class _EnvInspector:
         return None
 
     @classmethod
-    def resolve_sandbox_mode(
+    def resolve_sandboxes(
         cls,
         env_name: str,
         factory: Callable[..., Any],
-        sandbox: Sandbox | None,
-        caps: SandboxCapabilities | None = None,
-    ) -> SandboxMode:
-        """Validate ``factory`` against ``sandbox`` and return its :class:`SandboxMode`."""
+        sandboxes: Mapping[str, Sandbox] | None,
+        caps_map: Mapping[str, SandboxCapabilities] | None = None,
+        *,
+        named: bool = True,
+    ) -> tuple[dict[str, Sandbox], SandboxMode]:
+        """Validate ``factory`` against ``sandboxes`` via its owning :class:`Env` contract."""
         target = cls.unwrap_factory(factory)
         owner = target if isinstance(target, type) and issubclass(target, Env) else Env
-        return owner.resolve_sandbox_mode(sandbox, caps, env_name=env_name)
+        return owner.resolve_sandboxes(
+            sandboxes, caps_map, named=named, env_name=env_name
+        )
 
     @staticmethod
     def unwrap_factory(factory: Any) -> Any:
@@ -672,8 +676,9 @@ class _EnvInspector:
                 call_kw[k] = v
         return call_kw
 
-    @staticmethod
+    @classmethod
     def instantiate(
+        cls,
         factory: Callable[..., Any],
         *,
         batched: bool,
@@ -682,13 +687,23 @@ class _EnvInspector:
         seed_offset: int,
         total_num_processes: int,
         worker_info: Any,
-        sandbox: Sandbox | None,
+        sandboxes: Mapping[str, Sandbox] | None = None,
     ) -> Any:
         """Construct one environment instance, forwarding declared context parameters."""
+        target = cls.unwrap_factory(factory)
+        owner = target if isinstance(target, type) and issubclass(target, Env) else None
+        sandbox_kwargs: dict[str, Any] = {}
+        if sandboxes:
+            if owner is not None:
+                sandbox_kwargs = owner.sandbox_init_kwargs(sandboxes)
+            elif len(sandboxes) == 1:
+                sandbox_kwargs = {"sandbox": next(iter(sandboxes.values()))}
+            else:
+                sandbox_kwargs = {"sandboxes": dict(sandboxes)}
         try:
             sig = inspect.signature(factory)
         except (TypeError, ValueError):
-            return factory(sandbox=sandbox) if sandbox is not None else factory()
+            return factory(**sandbox_kwargs) if sandbox_kwargs else factory()
 
         params = sig.parameters
         has_var_kw = any(
@@ -716,8 +731,7 @@ class _EnvInspector:
                     kwargs[key] = val
             elif has_var_kw and key in var_kw_keys and val is not None:
                 kwargs[key] = val
-        if sandbox is not None:
-            kwargs["sandbox"] = sandbox
+        kwargs.update(sandbox_kwargs)
         return factory(**kwargs)
 
     cfg_get = staticmethod(_spec_cfg_get)
@@ -879,23 +893,37 @@ class _YamlConfigLoader:
         return False
 
     @classmethod
+    def extract_slices_from_cfg(
+        cls, cfg: Any, *, split: str, source: str = "<cfg>"
+    ) -> dict[str, Any]:
+        """Extract serving slices from an in-memory OmegaConf ``DictConfig`` or plain mapping."""
+        try:
+            from omegaconf import OmegaConf
+
+            if OmegaConf.is_config(cfg):
+                return cls._extract_omegaconf_slices(cfg, source, split)
+        except ImportError:
+            pass
+        return cls._extract_plain_slices(cfg, source, split)
+
+    @classmethod
     def _extract_omegaconf_slices(
-        cls, cfg: Any, yaml_path: Path, split: str
+        cls, cfg: Any, source: str | Path, split: str
     ) -> dict[str, Any]:
         from omegaconf import OmegaConf
 
         env_node = OmegaConf.select(cfg, "env", default=None)
         if env_node is None or not OmegaConf.is_dict(env_node):
-            raise ValueError(f"Expected 'env.{split}' section in {yaml_path}.")
+            raise ValueError(f"Expected 'env.{split}' section in {source}.")
         split_node = OmegaConf.select(cfg, f"env.{split}", default=None)
         if split_node is None or not OmegaConf.is_dict(split_node):
             raise ValueError(
-                f"Expected 'env.{split}' section in {yaml_path}; found keys "
+                f"Expected 'env.{split}' section in {source}; found keys "
                 f"{list(env_node.keys())}."
             )
         split_dict = OmegaConf.to_container(split_node, resolve=True)
         if not isinstance(split_dict, dict):
-            raise ValueError(f"Expected mapping at env.{split} in {yaml_path}.")
+            raise ValueError(f"Expected mapping at env.{split} in {source}.")
 
         sandboxes_node = OmegaConf.select(cfg, "sandboxes", default=None)
         sandboxes = (
@@ -917,9 +945,17 @@ class _YamlConfigLoader:
             if OmegaConf.is_config(env_process_node)
             else env_process_node
         )
-        env_sandbox = OmegaConf.select(cfg, "env.sandbox", default=None)
+        env_sandbox_node = OmegaConf.select(cfg, "env.sandbox", default=None)
+        env_sandbox = (
+            OmegaConf.to_container(env_sandbox_node, resolve=True)
+            if OmegaConf.is_config(env_sandbox_node)
+            else env_sandbox_node
+        )
         env_warm_size = OmegaConf.select(cfg, "env.warm_size", default=None)
         env_idle_timeout_s = OmegaConf.select(cfg, "env.idle_timeout_s", default=None)
+        env_compression = OmegaConf.select(
+            cfg, "env.transport_compression", default=None
+        )
         stage_num_raw = OmegaConf.select(cfg, "rollout.pipeline_stage_num", default=1)
         policy_setup = OmegaConf.select(
             cfg, "actor.model.policy_setup", default=None
@@ -940,6 +976,7 @@ class _YamlConfigLoader:
             "env_sandbox": env_sandbox,
             "env_warm_size": env_warm_size,
             "env_idle_timeout_s": env_idle_timeout_s,
+            "env_compression": env_compression,
             "delay_sampler": delay_sampler,
             "stage_num": max(1, int(stage_num_raw if stage_num_raw is not None else 1)),
             "policy_setup": policy_setup,
@@ -983,24 +1020,24 @@ class _YamlConfigLoader:
     def _extract_plain_slices(
         cls,
         raw_dict: Any,
-        yaml_path: Path,
+        source: str | Path,
         split: str,
         *,
         overrides: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(raw_dict, Mapping):
-            raise ValueError(f"Expected YAML mapping in {yaml_path}.")
+            raise ValueError(f"Expected YAML mapping in {source}.")
         if overrides:
             raw_dict = cls._apply_plain_overrides(raw_dict, overrides)
         env_root = raw_dict.get("env")
         if not isinstance(env_root, Mapping) or split not in env_root:
             raise ValueError(
-                f"Expected 'env.{split}' section in {yaml_path}; found keys "
+                f"Expected 'env.{split}' section in {source}; found keys "
                 f"{list(env_root.keys()) if isinstance(env_root, Mapping) else None}."
             )
         split_dict = env_root[split]
         if not isinstance(split_dict, Mapping):
-            raise ValueError(f"Expected mapping at env.{split} in {yaml_path}.")
+            raise ValueError(f"Expected mapping at env.{split} in {source}.")
         rollout_cfg = raw_dict.get("rollout") or {}
         stage_raw = (
             rollout_cfg.get("pipeline_stage_num", 1)
@@ -1030,6 +1067,7 @@ class _YamlConfigLoader:
             "env_sandbox": env_root.get("sandbox"),
             "env_warm_size": env_root.get("warm_size"),
             "env_idle_timeout_s": env_root.get("idle_timeout_s"),
+            "env_compression": env_root.get("transport_compression"),
             "delay_sampler": env_root.get("delay_sampler"),
             "stage_num": max(1, int(stage_raw if stage_raw is not None else 1)),
             "policy_setup": policy_setup,

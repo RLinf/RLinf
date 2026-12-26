@@ -13,12 +13,14 @@
 # limitations under the License.
 
 import asyncio
+import contextlib
 import contextvars
 import copy
 import json
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, Union
 from uuid import uuid4
 
 from omegaconf import DictConfig
@@ -46,6 +48,10 @@ from rlinf.workers.rollout.session_server.proxy import (
     SessionProxy,
 )
 from rlinf.workers.rollout.utils import green
+
+if TYPE_CHECKING:
+    from rlinf.envs.serving.client import EnvClient
+    from rlinf.scheduler.connection.http import TransportMode
 
 
 @dataclass
@@ -193,11 +199,20 @@ class AgentLoopWorker(Worker):
         # Session server proxy, injected by init_worker when the runner starts
         # a unified SessionServerGroup instead of a generate channel pair.
         self.session_proxy: Optional[SessionProxy] = None
+        # Unified EnvServer endpoint(s), injected by init_worker when the run
+        # uses EnvServer-backed environments.
+        self.env_endpoint: Optional[Union[str, Sequence[str]]] = None
+        self._env_control_client: Optional["EnvClient[Any]"] = None
         # The session of the trajectory whose task is currently running;
         # set per trajectory by the session-path group runner, read by
         # generate.
         self._session_binding = contextvars.ContextVar(
             "rlinf_agent_session_binding", default=None
+        )
+        # Active query group_id for the current trajectory task; read by open_env()
+        # so EnvServer allocations inherit group_id for discard cancellation.
+        self._group_id_binding: contextvars.ContextVar[Any] = contextvars.ContextVar(
+            "rlinf_agent_group_id", default=None
         )
         # Idle-time accounting for the continuous loop: seconds with no
         # in-flight group, accumulated over the window since the last
@@ -215,6 +230,7 @@ class AgentLoopWorker(Worker):
         tool_worker_output_channel: Channel,
         solid_generate_input_channels: dict[str, Channel] = {},
         session_proxy: Optional[SessionProxy] = None,
+        env_endpoint: Optional[Union[str, Sequence[str]]] = None,
     ):
         self.generate_input_channel = generate_input_channel
         self.generate_output_channel = generate_output_channel
@@ -228,6 +244,7 @@ class AgentLoopWorker(Worker):
         # With a SessionProxy, generate and group lifecycle calls go through
         # the unified session server transport instead of the generate channel pair.
         self.session_proxy = session_proxy
+        self.env_endpoint = env_endpoint
         if self.session_proxy is not None:
             self.session_proxy.bind_caller(
                 rank=self._rank,
@@ -239,6 +256,51 @@ class AgentLoopWorker(Worker):
             # The session server returns logprobs only for the assembly
             # check; training reads them from the payload.
             self.return_logprobs = self.return_logprobs and self._verify_assembly
+
+    @property
+    def current_group_id(self) -> Any:
+        """Return the ``group_id`` bound to the current rollout task, if any."""
+        return self._group_id_binding.get()
+
+    def open_env(
+        self,
+        *,
+        endpoint: Optional[Union[str, Sequence[str]]] = None,
+        transport: "TransportMode" = "auto",
+        timeout_s: Optional[float] = None,
+        group_id: Optional[Union[str, int]] = None,
+    ) -> "EnvClient[Any]":
+        """Create an :class:`EnvClient` bound to this worker's :class:`EnvServer` and active ``group_id``."""
+        from rlinf.envs.serving.client import EnvClient
+
+        target = endpoint if endpoint is not None else self.env_endpoint
+        if target is None:
+            raise RuntimeError(
+                "No EnvServer endpoint configured on AgentLoopWorker; configure "
+                "'env:' in YAML or pass env_endpoint to init_worker()."
+            )
+        bound_group_id = group_id if group_id is not None else self.current_group_id
+        return EnvClient(
+            target,
+            transport=transport,
+            timeout_s=timeout_s,
+            default_group_id=bound_group_id,
+        )
+
+    async def _cancel_env_group(self, group_id: Any) -> None:
+        """Best-effort cancel of all EnvServer allocations tagged with ``group_id``."""
+        if self.env_endpoint is None or group_id is None:
+            return
+        try:
+            if self._agentloop_task is not None:
+                if self._env_control_client is None:
+                    self._env_control_client = self.open_env()
+                await self._env_control_client.cancel_group(group_id)
+            else:
+                async with self.open_env() as ctrl:
+                    await ctrl.cancel_group(group_id)
+        except Exception as exc:
+            self.log_warning(f"Failed to cancel EnvServer group {group_id!r}: {exc!r}")
 
     async def generate(
         self,
@@ -405,33 +467,38 @@ class AgentLoopWorker(Worker):
         """
         Run the agent loop for a group of queries.
         """
-        rollout_tasks = []
-        # grpo group_size
-        for _ in range(group_size):
-            task = asyncio.create_task(self.run_one_query(copy.deepcopy(input_ids)))
-            rollout_tasks.append(task)
-
+        token = self._group_id_binding.set(group_id)
         try:
-            task_results = await asyncio.gather(*rollout_tasks)
-            rollout_result = self.get_rollout_result(task_results, answer)
-            if group_id is not None:
-                rollout_result.group_id = group_id
-                rollout_result.task_name = task_name
-            await output_channel.put(rollout_result, async_op=True).async_wait()
-        except GroupDiscarded as e:
-            # Only this failure mode is per-group: record the discard and
-            # let the group end normally. The remaining trajectories of
-            # this group are pointless now; cancel them instead of
-            # letting them finish generating and throwing the data away.
-            if group_id is None:
-                raise
-            for task in rollout_tasks:
-                task.cancel()
-            await asyncio.gather(*rollout_tasks, return_exceptions=True)
-            await output_channel.put(
-                DiscardedGroup(group_id=group_id, reason=e.reason),
-                async_op=True,
-            ).async_wait()
+            rollout_tasks = []
+            # grpo group_size
+            for _ in range(group_size):
+                task = asyncio.create_task(self.run_one_query(copy.deepcopy(input_ids)))
+                rollout_tasks.append(task)
+
+            try:
+                task_results = await asyncio.gather(*rollout_tasks)
+                rollout_result = self.get_rollout_result(task_results, answer)
+                if group_id is not None:
+                    rollout_result.group_id = group_id
+                    rollout_result.task_name = task_name
+                await output_channel.put(rollout_result, async_op=True).async_wait()
+            except GroupDiscarded as e:
+                # Only this failure mode is per-group: record the discard and
+                # let the group end normally. The remaining trajectories of
+                # this group are pointless now; cancel them instead of
+                # letting them finish generating and throwing the data away.
+                if group_id is None:
+                    raise
+                for task in rollout_tasks:
+                    task.cancel()
+                await asyncio.gather(*rollout_tasks, return_exceptions=True)
+                await self._cancel_env_group(group_id)
+                await output_channel.put(
+                    DiscardedGroup(group_id=group_id, reason=e.reason),
+                    async_op=True,
+                ).async_wait()
+        finally:
+            self._group_id_binding.reset(token)
 
     async def run_agentloop_rollout(
         self, input_channel: Channel, output_channel: Channel
@@ -521,6 +588,11 @@ class AgentLoopWorker(Worker):
                     task.cancel()
                 if self._inflight_groups:
                     await asyncio.gather(*self._inflight_groups, return_exceptions=True)
+                if self._env_control_client is not None:
+                    ctrl = self._env_control_client
+                    self._env_control_client = None
+                    with contextlib.suppress(Exception):
+                        await ctrl.close()
                 if self.session_proxy is not None:
                     try:
                         await self.session_proxy.aclose()
@@ -797,42 +869,47 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             return await self._run_session_server_group(
                 input_ids, answer, group_size, group_id, task_name
             )
-        rollout_tasks: list[asyncio.Task[MultiAgentLoopOutput]] = []
-        # grpo group_size
-        for _ in range(group_size):
-            task = asyncio.create_task(
-                self.run_one_query(copy.deepcopy(input_ids), answer=answer)
-            )
-            rollout_tasks.append(task)
-
+        token = self._group_id_binding.set(group_id)
         try:
-            task_results = await asyncio.gather(*rollout_tasks)
+            rollout_tasks: list[asyncio.Task[MultiAgentLoopOutput]] = []
+            # grpo group_size
+            for _ in range(group_size):
+                task = asyncio.create_task(
+                    self.run_one_query(copy.deepcopy(input_ids), answer=answer)
+                )
+                rollout_tasks.append(task)
 
-            # For eval mode, allow multiple samples (group_size=k) to compute pass@k and avg@k
-            extra_fields = self.gen_extra_fields(task_results, answer)
-            rollout_result = self.get_rollout_result(task_results, *extra_fields)
-            if group_id is not None:
-                rollout_result.group_id = group_id
-                rollout_result.task_name = task_name
-            agent_metrics = self.get_rollout_metrics(rollout_result)
+            try:
+                task_results = await asyncio.gather(*rollout_tasks)
 
-            await output_channel.put(rollout_result, async_op=True).async_wait()
-        except GroupDiscarded as e:
-            # Only this failure mode is per-group: record the discard and
-            # let the group end normally. The remaining trajectories of
-            # this group are pointless now; cancel them instead of
-            # letting them finish generating and throwing the data away.
-            if group_id is None:
-                raise
-            for task in rollout_tasks:
-                task.cancel()
-            await asyncio.gather(*rollout_tasks, return_exceptions=True)
-            agent_metrics = {}
-            await output_channel.put(
-                DiscardedGroup(group_id=group_id, reason=e.reason),
-                async_op=True,
-            ).async_wait()
-        return agent_metrics
+                # For eval mode, allow multiple samples (group_size=k) to compute pass@k and avg@k
+                extra_fields = self.gen_extra_fields(task_results, answer)
+                rollout_result = self.get_rollout_result(task_results, *extra_fields)
+                if group_id is not None:
+                    rollout_result.group_id = group_id
+                    rollout_result.task_name = task_name
+                agent_metrics = self.get_rollout_metrics(rollout_result)
+
+                await output_channel.put(rollout_result, async_op=True).async_wait()
+            except GroupDiscarded as e:
+                # Only this failure mode is per-group: record the discard and
+                # let the group end normally. The remaining trajectories of
+                # this group are pointless now; cancel them instead of
+                # letting them finish generating and throwing the data away.
+                if group_id is None:
+                    raise
+                for task in rollout_tasks:
+                    task.cancel()
+                await asyncio.gather(*rollout_tasks, return_exceptions=True)
+                await self._cancel_env_group(group_id)
+                agent_metrics = {}
+                await output_channel.put(
+                    DiscardedGroup(group_id=group_id, reason=e.reason),
+                    async_op=True,
+                ).async_wait()
+            return agent_metrics
+        finally:
+            self._group_id_binding.reset(token)
 
     async def _run_session_server_group(
         self,
@@ -854,25 +931,30 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             f"buffer worker stamps on its requests; got group_id={group_id!r}, "
             f"task_name={task_name!r}"
         )
-        rollout_tasks = [
-            asyncio.create_task(
-                self._run_session_query(
-                    input_ids, answer, group_id, traj_index, task_name, group_size
-                )
-            )
-            for traj_index in range(group_size)
-        ]
+        token = self._group_id_binding.set(group_id)
         try:
-            trajectories = await asyncio.gather(*rollout_tasks)
-        except (GroupDiscarded, SessionDiscardedError) as exc:
-            # The discard is reported by the session server — it discarded
-            # the group already, or does so on this abort. The remaining
-            # trajectories of the group are pointless now; cancel them.
-            for task in rollout_tasks:
-                task.cancel()
-            await asyncio.gather(*rollout_tasks, return_exceptions=True)
-            await self.session_proxy.abort(group_id, exc.reason)
-            return {}
+            rollout_tasks = [
+                asyncio.create_task(
+                    self._run_session_query(
+                        input_ids, answer, group_id, traj_index, task_name, group_size
+                    )
+                )
+                for traj_index in range(group_size)
+            ]
+            try:
+                trajectories = await asyncio.gather(*rollout_tasks)
+            except (GroupDiscarded, SessionDiscardedError) as exc:
+                # The discard is reported by the session server — it discarded
+                # the group already, or does so on this abort. The remaining
+                # trajectories of the group are pointless now; cancel them.
+                for task in rollout_tasks:
+                    task.cancel()
+                await asyncio.gather(*rollout_tasks, return_exceptions=True)
+                await self._cancel_env_group(group_id)
+                await self.session_proxy.abort(group_id, exc.reason)
+                return {}
+        finally:
+            self._group_id_binding.reset(token)
         outputs = [output for _, output, _, _ in trajectories]
         agent_side = [output is not None for output in outputs]
         assert all(agent_side) or not any(agent_side), (

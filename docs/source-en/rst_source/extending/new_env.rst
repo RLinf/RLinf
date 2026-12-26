@@ -12,7 +12,10 @@ Add a custom Python task, a multi-process CPU simulator, a native batched GPU si
      - When to Use
    * - Single-instance task
      - ``Env``
-     - Agent tasks, shell/coding benchmarks, or games where one object runs one episode
+     - Shell/coding tasks or games where one object runs one episode
+   * - Agent task (single or multi-sandbox)
+     - ``AgentEnv`` + ``@tool``
+     - Async agent tasks with one or more named sandboxes, published ports, and automatic MCP serving
    * - Multi-process CPU simulator
      - ``VectorEnv`` + ``BatchVectorEnv``
      - Single-scene CPU simulators (such as MuJoCo, LIBERO, or CALVIN) parallelized across ``N`` worker processes
@@ -161,11 +164,44 @@ When an agent runs untrusted shell commands or modifies files (for example a cod
 
 Implementing ``get_state`` and ``load_state`` lets clients branch episodes with ``client.fork(n)``, combining copy-on-write workspace cloning with your Python episode state. For a ready-made shell environment following this exact pattern, see the built-in ``ShellEnv`` (registered as ``"shell"``).
 
+Agent Env (Multi-Sandbox and MCP Tools)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For async agent tasks such as Code RLVR, SWE-bench, or multi-service web apps, subclass ``AgentEnv``. Access injected sandboxes by role through ``self.sandboxes`` (whether you attach one or several), set ``required_sandboxes`` to validate role names, and mark agent-callable methods with ``@tool``:
+
+.. code-block:: python
+
+   from rlinf.envs import AgentEnv, EvalResult, tool
+
+
+   class AppDbAgentEnv(AgentEnv):
+       required_sandboxes = ("app", "db")
+
+       async def setup(self, sample: dict) -> str:
+           db_addr = self.endpoints["db"].get("pg", "")
+           await self.sandboxes["app"].put_file("db.txt", db_addr.encode())
+           return str(sample.get("prompt", "Fix the API endpoint."))
+
+       @tool
+       async def run_app_cmd(self, command: str) -> str:
+           """Run a shell command inside the app sandbox."""
+           res = await self.sandboxes["app"].exec(command, timeout_s=30.0)
+           return res.stdout
+
+       async def evaluate(self, sample: dict | None = None) -> EvalResult:
+           res = await self.sandboxes["app"].exec(["python3", "check.py"], timeout_s=60.0)
+           passed = res.exit_code == 0
+           return EvalResult(reward=1.0 if passed else 0.0, success=passed)
+
+``EnvServer`` allocates all configured sandboxes atomically (rolling back if any role fails) and serves ``@tool`` methods over MCP Streamable HTTP on the same server URL. Clients pass ``sandbox="<role>"`` on command and file calls, read published ports via ``env.endpoints``, and connect to tools via ``env.mcp_url``.
+
+Inside a ``MultiAgentLoopWorker`` subclass, call ``self.open_env()`` to connect directly to the runner's server; discarding a group cancels its sandboxes automatically. See ``examples/agent/code_rlvr/code_rlvr_env.py`` for a runnable local example.
+
 Call Flow
 ~~~~~~~~~
 
 1. ``EnvServer`` hosts ``num_envs`` single-instance environments and exposes the class's public methods over HTTP.
-2. Depending on whether the class subclasses ``SandboxedEnv`` or plain ``Env``, the server either injects a command/file sandbox into ``self.sandbox`` or hosts the entire instance in a hosting sandbox (such as ``ProcessSandbox``).
+2. Depending on whether the class subclasses ``SandboxedEnv``, ``AgentEnv``, or plain ``Env``, the server injects a single sandbox, injects named sandboxes, or hosts the entire instance in a hosting sandbox (such as ``ProcessSandbox``).
 3. ``EnvClient`` connects, occupies an exclusive instance (or addresses one directly with ``client[i]``), and calls ``reset``, ``step``, ``evaluate``, and custom public methods directly.
 4. Closing or releasing the client frees the instance immediately for subsequent episodes, runs ``on_release`` on warm instances (retiring the instance if cleanup fails, without respawning offloaded ``ProcessSandbox`` instances), and returns healthy recyclable sandboxes to the warm pool.
 

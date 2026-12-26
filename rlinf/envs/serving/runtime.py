@@ -66,7 +66,7 @@ def _build_hosted_env_instance(
     seed_offset: int,
     total_num_processes: int,
     worker_info: Any,
-    sandbox: Sandbox | None,
+    sandboxes: Mapping[str, Sandbox] | None = None,
     stage_index: int = 0,
     stages_per_worker: int = 1,
 ) -> Any:
@@ -82,7 +82,7 @@ def _build_hosted_env_instance(
             seed_offset=seed_offset,
             total_num_processes=total_num_processes,
             worker_info=worker_info,
-            sandbox=sandbox,
+            sandboxes=sandboxes,
         )
 
 
@@ -92,9 +92,9 @@ class _PreparedRuntime:
 
     env: Any | None
     env_layers: tuple[Any, ...]
-    sandbox: Sandbox | None
+    sandboxes: dict[str, Sandbox]
     sandbox_mode: SandboxMode
-    sandbox_caps: SandboxCapabilities | None
+    sandbox_caps_map: dict[str, SandboxCapabilities]
     created_env: bool
     created_sandbox: bool
 
@@ -114,8 +114,9 @@ class EnvRuntimeManager:
         worker_info: Any,
         rank: int,
         warm_size: int,
-        sandbox_blueprint: Sandbox | None,
-        sandbox_caps: SandboxCapabilities | None,
+        sandbox_blueprints: Mapping[str, Sandbox],
+        sandbox_caps_map: Mapping[str, SandboxCapabilities],
+        named_sandboxes: bool,
         explicit_sandbox_override: bool,
         allowed_methods: set[str],
         on_env_committed: Callable[[_HostedEnv, dict[str, Any]], None],
@@ -129,16 +130,25 @@ class EnvRuntimeManager:
         self.worker_info: Any = worker_info
         self.rank: int = rank
         self.warm_size: int = warm_size
-        self.sandbox_blueprint: Sandbox | None = sandbox_blueprint
-        self.sandbox_caps: SandboxCapabilities | None = sandbox_caps
+        self.sandbox_blueprints: dict[str, Sandbox] = dict(sandbox_blueprints)
+        self.sandbox_caps_map: dict[str, SandboxCapabilities] = dict(sandbox_caps_map)
+        self.named_sandboxes: bool = named_sandboxes
         self.explicit_sandbox_override: bool = explicit_sandbox_override
         self.allowed_methods: set[str] = allowed_methods
         self._on_env_committed = on_env_committed
 
-        self.warm_sandboxes: list[Sandbox] = []
+        self.warm_sandboxes_by_role: dict[str, list[Sandbox]] = {}
+        self._warm_roles: tuple[str, ...] = ()
         self.warm_refill_task: asyncio.Task[int] | None = None
         self.pending_teardowns: set[asyncio.Task[None]] = set()
         self.deferred_releases: set[asyncio.Task[None]] = set()
+
+    @property
+    def warm_sandboxes(self) -> list[Sandbox]:
+        """Flat snapshot of standby warm sandboxes across all roles."""
+        return [
+            sb for role_pool in self.warm_sandboxes_by_role.values() for sb in role_pool
+        ]
 
     @property
     def closed(self) -> bool:
@@ -151,11 +161,23 @@ class EnvRuntimeManager:
         return self.manifest.name
 
     @property
+    def warm_count(self) -> int:
+        """Number of complete standby sandbox sets ready for atomic allocation."""
+        if not self.warm_sandboxes_by_role:
+            return 0
+        expected_roles = self._warm_roles or tuple(self.sandbox_blueprints)
+        if expected_roles:
+            return min(
+                len(self.warm_sandboxes_by_role.get(r, ())) for r in expected_roles
+            )
+        return sum(len(sbs) for sbs in self.warm_sandboxes_by_role.values())
+
+    @property
     def sandbox_requires_task_start(self) -> bool:
-        """Return whether the configured sandbox requires per-task start parameters."""
-        return (
-            self.sandbox_blueprint is not None
-            and self.sandbox_blueprint.requires_task_start(self.manifest)
+        """Return whether any configured sandbox requires per-task start parameters."""
+        return any(
+            bp.requires_task_start(self.manifest)
+            for bp in self.sandbox_blueprints.values()
         )
 
     def resolve_factory(self) -> Callable[..., Any]:
@@ -171,26 +193,27 @@ class EnvRuntimeManager:
 
     def sandbox_supports_warm_pool(self) -> bool:
         """Return whether warm standby sandboxes can be pre-started for this environment."""
-        if (
-            self.sandbox_blueprint is None
-            or self.sandbox_caps is None
-            or not self.sandbox_caps.supports_exec
-            or self.sandbox_requires_task_start
-        ):
+        if not self.sandbox_blueprints or self.sandbox_requires_task_start:
             return False
-        _, mode, _ = self.resolve_sandbox_mode(self.resolve_factory())
-        return mode is SandboxMode.INJECT
+        effective_bps, mode, effective_caps = self.resolve_sandboxes_mode(
+            self.resolve_factory()
+        )
+        return (
+            mode is SandboxMode.INJECT
+            and bool(effective_bps)
+            and all(caps.supports_exec for caps in effective_caps.values())
+        )
 
     async def create_sandbox_instance(
         self,
+        blueprint: Sandbox,
         *,
         instance_id: str,
         task: dict[str, Any] | None = None,
         base_workdir: Path | None = None,
     ) -> Sandbox:
         """Clone and start one sandbox instance, closing partial state on failure."""
-        assert self.sandbox_blueprint is not None
-        inst = self.sandbox_blueprint.clone()
+        inst = blueprint.clone()
         spec = SandboxSpec(
             instance_id=instance_id,
             task=dict(task or {}),
@@ -215,46 +238,96 @@ class EnvRuntimeManager:
 
     async def acquire_sandbox(
         self,
+        role: str,
+        blueprint: Sandbox,
         *,
         instance_id: str,
         task: dict[str, Any] | None = None,
     ) -> Sandbox:
-        """Pop a healthy standby sandbox from the warm pool or create a fresh one."""
-        if not self.sandbox_requires_task_start:
+        """Pop a healthy standby sandbox for ``role`` from the warm pool or create one."""
+        if not blueprint.requires_task_start(self.manifest):
             while True:
                 async with self.pool.lock:
-                    sb = self.warm_sandboxes.pop() if self.warm_sandboxes else None
+                    role_pool = self.warm_sandboxes_by_role.get(role)
+                    sb = role_pool.pop() if role_pool else None
                 if sb is None:
                     break
                 if await sb.health():
                     return sb
                 with contextlib.suppress(Exception):
                     await sb.close()
-        return await self.create_sandbox_instance(instance_id=instance_id, task=task)
+        return await self.create_sandbox_instance(
+            blueprint, instance_id=instance_id, task=task
+        )
+
+    async def acquire_sandboxes(
+        self,
+        blueprints: Mapping[str, Sandbox],
+        *,
+        instance_prefix: str,
+        task: dict[str, Any] | None = None,
+    ) -> dict[str, Sandbox]:
+        """Atomically acquire all sandboxes in ``blueprints``, rolling back on partial failure."""
+        acquired: dict[str, Sandbox] = {}
+        try:
+            for role in sorted(blueprints):
+                bp = blueprints[role]
+                inst_id = (
+                    instance_prefix
+                    if len(blueprints) == 1
+                    else f"{instance_prefix}-{role}"
+                )
+                acquired[role] = await self.acquire_sandbox(
+                    role,
+                    bp,
+                    instance_id=inst_id,
+                    task=task,
+                )
+        except BaseException:
+            if acquired:
+                to_close = list(acquired.values())
+                acquired.clear()
+
+                async def _rollback_acquired() -> None:
+                    for sb in to_close:
+                        with contextlib.suppress(Exception):
+                            await sb.close()
+
+                rb_task: asyncio.Task[None] = asyncio.create_task(_rollback_acquired())
+                self.pending_teardowns.add(rb_task)
+                rb_task.add_done_callback(self.pending_teardowns.discard)
+                await asyncio.shield(rb_task)
+            raise
+        return acquired
 
     async def fill_warm_pool(self, target: int) -> int:
-        """Start standby sandboxes until the warm pool reaches ``target``."""
+        """Start standby sandboxes for every role until each warm pool reaches ``target``."""
         if not self.sandbox_supports_warm_pool():
             return 0
+        effective_bps, _, _ = self.resolve_sandboxes_mode(self.resolve_factory())
         created = 0
-        while not self.closed:
-            async with self.pool.lock:
-                if len(self.warm_sandboxes) >= target:
+        for role in sorted(effective_bps):
+            bp = effective_bps[role]
+            while not self.closed:
+                async with self.pool.lock:
+                    role_pool = self.warm_sandboxes_by_role.setdefault(role, [])
+                    if len(role_pool) >= target:
+                        break
+                sb = await self.create_sandbox_instance(
+                    bp, instance_id=f"warm-{role}-{uuid.uuid4().hex[:10]}"
+                )
+                kept = False
+                async with self.pool.lock:
+                    role_pool = self.warm_sandboxes_by_role.setdefault(role, [])
+                    if not self.closed and len(role_pool) < target:
+                        role_pool.append(sb)
+                        kept = True
+                if kept:
+                    created += 1
+                else:
+                    with contextlib.suppress(Exception):
+                        await sb.close()
                     break
-            sb = await self.create_sandbox_instance(
-                instance_id=f"warm-{uuid.uuid4().hex[:10]}"
-            )
-            kept = False
-            async with self.pool.lock:
-                if not self.closed and len(self.warm_sandboxes) < target:
-                    self.warm_sandboxes.append(sb)
-                    kept = True
-            if kept:
-                created += 1
-            else:
-                with contextlib.suppress(Exception):
-                    await sb.close()
-                break
         return created
 
     def schedule_warm_refill(self) -> None:
@@ -304,9 +377,10 @@ class EnvRuntimeManager:
         *,
         env_obj: Any | None,
         env_layers: Sequence[Any] = (),
-        sandbox: Sandbox | None,
+        sandboxes: Sequence[Sandbox] = (),
     ) -> asyncio.Task[None]:
-        """Close uncommitted/displaced env and sandbox in a non-cancellable cleanup task."""
+        """Close uncommitted/displaced env and sandboxes in a non-cancellable cleanup task."""
+        sbs_to_close = tuple(sandboxes)
 
         async def _close() -> None:
             if env_obj is not None:
@@ -314,9 +388,9 @@ class EnvRuntimeManager:
                     await self.invoke_env_hook(
                         entry, env_obj, "close", layers=env_layers or None
                     )
-            if sandbox is not None:
+            for sb in sbs_to_close:
                 with contextlib.suppress(Exception):
-                    await sandbox.close()
+                    await sb.close()
 
         task: asyncio.Task[None] = asyncio.create_task(_close())
         entry.register_cleanup_task(task)
@@ -330,28 +404,27 @@ class EnvRuntimeManager:
         *,
         env_obj: Any | None,
         env_layers: Sequence[Any] = (),
-        sandbox: Sandbox | None,
+        sandboxes: Sequence[Sandbox] = (),
     ) -> None:
         """Await a shielded, entry-tracked close of uncommitted env/sandbox resources."""
-        if env_obj is None and sandbox is None:
+        if env_obj is None and not sandboxes:
             return
         task = self.spawn_uncommitted_close(
-            entry, env_obj=env_obj, env_layers=env_layers, sandbox=sandbox
+            entry, env_obj=env_obj, env_layers=env_layers, sandboxes=sandboxes
         )
         await asyncio.shield(task)
 
-    def resolve_sandbox_mode(
+    def resolve_sandboxes_mode(
         self, factory: Callable[..., Any]
     ) -> tuple[
-        Sandbox | None,
+        dict[str, Sandbox],
         SandboxMode,
-        SandboxCapabilities | None,
+        dict[str, SandboxCapabilities],
     ]:
-        """Resolve ``(effective_sandbox, mode, caps)`` from ``factory`` and sandbox caps.
+        """Resolve ``(effective_sandboxes, mode, caps_map)`` from ``factory`` and sandbox caps.
 
-        - :attr:`SandboxMode.INJECT`: ``SandboxedEnv`` subclasses (``sandbox_mode`` is
-          ``INJECT``) receive an exec/workspace sandbox (``supports_exec=True``) via
-          ``self.sandbox``.
+        - :attr:`SandboxMode.INJECT`: ``SandboxedEnv`` and ``AgentEnv`` subclasses
+          receive exec/workspace sandbox(es) (``supports_exec=True``).
         - :attr:`SandboxMode.HOST`: plain ``Env`` / ``VectorEnv`` classes run inside a
           hosting sandbox (``supports_env_host=True``).
         - :attr:`SandboxMode.NONE`: runs in-process directly inside ``EnvServer``.
@@ -360,15 +433,33 @@ class EnvRuntimeManager:
             _EnvInspector.cfg_get(self.env_cfg, "enable_offload", False)
         )
         proc_cfg = ProcessConfig.from_cfg(self.env_cfg)
-        sb = self.sandbox_blueprint
-        caps = self.sandbox_caps
-        mode = _EnvInspector.resolve_sandbox_mode(self.manifest.name, factory, sb, caps)
+        normalized_bps, mode = _EnvInspector.resolve_sandboxes(
+            self.manifest.name,
+            factory,
+            self.sandbox_blueprints,
+            self.sandbox_caps_map,
+            named=self.named_sandboxes,
+        )
+        normalized_caps: dict[str, SandboxCapabilities] = {}
+        for role, bp in normalized_bps.items():
+            caps = self.sandbox_caps_map.get(role)
+            if (
+                caps is None
+                and not self.named_sandboxes
+                and len(self.sandbox_caps_map) == 1
+            ):
+                caps = next(iter(self.sandbox_caps_map.values()))
+            normalized_caps[role] = caps or type(bp).probe()
+        if normalized_bps:
+            self._warm_roles = tuple(normalized_bps)
         unwrapped_factory = _EnvInspector.unwrap_factory(factory)
         is_physical = self.manifest.physical or _EnvInspector.is_physical(
             unwrapped_factory
         )
         has_coop_stop = _EnvInspector.has_cooperative_stop(unwrapped_factory)
-        if mode is SandboxMode.HOST and isinstance(sb, ProcessSandbox):
+        sole_role = next(iter(normalized_bps)) if len(normalized_bps) == 1 else None
+        sole_sb = normalized_bps[sole_role] if sole_role is not None else None
+        if mode is SandboxMode.HOST and isinstance(sole_sb, ProcessSandbox):
             if is_physical:
                 raise ValueError(
                     f"Cannot host physical environment {self.manifest.name!r} inside "
@@ -382,7 +473,7 @@ class EnvRuntimeManager:
                     "serialize RPCs on one worker thread and cannot deliver out-of-band "
                     "request_stop() calls."
                 )
-        if sb is None:
+        if not normalized_bps:
             if (
                 not is_physical
                 and not has_coop_stop
@@ -396,28 +487,33 @@ class EnvRuntimeManager:
                 )
                 if auto_sb.offload is OffloadMode.NONE:
                     auto_sb = auto_sb.with_offload(OffloadMode.PROCESS_RESPAWN)
-                return auto_sb, SandboxMode.HOST, ProcessSandbox.probe()
-            return None, SandboxMode.NONE, None
+                return (
+                    {"default": auto_sb},
+                    SandboxMode.HOST,
+                    {"default": ProcessSandbox.probe()},
+                )
+            return {}, SandboxMode.NONE, {}
 
         if (
             mode is SandboxMode.HOST
-            and isinstance(sb, ProcessSandbox)
-            and proc_cfg is not None
-            and not self.explicit_sandbox_override
+            and sole_role is not None
+            and isinstance(sole_sb, ProcessSandbox)
         ):
-            sb = ProcessSandbox.from_process_config(
-                proc_cfg,
-                isolate_device=sb.isolate_device or proc_cfg.isolate_device,
-            )
-        if (
-            mode is SandboxMode.HOST
-            and enable_offload
-            and isinstance(sb, ProcessSandbox)
-            and sb.offload is OffloadMode.NONE
-            and _EnvInspector.supports_state_offload(factory)
-        ):
-            sb = sb.with_offload(OffloadMode.PROCESS_RESPAWN)
-        return sb, mode, caps or type(sb).probe()
+            updated_sb = sole_sb
+            if proc_cfg is not None and not self.explicit_sandbox_override:
+                updated_sb = ProcessSandbox.from_process_config(
+                    proc_cfg,
+                    isolate_device=updated_sb.isolate_device or proc_cfg.isolate_device,
+                )
+            if (
+                enable_offload
+                and updated_sb.offload is OffloadMode.NONE
+                and _EnvInspector.supports_state_offload(factory)
+            ):
+                updated_sb = updated_sb.with_offload(OffloadMode.PROCESS_RESPAWN)
+            normalized_bps[sole_role] = updated_sb
+            normalized_caps = {sole_role: normalized_caps[sole_role]}
+        return normalized_bps, mode, normalized_caps
 
     async def prepare_env_runtime(
         self,
@@ -426,30 +522,31 @@ class EnvRuntimeManager:
         task: dict[str, Any] | None = None,
         existing_env: Any | None = None,
         existing_env_layers: tuple[Any, ...] = (),
-        existing_sandbox: Sandbox | None = None,
+        existing_sandboxes: Mapping[str, Sandbox] | None = None,
         existing_sandbox_mode: SandboxMode = SandboxMode.NONE,
-        existing_sandbox_caps: SandboxCapabilities | None = None,
+        existing_sandbox_caps_map: Mapping[str, SandboxCapabilities] | None = None,
     ) -> _PreparedRuntime:
-        """Construct missing env/sandbox into local values without mutating ``entry``."""
+        """Construct missing env/sandboxes into local values without mutating ``entry``."""
         if existing_env is not None:
             return _PreparedRuntime(
                 env=existing_env,
                 env_layers=existing_env_layers or (existing_env,),
-                sandbox=existing_sandbox,
+                sandboxes=dict(existing_sandboxes or {}),
                 sandbox_mode=existing_sandbox_mode,
-                sandbox_caps=existing_sandbox_caps,
+                sandbox_caps_map=dict(existing_sandbox_caps_map or {}),
                 created_env=False,
                 created_sandbox=False,
             )
 
         factory = self.resolve_factory()
-        effective_sb, mode, effective_caps = self.resolve_sandbox_mode(factory)
+        effective_bps, mode, effective_caps = self.resolve_sandboxes_mode(factory)
 
-        sb: Sandbox | None = existing_sandbox
+        sbs: dict[str, Sandbox] = dict(existing_sandboxes or {})
         created_sb = False
-        if mode is SandboxMode.INJECT and sb is None:
-            sb = await self.acquire_sandbox(
-                instance_id=f"env-{entry.env_index}-{uuid.uuid4().hex[:8]}",
+        if mode is SandboxMode.INJECT and not sbs:
+            sbs = await self.acquire_sandboxes(
+                effective_bps,
+                instance_prefix=f"env-{entry.env_index}-{uuid.uuid4().hex[:8]}",
                 task=task,
             )
             created_sb = True
@@ -468,14 +565,14 @@ class EnvRuntimeManager:
                 seed_offset=entry.seed_offset,
                 total_num_processes=entry.total_num_processes,
                 worker_info=self.worker_info,
-                sandbox=sb if mode is SandboxMode.INJECT else None,
+                sandboxes=sbs if mode is SandboxMode.INJECT else None,
                 stage_index=entry.env_index,
                 stages_per_worker=max(1, len(self.pool.envs)),
             )
             if mode is SandboxMode.HOST:
-                assert effective_sb is not None
-                host_sb = effective_sb.clone()
-                sb = host_sb
+                host_role, host_bp = next(iter(effective_bps.items()))
+                host_sb = host_bp.clone()
+                sbs = {host_role: host_sb}
                 created_sb = True
                 host_spec = SandboxSpec(
                     instance_id=f"env-{entry.env_index}-{uuid.uuid4().hex[:8]}",
@@ -516,7 +613,7 @@ class EnvRuntimeManager:
             env_obj = wrapped
             env_layers = tuple(reversed([raw_env, *built_layers]))
         except BaseException:
-            # Close any partially constructed env, wrappers, and sandbox cleanly
+            # Close any partially constructed env, wrappers, and sandboxes cleanly
             # (supporting async close() hooks and surviving repeated cancellations).
             def _schedule_late_close(done_fut: asyncio.Future[Any]) -> None:
                 if done_fut.cancelled():
@@ -528,7 +625,7 @@ class EnvRuntimeManager:
                 if late_obj is None:
                     return
                 self.spawn_uncommitted_close(
-                    entry, env_obj=late_obj, env_layers=(late_obj,), sandbox=None
+                    entry, env_obj=late_obj, env_layers=(late_obj,)
                 )
 
             async def _rollback_prepare() -> None:
@@ -567,9 +664,10 @@ class EnvRuntimeManager:
                         break
                     except Exception:
                         continue
-                if created_sb and sb is not None:
-                    with contextlib.suppress(Exception):
-                        await sb.close()
+                if created_sb and sbs:
+                    for sb in sbs.values():
+                        with contextlib.suppress(Exception):
+                            await sb.close()
 
             rb_task = asyncio.create_task(_rollback_prepare())
             entry.register_cleanup_task(rb_task)
@@ -580,9 +678,9 @@ class EnvRuntimeManager:
         return _PreparedRuntime(
             env=env_obj,
             env_layers=env_layers,
-            sandbox=sb,
+            sandboxes=sbs,
             sandbox_mode=mode,
-            sandbox_caps=effective_caps,
+            sandbox_caps_map=effective_caps,
             created_env=True,
             created_sandbox=created_sb,
         )
@@ -594,17 +692,17 @@ class EnvRuntimeManager:
         env_obj: Any | None = None,
         env_layers: tuple[Any, ...] = (),
         set_env: bool = False,
-        sandbox: Sandbox | None = None,
+        sandboxes: Mapping[str, Sandbox] | None = None,
         sandbox_mode: SandboxMode = SandboxMode.NONE,
-        sandbox_caps: SandboxCapabilities | None = None,
+        sandbox_caps_map: Mapping[str, SandboxCapabilities] | None = None,
         set_sandbox: bool = False,
         sandbox_task: dict[str, Any] | None = None,
         update_meta: bool = True,
-    ) -> tuple[Any | None, tuple[Any, ...], Sandbox | None]:
-        """Atomically swap ``entry``'s env/sandbox under ``pool.lock`` and return displaced objects."""
+    ) -> tuple[Any | None, tuple[Any, ...], list[Sandbox]]:
+        """Atomically swap ``entry``'s env/sandboxes under ``pool.lock`` and return displaced objects."""
         displaced_env: Any | None = None
         displaced_layers: tuple[Any, ...] = ()
-        displaced_sb: Sandbox | None = None
+        displaced_sbs: list[Sandbox] = []
         committed_meta: dict[str, Any] | None = None
         if set_env:
             if entry.env is not None and entry.env is not env_obj:
@@ -631,20 +729,21 @@ class EnvRuntimeManager:
                         layers=resolved_layers,
                     )
         if set_sandbox:
-            if entry.sandbox is not None and entry.sandbox is not sandbox:
-                displaced_sb = entry.sandbox
-            entry.sandbox = sandbox
-            entry.sandbox_mode = (
-                sandbox_mode if sandbox is not None else SandboxMode.NONE
-            )
-            entry.sandbox_caps = sandbox_caps if sandbox is not None else None
+            new_sbs = dict(sandboxes or {})
+            new_ids = {id(sb) for sb in new_sbs.values()}
+            for old_sb in entry.sandboxes.values():
+                if id(old_sb) not in new_ids:
+                    displaced_sbs.append(old_sb)
+            entry.sandboxes = new_sbs
+            entry.sandbox_mode = sandbox_mode if new_sbs else SandboxMode.NONE
+            entry.sandbox_caps_map = dict(sandbox_caps_map or {}) if new_sbs else {}
             entry.sandbox_task = (
-                dict(sandbox_task) if (sandbox is not None and sandbox_task) else None
+                dict(sandbox_task) if (new_sbs and sandbox_task) else None
             )
             entry.paused = False
         if committed_meta is not None:
             self._on_env_committed(entry, committed_meta)
-        return displaced_env, displaced_layers, displaced_sb
+        return displaced_env, displaced_layers, displaced_sbs
 
     async def ensure_env_instance(
         self,
@@ -652,25 +751,25 @@ class EnvRuntimeManager:
         *,
         task: dict[str, Any] | None = None,
     ) -> None:
-        """Create and attach the Python env or sandbox backing ``entry`` (startup path)."""
+        """Create and attach the Python env or sandboxes backing ``entry`` (startup path)."""
         prep = await self.prepare_env_runtime(
             entry,
             task=task,
             existing_env=entry.env,
             existing_env_layers=entry.env_layers,
-            existing_sandbox=entry.sandbox,
+            existing_sandboxes=entry.sandboxes,
             existing_sandbox_mode=entry.sandbox_mode,
-            existing_sandbox_caps=entry.sandbox_caps,
+            existing_sandbox_caps_map=entry.sandbox_caps_map,
         )
         self.commit_env_runtime_locked(
             entry,
             env_obj=prep.env,
             env_layers=prep.env_layers,
             set_env=prep.created_env and prep.env is not None,
-            sandbox=prep.sandbox,
+            sandboxes=prep.sandboxes,
             sandbox_mode=prep.sandbox_mode,
-            sandbox_caps=prep.sandbox_caps,
-            set_sandbox=prep.created_sandbox and prep.sandbox is not None,
+            sandbox_caps_map=prep.sandbox_caps_map,
+            set_sandbox=prep.created_sandbox and bool(prep.sandboxes),
             sandbox_task=task,
         )
 
@@ -749,9 +848,10 @@ class EnvRuntimeManager:
             for task in td.tasks_to_cancel:
                 if not task.done():
                     task.cancel()
-            if td.sandbox is not None and td.entry.is_busy:
-                with contextlib.suppress(Exception):
-                    await td.sandbox.terminate_active_execs()
+            if td.sandboxes and td.entry.is_busy:
+                for sb in td.sandboxes.values():
+                    with contextlib.suppress(Exception):
+                        await sb.terminate_active_execs()
 
             env_to_close = td.env_to_close
             env_layers = td.env_layers
@@ -795,7 +895,7 @@ class EnvRuntimeManager:
                 )
 
             # Retire a warm env that failed to drain instead of returning a dirty instance.
-            retired_host_sb: Sandbox | None = None
+            retired_host_sbs: list[Sandbox] = []
             if not drained and env_to_close is None:
                 async with self.pool.lock:
                     if td.entry.env is not None:
@@ -805,13 +905,13 @@ class EnvRuntimeManager:
                         td.entry.env_layers = ()
                         td.entry.paused = False
                         if (
-                            td.entry.sandbox is not None
+                            td.entry.sandboxes
                             and td.entry.sandbox_mode is SandboxMode.HOST
                         ):
-                            retired_host_sb = td.entry.sandbox
-                            td.entry.sandbox = None
+                            retired_host_sbs = list(td.entry.sandboxes.values())
+                            td.entry.sandboxes.clear()
                             td.entry.sandbox_mode = SandboxMode.NONE
-                            td.entry.sandbox_caps = None
+                            td.entry.sandbox_caps_map.clear()
                 if env_to_close is not None:
                     proc_env = _EnvInspector.find_process_env(
                         env_to_close, layers=env_layers
@@ -879,13 +979,13 @@ class EnvRuntimeManager:
                             td.entry.env_layers = ()
                             td.entry.paused = False
                             if (
-                                td.entry.sandbox is not None
+                                td.entry.sandboxes
                                 and td.entry.sandbox_mode is SandboxMode.HOST
                             ):
-                                retired_host_sb = td.entry.sandbox
-                                td.entry.sandbox = None
+                                retired_host_sbs = list(td.entry.sandboxes.values())
+                                td.entry.sandboxes.clear()
                                 td.entry.sandbox_mode = SandboxMode.NONE
-                                td.entry.sandbox_caps = None
+                                td.entry.sandbox_caps_map.clear()
                     if env_to_close is not None:
                         proc_env = _EnvInspector.find_process_env(
                             env_to_close, layers=env_layers
@@ -917,18 +1017,16 @@ class EnvRuntimeManager:
             can_recycle = td.can_recycle and not self.sandbox_requires_task_start
             if not drained:
                 keep_releasing_until_idle = True
-                deferred_sbs = tuple(
-                    sb for sb in (retired_host_sb, td.sandbox) if sb is not None
-                )
+                deferred_sbs = (*retired_host_sbs, *td.sandboxes.values())
                 self.schedule_deferred_release(
                     td.entry,
                     env_to_close=deferred_env,
                     env_layers=env_layers if deferred_env is not None else (),
                     sandboxes=deferred_sbs,
                 )
-                retired_host_sb = None
+                retired_host_sbs.clear()
                 if (
-                    td.sandbox is not None
+                    td.sandboxes
                     and can_recycle
                     and not self.closed
                     and self.warm_size > 0
@@ -936,37 +1034,40 @@ class EnvRuntimeManager:
                     self.schedule_warm_refill()
                 return
 
-            if retired_host_sb is not None:
+            for host_sb in retired_host_sbs:
                 with contextlib.suppress(Exception):
-                    await retired_host_sb.close()
+                    await host_sb.close()
 
-            if td.sandbox is not None:
+            needs_refill = False
+            for role, sb in td.sandboxes.items():
                 recycled = False
+                role_pool = self.warm_sandboxes_by_role.get(role)
                 if (
                     can_recycle
-                    and td.sandbox.is_recyclable()
+                    and sb.is_recyclable()
                     and not self.closed
-                    and len(self.warm_sandboxes) < self.warm_size
-                    and await td.sandbox.health()
+                    and (len(role_pool) if role_pool is not None else 0)
+                    < self.warm_size
+                    and await sb.health()
                 ):
                     try:
-                        await td.sandbox.reset()
+                        await sb.reset()
                         async with self.pool.lock:
-                            if (
-                                not self.closed
-                                and len(self.warm_sandboxes) < self.warm_size
-                            ):
-                                self.warm_sandboxes.append(td.sandbox)
+                            role_pool = self.warm_sandboxes_by_role.setdefault(role, [])
+                            if not self.closed and len(role_pool) < self.warm_size:
+                                role_pool.append(sb)
                                 recycled = True
                     except Exception:
                         recycled = False
                 if not recycled:
                     try:
-                        await td.sandbox.close()
+                        await sb.close()
                     except BaseException as exc:
                         _record_close_error(exc)
                     if can_recycle and not self.closed and self.warm_size > 0:
-                        self.schedule_warm_refill()
+                        needs_refill = True
+            if needs_refill:
+                self.schedule_warm_refill()
         finally:
             if not keep_releasing_until_idle:
                 async with self.pool.lock:
@@ -1030,8 +1131,9 @@ class EnvRuntimeManager:
                     allocation=alloc,
                     env=entry.env,
                     env_layers=entry.env_layers,
-                    sandbox=entry.sandbox,
-                    exec_sandbox=entry.exec_sandbox,
+                    sandboxes=dict(entry.sandboxes),
+                    sandbox_mode=entry.sandbox_mode,
+                    exec_sandboxes=entry.exec_sandboxes,
                 )
             return await self.pool.await_tracked_op(
                 entry, fn(snap), client_id=client_id
@@ -1164,7 +1266,9 @@ class EnvRuntimeManager:
         is_start: bool | None,
         extra_kwargs: dict[str, Any],
         get_spec_meta: Callable[[], Any],
-    ) -> tuple[_HostedEnv, Any, dict[str, Any]]:
+        build_runtime_payload: Callable[[_HostedEnv, str], dict[str, Any]]
+        | None = None,
+    ) -> tuple[_HostedEnv, Any, dict[str, Any], dict[str, Any]]:
         """Validate ownership, ensure/replace runtime, and run ``reset()`` without mutating allocation."""
         task_dict = dict(options) if isinstance(options, Mapping) else None
         async with self.pool.lock:
@@ -1175,7 +1279,7 @@ class EnvRuntimeManager:
 
         req_task = task_dict or {}
 
-        async def _do_reset() -> tuple[Any, dict[str, Any]]:
+        async def _do_reset() -> tuple[Any, dict[str, Any], dict[str, Any]]:
             async with self.pool.lock:
                 if not self.pool.is_allocation_live_locked(alloc, entry):
                     raise RPCError(
@@ -1184,9 +1288,9 @@ class EnvRuntimeManager:
                     )
                 existing_env = entry.env
                 existing_env_layers = entry.env_layers
-                existing_sb = entry.sandbox
+                existing_sbs = dict(entry.sandboxes)
                 existing_sb_mode = entry.sandbox_mode
-                existing_sb_caps = entry.sandbox_caps
+                existing_sb_caps_map = dict(entry.sandbox_caps_map)
                 existing_sb_task = entry.sandbox_task
 
             existing_proc_env = (
@@ -1195,15 +1299,18 @@ class EnvRuntimeManager:
                 else None
             )
             sb_unhealthy = False
-            if existing_sb is not None:
+            for sb in existing_sbs.values():
                 try:
-                    sb_unhealthy = not await existing_sb.health()
+                    if not await sb.health():
+                        sb_unhealthy = True
+                        break
                 except Exception:
                     sb_unhealthy = True
+                    break
             replace_runtime = (
                 existing_proc_env is not None and not existing_proc_env.is_healthy
             ) or (
-                existing_sb is not None
+                bool(existing_sbs)
                 and (
                     sb_unhealthy
                     or (
@@ -1212,7 +1319,7 @@ class EnvRuntimeManager:
                     )
                     or (
                         existing_sb_mode is SandboxMode.INJECT
-                        and not existing_sb.is_recyclable()
+                        and any(not sb.is_recyclable() for sb in existing_sbs.values())
                     )
                 )
             )
@@ -1221,55 +1328,55 @@ class EnvRuntimeManager:
                 task=task_dict,
                 existing_env=None if replace_runtime else existing_env,
                 existing_env_layers=() if replace_runtime else existing_env_layers,
-                existing_sandbox=None if replace_runtime else existing_sb,
+                existing_sandboxes=None if replace_runtime else existing_sbs,
                 existing_sandbox_mode=(
                     SandboxMode.NONE if replace_runtime else existing_sb_mode
                 ),
-                existing_sandbox_caps=(None if replace_runtime else existing_sb_caps),
+                existing_sandbox_caps_map=(
+                    None if replace_runtime else existing_sb_caps_map
+                ),
             )
             if prep.created_env or prep.created_sandbox:
                 displaced_env: Any | None = None
                 displaced_layers: tuple[Any, ...] = ()
-                displaced_sb: Sandbox | None = None
+                displaced_sbs: list[Sandbox] = []
                 async with self.pool.lock:
                     still_valid = self.pool.is_allocation_live_locked(alloc, entry)
                     if still_valid:
                         (
                             displaced_env,
                             displaced_layers,
-                            displaced_sb,
+                            displaced_sbs,
                         ) = self.commit_env_runtime_locked(
                             entry,
                             env_obj=prep.env,
                             env_layers=prep.env_layers,
                             set_env=prep.created_env and prep.env is not None,
-                            sandbox=prep.sandbox,
+                            sandboxes=prep.sandboxes,
                             sandbox_mode=prep.sandbox_mode,
-                            sandbox_caps=prep.sandbox_caps,
-                            set_sandbox=(
-                                prep.created_sandbox and prep.sandbox is not None
-                            ),
+                            sandbox_caps_map=prep.sandbox_caps_map,
+                            set_sandbox=(prep.created_sandbox and bool(prep.sandboxes)),
                             sandbox_task=task_dict,
                         )
-                if displaced_env is not None or displaced_sb is not None:
+                if displaced_env is not None or displaced_sbs:
                     await self.close_uncommitted_runtime(
                         entry,
                         env_obj=displaced_env,
                         env_layers=displaced_layers,
-                        sandbox=displaced_sb,
+                        sandboxes=displaced_sbs,
                     )
-                    if (
-                        displaced_sb is not None
-                        and not self.closed
-                        and self.warm_size > 0
-                    ):
+                    if displaced_sbs and not self.closed and self.warm_size > 0:
                         self.schedule_warm_refill()
                 if not still_valid:
                     await self.close_uncommitted_runtime(
                         entry,
                         env_obj=prep.env if prep.created_env else None,
                         env_layers=prep.env_layers if prep.created_env else (),
-                        sandbox=prep.sandbox if prep.created_sandbox else None,
+                        sandboxes=(
+                            list(prep.sandboxes.values())
+                            if prep.created_sandbox
+                            else ()
+                        ),
                     )
                     raise RPCError(
                         410,
@@ -1311,17 +1418,22 @@ class EnvRuntimeManager:
                         f"Allocation for client {client_id!r} was cancelled or expired during reset.",
                     )
                 alloc.last_heartbeat = time.monotonic()
-            return obs, info
+                runtime_info = (
+                    build_runtime_payload(entry, client_id)
+                    if build_runtime_payload is not None
+                    else {}
+                )
+            return obs, info, runtime_info
 
         async with entry.op_lock:
-            obs, info = await self.pool.await_tracked_op(
+            obs, info, runtime_info = await self.pool.await_tracked_op(
                 entry,
                 _do_reset(),
                 client_id=client_id,
                 cancelled_status=410,
             )
 
-        return entry, obs, info
+        return entry, obs, info, runtime_info
 
     async def execute_fork(
         self,
@@ -1422,9 +1534,9 @@ class EnvRuntimeManager:
                         400,
                         f"Cannot fork physical environment {self.name!r}.",
                     )
-                parent_sb = parent_entry.sandbox
-                parent_exec_sb = parent_entry.exec_sandbox
-                parent_sb_caps = parent_entry.sandbox_caps
+                parent_sbs = dict(parent_entry.sandboxes)
+                parent_exec_sbs = parent_entry.exec_sandboxes
+                parent_sb_caps_map = dict(parent_entry.sandbox_caps_map)
                 parent_step_count = parent_entry.step_count
                 parent_options = (
                     dict(parent_entry.last_options)
@@ -1439,7 +1551,7 @@ class EnvRuntimeManager:
                 )
                 has_state_api = callable(get_state_fn) and callable(load_state_fn)
                 if (
-                    parent_sb is not None
+                    bool(parent_sbs)
                     or _EnvInspector.find_process_env(
                         parent_env, layers=parent_env_layers
                     )
@@ -1450,11 +1562,12 @@ class EnvRuntimeManager:
                         f"Cannot fork {self.name!r}: sandboxed Env must implement "
                         "get_state() and load_state().",
                     )
-                if parent_exec_sb is not None and parent_exec_sb.workdir is None:
-                    raise RPCError(
-                        400,
-                        f"Sandbox {parent_exec_sb.sandbox_name!r} has no forkable workspace.",
-                    )
+                for role, exec_sb in parent_exec_sbs.items():
+                    if exec_sb.workdir is None:
+                        raise RPCError(
+                            400,
+                            f"Sandbox {exec_sb.sandbox_name!r} (role={role!r}) has no forkable workspace.",
+                        )
                 now = time.monotonic()
                 parent_alloc.last_heartbeat = now
                 for _, b_alloc, _ in target_specs:
@@ -1465,7 +1578,7 @@ class EnvRuntimeManager:
                     tuple[str, _Allocation, _HostedEnv, _PreparedRuntime]
                 ] = []
                 uncommitted_cleanup: list[
-                    tuple[_HostedEnv, Any | None, tuple[Any, ...], Sandbox | None]
+                    tuple[_HostedEnv, Any | None, tuple[Any, ...], list[Sandbox]]
                 ] = []
                 swapped_branches: list[tuple[_HostedEnv, _PreparedRuntime]] = []
 
@@ -1481,34 +1594,42 @@ class EnvRuntimeManager:
 
                     # Phase 1: construct and hydrate every target branch outside pool.lock.
                     for b_cid, b_alloc, b_entry in target_specs:
-                        b_sb: Sandbox | None = None
+                        b_sbs: dict[str, Sandbox] = {}
                         b_sb_mode: SandboxMode = SandboxMode.NONE
-                        b_sb_caps: SandboxCapabilities | None = None
+                        b_sb_caps_map: dict[str, SandboxCapabilities] = {}
                         b_env: Any | None = None
                         b_env_layers: tuple[Any, ...] = ()
                         try:
-                            if parent_exec_sb is not None:
-                                b_sb = await self.create_sandbox_instance(
-                                    instance_id=b_cid,
-                                    task=parent_options,
-                                    base_workdir=parent_exec_sb.workdir,
-                                )
+                            if parent_exec_sbs:
+                                for role in sorted(parent_exec_sbs):
+                                    p_sb = parent_exec_sbs[role]
+                                    inst_id = (
+                                        b_cid
+                                        if len(parent_exec_sbs) == 1
+                                        else f"{b_cid}-{role}"
+                                    )
+                                    b_sbs[role] = await self.create_sandbox_instance(
+                                        p_sb,
+                                        instance_id=inst_id,
+                                        task=parent_options,
+                                        base_workdir=p_sb.workdir,
+                                    )
                                 b_sb_mode = SandboxMode.INJECT
-                                b_sb_caps = parent_sb_caps
+                                b_sb_caps_map = dict(parent_sb_caps_map)
 
                             if has_state_api:
                                 b_prep = await self.prepare_env_runtime(
                                     b_entry,
                                     task=parent_options,
-                                    existing_sandbox=b_sb,
+                                    existing_sandboxes=b_sbs,
                                     existing_sandbox_mode=b_sb_mode,
-                                    existing_sandbox_caps=b_sb_caps,
+                                    existing_sandbox_caps_map=b_sb_caps_map,
                                 )
                                 b_env = b_prep.env
                                 b_env_layers = b_prep.env_layers
-                                b_sb = b_prep.sandbox
+                                b_sbs = b_prep.sandboxes
                                 b_sb_mode = b_prep.sandbox_mode
-                                b_sb_caps = b_prep.sandbox_caps
+                                b_sb_caps_map = b_prep.sandbox_caps_map
                                 await self.invoke_env_hook(
                                     b_entry,
                                     b_env,
@@ -1521,9 +1642,9 @@ class EnvRuntimeManager:
                                     copy.deepcopy, (parent_env, parent_env_layers)
                                 )
                         except BaseException:
-                            if b_env is not None or b_sb is not None:
+                            if b_env is not None or b_sbs:
                                 uncommitted_cleanup.append(
-                                    (b_entry, b_env, b_env_layers, b_sb)
+                                    (b_entry, b_env, b_env_layers, list(b_sbs.values()))
                                 )
                             raise
                         prepared_branches.append(
@@ -1534,18 +1655,18 @@ class EnvRuntimeManager:
                                 _PreparedRuntime(
                                     env=b_env,
                                     env_layers=b_env_layers,
-                                    sandbox=b_sb,
+                                    sandboxes=b_sbs,
                                     sandbox_mode=b_sb_mode,
-                                    sandbox_caps=b_sb_caps,
+                                    sandbox_caps_map=b_sb_caps_map,
                                     created_env=True,
-                                    created_sandbox=b_sb is not None,
+                                    created_sandbox=bool(b_sbs),
                                 ),
                             )
                         )
 
                     # Phase 2: atomically swap hydrated runtimes into target entries under pool.lock.
                     displaced_runtimes: list[
-                        tuple[_HostedEnv, Any | None, tuple[Any, ...], Sandbox | None]
+                        tuple[_HostedEnv, Any | None, tuple[Any, ...], list[Sandbox]]
                     ] = []
                     branches_out: list[dict[str, Any]] = []
                     async with self.pool.lock:
@@ -1566,15 +1687,15 @@ class EnvRuntimeManager:
                                 (
                                     displaced_env,
                                     displaced_layers,
-                                    displaced_sb,
+                                    displaced_sbs,
                                 ) = self.commit_env_runtime_locked(
                                     b_entry,
                                     env_obj=b_rt.env,
                                     env_layers=b_rt.env_layers,
                                     set_env=True,
-                                    sandbox=b_rt.sandbox,
+                                    sandboxes=b_rt.sandboxes,
                                     sandbox_mode=b_rt.sandbox_mode,
-                                    sandbox_caps=b_rt.sandbox_caps,
+                                    sandbox_caps_map=b_rt.sandbox_caps_map,
                                     set_sandbox=True,
                                     sandbox_task=parent_options,
                                     update_meta=False,
@@ -1595,16 +1716,13 @@ class EnvRuntimeManager:
                                         "num_envs": b_entry.num_envs,
                                     }
                                 )
-                                if (
-                                    displaced_env is not None
-                                    or displaced_sb is not None
-                                ):
+                                if displaced_env is not None or displaced_sbs:
                                     displaced_runtimes.append(
                                         (
                                             b_entry,
                                             displaced_env,
                                             displaced_layers,
-                                            displaced_sb,
+                                            displaced_sbs,
                                         )
                                     )
                             prepared_branches.clear()
@@ -1620,9 +1738,9 @@ class EnvRuntimeManager:
                                 d_entry,
                                 env_obj=d_env,
                                 env_layers=d_layers,
-                                sandbox=d_sb,
+                                sandboxes=d_sbs,
                             )
-                            for d_entry, d_env, d_layers, d_sb in displaced_runtimes
+                            for d_entry, d_env, d_layers, d_sbs in displaced_runtimes
                         ]
                         await asyncio.gather(*(asyncio.shield(t) for t in close_tasks))
 
@@ -1653,7 +1771,12 @@ class EnvRuntimeManager:
                     # and spawn entry-tracked cleanup BEFORE awaiting/exiting so concurrent
                     # releases see is_busy=True until uncommitted sandboxes finish closing.
                     cleanup_items = list(uncommitted_cleanup) + [
-                        (b_entry, b_rt.env, b_rt.env_layers, b_rt.sandbox)
+                        (
+                            b_entry,
+                            b_rt.env,
+                            b_rt.env_layers,
+                            list(b_rt.sandboxes.values()),
+                        )
                         for _, _, b_entry, b_rt in prepared_branches
                     ]
                     uncommitted_cleanup.clear()
@@ -1667,20 +1790,21 @@ class EnvRuntimeManager:
                                 layers_to_clean = (
                                     b_rt.env_layers if env_to_clean is not None else ()
                                 )
-                                sb_to_clean = (
-                                    b_rt.sandbox
-                                    if b_entry.sandbox is b_rt.sandbox
-                                    else None
+                                sbs_to_clean = (
+                                    list(b_entry.sandboxes.values())
+                                    if b_entry.sandboxes == b_rt.sandboxes
+                                    and b_rt.sandboxes
+                                    else []
                                 )
                                 if env_to_clean is not None:
                                     b_entry.env = None
                                     b_entry.env_layers = ()
-                                if sb_to_clean is not None:
-                                    b_entry.sandbox = None
+                                if sbs_to_clean:
+                                    b_entry.sandboxes.clear()
                                     b_entry.sandbox_mode = SandboxMode.NONE
-                                    b_entry.sandbox_caps = None
+                                    b_entry.sandbox_caps_map.clear()
                                     b_entry.sandbox_task = None
-                                if env_to_clean is not None or sb_to_clean is not None:
+                                if env_to_clean is not None or sbs_to_clean:
                                     b_entry.is_forked = False
                                     b_entry.step_count = 0
                                     b_entry.last_options = None
@@ -1690,7 +1814,7 @@ class EnvRuntimeManager:
                                             b_entry,
                                             env_to_clean,
                                             layers_to_clean,
-                                            sb_to_clean,
+                                            sbs_to_clean,
                                         )
                                     )
                         swapped_branches.clear()
@@ -1699,10 +1823,10 @@ class EnvRuntimeManager:
                             u_entry,
                             env_obj=u_env,
                             env_layers=u_layers,
-                            sandbox=u_sb,
+                            sandboxes=u_sbs,
                         )
-                        for u_entry, u_env, u_layers, u_sb in cleanup_items
-                        if u_env is not None or u_sb is not None
+                        for u_entry, u_env, u_layers, u_sbs in cleanup_items
+                        if u_env is not None or u_sbs
                     ]
                     if close_tasks:
                         await asyncio.gather(
@@ -1749,34 +1873,43 @@ class EnvRuntimeManager:
                         continue
                     env_obj = entry.env
                     env_layers = entry.env_layers
-                    sb = entry.sandbox
+                    sbs = dict(entry.sandboxes)
                     sb_mode = entry.sandbox_mode
-                    sb_caps = entry.sandbox_caps
+                    sb_caps_map = dict(entry.sandbox_caps_map)
                     was_paused = entry.paused
-                    if env_obj is None and sb is None:
+                    if env_obj is None and not sbs:
                         continue
 
                 async def _toggle(
                     _entry: _HostedEnv = entry,
                     _env_obj: Any = env_obj,
                     _env_layers: tuple[Any, ...] = env_layers,
-                    _sb: Sandbox | None = sb,
+                    _sbs: dict[str, Sandbox] = sbs,
                     _sb_mode: SandboxMode = sb_mode,
-                    _sb_caps: SandboxCapabilities | None = sb_caps,
+                    _sb_caps_map: dict[str, SandboxCapabilities] = sb_caps_map,
                     _was_paused: bool = was_paused,
                 ) -> bool:
                     did_work = False
+                    sole_host = (
+                        next(iter(_sbs.values()))
+                        if (_sb_mode is SandboxMode.HOST and len(_sbs) == 1)
+                        else None
+                    )
+                    sole_host_caps = (
+                        next(iter(_sb_caps_map.values()))
+                        if len(_sb_caps_map) == 1
+                        else None
+                    )
                     if (
-                        _sb is not None
-                        and _sb_mode is SandboxMode.HOST
-                        and not isinstance(_sb, ProcessSandbox)
-                        and _sb_caps is not None
-                        and _sb_caps.supports_pause
+                        sole_host is not None
+                        and not isinstance(sole_host, ProcessSandbox)
+                        and sole_host_caps is not None
+                        and sole_host_caps.supports_pause
                     ):
                         if paused:
-                            await _sb.pause()
+                            await sole_host.pause()
                         else:
-                            await _sb.resume()
+                            await sole_host.resume()
                         did_work = True
                     else:
                         if _env_obj is not None:
@@ -1786,17 +1919,16 @@ class EnvRuntimeManager:
                             if callable(hook_fn):
                                 await _entry.call(hook_fn)
                                 did_work = True
-                        if (
-                            _sb is not None
-                            and _sb_mode is SandboxMode.INJECT
-                            and _sb_caps is not None
-                            and _sb_caps.supports_pause
-                        ):
-                            if paused:
-                                await _sb.pause()
-                            else:
-                                await _sb.resume()
-                            did_work = True
+                        if _sb_mode is SandboxMode.INJECT and _sbs:
+                            for role in sorted(_sbs):
+                                role_sb = _sbs[role]
+                                role_caps = _sb_caps_map.get(role)
+                                if role_caps is not None and role_caps.supports_pause:
+                                    if paused:
+                                        await role_sb.pause()
+                                    else:
+                                        await role_sb.resume()
+                                    did_work = True
                     return did_work or (not paused and _was_paused)
 
                 toggled = await self.pool.await_tracked_op(
@@ -1807,8 +1939,8 @@ class EnvRuntimeManager:
                         if (
                             not entry.is_releasing
                             and entry.env is env_obj
-                            and entry.sandbox is sb
-                            and (entry.env is not None or entry.sandbox is not None)
+                            and entry.sandboxes == sbs
+                            and (entry.env is not None or bool(entry.sandboxes))
                         ):
                             entry.paused = paused
                     count += 1
@@ -1836,7 +1968,8 @@ class EnvRuntimeManager:
         self.pool.envs.clear()
         self.pool.allocations.clear()
 
-        for sb in self.warm_sandboxes:
-            with contextlib.suppress(Exception):
-                await sb.close()
-        self.warm_sandboxes.clear()
+        for role_pool in self.warm_sandboxes_by_role.values():
+            for sb in role_pool:
+                with contextlib.suppress(Exception):
+                    await sb.close()
+        self.warm_sandboxes_by_role.clear()

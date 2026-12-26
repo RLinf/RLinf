@@ -36,14 +36,18 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import inspect
 import json
 import os
 import signal
 import sys
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, overload
+
+from aiohttp import web
 
 from rlinf.cli.launcher import VenvResolver
 from rlinf.scheduler.connection.http import (
@@ -53,8 +57,10 @@ from rlinf.scheduler.connection.http import (
 )
 from rlinf.scheduler.transport.codec import CompressionCodec
 
+from ..agent_env import collect_tools
 from ..env import EvalResult, ShardConfig
 from ..manifest import EnvManifest
+from ..mcp import MCPInvalidParamsError, handle_mcp_request
 from ..process import OffloadMode
 from ..registry import EnvRegistry
 from ..sandbox import (
@@ -109,7 +115,7 @@ class EnvServer(Generic[EnvT]):
         host: str = "127.0.0.1",
         port: int = 0,
         python: str | Path | None = None,
-        sandbox: Sandbox | None = None,
+        sandbox: Sandbox | Mapping[str, Sandbox] | None = None,
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
         env_cfg: Any = None,
@@ -137,7 +143,7 @@ class EnvServer(Generic[EnvT]):
         host: str = "127.0.0.1",
         port: int = 0,
         python: str | Path | None = None,
-        sandbox: Sandbox | None = None,
+        sandbox: Sandbox | Mapping[str, Sandbox] | None = None,
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
         env_cfg: Any = None,
@@ -164,7 +170,7 @@ class EnvServer(Generic[EnvT]):
         host: str = "127.0.0.1",
         port: int = 0,
         python: str | Path | None = None,
-        sandbox: Sandbox | None = None,
+        sandbox: Sandbox | Mapping[str, Sandbox] | None = None,
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
         env_cfg: Any = None,
@@ -191,7 +197,7 @@ class EnvServer(Generic[EnvT]):
         to host multiple batched instances in one server process.
 
         To serve a registered or installed environment by name or YAML config,
-        use :meth:`from_name`, :meth:`from_yaml`, or :meth:`from_manifest`.
+        use :meth:`from_name`, :meth:`from_yaml`, :meth:`from_cfg`, or :meth:`from_manifest`.
         """
         if isinstance(env_cls_or_factory, str):
             raise TypeError(
@@ -218,12 +224,26 @@ class EnvServer(Generic[EnvT]):
         is_physical = bool(
             isinstance(target_cls, type) and getattr(target_cls, "physical", False)
         )
+        manifest_sb: str | dict[str, str] | None = None
+        if isinstance(sandbox, Sandbox):
+            manifest_sb = sandbox.sandbox_name
+        elif (
+            isinstance(sandbox, Mapping)
+            and sandbox
+            and all(
+                isinstance(role, str) and role.strip() and isinstance(sb, Sandbox)
+                for role, sb in sandbox.items()
+            )
+        ):
+            manifest_sb = {
+                role.strip(): sb.sandbox_name for role, sb in sandbox.items()
+            }
         manifest = EnvManifest(
             name=name
             or _EnvInspector.sanitize_env_name(getattr(target_cls, "__name__", None)),
             batched=is_batched,
             physical=is_physical,
-            sandbox=sandbox.sandbox_name if sandbox is not None else None,
+            sandbox=manifest_sb,
             loader=env_cls_or_factory,
         )
         self._init_from_manifest(
@@ -292,7 +312,7 @@ class EnvServer(Generic[EnvT]):
         host: str,
         port: int,
         python: str | Path | None,
-        sandbox: Sandbox | None,
+        sandbox: Sandbox | Mapping[str, Sandbox] | None,
         dir: str | Path,
         warm_size: int,
         env_cfg: Any,
@@ -347,34 +367,40 @@ class EnvServer(Generic[EnvT]):
 
         self._explicit_sandbox_override: bool = sandbox is not None
         if self._cluster is not None or self._federated_endpoints:
-            sandbox_blueprint = SandboxRegistry.resolve_blueprint(
+            sandbox_blueprints, named_sandboxes = SandboxRegistry.resolve_blueprints(
                 manifest, override=sandbox
             )
-            sandbox_caps: SandboxCapabilities | None = None
+            sandbox_caps_map: dict[str, SandboxCapabilities] = {}
         else:
-            sandbox_blueprint, sandbox_caps = SandboxRegistry.resolve_with_caps(
-                manifest, override=sandbox
-            )
-        self._sandbox_blueprint = sandbox_blueprint
+            (
+                sandbox_blueprints,
+                sandbox_caps_map,
+                named_sandboxes,
+            ) = SandboxRegistry.resolve_with_caps(manifest, override=sandbox)
+        self._sandbox_blueprints: dict[str, Sandbox] = sandbox_blueprints
+        self._named_sandboxes: bool = named_sandboxes
+        self._sandbox_blueprint: Sandbox | None = (
+            next(iter(sandbox_blueprints.values()))
+            if len(sandbox_blueprints) == 1
+            else None
+        )
         if len(self._env_devices) > 1:
             if self._cluster is not None:
                 raise ValueError(
                     f"Multiple devices ({self._env_devices!r}) cannot be combined with "
                     "cluster placement; assign per-shard GPUs via placement instead."
                 )
-            if not isinstance(sandbox_blueprint, ProcessSandbox):
+            if not isinstance(self._sandbox_blueprint, ProcessSandbox):
                 raise ValueError(
                     f"Multiple devices ({self._env_devices!r}) require "
                     "ProcessSandbox (sandbox=ProcessSandbox())."
                 )
+        blueprint_warm = max(
+            (int(bp.warm_size) for bp in sandbox_blueprints.values() if bp.warm_size),
+            default=0,
+        )
         self._warm_size = int(
-            sandbox_blueprint.warm_size
-            if (
-                warm_size == 0
-                and sandbox_blueprint is not None
-                and sandbox_blueprint.warm_size
-            )
-            else warm_size
+            blueprint_warm if (warm_size == 0 and blueprint_warm) else warm_size
         )
 
         if (
@@ -424,14 +450,15 @@ class EnvServer(Generic[EnvT]):
             worker_info=self._worker_info,
             rank=self._rank,
             warm_size=self._warm_size,
-            sandbox_blueprint=sandbox_blueprint,
-            sandbox_caps=sandbox_caps,
+            sandbox_blueprints=sandbox_blueprints,
+            sandbox_caps_map=sandbox_caps_map,
+            named_sandboxes=named_sandboxes,
             explicit_sandbox_override=self._explicit_sandbox_override,
             allowed_methods=self._allowed_methods,
             on_env_committed=self._on_env_committed,
         )
         if env_factory is not None and self._cluster is None:
-            self._runtime.resolve_sandbox_mode(env_factory)
+            self._runtime.resolve_sandboxes_mode(env_factory)
 
         self._http_server: HTTPServer | None = None
         self._isolated_proc: IsolatedVenvProcess | None = None
@@ -443,6 +470,8 @@ class EnvServer(Generic[EnvT]):
         self._federated_envs: list[dict[str, Any]] | None = None
         self._start_task: asyncio.Task[None] | None = None
         self._close_task: asyncio.Task[None] | None = None
+        self._bg_loop: asyncio.AbstractEventLoop | None = None
+        self._bg_thread: threading.Thread | None = None
         self._started = False
 
     @staticmethod
@@ -505,7 +534,7 @@ class EnvServer(Generic[EnvT]):
         host: str = "127.0.0.1",
         port: int = 0,
         python: str | Path | None = None,
-        sandbox: Sandbox | None = None,
+        sandbox: Sandbox | Mapping[str, Sandbox] | None = None,
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
         env_cfg: Any = None,
@@ -611,7 +640,7 @@ class EnvServer(Generic[EnvT]):
         host: str = "127.0.0.1",
         port: int = 0,
         python: str | Path | None = None,
-        sandbox: Sandbox | None = None,
+        sandbox: Sandbox | Mapping[str, Sandbox] | None = None,
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
         env_cfg: Any = None,
@@ -648,39 +677,50 @@ class EnvServer(Generic[EnvT]):
             wrappers=wrappers,
         )
 
-    @classmethod
-    def from_yaml(
-        cls,
-        path: str | Path,
-        *,
-        split: str = "train",
-        host: str = "127.0.0.1",
-        port: int = 0,
-        dir: str | Path | None = None,
-        cluster: Cluster | None = None,
-        placement: PlacementStrategy | None = None,
-        compression: CompressionCodec = "none",
-        device: str
-        | int
-        | torch.device
-        | Sequence[str | int | torch.device]
-        | None = None,
-        idle_timeout_s: float | None = None,
-        overrides: Sequence[str] | None = None,
-        wrappers: Sequence[WrapperLike] | None = None,
-    ) -> EnvServer[Any]:
-        """Build an :class:`EnvServer` from an RLinf training or evaluation YAML file."""
-        yaml_path = Path(path).expanduser().resolve()
-        if not yaml_path.is_file():
-            raise FileNotFoundError(f"YAML config not found: {yaml_path}")
-
-        slices = _YamlConfigLoader.load_slices(
-            yaml_path, split=split, overrides=overrides
+    @staticmethod
+    def resolve_endpoint_from_cfg(
+        cfg: Any, *, split: str = "train"
+    ) -> str | tuple[str, ...] | None:
+        """Return configured ``env.<split>.endpoint`` (or ``env.endpoint``) from ``cfg``, if any."""
+        env_cfg = cfg.get("env", None) if isinstance(cfg, Mapping) else None
+        if not isinstance(env_cfg, Mapping):
+            return None
+        split_cfg = env_cfg.get(split, None)
+        raw = (
+            split_cfg.get("endpoint", None) if isinstance(split_cfg, Mapping) else None
         )
+        if raw is None:
+            raw = env_cfg.get("endpoint", None)
+        if raw is None:
+            return None
+        if isinstance(raw, str):
+            return raw
+        plain = _EnvInspector.to_plain_data(raw)
+        if isinstance(plain, list):
+            return tuple(str(u) for u in plain)
+        return str(plain)
+
+    @classmethod
+    def _build_from_slices(
+        cls,
+        slices: Mapping[str, Any],
+        *,
+        source: str | Path,
+        split: str,
+        host: str,
+        port: int,
+        dir: str | Path | None,
+        cluster: Cluster | None,
+        placement: PlacementStrategy | None,
+        compression: CompressionCodec | None,
+        device: str | int | torch.device | Sequence[str | int | torch.device] | None,
+        idle_timeout_s: float | None,
+        wrappers: Sequence[WrapperLike] | None,
+    ) -> EnvServer[Any]:
         split_dict = slices["split_dict"]
         env_name = str(split_dict.get("env_type") or "")
         if not env_name:
-            raise ValueError(f"Missing 'env.{split}.env_type' in {yaml_path}.")
+            raise ValueError(f"Missing 'env.{split}.env_type' in {source}.")
 
         # Derive embodied defaults (such as ManiSkill control_mode) without resolving
         # unrelated actor/runner config keys.
@@ -710,6 +750,16 @@ class EnvServer(Generic[EnvT]):
         raw_total = split_dict_mutable.get("total_num_envs")
         total_num_envs = int(raw_total) if raw_total is not None else 1
         stage_num = int(slices["stage_num"])
+
+        sandboxes = SandboxRegistry.parse_named_configs(slices["sandboxes"])
+        sandbox_ref = (
+            split_dict_mutable.get("sandbox")
+            if split_dict_mutable.get("sandbox") is not None
+            else slices.get("env_sandbox")
+        )
+        sandbox_override = SandboxRegistry.resolve_named_ref(
+            sandbox_ref, sandboxes, path=f"env.{split}"
+        )
 
         resolved_placement = placement
         shard_count = 1
@@ -765,12 +815,6 @@ class EnvServer(Generic[EnvT]):
         ):
             split_dict_mutable["process"] = copy.deepcopy(slices["env_process"])
 
-        sandboxes = SandboxRegistry.parse_named_configs(slices["sandboxes"])
-        sandbox_ref = split_dict_mutable.get("sandbox") or slices.get("env_sandbox")
-        sandbox_override = SandboxRegistry.resolve_named_ref(
-            sandbox_ref, sandboxes, path=f"env.{split}"
-        )
-
         raw_warm = split_dict_mutable.get("warm_size")
         if raw_warm is None:
             raw_warm = slices.get("env_warm_size")
@@ -800,6 +844,15 @@ class EnvServer(Generic[EnvT]):
             raise ValueError(
                 f"Expected positive idle_timeout_s, got {effective_idle_timeout!r}."
             )
+        resolved_compression: CompressionCodec = (
+            compression
+            if compression is not None
+            else (
+                split_dict_mutable.get("transport_compression")
+                or slices.get("env_compression")
+                or "none"
+            )
+        )
         resolved_device = (
             device if device is not None else split_dict_mutable.get("device")
         )
@@ -816,7 +869,7 @@ class EnvServer(Generic[EnvT]):
             env_cfg=split_env_cfg,
             cluster=cluster,
             placement=resolved_placement,
-            compression=compression,
+            compression=resolved_compression,
             device=resolved_device,
             idle_timeout_s=effective_idle_timeout,
             shard=ShardConfig(
@@ -824,6 +877,136 @@ class EnvServer(Generic[EnvT]):
                 total_num_processes=total_instances,
             ),
             wrappers=resolved_wrappers,
+        )
+
+    @classmethod
+    def from_cfg(
+        cls,
+        cfg: Any,
+        *,
+        split: str = "train",
+        host: str = "127.0.0.1",
+        port: int = 0,
+        dir: str | Path | None = None,
+        cluster: Cluster | None = None,
+        placement: PlacementStrategy | None = None,
+        compression: CompressionCodec | None = None,
+        device: str
+        | int
+        | torch.device
+        | Sequence[str | int | torch.device]
+        | None = None,
+        idle_timeout_s: float | None = None,
+        wrappers: Sequence[WrapperLike] | None = None,
+    ) -> EnvServer[Any]:
+        """Build an :class:`EnvServer` from an in-memory RLinf config (``DictConfig`` or dict)."""
+        slices = _YamlConfigLoader.extract_slices_from_cfg(cfg, split=split)
+        return cls._build_from_slices(
+            slices,
+            source="<cfg>",
+            split=split,
+            host=host,
+            port=port,
+            dir=dir,
+            cluster=cluster,
+            placement=placement,
+            compression=compression,
+            device=device,
+            idle_timeout_s=idle_timeout_s,
+            wrappers=wrappers,
+        )
+
+    @classmethod
+    def start_for_runner(
+        cls,
+        cfg: Any,
+        *,
+        split: str = "train",
+        placement: Any = None,
+    ) -> tuple[str | tuple[str, ...] | None, EnvServer[Any] | None]:
+        """Resolve an external endpoint or start a background :class:`EnvServer` for a runner.
+
+        Returns ``(advertised_endpoint, managed_server)``. ``managed_server`` is
+        ``None`` when ``cfg`` declares an external ``endpoint`` or no ``env_type``.
+        """
+        endpoint = cls.resolve_endpoint_from_cfg(cfg, split=split)
+        if endpoint is not None:
+            return endpoint, None
+
+        env_cfg = cfg.get("env", None) if isinstance(cfg, Mapping) else None
+        if not isinstance(env_cfg, Mapping):
+            return None, None
+        split_cfg = env_cfg.get(split, None)
+        if not isinstance(split_cfg, Mapping) or not split_cfg.get("env_type", None):
+            return None, None
+
+        cluster = None
+        env_placement = None
+        if placement is not None and "env" in placement.components:
+            from rlinf.scheduler.cluster import Cluster
+
+            cluster = Cluster()
+            env_placement = placement.get_strategy("env")
+
+        cluster_cfg = cfg.get("cluster", None) if isinstance(cfg, Mapping) else None
+        num_nodes = (
+            int(cluster_cfg.get("num_nodes", 1) or 1)
+            if isinstance(cluster_cfg, Mapping)
+            else 1
+        )
+        host = "0.0.0.0" if (cluster is not None or num_nodes > 1) else "127.0.0.1"
+        server = cls.from_cfg(
+            cfg,
+            split=split,
+            host=host,
+            port=0,
+            cluster=cluster,
+            placement=env_placement,
+        )
+        server.start_background(thread_name=f"rlinf-agent-envsrv-{split}")
+        return server.routable_url(), server
+
+    @classmethod
+    def from_yaml(
+        cls,
+        path: str | Path,
+        *,
+        split: str = "train",
+        host: str = "127.0.0.1",
+        port: int = 0,
+        dir: str | Path | None = None,
+        cluster: Cluster | None = None,
+        placement: PlacementStrategy | None = None,
+        compression: CompressionCodec = "none",
+        device: str
+        | int
+        | torch.device
+        | Sequence[str | int | torch.device]
+        | None = None,
+        idle_timeout_s: float | None = None,
+        overrides: Sequence[str] | None = None,
+        wrappers: Sequence[WrapperLike] | None = None,
+    ) -> EnvServer[Any]:
+        """Build an :class:`EnvServer` from an RLinf training or evaluation YAML file."""
+        yaml_path = Path(path).expanduser().resolve()
+        if not yaml_path.is_file():
+            raise FileNotFoundError(f"YAML config not found: {yaml_path}")
+        slices = _YamlConfigLoader.load_slices(
+            yaml_path, split=split, overrides=overrides
+        )
+        return cls._build_from_slices(
+            slices,
+            source=yaml_path,
+            split=split,
+            host=host,
+            port=port,
+            dir=dir,
+            cluster=cluster,
+            placement=placement,
+            compression=compression,
+            device=device,
+            idle_timeout_s=idle_timeout_s,
+            wrappers=wrappers,
         )
 
     @property
@@ -870,7 +1053,7 @@ class EnvServer(Generic[EnvT]):
             or bool(self._federated_endpoints)
         ):
             return self._external_warm_count
-        return len(self._runtime.warm_sandboxes)
+        return self._runtime.warm_count
 
     @property
     def url(self) -> str:
@@ -880,6 +1063,76 @@ class EnvServer(Generic[EnvT]):
         if self._http_server is not None:
             return self._http_server.url
         raise RuntimeError("EnvServer has not been started yet.")
+
+    def routable_url(self, *, node_ip: str | None = None) -> str:
+        """Return a cross-node reachable HTTP URL when bound to a wildcard host."""
+        raw_url = self.url
+        if self._host not in ("0.0.0.0", "", "::"):
+            return raw_url
+        from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
+
+        resolved_ip = SocketStreamIO.resolve_local_ip(node_ip)
+        port = int(raw_url.rsplit(":", 1)[1])
+        host_part = (
+            f"[{resolved_ip}]"
+            if ":" in resolved_ip and not resolved_ip.startswith("[")
+            else resolved_ip
+        )
+        return f"http://{host_part}:{port}"
+
+    def start_background(self, *, thread_name: str = "rlinf-env-server") -> str:
+        """Start this server on a dedicated daemon event-loop thread and return its URL."""
+        if self.is_running:
+            return self.url
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        def _run_loop() -> None:
+            asyncio.set_event_loop(loop)
+            ready.set()
+            loop.run_forever()
+
+        thread = threading.Thread(target=_run_loop, name=thread_name, daemon=True)
+        thread.start()
+        ready.wait()
+        start_fut = asyncio.run_coroutine_threadsafe(self.start(), loop)
+        try:
+            start_fut.result()
+        except BaseException:
+            start_fut.cancel()
+            with contextlib.suppress(Exception):
+                asyncio.run_coroutine_threadsafe(self.close(), loop).result(
+                    timeout=15.0
+                )
+            with contextlib.suppress(Exception):
+                loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=3.0)
+            if not thread.is_alive() and not loop.is_closed():
+                with contextlib.suppress(Exception):
+                    loop.close()
+            raise
+        self._bg_loop = loop
+        self._bg_thread = thread
+        return self.url
+
+    def stop_background(self, *, timeout_s: float = 30.0) -> None:
+        """Idempotently stop a server started via :meth:`start_background`."""
+        loop = self._bg_loop
+        thread = self._bg_thread
+        self._bg_loop = None
+        self._bg_thread = None
+        if loop is not None and not loop.is_closed():
+            with contextlib.suppress(Exception):
+                asyncio.run_coroutine_threadsafe(self.close(), loop).result(
+                    timeout=timeout_s
+                )
+            with contextlib.suppress(Exception):
+                loop.call_soon_threadsafe(loop.stop)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=3.0)
+        if loop is not None and not loop.is_closed():
+            with contextlib.suppress(Exception):
+                loop.close()
 
     @property
     def is_running(self) -> bool:
@@ -950,6 +1203,26 @@ class EnvServer(Generic[EnvT]):
     def _child_proc(self) -> Any:
         return self._isolated_proc.proc if self._isolated_proc is not None else None
 
+    def _entry_runtime_payload(
+        self, entry: _HostedEnv, client_id: str
+    ) -> dict[str, Any]:
+        """Build published sandbox endpoints and MCP tool metadata."""
+        exec_sbs = entry.exec_sandboxes
+        endpoints = {role: dict(sb.endpoints) for role, sb in exec_sbs.items()}
+        tools_list = (
+            [
+                spec.to_mcp_dict()
+                for spec in collect_tools(entry.env, layers=entry.env_layers)
+            ]
+            if entry.env is not None
+            else []
+        )
+        return {
+            "endpoints": endpoints,
+            "tools": tools_list,
+            "mcp_path": f"/mcp/{client_id}" if tools_list else None,
+        }
+
     async def _handle_health(self) -> dict[str, Any]:
         counts = self._pool.health_summary()
         return {
@@ -962,7 +1235,7 @@ class EnvServer(Generic[EnvT]):
             "active_envs": counts["active_envs"],
             "free_envs": counts["free_envs"],
             "unhealthy_envs": counts["unhealthy_envs"],
-            "warm_count": len(self._runtime.warm_sandboxes),
+            "warm_count": self._runtime.warm_count,
             "paused_envs": counts["paused_envs"],
             "envs": self.env_descriptors(),
             "methods": sorted(self._allowed_methods),
@@ -1026,10 +1299,16 @@ class EnvServer(Generic[EnvT]):
                 group_id=group_id,
                 require_initialized=require_initialized,
             )
+            runtime_info = (
+                self._entry_runtime_payload(entry, alloc.client_id)
+                if (entry.env is not None or bool(entry.exec_sandboxes))
+                else {}
+            )
         return {
             "client_id": alloc.client_id,
             "env_index": entry.env_index,
             "num_envs": entry.num_envs,
+            **runtime_info,
         }
 
     async def _handle_reset(self, payload: Any) -> dict[str, Any]:
@@ -1052,7 +1331,7 @@ class EnvServer(Generic[EnvT]):
             )
         if group_id is None and opt_group_id is not None:
             group_id = opt_group_id
-        entry, obs, info = await self._runtime.execute_reset(
+        entry, obs, info, runtime_info = await self._runtime.execute_reset(
             client_id=client_id,
             env_index=env_index,
             group_id=group_id,
@@ -1062,6 +1341,7 @@ class EnvServer(Generic[EnvT]):
             is_start=body.get("is_start"),
             extra_kwargs=dict(body.get("kwargs") or {}),
             get_spec_meta=lambda: self._meta.get("spec"),
+            build_runtime_payload=self._entry_runtime_payload,
         )
         return {
             "obs": obs,
@@ -1073,6 +1353,7 @@ class EnvServer(Generic[EnvT]):
                 **self._meta,
                 "num_envs": entry.num_envs,
             },
+            **runtime_info,
         }
 
     async def _handle_step(self, payload: Any) -> dict[str, Any]:
@@ -1152,14 +1433,12 @@ class EnvServer(Generic[EnvT]):
         timeout_s = float(raw_timeout) if raw_timeout is not None else None
         cwd = body.get("cwd")
         env_vars = body.get("env")
+        raw_sandbox = body.get("sandbox")
+        sandbox_role = str(raw_sandbox) if raw_sandbox is not None else None
 
         async def _op(snap: _EnvOpSnapshot) -> dict[str, Any]:
-            if snap.exec_sandbox is None:
-                raise RPCError(
-                    400,
-                    f"Environment index {snap.entry.env_index} has no attached sandbox for exec().",
-                )
-            res = await snap.exec_sandbox.exec(
+            target_sb = snap.resolve_exec_sandbox(sandbox_role)
+            res = await target_sb.exec(
                 command,
                 timeout_s=timeout_s,
                 cwd=cwd,
@@ -1177,15 +1456,13 @@ class EnvServer(Generic[EnvT]):
             content = content.encode("utf-8")
         elif isinstance(content, (bytearray, memoryview)):
             content = bytes(content)
+        raw_sandbox = body.get("sandbox")
+        sandbox_role = str(raw_sandbox) if raw_sandbox is not None else None
 
         async def _op(snap: _EnvOpSnapshot) -> dict[str, Any]:
-            if snap.exec_sandbox is None:
-                raise RPCError(
-                    400,
-                    f"Environment index {snap.entry.env_index} has no attached sandbox for put_file().",
-                )
+            target_sb = snap.resolve_exec_sandbox(sandbox_role)
             try:
-                await snap.exec_sandbox.put_file(rel_path, content)
+                await target_sb.put_file(rel_path, content)
             except ValueError as exc:
                 raise RPCError(400, str(exc)) from exc
             return {"ok": True}
@@ -1195,15 +1472,13 @@ class EnvServer(Generic[EnvT]):
     async def _handle_get_file(self, payload: Any) -> dict[str, Any]:
         body, client_id, env_index = self._pool.parse_client_request(payload)
         rel_path = str(body.get("path") or "")
+        raw_sandbox = body.get("sandbox")
+        sandbox_role = str(raw_sandbox) if raw_sandbox is not None else None
 
         async def _op(snap: _EnvOpSnapshot) -> dict[str, Any]:
-            if snap.exec_sandbox is None:
-                raise RPCError(
-                    400,
-                    f"Environment index {snap.entry.env_index} has no attached sandbox for get_file().",
-                )
+            target_sb = snap.resolve_exec_sandbox(sandbox_role)
             try:
-                content = await snap.exec_sandbox.get_file(rel_path)
+                content = await target_sb.get_file(rel_path)
             except ValueError as exc:
                 raise RPCError(400, str(exc)) from exc
             except FileNotFoundError as exc:
@@ -1256,11 +1531,22 @@ class EnvServer(Generic[EnvT]):
                 f"Expected non-empty sequence for 'target_client_ids', got {raw_targets!r}.",
             )
         target_client_ids = [str(item) for item in raw_targets]
-        return await self._runtime.execute_fork(
+        result = await self._runtime.execute_fork(
             client_id=client_id,
             env_index=env_index,
             target_client_ids=target_client_ids,
         )
+        branches = result.get("branches")
+        if isinstance(branches, list):
+            async with self._pool.lock:
+                for item in branches:
+                    b_cid = str(item.get("client_id") or "")
+                    alloc = self._pool.allocations.get(b_cid)
+                    if alloc is None:
+                        continue
+                    b_entry = self._pool.envs[alloc.env_index]
+                    item.update(self._entry_runtime_payload(b_entry, b_cid))
+        return result
 
     async def _handle_rpc(self, payload: Any) -> dict[str, Any]:
         body, client_id, env_index = self._pool.parse_client_request(payload)
@@ -1396,7 +1682,7 @@ class EnvServer(Generic[EnvT]):
         count = int(body.get("count", len(tasks) or self._warm_size))
         target = max(self._warm_size, count)
         created = await self._runtime.fill_warm_pool(target)
-        return {"warm_count": len(self._runtime.warm_sandboxes), "created": created}
+        return {"warm_count": self._runtime.warm_count, "created": created}
 
     async def _handle_cancel_group(self, payload: Any) -> dict[str, Any]:
         body = dict(payload) if isinstance(payload, Mapping) else {}
@@ -1408,6 +1694,83 @@ class EnvServer(Generic[EnvT]):
         if cancel_work:
             await self._runtime.finalize_detached_envs(cancel_work)
         return {"cancelled": cancelled}
+
+    async def _handle_mcp_post(
+        self, payload: Any, params: dict[str, str]
+    ) -> web.Response:
+        """Serve MCP Streamable HTTP JSON-RPC 2.0 requests bound to ``client_id``."""
+        client_id = str(params.get("client_id") or "")
+        async with self._pool.lock:
+            if client_id not in self._pool.allocations:
+                return web.json_response(
+                    {"error": f"Unknown MCP session {client_id!r}."}, status=404
+                )
+
+        async def _list_tools() -> list[dict[str, Any]]:
+            async with self._pool.lock:
+                _, entry = self._pool.resolve_allocated_env_locked(client_id, None)
+                if entry.env is None:
+                    raise RPCError(
+                        400,
+                        f"Environment for client {client_id!r} is not initialized; "
+                        "call reset() first.",
+                    )
+                return [
+                    spec.to_mcp_dict()
+                    for spec in collect_tools(entry.env, layers=entry.env_layers)
+                ]
+
+        async def _call_tool(tool_name: str, arguments: dict[str, Any]) -> Any:
+            async def _op(snap: _EnvOpSnapshot) -> Any:
+                if snap.env is None:
+                    raise RPCError(
+                        400,
+                        f"Environment for client {client_id!r} is not initialized.",
+                    )
+                specs = {
+                    spec.name: spec
+                    for spec in collect_tools(snap.env, layers=snap.env_layers)
+                }
+                spec = specs.get(tool_name)
+                if spec is None:
+                    raise KeyError(
+                        f"Unknown tool {tool_name!r}; available tools: {sorted(specs)}."
+                    )
+                method = _EnvInspector.resolve_method(
+                    snap.env, spec.method_name, layers=snap.env_layers
+                )
+                if not callable(method):
+                    raise RPCError(404, f"Tool method {spec.method_name!r} not found.")
+                try:
+                    inspect.signature(method).bind(**arguments)
+                except TypeError as exc:
+                    raise MCPInvalidParamsError(
+                        f"Invalid arguments for tool {tool_name!r}: {exc}"
+                    ) from None
+                return await snap.entry.call(method, **arguments)
+
+            return await self._runtime.run_env_op(client_id, None, _op)
+
+        status, body = await handle_mcp_request(
+            payload,
+            server_name=self.name,
+            list_tools=_list_tools,
+            call_tool=_call_tool,
+        )
+        if body is None:
+            return web.Response(status=status)
+        return web.json_response(body, status=status)
+
+    async def _handle_mcp_delete(self, params: dict[str, str]) -> web.Response:
+        """Acknowledge MCP session close while leaving EnvClient allocation ownership intact."""
+        client_id = str(params.get("client_id") or "")
+        async with self._pool.lock:
+            exists = client_id in self._pool.allocations
+        if not exists:
+            return web.json_response(
+                {"error": f"Unknown MCP session {client_id!r}."}, status=404
+            )
+        return web.Response(status=204)
 
     def _register_routes(self, http: HTTPServer) -> None:
         http.get("/health", self._handle_health)
@@ -1430,6 +1793,8 @@ class EnvServer(Generic[EnvT]):
         http.post("/resume", self._handle_resume)
         http.post("/prefetch", self._handle_prefetch)
         http.post("/cancel_group", self._handle_cancel_group)
+        http.post("/mcp/{client_id}", self._handle_mcp_post)
+        http.delete("/mcp/{client_id}", self._handle_mcp_delete)
 
     def _is_in_process_local(self) -> bool:
         """Return True when this server hosts environments directly on the caller's event loop."""
@@ -1452,16 +1817,20 @@ class EnvServer(Generic[EnvT]):
 
     def _build_launch_spec(self, *, context: str) -> dict[str, Any]:
         """Build the JSON-serializable launch payload shared by isolated venvs and Ray shards."""
+        serialized_sandbox: dict[str, Any] | None = None
+        if self._explicit_sandbox_override and self._sandbox_blueprints:
+            if self._named_sandboxes:
+                serialized_sandbox = {
+                    role: sb.to_config()
+                    for role, sb in self._sandbox_blueprints.items()
+                }
+            elif self._sandbox_blueprint is not None:
+                serialized_sandbox = self._sandbox_blueprint.to_config()
         return {
             "manifest": self._manifest.to_dict(strict_loader=True, context=context),
             "num_envs": list(self._env_sizes),
             "python": self._python,
-            "sandbox": (
-                self._sandbox_blueprint.to_config()
-                if self._explicit_sandbox_override
-                and self._sandbox_blueprint is not None
-                else None
-            ),
+            "sandbox": serialized_sandbox,
             "dir": str(self._env_dir),
             "warm_size": self._warm_size,
             "env_cfg": _EnvInspector.to_plain_data(self._env_cfg),
@@ -1655,7 +2024,10 @@ class EnvServer(Generic[EnvT]):
                 await self._runtime.ensure_env_instance(entry)
         else:
             factory = self._runtime.resolve_factory()
-            effective_sb, sb_mode, _ = self._runtime.resolve_sandbox_mode(factory)
+            effective_sbs, sb_mode, _ = self._runtime.resolve_sandboxes_mode(factory)
+            sole_sb = (
+                next(iter(effective_sbs.values())) if len(effective_sbs) == 1 else None
+            )
             target_cls = _EnvInspector.unwrap_factory(factory)
             if isinstance(target_cls, type):
                 self._allowed_methods.update(
@@ -1669,8 +2041,8 @@ class EnvServer(Generic[EnvT]):
                     )
             if (
                 sb_mode is SandboxMode.HOST
-                and isinstance(effective_sb, ProcessSandbox)
-                and effective_sb.offload is OffloadMode.PROCESS_RESPAWN
+                and isinstance(sole_sb, ProcessSandbox)
+                and sole_sb.offload is OffloadMode.PROCESS_RESPAWN
             ):
                 self._allowed_methods.update(("offload", "onload"))
             factory_spec = _EnvInspector.extract_factory_spec(factory, self._env_cfg)

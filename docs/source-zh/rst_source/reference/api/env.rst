@@ -15,6 +15,17 @@ Env 接口
    :members:
    :member-order: bysource
 
+.. autoclass:: rlinf.envs.agent_env.AgentEnv
+   :show-inheritance:
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.agent_env.ToolSpec
+   :members:
+   :member-order: bysource
+
+.. autofunction:: rlinf.envs.agent_env.tool
+
 .. autoclass:: rlinf.envs.env.ActionContext
    :members:
    :member-order: bysource
@@ -45,11 +56,11 @@ Env 接口
 --------
 
 .. autoclass:: rlinf.envs.serving.server.EnvServer
-   :members: from_name, from_yaml, from_manifest, from_endpoints, start, close, client, num_envs, env_sizes, wrappers
+   :members: from_name, from_yaml, from_cfg, from_manifest, from_endpoints, start, close, client, num_envs, env_sizes, wrappers
    :member-order: bysource
 
 .. autoclass:: rlinf.envs.serving.client.EnvClient
-   :members: launch, connect, allocate, refresh, release, close, close_env, sync, reset, step, prepare_actions, chunk_step, evaluate, exec, put_file, get_file, pause, resume, prefetch, fork, cancel_group, wrappers
+   :members: launch, connect, allocate, refresh, release, close, close_env, sync, reset, step, prepare_actions, chunk_step, evaluate, exec, put_file, get_file, pause, resume, prefetch, fork, cancel_group, wrappers, endpoints, tools, mcp_url
    :member-order: bysource
 
 .. autoclass:: rlinf.envs.wrappers.spec.WrapperSpec

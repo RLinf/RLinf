@@ -58,9 +58,9 @@ class _HostedEnv:
     device: Any = None
     env: Any = None
     env_layers: tuple[Any, ...] = ()
-    sandbox: Sandbox | None = None
+    sandboxes: dict[str, Sandbox] = field(default_factory=dict)
     sandbox_mode: SandboxMode = SandboxMode.NONE
-    sandbox_caps: SandboxCapabilities | None = None
+    sandbox_caps_map: dict[str, SandboxCapabilities] = field(default_factory=dict)
     executor: ThreadPoolExecutor | None = None
     state: _EnvState = _EnvState.FREE
     owner_id: str | None = None
@@ -76,9 +76,16 @@ class _HostedEnv:
     _idle_event: asyncio.Event | None = None
 
     @property
+    def sandbox(self) -> Sandbox | None:
+        """Sole attached sandbox when this instance has exactly one, else ``None``."""
+        if len(self.sandboxes) == 1:
+            return next(iter(self.sandboxes.values()))
+        return None
+
+    @property
     def paused(self) -> bool:
         """Return whether this hosted environment is currently paused or offloaded."""
-        if self.env is None and self.sandbox is None:
+        if self.env is None and not self.sandboxes:
             return False
         proc_env = _EnvInspector.find_process_env(self.env, layers=self.env_layers)
         if (
@@ -93,14 +100,9 @@ class _HostedEnv:
         self._paused = bool(value)
 
     @property
-    def exec_sandbox(self) -> Sandbox | None:
-        """Injected command/file sandbox attached to this instance, if any."""
-        return self.sandbox if self.sandbox_mode is SandboxMode.INJECT else None
-
-    @property
-    def host_sandbox(self) -> Sandbox | None:
-        """Hosting sandbox owning this instance's runtime, if any."""
-        return self.sandbox if self.sandbox_mode is SandboxMode.HOST else None
+    def exec_sandboxes(self) -> dict[str, Sandbox]:
+        """Injected command/file sandboxes attached to this instance."""
+        return dict(self.sandboxes) if self.sandbox_mode is SandboxMode.INJECT else {}
 
     @property
     def is_free(self) -> bool:
@@ -284,8 +286,33 @@ class _EnvOpSnapshot:
     allocation: _Allocation
     env: Any | None
     env_layers: tuple[Any, ...]
-    sandbox: Sandbox | None
-    exec_sandbox: Sandbox | None
+    sandboxes: dict[str, Sandbox] = field(default_factory=dict)
+    sandbox_mode: SandboxMode = SandboxMode.NONE
+    exec_sandboxes: dict[str, Sandbox] = field(default_factory=dict)
+
+    def resolve_exec_sandbox(self, role: str | None = None) -> Sandbox:
+        """Resolve a target exec sandbox by role name or sole-sandbox default."""
+        if not self.exec_sandboxes:
+            raise RPCError(
+                400,
+                f"Environment index {self.entry.env_index} has no attached sandbox.",
+            )
+        if role is not None:
+            target = self.exec_sandboxes.get(role)
+            if target is None:
+                raise RPCError(
+                    400,
+                    f"Unknown sandbox role {role!r} on environment index "
+                    f"{self.entry.env_index}; available roles: {sorted(self.exec_sandboxes)}.",
+                )
+            return target
+        if len(self.exec_sandboxes) == 1:
+            return next(iter(self.exec_sandboxes.values()))
+        raise RPCError(
+            400,
+            f"Environment index {self.entry.env_index} has multiple sandboxes "
+            f"({sorted(self.exec_sandboxes)}); pass sandbox='<role>' explicitly.",
+        )
 
 
 @dataclass(frozen=True)
@@ -297,7 +324,7 @@ class _EnvTeardown:
     offloaded_proc_to_clear: Any | None = None
     env_to_close: Any | None = None
     env_layers: tuple[Any, ...] = ()
-    sandbox: Sandbox | None = None
+    sandboxes: dict[str, Sandbox] = field(default_factory=dict)
     sandbox_mode: SandboxMode = SandboxMode.NONE
     can_recycle: bool = False
     tasks_to_cancel: tuple[asyncio.Task[Any], ...] = ()
@@ -453,7 +480,7 @@ class EnvPool:
                     f"{existing.env_index}, cannot switch to {env_index}.",
                 )
             entry = self.envs[existing.env_index]
-            if require_initialized and entry.env is None and entry.sandbox is None:
+            if require_initialized and entry.env is None and not entry.sandboxes:
                 raise RPCError(
                     404,
                     f"Environment index {entry.env_index} is not initialized; "
@@ -474,7 +501,7 @@ class EnvPool:
             if (
                 require_initialized
                 and candidate.env is None
-                and candidate.sandbox is None
+                and not candidate.sandboxes
             ):
                 raise RPCError(
                     404,
@@ -485,9 +512,7 @@ class EnvPool:
             free_entries = [e for e in self.envs if e.is_free]
             if require_initialized:
                 ready_free = [
-                    e
-                    for e in free_entries
-                    if e.env is not None or e.sandbox is not None
+                    e for e in free_entries if e.env is not None or bool(e.sandboxes)
                 ]
                 if not ready_free:
                     if not free_entries:
@@ -707,15 +732,15 @@ class EnvPool:
             entry.env_layers = ()
         # Hosting sandboxes share entry.env's lifetime; keep them attached while
         # the hosted instance stays warm across allocations and detach only on close.
-        detach_sb = entry.sandbox is not None and (
+        detach_sb = bool(entry.sandboxes) and (
             close_env or entry.sandbox_mode is SandboxMode.INJECT
         )
-        sb = entry.sandbox if detach_sb else None
+        sbs = dict(entry.sandboxes) if detach_sb else {}
         sb_mode: SandboxMode = entry.sandbox_mode if detach_sb else SandboxMode.NONE
         if detach_sb:
-            entry.sandbox = None
+            entry.sandboxes.clear()
             entry.sandbox_mode = SandboxMode.NONE
-            entry.sandbox_caps = None
+            entry.sandbox_caps_map.clear()
         if close_env or detach_sb:
             entry.paused = False
         can_recycle = allow_recycle and sb_mode is SandboxMode.INJECT and not was_forked
@@ -723,7 +748,7 @@ class EnvPool:
             env_to_release is None
             and offloaded_proc_to_clear is None
             and env_to_close is None
-            and sb is None
+            and not sbs
             and not tasks_to_cancel
             and not entry.is_busy
         ):
@@ -736,7 +761,7 @@ class EnvPool:
             offloaded_proc_to_clear=offloaded_proc_to_clear,
             env_to_close=env_to_close,
             env_layers=env_layers,
-            sandbox=sb,
+            sandboxes=sbs,
             sandbox_mode=sb_mode,
             can_recycle=can_recycle,
             tasks_to_cancel=tuple(tasks_to_cancel),
@@ -776,7 +801,7 @@ class EnvPool:
             )
         )
         should_close_env = (
-            entry.exec_sandbox is not None
+            bool(entry.exec_sandboxes)
             or entry.is_forked
             or is_physical
             or has_busy_stop

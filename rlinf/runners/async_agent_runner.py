@@ -611,6 +611,7 @@ class AsyncAgentRunner(AgentRunner):
                     self._stop_rollouts()
                 except Exception as e:
                     logging.error(f"Stopping rollouts failed: {e}")
+            self._stop_managed_env_server()
             for tool_worker in self.tool_workers:
                 try:
                     tool_worker.stop_server()

@@ -5301,10 +5301,16 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         return cfg
     elif cfg.runner.task_type == "reasoning":
         cfg = validate_reasoning_cfg(cfg)
+        if cfg.get("env", None) is not None or cfg.get("sandboxes", None) is not None:
+            validate_env_sandbox_cfg(cfg)
     elif cfg.runner.task_type == "coding_online_rl":
         cfg = validate_coding_online_rl_cfg(cfg)
+        if cfg.get("env", None) is not None or cfg.get("sandboxes", None) is not None:
+            validate_env_sandbox_cfg(cfg)
     elif cfg.runner.task_type == "reasoning_eval":
         cfg = validate_reasoning_eval_cfg(cfg)
+        if cfg.get("env", None) is not None or cfg.get("sandboxes", None) is not None:
+            validate_env_sandbox_cfg(cfg)
         return cfg
     elif cfg.runner.task_type == "sft":
         cfg = validate_sft_cfg(cfg)
