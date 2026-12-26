@@ -225,6 +225,7 @@ def save_state_dict_sharded_safetensors(
             shard_dict = {}
 
             # (CPU transfer happens here)
+            seen_storage_ptrs: set[int] = set()
             for k in keys:
                 t = state_dict[k]
                 t = t.detach()
@@ -234,6 +235,11 @@ def save_state_dict_sharded_safetensors(
                     t = t.to(dtype=dtype)
                 if not t.is_contiguous():
                     t = t.contiguous()
+                ptr = t.untyped_storage().data_ptr()
+                if ptr in seen_storage_ptrs:
+                    t = t.clone()
+                    ptr = t.untyped_storage().data_ptr()
+                seen_storage_ptrs.add(ptr)
                 shard_dict[k] = t
 
             fname = f"{base_name}-{shard_idx:05d}-of-{num_shards:05d}.safetensors"
@@ -269,6 +275,8 @@ def copy_model_config_and_code(
         ".py",
         ".json",
         ".md",
+        ".jinja",
+        ".txt",
     ),
 ) -> None:
     """
@@ -281,10 +289,13 @@ def copy_model_config_and_code(
 
     for root, _, files in os.walk(model_path):
         for file in files:
-            if file.endswith(suffixes):
-                src_file = os.path.join(root, file)
-                rel_path = os.path.relpath(src_file, model_path)
-                dst_file = os.path.join(save_path, rel_path)
+            if file.endswith(
+                (".safetensors.index.json", ".bin.index.json")
+            ) or not file.endswith(suffixes):
+                continue
+            src_file = os.path.join(root, file)
+            rel_path = os.path.relpath(src_file, model_path)
+            dst_file = os.path.join(save_path, rel_path)
 
-                os.makedirs(os.path.dirname(dst_file), exist_ok=True)
-                shutil.copy2(src_file, dst_file)
+            os.makedirs(os.path.dirname(dst_file), exist_ok=True)
+            shutil.copy2(src_file, dst_file)

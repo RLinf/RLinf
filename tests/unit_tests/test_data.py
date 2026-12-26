@@ -6754,6 +6754,142 @@ def test_rollout_terminal_values_preserve_observations_and_routes(batch_bootstra
     assert completed[2].final_prev_values.tolist() == [[4.0], [6.0]]
 
 
+@pytest.mark.parametrize("lazy_loading", [False, True])
+def test_rpent_planner_reads_each_chat_with_its_own_images(
+    tmp_path, lazy_loading, monkeypatch
+):
+    from transformers import AutoProcessor
+
+    from rlinf.workers.sft.fsdp_vlm_sft_worker import FSDPVlmSftWorker
+
+    image = {"type": "image", "path": "images/scene.png", "media_type": "image/png"}
+    text = {"type": "text", "text": "second view"}
+    calls = [
+        {"id": "a", "name": "look", "arguments": {"view": 2}},
+        {"id": "b", "name": "look", "arguments": {"view": 1}},
+    ]
+    tool = {"name": "look", "description": "Look around"}
+    schema = {"type": "object"}
+    row = {
+        "turn_id": "P2",
+        "tools": [{**tool, "input_schema": schema}],
+        "messages": [
+            {"role": "user", "content": [text]},
+            {"role": "assistant", "content": [], "tool_calls": calls[:1]},
+            {"role": "tool", "tool_call_id": "a", "content": [image, text, image]},
+        ],
+        "target": {"role": "assistant", "content": [], "tool_calls": calls},
+    }
+    paths = []
+    for episode in ("one", "two"):
+        manifest = tmp_path / episode / "samples.jsonl"
+        manifest.parent.mkdir()
+        record = json.dumps({**row, "episode_id": episode})
+        manifest.write_text(f"\n{record}\n \n")
+        (manifest.parent / "report.json").write_text('{"sample_count": 1}\n')
+        paths.append(str(manifest))
+
+    def encode(messages, *, add_generation_prompt, enable_thinking, tools, **kwargs):
+        assert not enable_thinking
+        assert tools == [
+            {"type": "function", "function": {**tool, "parameters": schema}}
+        ]
+        if add_generation_prompt:
+            assert messages[-1]["role"] == "tool"
+            ids = torch.tensor([[1, 2]])
+        else:
+            assert messages[-1]["role"] == "assistant"
+            ids = torch.tensor([[1, 2, 50, 51, 90, 10]])
+        return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+
+    def encode_text(text, *, add_special_tokens):
+        assert not add_special_tokens
+        return {"<|im_end|>": [90], "<|im_end|>\n": [90, 10]}[text]
+
+    processor = Mock()
+    processor.apply_chat_template.side_effect = encode
+    processor.tokenizer.eos_token = "<|im_end|>"
+    processor.tokenizer.encode.side_effect = encode_text
+    processor.tokenizer.decode.side_effect = lambda token_ids, **_: ",".join(
+        map(str, token_ids.tolist())
+    )
+    monkeypatch.setattr(AutoProcessor, "from_pretrained", lambda path: processor)
+    worker = object.__new__(FSDPVlmSftWorker)
+    worker.cfg = OmegaConf.create(
+        {
+            "data": {
+                "type": "vlm",
+                "dataset_name": "rpent_planner_sft",
+                "lazy_loading": lazy_loading,
+                "max_prompt_length": 64,
+                "num_workers": 0,
+            },
+            "actor": {
+                "model": {"model_type": "qwen3_5", "model_path": "test-processor"}
+            },
+        }
+    )
+    worker.micro_batch_size = 1
+    worker.tokenizer = processor.tokenizer
+    loader, _ = worker.build_dataloader(str(tmp_path))
+
+    for item, path in zip(loader.dataset, paths, strict=True):
+        assert item.prompt[~item.label_mask].tolist() == [50, 51, 90]
+        assert item.answer == "50,51"
+        _, history, observation, target = item.prompt_text["messages"]
+        view = {"type": "image", "image": str(Path(path).parent / "images/scene.png")}
+        assert observation["content"] == [view, text, view]
+        assert observation["tool_call_id"] == history["tool_calls"][0]["id"] == "a"
+        assert target["content"] == []
+        assert target["tool_calls"] == [
+            {
+                "type": "function",
+                "id": call["id"],
+                "function": {"name": call["name"], "arguments": call["arguments"]},
+            }
+            for call in calls
+        ]
+
+    eval_loader, _ = worker.build_dataloader(paths, eval_dataset=True)
+    for item in eval_loader.dataset:
+        assert item.prompt.tolist() == [1, 2]
+        assert item.label_mask.tolist() == [True, True]
+        assert item.answer == "50,51"
+
+
+def test_vlm_sft_matches_planner_turns_and_qa_answers():
+    from hydra import compose, initialize_config_dir
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import PreTrainedTokenizerFast
+
+    from rlinf.data.datasets.vlm import Robo2VLMSFTDataset, RPentPlannerSFTDataset
+
+    config_dir = Path(__file__).resolve().parents[2] / "examples/sft/config"
+    with initialize_config_dir(config_dir=str(config_dir), version_base="1.1"):
+        cfg = compose(config_name="qwen3_8_27b_rpent_sft_vlm")
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel({"<|im_end|>": 0})),
+        eos_token="<|im_end|>",
+    )
+    planner = RPentPlannerSFTDataset([], cfg, tokenizer, eval_dataset=True)
+    qa = Robo2VLMSFTDataset([], cfg, tokenizer, eval_dataset=True)
+
+    text = "Picking up the cup."
+    call = (
+        "<tool_call>\n<function=look>\n"
+        "<parameter=view>\nLeft\n</parameter>\n"
+        "</function>\n</tool_call>"
+    )
+    for reply in (text, call, f"{text}\n\n{call}"):
+        assert planner.matches_answer(f"{reply}<|im_end|><|endoftext|>", reply)
+    assert planner.matches_answer(f"<think>plan</think>\n{text}", text)
+    assert not planner.matches_answer(text.rstrip("."), text)
+    assert not planner.matches_answer(call.replace("Left", "left"), call)
+    assert not planner.matches_answer(f"{text}\n\n{call}", call)
+    assert qa.matches_answer("Final answer is: A. Left.<|im_end|>", "A. left")
+
+
 @pytest.mark.parametrize("use_chat_template", [False, True])
 def test_vlm_trend_sft_uses_inference_prefix_without_trailing_assistant(
     use_chat_template,
@@ -6925,6 +7061,27 @@ def test_vlm_collate_stacks_mm_token_type_ids_without_padding():
     assert mm_ids.shape == (2, 5)
     assert torch.equal(mm_ids[0], torch.tensor([0, 1, 1, 0, 0]))
     assert torch.equal(mm_ids[1], torch.tensor([0, 0, 1, 1, 0]))
+
+
+@pytest.mark.parametrize(
+    "text_inputs",
+    [{}, {"pixel_values": None, "image_grid_thw": None, "mm_token_type_ids": None}],
+    ids=["missing", "none"],
+)
+def test_vlm_collate_keeps_images_in_mixed_batches(text_inputs):
+    from rlinf.data.datasets.vlm.collate_fn import collate_fn
+
+    text = _vlm_sft_sample(0, 3, [0, 0, 0])
+    text.multi_modal_inputs = text_inputs
+    image = _vlm_sft_sample(1, 5, [0, 1, 1, 0, 0])
+    mm = collate_fn([text, image])["multi_modal_inputs"]
+    torch.testing.assert_close(
+        mm["pixel_values"], [image.multi_modal_inputs["pixel_values"]]
+    )
+    torch.testing.assert_close(
+        mm["image_grid_thw"], image.multi_modal_inputs["image_grid_thw"]
+    )
+    assert mm["mm_token_type_ids"].tolist() == [[0] * 5, [0, 1, 1, 0, 0]]
 
 
 def test_vlm_collate_still_rejects_unknown_mm_keys():
