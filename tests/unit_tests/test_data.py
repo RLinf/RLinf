@@ -1781,8 +1781,7 @@ def test_env_worker_restores_terminal_observations(array_type, later_reset):
                 "_final_observation": array_type([[False], [True]]),
             }
         )
-    worker = object.__new__(EnvWorker)
-    merged = worker._build_chunk_final_obs([current], infos)
+    merged = EnvWorker._build_chunk_final_obs([current], infos)
 
     expected = observation(7)
     second = observation(11 if later_reset else 1)
@@ -10365,10 +10364,9 @@ def test_batch_resizing_iterator_ragged_dynamic_actor_batch():
     assert metrics["reward_scores_traj"] == pytest.approx(0.75)
 
 
-def test_unified_advantage_estimators_token_rows_match_dense():
+def test_unified_advantage_single_turn_ragged_matches_dense():
     from rlinf.algorithms.registry import calculate_adv_and_returns
 
-    # 1. Single-turn grpo, reinpp, raw: exact match against dense tensors.
     rewards = torch.tensor([1.0, 3.0, 2.0, 4.0])
     dense_mask = torch.ones(4, 6, dtype=torch.bool)
     prompt_pad = torch.tensor([False, False])
@@ -10396,42 +10394,28 @@ def test_unified_advantage_estimators_token_rows_match_dense():
             torch.testing.assert_close(ragged_adv[i][:2], torch.zeros(2))
             torch.testing.assert_close(ragged_adv[i][2:], dense_adv[i])
 
-    # 2. Variable-length reinpp with group baseline and KL penalty places reward
-    # at each sequence's exact final valid token.
-    var_masks = [
-        torch.tensor([False, False, True, True]),
-        torch.tensor([False, True, True, True, True]),
-    ]
-    logprobs = [
-        torch.tensor([0.0, 0.0, -0.5, -0.2]),
-        torch.tensor([0.0, -0.3, -0.4, -0.1, -0.6]),
-    ]
-    ref_logprobs = [
-        torch.tensor([0.0, 0.0, -0.4, -0.2]),
-        torch.tensor([0.0, -0.2, -0.4, -0.2, -0.5]),
-    ]
-    reinpp_adv, _ = calculate_adv_and_returns(
+    # Single valid token under raw normalize_advantages=True must not produce NaN.
+    single_raw, _ = calculate_adv_and_returns(
         task_type="reasoning",
-        adv_type="reinpp",
-        rewards=torch.tensor([1.0, 3.0]),
-        loss_mask=var_masks,
-        group_size=2,
-        use_reinpp_baseline=True,
-        kl_beta=0.1,
-        logprob=logprobs,
-        ref_logprob=ref_logprobs,
-        kl_penalty_type="kl",
+        adv_type="raw",
+        rewards=torch.tensor([2.5]),
+        loss_mask=[torch.tensor([False, False, True])],
+        normalize_advantages=True,
     )
-    assert [len(row) for row in reinpp_adv] == [4, 5]
-    torch.testing.assert_close(reinpp_adv[0][:2], torch.zeros(2))
-    torch.testing.assert_close(reinpp_adv[1][:1], torch.zeros(1))
-    valid_vals = torch.cat([row[m] for row, m in zip(reinpp_adv, var_masks)])
-    torch.testing.assert_close(valid_vals.mean(), torch.tensor(0.0), atol=1e-6, rtol=0)
-    torch.testing.assert_close(
-        valid_vals.var(unbiased=False), torch.tensor(1.0), atol=1e-5, rtol=0
-    )
+    assert torch.isfinite(single_raw[0]).all()
+    torch.testing.assert_close(single_raw[0], torch.zeros(3))
+    with pytest.raises(ValueError, match="Rewards size mismatch"):
+        calculate_adv_and_returns(
+            task_type="reasoning",
+            adv_type="raw",
+            rewards=torch.tensor([1.0, 2.0]),
+            loss_mask=[torch.tensor([False, True])],
+        )
 
-    # 3. Single-turn and multi-turn GAE via unified adv_type="gae".
+
+def test_unified_gae_ragged_matches_dense_and_gae_dynamic():
+    from rlinf.algorithms.registry import calculate_adv_and_returns
+
     values_dense = torch.tensor([[0.2, 0.4, 0.6], [0.1, 0.3, 0.5]])
     dense_gae_mask = torch.ones(2, 3, dtype=torch.bool)
     dense_gae_adv, dense_gae_ret = calculate_adv_and_returns(
@@ -10461,119 +10445,47 @@ def test_unified_advantage_estimators_token_rows_match_dense():
         torch.testing.assert_close(ragged_gae_adv[i][2:], dense_gae_adv[i])
         torch.testing.assert_close(ragged_gae_ret[i][2:], dense_gae_ret[i])
 
-    # Multi-turn GAE through adv_type="gae" matches adv_type="gae_dynamic".
+    # Multi-turn GAE through adv_type="gae" matches adv_type="gae_dynamic",
+    # and integer 0/1 masks match boolean masks.
     mt_mask = [
         torch.tensor([False, True, True]),
         torch.tensor([False, False, False, True]),
     ]
+    mt_int_mask = [row.to(torch.int64) for row in mt_mask]
     mt_values = [
         torch.tensor([0.0, 0.2, 0.3]),
         torch.tensor([0.0, 0.0, 0.0, 0.5]),
     ]
+    base_kwargs = {
+        "task_type": "reasoning",
+        "rewards": torch.tensor([1.0, 1.0]),
+        "values": mt_values,
+        "idx_to_traj": [0, 0],
+        "prompt_lengths": torch.tensor([1, 3]),
+        "gamma": 0.9,
+        "gae_lambda": 0.95,
+        "normalize_advantages": True,
+    }
     gae_adv, gae_ret = calculate_adv_and_returns(
-        task_type="reasoning",
-        adv_type="gae",
-        rewards=torch.tensor([1.0, 1.0]),
-        values=mt_values,
-        loss_mask=mt_mask,
-        idx_to_traj=[0, 0],
-        prompt_lengths=torch.tensor([1, 3]),
-        gamma=0.9,
-        gae_lambda=0.95,
-        normalize_advantages=True,
+        adv_type="gae", loss_mask=mt_mask, **base_kwargs
     )
-    dyn_adv, dyn_ret = calculate_adv_and_returns(
-        task_type="reasoning",
-        adv_type="gae_dynamic",
-        rewards=torch.tensor([1.0, 1.0]),
-        values=mt_values,
-        loss_mask=mt_mask,
-        idx_to_traj=[0, 0],
-        prompt_lengths=torch.tensor([1, 3]),
-        gamma=0.9,
-        gae_lambda=0.95,
-        normalize_advantages=True,
-    )
-    for a, b, c, d in zip(gae_adv, dyn_adv, gae_ret, dyn_ret):
-        torch.testing.assert_close(a, b)
-        torch.testing.assert_close(c, d)
-
-    # Integer 0/1 loss_mask rows must match boolean masks for gae and gae_dynamic.
-    mt_int_mask = [row.to(torch.int64) for row in mt_mask]
-    int_gae_adv, int_gae_ret = calculate_adv_and_returns(
-        task_type="reasoning",
-        adv_type="gae",
-        rewards=torch.tensor([1.0, 1.0]),
-        values=mt_values,
-        loss_mask=mt_int_mask,
-        idx_to_traj=[0, 0],
-        prompt_lengths=torch.tensor([1, 3]),
-        gamma=0.9,
-        gae_lambda=0.95,
-        normalize_advantages=True,
-    )
-    int_dyn_adv, int_dyn_ret = calculate_adv_and_returns(
-        task_type="reasoning",
-        adv_type="gae_dynamic",
-        rewards=torch.tensor([1.0, 1.0]),
-        values=mt_values,
-        loss_mask=mt_int_mask,
-        idx_to_traj=[0, 0],
-        prompt_lengths=torch.tensor([1, 3]),
-        gamma=0.9,
-        gae_lambda=0.95,
-        normalize_advantages=True,
-    )
-    for a, b, c, d, e, f in zip(
-        gae_adv, int_gae_adv, int_dyn_adv, gae_ret, int_gae_ret, int_dyn_ret
+    for adv_type, mask in (
+        ("gae_dynamic", mt_mask),
+        ("gae", mt_int_mask),
+        ("gae_dynamic", mt_int_mask),
     ):
-        torch.testing.assert_close(a, b)
-        torch.testing.assert_close(a, c)
-        torch.testing.assert_close(d, e)
-        torch.testing.assert_close(d, f)
-
-    # 4. Single valid token under raw normalize_advantages=True must not produce NaN.
-    single_raw, _ = calculate_adv_and_returns(
-        task_type="reasoning",
-        adv_type="raw",
-        rewards=torch.tensor([2.5]),
-        loss_mask=[torch.tensor([False, False, True])],
-        normalize_advantages=True,
-    )
-    assert torch.isfinite(single_raw[0]).all()
-    torch.testing.assert_close(single_raw[0], torch.zeros(3))
-    with pytest.raises(ValueError, match="Rewards size mismatch"):
-        calculate_adv_and_returns(
-            task_type="reasoning",
-            adv_type="raw",
-            rewards=torch.tensor([1.0, 2.0]),
-            loss_mask=[torch.tensor([False, True])],
+        other_adv, other_ret = calculate_adv_and_returns(
+            adv_type=adv_type, loss_mask=mask, **base_kwargs
         )
+        for a, b, c, d in zip(gae_adv, other_adv, gae_ret, other_ret):
+            torch.testing.assert_close(a, b)
+            torch.testing.assert_close(c, d)
 
-    # 5. reinpp with normalize_advantages=False keeps raw returns for global DP norm.
-    unnorm_reinpp, _ = calculate_adv_and_returns(
-        task_type="reasoning",
-        adv_type="reinpp",
-        rewards=torch.tensor([1.0, 1.0]),
-        loss_mask=[torch.tensor([False, True, True]), torch.tensor([False, True])],
-        normalize_advantages=False,
-    )
-    torch.testing.assert_close(unnorm_reinpp[0], torch.tensor([0.0, 1.0, 1.0]))
-    torch.testing.assert_close(unnorm_reinpp[1], torch.tensor([0.0, 1.0]))
-
-    # 6. GAE TokenRows supports normalize_returns and validates reward count.
+    # GAE TokenRows supports normalize_returns and validates reward count.
     _, norm_gae_ret = calculate_adv_and_returns(
-        task_type="reasoning",
         adv_type="gae",
-        rewards=torch.tensor([1.0, 1.0]),
-        values=mt_values,
         loss_mask=mt_mask,
-        idx_to_traj=[0, 0],
-        prompt_lengths=torch.tensor([1, 3]),
-        gamma=0.9,
-        gae_lambda=0.95,
-        normalize_advantages=False,
-        normalize_returns=True,
+        **{**base_kwargs, "normalize_advantages": False, "normalize_returns": True},
     )
     valid_norm_ret = torch.cat([row[m] for row, m in zip(norm_gae_ret, mt_mask)])
     torch.testing.assert_close(
@@ -10593,14 +10505,11 @@ def test_unified_advantage_estimators_token_rows_match_dense():
             prompt_lengths=torch.tensor([1, 3]),
         )
 
-    # 7. Unified grpo defaults advantage_mode to "turn" (matching grpo_dynamic),
-    # while explicit "trajectory" equal-weights trajectories regardless of turn count.
-    unbal_masks = [
-        torch.tensor([False, True]),
-        torch.tensor([False, True]),
-        torch.tensor([False, True]),
-        torch.tensor([False, True]),
-    ]
+
+def test_unified_grpo_turn_vs_trajectory_mode():
+    from rlinf.algorithms.registry import calculate_adv_and_returns
+
+    unbal_masks = [torch.tensor([False, True]) for _ in range(4)]
     unbal_rewards = torch.tensor([1.0, 1.0, 1.0, 0.0])
     unbal_traj = [0, 0, 0, 1]
     grpo_default, _ = calculate_adv_and_returns(
@@ -10632,8 +10541,55 @@ def test_unified_advantage_estimators_token_rows_match_dense():
         torch.testing.assert_close(a, b)
     assert not torch.allclose(grpo_default[0], grpo_traj_mode[0])
 
-    # 8. reinpp remaps non-zero-based/gapped idx_to_traj without phantom trajectories
-    # and accumulates KL across turns when kl_beta > 0 on multi-turn trajectories.
+
+def test_unified_reinpp_variable_length_kl_and_trajectory_remapping():
+    from rlinf.algorithms.registry import calculate_adv_and_returns
+
+    # Variable-length reinpp with group baseline and KL penalty normalizes valid tokens.
+    var_masks = [
+        torch.tensor([False, False, True, True]),
+        torch.tensor([False, True, True, True, True]),
+    ]
+    reinpp_adv, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="reinpp",
+        rewards=torch.tensor([1.0, 3.0]),
+        loss_mask=var_masks,
+        group_size=2,
+        use_reinpp_baseline=True,
+        kl_beta=0.1,
+        logprob=[
+            torch.tensor([0.0, 0.0, -0.5, -0.2]),
+            torch.tensor([0.0, -0.3, -0.4, -0.1, -0.6]),
+        ],
+        ref_logprob=[
+            torch.tensor([0.0, 0.0, -0.4, -0.2]),
+            torch.tensor([0.0, -0.2, -0.4, -0.2, -0.5]),
+        ],
+        kl_penalty_type="kl",
+    )
+    assert [len(row) for row in reinpp_adv] == [4, 5]
+    torch.testing.assert_close(reinpp_adv[0][:2], torch.zeros(2))
+    torch.testing.assert_close(reinpp_adv[1][:1], torch.zeros(1))
+    valid_vals = torch.cat([row[m] for row, m in zip(reinpp_adv, var_masks)])
+    torch.testing.assert_close(valid_vals.mean(), torch.tensor(0.0), atol=1e-6, rtol=0)
+    torch.testing.assert_close(
+        valid_vals.var(unbiased=False), torch.tensor(1.0), atol=1e-5, rtol=0
+    )
+
+    # normalize_advantages=False keeps raw returns for global DP normalization.
+    unnorm_reinpp, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="reinpp",
+        rewards=torch.tensor([1.0, 1.0]),
+        loss_mask=[torch.tensor([False, True, True]), torch.tensor([False, True])],
+        normalize_advantages=False,
+    )
+    torch.testing.assert_close(unnorm_reinpp[0], torch.tensor([0.0, 1.0, 1.0]))
+    torch.testing.assert_close(unnorm_reinpp[1], torch.tensor([0.0, 1.0]))
+
+    # Gapped and interleaved idx_to_traj preserve sorted trajectory group boundaries.
+    unbal_masks = [torch.tensor([False, True]) for _ in range(4)]
     gapped_reinpp, _ = calculate_adv_and_returns(
         task_type="reasoning",
         adv_type="reinpp",
@@ -10656,16 +10612,28 @@ def test_unified_advantage_estimators_token_rows_match_dense():
     )
     for a, b in zip(gapped_reinpp, contiguous_reinpp):
         torch.testing.assert_close(a, b)
-    with pytest.raises(ValueError, match="nonnegative trajectory indices"):
-        calculate_adv_and_returns(
-            task_type="reasoning",
-            adv_type="reinpp",
-            rewards=torch.tensor([1.0, 2.0]),
-            loss_mask=mt_mask,
-            group_size=2,
-            idx_to_traj=[-1, 0],
-        )
 
+    interleaved_reinpp, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="reinpp",
+        rewards=torch.tensor([1.0, 10.0, 1.0, 10.0]),
+        loss_mask=unbal_masks,
+        group_size=2,
+        use_reinpp_baseline=True,
+        idx_to_traj=[0, 2, 1, 3],
+        normalize_advantages=False,
+    )
+    for row in interleaved_reinpp:
+        torch.testing.assert_close(row, torch.zeros_like(row))
+
+
+def test_unified_reinpp_multiturn_kl_accumulation_and_validation():
+    from rlinf.algorithms.registry import calculate_adv_and_returns
+
+    mt_mask = [
+        torch.tensor([False, True, True]),
+        torch.tensor([False, False, False, True]),
+    ]
     mt_lp = [
         torch.tensor([0.0, -0.2, -0.5]),
         torch.tensor([0.0, 0.0, 0.0, -0.8]),
@@ -10692,6 +10660,16 @@ def test_unified_advantage_estimators_token_rows_match_dense():
     # episode rewards = [0.05, 0.20, 1.30] => reverse cumsum = [1.55, 1.50, 1.30].
     torch.testing.assert_close(mt_reinpp[0], torch.tensor([0.0, 1.55, 1.50]))
     torch.testing.assert_close(mt_reinpp[1], torch.tensor([0.0, 0.0, 0.0, 1.30]))
+
+    with pytest.raises(ValueError, match="nonnegative trajectory indices"):
+        calculate_adv_and_returns(
+            task_type="reasoning",
+            adv_type="reinpp",
+            rewards=torch.tensor([1.0, 2.0]),
+            loss_mask=mt_mask,
+            group_size=2,
+            idx_to_traj=[-1, 0],
+        )
     with pytest.raises(ValueError, match="prompt_lengths"):
         calculate_adv_and_returns(
             task_type="reasoning",
@@ -10707,20 +10685,170 @@ def test_unified_advantage_estimators_token_rows_match_dense():
             normalize_advantages=False,
         )
 
-    # 9. Out-of-order interleaved idx_to_traj preserves question-group boundaries
-    # under use_reinpp_baseline=True (sorted trajectory IDs, not first-seen order).
-    interleaved_reinpp, _ = calculate_adv_and_returns(
-        task_type="reasoning",
-        adv_type="reinpp",
-        rewards=torch.tensor([1.0, 10.0, 1.0, 10.0]),
-        loss_mask=unbal_masks,
-        group_size=2,
-        use_reinpp_baseline=True,
-        idx_to_traj=[0, 2, 1, 3],
-        normalize_advantages=False,
+
+@pytest.mark.cpu_only
+def test_env_layout_partition_and_weighting_invariants_property() -> None:
+    """Hypothesis property test: EnvLayout partitions ranks cleanly and preserves trajectory weighting."""
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+    from omegaconf import OmegaConf
+
+    from rlinf.envs.layout import EnvLayout
+
+    env_spec_st = st.tuples(
+        st.integers(min_value=1, max_value=4),  # rank width
+        st.integers(min_value=1, max_value=4),  # rollout_epoch
+        st.integers(min_value=4, max_value=32),  # max_steps_per_rollout_epoch
+        st.integers(min_value=4, max_value=32),  # max_episode_steps
+        st.booleans(),  # auto_reset
+        st.booleans(),  # ignore_terminations
     )
-    for row in interleaved_reinpp:
-        torch.testing.assert_close(row, torch.zeros_like(row))
+
+    @settings(
+        max_examples=80,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        envs_per_rank=st.integers(min_value=1, max_value=4),
+        specs=st.lists(env_spec_st, min_size=1, max_size=5),
+    )
+    def _check(
+        envs_per_rank: int,
+        specs: list[tuple[int, int, int, int, bool, bool]],
+    ) -> None:
+        world_size = sum(width for width, *_ in specs)
+        envs_cfg = {
+            f"env_{idx}": {
+                "env_type": "maniskill",
+                "total_num_envs": width * envs_per_rank,
+                "rollout_epoch": epoch,
+                "max_steps_per_rollout_epoch": max_steps,
+                "max_episode_steps": max_ep,
+                "auto_reset": auto_reset,
+                "ignore_terminations": ignore_term,
+                "group_size": idx + 1,
+            }
+            for idx, (
+                width,
+                epoch,
+                max_steps,
+                max_ep,
+                auto_reset,
+                ignore_term,
+            ) in enumerate(specs)
+        }
+        layout = EnvLayout(
+            OmegaConf.create({"envs": envs_cfg}), world_size, "env.train"
+        )
+
+        covered: list[int] = []
+        for spec in layout.specs:
+            covered.extend(spec.ranks)
+            assert spec.cfg.total_num_envs == len(spec.ranks) * envs_per_rank
+            assert layout.spec(spec.name) == spec
+        assert covered == list(range(world_size))
+
+        for rank in range(world_size):
+            assignment = layout.assign(rank)
+            spec = layout.spec_of_rank(rank)
+            assert assignment.name == spec.name
+            assert assignment.world_size == len(spec.ranks)
+            assert assignment.rank == rank - spec.ranks.start
+
+        mode_fields = layout.mode_fields()
+        assert mode_fields["total_num_envs"] == world_size * envs_per_rank
+
+        sample_lens = layout.reference_lengths("sample")
+        traj_lens = layout.reference_lengths("trajectory")
+        assert len(set(traj_lens.values())) == 1
+        counts = {
+            spec.name: spec.cfg.total_num_envs * spec.cfg.rollout_epoch
+            for spec in layout.specs
+        }
+        assert sum(counts[k] * traj_lens[k] for k in counts) == pytest.approx(
+            sum(counts[k] * sample_lens[k] for k in counts)
+        )
+
+    _check()
+
+
+@pytest.mark.cpu_only
+def test_terminal_obs_and_reward_scatter_invariants_property() -> None:
+    """Hypothesis property test: EnvWorker terminal obs restoration and sparse reward scattering."""
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    @settings(
+        max_examples=80,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        num_envs=st.integers(min_value=1, max_value=6),
+        num_steps=st.integers(min_value=1, max_value=5),
+        seed=st.integers(min_value=0, max_value=10_000),
+    )
+    def _check(num_envs: int, num_steps: int, seed: int) -> None:
+        gen = torch.Generator().manual_seed(seed)
+        last_states = torch.randn((num_envs, 3), generator=gen)
+        last_obs = {
+            "states": last_states.clone(),
+            "task_descriptions": [f"cur-{i}" for i in range(num_envs)],
+        }
+        infos: list[dict[str, object]] = []
+        expected_states = last_states.clone()
+        expected_tasks = list(last_obs["task_descriptions"])
+        for step in range(num_steps):
+            reset_mask = torch.randint(0, 2, (num_envs,), generator=gen).bool()
+            term_states = torch.randn((num_envs, 3), generator=gen)
+            term_tasks = [f"term-{step}-{i}" for i in range(num_envs)]
+            infos.append(
+                {
+                    "final_observation": {
+                        "states": term_states,
+                        "task_descriptions": term_tasks,
+                    },
+                    "_final_observation": reset_mask,
+                }
+            )
+            expected_states[reset_mask] = term_states[reset_mask]
+            for idx in torch.nonzero(reset_mask, as_tuple=False).flatten().tolist():
+                expected_tasks[idx] = term_tasks[idx]
+
+        merged = EnvWorker._build_chunk_final_obs([last_obs], infos)
+        assert torch.equal(merged["states"], expected_states)
+        assert merged["task_descriptions"] == expected_tasks
+        assert torch.equal(last_obs["states"], last_states)
+
+        from rlinf.data.schema.embodied_types import EnvTransition
+
+        dones = torch.randint(0, 2, (num_envs, num_steps), generator=gen).bool()
+        reward_out = torch.randn((num_envs,), generator=gen)
+        env_out = EnvOutput(
+            obs={},
+            transition=EnvTransition(
+                rewards=torch.zeros((num_envs, num_steps), dtype=reward_out.dtype),
+                dones=dones,
+            ),
+        )
+        scattered = EnvWorker._scatter_terminal_reward_output(env_out, reward_out)
+        assert scattered.shape == (num_envs, num_steps)
+        for env_idx in range(num_envs):
+            if dones[env_idx].any():
+                first_done = int(
+                    torch.nonzero(dones[env_idx], as_tuple=False)[0].item()
+                )
+                assert scattered[env_idx, first_done].item() == pytest.approx(
+                    reward_out[env_idx].item()
+                )
+                assert scattered[env_idx].sum().item() == pytest.approx(
+                    reward_out[env_idx].item()
+                )
+            else:
+                assert torch.equal(scattered[env_idx], torch.zeros(num_steps))
+
+    _check()
 
 
 @pytest.mark.cpu_only

@@ -888,7 +888,8 @@ class EnvWorker(Worker):
         )
         return env_output, env_info
 
-    def _build_chunk_final_obs(self, obs_list, infos_list):
+    @staticmethod
+    def _build_chunk_final_obs(obs_list, infos_list):
         """Copy the last observation and restore completed environments' terminal rows."""
         if not isinstance(obs_list, (list, tuple)) or len(obs_list) == 0:
             return None
@@ -1066,8 +1067,8 @@ class EnvWorker(Worker):
             reward_env_infos[key] = clone_nested_to_cpu(env_infos[key])
         return reward_env_infos
 
+    @staticmethod
     def _scatter_terminal_reward_output(
-        self,
         env_output: EnvOutput,
         reward_output: torch.Tensor,
     ) -> torch.Tensor:
@@ -1478,8 +1479,8 @@ class EnvWorker(Worker):
             # and rollout reload finish.
             self._prefetched_train_bootstrap = self.bootstrap_step()
 
+    @staticmethod
     def record_env_metrics(
-        self,
         env_metrics: dict[str, list],
         env_info: dict[str, Any],
     ):
