@@ -41,8 +41,6 @@ from ..hardware import AcceleratorType, AcceleratorUtil
 from .codec import BinaryFrameCodec
 
 if TYPE_CHECKING:
-    from contextlib import AbstractContextManager
-
     from torch._C._distributed_c10d import Backend as C10dBackend
     from torch._C._distributed_c10d import ProcessGroup, Store, Work
     from torch.distributed.distributed_c10d import Backend
@@ -54,12 +52,6 @@ class _AccelEvent(Protocol):
     """Minimal stream event protocol shared across accelerator runtimes."""
 
     def record(self, stream: Any = None) -> None: ...
-    def synchronize(self) -> None: ...
-
-
-class _AccelStream(Protocol):
-    """Minimal stream protocol shared across accelerator runtimes."""
-
     def synchronize(self) -> None: ...
 
 
@@ -381,38 +373,6 @@ class AccelPlane:
             if callable(event_cls):
                 return event_cls()
         return None
-
-    @classmethod
-    @contextlib.contextmanager
-    def dedicated_stream(cls, device: torch.device) -> Iterator[None]:
-        """Run body on a fresh non-default accelerator stream for ``device`` when supported."""
-        if device.type == "cpu":
-            yield
-            return
-        mod = cls.torch_platform_for(device.type)
-        stream_cls: Callable[..., _AccelStream] | None = (
-            getattr(mod, "Stream", None) if mod is not None else None
-        )
-        stream_ctx: Callable[[_AccelStream], AbstractContextManager[Any]] | None = (
-            getattr(mod, "stream", None) if mod is not None else None
-        )
-        if not callable(stream_cls) or not callable(stream_ctx):
-            yield
-            return
-        stream = stream_cls(device=device)
-        exc_raised = False
-        try:
-            with stream_ctx(stream):
-                yield
-        except BaseException:
-            exc_raised = True
-            raise
-        finally:
-            if exc_raised:
-                with contextlib.suppress(Exception):
-                    stream.synchronize()
-            else:
-                stream.synchronize()
 
     @classmethod
     def ipc_collect(cls, device: torch.device | str | None = None) -> None:

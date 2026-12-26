@@ -3679,3 +3679,42 @@ def test_sequence_checkpoint_validates_shards_and_processor(tmp_path):
     bundle.write_text(bundle.read_text().replace("false", "true "))
     with pytest.raises(ValueError, match="Processor bundle differs"):
         SequenceCheckpoint.validate(actor)
+
+
+def test_command_manager_get_command_timeout_wakeup_and_supersede():
+    """CommandManager.get_command(timeout=...) returns None on idle, wakes on put, and isolates incarnations."""
+    from rlinf.scheduler.manager.command_manager import CommandManager
+
+    async def _run() -> None:
+        cm = CommandManager()
+        addr = WorkerAddress("cmd_timeout_worker", 0)
+        await cm.register_worker(addr, unique_id="uid-1", generation=1)
+
+        # Idle timeout returns None and removes the empty queue entry.
+        assert await cm.get_command(addr, timeout=0.03) is None
+        assert addr not in cm._request_queue_map
+
+        # Concurrent waiter wakes promptly when a command arrives.
+        waiter = asyncio.create_task(cm.get_command(addr, timeout=5.0))
+        await asyncio.sleep(0.01)
+        cmd1 = WorkerCMD(id="c1", function_name="ping", no_return=True)
+        await cm.put_command(addr, cmd1)
+        assert await waiter is cmd1
+
+        # Superseding an incarnation while an old waiter is pending on queue1 must
+        # not drop queue2 when the old waiter exits on timeout.
+        old_waiter = asyncio.create_task(cm.get_command(addr, timeout=0.05))
+        await asyncio.sleep(0.01)
+        await cm.register_worker(addr, unique_id="uid-2", generation=2)
+        cmd2 = WorkerCMD(
+            id="c2",
+            function_name="ping",
+            no_return=True,
+            target_unique_id="uid-2",
+            target_generation=2,
+        )
+        await cm.put_command(addr, cmd2)
+        assert await old_waiter is None
+        assert await cm.get_command(addr, timeout=0.5) is cmd2
+
+    asyncio.run(_run())

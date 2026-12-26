@@ -121,6 +121,12 @@ runner
      - 验证 rollout 的触发频率（``-1`` 关闭）。
    * - ``runner.save_interval``
      - 保存 checkpoint 的步数间隔。
+   * - ``runner.enable_per_step_save``
+     - 布尔值，默认 ``false``。在两次定期保存之间的每一步写入临时 checkpoint（仅支持 ``runner.task_type: reasoning``）。
+   * - ``runner.max_ckpt_to_keep``
+     - 整数或 ``null``。最多保留的完整定期 checkpoint 数量；为 ``null`` 或非正整数时保留全部。
+   * - ``runner.resume_dir``
+     - 完整的 checkpoint 步数目录路径，或设为 ``auto``\ （支持推理、智能体与 SuperMimic）自动恢复最新完整 checkpoint；留空则从头训练。详见 :doc:`resume`。
    * - ``runner.seq_length``
      - 输入到模型的总序列长度（提示 + 生成）。
 
