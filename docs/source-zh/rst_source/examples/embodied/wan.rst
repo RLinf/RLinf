@@ -294,6 +294,10 @@ NVIDIA CUDA 按任务套件选择对应标签页；昇腾 NPU 请切换到 **华
    - ``reward_model.type``：奖励模型类型，可选 ``ResnetRewModel`` 或 ``TaskEmbedResnetRewModel``。
    - ``terminate_at_max_episode_steps``：episode 达到 ``max_episode_steps`` 时的结束方式。默认 ``False`` 记为截断（truncation），开启 ``auto_reset: True`` 后 RLinf 会将末尾观测的 value 自举到最后一步奖励上。如果 ``max_episode_steps`` 就是任务本身的时限（例如只在结束时给一次 episode 级成功奖励），设为 ``True`` 以按终止（termination）结束，在默认的 ``algorithm.bootstrap_type: standard`` 下不做 value 自举。如果时限只是截断了更长的任务（例如从 KIR 关键帧起步的短 rollout），保持 ``False``。设为 ``True`` 需要同时开启 ``auto_reset: True``。
 
+.. dropdown:: 使用 PhyAI 加速世界模型 rollout（可选，NVIDIA CUDA）
+
+   ``wan_libero_spatial_grpo_openvlaoft_phyai`` 使用 PhyAI Wan 后端运行 LIBERO-Spatial 流程，世界模型常驻 GPU，在 H800 GPU 上 GRPO 训练步约快 1.6 倍。该流程需要用 ``--engine phyai`` 安装的 Python 3.12 环境；安装、配置和精度结果见 :ref:`phyai-wan-world-model-zh`。
+
 可视化与结果
 ----------------------------------------
 

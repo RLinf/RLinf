@@ -2,7 +2,7 @@ PhyAI Rollout Backend
 =====================
 
 `PhyAI <https://github.com/mingti-org/phyai>`_ is an inference framework for
-embodied models such as VLAs. RLinf integrates PhyAI in two ways:
+embodied models such as VLAs. RLinf integrates PhyAI in three ways:
 
 - **PPO training**: runs a PhyAI engine inside each rollout worker for action
   sampling, while RLinf manages the LIBERO environments, FSDP actor,
@@ -10,14 +10,19 @@ embodied models such as VLAs. RLinf integrates PhyAI in two ways:
 - **Standalone HTTP evaluation**: serves the PI0.5 model as a separate process
   behind the PhyAI Gateway, while RLinf runs LIBERO and queries it over HTTP
   (see :ref:`phyai-http-evaluation-en`).
+- **Wan world-model environment**: runs the Wan world model inside each
+  environment worker, so OpenVLA-OFT trains with GRPO on rollouts that PhyAI
+  generates (see :ref:`phyai-wan-world-model-en`).
 
 Prerequisites
 -------------
 
-You need a Linux machine with NVIDIA GPUs and Python 3.12. The backend
-supports PI0.5 on LIBERO with synchronous PPO, and each rollout
+You need a Linux machine with NVIDIA GPUs and Python 3.12. The PI0.5 backend
+supports LIBERO with synchronous PPO, and each rollout
 worker uses exactly one GPU. The training path is verified on two
-NVIDIA H800 80 GB GPUs with the RLinf PI0.5 LIBERO SFT checkpoint.
+NVIDIA H800 80 GB GPUs with the RLinf PI0.5 LIBERO SFT checkpoint. The Wan
+world-model environment has its own installation and verification notes in
+:ref:`phyai-wan-world-model-en`.
 
 .. _phyai-installation-en:
 
@@ -144,6 +149,100 @@ near 1 with a small ``actor/importance_sampling_clip_fraction`` means PhyAI and
 the actor still agree closely; a weight drifting away from 1 means their scores
 are diverging. :doc:`Training Metrics <../../reference/metrics>` defines the
 remaining metrics.
+
+.. _phyai-wan-world-model-en:
+
+Run the Wan World Model with PhyAI
+----------------------------------
+
+PhyAI can also run the action-conditioned Wan world model used in
+:doc:`Wan RL <../../examples/embodied/wan>`. With
+``env.train.backend: phyai_wan``, each environment worker runs PhyAI's
+``wan22_wm`` plugin in its own process. The plugin loads the same
+``RLinf/RLinf-Wan-LIBERO-*`` checkpoint as the default ``wan`` backend and
+runs the denoising loop and video decoding as CUDA Graphs. The OpenVLA-OFT
+policy, the reward model, and GRPO stay unchanged.
+
+Install the Wan Environment
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+From the RLinf repository root, install RLinf, OpenVLA-OFT, the Wan world
+model, and PhyAI into one virtual environment, then activate it:
+
+.. code-block:: bash
+
+   pip install rlinf-cli
+   rlinf install \
+     --python 3.12 \
+     --install-rlinf \
+     embodied \
+     --model openvla-oft \
+     --env wan \
+     --engine phyai
+   source .venv/bin/activate
+
+What this does:
+
+1. Installs RLinf, OpenVLA-OFT, and the Wan world model as for the default
+   Wan recipe. PhyAI needs Python 3.12, and OpenVLA-OFT's TensorFlow 2.15 and
+   ``tensorflow-addons`` dependencies have no Python 3.12 builds, so the
+   installer uses TensorFlow 2.16.1 and skips ``tensorflow-addons``.
+2. Installs the PhyAI packages at the version RLinf is tested with for this
+   recipe, without changing the Torch and Transformers versions OpenVLA-OFT
+   needs.
+
+Configure and Run
+~~~~~~~~~~~~~~~~~
+
+Download the OpenVLA-OFT checkpoint and the Wan weights as described in
+:doc:`Wan RL <../../examples/embodied/wan>`, then set ``actor.model.model_path``
+and ``env.train.wan_wm_hf_ckpt_path`` in
+``examples/embodiment/config/wan_libero_spatial_grpo_openvlaoft_phyai.yaml``.
+The file differs from ``wan_libero_spatial_grpo_openvlaoft.yaml`` only in these
+``env.train`` keys:
+
+.. code-block:: yaml
+
+   env:
+     train:
+       backend: phyai_wan
+       enable_offload: False
+       use_cuda_graph: True
+       vae_max_batch_size: 8
+
+``backend: phyai_wan`` selects the PhyAI world model. With PhyAI, the world
+model uses about 16.5 GB of GPU memory per worker, so ``enable_offload: False``
+keeps it on the GPU next to the actor and rollout instead of moving it to the
+CPU after every rollout. ``use_cuda_graph`` records the denoising loop and
+video decoding once and replays them on later steps. ``vae_max_batch_size``
+caps how many videos the decoder processes at once, which bounds its memory.
+
+Launch training from the repository root:
+
+.. code-block:: bash
+
+   rlinf train wan_libero_spatial_grpo_openvlaoft_phyai
+
+Compare with the Default Backend
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+These results are measured on NVIDIA H800 80 GB GPUs with
+``RLinf/RLinf-Wan-LIBERO-Spatial``.
+
+- **Accuracy**: over 256-step rollouts driven by the same initial frames and
+  actions, PhyAI frames differ from the default backend by a mean absolute
+  error of 0.0069 on the ``[-1, 1]`` pixel scale. The reward model's
+  probabilities correlate at 0.992, and per-frame success labels agree on
+  2,044 of 2,048 frames (99.8%).
+- **Speed**: on one GPU, one environment step (8 new frames per environment
+  plus their rewards) takes 628 ms instead of 986 ms for 8 environments and
+  1,244 ms instead of 1,939 ms for 16 environments, and peak memory drops from
+  31.8 GB and 41.8 GB to about 16.5 GB.
+- **Training**: in GRPO on four GPUs with 64 environments, 256 steps per
+  episode, and the actor, rollout, and environment workers sharing the GPUs,
+  a training step takes 123 s instead of 199 s (1.62x). The time spent in
+  environment interaction drops from 86 s to 55 s, and ``env/success_once``
+  matches the default backend on the first two steps.
 
 .. _phyai-http-evaluation-en:
 

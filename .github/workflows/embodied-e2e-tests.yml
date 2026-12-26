@@ -1548,6 +1548,53 @@ jobs:
         run: |
           rm -rf .venv ../results
 
+  embodied-openvlaoft-wan-phyai-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).world_model == 'true' || fromJSON(inputs.filters).phyai == 'true' }}
+    runs-on: embodied
+    timeout-minutes: 60
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Create Wan PhyAI environment
+        timeout-minutes: 30
+        run: |
+          unset UV_DEFAULT_INDEX PYTHONPATH
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export WAN_PATH=/workspace/dataset/wan
+          rm -rf "$GITHUB_WORKSPACE/.venv"
+          pip install -U --pre rlinf-cli
+          rlinf install \
+            --python 3.12 \
+            --venv .venv \
+            --install-rlinf \
+            embodied \
+            --model openvla-oft \
+            --env wan \
+            --engine phyai
+
+      - name: PhyAI Wan backend unit tests
+        timeout-minutes: 5
+        run: |
+          export PYTHONPATH=$(pwd):$(pwd)/tests/unit_tests
+          source .venv/bin/activate
+          pytest tests/unit_tests/test_world_model_env.py -k phyai_wan
+
+      - name: Wan GRPO PhyAI test
+        timeout-minutes: 20
+        run: |
+          unset PYTHONPATH
+          rlinf train tests/e2e_tests/embodied/wan_libero_spatial_grpo_openvlaoft_phyai.yaml
+
+      - name: Clean up
+        if: always()
+        run: |
+          source .venv/bin/activate 2>/dev/null || true
+          ray stop --force || true
+          rm -rf "$GITHUB_WORKSPACE/.venv" ../results
+
   embodied-lingbotvla-robotwin-test:
     if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).robotwin == 'true' || fromJSON(inputs.filters).lingbot == 'true' }}
     runs-on: embodied

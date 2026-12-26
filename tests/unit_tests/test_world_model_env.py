@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 import torch
 from omegaconf import OmegaConf
 
@@ -263,3 +264,114 @@ def test_bwm_backend_rolls_its_condition_window(monkeypatch):
     assert second["action"][0, 0].eq(0.0).all()
     assert second["action"][0, 1:9].eq(0.5).all()
     assert second["action"][0, 9:].eq(1.0).all()
+
+
+class _RecordingPhyAIEngine:
+    def __init__(self, chunk: int, condition_frame_length: int, image_size):
+        self.chunk = chunk
+        self.num_frames = condition_frame_length + chunk
+        self.image_size = image_size
+        self.entry = None
+        self.requests = []
+
+    def step(self, request):
+        self.requests.append(request)
+        if not isinstance(request, dict):
+            request = vars(request)
+        batch = request["condition_frames"].shape[0]
+        fill_u8 = 255 if len(self.requests) == 1 else 128
+        fill_f32 = 1.0 if len(self.requests) == 1 else 0.0
+        return {
+            "video_uint8": torch.full(
+                (batch, 3, self.num_frames, *self.image_size),
+                fill_u8,
+                dtype=torch.uint8,
+            ),
+            "new_frames": torch.full(
+                (batch, 3, self.chunk, *self.image_size),
+                fill_f32,
+                dtype=torch.float32,
+            ),
+        }
+
+    def close(self):
+        pass
+
+
+def test_phyai_wan_backend_rolls_its_condition_window_and_isolates_init(monkeypatch):
+    assert registry.get_backend_name("phyai_wan") == "phyai_wan"
+    cls = registry.get_backend("phyai_wan")
+    from rlinf.envs.sim.world_model.backend import phyai_wan
+
+    engine = _RecordingPhyAIEngine(chunk=8, condition_frame_length=5, image_size=(4, 6))
+    monkeypatch.setattr(cls, "_build_engine", lambda self: engine)
+    monkeypatch.setattr(cls, "_make_request", lambda self, **kwargs: kwargs)
+    cfg = OmegaConf.create(
+        {
+            "chunk": 8,
+            "condition_frame_length": 5,
+            "num_frames": 13,
+            "image_size": [4, 6],
+            "num_inference_steps": 5,
+        }
+    )
+    backend = cls(cfg, torch.device("cpu"))
+    reset_window = [torch.full((3, 1, 4, 6), -1.0)] * 5
+    backend.open_session([0], [reset_window], torch.zeros(1, 5, 7), seeds=[42])
+
+    frames = backend.generate([0], torch.ones(1, 8, 7))
+    backend.offload()
+    backend.onload()
+    backend.generate([0], torch.full((1, 8, 7), 2.0))
+
+    assert frames.shape == (1, 3, 8, 4, 6)
+    first, second = engine.requests
+    assert (first["seed"], second["seed"]) == (42, 42)
+    assert first["action"][0, :5].eq(0.0).all()
+    assert first["action"][0, 5:].eq(1.0).all()
+    # Slot 0 keeps the reference frame (0 uint8); slots 1..4 roll in the last 4 uint8 frames.
+    assert second["condition_frames"][0, :, 0].eq(0).all()
+    assert second["condition_frames"][0, :, 1:].eq(255).all()
+    assert second["action"][0, 0].eq(0.0).all()
+    assert second["action"][0, 1:5].eq(1.0).all()
+    assert second["action"][0, 5:].eq(2.0).all()
+
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    with phyai_wan._isolated_single_rank_engine_init():
+        torch.set_default_dtype(torch.bfloat16)
+        torch.set_grad_enabled(False)
+    assert torch.get_default_dtype() == torch.float32
+    assert torch.is_grad_enabled()
+
+
+def test_phyai_wan_backend_builds_phyai_requests(monkeypatch):
+    requests_wan22_wm = pytest.importorskip("phyai.models.wan22_wm.requests_wan22_wm")
+    cls = registry.get_backend("phyai_wan")
+    engine = _RecordingPhyAIEngine(chunk=8, condition_frame_length=5, image_size=(4, 6))
+    monkeypatch.setattr(cls, "_build_engine", lambda self: engine)
+    cfg = OmegaConf.create(
+        {
+            "chunk": 8,
+            "condition_frame_length": 5,
+            "num_frames": 13,
+            "image_size": [4, 6],
+            "num_inference_steps": 5,
+        }
+    )
+    backend = cls(cfg, torch.device("cpu"))
+    backend.open_session(
+        [0, 1],
+        [[torch.zeros(3, 1, 4, 6)] * 5] * 2,
+        torch.zeros(2, 5, 7),
+        seeds=[3, 3],
+    )
+
+    backend.generate([0, 1], torch.ones(2, 8, 7))
+
+    (request,) = engine.requests
+    assert isinstance(request, requests_wan22_wm.Wan22WMRequest)
+    assert request.condition_frames.dtype == torch.uint8
+    assert request.condition_frames.shape == (2, 3, 5, 4, 6)
+    assert request.action.shape == (2, 13, 7)
+    assert (request.num_frames, request.num_inference_steps, request.seed) == (13, 5, 3)
+    assert request.decode_video and request.quantize_uint8

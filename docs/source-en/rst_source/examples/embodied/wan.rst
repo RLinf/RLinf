@@ -297,6 +297,15 @@ Select a LIBERO suite tab for NVIDIA CUDA, or switch to **Huawei Ascend CANN** f
    - ``reward_model.type``: reward model type — ``ResnetRewModel`` or ``TaskEmbedResnetRewModel``.
    - ``terminate_at_max_episode_steps``: how an episode that reaches ``max_episode_steps`` ends. Default ``False`` reports a truncation, so with ``auto_reset: True`` RLinf bootstraps the value of the final observation onto the last reward. Set ``True`` when ``max_episode_steps`` is the task's own horizon (for example, an episode-level success reward given once at the end), so the episode terminates without value bootstrapping under ``algorithm.bootstrap_type: standard``. Keep ``False`` when the limit cuts a longer task short, such as short rollouts started from KIR keyframes. ``True`` requires ``auto_reset: True``.
 
+.. dropdown:: Faster world-model rollouts with PhyAI (optional, NVIDIA CUDA)
+
+   ``wan_libero_spatial_grpo_openvlaoft_phyai`` runs the LIBERO-Spatial recipe
+   with the PhyAI Wan backend, which keeps the world model on the GPU and makes
+   GRPO training steps about 1.6x faster on H800 GPUs. It needs a Python 3.12
+   environment installed with ``--engine phyai``; see
+   :ref:`phyai-wan-world-model-en` for installation, configuration, and
+   accuracy results.
+
 Visualization and Results
 -------------------------
 
