@@ -9449,7 +9449,7 @@ def test_pico_joint_r2_clutching_and_regrip_tracking():
             pico.disconnect()
 
 
-def test_pico_joint_r2_trigger_gripper_and_untracked_recovery():
+def test_pico_joint_r2_trigger_gripper_and_untracked_recovery(caplog):
     """PicoJoint latches trigger gripper targets across mid-travel feedback and untracked poses."""
     import numpy as np
     from robot_mocks import mocked_sdks
@@ -9551,6 +9551,18 @@ def test_pico_joint_r2_trigger_gripper_and_untracked_recovery():
                 lambda r: r["held"] and not r.get("invalid_pose", False),
             )
             assert pico.action(reengaged, mid_travel_ctx).driving
+
+            with caplog.at_level("WARNING"):
+                active_trig = _settle(
+                    zmq,
+                    pico,
+                    pico_packet(
+                        right={"grip": 1.0, "trigger": 0.9, "position": [0.0, 0.0, 0.0]}
+                    ),
+                    lambda r: r["held"] and r["grip_close"],
+                )
+            assert "Ignoring PICO calibration while control is active" in caplog.text
+            assert pico.action(active_trig, mid_travel_ctx).driving
         finally:
             pico.disconnect()
 
