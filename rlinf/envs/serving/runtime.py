@@ -35,22 +35,21 @@ from ..env import ActionContext
 from ..manifest import EnvManifest
 from ..process import OffloadMode, ProcessConfig
 from ..sandbox import (
-    LeaseSpec,
     ProcessSandbox,
     Sandbox,
     SandboxCapabilities,
     SandboxMode,
+    SandboxSpec,
 )
 from ..wrappers.spec import WrapperContext, WrapperSpec
-from .inspector import STOPPED_HTTP_STATUS, _EnvInspector
+from .inspector import _EnvInspector
 from .pool import (
     EnvPool,
+    _Allocation,
     _EnvOpSnapshot,
     _EnvState,
     _EnvTeardown,
     _HostedEnv,
-    _LeaseRecord,
-    _PendingFork,
 )
 
 logger = logging.getLogger(__name__)
@@ -68,18 +67,23 @@ def _build_hosted_env_instance(
     total_num_processes: int,
     worker_info: Any,
     sandbox: Sandbox | None,
+    stage_index: int = 0,
+    stages_per_worker: int = 1,
 ) -> Any:
     """Construct one raw hosted environment instance (picklable for ``ProcessSandbox``)."""
-    return _EnvInspector.instantiate(
-        factory,
-        batched=batched,
-        env_cfg=env_cfg,
-        num_envs=num_envs,
-        seed_offset=seed_offset,
-        total_num_processes=total_num_processes,
-        worker_info=worker_info,
-        sandbox=sandbox,
-    )
+    with ProcessConfig.stage_context(
+        stage_id=stage_index, stages_per_worker=stages_per_worker
+    ):
+        return _EnvInspector.instantiate(
+            factory,
+            batched=batched,
+            env_cfg=env_cfg,
+            num_envs=num_envs,
+            seed_offset=seed_offset,
+            total_num_processes=total_num_processes,
+            worker_info=worker_info,
+            sandbox=sandbox,
+        )
 
 
 @dataclass(frozen=True)
@@ -180,22 +184,22 @@ class EnvRuntimeManager:
     async def create_sandbox_instance(
         self,
         *,
-        lease_id: str,
+        instance_id: str,
         task: dict[str, Any] | None = None,
         base_workdir: Path | None = None,
     ) -> Sandbox:
         """Clone and start one sandbox instance, closing partial state on failure."""
         assert self.sandbox_blueprint is not None
         inst = self.sandbox_blueprint.clone()
-        lease_spec = LeaseSpec(
-            lease_id=lease_id,
+        spec = SandboxSpec(
+            instance_id=instance_id,
             task=dict(task or {}),
             resources=self.manifest.resources,
             base_workdir=base_workdir,
             env_dir=self.env_dir,
         )
         try:
-            await inst.start(self.manifest, lease_spec)
+            await inst.start(self.manifest, spec)
         except BaseException:
 
             async def _close_partial() -> None:
@@ -212,7 +216,7 @@ class EnvRuntimeManager:
     async def acquire_sandbox(
         self,
         *,
-        lease_id: str,
+        instance_id: str,
         task: dict[str, Any] | None = None,
     ) -> Sandbox:
         """Pop a healthy standby sandbox from the warm pool or create a fresh one."""
@@ -226,7 +230,7 @@ class EnvRuntimeManager:
                     return sb
                 with contextlib.suppress(Exception):
                     await sb.close()
-        return await self.create_sandbox_instance(lease_id=lease_id, task=task)
+        return await self.create_sandbox_instance(instance_id=instance_id, task=task)
 
     async def fill_warm_pool(self, target: int) -> int:
         """Start standby sandboxes until the warm pool reaches ``target``."""
@@ -238,7 +242,7 @@ class EnvRuntimeManager:
                 if len(self.warm_sandboxes) >= target:
                     break
             sb = await self.create_sandbox_instance(
-                lease_id=f"warm-{uuid.uuid4().hex[:10]}"
+                instance_id=f"warm-{uuid.uuid4().hex[:10]}"
             )
             kept = False
             async with self.pool.lock:
@@ -445,7 +449,7 @@ class EnvRuntimeManager:
         created_sb = False
         if mode is SandboxMode.INJECT and sb is None:
             sb = await self.acquire_sandbox(
-                lease_id=f"env-{entry.env_index}-{uuid.uuid4().hex[:8]}",
+                instance_id=f"env-{entry.env_index}-{uuid.uuid4().hex[:8]}",
                 task=task,
             )
             created_sb = True
@@ -465,14 +469,16 @@ class EnvRuntimeManager:
                 total_num_processes=entry.total_num_processes,
                 worker_info=self.worker_info,
                 sandbox=sb if mode is SandboxMode.INJECT else None,
+                stage_index=entry.env_index,
+                stages_per_worker=max(1, len(self.pool.envs)),
             )
             if mode is SandboxMode.HOST:
                 assert effective_sb is not None
                 host_sb = effective_sb.clone()
                 sb = host_sb
                 created_sb = True
-                host_lease = LeaseSpec(
-                    lease_id=f"env-{entry.env_index}-{uuid.uuid4().hex[:8]}",
+                host_spec = SandboxSpec(
+                    instance_id=f"env-{entry.env_index}-{uuid.uuid4().hex[:8]}",
                     task=dict(task or {}),
                     resources=self.manifest.resources,
                     env_dir=self.env_dir,
@@ -481,7 +487,7 @@ class EnvRuntimeManager:
                     host_sb.host_env,
                     raw_build_fn,
                     manifest=self.manifest,
-                    lease=host_lease,
+                    spec=host_spec,
                     default_num_envs=entry.num_envs,
                     cfg=self.env_cfg,
                     device=entry.device,
@@ -1000,93 +1006,36 @@ class EnvRuntimeManager:
         ]
         await asyncio.gather(*(asyncio.shield(t) for t in tasks))
 
-    async def rollback_created_lease(
-        self,
-        lease_id: str,
-        lease_gen: int,
-        cause: BaseException,
-    ) -> None:
-        """Detach and finalize a lease created by a failed first RPC."""
-        rb_work: list[_EnvTeardown] = []
-        async with self.pool.lock:
-            cur = self.pool.leases.get(lease_id)
-            if cur is not None and cur.generation == lease_gen:
-                _, rb_work = self.pool.detach_lease_locked(lease_id)
-        if not rb_work:
-            return
-        rb_errors: list[BaseException] = []
-        await asyncio.shield(
-            self.finalize_detached_envs(rb_work, collect_errors=rb_errors)
-        )
-        if not rb_errors:
-            return
-        for err in rb_errors:
-            logger.error(
-                "EnvServer(%s) close() failed while rolling back lease %r: %s",
-                self.name,
-                lease_id,
-                err,
-                exc_info=err,
-            )
-        is_cooperative_stop = isinstance(cause, KeyboardInterrupt) or (
-            isinstance(cause, RPCError) and cause.status == STOPPED_HTTP_STATUS
-        )
-        if is_cooperative_stop:
-            raise RPCError(
-                500, f"Environment close failed: {rb_errors[0]}"
-            ) from rb_errors[0]
-
     async def run_env_op(
         self,
-        lease_id: str,
+        client_id: str,
         env_index: int | None,
         fn: Callable[[_EnvOpSnapshot], Awaitable[_ResultT]],
-        *,
-        require_env_ready: bool = False,
     ) -> _ResultT:
-        """Validate ownership, serialize per-env ops on ``op_lock``, and run in a child task."""
+        """Validate existing allocation, serialize per-env ops on ``op_lock``, and run tracked."""
         async with self.pool.lock:
-            rec, entry, created_lease = self.pool.resolve_owned_env_locked(
-                lease_id, env_index
-            )
-            lease_gen = rec.generation
-            if require_env_ready and entry.env is None:
-                raise RPCError(
-                    409,
-                    f"Cannot fork environment index {entry.env_index}: "
-                    "reset/initialization has not completed yet.",
-                )
+            alloc, entry = self.pool.resolve_allocated_env_locked(client_id, env_index)
 
-        try:
-            async with entry.op_lock:
-                async with self.pool.lock:
-                    cur = self.pool.leases.get(lease_id)
-                    if (
-                        cur is None
-                        or cur.generation != lease_gen
-                        or entry.state is not _EnvState.LEASED
-                        or entry.owner_lease_id != lease_id
-                    ):
-                        raise RPCError(
-                            409,
-                            f"Lease {lease_id!r} was cancelled or expired before operation started.",
-                        )
-                    cur.last_heartbeat = time.monotonic()
-                    snap = _EnvOpSnapshot(
-                        entry=entry,
-                        generation=lease_gen,
-                        env=entry.env,
-                        env_layers=entry.env_layers,
-                        sandbox=entry.sandbox,
-                        exec_sandbox=entry.exec_sandbox,
+        async with entry.op_lock:
+            async with self.pool.lock:
+                if not self.pool.is_allocation_live_locked(alloc, entry):
+                    raise RPCError(
+                        409,
+                        f"Allocation for client {client_id!r} was cancelled or expired "
+                        "before operation started.",
                     )
-                return await self.pool.await_tracked_op(
-                    entry, fn(snap), lease_id=lease_id
+                alloc.last_heartbeat = time.monotonic()
+                snap = _EnvOpSnapshot(
+                    entry=entry,
+                    allocation=alloc,
+                    env=entry.env,
+                    env_layers=entry.env_layers,
+                    sandbox=entry.sandbox,
+                    exec_sandbox=entry.exec_sandbox,
                 )
-        except BaseException as exc:
-            if created_lease:
-                await self.rollback_created_lease(lease_id, lease_gen, exc)
-            raise
+            return await self.pool.await_tracked_op(
+                entry, fn(snap), client_id=client_id
+            )
 
     async def call_env_reset(
         self,
@@ -1206,7 +1155,7 @@ class EnvRuntimeManager:
     async def execute_reset(
         self,
         *,
-        lease_id: str,
+        client_id: str,
         env_index: int | None,
         group_id: Any,
         seed: Any,
@@ -1216,28 +1165,22 @@ class EnvRuntimeManager:
         extra_kwargs: dict[str, Any],
         get_spec_meta: Callable[[], Any],
     ) -> tuple[_HostedEnv, Any, dict[str, Any]]:
-        """Claim ownership, ensure/replace runtime, run ``reset()``, and rollback on first failure."""
+        """Validate ownership, ensure/replace runtime, and run ``reset()`` without mutating allocation."""
         task_dict = dict(options) if isinstance(options, Mapping) else None
         async with self.pool.lock:
-            existing, entry, created_lease = self.pool.claim_for_reset_locked(
-                lease_id, env_index, group_id=group_id
-            )
-            lease_gen = existing.generation
+            gid_str = self.pool.check_cancelled_group_locked(group_id, op_name="/reset")
+            alloc, entry = self.pool.resolve_allocated_env_locked(client_id, env_index)
+            if gid_str is not None:
+                alloc.group_id = gid_str
 
         req_task = task_dict or {}
 
         async def _do_reset() -> tuple[Any, dict[str, Any]]:
             async with self.pool.lock:
-                cur = self.pool.leases.get(lease_id)
-                if (
-                    cur is None
-                    or cur.generation != lease_gen
-                    or entry.state is not _EnvState.LEASED
-                    or entry.owner_lease_id != lease_id
-                ):
+                if not self.pool.is_allocation_live_locked(alloc, entry):
                     raise RPCError(
                         410,
-                        f"Lease {lease_id!r} was cancelled or expired during reset.",
+                        f"Allocation for client {client_id!r} was cancelled or expired during reset.",
                     )
                 existing_env = entry.env
                 existing_env_layers = entry.env_layers
@@ -1289,13 +1232,7 @@ class EnvRuntimeManager:
                 displaced_layers: tuple[Any, ...] = ()
                 displaced_sb: Sandbox | None = None
                 async with self.pool.lock:
-                    cur = self.pool.leases.get(lease_id)
-                    still_valid = (
-                        cur is not None
-                        and cur.generation == lease_gen
-                        and entry.state is _EnvState.LEASED
-                        and entry.owner_lease_id == lease_id
-                    )
+                    still_valid = self.pool.is_allocation_live_locked(alloc, entry)
                     if still_valid:
                         (
                             displaced_env,
@@ -1336,7 +1273,7 @@ class EnvRuntimeManager:
                     )
                     raise RPCError(
                         410,
-                        f"Lease {lease_id!r} was cancelled or expired during reset.",
+                        f"Allocation for client {client_id!r} was cancelled or expired during reset.",
                     )
 
             reset_options = options
@@ -1368,477 +1305,431 @@ class EnvRuntimeManager:
             )
 
             async with self.pool.lock:
-                current = self.pool.leases.get(lease_id)
-                if (
-                    current is None
-                    or current.generation != lease_gen
-                    or entry.state is not _EnvState.LEASED
-                    or entry.owner_lease_id != lease_id
-                ):
+                if not self.pool.is_allocation_live_locked(alloc, entry):
                     raise RPCError(
                         410,
-                        f"Lease {lease_id!r} was cancelled or expired during reset.",
+                        f"Allocation for client {client_id!r} was cancelled or expired during reset.",
                     )
-                current.last_heartbeat = time.monotonic()
+                alloc.last_heartbeat = time.monotonic()
             return obs, info
 
-        try:
-            async with entry.op_lock:
-                obs, info = await self.pool.await_tracked_op(
-                    entry,
-                    _do_reset(),
-                    lease_id=lease_id,
-                    cancelled_status=410,
-                )
-        except BaseException as exc:
-            if created_lease:
-                await self.rollback_created_lease(lease_id, lease_gen, exc)
-            raise
+        async with entry.op_lock:
+            obs, info = await self.pool.await_tracked_op(
+                entry,
+                _do_reset(),
+                client_id=client_id,
+                cancelled_status=410,
+            )
 
         return entry, obs, info
 
     async def execute_fork(
         self,
         *,
-        lease_id: str,
+        client_id: str,
         env_index: int | None,
-        n: int,
-        requested_branch_ids: list[str] | None,
+        target_client_ids: Sequence[str],
     ) -> dict[str, Any]:
-        """Snapshot and clone an active environment into ``n`` independent branch instances."""
-        pending_fork: _PendingFork | None = None
-        if requested_branch_ids is not None:
-            pending_fork = _PendingFork(branch_ids=tuple(requested_branch_ids))
+        """Snapshot ``client_id`` and hydrate pre-allocated ``target_client_ids``."""
+        if not target_client_ids:
+            raise RPCError(
+                400, "Expected non-empty 'target_client_ids' in /fork request."
+            )
+        normalized_targets = [str(cid) for cid in target_client_ids]
+        if any(not cid for cid in normalized_targets) or len(
+            set(normalized_targets)
+        ) != len(normalized_targets):
+            raise RPCError(
+                400,
+                f"Expected unique non-empty target_client_ids, got {list(target_client_ids)!r}.",
+            )
+        if client_id in normalized_targets:
+            raise RPCError(
+                400,
+                f"Source client {client_id!r} cannot appear in target_client_ids.",
+            )
+
+        # Resolve source and pre-allocated target ownership under pool.lock before
+        # acquiring per-env op_locks in ascending env_index order.
+        async with self.pool.lock:
+            if self.closed:
+                raise RPCError(503, f"EnvServer({self.name}) is closing.")
+            parent_alloc, parent_entry = self.pool.resolve_allocated_env_locked(
+                client_id, env_index
+            )
+            target_specs: list[tuple[str, _Allocation, _HostedEnv]] = []
+            seen_indices: set[int] = {parent_entry.env_index}
+            for b_cid in normalized_targets:
+                b_alloc = self.pool.allocations.get(b_cid)
+                if b_alloc is None:
+                    raise RPCError(
+                        404,
+                        f"Target client {b_cid!r} has no active allocation; "
+                        "call allocate() first.",
+                    )
+                b_entry = self.pool.envs[b_alloc.env_index]
+                if b_entry.env_index in seen_indices:
+                    raise RPCError(
+                        400,
+                        f"Duplicate target environment index {b_entry.env_index} in /fork.",
+                    )
+                if b_entry.num_envs != parent_entry.num_envs:
+                    raise RPCError(
+                        409,
+                        f"Target client {b_cid!r} env[{b_entry.env_index}] has "
+                        f"num_envs={b_entry.num_envs}, expected {parent_entry.num_envs}.",
+                    )
+                seen_indices.add(b_entry.env_index)
+                target_specs.append((b_cid, b_alloc, b_entry))
+
+        target_entries = [b_entry for _, _, b_entry in target_specs]
+        ordered_lock_entries = sorted(
+            [parent_entry, *target_entries], key=lambda e: e.env_index
+        )
+
+        # Lock [parent, *targets] in ascending env_index order so concurrent forks,
+        # steps, and pause/resume calls serialize without deadlock.
+        async with contextlib.AsyncExitStack() as stack:
+            for lock_entry in ordered_lock_entries:
+                await stack.enter_async_context(lock_entry.op_lock)
+
             async with self.pool.lock:
                 if self.closed:
                     raise RPCError(503, f"EnvServer({self.name}) is closing.")
-                active_owners = {
-                    e.owner_lease_id
-                    for e in self.pool.envs
-                    if e.owner_lease_id is not None
-                }
-                for b_lid in requested_branch_ids:
-                    if (
-                        b_lid in self.pool.leases
-                        or b_lid in self.pool.pending_forks
-                        or b_lid in active_owners
-                    ):
+                if not self.pool.is_allocation_live_locked(parent_alloc, parent_entry):
+                    raise RPCError(
+                        409,
+                        f"Allocation for client {client_id!r} was cancelled or expired during fork.",
+                    )
+                for b_cid, b_alloc, b_entry in target_specs:
+                    if not self.pool.is_allocation_live_locked(b_alloc, b_entry):
                         raise RPCError(
                             409,
-                            f"Branch lease_id {b_lid!r} is already in use.",
+                            f"Target allocation {b_cid!r} was cancelled or expired during fork.",
                         )
-                for b_lid in requested_branch_ids:
-                    self.pool.pending_forks[b_lid] = pending_fork
-
-        async def _op(parent_snap: _EnvOpSnapshot) -> dict[str, Any]:
-            parent_entry = parent_snap.entry
-            parent_gen = parent_snap.generation
-            cur_task = asyncio.current_task()
-            assert cur_task is not None
-
-            branch_specs: list[tuple[str, int, _HostedEnv]] = []
-            prepared_branches: list[tuple[str, int, _HostedEnv, _PreparedRuntime]] = []
-            uncommitted_cleanup: list[
-                tuple[_HostedEnv, Any | None, tuple[Any, ...], Sandbox | None]
-            ] = []
-            swapped_branches: list[tuple[str, _HostedEnv]] = []
-
-            try:
-                # Reserve n free branch instances under pool.lock without inserting them
-                # into pool.leases yet so their TTL clock does not start until delivery.
-                async with self.pool.lock:
-                    cur_parent = self.pool.leases.get(lease_id)
-                    if (
-                        cur_parent is None
-                        or cur_parent.generation != parent_gen
-                        or parent_entry.state is not _EnvState.LEASED
-                        or parent_entry.owner_lease_id != lease_id
-                        or (pending_fork is not None and pending_fork.cancelled)
-                    ):
-                        raise RPCError(
-                            409,
-                            f"Lease {lease_id!r} was cancelled or expired during fork.",
-                        )
-                    parent_env = parent_entry.env
-                    if parent_env is None:
-                        raise RPCError(
-                            409,
-                            f"Cannot fork environment index {parent_entry.env_index}: "
-                            "reset/initialization has not completed yet.",
-                        )
-                    parent_env_layers = parent_entry.env_layers
-                    if self.manifest.physical or _EnvInspector.is_physical(
+                parent_env = parent_entry.env
+                if parent_env is None:
+                    raise RPCError(
+                        409,
+                        f"Cannot fork environment index {parent_entry.env_index}: "
+                        "reset/initialization has not completed yet.",
+                    )
+                parent_env_layers = parent_entry.env_layers
+                if self.manifest.physical or _EnvInspector.is_physical(
+                    parent_env, layers=parent_env_layers
+                ):
+                    raise RPCError(
+                        400,
+                        f"Cannot fork physical environment {self.name!r}.",
+                    )
+                parent_sb = parent_entry.sandbox
+                parent_exec_sb = parent_entry.exec_sandbox
+                parent_sb_caps = parent_entry.sandbox_caps
+                parent_step_count = parent_entry.step_count
+                parent_options = (
+                    dict(parent_entry.last_options)
+                    if parent_entry.last_options is not None
+                    else None
+                )
+                get_state_fn = _EnvInspector.resolve_method(
+                    parent_env, "get_state", layers=parent_env_layers
+                )
+                load_state_fn = _EnvInspector.resolve_method(
+                    parent_env, "load_state", layers=parent_env_layers
+                )
+                has_state_api = callable(get_state_fn) and callable(load_state_fn)
+                if (
+                    parent_sb is not None
+                    or _EnvInspector.find_process_env(
                         parent_env, layers=parent_env_layers
-                    ):
-                        raise RPCError(
-                            400,
-                            f"Cannot fork physical environment {self.name!r}.",
-                        )
-                    parent_sb = parent_entry.sandbox
-                    parent_exec_sb = parent_entry.exec_sandbox
-                    parent_sb_caps = parent_entry.sandbox_caps
-                    parent_step_count = parent_entry.step_count
-                    parent_options = (
-                        dict(parent_entry.last_options)
-                        if parent_entry.last_options is not None
-                        else None
                     )
-                    get_state_fn = _EnvInspector.resolve_method(
-                        parent_env, "get_state", layers=parent_env_layers
+                    is not None
+                ) and not has_state_api:
+                    raise RPCError(
+                        400,
+                        f"Cannot fork {self.name!r}: sandboxed Env must implement "
+                        "get_state() and load_state().",
                     )
-                    load_state_fn = _EnvInspector.resolve_method(
-                        parent_env, "load_state", layers=parent_env_layers
+                if parent_exec_sb is not None and parent_exec_sb.workdir is None:
+                    raise RPCError(
+                        400,
+                        f"Sandbox {parent_exec_sb.sandbox_name!r} has no forkable workspace.",
                     )
-                    has_state_api = callable(get_state_fn) and callable(load_state_fn)
-                    if (
-                        parent_sb is not None
-                        or _EnvInspector.find_process_env(
-                            parent_env, layers=parent_env_layers
-                        )
-                        is not None
-                    ) and not has_state_api:
-                        raise RPCError(
-                            400,
-                            f"Cannot fork {self.name!r}: sandboxed Env must implement "
-                            "get_state() and load_state().",
-                        )
-                    if parent_exec_sb is not None and parent_exec_sb.workdir is None:
-                        raise RPCError(
-                            400,
-                            f"Sandbox {parent_exec_sb.sandbox_name!r} has no forkable workspace.",
-                        )
-                    if self.closed:
-                        raise RPCError(503, f"EnvServer({self.name}) is closing.")
-                    if requested_branch_ids is not None:
-                        active_owners = {
-                            e.owner_lease_id
-                            for e in self.pool.envs
-                            if e.owner_lease_id is not None
-                        }
-                        for b_lid in requested_branch_ids:
-                            if b_lid in self.pool.leases or b_lid in active_owners:
-                                raise RPCError(
-                                    409,
-                                    f"Branch lease_id {b_lid!r} is already in use.",
-                                )
-                    free_ids = [
-                        e.env_index
-                        for e in self.pool.envs
-                        if e.is_free and e.num_envs == parent_entry.num_envs
-                    ]
-                    if len(free_ids) < n:
-                        raise RPCError(
-                            409,
-                            f"Cannot fork {n} branches with num_envs={parent_entry.num_envs}: "
-                            f"only {len(free_ids)} matching env instance(s) are free.",
-                        )
-                    for pos, idx in enumerate(free_ids[:n]):
-                        b_lease_id = (
-                            requested_branch_ids[pos]
-                            if requested_branch_ids is not None
-                            else f"fork-{uuid.uuid4().hex[:12]}"
-                        )
-                        self.pool.lease_gen += 1
-                        b_gen = self.pool.lease_gen
-                        b_entry = self.pool.envs[idx]
-                        b_entry.claim(b_lease_id)
-                        b_entry.register_task(cur_task)
-                        branch_specs.append((b_lease_id, b_gen, b_entry))
+                now = time.monotonic()
+                parent_alloc.last_heartbeat = now
+                for _, b_alloc, _ in target_specs:
+                    b_alloc.last_heartbeat = now
 
-                parent_state: Any = None
-                if has_state_api:
-                    parent_state = await self.invoke_env_hook(
-                        parent_entry,
-                        parent_env,
-                        "get_state",
-                        layers=parent_env_layers,
-                    )
-
-                # Phase 1: construct and hydrate every branch outside pool.lock.
-                for b_lease_id, b_gen, b_entry in branch_specs:
-                    b_sb: Sandbox | None = None
-                    b_sb_mode: SandboxMode = SandboxMode.NONE
-                    b_sb_caps: SandboxCapabilities | None = None
-                    b_env: Any | None = None
-                    b_env_layers: tuple[Any, ...] = ()
-                    try:
-                        if parent_exec_sb is not None:
-                            b_sb = await self.create_sandbox_instance(
-                                lease_id=b_lease_id,
-                                task=parent_options,
-                                base_workdir=parent_exec_sb.workdir,
-                            )
-                            b_sb_mode = SandboxMode.INJECT
-                            b_sb_caps = parent_sb_caps
-
-                        if has_state_api:
-                            b_prep = await self.prepare_env_runtime(
-                                b_entry,
-                                task=parent_options,
-                                existing_sandbox=b_sb,
-                                existing_sandbox_mode=b_sb_mode,
-                                existing_sandbox_caps=b_sb_caps,
-                            )
-                            b_env = b_prep.env
-                            b_env_layers = b_prep.env_layers
-                            b_sb = b_prep.sandbox
-                            b_sb_mode = b_prep.sandbox_mode
-                            b_sb_caps = b_prep.sandbox_caps
-                            await self.invoke_env_hook(
-                                b_entry,
-                                b_env,
-                                "load_state",
-                                copy.deepcopy(parent_state),
-                                layers=b_env_layers,
-                            )
-                        else:
-                            b_env, b_env_layers = await parent_entry.run_sync(
-                                copy.deepcopy, (parent_env, parent_env_layers)
-                            )
-                    except BaseException:
-                        if b_env is not None or b_sb is not None:
-                            uncommitted_cleanup.append(
-                                (b_entry, b_env, b_env_layers, b_sb)
-                            )
-                        raise
-                    prepared_branches.append(
-                        (
-                            b_lease_id,
-                            b_gen,
-                            b_entry,
-                            _PreparedRuntime(
-                                env=b_env,
-                                env_layers=b_env_layers,
-                                sandbox=b_sb,
-                                sandbox_mode=b_sb_mode,
-                                sandbox_caps=b_sb_caps,
-                                created_env=True,
-                                created_sandbox=b_sb is not None,
-                            ),
-                        )
-                    )
-
-                # Phase 2: swap new runtimes in and close displaced warm runtimes
-                # BEFORE inserting branch leases into pool.leases so slow cleanup
-                # never eats into branch lease TTL.
-                displaced_runtimes: list[
+            async def _hydrate_branches() -> dict[str, Any]:
+                prepared_branches: list[
+                    tuple[str, _Allocation, _HostedEnv, _PreparedRuntime]
+                ] = []
+                uncommitted_cleanup: list[
                     tuple[_HostedEnv, Any | None, tuple[Any, ...], Sandbox | None]
                 ] = []
-                async with self.pool.lock:
-                    cur_parent = self.pool.leases.get(lease_id)
-                    still_valid = (
-                        not self.closed
-                        and cur_parent is not None
-                        and cur_parent.generation == parent_gen
-                        and parent_entry.state is _EnvState.LEASED
-                        and parent_entry.owner_lease_id == lease_id
-                        and not (pending_fork is not None and pending_fork.cancelled)
-                        and all(
-                            b_entry.state is _EnvState.LEASED
-                            and b_entry.owner_lease_id == b_lease_id
-                            for b_lease_id, _, b_entry, _ in prepared_branches
-                        )
-                    )
-                    if still_valid:
-                        for b_lease_id, _, b_entry, b_rt in prepared_branches:
-                            (
-                                displaced_env,
-                                displaced_layers,
-                                displaced_sb,
-                            ) = self.commit_env_runtime_locked(
-                                b_entry,
-                                env_obj=b_rt.env,
-                                env_layers=b_rt.env_layers,
-                                set_env=True,
-                                sandbox=b_rt.sandbox,
-                                sandbox_mode=b_rt.sandbox_mode,
-                                sandbox_caps=b_rt.sandbox_caps,
-                                set_sandbox=True,
-                                sandbox_task=parent_options,
-                                update_meta=False,
-                            )
-                            b_entry.is_forked = True
-                            b_entry.step_count = parent_step_count
-                            b_entry.last_options = (
-                                dict(parent_options)
-                                if parent_options is not None
-                                else None
-                            )
-                            swapped_branches.append((b_lease_id, b_entry))
-                            if displaced_env is not None or displaced_sb is not None:
-                                displaced_runtimes.append(
-                                    (
-                                        b_entry,
-                                        displaced_env,
-                                        displaced_layers,
-                                        displaced_sb,
-                                    )
-                                )
-                        prepared_branches.clear()
-                if not still_valid:
-                    raise RPCError(
-                        409,
-                        f"Lease {lease_id!r} was cancelled or expired during fork.",
-                    )
+                swapped_branches: list[tuple[_HostedEnv, _PreparedRuntime]] = []
 
-                if displaced_runtimes:
+                try:
+                    parent_state: Any = None
+                    if has_state_api:
+                        parent_state = await self.invoke_env_hook(
+                            parent_entry,
+                            parent_env,
+                            "get_state",
+                            layers=parent_env_layers,
+                        )
+
+                    # Phase 1: construct and hydrate every target branch outside pool.lock.
+                    for b_cid, b_alloc, b_entry in target_specs:
+                        b_sb: Sandbox | None = None
+                        b_sb_mode: SandboxMode = SandboxMode.NONE
+                        b_sb_caps: SandboxCapabilities | None = None
+                        b_env: Any | None = None
+                        b_env_layers: tuple[Any, ...] = ()
+                        try:
+                            if parent_exec_sb is not None:
+                                b_sb = await self.create_sandbox_instance(
+                                    instance_id=b_cid,
+                                    task=parent_options,
+                                    base_workdir=parent_exec_sb.workdir,
+                                )
+                                b_sb_mode = SandboxMode.INJECT
+                                b_sb_caps = parent_sb_caps
+
+                            if has_state_api:
+                                b_prep = await self.prepare_env_runtime(
+                                    b_entry,
+                                    task=parent_options,
+                                    existing_sandbox=b_sb,
+                                    existing_sandbox_mode=b_sb_mode,
+                                    existing_sandbox_caps=b_sb_caps,
+                                )
+                                b_env = b_prep.env
+                                b_env_layers = b_prep.env_layers
+                                b_sb = b_prep.sandbox
+                                b_sb_mode = b_prep.sandbox_mode
+                                b_sb_caps = b_prep.sandbox_caps
+                                await self.invoke_env_hook(
+                                    b_entry,
+                                    b_env,
+                                    "load_state",
+                                    copy.deepcopy(parent_state),
+                                    layers=b_env_layers,
+                                )
+                            else:
+                                b_env, b_env_layers = await parent_entry.run_sync(
+                                    copy.deepcopy, (parent_env, parent_env_layers)
+                                )
+                        except BaseException:
+                            if b_env is not None or b_sb is not None:
+                                uncommitted_cleanup.append(
+                                    (b_entry, b_env, b_env_layers, b_sb)
+                                )
+                            raise
+                        prepared_branches.append(
+                            (
+                                b_cid,
+                                b_alloc,
+                                b_entry,
+                                _PreparedRuntime(
+                                    env=b_env,
+                                    env_layers=b_env_layers,
+                                    sandbox=b_sb,
+                                    sandbox_mode=b_sb_mode,
+                                    sandbox_caps=b_sb_caps,
+                                    created_env=True,
+                                    created_sandbox=b_sb is not None,
+                                ),
+                            )
+                        )
+
+                    # Phase 2: atomically swap hydrated runtimes into target entries under pool.lock.
+                    displaced_runtimes: list[
+                        tuple[_HostedEnv, Any | None, tuple[Any, ...], Sandbox | None]
+                    ] = []
+                    branches_out: list[dict[str, Any]] = []
+                    async with self.pool.lock:
+                        still_valid = (
+                            not self.closed
+                            and self.pool.is_allocation_live_locked(
+                                parent_alloc, parent_entry
+                            )
+                            and all(
+                                self.pool.is_allocation_live_locked(b_alloc, b_entry)
+                                for _, b_alloc, b_entry, _ in prepared_branches
+                            )
+                        )
+                        if still_valid:
+                            commit_ts = time.monotonic()
+                            parent_alloc.last_heartbeat = commit_ts
+                            for b_cid, b_alloc, b_entry, b_rt in prepared_branches:
+                                (
+                                    displaced_env,
+                                    displaced_layers,
+                                    displaced_sb,
+                                ) = self.commit_env_runtime_locked(
+                                    b_entry,
+                                    env_obj=b_rt.env,
+                                    env_layers=b_rt.env_layers,
+                                    set_env=True,
+                                    sandbox=b_rt.sandbox,
+                                    sandbox_mode=b_rt.sandbox_mode,
+                                    sandbox_caps=b_rt.sandbox_caps,
+                                    set_sandbox=True,
+                                    sandbox_task=parent_options,
+                                    update_meta=False,
+                                )
+                                b_entry.is_forked = True
+                                b_entry.step_count = parent_step_count
+                                b_entry.last_options = (
+                                    dict(parent_options)
+                                    if parent_options is not None
+                                    else None
+                                )
+                                b_alloc.last_heartbeat = commit_ts
+                                swapped_branches.append((b_entry, b_rt))
+                                branches_out.append(
+                                    {
+                                        "client_id": b_cid,
+                                        "env_index": b_entry.env_index,
+                                        "num_envs": b_entry.num_envs,
+                                    }
+                                )
+                                if (
+                                    displaced_env is not None
+                                    or displaced_sb is not None
+                                ):
+                                    displaced_runtimes.append(
+                                        (
+                                            b_entry,
+                                            displaced_env,
+                                            displaced_layers,
+                                            displaced_sb,
+                                        )
+                                    )
+                            prepared_branches.clear()
+                    if not still_valid:
+                        raise RPCError(
+                            409,
+                            f"Allocation for client {client_id!r} was cancelled or expired during fork.",
+                        )
+
+                    if displaced_runtimes:
+                        close_tasks = [
+                            self.spawn_uncommitted_close(
+                                d_entry,
+                                env_obj=d_env,
+                                env_layers=d_layers,
+                                sandbox=d_sb,
+                            )
+                            for d_entry, d_env, d_layers, d_sb in displaced_runtimes
+                        ]
+                        await asyncio.gather(*(asyncio.shield(t) for t in close_tasks))
+
+                    async with self.pool.lock:
+                        still_valid = (
+                            not self.closed
+                            and self.pool.is_allocation_live_locked(
+                                parent_alloc, parent_entry
+                            )
+                            and all(
+                                self.pool.is_allocation_live_locked(b_alloc, b_entry)
+                                for _, b_alloc, b_entry in target_specs
+                            )
+                        )
+                        if still_valid:
+                            done_ts = time.monotonic()
+                            parent_alloc.last_heartbeat = done_ts
+                            for _, b_alloc, _ in target_specs:
+                                b_alloc.last_heartbeat = done_ts
+                    if not still_valid:
+                        raise RPCError(
+                            409,
+                            f"Allocation for client {client_id!r} was cancelled or expired during fork.",
+                        )
+                    return {"branches": branches_out}
+                except BaseException:
+                    # Detach any swapped branch runtimes still attached to target entries
+                    # and spawn entry-tracked cleanup BEFORE awaiting/exiting so concurrent
+                    # releases see is_busy=True until uncommitted sandboxes finish closing.
+                    cleanup_items = list(uncommitted_cleanup) + [
+                        (b_entry, b_rt.env, b_rt.env_layers, b_rt.sandbox)
+                        for _, _, b_entry, b_rt in prepared_branches
+                    ]
+                    uncommitted_cleanup.clear()
+                    prepared_branches.clear()
+                    if swapped_branches:
+                        async with self.pool.lock:
+                            for b_entry, b_rt in swapped_branches:
+                                env_to_clean = (
+                                    b_rt.env if b_entry.env is b_rt.env else None
+                                )
+                                layers_to_clean = (
+                                    b_rt.env_layers if env_to_clean is not None else ()
+                                )
+                                sb_to_clean = (
+                                    b_rt.sandbox
+                                    if b_entry.sandbox is b_rt.sandbox
+                                    else None
+                                )
+                                if env_to_clean is not None:
+                                    b_entry.env = None
+                                    b_entry.env_layers = ()
+                                if sb_to_clean is not None:
+                                    b_entry.sandbox = None
+                                    b_entry.sandbox_mode = SandboxMode.NONE
+                                    b_entry.sandbox_caps = None
+                                    b_entry.sandbox_task = None
+                                if env_to_clean is not None or sb_to_clean is not None:
+                                    b_entry.is_forked = False
+                                    b_entry.step_count = 0
+                                    b_entry.last_options = None
+                                    b_entry.paused = False
+                                    cleanup_items.append(
+                                        (
+                                            b_entry,
+                                            env_to_clean,
+                                            layers_to_clean,
+                                            sb_to_clean,
+                                        )
+                                    )
+                        swapped_branches.clear()
                     close_tasks = [
                         self.spawn_uncommitted_close(
-                            d_entry,
-                            env_obj=d_env,
-                            env_layers=d_layers,
-                            sandbox=d_sb,
+                            u_entry,
+                            env_obj=u_env,
+                            env_layers=u_layers,
+                            sandbox=u_sb,
                         )
-                        for d_entry, d_env, d_layers, d_sb in displaced_runtimes
+                        for u_entry, u_env, u_layers, u_sb in cleanup_items
+                        if u_env is not None or u_sb is not None
                     ]
-                    await asyncio.gather(*(asyncio.shield(t) for t in close_tasks))
-
-                # Phase 3: atomically publish branch leases with a fresh commit_ts
-                # right before returning to the caller.
-                branches_out: list[dict[str, Any]] = []
-                async with self.pool.lock:
-                    cur_parent = self.pool.leases.get(lease_id)
-                    still_valid = (
-                        not self.closed
-                        and cur_parent is not None
-                        and cur_parent.generation == parent_gen
-                        and parent_entry.state is _EnvState.LEASED
-                        and parent_entry.owner_lease_id == lease_id
-                        and not (pending_fork is not None and pending_fork.cancelled)
-                        and all(
-                            b_entry.state is _EnvState.LEASED
-                            and b_entry.owner_lease_id == b_lease_id
-                            for b_lease_id, _, b_entry in branch_specs
-                        )
-                    )
-                    if still_valid:
-                        assert cur_parent is not None
-                        commit_ts = time.monotonic()
-                        cur_parent.last_heartbeat = commit_ts
-                        for b_lease_id, b_gen, b_entry in branch_specs:
-                            if (
-                                pending_fork is not None
-                                and self.pool.pending_forks.get(b_lease_id)
-                                is pending_fork
-                            ):
-                                self.pool.pending_forks.pop(b_lease_id, None)
-                            self.pool.leases[b_lease_id] = _LeaseRecord(
-                                lease_id=b_lease_id,
-                                env_index=b_entry.env_index,
-                                generation=b_gen,
-                                group_id=cur_parent.group_id,
-                                last_heartbeat=commit_ts,
-                            )
-                            branches_out.append(
-                                {
-                                    "lease_id": b_lease_id,
-                                    "env_index": b_entry.env_index,
-                                    "num_envs": b_entry.num_envs,
-                                }
-                            )
-                if not still_valid:
-                    raise RPCError(
-                        409,
-                        f"Lease {lease_id!r} was cancelled or expired during fork.",
-                    )
-                return {"branches": branches_out}
-            except BaseException:
-                # Spawn non-cancellable per-entry cleanup tasks BEFORE unregistering
-                # cur_task so concurrent branch releases see is_busy=True and cannot
-                # mark any branch FREE while its uncommitted env/sandbox is still closing.
-                cleanup_items = list(uncommitted_cleanup) + [
-                    (b_entry, b_rt.env, b_rt.env_layers, b_rt.sandbox)
-                    for _, _, b_entry, b_rt in prepared_branches
-                ]
-                uncommitted_cleanup.clear()
-                prepared_branches.clear()
-                close_tasks = [
-                    self.spawn_uncommitted_close(
-                        u_entry,
-                        env_obj=u_env,
-                        env_layers=u_layers,
-                        sandbox=u_sb,
-                    )
-                    for u_entry, u_env, u_layers, u_sb in cleanup_items
-                    if u_env is not None or u_sb is not None
-                ]
-                for _, _, b_entry in branch_specs:
-                    b_entry.unregister_task(cur_task)
-                swapped_snapshot = list(swapped_branches)
-                specs_snapshot = list(branch_specs)
-
-                async def _rollback_fork() -> None:
                     if close_tasks:
-                        await asyncio.gather(*close_tasks, return_exceptions=True)
-                    rb_work: list[_EnvTeardown] = []
-                    swapped_set = {b_lid for b_lid, _ in swapped_snapshot}
-                    async with self.pool.lock:
-                        for b_lid, b_entry in swapped_snapshot:
-                            if (
-                                b_entry.state is _EnvState.LEASED
-                                and b_entry.owner_lease_id == b_lid
-                            ):
-                                td = self.pool.detach_env_locked(
-                                    b_entry,
-                                    close_env=True,
-                                    allow_recycle=False,
-                                )
-                                if td is not None:
-                                    rb_work.append(td)
-                        for b_lid, _, b_entry in specs_snapshot:
-                            if b_lid in swapped_set:
-                                continue
-                            if (
-                                b_entry.state is _EnvState.LEASED
-                                and b_entry.owner_lease_id == b_lid
-                            ):
-                                td = self.pool.detach_env_locked(
-                                    b_entry,
-                                    close_env=False,
-                                    allow_recycle=False,
-                                )
-                                if td is not None:
-                                    rb_work.append(td)
-                    if rb_work:
-                        await self.finalize_detached_envs(rb_work)
+                        await asyncio.gather(
+                            *(asyncio.shield(t) for t in close_tasks),
+                            return_exceptions=True,
+                        )
+                    raise
 
-                rb_task: asyncio.Task[None] = asyncio.create_task(_rollback_fork())
-                self.pending_teardowns.add(rb_task)
-                rb_task.add_done_callback(self.pending_teardowns.discard)
-                await asyncio.shield(rb_task)
-                raise
-            finally:
-                for _, _, b_entry in branch_specs:
-                    b_entry.unregister_task(cur_task)
-
-        try:
-            return await self.run_env_op(
-                lease_id, env_index, _op, require_env_ready=True
+            return await self.pool.await_tracked_op(
+                parent_entry,
+                _hydrate_branches(),
+                extra_entries=target_entries,
+                client_id=client_id,
+                cancelled_status=409,
             )
-        finally:
-            if pending_fork is not None:
-                for b_lid in pending_fork.branch_ids:
-                    if self.pool.pending_forks.get(b_lid) is pending_fork:
-                        self.pool.pending_forks.pop(b_lid, None)
 
     async def set_paused(
-        self, lease_id: str, env_index: int | None, *, paused: bool
+        self, client_id: str, env_index: int | None, *, paused: bool
     ) -> dict[str, Any]:
         """Pause/offload or resume/onload the targeted hosted environment instances."""
         async with self.pool.lock:
-            if env_index is not None or lease_id:
+            if env_index is not None or client_id:
                 candidates = self.pool.select_controlled_envs_locked(
-                    lease_id, env_index
+                    client_id, env_index
                 )
             else:
-                candidates = [
-                    e
-                    for e in self.pool.envs
-                    if not e.is_releasing
-                    and (
-                        e.owner_lease_id is None or e.owner_lease_id in self.pool.leases
-                    )
-                ]
+                candidates = [e for e in self.pool.envs if not e.is_releasing]
             target_envs = sorted(candidates, key=lambda e: e.env_index)
 
         hook_name = "offload" if paused else "onload"
@@ -1848,17 +1739,14 @@ class EnvRuntimeManager:
                 async with self.pool.lock:
                     if entry.is_releasing:
                         continue
+                    if env_index is None and client_id and entry.owner_id != client_id:
+                        continue
                     if (
-                        env_index is None
-                        and lease_id
-                        and entry.owner_lease_id != lease_id
+                        entry.owner_id is not None
+                        and client_id
+                        and entry.owner_id != client_id
                     ):
                         continue
-                    if entry.owner_lease_id is not None:
-                        if lease_id and entry.owner_lease_id != lease_id:
-                            continue
-                        if entry.owner_lease_id not in self.pool.leases:
-                            continue
                     env_obj = entry.env
                     env_layers = entry.env_layers
                     sb = entry.sandbox
@@ -1912,7 +1800,7 @@ class EnvRuntimeManager:
                     return did_work or (not paused and _was_paused)
 
                 toggled = await self.pool.await_tracked_op(
-                    entry, _toggle(), lease_id=lease_id or None
+                    entry, _toggle(), client_id=client_id or None
                 )
                 if toggled:
                     async with self.pool.lock:
@@ -1946,7 +1834,7 @@ class EnvRuntimeManager:
         for entry in self.pool.envs:
             await asyncio.to_thread(entry.shutdown_executor)
         self.pool.envs.clear()
-        self.pool.leases.clear()
+        self.pool.allocations.clear()
 
         for sb in self.warm_sandboxes:
             with contextlib.suppress(Exception):

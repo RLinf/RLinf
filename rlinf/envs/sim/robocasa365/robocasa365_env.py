@@ -35,7 +35,12 @@ from rlinf.envs.sim.robocasa365.utils import (
     resolve_robocasa365_episode_horizons,
     validate_robocasa365_eval_horizons,
 )
-from rlinf.envs.utils import list_of_dict_to_dict_of_list, to_tensor
+from rlinf.envs.utils import (
+    list_of_dict_to_dict_of_list,
+    resolve_skip_intermediate_renders,
+    restore_camera_rendering,
+    to_tensor,
+)
 from rlinf.envs.vector_env import BatchVectorEnv
 
 
@@ -167,6 +172,7 @@ class Robocasa365Env(gym.Env):
         self.current_info_list = None
 
         self.video_cfg = cfg.video_cfg
+        self.skip_intermediate_renders = resolve_skip_intermediate_renders(cfg)
 
     def _load_task_specs(self) -> list[dict[str, Any]]:
         return load_robocasa365_task_specs(self.cfg)
@@ -279,9 +285,18 @@ class Robocasa365Env(gym.Env):
         self._refresh_task_context()
 
         env_fns = self.get_env_fns()
+        worker_offset, total_local_workers = ProcessConfig.local_worker_layout(
+            self.num_envs,
+            seed_offset=self.seed_offset,
+            total_num_processes=self.total_num_processes,
+            worker_info=self.worker_info,
+        )
         self.env = BatchVectorEnv(
             [functools.partial(RobocasaWorkerEnv, fn) for fn in env_fns],
             process=ProcessConfig.from_cfg(self.cfg),
+            worker_offset=worker_offset,
+            total_local_workers=total_local_workers,
+            render_api="opengl",
         )
 
     def _refresh_task_context(self):
@@ -599,8 +614,9 @@ class Robocasa365Env(gym.Env):
         self,
         actions: Optional[Union[torch.Tensor, np.ndarray]] = None,
         auto_reset: bool = True,
+        _skip_obs_wrap: bool = False,
     ) -> tuple[
-        dict[str, Any], torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]
+        dict[str, Any] | None, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]
     ]:
         """Step the vectorized RoboCasa365 environments once.
 
@@ -644,7 +660,7 @@ class Robocasa365Env(gym.Env):
             [info.get("success", False) for info in info_lists]
         ).astype(bool)
         truncations = self._elapsed_steps >= self.task_horizons
-        obs = self._wrap_obs(raw_obs, info_lists)
+        obs = None if _skip_obs_wrap else self._wrap_obs(raw_obs, info_lists)
 
         step_reward = self._calc_step_reward(terminations)
 
@@ -669,7 +685,7 @@ class Robocasa365Env(gym.Env):
     def chunk_step(
         self, chunk_actions: np.ndarray
     ) -> tuple[
-        list[dict[str, Any]],
+        list[dict[str, Any] | None],
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
@@ -692,21 +708,43 @@ class Robocasa365Env(gym.Env):
 
         raw_chunk_terminations = []
         raw_chunk_truncations = []
+        # With early stopping, any step can supply the final observation.
         stop_on_done = self.cfg.get("early_stop_on_done", False)
-        for i in range(chunk_size):
-            actions = chunk_actions[:, i]
-            extracted_obs, step_reward, terminations, truncations, infos = self.step(
-                actions, auto_reset=False
-            )
-            obs_list.append(extracted_obs)
-            infos_list.append(infos)
+        rendering_disabled = False
+        try:
+            for i in range(chunk_size):
+                skip_this_step = (
+                    self.skip_intermediate_renders
+                    and not stop_on_done
+                    and (i < chunk_size - 1)
+                    and not self.is_start
+                )
+                if skip_this_step and not rendering_disabled:
+                    self.env.set_camera_rendering(False)
+                    rendering_disabled = True
+                elif not skip_this_step and rendering_disabled:
+                    self.env.set_camera_rendering(True)
+                    rendering_disabled = False
 
-            chunk_rewards.append(step_reward)
-            raw_chunk_terminations.append(terminations)
-            raw_chunk_truncations.append(truncations)
-            # The single-slot eval protocol finishes at the exact terminal step.
-            if stop_on_done and (terminations | truncations).all():
-                break
+                actions = chunk_actions[:, i]
+                extracted_obs, step_reward, terminations, truncations, infos = (
+                    self.step(
+                        actions,
+                        auto_reset=False,
+                        _skip_obs_wrap=skip_this_step,
+                    )
+                )
+                obs_list.append(extracted_obs)
+                infos_list.append(infos)
+
+                chunk_rewards.append(step_reward)
+                raw_chunk_terminations.append(terminations)
+                raw_chunk_truncations.append(truncations)
+                if stop_on_done and (terminations | truncations).all():
+                    break
+        finally:
+            if rendering_disabled:
+                restore_camera_rendering(self.env)
 
         chunk_rewards = torch.stack(chunk_rewards, dim=1)
         raw_chunk_terminations = torch.stack(raw_chunk_terminations, dim=1)

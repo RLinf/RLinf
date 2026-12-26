@@ -121,7 +121,7 @@ class EnvServer(Generic[EnvT]):
         | torch.device
         | Sequence[str | int | torch.device]
         | None = None,
-        lease_ttl_s: float | None = None,
+        idle_timeout_s: float | None = None,
         name: str | None = None,
         shard: ShardConfig | None = None,
         wrappers: Sequence[WrapperLike] | None = None,
@@ -149,7 +149,7 @@ class EnvServer(Generic[EnvT]):
         | torch.device
         | Sequence[str | int | torch.device]
         | None = None,
-        lease_ttl_s: float | None = None,
+        idle_timeout_s: float | None = None,
         name: str | None = None,
         shard: ShardConfig | None = None,
         wrappers: Sequence[WrapperLike] | None = None,
@@ -176,7 +176,7 @@ class EnvServer(Generic[EnvT]):
         | torch.device
         | Sequence[str | int | torch.device]
         | None = None,
-        lease_ttl_s: float | None = None,
+        idle_timeout_s: float | None = None,
         name: str | None = None,
         shard: ShardConfig | None = None,
         wrappers: Sequence[WrapperLike] | None = None,
@@ -241,7 +241,7 @@ class EnvServer(Generic[EnvT]):
             placement=placement,
             compression=compression,
             device=device,
-            lease_ttl_s=lease_ttl_s,
+            idle_timeout_s=idle_timeout_s,
             shard=shard,
             wrappers=wrappers,
         )
@@ -300,7 +300,7 @@ class EnvServer(Generic[EnvT]):
         placement: PlacementStrategy | None,
         compression: CompressionCodec,
         device: str | int | torch.device | Sequence[str | int | torch.device] | None,
-        lease_ttl_s: float | None,
+        idle_timeout_s: float | None,
         shard: ShardConfig | None,
         wrappers: Sequence[WrapperLike] | None = None,
         federated_endpoints: Sequence[str] = (),
@@ -308,8 +308,10 @@ class EnvServer(Generic[EnvT]):
         env_sizes = self.normalize_env_sizes(manifest.batched, num_envs)
         if warm_size < 0:
             raise ValueError(f"Expected warm_size >= 0, got {warm_size}.")
-        if lease_ttl_s is not None and lease_ttl_s <= 0:
-            raise ValueError(f"Expected lease_ttl_s > 0 or None, got {lease_ttl_s}.")
+        if idle_timeout_s is not None and idle_timeout_s <= 0:
+            raise ValueError(
+                f"Expected idle_timeout_s > 0 or None, got {idle_timeout_s}."
+            )
         resolved_python: str | None = None
         if python is not None:
             if not isinstance(python, (str, Path)) or not str(python).strip():
@@ -333,8 +335,8 @@ class EnvServer(Generic[EnvT]):
         self._compression: CompressionCodec = compression
         self._env_devices: list[Any] = env_devices
         self._device: Any = env_devices[0]
-        self._lease_ttl_s: float | None = (
-            float(lease_ttl_s) if lease_ttl_s is not None else None
+        self._idle_timeout_s: float | None = (
+            float(idle_timeout_s) if idle_timeout_s is not None else None
         )
         self._seed_offset = shard_cfg.seed_offset
         self._total_num_processes = shard_cfg.total_num_processes
@@ -410,7 +412,7 @@ class EnvServer(Generic[EnvT]):
         self._pool = EnvPool(
             name=manifest.name,
             manifest_physical=manifest.physical,
-            lease_ttl_s=self._lease_ttl_s,
+            idle_timeout_s=self._idle_timeout_s,
         )
         self._runtime = EnvRuntimeManager(
             pool=self._pool,
@@ -515,7 +517,7 @@ class EnvServer(Generic[EnvT]):
         | torch.device
         | Sequence[str | int | torch.device]
         | None = None,
-        lease_ttl_s: float | None = None,
+        idle_timeout_s: float | None = None,
         shard: ShardConfig | None = None,
         wrappers: Sequence[WrapperLike] | None = None,
     ) -> EnvServer[Any]:
@@ -536,7 +538,7 @@ class EnvServer(Generic[EnvT]):
             placement=placement,
             compression=compression,
             device=device,
-            lease_ttl_s=lease_ttl_s,
+            idle_timeout_s=idle_timeout_s,
             shard=shard,
             wrappers=wrappers,
         )
@@ -593,7 +595,7 @@ class EnvServer(Generic[EnvT]):
             placement=None,
             compression=compression,
             device=None,
-            lease_ttl_s=None,
+            idle_timeout_s=None,
             shard=None,
             wrappers=None,
             federated_endpoints=normalized,
@@ -621,7 +623,7 @@ class EnvServer(Generic[EnvT]):
         | torch.device
         | Sequence[str | int | torch.device]
         | None = None,
-        lease_ttl_s: float | None = None,
+        idle_timeout_s: float | None = None,
         shard: ShardConfig | None = None,
         wrappers: Sequence[WrapperLike] | None = None,
     ) -> EnvServer[Any]:
@@ -641,7 +643,7 @@ class EnvServer(Generic[EnvT]):
             placement=placement,
             compression=compression,
             device=device,
-            lease_ttl_s=lease_ttl_s,
+            idle_timeout_s=idle_timeout_s,
             shard=shard,
             wrappers=wrappers,
         )
@@ -663,7 +665,7 @@ class EnvServer(Generic[EnvT]):
         | torch.device
         | Sequence[str | int | torch.device]
         | None = None,
-        lease_ttl_s: float | None = None,
+        idle_timeout_s: float | None = None,
         overrides: Sequence[str] | None = None,
         wrappers: Sequence[WrapperLike] | None = None,
     ) -> EnvServer[Any]:
@@ -784,19 +786,19 @@ class EnvServer(Generic[EnvT]):
         )
 
         python_override = split_dict_mutable.get("python") or slices.get("env_python")
-        raw_lease_ttl = (
-            lease_ttl_s
-            if lease_ttl_s is not None
-            else split_dict_mutable.get("lease_ttl_s")
+        raw_idle_timeout = (
+            idle_timeout_s
+            if idle_timeout_s is not None
+            else split_dict_mutable.get("idle_timeout_s")
         )
-        if raw_lease_ttl is None:
-            raw_lease_ttl = slices.get("env_lease_ttl_s")
-        effective_lease_ttl = (
-            float(raw_lease_ttl) if raw_lease_ttl is not None else None
+        if raw_idle_timeout is None:
+            raw_idle_timeout = slices.get("env_idle_timeout_s")
+        effective_idle_timeout = (
+            float(raw_idle_timeout) if raw_idle_timeout is not None else None
         )
-        if effective_lease_ttl is not None and effective_lease_ttl <= 0:
+        if effective_idle_timeout is not None and effective_idle_timeout <= 0:
             raise ValueError(
-                f"Expected positive lease_ttl_s, got {effective_lease_ttl!r}."
+                f"Expected positive idle_timeout_s, got {effective_idle_timeout!r}."
             )
         resolved_device = (
             device if device is not None else split_dict_mutable.get("device")
@@ -816,7 +818,7 @@ class EnvServer(Generic[EnvT]):
             placement=resolved_placement,
             compression=compression,
             device=resolved_device,
-            lease_ttl_s=effective_lease_ttl,
+            idle_timeout_s=effective_idle_timeout,
             shard=ShardConfig(
                 seed_offset=0,
                 total_num_processes=total_instances,
@@ -966,13 +968,74 @@ class EnvServer(Generic[EnvT]):
             "methods": sorted(self._allowed_methods),
             "wrappers": list(self.wrappers),
             "meta": dict(self._meta),
-            "lease_ttl_s": self._lease_ttl_s,
+            "idle_timeout_s": self._idle_timeout_s,
+        }
+
+    async def _handle_allocate(self, payload: Any) -> dict[str, Any]:
+        body = dict(payload) if isinstance(payload, Mapping) else {}
+        group_id = body.get("group_id")
+        if "client_ids" in body and body["client_ids"] is not None:
+            raw_cids = body["client_ids"]
+            if not isinstance(raw_cids, Sequence) or isinstance(raw_cids, (str, bytes)):
+                raise RPCError(
+                    400, f"Expected sequence for 'client_ids', got {raw_cids!r}."
+                )
+            source_client_id = (
+                str(body["source_client_id"])
+                if body.get("source_client_id") is not None
+                else None
+            )
+            raw_src_idx = body.get("source_env_index")
+            source_env_index = (
+                self._pool.validate_env_index(raw_src_idx)
+                if raw_src_idx is not None
+                else None
+            )
+            async with self._pool.lock:
+                allocated = self._pool.allocate_batch_locked(
+                    [str(cid) for cid in raw_cids],
+                    source_client_id=source_client_id,
+                    source_env_index=source_env_index,
+                    group_id=group_id,
+                )
+            return {
+                "allocations": [
+                    {
+                        "client_id": alloc.client_id,
+                        "env_index": entry.env_index,
+                        "global_index": entry.env_index,
+                        "num_envs": entry.num_envs,
+                        "seed_offset": entry.seed_offset,
+                        "total_num_processes": entry.total_num_processes,
+                        **(
+                            {"device": str(entry.device)}
+                            if entry.device is not None
+                            else {}
+                        ),
+                    }
+                    for alloc, entry in allocated
+                ]
+            }
+
+        _, client_id, env_index = self._pool.parse_client_request(body)
+        require_initialized = bool(body.get("require_initialized", False))
+        async with self._pool.lock:
+            alloc, entry = self._pool.allocate_locked(
+                client_id,
+                env_index,
+                group_id=group_id,
+                require_initialized=require_initialized,
+            )
+        return {
+            "client_id": alloc.client_id,
+            "env_index": entry.env_index,
+            "num_envs": entry.num_envs,
         }
 
     async def _handle_reset(self, payload: Any) -> dict[str, Any]:
-        body, lease_id, env_index = self._pool.parse_lease_request(payload)
-        if not lease_id:
-            raise RPCError(400, "Missing 'lease_id' in /reset request.")
+        body, client_id, env_index = self._pool.parse_client_request(payload)
+        if not client_id:
+            raise RPCError(400, "Missing 'client_id' in /reset request.")
         group_id = body.get("group_id")
         seed = body.get("seed")
         options = body.get("options") if "options" in body else body.get("task")
@@ -990,7 +1053,7 @@ class EnvServer(Generic[EnvT]):
         if group_id is None and opt_group_id is not None:
             group_id = opt_group_id
         entry, obs, info = await self._runtime.execute_reset(
-            lease_id=lease_id,
+            client_id=client_id,
             env_index=env_index,
             group_id=group_id,
             seed=seed,
@@ -1003,7 +1066,7 @@ class EnvServer(Generic[EnvT]):
         return {
             "obs": obs,
             "info": info,
-            "lease_id": lease_id,
+            "client_id": client_id,
             "env_index": entry.env_index,
             "methods": sorted(self._allowed_methods),
             "meta": {
@@ -1013,7 +1076,7 @@ class EnvServer(Generic[EnvT]):
         }
 
     async def _handle_step(self, payload: Any) -> dict[str, Any]:
-        body, lease_id, env_index = self._pool.parse_lease_request(payload)
+        body, client_id, env_index = self._pool.parse_client_request(payload)
         if "action" not in body:
             raise RPCError(400, "Missing 'action' in /step request.")
         action = body["action"]
@@ -1022,10 +1085,10 @@ class EnvServer(Generic[EnvT]):
             result = await self._runtime.call_env_step(snap.entry, snap.env, action)
             return {"result": result}
 
-        return await self._runtime.run_env_op(lease_id, env_index, _op)
+        return await self._runtime.run_env_op(client_id, env_index, _op)
 
     async def _handle_prepare_actions(self, payload: Any) -> dict[str, Any]:
-        body, lease_id, env_index = self._pool.parse_lease_request(payload)
+        body, client_id, env_index = self._pool.parse_client_request(payload)
         raw_actions = body.get("actions")
         raw_context = body.get("action_context")
         if raw_context is None:
@@ -1037,10 +1100,10 @@ class EnvServer(Generic[EnvT]):
             )
             return {"actions": prepared}
 
-        return await self._runtime.run_env_op(lease_id, env_index, _op)
+        return await self._runtime.run_env_op(client_id, env_index, _op)
 
     async def _handle_chunk_step(self, payload: Any) -> dict[str, Any]:
-        body, lease_id, env_index = self._pool.parse_lease_request(payload)
+        body, client_id, env_index = self._pool.parse_client_request(payload)
         actions = body.get("actions")
         raw_context = body.get("action_context")
 
@@ -1078,10 +1141,10 @@ class EnvServer(Generic[EnvT]):
             snap.entry.paused = False
             return {"result": result}
 
-        return await self._runtime.run_env_op(lease_id, env_index, _op)
+        return await self._runtime.run_env_op(client_id, env_index, _op)
 
     async def _handle_exec(self, payload: Any) -> dict[str, Any]:
-        body, lease_id, env_index = self._pool.parse_lease_request(payload)
+        body, client_id, env_index = self._pool.parse_client_request(payload)
         command = body.get("command")
         if command is None:
             raise RPCError(400, "Missing 'command' in /exec request.")
@@ -1104,10 +1167,10 @@ class EnvServer(Generic[EnvT]):
             )
             return res.to_dict()
 
-        return await self._runtime.run_env_op(lease_id, env_index, _op)
+        return await self._runtime.run_env_op(client_id, env_index, _op)
 
     async def _handle_put_file(self, payload: Any) -> dict[str, Any]:
-        body, lease_id, env_index = self._pool.parse_lease_request(payload)
+        body, client_id, env_index = self._pool.parse_client_request(payload)
         rel_path = str(body.get("path") or "")
         content = body.get("content", b"")
         if isinstance(content, str):
@@ -1127,10 +1190,10 @@ class EnvServer(Generic[EnvT]):
                 raise RPCError(400, str(exc)) from exc
             return {"ok": True}
 
-        return await self._runtime.run_env_op(lease_id, env_index, _op)
+        return await self._runtime.run_env_op(client_id, env_index, _op)
 
     async def _handle_get_file(self, payload: Any) -> dict[str, Any]:
-        body, lease_id, env_index = self._pool.parse_lease_request(payload)
+        body, client_id, env_index = self._pool.parse_client_request(payload)
         rel_path = str(body.get("path") or "")
 
         async def _op(snap: _EnvOpSnapshot) -> dict[str, Any]:
@@ -1147,10 +1210,10 @@ class EnvServer(Generic[EnvT]):
                 raise RPCError(404, str(exc)) from exc
             return {"content": content}
 
-        return await self._runtime.run_env_op(lease_id, env_index, _op)
+        return await self._runtime.run_env_op(client_id, env_index, _op)
 
     async def _handle_evaluate(self, payload: Any) -> dict[str, Any]:
-        body, lease_id, env_index = self._pool.parse_lease_request(payload)
+        body, client_id, env_index = self._pool.parse_client_request(payload)
         sample = body.get("sample")
 
         async def _op(snap: _EnvOpSnapshot) -> dict[str, Any]:
@@ -1178,43 +1241,29 @@ class EnvServer(Generic[EnvT]):
                 return EvalResult.from_dict(dict(raw)).to_dict()
             return EvalResult(reward=float(raw), success=float(raw) > 0.0).to_dict()
 
-        return await self._runtime.run_env_op(lease_id, env_index, _op)
+        return await self._runtime.run_env_op(client_id, env_index, _op)
 
     async def _handle_fork(self, payload: Any) -> dict[str, Any]:
-        body, lease_id, env_index = self._pool.parse_lease_request(payload)
-        n = int(body.get("n", 1))
-        if n <= 0:
-            raise RPCError(400, f"Expected fork n > 0, got {n}.")
-        raw_branch_ids = body.get("branch_lease_ids")
-        requested_branch_ids: list[str] | None = None
-        if raw_branch_ids is not None:
-            if (
-                not isinstance(raw_branch_ids, Sequence)
-                or isinstance(raw_branch_ids, (str, bytes))
-                or len(raw_branch_ids) != n
-            ):
-                raise RPCError(
-                    400,
-                    f"Expected branch_lease_ids of length {n}, got {raw_branch_ids!r}.",
-                )
-            requested_branch_ids = [str(item) for item in raw_branch_ids]
-            if (
-                any(not item for item in requested_branch_ids)
-                or len(set(requested_branch_ids)) != n
-            ):
-                raise RPCError(
-                    400,
-                    f"Expected {n} unique non-empty branch_lease_ids, got {raw_branch_ids!r}.",
-                )
+        body, client_id, env_index = self._pool.parse_client_request(payload)
+        raw_targets = body.get("target_client_ids")
+        if (
+            not isinstance(raw_targets, Sequence)
+            or isinstance(raw_targets, (str, bytes))
+            or not raw_targets
+        ):
+            raise RPCError(
+                400,
+                f"Expected non-empty sequence for 'target_client_ids', got {raw_targets!r}.",
+            )
+        target_client_ids = [str(item) for item in raw_targets]
         return await self._runtime.execute_fork(
-            lease_id=lease_id,
+            client_id=client_id,
             env_index=env_index,
-            n=n,
-            requested_branch_ids=requested_branch_ids,
+            target_client_ids=target_client_ids,
         )
 
     async def _handle_rpc(self, payload: Any) -> dict[str, Any]:
-        body, lease_id, env_index = self._pool.parse_lease_request(payload)
+        body, client_id, env_index = self._pool.parse_client_request(payload)
         method_name = body.get("method")
         if not isinstance(method_name, str) or not method_name:
             raise RPCError(400, "Missing 'method' in /rpc request.")
@@ -1259,14 +1308,14 @@ class EnvServer(Generic[EnvT]):
                         snap.entry.paused = False
             return {"result": result}
 
-        return await self._runtime.run_env_op(lease_id, env_index, _op)
+        return await self._runtime.run_env_op(client_id, env_index, _op)
 
     async def _handle_stop(self, payload: Any) -> dict[str, Any]:
         """Invoke cooperative ``request_stop()`` out-of-band outside the env executor."""
-        _, lease_id, env_index = self._pool.parse_lease_request(payload)
+        _, client_id, env_index = self._pool.parse_client_request(payload)
         async with self._pool.lock:
             target_envs = self._pool.select_controlled_envs_locked(
-                lease_id, env_index, allow_releasing=True
+                client_id, env_index, allow_releasing=True
             )
             env_snapshots = [
                 (entry, entry.env, entry.env_layers)
@@ -1287,12 +1336,14 @@ class EnvServer(Generic[EnvT]):
 
     async def _handle_close_env(self, payload: Any) -> dict[str, Any]:
         """Close the caller's hosted env/sandbox atomically, propagating any ``close()`` error."""
-        _, lease_id, env_index = self._pool.parse_lease_request(payload)
+        _, client_id, env_index = self._pool.parse_client_request(payload)
         async with self._pool.lock:
-            target_envs = self._pool.select_controlled_envs_locked(lease_id, env_index)
-            rec = self._pool.leases.get(lease_id)
-            if rec is not None and rec.env_index in {e.env_index for e in target_envs}:
-                self._pool.leases.pop(lease_id, None)
+            target_envs = self._pool.select_controlled_envs_locked(client_id, env_index)
+            alloc = self._pool.allocations.get(client_id)
+            if alloc is not None and alloc.env_index in {
+                e.env_index for e in target_envs
+            }:
+                self._pool.allocations.pop(client_id, None)
             detached: list[_EnvTeardown] = []
             for entry in target_envs:
                 td = self._pool.detach_env_locked(
@@ -1318,26 +1369,26 @@ class EnvServer(Generic[EnvT]):
         return {"closed": len(target_envs)}
 
     async def _handle_release(self, payload: Any) -> dict[str, Any]:
-        _, lease_id, _ = self._pool.parse_lease_request(payload)
+        _, client_id, _ = self._pool.parse_client_request(payload)
         async with self._pool.lock:
-            released, work = self._pool.detach_lease_locked(lease_id)
+            released, work = self._pool.detach_client_locked(client_id)
         if work:
             await self._runtime.finalize_detached_envs(work)
         return {"released": released}
 
     async def _handle_heartbeat(self, payload: Any) -> dict[str, Any]:
-        _, lease_id, _ = self._pool.parse_lease_request(payload)
+        _, client_id, _ = self._pool.parse_client_request(payload)
         async with self._pool.lock:
-            ok = self._pool.heartbeat_locked(lease_id)
+            ok = self._pool.heartbeat_locked(client_id)
         return {"ok": ok}
 
     async def _handle_pause(self, payload: Any) -> dict[str, Any]:
-        _, lease_id, env_index = self._pool.parse_lease_request(payload)
-        return await self._runtime.set_paused(lease_id, env_index, paused=True)
+        _, client_id, env_index = self._pool.parse_client_request(payload)
+        return await self._runtime.set_paused(client_id, env_index, paused=True)
 
     async def _handle_resume(self, payload: Any) -> dict[str, Any]:
-        _, lease_id, env_index = self._pool.parse_lease_request(payload)
-        return await self._runtime.set_paused(lease_id, env_index, paused=False)
+        _, client_id, env_index = self._pool.parse_client_request(payload)
+        return await self._runtime.set_paused(client_id, env_index, paused=False)
 
     async def _handle_prefetch(self, payload: Any) -> dict[str, Any]:
         body = dict(payload) if isinstance(payload, Mapping) else {}
@@ -1360,6 +1411,7 @@ class EnvServer(Generic[EnvT]):
 
     def _register_routes(self, http: HTTPServer) -> None:
         http.get("/health", self._handle_health)
+        http.post("/allocate", self._handle_allocate)
         http.post("/reset", self._handle_reset)
         http.post("/step", self._handle_step)
         http.post("/prepare_actions", self._handle_prepare_actions)
@@ -1419,7 +1471,7 @@ class EnvServer(Generic[EnvT]):
                 if len(self._env_devices) > 1
                 else (str(self._device) if self._device is not None else None)
             ),
-            "lease_ttl_s": self._lease_ttl_s,
+            "idle_timeout_s": self._idle_timeout_s,
             "seed_offset": self._seed_offset,
             "rank": self._rank,
             "wrappers": [w.to_dict(context=context) for w in self._wrappers],
