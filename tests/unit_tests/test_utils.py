@@ -8396,3 +8396,253 @@ def test_actor_batch_ops_receive_prepare_split_and_restore(tmp_path):
             rollout_batch_size=None,
             loss_scale_fns=get_loss_scales(["group_level"]),
         )
+
+
+@pytest.mark.cpu_only
+def test_obs_compression_lossless_roundtrip_and_merge_property() -> None:
+    """Hypothesis property test: obs_compression is lossless and preserves batch size & merge parity."""
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.utils.obs_compression import (
+        compress_obs,
+        decompress_obs,
+        infer_obs_batch_size,
+    )
+    from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+
+    available_codecs: list[str] = []
+    for name, mod in (("lz4", "lz4.frame"), ("zstd", "zstandard")):
+        try:
+            __import__(mod)
+            available_codecs.append(name)
+        except ImportError:
+            pass
+    if not available_codecs:
+        pytest.skip("Neither lz4 nor zstandard is installed")
+
+    @settings(
+        max_examples=60,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        codec=st.sampled_from(available_codecs),
+        xor_delta=st.booleans(),
+        b0=st.integers(min_value=1, max_value=4),
+        b1=st.integers(min_value=1, max_value=4),
+        height=st.integers(min_value=2, max_value=8),
+        width=st.integers(min_value=2, max_value=8),
+        seed=st.integers(min_value=0, max_value=10_000),
+    )
+    def _check(
+        codec: str,
+        xor_delta: bool,
+        b0: int,
+        b1: int,
+        height: int,
+        width: int,
+        seed: int,
+    ) -> None:
+        gen = torch.Generator().manual_seed(seed)
+        raw_batches = [
+            {
+                "obs": {
+                    "main_images": torch.randint(
+                        0, 256, (b, height, width, 3), generator=gen, dtype=torch.uint8
+                    ),
+                    "states": torch.randn((b, 5), generator=gen, dtype=torch.float32),
+                    "task_descriptions": [f"task-{i}" for i in range(b)],
+                },
+                "dones": torch.randint(0, 2, (b, 1), generator=gen).bool(),
+            }
+            for b in (b0, b1)
+        ]
+        compressed_batches = [
+            compress_obs(batch, codec=codec, xor_delta=xor_delta)
+            for batch in raw_batches
+        ]
+        for raw, comp, b in zip(raw_batches, compressed_batches, (b0, b1), strict=True):
+            assert infer_obs_batch_size(comp) == b
+            restored = decompress_obs(comp)
+            assert torch.equal(
+                restored["obs"]["main_images"], raw["obs"]["main_images"]
+            )
+            assert torch.equal(restored["obs"]["states"], raw["obs"]["states"])
+            assert (
+                restored["obs"]["task_descriptions"] == raw["obs"]["task_descriptions"]
+            )
+            assert torch.equal(restored["dones"], raw["dones"])
+
+        merged_raw = MultiStepRolloutWorker._merge_obs_batches(raw_batches)
+        merged_comp = MultiStepRolloutWorker._merge_obs_batches(compressed_batches)
+        assert torch.equal(
+            merged_comp["obs"]["main_images"], merged_raw["obs"]["main_images"]
+        )
+        assert torch.equal(merged_comp["obs"]["states"], merged_raw["obs"]["states"])
+        assert torch.equal(merged_comp["dones"], merged_raw["dones"])
+
+    _check()
+
+
+@pytest.mark.cpu_only
+def test_msgpack_codec_numpy_roundtrip_property() -> None:
+    """Hypothesis roundtrip test: pack_msgpack/unpack_msgpack preserves nested NumPy arrays and scalars."""
+    import numpy as np
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.utils.msgpack_codec import pack_msgpack, unpack_msgpack
+
+    dtypes = st.sampled_from(
+        [
+            np.bool_,
+            np.int8,
+            np.int32,
+            np.int64,
+            np.uint8,
+            np.float16,
+            np.float32,
+            np.float64,
+        ]
+    )
+    shapes = st.lists(st.integers(min_value=0, max_value=4), min_size=1, max_size=3)
+
+    @settings(
+        max_examples=80,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        dtype=dtypes,
+        shape=shapes,
+        scalar_dtype=dtypes,
+        tag=st.text(max_size=12),
+        seed=st.integers(min_value=0, max_value=10_000),
+    )
+    def _check(
+        dtype: type[np.generic],
+        shape: list[int],
+        scalar_dtype: type[np.generic],
+        tag: str,
+        seed: int,
+    ) -> None:
+        rng = np.random.default_rng(seed)
+        if np.issubdtype(dtype, np.floating):
+            arr = rng.uniform(-10.0, 10.0, size=tuple(shape)).astype(dtype)
+        elif dtype is np.bool_:
+            arr = rng.integers(0, 2, size=tuple(shape), dtype=np.uint8).astype(np.bool_)
+        else:
+            info = np.iinfo(dtype)
+            lo = max(int(info.min), -100)
+            hi = min(int(info.max), 100)
+            arr = rng.integers(lo, hi + 1, size=tuple(shape), dtype=dtype)
+
+        scalar_val = (
+            np.bool_(bool(seed % 2))
+            if scalar_dtype is np.bool_
+            else scalar_dtype(seed % 17)
+        )
+        payload = {
+            "arr": arr,
+            "nested": [{"scalar": scalar_val, "tag": tag, "empty": None}],
+        }
+        restored = unpack_msgpack(pack_msgpack(payload))
+        assert isinstance(restored["arr"], np.ndarray)
+        assert restored["arr"].dtype == arr.dtype
+        assert restored["arr"].shape == arr.shape
+        np.testing.assert_array_equal(restored["arr"], arr)
+
+        restored_scalar = restored["nested"][0]["scalar"]
+        if issubclass(scalar_dtype, float):
+            # np.float64 subclasses Python float, so msgpack encodes it natively.
+            assert isinstance(restored_scalar, float)
+        else:
+            assert type(restored_scalar) is type(scalar_val)
+        assert restored_scalar == scalar_val
+        assert restored["nested"][0]["tag"] == tag
+        assert restored["nested"][0]["empty"] is None
+
+    _check()
+
+    for bad in (
+        np.array([1 + 2j], dtype=np.complex64),
+        np.array([{"a": 1}], dtype=object),
+    ):
+        with pytest.raises(ValueError, match="Unsupported dtype"):
+            pack_msgpack({"bad": bad})
+
+
+@pytest.mark.cpu_only
+def test_seqlen_partitioning_and_k_split_invariants_property() -> None:
+    """Hypothesis property test: BFD, balanced partitioning, and k-split form exact partitions."""
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.utils.data_iter_utils import (
+        concat_dict_list,
+        get_iterator_k_split,
+        get_seqlen_balanced_partitions,
+        get_seqlen_BFD_partitions,
+    )
+
+    @settings(
+        max_examples=80,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        seqlens=st.lists(
+            st.integers(min_value=1, max_value=64), min_size=2, max_size=20
+        ),
+        extra_cap=st.integers(min_value=0, max_value=64),
+        k=st.integers(min_value=1, max_value=6),
+        shuffle=st.booleans(),
+        seed=st.integers(min_value=0, max_value=10_000),
+    )
+    def _check(
+        seqlens: list[int],
+        extra_cap: int,
+        k: int,
+        shuffle: bool,
+        seed: int,
+    ) -> None:
+        n = len(seqlens)
+        max_tokens = max(seqlens) + extra_cap
+        bfd_parts = get_seqlen_BFD_partitions(seqlens, max_tokens)
+        flat_bfd = [idx for group in bfd_parts for idx in group]
+        assert sorted(flat_bfd) == list(range(n))
+        assert all(
+            sum(seqlens[idx] for idx in group) <= max_tokens for group in bfd_parts
+        )
+
+        k_eff = min(k, n)
+        if n % k_eff == 0:
+            eq_parts = get_seqlen_balanced_partitions(seqlens, k_eff, equal_size=True)
+            assert len(eq_parts) == k_eff
+            assert all(len(part) == n // k_eff for part in eq_parts)
+            assert sorted(idx for part in eq_parts for idx in part) == list(range(n))
+
+        orig_ids = torch.arange(n, dtype=torch.long)
+        orig_lengths = torch.tensor(seqlens, dtype=torch.long)
+        batch = {"ids": orig_ids.clone(), "lengths": orig_lengths.clone()}
+        chunks = list(
+            get_iterator_k_split(
+                batch,
+                num_splits=k_eff,
+                enforce_divisible_batch=False,
+                shuffle=shuffle,
+                shuffle_seed=seed,
+            )
+        )
+        assert len(chunks) == k_eff
+        merged = concat_dict_list(chunks)
+        if not shuffle:
+            assert torch.equal(merged["ids"], orig_ids)
+            assert torch.equal(merged["lengths"], orig_lengths)
+        else:
+            order = torch.argsort(merged["ids"])
+            assert torch.equal(merged["ids"][order], orig_ids)
+            assert torch.equal(merged["lengths"][order], orig_lengths)
+
+    _check()

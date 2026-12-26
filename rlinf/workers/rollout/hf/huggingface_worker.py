@@ -1965,8 +1965,8 @@ class MultiStepRolloutWorker(Worker):
         # image markers (inference runs before decompression on the recv path).
         return infer_obs_batch_size(obs_batch)
 
+    @staticmethod
     def _merge_optional_flag_tensors(
-        self,
         obs_dicts: list[dict[str, Any]],
         flags_list: list[torch.Tensor | None],
     ) -> torch.Tensor | None:
@@ -1976,14 +1976,15 @@ class MultiStepRolloutWorker(Worker):
         filled_flags = []
         for obs_dict, flags in zip(obs_dicts, flags_list):
             if flags is None:
-                batch_size = self._infer_env_batch_size(obs_dict)
+                batch_size = MultiStepRolloutWorker._infer_env_batch_size(obs_dict)
                 fill_shape = (batch_size, *ref_flags.shape[1:])
                 filled_flags.append(torch.zeros(fill_shape, dtype=ref_flags.dtype))
             else:
                 filled_flags.append(flags)
         return torch.cat(filled_flags, dim=0)
 
-    def _merge_obs_batches(self, obs_batches: list[dict[str, Any]]) -> dict[str, Any]:
+    @staticmethod
+    def _merge_obs_batches(obs_batches: list[dict[str, Any]]) -> dict[str, Any]:
         if not obs_batches:
             return {}
         # Reconstruct any image tensors compressed by the env workers. This is a
@@ -2001,7 +2002,9 @@ class MultiStepRolloutWorker(Worker):
             obs_batch.get("intervene_flags", None) for obs_batch in obs_batches
         ]
         dones_list = [
-            dones.reshape(self._infer_env_batch_size(obs_batch), -1).any(dim=1)
+            dones.reshape(
+                MultiStepRolloutWorker._infer_env_batch_size(obs_batch), -1
+            ).any(dim=1)
             if (dones := obs_batch.get("dones")) is not None
             else None
             for obs_batch in obs_batches
@@ -2038,13 +2041,15 @@ class MultiStepRolloutWorker(Worker):
         return {
             "obs": merged_obs,
             "final_obs": merged_final_obs,
-            "rlt_switch_flags": self._merge_optional_flag_tensors(
+            "rlt_switch_flags": MultiStepRolloutWorker._merge_optional_flag_tensors(
                 obs_dicts, rlt_switch_flags_list
             ),
-            "intervene_flags": self._merge_optional_flag_tensors(
+            "intervene_flags": MultiStepRolloutWorker._merge_optional_flag_tensors(
                 obs_dicts, intervene_flags_list
             ),
-            "dones": self._merge_optional_flag_tensors(obs_dicts, dones_list),
+            "dones": MultiStepRolloutWorker._merge_optional_flag_tensors(
+                obs_dicts, dones_list
+            ),
             "eval_epoch_done": any(
                 bool(obs_batch.get("eval_epoch_done")) for obs_batch in obs_batches
             ),

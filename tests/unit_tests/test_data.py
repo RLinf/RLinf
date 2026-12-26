@@ -6548,10 +6548,6 @@ def test_smooth_intervention_holds_at_the_last_commanded_step():
 
 @pytest.mark.parametrize("early_stop", [False, True])
 def test_rollout_merges_episode_boundaries_and_eval_early_stop(early_stop):
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
     dones = torch.tensor([[False, True]])
     batches = [
         {"obs": {"states": torch.zeros(1, 4)}, "dones": dones},
@@ -6561,7 +6557,7 @@ def test_rollout_merges_episode_boundaries_and_eval_early_stop(early_stop):
         },
     ]
 
-    merged = rollout._merge_obs_batches(batches)
+    merged = MultiStepRolloutWorker._merge_obs_batches(batches)
 
     torch.testing.assert_close(
         merged["obs"]["states"],
@@ -11022,5 +11018,83 @@ def test_dynamic_rollout_result_merge_split_roundtrip() -> None:
             torch.testing.assert_close(lhs, rhs)
         for lhs, rhs in zip(re_merged.ref_logprobs, merged.ref_logprobs, strict=True):
             torch.testing.assert_close(lhs, rhs)
+
+    _check()
+
+
+@pytest.mark.cpu_only
+def test_embodied_batch_merge_split_roundtrip_property() -> None:
+    """Hypothesis roundtrip test for embodied_types split_batch_value, merge_batch_values, and batch_format."""
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.data.schema.embodied_types import (
+        ActionPayload,
+        batch_format,
+        merge_batch_values,
+        split_batch_value,
+    )
+
+    @settings(
+        max_examples=80,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        total=st.integers(min_value=1, max_value=8),
+        seed=st.integers(min_value=0, max_value=10_000),
+        data=st.data(),
+    )
+    def _check(total: int, seed: int, data: st.DataObject) -> None:
+        gen = torch.Generator().manual_seed(seed)
+        remaining = total
+        sizes: list[int] = []
+        while remaining > 0:
+            take = data.draw(st.integers(min_value=1, max_value=remaining))
+            sizes.append(take)
+            remaining -= take
+
+        batch = {
+            "obs": {
+                "states": torch.randn((total, 3), generator=gen, dtype=torch.float32),
+                "images": torch.randint(
+                    0, 256, (total, 2, 2, 3), generator=gen, dtype=torch.uint8
+                ),
+                "absent": None,
+            },
+            "meta_arr": np.arange(total * 2, dtype=np.int64).reshape(total, 2),
+            "labels": [f"env-{i}" for i in range(total)],
+            "shared_tag": "eval",
+            "payload": ActionPayload(
+                actions=torch.randn((total, 2, 4), generator=gen, dtype=torch.float32),
+                rollout_infos={
+                    "intervene_flags": torch.randint(
+                        0, 2, (total, 2), generator=gen
+                    ).bool(),
+                },
+            ),
+        }
+        shards = split_batch_value(batch, sizes)
+        assert len(shards) == len(sizes)
+        expected_fmt = batch_format(batch)
+        for shard, sz in zip(shards, sizes, strict=True):
+            assert batch_format(shard) == expected_fmt
+            assert shard["obs"]["states"].shape == (sz, 3)
+            assert len(shard["labels"]) == sz
+            assert shard["shared_tag"] == "eval"
+            assert shard["obs"]["absent"] is None
+
+        merged = merge_batch_values(shards)
+        assert torch.equal(merged["obs"]["states"], batch["obs"]["states"])
+        assert torch.equal(merged["obs"]["images"], batch["obs"]["images"])
+        assert merged["obs"]["absent"] is None
+        assert np.array_equal(merged["meta_arr"], batch["meta_arr"])
+        assert merged["labels"] == batch["labels"]
+        assert merged["shared_tag"] == batch["shared_tag"]
+        assert torch.equal(merged["payload"].actions, batch["payload"].actions)
+        assert torch.equal(
+            merged["payload"].rollout_infos["intervene_flags"],
+            batch["payload"].rollout_infos["intervene_flags"],
+        )
 
     _check()
