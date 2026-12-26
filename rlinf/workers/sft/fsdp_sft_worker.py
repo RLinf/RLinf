@@ -19,7 +19,7 @@ from typing import Any
 
 import numpy as np
 import torch
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from tqdm import tqdm
 
 from rlinf.data.datasets.common.epoch import forward_set_epoch
@@ -30,6 +30,7 @@ from rlinf.utils.distributed import all_reduce_dict
 from rlinf.utils.metric_utils import append_to_dict
 from rlinf.utils.placement import HybridComponentPlacement
 from rlinf.utils.utils import clear_memory
+from rlinf.workers.sft.encode_overlap import AsyncEncodePrefetcher, EncodePrefetchIter
 
 
 class FSDPSftWorker(FSDPModelManager, Worker):
@@ -87,6 +88,17 @@ class FSDPSftWorker(FSDPModelManager, Worker):
         # set the dataloader epoch and data iter offset
         self._data_epoch = 0
         self._data_iter_offset = 0
+
+        # encode-overlap knobs; the prefetcher arms lazily at the first
+        # run_training call so a resumed run restores its data order first
+        self._encode_overlap_enabled = bool(
+            OmegaConf.select(self.cfg, "actor.model.encode_overlap", default=False)
+        )
+        self._encode_prefetch_factor = int(
+            OmegaConf.select(self.cfg, "actor.model.encode_prefetch_factor", default=4)
+        )
+        self._encode_stream = None
+        self._encode_prefetcher: AsyncEncodePrefetcher | None = None
 
     def init_worker(self):
         self._infer_total_training_steps()
@@ -167,6 +179,9 @@ class FSDPSftWorker(FSDPModelManager, Worker):
         with self.worker_timer():
             self.model.train()
 
+            if self._encode_overlap_enabled and self._encode_prefetcher is None:
+                self._start_encode_prefetcher()
+
             metrics = {}
 
             for idx in range(self.gradient_accumulation):
@@ -180,11 +195,10 @@ class FSDPSftWorker(FSDPModelManager, Worker):
                     batch = next(self.data_iter)
                     self._data_iter_offset += 1
                 except StopIteration:
-                    self._data_epoch += 1
+                    self._advance_data_epoch()
                     logging.info(
                         f"[INFO] data_iter exhausted, reset iterator self._data_epoch {self._data_epoch}"
                     )
-                    forward_set_epoch(self.data_loader, self._data_epoch)
                     self.data_iter = iter(self.data_loader)
                     batch = next(self.data_iter)
                     self._data_iter_offset = 1
@@ -222,6 +236,79 @@ class FSDPSftWorker(FSDPModelManager, Worker):
             )
 
             return train_metrics
+
+    def _advance_data_epoch(self) -> int:
+        """Advance the data epoch and propagate it to the dataloader."""
+        self._data_epoch += 1
+        forward_set_epoch(self.data_loader, self._data_epoch)
+        return self._data_epoch
+
+    def _start_encode_prefetcher(self) -> None:
+        """Arm the side-stream encode prefetcher, or fall back to sync encode.
+
+        Called from the first ``run_training`` call when
+        ``actor.model.encode_overlap`` is set — after checkpoint restore, so a
+        resumed run arms on top of its restored data order. The model must
+        expose the encode-overlap contract documented in
+        :mod:`rlinf.workers.sft.encode_overlap`; every unmet precondition
+        downgrades to the synchronous encode with a warning instead of
+        failing the run.
+        """
+        model = self.model
+        if self.data_loader is None:
+            # eval-only run; __init__ already warned about the missing paths
+            self._encode_overlap_enabled = False
+            return
+        if self.cfg.actor.get("enable_offload", False):
+            self._encode_overlap_enabled = False
+            self.log_warning(
+                "encode_overlap is incompatible with enable_offload, "
+                "running the encode synchronously"
+            )
+            return
+        if (
+            not hasattr(model, "build_inputs")
+            or not hasattr(model, "training_loss_from_inputs")
+            or not hasattr(model, "prefetch_encode_fn")
+            or not getattr(model, "async_encode_safe", False)
+        ):
+            self._encode_overlap_enabled = False
+            self.log_warning(
+                "the model does not implement the encode-overlap contract "
+                "(build_inputs / training_loss_from_inputs / prefetch_encode_fn "
+                "/ async_encode_safe); add the encoder's module class to "
+                "actor.fsdp_config.ignored_module_classes so it stays replicated, "
+                "and check the model dependency version. Running the encode "
+                "synchronously"
+            )
+            return
+        if not hasattr(self.torch_platform, "Stream"):
+            self._encode_overlap_enabled = False
+            self.log_warning(
+                "the accelerator platform has no stream API, "
+                "running the encode synchronously"
+            )
+            return
+
+        self._encode_stream = self.torch_platform.Stream(device=self.device)
+        self._encode_prefetcher = AsyncEncodePrefetcher(
+            dataloader=self.data_loader,
+            encode_fn=model.prefetch_encode_fn,
+            stream=self._encode_stream,
+            device=self.device,
+            platform=self.torch_platform,
+            prefetch_factor=self._encode_prefetch_factor,
+        )
+        self.data_iter = EncodePrefetchIter(
+            self._encode_prefetcher,
+            self._encode_stream,
+            current_stream=self.torch_platform.current_stream,
+            advance_epoch=self._advance_data_epoch,
+        )
+        self._encode_prefetcher.start()
+        self.log_info(
+            f"encode_overlap enabled (prefetch_factor={self._encode_prefetch_factor})"
+        )
 
     @abstractmethod
     def build_dataloader(self):
