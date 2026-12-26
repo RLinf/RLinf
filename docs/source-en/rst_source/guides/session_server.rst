@@ -395,7 +395,7 @@ Configuration and Limits
       * - Area
         - Limitation
       * - Runner & backend
-        - Agentic tasks require the async runner, Megatron or FSDP actor, and SGLang server backend (embodied SGLang tasks use ``transport: channel`` in synchronous RL and standalone evaluation). To wire another runner, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
+        - Agentic tasks require the async runner, Megatron or FSDP actor, and SGLang server backend; embodied ``sglang`` and ``vllm_omni`` tasks use ``transport: channel`` in synchronous RL and standalone evaluation. To wire another runner, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
       * - Multimodal actor
         - Built-in multimodal session server training supports FSDP actors and Megatron-Bridge Qwen3-VL / Qwen3.5-VL actors (set ``actor.optim.overlap_grad_reduce: False`` when vision modules are unfrozen); other Megatron models fail fast on multimodal payloads.
       * - Chat streaming

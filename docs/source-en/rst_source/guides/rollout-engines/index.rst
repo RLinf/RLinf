@@ -30,6 +30,12 @@ Pick these guides when selecting or tuning a rollout engine: switching SGLang an
 
       Accelerate π₀.₅ policy inference on LIBERO with PhyAI for PPO training or standalone HTTP evaluation.
 
+   .. grid-item-card:: vLLM-Omni Rollout Backend
+      :link: vllm_omni
+      :link-type: doc
+
+      Run OpenPI π₀.₅ PPO training and standalone evaluation against an external vLLM-Omni server.
+
    .. grid-item-card:: ApxInf Rollout Backend
       :link: ../apxinf
       :link-type: doc
@@ -43,4 +49,5 @@ Pick these guides when selecting or tuning a rollout engine: switching SGLang an
    SGLang Server & Routing <../sglang_server>
    Inference HTTP Client <../inference_http_client>
    PhyAI Rollout Backend <phyai>
+   vLLM-Omni Rollout Backend <vllm_omni>
    ApxInf Rollout Backend <../apxinf>
