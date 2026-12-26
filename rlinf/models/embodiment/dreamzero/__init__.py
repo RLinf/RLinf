@@ -25,6 +25,10 @@ from rlinf.data.datasets.dreamzero.data_transforms import (
     build_dreamzero_composed_transform,
     load_dreamzero_dataset_metadata,
 )
+from rlinf.models.embodiment.dreamzero.dit_compile import (
+    compile_dit_blocks,
+    configure_inductor_for_dit_blocks,
+)
 from rlinf.models.embodiment.dreamzero.dreamzero_config import DreamZeroConfig
 from rlinf.models.embodiment.dreamzero.dreamzero_policy import DreamZeroPolicy
 from rlinf.models.embodiment.dreamzero.patch.npu_patches import apply_npu_patches
@@ -96,7 +100,10 @@ def get_model(cfg: DictConfig, torch_dtype=None):
         "rlinf.models.embodiment.dreamzero.patch.wan_video_vae.WanVideoVAEStateDictConverter",
     )
     _dit_chunk = "groot.vla.model.dreamzero.modules.wan_video_dit_action_casual_chunk"
-    if Worker.accelerator_type != AcceleratorType.NPU:
+    # Whole-block compilation covers these helpers; compiling both nests graphs.
+    if Worker.accelerator_type != AcceleratorType.NPU and not cfg.get(
+        "compile_dit_blocks", False
+    ):
         for method in (
             "_process_clean_image_only",
             "_process_state_blocks",
@@ -197,6 +204,19 @@ def get_model(cfg: DictConfig, torch_dtype=None):
             ah.trt_engine = None
         if not hasattr(ah, "trt_context"):
             ah.trt_context = None
+    if cfg.get("compile_dit_blocks", False):
+        if Worker.accelerator_type == AcceleratorType.NPU:
+            raise ValueError(
+                "actor.model.compile_dit_blocks requires a CUDA GPU, got an NPU "
+                "worker; set it to False."
+            )
+        platform = Worker.torch_platform
+        configure_inductor_for_dit_blocks(
+            platform.get_device_properties(
+                platform.current_device()
+            ).shared_memory_per_block_optin
+        )
+        compile_dit_blocks(model.action_head.model.blocks)
     _promote_scalar_params_to_1d(model)
     model = model.to(dtype=torch_dtype)
 
