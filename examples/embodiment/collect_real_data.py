@@ -57,6 +57,7 @@ from rlinf.envs.wrappers.collect_episode import (
     resolve_export_formats,
 )
 from rlinf.scheduler import Cluster, ComponentPlacement, Worker
+from rlinf.scheduler.cluster.utils import load_user_extension_module
 from rlinf.utils.logging import get_logger
 
 
@@ -478,6 +479,7 @@ class DataCollector(Worker):
     version_base="1.1", config_path="config", config_name="realworld_collect_data"
 )
 def main(cfg):
+    load_user_extension_module()
     cluster = Cluster(cluster_cfg=cfg.cluster)
     component_placement = ComponentPlacement(cfg, cluster)
     env_placement = component_placement.get_strategy("env")
