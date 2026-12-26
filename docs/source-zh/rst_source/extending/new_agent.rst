@@ -186,6 +186,32 @@
 
 HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/search_tool_worker.py`` 与 ``rlinf/agents/rstar2/rstar2_agent_loop.py``。
 
+.. dropdown:: 随工具结果返回相机画面
+
+   要让模型看到机器人执行动作后的画面，工具可以返回各相机拍到的图像。每张图用 PNG 或 JPEG 字节串表示，顺序要与提示词中的图片占位符一致。只返回文本时，省略 ``images`` 参数。
+
+   .. code-block:: python
+
+      response = ToolChannelResponse(
+          success=True, result="Front and wrist views", images=[front_png, wrist_png]
+      )
+
+   把相机工具注册为 ``observe``\ 。在 :ref:`Session Server 逐轮传图示例 <session-server-images>` 中，用下面的代码替换从 ``followup`` 到 ``reply`` 的几行。对话模板会为每张图插入一个占位符。
+
+   .. code-block:: python
+
+      from rlinf.agents.tool_call import ToolRequest
+
+      observation = await self.tool_call(ToolRequest(name="observe", arguments={}))
+      content = observation.template_content
+      followup, after_eos = render_incremental_user_delta(
+          self.tokenizer, {"role": "user", "content": content}, {}
+      )
+      ended = first["output_ids"][-1:] == [self.tokenizer.eos_token_id]
+      reply = await ask(after_eos if ended else followup, observation.images)
+
+   每轮只需传入本次观测的图片字节串。服务器会保留并复用前几轮的画面。
+
 3. 实现 AgentLoopWorker
 -----------------------
 

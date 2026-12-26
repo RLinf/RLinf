@@ -178,7 +178,7 @@ class SessionProxy:
         input_ids: list[int],
         sampling_params: Optional[dict] = None,
         *,
-        image_data: Optional[list[str]] = None,
+        image_data: Optional[Sequence[str | bytes]] = None,
     ) -> dict:
         """Run one agentic generate turn; returns the server's response dict."""
         raise NotImplementedError
@@ -189,7 +189,7 @@ class SessionProxy:
         session_id: str,
         *,
         text: str,
-        image_data: Optional[list[str]] = None,
+        image_data: Optional[Sequence[str | bytes]] = None,
         sampling_params: Optional[dict] = None,
         input_ids: Optional[list[int]] = None,
     ) -> dict:
@@ -495,7 +495,7 @@ class HttpSessionProxy(SessionProxy):
         input_ids: list[int],
         sampling_params: Optional[dict] = None,
         *,
-        image_data: Optional[list[str]] = None,
+        image_data: Optional[Sequence[str | bytes]] = None,
     ) -> dict:
         endpoint = self.select_endpoint(group_id)
         body: dict[str, Any] = {"input_ids": input_ids}
@@ -518,13 +518,14 @@ class HttpSessionProxy(SessionProxy):
         session_id: str,
         *,
         text: str,
-        image_data: Optional[list[str]] = None,
+        image_data: Optional[Sequence[str | bytes]] = None,
         sampling_params: Optional[dict] = None,
         input_ids: Optional[list[int]] = None,
     ) -> dict:
         """Run one incremental multimodal / text generate call on a session.
 
-        Send only this turn's incremental ``text`` and new ``image_data``. Pass
+        Send only this turn's incremental ``text`` and new ``image_data``.
+        Supply image bytes or base64 strings in placeholder order. Pass
         the new text's compact ``input_ids`` when available; otherwise the
         session server encodes ``text`` with the model tokenizer so every turn
         runs through the same Token-In-Token-Out (TITO) pipeline without
@@ -533,7 +534,7 @@ class HttpSessionProxy(SessionProxy):
         endpoint = self.select_endpoint(group_id)
         body: dict[str, Any] = {"text": text}
         if image_data is not None:
-            body["image_data"] = image_data
+            body["image_data"] = list(image_data)
         if sampling_params is not None:
             body["sampling_params"] = sampling_params
         if input_ids is not None:

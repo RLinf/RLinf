@@ -224,7 +224,7 @@ class AgenticEntry:
         sent_image_hashes: set[str],
         use_media_urls: bool,
     ) -> _PreparedTurnImages:
-        """Prepare token-ID or chat multimodal images off the event loop.
+        """Prepare token-ID, incremental or chat images off the event loop.
 
         Reuses pre-decoded ``(digest, raw_bytes, media_type)`` tuples from
         ``ChatCompletions.render`` without re-hashing, sniffs MIME types for
@@ -803,13 +803,8 @@ class AgenticEntry:
                             400, "first multimodal turn requires non-empty input_ids"
                         )
                 raw_image_data = body.get("image_data")
-                if raw_image_data is not None and (
-                    not isinstance(raw_image_data, list)
-                    or any(not isinstance(item, str) for item in raw_image_data)
-                ):
-                    return self._error(
-                        400, "image_data must be a list of base64 strings"
-                    )
+                if raw_image_data is not None and not isinstance(raw_image_data, list):
+                    return self._error(400, "image_data must be a list when provided")
                 if prev_kept_len is not None and (
                     not isinstance(prev_kept_len, int) or prev_kept_len < 0
                 ):
@@ -828,7 +823,6 @@ class AgenticEntry:
                         f"(prev_kept_len={prev_kept_len} < "
                         f"output_len={session.turns[-1].output_len})",
                     )
-                turn_images = list(raw_image_data) if raw_image_data is not None else []
                 prior_refs = list(session.committed_image_refs)
                 prior_hashes = [digest for digest, _ in prior_refs]
                 prior_data = [ref for _, ref in prior_refs]
@@ -837,11 +831,7 @@ class AgenticEntry:
                     self._use_media_urls and self._get_media_base_url_fn is not None
                 )
 
-                def _prepare_incremental() -> tuple[
-                    list[int],
-                    int,
-                    Optional[_PreparedTurnImages],
-                ]:
+                def _prepare_incremental() -> tuple[list[int], _PreparedTurnImages]:
                     if raw_input_ids is not None:
                         delta_ids = list(raw_input_ids)
                     else:
@@ -850,32 +840,17 @@ class AgenticEntry:
                             int(t)
                             for t in tok.encode(delta_text, add_special_tokens=False)
                         ]
-                    current_images: list[tuple[str, bytes, str, Optional[str]]] = []
-                    for item in turn_images:
-                        blob, media_type = decode_base64_image(item)
-                        digest = hashlib.sha256(blob).hexdigest()
-                        b64_str: Optional[str] = (
-                            None if (use_media and digest in sent_snapshot) else item
-                        )
-                        current_images.append((digest, blob, media_type, b64_str))
-                    all_hashes = prior_hashes + [d for d, _, _, _ in current_images]
-                    prepared = (
-                        _PreparedTurnImages(
-                            image_hashes=all_hashes,
-                            prior_image_data=prior_data,
-                            current_images=current_images,
-                        )
-                        if all_hashes
-                        else None
+                    prepared = self._prepare_token_id_images(
+                        raw_image_data, None, sent_snapshot, use_media
                     )
-                    return delta_ids, len(current_images), prepared
+                    prepared.image_hashes = prior_hashes + prepared.image_hashes
+                    prepared.prior_image_data = prior_data
+                    return delta_ids, prepared
 
                 try:
-                    (
-                        delta_ids,
-                        new_image_count,
-                        prepared_images,
-                    ) = await asyncio.to_thread(_prepare_incremental)
+                    delta_ids, prepared_images = await asyncio.to_thread(
+                        _prepare_incremental
+                    )
                 except ValueError as exc:
                     return self._error(
                         400, f"invalid incremental multimodal request: {exc}"
@@ -889,7 +864,7 @@ class AgenticEntry:
                     )
                 placeholder_err = self._validate_image_placeholders(
                     delta_ids,
-                    new_image_count,
+                    len(prepared_images.current_images),
                     context="incremental multimodal turn",
                 )
                 if placeholder_err is not None:

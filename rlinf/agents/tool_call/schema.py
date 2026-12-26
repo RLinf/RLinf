@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Literal, Optional
@@ -97,6 +98,17 @@ class ToolChannelResponse:
     result: Any | None = None
     session_state: Any | None = None
     meta_info: dict | None = None
+    images: list[bytes] = field(default_factory=list, repr=False)
+
+    def to_tool_response(self) -> "ToolResponse":
+        """Format the result as text and keep the images in observation order."""
+        if isinstance(self.result, (list, dict)):
+            text = json.dumps(self.result)
+        elif self.result is None and self.images:
+            text = ""
+        else:
+            text = str(self.result)
+        return ToolResponse(text=text, images=self.images)
 
 
 @dataclass
@@ -114,9 +126,16 @@ class ToolRequest:
 
 @dataclass
 class ToolResponse:
-    """
-    The response from a tool execution.
-    Used within agent loop worker.
-    """
+    """Tool feedback for one turn, with encoded images in prompt order."""
 
     text: str
+    images: list[bytes] = field(default_factory=list, repr=False)
+
+    @property
+    def template_content(self) -> str | list[dict[str, str]]:
+        """Return text or chat template blocks with one placeholder per image."""
+        if not self.images:
+            return self.text
+        blocks = [{"type": "text", "text": self.text}] if self.text else []
+        blocks.extend({"type": "image"} for _ in self.images)
+        return blocks
