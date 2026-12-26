@@ -68,7 +68,7 @@ class AgentLoopOutput:
     num_turns: int = 0
     """Whether the sequence ends."""
     is_end: bool = False
-    """Reward score for the trajectory."""
+    """Reward for this turn. Repeat a trajectory score for uniform supervision."""
     reward_score: Optional[float] = None
     """Debug information to print."""
     trace_prints: list[Any] = field(default_factory=list)
@@ -936,7 +936,14 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                     verify,
                     is_end=close_fields.get("is_end", {}),
                 )
-                await self.session_proxy.reward(group_id, binding.session_id, reward)
+                if isinstance(reward, list):
+                    await self.session_proxy.reward(
+                        group_id, binding.session_id, turn_rewards=reward
+                    )
+                else:
+                    await self.session_proxy.reward(
+                        group_id, binding.session_id, reward
+                    )
         except SessionDiscardedError as exc:
             # The group was voided server-side (a payload write failed
             # after the last generate); its discard record is already with
@@ -956,7 +963,9 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         traj_index: int,
         task_name: str,
         group_size: int,
-    ) -> tuple[SessionBinding, MultiAgentLoopOutput]:
+    ) -> tuple[
+        SessionBinding, Optional[MultiAgentLoopOutput], dict, float | list[float]
+    ]:
         """Run one trajectory with its session bound to this task."""
         session_id = await self.session_proxy.create_session(
             group_id, traj_index, group_size, task_name
@@ -975,7 +984,7 @@ class MultiAgentLoopWorker(AgentLoopWorker):
 
     async def run_session_trajectory(
         self, binding: SessionBinding, input_ids: list[int], answer: str
-    ) -> tuple[Optional[MultiAgentLoopOutput], dict, float]:
+    ) -> tuple[Optional[MultiAgentLoopOutput], dict, float | list[float]]:
         """Run one trajectory on its bound session (override this hook).
 
         The group runner has already opened ``binding``'s session; an agent
@@ -993,12 +1002,14 @@ class MultiAgentLoopWorker(AgentLoopWorker):
 
         Returns:
             The trajectory's output, the fields its close request carries,
-            and the trajectory reward. An override returns ``None`` as the
-            output. Set ``kept_lens`` if the override truncates turns.
+            and either a trajectory reward or one score per trained turn
+            in order. Merged turns must agree, or the override can supply
+            one score per segment. An override returns ``None`` as the output. Set
+            ``kept_lens`` if the override truncates turns.
             For ``agent_level`` loss scaling, each ``extra_fields_train`` field
             is a list with one value per trained turn, excluding rolled-back
-            turns. Multimodal sessions fold all turns into one training
-            sequence, so each field takes a single value for the trajectory.
+            turns. Multimodal sessions take a single value per field for
+            the trajectory, even when rewards are reported per turn.
         """
         output = await self.run_one_query(copy.deepcopy(input_ids), answer=answer)
         close_fields = {
@@ -1047,23 +1058,19 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             kept_lens[turn_index] = kept
         return kept_lens
 
-    def _trajectory_reward(self, output: MultiAgentLoopOutput) -> float:
-        """The trajectory-level score, asserted uniform across its turns.
-
-        The reward route takes one scalar per trajectory; a task scoring
-        turns differently needs per-turn verdict rewards, which the
-        session server does not support.
-        """
-        scores = [turn.reward_score for turn in output.single_turn_outputs]
-        assert scores and all(score is not None for score in scores), (
-            "every turn must carry a reward_score before the session path "
-            f"closes its trajectory; got {scores!r}"
-        )
-        assert all(score == scores[0] for score in scores), (
-            "turn reward scores must agree within a trajectory to report "
-            f"one scalar; got {scores!r}"
-        )
-        return scores[0]
+    def _trajectory_reward(self, output: MultiAgentLoopOutput) -> float | list[float]:
+        """Keep scalar rewards for uniform trajectories so their turns can merge."""
+        scores = []
+        for index, turn in enumerate(output.single_turn_outputs):
+            score = turn.reward_score
+            # Check before collapsing scores because Python treats True as 1.
+            assert isinstance(score, (int, float)) and not isinstance(score, bool), (
+                f"every turn must carry a numeric reward_score before close, "
+                f"got {score!r} on turn {index}"
+            )
+            scores.append(score)
+        assert scores, "expected a scored trajectory, got no turns"
+        return scores[0] if all(score == scores[0] for score in scores) else scores
 
     def _verify_reference(
         self,

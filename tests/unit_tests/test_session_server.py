@@ -7393,7 +7393,9 @@ class TestMultimodalSessionServer:
                 return 64, None
 
             async def put(self, shard, group_id, item, await_completion, weight=0):
-                del shard, group_id, item, await_completion, weight
+                del shard, group_id, await_completion, weight
+                if isinstance(item, PayloadPart):
+                    emitted_parts.append(item)
                 return True
 
             async def seal_group(self, group_id):
@@ -7424,6 +7426,222 @@ class TestMultimodalSessionServer:
             payload_writer=_FakeWriter(),
         )
         return entry, emitted_parts
+
+    @pytest.mark.parametrize("invalid", [None, True])
+    def test_invalid_turn_rewards_cannot_collapse_to_scalar(self, invalid):
+        worker = MultiAgentLoopWorker.__new__(MultiAgentLoopWorker)
+        turns = [
+            AgentLoopOutput([1], [2], reward_score=score) for score in (1.0, invalid)
+        ]
+        with pytest.raises(AssertionError, match="reward_score"):
+            worker._trajectory_reward(MultiAgentLoopOutput(turns))
+
+    class _RewardRouter:
+        async def async_post(self, path, body, headers=None, timeout_s=None):
+            return {
+                "output_ids": [10],
+                "meta_info": {
+                    "finish_reason": {"type": "stop"},
+                    "weight_version": 1,
+                    "output_token_logprobs": [[-0.1, 10]],
+                },
+            }
+
+    @pytest.mark.parametrize("reward_first", [False, True])
+    def test_turn_rewards_validate_after_close_and_allow_correction(self, reward_first):
+        reports = []
+        entry, parts = self._make_entry(
+            router_client=self._RewardRouter(), reports=reports
+        )
+
+        async def run():
+            created = await entry.create_session(
+                {
+                    "group_id": 7,
+                    "traj_index": 0,
+                    "group_size": 1,
+                    "task_name": TASK_NAME,
+                }
+            )
+            sid = created.content["session_id"]
+            for prompt in ([1], [2], [3]):
+                assert (
+                    await entry.generate(sid, {"input_ids": prompt})
+                ).status_code == 200
+            # A chat retry leaves the original part in the payload.
+            entry._sessions[sid].not_training_turns.add(1)
+            for invalid in (
+                {},
+                {"reward": 1, "turn_rewards": [0, 1]},
+                {"reward": [0, 1]},
+                {"reward": False},
+                {"reward": float("inf")},
+                *(
+                    {"turn_rewards": values}
+                    for values in (
+                        None,
+                        1,
+                        [],
+                        [True, 0],
+                        [0, "1"],
+                        [float("nan"), 1],
+                        [0, 1e39],
+                    )
+                ),
+            ):
+                assert (await entry.reward(sid, invalid)).status_code == 400
+            wrong = {"turn_rewards": [0, 1, 2]}
+            if reward_first:
+                assert (await entry.reward(sid, wrong)).content == {
+                    "group_complete": False
+                }
+                invalid = await entry.close_session(sid, {})
+            else:
+                assert (await entry.close_session(sid, {})).status_code == 200
+                invalid = await entry.reward(sid, wrong)
+            assert invalid.status_code == 400
+            assert "2 trained turns" in invalid.content["error"]
+            assert not reports and not any(part.last for part in parts)
+            for _ in range(2):
+                result = await entry.reward(sid, {"turn_rewards": [-0.5, 1]})
+                assert result.content == {"group_complete": True}
+
+        asyncio.run(run())
+        assert len(reports) == 1
+        result = assemble_group_payload(GroupPayload(group_id=7, parts=parts), True)
+        assert result.input_ids == [[1, 10], [3, 10]]
+        assert result.rewards == [-0.5, 1.0]
+
+    @pytest.mark.parametrize("reward_first", [False, True])
+    @pytest.mark.parametrize("merge", [False, True])
+    def test_turn_rewards_cannot_collapse_different_scores(self, reward_first, merge):
+        entry, parts = self._make_entry(router_client=self._RewardRouter())
+        entry._cfg.session_server.merge_continuous_turns = merge
+        entry._cfg.actor = {"pack_traj": not merge}
+
+        async def run():
+            created = await entry.create_session(
+                {
+                    "group_id": 7,
+                    "traj_index": 0,
+                    "group_size": 1,
+                    "task_name": TASK_NAME,
+                }
+            )
+            sid = created.content["session_id"]
+            for prompt in ([1], [1, 10, 2], [3]):
+                assert (
+                    await entry.generate(sid, {"input_ids": prompt})
+                ).status_code == 200
+            scores = {"turn_rewards": [0, 0.5, 1]}
+            if reward_first:
+                assert (await entry.reward(sid, scores)).status_code == 200
+                invalid = await entry.close_session(sid, {})
+            else:
+                assert (await entry.close_session(sid, {})).status_code == 200
+                invalid = await entry.reward(sid, scores)
+            assert invalid.status_code == 400
+            setting = "merge_continuous_turns" if merge else "actor.pack_traj"
+            assert f"{setting}=false" in invalid.content["error"]
+            if merge:
+                valid = [0, 1] if reward_first else [0, 0, 1]
+            else:
+                valid = [0, 0, 0]
+            assert (await entry.reward(sid, {"turn_rewards": valid})).content == {
+                "group_complete": True
+            }
+
+        asyncio.run(run())
+        result = assemble_group_payload(
+            GroupPayload(group_id=7, parts=parts), True, merge_continuous_turns=merge
+        )
+        if merge:
+            assert result.input_ids == [[1, 10, 2, 10], [3, 10]]
+            assert result.rewards == [0.0, 1.0]
+        else:
+            assert result.rewards == [0.0, 0.0, 0.0]
+
+    @pytest.mark.parametrize("merge", [False, True])
+    def test_text_packing_can_reuse_a_prefix_across_rewrites(self, merge):
+        entry, parts = self._make_entry(router_client=self._RewardRouter())
+        entry._cfg.session_server.merge_continuous_turns = merge
+        entry._cfg.actor = {"pack_traj": True}
+
+        async def run():
+            created = await entry.create_session(
+                {
+                    "group_id": 7,
+                    "traj_index": 0,
+                    "group_size": 1,
+                    "task_name": TASK_NAME,
+                }
+            )
+            sid = created.content["session_id"]
+            # Turn 2 extends turn 0 despite the unrelated prompt on turn 1.
+            for prompt in ([1], [2], [1, 10, 3]):
+                response = await entry.generate(sid, {"input_ids": prompt})
+                assert response.status_code == 200
+            assert (await entry.close_session(sid, {})).status_code == 200
+            result = await entry.reward(sid, {"turn_rewards": [0, 0, 1]})
+            assert result.status_code == 400
+            assert "actor.pack_traj=false" in result.content["error"]
+            assert not any(part.last for part in parts)
+            corrected = await entry.reward(sid, {"turn_rewards": [1, 1, 1]})
+            assert corrected.content == {"group_complete": True}
+
+        asyncio.run(run())
+
+    def test_turn_rewards_reach_grpo_in_trained_order(self):
+        from rlinf.algorithms.advantages import compute_grpo_dynamic_advantages
+        from rlinf.workers.rollout.session_server.http_server import build_http_server
+
+        class _Loop(MultiAgentLoopWorker):
+            async def run_one_query(self, input_ids, answer):
+                index = self._session_binding.get().traj_index
+                scores = [-0.25, 0.5, 1.25] if index == 0 else [0.5, 0.5]
+                turns = []
+                for score in scores:
+                    output = (await self.generate(input_ids))["output_ids"]
+                    turns.append(AgentLoopOutput(input_ids, output, reward_score=score))
+                    input_ids = input_ids + output + [3]
+                return MultiAgentLoopOutput(turns)
+
+        reports = []
+        entry, parts = self._make_entry(
+            router_client=self._RewardRouter(), group_size=2, reports=reports
+        )
+        entry._cfg.actor = {"pack_traj": False}
+
+        async def run():
+            async with build_http_server(
+                entry, server_index=0, host="127.0.0.1", port=0, keep_alive_s=5
+            ) as server:
+                worker = _make_worker(_Loop, False, server.url)
+                try:
+                    await worker._run_session_server_group([1, 2], "", 2, 7, TASK_NAME)
+                finally:
+                    await worker.session_proxy.aclose()
+
+        asyncio.run(run())
+        assert len(reports) == 1
+        assert reports[0].rewards == [None, 0.5]
+        assert parts[-1].rewards == [[-0.25, 0.5, 1.25], 0.5]
+        result = assemble_group_payload(GroupPayload(group_id=7, parts=parts), True)
+        assert result.idx_to_traj == [0, 0, 0, 1, 1]
+        assert result.rewards == [-0.25, 0.5, 1.25, 0.5, 0.5]
+        batch = result.to_actor_batch()
+        advantages, _ = compute_grpo_dynamic_advantages(
+            rewards=batch["rewards"],
+            loss_mask=batch["response_mask"],
+            group_size=2,
+            idx_to_traj=batch["idx_to_traj"],
+            advantage_mode="turn",
+        )
+        scores = torch.tensor(result.rewards)
+        expected = (scores - scores.mean()) / (scores.std() + 1e-6)
+        for row, score in zip(advantages, expected, strict=True):
+            torch.testing.assert_close(row[-1], score)
+            assert row[:-1].count_nonzero() == 0
 
     def test_validate_session_server_cfg_media_defaults_and_bounds(self):
         cfg = OmegaConf.create(
@@ -8874,7 +9092,7 @@ class TestMultimodalChatAndSegmentFolding:
         image_hashes: Optional[list[str]] = None,
         new_images: Optional[dict[str, bytes]] = None,
         last: bool = False,
-        rewards: Optional[list[float]] = None,
+        rewards: Optional[list[float | list[float]]] = None,
         verdicts: Optional[dict[int, dict]] = None,
     ) -> PayloadPart:
         return PayloadPart(
@@ -9295,6 +9513,8 @@ class TestMultimodalChatAndSegmentFolding:
             )
 
     def test_segment_folding_assembly_multimodal_and_text(self):
+        import copy
+
         _, proc = self._make_vision_chat()
         img1 = self._make_png(64, 64, (10, 20, 30))  # 4 tokens
         img2 = self._make_png(96, 64, (40, 50, 60))  # 6 tokens
@@ -9398,6 +9618,38 @@ class TestMultimodalChatAndSegmentFolding:
         assert tuple(mm1["pixel_values"].shape) == (24, 8)
         assert int(mm1["mm_token_type_ids"].sum().item()) == 6
         assert len(cache) == 2
+
+        turn_payload = copy.deepcopy(group_payload)
+        final = next(part for part in turn_payload.parts if part.last)
+        final.verdicts[0]["fold_trajectory"] = True
+        final.rewards = [[-0.5, 0.0, 1.0]]
+        for merge_setting in ("auto", True):
+            with pytest.raises(ValueError, match="turn_rewards varies across turns"):
+                assemble_group_payload(
+                    turn_payload,
+                    True,
+                    processor=proc,
+                    merge_continuous_turns=merge_setting,
+                )
+        unmerged = assemble_group_payload(
+            turn_payload, True, processor=proc, merge_continuous_turns=False
+        )
+        assert unmerged.rewards == [-0.5, 0.0, 1.0]
+        for scores in ([-0.5, 1.0], [-0.5, -0.5, 1.0]):
+            final.rewards = [scores]
+            folded = assemble_group_payload(turn_payload, True, processor=proc)
+            assert folded.rewards == [-0.5, 1.0]
+
+        # A rolled-back retry has no reward slot, even between two image turns.
+        final.verdicts[0]["not_training"] = {1: True}
+        final.verdicts[0]["extra_fields_train"] = {"turn_tag": ["seg0", "seg1"]}
+        final.rewards = [[-0.5, 1.0]]
+        per_turn = assemble_group_payload(
+            turn_payload, return_logprobs=True, processor=proc
+        )
+        assert per_turn.input_ids == [expanded_in0 + out0, expanded_in2 + out2]
+        assert per_turn.rewards == [-0.5, 1.0]
+        assert per_turn.extra_fields_train == {"turn_tag": ["seg0", "seg1"]}
 
         # extra_fields_train values that vary within a single merged segment fail loudly.
         bad_extra_fin = PayloadPart(
