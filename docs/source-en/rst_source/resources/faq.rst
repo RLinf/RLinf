@@ -305,11 +305,11 @@ EGL Device ID Out of Range (MUJOCO_EGL_DEVICE_ID)
 Black Frames in LIBERO
 ~~~~~~~~~~~~~~~~~~~~~~
 
-If LIBERO returns black frames only when multiple EGL processes share a GPU, use one rendering worker per GPU. Remove custom ``process`` settings from the affected environment configs.
+If LIBERO returns black frames only when multiple EGL processes share a GPU, assign one environment worker per GPU. Remove any custom ``process`` settings from the affected environment configs.
 
-Add ``+env.train.use_subproc_vector_env=false`` for training and ``+env.eval.use_subproc_vector_env=false`` for evaluation. Use both overrides if you evaluate during training.
+Add ``+env.train.use_subproc_vector_env=false`` for training and ``+env.eval.use_subproc_vector_env=false`` for evaluation. Use both if you evaluate during training.
 
-Each worker steps one environment at a time, which can reduce throughput. To keep separate simulator processes, use OSMesa for CPU rendering as described above.
+Each worker uses one rendering subprocess across training, evaluation, and all pipeline stages. It steps environments one at a time, which can reduce throughput. To keep separate simulator processes, follow the OSMesa instructions above to render on the CPU.
 
 Vulkan Incompatible GPU Driver
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

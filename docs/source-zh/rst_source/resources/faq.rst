@@ -305,11 +305,11 @@ MUJOCO_EGL_DEVICE_ID 超出范围
 LIBERO 相机画面全黑
 ~~~~~~~~~~~~~~~~~~~~
 
-如果只有多个 EGL 进程共用一张 GPU 时画面才会变黑，改为每张 GPU 只用一个 worker 渲染，并移除对应环境中自定义的 ``process`` 配置。
+如果只有在多个 EGL 进程共用一张 GPU 时画面才会全黑，请给每张 GPU 分配一个环境 worker，并移除相关环境中自定义的 ``process`` 配置。
 
-训练时加上 ``+env.train.use_subproc_vector_env=false``\ ，评估时加上 ``+env.eval.use_subproc_vector_env=false``\ 。如果训练期间也要评估，两个参数都要加。
+训练时加上 ``+env.train.use_subproc_vector_env=false``\ ，评估时加上 ``+env.eval.use_subproc_vector_env=false``\ 。训练期间也要评估时，两个参数都要加。
 
-每个 worker 串行运行多个环境，吞吐量可能下降。如需保留多个模拟器进程，按上文说明改用 OSMesa 在 CPU 上渲染。
+同一环境 worker 的训练、评估和各个流水线阶段共用一个渲染子进程。多个环境串行运行，吞吐量可能下降。如需保留多个模拟器进程，按上文说明改用 OSMesa 在 CPU 上渲染。
 
 Vulkan 驱动不兼容
 ~~~~~~~~~~~~~~~~~

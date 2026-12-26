@@ -23,10 +23,9 @@ import re
 import sys
 import threading
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable
 from types import ModuleType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import gymnasium as gym
 import numpy as np
@@ -34,7 +33,7 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 
 from rlinf.envs.env import ActionContext
-from rlinf.envs.process import ProcessConfig, per_env
+from rlinf.envs.process import ProcessConfig, ProcessEnv, per_env
 from rlinf.envs.sim.libero.art_state import ART_PHASES, cluster_features, object_state
 from rlinf.envs.sim.libero.utils import (
     build_interleaved_eval_reset_state_ids,
@@ -227,70 +226,85 @@ class _LiberoWorkerEnv:
         self.env.close()
 
 
-class _InProcessLiberoWorkerEnv(_LiberoWorkerEnv):
-    """Keep each local simulator's NumPy stream and rendering context separate."""
+class _LiberoRenderer:
+    """Run all simulators on the main thread of one dedicated process."""
 
-    # Separate batches can run on different threads in the same process.
-    _rng_lock = threading.Lock()
+    def __init__(self) -> None:
+        _init_libero()
+        self._workers: dict[int, tuple[_LiberoWorkerEnv, tuple]] = {}
+        self._next_id = 0
 
-    def __init__(self, params: dict[str, Any], *, is_libero_mem: bool = False) -> None:
-        self._rng_state = None
-        with self._activate(render=False):
-            super().__init__(
-                functools.partial(self._create_simulator, params),
-                is_libero_mem=is_libero_mem,
-            )
+    def add(self, params: dict[str, Any], is_libero_mem: bool) -> int:
+        worker = _LiberoWorkerEnv(
+            functools.partial(_LiberoWorkerEnv._create_simulator, params),
+            is_libero_mem=is_libero_mem,
+        )
+        key = self._next_id
+        self._next_id += 1
+        self._workers[key] = worker, np.random.get_state()
+        return key
 
-    @contextmanager
-    def _activate(self, *, render: bool = True) -> Iterator[None]:
-        # LIBERO seeds the process-wide NumPy generator.
-        with self._rng_lock:
-            parent_state = np.random.get_state()
-            if self._rng_state is not None:
-                np.random.set_state(self._rng_state)
-            try:
-                if render:
-                    # robosuite 1.4 binds on creation. A hard reset replaces the context.
-                    sim = self._unwrap_robosuite(self.env).sim
-                    sim._render_context_offscreen.gl_ctx.make_current()
-                yield
-            finally:
-                self._rng_state = np.random.get_state()
-                np.random.set_state(parent_state)
-
-    def seed(self, seed: int) -> Any:
-        with self._activate(render=False):
-            return super().seed(seed)
-
-    def reset(self, **kwargs: Any) -> Any:
-        with self._activate():
-            return super().reset(**kwargs)
-
-    def set_init_state(self, state: Any) -> Any:
-        with self._activate():
-            return super().set_init_state(state)
-
-    def step(self, action: Any) -> tuple[Any, Any, Any, dict[str, Any]]:
-        with self._activate():
-            return super().step(action)
-
-    def reconfigure(self, params: dict[str, Any]) -> None:
-        with self._activate():
-            super().reconfigure(params)
-
-    def render_camera(
-        self,
-        camera_name: str = "agentview",
-        height: int = 1024,
-        width: int = 1024,
-        depth: bool = False,
-    ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
-        with self._activate():
-            return super().render_camera(camera_name, height, width, depth)
+    def invoke(self, key: int, method: str, *args: Any, **kwargs: Any) -> Any:
+        # ProcessEnv serializes calls. Only the simulators use this NumPy stream.
+        worker, state = self._workers[key]
+        np.random.set_state(state)
+        try:
+            if method != "seed":
+                # A hard reset replaces the offscreen context.
+                sim = worker._unwrap_robosuite(worker.env).sim
+                sim._render_context_offscreen.gl_ctx.make_current()
+            return getattr(worker, method)(*args, **kwargs)
+        finally:
+            if method == "close":
+                del self._workers[key]
+            else:
+                self._workers[key] = worker, np.random.get_state()
 
     def close(self) -> None:
-        with self._activate():
-            super().close()
+        for key in list(self._workers):
+            self.invoke(key, "close")
+
+
+class _LiberoWorkerProxy:
+    """Share one renderer across training, evaluation and stages in an env worker."""
+
+    _lock = threading.Lock()
+    _shared: ClassVar[ProcessEnv[_LiberoRenderer] | None] = None
+    _users: ClassVar[int] = 0
+
+    def __init__(self, params: dict[str, Any], *, is_libero_mem: bool) -> None:
+        cls = type(self)
+        with cls._lock:
+            if cls._shared is None or not cls._shared.is_healthy:
+                cls._shared = ProcessEnv(_LiberoRenderer)
+                cls._users = 0
+            self._renderer = cls._shared
+            try:
+                self._key = self._renderer.call("add", params, is_libero_mem)
+            except BaseException:
+                if not cls._users:
+                    cls._shared = None
+                    self._renderer.close()
+                raise
+            cls._users += 1
+
+    def __getattr__(self, name: str) -> Callable[..., Any]:
+        if name.startswith("_") or not callable(getattr(_LiberoWorkerEnv, name)):
+            raise AttributeError(name)
+        return functools.partial(self._renderer.call, "invoke", self._key, name)
+
+    def close(self) -> None:
+        cls = type(self)
+        with cls._lock:
+            if self._key is None or self._renderer is not cls._shared:
+                return
+            key, self._key = self._key, None
+            cls._users -= 1
+            if cls._users:
+                self._renderer.call("invoke", key, "close")
+            else:
+                cls._shared = None
+                self._renderer.close()
 
 
 def _read_bddl_language_and_goal(
@@ -464,7 +478,7 @@ class LiberoEnv(gym.Env):
         process = ProcessConfig.from_cfg(self.cfg)
         if not use_subproc and process is not None and process != ProcessConfig():
             raise ValueError(
-                "LIBERO runs in the current process when use_subproc_vector_env=false. "
+                "LIBERO shares one renderer when use_subproc_vector_env=false. "
                 "Remove the subprocess settings from the process block."
             )
         if use_subproc:
@@ -475,10 +489,10 @@ class LiberoEnv(gym.Env):
                 for fn in self.get_env_fns()
             ]
         else:
-            # _init_libero already selected the package in the current process.
+            # The batch holds local proxies. Only the renderer creates EGL contexts.
             workers = [
                 functools.partial(
-                    _InProcessLiberoWorkerEnv, params, is_libero_mem=self.is_libero_mem
+                    _LiberoWorkerProxy, params, is_libero_mem=self.is_libero_mem
                 )
                 for params in self.get_env_fn_params()
             ]
