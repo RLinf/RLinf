@@ -86,7 +86,7 @@ class TeleopStreamer:
         self._maybe_start(env)
 
     def _maybe_start(self, env: gym.Env) -> None:
-        if not self._enabled or not self._aligned or self._thread is not None:
+        if not self._enabled or not self._aligned or self.streaming:
             return
         if not self.ready_to_stream(env):
             return
@@ -100,15 +100,20 @@ class TeleopStreamer:
         self._thread.start()
 
     def _loop(self, env: gym.Env) -> None:
-        while self._running:
-            self._gate.wait()
-            if not self._running:
-                break
-            started = time.monotonic()
-            self.stream_once(env)
-            remaining = self._period - (time.monotonic() - started)
-            if remaining > 0:
-                time.sleep(remaining)
+        try:
+            while self._running:
+                self._gate.wait()
+                if not self._running:
+                    break
+                started = time.monotonic()
+                self.stream_once(env)
+                remaining = self._period - (time.monotonic() - started)
+                if remaining > 0:
+                    time.sleep(remaining)
+        finally:
+            self._running = False
+            if self._thread is threading.current_thread():
+                self._thread = None
 
     def close(self) -> None:
         """Stop the loop and wait for the thread to finish its tick."""
