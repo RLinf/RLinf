@@ -47,12 +47,10 @@ def main(cfg) -> None:
 
     if cfg.algorithm.loss_type == "embodied_sac":
         from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
-        from rlinf.workers.actor.async_fsdp_sac_policy_worker import (
-            AsyncEmbodiedSACFSDPPolicy,
-        )
+        from rlinf.workers.actor import get_sac_worker
 
         runner_cls = AsyncEmbodiedRunner
-        actor_worker_cls = AsyncEmbodiedSACFSDPPolicy
+        actor_worker_cls = get_sac_worker(cfg, asynchronous=True)
     elif cfg.algorithm.loss_type == "rlt_ac":
         from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
         from rlinf.workers.actor.fsdp_rlt_ac_policy_worker import AsyncRLTACFSDPPolicy

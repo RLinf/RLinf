@@ -22,7 +22,7 @@ import torch.nn.functional as F
 from omegaconf import DictConfig
 from torch.utils.data import DataLoader
 
-from rlinf.config import SupportedModel
+from rlinf.config import SupportedModel, is_openpi_dsrl
 from rlinf.data.schema.embodied_types import Trajectory
 from rlinf.data.storage.replay import (
     PreloadReplayBufferDataset,
@@ -46,15 +46,10 @@ from rlinf.utils.utils import clear_memory, collect_param_names_need_sync
 from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
 
 
-def _openpi_is_dsrl(cfg: DictConfig) -> bool:
-    """True when YAML selects DSRL via ``openpi.task=dsrl`` or the legacy flag."""
-    openpi_cfg = cfg.actor.model.get("openpi", {}) or {}
-    if bool(openpi_cfg.get("use_dsrl", False)):
-        return True
-    return str(openpi_cfg.get("task", "")).lower() == "dsrl"
-
-
 class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
+    _sac_dtype = None
+    _target_before_actor = False
+
     def __init__(self, cfg: DictConfig):
         super().__init__(cfg)
 
@@ -107,8 +102,9 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
             model=module, device_mesh=self._device_mesh
         )
         # When precision is null (e.g. Pi0), detect actual dtype from wrapped model
-        if self.torch_dtype is None:
-            self.torch_dtype = next(self.model.parameters()).dtype
+        self.torch_dtype = (
+            self._sac_dtype or self.torch_dtype or next(self.model.parameters()).dtype
+        )
         if initialize_target:
             self.target_model = self._strategy.wrap_model(
                 model=target_module, device_mesh=self._device_mesh
@@ -116,7 +112,7 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
             self.target_model.requires_grad_(False)
             self.target_model_initialized = True
 
-        self.use_dsrl = _openpi_is_dsrl(self.cfg)
+        self.use_dsrl = is_openpi_dsrl(self.cfg)
         use_dsrl = self.use_dsrl
         if use_dsrl:
             # DSRL: separate actor/critic encoders into different optimizer groups
@@ -292,7 +288,15 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
                     self.model.named_parameters(),
                     self.target_model.named_parameters(),
                 ):
-                    assert name1 == name2
+                    assert name1 == name2, (
+                        f"Expected matching online/target parameter names; "
+                        f"got {name1!r} and {name2!r}"
+                    )
+                    selected = self.model.select_sac_target_parameter(name1)
+                    if selected is not None:
+                        if selected:
+                            target_param.mul_(1 - tau).add_(online_param, alpha=tau)
+                        continue
                     if "q_head" not in name1:
                         if self.target_update_type == "all":
                             target_param.data.mul_(1.0 - tau)
@@ -339,7 +343,8 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
             trajectory: Trajectory = await input_channel.get(async_op=True).async_wait()
             recv_list.append(trajectory)
 
-        self.replay_buffer.add_trajectories(recv_list)
+        recv_list = self.model.prepare_sac_trajectories(recv_list)
+        self._add_replay_trajectories(recv_list)
 
         if self.demo_buffer is not None:
             intervene_traj_list = []
@@ -352,17 +357,22 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
             if len(intervene_traj_list) > 0:
                 self.demo_buffer.add_trajectories(intervene_traj_list)
 
+    def _add_replay_trajectories(self, trajectories: list[Trajectory]) -> None:
+        self.replay_buffer.add_trajectories(trajectories)
+
     @Worker.timer("forward_critic")
     def forward_critic(self, batch):
         use_crossq = self.cfg.algorithm.get("q_head_type", "default") == "crossq"
         bootstrap_type = self.cfg.algorithm.get("bootstrap_type", "standard")
         agg_q = self.cfg.algorithm.get("agg_q", "min")
-        use_dsrl = _openpi_is_dsrl(self.cfg)
+        use_dsrl = is_openpi_dsrl(self.cfg)
         gamma = self._env_values("gamma", batch.get("env_index"), torch.float32)
         if use_dsrl:
             num_action_chunks = self.cfg.actor.model.get("num_action_chunks", 1)
             discount = gamma**num_action_chunks
-            rewards_for_bootstrap = batch["rewards"][:, 0:1].to(self.torch_dtype)
+            rewards_for_bootstrap = self.model.sac_query_reward(
+                batch["rewards"], batch["terminations"]
+            ).to(self.torch_dtype)
         else:
             discount = gamma
             rewards_for_bootstrap = (
@@ -587,7 +597,8 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
         # move train_micro_batch_list to device and apply DRQ for critic/actor/alpha passes
         for i, batch in enumerate(train_micro_batch_list):
             batch = put_tensor_device(batch, device=self.device)
-            if self.enable_drq:
+            batch, augmentation_handled = self.model.prepare_sac_batch(batch)
+            if not augmentation_handled and self.enable_drq:
                 drq.apply_drq(batch["curr_obs"], pad=4)
                 drq.apply_drq(batch["next_obs"], pad=4)
             train_micro_batch_list[i] = batch
@@ -610,6 +621,9 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
 
         self.qf_optimizer.step()
         self.qf_lr_scheduler.step()
+        update_actor, update_targets = self._get_update_flags(train_actor=train_actor)
+        if self._target_before_actor and update_targets:
+            self.soft_update_target_model()
 
         metrics_data = {
             "sac/critic_loss": np.mean(gbs_critic_loss),
@@ -618,7 +632,6 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
             **all_critic_metrics,
         }
 
-        update_actor, update_targets = self._get_update_flags(train_actor=train_actor)
         if update_actor:
             self.optimizer.zero_grad()
             self.before_actor_update()
@@ -647,13 +660,9 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
             alpha_grad_norm = 0
             if self.alpha_optimizer is not None:
                 self.alpha_optimizer.zero_grad()
-                gbs_alpha_loss = []
-                for batch in train_micro_batch_list:
-                    alpha_loss = self.forward_alpha(batch) / self.gradient_accumulation
-                    alpha_loss.backward()
-                    gbs_alpha_loss.append(
-                        alpha_loss.item() * self.gradient_accumulation
-                    )
+                gbs_alpha_loss = self._backward_alpha(
+                    train_micro_batch_list, gbs_entropy
+                )
                 torch.distributed.all_reduce(
                     self.entropy_temp.base_alpha.grad, op=torch.distributed.ReduceOp.AVG
                 )
@@ -685,11 +694,24 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
                     **all_actor_metrics,
                 }
             )
+            self.model.after_sac_actor_update()
         # Soft update target network
-        if self.target_model_initialized and update_targets:
+        if (
+            not self._target_before_actor
+            and self.target_model_initialized
+            and update_targets
+        ):
             self.soft_update_target_model()
 
         return metrics_data
+
+    def _backward_alpha(self, batches, entropies):
+        losses = []
+        for batch in batches:
+            loss = self.forward_alpha(batch) / self.gradient_accumulation
+            loss.backward()
+            losses.append(loss.item() * self.gradient_accumulation)
+        return losses
 
     def _get_update_flags(self, *, train_actor: bool) -> tuple[bool, bool]:
         """Return whether this critic step also updates the actor and targets."""
@@ -742,6 +764,19 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
         )
         return mean_metric_dict
 
+    def _training_plan(self) -> tuple[int | None, bool]:
+        """Return the number of updates and actor readiness for this collection."""
+        min_size = self.cfg.algorithm.replay_buffer.get("min_buffer_size", 100)
+        if not self.replay_buffer.is_ready(min_size):
+            self.log_on_first_rank(
+                f"Replay buffer size {len(self.replay_buffer)} < {min_size}, skipping training"
+            )
+            return None, False
+        actor_min = max(min_size, self.cfg.algorithm.get("train_actor_steps", 0))
+        return self.cfg.algorithm.get("update_epoch", 1), self.replay_buffer.is_ready(
+            actor_min
+        )
+
     @Worker.timer("run_training")
     def run_training(self):
         """SAC training using replay buffer"""
@@ -749,18 +784,9 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
             self.load_param_and_grad(self.device)
             self.load_optimizer(self.device)
 
-        # Check if replay buffer has enough samples
-        min_buffer_size = self.cfg.algorithm.replay_buffer.get("min_buffer_size", 100)
-        if not self.replay_buffer.is_ready(min_buffer_size):
-            self.log_on_first_rank(
-                f"Replay buffer size {len(self.replay_buffer)} < {min_buffer_size}, skipping training"
-            )
+        update_epoch, train_actor = self._training_plan()
+        if update_epoch is None:
             return {}
-
-        # Delay actor training until buffer has enough samples
-        train_actor_steps = self.cfg.algorithm.get("train_actor_steps", 0)
-        train_actor_steps = max(min_buffer_size, train_actor_steps)
-        train_actor = self.replay_buffer.is_ready(train_actor_steps)
 
         assert (
             self.cfg.actor.global_batch_size
@@ -776,7 +802,6 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
         self.model.train()
         metrics = {}
 
-        update_epoch = self.cfg.algorithm.get("update_epoch", 1)
         for _ in range(update_epoch):
             metrics_data = self.update_one_epoch(train_actor=train_actor)
             append_to_dict(metrics, metrics_data)

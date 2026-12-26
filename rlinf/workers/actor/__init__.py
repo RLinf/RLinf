@@ -14,6 +14,7 @@
 
 from omegaconf import DictConfig
 
+from rlinf.config import is_reference_dsrl
 from rlinf.scheduler.worker.worker import Worker
 
 
@@ -46,3 +47,20 @@ def get_actor_worker(cfg: DictConfig) -> type[Worker]:
         return MegatronActor
     else:
         raise ValueError(f"Unsupported training backend: {cfg.actor.training_backend}")
+
+
+def get_sac_worker(cfg: DictConfig, *, asynchronous: bool = False) -> type[Worker]:
+    """Select the learner for the embodied SAC entry point."""
+    if is_reference_dsrl(cfg):
+        if asynchronous:
+            raise ValueError("Reference DSRL requires a synchronous SAC runner")
+        from .fsdp_reference_sac_policy_worker import ReferenceSACFSDPPolicy
+
+        return ReferenceSACFSDPPolicy
+    if asynchronous:
+        from .async_fsdp_sac_policy_worker import AsyncEmbodiedSACFSDPPolicy
+
+        return AsyncEmbodiedSACFSDPPolicy
+    from .fsdp_sac_policy_worker import EmbodiedSACFSDPPolicy
+
+    return EmbodiedSACFSDPPolicy
