@@ -568,20 +568,26 @@ class TrajectoryReplayBuffer:
     def sample(
         self,
         num_chunks: int = 0,
+        *,
+        exact: bool = False,
     ) -> dict[str, torch.Tensor]:
         """
         Sample chunks (transitions) from the buffer.
 
         Args:
-            num_chunks: Minimum number of chunks (transitions) to return
+            num_chunks: Number of chunks (transitions) to return
+            exact: If True, always draw ``num_chunks`` rows with replacement
+                even when the active sampling window holds fewer samples.
 
         Returns:
             Dictionary with rollout batch format [B, ...]
         """
         assert num_chunks > 0
-        return self.sample_chunks(num_chunks)
+        return self.sample_chunks(num_chunks, exact=exact)
 
-    def sample_chunks(self, num_chunks: int) -> dict[str, torch.Tensor]:
+    def sample_chunks(
+        self, num_chunks: int, *, exact: bool = False
+    ) -> dict[str, torch.Tensor]:
         """
         Sample chunks (transitions) from the buffer.
         Each chunk is a single transition from any trajectory.
@@ -635,7 +641,7 @@ class TrajectoryReplayBuffer:
         if window_total_samples == 0:
             return {}
 
-        if num_chunks > window_total_samples:
+        if not exact and num_chunks > window_total_samples:
             num_chunks = window_total_samples
 
         # Sample chunk indices directly from total samples
@@ -749,16 +755,19 @@ class TrajectoryReplayBuffer:
         for field in tensor_fields:
             tensor = getattr(trajectory, field)
             if isinstance(tensor, torch.Tensor) and tensor.dim() >= 2:
-                if field in ["dones", "terminations", "truncations"]:
+                if field in ("dones", "terminations", "truncations", "prev_values"):
                     extra = int(tensor.shape[0] - traj_len)
                     if extra > 0:
                         assert traj_len % extra == 0, (
                             f"Trajectory length {traj_len} is not divisible by extra {extra} for field {field}"
                         )
                         epoch_len = traj_len // extra
-                        tensor = tensor.reshape(
-                            extra, epoch_len + 1, *tensor.shape[1:]
-                        )[:, 1:]
+                        tensor = tensor.reshape(extra, epoch_len + 1, *tensor.shape[1:])
+                        # Each epoch starts with a done boundary and ends with a bootstrap value.
+                        if field == "prev_values":
+                            tensor = tensor[:, :-1]
+                        else:
+                            tensor = tensor[:, 1:]
                         tensor = tensor.reshape(traj_len, *tensor.shape[2:])
                 flat[field] = tensor.reshape(-1, *tensor.shape[2:])
 
@@ -919,6 +928,11 @@ class TrajectoryReplayBuffer:
     @property
     def total_samples(self) -> int:
         """Return total number of samples across all trajectories."""
+        return self._total_samples
+
+    @property
+    def min_env_samples(self) -> int:
+        """Smallest transition count held by any env buffer."""
         return self._total_samples
 
     def is_ready(self, min_size: int) -> bool:

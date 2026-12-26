@@ -24,10 +24,18 @@ from torch.utils.data import Dataset, RandomSampler, SequentialSampler
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from rlinf.data.schema.reasoning_requests import build_rollout_requests_from_batch
-from rlinf.data.schema.reasoning_results import DiscardedGroup, GroupMetadata
+from rlinf.data.schema.reasoning_results import (
+    DiscardedGroup,
+    GroupDelivery,
+    GroupMetadata,
+)
 from rlinf.scheduler import Channel, Worker
 from rlinf.utils.down_sampling import rewards_all_equal
 from rlinf.utils.runner_utils import local_mkdir_safe
+from rlinf.workers.rollout.session_server.payload import payload_channel_for
+from rlinf.workers.rollout.session_server.payload_disk_store import (
+    AsyncPayloadBlobCleaner,
+)
 
 
 class RolloutBuffer:
@@ -71,6 +79,15 @@ class RolloutBuffer:
         self._step_issued_groups = 0
         self._step_dropped_groups = 0
         self._step_dropped_by_reason: dict[str, int] = {}
+        self._step_finished_groups = 0
+        self._step_scored_groups = 0
+        self._step_finished_trajectories = 0
+        self._step_raw_reward_sum = 0.0
+        self._step_raw_reward_count = 0
+        self._step_equal_reward_groups = 0
+        self._step_mixed_groups = 0
+        self._step_raw_gen_tokens = 0
+        self._step_raw_generate_calls = 0
         self._step_admission_wait: dict[str, float] = {
             "buffer_full": 0.0,
             "inflight_limit": 0.0,
@@ -117,7 +134,9 @@ class RolloutBuffer:
                 "num_finished_groups": 0,
                 # Finished groups awaiting a release, keyed by group id
                 # and held as (metadata, result): decisions read the
-                # metadata, the release forwards the result untouched.
+                # metadata, the release forwards the result untouched —
+                # None with the session server, where the payload sits
+                # in its channel behind the metadata's payload ref.
                 "buffer": {},
                 # Loaded version at issue time of every not-yet-released
                 # group.
@@ -257,20 +276,37 @@ class RolloutBuffer:
             task["issue_versions"][group_id] = issue_version
         return group_id, issue_version
 
+    def record_completed_group(self, metadata: GroupMetadata) -> None:
+        """Record pre-filter rollout metrics for one completed query group."""
+        self._step_finished_groups += 1
+        self._step_raw_gen_tokens += int(metadata.num_gen_tokens)
+        self._step_raw_generate_calls += int(metadata.num_generate_calls)
+        rewards = metadata.rewards
+        if not rewards:
+            return
+        self._step_finished_trajectories += len(rewards)
+        scored = [reward for reward in rewards if reward is not None]
+        if not scored:
+            return
+        self._step_raw_reward_sum += float(sum(scored))
+        self._step_raw_reward_count += len(scored)
+        if len(scored) != len(rewards):
+            return
+        self._step_scored_groups += 1
+        if rewards_all_equal(scored):
+            self._step_equal_reward_groups += 1
+        else:
+            self._step_mixed_groups += 1
+
     def record_result(self, result: Any, metadata: GroupMetadata) -> int:
         """Buffer one finished group and return its group id.
 
-        `metadata` is the decision view of `result`, computed once by the
-        caller at receive time; buffer decisions never touch the result
-        body again. The owning task is the one the group was issued
-        under, recorded in `group_tasks`; a task name the producer
-        carries that differs from it is ignored. A result whose group id
-        is unknown (or None, as merged and split results carry) cannot
-        return capacity to its task: the caller must treat that as a
-        producer bug, so the buffer raises instead of returning a
-        sentinel.
+        `metadata` is the decision view of `result`, computed by the
+        caller at receive time; with the session server only the
+        metadata travels here and `result` is None. A group id that is
+        unknown or None is a producer bug and raises.
         """
-        group_id = result.group_id
+        group_id = metadata.group_id
         if group_id is None:
             raise ValueError(
                 "RolloutBuffer got a result without a group id. Merged or "
@@ -373,7 +409,7 @@ class RolloutBuffer:
                 stale.append(group_id)
         return stale
 
-    def release_groups(self) -> list[Any]:
+    def release_groups(self) -> list[tuple[GroupMetadata, Any]]:
         """Take the oldest `rollout_batch_size` groups out of the buffer.
 
         Also clears the drops-since-release window of every task: the
@@ -384,11 +420,11 @@ class RolloutBuffer:
             for task_name, task in self.tasks.items()
             for group_id in task["buffer"]
         )[: self.rollout_batch_size]
-        results = []
+        entries = []
         issue_versions = []
         for group_id, task_name in buffered:
             task = self.tasks[task_name]
-            results.append(task["buffer"].pop(group_id)[1])
+            entries.append(task["buffer"].pop(group_id))
             task["group_sample_indices"].pop(group_id, None)
             issue_versions.append(task["issue_versions"].pop(group_id, None))
         known = [version for version in issue_versions if version is not None]
@@ -402,7 +438,7 @@ class RolloutBuffer:
         # Handing groups to the actor freed buffer capacity; admission
         # may issue replacements while the actor trains.
         self._admission_event.set()
-        return results
+        return entries
 
     def get_step_metrics(self) -> dict:
         """Drain the per-step counters and read the gauges.
@@ -424,6 +460,18 @@ class RolloutBuffer:
             "size": self._buffered_groups(),
             "issued_groups": self._step_issued_groups,
             "dropped_groups": self._step_dropped_groups,
+            "finished_groups": self._step_finished_groups,
+            "finished_trajectories": self._step_finished_trajectories,
+            "finished_trajectories_per_hour": (
+                self._step_finished_trajectories * 3600.0 / window
+                if window > 0
+                else 0.0
+            ),
+            "raw_gen_tokens": self._step_raw_gen_tokens,
+            "raw_gen_tokens_per_s": (
+                self._step_raw_gen_tokens / window if window > 0 else 0.0
+            ),
+            "raw_generate_calls": self._step_raw_generate_calls,
             "inflight_groups": self.inflight_groups(),
             "inflight_group_limit": self._inflight_group_limit(),
             "batch_issue_versions": self._step_batch_issue_versions,
@@ -440,11 +488,31 @@ class RolloutBuffer:
                 len(task["repeatedly_dropped_samples"]) for task in self.tasks.values()
             ),
         }
+        if self._step_raw_reward_count > 0:
+            metrics["raw_rollout_reward_mean"] = (
+                self._step_raw_reward_sum / self._step_raw_reward_count
+            )
+        if self._step_scored_groups > 0:
+            metrics["group_equal_reward_rate"] = (
+                self._step_equal_reward_groups / self._step_scored_groups
+            )
+            metrics["group_mixed_rate"] = (
+                self._step_mixed_groups / self._step_scored_groups
+            )
         for reason, count in self._step_dropped_by_reason.items():
             metrics[f"dropped_{reason}"] = count
         self._step_issued_groups = 0
         self._step_dropped_groups = 0
         self._step_dropped_by_reason = {}
+        self._step_finished_groups = 0
+        self._step_scored_groups = 0
+        self._step_finished_trajectories = 0
+        self._step_raw_reward_sum = 0.0
+        self._step_raw_reward_count = 0
+        self._step_equal_reward_groups = 0
+        self._step_mixed_groups = 0
+        self._step_raw_gen_tokens = 0
+        self._step_raw_generate_calls = 0
         self._step_admission_wait = {
             "buffer_full": 0.0,
             "inflight_limit": 0.0,
@@ -457,9 +525,12 @@ class RolloutBuffer:
 
 class RolloutBufferWorker(Worker):
     """Runs on the driver's node.
-    Finished groups currently pass through this worker on their way to the
-    actor; keeping the tensors on the rollout side and holding only their
-    metadata here is not implemented. The dataloader, the admission
+
+    Two payload layouts reach this worker. Without the session server the
+    finished `DynamicRolloutResult` passes through here on its way to the
+    actor; with the session server only the group metadata travels here,
+    the payload waits in its channel, and the release puts a
+    `GroupDelivery` pointing at it on the actor's channel. The dataloader, the admission
     capacity and the buffer state live in this worker, so a checkpoint
     counts as complete only after its `data/data.pt` (written last)
     exists.
@@ -487,6 +558,10 @@ class RolloutBufferWorker(Worker):
         self._resident_task: Optional[asyncio.Task] = None
         self._data_iter = None
         self._rollout_channel: Optional[Channel] = None
+        # Payload channels behind the metadata this worker buffers, set by
+        # run_continuously; payloads are released through these.
+        self._payload_channels: list[Channel] = []
+        self._blob_cleaner = AsyncPayloadBlobCleaner()
         self._pending_fetch: Optional[asyncio.Future] = None
 
     async def run_continuously(
@@ -494,18 +569,23 @@ class RolloutBufferWorker(Worker):
         agent_output_channel: Channel,
         dataloader_channel: Channel,
         rollout_channel: Channel,
+        payload_channels: Optional[list[Channel]] = None,
     ):
         """Admit prompts and buffer finished groups until `stop()`.
 
         Two coroutines: admission issues prompts from the dataloader onto
         `dataloader_channel` as the capacity allows; receive buffers
         results from `agent_output_channel` and dispatches a pending
-        release onto `rollout_channel`. A failure of either ends this
-        method; a stop cancels both and returns normally.
+        release onto `rollout_channel`. `payload_channels` back the
+        metadata-only (session server) results; without them a payload
+        ref cannot be resolved and a drop cannot release its payload. A
+        failure of either ends this method; a stop cancels both and
+        returns normally.
         """
         assert self._resident_task is None, "the resident method is already running."
         self._resident_task = asyncio.current_task()
         self._rollout_channel = rollout_channel
+        self._payload_channels = list(payload_channels or [])
         admission = asyncio.create_task(self._run_admission(dataloader_channel))
         receive = asyncio.create_task(
             self._run_receive(agent_output_channel, rollout_channel)
@@ -520,6 +600,7 @@ class RolloutBufferWorker(Worker):
             for task in (admission, receive):
                 task.cancel()
             await asyncio.gather(admission, receive, return_exceptions=True)
+            await self._blob_cleaner.aclose()
 
     async def _next_batch(self) -> Any:
         """Pull the next dataloader batch without blocking the event loop.
@@ -588,6 +669,8 @@ class RolloutBufferWorker(Worker):
         while True:
             result = await agent_output_channel.get(async_op=True).async_wait()
             if isinstance(result, DiscardedGroup):
+                # The session server already released (or never wrote) the
+                # payload of a group it discarded, so this path must not.
                 self.buffer.drop_group(
                     result.group_id,
                     result.reason,
@@ -595,8 +678,16 @@ class RolloutBufferWorker(Worker):
                     already_buffered=False,
                 )
                 continue
-            metadata = result.group_metadata()
+            if isinstance(result, GroupMetadata):
+                # With the session server: the payload waits in its channel
+                # behind the metadata's ref; nothing of it passes through.
+                metadata = result
+                result = None
+            else:
+                metadata = result.group_metadata()
+            self.buffer.record_completed_group(metadata)
             if self.reject_equal_reward and rewards_all_equal(metadata.rewards):
+                await self._release_payload(metadata)
                 self.buffer.drop_group(
                     metadata.group_id,
                     "equal_reward",
@@ -615,6 +706,7 @@ class RolloutBufferWorker(Worker):
                 # version; release_batch re-checks against the version the
                 # training batch actually runs under, which is the
                 # authoritative one.
+                await self._release_payload(metadata)
                 self.buffer.drop_group(
                     metadata.group_id,
                     "stale",
@@ -642,6 +734,10 @@ class RolloutBufferWorker(Worker):
                 for group_id in self.buffer.stale_group_ids(
                     task, version, self.max_actor_accept_staleness
                 ):
+                    # Read the entry before drop_group pops it: the
+                    # payload ref is what tells where to release.
+                    metadata = task["buffer"][group_id][0]
+                    await self._release_payload(metadata)
                     self.buffer.drop_group(
                         group_id,
                         "stale",
@@ -654,8 +750,33 @@ class RolloutBufferWorker(Worker):
             # let the receive coroutine dispatch once replacements arrive.
             self.buffer.pending_release_version = version
             return
-        for result in self.buffer.release_groups():
-            await rollout_channel.put(result, async_op=True).async_wait()
+        for metadata, result in self.buffer.release_groups():
+            if result is None:
+                delivery = GroupDelivery(
+                    group_id=metadata.group_id,
+                    task_name=metadata.task_name,
+                    payload_ref=metadata.payload_ref,
+                )
+                await rollout_channel.put(delivery, async_op=True).async_wait()
+            else:
+                await rollout_channel.put(result, async_op=True).async_wait()
+
+    async def _release_payload(self, metadata: GroupMetadata) -> None:
+        """Drop a discarded group's payload from its channel.
+
+        The actor fetches payloads by key, so a group dropped here would
+        never be fetched and its queue would hold the container forever.
+        Metadata without a payload ref (the channel path) owns nothing to
+        release. A failed remove_key propagates: nothing else would ever
+        detect the leak.
+        """
+        ref = metadata.payload_ref
+        if ref is None:
+            return
+        channel = payload_channel_for(ref.locator, self._payload_channels)
+        await channel.remove_key(key=ref.key, async_op=True).async_wait()
+        if ref.blob_locator:
+            await self._blob_cleaner.release_locator(ref.blob_locator)
 
     async def release_batch(self, version: int):
         """Request a training batch of the oldest buffered groups.

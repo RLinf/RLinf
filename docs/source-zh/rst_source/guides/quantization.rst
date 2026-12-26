@@ -1,5 +1,5 @@
-在 CALVIN 上对 OpenPI π₀.₅ 做量化感知训练
-=============================================
+在 CALVIN 上量化训练 π₀.₅
+========================================
 
 把 OpenPI π₀.₅ 量化到 NVFP4 后，模型预测的动作可能会有偏差。量化感知训练（QAT）让模型在微调时就用 NVFP4 控制机器人，根据任务完成情况调整权重，逐步适应量化误差。
 
@@ -26,15 +26,13 @@
 在场景 D 中微调 π₀.₅
 -----------------------
 
-将训练和采样的模型路径都指向刚下载的 SFT 权重。下面的命令用 PPO 训练 200 轮，每轮在 64 个环境中采样 8 次，每 100 轮保存一次 checkpoint。
+训练和采样共用刚下载的 SFT 权重。下面的命令用 PPO 训练 200 轮，每轮在 64 个环境中采样 8 次，每 100 轮保存一次 checkpoint。
 
 .. code-block:: bash
 
    SFT_DIR="$PWD/models/calvin-pi05"
-   python examples/embodiment/train_embodied_agent.py \
-     --config-name calvin_d_d_ppo_openpi_pi05_qat \
+   rlinf train calvin_d_d_ppo_openpi_pi05_qat \
      actor.model.model_path="$SFT_DIR" \
-     rollout.model.model_path="$SFT_DIR" \
      runner.max_epochs=200 \
      runner.logger.log_path="$PWD/results" \
      runner.logger.experiment_name=calvin_qat
@@ -60,7 +58,9 @@
      --exp_name calvin_qat \
      --num_save_videos 0
 
-默认评测 1,000 条序列，每个子任务最多执行 480 步。在 ``logs/calvin_qat.log`` 末尾查看以下两项指标。
+上面的脚本默认评测 1,000 条序列，每个子任务最多执行 480 步。使用 ``rlinf eval`` 时，CALVIN 配置中的 480 步由整条序列的五个子任务共用。为保证步数预算一致，请用上面的脚本评测 BF16、PTQ 和 QAT。
+
+在 ``logs/calvin_qat.log`` 末尾查看以下两项指标。
 
 以下日志摘自一次独立评测。评测所用的模型在双机 16 卡上训练了 200 轮，每轮在 128 个环境中采样 4 次。
 

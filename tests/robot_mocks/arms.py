@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Fake arm SDKs: franky, ROS, lerobot, pyAgxArm, and i2rt."""
+"""Fake arm SDKs: franky, ROS, lerobot, pyAgxArm, i2rt, and ur_rtde."""
 
 from __future__ import annotations
 
@@ -260,6 +260,54 @@ def ros() -> dict[str, types.ModuleType]:
     )
     rospy.published = published
 
+    class _PoseMsg:
+        def __init__(self, position=None, orientation=None) -> None:
+            self.position = (
+                position
+                if position is not None
+                else types.SimpleNamespace(x=0.0, y=0.0, z=0.0)
+            )
+            self.orientation = (
+                orientation
+                if orientation is not None
+                else types.SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0)
+            )
+
+    class _TwistMsg:
+        def __init__(self, linear=None, angular=None) -> None:
+            self.linear = (
+                linear
+                if linear is not None
+                else types.SimpleNamespace(x=0.0, y=0.0, z=0.0)
+            )
+            self.angular = (
+                angular
+                if angular is not None
+                else types.SimpleNamespace(x=0.0, y=0.0, z=0.0)
+            )
+
+    class _WrenchMsg:
+        def __init__(self, force=None, torque=None) -> None:
+            self.force = (
+                force
+                if force is not None
+                else types.SimpleNamespace(x=0.0, y=0.0, z=0.0)
+            )
+            self.torque = (
+                torque
+                if torque is not None
+                else types.SimpleNamespace(x=0.0, y=0.0, z=0.0)
+            )
+
+    class _WrenchStampedMsg:
+        def __init__(self, header=None, wrench=None) -> None:
+            self.header = (
+                header
+                if header is not None
+                else types.SimpleNamespace(stamp=0.0, frame_id="")
+            )
+            self.wrench = wrench if wrench is not None else _WrenchMsg()
+
     pose = _message(
         header=types.SimpleNamespace(stamp=0.0, frame_id=""),
         pose=types.SimpleNamespace(
@@ -270,9 +318,13 @@ def ros() -> dict[str, types.ModuleType]:
     geometry = module(
         "geometry_msgs.msg",
         PoseStamped=pose,
-        Pose=_message(),
+        Pose=_PoseMsg,
         Point=_message(x=0.0, y=0.0, z=0.0),
         Quaternion=_message(x=0.0, y=0.0, z=0.0, w=1.0),
+        Vector3=_message(x=0.0, y=0.0, z=0.0),
+        Twist=_TwistMsg,
+        Wrench=_WrenchMsg,
+        WrenchStamped=_WrenchStampedMsg,
     )
     franka_msgs = module(
         "franka_msgs.msg",
@@ -313,7 +365,35 @@ def ros() -> dict[str, types.ModuleType]:
         GraspActionGoal=_message(goal=_gripper_goal()),
         MoveActionGoal=_message(goal=_gripper_goal()),
     )
-    sensor_msgs = module("sensor_msgs.msg", JointState=_message(position=[0.0, 0.0]))
+
+    class _ImuMsg:
+        def __init__(self) -> None:
+            self.header = types.SimpleNamespace(stamp=0.0, frame_id="")
+            self.orientation = types.SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0)
+            self.angular_velocity = types.SimpleNamespace(x=0.0, y=0.0, z=0.0)
+            self.linear_acceleration = types.SimpleNamespace(x=0.0, y=0.0, z=0.0)
+
+    sensor_msgs = module(
+        "sensor_msgs.msg",
+        JointState=_message(
+            name=[],
+            position=[0.0, 0.0],
+            velocity=[],
+            effort=[],
+        ),
+        Image=_message(
+            height=480,
+            width=640,
+            encoding="rgb8",
+            data=bytes(480 * 640 * 3),
+        ),
+        CompressedImage=_message(
+            format="jpeg",
+            data=bytes(480 * 640 * 3),
+        ),
+        Imu=_ImuMsg,
+        BatteryState=_message(percentage=95.0),
+    )
     bridge = module(
         "cv_bridge",
         CvBridge=lambda: types.SimpleNamespace(
@@ -509,7 +589,8 @@ def lerobot() -> dict[str, types.ModuleType]:
 
         def sync_write(self, register: str, values: dict[str, float]) -> None:
             assert register == "Goal_Position"
-            self.owner.positions.update(values)
+            for motor, value in values.items():
+                self.owner.positions[f"{motor}.pos"] = value
 
         def enable_torque(self) -> None:
             self.owner.torque_enabled = True
@@ -1149,6 +1230,115 @@ class FreeToolKinematics:
         return YamIKResult(reason is None, joints, 0.0, 0.0, 0.0, reason)
 
 
+def ur_rtde() -> dict[str, types.ModuleType]:
+    """Return RTDE control and receive SDK doubles for driver tests."""
+
+    class RTDEReceiveInterface:
+        instances: list[Any] = []
+        connect_error: Exception | None = None
+
+        def __init__(self, robot_ip, frequency=-1.0, variables=None, **kwargs):
+            if self.connect_error is not None:
+                raise self.connect_error
+            self.instances.append(self)
+            self.robot_ip = robot_ip
+            self.frequency = frequency
+            self.connected = True
+            self.joints = [0.1, -1.2, 1.5, -1.8, -1.4, 0.2]
+            self.velocity = [0.02] * 6
+            self.pose = [0.4, 0.05, 0.3, 0.0, 0.0, np.pi / 2]
+            self.tcp_speed = [0.01, 0.02, 0.03, 0.1, 0.2, 0.3]
+            self.robot_mode = 7
+            self.safety_mode = 1
+            self.disconnect_count = 0
+
+        def isConnected(self):
+            return self.connected
+
+        def getActualQ(self):
+            return self.joints.copy()
+
+        def getActualQd(self):
+            return self.velocity.copy()
+
+        def getActualTCPPose(self):
+            return self.pose.copy()
+
+        def getActualTCPSpeed(self):
+            return self.tcp_speed.copy()
+
+        def getRobotMode(self):
+            return self.robot_mode
+
+        def getSafetyMode(self):
+            return self.safety_mode
+
+        def disconnect(self):
+            self.connected = False
+            self.disconnect_count += 1
+
+    class RTDEControlInterface:
+        instances: list[Any] = []
+        connect_error: Exception | None = None
+
+        def __init__(self, robot_ip, frequency=-1.0, *args, **kwargs):
+            if self.connect_error is not None:
+                raise self.connect_error
+            self.instances.append(self)
+            self.robot_ip = robot_ip
+            self.frequency = frequency
+            self.connected = True
+            self.program_running = True
+            self.commands: list[tuple[str, tuple[Any, ...]]] = []
+            self.servo_called = threading.Event()
+            self.servo_error: Exception | None = None
+            self.servo_result = True
+            self.disconnect_count = 0
+
+        def isConnected(self):
+            return self.connected
+
+        def isProgramRunning(self):
+            return self.program_running
+
+        def initPeriod(self):
+            return time.monotonic()
+
+        def waitPeriod(self, start):
+            time.sleep(max(0, 1.0 / self.frequency - (time.monotonic() - start)))
+
+        def servoL(self, pose, speed, acceleration, duration, lookahead, gain):
+            self.commands.append(
+                ("servoL", (list(pose), speed, acceleration, duration, lookahead, gain))
+            )
+            self.servo_called.set()
+            if self.servo_error is not None:
+                raise self.servo_error
+            return self.servo_result
+
+        def servoStop(self, *args):
+            self.commands.append(("servoStop", args))
+            return True
+
+        def stopScript(self):
+            self.commands.append(("stopScript", ()))
+            self.program_running = False
+            return True
+
+        def disconnect(self):
+            self.connected = False
+            self.disconnect_count += 1
+
+    return {
+        "rtde_control": module(
+            "rtde_control", RTDEControlInterface=RTDEControlInterface
+        ),
+        "rtde_receive": module(
+            "rtde_receive", RTDEReceiveInterface=RTDEReceiveInterface
+        ),
+    }
+
+
 def modules(**_: Any) -> dict[str, types.ModuleType]:
     """Return fake arm SDKs keyed by import name."""
     made = {"franky": franky()}
@@ -1156,4 +1346,5 @@ def modules(**_: Any) -> dict[str, types.ModuleType]:
     made.update(lerobot())
     made.update(pyagxarm())
     made.update(i2rt())
+    made.update(ur_rtde())
     return made

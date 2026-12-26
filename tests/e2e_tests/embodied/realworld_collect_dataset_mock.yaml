@@ -34,6 +34,7 @@ cluster:
             camera_serials: ["MOCK0001", "MOCK0002"]
 
 runner:
+  type: reward
   task_type: embodied
   logger:
     log_path: /workspace/results/realworld_collect_dataset_mock

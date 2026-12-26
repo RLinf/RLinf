@@ -29,14 +29,21 @@ from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.metric_utils import aggregate_agent_metrics
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.utils.runner_utils import check_progress
-from rlinf.workers.actor.megatron_actor_worker import MegatronActor
 from rlinf.workers.agent.agent_loop import AgentLoopWorker
 from rlinf.workers.agent.tool_worker import ToolWorker, ToolWorkerInfo
-from rlinf.workers.inference.megatron_inference_worker import MegatronInference
 from rlinf.workers.reward.reward_worker import RewardWorker
+from rlinf.workers.rollout.session_server.payload import create_payload_channels
 from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBufferWorker
 
 if typing.TYPE_CHECKING:
+    # Type checking only: keeps backend-specific dependencies (megatron,
+    # fastapi, uvicorn, sglang, vllm) out of module import time.
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+    from rlinf.workers.actor.megatron_actor_worker import MegatronActor
+    from rlinf.workers.inference.megatron_inference_worker import MegatronInference
+    from rlinf.workers.rollout.session_server.proxy import SessionProxy
+    from rlinf.workers.rollout.session_server.server_worker import SessionServerGroup
+    from rlinf.workers.rollout.sglang.router_worker import SGLangRouterWorker
     from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
     from rlinf.workers.rollout.vllm.vllm_worker import VLLMWorker
 
@@ -53,6 +60,12 @@ class AsyncAgentRunner(AgentRunner):
     prompts from its own dataloader while the rollout capacity and the buffer
     allow, and releases the oldest finished groups when the runner asks for
     a batch.
+
+    With `session_server` the data plane changes: the agent loop generates
+    through a `SessionProxy` against the session server group, which forwards
+    to the engines through the router and writes the payload itself, so no
+    `rollout_serverless` loop runs and the buffer worker and actor consume
+    payload channels instead of inline results.
     """
 
     def __init__(
@@ -62,13 +75,15 @@ class AsyncAgentRunner(AgentRunner):
         train_dataset: Dataset,
         val_dataset: Optional[Dataset],
         rollout: Union["SGLangWorker", "VLLMWorker"],
-        inference: Optional[MegatronInference],
-        actor: MegatronActor,
+        inference: Optional["MegatronInference"],
+        actor: Union["MegatronActor", "FSDPActor"],
         reward: Optional[RewardWorker],
         agent_loop: AgentLoopWorker,
         rollout_buffer: RolloutBufferWorker,
         tool_workers: dict[ToolWorker, ToolWorkerInfo] = {},
         solid_rollouts: dict[str, Union["SGLangWorker", "VLLMWorker"]] = {},
+        session_server: Optional["SessionServerGroup"] = None,
+        session_router: Optional["SGLangRouterWorker"] = None,
     ):
         assert placement.is_disaggregated, (
             "AsyncAgentRunner: rollout and actor must be deployed "
@@ -99,6 +114,18 @@ class AsyncAgentRunner(AgentRunner):
         )
         self.rollout_buffer = rollout_buffer
         self.pause_mode = cfg.rollout.pause_mode
+        # With the session server: the entry script (which owns placement)
+        # launches a single multi-rank SessionServerGroup plus the router
+        # group. Per-rank payload channels are created on each rank's node
+        # during _start_session_servers.
+        self._session_server = session_server
+        self._session_router = session_router
+        self._session_payload_channels: list[list[Channel]] = []
+        # Per-rank wait_until_stopped() handles, filled by
+        # _start_session_servers and watched by _wait_actor for server death.
+        # One handle per rank ensures a single rank failure surfaces
+        # immediately instead of waiting for all ranks in ray.get().
+        self._session_serve_handles: list[Handle] = []
         # Per-group agent metrics arrive here from the continuous agent loop.
         self.agent_metric_channel = Channel.create("AgentMetric")
         # Finished groups from the agent loop arrive here and are buffered
@@ -170,6 +197,43 @@ class AsyncAgentRunner(AgentRunner):
             return set(self._rollout_loaded_versions)
         return instance_ids
 
+    def _start_session_servers(self) -> Optional["SessionProxy"]:
+        """Initialize the session server group, attach the router, and start serving.
+
+        Runs once the rollout engines are up: initializes ``AgenticEntry`` on
+        every rank, creates per-rank local-node payload channels, registers
+        every rollout instance with the router, starts non-blocking serving,
+        attaches the liveness monitor handle, and returns the serializable
+        :class:`SessionProxy` for the agent loop.
+        """
+        if self._session_server is None:
+            return None
+        from rlinf.workers.rollout.sglang import attach_workers_to_router
+
+        self._session_server.init_worker().wait()
+        node_ranks = self._session_server.get_node_rank().wait()
+        self._session_payload_channels = [
+            create_payload_channels(
+                f"SessionPayload-{server_index}",
+                num_shards=self.cfg.session_server.payload_shards,
+                node_rank=node_rank,
+            )
+            for server_index, node_rank in enumerate(node_ranks)
+        ]
+        router_url = attach_workers_to_router(
+            self._session_router, self.rollout, init_router=True
+        )
+        self._session_server.serve(
+            router_url,
+            self.agent_output_channel,
+            self._session_payload_channels,
+        ).wait()
+        self._session_serve_handles = [
+            self._session_server.execute_on(rank).wait_until_stopped()
+            for rank in range(len(node_ranks))
+        ]
+        return self._session_server.get_proxy()
+
     def _wait_actor(
         self,
         actor_handle: Handle,
@@ -207,26 +271,21 @@ class AsyncAgentRunner(AgentRunner):
                 metrics_list.append(record["metrics"])
         return aggregate_agent_metrics(metrics_list)
 
-    def _save_checkpoint(self):
-        """Save the actor first and the buffer worker's dataloader last.
-
-        `data/data.pt` written by the buffer worker is the completeness
-        marker auto resume checks for, so it must exist only after the
-        actor checkpoint has landed.
-        """
-        base_output_dir = os.path.join(
+    def _save_checkpoint(self, is_temporary: bool = False) -> None:
+        """Save the actor and the rollout buffer's live dataloader."""
+        checkpoint_dir = os.path.join(
             self.cfg.runner.output_dir,
             self.cfg.runner.experiment_name,
-            f"checkpoints/global_step_{self.global_steps}",
+            "checkpoints",
+            f"global_step_{self.global_steps}",
         )
-
-        # actor
-        actor_save_path = os.path.join(base_output_dir, "actor")
-        self.actor.save_checkpoint(actor_save_path, self.global_steps).wait()
-
-        # data (dataloader state of the rollout buffer worker)
-        data_save_path = os.path.join(base_output_dir, "data")
-        self.rollout_buffer.save_checkpoint(data_save_path).wait()
+        with self._checkpoint_manager.begin_save(
+            checkpoint_dir, self.global_steps, is_temporary=is_temporary
+        ) as checkpoint:
+            checkpoint.save_worker(self.actor, "actor")
+            self.rollout_buffer.save_checkpoint(
+                os.path.join(checkpoint_dir, "data")
+            ).wait()
 
     def _load_buffer_checkpoint(self):
         """Hand the resume directory to the buffer worker.
@@ -248,8 +307,9 @@ class AsyncAgentRunner(AgentRunner):
 
     def run(self):
         if self.global_steps >= self.max_steps:
-            # epoch done
+            self._checkpoint_manager.close()
             self._stop_rollouts()
+            self.metric_logger.finish()
             return
 
         global_pbar = tqdm(
@@ -262,17 +322,31 @@ class AsyncAgentRunner(AgentRunner):
         self.run_timer.start_time()
 
         # First weight sync, with the version at the resume point. No
-        # pause/continue: the rollout serverless loop has not started yet.
-        # Its timing is discarded so it does not add to the first step's.
+        # pause/continue: neither the rollout serverless loop nor the
+        # session servers have started yet, so there is no generation to
+        # pause. Its timing is discarded so it does not add to the first
+        # step's.
         self._sync_weights_for_instances(
             version=self.global_steps, pause_generation=False
         )
         self.rollout_buffer.set_loaded_versions(self._rollout_loaded_versions).wait()
+        self._push_loaded_versions_to_session_servers()
         self.timer.consume_durations()
 
-        rollout_handle: Handle = self.rollout.rollout_serverless(
-            self.generate_input_channel, self.generate_output_channel
-        )
+        # The session server keeps the rollout workers off the data
+        # plane: the engines serve the session servers over HTTP, so no
+        # rollout_serverless loop runs and the serve handles replace its
+        # handle in _wait_actor.
+        rollout_handle: Optional[Handle] = None
+        if self._session_server is None:
+            rollout_handle = self.rollout.rollout_serverless(
+                self.generate_input_channel, self.generate_output_channel
+            )
+        payload_channels = [
+            channel
+            for server_channels in self._session_payload_channels
+            for channel in server_channels
+        ]
         for solid_rollout_name, solid_rollout in self.solid_rollouts.items():
             solid_rollout.rollout_serverless(
                 self.solid_generate_input_channels[solid_rollout_name],
@@ -283,6 +357,8 @@ class AsyncAgentRunner(AgentRunner):
 
         agent_handle: Optional[Handle] = None
         buffer_handle: Optional[Handle] = None
+        stopped_residents = False
+        stopped_rollouts = False
         try:
             agent_handle = self.agent_loop.run_agentloop_rollout_continuously(
                 input_channel=self.dataloader_channel,
@@ -293,6 +369,7 @@ class AsyncAgentRunner(AgentRunner):
                 agent_output_channel=self.agent_output_channel,
                 dataloader_channel=self.dataloader_channel,
                 rollout_channel=self.rollout_channel,
+                payload_channels=payload_channels,
             )
             while self.global_steps < self.max_steps:
                 with self.timer("step"):
@@ -304,11 +381,21 @@ class AsyncAgentRunner(AgentRunner):
                     actor_handle: Handle = self.actor.run_training(
                         input_channel=self.rollout_channel,
                         version=self.global_steps,
+                        payload_channels=payload_channels,
                     )
                     step_start = time.perf_counter()
-                    metrics = self._wait_actor(
-                        actor_handle, [agent_handle, buffer_handle, rollout_handle]
-                    )
+                    if self._session_server is None:
+                        watched_handles = [agent_handle, buffer_handle, rollout_handle]
+                    else:
+                        # The per-rank liveness handles replace the rollout
+                        # serverless handle: any dead session server must end
+                        # the run immediately.
+                        watched_handles = [
+                            agent_handle,
+                            buffer_handle,
+                            *self._session_serve_handles,
+                        ]
+                    metrics = self._wait_actor(actor_handle, watched_handles)
                     actor_wait_time = time.perf_counter() - step_start
 
                     actor_rollout_metrics = metrics[0][0]
@@ -334,6 +421,33 @@ class AsyncAgentRunner(AgentRunner):
                         self.rollout_buffer.set_loaded_versions(
                             self._rollout_loaded_versions
                         ).wait()
+                        self._push_loaded_versions_to_session_servers()
+                    # Called every step: the session server expires its
+                    # discard records on this call, and its metrics join
+                    # the step's rollout metrics. Every server-side value
+                    # is a count, a total, or the pending-bytes gauge, so
+                    # they are summed across servers and the average
+                    # forward time is derived from the summed totals. The
+                    # counts cover this step's window (get_metrics drains
+                    # them), so forward_time_avg_s is the step's average
+                    # forward time.
+                    session_server_metrics: dict = {}
+                    if self._session_server is not None:
+                        per_server_metrics = self._session_server.get_metrics().wait()
+                        session_server_metrics = {
+                            key: sum(metrics[key] for metrics in per_server_metrics)
+                            for key in per_server_metrics[0]
+                        }
+                        forward_count = session_server_metrics[
+                            "session_server/forward_count"
+                        ]
+                        forward_time_total_s = session_server_metrics[
+                            "session_server/forward_time_total_s"
+                        ]
+                        if forward_count:
+                            session_server_metrics[
+                                "session_server/forward_time_avg_s"
+                            ] = forward_time_total_s / forward_count
 
                     run_time_exceeded = self.run_timer.is_finished()
                     _, save_model, is_train_end = check_progress(
@@ -345,8 +459,7 @@ class AsyncAgentRunner(AgentRunner):
                         run_time_exceeded=run_time_exceeded,
                     )
 
-                    if save_model:
-                        self._save_checkpoint()
+                    self._maybe_save_checkpoint(save_model)
 
                 time_metrics = self.timer.consume_durations()
                 time_metrics["training"] = actor_handle.consume_duration()
@@ -407,9 +520,47 @@ class AsyncAgentRunner(AgentRunner):
                 rollout_metrics["rollout/buffer/repeatedly_dropped_prompts"] = (
                     buffer_metrics["repeatedly_dropped_prompts"]
                 )
+                for key in (
+                    "finished_groups",
+                    "finished_trajectories",
+                    "finished_trajectories_per_hour",
+                    "raw_gen_tokens",
+                    "raw_gen_tokens_per_s",
+                    "raw_generate_calls",
+                    "raw_rollout_reward_mean",
+                    "group_equal_reward_rate",
+                    "group_mixed_rate",
+                ):
+                    if key in buffer_metrics:
+                        rollout_metrics[f"rollout/buffer/{key}"] = buffer_metrics[key]
                 loaded_versions = list(self._rollout_loaded_versions.values())
                 rollout_metrics["rollout/loaded_version_min"] = min(loaded_versions)
                 rollout_metrics["rollout/loaded_version_max"] = max(loaded_versions)
+                # Queued payload state, summed over every payload channel.
+                # With no leak this is at or slightly above the same
+                # step's rollout/buffer/size (the difference: groups
+                # whose metadata is still in flight to the buffer worker);
+                # a gap that grows with steps is a payload leak.
+                if self._session_payload_channels:
+                    queued_groups = 0
+                    queued_bytes = 0
+                    for server_channels in self._session_payload_channels:
+                        for channel in server_channels:
+                            items, weight = channel.queued_summary()
+                            queued_groups += items
+                            queued_bytes += weight
+                    rollout_metrics["rollout/session_server/payload_queued_groups"] = (
+                        queued_groups
+                    )
+                    rollout_metrics["rollout/session_server/payload_queued_bytes"] = (
+                        queued_bytes
+                    )
+                rollout_metrics.update(
+                    {
+                        f"rollout/{key}": value
+                        for key, value in session_server_metrics.items()
+                    }
+                )
                 self.metric_logger.log(rollout_metrics, logging_steps)
                 for i in range(self.cfg.algorithm.n_minibatches):
                     training_metrics = {
@@ -437,19 +588,29 @@ class AsyncAgentRunner(AgentRunner):
                     logging.info(f"{reason} reached. Stopping run")
                     break
 
-            # Normal exit: stop the buffer worker and the agent loop,
-            # confirm both have exited, then stop the rollout engines.
+            # Finish writes before stopping the resident workers and rollout engines.
+            self._checkpoint_manager.close()
+            stopped_residents = True
             self._stop_resident_workers(agent_handle, buffer_handle)
+            stopped_rollouts = True
             self._stop_rollouts()
+        except BaseException:
+            self._checkpoint_manager.abort()
+            raise
         finally:
-            # Failure path: stop the resident workers again (a repeated
-            # stop is harmless) and tear the servers down. On failures
-            # these calls may themselves raise; wrap them so the original
-            # error stays the one that surfaces.
-            try:
-                self._stop_resident_workers(agent_handle, buffer_handle)
-            except Exception as e:
-                logging.error(f"Stopping the resident workers failed: {e}")
+            # Failure path: stop any resident workers and rollout/session
+            # servers not yet torn down so disk-offload stores release
+            # temporary files. Wrap errors so the original exception surfaces.
+            if not stopped_residents:
+                try:
+                    self._stop_resident_workers(agent_handle, buffer_handle)
+                except Exception as e:
+                    logging.error(f"Stopping the resident workers failed: {e}")
+            if not stopped_rollouts:
+                try:
+                    self._stop_rollouts()
+                except Exception as e:
+                    logging.error(f"Stopping rollouts failed: {e}")
             for tool_worker in self.tool_workers:
                 try:
                     tool_worker.stop_server()
@@ -460,6 +621,17 @@ class AsyncAgentRunner(AgentRunner):
             except Exception as e:
                 logging.error(f"Closing the progress bar failed: {e}")
             self.metric_logger.finish()
+
+    def _push_loaded_versions_to_session_servers(self):
+        """Send the loaded versions to every session server rank.
+
+        The session server records the minimum as the conservative
+        `version_start` lower bound of the generates it forwards.
+        """
+        if self._session_server is not None:
+            self._session_server.set_loaded_versions(
+                self._rollout_loaded_versions
+            ).wait()
 
     def _stop_resident_workers(
         self,
@@ -475,3 +647,42 @@ class AsyncAgentRunner(AgentRunner):
         if buffer_handle is not None:
             buffer_handle.wait()
             logging.info("Rollout buffer worker stopped")
+
+    def _stop_rollouts(self):
+        """Stop the session server group, router, and rollout engines with error isolation.
+
+        The session servers stop before the router: once serving has
+        ended no request can be in flight through the router. The liveness
+        handle is awaited so any fatal serving error surfaces here without
+        skipping downstream teardown.
+        """
+        first_error: Optional[BaseException] = None
+        if self._session_server is not None:
+            try:
+                self._session_server.stop().wait()
+            except BaseException as exc:
+                logging.error(f"Failed stopping session server: {exc!r}")
+                first_error = exc
+            serve_handles = list(self._session_serve_handles)
+            self._session_serve_handles = []
+            for serve_handle in serve_handles:
+                try:
+                    serve_handle.wait()
+                except BaseException as exc:
+                    logging.error(f"Session server exited with error: {exc!r}")
+                    if first_error is None:
+                        first_error = exc
+            if self._session_router is not None:
+                try:
+                    self._session_router.stop().wait()
+                except BaseException as exc:
+                    logging.error(f"Failed stopping session router: {exc!r}")
+                    if first_error is None:
+                        first_error = exc
+        try:
+            super()._stop_rollouts()
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+        if first_error is not None:
+            raise first_error

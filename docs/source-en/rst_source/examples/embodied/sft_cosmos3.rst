@@ -1,255 +1,296 @@
-Cosmos3 Supervised Fine-Tuning (LIBERO)
-========================================
+Cosmos3 SFT
+===========
 
-Fine-tune the NVIDIA Cosmos3-Nano (OmniMoT video world model) via SFT to adapt it to the LIBERO action space, fitting the libero simulator.
+Fine-tune NVIDIA Cosmos3-Edge or Cosmos3-Nano (OmniMoT video world model) on LIBERO demonstrations with FSDP2 SFT, and export the trained weights to a ``model_diffusers`` directory for :doc:`Cosmos3 SGLang Evaluation </rst_source/evaluations/guides/cosmos3_sglang>` or :ref:`Cosmos3-Edge Diffusion-NFT <diffusion-nft-cosmos3>`.
 
 Overview
-----------------------------------------
+--------
 
 .. grid:: 2 4 4 4
    :gutter: 2
 
-   .. grid-item-card:: Model
+   .. grid-item-card:: Models
       :text-align: center
 
-      Cosmos3-Nano · OmniMoT
+      Cosmos3-Edge · Cosmos3-Nano
 
-   .. grid-item-card:: Method
+   .. grid-item-card:: Methods
       :text-align: center
 
-      SFT on the Libero simulator
+      FSDP2 SFT
 
    .. grid-item-card:: Data
       :text-align: center
 
-      LIBERO (LeRobot)
+      LIBERO (LeRobot v3)
 
    .. grid-item-card:: Hardware
       :text-align: center
 
-      8× A800 80GB GPU
+      4–8× A800 / A100 80 GB GPU
 
-| **You will:** install → prepare base model & data → train with ``run_vla_sft.sh`` → obtain a Cosmos3 model adapted for the libero simulator.
-| **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · Cosmos3-Nano base weights (DCP) · Wan2.2 VAE · a downloaded LIBERO LeRobot dataset.
+| **You will:** install ``.venv`` → convert base weights to a DCP base checkpoint → download LIBERO data → run ``rlinf train`` → export a ``model_diffusers`` directory.
+| **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · Cosmos3 DCP base checkpoint · Wan2.2 VAE · LIBERO LeRobot v3 dataset.
 
-Installation
-----------------------------------------
+Setup and Run
+-------------
 
 .. include:: _setup_common.rst
 
-Install Cosmos3 (add ``--env libero`` if you also need simulation eval):
+Running ``rlinf install`` clones the validated ``NVIDIA/cosmos-framework`` revision into ``.venv/cosmos-framework``, which includes the LIBERO action statistics file (``libero_native_frame_wise_relative_rot6d.json``). Export ``COSMOS_FRAMEWORK_PATH`` before installation to reuse a local checkout.
 
-.. code-block:: bash
+.. tab-set::
 
-   unset PYTHONPATH
-   # Users in China can add --use-mirror to speed up downloads.
-   bash requirements/install.sh embodied --model cosmos3 --env libero
-   source .venv/bin/activate
+   .. tab-item:: Cosmos3-Edge
 
-Cosmos3's data transforms and normalization stats depend on cosmos-framework; clone it and set the path before training:
+      **1. Install**
 
-.. code-block:: bash
+      .. code-block:: bash
 
-   git clone https://github.com/NVIDIA/cosmos-framework.git /path/to/cosmos-framework
-   export COSMOS_FRAMEWORK_PATH=/path/to/cosmos-framework
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         unset PYTHONPATH
+         rlinf install embodied --model cosmos3 --env libero && source .venv/bin/activate
 
-Offline Cache: Qwen3-VL-8B-Instruct and Wan2.2 Models
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+      **2. Download and Convert Base Weights**
 
-SFT and base checkpoint conversion pull three model files from Hugging Face. On offline machines, pre-download them into the HF cache and enable offline mode (``HF_HUB_OFFLINE=1``) so ``from_pretrained`` / ``hf download`` read directly from cache, otherwise workers hang on network retries:
+      Download the pinned ``nvidia/Cosmos3-Edge`` checkpoint and Wan2.2 VAE:
 
-- **Qwen3-VL-8B-Instruct** (tokenizer / VLM config): used at SFT startup and when ``convert_model_to_dcp`` rebuilds the model.
-- **Wan2.2-TI2V-5B** and **Wan2.2-TI2V-5B-Diffusers**: downloaded only when ``convert_model_to_dcp`` rebuilds the model.
+      .. code-block:: bash
 
-Download directly into the HF cache (recommended; cache layout is automatically correct):
+         hf download nvidia/Cosmos3-Edge \
+           --revision 344d602b128d1bbdacb43b08d0a3626f46343e29 \
+           --local-dir ./assets/Cosmos3-Edge
+         hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
+           --revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e \
+           --local-dir ./assets/Wan2.2-TI2V-5B
 
-.. code-block:: bash
+      Convert ``./assets/Cosmos3-Edge`` into a DCP base checkpoint inside ``.venv`` while pointing the tokenizer and VAE at local files:
 
-   export HF_HOME=${HF_HOME:-~/.cache/huggingface}
-   # Use a mirror in China: export HF_ENDPOINT=https://hf-mirror.com
-   hf download Qwen/Qwen3-VL-8B-Instruct
-   hf download Wan-AI/Wan2.2-TI2V-5B --revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e Wan2.2_VAE.pth
-   hf download Wan-AI/Wan2.2-TI2V-5B-Diffusers --include "vae/*"
+      .. code-block:: bash
 
-Prepare Base Model
-----------------------------------------
+         COSMOS_DEVICE=cpu python -m cosmos_framework.scripts.convert_model_to_dcp \
+           --checkpoint-path "$PWD/assets/Cosmos3-Edge" \
+           --config-file "$VIRTUAL_ENV/cosmos-framework/cosmos_framework/inference/configs/model/Cosmos3-Edge.yaml" \
+           --output-path "$PWD/assets/Cosmos3-Edge-DCP-py311" \
+           --experiment-overrides \
+             'model.config.tokenizer.bucket_name=""' \
+             'model.config.tokenizer.object_store_credential_path_pretrained=""' \
+             "model.config.tokenizer.vae_path=$PWD/assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth" \
+             model.config.vlm_config.tokenizer.repository=null \
+             "model.config.vlm_config.tokenizer.tokenizer_type=$PWD/assets/Cosmos3-Edge"
 
-Cosmos3 SFT **warm-starts from the Cosmos3-Nano base model, training only the action heads**. ``actor.model.model_path`` must point to a **DCP-format** base weights directory, and ``wan_vae_path`` to the Wan2.2 VAE:
+      Keep ``./assets/Cosmos3-Edge`` on disk: SFT reads its tokenizer and processor metadata, and checkpoint export uses it as the template.
 
-.. code-block:: yaml
+      **3. Download LIBERO Data**
 
-   defaults:
-     - model/cosmos3@actor.model      # pulls in examples/sft/config/model/cosmos3.yaml
+      Download the four LIBERO LeRobot v3 suites (``data_type: libero_all`` requires at least 4 GPUs; for ``libero_10`` alone, download only ``libero_10``):
 
-   actor:
-     model:
-       model_path: /path/to/Cosmos3-Nano-DCP
-       wan_vae_path: /path/to/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
-       load_to_device: false          # see warning below
+      .. code-block:: bash
 
-Prepare Base DCP Weights
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+         for suite in libero_spatial libero_object libero_goal libero_10; do
+           hf download "lerobot/${suite}" --repo-type dataset --local-dir "./data/LIBERO_LeRobot_v3/${suite}"
+         done
 
-**Step 1: Download Cosmos3-Nano (diffusers format)**
+      **4. Launch SFT**
 
-Download ``nvidia/Cosmos3-Nano`` from Hugging Face. It is in **diffusers/safetensors format** (``model_index.json`` + ``transformer/*.safetensors`` shards + ``vae/`` + ``text_tokenizer/`` etc.), **not DCP** — SFT cannot use it directly yet; it must be converted to DCP in Step 2.
+      Update the local paths in ``examples/sft/config/libero_sft_cosmos3_edge.yaml`` (the default ``micro_batch_size: 64`` / ``global_batch_size: 256`` targets 4 GPUs—set ``micro_batch_size: 32`` on 8 GPUs):
 
-.. code-block:: bash
+      .. code-block:: yaml
 
-   # Use a mirror in China: export HF_ENDPOINT=https://hf-mirror.com
-   hf download nvidia/Cosmos3-Nano \
-     --local-dir /path/to/Cosmos3-Nano
+         data:
+           train_data_paths: ./data/LIBERO_LeRobot_v3
 
-.. note::
+         actor:
+           model:
+             model_path: ./assets/Cosmos3-Edge-DCP-py311
+             tokenizer_path: ./assets/Cosmos3-Edge
+             wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
 
-   The base model can be downloaded with ``--local-dir`` to a **plain directory**.
+      Run Edge SFT from the repository root (logs and checkpoints write under ``logs/<timestamp>-libero_sft_cosmos3_edge/``):
 
-**Step 2: Convert to DCP**
+      .. code-block:: bash
 
-SFT cannot load the base from a diffusers directory directly: the cosmos3 base loader ``_load_base_weights`` uses ``_is_safetensors_checkpoint`` to detect format — it only checks whether ``*.safetensors`` files exist at the **top level** of the path (non-recursive). The diffusers directory places shards in ``transformer/`` subdirectories with nothing at the top level, so the check returns ``False``, falling through to the DCP loading branch, but the diffusers directory is not DCP, so loading fails. Therefore you must first convert the diffusers weights to DCP via cosmos-framework's ``convert_model_to_dcp.py`` before using them as ``model_path``.
+         rlinf train libero_sft_cosmos3_edge
 
-.. note::
+   .. tab-item:: Cosmos3-Nano
 
-   This step rebuilds the entire OmniMoTModel and downloads ``Qwen3-VL-8B-Instruct`` (tokenizer) and ``Wan2.2-TI2V-5B``'s ``Wan2.2_VAE.pth`` (VAE) via cosmos's ``hf_cli`` — on offline machines, pre-download both into the HF cache (see above), then run with ``HF_HUB_OFFLINE=1``.
+      **1. Install**
 
-.. code-block:: bash
+      .. code-block:: bash
 
-   # Run in the training venv (ensures DCP metadata matches the training Python version)
-   export HF_HOME=/path/to/hf-cache
-   export HF_HUB_OFFLINE=1          # read from cache; requires the two models above pre-downloaded
-   export TRANSFORMERS_OFFLINE=1
-   python -m cosmos_framework.scripts.convert_model_to_dcp \
-     --checkpoint-path /path/to/Cosmos3-Nano \
-     --no-use-ema-weights \
-     -o /path/to/Cosmos3-Nano-DCP
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         unset PYTHONPATH
+         rlinf install embodied --model cosmos3 --env libero && source .venv/bin/activate
 
-.. note::
+      **2. Download and Convert Base Weights**
 
-   - ``--checkpoint-path`` accepts either a model name (triggers HF download) or a local diffusers directory; on offline machines, download first and point to the local path.
-   - The DCP ``.metadata`` is pickle and **tied to the Python version it was saved with**, so ``convert_model_to_dcp`` must run in the **same venv** as training for the DCP to load (the ``-py311`` directory suffix means exactly this).
+      Download ``nvidia/Cosmos3-Nano``, the Qwen3-VL tokenizer files, and Wan2.2 VAE:
 
-Prepare Data
-----------------------------------------
+      .. code-block:: bash
 
-Training data can be the **original** LeRobot v3 layout (containing ``meta/``, ``data/``) of LIBERO, specified via ``data.train_data_paths``.
+         hf download nvidia/Cosmos3-Nano --local-dir ./assets/Cosmos3-Nano
+         hf download Qwen/Qwen3-VL-8B-Instruct --include "*token*" "vocab.json" "merges.txt" --local-dir ./assets/Qwen3-VL-8B-Instruct-tokenizer
+         hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
+           --revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e \
+           --local-dir ./assets/Wan2.2-TI2V-5B
 
-The ``frame_wise_relative`` + ``rot6d`` + ``quantile_rot`` action transform **does not require pre-processing the dataset**: ``rlinf/data/datasets/cosmos3/dataloader.py`` calls cosmos-framework's experiment ``action_policy_libero_all_nano``, which converts the original 7-D actions to 10-D rot6d at load time and applies quantile normalization. The normalization stats file ``libero_native_frame_wise_relative_rot6d.json`` is computed once by cosmos-framework and referenced via ``action_stats_path`` on the eval side. **Training and eval must use the same recipe + the same stats file**, otherwise de-normalization will be misaligned.
+      Convert ``./assets/Cosmos3-Nano`` into a DCP base checkpoint inside ``.venv``:
 
-.. code-block:: yaml
+      .. code-block:: bash
 
-   data:
-     train_data_paths: /path/to/LIBERO_LeRobot
-     data_type: "libero_all"          # all LIBERO task suites; can also train just "libero_10"
-     num_workers: 4
-     prefetch_factor: 4
-     val_ratio: 0.01
+         python -m cosmos_framework.scripts.convert_model_to_dcp \
+           --checkpoint-path ./assets/Cosmos3-Nano \
+           --no-use-ema-weights \
+           -o ./assets/Cosmos3-Nano-DCP-py311
 
-Launch Training
-----------------------------------------
+      **3. Download LIBERO Data**
 
-Run from the RLinf repo root:
+      .. code-block:: bash
 
-.. code-block:: bash
+         for suite in libero_spatial libero_object libero_goal libero_10; do
+           hf download "lerobot/${suite}" --repo-type dataset --local-dir "./data/LIBERO_LeRobot_v3/${suite}"
+         done
 
-   bash examples/sft/run_vla_sft.sh libero_sft_cosmos3
+      **4. Launch SFT**
 
-**What this command does:** reads ``examples/sft/config/libero_sft_cosmos3.yaml``, shards the Cosmos3 model with FSDP2 on each GPU and trains, saving checkpoints every ``save_interval`` steps to ``.../checkpoints/global_step_<N>/``, with logs to ``logs/<timestamp>-libero_sft_cosmos3/run_embodiment.log``.
+      Update the local paths in ``examples/sft/config/libero_sft_cosmos3.yaml``:
 
-.. warning::
+      .. code-block:: yaml
 
-   **Initialization must set** ``actor.model.load_to_device: false``. When Cosmos3 is built, ``net`` (bf16 ~27GB) + ``net_ema`` (fp32 ~54GB) ≈ 81GB; the default eager ``model.to(device)`` on a single 80GB GPU will OOM **before** FSDP2 ``fully_shard`` sharding runs. Setting it to ``false`` keeps the model on CPU and lets ``fully_shard`` shard it directly onto the GPU.
+         data:
+           train_data_paths: ./data/LIBERO_LeRobot_v3
 
-To resume from a checkpoint: set ``runner.resume_dir`` to a ``global_step_<N>`` directory and re-run.
+         actor:
+           model:
+             model_path: ./assets/Cosmos3-Nano-DCP-py311
+             tokenizer_path: ./assets/Qwen3-VL-8B-Instruct-tokenizer
+             wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
 
-Key Configuration
-----------------------------------------
+      Run Nano SFT from the repository root (logs and checkpoints write under ``logs/<timestamp>-libero_sft_cosmos3/``):
 
-Most fields can be copied from ``libero_sft_cosmos3.yaml``. The ones that really matter:
+      .. code-block:: bash
 
-.. list-table::
-   :header-rows: 1
-   :widths: 34 66
-
-   * - Field
-     - Description
-   * - ``actor.model.model_path``
-     - Cosmos3-Nano base weights directory (DCP).
-   * - ``actor.model.wan_vae_path``
-     - Wan2.2 VAE weights (``Wan2.2_VAE.pth``).
-   * - ``actor.model.load_to_device``
-     - **Must be ``false``** (see warning above).
-   * - ``actor.model.ema_enabled``
-     - Cosmos3 power-EMA (rate=0.1); updates ``net_ema`` each optimizer step; occupies an fp32 copy of the network in memory; if still OOM, temporarily set ``false``.
-   * - ``actor.micro_batch_size`` / ``global_batch_size``
-     - Per-GPU micro batch and global batch (example 32 / 2048).
-   * - ``actor.optim.lr`` / ``lr_warmup_steps``
-     - Learning rate and warmup (example 5e-5 / 500). Action heads have an additional 5× LR multiplier (``lr_multipliers`` in ``model/cosmos3.yaml``).
-   * - ``runner.max_steps`` / ``save_interval``
-     - Training steps and checkpoint interval (example 5000 / 500).
-
-
-Special Note: Action Representation — rot6d 10-D vs axis-angle 7-D
-------------------------------------------------------------------------
-
-Cosmos3 internally represents actions as **10-D rot6d**; the LIBERO environment uses **7-D axis-angle**. This is key to understanding the whole pipeline:
-
-.. list-table::
-   :header-rows: 1
-   :widths: 24 20 56
-
-   * - Representation
-     - Dim
-     - Composition
-   * - ``raw_action_dim`` (model side)
-     - 10
-     - 3 translation + 6 rot6d + 1 gripper
-   * - ``action_dim`` (env side)
-     - 7
-     - 3 translation + 3 axis-angle + 1 gripper
-
-rot6d is used because axis-angle is discontinuous at ±π, making it hard for diffusion models to regress; rot6d (the first two columns of a rotation matrix) is continuous and easier to learn.
-
-At training time, the cosmos data loader converts LIBERO's 7-D actions to 10-D rot6d online (see "Prepare Data" above); at inference time, the model's 10-D rot6d output is converted back to 7-D for the environment. See :doc:`SGLang Evaluation <../../evaluations/guides/cosmos3_sglang>`.
-
-
-Checkpoint Conversion
-----------------------------------------
-
-The SFT output ``.../checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt`` is in FSDP2 sharded format and **cannot be used for eval directly**. Cosmos3 eval uses a diffusers component directory ``model_diffusers`` (containing ``model_index.json`` / ``transformer/`` / ``vae/`` / ``text_tokenizer/`` / ``scheduler/``). The four-step conversion — strip the ``omni.`` prefix, save as DCP, export to HF, split into diffusers components and fix ``_class_name`` — is handled by ``toolkits/cosmos3/convert_checkpoint.py`` (requires cosmos-framework):
-
-.. code-block:: bash
-
-   # RLinf SFT checkpoint (omni.net.* prefix)
-   export SRC="/path/to/checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt"
-   # Conversion working directory
-   export OUT="/path/to/converted"
-   # cosmos_framework export_model needs the LIBERO dataset path
-   export LIBERO_ROOT=/path/to/LIBERO_LeRobot_v3
-   mkdir -p "$OUT"
-
-   python toolkits/cosmos3/convert_checkpoint.py --src "$SRC" --out "$OUT"
-
-The script runs all four steps in order (``--use-ema-weights`` keeps the EMA weights, default drops them); see ``python toolkits/cosmos3/convert_checkpoint.py --help``.
+         rlinf train libero_sft_cosmos3
 
 .. warning::
 
-   The conversion must be run in a **cosmos-framework environment**: ``transformers 4.57.x`` + ``diffusers 0.39.0`` (which has ``Cosmos3OmniTransformer``). Higher transformers versions crash at ``save_pretrained`` and their diffusers lacks the cosmos3 classes. The conversion also needs the Wan2.2 VAE (diffusers format) and an offline HF cache (``HF_HUB_OFFLINE=1``). Specific paths and versions depend on your cosmos-framework deployment.
+   Keep ``actor.model.load_to_device: false``. At startup, Cosmos3 builds both the online network (BF16) and the FP32 EMA replica on CPU before FSDP2 shards them; eager GPU loading causes OOM on an 80 GB GPU.
 
-The resulting ``model_diffusers`` is the ``rollout.model.model_path`` for :doc:`Cosmos3 SGLang Evaluation <../../evaluations/guides/cosmos3_sglang>`.
+.. dropdown:: Key Configuration
+
+   Shared Cosmos3 model defaults live in ``examples/embodiment/config/model/cosmos3.yaml``, extended by ``cosmos3_edge.yaml`` and ``cosmos3_nano.yaml``. Common SFT fields to adjust:
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 36 64
+
+      * - Field
+        - Meaning
+      * - ``actor.model.model_path``
+        - Cosmos3 DCP base checkpoint directory.
+      * - ``actor.model.tokenizer_path``
+        - Local tokenizer directory (``./assets/Cosmos3-Edge`` for Edge; Qwen3-VL tokenizer directory for Nano).
+      * - ``actor.model.wan_vae_path``
+        - Path to ``Wan2.2_VAE.pth``.
+      * - ``actor.model.load_to_device``
+        - Keep ``false`` so FSDP2 shards weights directly from CPU onto GPUs.
+      * - ``actor.model.ema_enabled``
+        - Enables Cosmos3 power-EMA (rate 0.1); set ``false`` if GPU memory is tight.
+      * - ``actor.micro_batch_size`` / ``global_batch_size``
+        - Per-GPU micro-batch and global batch (Edge: 64 / 256 on 4 GPUs, set ``actor.micro_batch_size=32`` on 8 GPUs; Nano: 32 / 2048).
+      * - ``runner.max_steps`` / ``save_interval``
+        - Total training steps and checkpoint cadence (Edge: 10000 / 1000; Nano: 5000 / 500).
+
+.. dropdown:: Action Representation (10-D rot6d vs 7-D axis-angle)
+
+   Cosmos3 represents actions internally as 10-D rot6d, while LIBERO expects 7-D axis-angle:
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 24 20 56
+
+      * - Representation
+        - Dim
+        - Composition
+      * - ``raw_action_dim`` (model)
+        - 10
+        - 3 translation + 6 rot6d + 1 gripper
+      * - ``action_dim`` (env)
+        - 7
+        - 3 translation + 3 axis-angle + 1 gripper
+
+   The dataloader converts 7-D LIBERO actions to 10-D rot6d online and applies quantile normalization using ``cosmos-framework``'s built-in ``libero_native_frame_wise_relative_rot6d.json`` (computed at 20 FPS). If you train on 10 FPS community datasets, recompute a matching action statistics file and configure RL and evaluation (``action_stats_path``, with ``action_normalization: quantile_rot``) to use the same statistics.
+
+.. _cosmos3-checkpoint-conversion:
+
+Export Checkpoint
+~~~~~~~~~~~~~~~~~
+
+SFT saves FSDP2 weights to ``logs/<timestamp>-<config>/<experiment_name>/checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``. Export them to a ``model_diffusers`` directory before running :doc:`Cosmos3 SGLang Evaluation </rst_source/evaluations/guides/cosmos3_sglang>` or :ref:`Cosmos3-Edge Diffusion-NFT <diffusion-nft-cosmos3>`:
+
+.. code-block:: bash
+
+   # Cosmos3-Edge (using the downloaded HF snapshot as template)
+   python -m toolkits.cosmos3.convert_checkpoint \
+     --src ./logs/<timestamp>-libero_sft_cosmos3_edge/libero_sft_cosmos3_edge/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt \
+     --base-model-path ./assets/Cosmos3-Edge \
+     --out ./assets/cosmos3-edge-policy-liberoall-10k
+
+   # Cosmos3-Nano (pass --base-model-path with a Diffusers template, or omit it with LIBERO_ROOT in a cosmos-framework export env)
+   python -m toolkits.cosmos3.convert_checkpoint \
+     --src ./logs/<timestamp>-libero_sft_cosmos3/libero_sft_cosmos3/checkpoints/global_step_5000/actor/model_state_dict/full_weights.pt \
+     --out ./assets/cosmos3-nano-policy-liberoall-5k
+
+``convert_checkpoint`` validates all transformer keys and shapes, writes weights to ``<out>/model_diffusers``, and copies the tokenizer, VAE, scheduler, and config from ``--base-model-path`` when a template is given. Pass ``--use-ema-weights`` to export SFT EMA weights instead of online weights.
+
+Choose an output directory that does not already exist and sits outside the base model directory. Without a local template, omit ``--base-model-path`` and set ``LIBERO_ROOT`` in a ``cosmos-framework`` export environment (transformers 4.57.x and diffusers 0.39.0).
 
 Visualization and Results
-----------------------------------------
+-------------------------
 
-View training logs and curves:
+Measured LIBERO SFT results on NVIDIA A800 80 GB GPUs:
 
-.. code-block:: bash
+.. list-table::
+   :header-rows: 1
+   :widths: 22 26 16 36
 
-   tensorboard --logdir ./logs --port 6006
+   * - Model
+     - Config
+     - Training Steps
+     - Observed Result
+   * - Cosmos3-Nano
+     - ``libero_sft_cosmos3``
+     - 5,000 (8 GPUs, GBS 2048)
+     - ``train/loss`` drops from 15.4 to 1.5; ``train/flow_matching_loss_action`` drops from 1.41 to < 0.05; ``train/flow_matching_loss_vision`` drops from 0.145 to 0.10.
+   * - Cosmos3-Edge
+     - ``libero_sft_cosmos3_edge``
+     - 10,000 (4–8 GPUs, GBS 256)
+     - Exported ``model_diffusers`` directory reaches **83.4%** held-out ``eval/success_once`` over 500 LIBERO-Spatial trajectories.
 
-See :doc:`Training Metrics </rst_source/reference/metrics>` for metric definitions.
+Cosmos3-Nano's loss drops sharply during the 500-step warmup before converging by 5,000 steps; the 10,000-step Cosmos3-Edge checkpoint provides the starting model for :ref:`Cosmos3-Edge Diffusion-NFT <diffusion-nft-cosmos3>`.
 
-FAQ
-----------------------------------------
+Full 5,000-step Cosmos3-Nano SFT loss curves on LIBERO:
+
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/cosmos3-sft-training-loss.png
+   :width: 100%
+   :align: center
+   :alt: Cosmos3-Nano SFT total training loss over 5,000 steps.
+
+   Cosmos3-Nano SFT ``train/loss`` over 5,000 steps on LIBERO.
+
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/cosmos3-sft-action-flow-matching-loss.png
+   :width: 100%
+   :align: center
+   :alt: Cosmos3-Nano SFT action flow-matching loss over 5,000 steps.
+
+   Cosmos3-Nano SFT ``train/flow_matching_loss_action`` over 5,000 steps on LIBERO.
+
+Run ``tensorboard --logdir ./logs`` to monitor loss curves; see :doc:`Training Metrics </rst_source/reference/metrics>` for metric definitions.
+
+Troubleshooting
+---------------
 
 .. list-table::
    :header-rows: 1
@@ -257,11 +298,19 @@ FAQ
 
    * - Symptom
      - Fix
-   * - OOM at initialization (even on a single 80GB GPU)
-     - Set ``actor.model.load_to_device: false``.
-   * - Loading reports action head shape mismatch
-     - Confirm ``keys_to_skip_loading`` skips the base DROID 8-D action head (``model/cosmos3.yaml`` has this by default).
-   * - HuggingFace download hangs
-     - Offline + local cache: ``HF_HUB_OFFLINE=1``, ``TRANSFORMERS_OFFLINE=1``, and ``HF_HOME`` pointing to the local cache.
-   * - Actions are wrong / loss is abnormal
-     - Verify ``action_normalization`` (``quantile_rot``) and the stats file are the same source on both training and eval sides.
+   * - OOM at startup on an 80 GB GPU
+     - Keep ``actor.model.load_to_device: false``; set ``actor.model.ema_enabled: false`` if memory remains tight.
+   * - Action head shape mismatch when loading base weights
+     - Confirm ``keys_to_skip_loading`` skips the base DROID 8-D action head (configured in ``examples/embodiment/config/model/cosmos3.yaml``).
+   * - Hugging Face download hangs on an offline host
+     - Pre-download ``Qwen/Qwen3-VL-8B-Instruct``, ``Wan-AI/Wan2.2-TI2V-5B`` (pinned ``Wan2.2_VAE.pth``), and ``Wan-AI/Wan2.2-TI2V-5B-Diffusers`` (VAE files) into ``HF_HOME``, then export ``HF_HUB_OFFLINE=1`` and ``TRANSFORMERS_OFFLINE=1``.
+   * - Wrong actions or abnormal loss
+     - Verify ``action_normalization`` (``quantile_rot``) and the RL/evaluation ``action_stats_path`` match the action statistics used during SFT.
+
+Related Docs
+------------
+
+- :ref:`Cosmos3-Edge Diffusion-NFT <diffusion-nft-cosmos3>` — run Diffusion-NFT RL post-training on an exported Cosmos3-Edge ``model_diffusers`` directory with the SGLang rollout backend.
+- :doc:`Cosmos3 SGLang Evaluation </rst_source/evaluations/guides/cosmos3_sglang>` — evaluate exported Cosmos3-Edge and Cosmos3-Nano ``model_diffusers`` directories on LIBERO-Spatial.
+- :doc:`Training Metrics </rst_source/reference/metrics>` — definitions for training and evaluation scalars.
+- :doc:`Resume Training </rst_source/guides/resume>` — configure checkpoint cadence and resume with ``runner.resume_dir``.

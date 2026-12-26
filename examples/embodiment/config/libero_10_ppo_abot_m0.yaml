@@ -54,7 +54,7 @@ algorithm:
   entropy_bonus: 0
   clip_ratio_high: 0.2
   clip_ratio_low: 0.2
-  clip_ratio_c: 3.0
+  clip_ratio_c: null
   value_clip: 0.2
   huber_delta: 10.0
 
@@ -93,12 +93,12 @@ env:
 
 rollout:
   group_name: "RolloutGroup"
-  backend: "huggingface"
+  rollout_backend: "huggingface"
   enable_offload: false
   pipeline_stage_num: 1
 
   model:
-    model_path: "path_to_your_model"
+    model_path: ${actor.model.model_path}
     precision: "bf16"
 
 actor:

@@ -317,10 +317,9 @@ def validate_qat_config(cfg: Mapping) -> QuantizationSpec:
     _require_value(runner, "task_type", "embodied", "runner")
     _reject_enabled(runner, "only_eval", "runner")
     _require_value(runner, "weight_sync_interval", 1, "runner", default=1)
-    for field in ("use_training_pipeline", "enable_async", "async", "async_rollout"):
-        _reject_enabled(runner, field, "runner")
+    _reject_enabled(runner, "use_training_pipeline", "runner")
     _require_value(actor, "training_backend", "fsdp", "actor")
-    _require_value(rollout, "generation_backend", "huggingface", "rollout")
+    _require_value(rollout, "rollout_backend", "huggingface", "rollout")
     _require_value(rollout, "pipeline_stage_num", 1, "rollout", default=1)
     _require_value(algorithm, "loss_type", "decoupled_actor_critic", "algorithm")
     for scope, values in (("actor", actor), ("rollout", rollout)):

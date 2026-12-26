@@ -73,33 +73,28 @@ Our framework supports the use of PPO in both LLM inference tasks and embodied t
 3.1. Embodied Tasks
 ~~~~~~~~~~~~~~~~~~~
 
-The following first provides an example configuration for an embodied task:
+Embodied PPO presets live in ``examples/embodiment/config/algorithm/ppo.yaml``. See :doc:`ManiSkill <../../examples/embodied/maniskill>` and ``examples/embodiment/config/maniskill_ppo_openvla_quickstart.yaml`` for a runnable recipe:
 
 .. code-block:: yaml
 
    algorithm:
-
-      # Core PPO settings (recommended not to change)
+      # Core PPO settings
       normalize_advantages: True
       group_size: 1
       adv_type: gae
       loss_type: actor_critic
       loss_agg_func: "token-mean"
 
-      # Algorithm parameters (typically require tuning)
-
-      rollout_micro_batch_size: 256
-      logprob_forward_micro_batch_size: 16  # Larger batch_size improves stability.
-                                            # Adjust according to compute resources and model size.
-
+      # Algorithm parameters
+      kl_beta: 0.0
       entropy_bonus: 0          # Optional: encourage exploration
       clip_ratio_high: 0.2      # PPO clipping parameter (epsilon)
       clip_ratio_low: 0.2       # Should match clip_ratio_high
+      clip_ratio_c: null        # Optional dual-clip bound (null disables; finite > 1.0 enables)
       value_clip: 0.2           # Stabilizes value function updates
 
       gamma: 0.99               # Discount factor for GAE
       gae_lambda: 0.95          # Lambda parameter for GAE
-
       huber_delta: 10.0         # Delta parameter for Huber loss in value training
 
 Rollout and Actor Importance Sampling
@@ -130,6 +125,39 @@ This mode requires synchronous, non-pipelined embodied training with
 ``actor/behav_approx_kl``, and ``actor/recomputed_logprob_abs_diff`` to measure
 rollout-actor divergence.
 
+.. _kl-adaptive-clip-bounds:
+
+KL-Adaptive Clip Bounds
+^^^^^^^^^^^^^^^^^^^^^^^
+
+Use ``algorithm.kl_clip_target`` to narrow the policy ratio bounds for individual action chunks. For each chunk, the actor computes the conditional KL from the rollout policy to the current policy on the selected denoising transition.
+
+Chunks with KL :math:`D \le D_{\mathrm{target}}` keep the configured bounds :math:`[1 - \varepsilon_{\mathrm{low}},\, 1 + \varepsilon_{\mathrm{high}}]` set by ``clip_ratio_low`` and ``clip_ratio_high``. Above the target, both bounds contract by :math:`s = \max\!\big(0.25,\, \sqrt{D_{\mathrm{target}} / D}\big)` to :math:`[1 - s\,\varepsilon_{\mathrm{low}},\, 1 + s\,\varepsilon_{\mathrm{high}}]`. With ``kl_clip_target: 0.05``, a chunk at KL 0.20 halves both distances.
+
+OpenPI supports ``algorithm.kl_clip_target`` when all of the following hold:
+
+- Training runs synchronous, non-pipelined embodied PPO or GRPO (``runner.task_type: embodied``, ``runner.use_training_pipeline: false``) with the ``fsdp`` actor backend and ``huggingface`` rollout backend.
+- ``algorithm.loss_type`` is ``actor`` or ``actor_critic``.
+- Both ``algorithm.logprob_type`` and ``algorithm.reward_type`` are ``chunk_level``.
+- ``algorithm.recompute_logprobs`` is ``false`` so the policy ratio uses the rollout log probabilities.
+- OpenPI runs in RL mode (``actor.model.openpi.task: rl``) using Flow-SDE (``noise_method: flow_sde`` with a finite positive ``noise_level``) and matching actor and rollout ``noise_level`` and denoising step counts.
+- Single-step scoring is enabled (``joint_logprob: false`` and ``is_nft: false`` under ``openpi``).
+
+Set a finite positive target in the training YAML (or pass ``+algorithm.kl_clip_target=0.05`` on the Hydra CLI, since base algorithm presets omit the key). Omit the key or set it to ``null`` to turn the option off.
+
+.. code-block:: yaml
+
+   algorithm:
+     kl_clip_target: 0.05
+
+Recorded metrics (logged under ``train/`` and aggregated across all valid chunks in the rollout update; see :doc:`Training Metrics <../metrics>`):
+
+- ``train/actor/conditional_kl_mean``: Mean conditional KL across valid action chunks.
+- ``train/actor/kl_clip_tightened_fraction``: Fraction of valid action chunks whose clip bounds narrowed.
+- ``train/actor/kl_clip_extra_fraction``: Fraction of valid action chunks clipped only because of the narrowed bounds.
+
+This option only narrows clip bounds; it does not stop updates early or change the configured number of update epochs.
+
 3.2. LLM Reasoning Tasks
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -153,7 +181,7 @@ The configuration for LLM inference tasks is similar to that for embodied tasks.
        loss_agg_func: "token-mean"
 
        # For actor loss
-       clip_ratio_c: 3.0
+       clip_ratio_c: null        # Optional dual-clip bound (null disables; finite > 1.0 enables)
        clip_ratio_low: 0.2
        clip_ratio_high: 0.2
 
@@ -186,7 +214,7 @@ Furthermore, in LLM reasoning tasks, we use an independent critic model rather t
 3.3. Multi-Turn Agent Tasks
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-See :doc:`Search-R1 training </rst_source/examples/agentic/searchr1/qwen2.5>` for model and data
+See :doc:`Search-R1 training </rst_source/examples/agentic/searchr1/index>` for model and data
 setup. Use ``examples/agent/searchr1/config/train_qwen2.5_ppo.yaml``
 with these key settings:
 
@@ -216,7 +244,7 @@ Launch PPO with the Search-R1 training script:
 
 .. code-block:: bash
 
-   bash examples/agent/searchr1/run_train.sh train_qwen2.5_ppo
+   rlinf train searchr1/train_qwen2.5_ppo
 
 4. Notes
 ---------

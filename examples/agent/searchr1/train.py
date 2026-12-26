@@ -29,12 +29,12 @@ from rlinf.runners.async_agent_runner import AsyncAgentRunner
 from rlinf.scheduler import Cluster, NodePlacementStrategy
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.utils.utils import output_redirector
-from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
-from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
 from rlinf.workers.agent.tool_worker import ToolWorkerInfo
-from rlinf.workers.critic.ma_megatron_critic_worker import MAMegatronCritic
 from rlinf.workers.inference.utils import get_inference_backend_worker
-from rlinf.workers.rollout.utils import get_rollout_backend_worker
+from rlinf.workers.rollout.utils import (
+    get_rollout_backend_worker,
+    launch_session_server,
+)
 from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBufferWorker
 
 """Script to start Search-R1 training"""
@@ -44,8 +44,12 @@ mp.set_start_method("spawn", force=True)
 def get_ma_actor_worker(cfg):
     """Select the multi-agent actor worker based on training backend."""
     if cfg.actor.training_backend == "fsdp":
+        from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
+
         return MAFSDPActor
     if cfg.actor.training_backend == "megatron":
+        from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
+
         return MAMegatronActor
     raise ValueError(
         f"Unsupported training backend for Search-R1 actor: {cfg.actor.training_backend}"
@@ -69,13 +73,11 @@ def main(cfg) -> None:
         name=cfg.rollout.group_name,
         placement_strategy=rollout_placement_strategy,
     )
+    rollout_placements = rollout_placement_strategy.get_placement(cluster)
 
     # AgentLoop group.
     agentloop_placement_strategy = NodePlacementStrategy(
-        [
-            placement.cluster_node_rank
-            for placement in rollout_placement_strategy.get_placement(cluster)
-        ]
+        [placement.cluster_node_rank for placement in rollout_placements]
     )
     assert (
         len(agentloop_placement_strategy._node_ranks)
@@ -87,6 +89,11 @@ def main(cfg) -> None:
         cluster,
         name=cfg.agentloop.group_name,
         placement_strategy=agentloop_placement_strategy,
+    )
+
+    # Launch the unified multi-rank SessionServerGroup and router when enabled.
+    session_server, session_router = launch_session_server(
+        cfg, cluster, rollout_placement_strategy
     )
 
     # Inference group
@@ -111,6 +118,8 @@ def main(cfg) -> None:
 
     critic_group = None
     if cfg.critic.get("use_critic_model", False):
+        from rlinf.workers.critic.ma_megatron_critic_worker import MAMegatronCritic
+
         critic_group = MAMegatronCritic.create_group(cfg, component_placement).launch(
             cluster,
             name=cfg.critic.group_name,
@@ -164,6 +173,9 @@ def main(cfg) -> None:
         # AsyncAgentRunner does not take a critic; async and PPO are kept
         # mutually exclusive by config validation.
         runner_kwargs["critic"] = critic_group
+    if session_server is not None:
+        runner_kwargs["session_server"] = session_server
+        runner_kwargs["session_router"] = session_router
     runner = runner_cls(**runner_kwargs)
 
     runner.init_workers()

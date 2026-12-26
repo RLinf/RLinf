@@ -6,7 +6,7 @@
 Overview
 --------
 
-.. image:: https://github.com/RLinf/misc/raw/main/pic/pi_rl_teaser.png
+.. image:: https://raw.githubusercontent.com/RLinf/misc/main/pic/pi_rl_teaser.png
    :alt: πRL teaser
    :align: center
 
@@ -93,7 +93,7 @@ Quick Start
 
 **Full guide:** :doc:`../../examples/embodied/pi0`
 
-**Run:** ``bash examples/embodiment/run_embodiment.sh <CONFIG_NAME>`` (configs in ``examples/embodiment/config/``)
+**Run:** ``rlinf train <CONFIG_NAME>`` (configs in ``examples/embodiment/config/``)
 
 **Model Selection:**
 

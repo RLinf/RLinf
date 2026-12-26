@@ -1,5 +1,5 @@
-Cloud-Edge Training Setup
-=========================
+Cloud-Edge Training
+===================
 
 Cloud-edge training lets you keep the training driver and large models in the cloud
 while placing simulators, robots, or data-producing services on edge machines.
@@ -206,13 +206,13 @@ the cloud head node. For example:
 
 .. code-block:: bash
 
-   python examples/embodiment/train_embodied_agent.py --config-name <config_name>
+   rlinf train <config_name>
 
 or:
 
 .. code-block:: bash
 
-   bash examples/reasoning/run_main_grpo_math.sh <config_name>
+   rlinf train <config_name>
 
 For more complex per-node software environments or heterogeneous hardware layouts,
 combine this guide with :doc:`hetero` and :doc:`../concepts/cluster`.

@@ -25,10 +25,12 @@ import torch.multiprocessing as mp
 from omegaconf import OmegaConf
 from PIL import Image
 
+from rlinf.envs.process import ProcessConfig
 from rlinf.envs.utils import (
     center_crop_image,
     list_of_dict_to_dict_of_list,
     partition_success_seeds,
+    resolve_skip_intermediate_renders,
     valid_action_mask_from_counts,
 )
 
@@ -93,7 +95,35 @@ def install_camera_near_plane(camera_cls: type) -> None:
     camera_cls._rlinf_camera_near_installed = True
 
 
+def install_software_shader_fallback(sapien_render_module) -> None:
+    """Redirect SAPIEN ray tracing to rasterization on software Vulkan.
+
+    RoboTwin unconditionally calls ``sapien.render.set_camera_shader_dir("rt")``
+    during scene setup. Software Vulkan ICDs such as Mesa lavapipe do not
+    expose ray-tracing extensions and segfault inside ``svulkan2`` when ``"rt"``
+    is active. The hook stays in memory so the RoboTwin checkout remains
+    untouched and is idempotent across repeated calls.
+
+    Args:
+        sapien_render_module: SAPIEN's ``sapien.render`` module.
+    """
+    if getattr(sapien_render_module, "_rlinf_software_shader_installed", False):
+        return
+    set_camera_shader_dir = sapien_render_module.set_camera_shader_dir
+
+    @functools.wraps(set_camera_shader_dir)
+    def set_camera_shader_dir_safe(shader_dir: str, *args, **kwargs):
+        if shader_dir == "rt":
+            shader_dir = "default"
+        return set_camera_shader_dir(shader_dir, *args, **kwargs)
+
+    sapien_render_module.set_camera_shader_dir = set_camera_shader_dir_safe
+    sapien_render_module._rlinf_software_shader_installed = True
+
+
 class RoboTwinEnv(gym.Env):
+    rewards_at_chunk_end = True
+
     def __init__(
         self,
         cfg,
@@ -123,9 +153,7 @@ class RoboTwinEnv(gym.Env):
 
         self.cfg = cfg
         self.record_metrics = record_metrics
-        self.skip_intermediate_renders = bool(
-            cfg.get("skip_intermediate_renders", True)
-        )
+        self.skip_intermediate_renders = resolve_skip_intermediate_renders(cfg)
         self._is_start = True
         self._reset_count = 0
 
@@ -148,6 +176,26 @@ class RoboTwinEnv(gym.Env):
     def _init_env(self):
         mp.set_start_method("spawn", force=True)
         os.environ["ASSETS_PATH"] = self.cfg.assets_path
+        _, total_local_workers = ProcessConfig.local_worker_layout(
+            self.num_envs,
+            seed_offset=self.seed_offset,
+            total_num_processes=self.total_num_processes,
+            worker_info=self.worker_info,
+        )
+        applied = ProcessConfig.apply_software_render_env(
+            "vulkan",
+            total_local_workers=total_local_workers,
+        )
+        vulkan_icd = (
+            applied.get("VK_ICD_FILENAMES")
+            or os.environ.get("VK_ICD_FILENAMES")
+            or os.environ.get("VK_DRIVER_FILES")
+            or ""
+        )
+        if "lvp_icd" in vulkan_icd:
+            import sapien.render as sapien_render
+
+            install_software_shader_fallback(sapien_render)
 
         from envs.camera import Camera
         from robotwin.envs.vector_env import VectorEnv

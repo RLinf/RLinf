@@ -14,6 +14,8 @@ stores trajectory data.
      - How workers map onto nodes and GPUs.
    * - :doc:`Execution Modes <../execution_modes>`
      - Collocated, disaggregated, and hybrid placement trade-offs.
+   * - :doc:`Elastic Scaling and Fault Tolerance <../elastic_scaling>`
+     - Slot-and-instance model for runtime scaling, dynamic node join, and automatic recovery.
    * - :doc:`Replay Buffer <../replay_buffer>`
      - Trajectory replay buffer design and sampling.
 
@@ -22,4 +24,5 @@ stores trajectory data.
 
    Placement <../placement>
    Execution Modes <../execution_modes>
+   Elastic Scaling and Fault Tolerance <../elastic_scaling>
    Replay Buffer <../replay_buffer>

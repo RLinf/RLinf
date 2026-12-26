@@ -15,7 +15,7 @@
 """Dual-Franka tcp_rot6d SFT data pipeline for openpi.
 
 The dataset loader owns sampling and collation while the canonical RLinf
-``DualFrankaTcpRot6dDataConfig`` supplies model-facing transforms.
+``DualArmTcpRot6dDataConfig`` supplies model-facing transforms.
 """
 
 from rlinf.data.datasets.openpi.dual_franka.dual_franka_sft_data_loader import (

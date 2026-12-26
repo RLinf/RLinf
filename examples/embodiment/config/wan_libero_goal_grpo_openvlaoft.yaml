@@ -52,7 +52,7 @@ algorithm:
   entropy_bonus: 0
   clip_ratio_high: 0.28
   clip_ratio_low: 0.2
-  clip_ratio_c: 3.0
+  clip_ratio_c: null
   value_clip: 0.2
   huber_delta: 10.0
 
@@ -104,12 +104,12 @@ rollout:
     repetition_penalty: 1.0
 
   group_name: "RolloutGroup"
-  generation_backend: "huggingface"
+  rollout_backend: "huggingface"
   enable_offload: True
   pipeline_stage_num: 1
 
   model:
-    model_path: "/path/to/Openvla-oft-SFT-libero-goal-traj1/" # https://huggingface.co/Haozhan72/Openvla-oft-SFT-libero-goal-traj1 https://huggingface.co/RLinf/RLinf-OpenVLAOFT-LIBERO-130-Base-Lora
+    model_path: ${actor.model.model_path}
     precision: ${actor.model.precision}
 
 actor:

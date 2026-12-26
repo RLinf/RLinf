@@ -15,20 +15,23 @@
 
 from __future__ import annotations
 
+import ctypes
 import dataclasses
 import os
 import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
+from collections.abc import Sequence
 from typing import Optional
 
+import aiohttp
 import ray.util
-import requests
 from omegaconf import DictConfig, OmegaConf
 
-from rlinf.scheduler import Worker
+from rlinf.scheduler import SyncHTTPClient, Worker
 from rlinf.utils.http_client import no_proxy_env
 
 # RouterArgs fields the launch_router CLI does NOT accept and that we
@@ -121,10 +124,13 @@ class SGLangRouterWorker(Worker):
             replaced by dashes); keys MUST match :class:`RouterArgs` field
             names. Typically ``config.rollout.router`` when used inside a
             rollout, but any compatible block works (the router isn't tied
-            to the rollout pipeline). The ``host`` and ``port`` keys
-            control the router's bind address; if ``port`` is missing or
-            ``None``, a free port is grabbed via the worker's PortLock at
-            :meth:`init_router` time. ``host`` defaults to ``0.0.0.0``.
+            to the rollout pipeline). Of the RLinf-side keys, ``host``
+            reaches the CLI as a RouterArgs field (default ``0.0.0.0``);
+            ``port`` never does — it is passed to the subprocess
+            separately, and a missing or ``None`` port grabs a free one
+            via the worker's PortLock at :meth:`init_router` time — and
+            ``type``, the selector of whether a router runs at all, is
+            popped before CLI assembly.
     """
 
     def __init__(
@@ -138,10 +144,21 @@ class SGLangRouterWorker(Worker):
 
         self._proc: Optional[subprocess.Popen] = None
         self._router_url: Optional[str] = None
+        self._http_client: Optional[SyncHTTPClient] = None
         self._advertise_host: Optional[str] = None
         self._port: Optional[int] = None
         # Tracks server URL -> worker_id (uuid) so we can DELETE by id later.
         self._registered: dict[str, str] = {}
+
+    def _require_http_client(self) -> SyncHTTPClient:
+        assert self._router_url is not None, "init_router() has not been called."
+        if self._http_client is None or self._http_client.closed:
+            self._http_client = SyncHTTPClient(
+                self._router_url,
+                transport="http-json",
+                timeout_s=60.0,
+            )
+        return self._http_client
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -161,7 +178,13 @@ class SGLangRouterWorker(Worker):
         assert self._proc is None, "router subprocess already started."
 
         router_cfg = OmegaConf.to_container(self._router_cfg, resolve=True)
-        self._port = router_cfg.pop("port", self.acquire_free_port())
+        # `port: null` in the config must also grab a free port, and the
+        # grab must only happen when no usable port was configured.
+        self._port = router_cfg.pop("port", None) or self.acquire_free_port()
+        # RLinf-side orchestration keys; not RouterArgs fields, so they never
+        # reach the CLI.
+        for key in ("type", "enable", "group_name", "node_group"):
+            router_cfg.pop(key, None)
 
         cmd = [
             sys.executable,
@@ -183,12 +206,44 @@ class SGLangRouterWorker(Worker):
         # request received" and keeps registration stuck retrying. The child
         # inherits the (stripped) env at fork; the parent's env is restored
         # on context exit.
+        # PDEATHSIG fires when the thread that spawned the router exits,
+        # not when the whole actor process exits: on a thread-pool thread
+        # (max_concurrency > 1) it would kill the router while the actor
+        # is still alive, so only the main thread may spawn it. A raise,
+        # not an assert: -O strips asserts and the violation would then
+        # kill a live router silently.
+        if threading.current_thread() is not threading.main_thread():
+            raise RuntimeError(
+                f"init_router must run on the actor's main thread, got "
+                f"{threading.current_thread().name!r}: PR_SET_PDEATHSIG "
+                f"fires when the spawning thread exits and would kill the "
+                f"router while the actor is alive."
+            )
         with no_proxy_env():
             # start_new_session=True makes the child a session leader, so a
             # SIGTERM to it doesn't propagate to the Ray actor (and vice
             # versa). stdout/stderr inherit the actor's so router logs land
             # in the same place as the worker's own logs.
-            self._proc = subprocess.Popen(cmd, start_new_session=True)
+            # prctl is resolved before the fork so the preexec callback
+            # only issues the syscall in the child.
+            libc = ctypes.CDLL(None)
+
+            def _arm_parent_death_signal() -> None:
+                # 1 is PR_SET_PDEATHSIG (linux/prctl.h). The router is a
+                # session leader, so nothing else (signals to the actor,
+                # sglang's own child chains) reaps it when the actor is
+                # SIGKILLed; without this the router process leaks.
+                libc.prctl(1, signal.SIGKILL)
+                if os.getppid() == 1:
+                    # The parent died between fork and prctl, so the
+                    # signal was never armed for it.
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+            self._proc = subprocess.Popen(
+                cmd,
+                start_new_session=True,
+                preexec_fn=_arm_parent_death_signal,
+            )
 
         if self._advertise_host is None:
             self._advertise_host = ray.util.get_node_ip_address()
@@ -205,27 +260,24 @@ class SGLangRouterWorker(Worker):
     def _wait_for_router_health(self, port: int, timeout: float = 300.0) -> None:
         """Block until ``GET /health`` on the router returns 200."""
         deadline = time.perf_counter() + timeout
-        url = f"http://{self._advertise_host}:{port}/health"
+        base_url = f"http://{self._advertise_host}:{port}"
+        url = f"{base_url}/health"
         last_err: Optional[BaseException] = None
-        while time.perf_counter() < deadline:
-            assert self._proc is not None
-            ret = self._proc.poll()
-            if ret is not None:
-                raise RuntimeError(
-                    f"sglang router subprocess exited with code {ret} before "
-                    f"becoming healthy."
-                )
-            try:
-                if (
-                    requests.get(
-                        url, timeout=5, proxies={"http": None, "https": None}
-                    ).status_code
-                    == 200
-                ):
-                    return
-            except requests.exceptions.RequestException as e:
-                last_err = e
-            time.sleep(0.5)
+        with SyncHTTPClient(base_url, transport="http-json", timeout_s=5.0) as client:
+            while time.perf_counter() < deadline:
+                assert self._proc is not None
+                ret = self._proc.poll()
+                if ret is not None:
+                    raise RuntimeError(
+                        f"sglang router subprocess exited with code {ret} before "
+                        f"becoming healthy."
+                    )
+                try:
+                    if client.request("GET", "/health", timeout_s=5.0).status == 200:
+                        return
+                except (aiohttp.ClientError, TimeoutError, OSError) as e:
+                    last_err = e
+                time.sleep(0.5)
         raise RuntimeError(
             f"router at {url} not healthy within {timeout:.0f}s "
             f"(last error: {last_err!r})."
@@ -245,15 +297,33 @@ class SGLangRouterWorker(Worker):
             return False
         try:
             return (
-                requests.get(
-                    f"{self._router_url}/health",
-                    timeout=2,
-                    proxies={"http": None, "https": None},
-                ).status_code
+                self._require_http_client()
+                .request("GET", "/health", timeout_s=2.0)
+                .status
                 == 200
             )
-        except requests.exceptions.RequestException:
+        except (aiohttp.ClientError, TimeoutError, OSError):
             return False
+
+    def verify_routes(self, paths: Sequence[str], timeout: float = 5.0) -> None:
+        """Fail fast if the running router returns 404 for any required route.
+
+        Uses ``GET`` so POST-only routes answer 405 without forwarding to
+        backend workers, while unimplemented routes return 404.
+        """
+        client = self._require_http_client()
+        missing: list[str] = []
+        for path in paths:
+            normalized = "/" + str(path).lstrip("/")
+            resp = client.request("GET", normalized, timeout_s=timeout)
+            if resp.status == 404:
+                missing.append(normalized)
+        if missing:
+            raise RuntimeError(
+                f"SGLang router at {self._router_url} does not expose required "
+                f"route(s) {missing} (HTTP 404). Install a router build with "
+                "embodied route support or set rollout.router.enable=false."
+            )
 
     # ------------------------------------------------------------------
     # Dynamic worker registration
@@ -269,9 +339,13 @@ class SGLangRouterWorker(Worker):
 
         ``POST /workers`` returns 202 immediately and the router runs the
         registration workflow asynchronously (probe metadata, activate,
-        load tokenizer, …). This method blocks until ``GET /workers/<id>``
+        load tokenizer, …). This method blocks until that workflow's job
+        has finished (the worker row's ``job_status`` disappears - see
+        ``job_queue.rs::record_job_completion``, which removes the entry
+        on success and only keeps it on failure) and ``GET /workers/<id>``
         reports ``is_healthy=true``, so a follow-up ``/generate`` won't
-        race against an unactivated worker (which would return 503).
+        race against an unactivated worker (which would return 503) and
+        the metadata check below won't race the metadata attach.
 
         Equivalent to::
 
@@ -283,22 +357,24 @@ class SGLangRouterWorker(Worker):
             server_url: ``http://host:port`` of the sglang server to add.
             worker_type: ``"regular"`` (default), ``"prefill"`` or
                 ``"decode"`` for PD-disaggregated setups.
-            timeout: Total seconds to wait for the worker to reach
-                ``is_healthy=true``. Failed registrations raise sooner.
+            timeout: Total seconds to wait for the registration job to
+                finish and the worker to reach ``is_healthy=true``. Failed
+                registrations raise sooner.
             poll_interval: Seconds between ``GET /workers/<id>`` polls.
 
         Returns:
-            The final worker-status dict from ``GET /workers/<id>``.
+            The final worker-status dict from ``GET /workers/<id>``, with
+            its metadata verified (see the Raises section).
         """
-        assert self._router_url is not None, "init_router() has not been called."
+        client = self._require_http_client()
         self.log_info(f"Registering worker {server_url!r} ({worker_type}) on router.")
-        resp = requests.post(
-            f"{self._router_url}/workers",
+        resp = client.request(
+            "POST",
+            "/workers",
             json={"url": server_url, "worker_type": worker_type},
-            timeout=60,
-            proxies={"http": None, "https": None},
+            timeout_s=60.0,
         )
-        resp.raise_for_status()
+        resp.raise_for_status(f"{self._router_url}/workers")
         data = resp.json()
         worker_id = data.get("worker_id")
         if not worker_id:
@@ -311,28 +387,53 @@ class SGLangRouterWorker(Worker):
         status: dict = {}
         while time.perf_counter() < deadline:
             time.sleep(poll_interval)
-            r = requests.get(
-                f"{self._router_url}/workers/{worker_id}",
-                timeout=10,
-                proxies={"http": None, "https": None},
-            )
-            if r.status_code == 404:
+            r = client.request("GET", f"/workers/{worker_id}", timeout_s=10.0)
+            if r.status == 404:
                 continue  # router hasn't persisted the row yet — keep polling
-            r.raise_for_status()
+            r.raise_for_status(f"{self._router_url}/workers/{worker_id}")
             status = r.json()
+            job = status.get("job_status") or {}
+            if job.get("status") == "failed":
+                raise RuntimeError(f"Router refused worker {server_url!r}: {job!r}")
+            if job.get("status") in ("pending", "processing"):
+                # is_healthy flips true mid-workflow, before the
+                # registration job finishes; verifying that early races
+                # the metadata attach.
+                continue
             if status.get("is_healthy"):
                 self.log_info(
                     f"Worker {server_url!r} active (id={worker_id}, "
                     f"model_id={status.get('model_id')!r})."
                 )
+                self._verify_worker_metadata(server_url, worker_id)
                 return status
-            job = status.get("job_status") or {}
-            if job.get("status") == "failed":
-                raise RuntimeError(f"Router refused worker {server_url!r}: {job!r}")
         raise RuntimeError(
             f"Worker {server_url!r} (id={worker_id}) did not become healthy "
             f"within {timeout:.0f}s; last status={status!r}."
         )
+
+    def _verify_worker_metadata(self, server_url: str, worker_id: str) -> None:
+        """Read a registered worker's row back and require /server_info metadata.
+
+        The router only warns ("Failed to fetch metadata") when a worker's
+        /server_info or /model_info discovery fails and registers it anyway.
+        Require ``dp_size``, which the router's discovery only copies into
+        the worker metadata when /server_info answered, so a worker whose
+        /server_info failed fails loudly here instead of silently losing
+        dp_size-dependent routing.
+        """
+        r = self._require_http_client().request(
+            "GET", f"/workers/{worker_id}", timeout_s=10.0
+        )
+        r.raise_for_status(f"{self._router_url}/workers/{worker_id}")
+        row = r.json()
+        metadata = row.get("metadata") or {}
+        if "dp_size" not in metadata:
+            raise RuntimeError(
+                f"router registered worker {server_url!r} without dp_size "
+                f"in its metadata (dp_size comes from the worker's "
+                f"/server_info; its discovery must have failed): {row!r}"
+            )
 
     def unregister_server(self, server_url: str, timeout: float = 60.0) -> dict:
         """Remove a previously-registered server from the router.
@@ -341,22 +442,18 @@ class SGLangRouterWorker(Worker):
         register time. Quietly returns ``{}`` if the URL isn't tracked
         (already removed / never registered through this worker).
         """
-        assert self._router_url is not None, "init_router() has not been called."
+        client = self._require_http_client()
         worker_id = self._registered.pop(server_url, None)
         if worker_id is None:
             return {}
         self.log_info(
             f"Unregistering worker {server_url!r} (id={worker_id}) from router."
         )
-        resp = requests.delete(
-            f"{self._router_url}/workers/{worker_id}",
-            timeout=timeout,
-            proxies={"http": None, "https": None},
-        )
-        if resp.status_code == 404:
+        resp = client.request("DELETE", f"/workers/{worker_id}", timeout_s=timeout)
+        if resp.status == 404:
             return {}
-        resp.raise_for_status()
-        return resp.json() if resp.content else {}
+        resp.raise_for_status(f"{self._router_url}/workers/{worker_id}")
+        return resp.json() if resp.body else {}
 
     # ------------------------------------------------------------------
     # Client-side helpers — call the router over HTTP.
@@ -369,7 +466,7 @@ class SGLangRouterWorker(Worker):
         timeout: float = 600.0,
     ) -> dict:
         """POST a single request to the router's ``/generate`` endpoint."""
-        assert self._router_url is not None, "init_router() has not been called."
+        client = self._require_http_client()
         body: dict = {}
         if prompt is not None:
             body["text"] = prompt
@@ -377,17 +474,16 @@ class SGLangRouterWorker(Worker):
             body["input_ids"] = input_ids
         if sampling_params is not None:
             body["sampling_params"] = sampling_params
-        resp = requests.post(
-            f"{self._router_url}/generate",
-            json=body,
-            timeout=timeout,
-            proxies={"http": None, "https": None},
-        )
-        resp.raise_for_status()
+        resp = client.request("POST", "/generate", json=body, timeout_s=timeout)
+        resp.raise_for_status(f"{self._router_url}/generate")
         return resp.json()
 
     def stop(self) -> None:
         """SIGTERM the router subprocess (and its process group)."""
+        if self._http_client is not None:
+            client = self._http_client
+            self._http_client = None
+            client.close()
         proc = self._proc
         if proc is None:
             return

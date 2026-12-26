@@ -1,23 +1,182 @@
-Environment 接口
-======================
+Env 接口
+========
 
-本节介绍 RLinf 框架中 **环境（environment）** 的关键 API，  
-这些接口是专门为 **具身智能** 场景设计的。  
-作为示例，我们展示了基于 LIBERO 的环境配置方法。  
-对于其他模拟器，设置过程也是类似的。  
+查阅 RLinf 的环境基类、环境服务运行时、环境注册表、沙箱接口、分布式环境 worker 以及真机环境封装类。接入新 Env 见 :doc:`../../extending/new_env`，开发自定义沙箱后端见 :doc:`../../extending/new_sandbox`。
+
+环境基类
+--------
+
+.. autoclass:: rlinf.envs.env.Env
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.env.SandboxedEnv
+   :show-inheritance:
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.env.ActionContext
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.env.EnvConfigPolicy
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.env.EvalResult
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.vector_env.VectorEnv
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.vector_env.BatchVectorEnv
+   :show-inheritance:
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.shell.ShellEnv
+   :show-inheritance:
+   :members:
+   :member-order: bysource
+
+环境服务
+--------
+
+.. autoclass:: rlinf.envs.serving.server.EnvServer
+   :members: from_name, from_yaml, from_manifest, from_endpoints, start, close, client, num_envs, env_sizes, wrappers
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.serving.client.EnvClient
+   :members: launch, connect, allocate, refresh, release, close, close_env, sync, reset, step, prepare_actions, chunk_step, evaluate, exec, put_file, get_file, pause, resume, prefetch, fork, cancel_group, wrappers
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.wrappers.spec.WrapperSpec
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.wrappers.spec.WrapperContext
+   :members:
+   :member-order: bysource
+
+.. autofunction:: rlinf.envs.wrappers.spec.build_wrappers_from_cfg
+
+.. autoclass:: rlinf.envs.serving.openenv.OpenEnvAdapter
+   :members:
+   :member-order: bysource
+
+进程配置
+--------
+
+.. autoclass:: rlinf.envs.host.HostCapabilities
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.process.config.ProcessConfig
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.process.config.OffloadMode
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.process.config.StartMethod
+   :members:
+   :member-order: bysource
+
+.. autofunction:: rlinf.envs.process.worker.per_env
+
+环境注册表
+----------
+
+.. autoclass:: rlinf.envs.registry.EnvRegistry
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.manifest.EnvManifest
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.manifest.LazyEnvLoader
+   :members:
+   :member-order: bysource
+
+.. autofunction:: rlinf.envs.registry.register_env
+
+沙箱接口
+--------
+
+.. autoclass:: rlinf.envs.sandbox.base.Sandbox
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.process.ProcessSandbox
+   :show-inheritance:
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.base.LocalWorkspaceSandbox
+   :show-inheritance:
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.local.LocalSandbox
+   :show-inheritance:
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.nono.NonoSandbox
+   :show-inheritance:
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.bwrap.BwrapSandbox
+   :show-inheritance:
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.container.ContainerSandbox
+   :show-inheritance:
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.base.IsolationLevel
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.env.SandboxMode
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.base.SandboxCapabilities
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.base.SandboxSpec
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.base.ExecResult
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.registry.SandboxRegistry
+   :members:
+   :member-order: bysource
 
 EnvWorker
----------------
+---------
 
 .. autoclass:: rlinf.workers.env.env_worker.EnvWorker
-   :members: 
+   :show-inheritance:
+   :members:
    :member-order: bysource
 
-Environment
------------------------
+RealWorldEnv
+------------
 
-.. autoclass:: rlinf.envs.sim.libero.libero_env.LiberoEnv
-   :members: 
+.. autoclass:: rlinf.envs.real.env.RealWorldEnv
+   :show-inheritance:
+   :members:
    :member-order: bysource
-
-

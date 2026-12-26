@@ -1,169 +1,130 @@
-Quick Start
-===========
+Quickstart
+==========
 
-This quick-start walks you through training the Visual-Language-Action model, including
-`OpenVLA <https://github.com/openvla/openvla>`_ and `OpenVLA-OFT <https://github.com/moojink/openvla-oft>`_ on the
-`ManiSkill3 <https://github.com/haosulab/ManiSkill>`_ environment with **RLinf**.
+Pick either the **Embodied AI** or **Agent & LLM** single-GPU track to install RLinf, run your first training job, and inspect the output metrics.
 
-Environment Introduction
---------------------------
+Setup and Run
+-------------
 
-ManiSkill3 is a GPU-accelerated simulation platform for robotics research,  
-focusing on complex contact manipulation and embodied intelligence tasks.  
-The benchmark covers multiple domains, including robotic arms, mobile manipulators, humanoid robots, and dexterous hands,  
-supporting various tasks such as grasping, assembling, drawing, and locomotion.
+.. tab-set::
 
-We have also implemented system-level optimizations for the GPU simulator (see :doc:`../concepts/execution_modes`).
+   .. tab-item:: Embodied AI (ManiSkill3)
+      :sync: embodied
 
-Launch Training
---------------------------
+      Runs PPO training on `ManiSkill3 <https://github.com/haosulab/ManiSkill>`__'s built-in ``PickCube-v1`` task (~4 GB VRAM on 1 GPU, no extra checkpoint or dataset downloads).
 
-**Step 1: Download pre-trained models**
+      1. Clone RLinf, install the ``rlinf`` CLI, and set up the ManiSkill3 virtual environment:
 
-If using the **OpenVLA** model, run the following command:
+      .. code-block:: bash
 
-.. code-block:: bash
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         rlinf install embodied --env maniskill_libero
 
-   # Download OpenVLA pre-trained model
-   hf download gen-robot/openvla-7b-rlvla-warmup \
-   --local-dir /path/to/model/openvla-7b-rlvla-warmup/
+      2. Launch training (``rlinf`` automatically detects ``.venv`` and loads its environment):
 
-This model is cited in the paper: `paper <https://proceedings.neurips.cc/paper_files/paper/2025/hash/8c0fabe372177d2aded596be2d3b4544-Abstract-Conference.html>`_
+      .. code-block:: bash
 
-If using the **OpenVLA-OFT** model, run the following command:
+         rlinf train maniskill_ppo_mlp
 
-.. code-block:: bash
+   .. tab-item:: Agent & LLM (GRPO)
+      :sync: agentic
 
-   # Download OpenVLA-OFT pre-trained model
-   hf download RLinf/RLinf-OpenVLAOFT-ManiSkill-Base-Main \
-   --local-dir /path/to/model/RLinf-OpenVLAOFT-ManiSkill-Base-Main/
-   
-   # Download LoRA fine-tuned checkpoint on maniskill
-   hf download RLinf/RLinf-OpenVLAOFT-ManiSkill-Base-Lora \
-   --local-dir /path/to/model/oft-sft/lora_004000
+      Runs single-GPU GRPO math reasoning training on ``DeepSeek-R1-Distill-Qwen-1.5B`` with SGLang and Megatron (config ``examples/reasoning/config/math/qwen2.5-1.5b-single-gpu.yaml``).
 
-**Step 2: Download ManiSkill assets**
+      1. Clone RLinf, install the ``rlinf`` CLI, and set up the Agent & LLM virtual environment:
 
-This step is required for both **OpenVLA** and **OpenVLA-OFT** on ManiSkill3.
+      .. code-block:: bash
 
-.. code-block:: bash
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         rlinf install agentic --engine sglang
 
-   cd <path_to_RLinf>/rlinf/envs/sim/maniskill
-   # For mainland China users, you can use the following for better download speed:
-   # export HF_ENDPOINT=https://hf-mirror.com
-   hf download --repo-type dataset RLinf/maniskill_assets --local-dir ./assets
+      2. Download the model and dataset, then launch training:
 
+      .. code-block:: bash
 
-**Step 3: Modify the configuration file**
+         source .venv/bin/activate   # activate .venv so hf is on PATH
+         hf download deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B --local-dir ./DeepSeek-R1-Distill-Qwen-1.5B
+         hf download --repo-type dataset inclusionAI/AReaL-boba-Data --local-dir ./AReaL-boba-Data
+         rlinf train qwen2.5-1.5b-single-gpu \
+           rollout.model.model_path=./DeepSeek-R1-Distill-Qwen-1.5B \
+           actor.tokenizer.tokenizer_model=./DeepSeek-R1-Distill-Qwen-1.5B \
+           data.train_data_paths='["./AReaL-boba-Data/AReaL-boba-106k.jsonl"]' \
+           data.val_data_paths='["./AReaL-boba-Data/AReaL-boba-106k.jsonl"]'
 
-Before running the script, you need to modify the ``./examples/embodiment/config/maniskill_ppo_openvla_quickstart.yaml`` file according to the download paths of the model and dataset. Specifically, update the following configurations to the path where the `gen-robot/openvla-7b-rlvla-warmup` checkpoint is located.
+Need prebuilt Docker images, mainland China mirrors (``--use-mirror`` / ``HF_ENDPOINT``), other model or simulator stacks, or multi-GPU hardware specs? See :doc:`Installation & Hardware <installation>`. Run ``rlinf list`` to discover recipes, ``rlinf show <recipe>`` to inspect a config, and see :doc:`../reference/cli` and :doc:`../reference/configuration` for full CLI and YAML references.
 
-- ``rollout.model.model_path``  
-- ``actor.model.model_path``  
+.. dropdown:: Common Overrides and Operations (Optional)
 
+   .. code-block:: bash
 
+      # Check Python, GPUs, rendering libraries, Ray, and Hugging Face
+      rlinf doctor
 
-For **OpenVLA-OFT**, modify the ``maniskill_ppo_openvlaoft_quickstart.yaml`` file. Set the following model configuration items to the path where the `RLinf/RLinf-OpenVLAOFT-ManiSkill-Base-Main` checkpoint is located. At the same time, set the LoRA path to the path where the `RLinf/RLinf-OpenVLAOFT-ManiSkill-Base-Lora` checkpoint is located.
+      # Validate a recipe and Hydra overrides without starting Ray
+      rlinf train maniskill_ppo_mlp --check
 
-- ``rollout.model.model_path``  
-- ``actor.model.model_path``  
-- ``actor.model.lora_path``
-- ``actor.model.is_lora: True``
+      # Resume from a saved checkpoint directory
+      rlinf train maniskill_ppo_mlp \
+        runner.resume_dir=./logs/<run>/checkpoints/global_step_50
 
-**Step 4: Launch training**
+      # Pin a run to GPU 0
+      rlinf train maniskill_ppo_mlp --placement 0
 
-After completing the above configuration file modifications, run the following command to launch training:
+      # Clear a stale local Ray session (activate .venv first; check `ray status` on shared hosts)
+      source .venv/bin/activate && ray stop
 
-.. code-block:: bash
+Results and Troubleshooting
+---------------------------
 
-   bash examples/embodiment/run_embodiment.sh maniskill_ppo_openvla_quickstart
+Logs, TensorBoard events, and checkpoints are written to the configured output directory (``logs/<timestamp>-<config>/`` for embodied, ``../results/grpo-1.5b/`` for reasoning).
 
-.. note::
-   If you installed **RLinf** via Docker image (see :doc:`./installation`), please ensure you have switched to the Python environment corresponding to the target model.
-   The default environment is ``openvla``.
-   If using OpenVLA-OFT or openpi, please use the built-in script `switch_env` to switch environments:
-   ``source switch_env openvla-oft`` or ``source switch_env openpi``.
+Activate the virtual environment (``rlinf use .venv`` or ``source .venv/bin/activate``) and start ``tensorboard --host 0.0.0.0 --logdir ./logs`` to inspect curves: watch ``rollout/env_info/return`` and ``rollout/env_info/success_once`` for embodied runs, or ``rollout/rewards`` and response length for Agent & LLM runs.
 
-   If you installed **RLinf** in a custom environment, please ensure you have installed the dependencies for the corresponding model, see :doc:`./installation` for details.
+The embodied run prints a metric table at each step, and ``success_once`` climbs above ``0.90`` within a few hundred epochs:
 
-For **OpenVLA-OFT**:
+.. code-block:: text
 
-.. code-block:: bash
+   ╭───────────────────────────────── Metric Table ─────────────────────────────────╮
+   │ Global Step: 10/1000     │ Progress: ████░░░░░░░░░░░░ │ 1.0%                   │
+   │ Elapsed: 00:51           │ ETA: 01:24:09              │ Step Time: 5.122s      │
+   ├───────────────────────────────── Environment ──────────────────────────────────┤
+   │ episode_len=50.0         │ num_trajectories=1024      │ return=7.187           │
+   ├──────────────────────────────── Training/Actor ────────────────────────────────┤
+   │ actor/policy_loss=-0.013 │ actor/clip_fraction=0.179  │ critic/value_loss=0.04 │
+   ╰────────────────────────────────────────────────────────────────────────────────╯
 
-   source switch_env openvla-oft
-   bash examples/embodiment/run_embodiment.sh maniskill_ppo_openvlaoft_quickstart
+.. list-table::
+   :header-rows: 1
+   :widths: 34 66
 
-Training Pipeline Mode
---------------------------
+   * - Symptom
+     - Fix
+   * - Out of GPU memory (OOM)
+     - Lower ``actor.micro_batch_size`` and ``env.train.total_num_envs``; see :ref:`Out of Memory <faq-oom>`.
+   * - EGL or Vulkan rendering error
+     - Check graphics driver and EGL config in :ref:`Rendering Issues <faq-rendering>`.
+   * - Stale Ray / NCCL error on rerun
+     - Run ``ray stop`` before relaunching (:ref:`CUDA and Memory Issues <faq-cuda>`).
 
-For embodied FSDP training, ``runner.use_training_pipeline`` enables a pipeline
-execution path between environment rollout and actor training. When it is set to
-``True``, rollout trajectories are processed on the environment worker, converted
-into packed actor micro-batches, and streamed to the actor through the channel.
-The actor can then train on ready-to-use micro-batches while rollout generation is
-still progressing.
+.. grid:: 1 3 3 3
+   :gutter: 2
 
-This mode is useful when rollout payloads contain nested observations or large
-tensors. Sending packed micro-batches makes the channel payload more friendly to
-the tensor fast path and reduces extra reconstruction work on the actor side. It
-is especially helpful when environment workers and actor workers are placed on
-different nodes and the inter-node connection crosses a wide-area network, where
-smaller packed tensor payloads reduce transfer overhead.
+   .. grid-item-card:: Tour of RLinf
+      :link: walkthrough
+      :link-type: doc
 
-Example:
+      Visual tour of how RLinf runs, scales across GPUs, and organizes configs and tools.
 
-.. code-block:: yaml
+   .. grid-item-card:: Embodied AI
+      :link: ../examples/index
+      :link-type: doc
 
-   runner:
-     use_training_pipeline: True
+      Explore OpenVLA, OpenPI, LIBERO, RoboTwin, SFT, and world models.
 
-   algorithm:
-     adv_type: gae
-     normalize_advantages: True
+   .. grid-item-card:: Agent & LLM
+      :link: ../examples/agentic/index
+      :link-type: doc
 
-Notes and limitations:
-
-- ``algorithm.normalize_advantages`` is supported. The pipeline path computes raw
-  advantages on the environment worker, aggregates masked advantage statistics
-  across the environment workers that feed each actor rank, and normalizes before
-  streaming actor micro-batches.
-- ``algorithm.adv_type`` currently supports only ``gae`` in this mode.
-- This mode is intended for embodied FSDP actor training with PPO/GRPO-style
-  actor losses. It is not supported for ``embodied_sac``, ``embodied_dagger``,
-  or ``embodied_nft``.
-
-
-View Training Results
---------------------------
-
-- Final model and metrics save path: ``./logs``  
-- Launch as follows:
-
-  .. code-block:: bash
-
-     tensorboard --host 0.0.0.0 --logdir path/to/tensorboard/
-
-After opening TensorBoard, you will see an interface similar to the figure below.  
-It is recommended to focus on the following metrics:
-
-- ``rollout/env_info/return``  
-- ``rollout/env_info/success_once``  
-
-.. raw:: html
-
-   <img src="https://github.com/RLinf/misc/raw/main/pic/embody-quickstart-metric.jpg" width="800"/>
-
-.. note::
-   If you want to specify GPU usage,
-   you can modify the parameter  
-   ``cluster.component_placement`` in the configuration file.
-
-   Set this item to **0-3** or **0-7** to use 4/8 GPUs according to your actual resources.
-   See :doc:`../guides/basic_config` for more detailed instructions on Placement configuration.
-
-   .. code-block:: yaml
-
-      cluster:
-      num_nodes: 1
-      component_placement:
-         actor,env,rollout: 0-3
+      Explore Search-R1, WideSeek-R1, rStar2, AgentLightning, and math reasoning.

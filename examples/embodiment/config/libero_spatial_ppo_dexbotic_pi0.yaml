@@ -54,7 +54,7 @@ algorithm:
   entropy_bonus: 0
   clip_ratio_high: 0.2
   clip_ratio_low: 0.2
-  clip_ratio_c: 3.0
+  clip_ratio_c: null
   value_clip: 0.2
   huber_delta: 10.0
 
@@ -91,14 +91,14 @@ env:
 
 rollout:
   group_name: "RolloutGroup"
-  generation_backend: "huggingface"
+  rollout_backend: "huggingface"
   recompute_logprobs: False
   unnorm_key: libero_spatial
   enable_offload: False
   pipeline_stage_num: 1
 
   model:
-    model_path: "/path/to/model/libero-db-pi0" # https://huggingface.co/Dexmal/libero-db-pi0
+    model_path: ${actor.model.model_path}
     precision: ${actor.model.precision}
 
 actor:

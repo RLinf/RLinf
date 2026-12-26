@@ -57,7 +57,7 @@ QuantizedTensor 是一次数值操作返回的值；QuantizedWeight 是长期持
 
 普通 Linear 使用 QuantizedLinear.load_weights() 刷新派生权重，再通过 forward 计算。函数式 FFN、QKV 或 patch 适配器直接持有 QuantizedWeight，并复用 ``rlinf/quantization/layers/linear.py`` 中的 quantized_linear 组织计算。
 
-Pi0 选择 eager 采样或图回放，用 capture_cuda_graph() 和 release_cuda_graph() 管理图的生命周期。仅在 needs_capture() 判定需要新图时，Pi0 才清理旧图、准备 policy 并调用 capture()。对于量化 policy，这一步准备是在 runtime.backend.autotune() 内，用实际观测和显式噪声执行 _sample_actions_eager()。每次符合条件的采样调用 replay()。EvalCudaGraph 管理静态输入、捕获和回放，量化准备由 Pi0 负责。
+Pi0 选择 eager 采样或图回放，用 capture_cuda_graph() 和 release_cuda_graph() 管理图的生命周期。仅在 needs_capture() 判定需要新图时，Pi0 才清理旧图、准备 policy 并调用 capture()。对于量化 policy，这一步准备是在 runtime.backend.autotune() 内，用实际观测和显式噪声执行 _sample_actions_eager()。每次符合条件的采样调用 replay()。
 
 迁移设备、转换 dtype 或用 load_state_dict(assign=True) 替换参数前，先调用 release_cuda_graph()，变更后调用 capture_cuda_graph()。rollout worker 的卸载和重载流程遵循这个顺序。
 
@@ -73,13 +73,13 @@ FakeQuantLinear 和 QuantizedLinear 共用 BaseQuantizedLinear 的初始化与 f
      backends/       # 抽象接口、格式实现、兼容性检查
      kernels/        # CUDA/FlashInfer 包装与 Triton kernel
      layers/         # 通用真实/伪量化 Linear 与派生权重 buffers
-     algorithms/     # 采样事件、冻结锚点与 PPO 修正
+     algorithms/     # 配置重要性采样修正，构造 PPO 损失函数的参数
      models/openpi/  # 模型目标、参数视图与投影替换
 
 一次注册两类职责
 ----------------
 
-配置验证在 CPU 驱动进程执行，验证回调与注册入口不加载模型或推理后端；RLinf 基础包本身依赖 PyTorch。真正的模块替换在 worker 内通过延迟工厂创建。将下面代码放入扩展模块，例如 my_policy_qat。驱动入口须在调用 validate_cfg 前显式调用该模块的 register()；设置 ``RLINF_EXT_MODULE=my_policy_qat`` 让各 worker 分别加载同一注册。现有标准入口不会在配置验证前自动加载这个环境变量。
+将下面的代码放在自定义 Python 包的入口文件中。驱动进程先校验配置，各个 worker 在需要替换投影层时才创建适配器。
 
 .. code-block:: python
 
@@ -104,16 +104,11 @@ FakeQuantLinear 和 QuantizedLinear 共用 BaseQuantizedLinear 的初始化与 f
    def register():
        register_quantization_model("my_policy", validate_model_config, build_adapter)
 
-register() 使用标准库 cache 保证同一进程只注册一次，避免多次初始化 worker 时重复注册。在自定义训练入口中，先调用注册函数，再调用原入口。
+启动 RLinf 前设置以下环境变量。驱动进程会在验证配置前调用 ``register()``，各个 worker 也会注册同一个适配器。
 
-.. code-block:: python
+.. code-block:: bash
 
-   from my_policy_qat import register
-   from examples.embodiment.train_embodied_agent import main
-
-   if __name__ == "__main__":
-       register()
-       main()
+   export RLINF_EXT_MODULE=my_policy_qat
 
 配置验证器接收模型配置、概率修正配置和作用域。训练时，RLinf 分别传入 ``actor.model`` 和 ``rollout.model`` 两个作用域，并比较验证器返回的采样与预处理配置。即使关闭概率修正，训练也会传入 ``CorrectionSpec``\ 。
 

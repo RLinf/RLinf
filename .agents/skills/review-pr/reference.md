@@ -1,48 +1,35 @@
 # PR review checklist
 
-The checks for step 5 of [SKILL.md](SKILL.md), by finding category in priority order. Most findings should come from correctness, design, and reuse. Tests, docs, and docs style come from the area checks of step 6, and PR formatting and commit conventions are checked but must not pad the review. The design rules behind these checks are in [code/patterns.md](../code/patterns.md).
+Checklist for step 4 of [SKILL.md](SKILL.md). Architectural patterns live in [code/patterns.md](../code/patterns.md); area rules live in `code`, `install`, and `docs`. Cite `path:line` on `$PR_HEAD` (plus `main:path:line` for cross-checks).
 
-Read `main` with `git show "$BASE:<path>"` (or `https://github.com/RLinf/RLinf/blob/main/<path>`) and search it with `git grep <pattern> "$BASE"`, never the working tree. Cite each finding as `path:line` on the PR head, plus `main:path:line` when it came from a main-branch cross-check.
+## correctness
 
-## correctness (question 4)
+- [ ] **Boundaries & numerics**: off-by-one, inverted conditions, wrong defaults, integer floor-division to `0`, empty collections (`all([]) == True`), `None`/NaN, batch size 1, zero-size tensors, all-masked micro-batches under FSDP/DDP, dtype/cast/autograd/loss-mask errors, CPU-only (`NO_ACCEL`) vs. multi-GPU and multi-node.
+- [ ] **Default paths & lifecycle**: default-mode behavior matches `main` end to end (fast failover, no extra opt-in background threads or retry loops active by default, preserved startup order); runtime setters/re-config/resume keep `__init__` invariants and reject incompatible options; teardown flushes/logs before closing, handles partial failure idempotently, and frees GPU memory, actors, and handles.
+- [ ] **Concurrency, async, timeouts & signals**: rank-asymmetric collectives, lock-order inversions (such as settling futures or invoking callbacks while holding a lock), concurrent stream/RPC/init races, blocking sync calls on async actor loops, sync↔async subclass overrides, unbounded waits on teardown or recovery paths, non-NVIDIA CCL backends (`Ascend`/`MUSA`/`ROCm`/`CPU` without `ProcessGroupNCCL`), and signal handling (`SIGINT`/`SIGUSR1` masking, exit codes).
+- [ ] **Error handling & external boundaries**: no silent `except` or swallowed failures; validate external inputs and events (CLI args, env vars, release metadata, HTTP status codes); avoid over-validating internal state ([patterns.md](../code/patterns.md#no-unnecessary-protection-code)).
+- [ ] **Cross-repo consumers & regressions**: every changed signature, CLI command, env var, config key, or workflow syntax has its callers, subclasses, YAMLs, tests, docs, and `.agents/` checkers verified across affected backends (`FSDP1`/`FSDP2`/`Megatron`, `HF`/`SGLang`/`vLLM`).
 
-- [ ] Logic: off-by-one, inverted conditions, wrong operator or default, swapped arguments, mutated shared state, missing `await` or sync.
-- [ ] Edge cases: empty, `None`, or NaN input; single-element batches; zero-size tensors; world size 1; first and last iteration; eval-only paths; resume from checkpoint; single-node versus multi-node paths.
-- [ ] Concurrency and distributed: collectives that must run on every rank, device placement, non-deterministic ordering across workers, blocking calls in async paths, races on Ray actors and channels.
-- [ ] Resources and lifecycle: GPU memory leaks (tensors never freed, a missing `enable_offload`), file handles, Ray actor lifetime, cleanup skipped on exceptions, double init or double free.
-- [ ] Numerics: dtype mismatches (fp16, bf16, fp32), in-place ops on tensors that need grad, unsafe casts, accumulator precision, loss-mask correctness.
-- [ ] Error handling: silent `except`, exceptions raised on hot paths, missing validation at boundaries, and the opposite, over-validation of state RLinf already guarantees ([patterns.md](../code/patterns.md#no-unnecessary-protection-code)).
-- [ ] Refactor regressions: read the `main` and PR versions of every changed function side by side, because partial refactors often change semantics by accident, and compare every affected backend, env, model, and task.
+## design
 
-## design (question 5)
+- [ ] **Root-cause fixes & clear APIs**: when repeated edge-case patches pile up, fix the underlying abstraction or ownership boundary instead of adding another patch ([patterns.md § Fix at the owning layer](../code/patterns.md#fix-at-the-owning-layer)); use explicit types, enums, or parsers instead of brittle string or error-message heuristics; keep public APIs small and intuitive with sensible defaults, brief phase comments on core hot paths, and one clear PR scope.
+- [ ] **Simplification & deletion before patching**: audit `monolith-file`, `long-method`, `deep-nesting`, and `churn_hotspots` in `preflight.py`; when a state machine or edge mode accumulates repeated bugs (especially with zero real non-test callers) or sibling modules maintain parallel mechanisms for the same lifecycle concern, prefer deleting the edge mode, tightening the invariant, or collapsing both paths into one owner over adding another local guard.
+- [ ] **Small cohesive classes & OOP encapsulation**: follow [patterns.md § Small abstractions with one owner](../code/patterns.md#small-abstractions-with-one-owner)—keep state, argument binding (`metaclass.__call__`/`__new__`), and public surfaces owned by the class itself (no external `inspect.signature` parameter sniffing, cross-module `OtherClass._private` access, or proxy `isinstance` ladders); make proxies honest by binding only supported public methods and marking host-only helpers `@local_only`; derive sibling modules, public methods, reserved sets, and dataclass fields dynamically instead of maintaining parallel hardcoded lists; audit `preflight.py`'s `brittle_hacks` (frame/layout/`PYTHONPATH`/string-type heuristics).
+- [ ] **Generalize, don't special-case**: follow [patterns.md § Generalize; don't special-case](../code/patterns.md#generalize-dont-special-case)—replace feature/model/env/backend `if/elif` chains with polymorphism, registries, specs, or subclass hooks; keep component specifics in their owning layer with no global monkey-patches.
+- [ ] **Extension points & sibling fit**: plug into existing registries/enums (`register_*`, `SupportedModel`, `validate_cfg`) and match the newest `main` sibling rather than legacy boilerplate.
+- [ ] **Boundary validation & dead code**: validate external inputs once at the boundary, not via internal `hasattr`/`getattr` or mock-appeasing guards—audit `preflight.py`'s `added_attr_probes` and `code/defensive-attr-probe` (reserve `hasattr`/`getattr` for optional third-party or runtime-version APIs); confirm every added or refactored product symbol, config key, or compat shim has a real non-test consumer.
+- [ ] **No defensive bloat**: flag unnecessary fallback paths, polling/cleanup threads, bypass flags, or growing locks and tracking sets (`lock-sprawl`, `bypass-kwargs`, `daemon-thread-sprawl` in `preflight.py`) added to work around invalid callers instead of enforcing ownership at the boundary ([patterns.md § No unnecessary protection code](../code/patterns.md#no-unnecessary-protection-code)). Make sure every `Suggested fix` changes or simplifies the design when ownership or abstraction is wrong, rather than adding defensive workarounds.
+- [ ] **Install, tooling & CI**: follow [install § Conventions](../install/SKILL.md#conventions) (component-agnostic `install.sh` and shared helpers, one requirements file per component, minimal shell/CI glue, `rlinf-cli` for install/train/eval/collect in CI and e2e); keep static YAMLs read-only for user fields and `.github/workflows/ci-tests.yml` filters non-redundant.
 
-A mismatch with how RLinf already does things, a bloated workaround, or dead boilerplate is a design defect, not a style nit.
+## reuse
 
-- [ ] Sibling: the PR follows the newest idiomatic implementation of the same kind on `main`: a model under `rlinf/models/embodiment/`, an env under `rlinf/envs/`, a runner under `rlinf/runners/`, a worker under `rlinf/workers/`, or an advantage, loss, or reward under `rlinf/algorithms/`. Check `git log "$BASE" -- <dir>` so you compare against current conventions rather than legacy boilerplate.
-- [ ] Patterns: every rule in [patterns.md § Design](../code/patterns.md#design) holds: no feature-specific branches in shared code, component code contained in its own files, small single-owner abstractions, fixes at the owning layer, no unnecessary protection code, a direct common path, and preserved behavior.
-- [ ] Extension points: the PR extends the registry or enum its component kind already has (`register_model`, `register_advantage`, `register_policy_loss`, `register_reward`, `SupportedModel`, `SupportedEnvType` with `get_env_cls()`, `validate_cfg`) instead of adding a parallel lookup or dynamic machinery.
-- [ ] Interfaces: a new component implements the interface its siblings implement. Workers subclass `Worker`, implement `initialize`, log with `self.log_info`, `self.log_warning`, and `self.log_error`, and launch through `create_group(...).launch(...)`. Embodied policies subclass `BasePolicy` and implement `default_forward`, `predict_action_batch`, and the algorithm-specific forwards they need.
-- [ ] Dead code: grep `main` and the PR for every new function, method, class, dataclass field, and config key, and flag those with no caller or consumer, such as copied legacy helpers (`make_*_example()`, `generate_observations()`), unused dataclass fields, and defensive branches for shapes or types the pipeline never produces.
-- [ ] Unnecessary changes: every changed line serves the PR's goal. Flag reformatting or renames in untouched code and install, Docker, or CI changes beyond what the new component needs.
-- [ ] YAML: a new file starts from a current sibling in `examples/` and keeps every value static, and code treats user-settable fields as read-only. A file that inherits a base config through Hydra `defaults` (for example `model/pi0_5@actor.model`) overrides only task-specific fields and does not re-declare unchanged defaults.
-- [ ] Hacks: no machine-specific paths, sleep-based synchronization, or monkey-patches; ask for a config- or env-driven version.
+- [ ] **Existing helpers**: reuse `main` helpers (`rlinf/utils/`, `rlinf/models/embodiment/`, `rlinf/envs/`, `rlinf/data/`, `requirements/install.sh` helpers, and shared doc partials like `_setup_common.rst`, `_model_path.rst`, `video_models.rst`). Cite `main:<path>:<line>` when flagging reuse.
 
-## reuse (question 6)
+## tests, docs, and docs-style
 
-- [ ] Duplication: new logic does not duplicate a helper or abstraction that already exists anywhere in the stack on `main`, such as `rlinf/utils/` (placement, checkpoint, distributed, data iterators, logging), `rlinf/models/embodiment/` (shared transforms, image parsing, action packing), `rlinf/envs/` (`prepare_actions`, wrappers), `rlinf/data/` (dataset writers and loaders), or the `requirements/install.sh` helpers (`clone_or_reuse_repo`, `install_lerobot`, `install_flash_attn`).
-- [ ] Citation: each reuse finding cites the existing helper as `main:<path>:<line>` and proposes reusing or extending it.
-- [ ] Comparison: when nothing should be reused, the review names the implementation it compared against.
+- [ ] **Tests**: deterministic tests that run real objects, real process groups, and real Ray workers through the public contract—flag mocks of internal RLinf classes unless forced by hardware limits, external vendor SDKs/services, or fault cases real objects cannot trigger reliably; check that tests fail without the change, run on CPU (`NO_ACCEL`) and non-NVIDIA runners unless hardware is required, and use `rlinf-cli` in e2e workflows; new models/envs ship install, Docker, e2e, CI filter, EN/ZH docs, and README entry.
+- [ ] **Docs & usability**: follow [docs § Check](../docs/SKILL.md#check) for accurate `rlinf-cli` commands, prerequisites, EN/ZH parity, plain English, native Chinese, H1/`index.rst`/sidebar consistency, and sibling alignment; fix YAML defaults or scripts instead of adding prose workarounds.
 
-## tests, docs, and docs-style (questions 3, 7, and 8)
+## style
 
-These come from the area checks of step 6: [code § Check](../code/SKILL.md#check) for unit tests, mocks, markers, and CI path filters; [install § Check](../install/SKILL.md#check) for install, Docker, and e2e wiring; and [docs § Check](../docs/SKILL.md#check) for docs against code, EN/ZH parity, README highlights, asset references, and the reading of every changed page against the style guide. Two checks stay with the review, because they need the whole PR in view:
-
-- [ ] Coverage: a user-facing change has a unit or e2e test that fails without the change, so a reviewer can validate that it works.
-- [ ] Completeness: a new model or env comes with an install path, a Docker stage where comparable targets have one, an e2e config, CI coverage, a recipe page in both languages, and a README highlight; a large new dependency (a Docker image, model, or dataset) comes with a maintainer ping.
-
-## style (question 9)
-
-Flag only real problems; do not pad the review. Lint, formatting, package layout, and license headers come from the code check, and code conventions from [patterns.md § Code](../code/patterns.md#code).
-
-- [ ] Commits: every commit has a `Signed-off-by:` trailer and a Conventional Commits subject, `<type>(<scope>): <description>`.
-- [ ] PR title and description: the title follows Conventional Commits, the Description and Checklist sections are filled, and a change that can affect performance or stability shows its test results (curves for training changes). `python3 .agents/skills/create-pr/lint_pr.py lint --pr <N>` checks the form.
+- [ ] **Commits & PR metadata**: `Signed-off-by:` and Conventional Commits; valid PR title, filled Description/Checklist, and training curves when behavior can move curves (`lint_pr.py lint --pr <N>`).

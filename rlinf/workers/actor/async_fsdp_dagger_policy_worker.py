@@ -20,7 +20,7 @@ import time
 import torch
 
 from rlinf.scheduler import Worker
-from rlinf.utils.metric_utils import append_to_dict, compute_split_num
+from rlinf.utils.metric_utils import append_to_dict
 from rlinf.workers.actor.fsdp_dagger_policy_worker import EmbodiedDAGGERFSDPPolicy
 
 
@@ -62,17 +62,21 @@ class AsyncEmbodiedDAGGERFSDPPolicy(EmbodiedDAGGERFSDPPolicy):
         ``algorithm.dagger.online_lerobot.finalize_interval`` and are not part of training
         readiness.
         """
-        while not self.should_stop:
-            received_any = self._recv_lerobot_episodes_from_channel(input_channel)
-            if self.dataset.is_ready():
-                self._ensure_lerobot_loader()
-            if not received_any:
-                time.sleep(0.1)
+        try:
+            while not self.should_stop:
+                received_any = self._recv_lerobot_episodes_from_channel(input_channel)
+                if self.dataset.is_ready():
+                    self._ensure_lerobot_loader()
+                if not received_any:
+                    time.sleep(0.1)
+        except Exception as exc:
+            # The training loop must see a failed receiver even with a full dataset.
+            if self._lerobot_archive_error is None:
+                self._lerobot_recv_error = exc
+                self._logger.exception("Online LeRobot receiver stopped.")
 
     def _recv_rollout_thread_main(self, input_channel):
-        send_num = self._component_placement.get_world_size("env") * self.stage_num
-        recv_num = self._component_placement.get_world_size("actor")
-        split_num = compute_split_num(send_num, recv_num)
+        split_num = self._rollout_geometry.shards_per_actor()
         while not self.should_stop:
             for _ in range(split_num):
                 trajectory = input_channel.get()

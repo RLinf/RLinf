@@ -23,8 +23,7 @@ import torch
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 
-from rlinf.envs import get_env_cls
-from rlinf.envs.action_utils import prepare_actions
+from rlinf.envs import ActionContext, EnvRegistry
 from rlinf.envs.sim.geniesim import geniesim_env
 from rlinf.envs.sim.geniesim.geniesim_env import GenieSimEnv, wrap_geniesim_observation
 from rlinf.envs.sim.geniesim.resolvers import (
@@ -266,7 +265,7 @@ def simulator(monkeypatch):
 
 
 def test_registration_and_observation_action_contract():
-    assert get_env_cls("geniesim") is GenieSimEnv
+    assert EnvRegistry.get("geniesim").resolve_env_cls() is GenieSimEnv
     raw = _VecEnv(_Client())
     raw.init({"num_envs": 2})
     obs = wrap_geniesim_observation(raw._observation())
@@ -276,7 +275,7 @@ def test_registration_and_observation_action_contract():
     assert obs["task_descriptions"] == ["pick a block", "pick a block"]
 
     actions = np.zeros((2, 3, 16), dtype=np.float64)
-    assert prepare_actions(actions, "geniesim", "openpi", 3, 16) is actions
+    assert ActionContext.to_numpy(actions) is actions
 
 
 def test_reset_and_action_chunk_match_env_worker_contract(simulator):
@@ -444,6 +443,7 @@ def test_ignore_terminations_still_truncates(simulator, batched):
 
 
 def _worker_for_env(env, cfg):
+    from rlinf.envs.layout import EnvAssignment
     from rlinf.workers.env.env_worker import EnvWorker
 
     worker = object.__new__(EnvWorker)
@@ -452,6 +452,8 @@ def _worker_for_env(env, cfg):
     cfg.env_type = "geniesim"
     cfg.ignore_terminations = False
     worker.cfg = OmegaConf.create({"env": {"train": cfg, "eval": cfg}})
+    worker.train_assignment = EnvAssignment(None, worker.cfg.env.train, 0, 1)
+    worker.eval_assignment = EnvAssignment(None, worker.cfg.env.eval, 0, 1)
     worker.model_cfg = OmegaConf.create(
         {
             "model_type": "openpi",

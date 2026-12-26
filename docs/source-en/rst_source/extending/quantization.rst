@@ -73,13 +73,13 @@ The directory responsibilities are:
      backends/       # Abstract interface, format implementations, compatibility checks
      kernels/        # CUDA/FlashInfer wrappers and Triton kernels
      layers/         # Shared native/fake Linear and derived weight buffers
-     algorithms/     # Sampling events, frozen anchors, PPO correction
+     algorithms/     # Importance sampling settings and PPO loss arguments
      models/openpi/  # Model targets, parameter views, and projection replacements
 
 Register Both Responsibilities Once
 -----------------------------------
 
-Config validation runs in the CPU driver. Validation callbacks and registration do not load models or inference backends; the RLinf base package itself depends on PyTorch. A lazy factory constructs execution callbacks inside each worker. Put this registration in an extension module such as my_policy_qat. Call its register() explicitly in the driver before validate_cfg, and set ``RLINF_EXT_MODULE=my_policy_qat`` so each worker loads the same registration. The standard entry point does not load that environment variable before config validation.
+Put the following code in your Python package's initializer. The driver validates the config before loading the model. Each worker builds the adapter when it needs to replace the projections.
 
 .. code-block:: python
 
@@ -104,16 +104,11 @@ Config validation runs in the CPU driver. Validation callbacks and registration 
    def register():
        register_quantization_model("my_policy", validate_model_config, build_adapter)
 
-The standard-library cache decorator makes register() run once per process, avoiding duplicate registration when workers initialize more than once. In a custom training entry point, register before calling the existing entry point.
+Set the environment variable before launching RLinf. The driver calls ``register()`` before validating the config, and each worker registers the same adapter.
 
-.. code-block:: python
+.. code-block:: bash
 
-   from my_policy_qat import register
-   from examples.embodiment.train_embodied_agent import main
-
-   if __name__ == "__main__":
-       register()
-       main()
+   export RLINF_EXT_MODULE=my_policy_qat
 
 The validator takes a model config, a correction spec, and a scope. During
 training, RLinf calls it for ``actor.model`` and ``rollout.model`` and compares

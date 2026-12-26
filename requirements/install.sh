@@ -35,6 +35,9 @@ PLATFORM_TORCH_STR=""
 # into pyproject.toml so `uv sync` resolves torch/torchvision/torchaudio from
 # this index (UV_TORCH_BACKEND alone only affects `uv pip install` /  `uv add`).
 PLATFORM_TORCH_INDEX=""
+# "simple" for a PEP 503 index, "flat" for a plain wheel listing. Set to flat
+# by apply_env_torch_source.
+PLATFORM_TORCH_INDEX_FORMAT="simple"
 # Package names routed through PLATFORM_TORCH_INDEX. Must include any transitive
 # deps that only live on the platform-specific index (e.g. pytorch-triton-rocm
 # for ROCm). Set per-platform by configure_<platform>.
@@ -76,6 +79,13 @@ PLATFORM_RELAX_TORCHCODEC=0
 # (e.g. `"evdev<1.9"` on Ascend where newer evdev fails to build against
 # older kernel headers). Set per-platform by configure_<platform>.
 PLATFORM_EXTRA_OVERRIDES=()
+# Override entries that replace the project-wide pin for the same package
+# (that pin is removed first). apply_torch_override adds the ones a torch
+# version needs.
+ENV_OVERRIDE_REPLACEMENTS=()
+# torchvision version an environment pairs with its torch when that index does
+# not follow torchvision's usual numbering. Set by apply_env_torch_source.
+ENV_TORCHVISION_VERSION=""
 # Extra entries (full PEP 508 specifiers) inserted into the pyproject.toml
 # `constraint-dependencies` array by apply_torch_override. Unlike
 # PLATFORM_EXTRA_OVERRIDES, constraints intersect with constituent package
@@ -111,7 +121,7 @@ DEFAULT_BACKEND_NVIDIA="auto"
 # Add new platforms by extending SUPPORTED_PLATFORMS, defining
 # configure_<platform> + install_<platform>_extras, and routing in their
 # respective dispatchers below.
-SUPPORTED_PLATFORMS=("nvidia" "amd" "ascend" "musa" "kunlun" "biren" "metax")
+SUPPORTED_PLATFORMS=("nvidia" "amd" "ascend" "musa" "kunlun" "biren" "metax" "iluvatar")
 TEST_BUILD=${TEST_BUILD:-0}
 UNINSTALL_FA4=${UNINSTALL_FA4:-0}
 # Set by select_flash_attn_variant: 1 when this venv keeps FA4 and skips FA2.
@@ -126,11 +136,19 @@ USE_MIRRORS=0
 # where it defaults to https://gh-proxy.com/ (see setup_mirror).
 GITHUB_PREFIX="${GITHUB_PREFIX:-}"
 NO_ROOT=0
-NO_INSTALL_RLINF_CMD="--no-install-project"
+# Install RLinf editable by default inside a full repository checkout so the
+# `rlinf` CLI entry point is available in the venv. Docker builds only copy
+# pyproject.toml and requirements/, so they automatically stay --no-install-project.
+REPO_ROOT="$(dirname "$SCRIPT_DIR")"
+if [ -d "$REPO_ROOT/rlinf" ] && [ -f "$REPO_ROOT/README.md" ] && [ -f "$REPO_ROOT/LICENSE" ]; then
+    NO_INSTALL_RLINF_CMD=""
+else
+    NO_INSTALL_RLINF_CMD="--no-install-project"
+fi
 SUPPORTED_TARGETS=("embodied" "agentic" "docs")
 SUPPORTED_ENGINES=("sglang" "vllm" "phyai")
-SUPPORTED_MODELS=("openvla" "openvla-oft" "openpi" "psi0" "pi0_fast" "gr00t" "gr00t_n1d6" "gr00t_n1d7" "dexbotic" "starvla" "lingbotvla" "lingbotvlav2" "dreamzero" "fastwam" "cosmos3" "qwen3_vl" "abot_m0" "molmoact2" "evo1" "diffusion" "sglang")
-SUPPORTED_ENVS=("behavior" "maniskill_libero" "libero" "metaworld" "calvin" "isaaclab" "robocasa" "robocasa365" "franka" "franka-ros" "frankasim" "robotwin" "robodojo" "habitat" "opensora" "wan" "genesis" "geniesim" "xsquare_turtle2" "liberopro" "liberoplus" "roboverse" "embodichain" "d4rl" "mujoco_warp" "dosw1" "gim_arm" "so101" "lekiwi" "piper" "arx5" "yam" "dummy" "polaris" "simple" "robolab")
+SUPPORTED_MODELS=("openvla" "openvla-oft" "openpi" "psi0" "pi0_fast" "gr00t" "gr00t_n1d6" "gr00t_n1d7" "dexbotic" "starvla" "lingbotvla" "lingbotvlav2" "dreamzero" "fastwam" "cosmos3" "openwam" "qwen3_vl" "abot_m0" "molmoact2" "evo1" "diffusion")
+SUPPORTED_ENVS=("behavior" "maniskill_libero" "libero" "metaworld" "calvin" "isaaclab" "robocasa" "robocasa365" "franka" "franka-ros" "frankasim" "robotwin" "rmbench" "robodojo" "habitat" "opensora" "wan" "genesis" "geniesim" "xsquare_turtle2" "liberopro" "liberoplus" "roboverse" "embodichain" "d4rl" "mujoco_warp" "dosw1" "gim_arm" "so101" "lekiwi" "piper" "arx5" "ur5e" "yam" "dummy" "polaris" "supermimic" "simple" "robolab" "dexjoco")
 
 #=======================Utility Functions=======================
 
@@ -156,15 +174,18 @@ Common options:
                            torchcodec is left untouched. Patches pyproject.toml in place for the
                            duration of the install; the original is restored on exit. On
                            --platform amd, defaults to the lowest torch version with a matching
-                           +rocm<version> wheel on https://download.pytorch.org/whl/torch/.
+                           +rocm<version> wheel on https://download.pytorch.org/whl/torch/,
+                           unless the model or environment selects its own recipe.
     --engine <name>        Rollout engine: sglang or vllm for target=agentic (default: sglang),
-                           or phyai for target=embodied (requires --model openpi --env libero).
+                           or sglang / phyai for target=embodied (phyai requires
+                           --model openpi --env libero; sglang supports standalone
+                           --env libero|maniskill_libero or --model cosmos3).
                            One venv holds one engine -- they pin the
                            same kernel libraries to different versions, so run install.sh
                            twice with different --venv to get both.
     --sglang <version>     Override sglang version (e.g., 0.5.4). Must be one of the
                            versions in requirements/agentic/; torch is derived from it.
-                           Applies to target agentic and to --model sglang / qwen3_vl.
+                           Applies to target agentic, embodied --engine sglang, and --model qwen3_vl.
     --vllm <version>       Override vllm version (e.g., 0.23.0). Must be one of the
                            versions in requirements/agentic/.
     --transformers <version> Override transformers version (e.g., 4.57.1). Patches
@@ -172,13 +193,14 @@ Common options:
     --platform <name>      Hardware platform: nvidia (default, fully tested), amd (experimental,
                            ROCm), ascend (experimental, NPU), musa (experimental, Moore
                            Threads), kunlun (experimental, Kunlunxin), biren (experimental,
-                           SUPA), or metax (experimental, MetaX MACA). Sets UV_TORCH_BACKEND
-                           where applicable (auto / rocm<version> / cpu); export
-                           UV_TORCH_BACKEND yourself to bypass (e.g.
-                           UV_TORCH_BACKEND=cu124). Ascend uses CPU torch from PyPI and adds
-                           torch-npu in install_ascend_extras. MUSA, Biren, and MetaX install
-                           no torch: run inside the corresponding vendor runtime and reuse its
-                           torch stack via a --system-site-packages venv. KUNLUN clones the
+                           SUPA), metax (experimental, MetaX MACA), or iluvatar
+                           (experimental, CoreX). Sets UV_TORCH_BACKEND where applicable
+                           (auto / rocm<version> / cpu); export UV_TORCH_BACKEND yourself
+                           to bypass (e.g. UV_TORCH_BACKEND=cu124). Ascend uses CPU torch
+                           from PyPI and adds torch-npu in install_ascend_extras. MUSA,
+                           Biren, MetaX, and Iluvatar install no torch: run inside the
+                           corresponding vendor runtime and reuse its torch stack via a
+                           --system-site-packages venv. KUNLUN clones the
                            training-suite image's complete torch environment into --venv using
                            /opt/clone-uv-env.sh, so torch/torch-kunlun and their dependencies
                            are reused.
@@ -186,8 +208,9 @@ Common options:
                            system (/opt/rocm/.info/version, hipconfig, rocminfo). Composes
                            UV_TORCH_BACKEND=rocm<version>. Ignored on other platforms.
     --python <version>     Python version for the venv (e.g. 3.11.14). Defaults to 3.11.14,
-                           or 3.12.12 for agentic on the torch 2.11 stack.
-                           Must be >=3.10. Some envs (behavior, d4rl) require 3.10 and will override this.
+                           3.12 for arx5, or 3.12.12 for agentic on the mcore 0.18 stack
+                           (torch 2.11 / 2.14). Must be >=3.10. Some envs (behavior, d4rl)
+                           require 3.10 and will override this.
     --use-mirror           Use mirrors for faster downloads. GitHub downloads go through
                            the proxy in the GITHUB_PREFIX environment variable
                            (default https://gh-proxy.com/).
@@ -200,7 +223,8 @@ Common options:
     --no-natten            Skip natten install. Useful when no SHI-Labs wheel matches the
                            installed torch x cuda x python combo; install manually from
                            https://whl.natten.org instead.
-    --install-rlinf        Install RLinf itself into the python.
+    --install-rlinf        Install RLinf itself into the python (default in a repo checkout).
+    --no-install-rlinf     Skip installing RLinf itself (--no-install-project).
 EOF
 }
 
@@ -321,6 +345,10 @@ parse_args() {
                 NO_INSTALL_RLINF_CMD=""
                 shift
                 ;;
+            --no-install-rlinf)
+                NO_INSTALL_RLINF_CMD="--no-install-project"
+                shift
+                ;;
             --no-flash-attn)
                 DISABLE_FLASH_ATTN=1
                 shift
@@ -376,24 +404,45 @@ validate_engine() {
     [ -z "$ENGINE" ] && return 0
 
     if [ "$TARGET" = "embodied" ]; then
-        if [ "$ENGINE" != "phyai" ]; then
-            echo "target=embodied supports only --engine phyai." >&2
-            exit 1
-        fi
-        if [ "$MODEL" != "openpi" ] || [ "$ENV_NAME" != "libero" ]; then
-            echo "--engine phyai currently requires --model openpi --env libero." >&2
-            exit 1
-        fi
-        if [ "$PLATFORM" != "nvidia" ]; then
-            echo "--engine phyai currently requires --platform nvidia." >&2
-            exit 1
-        fi
-        local py_major py_minor _py_patch
-        IFS='.' read -r py_major py_minor _py_patch <<< "$PYTHON_VERSION"
-        if [ "$py_major" -lt 3 ] || { [ "$py_major" -eq 3 ] && [ "$py_minor" -lt 12 ]; }; then
-            echo "--engine phyai requires Python >=3.12 (got ${PYTHON_VERSION})." >&2
-            exit 1
-        fi
+        case "$ENGINE" in
+            phyai)
+                if [ "$MODEL" != "openpi" ] || [ "$ENV_NAME" != "libero" ]; then
+                    echo "--engine phyai currently requires --model openpi --env libero." >&2
+                    exit 1
+                fi
+                if [ "$PLATFORM" != "nvidia" ]; then
+                    echo "--engine phyai currently requires --platform nvidia." >&2
+                    exit 1
+                fi
+                local py_major py_minor _py_patch
+                IFS='.' read -r py_major py_minor _py_patch <<< "$PYTHON_VERSION"
+                if [ "$py_major" -lt 3 ] || { [ "$py_major" -eq 3 ] && [ "$py_minor" -lt 12 ]; }; then
+                    echo "--engine phyai requires Python >=3.12 (got ${PYTHON_VERSION})." >&2
+                    exit 1
+                fi
+                ;;
+            sglang)
+                if [ -n "$MODEL" ] && [ "$MODEL" != "cosmos3" ]; then
+                    echo "--engine sglang under target=embodied currently supports --model cosmos3 or no --model (got --model ${MODEL})." >&2
+                    exit 1
+                fi
+                if [ -n "$SGLANG_VERSION" ] && [ "$SGLANG_VERSION" != "$EMBODIED_SGLANG_VERSION" ]; then
+                    echo "--engine sglang under target=embodied pins SGLang ${EMBODIED_SGLANG_VERSION} (got --sglang ${SGLANG_VERSION})." >&2
+                    exit 1
+                fi
+                case "$ENV_NAME" in
+                    libero|maniskill_libero) ;;
+                    *)
+                        echo "--engine sglang under target=embodied currently requires --env libero or --env maniskill_libero (got '${ENV_NAME}')." >&2
+                        exit 1
+                        ;;
+                esac
+                ;;
+            *)
+                echo "target=embodied supports only --engine sglang or --engine phyai." >&2
+                exit 1
+                ;;
+        esac
     elif [ "$TARGET" = "agentic" ]; then
         if [ "$ENGINE" = "phyai" ]; then
             echo "--engine phyai is supported only with target=embodied." >&2
@@ -1023,6 +1072,10 @@ configure_musa() {
     PLATFORM_VENDOR_DISTS=(torch torch_musa torchvision torchaudio flash_attn)
     # Ray also comes from the image.
     PLATFORM_UV_SYNC_ARGS+=("--no-install-package" "ray")
+    # The MUSA image ships Python 3.10 and torchao 0.9.0; peft 0.19-0.21 raises
+    # ImportError on any LoRA injection when torchao < 0.16 (huggingface/peft#3964),
+    # and peft 0.22+ requires Python 3.11.
+    PLATFORM_EXTRA_CONSTRAINTS+=("peft<0.19")
 }
 
 configure_biren() {
@@ -1124,6 +1177,14 @@ EOF
     echo "[install.sh] kunlun: using ${VENV_DIR} (python=${PYTHON_VERSION}, torch=${image_torch})."
 }
 
+configure_iluvatar() {
+    # CoreX PyTorch is CUDA-API-compatible and already installed for the
+    # vendor Python. Keep that wheel.
+    configure_vendor_torch_platform iluvatar \
+        "install the vendor CoreX PyTorch for this Python before install.sh."
+    PLATFORM_VENDOR_DISTS=(torch torchvision torchaudio flash_attn triton)
+}
+
 configure_metax() {
     # The CUDA-compatible MACA build of torch ships preinstalled in the
     # MetaX MACA base image; it drives MACA devices through the standard
@@ -1160,14 +1221,45 @@ apply_env_default_torch() {
     local env_torch=""
     case "$ENV_NAME" in
         behavior) env_torch="2.5.1" ;;
+        supermimic)
+            case "$PLATFORM" in
+                # mjlab 8bb2bc9 requires torch>=2.14.0.
+                nvidia) env_torch="2.14.0" ;;
+                # Community MI300X recipe with mjlab 1.2.0 / mujoco-warp 3.8.1.
+                amd) env_torch="2.9.1" ;;
+            esac
+            ;;
         robolab) env_torch="2.7.1" ;;
         simple) env_torch="2.7.0" ;;
         robodojo) env_torch="2.7.0" ;;
+        rmbench) [ -n "$MODEL" ] || env_torch="2.6.0" ;;
     esac
     if [ -n "$env_torch" ]; then
         TORCH_VERSION="$env_torch"
         echo "[install.sh] Environment '${ENV_NAME}' pins torch ${TORCH_VERSION}; overriding the project default."
     fi
+}
+
+# Envs whose torch wheels come from another index than the platform's replace
+# the PLATFORM_TORCH_* settings here. It runs after configure_platform, which
+# resolves the ROCm version these indexes are named after.
+apply_env_torch_source() {
+    case "$ENV_NAME:$PLATFORM" in
+        supermimic:amd)
+            # Radeon wheels carry build-specific local versions, unlike PyTorch's
+            # +rocmX.Y tags. Public version pins accept those local suffixes.
+            local rocm_release
+            rocm_release=$(printf '%s' "$ROCM_VERSION" | cut -d. -f1,2)
+            PLATFORM_TORCH_STR=""
+            PLATFORM_TORCH_INDEX="https://repo.radeon.com/rocm/manylinux/rocm-rel-${rocm_release}/"
+            PLATFORM_TORCH_INDEX_FORMAT="flat"
+            PLATFORM_TORCH_PACKAGES=("torch" "torchvision" "triton")
+            # ROCm 7.2's Radeon release pairs torch 2.9.1 with torchvision 0.24.0.
+            if [ "$TORCH_VERSION" = "2.9.1" ]; then
+                ENV_TORCHVISION_VERSION="0.24.0"
+            fi
+            ;;
+    esac
 }
 
 configure_platform() {
@@ -1189,6 +1281,7 @@ configure_platform() {
         kunlun)  configure_kunlun ;;
         biren)   configure_biren ;;
         metax)   configure_metax ;;
+        iluvatar) configure_iluvatar ;;
     esac
     echo "[install.sh] platform=${PLATFORM}, UV_TORCH_BACKEND=${UV_TORCH_BACKEND:-<unset>}"
 }
@@ -1287,6 +1380,8 @@ install_ascend_tensorflow_pins() {
 #   $2: hint printed when torch or the extension is missing.
 #   $3: hint printed when the extension reports no device.
 install_vendor_torch_extras() {
+    # An empty module means the vendor torch is CUDA-API-compatible and has no
+    # sidecar import. The device check then uses torch.cuda.
     VENDOR_MODULE="$1" MISSING_HINT="$2" NO_DEVICE_HINT="$3" PLATFORM="$PLATFORM" python - <<'EOF'
 import importlib
 import importlib.metadata as metadata
@@ -1295,11 +1390,11 @@ import sys
 
 platform = os.environ["PLATFORM"]
 module = os.environ["VENDOR_MODULE"]
-device = module.removeprefix("torch_")
+device = module.removeprefix("torch_") if module else "cuda"
 
 # Checkable without a device, unlike `import torch`.
 missing = []
-for name in ("torch", module):
+for name in ("torch",) if not module else ("torch", module):
     try:
         metadata.distribution(name)
     except metadata.PackageNotFoundError:
@@ -1317,7 +1412,8 @@ if missing:
 try:
     import torch
 
-    importlib.import_module(module)
+    if module:
+        importlib.import_module(module)
     available = getattr(torch, device).is_available()
 except Exception as exc:
     print(
@@ -1332,17 +1428,23 @@ else:
             f"[install.sh] {platform}: torch {torch.__version__}, "
             f"{getattr(torch, device).device_count()} device(s)"
         )
-    else:
+    elif module:
         print(
             f"[install.sh] WARNING: {module} is installed but reports no "
             f"available {device.upper()} device. {os.environ['NO_DEVICE_HINT']}",
             file=sys.stderr,
         )
+    else:
+        print(
+            f"[install.sh] WARNING: {os.environ['NO_DEVICE_HINT']}",
+            file=sys.stderr,
+        )
 EOF
 
-    # These are renamed between torch releases (nvidia-cuda-runtime-cu12 ->
-    # nvidia-cuda-runtime -> ...), so sweep by prefix. nvidia-ml-py is a
-    # pure-python NVML binding others import defensively, so keep it.
+    # nvidia-* CUDA wheels can pull an upstream CUDA torch in behind a vendor
+    # build. nvidia-ml-py is a pure-python NVML binding others import
+    # defensively, so keep it. Names change between torch releases, so match
+    # by prefix.
     local cuda_pkgs
     cuda_pkgs=$(uv pip list --format json 2>/dev/null \
         | grep -oE '"name":"[^"]+"' \
@@ -1355,6 +1457,12 @@ EOF
         # shellcheck disable=SC2086
         uv pip uninstall $cuda_pkgs || true
     fi
+}
+
+install_iluvatar_extras() {
+    install_vendor_torch_extras "" \
+        "Install the vendor CoreX PyTorch for this Python before install.sh." \
+        "CoreX torch is installed but torch.cuda reports no device."
 }
 
 install_musa_extras() {
@@ -1507,6 +1615,7 @@ install_platform_extras() {
         kunlun)  install_kunlun_extras ;;
         biren)   install_biren_extras ;;
         metax)   install_metax_extras ;;
+        iluvatar) install_iluvatar_extras ;;
     esac
 }
 
@@ -1521,7 +1630,7 @@ restore_pyproject() {
 }
 
 AGENTIC_DEFAULT_ENGINE="sglang"
-# agentic is validated with 0.5.12.post1 (torch 2.11); `--model sglang` uses 0.5.19 (torch 2.13).
+# agentic is validated with 0.5.12.post1 (torch 2.11); embodied `--engine sglang` uses 0.5.19 (torch 2.13).
 AGENTIC_DEFAULT_SGLANG_VERSION="0.5.12.post1"
 EMBODIED_SGLANG_VERSION="0.5.19"
 
@@ -1551,6 +1660,7 @@ sglang_torch_version() {
         0.4.6.post5) echo "2.6.0" ;;
         0.5.2|0.5.4) echo "2.8.0" ;;
         0.5.19)      echo "2.13.0" ;;
+        0.5.22)      echo "2.14.1" ;;
         *)           echo "-" ;;
     esac
 }
@@ -1563,8 +1673,10 @@ agentic_torch_for_engine() {
     esac
 }
 
-engine_needs_torch211() {
-    [ "$(agentic_torch_for_engine)" = "-" ]
+engine_uses_mcore018_stack() {
+    local torch_ver
+    torch_ver=$(agentic_torch_for_engine)
+    [ "$torch_ver" = "-" ] || [ "$torch_ver" = "2.14.1" ]
 }
 
 agentic_cuda_line() {
@@ -1608,7 +1720,29 @@ install_engine_requirements() {
             "$req" > "$rewritten_req"
         pip_req="$rewritten_req"
     fi
-    env -u UV_TORCH_BACKEND uv pip install "${index_args[@]}" -r "$pip_req"
+    # Keep the venv's already-installed torch stack pinned so extra-index
+    # resolution cannot silently downgrade torch/torchvision/triton.
+    local constraint_file="" constraint_args=()
+    constraint_file=$(mktemp)
+    PLATFORM_TORCH_INDEX="${PLATFORM_TORCH_INDEX:-}" python - <<'EOF' > "$constraint_file"
+import importlib.metadata as md
+import os
+
+has_torch_index = bool(os.environ.get("PLATFORM_TORCH_INDEX"))
+for pkg in ("torch", "torchvision", "torchaudio", "torchcodec", "triton"):
+    try:
+        ver = md.version(pkg)
+    except md.PackageNotFoundError:
+        continue
+    if not has_torch_index and "+" in ver:
+        ver = ver.split("+", 1)[0]
+    print(f"{pkg}=={ver}")
+EOF
+    if [ -s "$constraint_file" ]; then
+        constraint_args=(-c "$constraint_file")
+    fi
+    env -u UV_TORCH_BACKEND uv pip install "${index_args[@]}" "${constraint_args[@]}" -r "$pip_req"
+    rm -f "$constraint_file"
     [ -n "$rewritten_req" ] && rm -f "$rewritten_req"
     if [ -n "$engine_specs" ]; then
         engine_req=$(mktemp)
@@ -1668,7 +1802,7 @@ apply_agentic_torch_default() {
     local torch_ver
     torch_ver=$(agentic_torch_for_engine)
     if [ "$torch_ver" = "2.13.0" ]; then
-        echo "[install.sh] $(effective_engine) $(effective_engine_version) runs on torch ${torch_ver}, which the agentic Megatron stack is not built for; it is installed by 'embodied --model sglang'." >&2
+        echo "[install.sh] $(effective_engine) $(effective_engine_version) runs on torch ${torch_ver}, which the agentic Megatron stack is not built for; it is installed by 'embodied --engine sglang'." >&2
         exit 1
     fi
     # --torch wins; on AMD, configure_amd derives torch from the ROCm version.
@@ -1684,18 +1818,29 @@ apply_model_default_torch() {
     [ "$TARGET" = "embodied" ] || return 0
     [ -z "$TORCH_VERSION" ] || return 0
     local model_torch="-"
-    case "$MODEL" in
-        openpi)
-            if [ "$ENV_NAME" = "yam" ]; then
-                # OpenPI 0.1.1 requires torch 2.7.1; sync its matching vision/codec stack.
-                model_torch="2.7.1"
-            fi
-            ;;
-        sglang) model_torch=$(sglang_torch_version "${SGLANG_VERSION:-$EMBODIED_SGLANG_VERSION}") ;;
-    esac
+    if [ "$ENGINE" = "sglang" ]; then
+        model_torch=$(sglang_torch_version "${SGLANG_VERSION:-$EMBODIED_SGLANG_VERSION}")
+    else
+        case "$MODEL" in
+            openpi)
+                if [ "$ENV_NAME" = "yam" ] || [ "$ENV_NAME" = "arx5" ] || [ "$ENV_NAME" = "ur5e" ] || [ "$ENV_NAME" = "rmbench" ]; then
+                    # OpenPI 0.1.1 requires torch 2.7.1; sync its matching vision/codec stack.
+                    model_torch="2.7.1"
+                fi
+                ;;
+        esac
+    fi
     [ "$model_torch" != "-" ] || return 0
     TORCH_VERSION="$model_torch"
-    echo "[install.sh] Model '${MODEL}' pins torch ${TORCH_VERSION}; overriding the project default (pass --torch to override)."
+    echo "[install.sh] Embodied target (${MODEL:-env-only}${ENGINE:+, engine=${ENGINE}}) pins torch ${TORCH_VERSION}; overriding the project default (pass --torch to override)."
+}
+
+# Succeeds when torch $1 (2.Y.Z) needs setuptools>=77.0.3 (torch >= 2.14).
+torch_needs_setuptools77() {
+    local tmaj tmin _rest
+    IFS='.' read -r tmaj tmin _rest <<< "$1"
+    [[ "$tmaj" =~ ^[0-9]+$ ]] && [[ "$tmin" =~ ^[0-9]+$ ]] || return 1
+    [ "$tmaj" -gt 2 ] || { [ "$tmaj" -eq 2 ] && [ "$tmin" -ge 14 ]; }
 }
 
 apply_torch_override() {
@@ -1719,6 +1864,12 @@ apply_torch_override() {
         IFS='.' read -r _tmaj _tmin _tpatch <<< "$_eff_torch"
         _torchcodec_spec=$(derive_torchcodec_spec "$_tmaj" "$_tmin")
     fi
+    if torch_needs_setuptools77 "$_eff_torch" \
+        && [[ ! " ${ENV_OVERRIDE_REPLACEMENTS[*]} " =~ " setuptools" ]]; then
+        # torch 2.14 requires setuptools>=77.0.3, above the project-wide
+        # setuptools<75.9 override; setuptools 82 removes pkg_resources.
+        ENV_OVERRIDE_REPLACEMENTS+=("setuptools>=77.0.3,<82")
+    fi
     if [ -f "$PYPROJECT_FILE" ]; then
         _cur_torchcodec=$(sed -nE 's/.*"(torchcodec[<>=!][^"]*)".*/\1/p' "$PYPROJECT_FILE" | head -1)
     fi
@@ -1733,6 +1884,7 @@ apply_torch_override() {
     if [ "$needs_torch_rewrite" -eq 0 ] \
         && [ "$PLATFORM_RELAX_TORCHCODEC" -ne 1 ] \
         && [ ${#PLATFORM_EXTRA_OVERRIDES[@]} -eq 0 ] \
+        && [ ${#ENV_OVERRIDE_REPLACEMENTS[@]} -eq 0 ] \
         && [ ${#PLATFORM_EXTRA_CONSTRAINTS[@]} -eq 0 ] \
         && [ ${#PLATFORM_EXCLUDE_DEPS[@]} -eq 0 ]; then
         return 0
@@ -1755,7 +1907,11 @@ apply_torch_override() {
     # Replace the default protobuf override rather than adding a conflicting
     # second pin. The same policy is enforced after all model/env installs.
     sed -i -E '/^override-dependencies = \[/,/^\]/ { /"protobuf[<>=!]/d; }' "$PYPROJECT_FILE"
-    local extra_overrides=("${RAY_COMPAT_DEPS[@]}" "${PLATFORM_EXTRA_OVERRIDES[@]}")
+    local replacement
+    for replacement in "${ENV_OVERRIDE_REPLACEMENTS[@]}"; do
+        sed -i -E "/^override-dependencies = \\[/,/^\\]/ { /\"${replacement%%[<>=!~;]*}[<>=!~]/d; }" "$PYPROJECT_FILE"
+    done
+    local extra_overrides=("${RAY_COMPAT_DEPS[@]}" "${PLATFORM_EXTRA_OVERRIDES[@]}" "${ENV_OVERRIDE_REPLACEMENTS[@]}")
     if [ ${#extra_overrides[@]} -gt 0 ]; then
         # Insert each extra override right after the opening bracket of the
         # override-dependencies array. Done in reverse so the final order
@@ -1849,6 +2005,10 @@ apply_torch_override() {
         fi
     fi
 
+    if [ -n "$ENV_TORCHVISION_VERSION" ]; then
+        torchvision_version="$ENV_TORCHVISION_VERSION"
+    fi
+
     local torch_pin="${torch_version}${PLATFORM_TORCH_STR}"
     local torchvision_pin="${torchvision_version}${PLATFORM_TORCH_STR}"
     local torchaudio_pin="${torchaudio_version}${PLATFORM_TORCH_STR}"
@@ -1871,7 +2031,8 @@ apply_torch_override() {
         # any already declared there). Appended to the file so the existing
         # trap restores the original on exit.
         for pkg in "${PLATFORM_TORCH_PACKAGES[@]}"; do
-            if grep -qE "^[[:space:]]*\"${pkg}\\b" "$PYPROJECT_FILE"; then
+            if sed -n '/^dependencies = \[/,/^\]/p' "$PYPROJECT_FILE" \
+                | grep -qE "^[[:space:]]*\"${pkg}\\b"; then
                 continue
             fi
             sed -i "/^dependencies = \\[\$/a\\    \"${pkg}\"," "$PYPROJECT_FILE"
@@ -1882,6 +2043,9 @@ apply_torch_override() {
             echo "[[tool.uv.index]]"
             echo "name = \"pytorch-platform\""
             echo "url = \"${PLATFORM_TORCH_INDEX}\""
+            if [ "$PLATFORM_TORCH_INDEX_FORMAT" = "flat" ]; then
+                echo 'format = "flat"'
+            fi
             echo "explicit = true"
             echo ""
             echo "[tool.uv.sources]"
@@ -1971,7 +2135,7 @@ ensure_uv_python() {
         echo "[install.sh] WARNING: uv could not install Python ${PYTHON_VERSION}; the venv step will fail." >&2
 }
 
-create_and_sync_venv() {
+create_or_activate_venv() {
     local required_python_mm
     required_python_mm="$(echo "$PYTHON_VERSION" | awk -F. '{print $1"."$2}')"
     local venv_args=()
@@ -2025,6 +2189,10 @@ EOF
         # shellcheck disable=SC1090
         source "$VENV_DIR/bin/activate"
     fi
+}
+
+create_and_sync_venv() {
+    create_or_activate_venv
     if [ -n "$PLATFORM_VENV_HOOK" ]; then
         "$PLATFORM_VENV_HOOK"
     fi
@@ -2033,7 +2201,7 @@ EOF
     if [ "$MODEL" = "diffusion" ]; then
         sync_args+=(--inexact)
     fi
-    uv sync --active "${sync_args[@]}" "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
+    uv sync --active "${sync_args[@]}" "${PLATFORM_UV_SYNC_ARGS[@]}" --no-install-project
 }
 
 install_flash_attn() {
@@ -2225,7 +2393,6 @@ install_natten() {
     # torch x cuda x python combo. Build the wheel name from the installed
     # torch / cuda / python, like install_apex / install_flash_attn.
     # Example: natten-0.21.6+torch2110cu130-cp311-cp311-linux_x86_64.whl
-    local natten_version="0.21.6"
     local py_major py_minor
     py_major=$(python - <<'EOF'
 import sys
@@ -2246,6 +2413,10 @@ import torch
 print(torch.__version__.split("+")[0].replace(".", ""))
 EOF
 )
+    local natten_version="0.21.6"
+    if [ "${torch_full:-0}" -ge 2130 ] 2>/dev/null; then
+        natten_version="0.21.7"
+    fi
     cu_full=$(python - <<'EOF'
 import torch
 v = (torch.version.cuda or "").split(".")
@@ -2370,7 +2541,7 @@ install_qwen3_vl_sglang_deps() {
         exit 1
     fi
 
-    uv sync --extra agentic --inexact --active "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
+    uv sync --extra agentic --inexact --active "${PLATFORM_UV_SYNC_ARGS[@]}" --no-install-project
     install_sglang "$SGLANG_VERSION"
     uv pip install "transformers==${TRANSFORMERS_VERSION}"
     python - "$TORCH_VERSION" "$SGLANG_VERSION" "$TRANSFORMERS_VERSION" <<'EOF'
@@ -2404,7 +2575,7 @@ install_common_embodied_deps() {
     if [ "$MODEL" = "diffusion" ]; then
         sync_args+=(--inexact)
     fi
-    uv sync --extra embodied --active "${sync_args[@]}" "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
+    uv sync --extra embodied --active "${sync_args[@]}" "${PLATFORM_UV_SYNC_ARGS[@]}" --no-install-project
     if [ -n "$PLATFORM_COMMON_REQ_EXCLUDE_RE" ]; then
         { grep -Ev "$PLATFORM_COMMON_REQ_EXCLUDE_RE" "$SCRIPT_DIR/embodied/envs/common.txt" || [ $? -eq 1 ]; } \
             | uv pip install -r -
@@ -2486,6 +2657,140 @@ EOF
         make -j"$(nproc)"
     )
     uv pip install "$decord_path/python" --no-build-isolation
+}
+
+sapien_aarch64_wheel_url() {
+    local py_tag
+    py_tag=$(python -c 'import sys; print(f"cp{sys.version_info.major}{sys.version_info.minor}")')
+    printf '%s\n' "${GITHUB_PREFIX}https://github.com/haosulab/SAPIEN/releases/download/3.0.3/sapien-3.0.3-${py_tag}-${py_tag}-linux_aarch64.whl"
+}
+
+fix_sapien_aarch64_librt() {
+    is_aarch64_platform || return 0
+    # The aarch64 wheel bundles librt from glibc 2.28, which needs private
+    # symbols from a libpthread of the same release and fails to load on
+    # newer glibc. The system librt provides the same public symbols.
+    local sapien_libs system_librt bundled_librt libdir
+    sapien_libs=$(python -c 'import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec("sapien").origin).parents[1] / "sapien.libs")')
+    # Look the library up by path: ldconfig is statically linked and crashes
+    # intermittently under QEMU user-mode emulation during arm64 cross-builds.
+    system_librt=""
+    for libdir in "/lib/$(uname -m)-linux-gnu" "/usr/lib/$(uname -m)-linux-gnu" /lib64 /usr/lib64; do
+        if [ -e "$libdir/librt.so.1" ]; then
+            system_librt="$libdir/librt.so.1"
+            break
+        fi
+    done
+    if [ -n "$system_librt" ]; then
+        for bundled_librt in "$sapien_libs"/librt-*.so; do
+            [ -f "$bundled_librt" ] && [ ! -L "$bundled_librt" ] && ln -sf "$system_librt" "$bundled_librt"
+        done
+    fi
+}
+
+maybe_build_mplib_from_source() {
+    is_aarch64_platform || return 0
+
+    local installed_version
+    installed_version=$(python - <<'EOF'
+try:
+    import importlib.metadata as metadata
+    print(metadata.version("mplib"))
+except Exception:
+    pass
+EOF
+)
+    if [ -n "$installed_version" ]; then
+        echo "[install.sh] mplib ${installed_version} already installed; skipping source build."
+        return 0
+    fi
+
+    # PyPI ships no aarch64 wheel for mplib. Building Pinocchio + MPlib needs
+    # C++ geometry/planning development libraries from the system package manager.
+    local tool
+    for tool in cmake c++ pkg-config; do
+        if ! command -v "$tool" &>/dev/null; then
+            echo "[install.sh] '$tool' not found, required to build mplib from source on $(uname -m)." >&2
+            echo "[install.sh] Install the C++ build dependencies (on Debian/Ubuntu: libeigen3-dev libboost-system-dev libboost-filesystem-dev libboost-serialization-dev libompl-dev libfcl-dev libassimp-dev liborocos-kdl-dev liburdfdom-dev liboctomap-dev libccd-dev libtinyxml2-dev libconsole-bridge-dev libcppad-dev libclang-dev ninja-build pkg-config)." >&2
+            return 1
+        fi
+    done
+    local pkg
+    for pkg in eigen3 fcl ompl urdfdom assimp; do
+        if ! pkg-config --exists "$pkg" 2>/dev/null; then
+            echo "[install.sh] Missing pkg-config package '$pkg', required to build mplib from source on $(uname -m)." >&2
+            echo "[install.sh] On Debian/Ubuntu install: libeigen3-dev libboost-system-dev libboost-filesystem-dev libboost-serialization-dev libompl-dev libfcl-dev libassimp-dev liborocos-kdl-dev liburdfdom-dev liboctomap-dev libccd-dev libtinyxml2-dev libconsole-bridge-dev libcppad-dev libclang-dev ninja-build pkg-config" >&2
+            return 1
+        fi
+    done
+
+    echo "[install.sh] Building mplib==0.2.1 (with Pinocchio v2.6.21) from source on $(uname -m)..."
+    local pinocchio_dir pinocchio_prefix pinocchio_build_dir mplib_dir mplib_build_src
+    pinocchio_prefix="$(realpath "$VENV_DIR")/pinocchio-install"
+    pinocchio_build_dir="$VENV_DIR/.pinocchio-build"
+    mplib_build_src="$VENV_DIR/.mplib-build-src"
+    pinocchio_dir=$(clone_or_reuse_repo PINOCCHIO_PATH "$VENV_DIR/pinocchio" https://github.com/stack-of-tasks/pinocchio.git -b v2.6.21 --depth 1 --recurse-submodules --shallow-submodules)
+    if [ ! -f "$pinocchio_dir/cmake/base.cmake" ] && [ -d "$pinocchio_dir/.git" ]; then
+        git -C "$pinocchio_dir" submodule update --init --recursive --depth 1
+    fi
+    mplib_dir=$(clone_or_reuse_repo MPLIB_PATH "$VENV_DIR/mplib" https://github.com/haosulab/MPlib.git -b v0.2.1 --depth 1 --recurse-submodules --shallow-submodules)
+    if [ ! -f "$mplib_dir/third_party/pybind11/CMakeLists.txt" ] && [ -d "$mplib_dir/.git" ]; then
+        git -C "$mplib_dir" submodule update --init --recursive --depth 1
+    fi
+    (
+        trap 'rm -rf -- "$pinocchio_build_dir" "$mplib_build_src"' EXIT
+        if [ ! -f "$pinocchio_prefix/lib/cmake/pinocchio/pinocchioConfig.cmake" ]; then
+            generator_args=()
+            command -v ninja &>/dev/null && generator_args=(-G Ninja)
+            rm -rf -- "$pinocchio_build_dir"
+            cmake -S "$pinocchio_dir" -B "$pinocchio_build_dir" "${generator_args[@]}" \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="$pinocchio_prefix" \
+                -DCMAKE_INSTALL_LIBDIR=lib \
+                -DBUILD_TESTING=OFF \
+                -DBUILD_PYTHON_INTERFACE=OFF \
+                -DBUILD_WITH_AUTODIFF_SUPPORT=ON \
+                -DBUILD_WITH_URDF_SUPPORT=ON
+            cmake --build "$pinocchio_build_dir" -j"$(nproc)"
+            cmake --install "$pinocchio_build_dir"
+        fi
+
+        # Stage a scratch copy so caller-supplied MPLIB_PATH stays clean and free of
+        # venv-specific Pinocchio include paths.
+        rm -rf -- "$mplib_build_src"
+        cp -a "$mplib_dir" "$mplib_build_src"
+        # Apply minimal aarch64 CMake adjustments in the scratch build tree:
+        # extend Boost.MPL sequence limits for Pinocchio headers, drop -Werror for
+        # newer GCC/Clang, and link the locally built Pinocchio C++ library.
+        python - "$mplib_build_src/CMakeLists.txt" "$pinocchio_prefix" <<'PY'
+import pathlib, sys
+cmake_path = pathlib.Path(sys.argv[1])
+prefix = sys.argv[2]
+text = cmake_path.read_text()
+mpl_def = "add_compile_definitions(BOOST_MPL_CFG_NO_PREPROCESSED_HEADERS BOOST_MPL_LIMIT_LIST_SIZE=30 BOOST_MPL_LIMIT_VECTOR_SIZE=30)"
+if mpl_def not in text:
+    text = text.replace("set(CMAKE_CXX_STANDARD 17)", f"set(CMAKE_CXX_STANDARD 17)\n{mpl_def}", 1)
+text = text.replace(" -Werror", "")
+if "pinocchio::pinocchio" not in text:
+    text = text.replace("set(LIBS ompl ", "set(LIBS pinocchio::pinocchio ompl ", 1)
+if f"{prefix}/include" not in text:
+    text = text.replace(
+        "target_include_directories(mp PUBLIC ${OMPL_INCLUDE_DIRS} ${urdfdom_INCLUDE_DIRS})",
+        f"target_include_directories(mp PUBLIC ${{OMPL_INCLUDE_DIRS}} ${{urdfdom_INCLUDE_DIRS}} {prefix}/include)",
+        1,
+    )
+cmake_path.write_text(text)
+PY
+
+        uv pip install "libclang>=18" "setuptools-git-versioning" "pybind11" "cmake" "ninja" "toppra" "transforms3d"
+        CMAKE_PREFIX_PATH="$pinocchio_prefix${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}" \
+        CMAKE_ARGS="-DCMAKE_PREFIX_PATH=$pinocchio_prefix -DCMAKE_INSTALL_RPATH=$pinocchio_prefix/lib -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON" \
+            uv pip install "$mplib_build_src" --no-build-isolation
+    )
+
+    if ! grep -q "pinocchio-install/lib" "$VENV_DIR/bin/activate" 2>/dev/null; then
+        echo "export LD_LIBRARY_PATH=\"${pinocchio_prefix}/lib:\$LD_LIBRARY_PATH\"" >> "$VENV_DIR/bin/activate"
+    fi
 }
 
 install_openvla_model() {
@@ -2602,6 +2907,20 @@ install_openvla_oft_model() {
 
 install_openpi_model() {
     case "$ENV_NAME" in
+        arx5)
+            if [ "$USER_SET_PYTHON" -eq 0 ]; then
+                # The distributed ARX5 SDK contains CPython 3.12 extensions.
+                PYTHON_VERSION="3.12"
+            fi
+            create_and_sync_venv
+            install_common_embodied_deps
+            install_arx5_env
+            # Resolve OpenPI against the ARX5 SDK NumPy 1.x bound and match
+            # transformers metadata to rlinf-transformer-openpi.
+            uv pip install "rlinf-openpi==0.1.1" "transformers==4.53.2" \
+                -r "$SCRIPT_DIR/embodied/envs/arx5.txt"
+            use_opencv_gui_wheel
+            ;;
         geniesim)
             create_and_sync_venv
             install_common_embodied_deps
@@ -2701,6 +3020,14 @@ EOF
             install_flash_attn
             install_robocasa365_env
             ;;
+        rmbench)
+            create_and_sync_venv
+            install_common_embodied_deps
+            install_lerobot "rlinf-openpi==0.1.1" h5py
+            install_flash_attn
+            echo "[install.sh] Installed OpenPI training/data/inference dependencies for RMBench."
+            echo "[install.sh] Install the RMBench SAPIEN/CuRobo simulator separately (requires torch 2.6.0): rlinf install embodied --env rmbench --venv .rmbench-venv"
+            ;;
         robotwin)
             create_and_sync_venv
             install_common_embodied_deps
@@ -2747,11 +3074,26 @@ EOF
             install_so101_env
             install_flash_attn
             ;;
+        ur5e)
+            create_and_sync_venv
+            install_common_embodied_deps
+            install_ur5e_env
+            uv pip install "rlinf-openpi==0.1.1"
+            use_opencv_gui_wheel
+            install_flash_attn
+            ;;
         polaris)
             create_and_sync_venv
             install_common_embodied_deps
             install_polaris_env
             uv pip install "rlinf-openpi==0.1.1"
+            ;;
+        dexjoco)
+            create_and_sync_venv
+            install_common_embodied_deps
+            install_dexjoco_env
+            install_dexjoco_lerobot "rlinf-openpi==0.1.1" "dm-control==1.0.36"
+            install_flash_attn
             ;;
         robolab)
             create_and_sync_venv
@@ -2780,7 +3122,7 @@ import sys
 print(f"{sys.version_info.major}.{sys.version_info.minor}")
 EOF
 )
-    cp -r "$VENV_DIR/lib/python${py_major_minor}/site-packages/openpi/models_pytorch/transformers_replace/"* \
+    cp -r --remove-destination "$VENV_DIR/lib/python${py_major_minor}/site-packages/openpi/models_pytorch/transformers_replace/"* \
         "$VENV_DIR/lib/python${py_major_minor}/site-packages/transformers/"
     
     bash $SCRIPT_DIR/embodied/download_assets.sh --assets openpi
@@ -2837,6 +3179,11 @@ PYEOF
         "phyai-kernel==${phyai_version}" \
         "phyai-ext==${phyai_version}" \
         --index https://mingti-org.github.io/phyai/simple/
+    install_engine_requirements "$SCRIPT_DIR/agentic/phyai_${phyai_version}_http.txt"
+    env -u UV_TORCH_BACKEND uv pip install --no-deps \
+        "phyai-gateway==${phyai_version}" \
+        "phyai-utils-tools==${phyai_version}" \
+        --index https://mingti-org.github.io/phyai/simple/
 
     export CUDNN_FRONTEND_CUDART_LIB_NAME="$cudart_lib"
     if grep -q '^export CUDNN_FRONTEND_CUDART_LIB_NAME=' "$VENV_DIR/bin/activate" 2>/dev/null; then
@@ -2849,6 +3196,8 @@ PYEOF
 import sys
 from importlib.metadata import version
 
+import phyai_gateway
+import phyai_utils_tools
 import torch
 import transformers
 from phyai.engine import Engine, EngineArgs
@@ -2866,11 +3215,15 @@ if transformers.__version__ != expected_transformers:
         f"{expected_transformers} -> {transformers.__version__}."
     )
 assert all((Engine, EngineArgs, PI05Args, PI05Request, PI05RolloutRequest))
+assert phyai_gateway.__name__ == "phyai_gateway"
+assert phyai_utils_tools.__name__ == "phyai_utils_tools"
 print(
     "[install.sh] PhyAI import smoke passed; "
     f"phyai={version('phyai')}, phyai-kernel={version('phyai-kernel')}, "
-    f"phyai-ext={version('phyai-ext')}, torch={torch.__version__}, "
-    f"transformers={transformers.__version__}."
+    f"phyai-ext={version('phyai-ext')}, "
+    f"phyai-gateway={version('phyai-gateway')}, "
+    f"phyai-utils-tools={version('phyai-utils-tools')}, "
+    f"torch={torch.__version__}, transformers={transformers.__version__}."
 )
 PYEOF
 }
@@ -3078,7 +3431,6 @@ install_gr00t_n1d6_model() {
     local gr00t_path
     gr00t_path=$(clone_or_reuse_repo GR00T_PATH "$VENV_DIR/gr00t" "https://github.com/RLinf/Isaac-GR00T.git" -b n1.6.1-release)
     uv pip install -e "$gr00t_path" --no-deps
-    uv pip install -r "$SCRIPT_DIR/embodied/models/gr00t_n1d6.txt"
 
     case "$ENV_NAME" in
         maniskill_libero)
@@ -3091,6 +3443,10 @@ install_gr00t_n1d6_model() {
             ;;
     esac
 
+    # Environment installs may resolve a different Transformers version;
+    # apply the Eagle3-compatible model pins last.
+    uv pip install -r "$SCRIPT_DIR/embodied/models/gr00t_n1d6.txt"
+
     uv pip uninstall pynvml || true
 }
 
@@ -3101,7 +3457,6 @@ install_gr00t_n1d7_model() {
     local gr00t_path
     gr00t_path=$(clone_or_reuse_repo GR00T_PATH "$VENV_DIR/gr00t" "https://github.com/NVIDIA/Isaac-GR00T.git" -b n1.7-release)
     uv pip install -e "$gr00t_path" --no-deps
-    uv pip install -r "$SCRIPT_DIR/embodied/models/gr00t_n1d7.txt"
 
     case "$ENV_NAME" in
         maniskill_libero)
@@ -3113,6 +3468,9 @@ install_gr00t_n1d7_model() {
             exit 1
             ;;
     esac
+
+    # Apply the backbone's version pins after environment dependency resolution.
+    uv pip install -r "$SCRIPT_DIR/embodied/models/gr00t_n1d7.txt"
 
     uv pip uninstall pynvml || true
 }
@@ -3185,8 +3543,12 @@ install_lingbot_vla_v2_model() {
             exit 1
             ;;
     esac
+    # Depth teacher (MoGe-2) dependency for LingBot-VLA V2 SFT.
+    uv pip install "utils3d @ git+${GITHUB_PREFIX}https://github.com/EasternJournalist/utils3d.git@3fab839f0be9931dac7c8488eb0e1600c236e183"
     # Model pins go last so the env install cannot move them.
     uv pip install -r "$SCRIPT_DIR/embodied/models/lingbotvlav2.txt"
+    # Keep the training stack while installing the LeRobot v3 dataset API.
+    uv pip install --no-config --no-deps "datasets==4.1.1" "lerobot==0.4.4"
     install_flash_attn
 }
 
@@ -3394,13 +3756,23 @@ install_fastwam_model() {
 
 install_cosmos3_deps() {
     local cosmos_path
-    cosmos_path=$(clone_or_reuse_repo COSMOS_FRAMEWORK_PATH "$VENV_DIR/cosmos-framework" https://github.com/NVIDIA/cosmos-framework.git)
+    # Skip Git LFS demo media (assets/, *.mp4, *.png); training only uses Python code and JSON stats.
+    cosmos_path=$(GIT_LFS_SKIP_SMUDGE=1 clone_or_reuse_repo COSMOS_FRAMEWORK_PATH "$VENV_DIR/cosmos-framework" "${GITHUB_PREFIX}https://github.com/NVIDIA/cosmos-framework.git")
     if [ -z "${COSMOS_FRAMEWORK_PATH:-}" ]; then
-        # Revision the Cosmos3 examples are validated with.
-        git -C "$cosmos_path" checkout "${COSMOS3_GIT_REF:-0460be81f16883aa380e716dc6f58c1189481172}" >&2
+        # Revision the Cosmos3 Nano and Edge examples are validated with.
+        GIT_LFS_SKIP_SMUDGE=1 git -C "$cosmos_path" checkout "${COSMOS3_GIT_REF:-09f23119ea92c707207bba55565e7a09d16896a2}" >&2
     fi
 
-    uv pip install -r "$SCRIPT_DIR/embodied/models/cosmos3.txt"
+    if [ "$ENGINE" = "sglang" ]; then
+        # lerobot==0.3.3 caps torch<2.8.0 in metadata; install it --no-deps
+        # alongside its non-torch runtime deps so the SGLang torch stack stays intact.
+        sed '/^lerobot==/d' "$SCRIPT_DIR/embodied/models/cosmos3.txt" \
+            | uv pip install -r -
+        uv pip install "datasets<=3.6.0,>=2.19.0" "draccus==0.10.0" "jsonlines>=4.0.0" "deepdiff<9.0.0,>=7.0.1"
+        uv pip install --no-deps "lerobot==0.3.3"
+    else
+        uv pip install -r "$SCRIPT_DIR/embodied/models/cosmos3.txt"
+    fi
     python -m pip install -e "$cosmos_path" --no-deps --ignore-requires-python
 
     # Cosmos3 targets Python 3.12; on 3.11 `from typing import override` fails
@@ -3434,19 +3806,53 @@ install_cosmos3_model() {
             install_common_embodied_deps
             install_${ENV_NAME}_env
             install_cosmos3_deps
-            install_flash_attn
             ;;
         "")
             create_and_sync_venv
             install_common_embodied_deps
             install_cosmos3_deps
-            install_flash_attn
             ;;
         *)
             echo "Environment '$ENV_NAME' is not supported for Cosmos3 model." >&2
             exit 1
             ;;
     esac
+    if [ "$ENGINE" != "sglang" ]; then
+        install_flash_attn
+    fi
+}
+
+install_openwam_deps() {
+    local openwam_path
+    openwam_path=$(clone_or_reuse_repo OPENWAM_PATH "$VENV_DIR/openwam" "${GITHUB_PREFIX}https://github.com/OpenWAM-Official/OpenWAM.git")
+    if [ -z "${OPENWAM_PATH:-}" ]; then
+        git -C "$openwam_path" checkout "${OPENWAM_GIT_REF:-a8992b613fdb5b1c4649f53b3a914379c49e3892}" >&2
+    fi
+
+    uv pip install -r "$SCRIPT_DIR/embodied/models/openwam.txt"
+    # --no-deps: OpenWAM pins transformers>=5.5 and deepspeed<0.19, neither of which
+    # it actually needs. See embodied/models/openwam.txt for the analysis.
+    uv pip install -e "$openwam_path" --no-deps
+}
+
+install_openwam_model() {
+    create_and_sync_venv
+    install_common_embodied_deps
+
+    case "$ENV_NAME" in
+        maniskill_libero|libero)
+            install_${ENV_NAME}_env
+            ;;
+        "")
+            ;;
+        *)
+            echo "Environment '$ENV_NAME' is not supported for OpenWAM model." >&2
+            exit 1
+            ;;
+    esac
+
+    install_openwam_deps
+    install_flash_attn
 }
 
 install_diffusion_model() {
@@ -3484,25 +3890,30 @@ install_qwen3_vl_model() {
 
     install_qwen3_vl_sglang_deps
 
-    install_flash_attn
+    select_flash_attn_variant
+    if [ "${FA4_KEPT:-0}" -eq 1 ]; then
+        drop_fa2_for_fa4
+    else
+        install_flash_attn
+    fi
 }
 
-# SGLang server venv for embodied eval (Cosmos3 via sglang[diffusion]).
-install_sglang_model() {
-    create_and_sync_venv
-    install_common_embodied_deps
-
-    case "$ENV_NAME" in
-        maniskill_libero|libero)
-            install_${ENV_NAME}_env
-            ;;
-        *)
-            echo "Environment '$ENV_NAME' is not supported for the SGLang model server." >&2
-            exit 1
-            ;;
-    esac
-
-    install_sglang "${SGLANG_VERSION:-$EMBODIED_SGLANG_VERSION}" diffusion
+# SGLang Diffusion runtime for embodied evaluation and action RL (--engine sglang).
+install_embodied_sglang_runtime() {
+    local version="${SGLANG_VERSION:-$EMBODIED_SGLANG_VERSION}"
+    install_sglang "$version" diffusion
+    local sglang_path sglang_ref="${SGLANG_COSMOS3_GIT_REF:-cf565fafbcb833d7f156f08ff29bd9e5e65c2b3a}"
+    sglang_path=$(clone_or_reuse_repo SGLANG_COSMOS3_PATH "$VENV_DIR/sglang-cosmos3" \
+        "${GITHUB_PREFIX}https://github.com/FxxxxU/sglang.git" --filter=blob:none --no-checkout)
+    if [ -z "${SGLANG_COSMOS3_PATH:-}" ] || [ ! -d "$sglang_path/python" ]; then
+        if ! git -C "$sglang_path" cat-file -e "$sglang_ref^{commit}" 2>/dev/null; then
+            git -C "$sglang_path" fetch --depth 1 origin "$sglang_ref" >&2
+        fi
+        git -C "$sglang_path" checkout --detach "$sglang_ref" >&2
+    fi
+    uv pip install "setuptools>=61.0" "setuptools-scm>=8.0" wheel
+    SETUPTOOLS_SCM_PRETEND_VERSION="$version" SGLANG_BUILD_RUST_EXTS=none \
+        uv pip install --no-deps --no-build-isolation -e "$sglang_path/python"
     uv pip uninstall pynvml || true
 }
 
@@ -3528,13 +3939,16 @@ install_franka_ros_realworld_env() {
 install_env_only() {
     if [ "$ENV_NAME" = "d4rl" ] || [ "$ENV_NAME" = "simple" ]; then
         PYTHON_VERSION="3.10"
+    elif [ "$ENV_NAME" = "arx5" ] && [ "$USER_SET_PYTHON" -eq 0 ]; then
+        # The distributed ARX5 SDK contains CPython 3.12 extensions.
+        PYTHON_VERSION="3.12"
     fi
     create_and_sync_venv
     SKIP_ROS=${SKIP_ROS:-0}
     # A robot host trains in its env venv, so it takes the same embodied extra,
     # training dependencies and system libraries as a model install.
     case "$ENV_NAME" in
-        franka|franka-ros|so101|lekiwi|piper|dosw1|gim_arm|xsquare_turtle2|yam)
+        franka|franka-ros|so101|lekiwi|piper|dosw1|gim_arm|xsquare_turtle2|yam|arx5|ur5e)
             install_common_embodied_deps
             ;;
     esac
@@ -3554,6 +3968,9 @@ install_env_only() {
             ;;
         franka-ros)
             install_franka_ros_realworld_env
+            ;;
+        ur5e)
+            install_ur5e_env
             ;;
         xsquare_turtle2)
             install_xsquare_turtle2_env
@@ -3594,6 +4011,10 @@ install_env_only() {
         polaris)
             install_polaris_env
             ;;
+        supermimic)
+            install_common_embodied_deps
+            install_supermimic_env
+            ;;
         robolab)
             install_common_embodied_deps
             install_robolab_env
@@ -3602,6 +4023,10 @@ install_env_only() {
             install_common_embodied_deps
             install_simple_env
             ;;
+        rmbench)
+            install_common_embodied_deps
+            install_rmbench_env
+            ;;
         robodojo)
             install_common_embodied_deps
             install_robodojo_env
@@ -3609,6 +4034,11 @@ install_env_only() {
         libero|maniskill_libero)
             install_common_embodied_deps
             install_${ENV_NAME}_env
+            ;;
+        dexjoco)
+            install_common_embodied_deps
+            install_dexjoco_env
+            install_dexjoco_lerobot
             ;;
         *)
             echo "Environment '$ENV_NAME' is not supported for env-only installation." >&2
@@ -3620,7 +4050,7 @@ install_env_only() {
 #=======================ENV INSTALLERS=======================
 
 install_dummy_env() {
-    uv sync --extra embodied --active "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
+    uv sync --extra embodied --active "${PLATFORM_UV_SYNC_ARGS[@]}" --no-install-project
 }
 
 # LIBERO and its forks cache absolute paths in ~/.libero, ~/.liberopro and
@@ -3705,10 +4135,42 @@ snapshot_download(
 EOF
 }
 
+link_hf_libero_assets() {
+    python - "$1" <<'EOF'
+import importlib
+import os
+import shutil
+import sys
+from pathlib import Path
+
+existing = Path(os.path.expanduser(sys.argv[1])).resolve()
+required_dirs = ("articulated_objects", "scenes", "stable_hope_objects")
+if not all((existing / name).is_dir() for name in required_dirs):
+    raise FileNotFoundError(
+        f"LIBERO_ASSET_PATH={existing} is missing required subdirectories {required_dirs}."
+    )
+
+package = importlib.import_module("libero.libero")
+assets_dir = Path(package.__file__).resolve().parent / "assets"
+if assets_dir.resolve() == existing:
+    print(f"LIBERO assets already resolve to {existing}; skipping link.")
+    raise SystemExit(0)
+
+if assets_dir.is_symlink():
+    assets_dir.unlink()
+elif assets_dir.is_dir():
+    shutil.rmtree(assets_dir)
+assets_dir.symlink_to(existing)
+print(f"Linked LIBERO assets {assets_dir} -> {existing}")
+EOF
+}
+
 install_hf_libero_env() {
     materialize_package_files hf-libero
     if hf_libero_assets_present; then
         echo "LIBERO assets already present; skipping download."
+    elif [ -n "${LIBERO_ASSET_PATH:-}" ]; then
+        link_hf_libero_assets "$LIBERO_ASSET_PATH"
     else
         retry_cmd download_hf_libero_assets
     fi
@@ -3721,12 +4183,12 @@ install_maniskill_libero_extras() {
         # PyPI has no aarch64 wheels for ManiSkill's mplib==0.1.1 or for sapien.
         # mplib is only used by ManiSkill's motion-planning examples, and SAPIEN
         # publishes aarch64 wheels on its GitHub releases.
-        local py_tag override_file
-        py_tag=$(python -c 'import sys; print(f"cp{sys.version_info.major}{sys.version_info.minor}")')
+        local override_file sapien_wheel_url
+        sapien_wheel_url=$(sapien_aarch64_wheel_url)
         override_file=$(mktemp)
         cat > "$override_file" <<EOF
 mplib; platform_machine != 'aarch64'
-sapien @ ${GITHUB_PREFIX}https://github.com/haosulab/SAPIEN/releases/download/3.0.3/sapien-3.0.3-${py_tag}-${py_tag}-linux_aarch64.whl
+sapien @ ${sapien_wheel_url}
 EOF
         maniskill_overrides=(--override "$override_file")
     fi
@@ -3734,26 +4196,7 @@ EOF
     retry_cmd uv pip install git+${GITHUB_PREFIX}https://github.com/haosulab/ManiSkill.git@v3.0.0b22 "$SAPIEN_SPEC" "${maniskill_overrides[@]}"
     if [ ${#maniskill_overrides[@]} -gt 0 ]; then
         rm -f "${maniskill_overrides[1]}"
-        # The aarch64 wheel bundles librt from glibc 2.28, which needs private
-        # symbols from a libpthread of the same release and fails to load on
-        # newer glibc. The system librt provides the same public symbols.
-        local sapien_libs system_librt bundled_librt
-        sapien_libs=$(python -c 'import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec("sapien").origin).parents[1] / "sapien.libs")')
-        # Look the library up by path: ldconfig is statically linked and crashes
-        # intermittently under QEMU user-mode emulation during arm64 cross-builds.
-        local libdir
-        system_librt=""
-        for libdir in "/lib/$(uname -m)-linux-gnu" "/usr/lib/$(uname -m)-linux-gnu" /lib64 /usr/lib64; do
-            if [ -e "$libdir/librt.so.1" ]; then
-                system_librt="$libdir/librt.so.1"
-                break
-            fi
-        done
-        if [ -n "$system_librt" ]; then
-            for bundled_librt in "$sapien_libs"/librt-*.so; do
-                [ -f "$bundled_librt" ] && [ ! -L "$bundled_librt" ] && ln -sf "$system_librt" "$bundled_librt"
-            done
-        fi
+        fix_sapien_aarch64_librt
     fi
 
     bash $SCRIPT_DIR/embodied/download_assets.sh --assets maniskill
@@ -3766,33 +4209,41 @@ install_maniskill_libero_env() {
 
 install_mujoco_warp_env() {
     # Pin the verified CUDA 12-compatible stack so driverless Docker builds do
-    # not resolve warp-lang>=1.17, whose wheels require a CUDA 13 driver.
-    uv pip install "mujoco-warp==3.17.0" "warp-lang==1.16.0"
+    # not resolve warp-lang>=1.17 (whose wheels require a CUDA 13 driver) or
+    # mujoco>=4.2 (which removes MjModel.nefm0dof expected by mujoco-warp 3.17).
+    uv pip install "mujoco==3.17.0" "mujoco-warp==3.17.0" "warp-lang==1.16.0"
 }
 
 install_d4rl_env() {
     # Install base embodied dependencies first (gym/gymnasium/transformers stack).
-    uv sync --extra embodied --active "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
+    uv sync --extra embodied --active "${PLATFORM_UV_SYNC_ARGS[@]}" --no-install-project
 
     uv pip install "cython<3.0"
     uv pip install "gym==0.23.1"
     uv pip install "d4rl @ git+${GITHUB_PREFIX}https://github.com/Dps799/D4RL@master"
 
-    # Install MuJoCo 2.1.0 native library (mujoco-py only provides Python bindings).
+    # Install MuJoCo 2.1 native library (mujoco-py only provides Python bindings).
+    # Upstream 2.1.0 ships x86_64 binaries only; on aarch64 use DeepMind's
+    # official 2.1.1 aarch64 release with the mujoco210 layout mujoco-py expects.
     local mujoco_root="${MUJOCO_PATH:-$HOME/.mujoco}"
     local mujoco_dir="$mujoco_root/mujoco210"
     if [ -f "$mujoco_dir/bin/libmujoco210.so" ]; then
         echo "[install_d4rl_env] MuJoCo 2.1.0 already installed at $mujoco_dir, skipping download."
     else
-        echo "[install_d4rl_env] Downloading and extracting MuJoCo 2.1.0..."
+        echo "[install_d4rl_env] Downloading and extracting MuJoCo 2.1..."
         mkdir -p "$mujoco_root"
-        local tmpdir archive url extracted
+        local tmpdir archive url extracted rel_path
         tmpdir=$(mktemp -d)
         archive="$tmpdir/mujoco210.tar.gz"
-        if [ -n "$GITHUB_PREFIX" ]; then
-            url="${GITHUB_PREFIX}github.com/google-deepmind/mujoco/releases/download/2.1.0/mujoco210-linux-x86_64.tar.gz"
+        if is_aarch64_platform; then
+            rel_path="google-deepmind/mujoco/releases/download/2.1.1/mujoco-2.1.1-linux-aarch64.tar.gz"
         else
-            url="https://github.com/google-deepmind/mujoco/releases/download/2.1.0/mujoco210-linux-x86_64.tar.gz"
+            rel_path="google-deepmind/mujoco/releases/download/2.1.0/mujoco210-linux-x86_64.tar.gz"
+        fi
+        if [ -n "$GITHUB_PREFIX" ]; then
+            url="${GITHUB_PREFIX}github.com/${rel_path}"
+        else
+            url="https://github.com/${rel_path}"
         fi
         echo "[install_d4rl_env] URL: $url"
         download_ok=0
@@ -3821,8 +4272,17 @@ install_d4rl_env() {
             rm -rf "$tmpdir"
             exit 1
         fi
+        if is_aarch64_platform; then
+            mkdir -p "$mujoco_dir/bin"
+            cp -a "$mujoco_dir/lib/." "$mujoco_dir/bin/"
+            ln -sf libmujoco.so.2.1.1 "$mujoco_dir/bin/libmujoco210.so"
+            ln -sf libmujoco_nogl.so.2.1.1 "$mujoco_dir/bin/libmujoco210nogl.so"
+            if [ -d "$mujoco_dir/include/mujoco" ] && [ ! -e "$mujoco_dir/include/mujoco.h" ]; then
+                ln -sf "$mujoco_dir/include/mujoco/"*.h "$mujoco_dir/include/"
+            fi
+        fi
         rm -rf "$tmpdir"
-        echo "[install_d4rl_env] MuJoCo 2.1.0 installed at $mujoco_dir"
+        echo "[install_d4rl_env] MuJoCo 2.1 installed at $mujoco_dir"
     fi
     if ! grep -q "mujoco210/bin" "$VENV_DIR/bin/activate" 2>/dev/null; then
         echo "export LD_LIBRARY_PATH=\"${mujoco_dir}/bin:\$LD_LIBRARY_PATH\"" >> "$VENV_DIR/bin/activate"
@@ -3893,12 +4353,11 @@ install_calvin_env() {
     uv pip install git+${GITHUB_PREFIX}https://github.com/RLinf/pyfasthash.git --no-build-isolation
     uv pip install -e ${calvin_dir}/calvin_env/tacto
     uv pip install -e ${calvin_dir}/calvin_env
-    uv pip install -e ${calvin_dir}/calvin_models
-    # calvin_models depends on sentence-transformers, which upgrades
-    # huggingface_hub to 1.x and transformers to 5.x. Restore the embodied
-    # pins so a calvin-only env still imports. OpenPI replaces this again
-    # after uninstalling stock transformers (different distribution name).
-    uv pip install "huggingface-hub>=0.34.0,<1.0" "transformers<=4.57.6"
+    # calvin_models depends on unpinned sentence-transformers; constrain
+    # huggingface-hub and transformers in the same resolve so uv does not pull
+    # transformers 5.x and kernels (which requires huggingface-hub>=1.x).
+    # OpenPI still replaces stock transformers afterwards.
+    uv pip install -e ${calvin_dir}/calvin_models "huggingface-hub>=0.34.0,<1.0" "transformers>=4.51,<=4.57.6"
     uv pip install --upgrade hydra-core==1.3.2
 }
 
@@ -4152,12 +4611,18 @@ install_franka_franky_env() {
 
 install_arx5_env() {
     local requirements="$SCRIPT_DIR/embodied/envs/arx5.txt"
-    uv sync --extra embodied --active "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
     uv pip install -r "$requirements"
     install_lerobot -r "$requirements"
     # Resolve Diffusers/Hub against the Transformers pin from the embodied extra.
     uv pip install "diffusers>=0.27.2,<0.40" "huggingface-hub>=0.34.0,<1.0"
-    uv pip check
+    use_opencv_gui_wheel
+}
+
+install_ur5e_env() {
+    uv pip install -r "$SCRIPT_DIR/embodied/envs/ur5e.txt"
+    install_lerobot -r "$SCRIPT_DIR/embodied/envs/ur5e.txt"
+    # The SDK's example dependencies and NumPy pin conflict with OpenPI.
+    uv pip install --no-deps "pyorbbecsdk2==2.1.2"
     use_opencv_gui_wheel
 }
 
@@ -4167,6 +4632,66 @@ install_piper_env() {
     mapfile -t index_args < <(platform_index_args)
     env -u UV_TORCH_BACKEND uv pip install "${index_args[@]}" \
         "pyAgxArm @ git+${GITHUB_PREFIX}https://github.com/agilexrobotics/pyAgxArm.git@4b0f06585db3324222616999afeda9037df2e8bd"
+}
+
+install_supermimic_amd_env() {
+    local rocm_path="${ROCM_PATH:-/opt/rocm}"
+    if [ ! -x "$rocm_path/bin/hipcc" ]; then
+        echo "[install.sh] SuperMimic AMD needs a ROCm SDK with hipcc; set ROCM_PATH (found ${rocm_path})." >&2
+        exit 1
+    fi
+    local warp_path
+    warp_path=$(clone_or_reuse_repo SUPERMIMIC_WARP_PATH "$VENV_DIR/warp-rocm" \
+        "${GITHUB_PREFIX}https://github.com/ROCm/warp.git")
+    if [ -z "${SUPERMIMIC_WARP_PATH:-}" ]; then
+        git -C "$warp_path" checkout 36ed75aa65f837a78b20d1a3a1ac08cfe1fc7b71
+    fi
+    pushd "$warp_path"
+    # Follow ROCm/warp's gfx942 Docker recipe, including its HIP compiler flags.
+    python build_lib.py --rocm-path "$rocm_path" \
+        --hip-arch "${SUPERMIMIC_HIP_ARCH:-gfx942}" \
+        --hipcc-options="-Xarch_device -fno-inline"
+    uv pip install --reinstall-package warp-lang .
+    popd
+    uv pip install "amdsmi<=${ROCM_VERSION}" -r "$SCRIPT_DIR/embodied/envs/supermimic_amd.txt"
+}
+
+# PyPI's warp-lang 1.18.0 is a CUDA 13 build and is invisible to an older
+# driver; warp's GitHub release also ships the +cu12 build of that version.
+install_supermimic_env() {
+    case "$PLATFORM" in
+        amd)
+            install_supermimic_amd_env
+            return
+            ;;
+        nvidia) ;;
+        *)
+            echo "[install.sh] supermimic supports nvidia or experimental amd; got platform=${PLATFORM}." >&2
+            exit 1
+            ;;
+    esac
+    local cuda_mm cuda_major
+    cuda_mm=$(detect_cuda_major_minor) || {
+        echo "Could not detect the CUDA version of the installed torch." >&2
+        exit 1
+    }
+    cuda_major="${cuda_mm%% *}"
+    if [ "$cuda_major" -lt 13 ]; then
+        local arch wheel_tag
+        arch=$(uname -m)
+        case "$arch" in
+            x86_64) wheel_tag="manylinux_2_28_x86_64" ;;
+            aarch64|arm64) wheel_tag="manylinux_2_34_aarch64" ;;
+            *)
+                echo "[install.sh] no CUDA 12 Warp wheel for architecture ${arch}." >&2
+                exit 1
+                ;;
+        esac
+        uv pip install "warp-lang @ ${GITHUB_PREFIX}https://github.com/NVIDIA/warp/releases/download/v1.18.0/warp_lang-1.18.0%2Bcu12-py3-none-${wheel_tag}.whl"
+    else
+        uv pip install "warp-lang==1.18.0"
+    fi
+    uv pip install -r "$SCRIPT_DIR/embodied/envs/supermimic.txt"
 }
 
 install_so101_env() {
@@ -4248,7 +4773,6 @@ install_robodojo_env() {
     if [[ -z "${TERM:-}" || "${TERM}" == "dumb" ]]; then
         export TERM=xterm-256color
     fi
-    export UV_LINK_MODE="${UV_LINK_MODE:-copy}"
     if ! grep -q '^export OMNI_KIT_ACCEPT_EULA=' "$VENV_DIR/bin/activate" 2>/dev/null; then
         echo "export OMNI_KIT_ACCEPT_EULA=YES" >> "$VENV_DIR/bin/activate"
     fi
@@ -4351,13 +4875,25 @@ install_robotwin_env() {
     fi
 
     # RoboTwin imports trimesh and h5py directly. curobo also depends on trimesh,
-    # but curobo is installed on NVIDIA only.
-    uv pip install mplib==0.2.1 gymnasium==0.29.1 av open3d zarr openai trimesh h5py "$SAPIEN_SPEC"
+    # but curobo is installed on NVIDIA only. On aarch64, SAPIEN comes from
+    # GitHub releases and mplib is built from source.
+    if is_aarch64_platform; then
+        local sapien_wheel_url
+        sapien_wheel_url=$(sapien_aarch64_wheel_url)
+        retry_cmd uv pip install "sapien @ ${sapien_wheel_url}"
+        fix_sapien_aarch64_librt
+        maybe_build_mplib_from_source
+        uv pip install gymnasium==0.29.1 av open3d zarr openai trimesh h5py
+    else
+        uv pip install mplib==0.2.1 gymnasium==0.29.1 av open3d zarr openai trimesh h5py "$SAPIEN_SPEC"
+    fi
 
     if [ "$build_curobo_stack" -eq 1 ]; then
         uv pip install git+${GITHUB_PREFIX}https://github.com/facebookresearch/pytorch3d.git@v0.7.9  --no-build-isolation
-        uv pip install warp-lang==1.11.1
-        uv pip install git+${GITHUB_PREFIX}https://github.com/NVlabs/curobo.git  --no-build-isolation
+        # cuRobo derives its version from git through setuptools_scm; install it before
+        # building with --no-build-isolation so metadata and wheel versions match.
+        uv pip install warp-lang==1.11.1 "setuptools_scm>=6.2"
+        uv pip install git+${GITHUB_PREFIX}https://github.com/NVlabs/curobo.git@v0.7.8 --no-build-isolation
     fi
 
     # patch sapien and mplib for robotwin
@@ -4394,6 +4930,19 @@ install_robotwin_env() {
     # 808                 return {"status": "screw plan failed"}
     PLANNER=$MPLIB_LOCATION/planner.py
     sed -i -E 's/(if np.linalg.norm\(delta_twist\) < 1e-4 )(or collide )(or not within_joint_limit:)/\1\3/g' $PLANNER
+}
+
+install_rmbench_env() {
+    if [ "$PLATFORM" != "nvidia" ]; then
+        echo "RMBench evaluation requires NVIDIA CUDA for its CuRobo expert planner." >&2
+        exit 1
+    fi
+
+    set_torch_cuda_arch_list
+    uv pip install 'numpy<2' 'opencv-python<4.12' sapien==3.0.0b1 mplib==0.2.1 \
+        gymnasium==0.29.1 open3d==0.18.0 transforms3d==0.4.2 toppra==0.6.3 \
+        trimesh h5py warp-lang==1.12.0 'setuptools_scm>=6.2'
+    uv pip install git+${GITHUB_PREFIX}https://github.com/NVlabs/curobo.git@v0.7.8 --no-build-isolation
 }
 
 install_frankasim_env() {
@@ -4439,10 +4988,6 @@ install_dosw1_env() {
         echo "[dosw1] WARNING: DOSW1 airbot_api source not found at '$dosw1_api_path'." >&2
         echo "[dosw1] WARNING: Skipping 'airbot_api' install. Set DOSW1_API_PATH to the source directory if you need the local SDK." >&2
     fi
-
-    local repo_root
-    repo_root="$(dirname "$SCRIPT_DIR")"
-    uv pip install -e "$repo_root" --no-deps
 }
 
 install_yam_env() {
@@ -4537,7 +5082,11 @@ install_roboverse_env() {
     local roboverse_dir
     roboverse_dir=$(clone_or_reuse_repo ROBOVERSE_PATH "$VENV_DIR/roboverse" https://github.com/tiny-xie/roboverse.git)
     uv pip install -e "${roboverse_dir}[mujoco]"
-    uv pip install git+${GITHUB_PREFIX}https://github.com/facebookresearch/pytorch3d.git@v0.7.9 --no-build-isolation
+    if [ "$PLATFORM" = "nvidia" ]; then
+        uv pip install git+${GITHUB_PREFIX}https://github.com/facebookresearch/pytorch3d.git@v0.7.9 --no-build-isolation
+    else
+        echo "[install.sh] Skipping CUDA-only pytorch3d on platform=${PLATFORM}; RoboVerse uses metasim.utils.math."
+    fi
     uv pip install -e "${roboverse_dir}[sapien3]"
     uv pip install -e "${roboverse_dir}[genesis]"
     
@@ -4546,6 +5095,38 @@ install_roboverse_env() {
     uv pip install -e "$pyroki_dir"
     uv pip install "numpy==1.26.4" --force-reinstall
     uv pip install "mujoco==3.3.7" "dm-control==1.0.34" --force-reinstall
+}
+
+install_dexjoco_env() {
+    local dexjoco_dir
+    local dexjoco_ref="${DEXJOCO_GIT_REF:-8d23b0fab23b17a58c4b55f3942e17013aaf8267}"
+    local use_external_dexjoco=0
+    if [ -n "${DEXJOCO_PATH:-}" ]; then
+        use_external_dexjoco=1
+    fi
+
+    dexjoco_dir=$(clone_or_reuse_repo DEXJOCO_PATH "$VENV_DIR/dexjoco" https://github.com/brave-eai/dexjoco.git --filter=blob:none --no-checkout)
+    if [ "$use_external_dexjoco" -eq 0 ] || [ ! -f "$dexjoco_dir/dexjoco/pyproject.toml" ]; then
+        if ! git -C "$dexjoco_dir" cat-file -e "$dexjoco_ref^{commit}" 2>/dev/null; then
+            git -C "$dexjoco_dir" fetch --depth 1 origin "$dexjoco_ref" >&2
+        fi
+        git -C "$dexjoco_dir" checkout --detach "$dexjoco_ref" >&2
+    fi
+
+    uv pip install -e "$dexjoco_dir/dexjoco"
+}
+
+install_dexjoco_lerobot() {
+    # LeRobot 0.4.4 and datasets 4 read the LeRobot v3 demonstrations;
+    # rerun-sdk 0.22 keeps NumPy 1 for OpenPI.
+    local override_file
+    override_file=$(mktemp)
+    echo "rerun-sdk==0.22.1" > "$override_file"
+    uv pip install "lerobot==0.4.4" "$@" --override "$override_file"
+    rm -f "$override_file"
+    pushd ~ >/dev/null
+    uv pip install --no-deps "datasets==4.1.1"
+    popd >/dev/null
 }
 
 #=======================AGENTIC INSTALLER=======================
@@ -4602,6 +5183,55 @@ install_mbridge() {
     uv pip uninstall rlinf-megatron-bridge || true
     uv pip install --no-deps "megatron-bridge==0.5.0"
     uv pip install "nvidia-modelopt==0.45.0"
+    # Megatron's GDN layers use FLA's kernels and normalization modules.
+    uv pip install "fla-core==0.6.0"
+    # megatron-bridge depends on qwen-vl-utils for Qwen-VL datasets (--no-deps drops it).
+    uv pip install "qwen-vl-utils==0.0.14"
+
+    # transformers>=5.19 ships a built-in qwen3_asr config; megatron-bridge 0.5.0
+    # registers qwen3_asr without exist_ok=True and raises ValueError on import.
+    # Write via temp file + os.replace so uv hardlinks/symlinks into the shared
+    # cache are broken instead of mutated in place (or failing on a read-only cache).
+    # Drop this workaround once megatron-bridge fixes the registration upstream.
+    python - <<'EOF'
+import importlib.util
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+spec = importlib.util.find_spec("megatron.bridge")
+if spec and spec.submodule_search_locations:
+    target = Path(spec.submodule_search_locations[0]) / "models/qwen3_asr/hf_qwen3_asr/__init__.py"
+    if target.is_file():
+        text = target.read_text(encoding="utf-8")
+        updated = text
+        for line in (
+            'AutoConfig.register("qwen3_asr", Qwen3ASRConfig)',
+            "AutoModel.register(Qwen3ASRConfig, Qwen3ASRForConditionalGeneration)",
+            "AutoProcessor.register(Qwen3ASRConfig, Qwen3ASRProcessor)",
+        ):
+            updated = updated.replace(line, f"{line[:-1]}, exist_ok=True)")
+        if updated != text:
+            mode = (target.stat().st_mode & 0o777) | 0o200
+            fd, tmp_path = tempfile.mkstemp(
+                dir=target.parent, prefix=".hf_qwen3_asr_", suffix=".tmp"
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(updated)
+                os.chmod(tmp_path, mode)
+                os.replace(tmp_path, target)
+            except BaseException:
+                os.unlink(tmp_path)
+                raise
+        elif "exist_ok=True" not in updated:
+            print(
+                f"[install.sh] WARNING: expected qwen3_asr registration lines "
+                f"not found in {target}; exist_ok=True workaround not applied.",
+                file=sys.stderr,
+            )
+EOF
 
     local mbridge_ver modelopt_ver
     mbridge_ver=$(uv pip show megatron-bridge 2>/dev/null | awk '/^Version:/{print $2}')
@@ -4679,18 +5309,18 @@ EOF
 }
 
 install_agentic() {
-    local engine engine_ver torch211_stack=0
+    local engine engine_ver mcore018_stack=0
     engine=$(effective_engine)
     engine_ver=$(effective_engine_version)
-    if engine_needs_torch211; then
-        torch211_stack=1
-        echo "[install.sh] ${engine} ${engine_ver} runs on torch 2.11: using TE 2.17, mcore 0.18, megatron-bridge."
+    if engine_uses_mcore018_stack; then
+        mcore018_stack=1
+        echo "[install.sh] ${engine} ${engine_ver} runs on torch ${TORCH_VERSION:-2.11}: using TE 2.17, mcore 0.18, megatron-bridge."
     fi
 
     local engine_req
     engine_req=$(agentic_requirements_file "$engine" "$engine_ver")
 
-    uv sync --extra agentic --active "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
+    uv sync --extra agentic --active "${PLATFORM_UV_SYNC_ARGS[@]}" --no-install-project
     if [ "$engine" = "sglang" ]; then
         install_sglang "$engine_ver"
     else
@@ -4707,16 +5337,16 @@ install_agentic() {
     # otherwise clone into the venv.
     local megatron_branch="core_r0.13.0"
     # megatron-bridge 0.5.0 needs mcore 0.18+.
-    [ "$torch211_stack" -eq 1 ] && megatron_branch="core_r0.18.0"
+    [ "$mcore018_stack" -eq 1 ] && megatron_branch="core_r0.18.0"
     local megatron_dir
     megatron_dir=$(clone_or_reuse_repo MEGATRON_PATH "$VENV_DIR/Megatron-LM" https://github.com/NVIDIA/Megatron-LM.git -b "$megatron_branch")
 
     echo "export PYTHONPATH=$(realpath "$megatron_dir"):\$PYTHONPATH" >> "$VENV_DIR/bin/activate"
 
     # If TEST_BUILD is 1, skip the heavy transformer-engine build (megatron.txt
-    # pins TE 2.1.0; the torch 2.11 stack builds TE 2.17 instead).
+    # pins TE 2.1.0; the mcore 0.18 stack builds TE 2.17 instead).
     if [ "$TEST_BUILD" -ne 1 ]; then
-        if [ "$torch211_stack" -eq 1 ]; then
+        if [ "$mcore018_stack" -eq 1 ]; then
             if [ -f /etc/profile.d/cuda.sh ]; then
                 source /etc/profile.d/cuda.sh
             fi
@@ -4726,7 +5356,7 @@ install_agentic() {
         fi
     fi
 
-    if [ "$torch211_stack" -eq 1 ]; then
+    if [ "$mcore018_stack" -eq 1 ]; then
         # megatron-bridge requires Python 3.12; an explicit --python below that
         # still gets the rest of the stack, just without Megatron-Bridge models.
         if python -c 'import sys; sys.exit(sys.version_info < (3, 12))'; then
@@ -4755,12 +5385,10 @@ install_agentic() {
 #=======================DOCUMENTATION INSTALLER=======================
 
 install_docs() {
-    uv sync --extra agentic --active "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
-    install_engine_requirements "$(agentic_requirements_file vllm "$(agentic_latest_version vllm)")"
-    install_sglang "$AGENTIC_DEFAULT_SGLANG_VERSION"
-    uv sync --extra embodied --active --inexact "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
-    uv pip install -r $SCRIPT_DIR/docs/requirements.txt
-    uv pip uninstall pynvml || true
+    # Sphinx mocks RLinf's runtime dependencies (docs/autodoc_mock.py), so the
+    # docs venv only needs Sphinx and its extensions.
+    create_or_activate_venv
+    uv pip install -r "$SCRIPT_DIR/docs/requirements.txt"
 }
 
 main() {
@@ -4771,11 +5399,22 @@ main() {
         exit 1
     fi
     validate_python_version
+    if [ "$TARGET" = "docs" ]; then
+        setup_mirror
+        install_docs
+        return 0
+    fi
     validate_engine
     apply_model_default_torch
     apply_env_default_torch
     apply_agentic_torch_default
     configure_platform
+    if [ "$TARGET" = "agentic" ]; then
+        # Fail fast if the requested engine version has no build for the
+        # resolved CUDA line, before patching pyproject.toml or creating a venv.
+        agentic_requirements_file "$(effective_engine)" "$(effective_engine_version)" >/dev/null
+    fi
+    apply_env_torch_source
     setup_mirror
     apply_torch_override
 
@@ -4851,11 +5490,11 @@ main() {
                 cosmos3)
                     install_cosmos3_model
                     ;;
+                openwam)
+                    install_openwam_model
+                    ;;
                 qwen3_vl)
                     install_qwen3_vl_model
-                    ;;
-                sglang)
-                    install_sglang_model
                     ;;
                 diffusion)
                     install_diffusion_model
@@ -4869,21 +5508,19 @@ main() {
             esac
             if [ "$ENGINE" = "phyai" ]; then
                 install_phyai_runtime
+            elif [ "$ENGINE" = "sglang" ]; then
+                install_embodied_sglang_runtime
             fi
             ;;
         agentic)
-            # mcore 0.18 on the torch 2.11 stack needs Python 3.12. Older engine
+            # mcore 0.18 stacks (torch 2.11 / 2.14) need Python 3.12. Older engine
             # stacks keep 3.11 (no cp312 flash-attn/apex wheels); a venv over a
             # vendor image's site-packages keeps the image interpreter.
-            if [ "$USER_SET_PYTHON" -eq 0 ] && [ "$PLATFORM_SYSTEM_SITE_PACKAGES" -eq 0 ] && engine_needs_torch211; then
+            if [ "$USER_SET_PYTHON" -eq 0 ] && [ "$PLATFORM_SYSTEM_SITE_PACKAGES" -eq 0 ] && engine_uses_mcore018_stack; then
                 PYTHON_VERSION="3.12.12"
             fi
             create_and_sync_venv
             install_agentic
-            ;;
-        docs)
-            create_and_sync_venv
-            install_docs
             ;;
         *)
 			echo "Unknown target: $TARGET" >&2
@@ -4896,6 +5533,10 @@ main() {
     # Env/model installs may have changed the protobuf runtime or gencode.
     echo "[install.sh] Ensuring ${RAY_COMPAT_DEPS[*]} for Ray dashboard/agent"
     uv pip install "${RAY_COMPAT_DEPS[@]}"
+    restore_pyproject
+    if [ -z "$NO_INSTALL_RLINF_CMD" ]; then
+        uv pip install -e "$REPO_ROOT" --no-deps
+    fi
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

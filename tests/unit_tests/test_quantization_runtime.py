@@ -178,7 +178,7 @@ def _training_config():
                 },
             },
             "rollout": {
-                "generation_backend": "huggingface",
+                "rollout_backend": "huggingface",
                 "pipeline_stage_num": 1,
                 "model": {"precision": "bf16"},
             },
@@ -267,13 +267,14 @@ def test_qat_presets_select_format_without_changing_training_settings(monkeypatc
 @pytest.mark.parametrize(
     "path,value,match",
     [
-        ("runner.enable_async", True, "enable_async"),
+        ("runner.use_training_pipeline", True, "use_training_pipeline"),
         ("actor.training_backend", "megatron", "training_backend"),
         ("actor.fsdp_config.mixed_precision.param_dtype", "fp16", "param_dtype"),
         ("rollout.enable_cuda_graph", True, "enable_cuda_graph"),
         ("algorithm.recompute_logprobs", True, "recompute_logprobs"),
         ("actor.model.openpi.task", "eval", "openpi.task"),
         ("rollout.model.openpi.joint_logprob", True, "joint_logprob"),
+        ("actor.model.openpi.batch_invariant_ops", True, "batch_invariant_ops"),
         ("actor.model.openpi.pytorch_numerics", True, "pytorch_numerics"),
         ("actor.model.openpi.short_memory", True, "short_memory"),
         ("rollout.model.openpi.pytorch_numerics", True, "pytorch_numerics"),
@@ -285,6 +286,15 @@ def test_runtime_config_rejects_unsupported_execution(path, value, match):
     OmegaConf.update(cfg, path, value, merge=False)
     with pytest.raises(ValueError, match=match):
         validate_qat_config(cfg)
+
+
+def test_async_rollout_rejects_qat_before_worker_setup():
+    from rlinf.workers.rollout.hf.async_huggingface_worker import (
+        AsyncMultiStepRolloutWorker,
+    )
+
+    with pytest.raises(ValueError, match="synchronous HF rollout"):
+        AsyncMultiStepRolloutWorker(_training_config())
 
 
 def test_runtime_config_requires_stochastic_correction_events():
@@ -455,8 +465,7 @@ def test_runtime_publishes_complete_versions_and_invalidates_on_failure(
     assert not model.first.is_loaded and not model.second.is_loaded
 
 
-@pytest.mark.parametrize("output_dtype", [None, torch.float32])
-def test_actor_logprobs_preserve_microbatch_order_kwargs_and_dtype(output_dtype):
+def test_actor_logprobs_preserve_microbatch_order_kwargs_and_dtype():
     from contextlib import nullcontext
 
     from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
@@ -479,16 +488,13 @@ def test_actor_logprobs_preserve_microbatch_order_kwargs_and_dtype(output_dtype)
     worker.device = torch.device("cpu")
     worker.amp_context = nullcontext()
     worker.model = Policy()
-    worker.rollout_batch = {
+    batch = {
         "prev_logprobs": torch.zeros_like(values),
         "forward_inputs": {"values": values},
     }
-    scores = worker.compute_actor_logprobs(
-        4, output_dtype=output_dtype, temperature=0.5, top_k=7
-    )
+    scores = worker.compute_actor_logprobs(batch, temperature=0.5, top_k=7)
 
-    expected_dtype = output_dtype or values.dtype
-    torch.testing.assert_close(scores, (values * 0.5).to(expected_dtype))
+    torch.testing.assert_close(scores, values * 0.5)
     assert not scores.requires_grad
     assert worker.model.batch_sizes == [2] * 4
     assert all(
@@ -530,17 +536,20 @@ def test_qat_actor_freezes_plain_replay_and_preserves_rollout_scores():
     worker.device = torch.device("cpu")
     worker.amp_context = nullcontext()
     worker.version = 0
-    worker.rollout_batch = {
+    batch = {
         "forward_inputs": {"values": values},
         "prev_logprobs": behavior,
         "versions": torch.zeros_like(behavior, dtype=torch.long),
     }
     freeze = inspect.unwrap(EmbodiedFSDPActor.freeze_qat_logprobs)
-    freeze(worker, batch_size_per_rank=2)
-    anchor = worker.rollout_batch["proximal_logprobs"]
+    freeze(worker, batch)
+    anchor = batch["proximal_logprobs"]
     torch.testing.assert_close(anchor, expected)
     assert not anchor.requires_grad and anchor.dtype == torch.float32
-    assert worker.rollout_batch["prev_logprobs"] is behavior
+    assert batch["prev_logprobs"] is behavior
+    batch["versions"] += 1
+    with pytest.raises(ValueError, match="rollout version"):
+        freeze(worker, batch)
 
 
 @pytest.mark.parametrize("syncer_type", ["patch", "bucket"])
@@ -586,7 +595,8 @@ def test_qat_actor_sync_preserves_selected_parameters(monkeypatch, syncer_type):
             }
 
     worker = SimpleNamespace(
-        quantization_runtime=object(),
+        rollout_backend="huggingface",
+        get_rollout_policy_step=lambda: 7,
         weight_syncer=syncer,
         enable_offload=False,
         get_rollout_state_dict=model.state_dict,
@@ -598,11 +608,11 @@ def test_qat_actor_sync_preserves_selected_parameters(monkeypatch, syncer_type):
         version=0,
     )
     sync = inspect.unwrap(EmbodiedFSDPActor.sync_model_to_rollout)
-    asyncio.run(sync(worker))
+    asyncio.run(sync(worker, publication_version=2))
 
     assert syncer.param_names_need_sync == ["action"]
     if syncer_type == "bucket":
-        buckets = list(syncer.iter_buckets(state_dict, version=0))
+        buckets = list(syncer.iter_buckets(state_dict, policy_step=7, version=2))
         assert all("frozen" not in bucket for bucket in buckets)
         assert any("action" in bucket for bucket in buckets)
 
@@ -630,9 +640,8 @@ def test_hf_sync_propagates_failure_and_publishes_only_after_pack():
         _sync_weight_comm_options=None,
         version=0,
         finished_episodes=None,
-        total_num_train_envs=1,
-        rollout_epoch=1,
-        torch_platform=SimpleNamespace(empty_cache=lambda: None),
+        train_trajectories_per_step=1,
+        gc_after_weight_sync=False,
     )
 
     class Transfer:
@@ -648,7 +657,8 @@ def test_hf_sync_propagates_failure_and_publishes_only_after_pack():
         payloads.extend(
             iter_named_tensor_buckets(
                 [("master", torch.full((1,), value))],
-                version,
+                policy_step=version + 10,
+                version=version,
                 bucket_size=1024,
                 bucket_device="cpu",
             )
@@ -657,12 +667,14 @@ def test_hf_sync_propagates_failure_and_publishes_only_after_pack():
 
     apply(1, 2.0)
     assert worker.version == runtime.version == 1
+    assert worker.policy_step == 11
     assert model.master.item() == 2.0
     fail[0] = "packing"
     with pytest.raises(RuntimeError, match="device packing failed"):
         apply(2, 3.0)
     assert model.master.item() == 3.0
     assert worker.version == 1
+    assert worker.policy_step == 11
     assert runtime.version is None
     fail[0] = None
     apply(3, 4.0)
@@ -766,6 +778,11 @@ def test_sequence_pool_preserves_vendor_sequences(calvin, monkeypatch, num_worke
 def test_env_factory_uses_local_render_device(calvin, monkeypatch, scheduled_device):
     import hydra
 
+    from rlinf.envs.host import HostCapabilities
+
+    monkeypatch.setattr(
+        HostCapabilities, "probe", lambda: SimpleNamespace(has_hardware_graphics=True)
+    )
     env = calvin.CalvinEnv.__new__(calvin.CalvinEnv)
     env.cfg = SimpleNamespace(task_suite_name="calvin_d")
     env.num_envs = 2

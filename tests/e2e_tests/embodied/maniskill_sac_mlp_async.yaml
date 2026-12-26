@@ -19,6 +19,7 @@ cluster:
     actor,env,rollout: 0
 
 runner:
+  type: embodied/async
   task_type: embodied
   logger:
     log_path: /workspace/results/maniskill_sac_mlp_async
@@ -93,7 +94,7 @@ rollout:
   enable_torch_compile: True
   enable_cuda_graph: False
   group_name: "RolloutGroup"
-  backend: "huggingface"
+  rollout_backend: "huggingface"
   enable_offload: False
   pipeline_stage_num: 1
 

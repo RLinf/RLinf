@@ -42,6 +42,7 @@ cluster:
             camera_serials: [MOCK0001, MOCK0002]
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: /workspace/results/piper_mock_sac_mlp_reach
@@ -114,7 +115,7 @@ env:
 
 rollout:
   group_name: "RolloutGroup"
-  backend: "huggingface"
+  rollout_backend: "huggingface"
   enable_offload: False
   pipeline_stage_num: 1
 

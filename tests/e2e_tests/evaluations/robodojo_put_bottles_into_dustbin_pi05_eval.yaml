@@ -17,6 +17,7 @@ cluster:
     rollout: 0-0
 
 runner:
+  type: embodied
   task_type: embodied_eval
   logger:
     log_path: "../results/robodojo_put_bottles_into_dustbin_pi05_eval"
@@ -65,7 +66,7 @@ env:
 
 rollout:
   group_name: "RolloutGroup"
-  backend: "huggingface"
+  rollout_backend: "huggingface"
   recompute_logprobs: False
   pipeline_stage_num: 1
   model:

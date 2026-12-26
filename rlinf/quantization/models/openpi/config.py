@@ -34,7 +34,14 @@ def validate_pi05_model_config(
     # OpenPI defaults to internal compilation unless explicitly disabled.
     if openpi.get("torch_compile") is not False:
         raise ValueError(f"quantization requires {scope}.openpi.torch_compile=False")
-    for field in ("rlt", "use_rlt", "short_memory", "pytorch_numerics"):
+    # Batch-invariant kernels read projection weights directly, bypassing QAT layers.
+    for field in (
+        "rlt",
+        "use_rlt",
+        "short_memory",
+        "pytorch_numerics",
+        "batch_invariant_ops",
+    ):
         if openpi.get(field):
             raise ValueError(f"quantization does not support {scope}.openpi.{field}")
     config_name = openpi.get("config_name")

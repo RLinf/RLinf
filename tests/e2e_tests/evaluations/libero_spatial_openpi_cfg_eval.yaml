@@ -1,0 +1,75 @@
+# Usage: rlinf eval tests/e2e_tests/evaluations/libero_spatial_openpi_cfg_eval.yaml
+
+defaults:
+  - env/libero_spatial@env.eval
+  - model/pi0_5@rollout.model
+  - _self_
+  - override hydra/job_logging: stdout
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    env,rollout: 0
+
+runner:
+  type: embodied
+  task_type: embodied_eval
+  logger:
+    log_path: "../results/libero_spatial_openpi_cfg_eval"
+    project_name: rlinf
+    experiment_name: "libero_spatial_openpi_cfg_eval"
+    logger_backends: null
+
+  max_epochs: 1
+  max_steps: -1
+
+  only_eval: True
+  val_check_interval: -1
+  save_interval: -1
+
+  resume_dir: null
+  ckpt_path: null
+
+env:
+  group_name: "EnvGroup"
+
+  eval:
+    rollout_epoch: 1
+    total_num_envs: 2
+    auto_reset: True
+    ignore_terminations: True
+    max_episode_steps: 10
+    max_steps_per_rollout_epoch: 10
+    group_size: 1
+    use_fixed_reset_state_ids: True
+    is_eval: True
+    video_cfg:
+      save_video: False
+      video_base_dir: ${runner.logger.log_path}/video/eval
+
+rollout:
+  group_name: "RolloutGroup"
+  rollout_backend: "huggingface"
+  recompute_logprobs: False
+  unnorm_key: libero_10
+  enable_offload: False
+  pipeline_stage_num: 1
+
+  model:
+    model_path: "/workspace/dataset/pi05_base/"
+    model_type: "openpi"
+    num_action_chunks: 5
+    num_steps: 3
+    add_value_head: False
+    openpi:
+      task: "cfg"
+      config_name: "pi05_libero"
+      guidance_type: "positive"
+      cfgrl_guidance_scale: 1.5

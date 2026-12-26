@@ -1,5 +1,5 @@
-Run Quantization-Aware Training with OpenPI π₀.₅ on CALVIN
-==========================================================
+Train π₀.₅ with QAT on CALVIN
+========================================
 
 Quantizing OpenPI π₀.₅ to NVFP4 can change the actions the model predicts.
 During quantization-aware training (QAT), the model predicts actions in NVFP4
@@ -41,10 +41,8 @@ iteration. RLinf saves a checkpoint every 100 iterations.
 .. code-block:: bash
 
    SFT_DIR="$PWD/models/calvin-pi05"
-   python examples/embodiment/train_embodied_agent.py \
-     --config-name calvin_d_d_ppo_openpi_pi05_qat \
+   rlinf train calvin_d_d_ppo_openpi_pi05_qat \
      actor.model.model_path="$SFT_DIR" \
-     rollout.model.model_path="$SFT_DIR" \
      runner.max_epochs=200 \
      runner.logger.log_path="$PWD/results" \
      runner.logger.experiment_name=calvin_qat
@@ -75,9 +73,12 @@ with spaces and quote any wildcards.
      --exp_name calvin_qat \
      --num_save_videos 0
 
-By default, the evaluator runs 1,000 sequences and gives the robot up to
-480 steps per subtask. Look for these two metrics at the end of
-``logs/calvin_qat.log``.
+The script evaluates 1,000 sequences by default, with up to 480 steps per
+subtask. With the CALVIN configuration, ``rlinf eval`` gives all five
+subtasks a total of 480 steps. Use the script for all BF16, PTQ, and QAT runs
+to keep the step budget consistent.
+
+Look for these two metrics at the end of ``logs/calvin_qat.log``.
 
 The sample below comes from a separate evaluation of a checkpoint
 trained for 200 iterations on 16 GPUs across two nodes,

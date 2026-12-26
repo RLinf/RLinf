@@ -19,6 +19,7 @@ cluster:
     actor,env,rollout: 0
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: /workspace/results/dosw1_dummy_sac_mlp_pick
@@ -88,7 +89,7 @@ env:
 
 rollout:
   group_name: "RolloutGroup"
-  backend: "huggingface"
+  rollout_backend: "huggingface"
   enable_offload: False
   pipeline_stage_num: 1
 

@@ -1,29 +1,25 @@
-Embodiment Configuration
-=========================
+Embodied Configuration
+======================
 
-This section covers configuration parameters specific to embodied RL training
-(robot manipulation, simulators, VLA models). These extend the shared
-configuration described in :doc:`basic_config`.
+For an annotated minimal embodied YAML and Hydra preset overview, see :doc:`../reference/configuration`. This page documents embodied-specific RL keys (robot manipulation, simulators, and VLA models) extending :doc:`basic_config`.
 
 defaults
-~~~~~~~~~~~~~~~
+---------------
 
 .. code:: yaml
 
   defaults:
+    - base/embodied_rl
     - env/maniskill_put_on_plate_in_scene_25_main@env.train
     - env/maniskill_ood_template@env.eval
     - model/openvla_oft@actor.model
-    - hybrid_engines/fsdp@actor.fsdp_config
-    - weight_syncer/patch_syncer@weight_syncer
+    - algorithm/ppo@algorithm
+    - _self_
 
-``defaults``: Hydra configuration inheritance. Selects the environment, model,
-training-backend, and weight-syncer presets to compose into the run. The
-``<group>@<target>`` syntax mounts a preset onto a config node (e.g.
-``model/openvla_oft@actor.model`` fills ``actor.model``).
+``defaults``: Hydra configuration inheritance. ``base/embodied_rl`` brings in the default ``cluster/collocated``, ``runner``, ``hybrid_engines/fsdp``, and ``weight_syncer/patch_syncer`` presets; ``<group>@<target>`` mounts a preset onto a config node (e.g. ``model/openvla_oft@actor.model`` fills ``actor.model``).
 
 hydra
-~~~~~~~~~~~~~~~
+---------------
 
 .. code:: yaml
 
@@ -35,7 +31,7 @@ hydra
 points at the embodiment example config directory.
 
 runner
-~~~~~~~~~~~~~~~
+---------------
 
 .. code:: yaml
 
@@ -55,7 +51,7 @@ runner
    * - ``runner.overlap_env_bootstrap``
      - Overlap environment bootstrap (reset) with actor training to hide reset
        latency. Useful when environment reset is slow. Only effective when
-       ``env.enable_offload`` is False; enabling it may increase GPU memory
+       ``env.train.enable_offload`` is False; enabling it may increase GPU memory
        pressure when the environment and actor share the same accelerator.
    * - ``runner.enable_decoupled_mode``
      - Decouple Env Workers from Rollout Workers. When enabled, an Env Worker is
@@ -71,7 +67,7 @@ Shared keys such as ``runner.task_type`` (set to ``embodied``),
 and ``runner.resume_dir`` are documented in :doc:`basic_config`.
 
 algorithm
-~~~~~~~~~~~~~~~
+---------------
 
 .. code:: yaml
 
@@ -92,7 +88,7 @@ algorithm
     entropy_bonus: 0.0
     clip_ratio_low: 0.2
     clip_ratio_high: 0.28
-    clip_ratio_c: 3.0
+    clip_ratio_c: null
     value_clip: 0.2
     huber_delta: 10.0
 
@@ -108,7 +104,7 @@ algorithm
    * - ``algorithm.normalize_advantages``
      - Normalize advantages across the batch.
    * - ``algorithm.kl_penalty``
-     - How to estimate the KL divergence (``kl`` or ``kl_penalty``).
+     - How to estimate the KL divergence (``kl``, ``abs``, ``mse``, ``low_var_kl``, or ``full``).
    * - ``algorithm.reward_type``
      - Reward aggregation level (``chunk_level`` or ``action_level``). Also drives
        ``actor.model.value_type`` by default.
@@ -133,7 +129,13 @@ algorithm
    * - ``algorithm.clip_ratio_low`` / ``clip_ratio_high``
      - Lower/upper PPO clipping bounds for the importance ratio (asymmetric clip).
    * - ``algorithm.clip_ratio_c``
-     - Dual-clip constant for the pessimistic PPO bound.
+     - Dual-clip constant for the pessimistic PPO bound (``null`` or omitted disables
+       dual-clip; set a finite number ``> 1.0``, e.g. ``3.0``, to enable it).
+   * - ``algorithm.kl_clip_target``
+     - Target per-chunk conditional KL for tightening PPO/GRPO ratio clip bounds in
+       synchronous FSDP OpenPI training (``null`` or omitted disables; pass
+       ``+algorithm.kl_clip_target=0.05`` on the CLI). See
+       :ref:`KL-Adaptive Clip Bounds <kl-adaptive-clip-bounds>`.
    * - ``algorithm.value_clip``
      - Value-function clipping threshold (PPO value loss).
    * - ``algorithm.huber_delta``
@@ -146,21 +148,68 @@ algorithm
      - With ``algorithm.recompute_logprobs``, stop training when the summed
        log-probability of any sample differs between rollout and actor by more
        than this value. ``null`` (default) only logs the largest difference as
-       ``actor/rollout_train_joint_logprob_gap_max``.
+       ``actor/rollout_train_joint_logprob_gap_max``. For OpenPI batch-size
+       parity options, see :ref:`Align rollout and actor log-probabilities with
+       batch-invariant kernels <openpi-batch-invariant>`.
 
 ``algorithm.group_size`` (responses per prompt; always > 1 for GRPO) is shared and
 documented in :doc:`basic_config`.
 
+Stop Actor Updates at a KL Target
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Reusing one rollout batch across multiple updates can move the policy too far in a single round. KL early stopping skips the remaining actor updates for that batch once the mean conditional KL reaches the target. Before the first optimizer step, the actor records the denoising transition distributions for a fixed set of action chunks. After each step, it compares the updated distributions with those recorded for the same transitions. The step that reaches the target still takes effect.
+
+Supported only for synchronous FSDP OpenPI PPO or GRPO (see :doc:`../examples/embodied/pi0` for OpenPI setup). The training config must set:
+
+- ``algorithm.reward_type: chunk_level`` and ``algorithm.logprob_type: chunk_level``
+- ``actor.model.openpi.noise_method: flow_sde`` and ``actor.model.openpi.noise_level > 0``
+- ``actor.model.openpi.joint_logprob: false`` and ``actor.model.openpi.is_nft: false``
+
+Add these keys to a matching config, such as ``examples/embodiment/config/libero_object_ppo_openpi.yaml``:
+
+.. code:: yaml
+
+  algorithm:
+    kl_stop:
+      enabled: true
+      target_kl: 0.05
+
+You can also pass them on the Hydra command line (the leading ``+`` is required when ``algorithm.kl_stop`` is absent from the base config):
+
+.. code:: bash
+
+  +algorithm.kl_stop.enabled=true +algorithm.kl_stop.target_kl=0.05
+
+.. list-table::
+   :header-rows: 1
+   :widths: 32 68
+
+   * - Parameter
+     - Description
+   * - ``algorithm.kl_stop.enabled``
+     - Enable KL early stopping across optimizer updates for each rollout batch. Off by default (``false``). When enabled, the actor still runs the configured update budget if there are no valid chunks to score.
+   * - ``algorithm.kl_stop.target_kl``
+     - Finite positive KL threshold at which the actor stops remaining updates for the current batch. Required when ``algorithm.kl_stop.enabled`` is ``true``.
+   * - ``algorithm.kl_stop.cache_prefix``
+     - Reuse the frozen VLM prefix attention KV cache across KL checks to avoid recomputing the prefix at the cost of GPU memory. Requires ``actor.model.openpi.train_expert_only: true`` and a dropout-free VLM; startup fails with a ``ValueError`` if any VLM parameter is trainable or uses dropout. Off by default (``false``).
+
+When enabled, the actor logs KL early-stopping metrics under ``train/actor/kl_stop/`` (see :doc:`../reference/metrics` for the full list):
+
+- ``train/actor/kl_stop/first_kl`` and ``train/actor/kl_stop/last_kl``: mean conditional KL after the first and last optimizer steps of the round.
+- ``train/actor/kl_stop/used_frac`` and ``train/actor/kl_stop/steps_used``: fraction and count of scheduled optimizer steps that ran.
+
+
 env
-~~~~~~~~~~~~~~~
+---------------
 
 .. code:: yaml
 
   env:
     group_name: "EnvGroup"
-    enable_offload: True
 
     train:
+      enable_offload: True
       rollout_epoch: 1
       total_num_envs: 128
       auto_reset: True
@@ -170,6 +219,7 @@ env
       max_steps_per_rollout_epoch: 160
 
     eval:
+      enable_offload: True
       rollout_epoch: 1
       total_num_envs: 16
       auto_reset: True
@@ -186,8 +236,8 @@ env
      - Description
    * - ``env.group_name``
      - Logical name for the environment worker group.
-   * - ``env.enable_offload``
-     - Offload the environment to reduce memory usage.
+   * - ``env.train.enable_offload`` / ``env.eval.enable_offload``
+     - Offload the training/evaluation environment to reduce GPU memory usage.
    * - ``env.train.rollout_epoch`` / ``env.eval.rollout_epoch``
      - Number of rollout epochs per training/evaluation step. Evaluation metrics
        are averaged over passes with the same seeds.
@@ -206,9 +256,15 @@ env
    * - ``env.train.max_steps_per_rollout_epoch`` / ``env.eval.max_steps_per_rollout_epoch``
      - Maximum environment steps collected per rollout epoch. Must be divisible by
        ``actor.model.num_action_chunks``.
+   * - ``env.train.envs`` / ``env.eval.envs``
+     - Env configurations keyed by name, which make ``env.train`` or ``env.eval`` heterogeneous. Each runs on its own block of env workers. See :doc:`hetero_envs`.
+   * - ``env.train.policy_obs`` / ``env.eval.policy_obs``
+     - Observation keys and image size sent to the policy, putting envs with different cameras in one format so they can share an actor training pool and become eligible to share a rollout forward pass when they also reach the same rollout rank with the same policy fields (such as ``unnorm_key``). See :doc:`hetero_envs`.
+   * - ``env.train.envs.<name>.unnorm_key`` / ``env.eval.envs.<name>.unnorm_key``
+     - Action statistics OpenVLA-OFT unnormalizes this env configuration's actions with, instead of ``actor.model.unnorm_key``. See :doc:`hetero_envs`.
 
 rollout
-~~~~~~~~~~~~~~~
+---------------
 
 .. code:: yaml
 
@@ -222,10 +278,11 @@ rollout
       repetition_penalty: 1.0
 
     group_name: "RolloutGroup"
-    backend: "huggingface"
+    rollout_backend: "huggingface"
     enable_offload: True
     pipeline_stage_num: 1
     rollout_queue_size: 0
+    match_actor_precision: False
 
     model:
       model_path: "/path/to/hf_model"
@@ -250,7 +307,7 @@ OpenPI, GR00T, etc.) do not use ``rollout.sampling_params``.
      - Penalize repeated tokens.
    * - ``rollout.group_name``
      - Logical name for the rollout worker group.
-   * - ``rollout.backend``
+   * - ``rollout.rollout_backend``
      - Model backend (e.g., ``huggingface``).
    * - ``rollout.enable_offload``
      - Offload the rollout model to reduce GPU memory usage.
@@ -262,13 +319,19 @@ OpenPI, GR00T, etc.) do not use ``rollout.sampling_params``.
        ``ceil(env_world_size // rollout_world_size)``; a smaller value reduces
        waiting time, a larger value improves inference batch utilization. See
        :doc:`env_decoupled_mode`.
+   * - ``rollout.match_actor_precision``
+     - Mirror the OpenPI actor's FSDP1 mixed-precision policies onto the
+       unsharded Hugging Face rollout model so rollout numerics match actor
+       training (training only, default ``False``). See :ref:`Align rollout
+       and actor FSDP mixed precision <openpi-rollout-precision>` for
+       prerequisites and the OpenPI overlay.
    * - ``rollout.model.model_path``
      - Model checkpoint path used by rollout (may match the actor).
    * - ``rollout.model.precision``
      - Inference precision for rollout.
 
 actor
-~~~~~~~~~~~~~~~
+---------------
 
 .. code:: yaml
 
@@ -362,6 +425,13 @@ actor
        **not** the network horizon: that comes from ``openpi.action_horizon``
        when set, otherwise the official OpenPI ``TrainConfig.model.action_horizon``
        for ``openpi.config_name``. See :doc:`../examples/embodied/pi0`.
+   * - ``actor.model.openpi.batch_invariant_ops``
+     - Use batch-invariant Triton kernels and memory-efficient SDPA for OpenPI's
+       patch embedding, linear layers, feed-forward layers, RMSNorm reductions,
+       and RL heads to reduce log-prob differences across batch sizes. Defaults
+       to ``False``; requires an NVIDIA Ampere (SM80+) or newer GPU, PyTorch
+       2.6+, and Triton. See :ref:`Align rollout and actor log-probabilities
+       with batch-invariant kernels <openpi-batch-invariant>`.
    * - ``actor.model.use_proprio``
      - Whether to feed proprioceptive state to the model.
    * - ``actor.model.use_film``
@@ -395,6 +465,8 @@ actor
      - LoRA rank for low-rank adaptation.
    * - ``actor.model.lora_path``
      - Path to LoRA weights.
+   * - ``actor.model.merged_loras``
+     - LoRA adapters folded into the base weights at load, each ``{path, scale}``; ``scale`` is the fraction of the adapter's update to merge. A trainable LoRA (``is_lora``) is added on top of the merged weights.
    * - ``actor.model.num_images_in_input``
      - Number of images in the model input.
    * - ``actor.model.attn_implementation``

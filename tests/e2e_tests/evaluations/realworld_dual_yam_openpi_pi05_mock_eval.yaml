@@ -30,6 +30,7 @@ cluster:
             camera_serials: [MOCK0001, MOCK0002, MOCK0003]
 
 runner:
+  type: embodied
   task_type: embodied_eval
   logger:
     log_path: /workspace/results/realworld_dual_yam_openpi_pi05_mock_eval
@@ -58,7 +59,7 @@ env:
 
 rollout:
   group_name: RolloutGroup
-  backend: huggingface
+  rollout_backend: huggingface
   recompute_logprobs: false
   enable_offload: false
   pipeline_stage_num: 1

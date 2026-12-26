@@ -21,6 +21,7 @@ cluster:
     rollout: 1
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: /workspace/results/maniskill_async_ppo_openvlaoft
@@ -93,7 +94,7 @@ rollout:
     repetition_penalty: 1.0
 
   group_name: "RolloutGroup"
-  backend: "huggingface"
+  rollout_backend: "huggingface"
   recompute_logprobs: False
   enable_offload: False
   pipeline_stage_num: 1

@@ -36,6 +36,7 @@ cluster:
         bandwidth_mbps: 1000
 
 runner:
+  type: embodied/async
   task_type: embodied
   # When decoupled mode is enabled, the communication mechanism between the env
   # worker and the rollout worker changes. The rollout and env workers are fully
@@ -116,7 +117,7 @@ rollout:
   enable_torch_compile: True
   enable_cuda_graph: False
   group_name: "RolloutGroup"
-  backend: "huggingface"
+  rollout_backend: "huggingface"
   enable_offload: False
   pipeline_stage_num: 1
   rollout_queue_size: 5

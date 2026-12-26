@@ -48,6 +48,7 @@ cluster:
             camera_type: realsense
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: /workspace/results/gim_arm_mock_sac_cnn
@@ -117,7 +118,7 @@ env:
 
 rollout:
   group_name: "RolloutGroup"
-  backend: "huggingface"
+  rollout_backend: "huggingface"
   enable_offload: False
   pipeline_stage_num: 1
 

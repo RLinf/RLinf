@@ -1,3 +1,5 @@
+:orphan:
+
 参考
 ====
 
@@ -22,15 +24,8 @@
 
       查看 RL 算法的优化目标与实现说明。
 
-   .. grid-item-card:: 配置
+   .. grid-item-card:: CLI、配置与指标
       :link: training/index
       :link-type: doc
 
-      查询训练配置项与指标命名空间。
-
-.. toctree::
-   :hidden:
-
-   API <api/index>
-   算法 <algorithms/index>
-   配置 <training/index>
+      查询 ``rlinf`` CLI 命令、训练配置项与指标命名空间。

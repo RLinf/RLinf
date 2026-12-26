@@ -19,6 +19,7 @@ cluster:
     actor,env,rollout: all
 
 runner:
+  type: embodied
   task_type: embodied
   weight_sync_interval: 1
   logger:
@@ -53,7 +54,7 @@ algorithm:
   entropy_bonus: 0
   clip_ratio_high: 0.2
   clip_ratio_low: 0.2
-  clip_ratio_c: 3.0
+  clip_ratio_c: null
   value_clip: 0.2
   huber_delta: 10.0
 
@@ -98,7 +99,7 @@ rollout:
     max_new_tokens: 256
 
   group_name: "RolloutGroup"
-  generation_backend: "huggingface"
+  rollout_backend: "huggingface"
   recompute_logprobs: False
   unnorm_key: ${actor.model.unnorm_key}
   enable_offload: True

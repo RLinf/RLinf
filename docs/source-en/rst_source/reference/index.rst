@@ -1,3 +1,5 @@
+:orphan:
+
 Reference
 =========
 
@@ -22,15 +24,8 @@ Choose a Reference Area
 
       Check optimization objectives and implementation notes for RL algorithms.
 
-   .. grid-item-card:: Configuration
+   .. grid-item-card:: CLI, Config & Metrics
       :link: training/index
       :link-type: doc
 
-      Look up training config keys and metric namespaces.
-
-.. toctree::
-   :hidden:
-
-   API <api/index>
-   Algorithms <algorithms/index>
-   Configuration <training/index>
+      Look up ``rlinf`` CLI commands, training config keys, and metric namespaces.

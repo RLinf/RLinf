@@ -22,9 +22,13 @@ from omegaconf.omegaconf import OmegaConf
 from rlinf.config import validate_cfg
 from rlinf.runners.embodied_runner import EmbodiedRunner
 from rlinf.scheduler import Cluster
-from rlinf.utils.placement import HybridComponentPlacement
+from rlinf.utils.placement import EmbodiedComponentPlacement
 from rlinf.workers.env.env_worker import EnvWorker
 from rlinf.workers.reward import EmbodiedAPIRewardWorker, EmbodiedRewardWorker
+from rlinf.workers.rollout.utils import (
+    get_rollout_backend_worker,
+    launch_session_server,
+)
 
 mp.set_start_method("spawn", force=True)
 
@@ -41,7 +45,7 @@ def main(cfg) -> None:
     cluster = Cluster(
         cluster_cfg=cfg.cluster, distributed_log_dir=cfg.runner.per_worker_log_path
     )
-    component_placement = HybridComponentPlacement(cfg, cluster)
+    component_placement = EmbodiedComponentPlacement(cfg, cluster)
 
     # Create actor worker group
     actor_placement = component_placement.get_strategy("actor")
@@ -71,6 +75,17 @@ def main(cfg) -> None:
         from rlinf.workers.actor.fsdp_rlt_td3_policy_worker import RLTTD3FSDPPolicy
 
         actor_worker_cls = RLTTD3FSDPPolicy
+    elif cfg.algorithm.loss_type == "prefix_off_policy":
+        if use_training_pipeline:
+            raise ValueError(
+                "runner.use_training_pipeline=True is not supported for "
+                "prefix_off_policy."
+            )
+        from rlinf.workers.actor.fsdp_prefix_off_policy_worker import (
+            PrefixOffPolicyFSDPPolicy,
+        )
+
+        actor_worker_cls = PrefixOffPolicyFSDPPolicy
     elif cfg.algorithm.loss_type == "embodied_dagger":
         if use_training_pipeline:
             raise ValueError(
@@ -89,6 +104,26 @@ def main(cfg) -> None:
         from rlinf.workers.actor.fsdp_nft_policy_worker import EmbodiedNFTFSDPPolicy
 
         actor_worker_cls = EmbodiedNFTFSDPPolicy
+    elif cfg.algorithm.loss_type == "supermimic":
+        if use_training_pipeline:
+            raise ValueError(
+                "runner.use_training_pipeline=True is not supported for supermimic."
+            )
+        from rlinf.workers.actor.fsdp_supermimic_policy_worker import (
+            EmbodiedSuperMimicFSDPPolicy,
+        )
+
+        actor_worker_cls = EmbodiedSuperMimicFSDPPolicy
+    elif cfg.algorithm.loss_type == "embodied_refl":
+        if use_training_pipeline:
+            raise ValueError(
+                "runner.use_training_pipeline=True is not supported for embodied_refl."
+            )
+        from rlinf.workers.actor.fsdp_refl_policy_worker import (
+            EmbodiedReFLFSDPPolicy,
+        )
+
+        actor_worker_cls = EmbodiedReFLFSDPPolicy
     elif cfg.algorithm.loss_type == "embodied_art":
         if use_training_pipeline:
             raise ValueError(
@@ -113,33 +148,36 @@ def main(cfg) -> None:
         cluster, name=cfg.actor.group_name, placement_strategy=actor_placement
     )
 
+    runner_cls = EmbodiedRunner
+    if cfg.algorithm.loss_type == "embodied_refl":
+        from rlinf.runners.refl_runner import ReFLRunner
+
+        runner_cls = ReFLRunner
+    elif cfg.algorithm.loss_type == "supermimic":
+        from rlinf.runners.supermimic_runner import SuperMimicRunner
+
+        runner_cls = SuperMimicRunner
+
     # Create rollout worker group
     rollout_placement = component_placement.get_strategy("rollout")
-    rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
-    if rollout_backend == "phyai":
-        from rlinf.workers.rollout.phyai import PhyAIRolloutWorker
-
-        rollout_worker_cls = PhyAIRolloutWorker
-    elif rollout_backend == "huggingface":
-        from rlinf.workers.rollout.hf.huggingface_worker import (
-            MultiStepRolloutWorker,
-        )
-
-        rollout_worker_cls = MultiStepRolloutWorker
-    else:
-        raise ValueError(
-            "Expected rollout.rollout_backend 'huggingface' or 'phyai' for "
-            f"embodied training, got {rollout_backend!r}."
-        )
-    rollout_group = rollout_worker_cls.create_group(cfg).launch(
+    rollout_worker_cls = get_rollout_backend_worker(cfg)
+    rollout_group = rollout_worker_cls.create_group(cfg, component_placement).launch(
         cluster,
         name=cfg.rollout.group_name,
         placement_strategy=rollout_placement,
     )
+    session_server, session_router = launch_session_server(
+        cfg, cluster, rollout_placement
+    )
 
     # Create env worker group
     env_placement = component_placement.get_strategy("env")
-    env_group = EnvWorker.create_group(cfg).launch(
+    env_worker_cls = EnvWorker
+    if cfg.algorithm.loss_type == "supermimic":
+        from rlinf.workers.env.supermimic_env_worker import SuperMimicEnvWorker
+
+        env_worker_cls = SuperMimicEnvWorker
+    env_group = env_worker_cls.create_group(cfg).launch(
         cluster, name=cfg.env.group_name, placement_strategy=env_placement
     )
 
@@ -185,13 +223,17 @@ def main(cfg) -> None:
             placement_strategy=reward_placement,
         )
 
-    runner = EmbodiedRunner(
-        cfg=cfg,
-        actor=actor_group,
-        rollout=rollout_group,
-        env=env_group,
-        reward=reward_group,
-    )
+    runner_kwargs = {
+        "cfg": cfg,
+        "actor": actor_group,
+        "rollout": rollout_group,
+        "env": env_group,
+        "reward": reward_group,
+    }
+    if session_server is not None or session_router is not None:
+        runner_kwargs["session_server"] = session_server
+        runner_kwargs["session_router"] = session_router
+    runner = runner_cls(**runner_kwargs)
 
     runner.init_workers()
     runner.run()
