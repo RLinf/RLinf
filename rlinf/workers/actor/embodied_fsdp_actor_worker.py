@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import math
+import os
 from collections import defaultdict
 from contextlib import nullcontext
 from functools import cached_property
@@ -67,6 +68,7 @@ from rlinf.utils.nested_dict_process import (
     trim_nested_tensor_time_dim,
 )
 from rlinf.utils.placement import EmbodiedComponentPlacement
+from rlinf.utils.profiler import PyTorchProfiler
 from rlinf.utils.utils import (
     add_loss_weights,
     clear_memory,
@@ -92,6 +94,13 @@ def _reshape_recompute_logprob_gap(
         action_dim = cfg.actor.model.get("action_dim", 7)
         return logprob_gap.reshape(*logprob_gap.shape[:-1], -1, action_dim)
     return logprob_gap
+
+
+def _window_profiler(worker) -> PyTorchProfiler | None:
+    profiler = worker.profiler
+    if profiler is None or profiler.steps is None:
+        return None
+    return profiler
 
 
 class EmbodiedFSDPActor(FSDPModelManager, Worker):
@@ -140,6 +149,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         else:
             self.weight_syncer = None
 
+        self.profiler = self._create_profiler(cfg)
         self.perf_monitor = bool(cfg.runner.get("perf_monitor", False))
 
         assert (
@@ -182,6 +192,27 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 for instance in range(placement.get_world_size("rollout"))
                 for rank in range(placement.rollout_gpus_per_process)
             ]
+
+    def _create_profiler(self, cfg: DictConfig) -> PyTorchProfiler | None:
+        if not cfg.actor.get("use_profiler", False):
+            return None
+        return PyTorchProfiler.from_config(
+            cfg.actor.profiler,
+            default_output_dir=os.path.join(
+                cfg.runner.logger.log_path,
+                cfg.runner.logger.experiment_name,
+                "profiling",
+                "actor",
+            ),
+            role="actor",
+        )
+
+    def _step_profiler_context(self):
+        """Return the profiler window context for one training update."""
+        profiler = _window_profiler(self)
+        if profiler is None:
+            return nullcontext()
+        return profiler.window(step=self.version, rank=self._rank)
 
     # Built on first use: offline actors have no env.train and never read them.
     @cached_property

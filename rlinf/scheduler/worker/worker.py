@@ -27,7 +27,7 @@ import time
 import traceback
 import uuid
 import warnings
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import (
@@ -2333,6 +2333,10 @@ class Worker(metaclass=WorkerMeta):
             if Tracer is not None:
                 Tracer.trace_end(tag, cat=self._trace_category)
 
+    def _step_profiler_context(self):
+        """Return a context manager that opens the profiler window for a step."""
+        return nullcontext()
+
     def _create_process_step_monitor(self):
         """Return a started process monitor for one step, or ``None``."""
         if not self.perf_monitor:
@@ -2357,17 +2361,18 @@ class Worker(metaclass=WorkerMeta):
 
     @contextmanager
     def _step_scope(self):
-        """Wrap one worker step with process monitoring."""
+        """Wrap one worker step with profiler and process monitoring."""
         if self._step_scope_depth:
             yield {}
             return
         self._step_scope_depth = 1
         try:
-            monitor = self._create_process_step_monitor()
-            result_box: dict[str, Any] = {}
-            yield result_box
-            if monitor is not None:
-                self._record_process_metrics(monitor.finish())
+            with self._step_profiler_context():
+                monitor = self._create_process_step_monitor()
+                result_box: dict[str, Any] = {}
+                yield result_box
+                if monitor is not None:
+                    self._record_process_metrics(monitor.finish())
         finally:
             self._step_scope_depth = 0
 

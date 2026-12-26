@@ -32,7 +32,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from rlinf.config import build_config, build_transformer_config
 from rlinf.models.tokenization.hf import hf_tokenizer
-from rlinf.scheduler import Worker
+from rlinf.scheduler import AcceleratorType, Worker
 from rlinf.utils.attention import resolve_attn_implementation
 from rlinf.utils.checkpoint import CheckpointTask
 from rlinf.utils.flops import FLOPSCalculator, ModelConfig
@@ -489,6 +489,9 @@ class MegatronModelManager:
     """
 
     megatron_type: str | None = None
+    # Worker subclasses set the instance attribute; standalone managers use auto.
+    _accelerator_type: Optional[AcceleratorType] = None
+    role: Optional[str] = None
 
     def __init__(self, cfg: DictConfig):
         if not HAVE_MEGATRON_CORE:
@@ -1606,7 +1609,9 @@ class MegatronModelManager:
             and self._cfg.megatron.profiler.schedule_active > 0
         ), "<schedule_active> must be set and greater than 0 when using profiler."
 
-        self.profiler = PyTorchProfiler.from_config(self._cfg.megatron.profiler)
+        self.profiler = PyTorchProfiler.from_config(
+            self._cfg.megatron.profiler, role=self.role
+        )
 
         self.forward_only_record = PyTorchProfilerFunc("forward_only")
         self.dynamic_batch_processing_record = PyTorchProfilerFunc(

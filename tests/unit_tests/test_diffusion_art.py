@@ -1182,6 +1182,7 @@ def test_art_rollout_shares_reference_and_keeps_eval_unchanged():
     worker = object.__new__(ARTMultiStepRolloutWorker)
     worker.cfg = OmegaConf.create({"actor": {"seed": 3}})
     worker.version = 2
+    worker.profiler = None
     calls = []
     worker.hf_model = SimpleNamespace(
         action_horizon=4,

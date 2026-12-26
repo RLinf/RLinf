@@ -201,13 +201,16 @@ class EmbodiedSuperMimicFSDPPolicy(EmbodiedFSDPActor):
         self.eager_updates = 0
         self._prefetch_stream = None
         self._sync_packer: FlatTensorPacker | None = None
-        self.profiler = None
-        if cfg.actor.get("use_profiler", False):
-            # One profiler step per global update, counted from this launch.
-            self.profiler = PyTorchProfiler.from_config(cfg.actor.profiler)
-            self.profiler.init_fwd_bwd_schedule(
-                self.profiler.schedule_warmup + self.profiler.schedule_active
-            )
+
+    def _create_profiler(self, cfg: DictConfig) -> PyTorchProfiler | None:
+        if not cfg.actor.get("use_profiler", False):
+            return None
+        # One profiler step per global update, counted from this launch.
+        profiler = PyTorchProfiler.from_config(cfg.actor.profiler, role="actor")
+        profiler.init_fwd_bwd_schedule(
+            profiler.schedule_warmup + profiler.schedule_active
+        )
+        return profiler
 
     # ------------------------------------------------------------------ setup
 

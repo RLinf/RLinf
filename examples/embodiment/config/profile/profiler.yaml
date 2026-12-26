@@ -1,0 +1,15 @@
+# Preset for actor.profiler and rollout.profiler.
+# Enable with actor.use_profiler: true / rollout.use_profiler: true.
+activities: ["cpu", "npu"]
+steps: null
+max_calls: null
+profiler_level: Level1
+aic_metrics: PipeUtilization
+record_shapes: false
+profile_memory: true
+with_stack: false
+with_flops: false
+with_modules: false
+export_tensorboard: true
+export_chrome_trace: false
+chrome_filename_prefix: "chrome_trace"

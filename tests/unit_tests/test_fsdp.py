@@ -4980,6 +4980,8 @@ def test_embodied_and_fsdp_actors_unify_clip_ratio_c_without_model_allowlist(
             ),
         ):
             async_actor = object.__new__(AsyncPPOEmbodiedFSDPActor)
+            async_actor.profiler = None
+            async_actor.perf_monitor = False
             async_actor.is_weight_offloaded = False
             async_actor.is_optimizer_offloaded = False
             async_actor.amp_context = nullcontext()
@@ -8380,8 +8382,8 @@ def test_selective_gradient_checkpointing_ratios_and_safety():
             for layer in self.layers:
                 layer.gradient_checkpointing = True
                 layer._gradient_checkpointing_func = (
-                    lambda fn, *args, ur=use_reentrant: (
-                        torch_ckpt.checkpoint(fn, *args, use_reentrant=ur)
+                    lambda fn, *args, ur=use_reentrant: torch_ckpt.checkpoint(
+                        fn, *args, use_reentrant=ur
                     )
                 )
 
