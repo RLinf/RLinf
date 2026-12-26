@@ -262,12 +262,20 @@ def preprocess_reasoning_advantages_inputs(
 
     assert rewards.ndim == 1, f"Unsupported reward shape {rewards.shape}"
 
+    # Each response ends at its last valid token, not at the end of the padding.
+    # A row without valid tokens keeps the last position.
+    last_token = (seq_len - 1 - loss_mask.long().flip(0).argmax(dim=0)).to(
+        rewards.device
+    )  # [bsz]
+    batch_idx = torch.arange(bsz, device=rewards.device)
+
     adv_type = kwargs["adv_type"].lower()
     if adv_type == "gae":
         expanded_rewards = torch.zeros(
             (seq_len, bsz), dtype=rewards.dtype, device=rewards.device
         )
-        expanded_rewards[-1] = rewards  # only last token has reward
+        # Only the last response token has the reward.
+        expanded_rewards[last_token, batch_idx] = rewards
         kwargs.update({"rewards": expanded_rewards})
 
     elif adv_type == "grpo":
@@ -309,9 +317,11 @@ def preprocess_reasoning_advantages_inputs(
         ref_logprob = ref_logprob.transpose(0, 1)
         kwargs.update({"ref_logprob": ref_logprob})
 
-    # Create done flags (episode ends at the last token)
+    # Create done flags: the episode ends after each response's last token, so
+    # neither the discount nor the bootstrapped values run over the padding.
     dones = torch.zeros(seq_len + 1, bsz, dtype=torch.bool, device=rewards.device)
     dones[-1] = True
+    dones[last_token + 1, batch_idx] = True
     kwargs.update(
         {
             "dones": dones,
