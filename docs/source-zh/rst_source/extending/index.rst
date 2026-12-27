@@ -1,7 +1,7 @@
 扩展开发
 ========
 
-无需修改 RLinf 的分布式调度核心，即可接入自定义模型、仿真器、真机机器人、Reward、算法、Agent 工具或加速卡后端。直接按你要新增的组件类别进入对应分组即可。
+无需修改 RLinf 的分布式调度核心，即可接入自定义模型、模拟器、真机机器人、Reward、算法、Agent 工具或加速卡后端。直接按你要新增的组件类别进入对应分组即可。
 
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/extending_map_zh.svg
    :align: center
@@ -22,14 +22,14 @@
    * - 适配新的 GPU / NPU 加速卡后端
      - ``AcceleratorManager`` 与 ``install.sh --platform``
      - :doc:`新增加速卡后端 <new_accelerator>`
-   * - 新增自定义 Env 或沙箱后端
-     - ``Env`` / ``VectorEnv`` / ``Sandbox`` 与 ``EnvServer``
-     - :doc:`自定义环境与沙箱 <env_server>`
-   * - 接入新的物理仿真 Env
-     - ``SupportedEnvType`` 与 ``get_env_cls()``
-     - :doc:`仿真 Env <new_env>`
+   * - 接入新的 Python 任务、模拟器或 OpenEnv 服务
+     - ``Env`` / ``VectorEnv`` / ``@register_env``
+     - :doc:`新增 Env <new_env>`
+   * - 新增自定义沙箱后端
+     - ``Sandbox`` 与 ``SandboxRegistry``
+     - :doc:`沙箱后端 <new_sandbox>`
    * - 接入新的传感器、机械臂或真机硬件
-     - 单部件本地验证 → 组合整机 → 远程 Placement
+     - 单个零部件本地验证 → 组合整机 → 远程 placement
      - :doc:`真机硬件 <new_robot>`
    * - 在已有真机平台上新增任务
      - 真机任务配置叠加（无需改驱动）
@@ -40,7 +40,7 @@
    * - 通过 OpenAI API 接入黑盒 Agent（如 OpenAI SDK、AutoGen）
      - session server ``/v1/chat/completions`` 与 ``run_session_trajectory``
      - :doc:`黑盒 Agent <openai_agent>`
-   * - 接入新的 VLA 或具身 RL 策略（FSDP）
+   * - 接入新的 VLA 或具身 RL policy（FSDP）
      - ``register_model`` 与 ``BasePolicy``
      - :doc:`具身 RL 模型（FSDP） <new_model_fsdp>`
    * - 接入新的 SFT 监督微调模型与数据集
@@ -70,7 +70,7 @@
 
 .. tip::
 
-   **无需 fork 主仓库：** 可以在自己的外部仓库里注册自定义模型、Advantage、Policy Loss、基于规则的 Reward 或工具调用解析器——只需暴露 ``register()`` 函数并在启动前导出 ``RLINF_EXT_MODULE=<your_pkg.module>``\ （完整示例见 :doc:`具身 RL 模型（FSDP） <new_model_fsdp>` 中的 :ref:`out-of-tree-extensions` 与 :doc:`Advantage 与 Policy Loss <new_algorithm>`\ ）。
+   **无需 fork 主仓库：** 可以在独立仓库中注册自定义 Env、沙箱、模型、Advantage、Policy Loss、基于规则的 Reward 或工具调用解析器，只需暴露 ``register()`` 函数并在启动前导出 ``RLINF_EXT_MODULE=<your_pkg.module>``\ （完整示例见 :doc:`新增 Env <new_env>` 与 :doc:`具身 RL 模型（FSDP） <new_model_fsdp>` 中的 :ref:`out-of-tree-extensions`\ ）。
 
 按组件类别进入
 --------------
@@ -88,7 +88,7 @@
       :link: envs-robots/index
       :link-type: doc
 
-      接入新物理仿真器、接入新真机硬件，或在已支持真机上定义新任务。
+      接入 Python 任务、物理模拟器或沙箱后端，接入新真机硬件，或在已支持真机上定义新任务。
 
    .. grid-item-card:: 3. 新增 Agent
       :link: agents/index

@@ -14,6 +14,8 @@
 
 """Asynchronous work handles and peer communication errors."""
 
+from __future__ import annotations
+
 import asyncio
 import itertools
 import logging
@@ -21,11 +23,11 @@ import sys
 import threading
 import time
 import traceback
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future as ConcurrentFuture
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, overload
+from typing import TYPE_CHECKING, Any, Optional
 
-import torch.distributed as dist
 from torch.futures import Future
 
 from ..trace import emit_scheduler_trace
@@ -33,6 +35,10 @@ from ..trace import emit_scheduler_trace
 if TYPE_CHECKING:
     import ray
     import ray.actor
+    import torch
+    from torch._C._distributed_c10d import Work
+
+    from ..transport import SocketDistWork, Transport
 
 
 class AsyncWorkRetryInterrupted(RuntimeError):
@@ -83,14 +89,14 @@ class AsyncWork:
     """Base class for asynchronous work."""
 
     @staticmethod
-    async def _await_torch_future(future: Future) -> None:
+    async def _await_torch_future(future: Future[Any]) -> None:
         """Wait for a torch Future without occupying an executor thread."""
         if future.done():
             return
         loop = asyncio.get_running_loop()
         waiter = loop.create_future()
 
-        def _wake(_fut: Future) -> None:
+        def _wake(_fut: Future[Any]) -> None:
             try:
                 loop.call_soon_threadsafe(
                     lambda: waiter.done() or waiter.set_result(None)
@@ -101,27 +107,33 @@ class AsyncWork:
         future.add_done_callback(_wake)
         await waiter
 
-    @overload
     async def async_wait(self) -> Any:
+        """Async wait for the work to complete."""
         raise NotImplementedError("AsyncWork must implement async_wait method")
 
-    @overload
     def wait(self) -> Any:
+        """Wait for the work to complete."""
         raise NotImplementedError("AsyncWork must implement wait method")
 
-    @overload
-    def then(self, func: Callable, *args, **kwargs) -> "AsyncFuncWork":
+    def then(
+        self, func: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> AsyncFuncWork:
+        """Register a callback to run after this work succeeds."""
         raise NotImplementedError("AsyncWork must implement then method")
 
-    @overload
-    def done(self):
+    def done(self) -> bool:
+        """Query the completion state of the work."""
         raise NotImplementedError("AsyncWork must implement done method")
 
-    @overload
-    def get_next_work(self) -> "Optional[AsyncWork]":
+    def get_next_work(self) -> Optional[AsyncWork]:
+        """Get the next AsyncWork chained to this one."""
         raise NotImplementedError("AsyncWork must implement get_next_work method")
 
-    def get_last_work(self) -> "AsyncWork":
+    def add_done_callback(self, func: Callable[[Future[Any]], None]) -> None:
+        """Call ``func`` when this work completes, whether it succeeded or failed."""
+        raise NotImplementedError("AsyncWork must implement add_done_callback method")
+
+    def get_last_work(self) -> AsyncWork:
         """Get the last AsyncWork chained to this one."""
         cur_work = self
         while True:
@@ -136,9 +148,9 @@ class AsyncFuncWork(AsyncWork):
 
     def __init__(
         self,
-        func: Callable,
-        *args,
-        should_retry: bool = False,
+        func: Callable[..., Any],
+        *args: Any,
+        should_retry: bool | Callable[[Exception], bool] = False,
         retry_exception: type[Exception] | tuple[type[Exception], ...] | None = None,
         retry_msg: Optional[str] = None,
         retry_time: float = 0.01,
@@ -146,8 +158,8 @@ class AsyncFuncWork(AsyncWork):
         should_abort_retry: Optional[Callable[[], bool]] = None,
         on_retry: Optional[Callable[[Exception, int], None]] = None,
         pass_self: bool = False,
-        **kwargs,
-    ):
+        **kwargs: Any,
+    ) -> None:
         """Initialize the AsyncFuncWork with a function and its arguments.
 
         Args:
@@ -174,9 +186,9 @@ class AsyncFuncWork(AsyncWork):
             **kwargs: Keyword arguments to pass to the function.
 
         """
-        self._func = func
-        self._args = args
-        self._kwargs = kwargs
+        self._func: Optional[Callable[..., Any]] = func
+        self._args: tuple[Any, ...] = args
+        self._kwargs: dict[str, Any] = kwargs
         self._should_retry = should_retry
         self._retry_exception = retry_exception
         self._retry_msg = retry_msg
@@ -185,33 +197,33 @@ class AsyncFuncWork(AsyncWork):
         self._should_abort_retry = should_abort_retry
         self._on_retry = on_retry
         self._pass_self = pass_self
-        self._done = Future()
+        self._done: Future[Any] = Future()
         self._settle_lock = threading.Lock()
         self._settled = False
         self._wq_traced = False
         self._accel_device_index: Optional[int] = None
         self._torch_platform: Any = None
-        self._result = None
-        self._next_work = None
-        self._cuda_event = None
-        self._exec_time = None
-        self._perf_time = None
+        self._result: Any = None
+        self._next_work: Optional[AsyncFuncWork] = None
+        self._cuda_event: Any = None
+        self._exec_time: Optional[float] = None
+        self._perf_time: Optional[float] = None
 
     @property
-    def time(self) -> float:
+    def time(self) -> Optional[float]:
         """Get the performance time of the function."""
         if self._perf_time is not None:
             return self._perf_time
         return self._exec_time
 
-    def add_perf_time(self, perf_time: float):
+    def add_perf_time(self, perf_time: float) -> None:
         """Accumulate ``perf_time`` into the work's payload-transfer time."""
         if self._perf_time is None:
             self._perf_time = perf_time
         else:
             self._perf_time += perf_time
 
-    def __call__(self, future: Future):
+    def __call__(self, future: Optional[Future[Any]] = None) -> None:
         """Execute the function and set the done flag.
 
         No exception except :class:`AsyncWorkRetryInterrupted` may escape this
@@ -276,7 +288,7 @@ class AsyncFuncWork(AsyncWork):
         self._done.set_exception(exc)
         return True
 
-    def _complete_after_chain(self, last_work: "AsyncWork") -> None:
+    def _complete_after_chain(self, last_work: AsyncWork) -> None:
         try:
             last_work.wait()
         except Exception as exc:
@@ -284,7 +296,9 @@ class AsyncFuncWork(AsyncWork):
         else:
             self._complete_done()
 
-    def then(self, func: Callable, *args, **kwargs) -> "AsyncFuncWork":
+    def then(
+        self, func: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> AsyncFuncWork:
         """Register a callback to run after this work succeeds."""
         next_work = AsyncFuncWork(func, *args, **kwargs)
         self._next_work = next_work
@@ -373,7 +387,9 @@ class AsyncFuncWork(AsyncWork):
                         f"{retry_msg}: {error} ({retry_count} retries over {elapsed_s:.2f}s)."
                     )
                     while (
-                        next_warn_after_s is not None and elapsed_s >= next_warn_after_s
+                        next_warn_after_s is not None
+                        and retry_warn_interval is not None
+                        and elapsed_s >= next_warn_after_s
                     ):
                         next_warn_after_s += retry_warn_interval
 
@@ -388,11 +404,11 @@ class AsyncFuncWork(AsyncWork):
                     raise AsyncWorkRetryInterrupted() from error
                 time.sleep(self._retry_time)
 
-    def add_done_callback(self, func: Callable[[Future], None]) -> None:
+    def add_done_callback(self, func: Callable[[Future[Any]], None]) -> None:
         """Call ``func`` when this work completes, whether it succeeded or failed."""
         self._done.add_done_callback(func)
 
-    async def async_wait(self):
+    async def async_wait(self) -> Any:
         """Async wait for the work to complete."""
         if not self._done.done():
             await AsyncWork._await_torch_future(self._done)
@@ -404,7 +420,7 @@ class AsyncFuncWork(AsyncWork):
             return result.wait()
         return result
 
-    def wait(self):
+    def wait(self) -> Any:
         """Wait for the work to complete."""
         self._done.wait()
         if self._cuda_event is not None:
@@ -414,11 +430,11 @@ class AsyncFuncWork(AsyncWork):
             return result.wait()
         return result
 
-    def done(self):
+    def done(self) -> bool:
         """Query the completion state of the work."""
         return self._done.done()
 
-    def get_next_work(self):
+    def get_next_work(self) -> Optional[AsyncFuncWork]:
         """Get the next AsyncWork chained to this one."""
         return self._next_work
 
@@ -428,10 +444,10 @@ class AsyncCollWork(AsyncWork):
 
     def __init__(
         self,
-        works: list[dist.Work] | dist.Work,
-        transport: Any = None,
-        sync_device: Any = None,
-    ):
+        works: list[Work | SocketDistWork] | Work | SocketDistWork,
+        transport: Optional[Transport] = None,
+        sync_device: Optional[torch.device] = None,
+    ) -> None:
         """Initialize the AsyncCollWork with one or more underlying work handles.
 
         Args:
@@ -442,19 +458,20 @@ class AsyncCollWork(AsyncWork):
                 be synchronized in ``wait()`` before checking abort state.
         """
         super().__init__()
-        if not isinstance(works, list):
-            works = [works]
-        self._works = works
+        work_list: list[Work | SocketDistWork] = (
+            works if isinstance(works, list) else [works]
+        )
+        self._works = work_list
         self._transport = transport
         self._sync_device = sync_device
-        self._next_work = None
-        self._futures = [work.get_future() for work in works]
+        self._next_work: Optional[AsyncFuncWork] = None
+        self._futures: list[Future[Any]] = [work.get_future() for work in work_list]
 
-    async def async_wait(self):
+    async def async_wait(self) -> None:
         """Async wait for the work to complete."""
         await asyncio.get_event_loop().run_in_executor(None, self.wait)
 
-    def wait(self):
+    def wait(self) -> None:
         """Wait for the work to complete."""
         from ..transport import AccelPlane, TransportError
 
@@ -474,7 +491,9 @@ class AsyncCollWork(AsyncWork):
                 f"Async collective work aborted: {self._transport.abort_reason or 'peer dead'}"
             )
 
-    def then(self, func: Callable, *args, **kwargs) -> "AsyncFuncWork":
+    def then(
+        self, func: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> AsyncFuncWork:
         """Register a callback to run after this work succeeds.
 
         Enforces the same stream sync, abort check, and ``TransportError``
@@ -483,7 +502,7 @@ class AsyncCollWork(AsyncWork):
         assert len(self._works) == 1, "then() does not support multiple works"
         coll_future = self._futures[0]
 
-        def _run_after_coll(*f_args, **f_kwargs):
+        def _run_after_coll(*f_args: Any, **f_kwargs: Any) -> Any:
             from ..transport import TransportError
 
             try:
@@ -504,22 +523,22 @@ class AsyncCollWork(AsyncWork):
         coll_future.add_done_callback(lambda _fut: next_work(None))
         return next_work
 
-    def add_done_callback(self, func: Callable[[Future], None]) -> None:
+    def add_done_callback(self, func: Callable[[Future[Any]], None]) -> None:
         """Call ``func`` when this work completes, whether it succeeded or failed."""
         assert len(self._works) == 1, (
             "add_done_callback() does not support multiple works"
         )
         self._futures[0].add_done_callback(func)
 
-    def get_next_work(self):
+    def get_next_work(self) -> Optional[AsyncFuncWork]:
         """Get the next AsyncWork chained to this one."""
         return self._next_work
 
-    def done(self):
+    def done(self) -> bool:
         """Query the completion state of the work."""
         return all(future.done() for future in self._futures)
 
-    def __add__(self, other: Optional["AsyncCollWork"]) -> "AsyncCollWork":
+    def __add__(self, other: Optional[AsyncCollWork]) -> AsyncCollWork:
         """Combine two AsyncCollWork objects."""
         if other is None:
             return self
@@ -572,15 +591,15 @@ class AsyncChannelWork(AsyncWork):
         self,
         channel_name: str,
         channel_key: str,
-        channel_actor: "ray.actor.ActorHandle",
+        channel_actor: ray.actor.ActorHandle,
         method: str,
-        *args,
-        channel_actor_getter: Optional[Callable[[], "ray.actor.ActorHandle"]] = None,
-        on_execute: Optional[Callable[["AsyncChannelWork"], None]] = None,
+        *args: Any,
+        channel_actor_getter: Optional[Callable[[], ray.actor.ActorHandle]] = None,
+        on_execute: Optional[Callable[[AsyncChannelWork], None]] = None,
         retry_interval_s: float = 1.0,
         ordered: bool = True,
-        **kwargs,
-    ):
+        **kwargs: Any,
+    ) -> None:
         """Initialize the AsyncChannelWork.
 
         Args:
@@ -606,11 +625,11 @@ class AsyncChannelWork(AsyncWork):
         self._method = method
         self._args = args
         self._kwargs = kwargs
-        self._future = Future()
+        self._future: Future[Any] = Future()
         self._settled: bool = False
         self._cancel_event = threading.Event()
-        self._next_work = None
-        self._prev_future: Optional[Future] = None
+        self._next_work: Optional[AsyncFuncWork] = None
+        self._prev_future: Optional[Future[Any]] = None
         self._pending_failure: Optional[Exception] = None
         self._pending_cancel: bool = False
 
@@ -698,7 +717,7 @@ class AsyncChannelWork(AsyncWork):
         if should_settle:
             self._future.set_exception(exc)
 
-    def _execute(self):
+    def _execute(self) -> None:
         pending_exc: Optional[Exception] = None
         pending_cancel = False
         with AsyncChannelWork.lock:
@@ -832,18 +851,20 @@ class AsyncChannelWork(AsyncWork):
         if should_settle:
             self._future.set_exception(exc)
 
-    def then(self, func: Callable, *args, **kwargs) -> "AsyncFuncWork":
+    def then(
+        self, func: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> AsyncFuncWork:
         """Set a callback function to be called when the channel work completes."""
         next_work = AsyncFuncWork(func, *args, **kwargs)
         self._next_work = next_work
         self._future.then(next_work)
         return next_work
 
-    def add_done_callback(self, func: Callable[[Future], None]) -> None:
+    def add_done_callback(self, func: Callable[[Future[Any]], None]) -> None:
         """Call ``func`` when this work completes, whether it succeeded or failed."""
         self._future.add_done_callback(func)
 
-    async def async_wait(self):
+    async def async_wait(self) -> Any:
         """Async wait for the work to complete.
 
         Returns:
@@ -854,7 +875,7 @@ class AsyncChannelWork(AsyncWork):
             await AsyncWork._await_torch_future(self._future)
         return self._future.value()
 
-    def wait(self):
+    def wait(self) -> Any:
         """Wait for the work to complete.
 
         Returns:
@@ -864,11 +885,11 @@ class AsyncChannelWork(AsyncWork):
         self._future.wait()
         return self._future.value()
 
-    def done(self):
+    def done(self) -> bool:
         """Query the completion state of the work."""
         return self._future.done()
 
-    def get_next_work(self):
+    def get_next_work(self) -> Optional[AsyncFuncWork]:
         """Get the next AsyncWork chained to this one."""
         return self._next_work
 
@@ -913,8 +934,8 @@ class AsyncChannelCommWork(AsyncWork):
         exc: Exception,
         peer: tuple[str, int],
         query_id: int = 0,
-        channel_actor: Optional["ray.actor.ActorHandle"] = None,
-    ) -> "AsyncChannelCommWork":
+        channel_actor: Optional[ray.actor.ActorHandle] = None,
+    ) -> AsyncChannelCommWork:
         """Build an already-failed work without issuing a remote call or recv."""
         work = cls.__new__(cls)
         work._async_comm_work = None
@@ -930,11 +951,11 @@ class AsyncChannelCommWork(AsyncWork):
         self,
         async_comm_work: AsyncWork,
         query_id: int,
-        channel_actor: "ray.actor.ActorHandle",
+        channel_actor: ray.actor.ActorHandle,
         peer: tuple[str, int],
-        call_future: Optional[ConcurrentFuture] = None,
+        call_future: Optional[ConcurrentFuture[Any]] = None,
         request_work: Optional[AsyncWork] = None,
-    ):
+    ) -> None:
         """Initialize the AsyncChannelWork with a async recv comm of the get operation.
 
         A query_id should be provided to identify the data get query.
@@ -957,13 +978,14 @@ class AsyncChannelCommWork(AsyncWork):
                 pending gets on ``peer``.
 
         """
-        self._async_comm_work = async_comm_work
-        self._request_work = request_work
+        self._async_comm_work: Optional[AsyncWork] = async_comm_work
+        self._request_work: Optional[AsyncWork] = request_work
         # The async_comm_work's value is not necessarily the data of the get query associated with the query_id
         # Only when the query_id's Future is set is the data available
         self._query_id = query_id
-        self._channel_actor = channel_actor
+        self._channel_actor: Optional[ray.actor.ActorHandle] = channel_actor
         self._peer = peer
+        self._data_future: Future[Any]
         with AsyncChannelCommWork.store_lock:
             prior_exc = AsyncChannelCommWork.failed_peers.get(peer)
             if prior_exc is not None:
@@ -975,7 +997,7 @@ class AsyncChannelCommWork(AsyncWork):
                 ).setdefault(query_id, Future())
         # Runs on success and on failure: a failed recv has to reach the
         # gets still waiting on this channel rank.
-        self._async_comm_work.add_done_callback(lambda _: self._store_channel_data())
+        async_comm_work.add_done_callback(lambda _: self._store_channel_data())
         if call_future is not None:
             call_future.add_done_callback(self._on_call_done)
         if self._request_work is not None:
@@ -1025,14 +1047,15 @@ class AsyncChannelCommWork(AsyncWork):
         except Exception as exc:
             self._fail_peer(exc)
 
-    def _store_channel_data(self):
+    def _store_channel_data(self) -> None:
         """Store channel data in the channel data store."""
+        assert self._async_comm_work is not None
         try:
             data, query_id = self._async_comm_work.wait()
         except Exception as exc:
             self._fail_peer(exc)
             return
-        data_future: Optional[Future] = None
+        data_future: Optional[Future[Any]] = None
         with AsyncChannelCommWork.store_lock:
             if self._peer in AsyncChannelCommWork.failed_peers:
                 # The rank failed earlier: this data cannot be trusted, and
@@ -1050,7 +1073,7 @@ class AsyncChannelCommWork(AsyncWork):
                 with AsyncChannelCommWork.store_lock:
                     AsyncChannelCommWork._settling_futures.discard(id(data_future))
 
-    async def async_wait(self):
+    async def async_wait(self) -> Any:
         """Async wait for the work to complete.
 
         Returns:
@@ -1065,7 +1088,7 @@ class AsyncChannelCommWork(AsyncWork):
             )
         return self._data_future.value()
 
-    def wait(self):
+    def wait(self) -> Any:
         """Wait for the work to complete.
 
         Returns:
@@ -1079,7 +1102,7 @@ class AsyncChannelCommWork(AsyncWork):
             )
         return self._data_future.value()
 
-    def done(self):
+    def done(self) -> bool:
         """Query the completion state of the work."""
         return self._data_future.done()
 
@@ -1087,15 +1110,15 @@ class AsyncChannelCommWork(AsyncWork):
 class AsyncRayWork(AsyncWork):
     """Asynchronous work for ray operations."""
 
-    def __init__(self, ray_object: "ray.ObjectRef"):
+    def __init__(self, ray_object: ray.ObjectRef[Any]) -> None:
         """Initialize the AsyncRayWork."""
         self._ray_object = ray_object
 
-    async def async_wait(self):
+    async def async_wait(self) -> Any:
         """Async wait for the work to complete."""
         return await self._ray_object
 
-    def wait(self):
+    def wait(self) -> Any:
         """Wait for the work to complete."""
         import ray
 
@@ -1109,7 +1132,7 @@ class AsyncRouteWork(AsyncWork):
         self,
         works: Sequence[AsyncWork],
         finalize_fn: Callable[[list[Any]], Any],
-    ):
+    ) -> None:
         """Initialize an async routed work handle.
 
         Args:
@@ -1121,7 +1144,7 @@ class AsyncRouteWork(AsyncWork):
         self._result: Any = None
         self._has_result = False
 
-    async def async_wait(self):
+    async def async_wait(self) -> Any:
         """Wait asynchronously for all routed works and return the finalized result."""
         if self._has_result:
             return self._result
@@ -1130,7 +1153,7 @@ class AsyncRouteWork(AsyncWork):
         self._has_result = True
         return self._result
 
-    def wait(self):
+    def wait(self) -> Any:
         """Wait synchronously for all routed works and return the finalized result."""
         if self._has_result:
             return self._result
@@ -1139,7 +1162,9 @@ class AsyncRouteWork(AsyncWork):
         self._has_result = True
         return self._result
 
-    def then(self, func: Callable, *args, **kwargs):
+    def then(
+        self, func: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> AsyncFuncWork:
         """Register a chained callback.
 
         Raises:
@@ -1147,12 +1172,12 @@ class AsyncRouteWork(AsyncWork):
         """
         raise NotImplementedError("AsyncRouteWork does not support chained callbacks.")
 
-    def done(self):
+    def done(self) -> bool:
         """Return whether all routed works have completed."""
         if self._has_result:
             return True
         return all(work.done() for work in self._works)
 
-    def get_next_work(self):
+    def get_next_work(self) -> Optional[AsyncWork]:
         """Return the next pending work if supported."""
         return None

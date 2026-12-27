@@ -13,34 +13,17 @@
 # limitations under the License.
 
 import copy
-from typing import Optional
+from typing import Any, Optional
 
 import gymnasium as gym
+import numpy as np
 import torch
 from omegaconf import open_dict
 
-from rlinf.envs.sim.isaaclab.venv import SubProcIsaacLabEnv
+from rlinf.envs.env import ActionContext
 
 
-class IsaaclabProcessEnv(gym.Env):
-    """Run the task factory in a spawned process that owns the Isaac Sim app."""
-
-    def __init__(self, *, timeout: float | None = None):
-        super().__init__()
-        self.env = SubProcIsaacLabEnv(self._make_env_function(), timeout=timeout)
-        self.device = self.env.device()
-
-    def _make_env_function(self):
-        raise NotImplementedError
-
-    def close(self):
-        self.env.close()
-
-    def update_reset_state_ids(self):
-        """A single task does not use reset state IDs."""
-
-
-class IsaaclabBaseEnv(IsaaclabProcessEnv):
+class IsaaclabBaseEnv(gym.Env):
     """
     Class for isaaclab in rlinf. Different from other lab enviromnent, the output of isaaclab is all tensor on
     cuda.
@@ -64,8 +47,9 @@ class IsaaclabBaseEnv(IsaaclabProcessEnv):
         self.total_num_processes = total_num_processes
         self.worker_info = worker_info
         self.video_cfg = cfg.video_cfg
-        super().__init__()
-        self.env.reset(seed=self.seed)
+        self._closed = False
+        self._init_isaaclab_env()
+        self.device = self.env.device
 
         self.task_description = cfg.init_params.task_description
         self._is_start = True  # if this is first time for simulator
@@ -78,6 +62,13 @@ class IsaaclabBaseEnv(IsaaclabProcessEnv):
             self.device
         )
         self.ignore_terminations = cfg.ignore_terminations
+
+    def _make_env_function(self):
+        raise NotImplementedError
+
+    def _init_isaaclab_env(self):
+        self.env, self._sim_app = self._make_env_function()()
+        self.env.reset(seed=self.seed)
 
     def _init_metrics(self):
         self.success_once = torch.zeros(self.num_envs, dtype=bool).to(self.device)
@@ -120,7 +111,7 @@ class IsaaclabBaseEnv(IsaaclabProcessEnv):
         if env_ids is None:
             obs, _ = self.env.reset(seed=seed)
         else:
-            obs, _ = self.env.reset(seed=seed, env_ids=env_ids)
+            obs, _ = self.env.reset(seed=seed, env_ids=env_ids.to(self.device))
         infos = {}
         obs = self._wrap_obs(obs)
         self._reset_metrics(env_ids)
@@ -238,6 +229,21 @@ class IsaaclabBaseEnv(IsaaclabProcessEnv):
     def _wrap_obs(self, obs):
         raise NotImplementedError
 
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.env.close()
+        finally:
+            self._sim_app.close()
+
+    def update_reset_state_ids(self):
+        """
+        No muti task.
+        """
+        pass
+
     """
     Below codes are all copied from libero, thanks to the author of libero!
     """
@@ -263,3 +269,18 @@ class IsaaclabBaseEnv(IsaaclabProcessEnv):
             return reward_diff
         else:
             return reward
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> torch.Tensor:
+        """Adapt policy action chunks to IsaacLab's 7-DoF tensor convention."""
+        from rlinf.config import SupportedModel
+
+        raw = context.to_numpy(raw_chunk_actions, copy=True)
+        chunk_actions = torch.from_numpy(raw) if isinstance(raw, np.ndarray) else raw
+        if SupportedModel.models.get(context.model_type) in (
+            SupportedModel.OPENVLA,
+            SupportedModel.OPENVLA_OFT,
+        ):
+            chunk_actions[..., -1] = 2 * chunk_actions[..., -1] - 1
+            chunk_actions[..., -1] = torch.sign(chunk_actions[..., -1]) * -1.0
+        return chunk_actions

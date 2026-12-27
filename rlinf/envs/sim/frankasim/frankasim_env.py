@@ -16,9 +16,13 @@
 import copy
 from typing import Any, Optional, Union
 
+import franka_sim  # noqa: F401  # Registers FrankaSim Gym tasks (e.g. PandaPickCube).
 import gym
 import numpy as np
 import torch
+
+from rlinf.envs.env import ActionContext
+from rlinf.envs.process import ProcessConfig
 
 __all__ = ["FrankaSimEnv"]
 
@@ -163,7 +167,8 @@ class FrankaSimEnv(gym.Env):
         """
         super().__init__()
         env_seed = int(_cfg_get(cfg, "seed", 0))
-        self.seed = env_seed + int(seed_offset)
+        self.seed_offset = int(seed_offset)
+        self.seed = env_seed + self.seed_offset
 
         self.total_num_processes = int(total_num_processes)
         self.worker_info = worker_info
@@ -270,6 +275,19 @@ class FrankaSimEnv(gym.Env):
     def _configure_mujoco(self) -> None:
         if self.obs_mode != "rgb":
             self.video_cfg = None
+            return
+        # FrankaSimEnv steps self.envs serially inside one process, so pass 1
+        # local worker per process instead of num_envs.
+        _, total_local_workers = ProcessConfig.local_worker_layout(
+            1,
+            seed_offset=self.seed_offset,
+            total_num_processes=self.total_num_processes,
+            worker_info=self.worker_info,
+        )
+        ProcessConfig.apply_software_render_env(
+            "opengl",
+            total_local_workers=total_local_workers,
+        )
 
     def _make_env(self, env_idx: int) -> gym.Env:
         kwargs = {}
@@ -720,3 +738,15 @@ class FrankaSimEnv(gym.Env):
     def sample_action_space(self) -> torch.Tensor:
         a = self.action_space.sample()
         return torch.from_numpy(np.asarray(a, dtype=np.float32)).to(self.device)
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> np.ndarray:
+        """Adapt policy action chunks for MuJoCo FrankaSim environments."""
+        raw = context.to_numpy(raw_chunk_actions, copy=True)
+        if raw.shape[-1] >= 7:
+            chunk_actions = np.concatenate([raw[..., :3], raw[..., 6:7]], axis=-1)
+        else:
+            chunk_actions = raw[..., :4]
+        if context.is_openpi:
+            chunk_actions[..., -1] = np.clip(chunk_actions[..., -1], -1.0, 1.0)
+        return chunk_actions

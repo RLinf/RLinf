@@ -16,13 +16,13 @@
 
 from functools import partial
 from types import MethodType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import gymnasium as gym
 import numpy as np
 import torch
 
-from ..isaaclab_env import IsaaclabProcessEnv
+from rlinf.envs.env import ActionContext
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
@@ -198,7 +198,7 @@ class _Go2Task:
         return self._wrap_obs(obs), {}
 
     def step(self, actions):
-        actions = actions.to(self.device)
+        actions = torch.as_tensor(actions, dtype=torch.float32, device=self.device)
         if self.task_id == ROUGH:
             actions = _bound_rough_actions(actions)
 
@@ -237,7 +237,7 @@ class _Go2Task:
         self.task.close()
 
 
-class Go2IsaacLabEnv(IsaaclabProcessEnv):
+class Go2IsaacLabEnv(gym.Env):
     """Run one Go2 environment with its own terrain RNG and native auto-reset."""
 
     def __init__(
@@ -252,10 +252,12 @@ class Go2IsaacLabEnv(IsaaclabProcessEnv):
                 "Go2 Isaac Lab tasks reset at every episode boundary; set "
                 "auto_reset=true and ignore_terminations=false."
             )
+        super().__init__()
         self.cfg = cfg
         self.num_envs = num_envs
         self.auto_reset = True
         self.is_start = True
+        self._closed = False
         self.observation_space = gym.spaces.Dict(
             {
                 name: gym.spaces.Box(-np.inf, np.inf, (235,), np.float32)
@@ -263,7 +265,8 @@ class Go2IsaacLabEnv(IsaaclabProcessEnv):
             }
         )
         self.action_space = gym.spaces.Box(-np.inf, np.inf, (12,), np.float32)
-        super().__init__(timeout=180)
+        self.env, self._sim_app = self._make_env_function()()
+        self.device = self.env.device
 
     def _make_env_function(self):
         return partial(
@@ -274,8 +277,14 @@ class Go2IsaacLabEnv(IsaaclabProcessEnv):
             self.cfg.max_episode_steps,
         )
 
-    def reset(self, env_idx=None):
-        ids = None if env_idx is None else torch.as_tensor(env_idx, dtype=torch.long)
+    def reset(self, env_idx=None, *, seed=None, options=None, env_ids=None):
+        del seed, options
+        target_ids = env_ids if env_ids is not None else env_idx
+        ids = (
+            None
+            if target_ids is None
+            else torch.as_tensor(target_ids, dtype=torch.long, device=self.device)
+        )
         result = self.env.reset(env_ids=ids)
         self.is_start = True
         return result
@@ -287,9 +296,31 @@ class Go2IsaacLabEnv(IsaaclabProcessEnv):
 
     def chunk_step(self, chunk_actions):
         """Apply one 12-joint action per policy step."""
+        chunk_actions = torch.as_tensor(chunk_actions, dtype=torch.float32)
         if tuple(chunk_actions.shape) != (self.num_envs, 1, 12):
             raise ValueError(
                 f"Expected ({self.num_envs}, 1, 12) actions, got {tuple(chunk_actions.shape)}"
             )
         obs, rewards, terminated, truncated, info = self.step(chunk_actions[:, 0])
         return [obs], rewards[:, None], terminated[:, None], truncated[:, None], [info]
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.env.close()
+        finally:
+            if self._sim_app is not None:
+                self._sim_app.close()
+
+    def update_reset_state_ids(self):
+        """A single task does not use reset state IDs."""
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> torch.Tensor:
+        """Convert raw policy action chunks into float32 tensors for Go2."""
+        if isinstance(raw_chunk_actions, torch.Tensor):
+            return raw_chunk_actions.to(dtype=torch.float32)
+        raw = context.to_numpy(raw_chunk_actions, copy=True)
+        return torch.as_tensor(raw, dtype=torch.float32)

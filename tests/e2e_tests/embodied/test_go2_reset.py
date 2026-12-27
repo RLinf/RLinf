@@ -19,7 +19,12 @@ from pathlib import Path
 import torch
 from hydra import compose, initialize_config_dir
 
-from rlinf.envs import get_env_cls
+from rlinf.envs import EnvRegistry
+from rlinf.envs.process.host import ProcessEnv
+
+
+def _build_go2_env(cfg):
+    return EnvRegistry.get(cfg.env_type).resolve_env_cls(cfg)(cfg, cfg.total_num_envs)
 
 
 def _reset_observations(seed: int) -> torch.Tensor:
@@ -30,7 +35,12 @@ def _reset_observations(seed: int) -> torch.Tensor:
             overrides=[f"actor.seed={seed}", "env.train.total_num_envs=4"],
         ).env.train
     cfg.init_params.asset_root = os.environ.get("GO2_ASSET_ROOT")
-    env = get_env_cls(cfg.env_type, cfg)(cfg, cfg.total_num_envs)
+    env = ProcessEnv(
+        lambda: _build_go2_env(cfg),
+        start_method="spawn",
+        rpc_timeout_s=180.0,
+        default_num_envs=cfg.total_num_envs,
+    )
     try:
         observations = []
         for _ in range(2):

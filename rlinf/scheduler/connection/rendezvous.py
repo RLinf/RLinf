@@ -38,24 +38,47 @@ from .connection import Connection
 from .spec import ConnectionSpec, PeerSpec
 
 if TYPE_CHECKING:
+    from torch._C._distributed_c10d import Store
+
+    from ..manager import WorkerManager
     from ..worker import Worker, WorkerAddress
 
 
 class ClusterRendezvous:
     """Negotiate N-rank :class:`ConnectionSpec`, epochs, and ``TCPStore`` via Ray managers."""
 
-    # Poll interval (in 1 ms iterations) between rendezvous abort checks.
+    # Base poll interval (in ms) used to derive the time-based abort check cadence (0.1 s).
     RENDEZVOUS_ABORT_CHECK_INTERVAL: int = 100
+    RENDEZVOUS_POLL_MIN_SLEEP_S: float = 0.001
+    RENDEZVOUS_POLL_MAX_SLEEP_S: float = 0.05
 
     def __init__(self, cur_worker: Worker) -> None:
         """Bind rendezvous to ``cur_worker`` and its Ray manager proxies."""
         self._worker = cur_worker
         self._conn_manager = ConnectionManager.get_proxy()
-        self._worker_manager = cur_worker.manager_proxy
+        manager_proxy = cur_worker.manager_proxy
+        assert manager_proxy is not None, (
+            f"Worker {cur_worker.worker_address.get_name()} has no WorkerManager proxy."
+        )
+        self._worker_manager: WorkerManager = manager_proxy
         self._cur_worker_address = cur_worker.worker_address
         self._map_lock = threading.RLock()
         self._name_conn_map: dict[str, Connection] = {}
         self._logger = cur_worker._logger
+
+    def _get_worker_info_bounded(self, address: WorkerAddress) -> Optional[WorkerInfo]:
+        """Fetch ``WorkerInfo`` through the Ray manager proxy with a bounded call timeout."""
+        return self._worker_manager.get_worker_info(
+            address,
+            _manager_call_timeout=Cluster.MANAGER_CALL_TIMEOUT_S,  # pyright: ignore[reportCallIssue]
+        )
+
+    def _get_connection_bounded(self, name: str) -> Optional[ConnectionSpec]:
+        """Fetch ``ConnectionSpec`` through the Ray manager proxy with a bounded call timeout."""
+        return self._conn_manager.get_connection(
+            name,
+            _manager_call_timeout=Cluster.MANAGER_CALL_TIMEOUT_S,  # pyright: ignore[reportCallIssue]
+        )
 
     @property
     def connection_manager(self) -> ConnectionManager:
@@ -64,8 +87,8 @@ class ClusterRendezvous:
 
     @property
     def connect_timeout(self) -> timedelta:
-        """Return the bounded rendezvous connect timeout."""
-        return timedelta(seconds=Cluster.GROUP_RENDEZVOUS_CONNECT_TIMEOUT_S)
+        """Return the rendezvous connect timeout from ``RLINF_TIMEOUT``."""
+        return Cluster.get_collective_timeout()
 
     @property
     def retry_warn_interval_s(self) -> float:
@@ -162,10 +185,7 @@ class ClusterRendezvous:
             if peer.address is None:
                 continue
             try:
-                current = self._worker_manager.get_worker_info(
-                    peer.address,
-                    _manager_call_timeout=Cluster.MANAGER_CALL_TIMEOUT_S,
-                )
+                current = self._get_worker_info_bounded(peer.address)
             except GetTimeoutError:
                 return False
             if current is None or not current.alive:
@@ -324,7 +344,7 @@ class ClusterRendezvous:
         on_stale_reset: Callable[[], None],
         *,
         abort_event: Optional[threading.Event] = None,
-    ) -> tuple[int, Optional[dist.Store], int, bool]:
+    ) -> tuple[int, Optional[Store], int, bool]:
         """Run epoch barrier and master-port publication before blocking store connect.
 
         Returns ``(barrier_epoch, master_store_or_None, master_port, rank0_published_port)``.
@@ -339,7 +359,7 @@ class ClusterRendezvous:
             )
         rank0_published_master_port = False
         master_port: Optional[int] = None
-        store: Optional[dist.Store] = None
+        store: Optional[Store] = None
 
         try:
             if abort_event is not None and abort_event.is_set():
@@ -352,7 +372,7 @@ class ClusterRendezvous:
                     joined_barrier=False,
                 )
             if rank == 0:
-                store = dist.TCPStore(
+                tcp_store = dist.TCPStore(  # pyright: ignore[reportPrivateImportUsage]
                     host_name=spec.master_addr,
                     port=0,
                     world_size=spec.world_size,
@@ -360,7 +380,8 @@ class ClusterRendezvous:
                     timeout=connect_timeout,
                     wait_for_workers=False,
                 )
-                master_port = store.port
+                store = tcp_store
+                master_port = tcp_store.port
                 try:
                     self._conn_manager.set_master_port(
                         spec.name, master_port, epoch=barrier_epoch
@@ -381,7 +402,12 @@ class ClusterRendezvous:
             barrier_count = self._conn_manager.get_connection_barrier_count(
                 spec.name, barrier_epoch
             )
-            count = 0
+            abort_check_interval_s = self.RENDEZVOUS_ABORT_CHECK_INTERVAL / 1000.0
+            warn_interval_s = Cluster.TIMEOUT_WARN_TIME / 1000.0
+            start_time = time.monotonic()
+            next_abort_check = start_time + abort_check_interval_s
+            next_warn_time = start_time + warn_interval_s
+            sleep_s = self.RENDEZVOUS_POLL_MIN_SLEEP_S
             while barrier_count < spec.world_size:
                 if abort_event is not None and abort_event.is_set():
                     self.raise_if_rendezvous_should_abort(
@@ -391,12 +417,13 @@ class ClusterRendezvous:
                         on_stale_reset,
                         abort_event=abort_event,
                     )
-                time.sleep(0.001)
+                time.sleep(sleep_s)
+                sleep_s = min(sleep_s * 2.0, self.RENDEZVOUS_POLL_MAX_SLEEP_S)
                 barrier_count = self._conn_manager.get_connection_barrier_count(
                     spec.name, barrier_epoch
                 )
-                count += 1
-                if count % self.RENDEZVOUS_ABORT_CHECK_INTERVAL == 0:
+                now = time.monotonic()
+                if now >= next_abort_check:
                     self.raise_if_rendezvous_should_abort(
                         spec,
                         barrier_epoch,
@@ -404,17 +431,21 @@ class ClusterRendezvous:
                         on_stale_reset,
                         abort_event=abort_event,
                     )
-                if count % Cluster.TIMEOUT_WARN_TIME == 0:
+                    next_abort_check = now + abort_check_interval_s
+                if now >= next_warn_time:
                     self._logger.warning(
                         f"Waiting for reconnect barrier of connection {spec.name}: "
-                        f"{barrier_count}/{spec.world_size} joined for {count // 1000} seconds"
+                        f"{barrier_count}/{spec.world_size} joined for "
+                        f"{int(now - start_time)} seconds"
                     )
+                    next_warn_time = now + warn_interval_s
 
             if rank != 0:
-                port_deadline = (
-                    time.monotonic() + Cluster.GROUP_RENDEZVOUS_CONNECT_TIMEOUT_S
-                )
-                count = 0
+                port_start = time.monotonic()
+                port_deadline = port_start + connect_timeout.total_seconds()
+                next_abort_check = port_start + abort_check_interval_s
+                next_warn_time = port_start + warn_interval_s
+                sleep_s = self.RENDEZVOUS_POLL_MIN_SLEEP_S
                 while master_port is None:
                     if abort_event is not None and abort_event.is_set():
                         self.raise_if_rendezvous_should_abort(
@@ -429,16 +460,18 @@ class ClusterRendezvous:
                     )
                     if master_port is not None:
                         break
-                    if time.monotonic() > port_deadline:
+                    now = time.monotonic()
+                    if now > port_deadline:
                         on_stale_reset()
                         self.advance_epoch(spec.name, expected_epoch=barrier_epoch)
                         raise TransportError(
                             f"Timed out waiting for master port of connection {spec.name} "
                             f"at epoch {barrier_epoch}"
                         )
-                    time.sleep(0.001)
-                    count += 1
-                    if count % self.RENDEZVOUS_ABORT_CHECK_INTERVAL == 0:
+                    time.sleep(sleep_s)
+                    sleep_s = min(sleep_s * 2.0, self.RENDEZVOUS_POLL_MAX_SLEEP_S)
+                    now = time.monotonic()
+                    if now >= next_abort_check:
                         self.raise_if_rendezvous_should_abort(
                             spec,
                             barrier_epoch,
@@ -446,11 +479,13 @@ class ClusterRendezvous:
                             on_stale_reset,
                             abort_event=abort_event,
                         )
-                    if count % Cluster.TIMEOUT_WARN_TIME == 0:
+                        next_abort_check = now + abort_check_interval_s
+                    if now >= next_warn_time:
                         self._logger.warning(
                             f"Waiting for master port for connection {spec.name} "
-                            f"to be set for {count // 1000} seconds"
+                            f"to be set for {int(now - port_start)} seconds"
                         )
+                        next_warn_time = now + warn_interval_s
 
             if abort_event is not None and abort_event.is_set():
                 self.raise_if_rendezvous_should_abort(
@@ -484,13 +519,13 @@ class ClusterRendezvous:
     def connect_store(
         cls,
         spec: ConnectionSpec,
-        store: Optional[dist.Store],
+        store: Optional[Store],
         master_port: int,
         connect_timeout: timedelta,
         *,
         abort_event: Optional[threading.Event] = None,
         on_wait_slice: Optional[Callable[[], None]] = None,
-    ) -> dist.Store:
+    ) -> Store:
         """Connect non-master ``TCPStore`` and synchronize all ranks outside local locks."""
         if abort_event is not None and abort_event.is_set():
             raise TransportError(
@@ -514,7 +549,7 @@ class ClusterRendezvous:
                     seconds=min(cls.RENDEZVOUS_STORE_SLICE_TIMEOUT_S, remaining)
                 )
                 try:
-                    store = dist.TCPStore(
+                    store = dist.TCPStore(  # pyright: ignore[reportPrivateImportUsage]
                         host_name=spec.master_addr,
                         port=master_port,
                         world_size=spec.world_size,
@@ -537,6 +572,7 @@ class ClusterRendezvous:
         if store.add("__rlinf_init_workers__", 1) == spec.world_size:
             store.set("__rlinf_init_ready__", "1")
         wait_deadline = time.monotonic() + timeout_s
+        final_probe_timeout = timedelta(milliseconds=100)
         while True:
             if abort_event is not None and abort_event.is_set():
                 raise TransportError(
@@ -544,6 +580,11 @@ class ClusterRendezvous:
                 )
             remaining = wait_deadline - time.monotonic()
             if remaining <= 0:
+                try:
+                    store.wait(["__rlinf_init_ready__"], final_probe_timeout)
+                    return store
+                except dist.DistStoreError:
+                    pass
                 raise TransportError(
                     f"Connection {spec.name} timed out waiting for TCPStore init barrier."
                 )
@@ -561,6 +602,13 @@ class ClusterRendezvous:
                         f"Connection {spec.name} aborted while waiting for TCPStore barrier."
                     )
                 if time.monotonic() >= wait_deadline:
+                    # A slow on_wait_slice() can push past wait_deadline even after
+                    # peers finished writing __rlinf_init_ready__; probe once before failing.
+                    try:
+                        store.wait(["__rlinf_init_ready__"], final_probe_timeout)
+                        return store
+                    except dist.DistStoreError:
+                        pass
                     raise
 
     def reset_master_port(
@@ -593,19 +641,20 @@ class ClusterRendezvous:
         abort_event: Optional[threading.Event] = None,
         fail_fast_on_dead: bool = True,
     ) -> WorkerInfo:
-        """Wait for a LIVE :class:`WorkerInfo` with a bounded deadline."""
-        deadline = time.monotonic() + Cluster.GROUP_MEMBERSHIP_WAIT_TIMEOUT_S
-        count = 0
+        """Wait for a LIVE :class:`WorkerInfo` up to ``RLINF_TIMEOUT``."""
+        timeout_s = self.connect_timeout.total_seconds()
+        start_time = time.monotonic()
+        deadline = start_time + timeout_s
+        warn_interval_s = Cluster.TIMEOUT_WARN_TIME / 1000.0
+        next_warn_time = start_time + warn_interval_s
+        sleep_s = self.RENDEZVOUS_POLL_MIN_SLEEP_S
         while True:
             if abort_event is not None and abort_event.is_set():
                 raise TransportError(
                     f"Aborted waiting for worker {worker_address.get_name()} to be ready."
                 )
             try:
-                worker_info = self._worker_manager.get_worker_info(
-                    worker_address,
-                    _manager_call_timeout=Cluster.MANAGER_CALL_TIMEOUT_S,
-                )
+                worker_info = self._get_worker_info_bounded(worker_address)
             except GetTimeoutError:
                 worker_info = None
             if worker_info is not None and worker_info.alive:
@@ -619,18 +668,22 @@ class ClusterRendezvous:
                 raise TransportError(
                     f"Peer worker {worker_address.get_name()} is dead and auto-recovery is disabled."
                 )
-            if time.monotonic() > deadline:
+            now = time.monotonic()
+            if now > deadline:
                 raise TransportError(
                     f"Timed out waiting for worker {worker_address.get_name()} "
-                    f"to be ready after {Cluster.GROUP_MEMBERSHIP_WAIT_TIMEOUT_S}s; "
+                    f"to be ready after {timeout_s}s; "
                     "aborting rendezvous for retry"
                 )
-            time.sleep(0.001)
-            count += 1
-            if count % Cluster.TIMEOUT_WARN_TIME == 0:
+            time.sleep(sleep_s)
+            sleep_s = min(sleep_s * 2.0, self.RENDEZVOUS_POLL_MAX_SLEEP_S)
+            now = time.monotonic()
+            if now >= next_warn_time:
                 self._logger.warning(
-                    f"Waited {count / 1000} seconds for worker {worker_address.get_name()} to be ready..."
+                    f"Waited {now - start_time:.1f} seconds for worker "
+                    f"{worker_address.get_name()} to be ready..."
                 )
+                next_warn_time = now + warn_interval_s
 
     def _wait_spec(
         self,
@@ -640,32 +693,38 @@ class ClusterRendezvous:
         worker_addresses: Optional[list[WorkerAddress]] = None,
         fail_fast_on_dead: bool = True,
     ) -> ConnectionSpec:
-        """Wait for a FRESH :class:`ConnectionSpec` with a bounded deadline."""
-        deadline = time.monotonic() + Cluster.GROUP_MEMBERSHIP_WAIT_TIMEOUT_S
-        count = 0
+        """Wait for a FRESH :class:`ConnectionSpec` up to ``RLINF_TIMEOUT``."""
+        timeout_s = self.connect_timeout.total_seconds()
+        start_time = time.monotonic()
+        deadline = start_time + timeout_s
+        warn_interval_s = Cluster.TIMEOUT_WARN_TIME / 1000.0
+        dead_check_interval_s = self.RENDEZVOUS_ABORT_CHECK_INTERVAL / 1000.0
+        next_dead_check = start_time
+        next_warn_time = start_time + warn_interval_s
+        sleep_s = self.RENDEZVOUS_POLL_MIN_SLEEP_S
         while True:
             if abort_event is not None and abort_event.is_set():
                 raise TransportError(
                     f"Aborted waiting for connection {name} to be ready."
                 )
             try:
-                spec = self._conn_manager.get_connection(
-                    name,
-                    _manager_call_timeout=Cluster.MANAGER_CALL_TIMEOUT_S,
-                )
+                spec = self._get_connection_bounded(name)
             except GetTimeoutError:
                 spec = None
             if spec is not None and self.spec_is_fresh(spec):
                 return spec
-            if fail_fast_on_dead and worker_addresses is not None and count % 50 == 0:
+            now = time.monotonic()
+            if (
+                fail_fast_on_dead
+                and worker_addresses is not None
+                and now >= next_dead_check
+            ):
+                next_dead_check = now + dead_check_interval_s
                 for addr in worker_addresses:
                     if addr == self._cur_worker_address:
                         continue
                     try:
-                        wi = self._worker_manager.get_worker_info(
-                            addr,
-                            _manager_call_timeout=Cluster.MANAGER_CALL_TIMEOUT_S,
-                        )
+                        wi = self._get_worker_info_bounded(addr)
                     except GetTimeoutError:
                         continue
                     if wi is not None and not wi.alive and not wi.auto_recovery:
@@ -673,15 +732,19 @@ class ClusterRendezvous:
                             f"Peer worker {addr.get_name()} in connection "
                             f"{name} is dead and auto-recovery is disabled."
                         )
-            if time.monotonic() > deadline:
+                now = time.monotonic()
+            if now > deadline:
                 raise TransportError(
                     f"Timed out waiting for connection {name} to be ready "
-                    f"after {Cluster.GROUP_MEMBERSHIP_WAIT_TIMEOUT_S}s; "
+                    f"after {timeout_s}s; "
                     "aborting rendezvous for retry"
                 )
-            time.sleep(0.001)
-            count += 1
-            if count % Cluster.TIMEOUT_WARN_TIME == 0:
+            time.sleep(sleep_s)
+            sleep_s = min(sleep_s * 2.0, self.RENDEZVOUS_POLL_MAX_SLEEP_S)
+            now = time.monotonic()
+            if now >= next_warn_time:
                 self._logger.warning(
-                    f"Waited {count // 1000} seconds for connection {name} to be ready..."
+                    f"Waited {int(now - start_time)} seconds for connection "
+                    f"{name} to be ready..."
                 )
+                next_warn_time = now + warn_interval_s
