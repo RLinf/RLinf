@@ -12,27 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Utils for evaluating policies in Issaaclab simulation environments."""
+"""Utils for evaluating policies in IsaacLab simulation environments."""
 
-import pickle
-
-import cloudpickle
 import torch
-
-
-class CloudpickleWrapper:
-    """
-    transform complex object like function between processes.
-    """
-
-    def __init__(self, x):
-        self.x = x
-
-    def __getstate__(self):
-        return cloudpickle.dumps(self.x)
-
-    def __setstate__(self, ob):
-        self.x = pickle.loads(ob)
 
 
 def quat2axisangle_torch(quat: torch.Tensor) -> torch.Tensor:

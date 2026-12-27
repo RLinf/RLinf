@@ -230,9 +230,12 @@ def test_add_rlinf_routes_enforces_peer_whitelist(allowed_paths):
     fastapi = pytest.importorskip("fastapi")
     FastAPI = fastapi.FastAPI
 
-    from rlinf.hybrid_engines.sglang.common.http_routes import add_rlinf_routes
+    from rlinf.hybrid_engines.sglang.common.http_routes import (
+        add_rlinf_routes,
+        decode_control_frame,
+        encode_control_frame,
+    )
     from rlinf.scheduler.transport.codec import BinaryFrameCodec
-    from rlinf.utils.http_client import decode_control_frame, encode_control_frame
 
     class Manager:
         async def run_task_method(self, obj, request):
@@ -273,13 +276,16 @@ def test_add_rlinf_routes_enforces_peer_whitelist(allowed_paths):
 
 
 def test_control_frame_codec_roundtrip():
+    from rlinf.hybrid_engines.sglang.common.http_routes import (
+        decode_control_frame,
+        encode_control_frame,
+    )
     from rlinf.hybrid_engines.sglang.common.io_struct import (
         AbortGenerationInput,
         SyncHFWeightInput,
         TaskMethodInput,
     )
     from rlinf.scheduler.manager.worker_manager import WorkerAddress
-    from rlinf.utils.http_client import decode_control_frame, encode_control_frame
 
     sync_in = SyncHFWeightInput(pause_mode="retract")
     raw_sync = encode_control_frame(sync_in)
@@ -301,15 +307,17 @@ def test_control_frame_codec_roundtrip():
 
 
 def test_http_client_preserves_headers_and_raises_status_error():
+    import pickle
+
     from aiohttp import web
 
-    from rlinf.scheduler.transport.codec import BinaryFrameCodec
-    from rlinf.utils.http_client import (
-        HTTPStatusError,
-        InferenceHTTPClient,
+    from rlinf.hybrid_engines.sglang.common.http_routes import (
         decode_control_frame,
         encode_control_frame,
     )
+    from rlinf.scheduler.transport.codec import BinaryFrameCodec
+    from rlinf.scheduler.transport.errors import TransportError
+    from rlinf.utils.http_client import HTTPStatusError, InferenceHTTPClient
 
     async def run():
         async def handle(request):
@@ -346,7 +354,13 @@ def test_http_client_preserves_headers_and_raises_status_error():
             assert await client.async_run_task_method({"k": 1}) == {"echo": {"k": 1}}
             with pytest.raises(HTTPStatusError) as error:
                 await client.async_post("/fail", {})
+            assert isinstance(error.value, TransportError)
             assert error.value.status == 409
+            assert error.value.body == "conflict"
+            restored = pickle.loads(pickle.dumps(error.value))
+            assert isinstance(restored, HTTPStatusError)
+            assert restored.status == 409
+            assert restored.body == "conflict"
         finally:
             await client.aclose()
             await runner.cleanup()

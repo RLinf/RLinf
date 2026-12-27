@@ -27,19 +27,22 @@ import os
 import shutil
 import string
 import subprocess
+import tempfile
+import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, ClassVar
 
-from ..install.manifest import EnvManifest
+from ..manifest import EnvManifest
 from .base import (
     ArtifactRef,
     CoWWorkspaceMixin,
     ExecResult,
-    LeaseSpec,
+    IsolationLevel,
     ProcessGroupMixin,
     Sandbox,
     SandboxCapabilities,
+    SandboxSpec,
 )
 from .registry import SandboxRegistry
 
@@ -86,10 +89,11 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         self._paused: bool = False
         self._tainted: bool = False
         self._executed: bool = False
+        self._active_procs: set[asyncio.subprocess.Process] = set()
 
     def is_recyclable(self) -> bool:
-        """Executed containers may hold residual ``/tmp`` or process state and must not be recycled."""
-        return not self._tainted and not self._executed
+        """Executed or paused containers must not be recycled into the warm standby pool."""
+        return not self._tainted and not self._executed and not self._paused
 
     def to_config(self) -> dict[str, Any]:
         data = super().to_config()
@@ -122,12 +126,8 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
     def probe(cls) -> SandboxCapabilities:
         cli, reason = cls._detect_cli()
         return SandboxCapabilities(
-            isolation="container",
-            supports_snapshot=False,
-            supports_fork=True,
+            isolation=IsolationLevel.CONTAINER,
             supports_pause=True,
-            supports_gpu=False,
-            supports_vectorized=False,
             available=cli is not None,
             reason=reason,
         )
@@ -159,29 +159,38 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         cli: str,
         image: str,
         workdir: Path,
-        lease: LeaseSpec,
+        spec: SandboxSpec,
         network: bool,
         env_vars: Mapping[str, str],
+        container_name: str | None = None,
+        cidfile: Path | None = None,
     ) -> list[str]:
-        """Assemble the ``docker``/``podman run`` command for a container lease."""
+        """Assemble the ``docker``/``podman run`` command for a container instance."""
+        resolved_name = container_name or f"rlinf-{spec.instance_id}"
         argv = [
             cli,
             "run",
             "-d",
             "--rm",
             "--name",
-            f"rlinf-{lease.lease_id}",
-            "--cpus",
-            f"{lease.resources.cpu:g}",
-            "--memory",
-            f"{lease.resources.memory_mb}m",
-            "--pids-limit",
-            str(lease.resources.pids_limit),
-            "-v",
-            f"{workdir}:/workspace:rw",
-            "-w",
-            "/workspace",
+            resolved_name,
         ]
+        if cidfile is not None:
+            argv.extend(["--cidfile", str(cidfile)])
+        argv.extend(
+            [
+                "--cpus",
+                f"{spec.resources.cpu:g}",
+                "--memory",
+                f"{spec.resources.memory_mb}m",
+                "--pids-limit",
+                str(spec.resources.pids_limit),
+                "-v",
+                f"{workdir}:/workspace:rw",
+                "-w",
+                "/workspace",
+            ]
+        )
         if not network:
             argv.extend(["--network", "none"])
         for key, value in sorted(env_vars.items()):
@@ -220,7 +229,14 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout_b, stderr_b = await proc.communicate()
+        try:
+            stdout_b, stderr_b = await proc.communicate()
+        except BaseException:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                await proc.wait()
+            raise
         return (
             int(proc.returncode if proc.returncode is not None else -1),
             stdout_b.decode("utf-8", errors="replace"),
@@ -230,14 +246,14 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
     async def start(
         self,
         manifest: EnvManifest | None = None,
-        lease: LeaseSpec | None = None,
+        spec: SandboxSpec | None = None,
     ) -> ContainerSandbox:
         self._require_unstarted()
-        cli, reason = self._detect_cli()
+        cli, reason = await asyncio.to_thread(self._detect_cli)
         if cli is None:
             raise RuntimeError(f"Container sandbox unavailable: {reason}")
 
-        resolved = self._resolve_lease(manifest, lease)
+        resolved = self._resolve_spec(manifest, spec)
         image = self._effective_image(manifest)
         if "{" in image:
             try:
@@ -249,39 +265,73 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
                 ) from exc
 
         workdir = self.create_workspace(
-            lease_id=resolved.lease_id,
+            instance_id=resolved.instance_id,
             base_workdir=resolved.base_workdir,
             scratch_root=resolved.scratch_root,
             explicit_workdir=resolved.workdir,
         )
         owns_workdir = resolved.workdir is None
-        network = self._resolve_network(manifest, resolved)
-        merged_env: dict[str, str] = {}
-        if manifest is not None:
-            merged_env.update(manifest.env_vars)
-        merged_env.update(self.env_vars)
-        merged_env.update(resolved.env_vars)
+        container_name = f"rlinf-{resolved.instance_id}-{uuid.uuid4().hex[:8]}"
+        cid_path = Path(tempfile.gettempdir()) / f"{container_name}.cid"
+        with contextlib.suppress(OSError):
+            cid_path.unlink()
+        created_id: str | None = None
+        run_rc: int | None = None
+        try:
+            network = self._resolve_network(manifest, resolved)
+            merged_env: dict[str, str] = {}
+            if manifest is not None:
+                merged_env.update(manifest.env_vars)
+            merged_env.update(self.env_vars)
+            merged_env.update(resolved.env_vars)
 
-        argv = self.build_run_command(
-            cli=cli,
-            image=image,
-            workdir=workdir,
-            lease=resolved,
-            network=network,
-            env_vars=merged_env,
-        )
-        rc, stdout, stderr = await self._run_cli(argv)
-        if rc != 0:
-            if owns_workdir:
-                self.remove_workspace(workdir)
-            raise RuntimeError(
-                f"Failed to start container ({image}) via {cli}: "
-                f"{(stderr or stdout).strip()}"
+            argv = self.build_run_command(
+                cli=cli,
+                image=image,
+                workdir=workdir,
+                spec=resolved,
+                network=network,
+                env_vars=merged_env,
+                container_name=container_name,
+                cidfile=cid_path,
             )
+            rc, stdout, stderr = await self._run_cli(argv)
+            run_rc = rc
+            if cid_path.is_file():
+                created_id = cid_path.read_text(encoding="utf-8").strip() or None
+            if rc != 0:
+                raise RuntimeError(
+                    f"Failed to start container ({image}) via {cli}: "
+                    f"{(stderr or stdout).strip()}"
+                )
+            lines = stdout.strip().splitlines()
+            container_id = (lines[-1].strip() if lines else "") or (created_id or "")
+            if not container_id:
+                raise RuntimeError(
+                    f"Container startup via {cli} returned no container ID."
+                )
+        except BaseException:
+            try:
+                cleanup_target = created_id or (
+                    container_name if run_rc != 125 else None
+                )
+                if cleanup_target is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.shield(
+                            self._run_cli([cli, "rm", "-f", cleanup_target])
+                        )
+            finally:
+                with contextlib.suppress(OSError):
+                    cid_path.unlink()
+                if owns_workdir:
+                    self.remove_workspace(workdir)
+            raise
+        with contextlib.suppress(OSError):
+            cid_path.unlink()
 
         self._cli = cli
-        self.container_id = stdout.strip().splitlines()[-1].strip()
-        self.instance_id = resolved.lease_id
+        self.container_id = container_id
+        self.instance_id = resolved.instance_id
         self.workdir = workdir
         self._owns_workdir = owns_workdir
         self._started = True
@@ -294,7 +344,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         self,
         command: str | Sequence[str],
         *,
-        timeout_s: float = 30.0,
+        timeout_s: float | None = None,
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
@@ -317,12 +367,17 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
             cwd_in_container=cwd_in_container,
             env=env,
         )
-        res = await self.run_subprocess_exec(
-            argv,
-            cwd=self.workdir,
-            env=dict(os.environ),
-            timeout_s=timeout_s,
-        )
+        try:
+            res = await self.run_subprocess_exec(
+                argv,
+                cwd=self.workdir,
+                env=dict(os.environ),
+                timeout_s=timeout_s,
+                active_procs=self._active_procs,
+            )
+        except asyncio.CancelledError:
+            self._tainted = True
+            raise
         if res.timed_out:
             self._tainted = True
         return res
@@ -344,18 +399,30 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         if (
             not self._alive
             or self._tainted
+            or self._paused
             or self.container_id is None
             or not self._cli
         ):
             return False
         rc, stdout, _ = await self._run_cli(
-            [self._cli, "inspect", "-f", "{{.State.Running}}", self.container_id]
+            [
+                self._cli,
+                "inspect",
+                "-f",
+                "{{.State.Running}} {{.State.Paused}}",
+                self.container_id,
+            ]
         )
-        return rc == 0 and stdout.strip().lower() == "true"
+        return rc == 0 and stdout.strip().lower() == "true false"
+
+    async def terminate_active_execs(self) -> None:
+        if await self.terminate_active_procs(self._active_procs) > 0:
+            self._tainted = True
 
     async def reset(self) -> None:
         self._require_alive()
         assert self.workdir is not None
+        await self.terminate_active_execs()
         CoWWorkspaceMixin.clear_directory(self.workdir)
 
     async def pause(self) -> None:
@@ -392,6 +459,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         self._alive = False
         self._paused = False
         self._tainted = False
+        await self.terminate_active_execs()
         cid = self.container_id
         self.container_id = None
         if cid is not None and self._cli:

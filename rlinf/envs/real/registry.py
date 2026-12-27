@@ -23,6 +23,18 @@ from gymnasium.envs.registration import register
 
 from .wrappers import build_stack
 
+_SKIP_REALWORLD_SETUP: set[str] = set()
+
+
+def needs_realworld_setup(task_id: str | None) -> bool:
+    """Return whether ``task_id`` requires node-level ROS process teardown."""
+    if not task_id:
+        return True
+    from rlinf.envs.real import load_tasks
+
+    load_tasks()
+    return task_id.rpartition(":")[2] not in _SKIP_REALWORLD_SETUP
+
 
 def task_factory(env_cls: type) -> Callable[..., gym.Env]:
     """Create a Gymnasium entry point for a real-world environment class."""
@@ -53,6 +65,7 @@ def register_tasks(
     tasks: Mapping[str, type],
     *,
     additional_wrappers: tuple[Any, ...] = (),
+    realworld_setup: bool = True,
 ) -> list[str]:
     """Register real-world tasks and publish their generated entry points.
 
@@ -66,12 +79,18 @@ def register_tasks(
         tasks: Mapping from Gymnasium ID to environment class.
         additional_wrappers: Optional Gymnasium wrapper specs applied after
             outer wrappers such as ``TimeLimit`` instead of ``task_factory``.
+        realworld_setup: Whether starting these tasks should run node-level
+            ROS ``roscore`` cleanup before opening the environment.
 
     Returns:
         The entry point names bound into ``namespace``, for ``__all__``.
     """
     names = []
     for env_id, env_cls in tasks.items():
+        if realworld_setup:
+            _SKIP_REALWORLD_SETUP.discard(env_id)
+        else:
+            _SKIP_REALWORLD_SETUP.add(env_id)
         if additional_wrappers:
             register(
                 id=env_id,

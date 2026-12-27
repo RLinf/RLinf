@@ -25,6 +25,7 @@ register_tasks(
     globals(),
     TASKS,
     additional_wrappers=(Go2DriveWrappers.wrapper_spec(),),
+    realworld_setup=False,
 )
 
 __all__ = ["TASKS", "Go2Env", "Go2EnvConfig", "Go2DriveEnv"]

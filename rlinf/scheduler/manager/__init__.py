@@ -14,7 +14,7 @@
 
 from .command_manager import CommandManager
 from .connection_manager import ConnectionManager
-from .lock_manager import DeviceLockManager, PortLockManager
+from .lock_manager import DeviceLockManager
 from .manager import Manager
 from .net_emulation import NetEmulationConfig, NetEmulationManager
 from .node_manager import NodeInfo, NodeManager
@@ -26,7 +26,6 @@ __all__ = [
     "CommandManager",
     "ConnectionManager",
     "DeviceLockManager",
-    "PortLockManager",
     "NetEmulationManager",
     "NetEmulationConfig",
     "NodeManager",

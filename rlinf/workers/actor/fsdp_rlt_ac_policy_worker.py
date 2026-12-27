@@ -54,7 +54,7 @@ class RLTACLossMixin:
         action_dim = int(self.cfg.actor.model.action_dim)
         return chunk_len, action_dim
 
-    def get_rollout_sync_version(self) -> int:
+    def get_rollout_policy_step(self) -> int:
         """Expose learner update count when RLT warmup gates actor rollout."""
         if not self.use_rlt_schedule:
             return int(self.version)

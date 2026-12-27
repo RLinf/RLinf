@@ -13,15 +13,22 @@
 # limitations under the License.
 
 import copy
+import os
+import pathlib
+import threading
+import time
 from functools import partial
-from typing import Any, Mapping, Optional, OrderedDict, Union
+from typing import Any, ClassVar, Mapping, Optional, OrderedDict, Union
 
 import gymnasium as gym
 import numpy as np
+import psutil
 import torch
+from filelock import FileLock
 from omegaconf import DictConfig, OmegaConf
 from torch import Tensor
 
+from rlinf.envs.real.registry import needs_realworld_setup
 from rlinf.envs.real.venv import NoAutoResetSyncVectorEnv
 from rlinf.envs.utils import get_env_attr, to_tensor, valid_action_mask_from_counts
 from rlinf.robotics.discovery import RobotInfo
@@ -44,6 +51,11 @@ ChunkStepResult = tuple[list[Observation], Tensor, Tensor, Tensor, list[EnvInfos
 
 
 class RealWorldEnv(gym.Env):
+    physical: ClassVar[bool] = True
+    _realworld_setup_lock: ClassVar[threading.Lock] = threading.Lock()
+    _realworld_setup_done: ClassVar[bool] = False
+    _stop_requested: bool = False
+    _closed: bool = False
     _pending_reset: tuple[Observation, EnvInfos] | None = None
 
     def __init__(
@@ -79,9 +91,17 @@ class RealWorldEnv(gym.Env):
             self.override_cfg.get("manual_episode_control_only", False)
         )
 
+        init_params = self.cfg.get("init_params")
+        task_id = init_params.get("id") if init_params is not None else None
+        if not self.override_cfg.get("is_dummy", False) and needs_realworld_setup(
+            task_id
+        ):
+            self._ensure_realworld_setup()
         self._init_env()
 
         self._is_start = True
+        self._closed = False
+        self._stop_requested = False
         self._init_metrics()
         self._elapsed_steps = np.zeros(self.num_envs, dtype=np.int32)
         self._pending_reset: tuple[Observation, EnvInfos] | None = None
@@ -109,6 +129,37 @@ class RealWorldEnv(gym.Env):
             env_cfg=self.cfg,
         )
         return env
+
+    @classmethod
+    def _ensure_realworld_setup(cls) -> None:
+        if cls._realworld_setup_done:
+            return
+        with cls._realworld_setup_lock:
+            if cls._realworld_setup_done:
+                return
+            cls.realworld_setup()
+            cls._realworld_setup_done = True
+
+    @staticmethod
+    def realworld_setup() -> None:
+        """Run node-level setup before creating real-world environments.
+
+        The setup is serialized because ROS permits only one core per node.
+        Existing ROS core processes are stopped before environments start.
+        """
+        # Serialize setup across environment processes on the same node.
+        node_lock_file = "/tmp/.realworld.lock"
+        # Fall back to the user directory if the temporary path is unavailable.
+        if not os.path.exists(os.path.dirname(node_lock_file)):
+            node_lock_file = os.path.join(pathlib.Path.home(), ".realworld.lock")
+        node_lock = FileLock(node_lock_file)
+
+        with node_lock:
+            ros_proc_names = ["roscore", "rosmaster", "rosout"]
+            for proc in psutil.process_iter():
+                if proc.name() in ros_proc_names:
+                    proc.kill()
+                    time.sleep(0.5)
 
     def _init_env(self) -> None:
         env_fns = [
@@ -139,14 +190,19 @@ class RealWorldEnv(gym.Env):
 
     def request_stop(self) -> None:
         """Request cooperative interruption before closing robot resources."""
+        self._stop_requested = True
         for env in self.env.envs:
             request_stop = getattr(env.unwrapped, "request_stop", None)
             if request_stop is not None:
                 request_stop()
 
+    def _check_stop_requested(self) -> None:
+        if self._stop_requested:
+            raise KeyboardInterrupt("RealWorldEnv stop requested.")
+
     def close(self) -> None:
         """Close the vector env and its physical robot/camera resources."""
-        if getattr(self, "_closed", False):
+        if self._closed:
             return
         self.env.close()
         self._closed = True
@@ -277,7 +333,9 @@ class RealWorldEnv(gym.Env):
         env_idx: Optional[np.ndarray] = None,
     ) -> tuple[Observation, EnvInfos]:
         # TODO(agent): Honor reset_state_ids for partial real-environment resets.
+        self._check_stop_requested()
         raw_obs, infos = self.env.reset(seed=seed, options=options)
+        self._check_stop_requested()
 
         extracted_obs = self._wrap_obs(raw_obs)
         self._pending_reset = None
@@ -334,6 +392,7 @@ class RealWorldEnv(gym.Env):
         actions: Optional[Union[np.ndarray, torch.Tensor]] = None,
         auto_reset: bool = True,
     ) -> StepResult:
+        self._check_stop_requested()
         if self._pending_reset is not None:
             raise RuntimeError(
                 "Reset the environment before stepping after a hard stop."
@@ -392,6 +451,7 @@ class RealWorldEnv(gym.Env):
 
         dones = terminations | truncations
         _auto_reset = auto_reset and self.auto_reset
+        self._check_stop_requested()
         if dones.any() and _auto_reset:
             obs, infos = self._handle_auto_reset(dones, obs, infos)
         elif np.any(infos.get("requires_reset", False)):
@@ -432,9 +492,11 @@ class RealWorldEnv(gym.Env):
         raw_chunk_rlt_switch_flags = []
         executed_steps = None
         ran_steps = 0
+        self._check_stop_requested()
         if self._pending_reset is None:
             self._notify_action_chunk_begin()
         for i in range(chunk_size):
+            self._check_stop_requested()
             if self._pending_reset is None:
                 extracted_obs, step_reward, terminations, truncations, infos = (
                     self.step(chunk_actions[:, i], auto_reset=False)
@@ -464,7 +526,7 @@ class RealWorldEnv(gym.Env):
 
             if (
                 self.auto_reset
-                and infos.get("end_action_chunk", False)
+                and np.asarray(infos.get("end_action_chunk", False), dtype=bool).any()
                 and (terminations | truncations).any()
             ):
                 # Only explicit stop requests cut a chunk short. Other policies
@@ -514,29 +576,53 @@ class RealWorldEnv(gym.Env):
             )
             infos_list[-1] = infos_last
 
+        self._check_stop_requested()
+
+        raw_chunk_dones = torch.logical_or(
+            raw_chunk_terminations, raw_chunk_truncations
+        )
+        has_requires_reset = "requires_reset" in infos_last
+        if has_requires_reset and executed_steps is None:
+            executed_steps = ran_steps
+        valid_action_mask: torch.Tensor | None = None
+        valid_action_counts: torch.Tensor | None = None
+        if executed_steps is not None:
+            first_done_steps = raw_chunk_dones.to(torch.int64).argmax(dim=1) + 1
+            valid_action_counts = torch.where(
+                past_dones,
+                first_done_steps,
+                torch.full_like(first_done_steps, executed_steps),
+            )
+            valid_action_mask = valid_action_mask_from_counts(
+                valid_action_counts, chunk_size
+            )
+            chunk_rewards = chunk_rewards.masked_fill(~valid_action_mask, 0.0)
         if past_dones.any() and self.auto_reset:
             obs_list[-1], infos_list[-1] = self._handle_auto_reset(
                 past_dones.cpu().numpy(), obs_list[-1], infos_list[-1]
             )
-            if executed_steps is not None:
-                infos_list[-1]["valid_action_mask"] = valid_action_mask_from_counts(
-                    executed_steps, chunk_size
-                )
-        if "requires_reset" in infos_last:
-            # RealWorldEnv owns one robot. Its executed steps always form a prefix.
-            mask = valid_action_mask_from_counts(ran_steps, chunk_size)
-            infos_list[-1]["executed_mask"] = mask
-            infos_list[-1]["valid_action_mask"] = mask
+        if valid_action_mask is not None and (
+            has_requires_reset or (past_dones.any() and self.auto_reset)
+        ):
+            infos_list[-1]["valid_action_mask"] = valid_action_mask
 
-        if self.auto_reset or self.ignore_terminations:
+        if valid_action_counts is not None:
+            done_step_mask = torch.arange(
+                chunk_size, device=raw_chunk_dones.device
+            ).unsqueeze(0) == (valid_action_counts - 1).unsqueeze(1)
+            chunk_terminations = raw_chunk_terminations & done_step_mask
+            chunk_truncations = (
+                raw_chunk_truncations & ~raw_chunk_terminations
+            ) & done_step_mask
+        elif self.auto_reset or self.ignore_terminations:
             chunk_terminations = torch.zeros_like(raw_chunk_terminations)
             chunk_terminations[:, -1] = past_terminations
 
             chunk_truncations = torch.zeros_like(raw_chunk_truncations)
-            chunk_truncations[:, -1] = past_truncations
+            chunk_truncations[:, -1] = past_truncations & ~past_terminations
         else:
             chunk_terminations = raw_chunk_terminations.clone()
-            chunk_truncations = raw_chunk_truncations.clone()
+            chunk_truncations = raw_chunk_truncations & ~raw_chunk_terminations
         return (
             obs_list,
             chunk_rewards,
