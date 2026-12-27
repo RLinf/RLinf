@@ -21,8 +21,6 @@ from typing import Any, Callable, Mapping
 import gymnasium as gym
 from gymnasium.envs.registration import register
 
-from .wrappers import build_stack
-
 _SKIP_REALWORLD_SETUP: set[str] = set()
 
 
@@ -46,6 +44,8 @@ def task_factory(env_cls: type) -> Callable[..., gym.Env]:
         env_idx: int,
         env_cfg: Mapping[str, Any],
     ) -> gym.Env:
+        from .wrappers import build_stack
+
         env = env_cls(
             override_cfg=override_cfg,
             worker_info=worker_info,

@@ -28,7 +28,6 @@ from filelock import FileLock
 from omegaconf import DictConfig, OmegaConf
 from torch import Tensor
 
-from rlinf.envs.real.registry import needs_realworld_setup
 from rlinf.envs.real.venv import NoAutoResetSyncVectorEnv
 from rlinf.envs.utils import get_env_attr, to_tensor, valid_action_mask_from_counts
 from rlinf.robotics.discovery import RobotInfo
@@ -90,6 +89,8 @@ class RealWorldEnv(gym.Env):
         self.manual_episode_control_only = bool(
             self.override_cfg.get("manual_episode_control_only", False)
         )
+
+        from rlinf.envs.real.registry import needs_realworld_setup
 
         init_params = self.cfg.get("init_params")
         task_id = init_params.get("id") if init_params is not None else None
