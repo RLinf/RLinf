@@ -305,6 +305,19 @@ class FSDPActor(FSDPModelManager, Worker):
         rollout_dtype = None
         if self._cfg.get("sync_precision", None) is not None:
             rollout_dtype = torch_dtype_from_precision(self._cfg.sync_precision)
+        rollout_cfg = self.cfg.get("rollout", None)
+        fp32_modules = tuple(
+            str(name)
+            for name in (
+                (
+                    rollout_cfg.get("sync_fp32_modules", None)
+                    if rollout_cfg is not None
+                    else None
+                )
+                or self._cfg.get("sync_fp32_modules", None)
+                or ()
+            )
+        )
 
         rollout_state_dict = self.get_model_state_dict(
             cpu_offload=False, full_state_dict=False
@@ -321,6 +334,7 @@ class FSDPActor(FSDPModelManager, Worker):
             use_cuda_ipc=not self.is_disaggregated,
             dtype=rollout_dtype,
             rename_vlm_keys=True,
+            fp32_modules=fp32_modules,
         )
 
         del rollout_state_dict
