@@ -815,20 +815,27 @@ def compute_reinpp_advantages(
         rewards = centered.view_as(rewards)  # [1, B]
 
     # build the reward matrix
-    r_matrix = torch.zeros_like(loss_mask).float()  # [L, B]
+    bool_mask = loss_mask.bool()
+    r_matrix = torch.zeros_like(loss_mask, dtype=torch.float32)  # [L, B]
     seq_length = loss_mask.size(0)
-    mask_flipped = loss_mask.long().fliplr()
+    mask_flipped = bool_mask.long().flip(dims=[0])
     eos_positions = mask_flipped.argmax(
         dim=0, keepdim=True
     )  # position of last True in original mask
     eos_indices = seq_length - 1 - eos_positions  # [1, B]
+    has_valid = bool_mask.any(dim=0, keepdim=True)
+    src_rewards = torch.where(
+        has_valid,
+        rewards.to(dtype=r_matrix.dtype),
+        torch.zeros_like(rewards, dtype=r_matrix.dtype),
+    )
 
-    r_matrix = r_matrix.scatter_(dim=0, index=eos_indices, src=rewards)  # [L, B]
+    r_matrix = r_matrix.scatter_(dim=0, index=eos_indices, src=src_rewards)  # [L, B]
 
     # add kl penalty
     if kl_beta > 0:
         kld = kl_penalty(logprob, ref_logprob, kl_penalty=kl_penalty_type)  # [L, B]
-        r_matrix -= kl_beta * kld
+        r_matrix -= kl_beta * kld * bool_mask.to(r_matrix.dtype)
 
     # compute return
     ret_matrix = torch.cumsum(r_matrix.flip(dims=[0]), dim=0).flip(dims=[0])
@@ -836,11 +843,13 @@ def compute_reinpp_advantages(
     # normalize
     advantages = ret_matrix.clone()
 
-    mean = masked_mean(advantages, loss_mask)
-    var = masked_mean((advantages - mean).pow(2), loss_mask)
+    mean = masked_mean(advantages, bool_mask)
+    var = masked_mean((advantages - mean).pow(2), bool_mask)
     rstd = var.clamp(min=1e-8).rsqrt()
 
-    advantages = (advantages - mean) * rstd
+    advantages = torch.where(
+        bool_mask, (advantages - mean) * rstd, torch.zeros_like(advantages)
+    )
 
     return advantages, None
 

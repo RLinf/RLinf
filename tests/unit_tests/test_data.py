@@ -11580,23 +11580,43 @@ def test_reinpp_advantages_token_rows_invariants_property() -> None:
             for a, b in zip(row_advs, shifted_advs, strict=True):
                 assert torch.allclose(a, b, atol=1e-4, rtol=1e-4)
 
-        full_mask_tb = torch.ones((seq_len, bsz), dtype=torch.bool)
+        kl_beta = 0.2 if (seed % 2 == 0) else 0.0
+        logprob_tb = (
+            torch.randn((seq_len, bsz), generator=gen, dtype=torch.float32) * 0.2
+        )
+        ref_logprob_tb = (
+            torch.randn((seq_len, bsz), generator=gen, dtype=torch.float32) * 0.2
+        )
+        row_lps = [logprob_tb[:, i] for i in range(bsz)]
+        row_ref_lps = [ref_logprob_tb[:, i] for i in range(bsz)]
+
+        # Variable-length dense [L, B] with leading/trailing padding must match TokenRows.
+        mask_tb = torch.stack(row_masks, dim=1)
         dense_adv, _ = compute_reinpp_advantages(
             rewards=seq_rewards.unsqueeze(0),
-            loss_mask=full_mask_tb,
+            loss_mask=mask_tb,
             group_size=group_size,
             use_reinpp_baseline=use_baseline,
+            kl_beta=kl_beta,
+            logprob=logprob_tb if kl_beta > 0 else None,
+            ref_logprob=ref_logprob_tb if kl_beta > 0 else None,
+            kl_penalty_type="low_var_kl",
         )
-        full_row_advs, _ = compute_reinpp_advantages(
+        assert torch.equal(dense_adv[~mask_tb], torch.zeros_like(dense_adv[~mask_tb]))
+        norm_row_advs, _ = compute_reinpp_advantages(
             rewards=seq_rewards,
-            loss_mask=[torch.ones(seq_len, dtype=torch.bool) for _ in range(bsz)],
+            loss_mask=row_masks,
             group_size=group_size,
             use_reinpp_baseline=use_baseline,
+            kl_beta=kl_beta,
+            logprob=row_lps if kl_beta > 0 else None,
+            ref_logprob=row_ref_lps if kl_beta > 0 else None,
+            kl_penalty_type="low_var_kl",
             normalize_advantages=True,
         )
         for i in range(bsz):
             assert torch.allclose(
-                full_row_advs[i], dense_adv[:, i], atol=1e-4, rtol=1e-4
+                norm_row_advs[i], dense_adv[:, i], atol=1e-4, rtol=1e-4
             )
 
     _check()
