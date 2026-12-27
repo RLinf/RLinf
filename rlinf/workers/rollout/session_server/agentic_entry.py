@@ -806,14 +806,8 @@ class AgenticEntry:
                             400, "first multimodal turn requires non-empty input_ids"
                         )
                 raw_image_data = body.get("image_data")
-                if raw_image_data is not None and (
-                    not isinstance(raw_image_data, list)
-                    or any(not isinstance(item, str) for item in raw_image_data)
-                ):
-                    return self._error(
-                        400,
-                        "image_data must be a list of base64 strings or session /media URLs",
-                    )
+                if raw_image_data is not None and not isinstance(raw_image_data, list):
+                    return self._error(400, "image_data must be a list when provided")
                 if prev_kept_len is not None and (
                     not isinstance(prev_kept_len, int) or prev_kept_len < 0
                 ):

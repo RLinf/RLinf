@@ -13681,7 +13681,8 @@ class TestTieredPayloadOffload:
                     runner.run()
                 assert events == ["stop_residents", "stop_rollouts"]
 
-def test_session_server_blackbox_media_abandon_assembly_and_worker_hooks():
+
+def test_session_server_blackbox_media_abandon_assembly_and_worker_hooks(tmp_path):
     """Verify /media owner scoping, abandon_turns guards, atomic masked_turns, O(L) delta assembly, and worker hooks."""
     import contextvars
     import copy
@@ -13692,7 +13693,15 @@ def test_session_server_blackbox_media_abandon_assembly_and_worker_hooks():
     from rlinf.utils.metric_utils import aggregate_agent_metrics
     from rlinf.workers.agent.agent_loop import GroupDiscarded, MultiAgentLoopWorker
     from rlinf.workers.rollout.session_server.http_server import build_http_server
-    from rlinf.workers.rollout.session_server.payload import PayloadCollector
+    from rlinf.workers.rollout.session_server.payload import (
+        PayloadCollector,
+        payload_key_for,
+    )
+    from rlinf.workers.rollout.session_server.payload_disk_store import (
+        PayloadDiskOffloadConfig,
+        PayloadDiskStore,
+        load_offloaded_blobs,
+    )
     from rlinf.workers.rollout.session_server.proxy import (
         HttpSessionProxy,
         SessionDiscardedError,
@@ -14001,6 +14010,7 @@ def test_session_server_blackbox_media_abandon_assembly_and_worker_hooks():
             )
         ).status_code == 200
         assert (await entry_mid.reward(sid_mid, {"reward": 1.0})).status_code == 200
+        offload_mid_parts = copy.deepcopy(emitted_mid)
         col_mid = PayloadCollector()
         payload_101 = None
         for p in emitted_mid:
@@ -14016,6 +14026,59 @@ def test_session_server_blackbox_media_abandon_assembly_and_worker_hooks():
         assert res_mid.num_sequence == 2  # turn 0 and turn 2 as separate segments
         assert res_mid.multi_modal_inputs[0]["image_grid_thw"].shape[0] == 1
         assert res_mid.multi_modal_inputs[1]["image_grid_thw"].shape[0] == 3
+
+        # 5b-bis. Same delta-encoded masked-turn trajectory survives tiered disk offload (#2145).
+        offload_ch = TestTieredPayloadOffload._make_async_payload_channel(
+            "test-blackbox-masked-offload"
+        )
+        offload_store = PayloadDiskStore(
+            PayloadDiskOffloadConfig(
+                offload_dir=str(tmp_path),
+                shared_storage=True,
+                max_memory_bytes=0,
+                min_offload_bytes=0,
+                io_threads=2,
+            ),
+            server_index=0,
+        )
+        offload_writer = PayloadWriter(
+            [offload_ch],
+            max_pending_bytes=64 * 1024**2,
+            put_timeout_s=10.0,
+            on_write_failure=lambda k: asyncio.sleep(0),
+            on_peer_failure=lambda exc: None,
+            disk_store=offload_store,
+        )
+        try:
+            for part in offload_mid_parts[:-1]:
+                _, settle_task = await offload_writer.emit_part(0, part)
+                if settle_task is not None:
+                    await settle_task
+            sealed = await offload_writer.seal_group(101)
+            assert sealed is not None
+            fin_part = offload_mid_parts[-1]
+            fin_part.blob_locator, fin_part.blob_shared = sealed
+            assert await offload_writer.put(
+                0, 101, fin_part, await_completion=True, weight=128
+            )
+            offloaded_gp = offload_ch.get(key=payload_key_for(101))
+            assert offloaded_gp.offloaded_blobs is not None
+            assert not offloaded_gp.image_blobs
+            hydrated_gp = load_offloaded_blobs(offloaded_gp, consume=True)
+            assert hydrated_gp.offloaded_blobs is None
+            res_mid_off = assemble_group_payload(
+                hydrated_gp,
+                return_logprobs=True,
+                merge_continuous_turns=True,
+                processor=proc,
+            )
+            assert res_mid_off.num_sequence == 2
+            assert res_mid_off.multi_modal_inputs[0]["image_grid_thw"].shape[0] == 1
+            assert res_mid_off.multi_modal_inputs[1]["image_grid_thw"].shape[0] == 3
+            assert os.listdir(offload_store.root_dir) == []
+        finally:
+            await offload_writer.aclose()
+            await offload_store.aclose()
 
         # 5c. Multi-turn abandon_turns(count=2) clears stale prefix pointers so turn 3
         #     starts a clean new segment without TypeError in classify_turns or assembly crash.
@@ -14127,6 +14190,29 @@ def test_session_server_blackbox_media_abandon_assembly_and_worker_hooks():
         )
         assert mm_turn2.status_code == 200
         assert mm_backend.calls[2]["image_data"] == [mm_u0, mm_u1, mm_u0]
+        # Raw encoded image bytes are accepted directly on incremental multimodal /generate.
+        mm_turn3 = await entry_mm.generate(
+            sid_mm,
+            {
+                "text": "turn3",
+                "input_ids": [7, 11, 8],
+                "image_data": [png2],
+            },
+        )
+        assert mm_turn3.status_code == 200
+        assert mm_backend.calls[3]["image_data"][:3] == [mm_u0, mm_u1, mm_u0]
+        assert not mm_backend.calls[3]["image_data"][3].startswith("http")
+        assert emitted_mm[3].new_images == {h2: png2}
+        # Non-str / non-bytes image entries still return 400.
+        mm_bad_type = await entry_mm.generate(
+            sid_mm,
+            {
+                "text": "bad",
+                "input_ids": [9, 11, 10],
+                "image_data": [123],
+            },
+        )
+        assert mm_bad_type.status_code == 400
         # External HTTP URL is still rejected on incremental multimodal /generate.
         mm_ext = await entry_mm.generate(
             sid_mm,
