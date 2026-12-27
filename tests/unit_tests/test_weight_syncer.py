@@ -29,7 +29,6 @@ from torch.distributed.tensor.placement_types import Partial, Replicate, Shard
 
 from rlinf.config import validate_weight_sync_overlap_cfg
 from rlinf.data.schema.embodied_types import EnvOutput, EnvTransition
-from rlinf.envs.layout import EnvAssignment
 from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
 from rlinf.hybrid_engines.sglang.common.weight_target import (
     SGLangWeightTarget,
@@ -58,7 +57,6 @@ from rlinf.runners.async_ppo_embodied_runner import AsyncPPOEmbodiedRunner
 from rlinf.runners.async_weight_sync_mixin import AsyncWeightSyncMixin
 from rlinf.runners.offline_runner import OfflineRunner
 from rlinf.scheduler import AcceleratorType, Worker
-from rlinf.utils.env_helpers import SmoothInterveneController  # noqa: E402
 from rlinf.utils.utils import collect_param_names_need_sync
 from rlinf.workers.rollout.hf.async_huggingface_worker import (
     AsyncMultiStepRolloutWorker,
@@ -2433,8 +2431,6 @@ def test_teardown_is_a_noop_without_a_pending_sync(runner_cls) -> None:
 
 class TestOverlapEnvBootstrap(unittest.TestCase):
     def setUp(self):
-        from rlinf.workers.env.env_worker import EnvWorker
-
         self.cfg = OmegaConf.create(
             {
                 "env": {
@@ -2476,51 +2472,14 @@ class TestOverlapEnvBootstrap(unittest.TestCase):
             }
         )
 
-        # Create EnvWorker instance without calling __init__
-        self.worker = object.__new__(EnvWorker)
+        from rlinf.workers.env.env_worker import EmbodiedEnvCore
 
-        # Manually set required attributes
-        self.worker.cfg = self.cfg
-        self.worker._session_proxy = None
-        self.worker._pending_proxy_tasks = {}
-        self.worker._pending_proxy_commits = []
-        self.worker.train_assignment = EnvAssignment(
-            name=None, cfg=self.cfg.env.train, rank=0, world_size=1
-        )
-        self.worker._rank = 0
-        self.worker._world_size = 1
-        self.worker._group_name = "EnvGroup"
-        self.worker._timer_metrics = {}
-        self.worker.stage_num = 1
+        self.worker = EmbodiedEnvCore(self.cfg)
         self.worker.train_num_envs_per_stage = 2
         self.worker.n_train_chunk_steps = 2
-        self.worker.rollout_epoch = 1
-        self.worker.enable_online_lerobot = False
         self.worker.enable_offload = False
-        self.worker.train_enable_offload = False
-        self.worker.use_training_pipeline = False
-        self.worker.collect_transitions = False
-        self.worker.enable_prefix = False
-        self.worker.export_trajectory_infos = False
-        self.worker.collect_prev_infos = True
-        self.worker.reward_mode = self.cfg.get("reward", {}).get(
-            "reward_mode", "per_step"
-        )
         self.worker.history_reward_assign = self.cfg.get("reward", {}).get(
             "history_reward_assign", True
-        )
-        self.worker._accelerator_type = AcceleratorType.NO_ACCEL
-        self.worker._prefetched_train_bootstrap = None
-        self.worker._trajectory_step = 0
-        self.worker._supplied_actions = {}
-        # The controller now also carries the action geometry it needs to build
-        # hold actions; disabled here, so zeros match what from_cfg defaults to.
-        self.worker.smooth_intervene = SmoothInterveneController(
-            stage_num=self.worker.stage_num,
-            num_envs_per_stage=self.worker.train_num_envs_per_stage,
-            num_action_chunks=0,
-            action_dim=0,
-            enabled=False,
         )
 
         # Mock env_list

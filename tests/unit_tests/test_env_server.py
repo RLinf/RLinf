@@ -1020,9 +1020,6 @@ def test_sandboxes_yaml_parsing_and_validation():
 
 
 def test_env_worker_server_side_insert_delay_and_resident_server_release(monkeypatch):
-    from rlinf.envs.layout import EnvLayout
-    from rlinf.workers.env.env_worker import EnvWorker
-
     monkeypatch.setitem(
         EnvRegistry._MANIFESTS,
         "maniskill",
@@ -1041,22 +1038,19 @@ def test_env_worker_server_side_insert_delay_and_resident_server_release(monkeyp
             "video_cfg": {"save_video": False},
         }
     )
-    worker = object.__new__(EnvWorker)
-    worker.cfg = OmegaConf.create(
-        {
-            "env": {
-                "delay_sampler": {"type": "constant", "delay": 0.005},
-                "train": train_cfg,
+    from rlinf.workers.env.env_worker import EmbodiedEnvCore
+
+    worker = EmbodiedEnvCore(
+        OmegaConf.create(
+            {
+                "env": {
+                    "delay_sampler": {"type": "constant", "delay": 0.005},
+                    "train": train_cfg,
+                },
+                "rollout": {"pipeline_stage_num": 2},
             }
-        }
+        )
     )
-    worker.stage_num = 2
-    worker._rank = 0
-    worker._worker_info = None
-    worker.env_list = []
-    worker.eval_env_list = []
-    worker.torch_platform = None
-    worker.train_assignment = EnvLayout(train_cfg, 1, "env.train").assign(0)
 
     worker.env_list = worker._setup_env_and_wrappers(
         worker.train_assignment,
@@ -1097,15 +1091,16 @@ def test_env_worker_server_side_insert_delay_and_resident_server_release(monkeyp
                     "video_cfg": {"save_video": False},
                 }
             )
-            w = object.__new__(EnvWorker)
-            w.cfg = OmegaConf.create({"env": {"train": res_cfg}})
-            w.stage_num = 2
-            w._rank = 0
-            w._worker_info = None
-            w.env_list = []
-            w.eval_env_list = []
-            w.torch_platform = None
-            w.train_assignment = EnvLayout(res_cfg, 1, "env.train").assign(0)
+            from rlinf.workers.env.env_worker import EmbodiedEnvCore
+
+            w = EmbodiedEnvCore(
+                OmegaConf.create(
+                    {
+                        "env": {"train": res_cfg},
+                        "rollout": {"pipeline_stage_num": 2},
+                    }
+                )
+            )
 
             w.env_list = await asyncio.to_thread(
                 w._setup_env_and_wrappers,
@@ -1383,9 +1378,6 @@ def test_lease_release_pause_bounds_and_multi_shard_failover():
 
 
 def test_cooperative_stop_unblocks_eval_and_close_env_and_worker_helpers(monkeypatch):
-    from rlinf.envs.layout import EnvLayout
-    from rlinf.workers.env.env_worker import EnvWorker
-
     # 1. Cooperative request_stop() unblocks blocked reset() immediately + close_env() surfaces errors.
     with EnvClient.launch(StoppableEvalEnv, num_envs=1).sync() as root:
         env0 = root[0]
@@ -1406,12 +1398,12 @@ def test_cooperative_stop_unblocks_eval_and_close_env_and_worker_helpers(monkeyp
         assert result_box and result_box[0][0] == {"interrupted": True}
 
         # finalize_eval_results passes OmegaConf DictConfig over SyncEnvClient cleanly.
-        w = object.__new__(EnvWorker)
-        w.cfg = OmegaConf.create({"env": {"eval": {"env_type": "stoppable_eval"}}})
+        from rlinf.workers.env.env_worker import EmbodiedEnvCore
+
+        w = EmbodiedEnvCore(
+            OmegaConf.create({"env": {"eval": {"env_type": "stoppable_eval"}}})
+        )
         w.eval_env_list = [env0]
-        w._active_proxy_eval_tasks = {}
-        w._eval_future = None
-        w.should_stop = False
         w.log_info = lambda *_a, **_kw: None
         summary, tag = w.finalize_eval_results([{"ok": 1}], step=7)
         assert summary == {"count": 1.0, "step": 7.0}
@@ -1458,10 +1450,8 @@ def test_cooperative_stop_unblocks_eval_and_close_env_and_worker_helpers(monkeyp
             stage = root[0]
             assert stage.wrappers == ("InsertDelay",)
             stage.reset()
-            w = object.__new__(EnvWorker)
-            w.cfg = OmegaConf.create({"env": {"train": train_cfg}})
+            w = EmbodiedEnvCore(OmegaConf.create({"env": {"train": train_cfg}}))
             w.env_list = [stage]
-            w.train_assignment = EnvLayout(train_cfg, 1, "env.train").assign(0)
             asyncio.run(w._maybe_wait_env_delay(0))
             assert stage.insert_delay_metrics().numel() == 1
 
@@ -3353,9 +3343,7 @@ def test_env_client_unpinned_pause_scope_and_async_state_fork():
 
 
 def test_unbounded_timeout_and_nested_omegaconf_interpolation(monkeypatch):
-    from rlinf.envs.layout import EnvLayout
     from rlinf.envs.serving.inspector import _EnvInspector
-    from rlinf.workers.env.env_worker import EnvWorker
 
     class _SlowResetEnv(Env):
         def reset(self, *, seed=None, options=None):
@@ -3410,15 +3398,9 @@ def test_unbounded_timeout_and_nested_omegaconf_interpolation(monkeypatch):
             "video_cfg": {"save_video": False},
         }
     )
-    worker = object.__new__(EnvWorker)
-    worker.cfg = OmegaConf.create({"env": {"train": train_cfg}})
-    worker.stage_num = 1
-    worker._rank = 0
-    worker._worker_info = None
-    worker.env_list = []
-    worker.eval_env_list = []
-    worker.torch_platform = None
-    worker.train_assignment = EnvLayout(train_cfg, 1, "env.train").assign(0)
+    from rlinf.workers.env.env_worker import EmbodiedEnvCore
+
+    worker = EmbodiedEnvCore(OmegaConf.create({"env": {"train": train_cfg}}))
     worker.env_list = worker._setup_env_and_wrappers(
         worker.train_assignment,
         num_envs_per_stage=2,
@@ -11897,7 +11879,6 @@ def test_physical_first_rpc_rollback_and_close_env_drain(
                 assert release_timeouts == [5.0]
 
         # Case 4: EnvWorker.close_eval_envs() surfaces first-RPC rollback close() error from pending _eval_future.
-        from rlinf.workers.env.env_worker import EnvWorker
 
         entered_reset.clear()
         stop_event.clear()
@@ -11908,10 +11889,10 @@ def test_physical_first_rpc_rollback_and_close_env_drain(
         try:
             await asyncio.to_thread(sync_root.connect)
             sync_env = sync_root[0]
-            worker = object.__new__(EnvWorker)
+            from rlinf.workers.env.env_worker import EmbodiedEnvCore
+
+            worker = EmbodiedEnvCore(OmegaConf.create({}))
             worker.eval_env_list = [sync_env]
-            worker.should_stop = False
-            worker._active_proxy_eval_tasks = {}
             worker.log_info = lambda *_a, **_kw: None
             worker._eval_future = asyncio.get_running_loop().run_in_executor(
                 None, sync_env.reset

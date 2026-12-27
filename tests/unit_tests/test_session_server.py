@@ -3842,13 +3842,9 @@ class _FakeProxyEvalEnv:
 
 
 def _make_proxy_env_worker():
-    import contextlib
-
     pytest.importorskip("gymnasium")
 
-    from rlinf.scheduler.hardware import AcceleratorType
-    from rlinf.utils.env_helpers import SmoothInterveneController
-    from rlinf.workers.env.env_worker import EnvAssignment, EnvWorker
+    from rlinf.workers.env.env_worker import EmbodiedEnvCore
 
     cfg = OmegaConf.create(
         {
@@ -3866,63 +3862,19 @@ def _make_proxy_env_worker():
                     "early_stop_on_done": False,
                 },
             },
-            "rollout": {"group_name": "RolloutGroup", "pipeline_stage_num": 1},
+            "actor": {"model": {"num_action_chunks": 4}},
+            "rollout": {
+                "group_name": "RolloutGroup",
+                "pipeline_stage_num": 1,
+                "collect_final_values": False,
+            },
         }
     )
-    worker = EnvWorker.__new__(EnvWorker)
-    worker.cfg = cfg
-    worker._rank = 0
-    worker._cluster_node_rank = 1
-    worker._world_size = 1
-    worker._group_name = "EnvGroup"
-    worker._accelerator_type = AcceleratorType.NO_ACCEL
-    worker._timer_metrics = {}
-    worker.worker_timer = lambda *args, **kwargs: contextlib.nullcontext()
-    worker._session_proxy = None
-    worker._interact_task = None
-    worker._interact_future = None
-    worker._eval_future = None
-    worker._pending_proxy_tasks = {}
-    worker._pending_proxy_commits = []
-    worker._active_proxy_eval_tasks = {}
-    worker._prefetched_train_bootstrap = None
+    worker = EmbodiedEnvCore(cfg, cluster_node_rank=1)
     worker._trajectory_step = 3
-    worker._supplied_actions = {}
-    worker.stage_num = 1
-    worker.rollout_epoch = 1
-    worker.n_train_chunk_steps = 2
-    worker.train_num_envs_per_stage = 2
-    worker.train_batch_size = 2
-    worker.enable_online_lerobot = False
-    worker.collect_transitions = False
-    worker.collect_prev_infos = True
-    worker.collect_final_values = False
-    worker.enable_prefix = False
-    worker.export_trajectory_infos = False
-    worker.env_decoupled_mode = False
-    worker.obs_compression_cfg = None
     worker._train_policy_obs_spec = None
     worker._eval_policy_obs_spec = None
-    worker.train_assignment = EnvAssignment(
-        name=None, cfg=cfg.env.train, rank=0, world_size=1
-    )
-    worker.eval_assignment = EnvAssignment(
-        name=None, cfg=cfg.env.eval, rank=0, world_size=1
-    )
     worker.eval_rollout_epoch = 2
-    worker.n_eval_chunk_steps = 2
-    worker.model_cfg = OmegaConf.create({"num_action_chunks": 4})
-    worker.eval_num_envs_per_stage = 2
-    worker.eval_batch_size = 2
-    worker.eval_enable_offload = False
-    worker.eval_prev_done = [torch.zeros(2, dtype=torch.bool)]
-    worker.smooth_intervene = SmoothInterveneController(
-        stage_num=1,
-        num_envs_per_stage=2,
-        num_action_chunks=0,
-        action_dim=0,
-        enabled=False,
-    )
     worker.finish_rollout = lambda mode="train": None
     return worker
 
@@ -6331,16 +6283,11 @@ def test_embodied_entry_bounds_concurrency_across_concurrent_predict_calls():
 
 
 def test_env_worker_eval_proxy_per_env_reset_and_early_stop_with_auto_reset():
-    import contextlib
-
     pytest.importorskip("gymnasium")
 
     from omegaconf import OmegaConf
 
     from rlinf.data.schema.embodied_types import EnvOutput, EnvTransition
-    from rlinf.envs.layout import EnvAssignment
-    from rlinf.scheduler.hardware import AcceleratorType
-    from rlinf.workers.env.env_worker import EnvWorker
 
     async def _run():
         cfg = OmegaConf.create(
@@ -6355,36 +6302,15 @@ def test_env_worker_eval_proxy_per_env_reset_and_early_stop_with_auto_reset():
                     },
                 },
                 "rollout": {"group_name": "RolloutGroup", "pipeline_stage_num": 1},
+                "actor": {"model": {"num_action_chunks": 4}},
             }
         )
-        worker = EnvWorker.__new__(EnvWorker)
-        worker.cfg = cfg
-        worker._rank = 0
-        worker._cluster_node_rank = 0
-        worker._world_size = 1
-        worker._group_name = "EnvGroup"
-        worker._accelerator_type = AcceleratorType.NO_ACCEL
-        worker._timer_metrics = {}
-        worker.worker_timer = lambda *a, **k: contextlib.nullcontext()
+        from rlinf.workers.env.env_worker import EmbodiedEnvCore
+
+        worker = EmbodiedEnvCore(cfg)
         worker.log_info = lambda msg: None
-        worker.should_stop = False
-        worker._interact_task = None
-        worker._interact_future = None
-        worker._eval_future = None
-        worker._pending_proxy_tasks = {}
-        worker._pending_proxy_commits = []
-        worker._active_proxy_eval_tasks = {}
-        worker.stage_num = 1
         worker.eval_rollout_epoch = 2
         worker.n_eval_chunk_steps = 2
-        worker.model_cfg = OmegaConf.create({"num_action_chunks": 4})
-        worker.eval_num_envs_per_stage = 2
-        worker.eval_enable_offload = False
-        worker.eval_prev_done = [torch.zeros(2, dtype=torch.bool)]
-        worker.obs_compression_cfg = None
-        worker.eval_assignment = EnvAssignment(
-            name=None, cfg=cfg.env.eval, rank=0, world_size=1
-        )
         worker._build_rollout_input_data = lambda batch: batch
         worker._consume_action_payload = lambda payload, _env: payload
         worker.finish_rollout = lambda mode="eval": None

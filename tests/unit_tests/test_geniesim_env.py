@@ -443,28 +443,26 @@ def test_ignore_terminations_still_truncates(simulator, batched):
 
 
 def _worker_for_env(env, cfg):
-    from rlinf.envs.layout import EnvAssignment
-    from rlinf.workers.env.env_worker import EnvWorker
+    from rlinf.workers.env.env_worker import EmbodiedEnvCore
 
-    worker = object.__new__(EnvWorker)
-    worker._accelerator_type = EnvWorker.accelerator_type
-    worker._timer_metrics = {}
     cfg.env_type = "geniesim"
     cfg.ignore_terminations = False
-    worker.cfg = OmegaConf.create({"env": {"train": cfg, "eval": cfg}})
-    worker.train_assignment = EnvAssignment(None, worker.cfg.env.train, 0, 1)
-    worker.eval_assignment = EnvAssignment(None, worker.cfg.env.eval, 0, 1)
-    worker.model_cfg = OmegaConf.create(
-        {
-            "model_type": "openpi",
-            "num_action_chunks": 2,
-            "action_dim": 16,
-        }
+    worker = EmbodiedEnvCore(
+        OmegaConf.create(
+            {
+                "env": {"train": cfg, "eval": cfg},
+                "actor": {
+                    "model": {
+                        "model_type": "openpi",
+                        "num_action_chunks": 2,
+                        "action_dim": 16,
+                    }
+                },
+            }
+        )
     )
     worker.env_list = worker.eval_env_list = [env]
     worker.eval_prev_done = [torch.zeros(2, dtype=torch.bool)]
-    worker.enable_online_lerobot = False
-    worker.use_external_reward_model = False
     return worker
 
 

@@ -44,7 +44,6 @@ from rlinf.envs.sim.rmbench import sim_worker as rmbench
 from rlinf.models.embodiment.maniskill_eef import EEFNormalizer, decode_eef_actions
 from rlinf.utils.metric_utils import compute_evaluate_metrics
 from rlinf.utils.rot6d import canonicalize_rot6d, tensor_rot6d_to_matrix
-from rlinf.workers.env.env_worker import EnvWorker
 
 
 def _env(env_type: str, total_num_envs: int, **fields) -> dict:
@@ -780,15 +779,12 @@ def test_env_worker_runs_its_env_on_the_workers_hosting_that_env(monkeypatch):
             "maniskill", 8, override_cfgs=[{"scene": "first"}, {"scene": "second"}]
         ),
     )
-    worker = object.__new__(EnvWorker)
-    worker._rank = 3
-    worker.cfg = OmegaConf.create({"env": {}})
-    worker.stage_num = 2
-    worker._worker_info = None
-    worker.use_reward_model = False
-    worker.use_realworld_reward = False
-    worker.env_list = []
-    worker.eval_env_list = []
+    from rlinf.workers.env.env_worker import EmbodiedEnvCore
+
+    worker = EmbodiedEnvCore(
+        OmegaConf.create({"env": {}, "rollout": {"pipeline_stage_num": 2}}),
+        rank=3,
+    )
     # The last of 4 workers is the second of the 2 hosting ManiSkill.
     worker.train_assignment = EnvLayout(mode_cfg, 4, "env.train").assign(3)
     worker.eval_assignment = None

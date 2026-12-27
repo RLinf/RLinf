@@ -77,11 +77,10 @@ from rlinf.data.storage.lerobot import add_frame_to_dataset, episode_boundaries
 from rlinf.data.storage.lerobot.compat import index_episode_subset_by_id
 from rlinf.data.storage.lerobot.writer import LeRobotDatasetWriter
 from rlinf.data.storage.replay import EnvReplayBuffer, TrajectoryReplayBuffer
-from rlinf.envs.layout import EnvAssignment, EnvLayout
+from rlinf.envs.layout import EnvLayout
 from rlinf.envs.sim.diffusion import build_reward_dataset
 from rlinf.envs.wrappers.collect_episode import CollectEpisode
 from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
-from rlinf.scheduler import AcceleratorType
 from rlinf.scheduler.channel.channel import DEFAULT_KEY
 from rlinf.scheduler.channel.hooks import ChannelContext
 from rlinf.scheduler.cluster.utils import (
@@ -100,7 +99,7 @@ from rlinf.utils.obs_compression import (
     is_compression_enabled,
 )
 from rlinf.workers.env.async_env_worker import AsyncEnvWorker
-from rlinf.workers.env.env_worker import EnvWorker
+from rlinf.workers.env.env_worker import EmbodiedEnvCore, EnvWorker
 from rlinf.workers.reward.reward_worker import FSDPRewardWorker
 from rlinf.workers.rollout.hf.async_huggingface_worker import (
     AsyncMultiStepRolloutWorker,
@@ -1758,15 +1757,16 @@ def test_env_worker_finishes_eval_with_optional_fixed_reset_ids(
         def update_reset_state_ids(self):
             self.reset_updates += 1
 
-    worker = object.__new__(EnvWorker)
-    worker.stage_num = 1
-    worker.eval_env_list = [EvalEnv()]
-    worker.cfg = OmegaConf.create(
-        {"env": {"eval": {"auto_reset": False, "video_cfg": {"save_video": False}}}}
+    cfg = OmegaConf.create(
+        {
+            "env": {"eval": {"auto_reset": False, "video_cfg": {"save_video": False}}},
+            "rollout": {"pipeline_stage_num": 1},
+        }
     )
-    worker.cfg.env.eval.update(reset_config)
-    OmegaConf.set_struct(worker.cfg, True)
-    worker.eval_assignment = EnvAssignment(None, worker.cfg.env.eval, 0, 1)
+    cfg.env.eval.update(reset_config)
+    OmegaConf.set_struct(cfg, True)
+    worker = EmbodiedEnvCore(cfg)
+    worker.eval_env_list = [EvalEnv()]
 
     worker.finish_rollout(mode="eval")
 
@@ -1907,7 +1907,7 @@ def test_env_output_preserves_optional_fields_through_policy_transport(
     if with_reset_mask:
         obs["reset_mask"] = torch.tensor([True, False, False, True])
     output = EnvOutput(obs=obs, final_obs=obs)
-    env_worker = object.__new__(EnvWorker)
+    env_worker = EmbodiedEnvCore(OmegaConf.create({}))
     policy_input = env_worker._build_policy_input(output)
     restored = []
     for shard in policy_input.split([2, 2]):
@@ -4607,13 +4607,20 @@ def test_policy_input_compression_preserves_attached_env_parts(monkeypatch):
             )
         ],
     )
-    env_worker = object.__new__(EnvWorker)
-    env_worker.obs_compression_cfg = {
-        "enable": True,
-        "codec": "lz4",
-        "level": 1,
-        "xor_delta": True,
-    }
+    env_worker = EmbodiedEnvCore(
+        OmegaConf.create(
+            {
+                "env": {
+                    "obs_compression": {
+                        "enable": True,
+                        "codec": "lz4",
+                        "level": 1,
+                        "xor_delta": True,
+                    }
+                }
+            }
+        )
+    )
 
     shards = env_worker._split_and_compress_policy_input(policy_input, [1, 3])
 
@@ -5314,12 +5321,15 @@ def test_decoupled_gather_returns_a_partial_batch_at_the_deadline():
 
 
 def test_env_uses_mode_qualified_decoupled_response_tag():
-    env = object.__new__(EnvWorker)
-    env.cfg = SimpleNamespace(rollout=SimpleNamespace(group_name="RolloutGroup"))
-    env._session_proxy = None
-    env.env_decoupled_mode = True
+    env = EmbodiedEnvCore(
+        OmegaConf.create(
+            {
+                "runner": {"enable_decoupled_mode": True},
+                "rollout": {"group_name": "RolloutGroup"},
+            }
+        )
+    )
     env.train_batch_size = 32
-    env._supplied_actions = {}
     env.recv_from = Mock(
         return_value=SimpleNamespace(
             async_wait=AsyncMock(return_value=torch.zeros(8, 4))
@@ -5342,21 +5352,25 @@ def test_env_uses_mode_qualified_decoupled_response_tag():
 
 
 def test_async_env_worker_stop_cancels_pending_action_receive():
+    from rlinf.workers.env.async_env_worker import AsyncEmbodiedEnvCore
+
     async def run():
-        worker = object.__new__(AsyncEnvWorker)
-        worker._accelerator_type = AcceleratorType.NO_ACCEL
-        worker._timer_metrics = {}
-        worker._interact_task = None
-        worker.rollout_epoch = 1
-        worker.stage_num = 1
-        worker.n_train_chunk_steps = 1
-        worker._prefetched_train_bootstrap = None
-        worker._trajectory_step = 0
-        worker.cfg = SimpleNamespace(rollout=SimpleNamespace(group_name="RolloutGroup"))
-        worker.rollout_group_name = worker.cfg.rollout.group_name
-        worker.env_decoupled_mode = True
-        worker.train_batch_size = 4
-        worker._supplied_actions = {}
+        worker = AsyncEmbodiedEnvCore(
+            OmegaConf.create(
+                {
+                    "runner": {"enable_decoupled_mode": True},
+                    "rollout": {"group_name": "RolloutGroup", "pipeline_stage_num": 1},
+                    "actor": {"model": {"num_action_chunks": 1}},
+                    "env": {
+                        "train": {
+                            "total_num_envs": 4,
+                            "max_steps_per_rollout_epoch": 1,
+                            "rollout_epoch": 1,
+                        }
+                    },
+                }
+            )
+        )
         worker._bootstrap_and_send_train = Mock(
             return_value=[EnvOutput(obs={"states": torch.zeros(1, 4)})]
         )
@@ -5386,26 +5400,21 @@ def test_async_env_worker_stop_cancels_pending_action_receive():
 
 
 def test_env_evaluate_uses_async_channel_receive():
-    env = object.__new__(EnvWorker)
-    env._accelerator_type = AcceleratorType.NO_ACCEL
-    env._timer_metrics = {}
-    env.cfg = SimpleNamespace(rollout=SimpleNamespace(group_name="RolloutGroup"))
-    env._session_proxy = None
-    env.env_decoupled_mode = True
-    env.eval_rollout_epoch = 1
-    env.stage_num = 1
-    env.n_eval_chunk_steps = 1
-    env.eval_num_envs_per_stage = 1
-    env.eval_batch_size = 1
-    env.eval_enable_offload = False
-    env.enable_prefix = False
-    env.should_stop = False
-    env.model_cfg = SimpleNamespace(num_action_chunks=1)
-    env.eval_assignment = EnvAssignment(
-        name=None,
-        cfg=OmegaConf.create({"auto_reset": True}),
-        rank=0,
-        world_size=1,
+    env = EmbodiedEnvCore(
+        OmegaConf.create(
+            {
+                "runner": {"enable_decoupled_mode": True},
+                "rollout": {"group_name": "RolloutGroup", "pipeline_stage_num": 1},
+                "actor": {"model": {"num_action_chunks": 1}},
+                "env": {
+                    "eval": {
+                        "total_num_envs": 1,
+                        "max_steps_per_rollout_epoch": 1,
+                        "auto_reset": True,
+                    }
+                },
+            }
+        )
     )
     env.eval_prev_done = [torch.zeros(1, dtype=torch.bool)]
     env.eval_env_list = [
@@ -5527,18 +5536,20 @@ def test_smooth_intervention_requires_hg_dagger_for_so101_leader(wrapper):
 
 
 def test_env_runs_its_own_actions_after_intervention_continues():
-    env = object.__new__(EnvWorker)
-    env.cfg = OmegaConf.create({"rollout": {"group_name": "rollout"}})
+    env = EmbodiedEnvCore(
+        OmegaConf.create(
+            {
+                "rollout": {"group_name": "rollout"},
+                "algorithm": {"dagger": {"online_lerobot": {"enabled": True}}},
+            }
+        )
+    )
     env.rollout_group_name = env.cfg.rollout.group_name
-    env._trajectory_step = 0
-    env._rank = 0
     env.train_num_envs_per_stage = 1
     env.train_batch_size = 1
     env.n_train_chunk_steps = 2
     env.enable_online_lerobot = True
-    env.env_decoupled_mode = False
     env._policy_input_split_fn = None
-    env._supplied_actions = {}
     env.env_list = [
         SimpleNamespace(get_hold_actions=lambda fallback=None: [[1.0, 2.0]])
     ]
@@ -5578,15 +5589,10 @@ def test_env_runs_its_own_actions_after_intervention_continues():
 
 
 def _publish_step_env(**overrides):
-    """Build the minimal EnvWorker used by _publish_step tests."""
-    env = object.__new__(EnvWorker)
-    env._trajectory_step = 0
-    env._rank = 0
+    """Build the minimal EmbodiedEnvCore used by _publish_step tests."""
+    env = EmbodiedEnvCore(OmegaConf.create({}))
     env.train_num_envs_per_stage = 1
     env.n_train_chunk_steps = 2
-    env.enable_online_lerobot = False
-    env.env_decoupled_mode = False
-    env.collect_final_values = True
     env.smooth_intervene = SmoothInterveneController(1, 1, 1, 4)
     env._build_env_transition = Mock(return_value=EnvTransition())
     env._send_policy_input = Mock()
@@ -6084,7 +6090,7 @@ def test_decoupled_rollout_and_eval_bucket_different_action_widths():
 
 
 def test_env_interact_step_forwards_valid_action_mask_uniformly():
-    from rlinf.workers.env.env_worker import EnvWorker
+    from rlinf.workers.env.env_worker import EmbodiedEnvCore
 
     def _run(
         model_type: str,
@@ -6096,18 +6102,12 @@ def test_env_interact_step_forwards_valid_action_mask_uniformly():
         model_action_dim: int = 7,
         model_envs: dict | None = None,
     ):
-        worker = object.__new__(EnvWorker)
         train_cfg = OmegaConf.create(
             {
                 "env_type": "libero",
                 "auto_reset": False,
                 "ignore_terminations": False,
             }
-        )
-        worker.cfg = OmegaConf.create({"env": {"train": train_cfg}})
-        worker.train_assignment = SimpleNamespace(
-            name=env_name,
-            cfg=train_cfg,
         )
         model_cfg = {
             "model_type": model_type,
@@ -6116,7 +6116,15 @@ def test_env_interact_step_forwards_valid_action_mask_uniformly():
         }
         if model_envs is not None:
             model_cfg["envs"] = model_envs
-        worker.model_cfg = OmegaConf.create(model_cfg)
+        worker = EmbodiedEnvCore(
+            OmegaConf.create(
+                {"env": {"train": train_cfg}, "actor": {"model": model_cfg}}
+            )
+        )
+        worker.train_assignment = SimpleNamespace(
+            name=env_name,
+            cfg=train_cfg,
+        )
         worker.enable_online_lerobot = enable_online_lerobot
         worker.use_external_reward_model = False
         worker.env_list = [
@@ -6184,13 +6192,21 @@ def test_env_interact_step_forwards_valid_action_mask_uniformly():
         assert step_3d.prev_logprobs[1].sum().item() == -28.0
 
     # 3. Heterogeneous model.envs.<name>.action_dim overrides the shared model action_dim.
-    het_worker = object.__new__(EnvWorker)
-    het_worker.model_cfg = OmegaConf.create(
-        {
-            "model_type": "openpi",
-            "action_dim": 14,
-            "envs": {"libero": {"action_dim": 7}, "robodojo": {"action_dim": 14}},
-        }
+    het_worker = EmbodiedEnvCore(
+        OmegaConf.create(
+            {
+                "actor": {
+                    "model": {
+                        "model_type": "openpi",
+                        "action_dim": 14,
+                        "envs": {
+                            "libero": {"action_dim": 7},
+                            "robodojo": {"action_dim": 14},
+                        },
+                    }
+                }
+            }
+        )
     )
     assert het_worker._env_action_dim("libero") == 7
     assert het_worker._env_action_dim("robodojo") == 14
@@ -6556,20 +6572,23 @@ def test_rollout_routes_external_input_without_model_inference():
 
 
 def test_decoupled_final_completion_sends_final_on_step_route():
-    env = object.__new__(EnvWorker)
+    env = EmbodiedEnvCore(
+        OmegaConf.create(
+            {
+                "runner": {"enable_decoupled_mode": True},
+                "rollout": {
+                    "group_name": "RolloutGroup",
+                    "collect_final_values": False,
+                },
+            }
+        )
+    )
     env._trajectory_step = 3
-    env._rank = 0
-    env.stage_num = 1
     env.train_num_envs_per_stage = 1
     env.n_train_chunk_steps = 1
-    env.enable_online_lerobot = False
-    env.env_decoupled_mode = True
-    env.collect_final_values = False
-    env.cfg = OmegaConf.create({"rollout": {"group_name": "RolloutGroup"}})
     env.rollout_group_name = env.cfg.rollout.group_name
     env.train_batch_size = 1
     env._policy_input_split_fn = None
-    env._supplied_actions = {}
     env.smooth_intervene = SmoothInterveneController(1, 1, 1, 4)
     env._build_env_transition = Mock(return_value=EnvTransition())
     env.send_to = Mock()
@@ -6599,13 +6618,11 @@ def test_decoupled_final_completion_sends_final_on_step_route():
 
 @pytest.mark.parametrize("chunked", [False, True])
 def test_reward_request_forwards_done_masks_and_final_info(chunked):
-    worker = object.__new__(EnvWorker)
-    worker._accelerator_type = AcceleratorType.NO_ACCEL
-    worker._timer_metrics = {}
-    worker.reward_mode = "per_step"
-    worker.env_infos_reward_keys = ("success", "episode", "final_info", "_final_info")
-    worker.cfg = OmegaConf.create({"reward": {"group_name": "reward"}})
-    worker.env_decoupled_mode = False
+    worker = EmbodiedEnvCore(
+        OmegaConf.create(
+            {"reward": {"group_name": "reward", "reward_mode": "per_step"}}
+        )
+    )
     worker.train_batch_size = 2
     worker.send_to = Mock()
     worker.recv_from = Mock()
@@ -6627,23 +6644,23 @@ def test_reward_request_forwards_done_masks_and_final_info(chunked):
 
 
 def test_env_closes_reward_stream_with_final_chunk():
-    env = object.__new__(EnvWorker)
-    env.rollout_epoch = 2
-    env.stage_num = 1
-    env.n_train_chunk_steps = 2
-    env._prefetched_train_bootstrap = None
-    env._trajectory_step = 0
-    env._rank = 0
-    env.env_list = [SimpleNamespace()]
-    env.use_training_pipeline = False
-    env.env_decoupled_mode = False
-    env.enable_online_lerobot = False
-    env.train_assignment = EnvAssignment(
-        name=None,
-        cfg=SimpleNamespace(auto_reset=True, ignore_terminations=False),
-        rank=0,
-        world_size=1,
+    env = EmbodiedEnvCore(
+        OmegaConf.create(
+            {
+                "env": {
+                    "train": {
+                        "total_num_envs": 1,
+                        "rollout_epoch": 2,
+                        "max_steps_per_rollout_epoch": 2,
+                        "auto_reset": True,
+                        "ignore_terminations": False,
+                    }
+                },
+                "actor": {"model": {"num_action_chunks": 1}},
+            }
+        )
     )
+    env.env_list = [SimpleNamespace()]
     env._bootstrap_and_send_train = Mock(
         return_value=[EnvOutput(obs={"states": torch.zeros(1, 4)})]
     )
@@ -7519,7 +7536,7 @@ def test_action_payload_routes_feedback_and_preserves_plain_action_responses():
     response = SimpleNamespace(actions=actions)
     assert EnvWorker._consume_action_payload(response, env) is actions
     assert EnvWorker._merge_action_batches([response]) is response
-    worker = object.__new__(EnvWorker)
+    worker = EmbodiedEnvCore(OmegaConf.create({}))
     worker.export_trajectory_infos = True
     selected = worker._select_trajectory_infos(
         {"custom_sensor": actions, "unexported": actions}, env
@@ -7537,14 +7554,23 @@ def test_env_receives_actions_and_feedback_in_both_modes(
     from rlinf.scheduler.worker.routing import build_route_channel_key
 
     env = object.__new__(EnvWorker)
-    env.cfg = SimpleNamespace(rollout=SimpleNamespace(group_name="RolloutGroup"))
-    env.rollout_group_name = env.cfg.rollout.group_name
-    env.env_decoupled_mode = decoupled
-    env.train_batch_size = 4
-    env.eval_batch_size = 8
+    EmbodiedEnvCore.__init__(
+        env,
+        OmegaConf.create(
+            {
+                "runner": {"enable_decoupled_mode": decoupled},
+                "rollout": {"group_name": "RolloutGroup", "pipeline_stage_num": 1},
+                "env": {
+                    "train": {"total_num_envs": 4},
+                    "eval": {"total_num_envs": 8},
+                },
+            }
+        ),
+        rank=0,
+        world_size=1,
+    )
     supplied_actions = torch.full((env.train_batch_size, 2, 3), -1.0)
     env._supplied_actions = {3: supplied_actions} if mode == "eval" else {}
-    env._rank, env._world_size = 0, 1
     env._worker_address = SimpleNamespace(root_group_name="EnvGroup")
     env._worker_manager = SimpleNamespace(
         get_worker_info=lambda _address: SimpleNamespace(
