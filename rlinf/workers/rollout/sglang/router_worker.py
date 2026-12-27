@@ -24,8 +24,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Sequence
-from typing import Optional
+from collections.abc import Callable, Sequence
+from typing import Any, Optional
 
 import aiohttp
 import ray.util
@@ -33,6 +33,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from rlinf.scheduler import SyncHTTPClient, Worker
 from rlinf.utils.http_client import no_proxy_env
+from rlinf.utils.logging import get_logger
 
 # RouterArgs fields the launch_router CLI does NOT accept and that we
 # therefore must not forward as flags.
@@ -108,47 +109,42 @@ def _router_cfg_to_cli(router_cfg: dict) -> list[str]:
     return args
 
 
-class SGLangRouterWorker(Worker):
-    """Worker that owns a single ``sglang_router.launch_router`` subprocess.
+class SGLangRouter:
+    """Pure-Python manager for an ``sglang_router.launch_router`` subprocess.
 
-    The router boots with no workers attached. Use :meth:`register_server`
-    to add backends dynamically, and :meth:`unregister_server` to remove
-    them.
-
-    Args:
-        config: Full RLinf ``DictConfig``. Kept for parity with other
-            workers / future use; the router itself is configured entirely
-            from ``router_cfg``.
-        router_cfg: The sub-config block whose keys are forwarded to
-            ``launch_router`` as ``--<field>`` CLI flags (underscores
-            replaced by dashes); keys MUST match :class:`RouterArgs` field
-            names. Typically ``config.rollout.router`` when used inside a
-            rollout, but any compatible block works (the router isn't tied
-            to the rollout pipeline). Of the RLinf-side keys, ``host``
-            reaches the CLI as a RouterArgs field (default ``0.0.0.0``);
-            ``port`` never does — it is passed to the subprocess
-            separately, and a missing or ``None`` port grabs a free one
-            via the worker's PortLock at :meth:`init_router` time — and
-            ``type``, the selector of whether a router runs at all, is
-            popped before CLI assembly.
+    Owns the router subprocess lifecycle, HTTP client, route checks, and dynamic
+    backend registration without requiring Ray worker initialization.
     """
 
     def __init__(
         self,
-        config: DictConfig,
-        router_cfg: DictConfig,
+        router_cfg: DictConfig | dict[str, Any] | None = None,
+        *,
+        router_url: Optional[str] = None,
+        advertise_host: Optional[str] = None,
+        advertise_host_fn: Optional[Callable[[], str]] = None,
+        acquire_free_port: Optional[Callable[[], int]] = None,
+        logger: Any = None,
     ):
-        Worker.__init__(self)
-        self._cfg = config
-        self._router_cfg = router_cfg
-
+        self._router_cfg = (
+            router_cfg if router_cfg is not None else OmegaConf.create({})
+        )
         self._proc: Optional[subprocess.Popen] = None
-        self._router_url: Optional[str] = None
+        self._router_url: Optional[str] = router_url
         self._http_client: Optional[SyncHTTPClient] = None
-        self._advertise_host: Optional[str] = None
+        self._advertise_host: Optional[str] = advertise_host
+        self._advertise_host_fn = advertise_host_fn
+        self._acquire_free_port = acquire_free_port
+        self._logger = logger if logger is not None else get_logger()
         self._port: Optional[int] = None
         # Tracks server URL -> worker_id (uuid) so we can DELETE by id later.
         self._registered: dict[str, str] = {}
+
+    def _log_info(self, msg: str) -> None:
+        self._logger.info(msg)
+
+    def _log_error(self, msg: str) -> None:
+        self._logger.error(msg)
 
     def _require_http_client(self) -> SyncHTTPClient:
         assert self._router_url is not None, "init_router() has not been called."
@@ -177,10 +173,21 @@ class SGLangRouterWorker(Worker):
         """
         assert self._proc is None, "router subprocess already started."
 
-        router_cfg = OmegaConf.to_container(self._router_cfg, resolve=True)
+        router_cfg = (
+            OmegaConf.to_container(self._router_cfg, resolve=True)
+            if OmegaConf.is_config(self._router_cfg)
+            else dict(self._router_cfg)
+        )
         # `port: null` in the config must also grab a free port, and the
         # grab must only happen when no usable port was configured.
-        self._port = router_cfg.pop("port", None) or self.acquire_free_port()
+        port = router_cfg.pop("port", None)
+        if not port:
+            if self._acquire_free_port is None:
+                raise RuntimeError(
+                    "router_cfg.port is unset and no acquire_free_port callback was provided."
+                )
+            port = self._acquire_free_port()
+        self._port = port
         # RLinf-side orchestration keys; not RouterArgs fields, so they never
         # reach the CLI.
         for key in ("type", "enable", "group_name", "node_group"):
@@ -195,7 +202,7 @@ class SGLangRouterWorker(Worker):
             *_router_cfg_to_cli(router_cfg),
         ]
 
-        self.log_info(
+        self._log_info(
             "Launching sglang router subprocess: "
             + " ".join(shlex.quote(c) for c in cmd)
         )
@@ -246,16 +253,20 @@ class SGLangRouterWorker(Worker):
             )
 
         if self._advertise_host is None:
-            self._advertise_host = ray.util.get_node_ip_address()
+            self._advertise_host = (
+                self._advertise_host_fn()
+                if self._advertise_host_fn is not None
+                else "127.0.0.1"
+            )
         self._router_url = f"http://{self._advertise_host}:{self._port}"
 
         try:
             self._wait_for_router_health(self._port)
         except RuntimeError as e:
-            self.log_error(f"sglang router failed to become healthy: {e!r}")
+            self._log_error(f"sglang router failed to become healthy: {e!r}")
             self.stop()
             raise
-        self.log_info(f"sglang router ready at {self._router_url}")
+        self._log_info(f"sglang router ready at {self._router_url}")
 
     def _wait_for_router_health(self, port: int, timeout: float = 300.0) -> None:
         """Block until ``GET /health`` on the router returns 200."""
@@ -367,7 +378,7 @@ class SGLangRouterWorker(Worker):
             its metadata verified (see the Raises section).
         """
         client = self._require_http_client()
-        self.log_info(f"Registering worker {server_url!r} ({worker_type}) on router.")
+        self._log_info(f"Registering worker {server_url!r} ({worker_type}) on router.")
         resp = client.request(
             "POST",
             "/workers",
@@ -401,7 +412,7 @@ class SGLangRouterWorker(Worker):
                 # the metadata attach.
                 continue
             if status.get("is_healthy"):
-                self.log_info(
+                self._log_info(
                     f"Worker {server_url!r} active (id={worker_id}, "
                     f"model_id={status.get('model_id')!r})."
                 )
@@ -446,7 +457,7 @@ class SGLangRouterWorker(Worker):
         worker_id = self._registered.pop(server_url, None)
         if worker_id is None:
             return {}
-        self.log_info(
+        self._log_info(
             f"Unregistering worker {server_url!r} (id={worker_id}) from router."
         )
         resp = client.request("DELETE", f"/workers/{worker_id}", timeout_s=timeout)
@@ -487,7 +498,7 @@ class SGLangRouterWorker(Worker):
         proc = self._proc
         if proc is None:
             return
-        self.log_info(f"Stopping sglang router pid={proc.pid}.")
+        self._log_info(f"Stopping sglang router pid={proc.pid}.")
         try:
             pgid = os.getpgid(proc.pid)
             os.killpg(pgid, signal.SIGTERM)
@@ -506,3 +517,89 @@ class SGLangRouterWorker(Worker):
             proc.wait(timeout=5)
         self._proc = None
         self._router_url = None
+
+
+class SGLangRouterWorker(Worker):
+    """Worker that owns a single ``sglang_router.launch_router`` subprocess.
+
+    The router boots with no workers attached. Use :meth:`register_server`
+    to add backends dynamically, and :meth:`unregister_server` to remove
+    them.
+
+    Args:
+        config: Full RLinf ``DictConfig``. Kept for parity with other
+            workers / future use; the router itself is configured entirely
+            from ``router_cfg``.
+        router_cfg: The sub-config block whose keys are forwarded to
+            ``launch_router`` as ``--<field>`` CLI flags (underscores
+            replaced by dashes); keys MUST match :class:`RouterArgs` field
+            names. Typically ``config.rollout.router`` when used inside a
+            rollout, but any compatible block works (the router isn't tied
+            to the rollout pipeline). Of the RLinf-side keys, ``host``
+            reaches the CLI as a RouterArgs field (default ``0.0.0.0``);
+            ``port`` never does — it is passed to the subprocess
+            separately, and a missing or ``None`` port grabs a free one
+            via the worker's PortLock at :meth:`init_router` time — and
+            ``type``, the selector of whether a router runs at all, is
+            popped before CLI assembly.
+    """
+
+    def __init__(
+        self,
+        config: DictConfig,
+        router_cfg: DictConfig,
+    ):
+        Worker.__init__(self)
+        self._cfg = config
+        self._router = SGLangRouter(
+            router_cfg,
+            advertise_host_fn=ray.util.get_node_ip_address,
+            acquire_free_port=self.acquire_free_port,
+            logger=self._logger,
+        )
+
+    def init_router(self) -> None:
+        self._router.init_router()
+
+    def get_router_url(self) -> str:
+        return self._router.get_router_url()
+
+    def is_healthy(self) -> bool:
+        return self._router.is_healthy()
+
+    def verify_routes(self, paths: Sequence[str], timeout: float = 5.0) -> None:
+        self._router.verify_routes(paths, timeout=timeout)
+
+    def register_server(
+        self,
+        server_url: str,
+        worker_type: str = "regular",
+        timeout: float = 300.0,
+        poll_interval: float = 0.5,
+    ) -> dict:
+        return self._router.register_server(
+            server_url,
+            worker_type=worker_type,
+            timeout=timeout,
+            poll_interval=poll_interval,
+        )
+
+    def unregister_server(self, server_url: str, timeout: float = 60.0) -> dict:
+        return self._router.unregister_server(server_url, timeout=timeout)
+
+    def generate(
+        self,
+        prompt: Optional[str] = None,
+        input_ids: Optional[list] = None,
+        sampling_params: Optional[dict] = None,
+        timeout: float = 600.0,
+    ) -> dict:
+        return self._router.generate(
+            prompt=prompt,
+            input_ids=input_ids,
+            sampling_params=sampling_params,
+            timeout=timeout,
+        )
+
+    def stop(self) -> None:
+        self._router.stop()

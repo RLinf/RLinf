@@ -77,6 +77,7 @@ class EmbodiedRolloutCore:
         world_size: int = 1,
         device: Any = 0,
         torch_device_type: str = "cpu",
+        torch_platform: Any = None,
         placement: Optional[ComponentPlacement] = None,
         train_layout: Optional[EnvLayout] = None,
         eval_layout: Optional[EnvLayout] = None,
@@ -89,6 +90,7 @@ class EmbodiedRolloutCore:
         self._rank = int(rank)
         self._world_size = int(world_size)
         self.torch_device_type = torch_device_type
+        self._torch_platform = torch_platform
         self._worker_address = worker_address
         self._worker_manager = worker_manager
         self.should_stop = False
@@ -912,7 +914,8 @@ class EmbodiedRolloutCore:
 
         if self.gc_after_weight_sync:
             gc.collect()
-            self.torch_platform.empty_cache()
+            if self._torch_platform is not None:
+                self._torch_platform.empty_cache()
         return int(self.version)
 
     @classmethod
@@ -2130,6 +2133,7 @@ class MultiStepRolloutWorker(Worker, EmbodiedRolloutCore):
             world_size=self._world_size,
             device=self.torch_platform.current_device(),
             torch_device_type=self.torch_device_type,
+            torch_platform=self.torch_platform,
             placement=resolved_placement,
             env_world_size=resolved_placement.get_world_size("env"),
             rollout_world_size=resolved_placement.get_world_size("rollout"),

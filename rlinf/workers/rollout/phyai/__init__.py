@@ -13,6 +13,6 @@
 # limitations under the License.
 
 from .phyai_embodied_worker import PhyAIGatewayRolloutWorker
-from .phyai_rollout_worker import PhyAIRolloutWorker
+from .phyai_rollout_worker import PhyAIRolloutCore, PhyAIRolloutWorker
 
-__all__ = ["PhyAIGatewayRolloutWorker", "PhyAIRolloutWorker"]
+__all__ = ["PhyAIGatewayRolloutWorker", "PhyAIRolloutCore", "PhyAIRolloutWorker"]

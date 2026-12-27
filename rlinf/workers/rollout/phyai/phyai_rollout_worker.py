@@ -58,6 +58,7 @@ from rlinf.scheduler import Channel, Cluster, ComponentPlacement, Worker
 from rlinf.utils.ckpt_convertor.openpi.openpi_to_openpi_pytorch import (
     new_to_old_state_dict,
 )
+from rlinf.utils.logging import get_logger
 from rlinf.utils.obs_compression import decompress_obs, infer_obs_batch_size
 from rlinf.utils.placement import HybridComponentPlacement
 
@@ -106,7 +107,7 @@ class _PhyAIWeightTarget(torch.nn.Module):
         """
         del strict, assign
         normalized = {
-            PhyAIRolloutWorker._actor_weight_name(name): tensor
+            PhyAIRolloutCore._actor_weight_name(name): tensor
             for name, tensor in state_dict.items()
         }
         converted = new_to_old_state_dict(normalized)
@@ -118,26 +119,32 @@ class _PhyAIWeightTarget(torch.nn.Module):
         self.engine.update_weights(converted)
 
 
-class PhyAIRolloutWorker(Worker):
-    """Embodied rollout worker that runs PI0.5 through an in-process PhyAI engine.
+class PhyAIRolloutCore:
+    """Pure-Python PI0.5 rollout core backed by an in-process PhyAI engine.
 
-    Each worker owns one PhyAI ``Engine`` on one GPU. Evaluation asks
-    ``Engine.step`` for actions only. Training builds the denoising plan in
-    RLinf, runs it with ``Engine.rollout_step``, and returns the replay data
-    the OpenPI actor reads: ``prev_logprobs``, ``prev_values``, and
-    ``forward_inputs``.
-
-    Args:
-        cfg: Experiment config. ``rollout.phyai`` holds the engine options.
-            Training reads the model from ``actor.model``, with
-            ``rollout.model.model_path`` and ``rollout.model.precision`` as
-            overrides; evaluation reads ``rollout.model``.
+    Handles config validation, transform/request building, denoising plan
+    construction, evaluation/generation loops, and bucket weight sync without
+    requiring Ray worker initialization.
     """
 
     def __init__(
-        self, cfg: DictConfig, placement: ComponentPlacement | None = None
+        self,
+        cfg: DictConfig,
+        *,
+        placement: ComponentPlacement | None = None,
+        rank: int = 0,
+        world_size: int = 1,
+        group_name: str = "RolloutGroup",
+        global_accelerator_ids: tuple[int, ...] | list[int] = (0,),
+        logger: Any = None,
+        torch_platform: Any = None,
     ) -> None:
-        Worker.__init__(self)
+        self._rank = int(rank)
+        self._world_size = int(world_size)
+        self._group_name = str(group_name)
+        self.global_accelerator_ids = list(global_accelerator_ids)
+        self._logger = logger if logger is not None else get_logger()
+        self.torch_platform = torch_platform
 
         self._phyai_cfg = cfg.rollout.get("phyai", {})
         self._phyai_plugin = self._phyai_cfg.get("plugin", "pi05")
@@ -157,13 +164,13 @@ class PhyAIRolloutWorker(Worker):
         )
         self.num_pipeline_stages = int(cfg.rollout.pipeline_stage_num)
         self.enable_offload = bool(cfg.rollout.get("enable_offload", False))
-        self.placement = (
-            placement
-            if placement is not None
-            else HybridComponentPlacement(cfg, Cluster())
-        )
+        self.placement = placement
 
-        rollout_world_size = self.placement.get_world_size("rollout")
+        rollout_world_size = (
+            self.placement.get_world_size("rollout")
+            if self.placement is not None
+            else self._world_size
+        )
         self.actor_weight_src_rank = 0
         self._weight_sync_rollout_ranks = list(range(rollout_world_size))
         self._weight_sync_is_sender = self._rank == 0
@@ -720,7 +727,9 @@ class PhyAIRolloutWorker(Worker):
             )
         return {key: value.contiguous() for key, value in forward_inputs.items()}
 
-    @Worker.timer("predict")
+    def log_info(self, msg: str) -> None:
+        self._logger.info(msg)
+
     def predict(
         self, env_obs: dict[str, Any], mode: Literal["train", "eval"] = "eval"
     ) -> tuple[torch.Tensor, dict[str, Any]]:
@@ -925,7 +934,6 @@ class PhyAIRolloutWorker(Worker):
             split_fn=self._split_actions,
         )
 
-    @Worker.timer("generate_one_epoch")
     async def generate_one_epoch(
         self,
         input_channel: Channel,
@@ -976,7 +984,6 @@ class PhyAIRolloutWorker(Worker):
                 raise ValueError("Expected a final policy input at epoch end.")
             self._publish_env_parts(policy_input, actor_channel)
 
-    @Worker.timer("rollout/generate")
     async def generate(
         self,
         input_channel: Channel,
@@ -1024,7 +1031,6 @@ class PhyAIRolloutWorker(Worker):
                 merged[key] = values
         return {"obs": merged}
 
-    @Worker.timer("evaluate")
     async def evaluate(self, input_channel: Channel, output_channel: Channel) -> None:
         """Serve evaluation epochs with action-only inference.
 
@@ -1060,7 +1066,6 @@ class PhyAIRolloutWorker(Worker):
                         batch_size=self.eval_batch_size,
                     )
 
-    @Worker.timer("sync_model_from_actor")
     async def sync_model_from_actor(self) -> int:
         """Receive the actor's weights and load them into the PhyAI engine.
 
@@ -1149,3 +1154,83 @@ class PhyAIRolloutWorker(Worker):
             global_step: Current training step, unused.
         """
         del global_step
+
+
+class PhyAIRolloutWorker(Worker, PhyAIRolloutCore):
+    """Embodied rollout worker that runs PI0.5 through an in-process PhyAI engine.
+
+    Each worker owns one PhyAI ``Engine`` on one GPU. Evaluation asks
+    ``Engine.step`` for actions only. Training builds the denoising plan in
+    RLinf, runs it with ``Engine.rollout_step``, and returns the replay data
+    the OpenPI actor reads: ``prev_logprobs``, ``prev_values``, and
+    ``forward_inputs``.
+
+    Args:
+        cfg: Experiment config. ``rollout.phyai`` holds the engine options.
+            Training reads the model from ``actor.model``, with
+            ``rollout.model.model_path`` and ``rollout.model.precision`` as
+            overrides; evaluation reads ``rollout.model``.
+    """
+
+    def __init__(
+        self, cfg: DictConfig, placement: ComponentPlacement | None = None
+    ) -> None:
+        Worker.__init__(self)
+        resolved_placement = (
+            placement
+            if placement is not None
+            else HybridComponentPlacement(cfg, Cluster())
+        )
+        PhyAIRolloutCore.__init__(
+            self,
+            cfg,
+            placement=resolved_placement,
+            rank=self._rank,
+            world_size=self._world_size,
+            group_name=self._group_name,
+            global_accelerator_ids=self.global_accelerator_ids,
+            logger=self._logger,
+            torch_platform=self.torch_platform,
+        )
+
+    def init_worker(self) -> None:
+        return PhyAIRolloutCore.init_worker(self)
+
+    @Worker.timer("predict")
+    def predict(
+        self, env_obs: dict[str, Any], mode: Literal["train", "eval"] = "eval"
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        return PhyAIRolloutCore.predict(self, env_obs, mode=mode)
+
+    @Worker.timer("generate_one_epoch")
+    async def generate_one_epoch(
+        self,
+        input_channel: Channel,
+        output_channel: Channel,
+        actor_channel: Channel,
+    ) -> None:
+        await PhyAIRolloutCore.generate_one_epoch(
+            self, input_channel, output_channel, actor_channel
+        )
+
+    @Worker.timer("rollout/generate")
+    async def generate(
+        self,
+        input_channel: Channel,
+        output_channel: Channel,
+        actor_channel: Channel,
+    ) -> None:
+        await PhyAIRolloutCore.generate(
+            self, input_channel, output_channel, actor_channel
+        )
+
+    @Worker.timer("evaluate")
+    async def evaluate(self, input_channel: Channel, output_channel: Channel) -> None:
+        await PhyAIRolloutCore.evaluate(self, input_channel, output_channel)
+
+    @Worker.timer("sync_model_from_actor")
+    async def sync_model_from_actor(self) -> int:
+        return await PhyAIRolloutCore.sync_model_from_actor(self)
+
+    def set_global_step(self, global_step: int) -> None:
+        return PhyAIRolloutCore.set_global_step(self, global_step)

@@ -102,6 +102,7 @@ from rlinf.workers.env.async_env_worker import AsyncEnvWorker
 from rlinf.workers.env.env_worker import EmbodiedEnvCore, EnvWorker
 from rlinf.workers.reward.reward_worker import FSDPRewardWorker
 from rlinf.workers.rollout.hf.async_huggingface_worker import (
+    AsyncEmbodiedRolloutCore,
     AsyncMultiStepRolloutWorker,
 )
 from rlinf.workers.rollout.hf.huggingface_worker import (
@@ -4649,10 +4650,9 @@ def test_sync_and_async_workers_share_the_part_channel_contract():
 
 def test_decoupled_evaluation_service_is_reused_and_cancelled_on_stop():
     async def run():
-        worker = object.__new__(AsyncMultiStepRolloutWorker)
-        worker.env_decoupled_mode = True
-        worker._generate_task = None
-        worker._evaluate_task = None
+        worker = AsyncEmbodiedRolloutCore(
+            OmegaConf.create({"runner": {"enable_decoupled_mode": True}})
+        )
         blocker = asyncio.Event()
         calls = 0
 

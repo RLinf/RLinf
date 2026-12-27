@@ -59,7 +59,7 @@ from rlinf.runners.offline_runner import OfflineRunner
 from rlinf.scheduler import AcceleratorType, Worker
 from rlinf.utils.utils import collect_param_names_need_sync
 from rlinf.workers.rollout.hf.async_huggingface_worker import (
-    AsyncMultiStepRolloutWorker,
+    AsyncEmbodiedRolloutCore,
 )
 
 
@@ -2066,16 +2066,11 @@ class _LifecycleWorker:
 
 def _make_async_rollout_worker(
     apply_gates: list[asyncio.Event],
-) -> tuple[AsyncMultiStepRolloutWorker, list[asyncio.Event]]:
+) -> tuple[AsyncEmbodiedRolloutCore, list[asyncio.Event]]:
     """Build only the rollout-side background-sync state machine."""
-    worker = object.__new__(AsyncMultiStepRolloutWorker)
-    worker._background_weight_sync_active = True
-    worker._weight_sync_requested = False
-    worker._weight_sync_work = None
-    worker._weight_sync_apply_total = 0
-    worker._weight_sync_coalesced_total = 0
-    worker._weight_sync_request_total = 0
-    worker.version = 0
+    worker = AsyncEmbodiedRolloutCore(
+        OmegaConf.create({"actor": {"sync_weight_no_wait": True}})
+    )
     apply_started = [asyncio.Event() for _ in apply_gates]
 
     async def recv_and_apply(worker_self) -> int:
@@ -2089,10 +2084,9 @@ def _make_async_rollout_worker(
     return worker, apply_started
 
 
-async def _request_actor_sync_model(worker: AsyncMultiStepRolloutWorker) -> int:
-    """Call the undecorated worker method without constructing a Ray worker."""
-    request = inspect.unwrap(AsyncMultiStepRolloutWorker.request_actor_sync_model)
-    return await request(worker)
+async def _request_actor_sync_model(worker: AsyncEmbodiedRolloutCore) -> int:
+    """Invoke the rollout background-sync state machine directly."""
+    return await worker.request_actor_sync_model()
 
 
 def _weight_sync_cfg(no_wait: bool, syncer_type: str) -> OmegaConf:
@@ -3676,7 +3670,6 @@ def test_rollout_decouples_publication_version_from_policy_step_and_staleness():
         PrefixOffPolicyRuntime,
     )
     from rlinf.workers.actor.fsdp_rlt_ac_policy_worker import RLTACLossMixin
-    from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 
     # Off-policy schedules expose update_step via policy_step without polluting version.
     prefix_actor = object.__new__(PrefixOffPolicyRuntime)
@@ -3696,23 +3689,25 @@ def test_rollout_decouples_publication_version_from_policy_step_and_staleness():
     # Async rollout worker tracks publication version (1, 2) independently of
     # resumed/coalesced policy_step (100 -> 103) for capacity and PolicyOutput.
     steps_seen: list[int] = []
-    worker = object.__new__(AsyncMultiStepRolloutWorker)
-    worker.actor_group_name = "ActorGroup"
-    worker.actor_weight_src_rank = 0
-    worker._group_name = "RolloutGroup"
-    worker._weight_sync_rollout_ranks = [0]
-    worker._weight_sync_is_sender = False
-    worker._sync_weight_comm_options = None
-    worker.gc_after_weight_sync = False
-    worker.prefix_runtime = None
-    worker.rlt_feature_model = None
-    worker.collect_prev_infos = True
-    worker.enable_dagger = False
-    worker.model_cfg = SimpleNamespace(num_action_chunks=1)
+    worker = AsyncEmbodiedRolloutCore(
+        OmegaConf.create(
+            {
+                "actor": {
+                    "group_name": "ActorGroup",
+                    "model": {"num_action_chunks": 1},
+                },
+                "algorithm": {"staleness_threshold": 1},
+                "rollout": {
+                    "group_name": "RolloutGroup",
+                    "collect_prev_infos": True,
+                },
+                "env": {"train": {"total_num_envs": 4}},
+            }
+        )
+    )
     worker.global_step = 100
     worker.finished_episodes = None
     worker.train_trajectories_per_step = 4
-    worker.staleness_threshold = 1
     worker.hf_model = SimpleNamespace(
         set_global_step=lambda step: steps_seen.append(step)
     )
@@ -3732,10 +3727,9 @@ def test_rollout_decouples_publication_version_from_policy_step_and_staleness():
             return version
 
     worker.weight_syncer = _FakeSyncer()
-    sync_fn = inspect.unwrap(MultiStepRolloutWorker.sync_model_from_actor)
 
     async def _run() -> None:
-        assert await sync_fn(worker) == 1
+        assert await worker.sync_model_from_actor() == 1
         assert worker.version == 1
         assert worker.policy_step == 100
         assert worker.finished_episodes == 400
@@ -3760,7 +3754,7 @@ def test_rollout_decouples_publication_version_from_policy_step_and_staleness():
         )
 
         # A coalesced sync publishes version=2 carrying policy_step=103.
-        assert await sync_fn(worker) == 2
+        assert await worker.sync_model_from_actor() == 2
         assert worker.version == 2
         assert worker.policy_step == 103
         assert steps_seen == [100, 103]
@@ -4024,7 +4018,7 @@ def test_sglang_router_verify_routes_and_embodied_paths():
     from rlinf.workers.rollout.session_server.embodied_entry import EmbodiedEntry
     from rlinf.workers.rollout.session_server.server_worker import SessionServer
     from rlinf.workers.rollout.sglang.launcher import attach_workers_to_router
-    from rlinf.workers.rollout.sglang.router_worker import SGLangRouterWorker
+    from rlinf.workers.rollout.sglang.router_worker import SGLangRouter
 
     registered_routes = {"/v1/actions/generations", "/rollout/generate"}
 
@@ -4041,10 +4035,7 @@ def test_sglang_router_verify_routes_and_embodied_paths():
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        router = SGLangRouterWorker.__new__(SGLangRouterWorker)
-        router._proc = None
-        router._http_client = None
-        router._router_url = f"http://127.0.0.1:{server.server_port}"
+        router = SGLangRouter(router_url=f"http://127.0.0.1:{server.server_port}")
         try:
             router.verify_routes(["/v1/actions/generations", "/rollout/generate"])
 

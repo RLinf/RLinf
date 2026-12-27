@@ -13,25 +13,39 @@
 # limitations under the License.
 
 import asyncio
-from typing import Optional
+from typing import Any, Optional
 
 from omegaconf.omegaconf import DictConfig
 
 from rlinf.scheduler import Channel, ComponentPlacement, Worker
-from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+from rlinf.workers.rollout.hf.huggingface_worker import (
+    EmbodiedRolloutCore,
+    MultiStepRolloutWorker,
+)
 
 
-class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
-    def __init__(self, cfg: DictConfig, placement: Optional[ComponentPlacement] = None):
-        super().__init__(cfg, placement)
-        self._generate_task: asyncio.Task = None
-        self.staleness_threshold = cfg.algorithm.get("staleness_threshold", None)
+class AsyncEmbodiedRolloutCore(EmbodiedRolloutCore):
+    """Pure-Python asynchronous embodied rollout loop and background weight sync."""
+
+    def __init__(self, cfg: DictConfig, **kwargs: Any):
+        super().__init__(cfg, **kwargs)
+        self._init_async_state()
+
+    def _init_async_state(self) -> None:
+        self._generate_task: asyncio.Task | None = None
+        self.staleness_threshold = (
+            self.cfg.algorithm.get("staleness_threshold", None)
+            if self.cfg.get("algorithm", None) is not None
+            else None
+        )
         assert not self.enable_offload, (
             "Offload not supported in AsyncMultiStepRolloutWorker"
         )
 
-        self._background_weight_sync_active = self.cfg.actor.get(
-            "sync_weight_no_wait", False
+        self._background_weight_sync_active = (
+            bool(self.cfg.actor.get("sync_weight_no_wait", False))
+            if self.cfg.get("actor", None) is not None
+            else False
         )
         self._weight_sync_requested = False
         self._weight_sync_work = None
@@ -39,7 +53,6 @@ class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
         self._weight_sync_coalesced_total = 0
         self._weight_sync_request_total = 0
 
-    @Worker.timer("rollout/generate")
     async def generate(
         self,
         input_channel: Channel,
@@ -102,7 +115,7 @@ class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
             self._evaluate_task.cancel()
 
     async def _recv_and_apply_actor_sync(self) -> int:
-        await super().sync_model_from_actor()
+        await self.sync_model_from_actor()
         return self.version
 
     def _start_background_weight_sync_if_needed(self):
@@ -135,7 +148,6 @@ class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
             self._start_background_weight_sync_if_needed()
         return applied_version
 
-    @Worker.timer("rollout/poll_weight_sync")
     async def _poll_background_weight_sync(self):
         self._start_background_weight_sync_if_needed()
         work = self._weight_sync_work
@@ -147,7 +159,6 @@ class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
 
         await self._finish_background_weight_sync(work)
 
-    @Worker.timer("rollout/request_weight_sync")
     async def request_actor_sync_model(self) -> int:
         """Request a background sync and return once its weights are applied.
 
@@ -186,3 +197,32 @@ class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
             await self._finish_background_weight_sync(work)
 
         return self.version
+
+
+class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker, AsyncEmbodiedRolloutCore):
+    def __init__(self, cfg: DictConfig, placement: Optional[ComponentPlacement] = None):
+        MultiStepRolloutWorker.__init__(self, cfg, placement)
+        self._init_async_state()
+
+    @Worker.timer("rollout/generate")
+    async def generate(
+        self,
+        input_channel: Channel,
+        output_channel: Channel,
+        actor_channel: Channel,
+        metric_channel: Channel,
+    ):
+        await AsyncEmbodiedRolloutCore.generate(
+            self, input_channel, output_channel, actor_channel, metric_channel
+        )
+
+    def stop(self):
+        return AsyncEmbodiedRolloutCore.stop(self)
+
+    @Worker.timer("rollout/poll_weight_sync")
+    async def _poll_background_weight_sync(self):
+        await AsyncEmbodiedRolloutCore._poll_background_weight_sync(self)
+
+    @Worker.timer("rollout/request_weight_sync")
+    async def request_actor_sync_model(self) -> int:
+        return await AsyncEmbodiedRolloutCore.request_actor_sync_model(self)

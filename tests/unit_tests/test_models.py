@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import importlib.util
-import inspect
 import json
 import logging
 import math
@@ -95,7 +94,7 @@ from rlinf.utils.env_helpers.delay_sampler import (
 )
 from rlinf.workers.rollout.embodied_http_worker import EmbodiedRolloutRouterWorker
 from rlinf.workers.rollout.phyai import phyai_rollout_worker
-from rlinf.workers.rollout.phyai.phyai_rollout_worker import PhyAIRolloutWorker
+from rlinf.workers.rollout.phyai.phyai_rollout_worker import PhyAIRolloutCore
 from toolkits.openwam.export_checkpoint import (
     export_checkpoint,
     infer_step,
@@ -4780,22 +4779,17 @@ class _OneGpuPlacement:
 
 
 def _build_phyai_worker(monkeypatch, cfg):
-    """Build rank 0 of a one-GPU PhyAI rollout group without starting Ray."""
-
-    def init_scheduler_side(worker):
-        worker._rank = 0
-        worker._world_size = 1
-        worker._group_name = "RolloutGroup"
-        worker.global_accelerator_ids = [0]
-        worker._logger = logging.getLogger("phyai-test")
-        worker._stacklevel = 1
-
-    monkeypatch.setattr(Worker, "__init__", init_scheduler_side)
-    monkeypatch.setattr(phyai_rollout_worker, "Cluster", lambda: None)
-    monkeypatch.setattr(
-        phyai_rollout_worker, "HybridComponentPlacement", _OneGpuPlacement
+    """Build rank 0 of a one-GPU PhyAI rollout core without starting Ray."""
+    del monkeypatch
+    return PhyAIRolloutCore(
+        cfg,
+        placement=_OneGpuPlacement(cfg, None),
+        rank=0,
+        world_size=1,
+        group_name="RolloutGroup",
+        global_accelerator_ids=[0],
+        logger=logging.getLogger("phyai-test"),
     )
-    return PhyAIRolloutWorker(cfg)
 
 
 class _FakePhyAIEngine:
@@ -5005,11 +4999,11 @@ def test_phyai_evaluate_routes_each_pipeline_stage_through_the_env_channel(
         return torch.zeros(2, 1, 1), {}
 
     # The channel transport and inference are out of scope here.
-    monkeypatch.setattr(worker, "recv_from", recv_from)
-    monkeypatch.setattr(worker, "send_to", lambda **kwargs: send_calls.append(kwargs))
-    monkeypatch.setattr(worker, "predict", predict)
+    worker.recv_from = recv_from
+    worker.send_to = lambda **kwargs: send_calls.append(kwargs)
+    worker.predict = predict
 
-    asyncio.run(inspect.unwrap(PhyAIRolloutWorker.evaluate)(worker, "input", "output"))
+    asyncio.run(worker.evaluate("input", "output"))
 
     assert [call["route_key"] for call in recv_calls] == [0, 1]
     assert all(call["group_name"] == "EnvGroup" for call in recv_calls)
@@ -5057,9 +5051,8 @@ def _broadcast_buckets(monkeypatch, worker, buckets):
             return self.value
 
     pending = iter(buckets)
-    monkeypatch.setattr(
-        worker, "broadcast", lambda *args, **kwargs: _Pending(next(pending))
-    )
+    del monkeypatch
+    worker.broadcast = lambda *args, **kwargs: _Pending(next(pending))
 
 
 def _bucket_header(total_buckets, policy_step, version):
@@ -5097,7 +5090,7 @@ def test_phyai_weight_sync_loads_every_bucket_in_phyai_layout(
         ],
     )
 
-    asyncio.run(inspect.unwrap(PhyAIRolloutWorker.sync_model_from_actor)(worker))
+    asyncio.run(worker.sync_model_from_actor())
 
     assert engine.events[0] == "begin"
     assert [event[0] for event in engine.events[1:3]] == ["update", "update"]
@@ -5139,7 +5132,7 @@ def test_phyai_weight_sync_aborts_and_keeps_the_version_when_a_bucket_fails(
     )
 
     with pytest.raises(ConnectionError, match="went away"):
-        asyncio.run(inspect.unwrap(PhyAIRolloutWorker.sync_model_from_actor)(worker))
+        asyncio.run(worker.sync_model_from_actor())
 
     assert [
         event if isinstance(event, str) else event[0] for event in engine.events
@@ -5221,9 +5214,7 @@ def test_phyai_eval_sends_the_preprocessed_observation_to_the_engine(monkeypatch
     env_obs = _phyai_env_obs()
     engine.result = _phyai_rollout_result().actions
 
-    actions, result = inspect.unwrap(PhyAIRolloutWorker.predict)(
-        worker, env_obs, mode="eval"
-    )
+    actions, result = worker.predict(env_obs, mode="eval")
 
     (request,) = engine.requests
     assert torch.equal(request.input_ids, torch.arange(8).expand(2, -1))
@@ -5262,9 +5253,7 @@ def test_phyai_train_predict_returns_the_actor_replay_contract(monkeypatch):
 
     monkeypatch.setattr(phyai_rollout_worker.random, "randint", select_denoise_step)
 
-    actions, result = inspect.unwrap(PhyAIRolloutWorker.predict)(
-        worker, env_obs, mode="train"
-    )
+    actions, result = worker.predict(env_obs, mode="train")
 
     normalized_state = env_obs["states"] / 10
     model_actions = rollout_result.actions
@@ -5323,7 +5312,7 @@ def test_phyai_train_predict_defaults_to_deterministic_denoising(monkeypatch):
     worker, engine, _ = _init_phyai_worker(monkeypatch, _phyai_cfg())
     engine.result = _phyai_rollout_result()
 
-    inspect.unwrap(PhyAIRolloutWorker.predict)(worker, _phyai_env_obs(), mode="train")
+    worker.predict(_phyai_env_obs(), mode="train")
 
     (request,) = engine.requests
     assert request.sigmas.eq(0).all()
