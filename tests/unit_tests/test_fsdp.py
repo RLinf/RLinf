@@ -3778,7 +3778,6 @@ def test_multi_step_rollout_worker_init_worker_match_actor_precision(
 ):
     import rlinf.hybrid_engines.fsdp.mixed_precision as mp_mod
     from rlinf.workers.rollout.hf import huggingface_worker as hf_mod
-    from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 
     apply_calls = 0
     orig_apply_mixed_precision = mp_mod.apply_mixed_precision
@@ -3794,35 +3793,23 @@ def test_multi_step_rollout_worker_init_worker_match_actor_precision(
         hf_mod.PrefixRolloutRuntime, "build", staticmethod(lambda *a, **kw: None)
     )
 
-    worker = object.__new__(MultiStepRolloutWorker)
-    worker._rank = 0
-    worker.model_cfg = OmegaConf.create({"model_type": "openpi"})
-    worker.cfg = OmegaConf.create(
-        {
-            "rollout": {
-                "match_actor_precision": match_actor_precision,
-                "model": {"model_type": "openpi"},
-                "enable_torch_compile": False,
-            },
-            "actor": _make_fsdp1_mixed_precision_actor_cfg(),
-            "runner": {},
-        }
+    from rlinf.workers.rollout.hf.huggingface_worker import EmbodiedRolloutCore
+
+    worker = EmbodiedRolloutCore(
+        OmegaConf.create(
+            {
+                "rollout": {
+                    "match_actor_precision": match_actor_precision,
+                    "model": {"model_type": "openpi"},
+                    "enable_torch_compile": False,
+                },
+                "actor": _make_fsdp1_mixed_precision_actor_cfg(),
+                "runner": {},
+            }
+        )
     )
-    for attr, val in (
-        ("value_only_bootstrap", False),
-        ("enable_opd", False),
-        ("enable_cuda_graph", False),
-        ("enable_offload", False),
-        ("enable_prefix", False),
-        ("prefix_runtime", None),
-        ("rlt_feature_model", None),
-        ("enable_rlt", False),
-        ("torch_device_type", "cpu"),
-        ("device", 0),
-        ("expert_model", None),
-        ("setup_sample_params", lambda: None),
-    ):
-        setattr(worker, attr, val)
+    worker.model_cfg = OmegaConf.create({"model_type": "openpi"})
+    worker.setup_sample_params = lambda: None
 
     worker.init_worker()
 

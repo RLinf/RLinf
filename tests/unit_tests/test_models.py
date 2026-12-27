@@ -2887,8 +2887,7 @@ def test_hf_rollout_merges_nested_observations():
         }
 
     first, second, terminal = observation([1, 2]), observation([3]), observation([7])
-    worker = object.__new__(MultiStepRolloutWorker)
-    merged = worker._merge_obs_batches(
+    merged = MultiStepRolloutWorker._merge_obs_batches(
         [
             {"obs": first, "final_obs": None},
             {"obs": second, "final_obs": terminal, "eval_epoch_done": True},
@@ -6089,25 +6088,17 @@ def test_hf_rollout_prepare_for_inference_guards_non_base_policy(monkeypatch):
         (_NonBasePolicyModel(), False),
         (_BasePolicyStub(), True),
     ):
-        worker = hf_mod.MultiStepRolloutWorker.__new__(hf_mod.MultiStepRolloutWorker)
-        worker.cfg = OmegaConf.create(
-            {
-                "runner": {"ckpt_path": None},
-                "rollout": {
-                    "model": {"model_type": "openpi", "precision": "fp32"},
-                    "rlt_feature_model": None,
-                },
-            }
+        worker = hf_mod.EmbodiedRolloutCore(
+            OmegaConf.create(
+                {
+                    "runner": {"ckpt_path": None},
+                    "rollout": {
+                        "model": {"model_type": "openpi", "precision": "fp32"},
+                        "rlt_feature_model": None,
+                    },
+                }
+            )
         )
-        worker.model_cfg = worker.cfg.rollout.model
-        worker.enable_prefix = False
-        worker.enable_opd = False
-        worker.enable_cuda_graph = False
-        worker.value_only_bootstrap = False
-        worker.enable_offload = False
-        worker.expert_model = None
-        worker.torch_device_type = "cpu"
-        worker.device = 0
         worker.setup_sample_params = lambda: None
         monkeypatch.setattr(hf_mod, "get_model", lambda cfg: model)
         monkeypatch.setattr(
@@ -11229,7 +11220,6 @@ def test_prefix_rollout_preserves_steam_sources_and_epoch_resets():
     from rlinf.algorithms.prefix_off_policy.rollout import PrefixRolloutRuntime
     from rlinf.algorithms.rlt.rlt_steam_critical_phase_gate import SteamRoutingGate
     from rlinf.data.schema.embodied_types import ActionPayload
-    from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 
     policy = PrefixPolicy(
         prefix_dim=8,
@@ -11241,9 +11231,9 @@ def test_prefix_rollout_preserves_steam_sources_and_epoch_resets():
         critic_head_cfg={"name": "multi_q_mlp", "hidden_dims": [8]},
     )
     gate = SteamRoutingGate(_FakeSteamCritic(), _steam_gate_cfg())
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.version = 0
-    rollout.policy_step = 0
+    from rlinf.workers.rollout.hf.huggingface_worker import EmbodiedRolloutCore
+
+    rollout = EmbodiedRolloutCore(OmegaConf.create({}))
     rollout.prefix_runtime = PrefixRolloutRuntime(
         OmegaConf.create(
             {

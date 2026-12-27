@@ -105,7 +105,10 @@ from rlinf.workers.reward.reward_worker import FSDPRewardWorker
 from rlinf.workers.rollout.hf.async_huggingface_worker import (
     AsyncMultiStepRolloutWorker,
 )
-from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+from rlinf.workers.rollout.hf.huggingface_worker import (
+    EmbodiedRolloutCore,
+    MultiStepRolloutWorker,
+)
 
 
 def _scalar_trajectory(value: float) -> Trajectory:
@@ -3396,25 +3399,27 @@ def test_online_lerobot_dagger_distinguishes_execution_from_relabeling():
             )
         )
 
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.model_cfg = SimpleNamespace(model_type="cosmos3", num_action_chunks=2)
-    rollout.algorithm_cfg = {
-        "dagger": {
-            "only_save_expert": False,
-            "online_lerobot": {"enabled": True, "video_window_size": 3},
-        }
-    }
-    rollout.enable_dagger = True
-    rollout.collect_prev_infos = False
-    rollout._train_sampling_params = {}
+    rollout = EmbodiedRolloutCore(
+        OmegaConf.create(
+            {
+                "actor": {"model": {"model_type": "cosmos3", "num_action_chunks": 2}},
+                "algorithm": {
+                    "loss_type": "embodied_dagger",
+                    "dagger": {
+                        "only_save_expert": False,
+                        "online_lerobot": {"enabled": True, "video_window_size": 3},
+                    },
+                },
+                "rollout": {"collect_prev_infos": False},
+            }
+        )
+    )
     rollout.hf_model = _const_policy(1.0)
     rollout.expert_model = _const_policy(2.0)
     accumulator = LeRobotEpisodeAccumulator(num_action_chunks=2, action_dim=1)
     obs = {"states": torch.zeros(1, 1)}
     for beta in (0.0, 1.0):
-        actions, result = inspect.unwrap(MultiStepRolloutWorker.predict)(
-            rollout, obs, dagger_beta=beta
-        )
+        actions, result = rollout.predict(obs, dagger_beta=beta)
         observations = [
             {"states": s} for s in (obs["states"] + actions.cumsum(dim=1)).unbind(dim=1)
         ]
@@ -4702,19 +4707,19 @@ def test_multistep_rollout_decoupled_eval_service_stops_and_cancels_inflight_get
             return _HangingGet(future)
 
     async def run():
-        worker = object.__new__(MultiStepRolloutWorker)
-        worker._accelerator_type = AcceleratorType.NO_ACCEL
-        worker._timer_metrics = {}
-        worker._world_size = 2
+        worker = EmbodiedRolloutCore(
+            OmegaConf.create(
+                {
+                    "runner": {"enable_decoupled_mode": True},
+                    "env": {"group_name": "EnvGroup"},
+                    "rollout": {"enable_offload": True, "rollout_queue_size": 1},
+                }
+            ),
+            world_size=2,
+        )
         worker._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
         worker._worker_manager = None
-        worker.cfg = SimpleNamespace(env=SimpleNamespace(group_name="EnvGroup"))
-        worker.env_decoupled_mode = True
-        worker.enable_offload = True
-        worker.prefix_runtime = None
         worker.eval_batch_size = 8
-        worker.rollout_queue_size = 1
-        worker.batch_router = {"rollout_results": []}
         worker.reload_model = Mock()
         worker.offload_model = Mock()
         channel = _PendingChannel()
@@ -4840,42 +4845,38 @@ def test_decoupled_step_caps_receive_so_odd_shares_never_overshoot(monkeypatch):
     monkeypatch.setattr(scheduler_module, "get_group_world_size", lambda *_: 8)
     monkeypatch.setattr(scheduler_module, "decoupled_build_recv_plan", lambda **_: plan)
 
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.cfg = SimpleNamespace(env=SimpleNamespace(group_name="EnvGroup"))
-    rollout._world_size = 3
-    rollout._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
-    rollout._worker_manager = None
-    rollout.batch_router = {"policy": []}
-    rollout.train_batch_size = 32
-    rollout.rollout_queue_size = 2
-    rollout.train_layout = EnvLayout(
+    rollout = EmbodiedRolloutCore(
         OmegaConf.create(
             {
-                "env_type": "maniskill",
-                "total_num_envs": 8,
-                "rollout_epoch": 1,
-                "max_steps_per_rollout_epoch": 50,
-                "max_episode_steps": 50,
-                "auto_reset": True,
-                "ignore_terminations": False,
+                "env": {"group_name": "EnvGroup"},
+                "rollout": {"rollout_queue_size": 2},
             }
         ),
-        world_size=8,
-        path="env.train",
+        world_size=3,
+        train_layout=EnvLayout(
+            OmegaConf.create(
+                {
+                    "env_type": "maniskill",
+                    "total_num_envs": 8,
+                    "rollout_epoch": 1,
+                    "max_steps_per_rollout_epoch": 50,
+                    "max_episode_steps": 50,
+                    "auto_reset": True,
+                    "ignore_terminations": False,
+                }
+            ),
+            world_size=8,
+            path="env.train",
+        ),
     )
+    rollout._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
+    rollout._worker_manager = None
+    rollout.train_batch_size = 32
     rollout.decoupled_requests_per_step = 5
-    rollout._decoupled_step = 0
     rollout._serve_policy_inputs = Mock()
     channel = _QueueChannel()
 
-    asyncio.run(
-        inspect.unwrap(MultiStepRolloutWorker._serve_decoupled_step)(
-            rollout, channel, None, None
-        )
-    )
+    asyncio.run(rollout._serve_decoupled_step(channel, None, None))
 
     batch_sizes = [
         len(call.args[0]) for call in rollout._serve_policy_inputs.call_args_list
@@ -4984,19 +4985,21 @@ def test_decoupled_two_rollout_ranks_isolate_steps_and_deliver_finals(monkeypatc
     finals_by_step = {0: [], 1: []}
 
     def _make_worker(rank: int, quota: int):
-        worker = object.__new__(AsyncMultiStepRolloutWorker)
-        worker.cfg = SimpleNamespace(env=SimpleNamespace(group_name="EnvGroup"))
-        worker._rank = rank
-        worker._world_size = 2
+        worker = EmbodiedRolloutCore(
+            OmegaConf.create(
+                {
+                    "env": {"group_name": "EnvGroup"},
+                    "rollout": {"rollout_queue_size": 1},
+                }
+            ),
+            rank=rank,
+            world_size=2,
+            train_layout=layout,
+        )
         worker._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
         worker._worker_manager = None
-        worker.batch_router = {"policy": []}
         worker.train_batch_size = 2
-        worker.rollout_queue_size = 1
-        worker.batch_bootstrap_inference = False
-        worker.train_layout = layout
         worker.staleness_threshold = 0
-        worker._decoupled_step = 0
         worker.decoupled_requests_per_step = quota
         worker._serve_policy_inputs = lambda reqs, *a, **kw: served_by_step[
             worker._decoupled_step
@@ -5008,7 +5011,7 @@ def test_decoupled_two_rollout_ranks_isolate_steps_and_deliver_finals(monkeypatc
 
     rank0 = _make_worker(0, 3)
     rank1 = _make_worker(1, 2)
-    step_fn = inspect.unwrap(MultiStepRolloutWorker._serve_decoupled_step)
+    step_fn = EmbodiedRolloutCore._serve_decoupled_step
 
     async def _run_two_steps():
         await asyncio.gather(
@@ -5101,29 +5104,25 @@ def test_decoupled_nonzero_resume_syncs_step_through_async_runners(monkeypatch):
             fut.set_result({"batch_index": "0_0_train_policy", "batch": req7})
             return _HangingGet(fut)
 
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.cfg = SimpleNamespace(env=SimpleNamespace(group_name="EnvGroup"))
+    rollout = EmbodiedRolloutCore(
+        OmegaConf.create(
+            {
+                "env": {"group_name": "EnvGroup"},
+                "rollout": {"rollout_queue_size": 1},
+            }
+        ),
+        world_size=1,
+        train_layout=EnvLayout(OmegaConf.create({}), 1, "env.train"),
+    )
     rollout.hf_model = SimpleNamespace()
-    rollout._world_size = 1
     rollout._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
     rollout._worker_manager = None
-    rollout.batch_router = {"policy": []}
     rollout.train_batch_size = 1
-    rollout.rollout_queue_size = 1
-    rollout.batch_bootstrap_inference = False
-    rollout.train_layout = EnvLayout(OmegaConf.create({}), 1, "env.train")
     rollout.decoupled_requests_per_step = 1
     rollout._serve_policy_inputs = Mock()
     rollout.set_global_step(7)
 
-    asyncio.run(
-        inspect.unwrap(MultiStepRolloutWorker._serve_decoupled_step)(
-            rollout, _Step7Channel(), None, None
-        )
-    )
+    asyncio.run(rollout._serve_decoupled_step(_Step7Channel(), None, None))
     assert seen_route_keys == [7]
     assert rollout._decoupled_step == 8
 
@@ -5133,12 +5132,10 @@ def test_dagger_beta_depends_on_each_requests_own_epoch():
 
     from rlinf.envs.layout import EnvLayout
 
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
+    rollout = EmbodiedRolloutCore(
+        OmegaConf.create({"algorithm": {"loss_type": "embodied_dagger"}})
+    )
     rollout.expert_model = object()
-    rollout.enable_dagger = True
     rollout._dagger_sampling_params = {
         "init_beta": 0.5,
         "beta": 0.5,
@@ -5174,14 +5171,16 @@ def test_dagger_beta_depends_on_each_requests_own_epoch():
 
 
 def test_decoupled_policy_route_round_trip():
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.env_decoupled_mode = True
-    rollout.cfg = SimpleNamespace(env=SimpleNamespace(group_name="EnvGroup"))
+    rollout = EmbodiedRolloutCore(
+        OmegaConf.create(
+            {
+                "runner": {"enable_decoupled_mode": True},
+                "env": {"group_name": "EnvGroup"},
+                "rollout": {"rollout_queue_size": 0},
+            }
+        )
+    )
     rollout.train_batch_size = 32
-    rollout.rollout_queue_size = 0
     rollout.batch_router = {"policy": ["stale"]}
     rollout.recv_from_and_record_batch_routes_with_timeout = AsyncMock(
         return_value=([_policy_input()], [8, 8])
@@ -5252,12 +5251,7 @@ def test_decoupled_gather_returns_a_partial_batch_at_the_deadline():
     """A shard still in flight at the deadline is the next gather's first shard."""
     route_key = ("route",)
     plan = SimpleNamespace(entries=[SimpleNamespace(key=route_key)] * 3)
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.batch_router = {"policy": []}
-    rollout._world_size = 2
+    rollout = EmbodiedRolloutCore(OmegaConf.create({}), world_size=2)
     rollout._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
     rollout._worker_manager = None
     channel = _PartialGatherChannel()
@@ -5639,29 +5633,19 @@ def _serve_one_source(rollout, *policy_inputs):
             for policy_input in policy_inputs
         ]
     )
-    serve_step = MultiStepRolloutWorker._serve_step
-    while hasattr(serve_step, "__wrapped__"):
-        serve_step = serve_step.__wrapped__
-    return serve_step
+    return EmbodiedRolloutCore._serve_step
 
 
 def test_rollout_completes_each_epoch_through_policy_inputs():
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.cfg = OmegaConf.create({"env": {"train": {"auto_reset": True}}})
-    rollout.batch_bootstrap_inference = False
-    rollout.value_only_bootstrap = False
-    rollout.enable_dagger = False
+    rollout = EmbodiedRolloutCore(
+        OmegaConf.create(
+            {
+                "env": {"train": {"auto_reset": True}},
+                "actor": {"model": {"model_type": "openpi"}},
+            }
+        )
+    )
     rollout.n_train_chunk_steps = 2
-    rollout.num_pipeline_stages = 1
-    rollout.env_decoupled_mode = False
-    rollout.enable_prefix = False
-    rollout.collect_transitions = False
-    rollout.expert_model = None
-    rollout.enable_dagger = False
-    rollout.model_cfg = SimpleNamespace(model_type="openpi")
     rollout.hf_model = SimpleNamespace(value_head=object())
     rollout.update_dagger_beta = Mock()
     rollout._send_actions = Mock()
@@ -5749,16 +5733,10 @@ def test_rollout_completes_each_epoch_through_policy_inputs():
 
 
 def test_rollout_runs_one_forward_pass_per_observation_format():
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.train_layout = EnvLayout(OmegaConf.create({}), 3, "env.train")
-    rollout.env_decoupled_mode = False
-    rollout.collect_transitions = False
-    rollout.enable_prefix = False
-    rollout.expert_model = None
-    rollout.enable_dagger = False
+    rollout = EmbodiedRolloutCore(
+        OmegaConf.create({}),
+        train_layout=EnvLayout(OmegaConf.create({}), 3, "env.train"),
+    )
     rollout._send_actions = Mock()
     rollout._publish_env_parts = Mock()
     rollout._build_policy_output = Mock(return_value=PolicyOutput(forward_inputs={}))
@@ -5791,16 +5769,10 @@ def test_rollout_runs_one_forward_pass_per_observation_format():
 
 
 def test_rollout_sends_different_action_widths_separately():
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.train_layout = EnvLayout(OmegaConf.create({}), 2, "env.train")
-    rollout.env_decoupled_mode = False
-    rollout.collect_transitions = False
-    rollout.enable_prefix = False
-    rollout.enable_rlt = False
-    rollout.expert_model = None
-    rollout.enable_dagger = False
+    rollout = EmbodiedRolloutCore(
+        OmegaConf.create({}),
+        train_layout=EnvLayout(OmegaConf.create({}), 2, "env.train"),
+    )
     rollout._send_actions = Mock()
     rollout._publish_env_parts = Mock()
     rollout._build_policy_output = Mock(return_value=PolicyOutput(forward_inputs={}))
@@ -5832,28 +5804,21 @@ def test_rollout_sends_different_action_widths_separately():
 
 
 def test_rollout_passes_env_name_for_model_envs_and_isolates_passes():
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.train_layout = EnvLayout(
-        OmegaConf.create(
-            {
-                "envs": {
-                    "libero": {"env_type": "libero", "total_num_envs": 1},
-                    "robolab": {"env_type": "robolab", "total_num_envs": 1},
+    rollout = EmbodiedRolloutCore(
+        OmegaConf.create({"actor": {"model": {"envs": {"libero": {}, "robolab": {}}}}}),
+        train_layout=EnvLayout(
+            OmegaConf.create(
+                {
+                    "envs": {
+                        "libero": {"env_type": "libero", "total_num_envs": 1},
+                        "robolab": {"env_type": "robolab", "total_num_envs": 1},
+                    }
                 }
-            }
+            ),
+            2,
+            "env.train",
         ),
-        2,
-        "env.train",
     )
-    rollout._model_env_names = frozenset({"libero", "robolab"})
-    rollout.env_decoupled_mode = False
-    rollout.collect_transitions = False
-    rollout.enable_prefix = False
-    rollout.enable_rlt = False
-    rollout.expert_model = None
-    rollout.enable_dagger = False
     rollout._send_actions = Mock()
     rollout._publish_env_parts = Mock()
     rollout._build_policy_output = Mock(return_value=PolicyOutput(forward_inputs={}))
@@ -5912,16 +5877,10 @@ def _record_predictions(calls: list):
 
 
 def test_rollout_keeps_envs_with_different_policy_fields_in_separate_forward_passes():
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.train_layout = _policy_field_layout("env.train")
-    rollout.env_decoupled_mode = False
-    rollout.collect_transitions = False
-    rollout.enable_prefix = False
-    rollout.expert_model = None
-    rollout.enable_dagger = False
+    rollout = EmbodiedRolloutCore(
+        OmegaConf.create({}),
+        train_layout=_policy_field_layout("env.train"),
+    )
     rollout._send_actions = Mock()
     rollout._publish_env_parts = Mock()
     rollout._build_policy_output = Mock(return_value=PolicyOutput(forward_inputs={}))
@@ -5951,23 +5910,18 @@ def test_rollout_keeps_envs_with_different_policy_fields_in_separate_forward_pas
 
 
 def test_rollout_bootstraps_each_env_final_with_its_policy_fields():
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.cfg = SimpleNamespace(env=SimpleNamespace(group_name="env"))
-    rollout.train_layout = _policy_field_layout("env.train")
+    rollout = EmbodiedRolloutCore(
+        OmegaConf.create(
+            {
+                "env": {"group_name": "env"},
+                "actor": {"model": {"model_type": "openvla_oft"}},
+                "rollout": {"batch_bootstrap_inference": True},
+            }
+        ),
+        train_layout=_policy_field_layout("env.train"),
+    )
     rollout.train_batch_size = 2
     rollout._source_budgets = Mock(return_value={0: {0: 1, 1: 1}})
-    rollout.batch_bootstrap_inference = True
-    rollout.value_only_bootstrap = False
-    rollout.enable_prefix = False
-    rollout.enable_dagger = False
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.collect_transitions = False
-    rollout.model_cfg = SimpleNamespace(model_type="openvla_oft")
     calls = []
     rollout.predict = _record_predictions(calls)
     finals = [
@@ -5989,11 +5943,8 @@ def test_rollout_bootstraps_each_env_final_with_its_policy_fields():
     rollout.recv_from = Mock(
         return_value=SimpleNamespace(async_wait=AsyncMock(return_value=finals))
     )
-    serve_step = MultiStepRolloutWorker._serve_step
-    while hasattr(serve_step, "__wrapped__"):
-        serve_step = serve_step.__wrapped__
 
-    asyncio.run(serve_step(rollout, Mock(), Mock(), Mock()))
+    asyncio.run(rollout._serve_step(Mock(), Mock(), Mock()))
 
     # Same observation format, but each env's terminal values use its own fields.
     assert sorted(calls, key=str) == [(1, {"unnorm_key": "bridge_orig"}), (1, {})]
@@ -6003,21 +5954,18 @@ class _StopServing(Exception):
     pass
 
 
-def _eval_rollout(decoupled: bool) -> MultiStepRolloutWorker:
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.eval_layout = _policy_field_layout("env.eval")
-    rollout.env_decoupled_mode = decoupled
-    rollout.enable_offload = False
-    rollout.enable_prefix = False
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.cfg = SimpleNamespace(env=SimpleNamespace(group_name="env"))
+def _eval_rollout(decoupled: bool) -> EmbodiedRolloutCore:
+    rollout = EmbodiedRolloutCore(
+        OmegaConf.create(
+            {
+                "runner": {"enable_decoupled_mode": decoupled},
+                "env": {"group_name": "env"},
+                "rollout": {"enable_offload": False, "rollout_queue_size": 0},
+            }
+        ),
+        eval_layout=_policy_field_layout("env.eval"),
+    )
     rollout.eval_batch_size = 3
-    rollout.rollout_queue_size = 0
     return rollout
 
 
@@ -6029,10 +5977,7 @@ def _received(recv_kwargs: dict, shards: list[dict]) -> SimpleNamespace:
 
 
 def _unwrapped_evaluate():
-    evaluate = MultiStepRolloutWorker.evaluate
-    while hasattr(evaluate, "__wrapped__"):
-        evaluate = evaluate.__wrapped__
-    return evaluate
+    return EmbodiedRolloutCore.evaluate
 
 
 def test_decoupled_eval_runs_one_forward_pass_per_env_policy_fields():
@@ -6537,21 +6482,10 @@ def test_eval_skips_the_rest_of_an_epoch_an_env_worker_ended_early():
 
 
 def test_rollout_routes_external_input_without_model_inference():
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.cfg = OmegaConf.create({"env": {"train": {"auto_reset": True}}})
-    rollout.batch_bootstrap_inference = False
-    rollout.value_only_bootstrap = False
-    rollout.enable_dagger = False
+    rollout = EmbodiedRolloutCore(
+        OmegaConf.create({"env": {"train": {"auto_reset": True}}})
+    )
     rollout.n_train_chunk_steps = 2
-    rollout.num_pipeline_stages = 1
-    rollout.env_decoupled_mode = False
-    rollout.enable_prefix = False
-    rollout.collect_transitions = False
-    rollout.expert_model = None
-    rollout.enable_dagger = False
     rollout.hf_model = SimpleNamespace(value_head=object())
     rollout.update_dagger_beta = Mock()
     rollout._send_actions = Mock()
@@ -6797,17 +6731,15 @@ def test_rollout_merges_episode_boundaries_and_eval_early_stop(early_stop):
 
 @pytest.mark.parametrize("value_only", [False, True])
 def test_rollout_runs_requested_terminal_inference_without_a_value_head(value_only):
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.enable_prefix = False
-    rollout.batch_bootstrap_inference = False
-    rollout.value_only_bootstrap = value_only
-    rollout.enable_dagger = False
-    rollout.model_cfg = SimpleNamespace(model_type="openpi")
+    rollout = EmbodiedRolloutCore(
+        OmegaConf.create(
+            {
+                "actor": {"model": {"model_type": "openpi"}},
+                "rollout": {"value_only_bootstrap": value_only},
+            }
+        )
+    )
     rollout.hf_model = SimpleNamespace()
-    rollout.collect_transitions = False
     rollout.predict = Mock(
         return_value=(
             torch.zeros(1, 1),
@@ -6838,12 +6770,9 @@ def test_rollout_runs_requested_terminal_inference_without_a_value_head(value_on
 
 
 def test_rollout_reuses_policy_obs_for_transition_next_obs():
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.enable_prefix = False
-    rollout.collect_transitions = True
+    rollout = EmbodiedRolloutCore(
+        OmegaConf.create({"rollout": {"collect_transitions": True}})
+    )
     actor_channel = Mock()
     policy_obs = {"states": torch.ones(1, 4)}
     completion = EnvPart(
@@ -6865,14 +6794,14 @@ def test_rollout_reuses_policy_obs_for_transition_next_obs():
 
 @pytest.mark.parametrize("prefix", [False, True])
 def test_rollout_keeps_feature_observations_for_rlt_and_prefix(prefix):
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = not prefix
-    rollout.enable_prefix = prefix
-    rollout.batch_bootstrap_inference = False
-    rollout.enable_dagger = False
-    rollout.collect_transitions = True
+    rollout = EmbodiedRolloutCore(
+        OmegaConf.create(
+            {
+                "algorithm": {"loss_type": "prefix_off_policy" if prefix else "rlt_ac"},
+                "rollout": {"collect_transitions": True},
+            }
+        )
+    )
     actor_channel = Mock()
     key = TrajectoryKey(0, 0, 0, 0, 0)
     policy_input = PolicyInput(
@@ -6905,24 +6834,21 @@ def test_rollout_keeps_feature_observations_for_rlt_and_prefix(prefix):
 
 @pytest.mark.parametrize("batch_bootstrap", [False, True])
 def test_rollout_terminal_values_preserve_observations_and_routes(batch_bootstrap):
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.batch_bootstrap_inference = batch_bootstrap
-    rollout.value_only_bootstrap = True
-    rollout.enable_prefix = False
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.enable_dagger = False
-    rollout.model_cfg = SimpleNamespace(model_type="openvla")
-    rollout.collect_transitions = True
+    rollout = EmbodiedRolloutCore(
+        OmegaConf.create(
+            {
+                "actor": {"model": {"model_type": "openvla"}},
+                "env": {"train": {"auto_reset": True}},
+                "rollout": {
+                    "batch_bootstrap_inference": batch_bootstrap,
+                    "value_only_bootstrap": True,
+                    "collect_transitions": True,
+                },
+            }
+        )
+    )
     rollout.n_train_chunk_steps = 0
-    rollout.num_pipeline_stages = 1
-    rollout.env_decoupled_mode = False
     rollout.update_dagger_beta = lambda: None
-    rollout.cfg = SimpleNamespace(env=SimpleNamespace(train={"auto_reset": True}))
 
     class ValuePolicy:
         value_head = object()
@@ -8826,28 +8752,19 @@ def test_rollout_value_only_bootstrap_checks_policy_capability_and_config(monkey
     assert _CustomValuePolicy().supports_value_only_bootstrap()
 
     def _make_worker(policy_cls):
-        worker = object.__new__(MultiStepRolloutWorker)
-        worker.model_cfg = OmegaConf.create({"model_type": "openvla"})
-        worker.cfg = OmegaConf.create(
-            {
-                "rollout": {
-                    "model": {"model_type": "openvla"},
-                    "enable_torch_compile": False,
-                },
-                "runner": {},
-            }
+        worker = EmbodiedRolloutCore(
+            OmegaConf.create(
+                {
+                    "actor": {"model": {"model_type": "openvla"}},
+                    "rollout": {
+                        "model": {"model_type": "openvla"},
+                        "enable_torch_compile": False,
+                        "value_only_bootstrap": True,
+                    },
+                    "runner": {},
+                }
+            )
         )
-        worker.value_only_bootstrap = True
-        worker.enable_opd = False
-        worker.enable_cuda_graph = False
-        worker.enable_offload = False
-        worker.enable_prefix = False
-        worker.prefix_runtime = None
-        worker.rlt_feature_model = None
-        worker.enable_rlt = False
-        worker.torch_device_type = "cpu"
-        worker.device = 0
-        worker.expert_model = None
         worker.setup_sample_params = lambda: None
         monkeypatch.setattr(hf_mod, "get_model", lambda cfg: policy_cls())
         return worker
