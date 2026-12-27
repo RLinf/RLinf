@@ -385,6 +385,12 @@ class Scheduler(_Scheduler):
         rollout_sync_mode_collocated = (
             self.rollout_sync_mode == RolloutSyncMode.COLLOCATED
         )
+        raw_fp32_modules = (
+            self.cfg.rollout.get("sync_fp32_modules", None)
+            if self.cfg is not None and self.cfg.get("rollout", None) is not None
+            else None
+        )
+        fp32_modules = tuple(raw_fp32_modules or ())
         batch_weight = []
         if rollout_sync_mode_collocated:
             for name, handle in state_dict.items():
@@ -394,11 +400,27 @@ class Scheduler(_Scheduler):
                 # in case two processes have different CUDA_VISIBLE_DEVICES
                 list_args[6] = Worker.torch_platform.current_device()
                 new_weight = func(*list_args)
-                batch_weight.append((rename(name), new_weight))
+                mapped_name = rename(name)
+                if (
+                    fp32_modules
+                    and any(key in mapped_name or key in name for key in fp32_modules)
+                    and new_weight.is_floating_point()
+                    and new_weight.dtype != torch.float32
+                ):
+                    new_weight = new_weight.to(dtype=torch.float32)
+                batch_weight.append((mapped_name, new_weight))
         else:
             # disaggregate mode, recv tensor directly
             for name, tensor in state_dict.items():
-                batch_weight.append((rename(name), tensor))
+                mapped_name = rename(name)
+                if (
+                    fp32_modules
+                    and any(key in mapped_name or key in name for key in fp32_modules)
+                    and tensor.is_floating_point()
+                    and tensor.dtype != torch.float32
+                ):
+                    tensor = tensor.to(dtype=torch.float32)
+                batch_weight.append((mapped_name, tensor))
 
         model.load_weights(batch_weight)
         if self._sync_draft_model is not None:

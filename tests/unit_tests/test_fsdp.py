@@ -9728,3 +9728,272 @@ def test_ma_fsdp2_multimodal_mixed_image_video_sync_no_deadlock(tmp_path):
         args=(str(tmp_path / "rendezvous"),),
         nprocs=2,
     )
+
+
+@pytest.mark.cpu_only
+def test_fp32_head_logprobs_entropy_mixed_dtype_and_needs_input_grad():
+    from rlinf.hybrid_engines.fsdp.fp32_head import Fp32HeadLogProbs
+
+    torch.manual_seed(7)
+    num_tokens, hidden_dim, vocab = 10, 12, 23
+    temperature = 1.25
+    ids = torch.randint(0, vocab, (num_tokens, 3))
+
+    # 1. Entropy-only backward (grad_log_probs is None).
+    h_ref = torch.randn(num_tokens, hidden_dim, requires_grad=True)
+    w_ref = torch.randn(vocab, hidden_dim, requires_grad=True)
+    h_chunk = h_ref.detach().clone().requires_grad_(True)
+    w_chunk = w_ref.detach().clone().requires_grad_(True)
+
+    ref_logits = (h_ref @ w_ref.t()) / temperature
+    ref_log_p = torch.log_softmax(ref_logits, dim=-1)
+    ref_entropy = -(ref_log_p.exp() * ref_log_p).sum(-1)
+    ref_entropy.sum().backward()
+
+    _, chunk_entropy = Fp32HeadLogProbs.apply(h_chunk, w_chunk, ids, temperature)
+    assert torch.allclose(chunk_entropy, ref_entropy, atol=1e-5, rtol=1e-5)
+    chunk_entropy.sum().backward()
+
+    assert torch.allclose(h_chunk.grad, h_ref.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(w_chunk.grad, w_ref.grad, atol=1e-5, rtol=1e-5)
+
+    # 2. Combined log_probs + entropy backward.
+    h_ref2 = h_ref.detach().clone().requires_grad_(True)
+    w_ref2 = w_ref.detach().clone().requires_grad_(True)
+    h_chunk2 = h_ref.detach().clone().requires_grad_(True)
+    w_chunk2 = w_ref.detach().clone().requires_grad_(True)
+
+    ref_logits2 = (h_ref2 @ w_ref2.t()) / temperature
+    ref_log_p2 = torch.log_softmax(ref_logits2, dim=-1)
+    ref_gathered = ref_log_p2.gather(1, ids)
+    ref_ent2 = -(ref_log_p2.exp() * ref_log_p2).sum(-1)
+    (ref_gathered.sum() * 0.7 + ref_ent2.sum() * 0.3).backward()
+
+    chunk_lp2, chunk_ent2 = Fp32HeadLogProbs.apply(h_chunk2, w_chunk2, ids, temperature)
+    assert torch.allclose(chunk_lp2, ref_gathered, atol=1e-5, rtol=1e-5)
+    (chunk_lp2.sum() * 0.7 + chunk_ent2.sum() * 0.3).backward()
+
+    assert torch.allclose(h_chunk2.grad, h_ref2.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(w_chunk2.grad, w_ref2.grad, atol=1e-5, rtol=1e-5)
+
+    # 3. Mixed dtypes (bf16 hidden_states, fp32 weight) + frozen weight.
+    h_bf16 = h_ref.detach().to(torch.bfloat16).requires_grad_(True)
+    w_fp32_frozen = w_ref.detach().clone().requires_grad_(False)
+    lp_mix, _ = Fp32HeadLogProbs.apply(h_bf16, w_fp32_frozen, ids, 1.0)
+    lp_mix.sum().backward()
+    assert h_bf16.grad is not None and h_bf16.grad.dtype == torch.bfloat16
+    assert w_fp32_frozen.grad is None
+
+    # 4. Both grad_log_probs and grad_entropy None returns all None without error.
+    assert Fp32HeadLogProbs.backward(None, None, None) == (None, None, None, None)
+
+
+@pytest.mark.cpu_only
+def test_ma_fsdp_actor_owns_and_reuses_activation_offload_pool(monkeypatch):
+    from contextlib import nullcontext
+
+    from rlinf.workers.actor import ma_fsdp_actor_worker
+
+    created_pools = []
+    seen_kwargs = []
+
+    class _FakePool:
+        def __init__(self, max_pool_bytes=None):
+            self.max_pool_bytes = max_pool_bytes
+            created_pools.append(self)
+
+    def _fake_offload_ctx(**kwargs):
+        seen_kwargs.append(kwargs)
+        return nullcontext()
+
+    monkeypatch.setattr(ma_fsdp_actor_worker, "PinnedActivationPool", _FakePool)
+    monkeypatch.setattr(
+        ma_fsdp_actor_worker, "activation_cpu_offload_context", _fake_offload_ctx
+    )
+
+    actor = ma_fsdp_actor_worker.MAFSDPActor.__new__(ma_fsdp_actor_worker.MAFSDPActor)
+    actor._activation_cpu_offload = True
+    actor._activation_cpu_offload_pin_memory = True
+    actor._activation_cpu_offload_gpu_limit_bytes = 0
+    actor._activation_cpu_offload_pinned_pool_bytes = 4 * (1024**3)
+    actor._activation_offload_pool = None
+
+    with actor._activation_offload_context():
+        pass
+    with actor._activation_offload_context():
+        pass
+
+    assert len(created_pools) == 1
+    assert created_pools[0].max_pool_bytes == 4 * (1024**3)
+    assert seen_kwargs[0]["pinned_pool"] is created_pools[0]
+    assert seen_kwargs[1]["pinned_pool"] is created_pools[0]
+    assert seen_kwargs[0]["enabled"] is True
+
+    with torch.no_grad():
+        with actor._activation_offload_context():
+            pass
+    assert seen_kwargs[2]["enabled"] is False
+    assert seen_kwargs[2]["pinned_pool"] is None
+
+
+@pytest.mark.cpu_only
+def test_fp32_head_zero_response_row_backward_and_fp32_modules_sync():
+    from contextlib import nullcontext
+
+    from rlinf.hybrid_engines.fsdp.fp32_head import forward_chunked_fp32_head
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+    class _ToyLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = nn.Embedding(16, 8)
+            self.lm_head = nn.Linear(8, 16, bias=False)
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+        def forward(self, input_ids, **_kwargs):
+            hidden = self.model(input_ids)
+            return (self.lm_head(hidden),)
+
+    model = _ToyLM()
+    empty_batch = {
+        "input_ids": [torch.tensor([1], dtype=torch.long)],
+        "response_mask": [torch.tensor([False], dtype=torch.bool)],
+        "rollout_topk_ids": [torch.zeros((0, 4), dtype=torch.long)],
+    }
+    lp_rows, ent_rows, head_rows = forward_chunked_fp32_head(
+        model,
+        empty_batch,
+        device=torch.device("cpu"),
+        temperature=1.0,
+        amp_context=nullcontext(),
+        activation_offload_context_fn=nullcontext,
+        collect_heads=True,
+    )
+    assert lp_rows[0].shape == (1,)
+    assert lp_rows[0].requires_grad is True
+    assert ent_rows[0].shape == (1,)
+    assert head_rows is not None and head_rows[0].shape == (0, 4)
+
+    lp_rows[0].sum().backward()
+    assert model.model.weight.grad is not None
+    assert model.lm_head.weight.grad is not None
+    assert model.model.weight.grad.abs().max().item() == 0.0
+    assert model.lm_head.weight.grad.abs().max().item() == 0.0
+
+    # send_hf_weights keeps non-floating buffers untouched and casts fp32_modules to fp32.
+    sent_buffers: list[dict] = []
+
+    class _DummyHandle:
+        def wait(self):
+            return None
+
+    mgr = object.__new__(FSDPModelManager)
+    mgr.device = torch.device("cpu")
+    mgr.bucket_capacity = 1024 * 1024
+    mgr.send = lambda buf, *_a, **_kw: (sent_buffers.append(buf), _DummyHandle())[1]
+    mgr.send_hf_weights(
+        {
+            "model.visual.weight": torch.ones(2, 2, dtype=torch.bfloat16),
+            "model.visual.pos_idx": torch.tensor([0, 1], dtype=torch.int64),
+            "model.layers.0.weight": torch.ones(2, 2, dtype=torch.float32),
+        },
+        dst_group_name="RolloutGroup",
+        dst_ranks=[(0, 0)],
+        dtype=torch.bfloat16,
+        cpu_offload=True,
+        fp32_modules=("visual",),
+    )
+    assert len(sent_buffers) == 1
+    assert sent_buffers[0]["model.visual.weight"].dtype == torch.float32
+    assert sent_buffers[0]["model.visual.pos_idx"].dtype == torch.int64
+    assert sent_buffers[0]["model.layers.0.weight"].dtype == torch.bfloat16
+
+
+@pytest.mark.cpu_only
+def test_override_resumed_lr_rebuilds_scheduler():
+    import logging
+
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+    param = nn.Parameter(torch.zeros(4))
+    optimizer = torch.optim.AdamW([param], lr=5e-7)
+    scheduler = torch.optim.lr_scheduler.ConstantLR(
+        optimizer, factor=1.0, total_iters=10, last_epoch=-1
+    )
+    for _ in range(5):
+        optimizer.step()
+        scheduler.step()
+
+    mgr = object.__new__(FSDPModelManager)
+    mgr.optimizer = optimizer
+    mgr.lr_scheduler = scheduler
+    mgr._cfg = OmegaConf.create(
+        {
+            "optim": {
+                "lr": 1e-6,
+                "lr_scheduler": "constant",
+                "lr_warmup_steps": 0,
+                "total_training_steps": 20,
+                "override_lr_on_resume": True,
+            }
+        }
+    )
+    mgr._logger = logging.getLogger("test_override_lr")
+    mgr._override_resumed_lr([1e-6])
+
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(1e-6)
+    assert optimizer.param_groups[0]["initial_lr"] == pytest.approx(1e-6)
+    assert mgr.lr_scheduler.last_epoch == 5
+
+
+@pytest.mark.cpu_only
+def test_grpo_dynamic_advantages_std_floor():
+    from rlinf.algorithms.advantages import compute_grpo_dynamic_advantages
+    from rlinf.algorithms.utils import build_dynamic_advantage_kwargs
+
+    rewards = torch.tensor([0.0, 0.01, 0.0, 0.0], dtype=torch.float32)
+    loss_mask = [torch.tensor([False, True, True], dtype=torch.bool) for _ in range(4)]
+    idx_to_traj = [0, 1, 2, 3]
+
+    unfloored, _ = compute_grpo_dynamic_advantages(
+        rewards=rewards,
+        loss_mask=loss_mask,
+        group_size=4,
+        idx_to_traj=idx_to_traj,
+        advantage_mode="trajectory",
+        grpo_std_floor=0.0,
+    )
+    floored, _ = compute_grpo_dynamic_advantages(
+        rewards=rewards,
+        loss_mask=loss_mask,
+        group_size=4,
+        idx_to_traj=idx_to_traj,
+        advantage_mode="trajectory",
+        grpo_std_floor=0.25,
+    )
+    assert abs(floored[1][1].item()) < abs(unfloored[1][1].item()) * 0.1
+    assert floored[1][1].item() == pytest.approx(
+        (0.01 - 0.0025) / (0.25 + 1e-6), rel=1e-4
+    )
+
+    kwargs = build_dynamic_advantage_kwargs(
+        {
+            "rewards": rewards,
+            "response_mask": loss_mask,
+            "idx_to_traj": idx_to_traj,
+        },
+        {"adv_type": "grpo_dynamic", "group_size": 4, "grpo_std_floor": 0.25},
+        task_type="reasoning",
+    )
+    assert kwargs["grpo_std_floor"] == pytest.approx(0.25)
+
+    with pytest.raises(ValueError, match="non-negative"):
+        compute_grpo_dynamic_advantages(
+            rewards=rewards,
+            loss_mask=loss_mask,
+            group_size=4,
+            idx_to_traj=idx_to_traj,
+            grpo_std_floor=-0.1,
+        )

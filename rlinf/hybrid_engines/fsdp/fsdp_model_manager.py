@@ -83,6 +83,7 @@ class FSDPModelManager:
     FSDP Model Manager for RL training
     """
 
+    _cfg: Optional[DictConfig] = None
     _critic_param_group_idx: int | None = None
 
     def __init__(self, cfg: DictConfig, world_size: int, rank: int) -> None:
@@ -216,6 +217,15 @@ class FSDPModelManager:
             trust_remote_code=True,
             attn_implementation=resolve_attn_implementation(),
         )
+        fp32_modules = tuple(
+            cfg.fsdp_config.get("mixed_precision", {}).get("fp32_modules", None) or ()
+        )
+        vision_cfg = getattr(model_config, "vision_config", None)
+        if vision_cfg is not None and any(
+            target == "visual" or target.endswith(".visual") for target in fp32_modules
+        ):
+            # FlashAttention does not support FP32 inputs when visual runs in FP32.
+            vision_cfg._attn_implementation = "sdpa"
 
         if use_gptq:
             from auto_gptq import AutoGPTQForCausalLM  # type: ignore[import-not-found]
@@ -490,9 +500,15 @@ class FSDPModelManager:
             self.load_optimizer(self.device)
             self.is_optimizer_offloaded = False
 
+        configured_lrs = [float(group["lr"]) for group in self.optimizer.param_groups]
+
         self._strategy.load_checkpoint(
             self.model, self.optimizer, self.lr_scheduler, load_path
         )
+        if self._cfg is not None and self._cfg.get("optim", {}).get(
+            "override_lr_on_resume", False
+        ):
+            self._override_resumed_lr(configured_lrs)
         if isinstance(self.optimizer, StreamedAdamW):
             self.optimizer.restore_host_state()
             if (
@@ -502,6 +518,39 @@ class FSDPModelManager:
                 Worker.torch_platform.empty_cache()
         if self.ema is not None:
             self.ema.load_checkpoint(self.model, load_path)
+
+    def _override_resumed_lr(self, configured_lrs: list[float]) -> None:
+        """Re-apply configured LR(s) after restoring optimizer and scheduler state."""
+        restored_lrs = [float(group["lr"]) for group in self.optimizer.param_groups]
+        if len(configured_lrs) != len(self.optimizer.param_groups):
+            raise ValueError(
+                f"Cannot override resumed LR: configured {len(configured_lrs)} "
+                f"param group(s), but checkpoint restored "
+                f"{len(self.optimizer.param_groups)}."
+            )
+        for group, new_lr in zip(
+            self.optimizer.param_groups, configured_lrs, strict=True
+        ):
+            group["lr"] = new_lr
+            group["initial_lr"] = new_lr
+        if self.lr_scheduler is not None:
+            restored_last_epoch = self.lr_scheduler.last_epoch
+            rebuild_last_epoch = (
+                restored_last_epoch - 1 if restored_last_epoch >= 0 else -1
+            )
+            self.lr_scheduler = self.build_lr_scheduler(
+                optimizer=self.optimizer,
+                optim_config=self._cfg.optim,
+                last_epoch=rebuild_last_epoch,
+            )
+        applied_lrs = [float(group["lr"]) for group in self.optimizer.param_groups]
+        last_epoch = (
+            self.lr_scheduler.last_epoch if self.lr_scheduler is not None else None
+        )
+        self._logger.info(
+            f"[FSDP] override_lr_on_resume=True: updated optimizer LR "
+            f"from {restored_lrs} to {applied_lrs} (scheduler last_epoch={last_epoch})"
+        )
 
     def poll_checkpoint(self) -> bool:
         """Return whether writes have finished, propagating any write error."""
@@ -1000,6 +1049,7 @@ class FSDPModelManager:
         cpu_offload: bool = False,
         version: int | None = None,
         rename_vlm_keys: bool = False,
+        fp32_modules: tuple[str, ...] = (),
     ) -> None:
         """Gather full parameter tensors and send buckets to rollout receivers.
 
@@ -1007,7 +1057,9 @@ class FSDPModelManager:
         The first bucket carries its count and an optional policy version.
         """
         has_visual = rename_vlm_keys and any("visual." in name for name in state_dict)
-        buckets = self.divide_model_to_bucket(state_dict, has_visual, dtype=dtype)
+        buckets = self.divide_model_to_bucket(
+            state_dict, has_visual, dtype=dtype, fp32_modules=fp32_modules
+        )
         if not buckets:
             raise ValueError("Server weight synchronization requires nonempty state")
         if use_cuda_ipc and cpu_offload:
@@ -1015,9 +1067,18 @@ class FSDPModelManager:
         handles = []
         for index, bucket in enumerate(buckets):
             names = list(bucket.keys())
+            if fp32_modules:
+                target_dtypes: list[torch.dtype | None] | None = [
+                    torch.float32 if any(mod in name for mod in fp32_modules) else dtype
+                    for name in names
+                ]
+            elif dtype is not None:
+                target_dtypes = [dtype] * len(names)
+            else:
+                target_dtypes = None
             gathered = materialize_tensors(
                 list(bucket.values()),
-                dtypes=[dtype] * len(names) if dtype is not None else None,
+                dtypes=target_dtypes,
                 discard_output=not dst_ranks,
             )
             if not dst_ranks:
@@ -1049,6 +1110,7 @@ class FSDPModelManager:
         state_dict: dict[str, torch.Tensor | DTensor],
         agent_and_has_visual: bool = False,
         dtype: torch.dtype | None = None,
+        fp32_modules: tuple[str, ...] = (),
     ) -> list[dict[str, torch.Tensor | DTensor]]:
         bucket_capacity = self.bucket_capacity
         model_bucket_list = []
@@ -1063,11 +1125,16 @@ class FSDPModelManager:
                 if name.startswith("model.language_model."):
                     name = "model." + name[21:]
 
-            elem_size = (
-                dtype.itemsize
-                if dtype is not None and val.is_floating_point()
-                else val.element_size()
-            )
+            if (
+                fp32_modules
+                and val.is_floating_point()
+                and any(mod in name for mod in fp32_modules)
+            ):
+                elem_size = torch.float32.itemsize
+            elif dtype is not None and val.is_floating_point():
+                elem_size = dtype.itemsize
+            else:
+                elem_size = val.element_size()
             # DTensor.numel() already reports the global element count.
             tensor_bytes = val.numel() * elem_size
             if model_bucket and current_capacity + tensor_bytes > bucket_capacity:

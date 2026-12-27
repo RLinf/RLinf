@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import inspect
+import os
 from typing import Any, Optional
 
 import torch
@@ -42,12 +43,17 @@ from rlinf.data.schema.reasoning_results import (
     DynamicRolloutResult,
     RolloutResult,
 )
+from rlinf.hybrid_engines.fsdp.activation_offload import (
+    PinnedActivationPool,
+    activation_cpu_offload_context,
+)
+from rlinf.hybrid_engines.fsdp.fp32_head import forward_chunked_fp32_head
 from rlinf.hybrid_engines.fsdp.utils import (
     pack_fsdp_input,
     unpack_fsdp_logprobs,
     unpack_sequences,
 )
-from rlinf.scheduler import Channel
+from rlinf.scheduler import Channel, Worker
 from rlinf.utils.actor_batch_ops import (
     prepare_actor_step_batch,
     receive_step_groups,
@@ -75,10 +81,47 @@ from rlinf.workers.rollout.session_server.payload_disk_store import (
 )
 
 
+def _maybe_enable_expandable_segments() -> bool:
+    """Enable CUDA expandable segments in disaggregated actor workers to curb fragmentation.
+
+    Variable-length multimodal rollouts can otherwise trap large amounts of VRAM
+    in PyTorch's caching allocator as reserved-but-unallocated segments. Scoping
+    this to disaggregated actor processes avoids affecting collocated CUDA IPC
+    or SGLang's torch_memory_saver workers.
+    """
+    if os.environ.get("PYTORCH_CUDA_ALLOC_CONF") or os.environ.get(
+        "PYTORCH_ALLOC_CONF"
+    ):
+        return False
+    if (
+        Worker.torch_device_type != "cuda"
+        or Worker.torch_platform is None
+        or not Worker.torch_platform.is_available()
+    ):
+        return False
+    setter = getattr(torch._C, "_accelerator_setAllocatorSettings", None)
+    if setter is None:
+        memory_mod = getattr(Worker.torch_platform, "memory", None)
+        setter = getattr(memory_mod, "_set_allocator_settings", None)
+    if setter is None:
+        return False
+    try:
+        setter("expandable_segments:True")
+        return True
+    except (RuntimeError, ValueError):
+        return False
+
+
 class MAFSDPActor(FSDPActor):
     """FSDP actor for multi-agent dynamic rollouts."""
 
     _score_centering: bool = False
+    _use_fp32_head: bool = False
+    _activation_cpu_offload: bool = False
+    _activation_cpu_offload_pin_memory: bool = True
+    _activation_cpu_offload_gpu_limit_bytes: int = 0
+    _activation_cpu_offload_pinned_pool_bytes: Optional[int] = None
+    _activation_offload_pool: Optional[PinnedActivationPool] = None
     _dummy_visual_rows: Optional[
         dict[
             tuple[str, ...],
@@ -97,7 +140,15 @@ class MAFSDPActor(FSDPActor):
         placement: ModelParallelComponentPlacement,
         cfg_fsdp: Optional[DictConfig] = None,
     ) -> None:
+        expandable_enabled = (
+            placement.placement_mode == PlacementMode.DISAGGREGATED
+            and _maybe_enable_expandable_segments()
+        )
         super().__init__(cfg, placement, cfg_fsdp)
+        if expandable_enabled:
+            self.log_info(
+                "Enabled PyTorch allocator expandable_segments:True for disaggregated MAFSDPActor."
+            )
         # Set by run_training for the duration of get_step_batch and read by
         # _receive_rollout_result.
         self._payload_channels: Optional[list[Channel]] = None
@@ -125,6 +176,25 @@ class MAFSDPActor(FSDPActor):
         self.loss_scale_fns = get_loss_scales(loss_scales)
         self.pack_traj = self.cfg.actor.get("pack_traj", True)
         self._score_centering = bool(self.cfg.algorithm.get("score_centering", False))
+        self._use_fp32_head = bool(self.cfg.actor.get("use_fp32_head", False))
+        fsdp_cfg = self.cfg.actor.get("fsdp_config", {})
+        self._activation_cpu_offload = bool(
+            fsdp_cfg.get("activation_cpu_offload", False)
+        )
+        self._activation_cpu_offload_pin_memory = bool(
+            fsdp_cfg.get("activation_cpu_offload_pin_memory", True)
+        )
+        gpu_limit_gb = float(fsdp_cfg.get("activation_cpu_offload_gpu_limit_gb", 0.0))
+        self._activation_cpu_offload_gpu_limit_bytes = int(
+            max(gpu_limit_gb, 0.0) * (1024**3)
+        )
+        pinned_pool_gb = fsdp_cfg.get("activation_cpu_offload_pinned_pool_gb", None)
+        self._activation_cpu_offload_pinned_pool_bytes = (
+            int(max(float(pinned_pool_gb), 0.0) * (1024**3))
+            if pinned_pool_gb is not None
+            else None
+        )
+        self._activation_offload_pool: Optional[PinnedActivationPool] = None
 
     def _use_streaming_pipeline(self) -> bool:
         """MAFSDPActor gathers the full step batch instead of streaming chunks."""
@@ -145,6 +215,22 @@ class MAFSDPActor(FSDPActor):
         uniform action-token weights instead.
         """
         return bool(self.loss_scale_fns) or bool(self.pack_traj)
+
+    def _activation_offload_context(self):
+        enabled = self._activation_cpu_offload and torch.is_grad_enabled()
+        pinned_pool = None
+        if enabled and self._activation_cpu_offload_pin_memory:
+            if self._activation_offload_pool is None:
+                self._activation_offload_pool = PinnedActivationPool(
+                    max_pool_bytes=self._activation_cpu_offload_pinned_pool_bytes
+                )
+            pinned_pool = self._activation_offload_pool
+        return activation_cpu_offload_context(
+            enabled=enabled,
+            pin_memory=self._activation_cpu_offload_pin_memory,
+            gpu_memory_threshold_bytes=self._activation_cpu_offload_gpu_limit_bytes,
+            pinned_pool=pinned_pool,
+        )
 
     def _get_mm_processor(self) -> Any:
         """Lazily load the HuggingFace processor when a multimodal payload arrives."""
@@ -578,7 +664,7 @@ class MAFSDPActor(FSDPActor):
             multi_modal_inputs=multi_modal_inputs,
             device=device,
         )
-        with self.amp_context:
+        with self.amp_context, self._activation_offload_context():
             outputs = self.model(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -732,17 +818,50 @@ class MAFSDPActor(FSDPActor):
             self.model,
             is_last_micro_batch=(idx + 1) == micro_batch_cnt,
         )
-        # batch for forward
         device = self.torch_platform.current_device()
+        can_use_fp32_head = (
+            self._use_fp32_head
+            and not self.enable_dynamic_batch_size
+            and hasattr(self.model, "model")
+            and hasattr(self.model, "get_output_embeddings")
+            and self.model.get_output_embeddings() is not None
+        )
         train_head_rows: Optional[list[torch.Tensor]] = None
-        if self._score_centering:
-            logprobs, entropy, train_head_rows = self.forward_batch(
-                m_batch, True, collect_heads=True
-            )
-        else:
-            logprobs, entropy = self.forward_batch(m_batch, True)
+        if can_use_fp32_head:
 
-        width = self.cfg.actor.model.encoder_seq_length
+            def _dummy_visual_row_for_sample(
+                row_mm: Optional[dict[str, Any]],
+            ) -> Optional[tuple[torch.Tensor, dict[str, torch.Tensor]]]:
+                dummy_modalities = self._dummy_visual_modalities(
+                    [row_mm] if row_mm is not None else None, device
+                )
+                if not dummy_modalities:
+                    return None
+                dummy_ids, _dummy_pos, dummy_mm = self._get_dummy_visual_row(
+                    device, dummy_modalities
+                )
+                return dummy_ids, dummy_mm
+
+            logprobs, entropy, train_head_rows = forward_chunked_fp32_head(
+                self.model,
+                m_batch,
+                device=device,
+                temperature=float(self.cfg.algorithm.sampling_params.temperature),
+                amp_context=self.amp_context,
+                activation_offload_context_fn=self._activation_offload_context,
+                collect_heads=self._score_centering,
+                accepts_mm_token_type_ids=self._accepts_mm_token_type_ids(),
+                dummy_visual_row_fn=_dummy_visual_row_for_sample,
+            )
+            width = max(len(row) for row in logprobs)
+        else:
+            if self._score_centering:
+                logprobs, entropy, train_head_rows = self.forward_batch(
+                    m_batch, True, collect_heads=True
+                )
+            else:
+                logprobs, entropy = self.forward_batch(m_batch, True)
+            width = self.cfg.actor.model.encoder_seq_length
         outputs = DynamicRolloutResult.materialize_actor_batch(
             {"logprobs": logprobs, "entropy": entropy},
             width,
