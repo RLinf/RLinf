@@ -147,6 +147,7 @@ from rlinf.workers.rollout.session_server.proxy import (  # noqa: E402
     build_session_proxy,
 )
 from rlinf.workers.rollout.session_server.server_worker import (  # noqa: E402
+    SessionServer,
     SessionServerGroup,
     SessionServerWorker,
 )
@@ -2561,18 +2562,7 @@ class TestStartupFailure:
         before serve() binds a port or the runner hands out a SessionProxy."""
         if not _chat_model_dir("qwen"):
             pytest.skip("set RLINF_TEST_QWEN25_MODEL_DIR to run the chat tests")
-        server = SessionServerWorker.__new__(SessionServerWorker)
-        server._cfg = _minimal_server_cfg("no_such_family")
-        server._server_index = 0
-        server.task_type = "agentic"
-        server._generate_timeout_s = 600.0
-        server._payload_put_timeout_s = 300.0
-        server._metrics = {
-            "session_server/forward_count": 0,
-            "session_server/forward_time_total_s": 0.0,
-        }
-        server._agentic_entry = None
-        server._fatal_error = None
+        server = SessionServer(_minimal_server_cfg("no_such_family"))
 
         with pytest.raises(ValueError, match="no_such_family"):
             asyncio.run(server.init_worker())
@@ -2581,15 +2571,10 @@ class TestStartupFailure:
         """A fatal serving error recorded while serving wakes wait_until_stopped()
         and re-raises for both HTTP and channel transports."""
         for transport in ("http", "channel"):
-            server = SessionServerWorker.__new__(SessionServerWorker)
-            server._server_index = 0
-            server.task_type = "agentic" if transport == "http" else "embodied"
-            server._stopping = False
-            server._serve_error = None
-            server._fatal_error = None
-            server._http_server = None
-            server._http_server_task = None
-            server._channel_server_task = None
+            task_type = "reasoning" if transport == "http" else "embodied"
+            server = SessionServer(
+                OmegaConf.create({"runner": {"task_type": task_type}})
+            )
             server.log_error = lambda msg: None
 
             async def scenario(mode=transport, srv=server):
@@ -2638,18 +2623,15 @@ class TestStartupFailure:
                 nonlocal closed
                 closed = True
 
-        server = SessionServerWorker.__new__(SessionServerWorker)
-        server._server_index = 0
-        server.task_type = "agentic"
-        server._host = "127.0.0.1"
-        server._port = 1
+        server = SessionServer(
+            OmegaConf.create(
+                {
+                    "runner": {"task_type": "reasoning"},
+                    "session_server": {"host": "127.0.0.1", "port": 1},
+                }
+            )
+        )
         server._http_server = _BoomHttpServer()
-        server._http_server_task = None
-        server._channel_server_task = None
-        server._stopping = False
-        server._serve_ended = False
-        server._serve_error = None
-        server._fatal_error = None
 
         async def scenario():
             with pytest.raises(RuntimeError, match="failed to start"):
@@ -3422,12 +3404,18 @@ def test_session_server_get_endpoint_spec_returns_channel_names_and_proxy_reconn
 
     req_stub = SimpleNamespace(name="SessionReq", is_local=False)
     resp_stub = SimpleNamespace(name="SessionResp", is_local=False)
-    worker = SessionServerWorker.__new__(SessionServerWorker)
-    worker._cfg = OmegaConf.create({})
-    worker._server_index = 0
-    worker._cluster_node_rank = 0
-    worker.task_type = "embodied"
-    worker._only_eval = True
+    worker = SessionServer(
+        OmegaConf.create(
+            {
+                "runner": {"task_type": "embodied", "only_eval": True},
+                "session_server": {
+                    "transport": "channel",
+                    "generate_timeout_s": 120.0,
+                    "payload_put_timeout_s": 300.0,
+                },
+            }
+        )
+    )
     worker._embodied_entry = EmbodiedEntry(
         worker._cfg,
         rank=0,
@@ -3441,11 +3429,8 @@ def test_session_server_get_endpoint_spec_returns_channel_names_and_proxy_reconn
         http_retry_backoff_s=1.0,
         adapter=_DemoAdapter(),
     )
-    worker._transport = "channel"
     worker._req_channel = req_stub
     worker._resp_channel = resp_stub
-    worker._generate_timeout_s = 120.0
-    worker._payload_put_timeout_s = 300.0
 
     spec = worker.get_endpoint_spec()
     assert spec.req_channel is None
@@ -3686,34 +3671,22 @@ def test_channel_session_proxy_concurrent_rpc_and_error_propagation(monkeypatch)
         fast_client = _FakeHTTPClient(1, delay_s=0.0)
         clients = [slow_client, fast_client]
 
-        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker = SessionServer(
+            OmegaConf.merge(
+                cfg,
+                {
+                    "runner": {"task_type": "embodied", "only_eval": True},
+                    "session_server": {
+                        "transport": "channel",
+                        "generate_timeout_s": 10.0,
+                        "payload_put_timeout_s": 5.0,
+                        "max_pending_payload_bytes": 1024 * 1024,
+                    },
+                },
+            )
+        )
         worker.log_error = lambda msg: None
-        worker._cfg = cfg
-        worker._server_index = 0
-        worker._cluster_node_rank = 0
-        worker.task_type = "embodied"
-        worker._agentic_entry = None
-        worker._only_eval = True
-        worker._transport = "channel"
-        worker._generate_timeout_s = 10.0
-        worker._payload_put_timeout_s = 5.0
-        worker._max_pending_payload_bytes = 1024 * 1024
-        worker._loaded_versions = []
-        worker._router_client = None
         worker._backend_clients = clients
-        worker._next_backend_index = 0
-        worker._payload_writer = None
-        worker._disk_store = None
-        worker._http_server = None
-        worker._http_server_task = None
-        worker._channel_server_task = None
-        worker._active_tasks = set()
-        worker._stopping = False
-        worker._fatal_error = None
-        worker._metrics = {
-            "session_server/forward_count": 0,
-            "session_server/forward_time_total_s": 0.0,
-        }
         worker._embodied_entry = EmbodiedEntry(
             cfg,
             rank=0,
@@ -3770,15 +3743,8 @@ def test_session_server_and_runners_isolate_teardown_errors():
             async def aclose(self):
                 events.append(f"{self.name}.aclose")
 
-        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker = SessionServer(OmegaConf.create({"runner": {"task_type": "reasoning"}}))
         worker.log_error = lambda msg: None
-        worker._agentic_entry = None
-        worker._stopping = False
-        worker._channel_server_task = None
-        worker._active_tasks = set()
-        worker._http_server_task = None
-        worker._http_server = None
-        worker._disk_store = None
         worker._payload_writer = _BoomWriter()
         worker._router_client = _Client("router")
         worker._backend_clients = [_Client("backend0")]
@@ -4200,34 +4166,22 @@ def test_multi_env_worker_caller_rank_isolates_backend_sharding_and_dreamzero_se
         adapter = _DemoAdapter()
         clients = [_FakeHTTPClient(0), _FakeHTTPClient(1)]
 
-        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker = SessionServer(
+            OmegaConf.merge(
+                cfg,
+                {
+                    "runner": {"task_type": "embodied", "only_eval": True},
+                    "session_server": {
+                        "transport": "channel",
+                        "generate_timeout_s": 10.0,
+                        "payload_put_timeout_s": 5.0,
+                        "max_pending_payload_bytes": 1024 * 1024,
+                    },
+                },
+            )
+        )
         worker.log_error = lambda msg: None
-        worker._cfg = cfg
-        worker._server_index = 0
-        worker._cluster_node_rank = 0
-        worker.task_type = "embodied"
-        worker._agentic_entry = None
-        worker._only_eval = True
-        worker._transport = "channel"
-        worker._generate_timeout_s = 10.0
-        worker._payload_put_timeout_s = 5.0
-        worker._max_pending_payload_bytes = 1024 * 1024
-        worker._loaded_versions = []
-        worker._router_client = None
         worker._backend_clients = clients
-        worker._next_backend_index = 0
-        worker._payload_writer = None
-        worker._disk_store = None
-        worker._http_server = None
-        worker._http_server_task = None
-        worker._channel_server_task = None
-        worker._active_tasks = set()
-        worker._stopping = False
-        worker._fatal_error = None
-        worker._metrics = {
-            "session_server/forward_count": 0,
-            "session_server/forward_time_total_s": 0.0,
-        }
         worker._embodied_entry = EmbodiedEntry(
             cfg,
             rank=0,
@@ -4589,26 +4543,27 @@ def test_agentic_session_server_endpoint_spec_payload_sharding_and_http_proxy():
     channel selection, and HttpSessionProxy sticky routing + pickle roundtrip."""
     import pickle
 
-    worker = SessionServerWorker.__new__(SessionServerWorker)
-    worker._cfg = OmegaConf.create(
-        {
-            "session_server": {
-                "per_task": {
-                    "short": {"generate_timeout_s": 100.0},
-                    "long": {"generate_timeout_s": 900.0},
-                }
+    worker = SessionServer(
+        OmegaConf.create(
+            {
+                "runner": {"task_type": "reasoning"},
+                "session_server": {
+                    "transport": "http",
+                    "host": "127.0.0.1",
+                    "port": 8030,
+                    "generate_timeout_s": 600.0,
+                    "payload_put_timeout_s": 120.0,
+                    "keep_alive_s": 6,
+                    "per_task": {
+                        "short": {"generate_timeout_s": 100.0},
+                        "long": {"generate_timeout_s": 900.0},
+                    },
+                },
             }
-        }
+        ),
+        server_index=1,
+        node_rank=3,
     )
-    worker.task_type = "agentic"
-    worker._transport = "http"
-    worker._server_index = 1
-    worker._cluster_node_rank = 3
-    worker._host = "127.0.0.1"
-    worker._port = 8031
-    worker._generate_timeout_s = 600.0
-    worker._payload_put_timeout_s = 120.0
-    worker._keep_alive_s = 6
 
     spec = worker.get_endpoint_spec()
     assert spec.rank == 1
@@ -4707,27 +4662,7 @@ def test_embodied_session_server_pure_adapter_dispatch_and_metrics():
         cfg = OmegaConf.create(
             {"runner": {"task_type": "embodied", "only_eval": False}, "rollout": {}}
         )
-        worker = SessionServerWorker.__new__(SessionServerWorker)
-        worker._cfg = cfg
-        worker._server_index = 0
-        worker.task_type = "embodied"
-        worker._agentic_entry = None
-        worker._only_eval = False
-        worker._loaded_versions = []
-        worker._router_client = None
-        worker._backend_clients = []
-        worker._next_backend_index = 0
-        worker._payload_writer = None
-        worker._disk_store = None
-        worker._http_server = None
-        worker._http_server_task = None
-        worker._channel_server_task = None
-        worker._active_tasks = set()
-        worker._stopping = False
-        worker._metrics = {
-            "session_server/forward_count": 0,
-            "session_server/forward_time_total_s": 0.0,
-        }
+        worker = SessionServer(cfg)
         entry = EmbodiedEntry(
             cfg,
             rank=0,
@@ -5314,9 +5249,14 @@ def test_http_server_has_no_embodied_pickle_routes_and_embodied_rejects_http():
     with pytest.raises(NotImplementedError):
         asyncio.run(http_proxy.embodied_eval({"ids": torch.tensor([1])}))
 
-    worker = SessionServerWorker.__new__(SessionServerWorker)
-    worker.task_type = "embodied"
-    worker._transport = "http"
+    worker = SessionServer(
+        OmegaConf.create(
+            {
+                "runner": {"task_type": "embodied"},
+                "session_server": {"transport": "http"},
+            }
+        )
+    )
     worker._embodied_entry = object()
     with pytest.raises(ValueError, match="transport='channel'"):
         asyncio.run(worker.serve())
@@ -5561,13 +5501,7 @@ def test_channel_session_proxy_bounded_keys_stale_reply_and_resp_put_failure():
 
         # Server-side resp_channel.put failure triggers _fail_serving().
         failing_resp = _MemoryChannel(fail_put=RuntimeError("resp channel dead"))
-        worker = SessionServerWorker.__new__(SessionServerWorker)
-        worker._server_index = 0
-        worker._stopping = False
-        worker._fatal_error = None
-        worker._http_server = None
-        worker._http_server_task = None
-        worker._channel_server_task = None
+        worker = SessionServer(OmegaConf.create({"runner": {"task_type": "embodied"}}))
         worker._resp_channel = failing_resp
         worker._embodied_entry = SimpleNamespace(
             handle_eval_request=lambda *a, **k: asyncio.sleep(0, result=torch.zeros(1))
@@ -5630,27 +5564,7 @@ def test_embodied_session_server_stop_drains_inflight_and_eval_runner_shutdown()
         cfg = OmegaConf.create(
             {"runner": {"task_type": "embodied_eval", "only_eval": True}, "rollout": {}}
         )
-        worker = SessionServerWorker.__new__(SessionServerWorker)
-        worker._cfg = cfg
-        worker._server_index = 0
-        worker.task_type = "embodied"
-        worker._agentic_entry = None
-        worker._only_eval = True
-        worker._loaded_versions = []
-        worker._router_client = None
-        worker._backend_clients = []
-        worker._next_backend_index = 0
-        worker._payload_writer = None
-        worker._disk_store = None
-        worker._http_server = None
-        worker._http_server_task = None
-        worker._channel_server_task = None
-        worker._active_tasks = set()
-        worker._stopping = False
-        worker._metrics = {
-            "session_server/forward_count": 0,
-            "session_server/forward_time_total_s": 0.0,
-        }
+        worker = SessionServer(cfg)
         worker._embodied_entry = EmbodiedEntry(
             cfg,
             rank=0,
@@ -5920,23 +5834,15 @@ def test_launch_sglang_session_server_agentic_enables_router_by_default(monkeypa
     async def _check_worker_lifecycle_and_http_retry():
         from rlinf.utils.http_client import InferenceHTTPClient
 
-        worker = SessionServerWorker.__new__(SessionServerWorker)
-        worker.task_type = "embodied"
+        worker = SessionServer(
+            OmegaConf.create(
+                {
+                    "runner": {"task_type": "embodied"},
+                    "session_server": {"transport": "channel"},
+                }
+            )
+        )
         worker._embodied_entry = object()
-        worker._agentic_entry = None
-        worker._transport = "channel"
-        worker._channel_server_task = None
-        worker._http_server_task = None
-        worker._http_server = None
-        worker._payload_writer = None
-        worker._disk_store = None
-        worker._router_client = None
-        worker._backend_clients = []
-        worker._active_tasks = set()
-        worker._stopping = False
-        worker._fatal_error = None
-        worker._serve_error = None
-        worker._serve_ended = False
         worker.log_error = lambda msg: None
         with pytest.raises(ValueError, match="req_channel and resp_channel"):
             await worker.serve(actor_channel=_MemoryChannel())
@@ -6074,27 +5980,7 @@ def test_embodied_session_server_single_env_non_grouped_pins_by_rank():
         entries = []
         try:
             for rank in range(2):
-                worker = SessionServerWorker.__new__(SessionServerWorker)
-                worker._cfg = cfg
-                worker._server_index = rank
-                worker.task_type = "embodied"
-                worker._agentic_entry = None
-                worker._only_eval = True
-                worker._loaded_versions = []
-                worker._router_client = None
-                worker._backend_clients = []
-                worker._next_backend_index = 0
-                worker._payload_writer = None
-                worker._disk_store = None
-                worker._http_server = None
-                worker._http_server_task = None
-                worker._channel_server_task = None
-                worker._active_tasks = set()
-                worker._stopping = False
-                worker._metrics = {
-                    "session_server/forward_count": 0,
-                    "session_server/forward_time_total_s": 0.0,
-                }
+                worker = SessionServer(cfg, server_index=rank)
                 entry = EmbodiedEntry(
                     cfg,
                     rank=rank,
@@ -8616,9 +8502,14 @@ class TestMultimodalSessionServer:
     def test_ipv6_wildcard_media_base_url(self, monkeypatch):
         import ray.util
 
-        worker = SessionServerWorker.__new__(SessionServerWorker)
-        worker._host = "::"
-        worker._port = 8030
+        worker = SessionServer(
+            OmegaConf.create(
+                {
+                    "runner": {"task_type": "reasoning"},
+                    "session_server": {"host": "::", "port": 8030},
+                }
+            )
+        )
         monkeypatch.setattr(ray.util, "get_node_ip_address", lambda: "fd00::1")
         assert worker._get_media_base_url() == "http://[fd00::1]:8030"
         assert worker.get_server_address() == "[fd00::1]:8030"
@@ -11812,7 +11703,7 @@ class TestTieredPayloadOffload:
         assert cfg_ok.session_server.disk_offload.dir == str(tmp_path)
         assert cfg_ok.session_server.disk_offload.shared_storage is False
         assert cfg_ok.session_server.disk_offload.compression == "lz4"
-        parsed = SessionServerWorker._parse_disk_offload_config(ok_cfg)
+        parsed = SessionServer._parse_disk_offload_config(ok_cfg)
         assert parsed is not None
         assert parsed.offload_dir == str(tmp_path)
         assert parsed.shared_storage is False
@@ -11825,7 +11716,7 @@ class TestTieredPayloadOffload:
         assert (
             validate_session_server_cfg(ws_cfg).session_server.disk_offload.dir is None
         )
-        assert SessionServerWorker._parse_disk_offload_config(ws_cfg) is None
+        assert SessionServer._parse_disk_offload_config(ws_cfg) is None
 
         # Unknown keys and non-int/non-bool values fail identically in both entrypoints.
         for bad_block, pattern in (
@@ -11840,7 +11731,7 @@ class TestTieredPayloadOffload:
             with pytest.raises(ValueError, match=pattern):
                 validate_session_server_cfg(bad_cfg)
             with pytest.raises(ValueError, match=pattern):
-                SessionServerWorker._parse_disk_offload_config(bad_cfg)
+                SessionServer._parse_disk_offload_config(bad_cfg)
 
         # Range and task-type gating checks.
         bad_cases = [
@@ -11886,10 +11777,12 @@ class TestTieredPayloadOffload:
         )
         root_dir = store.root_dir
         assert os.path.isdir(root_dir)
+        server = SessionServer(OmegaConf.create({"runner": {"task_type": "reasoning"}}))
+        server._disk_store = store
         worker = SessionServerWorker.__new__(SessionServerWorker)
-        worker._disk_store = store
+        worker._server = server
         worker._shutdown(unregister=False)
-        assert worker._disk_store is None
+        assert server._disk_store is None
         assert not os.path.exists(root_dir)
         assert super_shutdown_calls == [False]
 

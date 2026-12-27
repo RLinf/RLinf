@@ -26,11 +26,16 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
         SessionProxy,
     )
     from rlinf.workers.rollout.session_server.server_worker import (
+        SessionServer,
         SessionServerGroup,
         SessionServerWorker,
     )
 
 _LAZY_ATTRS = {
+    "SessionServer": (
+        "rlinf.workers.rollout.session_server.server_worker",
+        "SessionServer",
+    ),
     "SessionServerWorker": (
         "rlinf.workers.rollout.session_server.server_worker",
         "SessionServerWorker",
@@ -70,6 +75,7 @@ _LAZY_ATTRS = {
 }
 
 __all__ = [
+    "SessionServer",
     "SessionServerWorker",
     "SessionServerGroup",
     "AgenticEntry",

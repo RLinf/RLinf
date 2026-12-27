@@ -4063,7 +4063,7 @@ def test_sglang_router_verify_routes_and_embodied_paths():
         SGLangEmbodiedAdapter,
     )
     from rlinf.workers.rollout.session_server.embodied_entry import EmbodiedEntry
-    from rlinf.workers.rollout.session_server.server_worker import SessionServerWorker
+    from rlinf.workers.rollout.session_server.server_worker import SessionServer
     from rlinf.workers.rollout.sglang.launcher import attach_workers_to_router
     from rlinf.workers.rollout.sglang.router_worker import SGLangRouterWorker
 
@@ -4102,7 +4102,7 @@ def test_sglang_router_verify_routes_and_embodied_paths():
         eval_endpoint = EndpointSpec("/v1/actions/generations")
         train_endpoint = EndpointSpec("/rollout/generate")
 
-    worker = SessionServerWorker.__new__(SessionServerWorker)
+    worker = SessionServer(OmegaConf.create({"runner": {"task_type": "embodied"}}))
     worker._embodied_entry = EmbodiedEntry(
         OmegaConf.create({"rollout": {}}),
         rank=0,

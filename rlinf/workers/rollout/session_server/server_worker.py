@@ -38,6 +38,7 @@ from rlinf.config import resolve_session_task_type
 from rlinf.scheduler import Channel, Cluster, Worker
 from rlinf.scheduler.worker.worker_group import WorkerGroup
 from rlinf.utils.http_client import InferenceHTTPClient
+from rlinf.utils.logging import get_logger
 from rlinf.workers.rollout.session_server.agentic_entry import AgenticEntry
 from rlinf.workers.rollout.session_server.embodied_entry import EmbodiedEntry
 from rlinf.workers.rollout.session_server.payload import (
@@ -66,8 +67,8 @@ class SessionServerGroup(WorkerGroup):
         return build_session_proxy(endpoints)
 
 
-class SessionServerWorker(Worker):
-    """Unified data-plane session server mediating callers, backends, and payloads.
+class SessionServer:
+    """Pure-Python data-plane session server mediating callers, backends, and payloads.
 
     Supports both:
 
@@ -81,15 +82,18 @@ class SessionServerWorker(Worker):
       :class:`PayloadWriter`.
     """
 
-    @classmethod
-    def create_group(cls, *args, **kwargs) -> SessionServerGroup:
-        """Create a :class:`SessionServerGroup` exposing :meth:`get_proxy`."""
-        return SessionServerGroup(cls, args, kwargs)
-
-    def __init__(self, cfg: DictConfig):
-        super().__init__()
+    def __init__(
+        self,
+        cfg: DictConfig,
+        *,
+        server_index: int = 0,
+        node_rank: int = 0,
+        logger: Optional[Any] = None,
+    ):
         self._cfg = cfg
-        self._server_index = self._rank
+        self._server_index = int(server_index)
+        self._node_rank = max(0, int(node_rank))
+        self._logger = logger if logger is not None else get_logger()
         self.task_type: str = resolve_session_task_type(cfg)
 
         if self.task_type == "agentic":
@@ -362,9 +366,15 @@ class SessionServerWorker(Worker):
             return []
         return self._embodied_entry.required_router_paths()
 
+    def log_info(self, msg: str) -> None:
+        self._logger.info(msg)
+
+    def log_error(self, msg: str) -> None:
+        self._logger.error(msg)
+
     def get_node_rank(self) -> int:
-        """Return the cluster node rank hosting this session server worker."""
-        return max(0, int(self._cluster_node_rank))
+        """Return the cluster node rank hosting this session server."""
+        return self._node_rank
 
     def _client_request_timeout_s(self) -> float:
         """Compute the client-side request timeout advertised in endpoint specs."""
@@ -883,15 +893,12 @@ class SessionServerWorker(Worker):
         if first_error is not None:
             raise first_error
 
-    def _shutdown(self, unregister: bool = True):
-        """Close any remaining disk offload store when the worker actor terminates."""
-        try:
-            if self._disk_store is not None:
-                store = self._disk_store
-                self._disk_store = None
-                store.close()
-        finally:
-            super()._shutdown(unregister=unregister)
+    def close_disk_store(self) -> None:
+        """Close any remaining disk offload store idempotently."""
+        if self._disk_store is not None:
+            store = self._disk_store
+            self._disk_store = None
+            store.close()
 
     def _resolve_advertised_host(self, *, fallback_loopback: bool = False) -> str:
         host = self._host
@@ -935,3 +942,122 @@ class SessionServerWorker(Worker):
             and not self._channel_server_task.done()
         ):
             self._channel_server_task.cancel()
+
+
+class SessionServerWorker(Worker):
+    """Ray :class:`Worker` wrapper hosting a :class:`SessionServer`."""
+
+    @classmethod
+    def create_group(cls, *args, **kwargs) -> SessionServerGroup:
+        """Create a :class:`SessionServerGroup` exposing :meth:`get_proxy`."""
+        return SessionServerGroup(cls, args, kwargs)
+
+    def __init__(self, cfg: DictConfig):
+        super().__init__()
+        self._server = SessionServer(
+            cfg,
+            server_index=self._rank,
+            node_rank=max(0, int(self._cluster_node_rank)),
+            logger=self._logger,
+        )
+
+    @property
+    def task_type(self) -> str:
+        return self._server.task_type
+
+    async def set_backend_endpoints(
+        self,
+        *,
+        router_url: Optional[str] = None,
+        server_urls: Optional[list[str]] = None,
+        keepalive_timeout: float = 4.0,
+    ) -> None:
+        """Bind this session server to a router URL or direct server URLs."""
+        await self._server.set_backend_endpoints(
+            router_url=router_url,
+            server_urls=server_urls,
+            keepalive_timeout=keepalive_timeout,
+        )
+
+    def select_backend_client(
+        self, routing_index: Optional[int] = None
+    ) -> InferenceHTTPClient:
+        """Return the router client when bound, else pick a direct server client."""
+        return self._server.select_backend_client(routing_index=routing_index)
+
+    async def set_loaded_versions(self, versions: dict[int, int]) -> None:
+        """Record loaded weight versions across backend ranks."""
+        await self._server.set_loaded_versions(versions)
+
+    def min_loaded_version(self) -> Optional[int]:
+        """Return the minimum loaded weight version, or None if not set."""
+        return self._server.min_loaded_version()
+
+    def record_forward(self, elapsed_s: float, count: int = 1) -> None:
+        """Accumulate forward call count and elapsed time."""
+        self._server.record_forward(elapsed_s, count=count)
+
+    async def get_metrics(self) -> dict[str, int | float]:
+        """Return accumulated forward and adapter metrics."""
+        return await self._server.get_metrics()
+
+    async def init_worker(self) -> None:
+        """Initialize the domain entry (agentic or embodied)."""
+        await self._server.init_worker()
+
+    def get_required_router_paths(self) -> list[str]:
+        """Return HTTP paths the router must expose for the active embodied adapter."""
+        return self._server.get_required_router_paths()
+
+    def get_node_rank(self) -> int:
+        """Return the cluster node rank hosting this session server worker."""
+        return self._server.get_node_rank()
+
+    def get_endpoint_spec(self) -> SessionEndpointSpec:
+        """Return serializable endpoint metadata for :meth:`SessionServerGroup.get_proxy`."""
+        return self._server.get_endpoint_spec()
+
+    async def serve(
+        self,
+        router_url: Optional[str] = None,
+        agent_output_channel: Optional[Channel] = None,
+        payload_channels: Optional[
+            Sequence[Channel] | Sequence[Sequence[Channel]]
+        ] = None,
+        *,
+        req_channel: Optional[Channel] = None,
+        resp_channel: Optional[Channel] = None,
+        actor_channel: Optional[Channel] = None,
+    ) -> None:
+        """Start serving over HTTP (agentic) or RLinf channels (embodied)."""
+        await self._server.serve(
+            router_url=router_url,
+            agent_output_channel=agent_output_channel,
+            payload_channels=payload_channels,
+            req_channel=req_channel,
+            resp_channel=resp_channel,
+            actor_channel=actor_channel,
+        )
+
+    async def wait_until_stopped(self) -> None:
+        """Wait until the active serving loop exits and surface any fatal error."""
+        await self._server.wait_until_stopped()
+
+    async def flush(self) -> None:
+        """Drain pending payload writes and surface any fatal serving error."""
+        await self._server.flush()
+
+    async def stop(self) -> None:
+        """Stop serving, drain active tasks, and close backend/payload resources."""
+        await self._server.stop()
+
+    def get_server_address(self) -> str:
+        """Return the ``host:port`` callers reach this server on."""
+        return self._server.get_server_address()
+
+    def _shutdown(self, unregister: bool = True):
+        """Close any remaining disk offload store when the worker actor terminates."""
+        try:
+            self._server.close_disk_store()
+        finally:
+            super()._shutdown(unregister=unregister)
