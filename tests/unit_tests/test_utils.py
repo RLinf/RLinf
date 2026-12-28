@@ -8496,12 +8496,20 @@ def test_spawn_with_timeout_guards_npu_ray_exit_and_enforces_deadline(tmp_path: 
         _spawn_with_timeout(_hanging_spawn_worker, nprocs=1, timeout_s=1.5)
 
 
-def _worker_normalize_and_metrics(rank: int, world_size: int, init_file: str):
+def _worker_normalize_and_metrics(
+    rank: int, world_size: int, init_file: str, backend: str
+):
+    from rlinf.scheduler import Worker
+    from rlinf.scheduler.worker import get_current_device
     from rlinf.utils.actor_batch_ops import normalize_ragged_advantages
     from rlinf.utils.distributed import compute_unified_rollout_metrics
 
+    device = torch.device("cpu")
+    if backend == "hccl":
+        Worker.torch_platform.set_device(rank)
+        device = get_current_device()
     torch.distributed.init_process_group(
-        backend="gloo",
+        backend=backend,
         init_method=f"file://{init_file}",
         rank=rank,
         world_size=world_size,
@@ -8576,7 +8584,7 @@ def _worker_normalize_and_metrics(rank: int, world_size: int, init_file: str):
         assert metrics["values_min"] == pytest.approx(0.1)
 
         norm_adv = normalize_ragged_advantages(
-            batch["advantages"], batch["response_mask"], dp_group=pg, device="cpu"
+            batch["advantages"], batch["response_mask"], dp_group=pg, device=device
         )
         global_valid = torch.tensor(
             [1.0, 3.0, 5.0, 7.0, 2.0, 4.0, 6.0, 8.0], dtype=torch.float64
@@ -8610,7 +8618,7 @@ def _worker_normalize_and_metrics(rank: int, world_size: int, init_file: str):
                 empty_batch["advantages"],
                 empty_batch["response_mask"],
                 dp_group=pg,
-                device="cpu",
+                device=device,
             )
             assert empty_norm == []
             empty_metrics, _, _ = compute_unified_rollout_metrics(
@@ -8618,7 +8626,7 @@ def _worker_normalize_and_metrics(rank: int, world_size: int, init_file: str):
             )
         else:
             _ = normalize_ragged_advantages(
-                batch["advantages"], batch["response_mask"], dp_group=pg, device="cpu"
+                batch["advantages"], batch["response_mask"], dp_group=pg, device=device
             )
             empty_metrics, _, _ = compute_unified_rollout_metrics(
                 batch, data_parallel_group=pg
@@ -8658,7 +8666,7 @@ def _worker_normalize_and_metrics(rank: int, world_size: int, init_file: str):
             reinpp_batch,
             algorithm_cfg=reinpp_cfg,
             task_type="reasoning",
-            device="cpu",
+            device=device,
             dp_group=pg,
             dp_world_size=2,
             rollout_batch_size=2,
@@ -8731,13 +8739,21 @@ def _worker_normalize_and_metrics(rank: int, world_size: int, init_file: str):
         torch.distributed.destroy_process_group()
 
 
-def test_actor_batch_ops_normalize_ragged_advantages_and_unified_metrics(tmp_path):
+@pytest.mark.parametrize("backend", ["gloo", "hccl"])
+def test_actor_batch_ops_normalize_ragged_advantages_and_unified_metrics(
+    tmp_path, backend
+):
+    from rlinf.scheduler import Worker
+
+    if backend == "hccl" and (
+        Worker.torch_device_type != "npu" or Worker.torch_platform.device_count() < 2
+    ):
+        pytest.skip("HCCL statistics require two Ascend NPUs")
     init_file = str(tmp_path / "dist_norm_metrics")
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _worker_normalize_and_metrics,
-        args=(2, init_file),
+        args=(2, init_file, backend),
         nprocs=2,
-        join=True,
     )
 
 

@@ -181,6 +181,7 @@ class DeviceIpcRuntime:
 class AcceleratorManager:
     """Base Manager for accelerator-related operations."""
 
+    statistics_dtype: ClassVar[torch.dtype] = torch.float64
     manager_register: dict[AcceleratorType, type["AcceleratorManager"]] = {}
     profiling_config_register: dict[AcceleratorType, type["ProfileConfig"]] = {}
     profile_backend_register: dict[str, type["ProfileConfig"]] = {}
@@ -561,6 +562,14 @@ class AcceleratorUtil:
             manager = AcceleratorManager.manager_register[accelerator_type]
             visible_devices = manager.get_visible_devices()
         return visible_devices
+
+    @staticmethod
+    def get_statistics_dtype(accelerator_type: AcceleratorType) -> torch.dtype:
+        """Return the floating-point dtype for distributed statistics."""
+        manager = AcceleratorManager.manager_register.get(
+            accelerator_type, AcceleratorManager
+        )
+        return manager.statistics_dtype
 
     @staticmethod
     def get_ccl_backend(accelerator_type: AcceleratorType):

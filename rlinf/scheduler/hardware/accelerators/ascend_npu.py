@@ -734,6 +734,9 @@ class AscendIpcRuntime(DeviceIpcRuntime):
 class AscendNPUManager(AcceleratorManager):
     """Utility Class for Ascend NPU."""
 
+    # HCCL cannot all-reduce double-precision tensors.
+    statistics_dtype = torch.float32
+
     @staticmethod
     def get_num_devices():
         """Get the number of Ascend NPU devices on the node."""

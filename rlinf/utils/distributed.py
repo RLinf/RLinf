@@ -32,6 +32,7 @@ from torch.distributed import ProcessGroup, ReduceOp
 from typing_extensions import Self
 
 from rlinf.scheduler import Tracer, Worker
+from rlinf.scheduler.hardware import AcceleratorUtil
 from rlinf.scheduler.worker import get_current_device
 from rlinf.utils.timers import NamedTimer
 
@@ -280,6 +281,17 @@ def receive_balanced_groups(
     return results
 
 
+def statistics_dtype(group: Optional[ProcessGroup]) -> torch.dtype:
+    """Keep local and Gloo statistics in double precision."""
+    if (
+        group is None
+        or not torch.distributed.is_initialized()
+        or torch.distributed.get_backend(group) == "gloo"
+    ):
+        return torch.float64
+    return AcceleratorUtil.get_statistics_dtype(Worker.accelerator_type)
+
+
 def compute_unified_rollout_metrics(
     rollout_batch: "DynamicActorBatch",
     data_parallel_group: Optional[ProcessGroup] = None,
@@ -390,10 +402,11 @@ def compute_unified_rollout_metrics(
     sum_turn_rewards = reward_scores.sum().detach().item() if num_seq_local > 0 else 0.0
     sum_end = is_end.sum().detach().item() if num_seq_local > 0 else 0.0
 
+    stats_dtype = statistics_dtype(data_parallel_group)
     valid_adv = torch.masked_select(advantages, mask)
     n_valid_token = int(mask.sum().detach().item())
     sum_adv = (
-        valid_adv.to(torch.float64).sum().detach().item() if n_valid_token > 0 else 0.0
+        valid_adv.to(stats_dtype).sum().detach().item() if n_valid_token > 0 else 0.0
     )
 
     has_values_local = float(
@@ -408,7 +421,7 @@ def compute_unified_rollout_metrics(
         valid_values = torch.masked_select(raw_values, mask)
         n_values_local = valid_values.numel()
         sum_values_local = (
-            valid_values.to(torch.float64).sum().detach().item()
+            valid_values.to(stats_dtype).sum().detach().item()
             if n_values_local > 0
             else 0.0
         )
@@ -440,7 +453,7 @@ def compute_unified_rollout_metrics(
             n_values_local,
         ],
         device=device,
-        dtype=torch.float64,
+        dtype=stats_dtype,
     )
     if distributed:
         torch.distributed.all_reduce(

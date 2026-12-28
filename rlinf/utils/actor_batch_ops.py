@@ -41,6 +41,7 @@ from rlinf.utils.distributed import (
     masked_stats,
     normalize_from_stats,
     receive_balanced_groups,
+    statistics_dtype,
 )
 from rlinf.utils.metric_utils import compute_dp_staleness_metrics
 from rlinf.utils.utils import cpu_dict, validate_valid_token_scale_cfg
@@ -312,12 +313,15 @@ def normalize_ragged_advantages(
         Normalized CPU float32 advantage rows matching input lengths.
     """
     reduce_device = _collective_device(dp_group, device)
+    stats_dtype = statistics_dtype(dp_group)
     if advantages:
         flat_adv = torch.cat([row.detach().cpu() for row in advantages])
         flat_mask = torch.cat([mask.detach().cpu().bool() for mask in response_mask])
-        stats = masked_stats(flat_adv, flat_mask).to(device=reduce_device)
+        stats = masked_stats(flat_adv, flat_mask).to(
+            device=reduce_device, dtype=stats_dtype
+        )
     else:
-        stats = torch.zeros(3, dtype=torch.float64, device=reduce_device)
+        stats = torch.zeros(3, dtype=stats_dtype, device=reduce_device)
 
     if dp_group is not None and torch.distributed.is_initialized():
         torch.distributed.all_reduce(
