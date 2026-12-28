@@ -2530,7 +2530,8 @@ def test_maniskill_configure_software_render_compute_only_vs_hardware_gpu(
 def test_env_worker_bootstrap_step_concurrent_vs_serial_by_policy():
     import threading
     import time
-    from types import SimpleNamespace
+
+    from rlinf.workers.env.env_worker import EmbodiedEnvCore
 
     class _TimedResetEnv:
         def __init__(self, stage_id: int, barrier: threading.Barrier | None):
@@ -2547,19 +2548,24 @@ def test_env_worker_bootstrap_step_concurrent_vs_serial_by_policy():
                 time.sleep(0.05)
             return {"stage": torch.tensor([self.stage_id])}, {}
 
-    def _make_worker(env_type: str, envs: list[_TimedResetEnv]) -> EnvWorker:
-        worker = object.__new__(EnvWorker)
-        worker.stage_num = len(envs)
-        worker.train_num_envs_per_stage = 1
-        worker.model_cfg = SimpleNamespace(num_action_chunks=2)
-        worker.train_assignment = SimpleNamespace(
-            cfg=OmegaConf.create({"env_type": env_type, "auto_reset": False})
+    def _make_worker(env_type: str, envs: list[_TimedResetEnv]) -> EmbodiedEnvCore:
+        worker = EmbodiedEnvCore(
+            OmegaConf.create(
+                {
+                    "rollout": {"pipeline_stage_num": len(envs)},
+                    "actor": {"model": {"num_action_chunks": 2}},
+                    "env": {
+                        "train": {
+                            "env_type": env_type,
+                            "auto_reset": False,
+                            "total_num_envs": len(envs),
+                            "enable_offload": False,
+                        }
+                    },
+                }
+            )
         )
         worker.env_list = envs
-        worker.enable_offload = False
-        worker.train_enable_offload = False
-        worker._accelerator_type = EnvWorker.accelerator_type
-        worker._timer_metrics = {}
         return worker
 
     # Concurrent-capable env ("libero") hits the 2-thread barrier simultaneously
@@ -2568,7 +2574,7 @@ def test_env_worker_bootstrap_step_concurrent_vs_serial_by_policy():
     concurrent_worker = _make_worker(
         "libero", [_TimedResetEnv(0, barrier), _TimedResetEnv(1, barrier)]
     )
-    outputs = EnvWorker.bootstrap_step.__wrapped__(concurrent_worker)
+    outputs = concurrent_worker.bootstrap_step()
     assert [int(out.obs["stage"].item()) for out in outputs] == [0, 1]
 
     # Non-concurrent env ("maniskill") runs stages serially on the calling thread.
@@ -2591,7 +2597,7 @@ def test_env_worker_bootstrap_step_concurrent_vs_serial_by_policy():
             return {"stage": torch.tensor([self.stage_id])}, {}
 
     serial_worker = _make_worker("maniskill", [_SerialCheckEnv(0), _SerialCheckEnv(1)])
-    serial_outputs = EnvWorker.bootstrap_step.__wrapped__(serial_worker)
+    serial_outputs = serial_worker.bootstrap_step()
     assert max_active == 1
     assert [int(out.obs["stage"].item()) for out in serial_outputs] == [0, 1]
 
