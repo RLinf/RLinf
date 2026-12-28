@@ -19,6 +19,7 @@ cluster:
     actor,env,rollout: 0-1
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: /workspace/results/maniskill_ppo_co_training_openpi_pi05

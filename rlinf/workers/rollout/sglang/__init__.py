@@ -99,10 +99,10 @@ def __getattr__(name: str) -> Any:
     if name == "sglang_version":
         if package_version is None:
             raise ValueError("sglang is not installed.")
-        if not parse("0.4.4") <= package_version <= parse("0.5.19"):
+        if not parse("0.4.4") <= package_version <= parse("0.5.22"):
             raise ValueError(
                 f"sglang version {package_version} is not supported "
-                "(supported range: >=0.4.4, <=0.5.19)."
+                "(supported range: >=0.4.4, <=0.5.22)."
             )
         globals()[name] = package_version
         return package_version

@@ -18,7 +18,7 @@ RLinf is built from a small number of general abstractions, and everything else 
 
 ### Generalize; don't special-case
 
-Expect the change to extend an existing mechanism so that the new case falls out of it. RLinf's mechanisms are the registries (`register_model`, `register_advantage`, `register_policy_loss`, `register_reward`), the enums (`SupportedModel`, `SupportedEnvType`) with `get_env_cls()`, the policy hooks on `BasePolicy`, the accelerator classes behind `Worker.torch_platform`, and the config dataclasses built in `rlinf/config.py`.
+Expect the change to extend an existing mechanism so that the new case falls out of it. RLinf's mechanisms are the registries (`register_model`, `register_env`, `register_advantage`, `register_policy_loss`, `register_reward`), the `SupportedModel` enum, the policy hooks on `BasePolicy`, the accelerator classes behind `Worker.torch_platform`, and the config dataclasses built in `rlinf/config.py`.
 
 Flag:
 
@@ -43,7 +43,7 @@ Expect each component to live in its own place:
 | Install | its `install_<name>_model` or `install_<name>_env` function in `requirements/install.sh` |
 | Config | its own YAML under `examples/`, starting from the closest sibling |
 
-Shared files get only the touch points their extension point defines: a registration call, an enum member, a lazy-import branch in `get_env_cls()`, a CI path filter, a docs index entry.
+Shared files get only the touch points their extension point defines: a registration call (`@register_env` in `rlinf/envs/sim/<name>/__init__.py` for simulators), an enum member, a CI path filter, a docs index entry.
 
 Flag model-specific preprocessing in a generic worker, env-specific logic in a runner, new keys in shared config groups that only one model reads, and helpers named after one model or env in `rlinf/utils/`.
 
@@ -52,7 +52,11 @@ Flag model-specific preprocessing in a generic worker, env-specific logic in a r
 Expect:
 
 - One responsibility and one stable name per class or function, and one name per concept across code, config, and docs.
-- Object-oriented code: a function that acts on a class's state is a method of that class, and one that does not use `self` is a `@staticmethod`. Module-level functions belong in utility modules.
+- Minimal, intuitive public APIs: judge from a first-time caller's perspective—expose only caller-facing choices, keep internal buffer sizes, byte thresholds, and implementation tuning knobs private with sensible defaults, and unify one operation across payload types and sync/async handlers rather than splitting per-format methods.
+- Object-oriented encapsulation: a class owns its own lifecycle, constructor argument handling, and public surface. Use `metaclass.__call__` (like `ConnectionMeta` / `EnvMeta`), `__new__` (like `Worker.__new__`), subclass hierarchies, or `@` decorators (`@register_*`, `@local_only`) so class details never leak into external inspectors or parallel config plumbing. A function that acts on a class's state is a method of that class; one that does not use `self` is a `@staticmethod`. Module-level functions belong in utility modules.
+- Single source of truth via automatic discovery: derive sibling modules (`pkgutil.iter_modules`), public callable surfaces (`cls.__mro__` like `Worker.get_public_worker_methods`), client/proxy reserved names (`dir`/`vars` on the owning class like `WorkerGroup._attach_cls_func`), and dataclass fields (`dataclasses.fields`) dynamically instead of maintaining parallel hardcoded lists.
+- Honest proxy objects: a proxy or wrapper host (like `WorkerGroup`, `ProcessEnv`, or `BatchVectorEnv`) binds only the public methods it actually supports onto the instance and marks host-local helpers private or `@local_only`, rather than declaring unsupported methods on the class and patching callers with exclusion lists or `supports_hook` checks.
+- Package-install safe paths and sane timeout defaults: code works identically from a git checkout or an installed wheel (no `Path(__file__).parents[N]`, `PYTHONPATH` injection, or `site-packages` heuristics); default timeouts to `None` unless a protocol genuinely requires a bounded wait.
 - Callers that drive a component through its declared interface. If the interface cannot express what a caller needs, the interface is extended.
 - Explicit ownership and lifecycle: one owner per resource, a defined create, start, and stop order, idempotent cleanup, and rollback on partial failure.
 - Invalid states that the types rule out: an enum instead of a free string, a required constructor argument instead of an optional one checked later.
@@ -62,13 +66,22 @@ Flag:
 - Module-level mutable state, sprawling module-level globals/tables, or procedural bags of standalone functions outside utility modules (`utils/`) where a cohesive class with methods/`@staticmethod` belongs.
 - Wrapper functions or classes that only forward one call.
 - Parallel vocabularies and unused compatibility shims: two names, classes, config keys, or re-export alias files for one internal concept whose only callers are tests or comments.
+- Public constructors cluttered with internal tuning knobs (`*_bytes`, `*_threshold*`, `max_pending_*`) that require knowing internal mechanics to set, or fragmented per-format method sets (`add_frame_route`/`add_json_route`, `post_frame`/`post_json`) where one intuitive method can handle types automatically.
 - Dynamic machinery where a direct constructor or method works: string dispatch through `getattr`, `setattr` patching, `importlib` tricks, monkey-patches.
 - Mutable process-wide singletons or global monkey-patches on third-party classes where an instance-owned object works.
-- Reaching into private attributes (`obj._driver`, `obj._conn`) or extracting an owner's handle to bypass its interface.
+- Reaching into private attributes (`obj._driver`, `obj._conn`, `OtherClass._helper`) or inspecting another class's constructor signature (`inspect.signature` parameter-name sniffing) instead of exposing a public contract or encapsulating injection inside `metaclass.__call__`/`__new__`.
+- Parallel hardcoded lists of sibling modules, method names, hook names, reserved client names, or dataclass fields that drift whenever the authoritative class or package changes.
+- Call-frame hacks (`sys._getframe`), string-based type checks (`type(x).__module__.startswith(...)`), or repo-layout heuristics (`Path(__file__).parents[N]`, `PYTHONPATH` mutation, `site-packages` checks).
 
 ### Fix at the owning layer
 
-Expect a fix in the layer that owns the invariant, so every consumer benefits. Flag a fix at the one call site that surfaced the bug, a `# noqa` that silences a linter instead of fixing what it reports, and a workaround in a model for a bug in shared code.
+Expect a fix in the layer that owns the invariant, so every consumer benefits. When a module accumulates repeated edge-case patches or defensive workarounds, step back and fix the underlying abstraction, ownership, or protocol boundary instead of stacking another patch.
+
+Flag:
+
+- A fix at the one call site that surfaced the bug, or repeated symptom patches layered over a flawed design.
+- Brittle string parsing, error-message substring matching, magic-prefix checks, or ad-hoc heuristics where an explicit data structure, enum, protocol field, or existing authoritative parser applies.
+- A `# noqa` that silences a linter instead of fixing what it reports, or a workaround in a model for a bug in shared code.
 
 ### No unnecessary protection code
 
@@ -81,6 +94,9 @@ Flag:
 - `if x is None` for values that cannot be `None`, and defaults that hide a missing or wrong config.
 - `try: ... except Exception:` that logs and continues in a wrong state, and bare `except` or `except: pass`.
 - Retries, sleeps, or fallbacks for failures the PR never demonstrates.
+- Runtime safety nets, polling/retry loops, background daemon sweep threads, or extra locks/tracking sets added so non-canonical or invalid callers (such as non-owner handles mutating lifecycle state, or contradictory policies racing on the same resource) can limp along instead of enforcing a single-owner contract at the API boundary and failing fast.
+- Cascading defensive bypass flags (`ignore_*`, `skip_*`, `allow_*`) piled onto internal helpers because an earlier runtime guard falsely rejected a legitimate caller; step back and simplify the ownership or lock boundary instead.
+- Artificial sandbox restrictions or mandatory type-registration boilerplate on internal framework paths (such as rejecting fallback serialization of custom Python objects in a training framework); keep the fast path automatic and fall back cleanly for uncommon inputs.
 
 ### Keep the common path direct
 
@@ -96,14 +112,14 @@ Expect static YAML copied from the closest current sibling on `main`, overriding
 
 ### Optional dependencies and registration
 
-Simulators, robot SDKs, and model-specific packages are imported inside the function or branch that uses them. Registries fill at module import in each process; out-of-tree code registers through `RLINF_EXT_MODULE`.
+Simulators, robot SDKs, and model-specific packages are imported inside the function or branch that uses them. Lightweight standalone entry points stay importable and usable without heavy optional runtimes (`torch`, `ray`, simulators) unless the called feature needs them. Registries fill at module import in each process; out-of-tree code registers through `RLINF_EXT_MODULE`.
 
 ## Code
 
 - Logging uses `self.log_info`, `self.log_warning`, and `self.log_error` in a `Worker`, and `rlinf.utils.logging.get_logger()` elsewhere. Product code has no `print`.
 - Accelerator code uses `self.torch_platform` (or `Worker.torch_platform`), not `torch.cuda`.
 - Public APIs have type hints, accepted input types, return types, and short Google-style docstrings.
-- Comments are sparse and direct. They state contracts, invariants, ownership, and non-obvious reasons. They do not narrate the code, repeat the signature, hedge with defensive disclaimers, or tell the history of a fix.
+- Comments are sparse and direct. Module docstrings state the module's responsibility, not negative dependency lists or internal mechanics. Comments state contracts, invariants, ownership, and non-obvious reasons; they do not narrate the code, repeat the signature, hedge with defensive disclaimers, or tell the history of a fix. On core hot paths and multi-stage routines (send/recv, codec loops, handshakes, cross-device IPC/barriers), include brief phase comments stating what each block does, its routing conditions, and lifecycle or concurrency invariants.
 - Assertion and exception messages say what was expected and what was found.
 - New files carry `# Copyright <current year> The RLinf Authors.`; moved or renamed files keep their year, and vendored files keep their upstream header.
 - Every added or refactored product file, class, function, method, field, compat alias, and config key has a non-test caller or consumer (unless it is a documented public API or registry entry). No commented-out code, debug output, or copied legacy helpers stay behind.

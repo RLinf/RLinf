@@ -44,6 +44,19 @@ class InsertDelay(gym.Wrapper):
         self.delays: list[float] = []
         self._pending_delay = 0.0
 
+    @classmethod
+    def from_cfg(cls, env, delay_cfg) -> "InsertDelay":
+        """Construct :class:`InsertDelay` from a Hydra or plain-dict ``delay_sampler`` block."""
+        return cls(env, delay_cfg)
+
+    @property
+    def is_start(self):
+        return getattr(self.env, "is_start")
+
+    @is_start.setter
+    def is_start(self, value):
+        setattr(self.env, "is_start", value)
+
     def step(self, action):
         obs, reward, terminated, truncated, info = self.env.step(action)
         self.sample_delay()

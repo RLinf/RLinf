@@ -51,7 +51,7 @@ env worker 按列出顺序根据 ``total_num_envs`` 的比例分配：
 
 每份配置需占满整数个 env worker，其 GRPO group 数需能被 actor worker 数整除。可通过 ``cluster.component_placement.env`` 将 worker 放到指定 GPU 或真机节点（见 :doc:`hetero` ）。调整 ``envs`` 顺序或环境数会改变 worker 分配，修改后请重新核对 placement。
 
-同一节点上的 worker 可以运行不同仿真器，并在各自独立的 Python 环境中启动。三个环境各分配 2 个 worker 时，在 placement 中指定 6 个 rank（例如 ``env: 1-6``），为每个环境设置相同的 ``total_num_envs``，并分别配置 ``python_interpreter_path``：
+同一节点上的 worker 可以在独立 Python 环境中运行不同仿真器。直接在各环境配置下填写 ``python`` 路径即可（也可以用 ``rlinf env install`` 隔离安装，见 :doc:`env_server`\ ）：
 
 .. code-block:: yaml
 
@@ -60,9 +60,9 @@ env worker 按列出顺序根据 ``total_num_envs`` 的比例分配：
        envs:
          libero:
            total_num_envs: 2
-           python_interpreter_path: /opt/venv/libero/bin/python
+           python: /opt/venv/libero/bin/python
 
-``python_interpreter_path`` 在 ``env.train.envs`` 下必须全部指定或全部省略（省略时使用节点默认 Python）；开启验证或评估时，``env.eval.envs`` 遵循同样规则。同一 env rank 上的 train 与 eval 共用同一进程，两者的 ``python_interpreter_path`` 必须一致（或同时省略）。每个解释器都需要安装 ``rlinf``、Ray 及对应仿真器，且各虚拟环境的 Ray 版本应保持一致，避免 worker 启动报错。
+env worker 仍运行在训练虚拟环境中，按 ``python`` 指定的解释器拉起仿真器。仿真器虚拟环境无需安装 Ray，train 与 eval 下的各环境可以各自指定解释器，省略 ``python`` 时沿用 worker 当前的 Python 环境。
 
 在分给自己的 worker 上，一份环境配置的行为与它单独运行时相同：随机种子和重置状态只在它自己的 worker 之间划分，``override_cfgs`` 列表也是每个 worker 对应一项。
 
@@ -200,11 +200,11 @@ OpenPI 三仿真器 PPO
       rlinf install embodied --model openpi --env robodojo --venv .venv-robodojo
       rlinf install embodied --model openpi --env robolab --venv .venv-robolab
 
-2. 在 ``examples/embodiment/config/libero_robodojo_robolab_ppo_openpi_pi05.yaml`` 中填写本地路径（或启动时通过 Hydra CLI 覆盖）：
+2. 在 ``examples/embodiment/config/libero_robodojo_robolab_ppo_openpi_pi05.yaml`` 中填写本地路径（或启动时用 Hydra 命令行参数覆盖）：
 
-   - ``env.train.envs.<name>.python_interpreter_path``：分别指向 ``libero``、``robodojo`` 和 ``robolab`` 的 Python 解释器。建议使用绝对路径（单节点下也支持仓库相对路径）；开启验证时，``env.eval.envs.<name>.python_interpreter_path`` 需填写相同路径。
-   - ``actor.model.model_path``：指向共享的 OpenPI π₀.₅ checkpoint 目录（``rollout.model.model_path`` 自动复用该值）。
-   - ``actor.model.envs.<name>.norm_stats_path``：为各仿真器指定归一化统计文件。正式训练前，将 RoboDojo 和 RoboLab 指向各自对应的 ``norm_stats.json``，保证状态与动作尺度一致。
+   - ``env.train.envs.<name>.python`` 与 ``env.eval.envs.<name>.python``\ ：分别指向 LIBERO、RoboDojo 和 RoboLab 的 Python 解释器。使用绝对路径（单机运行也支持仓库相对路径）。
+   - ``actor.model.model_path``\ ：指向共享的 OpenPI π₀.₅ checkpoint 目录（``rollout.model.model_path`` 自动复用该值）。
+   - ``actor.model.envs.<name>.norm_stats_path``\ ：为各仿真器指定归一化统计文件。正式训练前，将 RoboDojo 和 RoboLab 指向各自的 ``norm_stats.json``，保证状态与动作尺度一致。
 
 3. 激活任意一个 OpenPI 虚拟环境，导出指向 RoboDojo ``Assets/`` 父目录的 ``ROBODOJO_ASSETS_ROOT``，在仓库根目录启动训练：
 

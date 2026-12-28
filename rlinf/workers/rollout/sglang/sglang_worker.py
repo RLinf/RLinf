@@ -14,9 +14,9 @@
 
 import asyncio
 import copy
-import dataclasses
 import sys
 import traceback
+from collections.abc import Iterable, Mapping
 from typing import Any, Literal, Optional
 
 from omegaconf import DictConfig, OmegaConf
@@ -25,8 +25,8 @@ from rlinf.config import EMBODIED_SESSION_TASK_TYPES, torch_dtype_from_precision
 from rlinf.data.schema.reasoning_requests import RolloutRequest, SeqGroupInfo
 from rlinf.data.schema.reasoning_results import RolloutResult
 from rlinf.scheduler import Channel, ComponentPlacement, Worker
-from rlinf.scheduler.dynamic_scheduler.manager import RolloutScalingScheduler
-from rlinf.scheduler.dynamic_scheduler.utils import (
+from rlinf.workers.dynamic_scheduler.manager import RolloutScalingScheduler
+from rlinf.workers.dynamic_scheduler.utils import (
     get_scheduler_channel,
 )
 from rlinf.workers.rollout.backend import RlinfContext
@@ -36,6 +36,11 @@ from rlinf.workers.rollout.sglang.rendezvous import (
     signal_rollout_finished,
     wait_for_instance_readiness,
     wait_for_rollout_finished,
+)
+from rlinf.workers.rollout.sglang.server_args import (
+    build_server_args,
+    get_server_args_fields,
+    resolve_extra_env,
 )
 from rlinf.workers.rollout.utils import (
     MetaInfoStatsCollector,
@@ -113,7 +118,7 @@ class SGLangWorker(Worker):
         # Set in init_worker(); declared here so RPC methods can check it.
         self._backend = None
         self._backend_type: Optional[str] = None
-        # Weight version of this instance (advanced training step count).
+        # Weight version loaded by this instance.
         self._weight_version: int = 0
         self._is_offloaded: bool = False
         self._fully_offloaded: bool = False
@@ -224,17 +229,39 @@ class SGLangWorker(Worker):
                 "repetition_penalty": cfg_sampling_params.repetition_penalty,
                 "max_new_tokens": cfg_sampling_params.max_new_tokens,
             }
+            presence_penalty = cfg_sampling_params.get("presence_penalty", None)
+            if presence_penalty is not None and float(presence_penalty) != 0.0:
+                sampling_params["presence_penalty"] = float(presence_penalty)
+        stop_token_ids = cfg_sampling_params.get("stop_token_ids", None)
+        if stop_token_ids is not None:
+            if isinstance(stop_token_ids, (str, bytes, Mapping)) or not isinstance(
+                stop_token_ids, Iterable
+            ):
+                raise TypeError(
+                    "sampling_params.stop_token_ids must be a sequence of token IDs, "
+                    f"got {type(stop_token_ids).__name__}."
+                )
+            parsed_stop_token_ids: list[int] = []
+            for tid in stop_token_ids:
+                if isinstance(tid, bool) or tid is None:
+                    raise TypeError(
+                        "sampling_params.stop_token_ids entries must be integers, "
+                        f"got {tid!r}."
+                    )
+                parsed_stop_token_ids.append(int(tid))
+            if parsed_stop_token_ids:
+                sampling_params["stop_token_ids"] = parsed_stop_token_ids
         return sampling_params
 
     def _build_server_args(self) -> dict:
         """Build the shared sglang ServerArgs kwargs for the SRT rollout backend.
 
-        Engine and Server backends consume the same product, so
-        version-compatibility branches live here only once.
+        Returns a plain dictionary so Engine and Server backends each
+        instantiate ``ServerArgs`` only once at startup.
         """
         from sglang.srt.server_args import ServerArgs
 
-        server_args_fields = {f.name for f in dataclasses.fields(ServerArgs)}
+        server_args_fields = get_server_args_fields(ServerArgs)
         use_cudagraph = not self._cfg_rollout.enforce_eager
 
         load_format = "dummy"  # dummy means randomize init weight
@@ -246,114 +273,73 @@ class SGLangWorker(Worker):
                 # validate_weight_first_sync compare hf weights with megatron weights,
                 # and if resume_dir is enabled, hf weights can't equal to megatron's.
                 validate_weight_first_sync = False
-            independent_draft = (
-                self._cfg_rollout.sglang.get("speculative_algorithm") is not None
-                and not self._cfg_rollout.sync_mtp
-            )
-            # SGLang shares load_format between target and draft runners.
-            if (
-                self._cfg_rollout.validate_weight
-                or validate_weight_first_sync
-                or independent_draft
-            ):
+            if self._cfg_rollout.validate_weight or validate_weight_first_sync:
                 load_format = "auto"
         else:
             load_format = "auto"
 
-        # Older sglang lacks some of these fields and rejects unknown
-        # kwargs even at default values; forward only those the installed
-        # ServerArgs defines.
-        version_dependent_args = {
-            "moe_dp_size": self._cfg_rollout.sglang.get("moe_dp_size", 1),
-            "moe_a2a_backend": self._cfg_rollout.sglang.get("moe_a2a_backend", None),
-            "enable_deterministic_inference": self._cfg_rollout.sglang.get(
-                "enable_deterministic_inference", False
-            ),
-        }
-        for name, value in self._cfg_rollout.sglang.items():
-            if value is None:
-                continue
-            if name in (
-                "mm_enable_dp_encoder",
-                "disable_radix_cache",
-            ) or name.startswith(("speculative_", "mamba_")):
-                version_dependent_args[name] = value
-        for name in list(version_dependent_args):
-            if name in server_args_fields:
-                continue
-            value = version_dependent_args.pop(name)
-            if name in self._cfg_rollout.sglang:
-                self.log_warning(
-                    f"sglang ServerArgs has no field {name!r}; "
-                    f"the configured value {value!r} is ignored"
-                )
-
+        sglang_cfg = self._cfg_rollout.sglang
         graph_batch_arg = (
             "cuda_graph_max_bs"
             if "cuda_graph_max_bs" in server_args_fields
             else "cuda_graph_max_bs_decode"
         )
-        version_dependent_args[graph_batch_arg] = min(
-            self._cfg_rollout.cuda_graph_max_bs,
-            self._cfg_rollout.max_running_requests,
-        )
-
-        server_args = ServerArgs(
-            model_path=self._cfg_rollout.model.model_path,
-            disable_cuda_graph=not use_cudagraph,
-            tp_size=self._cfg_rollout.tensor_parallel_size,
-            # Expert parallel: pass ep_size explicitly. sglang derives
-            # moe_tp = tp // ep // moe_dp itself. ep_size defaults to
-            # tp when only enable_ep_moe is set, which is pure EP.
-            ep_size=self._cfg_rollout.sglang.get(
-                "ep_size",
-                self._cfg_rollout.tensor_parallel_size
-                if self._cfg_rollout.sglang.get("enable_ep_moe", False)
-                else 1,
-            ),
-            # DP-attention decouples attention TP from MoE TP: dp_size shards
-            # attention (attn_tp = tp // dp // attn_cp), while ep_size and
-            # moe_tp_size act on the experts, and moe_dense_tp_size on the
-            # dense MLP layers. All fall back to sglang's own defaults, so
-            # non-DPA configs are unaffected.
-            dp_size=self._cfg_rollout.sglang.get("dp_size", 1),
-            enable_dp_attention=self._cfg_rollout.sglang.get(
-                "enable_dp_attention", False
-            ),
-            enable_dp_lm_head=self._cfg_rollout.sglang.get("enable_dp_lm_head", False),
-            moe_dense_tp_size=self._cfg_rollout.sglang.get("moe_dense_tp_size", None),
-            mem_fraction_static=self._cfg_rollout.gpu_memory_utilization,
-            enable_memory_saver=use_cudagraph,
-            enable_torch_compile=self._cfg_rollout.sglang.use_torch_compile,
-            torch_compile_max_bs=min(
-                self._cfg_rollout.sglang.torch_compile_max_bs,
+        derived_args: dict[str, Any] = {
+            "model_path": self._cfg_rollout.model.model_path,
+            "trust_remote_code": self._cfg_rollout.model.trust_remote_code,
+            "dtype": torch_dtype_from_precision(self._cfg_rollout.model.precision),
+            "tp_size": self._cfg_rollout.tensor_parallel_size,
+            "mem_fraction_static": self._cfg_rollout.gpu_memory_utilization,
+            "max_running_requests": self._cfg_rollout.max_running_requests,
+            "disable_cuda_graph": not use_cudagraph,
+            "enable_memory_saver": use_cudagraph,
+            graph_batch_arg: min(
+                self._cfg_rollout.cuda_graph_max_bs,
                 self._cfg_rollout.max_running_requests,
             ),
-            load_format=load_format,
-            # disable_overlap_schedule=True,
-            dtype=torch_dtype_from_precision(self._cfg_rollout.model.precision),
+            "enable_torch_compile": sglang_cfg.use_torch_compile,
+            "torch_compile_max_bs": min(
+                sglang_cfg.torch_compile_max_bs,
+                self._cfg_rollout.max_running_requests,
+            ),
+            "load_format": load_format,
             # sglang will only return text/output_ids when skip_tokenizer_init=False/True
             # text is not needed in RL training, so set to True can save time.
-            skip_tokenizer_init=not self._cfg_rollout.detokenize,
-            # sglang will print statistics every decode_log_interval decode steps.
-            decode_log_interval=self._cfg_rollout.sglang.decode_log_interval,
-            attention_backend=self._cfg_rollout.sglang.attention_backend,
-            log_level="info",
-            max_running_requests=self._cfg_rollout.max_running_requests,
-            dist_init_addr=f"127.0.0.1:{str(self.acquire_free_port())}",
-            tool_call_parser=self._cfg_rollout.sglang.get("tool_call_parser", None),
-            trust_remote_code=self._cfg_rollout.model.trust_remote_code,
-            **version_dependent_args,
-        )
-
-        if self._cfg_rollout.sglang.get("backend_type", "engine") == "server":
+            "skip_tokenizer_init": not self._cfg_rollout.detokenize,
+            "dist_init_addr": f"127.0.0.1:{self.acquire_free_port()}",
+        }
+        # Pure EP default when enable_ep_moe is set without an explicit ep_size.
+        if sglang_cfg.get("ep_size") is None and sglang_cfg.get("enable_ep_moe", False):
+            derived_args["ep_size"] = self._cfg_rollout.tensor_parallel_size
+        if sglang_cfg.get("backend_type", "engine") == "server":
             # Skip sglang's HTTP warmup: the Engine backend never runs it,
             # and the cache state it leaves makes Server outputs differ from
             # Engine. Readiness is checked via /health.
-            server_args.skip_server_warmup = True
+            derived_args["skip_server_warmup"] = True
+
+        session_cfg = self._cfg.get("session_server", None)
+        auto_trust_mm_hashes = (
+            session_cfg is not None
+            and bool(session_cfg.get("enable", False))
+            and bool(session_cfg.get("use_media_urls", True))
+        )
+
+        server_args = build_server_args(
+            derived_args=derived_args,
+            sglang_cfg=sglang_cfg,
+            valid_fields=server_args_fields,
+            sync_mtp=bool(self._cfg_rollout.get("sync_mtp", False)),
+            is_rl_weight_sync=self.weight_reload == "sync",
+            will_offload=(
+                (self._placement.is_collocated or self._placement.is_auto)
+                and self.weight_reload in ("sync", "cpu")
+            ),
+            auto_trust_mm_hashes=auto_trust_mm_hashes,
+            log_info=self.log_on_first_rank,
+        )
 
         self.log_on_first_rank(f"{server_args=}")
-        return dataclasses.asdict(server_args)
+        return server_args
 
     def _prepare_embodied_server(
         self,
@@ -539,6 +525,25 @@ class SGLangWorker(Worker):
             ) = self._prepare_embodied_server()
         self._backend_type = backend_type
         model_instance_id = self._placement.rollout_model_instance_id(self._rank)
+        # Validate env for all backends so secondary rollout groups fail fast on
+        # engine mode; with the session server, the engine keep-alive must
+        # outlive the router's 50 s idle connection pool.
+        extra_env = resolve_extra_env(
+            self._cfg_rollout.get("sglang", None),
+            backend_type=backend_type,
+            server_type=self._server_type,
+            session_server_enabled=self._session_server_enabled,
+            engine_keep_alive_s=(
+                self._cfg.session_server.engine_keep_alive_s
+                if self._session_server_enabled
+                else None
+            ),
+            use_media_urls=bool(
+                OmegaConf.select(
+                    self._cfg, "session_server.use_media_urls", default=True
+                )
+            ),
+        )
         # A cross-node instance needs the same dist_init_addr (on the entry
         # node) on every rank, agreed on before the backend spawns anything.
         # Single-node layouts skip this.
@@ -580,6 +585,7 @@ class SGLangWorker(Worker):
             acquire_free_port=self.acquire_free_port,
             log_info=self.log_info,
             log_error=self.log_error,
+            extra_env=(extra_env or {}) if backend_type == "server" else None,
             server_type=self._server_type,
             expose_to_router=expose_to_router,
             apply_rlinf_patch=apply_rlinf_patch,
@@ -776,9 +782,8 @@ class SGLangWorker(Worker):
         """Synchronize weights from actor to the SGLang engine or server.
 
         Args:
-            version: Weight version supplied by the runner (asynchronous SRT).
-                When None, uses the version returned by the backend (embodied)
-                or keeps the current version (synchronous SRT).
+            version: Weight version supplied by the asynchronous SRT runner.
+                Embodied servers must report the version loaded by this sync.
 
         Returns:
             The current weight version on entry ranks, or None on non-entry
@@ -795,7 +800,15 @@ class SGLangWorker(Worker):
         if defer_embodied_resume:
             self._is_offloaded = False
             self._fully_offloaded = False
-        if isinstance(result, dict) and "version" in result:
+            # A cached version cannot confirm the current publication.
+            loaded_version = result.get("version") if isinstance(result, dict) else None
+            if type(loaded_version) is not int:
+                raise RuntimeError(
+                    "Expected an integer weight version from the embodied SGLang "
+                    f"server, got {loaded_version!r}"
+                )
+            self._weight_version = loaded_version
+        elif isinstance(result, dict) and "version" in result:
             self._weight_version = int(result["version"])
         elif version is not None:
             self._weight_version = version

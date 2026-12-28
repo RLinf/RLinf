@@ -147,14 +147,14 @@ class CheckoutLauncher:
     @classmethod
     def _print_standalone_help(cls) -> None:
         sys.stdout.write(
-            f"usage: rlinf [-h] [-V] {{shell-init,use,install,list,show,train,eval,collect,doctor}} ...\n\n"
+            f"usage: rlinf [-h] [-V] {{shell-init,use,install,list,show,train,eval,collect,doctor,env}} ...\n\n"
             f"RLinf CLI launcher ({cls.version()}).\n\n"
             "Available outside an RLinf checkout:\n"
             "  -V, --version   Show launcher version and exit.\n"
             "  shell-init      Install, print, or remove the rlinf shell hook.\n"
             "  use             Switch to or list RLinf virtual environments.\n\n"
             "Run inside an RLinf checkout (or set RLINF_REPO_PATH) for install, list, "
-            "show, train, eval, collect, and doctor.\n"
+            "show, train, eval, collect, doctor, and env.\n"
         )
         sys.stdout.flush()
 

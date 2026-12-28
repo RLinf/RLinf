@@ -32,6 +32,10 @@ except ImportError:
         from sglang.srt.managers.communicator import FanOutCommunicator as _Communicator
 from sglang.srt.server_args import PortArgs, ServerArgs
 
+from rlinf.workers.rollout.session_server.media_store import (
+    extract_content_hash_from_url,
+)
+
 from .io_struct import (
     AbortGenerationInput,
     AbortGenerationOutput,
@@ -91,7 +95,7 @@ class TokenizerManager(_TokenizerManager):
         if isinstance(obj, str):
             obj = TaskMethodInput(method_name=obj)
         res: list[TaskMethodOutput] = await self.run_task_method_communicator(obj)
-        return res[0].result
+        return res[0].unpacked_result()
 
     async def sync_hf_weight(
         self,
@@ -110,6 +114,35 @@ class TokenizerManager(_TokenizerManager):
     ):
         self.auto_create_handle_loop()
         await self.abort_generation_communicator(obj)
+
+    @classmethod
+    def _normalize_mm_content_hashes(cls, obj) -> None:
+        """Infer ``mm_content_hashes`` from RLinf ``/media/<sha256>`` URLs.
+
+        ``sglang-router``'s ``GenerateRequest`` schema does not expose a
+        top-level ``mm_content_hashes`` field, so ``SessionServerWorker``
+        embeds the SHA-256 content digest in the URL path
+        (``http://<host>:<port>/media/<64-hex>``). Recovering the digests here
+        lets SGLang's ``mm_preprocess_cache`` with ``trust_mm_content_hashes``
+        resolve cached images in O(1) without re-fetching or re-decoding.
+        """
+        images = getattr(obj, "image_data", None)
+        if (
+            getattr(obj, "mm_content_hashes", None) is None
+            and isinstance(images, list)
+            and images
+        ):
+            inferred = [
+                extract_content_hash_from_url(item) if isinstance(item, str) else None
+                for item in images
+            ]
+            if any(inferred):
+                obj.mm_content_hashes = inferred
+        # Use super() rather than the module-level _TokenizerManager binding,
+        # which RLinf's Patcher rewrites to TokenizerManager itself.
+        parent_fn = getattr(super(), "_normalize_mm_content_hashes", None)
+        if parent_fn is not None:
+            parent_fn(obj)
 
     # to return output_ids and response_text simaltaneously in sglang 0.4.x.
     # copied from srt/managers/tokenizer_manager.py (0.4.6) and only add "output_ids" in out_dict when isinstance(recv_obj, BatchStrOut) is True

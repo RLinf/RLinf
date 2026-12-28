@@ -76,22 +76,23 @@ Copy an existing `build-embodied-*` job in `.github/workflows/docker-build.yml`.
 
 ## E2e test
 
-`run.sh <name>` runs `tests/e2e_tests/embodied/<name>.yaml` through:
+E2e tests launch their YAML configs directly through the `rlinf-cli` entry point:
 
 ```bash
-python ${REPO_PATH}/examples/embodiment/train_embodied_agent.py \
-    --config-path ${REPO_PATH}/tests/e2e_tests/embodied --config-name <name>
+pip install -U --pre rlinf-cli
+rlinf install embodied --model <model> --env <env>
+rlinf train tests/e2e_tests/embodied/<name>.yaml
 ```
 
 The job in `.github/workflows/embodied-e2e-tests.yml`, `embodied-<model>-<env>-test`, follows its neighbors:
 
-- **Create embodied environment:** export `UV_PATH`, `UV_LINK_MODE`, `UV_CACHE_DIR`, `UV_PYTHON_INSTALL_DIR`, and any path variables (`GR00T_PATH`, `BEHAVIOR_PATH`), then `bash requirements/install.sh embodied --model <model> --env <env>`.
-- **Test:** `source .venv/bin/activate`, `export REPO_PATH=$(pwd)`, then `bash tests/e2e_tests/embodied/run.sh <config>` (or `run_async.sh`), with a `timeout-minutes` that fits.
-- **Clean up:** `rm -rf .venv` and any test-specific files.
+- **Create embodied environment:** export `UV_PATH`, `UV_CACHE_DIR`, `UV_PYTHON_INSTALL_DIR`, and any path variables (`GR00T_PATH`, `BEHAVIOR_PATH`), then `pip install -U --pre rlinf-cli` and `rlinf install embodied --model <model> --env <env>`.
+- **Test:** `unset PYTHONPATH` (plus any test-specific env vars such as `MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa` or `RLINF_ROBOT_MOCKS=1`), then `rlinf train tests/e2e_tests/embodied/<config>.yaml` (or `rlinf eval`, `rlinf collect`; each e2e YAML sets `runner.type`) with a `timeout-minutes` that fits—no `run.sh` wrapper and no manual `source .venv/bin/activate`.
+- **Clean up:** `rm -rf .venv ../results` and any test-specific files.
 
 ## Driver notes
 
-- `install` and `run` need `--venv <path>`, passed to `install.sh --venv`. Use an absolute path; a bare name lands under the repository root. `test` sources `<path>/bin/activate`.
+- `install` and `run` need `--venv <path>`, passed to `rlinf install --venv`. Use an absolute path; a bare name lands under the repository root. `test` injects `--venv <path>` into `rlinf train/eval/collect`.
 - `--venv` reuses an existing venv at that path after `install.sh` validates its Python version. For a clean install, use a fresh path or remove the old one first.
 - The driver runs CI's shell as written, including its `UV_PATH=/workspace/dataset/.uv` exports, so an install writes into the shared uv cache the way CI does.
 - Every install gets `--use-mirror` unless the CI job already has it; `--no-mirror` turns it off.

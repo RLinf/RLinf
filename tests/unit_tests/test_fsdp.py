@@ -15,11 +15,15 @@
 """Tests for FSDP meshes, wrapping, precision policies, and optimizer dtypes."""
 
 import copy
+import gc
 import logging
 import os
 import socket
+import sys
+import time
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
+from threading import Event
 
 import pytest
 import torch
@@ -40,6 +44,7 @@ from rlinf.hybrid_engines.fsdp.mixed_precision import (
     build_mixed_precision,
     get_mixed_precision_wrap_policy,
 )
+from rlinf.hybrid_engines.fsdp.strategy.checkpoint import FSDPCheckpointTask
 from rlinf.hybrid_engines.fsdp.utils import (
     apply_fsdp2_to_model,
     clip_grad_by_total_norm_,
@@ -70,6 +75,55 @@ def free_port() -> str:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         return str(probe.getsockname()[1])
+
+
+def _run_spawn_target(rank: int, fn, args) -> None:
+    """Invoke a spawned worker target and guard against NPU/Ray exit deadlocks."""
+    fn(rank, *args)
+    if "torch_npu" in sys.modules and "ray._raylet" in sys.modules:
+        ray_mod = sys.modules.get("ray")
+        if (
+            ray_mod is not None
+            and hasattr(ray_mod, "is_initialized")
+            and ray_mod.is_initialized()
+        ):
+            ray_mod.shutdown(_exiting_interpreter=True)
+        logging.shutdown()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
+
+
+def _spawn_with_timeout(
+    fn, *, args=(), nprocs: int = 1, timeout_s: float = 120.0
+) -> None:
+    """Run ``torch.multiprocessing.spawn`` with a bounded wall-clock deadline."""
+    ctx = torch.multiprocessing.spawn(
+        _run_spawn_target, args=(fn, args), nprocs=nprocs, join=False
+    )
+    deadline = time.monotonic() + timeout_s
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            alive = [
+                (i, p.pid, p.exitcode)
+                for i, p in enumerate(ctx.processes)
+                if p.is_alive()
+            ]
+            for p in ctx.processes:
+                if p.is_alive():
+                    p.terminate()
+            for p in ctx.processes:
+                p.join(timeout=5)
+                if p.is_alive():
+                    p.kill()
+                    p.join(timeout=5)
+            raise TimeoutError(
+                f"Spawned worker {fn.__name__} timed out after {timeout_s:.0f}s "
+                f"(still alive: {alive})."
+            )
+        if ctx.join(timeout=min(remaining, 1.0)):
+            return
 
 
 @pytest.fixture
@@ -465,15 +519,17 @@ def _check_fp32_master_fsdp2_checkpoint(
             rtol=0,
             atol=0,
         )
+        dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("reshard_after_forward", [True, False])
 def test_fp32_master_adamw_fsdp2_checkpoint_on_two_cpu_ranks(
     tmp_path, reshard_after_forward
 ):
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _check_fp32_master_fsdp2_checkpoint,
         args=(
             str(tmp_path / "rendezvous"),
@@ -481,7 +537,6 @@ def test_fp32_master_adamw_fsdp2_checkpoint_on_two_cpu_ranks(
             reshard_after_forward,
         ),
         nprocs=2,
-        join=True,
     )
 
 
@@ -1229,11 +1284,10 @@ def _check_sharded_retained_gradients(rank, init_file):
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires two CUDA GPUs")
 def test_sharded_retained_gradient_dtype(tmp_path):
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _check_sharded_retained_gradients,
         args=(str(tmp_path / "init"),),
         nprocs=2,
-        join=True,
     )
 
 
@@ -1538,6 +1592,13 @@ def test_openwam_sft_resume_forwards_the_epoch_via_shared_vla_worker(
     assert {sample["epoch"] for sample in remaining} == {2}
 
 
+def _setup_worker_torch():
+    """Run the local accelerator's Worker torch setup for actors built via ``object.__new__``."""
+    from rlinf.scheduler.hardware import AcceleratorUtil
+
+    AcceleratorUtil.setup_worker_torch(AcceleratorUtil.get_accelerator_type())
+
+
 def _embodied_actor(mode_cfg, *, mix_envs=True, rank=0, world_size=1, actor_cls=None):
     """An embodied FSDP actor holding only the state its batch planning reads."""
     from rlinf.data.schema.embodied_trajectory import RolloutGeometry
@@ -1613,6 +1674,7 @@ def test_async_ppo_normalizes_advantages_over_the_configured_scope(scope):
     actor.env_batches["a"]["advantages"] = torch.arange(4.0).reshape(2, 2, 1)
     actor.env_batches["b"]["advantages"] = 10 * torch.arange(1.0, 5.0).reshape(2, 2, 1)
     actor.rollout_batches = actor._merge_env_batches()
+    _setup_worker_torch()
 
     actor._normalize_advantages_across_ranks()
 
@@ -1655,6 +1717,7 @@ def test_async_ppo_returns_zero_advantages_for_fully_masked_env_group():
         [[[10.0], [20.0]], [[30.0], [40.0]]]
     )
     actor.rollout_batches = actor._merge_env_batches()
+    _setup_worker_torch()
 
     actor._normalize_advantages_across_ranks()
 
@@ -2004,6 +2067,149 @@ def test_envs_with_model_env_profiles_stay_in_separate_pools_even_with_same_shap
         assert seen == {"env_a": 1.0, "env_b": 2.0}
 
 
+def test_merge_env_batches_unifies_partial_valid_action_mask_across_envs():
+    actor = _embodied_actor(
+        OmegaConf.create(
+            {"envs": {"masked_env": _embodied_env(2), "plain_env": _embodied_env(2)}}
+        )
+    )
+    masked_batch = _embodied_batch(2, 2, marker=1.0)
+    masked_batch["valid_action_mask"] = torch.tensor(
+        [[[True], [False]], [[True], [True]]], dtype=torch.bool
+    )
+    plain_batch = _embodied_batch(2, 2, marker=2.0)
+    actor.env_batches = {"masked_env": masked_batch, "plain_env": plain_batch}
+
+    pools = actor._merge_env_batches()
+
+    assert len(pools) == 1
+    expected_mask = torch.cat(
+        [
+            torch.tensor([[True], [False], [True], [True]], dtype=torch.bool),
+            torch.ones((4, 1), dtype=torch.bool),
+        ],
+        dim=0,
+    )
+    assert torch.equal(pools[0]["valid_action_mask"], expected_mask)
+
+    # When no env emits valid_action_mask, _merge_env_batches does not fabricate one.
+    plain_actor = _embodied_actor(
+        OmegaConf.create(
+            {"envs": {"env_a": _embodied_env(2), "env_b": _embodied_env(2)}}
+        )
+    )
+    plain_actor.env_batches = {
+        "env_a": _embodied_batch(2, 2, marker=1.0),
+        "env_b": _embodied_batch(2, 2, marker=2.0),
+    }
+    [plain_pool] = plain_actor._merge_env_batches()
+    assert "valid_action_mask" not in plain_pool
+
+    # _normalize_advantages_jointly keeps masked-out slots at exact 0.0.
+    norm_actor = _embodied_actor(
+        OmegaConf.create(
+            {"envs": {"env_a": _embodied_env(2), "env_b": _embodied_env(2)}}
+        )
+    )
+    batch_a = _embodied_batch(2, 2, marker=1.0)
+    batch_a["advantages"] = torch.tensor([[[1.0], [3.0]], [[5.0], [99.0]]])
+    batch_a["loss_mask"] = torch.tensor(
+        [[[True], [True]], [[True], [False]]], dtype=torch.bool
+    )
+    batch_b = _embodied_batch(2, 2, marker=2.0)
+    batch_b["advantages"] = torch.tensor([[[2.0], [4.0]], [[6.0], [-50.0]]])
+    batch_b["loss_mask"] = torch.tensor(
+        [[[True], [True]], [[True], [False]]], dtype=torch.bool
+    )
+    norm_actor.env_batches = {"env_a": batch_a, "env_b": batch_b}
+    norm_actor._normalize_advantages_jointly()
+    assert norm_actor.env_batches["env_a"]["advantages"][1, 1, 0].item() == 0.0
+    assert norm_actor.env_batches["env_b"]["advantages"][1, 1, 0].item() == 0.0
+
+
+def _check_dagger_lerobot_ranks(rank, root):
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+
+    from rlinf.data.datasets.dagger import RollingLeRobotDataset
+    from rlinf.workers.actor import fsdp_dagger_policy_worker as dagger
+    from rlinf.workers.actor.async_fsdp_dagger_policy_worker import (
+        AsyncEmbodiedDAGGERFSDPPolicy,
+    )
+
+    Worker.torch_platform = torch.cpu
+    actor = _embodied_actor(
+        _embodied_env(1),
+        rank=rank,
+        world_size=2,
+        actor_cls=AsyncEmbodiedDAGGERFSDPPolicy,
+    )
+    actor._logger = logging.getLogger(__name__)
+    actor._stacklevel = 1
+    actor._lerobot_recv_error = actor._lerobot_loader = None
+    actor.enable_online_lerobot = True
+    actor.dataset = RollingLeRobotDataset(root_dir=root, in_memory_mode=True)
+    actor._lerobot_resume_done = True
+    actor._lerobot_resume_error = actor._lerobot_resume_thread = None
+    actor._lerobot_archive_error = OSError("write failed") if rank == 1 else None
+    actor.device = "cpu"
+    actor.is_weight_offloaded = actor.is_optimizer_offloaded = False
+    actor._accelerator_type = None
+    actor._timer_metrics = {}
+    actor._pending_archive_lock = threading.RLock()
+    actor._pending_archive_episodes = []
+    dist.init_process_group(
+        "gloo", init_method=f"file://{root}/group", rank=rank, world_size=2
+    )
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(dagger, "time", SimpleNamespace(monotonic=lambda: 100.0))
+            for timestamps, expected_age in (
+                ((None, None), -1),
+                ((None, 94.0), 6),
+                ((98.0, 94.0), 4),
+            ):
+                actor._last_lerobot_episode_time = timestamps[rank]
+                metrics = actor.process_train_metrics(
+                    {"dagger/actor_loss": [2 * rank, 2 * rank + 2]}
+                )
+                assert metrics["dagger/actor_loss"] == 2
+                assert (
+                    metrics["lerobot_dataset/recv/last_episode_age_s"] == expected_age
+                )
+                assert metrics["lerobot_dataset/archive/errors"] == 1
+        with pytest.raises(RuntimeError, match="archive or resume failed") as error:
+            actor._skip_lerobot_training()
+        assert error.value.__cause__ is actor._lerobot_archive_error
+        with pytest.raises(RuntimeError, match="archive or resume failed") as error:
+            actor.save_checkpoint(str(root / "ckpt"), step=1)
+        assert error.value.__cause__ is actor._lerobot_archive_error
+        assert not (root / "ckpt").exists()
+        actor._lerobot_archive_error = None
+        if rank == 1:
+
+            def disconnect():
+                raise ConnectionError("channel disconnected")
+
+            asyncio.run(
+                actor.recv_rollout_trajectories(SimpleNamespace(get_nowait=disconnect))
+            )
+            actor._recv_lerobot_thread.join(timeout=5)
+        with pytest.raises(RuntimeError, match="LeRobot") as error:
+            actor._skip_lerobot_training()
+        if rank == 1:
+            assert isinstance(error.value.__cause__, ConnectionError)
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.cpu_only
+def test_dagger_lerobot_distributed_metrics_and_checkpoint_failure(tmp_path):
+    _spawn_with_timeout(_check_dagger_lerobot_ranks, args=(tmp_path,), nprocs=2)
+
+
 def test_preprocess_loss_inputs_reads_trailing_action_dim_for_3d_logprobs():
     from rlinf.algorithms.utils import preprocess_loss_inputs
 
@@ -2107,7 +2313,10 @@ def _multi_turn_actor(dynamic):
 
     actor = object.__new__(MAFSDPActor)
     actor._payload_channels = None
+    actor._mm_image_cache = {}
+    actor._blob_client_pool = None
     actor.torch_platform = torch.cpu
+    actor.reinpp_kl_beta = 0.0
     actor.enable_dynamic_batch_size = dynamic
     actor.max_tokens_per_mbs = 20
     actor.tokenizer = SimpleNamespace(eos_token_id=0)
@@ -2256,17 +2465,22 @@ def _multi_turn_fsdp_uneven_inference(rank, dynamic, rendezvous):
         assert len(batch["input_ids"]) == len(actual) == count
         for row, expected_row in zip(actual, expected, strict=True):
             torch.testing.assert_close(row, expected_row)
+        dist.barrier()
     finally:
+        # Release DDP's strong reference to ProcessGroupGloo before destroying the
+        # group so Gloo tears down synchronously while both ranks are still alive.
+        actor.model = None
+        gc.collect()
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_multi_turn_fsdp_inference_aligns_uneven_dp_forwards(tmp_path, dynamic):
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _multi_turn_fsdp_uneven_inference,
         args=(dynamic, str(tmp_path / "rendezvous")),
         nprocs=2,
-        join=True,
     )
 
 
@@ -2736,17 +2950,18 @@ def _prefix_async_uneven_replay(rank, rendezvous):
                 dist.barrier()
                 metrics = worker.replay_service.collect_metrics()
                 assert metrics["replay/actor_switch_rate"] == 1.0
+        dist.barrier()
     finally:
         dist.destroy_process_group()
         worker.replay_service.replay_buffer.close()
 
 
+@pytest.mark.cpu_only
 def test_prefix_async_replay_drains_without_rank_collectives(tmp_path):
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _prefix_async_uneven_replay,
         args=(str(tmp_path / "prefix-replay"),),
         nprocs=2,
-        join=True,
     )
 
 
@@ -3092,6 +3307,115 @@ def test_muon_fused_adamw_verifies_sub_optimizer_and_rejects_empty_adamw(
         manager.build_optimizer(model_no_bias)
 
 
+@pytest.mark.parametrize(
+    "option,value",
+    [
+        ("async_save", "false"),
+        ("async_save_pinned_memory", 1),
+        ("async_save_thread_count", True),
+        ("async_save_thread_count", 0),
+    ],
+)
+def test_fsdp_rejects_invalid_async_checkpoint_options(option, value):
+    cfg = OmegaConf.create({"fsdp_config": {"mixed_precision": {}, option: value}})
+    with pytest.raises(ValueError, match=option):
+        validate_fsdp_cfg(cfg)
+
+
+@pytest.mark.parametrize("temporary", [False, True])
+def test_async_checkpoint_restores_state_at_submission(
+    tmp_path, single_rank_env, monkeypatch, temporary
+):
+    import torch.distributed.checkpoint as dcp
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+    dist.init_process_group("gloo")
+    cfg = validate_fsdp_cfg(
+        OmegaConf.create(
+            {
+                "model": {"precision": "fp32"},
+                "fsdp_config": {
+                    "strategy": "fsdp2",
+                    "mixed_precision": {},
+                    "async_save": True,
+                },
+            }
+        )
+    )
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+    manager = FSDPModelManager(cfg, world_size=1, rank=0)
+    # Keep accelerator RNG state out of the CPU checkpoint on GPU runners.
+    monkeypatch.setattr(Worker, "torch_platform", None)
+    monkeypatch.setattr(
+        "rlinf.hybrid_engines.fsdp.strategy.base.clear_memory", lambda: None
+    )
+    model = manager.model = nn.Linear(2, 1, bias=False)
+    fully_shard(model, mesh=init_device_mesh("cpu", (1,)))
+    optimizer = manager.optimizer = torch.optim.AdamW(model.parameters(), lr=0.1)
+    scheduler = manager.lr_scheduler = torch.optim.lr_scheduler.StepLR(optimizer, 1)
+    model.weight.grad = torch.ones_like(model.weight)
+    optimizer.step()
+    scheduler.step()
+    expected_weight = model.weight.full_tensor().detach().clone()
+    expected_optimizer = copy.deepcopy(optimizer.state_dict())
+    expected_scheduler = copy.deepcopy(scheduler.state_dict())
+    expected_rng = torch.get_rng_state()
+
+    # Hold disk I/O until the next update has modified the live tensors.
+    write_allowed = Event()
+    save = dcp.save
+
+    def delayed_save(*args, **kwargs):
+        assert write_allowed.wait(timeout=30)
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(dcp, "save", delayed_save)
+    try:
+        assert manager.save_checkpoint(str(tmp_path), step=1, is_temporary=temporary)
+        assert not manager.poll_checkpoint()
+        full_weights = tmp_path / "model_state_dict" / "full_weights.pt"
+        if temporary:
+            assert not full_weights.exists()
+        else:
+            exported = torch.load(full_weights, weights_only=True)
+            torch.testing.assert_close(exported["weight"], expected_weight)
+        model.weight.grad.fill_(torch.rand(()).item())
+        optimizer.step()
+        scheduler.step()
+        assert not torch.equal(model.weight.full_tensor(), expected_weight)
+    finally:
+        write_allowed.set()
+        manager.close_checkpoint()
+
+    manager.load_checkpoint(str(tmp_path))
+    torch.testing.assert_close(
+        model.weight.full_tensor(), expected_weight, rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        optimizer.state_dict(), expected_optimizer, rtol=0, atol=0
+    )
+    assert scheduler.state_dict() == expected_scheduler
+    assert torch.equal(torch.get_rng_state(), expected_rng)
+
+
+def test_async_checkpoint_write_failure_reaches_every_waiter():
+    def fail_write():
+        raise OSError("disk full")
+
+    task = FSDPCheckpointTask()
+    task.start()
+    task.submit(fail_write)
+    try:
+        for finish in (task.wait, task.poll, task.close):
+            with pytest.raises(OSError, match="disk full"):
+                finish()
+    finally:
+        task.abort()
+
+
 def _make_ema_model_manager(
     model: torch.nn.Module,
     *,
@@ -3103,6 +3427,7 @@ def _make_ema_model_manager(
 
     from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
     from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
 
     cfg = OmegaConf.create(
         {
@@ -3123,45 +3448,33 @@ def _make_ema_model_manager(
     mgr.optimizer = torch.optim.SGD(
         [p for p in model.parameters() if p.requires_grad], lr=0.1
     )
-    mgr.lr_scheduler = MagicMock()
+    mgr.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(mgr.optimizer, lambda _: 1.0)
     mgr.grad_scaler = torch.amp.GradScaler(enabled=False)
     mgr.optimizer_steps = 0
     mgr.critic_warmup_steps = 0
     mgr.is_weight_offloaded = False
     mgr.is_optimizer_offloaded = False
     mgr.ema = FSDPEMA.from_config(model, cfg.optim, logger=mgr._logger)
+    mgr._checkpoint_task = FSDPCheckpointTask()
 
-    strategy = MagicMock()
-    strategy.offload_param_and_grad.side_effect = lambda m, offload_grad=False: None
-    strategy.onload_param_and_grad.side_effect = (
-        lambda m, device, onload_grad=False: None
-    )
-    strategy.offload_optimizer.side_effect = lambda opt: None
-    strategy.onload_optimizer.side_effect = lambda opt, device: None
-    strategy.get_model_state_dict.side_effect = (
-        lambda m, cpu_offload, full_state_dict: {
-            k: v.detach().cpu().clone() for k, v in m.state_dict().items()
-        }
-    )
-    strategy.save_npu_weight.side_effect = lambda obj, path: torch.save(obj, path)
-
-    def _fake_save_checkpoint(
-        m, opt, sched, save_path, save_full_model_weights=True, **kwargs
-    ):
-        if save_full_model_weights:
-            sd_dir = os.path.join(save_path, "model_state_dict")
-            os.makedirs(sd_dir, exist_ok=True)
-            torch.save(m.state_dict(), os.path.join(sd_dir, "full_weights.pt"))
-
-    strategy.save_checkpoint.side_effect = _fake_save_checkpoint
-    strategy.load_checkpoint.side_effect = lambda *args, **kwargs: None
+    strategy = FSDP2Strategy(cfg, world_size=1)
+    strategy.clip_grad_norm_ = MagicMock()
+    strategy.offload_param_and_grad = MagicMock()
+    strategy.onload_param_and_grad = MagicMock()
+    strategy.load_checkpoint = MagicMock()
     mgr._strategy = strategy
     return mgr
 
 
-def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch):
+def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch, single_rank_env):
+    from unittest.mock import MagicMock
+
     from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
 
+    dist.init_process_group("gloo")
+    monkeypatch.setattr(
+        "rlinf.hybrid_engines.fsdp.strategy.base.clear_memory", lambda: None
+    )
     torch.manual_seed(0)
     model = torch.nn.Sequential(torch.nn.Linear(4, 3), torch.nn.Linear(3, 2))
     model[1].bias.requires_grad_(False)
@@ -3194,7 +3507,8 @@ def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch):
     # while preserving raw weights in raw_full_weights.pt.
     ckpt_dir = tmp_path / "ckpt_step_1"
     mgr.is_weight_offloaded = True
-    mgr.save_checkpoint(str(ckpt_dir))
+    mgr._cfg.fsdp_config.async_save = True
+    assert mgr.save_checkpoint(str(ckpt_dir)) is False
 
     assert mgr.is_weight_offloaded is True
     torch.testing.assert_close(model[0].weight, live_w0)
@@ -3210,8 +3524,11 @@ def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch):
     # NPU path delegates full_weights save to strategy.save_npu_weight.
     npu_ckpt = tmp_path / "ckpt_npu"
     monkeypatch.setattr(Worker, "torch_device_type", "npu")
+    npu_save = MagicMock(side_effect=torch.save)
+    monkeypatch.setattr(type(mgr._strategy), "save_npu_weight", npu_save)
     mgr.save_checkpoint(str(npu_ckpt))
-    assert mgr._strategy.save_npu_weight.called
+    full_path = npu_ckpt / "model_state_dict" / "full_weights.pt"
+    assert [call.args[1] for call in npu_save.call_args_list] == [str(full_path)] * 2
 
     # load_checkpoint restores exact EMA weights without mutating live weights.
     with torch.no_grad():
@@ -3311,45 +3628,42 @@ def _ema_reshard_worker(rank, world_size, rendezvous, ckpt_dir, mode, expected_w
         elif mode == "missing":
             # Must not deadlock when ema_checkpoint/ is absent on multi-rank resume.
             ema.load_checkpoint(model, ckpt_dir)
+        dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_fsdp_ema_checkpoint_reshard_across_world_sizes(tmp_path):
     ckpt_2_to_1 = str(tmp_path / "ema_reshard_2_to_1")
     # Save on 2 ranks (FSDP2 sharded DTensor), load on 1 rank (scale-down reshard).
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _ema_reshard_worker,
         args=(2, str(tmp_path / "r_save_2"), ckpt_2_to_1, "save", 3.25),
         nprocs=2,
-        join=True,
     )
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _ema_reshard_worker,
         args=(1, str(tmp_path / "r_load_1"), ckpt_2_to_1, "load", 3.25),
         nprocs=1,
-        join=True,
     )
     # Save on 1 rank, load on 2 ranks (scale-up reshard).
     ckpt_1_to_2 = str(tmp_path / "ema_reshard_1_to_2")
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _ema_reshard_worker,
         args=(1, str(tmp_path / "r_save_1"), ckpt_1_to_2, "save", -1.75),
         nprocs=1,
-        join=True,
     )
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _ema_reshard_worker,
         args=(2, str(tmp_path / "r_load_2"), ckpt_1_to_2, "load", -1.75),
         nprocs=2,
-        join=True,
     )
     # Missing-EMA multi-rank resume must not deadlock.
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _ema_reshard_worker,
         args=(2, str(tmp_path / "r_missing"), str(tmp_path / "absent"), "missing", 0.0),
         nprocs=2,
-        join=True,
     )
 
 
@@ -3377,6 +3691,1014 @@ def test_build_lr_scheduler_ignores_legacy_warmup_style_with_warning():
         scheduler.step()
     # Must stay constant (1e-3) instead of silently decaying via cosine.
     assert optimizer.param_groups[0]["lr"] == pytest.approx(1e-3)
+
+
+def _has_accelerator() -> bool:
+    return (
+        Worker.torch_platform is not None
+        and Worker.torch_device_type is not None
+        and Worker.torch_platform.is_available()
+    )
+
+
+def _test_device() -> torch.device:
+    if _has_accelerator():
+        return torch.device(f"{Worker.torch_device_type}:0")
+    return torch.device("cpu")
+
+
+class _TinyMixedPrecisionModel(nn.Module):
+    _no_split_modules = ["Linear"]
+
+    def __init__(self):
+        super().__init__()
+        self.backbone = nn.Linear(4, 4)
+        self.head = nn.Linear(4, 2)
+
+    def forward(self, x):
+        return self.head(self.backbone(x))
+
+
+def _make_fsdp1_mixed_precision_actor_cfg() -> OmegaConf:
+    return OmegaConf.create(
+        {
+            "model": {"model_type": "openpi", "is_lora": False},
+            "fsdp_config": {
+                "use_orig_params": True,
+                "mixed_precision": {
+                    "param_dtype": "bf16",
+                    "reduce_dtype": "fp32",
+                    "buffer_dtype": "fp32",
+                    "cast_forward_inputs": False,
+                    "cast_root_forward_inputs": False,
+                },
+                "wrappers": {"head": {"module_names": ["head"]}},
+                "mixed_precision_policies": {
+                    "fp32": {
+                        "param_dtype": "fp32",
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": "fp32",
+                    }
+                },
+                "mixed_precision_rules": {"head": "fp32"},
+            },
+        }
+    )
+
+
+def _assert_synced_mixed_precision_weights(
+    rollout: _TinyMixedPrecisionModel, actor: _TinyMixedPrecisionModel
+) -> None:
+    assert rollout.backbone.weight.dtype == torch.bfloat16
+    assert rollout.head.weight.dtype == torch.float32
+    torch.testing.assert_close(
+        rollout.backbone.weight,
+        actor.backbone.weight.to(torch.bfloat16),
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(rollout.head.weight, actor.head.weight, rtol=0, atol=0)
+
+
+def _single_rank_fsdp1(tmp_path, init_name: str, model: nn.Module, actor_cfg, device):
+    from contextlib import contextmanager
+
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
+    from rlinf.hybrid_engines.fsdp.mixed_precision import resolve_mixed_precision
+
+    @contextmanager
+    def _ctx():
+        if dist.is_initialized():
+            pytest.skip("Test requires its own single-rank process group")
+        dist.init_process_group(
+            "gloo",
+            init_method=f"file://{tmp_path / init_name}",
+            rank=0,
+            world_size=1,
+        )
+        try:
+            default_mp, wrap_policy = resolve_mixed_precision(model, actor_cfg)
+            fsdp_actor = FSDP(
+                model,
+                auto_wrap_policy=wrap_policy,
+                mixed_precision=default_mp,
+                device_id=device,
+                use_orig_params=True,
+            )
+            apply_buffer_dtype_compatibility(fsdp_actor)
+            fsdp_actor.eval()
+            yield fsdp_actor
+        finally:
+            dist.destroy_process_group()
+
+    return _ctx()
+
+
+def test_apply_mixed_precision_mirrors_fsdp1_named_wrappers(tmp_path):
+    """Verify unsharded rollout mirroring matches real single-rank FSDP1."""
+    import copy
+
+    from torch.distributed.fsdp._common_utils import _MODULE_TO_INP_DTYPE
+
+    from rlinf.hybrid_engines.fsdp.mixed_precision import apply_mixed_precision
+
+    device = _test_device()
+
+    class KwargProj(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.randn(4, 4))
+            self.bias = nn.Parameter(torch.randn(4))
+            self.seen = None
+
+        def forward(self, x, *, bias_in):
+            self.seen = (x.dtype, bias_in.dtype, self.weight.dtype)
+            return torch.nn.functional.linear(x, self.weight, self.bias) + bias_in
+
+    class NormLike(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = nn.Parameter(torch.ones(4))
+            self.register_buffer("shift", torch.zeros(4))
+            self.seen = None
+
+        def forward(self, x):
+            self.seen = (x.dtype, self.scale.dtype, self.shift.dtype)
+            return x.to(self.scale.dtype) * self.scale + self.shift
+
+    class GroupedBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.inner = nn.Linear(4, 4)
+            self.seen = None
+
+        def forward(self, x):
+            self.seen = (x.dtype, self.inner.weight.dtype)
+            return self.inner(x)
+
+    class OuterContainer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.child = nn.Linear(4, 4)
+            self.seen_input = None
+
+        def forward(self, x):
+            self.seen_input = x.dtype
+            return self.child(x)
+
+    class ToyModel(nn.Module):
+        _no_split_modules = ["Linear"]
+
+        def __init__(self):
+            super().__init__()
+            self.backbone = nn.Linear(4, 4)
+            self.bn = nn.BatchNorm1d(4)
+            self.norm_like = NormLike()
+            self.outer = OuterContainer()
+            self.grouped = GroupedBlock()
+            self.proj = KwargProj()
+
+        def forward(self, x, extra):
+            h = self.backbone(x.to(torch.bfloat16))
+            h = self.bn(h)
+            bn_out_dtype = h.dtype
+            h = self.norm_like(h)
+            h = self.outer(h.to(torch.bfloat16))
+            h = self.grouped(h)
+            out = self.proj(h, bias_in=extra)
+            return out, bn_out_dtype
+
+    actor_cfg = OmegaConf.create(
+        {
+            "model": {"model_type": "openpi", "is_lora": False},
+            "fsdp_config": {
+                "use_orig_params": True,
+                "mixed_precision": {
+                    "param_dtype": "bf16",
+                    "reduce_dtype": "fp32",
+                    "buffer_dtype": "bf16",
+                    "cast_forward_inputs": False,
+                    "cast_root_forward_inputs": False,
+                },
+                "wrappers": {
+                    "proj": {"module_names": ["proj"]},
+                    "norm_like": {"module_names": ["norm_like"]},
+                    "outer": {"module_names": ["outer"]},
+                    "grouped": {"module_names": ["grouped"], "wrap_mode": "subtree"},
+                },
+                "mixed_precision_policies": {
+                    "fp32": {
+                        "param_dtype": "fp32",
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": "fp32",
+                    },
+                    "fp32_preserve": {
+                        "param_dtype": "fp32",
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": "fp32",
+                        "cast_forward_inputs": False,
+                    },
+                },
+                "mixed_precision_rules": {
+                    "proj": "fp32",
+                    "norm_like": "fp32_preserve",
+                    "outer": "fp32",
+                    "grouped": "fp32",
+                },
+            },
+        }
+    )
+
+    torch.manual_seed(0)
+    actor_base = ToyModel().to(device).eval()
+    rollout = copy.deepcopy(actor_base).eval()
+
+    before_global_bn_entries = len(_MODULE_TO_INP_DTYPE)
+    apply_mixed_precision(rollout, actor_cfg)
+    assert len(_MODULE_TO_INP_DTYPE) == before_global_bn_entries
+
+    with _single_rank_fsdp1(
+        tmp_path, "init", actor_base, actor_cfg, device
+    ) as fsdp_actor:
+        x = torch.randn(3, 4, device=device, dtype=torch.float32)
+        extra = torch.randn(3, 4, device=device, dtype=torch.bfloat16)
+        with torch.no_grad():
+            expected_out, expected_bn_dtype = fsdp_actor(x, extra)
+            actual_out, actual_bn_dtype = rollout(x, extra)
+
+        torch.testing.assert_close(actual_out, expected_out, rtol=0, atol=0)
+        assert actual_bn_dtype == expected_bn_dtype == torch.bfloat16
+        assert rollout.bn.weight.dtype == torch.float32
+        assert rollout.bn.running_mean.dtype == torch.float32
+        assert rollout.backbone.weight.dtype == torch.bfloat16
+        assert rollout.norm_like.seen == (torch.bfloat16, torch.float32, torch.float32)
+        assert rollout.outer.seen_input == torch.bfloat16
+        assert rollout.outer.child.weight.dtype == torch.bfloat16
+        assert rollout.grouped.seen == (torch.float32, torch.float32)
+        assert rollout.proj.seen == (torch.float32, torch.float32, torch.float32)
+
+
+def test_apply_mixed_precision_callable_disabled_idempotent_and_ignored_hooks():
+    import dataclasses
+
+    from rlinf.hybrid_engines.fsdp.mixed_precision import (
+        _register_ignored_class_hooks,
+        apply_mixed_precision,
+    )
+
+    class PlainModel(nn.Module):
+        _no_split_modules = ["Linear"]
+
+        def __init__(self):
+            super().__init__()
+            self.lin = nn.Linear(4, 4)
+            self.bn = nn.BatchNorm1d(4)
+            self.register_buffer("buf", torch.ones(4))
+
+        def forward(self, x):
+            return self.bn(self.lin(x)) + self.buf
+
+    plain_cfg = OmegaConf.create(
+        {
+            "model": {"model_type": "openpi"},
+            "fsdp_config": {
+                "mixed_precision": {
+                    "param_dtype": "bf16",
+                    "reduce_dtype": "fp32",
+                    "buffer_dtype": "bf16",
+                    "cast_forward_inputs": False,
+                    "cast_root_forward_inputs": False,
+                },
+            },
+        }
+    )
+    model_plain = PlainModel().eval()
+    apply_mixed_precision(model_plain, plain_cfg)
+    # Repeated calls replace prior hooks instead of accumulating duplicates.
+    apply_mixed_precision(model_plain, plain_cfg)
+    assert len(model_plain.bn._forward_pre_hooks) == 1
+    assert len(model_plain.bn._forward_hooks) == 1
+    assert model_plain.lin.weight.dtype == torch.bfloat16
+    assert model_plain.buf.dtype == torch.bfloat16
+    assert model_plain.bn.weight.dtype == torch.float32
+    with torch.no_grad():
+        out = model_plain(torch.randn(2, 4, dtype=torch.bfloat16))
+    assert out.dtype == torch.bfloat16
+
+    # Minimal config omitting mixed_precision and is_lora works cleanly.
+    apply_mixed_precision(
+        PlainModel().eval(),
+        OmegaConf.create({"model": {"model_type": "openpi"}, "fsdp_config": {}}),
+    )
+
+    disabled_cfg = OmegaConf.merge(plain_cfg, {"fsdp_config": {"disable": True}})
+    model_disabled = PlainModel().eval()
+    apply_mixed_precision(model_disabled, disabled_cfg)
+    assert model_disabled.lin.weight.dtype == torch.bfloat16
+    assert model_disabled.bn.weight.dtype == torch.bfloat16
+
+    with pytest.raises(
+        ValueError,
+        match="only supports actor.fsdp_config.strategy='fsdp'",
+    ):
+        apply_mixed_precision(
+            PlainModel(),
+            OmegaConf.merge(plain_cfg, {"fsdp_config": {"strategy": "fsdp2"}}),
+        )
+
+    # Ignored-class hooks handle dataclass containers and mixed (fp32, bf16) inputs.
+    @dataclasses.dataclass
+    class _Pair:
+        a: torch.Tensor
+        b: torch.Tensor
+
+    class _ContainerIgnored(nn.Module):
+        def forward(self, pair: _Pair):
+            assert pair.a.dtype == torch.float32
+            assert pair.b.dtype == torch.float32
+            return pair.a + pair.b
+
+    mod = _ContainerIgnored()
+    _register_ignored_class_hooks(mod)
+    out_mixed = mod(
+        _Pair(torch.ones(2, dtype=torch.float32), torch.ones(2, dtype=torch.bfloat16))
+    )
+    assert out_mixed.dtype == torch.bfloat16
+    out_fp32 = mod(
+        _Pair(torch.ones(2, dtype=torch.float32), torch.ones(2, dtype=torch.float32))
+    )
+    assert out_fp32.dtype == torch.float32
+
+
+def test_apply_mixed_precision_bucket_weight_sync_roundtrip():
+    import asyncio
+
+    from rlinf.hybrid_engines.fsdp.mixed_precision import apply_mixed_precision
+    from rlinf.hybrid_engines.weight_syncer.bucket_syncer import BucketWeightSyncer
+
+    actor_cfg = _make_fsdp1_mixed_precision_actor_cfg()
+    device = _test_device()
+
+    torch.manual_seed(7)
+    actor = _TinyMixedPrecisionModel().to(device)
+    rollout_bucket = _TinyMixedPrecisionModel().to(device)
+    apply_mixed_precision(rollout_bucket, actor_cfg)
+    assert rollout_bucket.backbone.weight.dtype == torch.bfloat16
+    assert rollout_bucket.head.weight.dtype == torch.float32
+
+    param_names = [name for name, _ in actor.named_parameters()]
+
+    async def _run_bucket_sync():
+        b_queue: asyncio.Queue = asyncio.Queue()
+
+        async def _noop_send(_data):
+            return None
+
+        bucket_syncer = BucketWeightSyncer(
+            bucket_size=1024 * 1024,
+            bucket_dtype=None,
+            bucket_device=str(device),
+            load_instant=True,
+        )
+        await bucket_syncer.init_sender(actor.state_dict(), param_names, _noop_send)
+        await bucket_syncer.sync(
+            actor.state_dict(), b_queue.put, policy_step=0, version=1
+        )
+        await bucket_syncer.apply(rollout_bucket, b_queue.get)
+
+    asyncio.run(_run_bucket_sync())
+    _assert_synced_mixed_precision_weights(rollout_bucket, actor)
+
+
+def test_apply_mixed_precision_patch_weight_sync_roundtrip():
+    import asyncio
+
+    from rlinf.hybrid_engines.fsdp.mixed_precision import apply_mixed_precision
+    from rlinf.hybrid_engines.weight_syncer.patch_syncer import PatchWeightSyncer
+
+    if not _has_accelerator():
+        pytest.skip("PatchWeightSyncer requires an accelerator device")
+
+    actor_cfg = _make_fsdp1_mixed_precision_actor_cfg()
+    accel_device = _test_device()
+
+    torch.manual_seed(7)
+    actor = _TinyMixedPrecisionModel().to(accel_device)
+    rollout_patch = _TinyMixedPrecisionModel().to(accel_device)
+    apply_mixed_precision(rollout_patch, actor_cfg)
+    param_names = [name for name, _ in actor.named_parameters()]
+
+    async def _run_patch_sync():
+        s2r: asyncio.Queue = asyncio.Queue()
+        r2s: asyncio.Queue = asyncio.Queue()
+        sender_patch = PatchWeightSyncer(
+            snapshot_device="cpu", delta_encoding=True, init_sync_enabled=True
+        )
+        receiver_patch = PatchWeightSyncer(
+            snapshot_device="cpu", delta_encoding=True, init_sync_enabled=True
+        )
+        await asyncio.gather(
+            sender_patch.init_sender(actor.state_dict(), param_names, s2r.put, r2s.get),
+            receiver_patch.init_receiver(rollout_patch.state_dict(), s2r.get, r2s.put),
+        )
+        with torch.no_grad():
+            actor.backbone.weight.add_(0.25)
+            actor.head.weight.add_(-0.125)
+        await asyncio.gather(
+            sender_patch.sync(actor.state_dict(), s2r.put, policy_step=0, version=1),
+            receiver_patch.apply(rollout_patch, s2r.get),
+        )
+
+    asyncio.run(_run_patch_sync())
+    _assert_synced_mixed_precision_weights(rollout_patch, actor)
+
+
+@pytest.mark.parametrize("match_actor_precision", [True, False])
+def test_multi_step_rollout_worker_init_worker_match_actor_precision(
+    monkeypatch, match_actor_precision
+):
+    import rlinf.hybrid_engines.fsdp.mixed_precision as mp_mod
+    from rlinf.workers.rollout.hf import huggingface_worker as hf_mod
+    from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+
+    apply_calls = 0
+    orig_apply_mixed_precision = mp_mod.apply_mixed_precision
+
+    def spy_apply_mixed_precision(model, actor_cfg):
+        nonlocal apply_calls
+        apply_calls += 1
+        return orig_apply_mixed_precision(model, actor_cfg)
+
+    monkeypatch.setattr(mp_mod, "apply_mixed_precision", spy_apply_mixed_precision)
+    monkeypatch.setattr(hf_mod, "get_model", lambda _cfg: _TinyMixedPrecisionModel())
+    monkeypatch.setattr(
+        hf_mod.PrefixRolloutRuntime, "build", staticmethod(lambda *a, **kw: None)
+    )
+
+    worker = object.__new__(MultiStepRolloutWorker)
+    worker._rank = 0
+    worker.model_cfg = OmegaConf.create({"model_type": "openpi"})
+    worker.cfg = OmegaConf.create(
+        {
+            "rollout": {
+                "match_actor_precision": match_actor_precision,
+                "model": {"model_type": "openpi"},
+                "enable_torch_compile": False,
+            },
+            "actor": _make_fsdp1_mixed_precision_actor_cfg(),
+            "runner": {},
+        }
+    )
+    for attr, val in (
+        ("value_only_bootstrap", False),
+        ("enable_opd", False),
+        ("enable_cuda_graph", False),
+        ("enable_offload", False),
+        ("enable_prefix", False),
+        ("prefix_runtime", None),
+        ("rlt_feature_model", None),
+        ("enable_rlt", False),
+        ("torch_device_type", "cpu"),
+        ("device", 0),
+        ("expert_model", None),
+        ("setup_sample_params", lambda: None),
+    ):
+        setattr(worker, attr, val)
+
+    worker.init_worker()
+
+    assert apply_calls == (1 if match_actor_precision else 0)
+    expected_backbone = torch.bfloat16 if match_actor_precision else torch.float32
+    assert worker.hf_model.backbone.weight.dtype == expected_backbone
+    assert worker.hf_model.head.weight.dtype == torch.float32
+    with torch.no_grad():
+        out = worker.hf_model(torch.randn(2, 4, dtype=expected_backbone))
+    assert out.dtype == torch.float32
+
+
+def test_resolve_openpi_embed_dtype():
+    from rlinf.models.embodiment.openpi import resolve_openpi_embed_dtype
+
+    assert resolve_openpi_embed_dtype(None, None) == torch.bfloat16
+    assert resolve_openpi_embed_dtype(None, "fp32") == torch.float32
+    assert resolve_openpi_embed_dtype(None, torch.float32) == torch.float32
+    assert resolve_openpi_embed_dtype("bf16", "fp32") == torch.bfloat16
+    assert resolve_openpi_embed_dtype("null", "fp32") == torch.bfloat16
+    assert resolve_openpi_embed_dtype(torch.float16, "fp32") == torch.float16
+
+
+def test_validate_rollout_match_actor_precision_config(monkeypatch):
+    from pathlib import Path
+
+    from hydra import compose, initialize_config_dir
+
+    import rlinf.config as config_mod
+    from rlinf.config import (
+        SupportedModel,
+        _validate_rollout_precision_cfg,
+        validate_cfg,
+        validate_embodied_cfg,
+    )
+
+    def make_cfg(**overrides):
+        base = {
+            "runner": {
+                "task_type": "embodied",
+                "only_eval": False,
+                "val_check_interval": -1,
+            },
+            "env": {"train": {}, "eval": {}},
+            "algorithm": {},
+            "rollout": {
+                "rollout_backend": "huggingface",
+                "match_actor_precision": True,
+                "model": {"precision": "fp32"},
+            },
+            "actor": {
+                "training_backend": "fsdp",
+                "model": {
+                    "model_type": "openpi",
+                    "precision": "fp32",
+                    "openpi": {"embed_dtype": "bf16"},
+                },
+                "fsdp_config": {
+                    "strategy": "fsdp",
+                    "sharding_strategy": "full_shard",
+                    "use_orig_params": True,
+                    "amp_autocast": {"enabled": False},
+                    "mixed_precision": {
+                        "param_dtype": "bf16",
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": "fp32",
+                        "cast_forward_inputs": False,
+                        "cast_root_forward_inputs": False,
+                    },
+                    "wrappers": {"projections": {"module_names": ["action_*proj"]}},
+                    "mixed_precision_policies": {
+                        "fp32": {
+                            "param_dtype": "fp32",
+                            "reduce_dtype": "fp32",
+                            "buffer_dtype": "fp32",
+                        }
+                    },
+                    "mixed_precision_rules": {"projections": "fp32"},
+                },
+            },
+            "weight_syncer": {"type": "patch"},
+        }
+        return OmegaConf.merge(OmegaConf.create(base), OmegaConf.create(overrides))
+
+    valid_openpi_cfg = make_cfg()
+    validate_fsdp_cfg(valid_openpi_cfg.actor)
+    _validate_rollout_precision_cfg(
+        valid_openpi_cfg, SupportedModel.OPENPI, only_eval=False
+    )
+
+    class _StubPlacement:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def get_world_size(self, _role: str) -> int:
+            return 1
+
+    monkeypatch.setattr(config_mod, "Cluster", lambda *args, **kwargs: None)
+    monkeypatch.setattr(config_mod, "EmbodiedComponentPlacement", _StubPlacement)
+    monkeypatch.setattr(config_mod, "HybridComponentPlacement", _StubPlacement)
+
+    config_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
+    monkeypatch.setenv("EMBODIED_PATH", str(config_dir.parent))
+    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        embodied_cfg = compose(
+            config_name="libero_spatial_ppo_openpi_quickstart",
+            overrides=[
+                "+hybrid_engines@actor.fsdp_config=openpi_fsdp",
+                "rollout.match_actor_precision=true",
+                "rollout.model.precision=fp32",
+                "actor.model.precision=fp32",
+                "+actor.model.openpi.embed_dtype=bf16",
+                "actor.fsdp_config.use_orig_params=true",
+                "actor.fsdp_config.mixed_precision.param_dtype=bf16",
+                "actor.fsdp_config.mixed_precision.reduce_dtype=fp32",
+                "actor.fsdp_config.mixed_precision.buffer_dtype=fp32",
+            ],
+        )
+    validate_fsdp_cfg(embodied_cfg.actor)
+    validate_embodied_cfg(embodied_cfg)
+
+    with pytest.raises(ValueError, match="rollout.model.precision"):
+        validate_embodied_cfg(
+            OmegaConf.merge(embodied_cfg, {"rollout": {"model": {"precision": "bf16"}}})
+        )
+    full_eval_rollout_model = OmegaConf.to_container(
+        embodied_cfg.actor.model, resolve=True
+    )
+    embodied_plain = OmegaConf.create(
+        OmegaConf.to_container(embodied_cfg, resolve=True)
+    )
+    for task_type, fn in (
+        ("embodied", validate_embodied_cfg),
+        ("embodied_eval", validate_cfg),
+    ):
+        with pytest.raises(ValueError, match="not supported when only_eval=True"):
+            fn(
+                OmegaConf.merge(
+                    embodied_plain,
+                    {
+                        "runner": {"task_type": task_type, "only_eval": True},
+                        "rollout": {"model": full_eval_rollout_model},
+                    },
+                )
+            )
+
+    minimal_cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "embodied", "only_eval": False},
+            "rollout": {"match_actor_precision": True},
+            "actor": {
+                "training_backend": "fsdp",
+                "model": {"model_type": "openpi", "precision": None},
+                "fsdp_config": {},
+            },
+        }
+    )
+    _validate_rollout_precision_cfg(minimal_cfg, SupportedModel.OPENPI, only_eval=False)
+    _validate_rollout_precision_cfg(
+        OmegaConf.merge(
+            minimal_cfg,
+            {"rollout": {"model": {"openpi": {"embed_dtype": "bf16"}}}},
+        ),
+        SupportedModel.OPENPI,
+        only_eval=False,
+    )
+    _validate_rollout_precision_cfg(
+        make_cfg(rollout={"match_actor_precision": False}),
+        SupportedModel.OPENVLA_OFT,
+        only_eval=False,
+    )
+    for valid_bucket_dtype in (None, "fp32", "FP32", "float32"):
+        _validate_rollout_precision_cfg(
+            make_cfg(
+                weight_syncer={
+                    "type": "bucket",
+                    "bucket": {"bucket_dtype": valid_bucket_dtype},
+                }
+            ),
+            SupportedModel.OPENPI,
+            only_eval=False,
+        )
+
+    with pytest.raises(ValueError, match="not supported when only_eval=True"):
+        _validate_rollout_precision_cfg(
+            make_cfg(), SupportedModel.OPENPI, only_eval=True
+        )
+    with pytest.raises(ValueError, match="currently only supports openpi"):
+        _validate_rollout_precision_cfg(
+            make_cfg(), SupportedModel.OPENVLA_OFT, only_eval=False
+        )
+
+    invalid_overrides = [
+        (
+            {"rollout": {"match_actor_precision": "true"}},
+            "Expected a boolean for rollout.match_actor_precision",
+        ),
+        (
+            {"rollout": {"rollout_backend": "phyai"}},
+            "rollout.rollout_backend='huggingface'",
+        ),
+        ({"actor": {"training_backend": "megatron"}}, "actor.training_backend='fsdp'"),
+        *(
+            (
+                {"actor": {"fsdp_config": {"strategy": bad_strategy}}},
+                "currently only supports actor.fsdp_config.strategy='fsdp'",
+            )
+            for bad_strategy in ("unknown", "fsdp2", " fsdp ")
+        ),
+        (
+            {"actor": {"fsdp_config": {"amp_autocast": {"enabled": True}}}},
+            "amp_autocast.enabled=False",
+        ),
+        *(
+            (
+                {"actor": {"fsdp_config": {"mixed_precision": {flag_key: bad_flag}}}},
+                "cast_root_forward_inputs=False and cast_forward_inputs=False",
+            )
+            for flag_key in ("cast_forward_inputs", "cast_root_forward_inputs")
+            for bad_flag in (True, None, 0)
+        ),
+        *(
+            (
+                {
+                    "weight_syncer": {
+                        "type": "bucket",
+                        "bucket": {"bucket_dtype": bad_dtype},
+                    }
+                },
+                "bucket_dtype to be null or fp32",
+            )
+            for bad_dtype in (32, "32", "32-true", "bf16", "bfloat16")
+        ),
+        ({"rollout": {"model": {"precision": None}}}, "rollout.model.precision"),
+        *(
+            (
+                {"rollout": {"model": {"openpi": {"embed_dtype": bad_embed}}}},
+                "rollout.model.openpi.embed_dtype",
+            )
+            for bad_embed in ("fp32", None)
+        ),
+    ]
+    for overrides, pattern in invalid_overrides:
+        with pytest.raises(ValueError, match=pattern):
+            _validate_rollout_precision_cfg(
+                make_cfg(**overrides), SupportedModel.OPENPI, only_eval=False
+            )
+
+
+def test_validate_cfg_and_offline_rollout_match_actor_precision(monkeypatch):
+    import rlinf.config as config_mod
+    from rlinf.config import validate_cfg, validate_offline_cfg
+
+    def make_offline_cfg(**overrides):
+        base = {
+            "runner": {
+                "task_type": "offline",
+                "only_eval": False,
+                "local_update_steps": 1,
+                "max_steps": 10,
+                "val_check_interval": -1,
+            },
+            "algorithm": {"gamma": 0.99},
+            "rollout": {
+                "rollout_backend": "huggingface",
+                "match_actor_precision": False,
+                "model": {"precision": "fp32"},
+            },
+            "actor": {
+                "training_backend": "fsdp",
+                "global_batch_size": 8,
+                "micro_batch_size": 4,
+                "seed": 42,
+                "model": {"model_type": "mlp_policy", "precision": "fp32"},
+                "fsdp_config": {
+                    "strategy": "fsdp",
+                    "amp_autocast": {"enabled": False},
+                    "mixed_precision": {
+                        "param_dtype": "bf16",
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": "fp32",
+                        "cast_forward_inputs": False,
+                        "cast_root_forward_inputs": False,
+                    },
+                },
+            },
+            "weight_syncer": {"type": "patch"},
+        }
+        return OmegaConf.merge(OmegaConf.create(base), OmegaConf.create(overrides))
+
+    validate_offline_cfg(make_offline_cfg())
+    validate_offline_cfg(
+        make_offline_cfg(actor={"model": {"model_type": "custom_offline_policy"}})
+    )
+    valid_openpi_offline_cfg = make_offline_cfg(
+        rollout={"match_actor_precision": True},
+        actor={
+            "model": {"model_type": "openpi"},
+            "fsdp_config": {
+                "sharding_strategy": "full_shard",
+                "use_orig_params": True,
+                "wrappers": {"projections": {"module_names": ["action_*proj"]}},
+                "mixed_precision_policies": {
+                    "fp32": {
+                        "param_dtype": "fp32",
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": "fp32",
+                    }
+                },
+                "mixed_precision_rules": {"projections": "fp32"},
+            },
+        },
+    )
+    validate_offline_cfg(valid_openpi_offline_cfg)
+    validate_fsdp_cfg(valid_openpi_offline_cfg.actor)
+
+    offline_invalid_cases = [
+        (
+            {
+                "rollout": {"match_actor_precision": True},
+                "actor": {
+                    "model": {"model_type": "openpi"},
+                    "fsdp_config": {"strategy": "fsdp2"},
+                },
+            },
+            "currently only supports actor.fsdp_config.strategy='fsdp'",
+        ),
+        (
+            {"rollout": {"match_actor_precision": "false"}},
+            "Expected a boolean for rollout.match_actor_precision",
+        ),
+        (
+            {"rollout": {"match_actor_precision": True}},
+            "currently only supports openpi",
+        ),
+        (
+            {
+                "rollout": {"match_actor_precision": True},
+                "actor": {"model": {"model_type": "custom_offline_policy"}},
+            },
+            "currently only supports openpi, got model_type='custom_offline_policy'",
+        ),
+        (
+            {
+                "runner": {"only_eval": True},
+                "rollout": {"match_actor_precision": True},
+                "actor": {"model": {"model_type": "custom_offline_policy"}},
+            },
+            "not supported when only_eval=True",
+        ),
+        (
+            {
+                "runner": {"only_eval": True},
+                "rollout": {"match_actor_precision": True},
+                "actor": {"model": {"model_type": "openpi"}},
+            },
+            "not supported when only_eval=True",
+        ),
+        (
+            {
+                "rollout": {"match_actor_precision": True},
+                "actor": {"model": {"model_type": "openpi"}},
+                "weight_syncer": {
+                    "type": "bucket",
+                    "bucket": {"bucket_dtype": "bfloat16"},
+                },
+            },
+            "bucket_dtype to be null or fp32",
+        ),
+    ]
+    for overrides, pattern in offline_invalid_cases:
+        with pytest.raises(ValueError, match=pattern):
+            validate_offline_cfg(make_offline_cfg(**overrides))
+
+    monkeypatch.setattr(config_mod, "Cluster", lambda *args, **kwargs: None)
+    for task_type in ("reasoning", "reasoning_eval", "coding_online_rl", "sft"):
+        for bad_val, pattern in (
+            (True, f"got task_type='{task_type}'"),
+            ("false", "Expected a boolean for rollout.match_actor_precision"),
+        ):
+            cfg = OmegaConf.create(
+                {
+                    "cluster": {"num_nodes": 1, "component_placement": {}},
+                    "runner": {"task_type": task_type},
+                    "rollout": {"match_actor_precision": bad_val},
+                }
+            )
+            with pytest.raises(ValueError, match=pattern):
+                validate_cfg(cfg)
+
+    offline_via_validate_cfg = OmegaConf.merge(
+        make_offline_cfg(rollout={"match_actor_precision": True}),
+        {"cluster": {"num_nodes": 1, "component_placement": {}}},
+    )
+    with pytest.raises(ValueError, match="currently only supports openpi"):
+        validate_cfg(offline_via_validate_cfg)
+
+
+def test_apply_mixed_precision_shared_buffer_parity(tmp_path):
+    """Verify shared-buffer ownership matches FSDP1 reversed pre-order."""
+    import copy
+
+    from rlinf.hybrid_engines.fsdp.mixed_precision import apply_mixed_precision
+
+    device = _test_device()
+
+    class UnwrappedSibling(nn.Module):
+        def __init__(self, shared_buf: torch.Tensor):
+            super().__init__()
+            self.register_buffer("buf", shared_buf)
+
+        def forward(self, x):
+            return x + self.buf.to(x.dtype)
+
+    class WrappedChild(nn.Module):
+        def __init__(self, shared_buf: torch.Tensor):
+            super().__init__()
+            self.lin = nn.Linear(4, 4)
+            self.register_buffer("buf", shared_buf)
+
+        def forward(self, x):
+            return self.lin(x) + self.buf.to(self.lin.weight.dtype)
+
+    class SharedBufModel(nn.Module):
+        _no_split_modules = ["Linear"]
+
+        def __init__(self):
+            super().__init__()
+            unwrapped_shared = torch.full((4,), 0.25, dtype=torch.float32)
+            sibling_shared_a = torch.full((4,), 0.5, dtype=torch.float32)
+            sibling_shared_b = torch.full((4,), -0.25, dtype=torch.float32)
+            self.earlier = UnwrappedSibling(unwrapped_shared)
+            self.later = WrappedChild(unwrapped_shared)
+            self.sib_bf16 = WrappedChild(sibling_shared_a)
+            self.sib_fp32 = WrappedChild(sibling_shared_a)
+            self.rev_fp32 = WrappedChild(sibling_shared_b)
+            self.rev_bf16 = WrappedChild(sibling_shared_b)
+
+        def forward(self, x):
+            h = self.earlier(x)
+            h = self.later(h)
+            h = self.sib_bf16(h.to(torch.bfloat16))
+            h = self.sib_fp32(h)
+            h = self.rev_fp32(h)
+            out = self.rev_bf16(h.to(torch.bfloat16))
+            return out, (
+                self.earlier.buf.dtype,
+                self.later.buf.dtype,
+                self.sib_bf16.buf.dtype,
+                self.sib_fp32.buf.dtype,
+                self.rev_fp32.buf.dtype,
+                self.rev_bf16.buf.dtype,
+            )
+
+    actor_cfg = OmegaConf.create(
+        {
+            "model": {"model_type": "openpi", "is_lora": False},
+            "fsdp_config": {
+                "use_orig_params": True,
+                "mixed_precision": {
+                    "param_dtype": "bf16",
+                    "reduce_dtype": "fp32",
+                    "buffer_dtype": "bf16",
+                    "cast_forward_inputs": False,
+                    "cast_root_forward_inputs": False,
+                },
+                "wrappers": {
+                    name: {"module_names": [name], "wrap_mode": "subtree"}
+                    for name in (
+                        "later",
+                        "sib_bf16",
+                        "sib_fp32",
+                        "rev_fp32",
+                        "rev_bf16",
+                    )
+                },
+                "mixed_precision_policies": {
+                    "fp32": {
+                        "param_dtype": "fp32",
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": "fp32",
+                    },
+                    "bf16": {
+                        "param_dtype": "bf16",
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": "bf16",
+                    },
+                },
+                "mixed_precision_rules": {
+                    "later": "fp32",
+                    "sib_bf16": "bf16",
+                    "sib_fp32": "fp32",
+                    "rev_fp32": "fp32",
+                    "rev_bf16": "bf16",
+                },
+            },
+        }
+    )
+
+    torch.manual_seed(17)
+    actor_base = SharedBufModel().to(device).eval()
+    actor_base.later.register_buffer("buf", actor_base.earlier.buf)
+    actor_base.sib_fp32.register_buffer("buf", actor_base.sib_bf16.buf)
+    actor_base.rev_bf16.register_buffer("buf", actor_base.rev_fp32.buf)
+    rollout = copy.deepcopy(actor_base).eval()
+    apply_mixed_precision(rollout, actor_cfg)
+    expected_buffer_dtypes = (
+        torch.float32,
+        torch.float32,
+        torch.float32,
+        torch.float32,
+        torch.bfloat16,
+        torch.bfloat16,
+    )
+    assert (
+        rollout.earlier.buf.dtype,
+        rollout.later.buf.dtype,
+        rollout.sib_bf16.buf.dtype,
+        rollout.sib_fp32.buf.dtype,
+        rollout.rev_fp32.buf.dtype,
+        rollout.rev_bf16.buf.dtype,
+    ) == expected_buffer_dtypes
+
+    with _single_rank_fsdp1(
+        tmp_path, "init_shared_buf", actor_base, actor_cfg, device
+    ) as fsdp_actor:
+        x = torch.randn(2, 4, device=device, dtype=torch.float32)
+        with torch.no_grad():
+            expected_out, expected_dtypes = fsdp_actor(x)
+            actual_out, actual_dtypes = rollout(x)
+
+        assert expected_dtypes == expected_buffer_dtypes
+        assert actual_dtypes == expected_buffer_dtypes
+        torch.testing.assert_close(actual_out, expected_out, rtol=0, atol=0)
 
 
 def test_fsdp_actors_forward_algorithm_cfg_and_seq_mean_token_sum_norm(monkeypatch):
@@ -4674,24 +5996,24 @@ def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
             w0 = muon_sub.param_groups[0]["params"][0]
             assert muon_sub.state[w0]["momentum_buffer"].full_tensor().norm() > 0
             assert opt.param_groups[0]["lr"] == pytest.approx(2.5e-3)
+        dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_fsdp2_muon_dcp_checkpoint_reshard_and_offload_multi_rank(tmp_path):
     ckpt_dir = str(tmp_path / "muon_dcp_ckpt")
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _fsdp2_muon_dcp_worker,
         args=(2, str(tmp_path / "r_2"), ckpt_dir, "save_and_resume"),
         nprocs=2,
-        join=True,
     )
     # Cross-world-size reshard: load 2-rank Muon DCP checkpoint on 1 rank.
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _fsdp2_muon_dcp_worker,
         args=(1, str(tmp_path / "r_1"), ckpt_dir, "reshard_load"),
         nprocs=1,
-        join=True,
     )
 
 
@@ -5784,6 +7106,67 @@ def test_activation_offload_post_copy_record_error_syncs_and_releases(monkeypatc
     pool.clear()
 
 
+def test_fsdp2_strategy_wrap_model_delegates_to_model_apply_fsdp2_hook(monkeypatch):
+    from rlinf.hybrid_engines.fsdp import FSDPModule
+    from rlinf.hybrid_engines.fsdp.strategy import fsdp2 as fsdp2_mod
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
+
+    cfg = OmegaConf.create(
+        {
+            "fsdp_config": {
+                "strategy": "fsdp2",
+                "cpu_offload": False,
+                "reshard_after_forward": True,
+                "mixed_precision": {
+                    "param_dtype": None,
+                    "reduce_dtype": None,
+                },
+            }
+        }
+    )
+    strategy = FSDP2Strategy(cfg=cfg, world_size=1)
+    sentinel_mesh = object()
+
+    class FakeFSDPModel(torch.nn.Module, FSDPModule):
+        def __new__(cls, *args, **kwargs):
+            return torch.nn.Module.__new__(cls)
+
+        def __init__(self, return_mode: str):
+            super().__init__()
+            self.return_mode = return_mode
+            self.seen_args = None
+
+        def apply_fsdp2(self, device_mesh, fsdp_config):
+            self.seen_args = (device_mesh, fsdp_config)
+            if self.return_mode == "fsdp":
+                return self
+            if self.return_mode == "plain":
+                return torch.nn.Linear(2, 2)
+            return None
+
+    fallback_calls = []
+
+    def fake_apply_fsdp2(module, **kwargs):
+        fallback_calls.append(module)
+        return module
+
+    monkeypatch.setattr(fsdp2_mod, "apply_fsdp2_to_model", fake_apply_fsdp2)
+
+    custom = FakeFSDPModel(return_mode="fsdp")
+    assert strategy.wrap_model(custom, sentinel_mesh) is custom
+    assert custom.seen_args == (sentinel_mesh, cfg.fsdp_config)
+    assert fallback_calls == []
+
+    passthrough = FakeFSDPModel(return_mode="none")
+    assert strategy.wrap_model(passthrough, sentinel_mesh) is passthrough
+    assert passthrough.seen_args == (sentinel_mesh, cfg.fsdp_config)
+    assert fallback_calls == [passthrough]
+
+    invalid = FakeFSDPModel(return_mode="plain")
+    with pytest.raises(TypeError, match="FSDPModule or None"):
+        strategy.wrap_model(invalid, sentinel_mesh)
+
+
 def _has_test_accelerator() -> bool:
     from rlinf.scheduler import Worker
 
@@ -6333,6 +7716,7 @@ def test_fsdp_model_manager_load_checkpoint_preserves_streamed_adamw(monkeypatch
     mgr.is_optimizer_offloaded = False
     mgr.model = torch.nn.Module()
     mgr.optimizer = opt
+    mgr._checkpoint_task = FSDPCheckpointTask()
     mgr.lr_scheduler = MagicMock()
     mgr.ema = None
 
@@ -6411,6 +7795,7 @@ def test_fsdp_model_manager_streamed_adamw_ema_and_critic_warmup():
     mgr.store_requires_grad_param_name = []
     mgr.optimizer_steps = 0
     mgr.critic_warmup_steps = 1
+    mgr._checkpoint_task = FSDPCheckpointTask()
     mgr.ema = MagicMock()
     mgr._strategy = MagicMock()
     mgr._strategy.clip_grad_norm_.return_value = 0.5
@@ -6829,7 +8214,6 @@ def test_ma_fsdp_run_training_pack_traj_valid_token_scale_reset(tmp_path, monkey
                 return None
 
             actor._load_weight_and_optimizer = _noop
-            actor._compute_rollout_metrics = _noop
             actor.get_rollout_metrics_group = _noop
             actor.get_step_batch = lambda ch: (copy.deepcopy(folded), [])
             seen_scales = []
@@ -7185,10 +8569,12 @@ def _check_fsdp_cross_dp_dynamic_batch_parity(rank: int, init_file: str, ref_pat
                 atol=1e-5,
                 rtol=1e-5,
             )
+            dist.barrier()
         finally:
             dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_fsdp_actor_dynamic_batch_cross_dp_rank_parity(tmp_path, monkeypatch):
     from rlinf.data.schema.reasoning_results import DynamicRolloutResult
     from rlinf.workers.actor.fsdp_actor_worker import compute_rollout_train_kl
@@ -7260,11 +8646,10 @@ def test_fsdp_actor_dynamic_batch_cross_dp_rank_parity(tmp_path, monkeypatch):
         },
         ref_path,
     )
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _check_fsdp_cross_dp_dynamic_batch_parity,
         args=(str(tmp_path / "fsdp_dp2"), ref_path),
         nprocs=2,
-        join=True,
     )
 
 
@@ -7500,3 +8885,1188 @@ def test_selective_gradient_checkpointing_ratios_and_safety():
     assert whole.llm.gradient_checkpointing is True
     assert whole.img.gradient_checkpointing is True
     assert mgr._logger.warning.called
+
+
+def test_ma_fsdp_actor_reinforce_score_centering_and_valid_token_scale(monkeypatch):
+    import math
+    from unittest.mock import MagicMock
+
+    from rlinf.algorithms.registry import get_loss_agg_func
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
+    from rlinf.scheduler import Worker
+    from rlinf.utils.metric_utils import (
+        append_to_dict,
+        finalize_token_weighted_metrics,
+        pop_token_weighted_metrics,
+    )
+    from rlinf.utils.placement import PlacementMode
+    from rlinf.utils.utils import masked_mean
+    from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 1)
+
+    def _build_actor(
+        *,
+        dynamic: bool,
+        grad_accum: int,
+        loss_type: str = "reinforce",
+        score_centering: bool = True,
+    ):
+        actor = _multi_turn_actor(dynamic=dynamic)
+        actor.task_type = "reasoning"
+        actor.gradient_accumulation = grad_accum
+        actor.calculate_entropy = actor.calculate_entropy_loss = False
+        actor.kl_beta = 0.0
+        actor.kl_penalty_type = "low_var_kl"
+        actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+        actor._strategy = FSDPStrategy(
+            OmegaConf.create({"fsdp_config": {"enable_gradient_accumulation": False}}),
+            1,
+        )
+        actor.loss_scale_fns = []
+        actor.pack_traj = False
+        actor._score_centering = score_centering
+        actor.cfg.algorithm.update(
+            {
+                "loss_type": loss_type,
+                "loss_agg_func": "token-mean",
+                "score_centering": score_centering,
+                "use_valid_token_scale": True,
+                "loss_scales": [],
+                "ratio_clip_eps": 0.2,
+            }
+        )
+        actor.loss_agg_func = get_loss_agg_func("token-mean")
+        return actor
+
+    def _make_batch(seq_specs, *, include_rollout_lps: bool = False):
+        result = DynamicRolloutResult(
+            num_sequence=len(seq_specs),
+            group_size=1,
+            idx_to_traj=list(range(len(seq_specs))),
+            input_ids=[spec["ids"] for spec in seq_specs],
+            prompt_lengths=[spec["prompt_len"] for spec in seq_specs],
+            response_lengths=[
+                len(spec["ids"]) - spec["prompt_len"] for spec in seq_specs
+            ],
+            is_end=[True] * len(seq_specs),
+            rewards=[spec["adv"] for spec in seq_specs],
+            rollout_logprobs=(
+                [[-0.5] * (len(spec["ids"]) - spec["prompt_len"]) for spec in seq_specs]
+                if include_rollout_lps
+                else None
+            ),
+            rollout_topk_ids=[spec["topk_ids"] for spec in seq_specs],
+            rollout_topk_logprobs=[spec["topk_lps"] for spec in seq_specs],
+        )
+        batch = result.to_actor_batch()
+        batch["advantages"] = [
+            torch.full((len(spec["ids"]),), spec["adv"], dtype=torch.float32)
+            for spec in seq_specs
+        ]
+        batch["loss_scales"] = [
+            torch.ones(len(spec["ids"]), dtype=torch.float32) for spec in seq_specs
+        ]
+        return batch
+
+    specs = [
+        {
+            "ids": [1, 3, 5, 7, 9, 11],
+            "prompt_len": 3,
+            "adv": 1.2,
+            "topk_ids": [[7, 2, 4], [9, 6, 8], [11, 1, 3]],
+            "topk_lps": [[-0.4, -1.3, -2.0], [-0.5, -1.1, -1.9], [-0.3, -1.4, -2.2]],
+        },
+        {
+            "ids": [2, 4, 6, 8, 10, 12, 14, 16, 18, 20],
+            "prompt_len": 3,
+            "adv": -0.7,
+            "topk_ids": [
+                [8, 1, 2],
+                [10, 3, 4],
+                [12, 5, 6],
+                [14, 7, 8],
+                [16, 9, 10],
+                [18, 11, 12],
+                [20, 13, 14],
+            ],
+            "topk_lps": [
+                [-0.6, -1.2, -1.8],
+                [-0.5, -1.4, -2.1],
+                [-0.4, -1.3, -2.0],
+                [-0.7, -1.1, -1.7],
+                [-0.3, -1.5, -2.3],
+                [-0.5, -1.2, -1.9],
+                [-0.4, -1.6, -2.2],
+            ],
+        },
+    ]
+    empty_spec = {
+        "ids": [1, 2],
+        "prompt_len": 2,
+        "adv": 0.0,
+        "topk_ids": [],
+        "topk_lps": [],
+    }
+
+    full_batch = _make_batch(specs)
+    mb0 = _make_batch([specs[0]])
+    mb1 = _make_batch([specs[1]])
+    mb_empty = _make_batch([empty_spec])
+
+    # 1. Two unequal-length micro-batches + an all-empty padded micro-batch match a
+    # single combined pass under use_valid_token_scale=True (REINFORCE + score centering).
+    actor_ref = _build_actor(dynamic=False, grad_accum=1)
+    loss_ctx_ref = actor_ref._build_microbatch_loss_context(full_batch, 1)
+    assert loss_ctx_ref.mode == "token_mean"
+    assert float(loss_ctx_ref.global_valid_tokens) == pytest.approx(10.0)
+    metrics_ref = actor_ref.forward_backward_batch(
+        0, full_batch, 1, loss_ctx=loss_ctx_ref
+    )
+
+    actor_split = _build_actor(dynamic=False, grad_accum=3)
+    loss_ctx_split = actor_split._build_microbatch_loss_context(full_batch, 3)
+    m0 = actor_split.forward_backward_batch(0, mb0, 3, loss_ctx=loss_ctx_split)
+    m1 = actor_split.forward_backward_batch(1, mb1, 3, loss_ctx=loss_ctx_split)
+    m2 = actor_split.forward_backward_batch(2, mb_empty, 3, loss_ctx=loss_ctx_split)
+
+    for (name, p_ref), (_, p_split) in zip(
+        actor_ref.model.named_parameters(), actor_split.model.named_parameters()
+    ):
+        assert torch.allclose(p_split.grad, p_ref.grad, atol=1e-5, rtol=1e-5), (
+            f"use_valid_token_scale gradient mismatch on {name}"
+        )
+
+    avg_policy_loss = (
+        m0["actor/policy_loss"].item()
+        + m1["actor/policy_loss"].item()
+        + m2["actor/policy_loss"].item()
+    ) / 3.0
+    assert avg_policy_loss == pytest.approx(
+        metrics_ref["actor/policy_loss"].item(), rel=1e-5, abs=1e-5
+    )
+
+    ref_mbs_list: dict = {}
+    append_to_dict(ref_mbs_list, dict(metrics_ref))
+    ref_weighted = finalize_token_weighted_metrics(
+        pop_token_weighted_metrics(ref_mbs_list)
+    )
+    split_mbs_list: dict = {}
+    for m_item in (m0, m1, m2):
+        append_to_dict(split_mbs_list, dict(m_item))
+    split_weighted = finalize_token_weighted_metrics(
+        pop_token_weighted_metrics(split_mbs_list)
+    )
+    for key in (
+        "actor/sc_correction",
+        "actor/sc_sampler_head_mass",
+        "actor/sc_train_head_mass",
+    ):
+        assert key in ref_weighted
+        assert math.isfinite(ref_weighted[key])
+        assert split_weighted[key] == pytest.approx(
+            ref_weighted[key], rel=1e-5, abs=1e-5
+        )
+
+    # 2. use_valid_token_scale=True also matches global token-mean for PPO/GRPO ("actor").
+    ppo_full = _make_batch(specs, include_rollout_lps=True)
+    ppo_mb0 = _make_batch([specs[0]], include_rollout_lps=True)
+    ppo_mb1 = _make_batch([specs[1]], include_rollout_lps=True)
+    ppo_ref = _build_actor(
+        dynamic=False, grad_accum=1, loss_type="actor", score_centering=False
+    )
+    ppo_ctx_ref = ppo_ref._build_microbatch_loss_context(ppo_full, 1)
+    ppo_metrics_ref = ppo_ref.forward_backward_batch(
+        0, ppo_full, 1, loss_ctx=ppo_ctx_ref
+    )
+
+    ppo_split = _build_actor(
+        dynamic=False, grad_accum=2, loss_type="actor", score_centering=False
+    )
+    ppo_ctx_split = ppo_split._build_microbatch_loss_context(ppo_full, 2)
+    pm0 = ppo_split.forward_backward_batch(0, ppo_mb0, 2, loss_ctx=ppo_ctx_split)
+    pm1 = ppo_split.forward_backward_batch(1, ppo_mb1, 2, loss_ctx=ppo_ctx_split)
+    for (name, p_ref), (_, p_split) in zip(
+        ppo_ref.model.named_parameters(), ppo_split.model.named_parameters()
+    ):
+        assert torch.allclose(p_split.grad, p_ref.grad, atol=1e-5, rtol=1e-5), (
+            f"PPO use_valid_token_scale gradient mismatch on {name}"
+        )
+    assert 0.5 * (
+        pm0["actor/policy_loss"].item() + pm1["actor/policy_loss"].item()
+    ) == pytest.approx(ppo_metrics_ref["actor/policy_loss"].item(), rel=1e-5, abs=1e-5)
+
+    # 3. Packed dynamic_batch_size=True matches padded gradients and loss (with 0-resp row).
+    mixed_batch = _make_batch([empty_spec, *specs])
+    actor_packed = _build_actor(dynamic=True, grad_accum=1)
+    loss_ctx_packed = actor_packed._build_microbatch_loss_context(mixed_batch, 1)
+    metrics_packed = actor_packed.forward_backward_batch(
+        0, mixed_batch, 1, loss_ctx=loss_ctx_packed
+    )
+    assert metrics_packed["actor/policy_loss"].item() == pytest.approx(
+        metrics_ref["actor/policy_loss"].item(), rel=1e-5, abs=1e-5
+    )
+    for (name, p_ref), (_, p_packed) in zip(
+        actor_ref.model.named_parameters(), actor_packed.model.named_parameters()
+    ):
+        assert torch.allclose(p_packed.grad, p_ref.grad, atol=1e-5, rtol=1e-5), (
+            f"packed vs padded score-centering gradient mismatch on {name}"
+        )
+
+    # 4. Multi-rank DP scaling reduces global valid tokens over the default WORLD group.
+    seen_groups = []
+
+    def _fake_all_reduce(tensor, op=None, group=None):
+        seen_groups.append(group)
+        tensor.mul_(2.0)
+
+    actor_dp = _build_actor(dynamic=False, grad_accum=1)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            torch.distributed,
+            "get_world_size",
+            lambda group=None: 2 if group is None else 1,
+        )
+        mp.setattr(torch.distributed, "get_backend", lambda group=None: "gloo")
+        mp.setattr(torch.distributed, "all_reduce", _fake_all_reduce)
+        dp_ctx = actor_dp._build_microbatch_loss_context(full_batch, 1)
+        assert float(dp_ctx.global_valid_tokens) == pytest.approx(20.0)
+        assert seen_groups == [None]
+        dp_metrics = actor_dp.forward_backward_batch(0, full_batch, 1, loss_ctx=dp_ctx)
+        # On 2 identical ranks (10 tokens each, 20 global), valid_token_scale = 10/20 * 2 * 1 = 1.0.
+        assert dp_metrics["actor/policy_loss"].item() == pytest.approx(
+            metrics_ref["actor/policy_loss"].item(), rel=1e-5, abs=1e-5
+        )
+
+    # 5. Missing rollout_topk_ids fails fast when score_centering=True.
+    missing_batch = {
+        k: v
+        for k, v in full_batch.items()
+        if k not in ("rollout_topk_ids", "rollout_topk_logprobs")
+    }
+    actor_fail = _build_actor(dynamic=False, grad_accum=1)
+    with pytest.raises(RuntimeError, match="rollout_topk_ids"):
+        actor_fail.forward_backward_batch(0, missing_batch, 1)
+
+    # 6. MAFSDPActor.__init__ accepts configs omitting algorithm.loss_type and
+    # case-insensitive token-mean, while MicrobatchLossContext rejects invalid
+    # use_valid_token_scale + loss_agg_func combinations.
+    with monkeypatch.context() as mp:
+        mp.setattr(Worker, "__init__", lambda self: None)
+        mp.setattr(FSDPModelManager, "__init__", lambda self, *a, **kw: None)
+        placement = MagicMock()
+        placement.is_disaggregated = True
+        placement.has_dedicated_actor_inference = False
+        placement.placement_mode = PlacementMode.DISAGGREGATED
+
+        def _init_cfg(**alg_overrides):
+            return OmegaConf.create(
+                {
+                    "runner": {
+                        "task_type": "reasoning",
+                        "enable_dynamic_batch_size": False,
+                        "max_tokens_per_mbs": 1024,
+                    },
+                    "data": {"max_prompt_length": 64, "rollout_batch_size": 2},
+                    "algorithm": {
+                        "group_size": 1,
+                        "n_minibatches": 1,
+                        "calculate_entropy": False,
+                        "entropy_bonus": 0.0,
+                        "kl_beta": 0.0,
+                        "kl_penalty_type": "low_var_kl",
+                        "loss_agg_func": "token-mean",
+                        "loss_scales": [],
+                        **alg_overrides,
+                    },
+                    "agentloop": {"is_dynamic_rollout_batch": True},
+                    "rollout": {"group_name": "RolloutGroup"},
+                    "actor": {
+                        "micro_batch_size": 1,
+                        "enable_dp_load_balance": False,
+                        "enable_offload": False,
+                        "model": {"encoder_seq_length": 128},
+                    },
+                }
+            )
+
+        actor_no_loss_type = MAFSDPActor.__new__(MAFSDPActor)
+        actor_no_loss_type._world_size = 1
+        actor_no_loss_type._rank = 0
+        MAFSDPActor.__init__(actor_no_loss_type, _init_cfg(), placement)
+        assert actor_no_loss_type._score_centering is False
+
+        actor_upper_agg = MAFSDPActor.__new__(MAFSDPActor)
+        actor_upper_agg._world_size = 1
+        actor_upper_agg._rank = 0
+        MAFSDPActor.__init__(
+            actor_upper_agg,
+            _init_cfg(use_valid_token_scale=True, loss_agg_func="TOKEN-MEAN"),
+            placement,
+        )
+        assert actor_upper_agg.loss_agg_func is masked_mean
+
+        actor_bad_agg = MAFSDPActor.__new__(MAFSDPActor)
+        actor_bad_agg._world_size = 1
+        actor_bad_agg._rank = 0
+        MAFSDPActor.__init__(
+            actor_bad_agg,
+            _init_cfg(
+                use_valid_token_scale=True,
+                loss_agg_func="seq-mean-token-mean",
+            ),
+            placement,
+        )
+        with pytest.raises(ValueError, match="loss_agg_func='token-mean'"):
+            actor_bad_agg._build_microbatch_loss_context(full_batch, 1)
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_ma_fsdp_forward_batch_multimodal_none_rows_and_mm_token_type_ids(dynamic):
+    """MAFSDPActor.forward_batch handles None multi_modal_inputs rows (mixed or
+    DP-padded) and aligns/pads mm_token_type_ids with input_ids in both modes."""
+    actor = _multi_turn_actor(dynamic)
+    captured_kwargs: list[dict] = []
+    orig_model = actor.model
+
+    class _CapturingModel(nn.Module):
+        def forward(
+            self,
+            input_ids,
+            position_ids,
+            attention_mask=None,
+            mm_token_type_ids=None,
+            **kwargs,
+        ):
+            captured = dict(kwargs)
+            if mm_token_type_ids is not None:
+                captured["mm_token_type_ids"] = mm_token_type_ids
+            captured_kwargs.append(
+                {
+                    "input_ids_shape": tuple(input_ids.shape),
+                    "kwargs": captured,
+                }
+            )
+            return orig_model(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                attention_mask=attention_mask,
+            )
+
+    actor.model = _CapturingModel()
+
+    # Row 0 is None (text-only / DP-padded), Row 1 has vision tensors + mm_token_type_ids,
+    # Row 2 is None (DP-padded dummy of length 1).
+    batch = {
+        "input_ids": [
+            torch.tensor([1, 2, 3], dtype=torch.long),
+            torch.tensor([4, 5, 6, 7, 8], dtype=torch.long),
+            torch.tensor([0], dtype=torch.long),
+        ],
+        "position_ids": [
+            torch.arange(3, dtype=torch.long),
+            torch.arange(5, dtype=torch.long),
+            torch.arange(1, dtype=torch.long),
+        ],
+        "multi_modal_inputs": [
+            None,
+            {
+                "pixel_values": torch.ones((2, 4), dtype=torch.float32),
+                "image_grid_thw": torch.tensor([[1, 2, 2]], dtype=torch.long),
+                "mm_token_type_ids": torch.tensor([1, 1, 0, 0, 0], dtype=torch.long),
+            },
+            None,
+        ],
+    }
+    logprobs = actor.forward_batch(batch)
+    assert [len(row) for row in logprobs] == [3, 5, 1]
+    seen = captured_kwargs[-1]
+    mm_kw = seen["kwargs"]
+    assert mm_kw["pixel_values"].shape == (2, 4)
+    assert mm_kw["image_grid_thw"].shape == (1, 3)
+    assert tuple(mm_kw["mm_token_type_ids"].shape) == seen["input_ids_shape"]
+    if dynamic:
+        assert mm_kw["mm_token_type_ids"].tolist() == [[0, 0, 0, 1, 1, 0, 0, 0, 0]]
+    else:
+        assert mm_kw["mm_token_type_ids"].tolist() == [
+            [0, 0, 0, 0, 0],
+            [1, 1, 0, 0, 0],
+            [0, 0, 0, 0, 0],
+        ]
+
+    # All-None multi_modal_inputs passes no multimodal kwargs to the model.
+    all_none_batch = {
+        "input_ids": [torch.tensor([1, 2], dtype=torch.long)],
+        "position_ids": [torch.arange(2, dtype=torch.long)],
+        "multi_modal_inputs": [None],
+    }
+    actor.forward_batch(all_none_batch)
+    assert captured_kwargs[-1]["kwargs"] == {"use_cache": False}
+
+
+@pytest.mark.parametrize("image_device", [None, "cuda"])
+def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch, image_device):
+    """MAFSDPActor._receive_rollout_result skips AutoProcessor on text payloads
+    and lazily loads it once when a multimodal GroupDelivery arrives."""
+    import hashlib
+    import io
+
+    from PIL import Image
+
+    from rlinf.data.schema.reasoning_results import GroupDelivery, PayloadRef
+    from rlinf.workers.rollout.session_server.payload import GroupPayload, PayloadPart
+
+    load_calls: list[tuple[str, bool]] = []
+
+    class _FakeImageProcessor:
+        merge_size = 2
+
+        def __call__(self, *, images, return_tensors="pt", device=None):
+            del return_tensors
+            assert device == image_device
+            return {
+                "pixel_values": torch.ones((len(images), 3), dtype=torch.float32),
+                "image_grid_thw": torch.tensor([[1, 2, 2]] * len(images)),
+            }
+
+    class _FakeProcessor:
+        image_token_id = 65
+        image_processor = _FakeImageProcessor()
+
+    fake_proc = _FakeProcessor()
+    import transformers
+
+    monkeypatch.setattr(
+        transformers.AutoProcessor,
+        "from_pretrained",
+        classmethod(
+            lambda cls, path, trust_remote_code=True: (
+                load_calls.append((path, trust_remote_code)) or fake_proc
+            )
+        ),
+    )
+
+    actor = _multi_turn_actor(False)
+    actor._mm_processor = None
+    actor._mm_image_cache = {}
+    actor._blob_client_pool = None
+    actor.cfg = OmegaConf.create(
+        {
+            "algorithm": {"recompute_logprobs": False},
+            "data": {"pixel_dtype": "bf16"},
+            "actor": {
+                "model": {
+                    "model_path": "/fake/vlm",
+                    "trust_remote_code": True,
+                }
+            },
+        }
+    )
+
+    class _PayloadCh:
+        name = "Payload"
+
+        def __init__(self, items):
+            self._items = dict(items)
+
+        def get(self, key):
+            return self._items[key]
+
+        def remove_key(self, key, async_op=False):
+            del async_op
+            self._items.pop(key, None)
+
+    class _InCh:
+        def __init__(self, item):
+            self._item = item
+
+        def get(self):
+            return self._item
+
+    def _make_group(group_id: int, *, image_blobs=None, **turn_kwargs) -> GroupPayload:
+        return GroupPayload(
+            group_id=group_id,
+            image_blobs=image_blobs,
+            parts=[
+                PayloadPart(
+                    group_id=group_id,
+                    traj_index=0,
+                    turn_index=0,
+                    version_start=1,
+                    weight_version=1,
+                    finish_reason={"type": "stop"},
+                    **turn_kwargs,
+                ),
+                PayloadPart(
+                    group_id=group_id,
+                    traj_index=-1,
+                    turn_index=-1,
+                    input_ids=[],
+                    output_ids=[],
+                    logprobs=None,
+                    version_start=1,
+                    weight_version=1,
+                    finish_reason={},
+                    last=True,
+                    rewards=[1.0],
+                    verdicts={
+                        0: {
+                            "kept_lens": {0: 1},
+                            "continues_prev": [False],
+                            "is_end": {0: True},
+                            "not_training": {},
+                            "extra_fields_train": {},
+                        }
+                    },
+                ),
+            ],
+        )
+
+    if image_device is not None:
+        actor.cfg.data.image_processor_device = image_device
+
+    # 1. Token-ID GroupDelivery does NOT trigger AutoProcessor loading.
+    actor._payload_channels = [
+        _PayloadCh(
+            {1: _make_group(1, input_ids=[1, 2], output_ids=[3], logprobs=[-0.1])}
+        )
+    ]
+    text_res = actor._receive_rollout_result(
+        _InCh(
+            GroupDelivery(
+                group_id=1,
+                task_name="text",
+                payload_ref=PayloadRef(locator="channel://Payload", key=1),
+            )
+        )
+    )
+    assert text_res.input_ids == [[1, 2, 3]]
+    assert load_calls == []
+
+    # 2. Multimodal GroupDelivery lazily loads AutoProcessor once and applies cfg.data.pixel_dtype.
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), color=(1, 2, 3)).save(buf, format="PNG")
+    img_bytes = buf.getvalue()
+    img_hash = hashlib.sha256(img_bytes).hexdigest()
+    mm_payload = _make_group(
+        2,
+        image_blobs={img_hash: img_bytes},
+        input_ids=[65, 66],
+        output_ids=[99],
+        logprobs=[-0.2],
+        image_hashes=[img_hash],
+        prompt_tokens=2,
+    )
+    actor._payload_channels = [_PayloadCh({2: mm_payload})]
+    mm_res = actor._receive_rollout_result(
+        _InCh(
+            GroupDelivery(
+                group_id=2,
+                task_name="vlm",
+                payload_ref=PayloadRef(locator="channel://Payload", key=2),
+            )
+        )
+    )
+    assert load_calls == [("/fake/vlm", True)]
+    assert mm_res.multi_modal_inputs is not None
+    assert mm_res.multi_modal_inputs[0]["pixel_values"].shape == (1, 3)
+    assert mm_res.multi_modal_inputs[0]["pixel_values"].dtype == torch.bfloat16
+
+
+def _build_tiny_qwen3_vl():
+    try:
+        import transformers
+        from transformers import Qwen3VLConfig, Qwen3VLForConditionalGeneration
+    except ImportError:
+        pytest.skip("transformers without Qwen3VL support")
+
+    text_cfg = {
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "vocab_size": 200,
+    }
+    if int(transformers.__version__.split(".")[0]) >= 5:
+        text_cfg["rope_parameters"] = {
+            "rope_theta": 10000.0,
+            "mrope_section": [2, 3, 3],
+        }
+    else:
+        text_cfg["rope_theta"] = 10000.0
+        text_cfg["rope_scaling"] = {
+            "rope_type": "default",
+            "mrope_section": [2, 3, 3],
+        }
+
+    cfg = Qwen3VLConfig(
+        text_config=text_cfg,
+        vision_config={
+            "depth": 1,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_heads": 4,
+            "out_hidden_size": 64,
+            "patch_size": 4,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2,
+            "deepstack_visual_indexes": [0],
+        },
+        image_token_id=150,
+        video_token_id=151,
+        vision_start_token_id=152,
+        vision_end_token_id=153,
+    )
+    torch.manual_seed(0)
+    return Qwen3VLForConditionalGeneration(cfg)
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_ma_fsdp_forward_batch_qwen_vl_mrope_position_ids(dynamic):
+    """MAFSDPActor.forward_batch preserves true 3D M-RoPE on Qwen-VL models
+    instead of bypassing compute_3d_position_ids with 2D sequential positions."""
+    pytest.importorskip("transformers")
+    model = _build_tiny_qwen3_vl().eval()
+    actor = _multi_turn_actor(dynamic)
+    actor.model = model
+    actor.cfg.algorithm.sampling_params.temperature = 1.0
+    use_mm_types = actor._accepts_mm_token_type_ids()
+
+    img_ids = torch.tensor([1, 152, 150, 150, 150, 150, 153, 2, 3], dtype=torch.long)
+    txt_ids = torch.tensor([1, 5, 6, 7], dtype=torch.long)
+    mm_types = torch.tensor([0, 0, 1, 1, 1, 1, 0, 0, 0], dtype=torch.long)
+    torch.manual_seed(42)
+    pix = torch.randn(16, 96)
+    grid = torch.tensor([[1, 4, 4]], dtype=torch.long)
+    mm_type_kw = {"mm_token_type_ids": mm_types.unsqueeze(0)} if use_mm_types else {}
+
+    with torch.no_grad():
+        ref_img_logits = model(
+            input_ids=img_ids.unsqueeze(0),
+            attention_mask=torch.ones((1, img_ids.numel()), dtype=torch.bool),
+            position_ids=None,
+            pixel_values=pix,
+            image_grid_thw=grid,
+            use_cache=False,
+            **mm_type_kw,
+        ).logits
+        ref_img_lps = torch.cat(
+            (
+                torch.zeros(1),
+                actor.compute_logprobs(
+                    ref_img_logits[:, :-1, :], img_ids.unsqueeze(0)[:, 1:]
+                )[0],
+            )
+        )
+        # Confirm naive 2D position_ids actually diverges on this model.
+        naive_2d_logits = model(
+            input_ids=img_ids.unsqueeze(0),
+            attention_mask=torch.ones((1, img_ids.numel()), dtype=torch.bool),
+            position_ids=torch.arange(img_ids.numel()).unsqueeze(0),
+            pixel_values=pix,
+            image_grid_thw=grid,
+            use_cache=False,
+            **mm_type_kw,
+        ).logits
+        assert (ref_img_logits - naive_2d_logits).abs().max().item() > 1e-2
+
+        img_mm = {"pixel_values": pix, "image_grid_thw": grid}
+        if use_mm_types:
+            img_mm["mm_token_type_ids"] = mm_types
+        batch = {
+            "input_ids": [img_ids, txt_ids],
+            "position_ids": [
+                torch.arange(img_ids.numel(), dtype=torch.long),
+                torch.arange(txt_ids.numel(), dtype=torch.long),
+            ],
+            "multi_modal_inputs": [img_mm, None],
+        }
+        actual = actor.forward_batch(batch)
+        torch.testing.assert_close(actual[0], ref_img_lps, atol=1e-5, rtol=1e-5)
+        if not dynamic:
+            ref_txt_logits = model(
+                input_ids=txt_ids.unsqueeze(0),
+                attention_mask=torch.ones((1, txt_ids.numel()), dtype=torch.bool),
+                position_ids=None,
+                use_cache=False,
+            ).logits
+            ref_txt_lps = torch.cat(
+                (
+                    torch.zeros(1),
+                    actor.compute_logprobs(
+                        ref_txt_logits[:, :-1, :], txt_ids.unsqueeze(0)[:, 1:]
+                    )[0],
+                )
+            )
+            torch.testing.assert_close(actual[1], ref_txt_lps, atol=1e-5, rtol=1e-5)
+
+
+def _require_cpu_fsdp2_qwen3_vl():
+    import importlib.util
+
+    from packaging.version import Version
+
+    pytest.importorskip("transformers")
+    pytest.importorskip("torch.distributed.fsdp")
+    if Version(torch.__version__.split("+")[0]) < Version("2.9.0"):
+        pytest.skip(
+            "CPU FSDP2 Gloo forward/backward tests require PyTorch >= 2.9 "
+            "(2.6 lacks CPU Stream.record_event; <=2.8 Gloo ReduceOp.AVG sums)"
+        )
+    if importlib.util.find_spec("torch_musa") is not None:
+        pytest.skip("torch_musa FSDP2 forward/backward hooks assume MUSA streams")
+    try:
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.fsdp import fully_shard
+        from transformers import Qwen3VLConfig
+    except ImportError:
+        pytest.skip("requires FSDP2 fully_shard, init_device_mesh, and Qwen3VLConfig")
+    del fully_shard, init_device_mesh, Qwen3VLConfig
+
+
+def _ma_fsdp2_multimodal_visual_sync_worker(rank, dynamic, rendezvous):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        # Compute single-rank unsharded reference grads (divided by world_size=2
+        # because FSDP2 averages grads across ranks and rank 1's loss is 0).
+        ref_model = _build_tiny_qwen3_vl()
+        ref_actor = _multi_turn_actor(dynamic)
+        ref_actor.model = ref_model
+        ref_actor.cfg.algorithm.sampling_params.temperature = 1.0
+        img_ids = torch.tensor(
+            [1, 152, 150, 150, 150, 150, 153, 2, 3], dtype=torch.long
+        )
+        mm_types = torch.tensor([0, 0, 1, 1, 1, 1, 0, 0, 0], dtype=torch.long)
+        torch.manual_seed(7)
+        pix = torch.randn(16, 96)
+        grid = torch.tensor([[1, 4, 4]], dtype=torch.long)
+        img_mm = {"pixel_values": pix, "image_grid_thw": grid}
+        if ref_actor._accepts_mm_token_type_ids():
+            img_mm["mm_token_type_ids"] = mm_types
+        img_batch = {
+            "input_ids": [img_ids],
+            "position_ids": [torch.arange(img_ids.numel(), dtype=torch.long)],
+            "multi_modal_inputs": [img_mm],
+        }
+        ref_actor._dummy_visual_modalities = lambda *args, **kwargs: ()
+        ref_lps = ref_actor.forward_batch(img_batch)
+        ref_lps[0][7:].sum().backward()
+        ref_grads = {
+            name: (p.grad.detach().clone() / 2.0 if p.grad is not None else None)
+            for name, p in ref_model.named_parameters()
+        }
+
+        mesh = init_device_mesh("cpu", (2,))
+        model = _build_tiny_qwen3_vl()
+        for blk in model.model.visual.blocks:
+            fully_shard(blk, mesh=mesh)
+        for layer in model.model.language_model.layers:
+            fully_shard(layer, mesh=mesh)
+        fully_shard(model, mesh=mesh)
+
+        actor = _multi_turn_actor(dynamic)
+        actor.model = model
+        actor.cfg.algorithm.sampling_params.temperature = 1.0
+
+        if rank == 0:
+            batch = img_batch
+        else:
+            # DP-padded dummy 1-token row with None multi_modal_inputs.
+            batch = {
+                "input_ids": [torch.tensor([0], dtype=torch.long)],
+                "position_ids": [torch.tensor([0], dtype=torch.long)],
+                "multi_modal_inputs": [None],
+            }
+
+        # 1. Inference (no_grad) forward across ranks must not deadlock.
+        with torch.no_grad():
+            inf_lps = actor.forward_batch(batch)
+        assert len(inf_lps) == 1 and len(inf_lps[0]) == len(batch["input_ids"][0])
+
+        # 2. Training forward + backward must synchronize sharded visual tower
+        #    with zero gradient distortion from the dummy visual row.
+        lps = actor.forward_batch(batch)
+        loss = lps[0][7:].sum() if rank == 0 else lps[0].sum() * 0.0
+        loss.backward()
+        checked_visual = 0
+        for name, p in model.named_parameters():
+            expected = ref_grads[name]
+            if expected is None:
+                continue
+            assert p.grad is not None, f"missing grad for {name}"
+            actual = p.grad.full_tensor() if hasattr(p.grad, "full_tensor") else p.grad
+            torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+            if ".visual." in name:
+                checked_visual += 1
+        assert checked_visual > 0
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_ma_fsdp2_multimodal_visual_sync_no_deadlock(tmp_path, dynamic):
+    """Multi-rank FSDP2 VLM forward+backward succeeds when rank 0 runs an image
+    micro-batch and rank 1 runs a DP-padded all-None micro-batch."""
+    _require_cpu_fsdp2_qwen3_vl()
+    _spawn_with_timeout(
+        _ma_fsdp2_multimodal_visual_sync_worker,
+        args=(dynamic, str(tmp_path / "rendezvous")),
+        nprocs=2,
+    )
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_ma_fsdp_multimodal_transformers_4x_without_mm_token_type_ids(dynamic):
+    """Transformers 4.x Qwen-VL models (without mm_token_type_ids) keep 3D M-RoPE
+    and build compatible dummy visual rows without passing unsupported kwargs."""
+    from types import SimpleNamespace
+
+    rope_calls: list[dict] = []
+    forward_calls: list[dict] = []
+
+    class _LegacyInner(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.visual = torch.nn.Linear(1, 1)
+
+        def get_rope_index(
+            self,
+            input_ids,
+            image_grid_thw=None,
+            video_grid_thw=None,
+            attention_mask=None,
+        ):
+            rope_calls.append(
+                {
+                    "input_ids": input_ids.clone(),
+                    "image_grid_thw": image_grid_thw,
+                    "video_grid_thw": video_grid_thw,
+                    "attention_mask": attention_mask,
+                }
+            )
+            seq_len = input_ids.shape[1]
+            # Distinct non-trivial 3D M-RoPE indices to distinguish from 1D positions.
+            base = torch.arange(seq_len, dtype=torch.long).view(1, 1, seq_len)
+            rope = torch.cat([base, base + 10, base + 20], dim=0)
+            return rope, torch.zeros((1, 1), dtype=torch.long)
+
+    class _LegacyQwenVL(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = _LegacyInner()
+            self.proj = torch.nn.Linear(1, 200)
+            self.config = SimpleNamespace(
+                image_token_id=150,
+                video_token_id=151,
+                vision_start_token_id=152,
+                vision_end_token_id=153,
+                vision_config=SimpleNamespace(
+                    spatial_merge_size=2,
+                    patch_size=4,
+                    temporal_patch_size=2,
+                    in_channels=3,
+                ),
+            )
+
+        def forward(
+            self,
+            input_ids=None,
+            attention_mask=None,
+            position_ids=None,
+            use_cache=False,
+            pixel_values=None,
+            image_grid_thw=None,
+        ):
+            forward_calls.append(
+                {
+                    "input_ids": input_ids.clone(),
+                    "attention_mask": attention_mask,
+                    "position_ids": position_ids,
+                    "pixel_values": pixel_values,
+                    "image_grid_thw": image_grid_thw,
+                }
+            )
+            bsz, seq_len = input_ids.shape
+            logits = self.proj(torch.ones((bsz, seq_len, 1)))
+            return SimpleNamespace(logits=logits)
+
+    actor = _multi_turn_actor(dynamic)
+    actor.model = _LegacyQwenVL()
+    actor.cfg.algorithm.sampling_params.temperature = 1.0
+
+    # 1. Real 4.x batch without mm_token_type_ids still resolves 3D M-RoPE.
+    img_ids = torch.tensor([1, 152, 150, 153, 2], dtype=torch.long)
+    txt_ids = torch.tensor([1, 5, 6], dtype=torch.long)
+    batch = {
+        "input_ids": [img_ids, txt_ids],
+        "position_ids": [
+            torch.arange(img_ids.numel(), dtype=torch.long),
+            torch.arange(txt_ids.numel(), dtype=torch.long),
+        ],
+        "multi_modal_inputs": [
+            {
+                "pixel_values": torch.zeros((4, 96)),
+                "image_grid_thw": torch.tensor([[1, 2, 2]], dtype=torch.long),
+            },
+            None,
+        ],
+    }
+    with torch.no_grad():
+        out = actor.forward_batch(batch)
+    assert [len(row) for row in out] == [len(img_ids), len(txt_ids)]
+    if dynamic:
+        pos = forward_calls[-1]["position_ids"]
+        assert pos is not None and pos.shape == (4, 1, len(img_ids) + len(txt_ids))
+        assert len(rope_calls) == 1
+        assert torch.equal(pos[1:, 0, : len(img_ids)][1], torch.arange(5) + 10)
+    else:
+        assert forward_calls[-1]["position_ids"] is None
+
+    # 1b. Read-side assembled rows carrying mm_token_type_ids (for example from
+    # expand_segment_multimodal_inputs) drop mm_token_type_ids before calling a
+    # Transformers 4.x model that does not accept it.
+    batch_with_mm_types = {
+        "input_ids": [img_ids, txt_ids],
+        "position_ids": [
+            torch.arange(img_ids.numel(), dtype=torch.long),
+            torch.arange(txt_ids.numel(), dtype=torch.long),
+        ],
+        "multi_modal_inputs": [
+            {
+                "pixel_values": torch.zeros((4, 96)),
+                "image_grid_thw": torch.tensor([[1, 2, 2]], dtype=torch.long),
+                "mm_token_type_ids": torch.tensor([0, 0, 1, 0, 0], dtype=torch.long),
+            },
+            None,
+        ],
+    }
+    with torch.no_grad():
+        out_with_types = actor.forward_batch(batch_with_mm_types)
+    assert [len(row) for row in out_with_types] == [len(img_ids), len(txt_ids)]
+    assert forward_calls[-1]["pixel_values"].shape == (4, 96)
+
+    # 2. Dummy visual row omits mm_token_type_ids and includes vision_start_token_id.
+    actor._dummy_visual_modalities = lambda *args, **kwargs: ("image",)
+    dummy_ids, dummy_pos, dummy_mm = actor._build_dummy_visual_row(("image",))
+    assert "mm_token_type_ids" not in dummy_mm
+    assert dummy_ids.tolist() == [152, 150]
+    assert dummy_pos.tolist() == [0, 1]
+
+    text_only_batch = {
+        "input_ids": [torch.tensor([1, 5, 6], dtype=torch.long)],
+        "position_ids": [torch.arange(3, dtype=torch.long)],
+        "multi_modal_inputs": [None],
+    }
+    lps = actor.forward_batch(text_only_batch)
+    assert len(lps) == 1 and len(lps[0]) == 3
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("with_types", [(False,), (False, False), (False, True)])
+def test_ma_fsdp_multimodal_missing_mm_token_type_ids_raises(dynamic, with_types):
+    """Reject missing visual token types even when no row supplies them."""
+
+    class _InnerWithMmTypes(torch.nn.Module):
+        def get_rope_index(
+            self,
+            input_ids,
+            mm_token_type_ids,
+            image_grid_thw=None,
+            video_grid_thw=None,
+            attention_mask=None,
+        ):
+            del mm_token_type_ids, image_grid_thw, video_grid_thw, attention_mask
+            seq_len = input_ids.shape[1]
+            pos = torch.arange(seq_len, dtype=torch.long).view(1, 1, seq_len)
+            return pos.expand(3, 1, seq_len), torch.zeros((1, 1), dtype=torch.long)
+
+    class _ModelRequiringMmTypes(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = _InnerWithMmTypes()
+
+        def forward(self, *args, **kwargs):
+            raise AssertionError("forward should not be reached on invalid visual rows")
+
+    actor = _multi_turn_actor(dynamic)
+    actor.model = _ModelRequiringMmTypes()
+    actor.cfg.algorithm.sampling_params.temperature = 1.0
+
+    img_ids = torch.tensor([1, 152, 150, 150, 150, 150, 153, 2, 3], dtype=torch.long)
+    mm_types = torch.tensor([0, 0, 1, 1, 1, 1, 0, 0, 0], dtype=torch.long)
+    pix = torch.randn(16, 96)
+    grid = torch.tensor([[1, 4, 4]], dtype=torch.long)
+
+    rows = []
+    for include_types in with_types:
+        row = {"pixel_values": pix, "image_grid_thw": grid}
+        if include_types:
+            row["mm_token_type_ids"] = mm_types
+        rows.append(row)
+    batch = {
+        "input_ids": [img_ids] * len(rows),
+        "position_ids": [torch.arange(img_ids.numel())] * len(rows),
+        "multi_modal_inputs": rows,
+    }
+    with pytest.raises(ValueError, match="mm_token_type_ids"):
+        actor.forward_batch(batch)
+
+
+def test_ma_fsdp_padded_dummy_visual_ignores_masked_padding_logits():
+    """In padded mode, dummy_zero sums only the valid dummy tokens so non-finite
+    logits on right-padded dummy positions cannot poison real logprobs with NaN."""
+    from types import SimpleNamespace
+
+    class _InfPadModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.visual = torch.nn.Linear(1, 1)
+            self.head = torch.nn.Linear(1, 8)
+            self.config = SimpleNamespace(
+                image_token_id=150,
+                video_token_id=151,
+                vision_start_token_id=152,
+                vision_config=SimpleNamespace(
+                    spatial_merge_size=2,
+                    patch_size=4,
+                    temporal_patch_size=2,
+                    in_channels=3,
+                ),
+            )
+
+        def forward(self, input_ids=None, attention_mask=None, position_ids=None, **kw):
+            del attention_mask, position_ids, kw
+            bsz, seq_len = input_ids.shape
+            base = self.head(torch.ones((bsz, seq_len, 1)))
+            # Poison right-padded positions of the appended dummy row (index >= 2)
+            # with +inf; valid dummy tokens are at positions 0..1.
+            pad_mask = torch.zeros_like(base, dtype=torch.bool)
+            pad_mask[1, 2:, :] = True
+            logits = torch.where(pad_mask, torch.full_like(base, float("inf")), base)
+            return SimpleNamespace(logits=logits)
+
+    actor = _multi_turn_actor(dynamic=False)
+    actor.model = _InfPadModel()
+    actor.cfg.algorithm.sampling_params.temperature = 1.0
+    actor._dummy_visual_modalities = lambda *args, **kwargs: ("image",)
+
+    batch = {
+        "input_ids": [torch.tensor([1, 2, 3, 4, 5, 6], dtype=torch.long)],
+        "position_ids": [torch.arange(6, dtype=torch.long)],
+        "multi_modal_inputs": [None],
+    }
+    lps = actor.forward_batch(batch)
+    assert len(lps) == 1 and len(lps[0]) == 6
+    assert torch.isfinite(lps[0]).all()
+    lps[0].sum().backward()
+    assert actor.model.head.weight.grad is not None
+    assert torch.isfinite(actor.model.head.weight.grad).all()
+
+
+def _ma_fsdp2_mixed_image_video_sync_worker(rank, rendezvous):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        mesh = init_device_mesh("cpu", (2,))
+        model = _build_tiny_qwen3_vl()
+        for blk in model.model.visual.blocks:
+            fully_shard(blk, mesh=mesh)
+        for layer in model.model.language_model.layers:
+            fully_shard(layer, mesh=mesh)
+        fully_shard(model, mesh=mesh)
+
+        actor = _multi_turn_actor(dynamic=True)
+        actor.model = model
+        actor.cfg.algorithm.sampling_params.temperature = 1.0
+
+        use_mm_types = actor._accepts_mm_token_type_ids()
+        torch.manual_seed(11)
+        pix_img = torch.randn(16, 96)
+        pix_vid = torch.randn(16, 96)
+        grid = torch.tensor([[1, 4, 4]], dtype=torch.long)
+        if rank == 0:
+            # Rank 0 runs BOTH image and video (2 visual tower calls).
+            ids = torch.tensor(
+                [1, 152, 150, 150, 150, 150, 153, 152, 151, 151, 151, 151, 153, 2],
+                dtype=torch.long,
+            )
+            mm_types = torch.tensor(
+                [0, 0, 1, 1, 1, 1, 0, 0, 2, 2, 2, 2, 0, 0], dtype=torch.long
+            )
+            mm_entry = {
+                "pixel_values": pix_img,
+                "image_grid_thw": grid,
+                "pixel_values_videos": pix_vid,
+                "video_grid_thw": grid,
+            }
+            if use_mm_types:
+                mm_entry["mm_token_type_ids"] = mm_types
+            batch = {
+                "input_ids": [ids],
+                "position_ids": [torch.arange(ids.numel(), dtype=torch.long)],
+                "multi_modal_inputs": [mm_entry],
+            }
+        else:
+            # Rank 1 runs image-only (1 visual tower call -> needs dummy video).
+            ids = torch.tensor([1, 152, 150, 150, 150, 150, 153, 2], dtype=torch.long)
+            mm_types = torch.tensor([0, 0, 1, 1, 1, 1, 0, 0], dtype=torch.long)
+            mm_entry = {
+                "pixel_values": pix_img,
+                "image_grid_thw": grid,
+            }
+            if use_mm_types:
+                mm_entry["mm_token_type_ids"] = mm_types
+            batch = {
+                "input_ids": [ids],
+                "position_ids": [torch.arange(ids.numel(), dtype=torch.long)],
+                "multi_modal_inputs": [mm_entry],
+            }
+
+        lps = actor.forward_batch(batch)
+        assert len(lps) == 1 and len(lps[0]) == len(batch["input_ids"][0])
+        (lps[0][-1] if rank == 0 else lps[0].sum() * 0.0).backward()
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.cpu_only
+def test_ma_fsdp2_multimodal_mixed_image_video_sync_no_deadlock(tmp_path):
+    """FSDP2 visual sync matches collective counts when rank 0 has both image
+    and video (2 visual calls) while rank 1 has image-only (1 visual call)."""
+    _require_cpu_fsdp2_qwen3_vl()
+    _spawn_with_timeout(
+        _ma_fsdp2_mixed_image_video_sync_worker,
+        args=(str(tmp_path / "rendezvous"),),
+        nprocs=2,
+    )

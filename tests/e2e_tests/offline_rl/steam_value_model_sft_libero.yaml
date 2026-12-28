@@ -1,4 +1,4 @@
-# Usage: bash tests/e2e_tests/offline_rl/run_steam_value_model_sft.sh steam_value_model_sft_libero
+# Usage: rlinf train tests/e2e_tests/offline_rl/steam_value_model_sft_libero.yaml
 
 defaults:
   - model/steam_value_model@actor.model
@@ -18,6 +18,7 @@ cluster:
     actor: 0-1
 
 runner:
+  type: offline_rl/steam
   task_type: sft
   logger:
     log_path: "/workspace/results/steam_value_model_sft_libero"
