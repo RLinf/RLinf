@@ -509,8 +509,12 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         host = host.strip()
         if host in ("", "0.0.0.0", "[::]", "::"):
             host = (
-                "127.0.0.1" if fallback_host in ("0.0.0.0", "::", "") else fallback_host
+                "127.0.0.1"
+                if fallback_host in ("0.0.0.0", "::", "[::]", "")
+                else fallback_host
             )
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
         return f"{host}:{int(port_str)}"
 
     async def close(self) -> None:

@@ -206,8 +206,6 @@ class EnvInstaller:
         manifest: EnvManifest,
         sandboxes: Mapping[str, Sandbox],
         caps_map: Mapping[str, SandboxCapabilities],
-        *,
-        named: bool = False,
     ) -> None:
         """Require a declared loader and validate sandbox mode when the loader is importable."""
         if manifest.loader is None:
@@ -222,9 +220,7 @@ class EnvInstaller:
             return
         from ..serving.inspector import _EnvInspector
 
-        _EnvInspector.resolve_sandboxes(
-            manifest.name, factory, sandboxes, caps_map, named=named
-        )
+        _EnvInspector.resolve_sandboxes(manifest.name, factory, sandboxes, caps_map)
 
     def resolve_plan(
         self,
@@ -235,20 +231,20 @@ class EnvInstaller:
     ) -> EnvInstallPlan:
         """Stage 2 (Resolve): resolve manifest, target sandbox, and install steps."""
         manifest = self._load_target_manifest(target)
-        blueprints, caps_map, named = SandboxRegistry.resolve_with_caps(
+        blueprints, caps_map = SandboxRegistry.resolve_with_caps(
             manifest, override=sandbox
         )
-        self._validate_manifest_sandbox(manifest, blueprints, caps_map, named=named)
+        self._validate_manifest_sandbox(manifest, blueprints, caps_map)
         resolved_sandbox: Sandbox | dict[str, Sandbox] | None
         if not blueprints:
             resolved_sandbox = None
             resolved_manifest_sb: str | dict[str, str] | None = None
-        elif named:
+        elif list(blueprints) == ["default"]:
+            resolved_sandbox = blueprints["default"]
+            resolved_manifest_sb = resolved_sandbox.name
+        else:
             resolved_sandbox = dict(blueprints)
             resolved_manifest_sb = {role: sb.name for role, sb in blueprints.items()}
-        else:
-            resolved_sandbox = next(iter(blueprints.values()))
-            resolved_manifest_sb = resolved_sandbox.name
         manifest = replace(manifest, sandbox=resolved_manifest_sb)
         slot_dir = self.env_dir / "envs" / manifest.name
 
@@ -547,21 +543,23 @@ class EnvInstaller:
             if manifest is not None
             else EnvRegistry.get(name, env_dir=self.env_dir)
         )
-        blueprints, caps_map, named = SandboxRegistry.resolve_with_caps(
+        blueprints, caps_map = SandboxRegistry.resolve_with_caps(
             resolved_manifest, override=sandbox
         )
-        self._validate_manifest_sandbox(
-            resolved_manifest, blueprints, caps_map, named=named
-        )
+        self._validate_manifest_sandbox(resolved_manifest, blueprints, caps_map)
         exec_roles = [
             (role, sb)
             for role, sb in blueprints.items()
             if caps_map[role].supports_exec
         ]
         sb_label = (
-            ",".join(f"{r}:{sb.name}" for r, sb in blueprints.items())
-            if named
-            else (next(iter(blueprints.values())).name if blueprints else None)
+            blueprints["default"].name
+            if list(blueprints) == ["default"]
+            else (
+                ",".join(f"{r}:{sb.name}" for r, sb in blueprints.items())
+                if blueprints
+                else None
+            )
         )
         if not exec_roles:
             py_candidate = (
@@ -747,18 +745,14 @@ class EnvInstaller:
         if name is not None:
             manifest = EnvRegistry.get(name, env_dir=self.env_dir)
             try:
-                blueprints, caps_map, named = SandboxRegistry.resolve_with_caps(
-                    manifest
-                )
-                self._validate_manifest_sandbox(
-                    manifest, blueprints, caps_map, named=named
-                )
+                blueprints, caps_map = SandboxRegistry.resolve_with_caps(manifest)
+                self._validate_manifest_sandbox(manifest, blueprints, caps_map)
                 installed_flag = "yes" if name in installed else "no"
                 if blueprints:
                     label = (
-                        ",".join(f"{r}:{sb.name}" for r, sb in blueprints.items())
-                        if named
-                        else next(iter(blueprints.values())).name
+                        blueprints["default"].name
+                        if list(blueprints) == ["default"]
+                        else ",".join(f"{r}:{sb.name}" for r, sb in blueprints.items())
                     )
                     lines.append(
                         f"Target {name!r}: ready via sandbox={label} "

@@ -417,15 +417,11 @@ class _EnvInspector:
         factory: Callable[..., Any],
         sandboxes: Mapping[str, Sandbox] | None,
         caps_map: Mapping[str, SandboxCapabilities] | None = None,
-        *,
-        named: bool = True,
     ) -> tuple[dict[str, Sandbox], SandboxMode]:
         """Validate ``factory`` against ``sandboxes`` via its owning :class:`Env` contract."""
         target = cls.unwrap_factory(factory)
         owner = target if isinstance(target, type) and issubclass(target, Env) else Env
-        return owner.resolve_sandboxes(
-            sandboxes, caps_map, named=named, env_name=env_name
-        )
+        return owner.resolve_sandboxes(sandboxes, caps_map, env_name=env_name)
 
     @staticmethod
     def unwrap_factory(factory: Any) -> Any:

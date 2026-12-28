@@ -25,9 +25,11 @@ import contextlib
 import uuid
 from collections.abc import Sequence
 from typing import Any
+from urllib.parse import urlsplit
 
 from rlinf.scheduler import NodePlacementStrategy, Worker
 from rlinf.scheduler.connection.http import HTTPServer
+from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
 
 from ..manifest import EnvManifest
 from ..sandbox import SandboxRegistry
@@ -104,7 +106,14 @@ class EnvServerShardWorker(Worker):
         server.start_background(thread_name=f"rlinf-env-shard-{self._rank}")
         self._server = server
 
-        advertised_url = server.routable_url(node_ip=self._worker_info.node_ip)
+        node_ip = SocketStreamIO.resolve_local_ip(self._worker_info.node_ip)
+        host_part = (
+            f"[{node_ip}]"
+            if ":" in node_ip and not node_ip.startswith("[")
+            else node_ip
+        )
+        port = urlsplit(server.url).port
+        advertised_url = f"http://{host_part}:{port}"
         return {
             "rank": self._rank,
             "url": advertised_url,

@@ -1246,7 +1246,7 @@ class TestAgentLoopEnvServerIntegration:
                 ctrl.stop()
             assert ctrl.server is None and ctrl.endpoint is None
 
-            # 3. Multi-node cluster.num_nodes > 1 advertises a routable IP instead of 127.0.0.1.
+            # 3. Multi-node cluster.num_nodes > 1 without placement.env or external endpoint fails fast.
             cfg_multi = OmegaConf.create(
                 {
                     "cluster": {"num_nodes": 2},
@@ -1260,14 +1260,9 @@ class TestAgentLoopEnvServerIntegration:
                     },
                 }
             )
-            ctrl_multi = RunnerEnvServer(cfg_multi, split="train")
-            multi_ep = ctrl_multi.start()
-            assert ctrl_multi.server is not None
-            try:
-                assert isinstance(multi_ep, str)
-                assert multi_ep == ctrl_multi.server.routable_url()
-                assert "0.0.0.0" not in multi_ep
-            finally:
-                ctrl_multi.stop()
+            with pytest.raises(
+                ValueError, match="requires cluster.component_placement.env"
+            ):
+                RunnerEnvServer(cfg_multi, split="train").start()
         finally:
             EnvRegistry.unregister(reg_name)

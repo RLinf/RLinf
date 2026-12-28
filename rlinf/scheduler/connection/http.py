@@ -1004,7 +1004,7 @@ class HTTPServer:
             raw = result.body
             ct = next(
                 (
-                    v.lower()
+                    v.split(";", 1)[0].strip().lower()
                     for k, v in result.headers.items()
                     if k.lower() == "content-type"
                 ),
@@ -1764,7 +1764,9 @@ class HTTPServer:
             if isinstance(result, HTTPResponse):
                 resp_headers = dict(result.headers)
                 if result.status >= 400:
-                    resp_headers[self.RPC_ERROR_HEADER] = "1"
+                    _set_header_ci(
+                        resp_headers, self.RPC_ERROR_HEADER, "1", overwrite=True
+                    )
                 return web.Response(
                     status=result.status,
                     headers=resp_headers,

@@ -272,8 +272,8 @@ class SandboxRegistry:
         manifest: EnvManifest,
         *,
         override: Sandbox | Mapping[str, Sandbox] | None = None,
-    ) -> tuple[dict[str, Sandbox], bool]:
-        """Validate and return ``(blueprints, is_named_map)`` without host probing."""
+    ) -> dict[str, Sandbox]:
+        """Validate and return ``{role: Sandbox}`` blueprints without host probing."""
         if override is not None:
             if isinstance(override, Mapping):
                 if not override:
@@ -291,9 +291,9 @@ class SandboxRegistry:
                     resolved[role_name] = cls._validate_blueprint(
                         sb, label=f"sandbox role {role_name!r}"
                     )
-                return resolved, True
+                return resolved
             bp = cls._validate_blueprint(override, label="sandbox override")
-            return {"default": bp}, False
+            return {"default": bp}
 
         if isinstance(manifest.sandbox, dict):
             resolved = {}
@@ -306,7 +306,7 @@ class SandboxRegistry:
                         f"role {role_name!r} is unavailable: {exc}"
                     ) from exc
                 resolved[role_name] = sandbox_cls()
-            return resolved, True
+            return resolved
         if isinstance(manifest.sandbox, str):
             try:
                 sandbox_cls = cls.get(manifest.sandbox)
@@ -315,8 +315,8 @@ class SandboxRegistry:
                     f"Sandbox {manifest.sandbox!r} for environment {manifest.name!r} "
                     f"is unavailable: {exc}"
                 ) from exc
-            return {"default": sandbox_cls()}, False
-        return {}, False
+            return {"default": sandbox_cls()}
+        return {}
 
     @classmethod
     def resolve_with_caps(
@@ -324,9 +324,9 @@ class SandboxRegistry:
         manifest: EnvManifest,
         *,
         override: Sandbox | Mapping[str, Sandbox] | None = None,
-    ) -> tuple[dict[str, Sandbox], dict[str, SandboxCapabilities], bool]:
-        """Validate and probe all configured sandboxes, returning ``(blueprints, caps, is_named)``."""
-        blueprints, is_named = cls.resolve_blueprints(manifest, override=override)
+    ) -> tuple[dict[str, Sandbox], dict[str, SandboxCapabilities]]:
+        """Validate and probe all configured sandboxes, returning ``(blueprints, caps)``."""
+        blueprints = cls.resolve_blueprints(manifest, override=override)
         caps_by_cls: dict[type[Sandbox], SandboxCapabilities] = {}
         caps_map: dict[str, SandboxCapabilities] = {}
         for role_name, bp in blueprints.items():
@@ -342,54 +342,30 @@ class SandboxRegistry:
                     f"(role={role_name!r}) is unavailable: {reason}"
                 )
             caps_map[role_name] = caps
-        return blueprints, caps_map, is_named
+        return blueprints, caps_map
 
     @classmethod
     def serialize_blueprints(
         cls,
         blueprints: Mapping[str, Sandbox],
-        *,
-        named: bool,
-    ) -> dict[str, Any] | None:
-        """Serialize resolved sandbox blueprints into an explicit launch-spec payload."""
+    ) -> dict[str, dict[str, Any]] | None:
+        """Serialize resolved ``{role: Sandbox}`` blueprints into a JSON-safe mapping."""
         if not blueprints:
             return None
-        if named:
-            return {
-                "named": True,
-                "sandboxes": {role: sb.to_config() for role, sb in blueprints.items()},
-            }
-        sole_sb = next(iter(blueprints.values()))
-        return {"named": False, "sandbox": sole_sb.to_config()}
+        return {role: sb.to_config() for role, sb in blueprints.items()}
 
     @classmethod
     def deserialize_blueprints(
         cls,
         data: Mapping[str, Any] | None,
-    ) -> Sandbox | dict[str, Sandbox] | None:
-        """Reconstruct a single :class:`Sandbox` or ``{role: Sandbox}`` map from a launch spec."""
+    ) -> dict[str, Sandbox] | None:
+        """Reconstruct ``{role: Sandbox}`` blueprints from a serialized launch spec."""
         if not isinstance(data, Mapping) or not data:
             return None
-        if "named" not in data:
-            raise ValueError(
-                f"Expected explicit 'named' field in serialized sandbox payload, got {sorted(data)}."
-            )
-        if bool(data["named"]):
-            raw_map = data.get("sandboxes")
-            if not isinstance(raw_map, Mapping) or not raw_map:
-                raise ValueError(
-                    f"Expected non-empty 'sandboxes' mapping in serialized sandbox payload, got {raw_map!r}."
-                )
-            return {
-                str(role): cls.from_config(cfg, path=f"sandboxes.{role}")
-                for role, cfg in raw_map.items()
-            }
-        raw_single = data.get("sandbox")
-        if not isinstance(raw_single, Mapping):
-            raise ValueError(
-                f"Expected 'sandbox' mapping in serialized sandbox payload, got {raw_single!r}."
-            )
-        return cls.from_config(raw_single)
+        return {
+            str(role): cls.from_config(cfg, path=f"sandboxes.{role}")
+            for role, cfg in data.items()
+        }
 
     @classmethod
     def list_sandboxes(cls) -> list[str]:

@@ -349,14 +349,16 @@ class EnvManifest:
         else:
             loader = raw_loader
         raw_sandbox = data.get("sandbox")
-        sandbox: str | dict[str, str] | None
+        sandbox: Any
         if raw_sandbox is None:
             sandbox = None
         elif isinstance(raw_sandbox, Mapping):
-            sandbox = {str(k).strip(): str(v).strip() for k, v in raw_sandbox.items()}
-        else:
-            sb_str = str(raw_sandbox).strip()
+            sandbox = dict(raw_sandbox)
+        elif isinstance(raw_sandbox, str):
+            sb_str = raw_sandbox.strip()
             sandbox = sb_str if sb_str else None
+        else:
+            sandbox = raw_sandbox
         raw_batched = data.get("batched", False)
         if raw_batched is None:
             raw_batched = False

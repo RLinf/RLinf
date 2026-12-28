@@ -116,7 +116,6 @@ class EnvRuntimeManager:
         warm_size: int,
         sandbox_blueprints: Mapping[str, Sandbox],
         sandbox_caps_map: Mapping[str, SandboxCapabilities],
-        named_sandboxes: bool,
         explicit_sandbox_override: bool,
         allowed_methods: set[str],
         on_env_committed: Callable[[_HostedEnv, dict[str, Any]], None],
@@ -132,7 +131,6 @@ class EnvRuntimeManager:
         self.warm_size: int = warm_size
         self.sandbox_blueprints: dict[str, Sandbox] = dict(sandbox_blueprints)
         self.sandbox_caps_map: dict[str, SandboxCapabilities] = dict(sandbox_caps_map)
-        self.named_sandboxes: bool = named_sandboxes
         self.explicit_sandbox_override: bool = explicit_sandbox_override
         self.allowed_methods: set[str] = allowed_methods
         self._on_env_committed = on_env_committed
@@ -434,16 +432,11 @@ class EnvRuntimeManager:
             factory,
             self.sandbox_blueprints,
             self.sandbox_caps_map,
-            named=self.named_sandboxes,
         )
         normalized_caps: dict[str, SandboxCapabilities] = {}
         for role, bp in normalized_bps.items():
             caps = self.sandbox_caps_map.get(role)
-            if (
-                caps is None
-                and not self.named_sandboxes
-                and len(self.sandbox_caps_map) == 1
-            ):
+            if caps is None and len(self.sandbox_caps_map) == 1:
                 caps = next(iter(self.sandbox_caps_map.values()))
             normalized_caps[role] = caps or type(bp).probe()
         if normalized_bps:

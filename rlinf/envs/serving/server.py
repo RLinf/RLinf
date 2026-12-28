@@ -45,7 +45,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, overload
-from urllib.parse import urlsplit
 
 from rlinf.cli.launcher import VenvResolver
 from rlinf.scheduler.connection.http import (
@@ -359,25 +358,24 @@ class EnvServer(Generic[EnvT]):
 
         self._explicit_sandbox_override: bool = sandbox is not None
         if self._cluster is not None or self._federated_endpoints:
-            sandbox_blueprints, named_sandboxes = SandboxRegistry.resolve_blueprints(
+            sandbox_blueprints = SandboxRegistry.resolve_blueprints(
                 manifest, override=sandbox
             )
             sandbox_caps_map: dict[str, SandboxCapabilities] = {}
         else:
-            (
-                sandbox_blueprints,
-                sandbox_caps_map,
-                named_sandboxes,
-            ) = SandboxRegistry.resolve_with_caps(manifest, override=sandbox)
+            sandbox_blueprints, sandbox_caps_map = SandboxRegistry.resolve_with_caps(
+                manifest, override=sandbox
+            )
         self._sandbox_blueprints: dict[str, Sandbox] = sandbox_blueprints
-        self._named_sandboxes: bool = named_sandboxes
         if sync_manifest_sandbox and sandbox_blueprints:
             manifest = replace(
                 manifest,
                 sandbox=(
-                    {role: bp.sandbox_name for role, bp in sandbox_blueprints.items()}
-                    if named_sandboxes
-                    else next(iter(sandbox_blueprints.values())).sandbox_name
+                    sandbox_blueprints["default"].sandbox_name
+                    if list(sandbox_blueprints) == ["default"]
+                    else {
+                        role: bp.sandbox_name for role, bp in sandbox_blueprints.items()
+                    }
                 ),
             )
             self._manifest = manifest
@@ -454,7 +452,6 @@ class EnvServer(Generic[EnvT]):
             warm_size=self._warm_size,
             sandbox_blueprints=sandbox_blueprints,
             sandbox_caps_map=sandbox_caps_map,
-            named_sandboxes=named_sandboxes,
             explicit_sandbox_override=self._explicit_sandbox_override,
             allowed_methods=self._allowed_methods,
             on_env_committed=self._on_env_committed,
@@ -997,26 +994,6 @@ class EnvServer(Generic[EnvT]):
         if self._http_server is not None:
             return self._http_server.url
         raise RuntimeError("EnvServer has not been started yet.")
-
-    def routable_url(self, *, node_ip: str | None = None) -> str:
-        """Return a cross-node reachable HTTP URL when bound to a wildcard host."""
-        raw_url = self.url
-        if self._host not in ("0.0.0.0", "", "::"):
-            return raw_url
-        from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
-
-        parsed = urlsplit(raw_url)
-        if parsed.port is None:
-            raise ValueError(
-                f"Expected explicit port in EnvServer URL, got {raw_url!r}."
-            )
-        resolved_ip = SocketStreamIO.resolve_local_ip(node_ip)
-        host_part = (
-            f"[{resolved_ip}]"
-            if ":" in resolved_ip and not resolved_ip.startswith("[")
-            else resolved_ip
-        )
-        return f"{parsed.scheme}://{host_part}:{parsed.port}"
 
     def start_background(self, *, thread_name: str = "rlinf-env-server") -> str:
         """Start this server on a dedicated daemon event-loop thread and return its URL."""
@@ -1757,9 +1734,7 @@ class EnvServer(Generic[EnvT]):
     def _build_launch_spec(self, *, context: str) -> dict[str, Any]:
         """Build the JSON-serializable launch payload shared by isolated venvs and Ray shards."""
         serialized_sandbox = (
-            SandboxRegistry.serialize_blueprints(
-                self._sandbox_blueprints, named=self._named_sandboxes
-            )
+            SandboxRegistry.serialize_blueprints(self._sandbox_blueprints)
             if self._explicit_sandbox_override
             else None
         )

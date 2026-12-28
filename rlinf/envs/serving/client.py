@@ -43,7 +43,7 @@ import threading
 import uuid
 import zlib
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, TypedDict, TypeVar, cast, overload
 
@@ -125,11 +125,39 @@ class _ClientTarget:
 
 @dataclass(frozen=True)
 class _ClientAllocation:
-    """Confirmed server allocation currently owned by an :class:`EnvClient`."""
+    """Confirmed server allocation and runtime metadata owned by an :class:`EnvClient`."""
 
     url: str
     env_index: int
     num_envs: int
+    endpoints: dict[str, dict[str, str]] = field(default_factory=dict)
+    tools: tuple[dict[str, Any], ...] = ()
+    mcp_path: str | None = None
+
+    def with_runtime_info(self, reply: Mapping[str, Any]) -> _ClientAllocation:
+        """Return a copy updated with any endpoints, tools, or MCP path in ``reply``."""
+        endpoints = self.endpoints
+        raw_endpoints = reply.get("endpoints")
+        if isinstance(raw_endpoints, Mapping):
+            endpoints = {
+                str(role): {str(k): str(v) for k, v in ports.items()}
+                for role, ports in raw_endpoints.items()
+                if isinstance(ports, Mapping)
+            }
+        tools = self.tools
+        raw_tools = reply.get("tools")
+        if isinstance(raw_tools, list):
+            tools = tuple(dict(item) for item in raw_tools if isinstance(item, Mapping))
+        mcp_path = self.mcp_path
+        if "mcp_path" in reply:
+            raw_mcp = reply.get("mcp_path")
+            mcp_path = str(raw_mcp) if raw_mcp else None
+        return replace(
+            self,
+            endpoints=endpoints,
+            tools=tools,
+            mcp_path=mcp_path,
+        )
 
 
 _DEFAULT_TIMEOUT: Any = object()
@@ -294,9 +322,6 @@ class EnvClient(Generic[EnvT]):
         self._meta: dict[str, Any] = dict(meta) if meta is not None else {}
         self._target: _ClientTarget | None = target
         self._allocation: _ClientAllocation | None = allocation
-        self._endpoints: dict[str, dict[str, str]] = {}
-        self._tools: tuple[dict[str, Any], ...] = ()
-        self._mcp_path: str | None = None
         self._ordered_shard_urls: list[str] = []
         self._shard_free_envs: dict[str, int] = {}
         self._unhealthy_urls: set[str] = set()
@@ -691,45 +716,24 @@ class EnvClient(Generic[EnvT]):
     @property
     def endpoints(self) -> dict[str, dict[str, str]]:
         """Published ``{role: {port_name: host:port}}`` map for this allocated env."""
-        return {role: dict(ports) for role, ports in self._endpoints.items()}
+        alloc = self._allocation
+        if alloc is None:
+            return {}
+        return {role: dict(ports) for role, ports in alloc.endpoints.items()}
 
     @property
     def tools(self) -> tuple[dict[str, Any], ...]:
         """MCP tool schemas advertised by the allocated environment."""
-        return tuple(dict(spec) for spec in self._tools)
+        alloc = self._allocation
+        return tuple(dict(spec) for spec in alloc.tools) if alloc is not None else ()
 
     @property
     def mcp_url(self) -> str | None:
         """Streamable HTTP MCP endpoint URL for this allocation, or ``None`` if no tools."""
-        if self._allocation is None or not self._mcp_path:
+        alloc = self._allocation
+        if alloc is None or not alloc.mcp_path:
             return None
-        return f"{self._allocation.url}{self._mcp_path}"
-
-    def _update_runtime_info(self, reply: Mapping[str, Any]) -> None:
-        raw_endpoints = reply.get("endpoints")
-        if isinstance(raw_endpoints, Mapping):
-            self._endpoints = {
-                str(role): {str(k): str(v) for k, v in ports.items()}
-                for role, ports in raw_endpoints.items()
-                if isinstance(ports, Mapping)
-            }
-        raw_tools = reply.get("tools")
-        if isinstance(raw_tools, list):
-            self._tools = tuple(
-                dict(item) for item in raw_tools if isinstance(item, Mapping)
-            )
-        if "mcp_path" in reply:
-            raw_mcp = reply.get("mcp_path")
-            self._mcp_path = str(raw_mcp) if raw_mcp else None
-
-    def _clear_runtime_info(self) -> None:
-        self._endpoints = {}
-        self._tools = ()
-        self._mcp_path = None
-
-    def _clear_allocation(self) -> None:
-        self._allocation = None
-        self._clear_runtime_info()
+        return f"{alloc.url}{alloc.mcp_path}"
 
     def _bounded_timeout(self, cap_s: float) -> float:
         return cap_s if self._timeout_s is None else min(cap_s, self._timeout_s)
@@ -1217,7 +1221,7 @@ class EnvClient(Generic[EnvT]):
             self._alloc_lock = asyncio.Lock()
         async with self._alloc_lock:
             if self._allocation is stale:
-                self._clear_allocation()
+                self._allocation = None
                 await self._cancel_heartbeat()
 
     async def _post_allocate_attempt(
@@ -1259,7 +1263,7 @@ class EnvClient(Generic[EnvT]):
             raise
 
         if self._is_closing():
-            self._clear_allocation()
+            self._allocation = None
             await self._release_remote_ids(target_url, (self._client_id,))
             raise RuntimeError("EnvClient has been closed.")
         return reply, None, False
@@ -1281,7 +1285,7 @@ class EnvClient(Generic[EnvT]):
             if self._is_closing():
                 raise RuntimeError("EnvClient has been closed.")
             if stale_allocation is not None and self._allocation is stale_allocation:
-                self._clear_allocation()
+                self._allocation = None
                 await self._cancel_heartbeat()
             # Re-route unindexed group_pinned clients when switching to a group_id
             # hashed to a different shard.
@@ -1316,13 +1320,15 @@ class EnvClient(Generic[EnvT]):
                         url=cached.url,
                         env_index=int(confirm_reply["env_index"]),
                         num_envs=int(confirm_reply.get("num_envs", cached.num_envs)),
-                    )
+                        endpoints=cached.endpoints,
+                        tools=cached.tools,
+                        mcp_path=cached.mcp_path,
+                    ).with_runtime_info(confirm_reply)
                     self._allocation = refreshed_alloc
-                    self._update_runtime_info(confirm_reply)
                     self._unhealthy_urls.discard(cached.url)
                     self._ensure_heartbeat_running()
                     return refreshed_alloc, False
-                self._clear_allocation()
+                self._allocation = None
                 await self._cancel_heartbeat()
                 if (
                     isinstance(confirm_err, RPCError)
@@ -1405,9 +1411,8 @@ class EnvClient(Generic[EnvT]):
                         self._target.num_envs if self._target is not None else 1,
                     )
                 ),
-            )
+            ).with_runtime_info(reply)
             self._allocation = alloc
-            self._update_runtime_info(reply)
             self._unhealthy_urls.discard(chosen_url)
             if chosen_url in self._shard_free_envs:
                 self._shard_free_envs[chosen_url] = max(
@@ -1520,7 +1525,8 @@ class EnvClient(Generic[EnvT]):
             self._methods = frozenset(reply["methods"])
         if isinstance(reply.get("meta"), Mapping):
             self._meta = merge_env_meta(self._meta, reply["meta"])
-        self._update_runtime_info(reply)
+        if self._allocation is alloc:
+            self._allocation = alloc.with_runtime_info(reply)
         return reply["obs"], reply["info"]
 
     async def _post_op(
@@ -1753,8 +1759,8 @@ class EnvClient(Generic[EnvT]):
             }
             for branch in branches:
                 info = by_cid.get(branch.client_id)
-                if info is not None:
-                    branch._update_runtime_info(info)
+                if info is not None and branch._allocation is not None:
+                    branch._allocation = branch._allocation.with_runtime_info(info)
         return branches
 
     async def _post_pause_resume(self, route: str) -> None:
@@ -1898,7 +1904,7 @@ class EnvClient(Generic[EnvT]):
             except BaseException as exc:
                 close_error.append(exc)
             finally:
-                self._clear_allocation()
+                self._allocation = None
                 await self._close_local_views()
                 await self._cleanup_owned_resources()
 
@@ -1932,7 +1938,7 @@ class EnvClient(Generic[EnvT]):
             return 0
         http = self._shared_clients.get(alloc.url)
         if http is None:
-            self._clear_allocation()
+            self._allocation = None
             await self._cancel_heartbeat()
             await self._release_remote_ids(alloc.url, (self._client_id,))
             return 0
@@ -1944,10 +1950,10 @@ class EnvClient(Generic[EnvT]):
             )
         except BaseException as exc:
             if _is_shard_unavailable_error(exc):
-                self._clear_allocation()
+                self._allocation = None
                 await self._cancel_heartbeat()
             raise
-        self._clear_allocation()
+        self._allocation = None
         await self._cancel_heartbeat()
         released = int(reply.get("released", 0))
         if released > 0 and alloc.url in self._shard_free_envs:
@@ -2016,7 +2022,7 @@ class EnvClient(Generic[EnvT]):
                     await self.release()
                 except Exception:
                     if self._allocation is alloc:
-                        self._clear_allocation()
+                        self._allocation = None
                     if self._root_client._closed:
                         await self._release_remote_ids(alloc.url, (self._client_id,))
 

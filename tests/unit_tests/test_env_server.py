@@ -2789,9 +2789,7 @@ def test_review_lifecycle_concurrency_shards_task_sandbox_and_plain_overrides(
             sandbox="local",
         ).to_dict(),
         "num_envs": 4,
-        "sandbox": SandboxRegistry.serialize_blueprints(
-            {"default": LocalSandbox()}, named=False
-        ),
+        "sandbox": SandboxRegistry.serialize_blueprints({"default": LocalSandbox()}),
         "dir": str(tmp_path / "rlinf_root"),
         "warm_size": 0,
         "env_cfg": None,
@@ -6224,9 +6222,8 @@ def test_process_consolidation_audit_regressions(tmp_path: Path):
             spec_proc = tmp_path / "spec_proc.json"
             offload_proc_srv.write_launch_spec(spec_proc)
             spec_data = json.loads(spec_proc.read_text(encoding="utf-8"))
-            assert spec_data["sandbox"]["named"] is False
-            assert spec_data["sandbox"]["sandbox"]["type"] == "process"
-            assert spec_data["sandbox"]["sandbox"]["num_threads"] == 2
+            assert spec_data["sandbox"]["default"]["type"] == "process"
+            assert spec_data["sandbox"]["default"]["num_threads"] == 2
             proc_env = _EnvInspector.find_process_env(
                 offload_proc_srv._pool.envs[0].env
             )
@@ -13739,6 +13736,18 @@ def test_sandbox_ports_and_container_port_resolution(
         env_vars={},
     )
     assert "[::1]::8000" in cmd_v6
+    assert (
+        ContainerSandbox._parse_published_port_line(
+            "0.0.0.0:41001", fallback_host="::1"
+        )
+        == "[::1]:41001"
+    )
+    assert (
+        ContainerSandbox._parse_published_port_line(
+            "0.0.0.0:41001", fallback_host="[::]"
+        )
+        == "127.0.0.1:41001"
+    )
 
     async def _run():
         await cloned_local.start()
@@ -14072,14 +14081,16 @@ def test_agent_env_yaml_and_installer(tmp_path: Path):
 
     async def _run():
         try:
-            # Explicit blueprint codec preserves role names including "type".
+            # Explicit blueprint codec preserves role names including "type",
+            # and EnvManifest.from_dict rejects null sandbox entries.
             payload = SandboxRegistry.serialize_blueprints(
-                {"type": LocalSandbox(ports={"http": 8000}), "db": LocalSandbox()},
-                named=True,
+                {"type": LocalSandbox(ports={"http": 8000}), "db": LocalSandbox()}
             )
             restored = SandboxRegistry.deserialize_blueprints(payload)
             assert isinstance(restored, dict) and set(restored) == {"type", "db"}
             assert restored["type"].ports == {"http": 8000}
+            with pytest.raises(ValueError, match="non-empty sandbox type"):
+                EnvManifest.from_dict({"name": "bad_null_sb", "sandbox": {"app": None}})
 
             installer = EnvInstaller(env_dir=tmp_path / "inst")
             plan = installer.resolve_plan(reg_name)
@@ -14257,6 +14268,15 @@ def test_mcp_streamable_http_protocol():
     """Live MCP Streamable HTTP (2025-03-26) routing, error semantics, batching, and DELETE ownership."""
     from rlinf.envs import AgentEnv, LocalSandbox
     from rlinf.envs.mcp import MCPDispatcher
+    from rlinf.scheduler.connection.http import HTTPResponse, HTTPServer
+
+    assert HTTPServer._response_to_rpc_envelope(
+        HTTPResponse(
+            200,
+            {"Content-Type": "application/json; charset=utf-8"},
+            b'{"ok": 1}',
+        )
+    ) == {"__ok__": {"ok": 1}}
 
     class _NoToolsEnv(AgentEnv):
         async def setup(self, sample: dict[str, Any]) -> str:

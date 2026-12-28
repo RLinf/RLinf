@@ -410,7 +410,6 @@ class AgentEnv(Env):
         sandboxes: Mapping[str, Sandbox] | None,
         caps_map: Mapping[str, SandboxCapabilities] | None = None,
         *,
-        named: bool = True,
         env_name: str | None = None,
     ) -> tuple[dict[str, Sandbox], SandboxMode]:
         """Normalize roles and validate every bound sandbox supports command execution."""
@@ -420,19 +419,14 @@ class AgentEnv(Env):
                 f"Environment {label!r} subclasses AgentEnv and requires at least one "
                 "injected sandbox; pass sandbox=..."
             )
-        if not named and len(sandboxes) == 1:
-            sole_sb = next(iter(sandboxes.values()))
-            if len(cls.required_sandboxes) == 0:
-                normalized = {"default": sole_sb}
-            elif len(cls.required_sandboxes) == 1:
-                normalized = {cls.required_sandboxes[0]: sole_sb}
-            else:
-                raise ValueError(
-                    f"Environment {label!r} requires sandbox roles "
-                    f"{list(cls.required_sandboxes)}; pass sandbox={{role: Sandbox, ...}}."
-                )
+        normalized = dict(sandboxes)
+        if (
+            len(normalized) == 1
+            and "default" in normalized
+            and len(cls.required_sandboxes) == 1
+        ):
+            normalized = {cls.required_sandboxes[0]: normalized["default"]}
         else:
-            normalized = dict(sandboxes)
             missing = [
                 role for role in cls.required_sandboxes if role not in normalized
             ]
@@ -443,7 +437,7 @@ class AgentEnv(Env):
                 )
 
         for role, sb in normalized.items():
-            resolved_caps = cls._lookup_sandbox_caps(role, sb, caps_map, named=named)
+            resolved_caps = cls._lookup_sandbox_caps(role, sb, caps_map)
             if not resolved_caps.supports_exec:
                 raise ValueError(
                     f"Environment {label!r} role {role!r} requires an exec-capable "

@@ -17,6 +17,7 @@ import logging
 import typing
 from collections.abc import Mapping
 from typing import Any, Optional, Union
+from urllib.parse import urlsplit
 
 from omegaconf.dictconfig import DictConfig
 from torch.utils.data import Dataset
@@ -113,7 +114,7 @@ class RunnerEnvServer:
         if not isinstance(split_cfg, Mapping) or not split_cfg.get("env_type", None):
             return None
 
-        # Phase 2: resolve optional Ray cluster placement and bind address.
+        # Phase 2: resolve optional Ray cluster placement and validate multi-node config.
         cluster = None
         env_placement = None
         if self._placement is not None and "env" in self._placement.components:
@@ -128,7 +129,13 @@ class RunnerEnvServer:
             if isinstance(cluster_cfg, Mapping)
             else 1
         )
-        host = "0.0.0.0" if (cluster is not None or num_nodes > 1) else "127.0.0.1"
+        if cluster is None and num_nodes > 1:
+            raise ValueError(
+                f"Multi-node run (cluster.num_nodes={num_nodes}) with managed "
+                f"env.{self._split}.env_type requires cluster.component_placement.env "
+                f"or an external env.{self._split}.endpoint."
+            )
+        host = "0.0.0.0" if cluster is not None else "127.0.0.1"
 
         # Phase 3: start the server on a daemon event-loop thread and cache its URL.
         from rlinf.envs.serving.server import EnvServer
@@ -143,7 +150,17 @@ class RunnerEnvServer:
         )
         server.start_background(thread_name=f"rlinf-agent-envsrv-{self._split}")
         self._server = server
-        self._endpoint = server.routable_url()
+        if cluster is not None:
+            head_ip = cluster.get_node_ip(0)
+            host_part = (
+                f"[{head_ip}]"
+                if ":" in head_ip and not head_ip.startswith("[")
+                else head_ip
+            )
+            parsed = urlsplit(server.url)
+            self._endpoint = f"{parsed.scheme}://{host_part}:{parsed.port}"
+        else:
+            self._endpoint = server.url
         return self._endpoint
 
     def stop(self, *, timeout_s: float = 30.0) -> None:
