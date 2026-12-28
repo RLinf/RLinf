@@ -24,7 +24,7 @@ from typing import Any, ClassVar, TypeVar
 
 from ..manifest import EnvManifest
 from ..process.config import OffloadMode, ProcessConfig, StartMethod
-from .base import IsolationLevel, LeaseSpec, Sandbox, SandboxCapabilities
+from .base import IsolationLevel, Sandbox, SandboxCapabilities, SandboxSpec
 from .registry import SandboxRegistry
 
 _ProcessSandboxSelfT = TypeVar("_ProcessSandboxSelfT", bound="ProcessSandbox")
@@ -156,14 +156,14 @@ class ProcessSandbox(Sandbox):
     def _merge_env_vars(
         self,
         manifest: EnvManifest | None,
-        lease: LeaseSpec | None,
+        spec: SandboxSpec | None,
     ) -> dict[str, str]:
         merged = dict(self._runtime_env)
         if manifest is not None and manifest.env_vars:
             merged.update(manifest.env_vars)
         merged.update(self._process_cfg.env_vars)
-        if lease is not None and lease.env_vars:
-            merged.update(lease.env_vars)
+        if spec is not None and spec.env_vars:
+            merged.update(spec.env_vars)
         return merged
 
     @classmethod
@@ -190,7 +190,7 @@ class ProcessSandbox(Sandbox):
         env_fn: Callable[[], Any],
         *,
         manifest: EnvManifest | None = None,
-        lease: LeaseSpec | None = None,
+        spec: SandboxSpec | None = None,
         default_num_envs: int = 1,
         cfg: Any = None,
         device: Any = None,
@@ -208,9 +208,9 @@ class ProcessSandbox(Sandbox):
                 f"Sandbox {self.instance_id!r} ({self.sandbox_name}) has already been closed."
             )
         self._reject_physical_manifest(manifest)
-        resolved = self._resolve_lease(manifest, lease)
+        resolved = self._resolve_spec(manifest, spec)
         if self.instance_id is None:
-            self.instance_id = resolved.lease_id
+            self.instance_id = resolved.instance_id
         if self.isolate_device:
             child_device, device_env = _EnvInspector.resolve_device_isolation(device)
         else:
@@ -234,12 +234,12 @@ class ProcessSandbox(Sandbox):
     async def start(
         self: _ProcessSandboxSelfT,
         manifest: EnvManifest | None = None,
-        lease: LeaseSpec | None = None,
+        spec: SandboxSpec | None = None,
     ) -> _ProcessSandboxSelfT:
         self._require_unstarted()
         self._reject_physical_manifest(manifest)
-        resolved = self._resolve_lease(manifest, lease)
-        self.instance_id = resolved.lease_id
+        resolved = self._resolve_spec(manifest, spec)
+        self.instance_id = resolved.instance_id
         self._runtime_env = self._merge_env_vars(manifest, resolved)
         self._started = True
         self._alive = True

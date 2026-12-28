@@ -45,10 +45,10 @@ from ..manifest import EnvManifest
 from ..registry import EnvRegistry
 from ..sandbox import (
     ArtifactRef,
-    LeaseSpec,
     Sandbox,
     SandboxCapabilities,
     SandboxRegistry,
+    SandboxSpec,
 )
 
 logger = logging.getLogger(__name__)
@@ -557,12 +557,12 @@ class EnvInstaller:
                 duration_s=time.monotonic() - start,
             )
 
-        lease = LeaseSpec(
-            lease_id=f"verify-{name}-{uuid.uuid4().hex[:8]}",
+        spec = SandboxSpec(
+            instance_id=f"verify-{name}-{uuid.uuid4().hex[:8]}",
             resources=resolved_manifest.resources,
             env_dir=self.env_dir,
         )
-        await inst.start(resolved_manifest, lease)
+        await inst.start(resolved_manifest, spec)
         try:
             healthy = await inst.health()
             if not healthy:

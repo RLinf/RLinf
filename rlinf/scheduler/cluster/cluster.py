@@ -363,18 +363,17 @@ class Cluster:
             ),
             runtime_env,
         )
-        return (
-            ray.remote(manager_cls)
-            .options(
-                name=manager_cls.MANAGER_NAME,
-                runtime_env=combined_runtime_env,
-                scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
-                    node_id=manager_node.ray_id,
-                    soft=False,
-                ),
-            )
-            .remote(*args)
-        )
+        actor_options: dict[str, Any] = {
+            "name": manager_cls.MANAGER_NAME,
+            "runtime_env": combined_runtime_env,
+            "scheduling_strategy": ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
+                node_id=manager_node.ray_id,
+                soft=False,
+            ),
+        }
+        if manager_cls.MAX_CONCURRENCY is not None:
+            actor_options["max_concurrency"] = manager_cls.MAX_CONCURRENCY
+        return ray.remote(manager_cls).options(**actor_options).remote(*args)
 
     def _init_and_launch_managers(
         self,

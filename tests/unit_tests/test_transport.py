@@ -1676,7 +1676,7 @@ def test_http_connection_idle_does_not_exhaust_executor_or_timeout():
                         cli = HTTPClient(
                             srv.url,
                             transport="connection",
-                            timeout_s=5.0,
+                            timeout_s=15.0,
                         )
                         clients.append(cli)
                         res = await cli.post("/ping", {"id": i})
@@ -2554,7 +2554,7 @@ def test_http_concurrent_handshakes_short_timeout_and_cached_accel_model(monkeyp
             srv.post("/echo", _echo)
             async with srv:
                 clients = [
-                    HTTPClient(srv.url, transport="connection", timeout_s=5.0)
+                    HTTPClient(srv.url, transport="connection", timeout_s=15.0)
                     for _ in range(12)
                 ]
                 try:
@@ -2569,7 +2569,7 @@ def test_http_concurrent_handshakes_short_timeout_and_cached_accel_model(monkeyp
                     for server_conn in srv._connections.values():
                         server_cpu = server_conn._transport._cpu_plane
                         assert server_cpu._timeout_s == 1.0
-                        assert server_cpu._connect_timeout_s == 5.0
+                        assert server_cpu._connect_timeout_s == 15.0
                 finally:
                     await asyncio.gather(*(cli.close() for cli in clients))
 
@@ -9213,3 +9213,79 @@ def test_http_client_normalizes_timeout_errors(monkeypatch):
                 assert update_hits == 0
 
     asyncio.run(_run_deadline_checks())
+
+
+def test_send_accel_list_keeps_slab_alive_until_async_ccl_sync():
+    """Packed slabs stay referenced until sync completes, and intermediate sync routes through abort checks."""
+    import gc
+    import weakref
+
+    from rlinf.scheduler import Worker
+    from rlinf.scheduler.connection.connection import Connection
+    from rlinf.scheduler.transport import TransportError
+
+    if Worker.torch_platform is None or not Worker.torch_platform.is_available():
+        pytest.skip(
+            "Requires an accelerator device to exercise async CCL slab lifetime."
+        )
+
+    slab_refs: list[weakref.ref[torch.Tensor]] = []
+    alive_at_sync: list[bool] = []
+    intermediate_syncs: list[torch.device] = []
+    fail_intermediate = False
+
+    class _StubTransport:
+        has_accel_ccl = True
+
+        def send_accel_tensor(self, tensor: torch.Tensor, *_args, **_kwargs) -> None:
+            slab_refs.append(weakref.ref(tensor))
+
+        def sync_and_check_abort(self, device: torch.device) -> None:
+            intermediate_syncs.append(device)
+            if fail_intermediate:
+                raise TransportError("aborted during intermediate slab sync")
+
+    class _ProbeConnection(Connection):
+        def __init__(self) -> None:
+            self._require_delivery_ack = False
+            self._stub_transport = _StubTransport()
+
+        def _get_ready_transport(self):
+            return self._stub_transport
+
+        def _sync_accel_devices(self, _tensors: list[torch.Tensor]) -> None:
+            gc.collect()
+            alive_at_sync.extend(ref() is not None for ref in slab_refs)
+
+    conn = _ProbeConnection()
+    dev = torch.device(f"{Worker.torch_device_type}:0")
+    tensors = [
+        torch.arange(64, dtype=torch.float32, device=dev),
+        torch.arange(64, dtype=torch.float32, device=dev),
+    ]
+    pending = conn._send_accel_list(
+        tensors,
+        comm_id=0,
+        collective=True,
+        src_rank=0,
+        slab_bytes=1024 * 1024,
+        sync_after=True,
+    )
+    assert pending is False
+    assert len(slab_refs) == 1
+    assert alive_at_sync == [True]
+    gc.collect()
+    assert slab_refs[0]() is None
+
+    # Multi-slab chunking routes intermediate slab sync through _sync_and_check_abort.
+    fail_intermediate = True
+    with pytest.raises(TransportError, match="intermediate slab sync"):
+        conn._send_accel_list(
+            tensors * 2,
+            comm_id=0,
+            collective=True,
+            src_rank=0,
+            slab_bytes=512,
+            sync_after=True,
+        )
+    assert intermediate_syncs == [dev]

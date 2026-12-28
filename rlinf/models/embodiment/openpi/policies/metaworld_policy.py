@@ -15,8 +15,9 @@ import dataclasses
 
 import einops
 import numpy as np
-from openpi import transforms
-from openpi.models import model as _model
+
+from rlinf.models.embodiment.openpi.modules import model as _model
+from rlinf.models.embodiment.openpi.transforms import core as transforms
 
 
 def make_metaworld_example() -> dict:

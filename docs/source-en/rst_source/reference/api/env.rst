@@ -49,7 +49,7 @@ Environment Serving
    :member-order: bysource
 
 .. autoclass:: rlinf.envs.serving.client.EnvClient
-   :members: launch, connect, refresh, close, close_env, sync, reset, step, prepare_actions, chunk_step, evaluate, exec, put_file, get_file, pause, resume, prefetch, fork, cancel_group, wrappers
+   :members: launch, connect, allocate, refresh, release, close, close_env, sync, reset, step, prepare_actions, chunk_step, evaluate, exec, put_file, get_file, pause, resume, prefetch, fork, cancel_group, wrappers
    :member-order: bysource
 
 .. autoclass:: rlinf.envs.wrappers.spec.WrapperSpec
@@ -153,7 +153,7 @@ Sandbox Interface
    :members:
    :member-order: bysource
 
-.. autoclass:: rlinf.envs.sandbox.base.LeaseSpec
+.. autoclass:: rlinf.envs.sandbox.base.SandboxSpec
    :members:
    :member-order: bysource
 

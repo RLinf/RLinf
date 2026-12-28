@@ -33,9 +33,9 @@
    * - ``probe()``
      - 是
      - 检测宿主机依赖并返回 ``SandboxCapabilities``\ （含 ``supports_exec`` 与 ``supports_env_host``），缺少运行时提前报错。
-   * - ``start(manifest, lease)``
+   * - ``start(manifest, spec)``
      - 是
-     - 按环境配置（``manifest``）与会话上下文（``lease``）启动一个沙箱实例。
+     - 按环境配置（``manifest``）与启动规格（``spec``）启动一个沙箱实例。
    * - ``health`` / ``close``
      - 是
      - 检查存活状态，并幂等地释放资源。
@@ -85,7 +85,7 @@
 --------
 
 1. 启动任何环境实例前，RLinf 先调用 ``probe()`` 确认宿主机支持情况并校验运行模式是否匹配。
-2. 对于注入式环境（如 ``ShellEnv`` 或自定义 ``SandboxedEnv`` 子类），``EnvServer`` 通过 ``start(manifest, lease)`` 启动预热或独占沙箱，并在实例化环境时自动绑定 ``self.sandbox``。
+2. 对于注入式环境（如 ``ShellEnv`` 或自定义 ``SandboxedEnv`` 子类），``EnvServer`` 通过 ``start(manifest, spec)`` 启动预热或独占沙箱，并在实例化环境时自动绑定 ``self.sandbox``。
 3. 对于整环境托管型沙箱（如 ``ProcessSandbox``），``EnvServer`` 调用 ``host_env(env_fn, ...)`` 在沙箱内运行整个 ``Env`` 或 ``VectorEnv``。
 4. 会话结束或服务关闭时，``EnvServer`` 会将健康且可复用的沙箱重置后放回预热池，否则直接关闭释放。
 
