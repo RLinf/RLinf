@@ -2,7 +2,7 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [论文结果](../../../README.zh-CN.md#论文结果) · [评测已有模型](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#quick-start)
 
-从 [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) 开始，用 [Stage 1 配置](config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml) 在 LIBERO、RoboLab-120、ManiSkill 3、Meta-World 和 RoboPaint 上训练 **65 步**。保存的 checkpoint 可直接评测，也可以[继续训练到第 200 步](#stage-2)。
+从 [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) 开始，用 [Stage 1 配置](config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml) 在 LIBERO、RoboLab-120、ManiSkill 3、Meta-World 和 ArkPaint（代码中称 RoboPaint）上训练 **65 步**。保存的 checkpoint 可直接评测，也可以[继续训练到第 200 步](#stage-2)。
 
 两个阶段都用 **16 台训练机（128 张 H100）** 和 **8 台仿真机（64 张 H100）**。只有训练机加入 Ray 集群。所有节点都要把共享目录挂载到相同路径。开始前先确认 [SAM 3 权限和 Isaac Sim 资源](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#required-assets)。Stage 2 另需自备 [RoboTwin 训练种子表](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#stage-2)。Stage 1 和评测不需要这份表。
 
@@ -113,4 +113,4 @@ bash examples/agent/rpent/prepare_rua_r1.sh stage2
 
 [1-Sim 和 2-Sim](config/ablations/) 都从基座模型训练 65 步。2-Sim 需另备 `data/robodojo/two_tasks_train.jsonl`，含 `general_pickup` 和 `align_blocks` 的 318 个场景。Stage 2 的布局范围只适用于七环境实验。
 
-复现 [5-Sim 对照组](../../../README.zh-CN.md#仿真器数量消融实验)时，将 Stage 1 训练命令中的实验名改为 `runner.experiment_name=rua-5sim`，再加上 `runner.max_steps=130`。表 4 取第 78 步，图 7(c) 取第 65、78、104 和 130 步。7-Sim 取 Stage 2 第 200 步。
+复现 [5-Sim 对照组](../../../README.zh-CN.md#仿真器数量消融实验)时，将 Stage 1 训练命令中的实验名改为 `runner.experiment_name=rua-5sim`，再加上 `runner.max_steps=130`。表 4 的 5-Sim 评测第 65、104 和 130 步，7-Sim 评测 Stage 2 第 200 步。只统计 Spatial、Object 和 Goal 三个套件的结果，LIBERO 共 150 条，LIBERO-PRO 共 590 条。

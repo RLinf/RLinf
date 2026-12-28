@@ -2,7 +2,7 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Paper results](../../../README.md#paper-results) · [Evaluate a checkpoint](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#quick-start)
 
-Train [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) for **65 steps** on LIBERO, RoboLab-120, ManiSkill 3, Meta-World and RoboPaint with the [Stage 1 configuration](config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml). Evaluate the checkpoint or [continue to step 200](#stage-2).
+Train [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) for **65 steps** on LIBERO, RoboLab-120, ManiSkill 3, Meta-World and ArkPaint (RoboPaint in the code) with the [Stage 1 configuration](config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml). Evaluate the checkpoint or [continue to step 200](#stage-2).
 
 Both stages use **128 H100s on 16 training nodes** and **64 H100s on 8 simulator nodes**. Only the training nodes join the Ray cluster. Mount the workspace at the same path on all nodes. Check [SAM 3 access and Isaac Sim assets](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#required-assets) before you start. Stage 2 also requires a separate [RoboTwin training seed list](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#stage-2). Stage 1 and evaluation do not need it.
 
@@ -113,4 +113,4 @@ At step 200, [evaluate](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/rob
 
 [1-Sim and 2-Sim](config/ablations/) train from the base model for 65 steps. For 2-Sim, supply the separate 318-scene split of `general_pickup` and `align_blocks` at `data/robodojo/two_tasks_train.jsonl`. The Stage 2 layout range applies only to the seven-simulator run.
 
-For the [5-Sim comparison](../../../README.md#simulator-scaling), change the Stage 1 experiment name to `runner.experiment_name=rua-5sim` and add `runner.max_steps=130`. Evaluate step 78 for Table 4 and steps 65, 78, 104 and 130 for Figure 7(c). The 7-Sim result uses Stage 2 at step 200.
+For the [5-Sim comparison](../../../README.md#simulator-scaling), change the Stage 1 experiment name to `runner.experiment_name=rua-5sim` and add `runner.max_steps=130`. Table 4 uses steps 65, 104 and 130 of 5-Sim and step 200 of 7-Sim (Stage 2). Score only the Spatial, Object and Goal suites (150 LIBERO and 590 LIBERO-PRO episodes).
