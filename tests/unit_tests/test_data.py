@@ -4022,32 +4022,30 @@ def test_replay_collector_skips_start_preview_and_aborted_transitions(
             pass
 
     monkeypatch.setattr(module, "TrajectoryAccumulator", Accumulator)
-    collector = object.__new__(module.DataCollector)
-    collector.cfg = SimpleNamespace(
-        runner=SimpleNamespace(
-            record_task_description=True, logger=SimpleNamespace(log_path=str(tmp_path))
-        ),
-        env=SimpleNamespace(eval=SimpleNamespace(max_episode_steps=100)),
-    )
     saved = []
-    collector.replay_buffer = SimpleNamespace(
-        add_trajectories=saved.extend,
-        close=lambda: None,
-        auto_save_path=str(tmp_path / "demo_buffer"),
-    )
     env = Env()
-    collector.env = env
-    collector.num_data_episodes = 1
-    collector._preexisting_success = 0
-    collector._target_step_period = None
-    collector.action_dim = 14
-    collector.total_cnt = 0
-    collector.manual_episode_control_only = True
-    collector._stop_requested = threading.Event()
-    collector._run_future = None
-    collector._resources_closed = False
     logs = []
-    collector.log_info = logs.append
+    collector = module.DataCollectorCore(
+        OmegaConf.create(
+            {
+                "runner": {
+                    "num_data_episodes": 1,
+                    "record_task_description": True,
+                    "logger": {"log_path": str(tmp_path)},
+                },
+                "env": {"eval": {"max_episode_steps": 100}},
+            }
+        ),
+        env=env,
+        replay_buffer=SimpleNamespace(
+            add_trajectories=saved.extend,
+            close=lambda: None,
+            auto_save_path=str(tmp_path / "demo_buffer"),
+        ),
+        action_dim=14,
+        manual_episode_control_only=True,
+        logger=SimpleNamespace(info=logs.append),
+    )
     asyncio.run(collector.run())
     assert env.index == 10
     assert collector.total_cnt == 2
@@ -4084,20 +4082,15 @@ def test_lerobot_only_collector_does_not_build_replay_trajectories(monkeypatch):
             pass
 
     monkeypatch.setattr(module, "TrajectoryAccumulator", Accumulator)
-    collector = object.__new__(module.DataCollector)
-    collector.replay_buffer = None
-    collector.env = Env()
-    collector.num_data_episodes = 1
-    collector._preexisting_success = 0
-    collector._target_step_period = None
-    collector.action_dim = 14
-    collector.total_cnt = 0
-    collector.manual_episode_control_only = True
-    collector._stop_requested = threading.Event()
-    collector._run_future = None
-    collector._resources_closed = False
     logs = []
-    collector.log_info = logs.append
+    collector = module.DataCollectorCore(
+        env=Env(),
+        replay_buffer=None,
+        num_data_episodes=1,
+        action_dim=14,
+        manual_episode_control_only=True,
+        logger=SimpleNamespace(info=logs.append),
+    )
     asyncio.run(collector.run())
     assert collector.total_cnt == 1
     assert all("Replay buffer saved" not in message for message in logs)
@@ -9590,27 +9583,24 @@ def test_rmbench_prepare_data_contract(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("phase", ["first_reset", "step", "next_reset"])
 def test_data_collector_stop_requests_stop_and_closes_resources(monkeypatch, phase):
-    DataCollector = _load_real_data_collector(monkeypatch).DataCollector
+    DataCollectorCore = _load_real_data_collector(monkeypatch).DataCollectorCore
 
     async def run():
-        collector = object.__new__(DataCollector)
-        collector._stop_requested = threading.Event()
-        collector._resources_closed = False
-        collector._run_future = None
-        collector._preexisting_success = collector.total_cnt = 0
-        collector.num_data_episodes = 2
-        collector.action_dim = 1
-        collector._target_step_period = 60
-        collector.manual_episode_control_only = False
-        collector.log_info = Mock()
-        collector.cfg = OmegaConf.create(
-            {
-                "runner": {
-                    "record_task_description": False,
-                    "logger": {"log_path": "."},
-                },
-                "env": {"eval": {"max_episode_steps": 10}},
-            }
+        collector = DataCollectorCore(
+            OmegaConf.create(
+                {
+                    "runner": {
+                        "num_data_episodes": 2,
+                        "record_task_description": False,
+                        "logger": {"log_path": "."},
+                    },
+                    "env": {"eval": {"max_episode_steps": 10}},
+                }
+            ),
+            action_dim=1,
+            target_step_period=60,
+            manual_episode_control_only=False,
+            logger=SimpleNamespace(info=Mock()),
         )
         ready = asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -9825,20 +9815,30 @@ def test_collect_launcher_sigint(tmp_path):
                 )
 
                 real.RealWorldEnv = object
-                from examples.embodiment.collect_real_data import DataCollector, _run_collection
+                from examples.embodiment.collect_real_data import (
+                    DataCollector,
+                    DataCollectorCore,
+                    _run_collection,
+                )
 
                 markers = Path(os.environ["RLINF_LOG_DIR"])
 
                 @ray.remote
                 class SimulatedCollector:
                     def __init__(self):
-                        self.collector = object.__new__(DataCollector)
-                        c = self.collector
-                        c._run_future = None
-                        c._resources_closed = False
-                        c._stop_requested = threading.Event()
-                        c.log_info = print
                         release = threading.Event()
+                        self.collector = DataCollectorCore(
+                            num_data_episodes=1,
+                            env=SimpleNamespace(
+                                supports_cooperative_stop=True,
+                                request_stop=release.set,
+                                close=lambda: (markers / "parked").touch(),
+                            ),
+                            replay_buffer=SimpleNamespace(
+                                close=lambda: (markers / "flushed").touch()
+                            ),
+                            logger=SimpleNamespace(info=print),
+                        )
 
                         def wait_for_b():
                             (markers / "waiting").touch()
@@ -9846,15 +9846,7 @@ def test_collect_launcher_sigint(tmp_path):
                                 raise RuntimeError("stop RPC never arrived")
                             raise KeyboardInterrupt
 
-                        c._run_collection = wait_for_b
-                        c.env = SimpleNamespace(
-                            supports_cooperative_stop=True,
-                            request_stop=release.set,
-                            close=lambda: (markers / "parked").touch(),
-                        )
-                        c.replay_buffer = SimpleNamespace(
-                            close=lambda: (markers / "flushed").touch()
-                        )
+                        self.collector._run_collection = wait_for_b
 
                     def supports_cooperative_stop(self):
                         return self.collector.supports_cooperative_stop()

@@ -8093,12 +8093,20 @@ def test_dummy_env_and_wrapper_use_custom_driver_contract(registered_tool, monke
 
 def test_connected_env_uses_part_dimensions(registered_tool):
     from rlinf.envs.real.franka import FrankaEnv
+    from rlinf.robotics import FrankaConfig, RobotInfo
 
     tool = registered_tool(gain=1.0)
-    env = FrankaEnv.__new__(FrankaEnv)
+    env = FrankaEnv(
+        {"is_dummy": True, "hand_action_scale": 1.0},
+        robot_info=RobotInfo(
+            type="Robot",
+            model="Franka",
+            config=FrankaConfig(
+                node_rank=0, robot_ip="10.0.0.1", camera_serials=["dummy"]
+            ),
+        ),
+    )
     env._end_effector = tool
-    env._last_hand_command = None
-    env.config = SimpleNamespace(hand_action_scale=1.0)
     assert env.action_parts()[-1].width == 3
     env._end_effector_action(np.array([0.2, 0.4, 0.6]))
     np.testing.assert_allclose(tool.get_state(), [0.2, 0.4, 0.6])

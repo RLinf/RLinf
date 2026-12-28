@@ -689,7 +689,6 @@ def test_turtle2_refuses_a_camera_that_is_not_delivering():
 
 
 def test_franka_builds_cameras_after_applying_hardware_info(monkeypatch):
-    from rlinf.envs.real.franka.base import FrankaEnvConfig
     from rlinf.robotics import FrankaConfig, RobotInfo
     from rlinf.robotics.robots.franka import FrankaRobot
 
@@ -713,21 +712,19 @@ def test_franka_builds_cameras_after_applying_hardware_info(monkeypatch):
         return BuiltRobot()
 
     monkeypatch.setattr(FrankaRobot, "build", build)
-    env = FrankaEnv.__new__(FrankaEnv)
-    env.config = FrankaEnvConfig()
-    env.robot_info = RobotInfo(
-        type="Robot",
-        model="Franka",
-        config=FrankaConfig(
-            node_rank=0,
-            robot_ip="10.0.0.1",
-            camera_serials=["hardware-camera"],
+    env = FrankaEnv(
+        {"is_dummy": True},
+        worker_info=SimpleNamespace(cluster_node_rank=0, rank=3),
+        robot_info=RobotInfo(
+            type="Robot",
+            model="Franka",
+            config=FrankaConfig(
+                node_rank=0,
+                robot_ip="10.0.0.1",
+                camera_serials=["hardware-camera"],
+            ),
         ),
     )
-    env.env_idx = 0
-    env.node_rank = 0
-    env.env_worker_rank = 3
-    env.hardware = env.robot_info.config
 
     env._setup_hardware()
 
@@ -871,7 +868,16 @@ def test_dual_franka_reads_depth_beside_each_frame():
             return {"frame": frame, "depth": depth}
 
     def read(with_depth):
-        env = DualFrankaJointEnv.__new__(DualFrankaJointEnv)
+        env = DualFrankaJointEnv(
+            {"is_dummy": True, "enable_camera_depth": with_depth},
+            robot_info=_robot_info(
+                DualFrankaConfig(
+                    node_rank=0,
+                    base_camera_serials=["dummy"],
+                    camera_type="realsense",
+                )
+            ),
+        )
         camera = _Camera(with_depth)
         env._cameras = {"left_wrist_0_rgb": camera}
         env._last_camera_frame = {}
@@ -910,11 +916,14 @@ def test_dual_franka_declares_depth_only_where_a_camera_captures_it():
     """The depth space follows the cameras, so a rig without one is unchanged."""
 
     def camera_spaces(enable_camera_depth):
-        env = DualFrankaJointEnv.__new__(DualFrankaJointEnv)
-        env.hardware = DualFrankaConfig(
-            node_rank=0, base_camera_serials=["dummy"], camera_type="realsense"
+        env = DualFrankaJointEnv(
+            {"is_dummy": True, "enable_camera_depth": enable_camera_depth},
+            robot_info=_robot_info(
+                DualFrankaConfig(
+                    node_rank=0, base_camera_serials=["dummy"], camera_type="realsense"
+                )
+            ),
         )
-        env.config = SimpleNamespace(enable_camera_depth=enable_camera_depth)
         return env._build_camera_spaces()
 
     assert set(camera_spaces(False)) == {"frames"}
@@ -927,7 +936,14 @@ def test_dual_franka_declares_depth_only_where_a_camera_captures_it():
 
 
 def test_dual_franka_runs_independent_arm_calls_concurrently():
-    env = DualFrankaJointEnv.__new__(DualFrankaJointEnv)
+    env = DualFrankaJointEnv(
+        {"is_dummy": True},
+        robot_info=_robot_info(
+            DualFrankaConfig(
+                node_rank=0, base_camera_serials=["dummy"], camera_type="realsense"
+            )
+        ),
+    )
     env._arm_executors = (
         ThreadPoolExecutor(max_workers=1),
         ThreadPoolExecutor(max_workers=1),
@@ -949,8 +965,17 @@ def test_dual_franka_runs_independent_arm_calls_concurrently():
 
 
 def test_dual_franka_applies_a_tasks_compliance_to_both_arms():
-    env = DualFrankaJointEnv.__new__(DualFrankaJointEnv)
-    env.config = SimpleNamespace(compliance_param={"translational_stiffness": 800})
+    env = DualFrankaJointEnv(
+        {
+            "is_dummy": True,
+            "compliance_param": {"translational_stiffness": 800},
+        },
+        robot_info=_robot_info(
+            DualFrankaConfig(
+                node_rank=0, base_camera_serials=["dummy"], camera_type="realsense"
+            )
+        ),
+    )
     env._arm_executors = (
         ThreadPoolExecutor(max_workers=1),
         ThreadPoolExecutor(max_workers=1),
@@ -975,8 +1000,14 @@ def test_dual_franka_applies_a_tasks_compliance_to_both_arms():
 
 
 def test_dual_franka_does_not_wait_for_gripper_motion():
-    env = DualFrankaJointEnv.__new__(DualFrankaJointEnv)
-    env.config = SimpleNamespace(binary_gripper_threshold=0.5)
+    env = DualFrankaJointEnv(
+        {"is_dummy": True, "binary_gripper_threshold": 0.5},
+        robot_info=_robot_info(
+            DualFrankaConfig(
+                node_rank=0, base_camera_serials=["dummy"], camera_type="realsense"
+            )
+        ),
+    )
     env._logger = SimpleNamespace(warning=lambda *args, **kwargs: None)
     env._arm_executors = (
         ThreadPoolExecutor(max_workers=1),
@@ -1004,12 +1035,18 @@ def test_dual_franka_does_not_wait_for_gripper_motion():
 
 
 def test_franka_reward_model_waits_for_the_worker_result():
+    from rlinf.robotics import FrankaConfig
+
     class Work:
         def wait(self):
             return [np.array([0.75], dtype=np.float32)]
 
-    env = FrankaEnv.__new__(FrankaEnv)
-    env.config = SimpleNamespace(reward_image_key=None)
+    env = FrankaEnv(
+        {"is_dummy": True, "reward_image_key": None},
+        robot_info=_robot_info(
+            FrankaConfig(node_rank=0, robot_ip="10.0.0.1", camera_serials=["dummy"])
+        ),
+    )
     env._reward_worker = SimpleNamespace(compute_reward=lambda _batch: Work())
 
     reward = env._compute_reward_model(
@@ -1034,7 +1071,14 @@ def test_direct_gello_stream_keeps_both_arm_commands_concurrent():
         def get_observation(self):
             return {"joint_position": np.zeros(7), "grip": np.zeros(1)}
 
-    env = DualFrankaJointEnv.__new__(DualFrankaJointEnv)
+    env = DualFrankaJointEnv(
+        {"is_dummy": True},
+        robot_info=_robot_info(
+            DualFrankaConfig(
+                node_rank=0, base_camera_serials=["dummy"], camera_type="realsense"
+            )
+        ),
+    )
     env._left_ctrl = Controller()
     env._right_ctrl = Controller()
     env._arm_executors = (
@@ -7805,19 +7849,18 @@ def test_env_worker_close_eval_envs_closes_all_stages_and_keeps_active_future():
 
 def test_data_collector_stop_propagates_teardown_exception():
     import asyncio
-    import threading
 
-    from examples.embodiment.collect_real_data import DataCollector
+    from examples.embodiment.collect_real_data import DataCollectorCore
 
-    collector = object.__new__(DataCollector)
-    collector._stop_requested = threading.Event()
-    collector._resources_closed = False
-    collector.log_info = lambda *_a, **_kw: None
-    collector.env = SimpleNamespace(
-        request_stop=lambda: None,
-        close=lambda: (_ for _ in ()).throw(RuntimeError("park failed")),
+    collector = DataCollectorCore(
+        num_data_episodes=1,
+        env=SimpleNamespace(
+            request_stop=lambda: None,
+            close=lambda: (_ for _ in ()).throw(RuntimeError("park failed")),
+        ),
+        replay_buffer=None,
+        logger=SimpleNamespace(info=lambda *_a, **_kw: None),
     )
-    collector.replay_buffer = None
 
     async def run_and_stop():
         loop = asyncio.get_running_loop()
