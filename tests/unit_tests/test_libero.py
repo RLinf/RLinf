@@ -15,10 +15,9 @@
 """LIBERO observations, episode history, grouped resets, and ART features."""
 
 import importlib
-import os
 import sys
 from collections import deque
-from contextlib import closing
+from contextlib import ExitStack, closing
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
@@ -230,7 +229,7 @@ def test_libero_import_limits_fallbacks(monkeypatch, variant, packages):
     ("switch", "backend"), [(None, "egl"), ("0", "egl"), ("1", "osmesa"), ("1", "glx")]
 )
 def test_libero_skips_egl_lookup(monkeypatch, switch, backend):
-    from rlinf.envs.sim.libero.egl_lock import _egl_lock_uuid
+    from rlinf.envs.sim.libero.egl_lock import _egl_lock_device
 
     monkeypatch.setenv("MUJOCO_GL", backend)
     monkeypatch.delenv("MUJOCO_EGL_DEVICE_ID", raising=False)
@@ -239,7 +238,25 @@ def test_libero_skips_egl_lookup(monkeypatch, switch, backend):
         monkeypatch.delenv("RLINF_LIBERO_EGL_LOCK", raising=False)
     else:
         monkeypatch.setenv("RLINF_LIBERO_EGL_LOCK", switch)
-    assert _egl_lock_uuid(os.environ) is None
+    assert _egl_lock_device({}) is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux rendering")
+def test_libero_skips_egl_when_pool_selects_osmesa(monkeypatch):
+    from dataclasses import replace
+
+    from rlinf.envs import HostCapabilities
+    from rlinf.envs.sim.libero.egl_lock import _egl_lock_device
+
+    host = replace(
+        HostCapabilities.probe(), has_hardware_graphics=False, has_osmesa=True
+    )
+    monkeypatch.setattr(HostCapabilities, "probe", lambda: host)
+    monkeypatch.setenv("RLINF_LIBERO_EGL_LOCK", "1")
+    monkeypatch.setenv("MUJOCO_GL", "egl")
+    monkeypatch.setenv("PYOPENGL_PLATFORM", "egl")
+    monkeypatch.setenv("MUJOCO_EGL_DEVICE_ID", "0,1")
+    assert _egl_lock_device({}) is None
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract sockets")
@@ -256,6 +273,30 @@ def test_libero_egl_reservations_are_per_gpu_and_release_on_error():
         pass
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract sockets")
+@pytest.mark.parametrize("resume_at", [0.1, 0.2])
+def test_libero_egl_rejects_lock_released_after_deadline(monkeypatch, resume_at):
+    from rlinf.envs.sim.libero import egl_lock
+
+    gpu = uuid4().hex
+    now = 0.0
+    with ExitStack() as owner:
+        owner.enter_context(egl_lock._reserve_gpu(gpu))
+
+        def wake_late(_delay):
+            nonlocal now
+            now = resume_at
+            owner.close()
+
+        clock = SimpleNamespace(monotonic=lambda: now, sleep=wake_late)
+        monkeypatch.setattr(egl_lock, "time", clock)
+        with (
+            pytest.raises(TimeoutError, match=gpu),
+            egl_lock._reserve_gpu(gpu, timeout=0.1),
+        ):
+            pytest.fail("acquired a free socket after the deadline")
+
+
 @pytest.fixture
 def egl_simulator(monkeypatch, tmp_path):
     """Supply only the two simulator packages and the NVIDIA driver."""
@@ -263,19 +304,22 @@ def egl_simulator(monkeypatch, tmp_path):
     from rlinf.envs.sim.libero.libero_env import LiberoEnv
     from rlinf.scheduler.hardware.accelerators import nvidia_gpu
 
-    gpu = uuid4()
+    gpus = [uuid4(), uuid4()]
+    devices = {str(index): gpu.hex for index, gpu in enumerate(gpus)}
     monkeypatch.setenv("RLINF_LIBERO_EGL_LOCK", "1")
     monkeypatch.setenv("MUJOCO_GL", "egl")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,4")
     monkeypatch.setenv("MUJOCO_EGL_DEVICE_ID", "1")
-    monkeypatch.setattr(nvidia_gpu, "_query_egl_index_by_cuda_ordinal", lambda: {0: 1})
+    monkeypatch.setattr(
+        nvidia_gpu, "_query_egl_index_by_cuda_ordinal", lambda: {0: 0, 1: 1}
+    )
     monkeypatch.setattr(
         nvidia_gpu.NvidiaGPUManager.get_torch_platform(),
         "get_device_properties",
-        lambda ordinal: SimpleNamespace(uuid=gpu),
+        lambda ordinal: SimpleNamespace(uuid=gpus[ordinal]),
     )
 
-    # Spawn imports both packages from disk, including on reconfiguration.
+    # Workers import both packages from disk, including on reconfiguration.
     for package in ["robosuite", "robosuite/utils", "libero", "libero/libero"]:
         (tmp_path / package).mkdir()
         (tmp_path / package / "__init__.py").touch()
@@ -284,6 +328,7 @@ def egl_simulator(monkeypatch, tmp_path):
     )
     (tmp_path / "robosuite/utils/binding_utils.py").write_text(
         f"""
+import os
 import time
 from rlinf.envs.sim.libero.egl_lock import _reserve_gpu
 
@@ -293,7 +338,8 @@ def GLContext(stall=False, fail=False):
     if fail:
         raise ValueError("bad EGL configuration")
     try:
-        with _reserve_gpu("{gpu.hex}", timeout=0):
+        device = os.environ["MUJOCO_EGL_DEVICE_ID"]
+        with _reserve_gpu({devices!r}[device], timeout=0):
             return False
     except TimeoutError:
         return True
@@ -301,6 +347,7 @@ def GLContext(stall=False, fail=False):
     )
     (tmp_path / "libero/libero/envs.py").write_text(
         """
+import os
 from robosuite.utils import binding_utils
 
 class Simulator:
@@ -330,6 +377,9 @@ class OffScreenRenderEnv:
         assert "reset" not in vars(self.env)
         return [False], 0, False, {}
 
+    def get_sim_state(self):
+        return os.environ["MUJOCO_EGL_DEVICE_ID"], self.initial
+
     def seed(self, seed):
         return [seed]
 
@@ -345,6 +395,8 @@ class OffScreenRenderEnv:
         monkeypatch.delitem(sys.modules, name, raising=False)
 
     def create(**process):
+        # Exercise EGL even on CI hosts where the pool defaults to OSMesa.
+        process.setdefault("env_vars", {}).setdefault("MUJOCO_GL", "egl")
         env = LiberoEnv.__new__(LiberoEnv)
         env.cfg = OmegaConf.create(
             {"task_suite_name": "libero_goal", "init_params": {}, "process": process}
@@ -363,9 +415,26 @@ class OffScreenRenderEnv:
         env._init_env()
         return env.env
 
-    yield create, gpu.hex
+    yield create, devices["1"]
     for name in module_names:
         sys.modules.pop(name, None)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract sockets")
+def test_libero_forkserver_renders_on_reserved_gpu(egl_simulator, monkeypatch):
+    create, _ = egl_simulator
+    # The forkserver keeps its original environment across both pools.
+    for device in ("0", "1"):
+        monkeypatch.setenv("MUJOCO_EGL_DEVICE_ID", device)
+        with closing(create(start_method="forkserver")) as vector:
+            assert vector.get_sim_state() == [(device, True)]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract sockets")
+def test_libero_reserves_worker_egl_override(egl_simulator):
+    create, _ = egl_simulator
+    with closing(create(env_vars={"MUJOCO_EGL_DEVICE_ID": "0"})) as vector:
+        assert vector.get_sim_state() == [("0", True)]
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract sockets")
@@ -450,14 +519,14 @@ def test_libero_rejects_worker_cuda_visibility_override(egl_simulator):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux EGL rendering")
 def test_libero_rejects_ambiguous_egl_device_before_spawn(monkeypatch):
-    from rlinf.envs.sim.libero.egl_lock import _egl_lock_uuid
+    from rlinf.envs.sim.libero.egl_lock import _egl_lock_device
 
     monkeypatch.setenv("RLINF_LIBERO_EGL_LOCK", "1")
     monkeypatch.delenv("MUJOCO_GL", raising=False)
     monkeypatch.delenv("MUJOCO_EGL_DEVICE_ID", raising=False)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
     with pytest.raises(ValueError, match="MUJOCO_EGL_DEVICE_ID"):
-        _egl_lock_uuid(os.environ)
+        _egl_lock_device({"MUJOCO_GL": "egl"})
 
 
 @pytest.fixture(scope="module")

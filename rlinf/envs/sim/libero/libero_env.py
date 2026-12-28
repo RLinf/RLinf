@@ -21,7 +21,7 @@ import importlib
 import os
 import re
 import sys
-from collections import ChainMap, deque
+from collections import deque
 from collections.abc import Callable, Iterable
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
@@ -35,7 +35,7 @@ from rlinf.envs.env import ActionContext
 from rlinf.envs.process import ProcessConfig, per_env
 from rlinf.envs.sim.libero.art_state import ART_PHASES, cluster_features, object_state
 from rlinf.envs.sim.libero.egl_lock import (
-    _egl_lock_uuid,
+    _egl_lock_device,
     _guard_egl_contexts,
     _reset_with_egl_lock,
 )
@@ -423,10 +423,16 @@ class LiberoEnv(gym.Env):
     def _init_env(self) -> None:
         env_fns = self.get_env_fns()
         process = ProcessConfig.from_cfg(self.cfg) or ProcessConfig()
-        uuid = _egl_lock_uuid(ChainMap(process.env_vars, os.environ))
-        # Bound native driver stalls through the pool's traceback and cleanup path.
-        if uuid is not None and process.rpc_timeout_s is None:
-            process = ProcessConfig.resolve(process, rpc_timeout_s=120)
+        lock_device = _egl_lock_device(process.env_vars)
+        uuid = None
+        if lock_device is not None:
+            device, uuid = lock_device
+            # A reused forkserver can still have the previous EGL device.
+            process = ProcessConfig.resolve(
+                process,
+                env_vars={"MUJOCO_EGL_DEVICE_ID": device},
+                rpc_timeout_s=process.rpc_timeout_s or 120,
+            )
         worker_offset, total_local_workers = ProcessConfig.local_worker_layout(
             self.num_envs,
             seed_offset=self.seed_offset,

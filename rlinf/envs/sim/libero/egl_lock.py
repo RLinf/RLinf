@@ -22,9 +22,12 @@ import os
 import socket
 import sys
 import time
+from collections import ChainMap
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
+
+from rlinf.envs.process import ProcessConfig
 
 if TYPE_CHECKING:
     from libero.libero.envs.env_wrapper import ControlEnv
@@ -34,11 +37,16 @@ class _EGLSetupError(RuntimeError):
     """A lock or driver error that LIBERO must not retry during reset."""
 
 
-def _egl_lock_uuid(env: Mapping[str, str]) -> str | None:
-    """Resolve robosuite's rendering device once, before starting any workers."""
+def _egl_lock_device(worker_env: Mapping[str, str]) -> tuple[str, str] | None:
+    """Return the worker's EGL index and the UUID to reserve for that index."""
+    env = ChainMap(worker_env, os.environ)
     if sys.platform != "linux" or env.get("RLINF_LIBERO_EGL_LOCK") != "1":
         return None
-    if env.get("MUJOCO_GL") in ("osmesa", "glx"):
+    # The pool can select OSMesa on a compute-only host even if the parent uses EGL.
+    defaults = ProcessConfig.resolve_software_render_env(
+        "opengl", explicit_env=worker_env
+    )
+    if defaults.get("MUJOCO_GL", env.get("MUJOCO_GL")) in ("osmesa", "glx"):
         return None
 
     if env.get("CUDA_VISIBLE_DEVICES") != os.environ.get("CUDA_VISIBLE_DEVICES"):
@@ -56,7 +64,7 @@ def _egl_lock_uuid(env: Mapping[str, str]) -> str | None:
             "RLINF_LIBERO_EGL_LOCK=1 requires a single rendering device. "
             f"Set MUJOCO_EGL_DEVICE_ID to one EGL index (got {device!r})."
         )
-    return NvidiaGPUManager.get_egl_device_uuid(int(device))
+    return device, NvidiaGPUManager.get_egl_device_uuid(int(device))
 
 
 @contextmanager
@@ -74,11 +82,12 @@ def _reserve_gpu(uuid: str, timeout: float = 60.0) -> Iterator[None]:
                 if exc.errno != errno.EADDRINUSE:
                     raise
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if remaining > 0:
+                    time.sleep(min(remaining, 0.001))
+                if time.monotonic() >= deadline:
                     raise TimeoutError(
                         f"Could not reserve GPU {uuid} within {timeout:g}s"
                     ) from exc
-                time.sleep(min(remaining, 0.001))
         yield
 
 
