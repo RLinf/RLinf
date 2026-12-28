@@ -128,11 +128,8 @@ async def _dispatch_single_message(
             )
         try:
             result = await call_tool(tool_name, arguments)
-        except (KeyError, MCPInvalidParamsError) as exc:
-            msg_text = (
-                exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
-            )
-            return _jsonrpc_error(req_id, _ERR_INVALID_PARAMS, str(msg_text))
+        except MCPInvalidParamsError as exc:
+            return _jsonrpc_error(req_id, _ERR_INVALID_PARAMS, str(exc))
         except RPCError as exc:
             return _jsonrpc_error(
                 req_id,

@@ -48,7 +48,7 @@ RLinf separates package dependencies from runtime isolation with two orthogonal 
 
 **Dependency isolation (target Python virtual environment).** When simulator packages conflict with the training environment, RLinf launches the server process directly inside the target virtual environment and hands its URL straight to the client, so traffic never proxies through the caller process.
 
-**Runtime sandbox (hosted vs. injected).** Inside the server, any environment runs in one of three ways, determined by whether a sandbox is attached and whether the class subclasses ``SandboxedEnv`` or plain ``Env`` / ``VectorEnv``:
+**Runtime sandbox (hosted vs. injected).** Inside the server, any environment runs in one of three ways, determined by whether a sandbox is attached and whether the environment requests injected sandboxes or default hosted execution:
 
 - **In-process (no sandbox):** Trusted Python tasks, GPU simulators without memory offload, and CPU simulators with their own worker pool run directly inside the server process.
 - **Hosted inside a sandbox:** Plain ``Env`` and ``VectorEnv`` subclasses default to hosted mode; when a sandbox is attached, the server runs the entire environment inside a hosting sandbox (such as ``process``), providing child-process isolation, CPU/thread tuning, timeouts, and respawn offload without modifying environment code.

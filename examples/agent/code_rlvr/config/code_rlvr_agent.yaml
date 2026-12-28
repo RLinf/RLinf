@@ -6,7 +6,6 @@ sandboxes:
   code_bwrap:
     type: bwrap
     network: false
-    memory_mb: 2048
     warm_size: 4
 
 env:

@@ -211,7 +211,7 @@ class EnvCLI:
         )
         p_serve.add_argument(
             "--compression",
-            default="none",
+            default=None,
             choices=("none", "lz4", "zstd"),
             help="Binary frame compression codec (default: none).",
         )
@@ -525,7 +525,7 @@ class EnvCLI:
                     args.backends,
                     host=args.host,
                     port=args.port,
-                    compression=args.compression,
+                    compression=args.compression or "none",
                 )
             else:
                 cluster_obj = None

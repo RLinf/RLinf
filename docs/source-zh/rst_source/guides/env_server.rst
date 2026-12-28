@@ -83,7 +83,10 @@
    env:
      train:
        env_type: fullstack_task
+       total_num_envs: 16
        sandbox: {app: webapp, db: postgres}
+
+容器映射端口默认绑定到宿主机回环地址；若容器之间需要通过映射端口互访，请将 ``publish_host`` 设为容器可路由的地址。
 
 在单机多卡上分布运行多个模拟器实例时，可在 ``process`` 沙箱（或环境块下的 ``process`` 配置）中设置 ``isolate_device: true``，让每个子进程只看到分配给自己的 GPU 与 EGL 设备。
 

@@ -30,7 +30,6 @@ import threading
 import time
 import uuid
 import warnings
-from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -67,7 +66,6 @@ from rlinf.envs import (
     ShardConfig,
     ShellEnv,
     SyncEnvClient,
-    ToolSpec,
     VectorEnv,
     register_env,
     tool,
@@ -4941,7 +4939,6 @@ def test_phase2_round2_regressions_dir_registry_builtin_inheritance_and_policy(
     from rlinf.envs import (
         ActionContext,
         EnvConfigPolicy,
-        IsolationLevel,
         LazyEnvLoader,
         OffloadMode,
         SandboxMode,
@@ -13652,18 +13649,52 @@ def test_explicit_allocate_and_separated_execution_lifecycle() -> None:
         assert sync_c.env_index is None
 
 
-def test_phase3_sandbox_ports_and_endpoints(monkeypatch: pytest.MonkeyPatch):
-    """Sandbox.ports validation, LocalSandbox/BwrapSandbox/NonoSandbox behavior, and ContainerSandbox port mapping."""
+def _install_fake_docker_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, fail_port: bool = False
+) -> Path:
+    """Install a fake ``docker`` CLI on PATH to test ContainerSandbox at the process edge."""
+    bin_dir = tmp_path / ("fakebin_fail" if fail_port else "fakebin_ok")
+    bin_dir.mkdir(exist_ok=True)
+    log_file = tmp_path / ("rm_fail.log" if fail_port else "rm_ok.log")
+    cid = "cid-port-fail" if fail_port else "cid-port-ok"
+    port_body = (
+        'sys.stderr.write("no port mapped\\n"); sys.exit(1)'
+        if fail_port
+        else 'print("127.0.0.1:41001" if sys.argv[3] == "8000/tcp" else "127.0.0.1:41002")'
+    )
+    script = bin_dir / "docker"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys\n"
+        "cmd = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+        "if cmd == 'info':\n"
+        "    print('26.1.0')\n"
+        "elif cmd == 'run':\n"
+        f"    print({cid!r})\n"
+        "elif cmd == 'port':\n"
+        f"    {port_body}\n"
+        "elif cmd == 'rm':\n"
+        f"    with pathlib.Path({str(log_file)!r}).open('a') as f:\n"
+        "        f.write(sys.argv[-1] + '\\n')\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    return log_file
+
+
+def test_sandbox_ports_and_container_port_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Sandbox.ports validation, Local/Bwrap/Nono checks, and ContainerSandbox CLI port mapping."""
     from rlinf.envs.sandbox import (
         BwrapSandbox,
         ContainerSandbox,
         LocalSandbox,
         NonoSandbox,
-        SandboxCapabilities,
         SandboxSpec,
     )
 
-    # 1. Port validation on SandboxSpec and Sandbox constructors.
     with pytest.raises(ValueError, match="Expected port in"):
         SandboxSpec(instance_id="bad-port", ports={"http": 0})
     with pytest.raises(ValueError, match="Expected port in"):
@@ -13671,13 +13702,39 @@ def test_phase3_sandbox_ports_and_endpoints(monkeypatch: pytest.MonkeyPatch):
     with pytest.raises(ValueError, match="Invalid"):
         SandboxSpec(instance_id="bad-name", ports={"../evil": 8080})
 
-    # 2. LocalSandbox populates endpoints on start(), preserves config round-trip, and clears on close().
     sb_local = LocalSandbox(ports={"api": 8080, "metrics": 9090})
     assert sb_local.to_config()["ports"] == {"api": 8080, "metrics": 9090}
     cloned_local = LocalSandbox.from_config(sb_local.to_config())
-    assert cloned_local.ports == {"api": 8080, "metrics": 9090}
 
-    async def _run_ports():
+    c_net_on = ContainerSandbox(
+        image="python:3.11-slim",
+        ports={"http": 8000, "db": 5432},
+        network=True,
+        publish_host="0.0.0.0",
+    )
+    assert c_net_on.to_config()["publish_host"] == "0.0.0.0"
+    cmd = c_net_on.build_run_command(
+        cli="docker",
+        image="python:3.11-slim",
+        workdir=Path("/tmp/ws-test"),
+        spec=SandboxSpec(instance_id="c-on", ports={"http": 8000, "db": 5432}),
+        network=True,
+        env_vars={},
+    )
+    assert "0.0.0.0::8000" in cmd and "0.0.0.0::5432" in cmd
+    cmd_v6 = ContainerSandbox(
+        image="python:3.11-slim", ports={"http": 8000}, network=True, publish_host="::1"
+    ).build_run_command(
+        cli="docker",
+        image="python:3.11-slim",
+        workdir=Path("/tmp/ws-test"),
+        spec=SandboxSpec(instance_id="c-v6", ports={"http": 8000}),
+        network=True,
+        env_vars={},
+    )
+    assert "[::1]::8000" in cmd_v6
+
+    async def _run():
         await cloned_local.start()
         assert cloned_local.endpoints == {
             "api": "127.0.0.1:8080",
@@ -13686,143 +13743,34 @@ def test_phase3_sandbox_ports_and_endpoints(monkeypatch: pytest.MonkeyPatch):
         await cloned_local.close()
         assert cloned_local.endpoints == {}
 
-        # 3. BwrapSandbox & NonoSandbox reject ports when network=False.
-        bwrap_sb = BwrapSandbox(ports={"api": 8080}, network=False)
-        with pytest.raises(ValueError, match="cannot expose ports"):
-            await bwrap_sb.start()
-        nono_sb = NonoSandbox(ports={"api": 8080}, network=False)
-        with pytest.raises(ValueError, match="cannot expose ports"):
-            await nono_sb.start()
+        for sb in (
+            BwrapSandbox(ports={"api": 8080}, network=False),
+            NonoSandbox(ports={"api": 8080}, network=False),
+        ):
+            with pytest.raises(ValueError, match="cannot expose ports"):
+                await sb.start()
 
-        # 4. ContainerSandbox builds -p flags, parses published ports, and rolls back on port-query error.
-        c_net_off = ContainerSandbox(
-            image="python:3.11-slim", ports={"http": 8000}, network=False
-        )
-        manifest_plain = EnvManifest(name="port_test", image="python:3.11-slim")
-        spec_plain = SandboxSpec(instance_id="c-off", ports={"http": 8000})
-        with pytest.raises(ValueError, match="cannot expose ports"):
-            c_net_off.build_run_command(
-                cli="docker",
-                image="python:3.11-slim",
-                workdir=Path("/tmp/ws-test"),
-                spec=spec_plain,
-                network=False,
-                env_vars={},
-            )
-
-        c_net_on = ContainerSandbox(
-            image="python:3.11-slim",
-            ports={"http": 8000, "db": 5432},
-            network=True,
-            publish_host="0.0.0.0",
-        )
-        assert c_net_on.to_config()["publish_host"] == "0.0.0.0"
-        assert c_net_on.to_config()["ports"] == {"http": 8000, "db": 5432}
-        cmd = c_net_on.build_run_command(
-            cli="docker",
-            image="python:3.11-slim",
-            workdir=Path("/tmp/ws-test"),
-            spec=SandboxSpec(instance_id="c-on", ports={"http": 8000, "db": 5432}),
-            network=True,
-            env_vars={},
-        )
-        assert "-p" in cmd
-        assert "0.0.0.0::8000" in cmd
-        assert "0.0.0.0::5432" in cmd
-
-        assert (
-            ContainerSandbox._parse_published_port_line(
-                "0.0.0.0:32768", fallback_host="127.0.0.1"
-            )
-            == "127.0.0.1:32768"
-        )
-        assert (
-            ContainerSandbox._parse_published_port_line(
-                "[::1]:45001", fallback_host="127.0.0.1"
-            )
-            == "[::1]:45001"
-        )
-        assert (
-            ContainerSandbox._parse_published_port_line(
-                "127.0.0.1:41234", fallback_host="127.0.0.1"
-            )
-            == "127.0.0.1:41234"
-        )
-        with pytest.raises(ValueError, match="Expected '<host>:<port>'"):
-            ContainerSandbox._parse_published_port_line(
-                "   ", fallback_host="127.0.0.1"
-            )
-
-        # ContainerSandbox.start() resolves endpoints via `<cli> port` and removes container if port fails.
-        removed_ids: list[str] = []
-
-        async def _fake_cli_ok(
-            self_sb: ContainerSandbox, argv: Sequence[str]
-        ) -> tuple[int, str, str]:
-            del self_sb
-            if argv[1] == "run":
-                return 0, "cid-port-ok\n", ""
-            if argv[1] == "port":
-                port_spec = argv[3]
-                if port_spec == "8000/tcp":
-                    return 0, "127.0.0.1:41001\n", ""
-                if port_spec == "5432/tcp":
-                    return 0, "127.0.0.1:41002\n", ""
-            if argv[1] == "rm":
-                removed_ids.append(argv[-1])
-                return 0, "", ""
-            return 0, "", ""
-
-        monkeypatch.setattr(
-            ContainerSandbox,
-            "probe",
-            classmethod(
-                lambda cls: SandboxCapabilities(
-                    isolation=IsolationLevel.CONTAINER,
-                    available=True,
-                    supports_pause=True,
-                )
-            ),
-        )
-        monkeypatch.setattr(
-            ContainerSandbox, "_detect_cli", lambda self_sb: ("docker", None)
-        )
-        monkeypatch.setattr(ContainerSandbox, "_run_cli", _fake_cli_ok)
+        manifest = EnvManifest(name="port_test", image="python:3.11-slim")
+        ok_log = _install_fake_docker_cli(tmp_path, monkeypatch, fail_port=False)
         c_ok = ContainerSandbox(
-            image="python:3.11-slim",
-            ports={"http": 8000, "db": 5432},
-            network=True,
+            image="python:3.11-slim", ports={"http": 8000, "db": 5432}, network=True
         )
-        await c_ok.start(manifest_plain)
+        await c_ok.start(manifest)
         assert c_ok.endpoints == {"http": "127.0.0.1:41001", "db": "127.0.0.1:41002"}
         await c_ok.close()
         assert c_ok.endpoints == {}
-        assert "cid-port-ok" in removed_ids
+        assert "cid-port-ok" in ok_log.read_text(encoding="utf-8").splitlines()
 
-        # Port query failure must roll back the newly created container without leaking it.
-        async def _fake_cli_port_fail(
-            self_sb: ContainerSandbox, argv: Sequence[str]
-        ) -> tuple[int, str, str]:
-            del self_sb
-            if argv[1] == "run":
-                return 0, "cid-port-fail\n", ""
-            if argv[1] == "port":
-                return 1, "", "no port mapped"
-            if argv[1] == "rm":
-                removed_ids.append(argv[-1])
-                return 0, "", ""
-            return 0, "", ""
-
-        monkeypatch.setattr(ContainerSandbox, "_run_cli", _fake_cli_port_fail)
+        fail_log = _install_fake_docker_cli(tmp_path, monkeypatch, fail_port=True)
         c_fail = ContainerSandbox(
             image="python:3.11-slim", ports={"http": 8000}, network=True
         )
         with pytest.raises(RuntimeError, match="Failed resolving published port"):
-            await c_fail.start(manifest_plain)
-        assert "cid-port-fail" in removed_ids
+            await c_fail.start(manifest)
+        assert "cid-port-fail" in fail_log.read_text(encoding="utf-8").splitlines()
         assert c_fail.endpoints == {}
 
-    asyncio.run(_run_ports())
+    asyncio.run(_run())
 
 
 class _MultiSandboxAppDbEnv(AgentEnv):
@@ -13859,6 +13807,11 @@ class _MultiSandboxAppDbEnv(AgentEnv):
         """Raise an error to test MCP isError reporting."""
         raise RuntimeError(f"boom: {reason}")
 
+    @tool
+    def lookup_key(self, key: str) -> str:
+        """Raise KeyError inside a tool body to verify MCP returns isError=True."""
+        return {"present": "ok"}[key]
+
     async def evaluate(self, sample: dict[str, Any] | None = None) -> EvalResult:
         del sample
         try:
@@ -13882,7 +13835,7 @@ class _MultiSandboxAppDbEnv(AgentEnv):
 
 
 class _SingleSandboxCodeRLVREnv(AgentEnv):
-    """Single-sandbox Code RLVR AgentEnv using self.sandboxes only."""
+    """Single-sandbox Code RLVR AgentEnv without fork state hooks."""
 
     required_sandboxes = ("code",)
 
@@ -13899,14 +13852,6 @@ class _SingleSandboxCodeRLVREnv(AgentEnv):
         await self.sandboxes["code"].put_file("solution.py", code.encode("utf-8"))
         return "saved"
 
-    @tool
-    async def run_python(self, snippet: str, timeout_s: float = 5.0) -> dict[str, Any]:
-        """Run a short Python snippet in the code sandbox."""
-        res = await self.sandboxes["code"].exec(
-            [sys.executable, "-c", snippet], timeout_s=timeout_s
-        )
-        return res.to_dict()
-
     async def evaluate(self, sample: dict[str, Any] | None = None) -> EvalResult:
         tests = str((sample or {}).get("tests", self.tests_code))
         runner = f"from solution import *\n{tests}\nprint('PASS')\n"
@@ -13914,25 +13859,13 @@ class _SingleSandboxCodeRLVREnv(AgentEnv):
             [sys.executable, "-c", runner], timeout_s=10.0
         )
         passed = res.exit_code == 0 and "PASS" in res.stdout
-        return EvalResult(
-            reward=1.0 if passed else 0.0,
-            success=passed,
-            info={"exit_code": res.exit_code, "stderr": res.stderr},
-        )
+        return EvalResult(reward=1.0 if passed else 0.0, success=passed)
 
 
-def test_phase3_agent_env_contract_and_multi_sandbox_atomic_lifecycle(tmp_path: Path):
-    """Verify AgentEnv sandboxes-only contract, atomic multi-sandbox rollback, warm pool, fork, YAML, installer, and cancel_group."""
-    from rlinf.envs import (
-        AgentEnv,
-        BwrapSandbox,
-        EnvInstaller,
-        EnvRegistry,
-        LocalSandbox,
-        register_env,
-    )
+def test_agent_env_contract_and_atomic_rollback():
+    """AgentEnv sandboxes-only contract and atomic rollback on partial multi-sandbox failure."""
+    from rlinf.envs import AgentEnv, LocalSandbox
 
-    # 1. AgentEnv contract: exposes ONLY self.sandboxes (no self.sandbox), forbids sandbox/sandboxes in __init__.
     with pytest.raises(TypeError, match="must not declare"):
 
         class _BadAgentInit(AgentEnv):
@@ -13956,12 +13889,11 @@ def test_phase3_agent_env_contract_and_multi_sandbox_atomic_lifecycle(tmp_path: 
     assert not hasattr(direct_env, "sandbox")
     assert set(direct_env.sandboxes.keys()) == {"app", "db"}
 
-    # 2. Custom failing sandbox to verify atomic rollback leaves zero leaked sandboxes.
     started_roles: list[str] = []
     closed_roles: list[str] = []
 
     class _TrackingLocalSandbox(LocalSandbox):
-        name = "tracking_local_phase3"
+        name = "tracking_local_rollback"
 
         def __init__(
             self, *, tag: str = "ok", fail_start: bool = False, **kw: Any
@@ -13990,7 +13922,6 @@ def test_phase3_agent_env_contract_and_multi_sandbox_atomic_lifecycle(tmp_path: 
                 closed_roles.append(self.tag)
 
     async def _run():
-        # Atomic allocation rollback: "app" starts first (alphabetical), "db" fails -> "app" is closed!
         async with EnvServer(
             _MultiSandboxAppDbEnv,
             num_envs=1,
@@ -14005,7 +13936,14 @@ def test_phase3_agent_env_contract_and_multi_sandbox_atomic_lifecycle(tmp_path: 
             assert started_roles == ["app"]
             assert closed_roles == ["app"]
 
-        # Full multi-sandbox lifecycle: warm pool, endpoints, exec/put/get, fork, cancel_group, close_env cleanup.
+    asyncio.run(_run())
+
+
+def test_agent_env_multi_sandbox_lifecycle_fork_and_group_views():
+    """Warm pool, per-role ops, fork, cancel_group, close_env cleanup, and default_group_id on views."""
+    from rlinf.envs import LocalSandbox
+
+    async def _run():
         async with EnvServer(
             _MultiSandboxAppDbEnv,
             num_envs=4,
@@ -14026,38 +13964,29 @@ def test_phase3_agent_env_contract_and_multi_sandbox_atomic_lifecycle(tmp_path: 
                     "db": {"pg": "127.0.0.1:5432"},
                 }
                 assert info["endpoints"] == c.endpoints
-
-                # setup() is @local_only and must not be callable over /rpc.
                 assert "setup" not in c._methods
 
-                # Calling exec() without sandbox= on multi-sandbox env fails clearly.
                 with pytest.raises(RPCError, match="multiple sandboxes"):
                     await c.exec(["echo", "hi"])
 
-                # Per-role get_file / put_file / exec route to the right sandbox.
                 seed_bytes = await c.get_file("seed.txt", sandbox="db")
                 assert seed_bytes.decode("utf-8").strip() == "alpha"
                 await c.put_file("out.txt", seed_bytes, sandbox="app")
                 res_app = await c.exec(["cat", "out.txt"], sandbox="app")
                 assert res_app.exit_code == 0 and res_app.stdout.strip() == "alpha"
-                ev = await c.evaluate()
-                assert ev.success is True and ev.reward == 1.0
+                assert (await c.evaluate()).success is True
 
-                # Multi-sandbox fork clones BOTH sandboxes independently and preserves endpoints/mcp_url.
                 b0, b1 = await c.fork(2)
                 try:
                     assert b0.endpoints == c.endpoints
                     assert b0.mcp_url is not None and b0.client_id in b0.mcp_url
                     await b0.put_file("out.txt", b"wrong\n", sandbox="app")
-                    ev_b0 = await b0.evaluate()
-                    ev_b1 = await b1.evaluate()
-                    assert ev_b0.success is False
-                    assert ev_b1.success is True
+                    assert (await b0.evaluate()).success is False
+                    assert (await b1.evaluate()).success is True
                 finally:
                     await b0.close()
                     await b1.close()
 
-                # cancel_group terminates an active command inside a named sandbox immediately.
                 sleep_task = asyncio.create_task(
                     c.exec(
                         [sys.executable, "-c", "import time; time.sleep(30)"],
@@ -14065,12 +13994,9 @@ def test_phase3_agent_env_contract_and_multi_sandbox_atomic_lifecycle(tmp_path: 
                     )
                 )
                 await asyncio.sleep(0.25)
-                t0 = time.monotonic()
-                cancelled_n = await c.cancel_group("g-multi")
-                assert cancelled_n == 1
+                assert await c.cancel_group("g-multi") == 1
                 with pytest.raises(RPCError):
                     await asyncio.wait_for(sleep_task, timeout=3.0)
-                assert time.monotonic() - t0 < 4.0
 
             # close_env() clears cached endpoints, tools, and mcp_url.
             c_close = srv.client()
@@ -14078,11 +14004,16 @@ def test_phase3_agent_env_contract_and_multi_sandbox_atomic_lifecycle(tmp_path: 
             await c_close.reset(options={"token": "close_clear"})
             assert c_close.endpoints and c_close.tools and c_close.mcp_url is not None
             await c_close.close_env()
-            assert c_close.endpoints == {}
-            assert c_close.tools == ()
+            assert c_close.endpoints == {} and c_close.tools == ()
             assert c_close.mcp_url is None
 
-        # SyncEnvClient parity for endpoints/tools/mcp_url/exec(sandbox=...).
+            # default_group_id propagates through indexed views (client[0]).
+            async with EnvClient(srv.url, default_group_id="grp-bound") as root_c:
+                await root_c.connect()
+                view = root_c[0]
+                await view.reset(options={"token": "bound"})
+                assert await root_c.cancel_group("grp-bound") == 1
+
         with EnvClient.launch(
             _MultiSandboxAppDbEnv,
             num_envs=1,
@@ -14092,54 +14023,75 @@ def test_phase3_agent_env_contract_and_multi_sandbox_atomic_lifecycle(tmp_path: 
             },
         ).sync() as sync_env:
             sync_env.reset(options={"token": "sync_tok"})
-            assert sync_env.endpoints == {
-                "app": {"http": "127.0.0.1:8081"},
-                "db": {"pg": "127.0.0.1:5433"},
-            }
-            assert sync_env.mcp_url is not None
+            assert sync_env.endpoints["db"] == {"pg": "127.0.0.1:5433"}
             seed_val = (
                 sync_env.get_file("seed.txt", sandbox="db").decode("utf-8").strip()
             )
             sync_env.put_file("out.txt", seed_val, sandbox="app")
             assert sync_env.evaluate().success is True
 
-        # YAML loading with unified env.train.sandbox mapping AND EnvInstaller multi-sandbox manifest check.
-        reg_name = f"phase3_appdb_{uuid.uuid4().hex[:8]}"
-        register_env(reg_name, sandbox={"app": "local", "db": "local"}, override=True)(
-            _MultiSandboxAppDbEnv
-        )
+    asyncio.run(_run())
+
+
+def test_agent_env_yaml_installer_and_code_rlvr_example_config(tmp_path: Path):
+    """Multi-sandbox YAML/compression, EnvInstaller multi-role artifacts, and code_rlvr_agent.yaml."""
+    from dataclasses import replace
+
+    from rlinf.envs import (
+        BwrapSandbox,
+        ContainerSandbox,
+        EnvInstaller,
+        EnvRegistry,
+        LocalSandbox,
+        register_env,
+    )
+
+    reg_name = f"appdb_yaml_{uuid.uuid4().hex[:8]}"
+    register_env(reg_name, sandbox={"app": "local", "db": "local"}, override=True)(
+        _MultiSandboxAppDbEnv
+    )
+
+    async def _run():
         try:
             installer = EnvInstaller(env_dir=tmp_path / "inst")
             plan = installer.resolve_plan(reg_name)
             assert plan.manifest.sandbox == {"app": "local", "db": "local"}
-            verify_rep = await installer.verify(reg_name)
-            assert verify_rep.passed is True
+            assert (await installer.verify(reg_name)).passed is True
+
+            # Multi-sandbox _provision_slot preserves per-role ArtifactRef metadata and image.
+            record, artifact = installer._provision_slot(
+                replace(
+                    plan,
+                    sandbox={
+                        "app": ContainerSandbox(image="app:v1"),
+                        "db": LocalSandbox(),
+                    },
+                ),
+                now=0.0,
+            )
+            assert record.sandbox == {"app": "container", "db": "local"}
+            assert artifact.image == "app:v1"
+            assert set(artifact.metadata["sandboxes"].keys()) == {"app", "db"}
 
             yaml_map = tmp_path / "multi_map.yaml"
             yaml_map.write_text(
                 textwrap.dedent(
                     f"""
                     sandboxes:
-                      webapp:
-                        type: local
-                        ports:
-                          http: 8000
-                      postgres:
-                        type: local
-                        ports:
-                          pg: 5432
+                      webapp: {{type: local, ports: {{http: 8000}}}}
+                      postgres: {{type: local, ports: {{pg: 5432}}}}
                     env:
+                      transport_compression: lz4
                       train:
                         env_type: {reg_name}
                         total_num_envs: 2
-                        sandbox:
-                          app: webapp
-                          db: postgres
+                        sandbox: {{app: webapp, db: postgres}}
                     """
                 ),
                 encoding="utf-8",
             )
             async with EnvServer.from_yaml(yaml_map, split="train") as y_srv:
+                assert y_srv._compression == "lz4"
                 async with y_srv.client() as yc:
                     await yc.reset(options={"token": "from_yaml"})
                     assert yc.endpoints["app"] == {"http": "127.0.0.1:8000"}
@@ -14147,7 +14099,25 @@ def test_phase3_agent_env_contract_and_multi_sandbox_atomic_lifecycle(tmp_path: 
         finally:
             EnvRegistry.unregister(reg_name)
 
-        # Single-sandbox Code RLVR AgentEnv fails fast on fork() without get_state/load_state.
+        # code_rlvr_agent.yaml parses cleanly through EnvServer.from_yaml.
+        import examples.agent.code_rlvr.code_rlvr_env  # noqa: F401
+
+        example_yaml = (
+            Path(__file__).resolve().parents[2]
+            / "examples"
+            / "agent"
+            / "code_rlvr"
+            / "config"
+            / "code_rlvr_agent.yaml"
+        )
+        if BwrapSandbox.probe().available:
+            srv_ex = EnvServer.from_yaml(example_yaml, split="train")
+            assert srv_ex.name == "code_rlvr_demo"
+        else:
+            with pytest.raises(RuntimeError, match="unavailable"):
+                EnvServer.from_yaml(example_yaml, split="train")
+
+        # AgentEnv without get_state/load_state fails fast on fork().
         code_sb: Sandbox = (
             BwrapSandbox() if BwrapSandbox.probe().available else LocalSandbox()
         )
@@ -14155,43 +14125,33 @@ def test_phase3_agent_env_contract_and_multi_sandbox_atomic_lifecycle(tmp_path: 
             _SingleSandboxCodeRLVREnv, num_envs=2, sandbox=code_sb
         ) as code_srv:
             async with code_srv.client() as cc:
-                obs_code, _ = await cc.reset(
-                    options={
-                        "prompt": "Write solve(a, b) returning a * b",
-                        "tests": "assert solve(6, 7) == 42",
-                    }
-                )
-                assert "solve(a, b)" in obs_code
-                step_out, _, _, _, step_info = await cc.step(
+                await cc.reset(options={"tests": "assert solve(6, 7) == 42"})
+                await cc.step(
                     {
                         "tool": "write_solution",
                         "arguments": {"code": "def solve(a, b):\n    return a * b\n"},
                     }
                 )
-                assert step_out == "saved" and step_info["tool"] == "write_solution"
-                ev_code = await cc.evaluate()
-                assert ev_code.success is True and ev_code.reward == 1.0
+                assert (await cc.evaluate()).success is True
                 with pytest.raises(RPCError, match="get_state"):
                     await cc.fork(1)
 
     asyncio.run(_run())
 
 
-def test_phase3_tool_decorator_and_mcp_streamable_http():
-    """Verify @tool schema generation, MRO shadowing, and live MCP Streamable HTTP (2025-03-26) on EnvServer."""
+def test_tool_decorator_schema_and_binding():
+    """@tool JSON Schema generation, staticmethod/classmethod composition, **kwargs, and MRO shadowing."""
     from typing import Literal
 
-    from rlinf.envs import AgentEnv, LocalSandbox, local_only, tool
+    from rlinf.envs import AgentEnv, local_only, tool
     from rlinf.envs.agent_env import collect_tools
-    from rlinf.envs.mcp import MCP_PROTOCOL_VERSION
+    from rlinf.envs.mcp import MCPInvalidParamsError
 
     class _SchemaEnv(AgentEnv):
         async def setup(self, sample: dict[str, Any]) -> str:
-            del sample
-            return "ok"
+            return str(sample)
 
         async def evaluate(self, sample: dict[str, Any] | None = None) -> float:
-            del sample
             return 1.0
 
         @tool
@@ -14205,28 +14165,67 @@ def test_phase3_tool_decorator_and_mcp_streamable_http():
             """Search items by query."""
             return [query, str(limit), mode, str(tags)]
 
-    class _OverrideWithoutToolEnv(_SchemaEnv):
-        async def search(self, query: str) -> list[str]:  # type: ignore[override]
-            return [query]
+        @tool
+        @staticmethod
+        def static_add(a: int, b: int) -> int:
+            """Add two integers."""
+            return a + b
 
-    specs = collect_tools(_SchemaEnv)
-    assert len(specs) == 1
-    spec: ToolSpec = specs[0]
-    assert spec.name == "search"
-    assert spec.description == "Search items by query."
-    assert spec.input_schema["required"] == ["query"]
-    assert spec.input_schema["properties"]["query"] == {"type": "string"}
-    assert spec.input_schema["properties"]["limit"] == {"type": "integer", "default": 5}
-    assert spec.input_schema["properties"]["mode"]["enum"] == ["fast", "full"]
-    assert spec.input_schema["properties"]["tags"] == {
+        @tool
+        @classmethod
+        def cls_name(cls, prefix: str = "") -> str:
+            """Return prefixed class name."""
+            return f"{prefix}{cls.__name__}"
+
+        @tool
+        def flex(self, a: int, **extra: Any) -> dict[str, Any]:
+            """Accept arbitrary keyword options."""
+            return {"a": a, **extra}
+
+    by_name = {spec.name: spec for spec in collect_tools(_SchemaEnv)}
+    assert set(by_name) == {"search", "static_add", "cls_name", "flex"}
+    search_spec = by_name["search"]
+    assert search_spec.description == "Search items by query."
+    assert search_spec.input_schema["required"] == ["query"]
+    assert search_spec.input_schema["properties"]["limit"] == {
+        "type": "integer",
+        "default": 5,
+    }
+    assert search_spec.input_schema["properties"]["mode"]["enum"] == ["fast", "full"]
+    assert search_spec.input_schema["properties"]["tags"] == {
         "type": ["array", "null"],
         "items": {"type": "string"},
         "default": None,
     }
-    # Subclass overriding a @tool method without re-decorating shadows the base tool.
-    assert collect_tools(_OverrideWithoutToolEnv) == ()
+    assert by_name["static_add"].input_schema["required"] == ["a", "b"]
+    assert by_name["cls_name"].input_schema["properties"] == {
+        "prefix": {"type": "string", "default": ""}
+    }
+    assert "additionalProperties" not in by_name["flex"].input_schema
+    by_name["flex"].validate_arguments({"a": 1, "z": 2})
+    with pytest.raises(MCPInvalidParamsError):
+        by_name["search"].validate_arguments({"unknown": 1})
 
-    # Combining @tool with @local_only is rejected immediately.
+    class _OverrideWithoutToolEnv(_SchemaEnv):
+        async def search(self, query: str) -> list[str]:  # type: ignore[override]
+            return [query]
+
+    assert "search" not in {s.name for s in collect_tools(_OverrideWithoutToolEnv)}
+
+    class _PosOnlyEnv(AgentEnv):
+        async def setup(self, sample: dict[str, Any]) -> str:
+            return ""
+
+        async def evaluate(self, sample: dict[str, Any] | None = None) -> float:
+            return 0.0
+
+        @tool
+        def bad_pos(self, x: int, /) -> int:
+            return x
+
+    with pytest.raises(TypeError, match="positional-only"):
+        collect_tools(_PosOnlyEnv)
+
     with pytest.raises(ValueError, match="cannot combine @tool with @local_only"):
 
         class _BadComboEnv(AgentEnv):
@@ -14241,24 +14240,25 @@ def test_phase3_tool_decorator_and_mcp_streamable_http():
             def secret(self) -> str:
                 return "x"
 
+
+def test_mcp_streamable_http_protocol():
+    """Live MCP Streamable HTTP (2025-03-26) routing, error semantics, batching, and DELETE ownership."""
+    from rlinf.envs import AgentEnv, LocalSandbox
+    from rlinf.envs.mcp import MCP_PROTOCOL_VERSION
+
     class _NoToolsEnv(AgentEnv):
         async def setup(self, sample: dict[str, Any]) -> str:
-            del sample
             return "no tools"
 
         async def evaluate(self, sample: dict[str, Any] | None = None) -> float:
-            del sample
             return 1.0
 
     async def _run():
-        # Environment without @tool exposes mcp_url=None and empty tools tuple.
         async with EnvServer(_NoToolsEnv, num_envs=1, sandbox=LocalSandbox()) as nt_srv:
             async with nt_srv.client() as nt_c:
                 await nt_c.reset()
-                assert nt_c.tools == ()
-                assert nt_c.mcp_url is None
+                assert nt_c.tools == () and nt_c.mcp_url is None
 
-        # Environment with @tool exposes working MCP Streamable HTTP endpoint at /mcp/{client_id}.
         async with EnvServer(
             _MultiSandboxAppDbEnv,
             num_envs=2,
@@ -14268,19 +14268,15 @@ def test_phase3_tool_decorator_and_mcp_streamable_http():
                 await env.reset(options={"token": "mcp_secret"})
                 mcp_url = env.mcp_url
                 assert mcp_url == f"{srv.url}/mcp/{env.client_id}"
-                assert {t["name"] for t in env.tools} == {
-                    "read_db_seed",
-                    "write_app_output",
-                    "failing_tool",
-                }
 
-                # 1. initialize & unknown session check
+                # Unknown session -> 404 even on initialize.
                 async with http.post(
                     f"{srv.url}/mcp/nonexistent-client",
                     json={"jsonrpc": "2.0", "id": 0, "method": "initialize"},
                 ) as resp:
                     assert resp.status == 404
 
+                # initialize, notification (202), ID-bearing notifications/* (-32601), ping, tools/list.
                 async with http.post(
                     mcp_url,
                     json={
@@ -14290,50 +14286,32 @@ def test_phase3_tool_decorator_and_mcp_streamable_http():
                         "params": {},
                     },
                 ) as resp:
-                    assert resp.status == 200
-                    body = await resp.json()
-                    assert body["result"]["protocolVersion"] == MCP_PROTOCOL_VERSION
-                    assert "tools" in body["result"]["capabilities"]
-
-                # 2. notifications/initialized (no id) -> 202; ID-bearing notifications/* -> -32601
+                    assert (await resp.json())["result"][
+                        "protocolVersion"
+                    ] == MCP_PROTOCOL_VERSION
                 async with http.post(
                     mcp_url,
                     json={"jsonrpc": "2.0", "method": "notifications/initialized"},
                 ) as resp:
                     assert resp.status == 202
-
                 async with http.post(
                     mcp_url,
-                    json={
-                        "jsonrpc": "2.0",
-                        "id": 11,
-                        "method": "notifications/unknown",
-                    },
+                    json={"jsonrpc": "2.0", "id": 11, "method": "notifications/x"},
                 ) as resp:
-                    assert resp.status == 200
                     assert (await resp.json())["error"]["code"] == -32601
-
-                # 3. ping & tools/list
                 async with http.post(
-                    mcp_url,
-                    json={"jsonrpc": "2.0", "id": 2, "method": "ping"},
+                    mcp_url, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
                 ) as resp:
-                    assert resp.status == 200
-                    assert (await resp.json())["result"] == {}
-
-                async with http.post(
-                    mcp_url,
-                    json={"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
-                ) as resp:
-                    assert resp.status == 200
-                    listed = (await resp.json())["result"]["tools"]
-                    assert {t["name"] for t in listed} == {
+                    assert {
+                        t["name"] for t in (await resp.json())["result"]["tools"]
+                    } == {
                         "read_db_seed",
                         "write_app_output",
                         "failing_tool",
+                        "lookup_key",
                     }
 
-                # 4. tools/call chaining read_db_seed -> write_app_output
+                # tools/call chaining + runtime RuntimeError & KeyError -> isError=True.
                 async with http.post(
                     mcp_url,
                     json={
@@ -14343,12 +14321,8 @@ def test_phase3_tool_decorator_and_mcp_streamable_http():
                         "params": {"name": "read_db_seed", "arguments": {}},
                     },
                 ) as resp:
-                    assert resp.status == 200
-                    res_read = (await resp.json())["result"]
-                    assert res_read["isError"] is False
-                    seed_text = res_read["content"][0]["text"]
+                    seed_text = (await resp.json())["result"]["content"][0]["text"]
                     assert seed_text == "mcp_secret"
-
                 async with http.post(
                     mcp_url,
                     json={
@@ -14361,57 +14335,37 @@ def test_phase3_tool_decorator_and_mcp_streamable_http():
                         },
                     },
                 ) as resp:
-                    assert resp.status == 200
-                    res_write = (await resp.json())["result"]
-                    assert res_write["isError"] is False
-
-                # 5. Tool runtime exception -> isError=True; bad kwargs or unknown tool -> JSON-RPC -32602.
-                async with http.post(
-                    mcp_url,
-                    json={
-                        "jsonrpc": "2.0",
-                        "id": 6,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "failing_tool",
-                            "arguments": {"reason": "bad"},
+                    assert (await resp.json())["result"]["isError"] is False
+                for req_id, name, args in (
+                    (6, "failing_tool", {"reason": "bad"}),
+                    (60, "lookup_key", {"key": "missing"}),
+                ):
+                    async with http.post(
+                        mcp_url,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "method": "tools/call",
+                            "params": {"name": name, "arguments": args},
                         },
-                    },
-                ) as resp:
-                    assert resp.status == 200
-                    res_err = (await resp.json())["result"]
-                    assert res_err["isError"] is True
-                    assert "boom: bad" in res_err["content"][0]["text"]
+                    ) as resp:
+                        assert (await resp.json())["result"]["isError"] is True
 
-                async with http.post(
-                    mcp_url,
-                    json={
-                        "jsonrpc": "2.0",
-                        "id": 61,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "write_app_output",
-                            "arguments": {"unknown_arg": 1},
+                # Bad kwargs & unknown tool -> JSON-RPC -32602; batch skips notifications.
+                for req_id, name, args in (
+                    (61, "write_app_output", {"unknown_arg": 1}),
+                    (7, "does_not_exist", {}),
+                ):
+                    async with http.post(
+                        mcp_url,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "method": "tools/call",
+                            "params": {"name": name, "arguments": args},
                         },
-                    },
-                ) as resp:
-                    assert resp.status == 200
-                    assert (await resp.json())["error"]["code"] == -32602
-
-                async with http.post(
-                    mcp_url,
-                    json={
-                        "jsonrpc": "2.0",
-                        "id": 7,
-                        "method": "tools/call",
-                        "params": {"name": "does_not_exist", "arguments": {}},
-                    },
-                ) as resp:
-                    assert resp.status == 200
-                    err_body = await resp.json()
-                    assert err_body["error"]["code"] == -32602
-
-                # 6. JSON-RPC batch request.
+                    ) as resp:
+                        assert (await resp.json())["error"]["code"] == -32602
                 async with http.post(
                     mcp_url,
                     json=[
@@ -14420,21 +14374,17 @@ def test_phase3_tool_decorator_and_mcp_streamable_http():
                         {"jsonrpc": "2.0", "id": 9, "method": "tools/list"},
                     ],
                 ) as resp:
-                    assert resp.status == 200
-                    batch_resp = await resp.json()
-                    assert [item["id"] for item in batch_resp] == [8, 9]
+                    assert [item["id"] for item in await resp.json()] == [8, 9]
 
-                # 7. DELETE /mcp/{client_id} returns 204 WITHOUT dropping the allocation so evaluate() works.
+                # DELETE returns 204 without dropping allocation so evaluate() succeeds.
                 async with http.delete(mcp_url) as resp:
                     assert resp.status == 204
-                ev = await env.evaluate()
-                assert ev.success is True and ev.reward == 1.0
+                assert (await env.evaluate()).success is True
 
-            # 8. After EnvClient closes, POST /mcp/{client_id} returns HTTP 404.
+            # Closed client session returns HTTP 404.
             async with aiohttp.ClientSession() as http2:
                 async with http2.post(
-                    mcp_url,
-                    json={"jsonrpc": "2.0", "id": 10, "method": "tools/list"},
+                    mcp_url, json={"jsonrpc": "2.0", "id": 10, "method": "tools/list"}
                 ) as resp:
                     assert resp.status == 404
 

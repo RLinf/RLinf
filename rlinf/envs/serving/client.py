@@ -390,6 +390,7 @@ class EnvClient(Generic[EnvT]):
             allocation=allocation,
             server_idle_timeout_s=parent._server_idle_timeout_s,
             wrappers=parent._wrappers,
+            default_group_id=parent._default_group_id,
         )
         return inst
 

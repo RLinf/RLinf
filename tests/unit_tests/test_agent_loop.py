@@ -1076,6 +1076,7 @@ class TestAgentLoopEnvServerIntegration:
         import time
 
         from rlinf.envs import AgentEnv, EnvServer, EvalResult, LocalSandbox, tool
+        from rlinf.scheduler.connection.http import RPCError
 
         class _CodeTaskEnv(AgentEnv):
             required_sandboxes = ("code",)
@@ -1125,9 +1126,10 @@ class TestAgentLoopEnvServerIntegration:
                     ev = await env.evaluate({"answer": "42"})
                     assert ev.success is True and ev.reward == 1.0
 
-                # 2. GroupDiscarded triggers cancel_group(group_id) via automatic ContextVar group_id binding.
+                # 2. GroupDiscarded triggers cancel_group(group_id) concurrently via ContextVar binding,
+                # actively interrupting a shielded server-side exec without waiting for local unwind.
                 sibling_started = asyncio.Event()
-                sibling_cancelled_by_server = asyncio.Event()
+                sibling_rpc_errors: list[BaseException] = []
                 call_idx = 0
 
                 async def _query(input_ids, answer=None):
@@ -1137,21 +1139,31 @@ class TestAgentLoopEnvServerIntegration:
                     call_idx += 1
                     assert worker.current_group_id == 77
                     if idx == 0:
-                        async with worker.open_env() as env:
-                            # Omit group_id explicitly: open_env() inherits active group_id=77.
-                            await env.reset(options={"prompt": "slow"})
-                            sibling_started.set()
+                        env = worker.open_env()
+                        await env.connect()
+                        # Omit group_id explicitly: open_env() inherits active group_id=77.
+                        await env.reset(options={"prompt": "slow"})
+                        sibling_started.set()
+                        exec_task = asyncio.create_task(
+                            env.exec(
+                                [
+                                    sys.executable,
+                                    "-c",
+                                    "import time; time.sleep(30)",
+                                ]
+                            )
+                        )
+                        try:
+                            await asyncio.shield(exec_task)
+                        except asyncio.CancelledError:
+                            # Wait for server-side cancel_group() to interrupt the shielded RPC.
                             try:
-                                await env.exec(
-                                    [
-                                        sys.executable,
-                                        "-c",
-                                        "import time; time.sleep(30)",
-                                    ]
-                                )
-                            except BaseException:
-                                sibling_cancelled_by_server.set()
-                                raise
+                                await asyncio.wait_for(exec_task, timeout=4.0)
+                            except BaseException as exc:
+                                sibling_rpc_errors.append(exc)
+                            raise
+                        finally:
+                            await env.close()
                     await asyncio.wait_for(sibling_started.wait(), timeout=3.0)
                     await asyncio.sleep(0.15)
                     raise GroupDiscarded("bad_group")
@@ -1168,7 +1180,8 @@ class TestAgentLoopEnvServerIntegration:
                 )
                 elapsed = time.monotonic() - t0
                 assert elapsed < 5.0
-                assert sibling_cancelled_by_server.is_set()
+                assert len(sibling_rpc_errors) == 1
+                assert isinstance(sibling_rpc_errors[0], RPCError)
                 record = out_channel.get_nowait()
                 assert isinstance(record, DiscardedGroup)
                 assert record.group_id == 77

@@ -372,9 +372,26 @@ class EnvInstaller:
             plan.slot_dir.mkdir(parents=True, exist_ok=True)
 
         if isinstance(plan.sandbox, Mapping):
-            artifact = ArtifactRef(path=plan.slot_dir)
-            for sb in plan.sandbox.values():
-                artifact = sb.prepare(plan.manifest, plan.env_dir)
+            role_artifacts: dict[str, dict[str, str | None]] = {}
+            summary_image: str | None = None
+            summary_python: str | None = None
+            for role, sb in plan.sandbox.items():
+                ref = sb.prepare(plan.manifest, plan.env_dir)
+                role_artifacts[role] = {
+                    "path": str(ref.path) if ref.path else None,
+                    "image": ref.image,
+                    "python_executable": ref.python_executable,
+                }
+                if summary_image is None and ref.image is not None:
+                    summary_image = ref.image
+                if summary_python is None and ref.python_executable is not None:
+                    summary_python = ref.python_executable
+            artifact = ArtifactRef(
+                path=plan.slot_dir,
+                image=summary_image,
+                python_executable=summary_python,
+                metadata={"sandboxes": role_artifacts},
+            )
         elif plan.sandbox is not None:
             artifact = plan.sandbox.prepare(plan.manifest, plan.env_dir)
         else:
@@ -402,16 +419,19 @@ class EnvInstaller:
         store = EnvRegistryStore(env_dir)
 
         def _apply_record(reg: dict[str, Any]) -> None:
+            artifact_payload: dict[str, Any] = {
+                "path": str(artifact.path) if artifact.path else None,
+                "image": artifact.image,
+                "python_executable": artifact.python_executable,
+            }
+            if artifact.metadata:
+                artifact_payload["metadata"] = dict(artifact.metadata)
             reg["envs"][record.name] = {
                 "sandbox": record.sandbox,
                 "slot_dir": record.slot_dir,
                 "manifest": record.manifest,
                 "installed_at": record.installed_at,
-                "artifact": {
-                    "path": str(artifact.path) if artifact.path else None,
-                    "image": artifact.image,
-                    "python_executable": artifact.python_executable,
-                },
+                "artifact": artifact_payload,
             }
 
         store.update(_apply_record)

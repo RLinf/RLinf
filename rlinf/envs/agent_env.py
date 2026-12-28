@@ -23,7 +23,7 @@ import types
 import typing
 from abc import abstractmethod
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import (
     Any,
     ClassVar,
@@ -38,9 +38,10 @@ from typing import (
 
 from .env import Env, EvalResult, SandboxMode, local_only
 from .manifest import EnvManifest
+from .mcp import MCPInvalidParamsError
 from .sandbox.base import Sandbox, SandboxCapabilities
 
-_ToolFnT = TypeVar("_ToolFnT", bound=Callable[..., Any])
+_ToolTargetT = TypeVar("_ToolTargetT")
 _TOOL_ATTR = "_rlinf_tool_meta"
 _BASE_TYPING_NS: dict[str, Any] = {
     "Any": Any,
@@ -60,6 +61,9 @@ class ToolSpec:
     description: str
     input_schema: dict[str, Any]
     method_name: str
+    _bound_signature: inspect.Signature | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def to_mcp_dict(self) -> dict[str, Any]:
         """Serialize as an MCP ``tools/list`` entry."""
@@ -69,9 +73,20 @@ class ToolSpec:
             "inputSchema": dict(self.input_schema),
         }
 
+    def validate_arguments(self, arguments: Mapping[str, Any]) -> None:
+        """Validate keyword ``arguments`` against the cached tool signature."""
+        if self._bound_signature is None:
+            return
+        try:
+            self._bound_signature.bind(**arguments)
+        except TypeError as exc:
+            raise MCPInvalidParamsError(
+                f"Invalid arguments for tool {self.name!r}: {exc}"
+            ) from None
+
 
 @overload
-def tool(fn: _ToolFnT) -> _ToolFnT: ...
+def tool(fn: _ToolTargetT) -> _ToolTargetT: ...
 
 
 @overload
@@ -80,39 +95,44 @@ def tool(
     *,
     name: str | None = None,
     description: str | None = None,
-) -> Callable[[_ToolFnT], _ToolFnT]: ...
+) -> Callable[[_ToolTargetT], _ToolTargetT]: ...
 
 
 def tool(
-    fn: _ToolFnT | None = None,
+    fn: _ToolTargetT | None = None,
     *,
     name: str | None = None,
     description: str | None = None,
-) -> _ToolFnT | Callable[[_ToolFnT], _ToolFnT]:
+) -> _ToolTargetT | Callable[[_ToolTargetT], _ToolTargetT]:
     """Mark an :class:`AgentEnv` method as an MCP / agent-callable tool.
 
-    Works both bare (``@tool``) and parameterized (``@tool(name=..., description=...)``).
+    Works both bare (``@tool``) and parameterized (``@tool(name=..., description=...)``),
+    and composes with ``@staticmethod`` and ``@classmethod`` in either decorator order.
     Parameter JSON Schema is derived from Python type annotations and defaults.
     """
 
-    def _decorate(target: _ToolFnT) -> _ToolFnT:
-        if not callable(target):
+    def _decorate(target: _ToolTargetT) -> _ToolTargetT:
+        raw: Any = target
+        inner: Any = (
+            raw.__func__ if isinstance(raw, (staticmethod, classmethod)) else raw
+        )
+        if not callable(inner):
             raise TypeError(f"@tool expects a callable method, got {target!r}.")
-        target_dict = target.__dict__ if isinstance(target.__dict__, dict) else {}
-        if target_dict.get("_rlinf_local_only"):
+        inner_dict = inner.__dict__ if isinstance(inner.__dict__, dict) else {}
+        if inner_dict.get("_rlinf_local_only"):
             raise ValueError(
-                f"Method {target.__name__!r} cannot combine @tool with @local_only."
+                f"Method {inner.__name__!r} cannot combine @tool with @local_only."
             )
-        default_name = target.__name__ if isinstance(target.__name__, str) else ""
+        default_name = inner.__name__ if isinstance(inner.__name__, str) else ""
         tool_name = (name or default_name).strip()
         if not tool_name:
             raise ValueError("@tool target must have a non-empty name.")
         if description is not None:
             tool_desc = str(description).strip()
         else:
-            doc = inspect.getdoc(target) or ""
+            doc = inspect.getdoc(inner) or ""
             tool_desc = doc.splitlines()[0].strip() if doc else ""
-        setattr(target, _TOOL_ATTR, (tool_name, tool_desc))
+        setattr(inner, _TOOL_ATTR, (tool_name, tool_desc))
         return target
 
     if fn is not None:
@@ -198,7 +218,12 @@ def _resolve_param_hints(fn: Callable[..., Any]) -> dict[str, Any]:
     return resolved
 
 
-def _build_tool_spec(fn: Callable[..., Any], *, method_name: str) -> ToolSpec:
+def _build_tool_spec(
+    fn: Callable[..., Any],
+    *,
+    method_name: str,
+    is_staticmethod: bool = False,
+) -> ToolSpec:
     """Build a :class:`ToolSpec` from a ``@tool``-decorated method."""
     fn_dict = fn.__dict__ if isinstance(fn.__dict__, dict) else {}
     meta = fn_dict.get(_TOOL_ATTR)
@@ -215,13 +240,19 @@ def _build_tool_spec(fn: Callable[..., Any], *, method_name: str) -> ToolSpec:
     properties: dict[str, Any] = {}
     required: list[str] = []
     params = list(sig.parameters.values())
-    if params and params[0].name in ("self", "cls"):
+    if not is_staticmethod and params:
         params = params[1:]
+    has_var_kw = False
     for param in params:
-        if param.kind in (
-            inspect.Parameter.VAR_POSITIONAL,
-            inspect.Parameter.VAR_KEYWORD,
-        ):
+        if param.kind is inspect.Parameter.POSITIONAL_ONLY:
+            raise TypeError(
+                f"@tool method {method_name!r} parameter {param.name!r} cannot be "
+                "positional-only; MCP tools are invoked with keyword arguments."
+            )
+        if param.kind is inspect.Parameter.VAR_POSITIONAL:
+            continue
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            has_var_kw = True
             continue
         ann = hints.get(param.name, param.annotation)
         prop_schema = _annotation_to_json_schema(ann)
@@ -238,8 +269,9 @@ def _build_tool_spec(fn: Callable[..., Any], *, method_name: str) -> ToolSpec:
     input_schema: dict[str, Any] = {
         "type": "object",
         "properties": properties,
-        "additionalProperties": False,
     }
+    if not has_var_kw:
+        input_schema["additionalProperties"] = False
     if required:
         input_schema["required"] = required
     return ToolSpec(
@@ -247,6 +279,7 @@ def _build_tool_spec(fn: Callable[..., Any], *, method_name: str) -> ToolSpec:
         description=tool_desc,
         input_schema=input_schema,
         method_name=method_name,
+        _bound_signature=inspect.Signature(params),
     )
 
 
@@ -263,6 +296,7 @@ def _collect_tools_for_classes(classes: tuple[type, ...]) -> tuple[ToolSpec, ...
                 if attr_name in seen_methods:
                     continue
                 seen_methods.add(attr_name)
+                is_static = isinstance(raw_attr, staticmethod)
                 fn = (
                     raw_attr.__func__
                     if isinstance(raw_attr, (staticmethod, classmethod))
@@ -273,7 +307,9 @@ def _collect_tools_for_classes(classes: tuple[type, ...]) -> tuple[ToolSpec, ...
                 fn_dict = fn.__dict__ if isinstance(fn.__dict__, dict) else {}
                 if _TOOL_ATTR not in fn_dict:
                     continue
-                spec = _build_tool_spec(fn, method_name=attr_name)
+                spec = _build_tool_spec(
+                    fn, method_name=attr_name, is_staticmethod=is_static
+                )
                 if spec.name in seen_tool_names:
                     raise ValueError(
                         f"Duplicate @tool name {spec.name!r} declared on methods "

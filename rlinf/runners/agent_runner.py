@@ -248,6 +248,7 @@ class AgentRunner(ReasoningRunner):
         if len(epoch_iter) <= 0 or self.global_steps >= self.max_steps:
             self._checkpoint_manager.close()
             self._stop_rollouts()
+            self._stop_managed_env_server()
             self.metric_logger.finish()
             return
 
@@ -258,18 +259,18 @@ class AgentRunner(ReasoningRunner):
             ncols=620,
         )
 
-        self.run_timer.start_time()
-        self.rollout.rollout_serverless(
-            self.generate_input_channel, self.generate_output_channel
-        )
-        for solid_rollout_name, solid_rollout in self.solid_rollouts.items():
-            solid_rollout.rollout_serverless(
-                self.solid_generate_input_channels[solid_rollout_name],
-                self.generate_output_channel,
-            )
-        for tool_worker in self.tool_workers:
-            tool_worker.start_server()
         try:
+            self.run_timer.start_time()
+            self.rollout.rollout_serverless(
+                self.generate_input_channel, self.generate_output_channel
+            )
+            for solid_rollout_name, solid_rollout in self.solid_rollouts.items():
+                solid_rollout.rollout_serverless(
+                    self.solid_generate_input_channels[solid_rollout_name],
+                    self.generate_output_channel,
+                )
+            for tool_worker in self.tool_workers:
+                tool_worker.start_server()
             for _ in epoch_iter:
                 for batch in self.train_dataloader:
                     with self.timer("step"):

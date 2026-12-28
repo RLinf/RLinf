@@ -166,29 +166,30 @@ class AgentEvalRunner(ReasoningEvalRunner):
         2. Aggregates all results after all batches complete
         3. Saves results to files
         """
-        context = self.pre_process()
-
-        # Initialize progress bar
-        eval_pbar = tqdm(
-            total=len(self.val_dataloader) * self.total_batch_size,
-            desc="Evaluation",
-            ncols=100,
-        )
-
-        # Start rollout server and tool workers
-        self.run_timer.start_time()
-        self.rollout.rollout_serverless(
-            self.generate_input_channel, self.generate_output_channel
-        )
-        for solid_rollout_name, solid_rollout in self.solid_rollouts.items():
-            solid_rollout.rollout_serverless(
-                self.solid_generate_input_channels[solid_rollout_name],
-                self.generate_output_channel,
-            )
-        for tool_worker in self.tool_workers:
-            tool_worker.start_server()
-
+        eval_pbar = None
         try:
+            context = self.pre_process()
+
+            # Initialize progress bar
+            eval_pbar = tqdm(
+                total=len(self.val_dataloader) * self.total_batch_size,
+                desc="Evaluation",
+                ncols=100,
+            )
+
+            # Start rollout server and tool workers
+            self.run_timer.start_time()
+            self.rollout.rollout_serverless(
+                self.generate_input_channel, self.generate_output_channel
+            )
+            for solid_rollout_name, solid_rollout in self.solid_rollouts.items():
+                solid_rollout.rollout_serverless(
+                    self.solid_generate_input_channels[solid_rollout_name],
+                    self.generate_output_channel,
+                )
+            for tool_worker in self.tool_workers:
+                tool_worker.start_server()
+
             # Process validation batches
             for batch_idx, batch in enumerate(self.val_dataloader):
                 logging.info(
@@ -244,8 +245,9 @@ class AgentEvalRunner(ReasoningEvalRunner):
             self._stop_managed_env_server()
             for tool_worker in self.tool_workers:
                 tool_worker.stop_server()
+            if eval_pbar is not None:
+                eval_pbar.close()
 
-        eval_pbar.close()
         self.post_process(context)
 
         self.metric_logger.finish()

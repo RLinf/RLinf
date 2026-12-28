@@ -36,7 +36,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
-import inspect
 import json
 import os
 import signal
@@ -977,7 +976,7 @@ class EnvServer(Generic[EnvT]):
         dir: str | Path | None = None,
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
-        compression: CompressionCodec = "none",
+        compression: CompressionCodec | None = None,
         device: str
         | int
         | torch.device
@@ -1733,7 +1732,7 @@ class EnvServer(Generic[EnvT]):
                 }
                 spec = specs.get(tool_name)
                 if spec is None:
-                    raise KeyError(
+                    raise MCPInvalidParamsError(
                         f"Unknown tool {tool_name!r}; available tools: {sorted(specs)}."
                     )
                 method = _EnvInspector.resolve_method(
@@ -1741,12 +1740,7 @@ class EnvServer(Generic[EnvT]):
                 )
                 if not callable(method):
                     raise RPCError(404, f"Tool method {spec.method_name!r} not found.")
-                try:
-                    inspect.signature(method).bind(**arguments)
-                except TypeError as exc:
-                    raise MCPInvalidParamsError(
-                        f"Invalid arguments for tool {tool_name!r}: {exc}"
-                    ) from None
+                spec.validate_arguments(arguments)
                 return await snap.entry.call(method, **arguments)
 
             return await self._runtime.run_env_op(client_id, None, _op)

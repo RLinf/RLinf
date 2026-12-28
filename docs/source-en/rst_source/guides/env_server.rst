@@ -83,7 +83,10 @@ For multi-sandbox agent tasks, enable networking and expose ports under ``sandbo
    env:
      train:
        env_type: fullstack_task
+       total_num_envs: 16
        sandbox: {app: webapp, db: postgres}
+
+Published container ports bind host loopback by default; set ``publish_host`` to a container-routable address when one container connects to another through its published port.
 
 Set ``isolate_device: true`` on a ``process`` sandbox (or under an environment's ``process`` block) when spreading multiple simulator instances across GPUs on one host so each child process sees only its assigned GPU and EGL device.
 

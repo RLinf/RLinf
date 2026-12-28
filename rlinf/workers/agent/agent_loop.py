@@ -491,8 +491,11 @@ class AgentLoopWorker(Worker):
                     raise
                 for task in rollout_tasks:
                     task.cancel()
-                await asyncio.gather(*rollout_tasks, return_exceptions=True)
-                await self._cancel_env_group(group_id)
+                await asyncio.gather(
+                    self._cancel_env_group(group_id),
+                    *rollout_tasks,
+                    return_exceptions=True,
+                )
                 await output_channel.put(
                     DiscardedGroup(group_id=group_id, reason=e.reason),
                     async_op=True,
@@ -900,8 +903,11 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                     raise
                 for task in rollout_tasks:
                     task.cancel()
-                await asyncio.gather(*rollout_tasks, return_exceptions=True)
-                await self._cancel_env_group(group_id)
+                await asyncio.gather(
+                    self._cancel_env_group(group_id),
+                    *rollout_tasks,
+                    return_exceptions=True,
+                )
                 agent_metrics = {}
                 await output_channel.put(
                     DiscardedGroup(group_id=group_id, reason=e.reason),
@@ -949,8 +955,11 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                 # trajectories of the group are pointless now; cancel them.
                 for task in rollout_tasks:
                     task.cancel()
-                await asyncio.gather(*rollout_tasks, return_exceptions=True)
-                await self._cancel_env_group(group_id)
+                await asyncio.gather(
+                    self._cancel_env_group(group_id),
+                    *rollout_tasks,
+                    return_exceptions=True,
+                )
                 await self.session_proxy.abort(group_id, exc.reason)
                 return {}
         finally:
