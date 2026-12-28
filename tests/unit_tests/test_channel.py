@@ -2005,7 +2005,7 @@ def test_collector_and_dispatcher_state_is_per_channel_not_global():
 
 
 def test_group_specs_accept_worker_groups_names_and_mixtures():
-    group = object.__new__(WorkerGroup)
+    group = WorkerGroup(Worker, (), {})
     group._worker_group_name = "ActorGroup"
 
     assert resolve_group_names(None) == []
@@ -2020,7 +2020,7 @@ def test_a_group_spec_of_the_wrong_type_is_rejected():
 
 
 def test_consumers_expand_to_one_id_per_rank_of_a_worker_group():
-    group = object.__new__(WorkerGroup)
+    group = WorkerGroup(Worker, (), {})
     group._worker_group_name = "ActorGroup"
     group._workers = [Mock(rank=rank) for rank in range(3)]
 
@@ -2044,7 +2044,7 @@ def test_a_bare_group_name_gets_its_size_from_the_worker_manager(monkeypatch):
 
 
 def test_group_sizes_mixes_groups_and_names(monkeypatch):
-    group = object.__new__(WorkerGroup)
+    group = WorkerGroup(Worker, (), {})
     group._worker_group_name = "ActorGroup"
     group._workers = [Mock(rank=0)]
     proxy = Mock()

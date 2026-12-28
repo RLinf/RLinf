@@ -1632,19 +1632,8 @@ class TestSchedulerRuntimeVerification:
                 monkeypatch.setenv(TRACE_PATH_ENV, self.trace_path)
                 self.spec = SchedulerSpec()
 
-                self.wg = object.__new__(WorkerGroup)
+                self.wg = WorkerGroup(Worker, (), {})
                 self.wg._worker_group_name = f"ar_grp_{trial[0]}"
-                self.wg._cluster = None
-                self.wg._membership_lock = threading.RLock()
-                self.wg._lifecycle_lock = threading.RLock()
-                self.wg._inflight_results_lock = threading.RLock()
-                self.wg._recovery_state_lock = threading.Lock()
-                self.wg._inflight_results = {}
-                self.wg._active_recovery_ranks = set()
-                self.wg._pending_recovery_ranks = set()
-                self.wg._cancelled_recovery_ranks = set()
-                self.wg._is_shut_down = False
-                self.wg._is_owner = True
                 self.wg._workers = [
                     WorkerGroup.WorkerRank(rank=r, worker=f"actor-r{r}-v0")
                     for r in range(3)
@@ -4215,19 +4204,9 @@ class TestSchedulerRuntimeVerification:
         trace_path = str(tmp_path / "ar6_lifecycle_lock.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
 
-        wg = object.__new__(WorkerGroup)
+        wg = WorkerGroup(Worker, (), {})
         wg._worker_group_name = "ar6_toctou_grp"
-        wg._cluster = None
-        wg._is_owner = True
-        wg._membership_lock = threading.RLock()
-        wg._lifecycle_lock = threading.RLock()
-        wg._inflight_results_lock = threading.RLock()
-        wg._recovery_state_lock = threading.Lock()
-        wg._inflight_results = {}
-        wg._active_recovery_ranks = set()
         wg._pending_recovery_ranks = {0}
-        wg._cancelled_recovery_ranks = set()
-        wg._is_shut_down = False
         wg._workers = [WorkerGroup.WorkerRank(rank=0, worker="actor-v0")]
 
         res = object.__new__(WorkerGroupFuncResult)
@@ -6851,11 +6830,8 @@ class TestSchedulerRuntimeVerification:
         assert captured[0]["target_generations"] == {addr: 2}
 
         # Verify WorkerGroup._handle_http_call captures and forwards target identity.
-        wg = object.__new__(WorkerGroup)
+        wg = WorkerGroup(Worker, (), {})
         wg._worker_group_name = "grp"
-        wg._worker_cls = Worker
-        wg._cluster = None
-        wg._membership_lock = threading.RLock()
         wg._http_registered_functions = {"ping": "ping"}
         wg._workers = [
             WorkerGroup.WorkerRank(

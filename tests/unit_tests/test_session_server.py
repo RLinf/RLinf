@@ -12215,16 +12215,17 @@ class TestTieredPayloadOffload:
             PayloadDiskStore,
         )
         from rlinf.workers.rollout_buffer.rollout_buffer_worker import (
-            RolloutBufferWorker,
+            RolloutBufferCore,
         )
 
         async def _run():
             ch = self._make_async_payload_channel(
                 f"test-rbw-release-{uuid.uuid4().hex[:8]}"
             )
-            worker = RolloutBufferWorker.__new__(RolloutBufferWorker)
-            worker._payload_channels = [ch]
-            worker._blob_cleaner = AsyncPayloadBlobCleaner(timeout_s=10.0)
+            worker = RolloutBufferCore(
+                payload_channels=[ch],
+                blob_cleaner=AsyncPayloadBlobCleaner(timeout_s=10.0),
+            )
 
             shared_store = PayloadDiskStore(
                 PayloadDiskOffloadConfig(

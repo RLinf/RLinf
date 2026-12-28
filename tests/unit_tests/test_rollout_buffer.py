@@ -33,10 +33,9 @@ from torch.utils.data import Dataset
 
 from rlinf.data.datasets.common.item import DatasetItem
 from rlinf.data.schema import DiscardedGroup, GroupMetadata, PayloadRef
-from rlinf.scheduler import Worker
 from rlinf.workers.rollout_buffer.rollout_buffer_worker import (
     RolloutBuffer,
-    RolloutBufferWorker,
+    RolloutBufferCore,
 )
 
 
@@ -231,20 +230,9 @@ def _make_worker(
         max_dropped_groups_per_step=max_dropped_groups_per_step,
         task_name=task_name,
     )
-    worker = RolloutBufferWorker.__new__(RolloutBufferWorker)
-    worker.cfg = cfg
-    worker.buffer = RolloutBuffer(cfg, _ToyDataset(num_samples))
+    worker = RolloutBufferCore(cfg, _ToyDataset(num_samples))
     worker.log_warning = mock.MagicMock()
     worker.log_info = mock.MagicMock()
-    from rlinf.workers.rollout.session_server.payload_disk_store import (
-        AsyncPayloadBlobCleaner,
-    )
-
-    worker._resident_task = None
-    worker._data_iter = None
-    worker._rollout_channel = None
-    worker._blob_cleaner = AsyncPayloadBlobCleaner()
-    worker._pending_fetch = None
     return worker
 
 
@@ -678,11 +666,9 @@ class TestCheckpoint:
 
     @staticmethod
     def _make_worker(cfg):
-        worker = RolloutBufferWorker.__new__(RolloutBufferWorker)
-        worker.buffer = RolloutBuffer(cfg, _ToyDataset(8))
+        worker = RolloutBufferCore(cfg, _ToyDataset(8))
         worker.log_warning = mock.MagicMock()
         worker.log_info = mock.MagicMock()
-        worker._pending_fetch = None
         return worker
 
     def test_save_then_load_resumes_the_iteration_position(self):
@@ -1488,8 +1474,7 @@ class TestIssuedRequestTaskName:
                 max_buffered_groups=4,
                 task_name="searchr1",
             )
-            with mock.patch.object(Worker, "__init__", return_value=None):
-                worker = RolloutBufferWorker(cfg, _ToyDataset(num_samples=8))
+            worker = RolloutBufferCore(cfg, _ToyDataset(num_samples=8))
             assert worker.task_name == "searchr1"
             assert worker.max_actor_accept_staleness is None
             assert worker.buffer.max_inflight_groups == 3

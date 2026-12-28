@@ -2909,11 +2909,15 @@ def test_collective_group_prepares_compressed_cpu_tensors():
     options = LZ4CompressionConfig()
     codec_provider = options.create_codec_provider()
     buffer_pool = TensorBufferPool(TensorBufferPoolConfig())
-    conn = object.__new__(Connection)
-    conn._worker = SimpleNamespace(
-        _tensor_compression_config=options,
-        _tensor_buffer_pool=buffer_pool,
-        _get_tensor_codec_provider=lambda: codec_provider,
+    conn = Connection(
+        None,
+        worker=SimpleNamespace(
+            has_accelerator=False,
+            _tensor_compression_config=options,
+            _tensor_buffer_pool=buffer_pool,
+            _get_tensor_codec_provider=lambda: codec_provider,
+        ),
+        start_work_queues=False,
     )
     fp32_tensor = torch.zeros(4096, dtype=torch.float32)
     uint8_tensor = torch.zeros(16 * 1024, dtype=torch.uint8)
@@ -2947,11 +2951,15 @@ def test_collective_group_restores_a_compressed_cpu_tensor():
     finally:
         codec_provider.release(compressor)
 
-    conn = object.__new__(Connection)
-    conn._worker = SimpleNamespace(
-        _tensor_compression_config=options,
-        _tensor_buffer_pool=TensorBufferPool(TensorBufferPoolConfig()),
-        _get_tensor_codec_provider=lambda: codec_provider,
+    conn = Connection(
+        None,
+        worker=SimpleNamespace(
+            has_accelerator=False,
+            _tensor_compression_config=options,
+            _tensor_buffer_pool=TensorBufferPool(TensorBufferPoolConfig()),
+            _get_tensor_codec_provider=lambda: codec_provider,
+        ),
+        start_work_queues=False,
     )
 
     restored = conn._decompress_cpu_tensor(
@@ -3002,12 +3010,16 @@ def test_worker_lazily_shares_one_codec_provider():
 def test_ineligible_tensors_do_not_initialize_the_codec_provider(tensor):
     """Raw CPU transfers do not require the configured codec library."""
     options = LZ4CompressionConfig()
-    conn = object.__new__(Connection)
-    conn._worker = SimpleNamespace(
-        _tensor_compression_config=options,
-        _get_tensor_codec_provider=lambda: pytest.fail(
-            "ineligible tensors initialized the codec provider"
+    conn = Connection(
+        None,
+        worker=SimpleNamespace(
+            has_accelerator=False,
+            _tensor_compression_config=options,
+            _get_tensor_codec_provider=lambda: pytest.fail(
+                "ineligible tensors initialized the codec provider"
+            ),
         ),
+        start_work_queues=False,
     )
     cpu_tensors = [tensor]
 
@@ -3264,15 +3276,13 @@ def test_worker_skips_codec_resources_when_compression_is_disabled(monkeypatch):
 
 def test_net_emulation_uses_the_compressed_wire_size():
     """Compression finishes before a point-to-point bandwidth reservation."""
-    conn = object.__new__(Connection)
+    conn = Connection(None, require_contiguous=True, start_work_queues=False)
     tensor = torch.zeros(1024, dtype=torch.uint8)
     wire_tensor = torch.zeros(64, dtype=torch.uint8)
     metadata = TensorCompressionWireMetadata(codec="lz4", compressed_numel=(64,))
     events = []
 
     conn._ensure_initialized = lambda **_kwargs: None
-    conn._require_contiguous = True
-    conn._require_delivery_ack = False
     conn._compress_cpu_tensors = lambda _tensors: (
         events.append("compress") or [wire_tensor],
         metadata,
@@ -3292,15 +3302,13 @@ def test_net_emulation_uses_the_compressed_wire_size():
 
 def test_compressed_send_skips_size_estimation_without_net_emulation():
     """Disabled network emulation skips bandwidth reservation."""
-    conn = object.__new__(Connection)
+    conn = Connection(None, require_contiguous=True, start_work_queues=False)
     tensor = torch.zeros(1024, dtype=torch.uint8)
     wire_tensor = torch.zeros(64, dtype=torch.uint8)
     metadata = TensorCompressionWireMetadata(codec="lz4", compressed_numel=(64,))
 
     conn._net_emu_manager = None
     conn._ensure_initialized = lambda **_kwargs: None
-    conn._require_contiguous = True
-    conn._require_delivery_ack = False
     conn._compress_cpu_tensors = lambda _tensors: ([wire_tensor], metadata, [])
     conn._wait_for_net_emulation = lambda *_args, **_kwargs: pytest.fail(
         "net emulation was called when disabled"
@@ -3739,11 +3747,11 @@ def _make_fake_group(worker_specs):
         )
         for idx, (node, devs) in enumerate(worker_specs)
     )
-    conn = object.__new__(Connection)
-    conn._name = "test"
-    conn._spec = ConnectionSpec(name="test", peers=peers, master_addr="127.0.0.1")
-    conn._state_trace_lock = threading.Lock()
-    return conn
+    return Connection(
+        ConnectionSpec(name="test", peers=peers, master_addr="127.0.0.1"),
+        name="test",
+        start_work_queues=False,
+    )
 
 
 def _classify(worker_specs, src_rank=0):
