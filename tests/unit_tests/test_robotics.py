@@ -10059,17 +10059,97 @@ def test_r2_kinematics_follow_the_urdf_the_robot_publishes():
         parse_r2_urdf_chains(broken)
 
 
-def test_r2_connect_fails_without_a_robot_description_while_probe_falls_back():
-    """Connecting requires /robot_description, while probe_hardware() falls back cleanly."""
-    from robot_mocks import mocked_sdks
+def test_r2_connect_urdf_modes_and_graph_traversal_without_ft_or_with_custom_tcp():
+    """R2Connection defaults to auto URDF fallback, supports required/nominal, and parses non-FT/custom-TCP URDFs."""
+    import xml.etree.ElementTree as ET
 
-    from rlinf.robotics.parts.arms.r2 import R2Connection
+    from robot_mocks import mocked_sdks
+    from robot_mocks.sdks import nominal_r2_urdf
+
+    from rlinf.robotics.parts.arms import r2
+    from rlinf.robotics.parts.arms.r2 import R2_RIGHT_READY_QPOS, R2Connection
+
+    nominal_tip, _, _, _ = r2.compute_r2_arm_fk_and_jacobian(
+        "right", R2_RIGHT_READY_QPOS, np.zeros(5)
+    )
 
     with mocked_sdks() as made:
         made["rframe"].controller.robot_description = ""
         assert R2Connection.probe_hardware(timeout=0.05) == (21, "gripper")
-        conn = R2Connection(
+
+        # Default "auto" mode connects cleanly and falls back to nominal kinematics.
+        auto_conn = R2Connection(
             enable_base=False, cameras=[], robot_description_timeout=0.05
         )
+        auto_conn.connect()
+        try:
+            auto_tip = auto_conn.forward_kinematics(
+                np.concatenate([np.zeros(5), np.zeros(7), R2_RIGHT_READY_QPOS])
+            )["right_tcp_pose"][:3]
+            assert np.allclose(auto_tip, nominal_tip)
+        finally:
+            auto_conn.disconnect()
+
+        # "nominal" mode skips /robot_description completely and honors tcp_offset_xyz.
+        nominal_conn = R2Connection(
+            enable_base=False,
+            cameras=[],
+            urdf_kinematics_mode="nominal",
+            tcp_offset_xyz=(0.0, 0.0, 0.222),
+        )
+        nominal_conn.connect()
+        try:
+            shifted_tip = nominal_conn.forward_kinematics(
+                np.concatenate([np.zeros(5), np.zeros(7), R2_RIGHT_READY_QPOS])
+            )["right_tcp_pose"][:3]
+            assert np.linalg.norm(shifted_tip - nominal_tip) == pytest.approx(
+                0.10, abs=1e-4
+            )
+        finally:
+            nominal_conn.disconnect()
+
+        # "required" mode raises when /robot_description is missing.
+        req_conn = R2Connection(
+            enable_base=False,
+            cameras=[],
+            urdf_kinematics_mode="required",
+            robot_description_timeout=0.05,
+        )
         with pytest.raises(RuntimeError, match="robot_description"):
-            conn.connect()
+            req_conn.connect()
+
+    # Build an R2 URDF without {side}_kw_ft_joint and with a URDF-defined right TCP joint.
+    root = ET.fromstring(nominal_r2_urdf())
+    for side in ("left", "right"):
+        cap = side.capitalize()
+        flange_child = None
+        ft_child = None
+        for j in list(root.findall("joint")):
+            if j.get("name") == f"JF_{cap}Flange":
+                flange_child = j.find("child").get("link")
+            elif j.get("name") == f"{side}_kw_ft_joint":
+                ft_child = j.find("child").get("link")
+                root.remove(j)
+        for j in root.findall("joint"):
+            if j.get("name") == f"JF_{cap}Gripper":
+                assert j.find("parent").get("link") == ft_child
+                j.find("parent").set("link", flange_child)
+                if side == "right":
+                    grip_link = j.find("child").get("link")
+                    tcp_joint = ET.SubElement(
+                        root, "joint", {"name": "JF_RightTCP", "type": "fixed"}
+                    )
+                    ET.SubElement(tcp_joint, "parent", {"link": grip_link})
+                    ET.SubElement(tcp_joint, "child", {"link": "right_tcp_link"})
+                    ET.SubElement(
+                        tcp_joint,
+                        "origin",
+                        {"xyz": "0 0 0.172", "rpy": "0 0 -1.57"},
+                    )
+    no_ft_urdf = ET.tostring(root, encoding="unicode")
+    compiled_no_ft = r2.compile_r2_kinematics_from_urdf(no_ft_urdf)
+    tip_no_ft, _, _, _ = r2.compute_r2_arm_fk_and_jacobian(
+        "right", R2_RIGHT_READY_QPOS, np.zeros(5), kinematics=compiled_no_ft
+    )
+    assert np.all(np.isfinite(tip_no_ft))
+    assert np.linalg.norm(tip_no_ft - nominal_tip) > 0.03

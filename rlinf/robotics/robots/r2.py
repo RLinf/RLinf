@@ -52,6 +52,10 @@ class R2Robot(Robot):
         recovery_cooldown_window: float = 10.0,
         motion_profile: Optional[Mapping[str, float]] = None,
         gripper_min_closure: Sequence[float] = (0.0, 0.15),
+        urdf_kinematics_mode: str = "auto",
+        robot_description_timeout: float = 2.0,
+        tcp_offset_xyz: Optional[Sequence[float]] = None,
+        tcp_offset_rpy: Optional[Sequence[float]] = None,
         node_rank: Optional[int] = None,
         name: Optional[str] = None,
     ) -> R2Connection:
@@ -71,6 +75,10 @@ class R2Robot(Robot):
             recovery_cooldown_window=recovery_cooldown_window,
             motion_profile=motion_profile,
             gripper_min_closure=gripper_min_closure,
+            urdf_kinematics_mode=urdf_kinematics_mode,
+            robot_description_timeout=robot_description_timeout,
+            tcp_offset_xyz=tcp_offset_xyz,
+            tcp_offset_rpy=tcp_offset_rpy,
             node_rank=node_rank,
             worker_name=name,
         )
@@ -109,6 +117,10 @@ class R2Robot(Robot):
         recovery_cooldown_window: float = 10.0,
         motion_profile: Optional[Mapping[str, float]] = None,
         gripper_min_closure: Sequence[float] = (0.0, 0.15),
+        urdf_kinematics_mode: str = "auto",
+        robot_description_timeout: float = 2.0,
+        tcp_offset_xyz: Optional[Sequence[float]] = None,
+        tcp_offset_rpy: Optional[Sequence[float]] = None,
         env_idx: int = 0,
         node_rank: Optional[int] = None,
         worker_rank: int = 0,
@@ -144,6 +156,10 @@ class R2Robot(Robot):
             recovery_cooldown_window=recovery_cooldown_window,
             motion_profile=motion_profile,
             gripper_min_closure=gripper_min_closure,
+            urdf_kinematics_mode=urdf_kinematics_mode,
+            robot_description_timeout=robot_description_timeout,
+            tcp_offset_xyz=tcp_offset_xyz,
+            tcp_offset_rpy=tcp_offset_rpy,
             node_rank=ctrl_rank,
             name=worker_name,
         )
@@ -188,6 +204,18 @@ class R2Config(RobotConfig):
 
     gripper_min_closure: list[float] = field(default_factory=lambda: [0.0, 0.15])
     """Smallest closure the ServoJ stream sends to the (left, right) gripper, 0 fully open."""
+
+    urdf_kinematics_mode: str = "auto"
+    """URDF kinematics loading mode: ``"auto"`` (fallback to nominal), ``"required"``, or ``"nominal"``."""
+
+    robot_description_timeout: float = 2.0
+    """Seconds to wait for ``/robot_description`` when ``urdf_kinematics_mode`` is not ``"nominal"``."""
+
+    tcp_offset_xyz: Optional[list[float]] = None
+    """Optional ``[x, y, z]`` gripper-mount-to-TCP offset (m); ``None`` uses URDF or R2 default."""
+
+    tcp_offset_rpy: Optional[list[float]] = None
+    """Optional ``[roll, pitch, yaw]`` gripper-mount-to-TCP offset (rad); ``None`` uses URDF or R2 default."""
 
     controller_node_rank: Optional[int] = None
     """Optional node rank where the RFrame connection worker should be placed."""

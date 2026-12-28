@@ -190,12 +190,12 @@ Setup and Run
            - Columns mapped
          * - Real-robot teleoperation
            - ``examples/embodiment/config/model/lingbotvlav2_r2_robot.yaml``
-           - 34-D ``observation.state``, 16-D ``action``, ``cam_high`` and dual wrist views
+           - 34-D ``state``, 16-D ``actions`` (or 19-D with base), ``image`` and ``extra_view_image-{0,1}``
          * - Simulation demonstrations
            - ``examples/embodiment/config/model/lingbotvlav2_r2_sim_robot.yaml``
            - 16-D interleaved ``state`` / ``actions``, ``image`` and ``extra_view_image-{0,1}``
 
-      Copy the template matching your dataset to ``./r2_robot_configs/r2.yaml`` and compute action-chunked normalization statistics:
+      Copy the template matching your dataset to ``./r2_robot_configs/r2.yaml`` (if your dataset comes from an external exporter with custom column names such as ``observation.state`` or ``observation.images.cam_*``, update ``origin_keys`` in ``./r2_robot_configs/r2.yaml`` accordingly) and compute action-chunked normalization statistics:
 
       .. code-block:: bash
 
@@ -206,32 +206,43 @@ Setup and Run
            --robot-config ./r2_robot_configs/r2.yaml \
            --output ./r2_robot_configs/r2_norm_stats.json
 
-      Set ``norm_stats`` in ``./r2_robot_configs/r2.yaml`` to the absolute path of ``./r2_robot_configs/r2_norm_stats.json``. For real-robot teleoperation data, copy ``lingbotvlav2_r2_robot.yaml`` instead.
+      Set ``norm_stats`` in ``./r2_robot_configs/r2.yaml`` to the absolute path of ``./r2_robot_configs/r2_norm_stats.json``. For real-robot teleoperation data collected with RLinf, copy ``lingbotvlav2_r2_robot.yaml`` instead.
 
       **4. Train**
 
-      Launch 8-GPU full-parameter SFT with ``examples/sft/config/realworld_r2_sft_lingbotvlav2.yaml`` (paired with ``examples/sft/config/lingbotvlav2_r2_real.yaml``, 32 samples per GPU, global batch size 256, Muon, 10,000 updates):
+      Fill in the data and model paths in ``examples/sft/config/realworld_r2_sft_lingbotvlav2.yaml`` (paired with ``examples/sft/config/lingbotvlav2_r2_real.yaml``):
+
+      .. code-block:: yaml
+
+         data:
+           train_data_paths: ./r2_dataset
+
+         actor:
+           model:
+             model_path: ./lingbot-vla-v2-6b
+             tokenizer_path: ./Qwen3-VL-4B-Instruct
+             lingbotvlav2:
+               config_path: ./.venv/lingbot-vla-v2
+               robot_config_root: ./r2_robot_configs
+
+      Launch 8-GPU full-parameter SFT with Muon (32 samples per GPU, global batch size 256, 10,000 updates):
 
       .. code-block:: bash
 
-         rlinf train realworld_r2_sft_lingbotvlav2 \
-           data.train_data_paths=./r2_dataset \
-           actor.model.model_path=./lingbot-vla-v2-6b \
-           actor.model.tokenizer_path=./Qwen3-VL-4B-Instruct \
-           actor.model.lingbotvlav2.config_path=./.venv/lingbot-vla-v2 \
-           actor.model.lingbotvlav2.robot_config_root=./r2_robot_configs
+         rlinf train realworld_r2_sft_lingbotvlav2
 
       Checkpoints are written under ``logs/<timestamp>-realworld_r2_sft_lingbotvlav2/realworld_r2_sft_lingbotvlav2/checkpoints/``.
 
       **5. Evaluate**
 
-      Run open-loop trajectory replay on held-out simulation or real-robot LeRobot episodes to inspect ``MAE(all)``, ``MAE(step1)``, per-joint errors (``summary.json``), and trajectory plots:
+      Run open-loop trajectory replay on held-out simulation or real-robot LeRobot episodes using the saved Step 4 checkpoint (``logs/<timestamp>-realworld_r2_sft_lingbotvlav2/realworld_r2_sft_lingbotvlav2/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt``) to inspect ``MAE(all)``, ``MAE(step1)``, per-joint errors (``summary.json``), and trajectory plots:
 
       .. code-block:: bash
 
+         CKPT=$(ls -d ./logs/*-realworld_r2_sft_lingbotvlav2/realworld_r2_sft_lingbotvlav2/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt | tail -n 1)
          PYTHONPATH="$PWD" python toolkits/lerobot/replay_lingbotvlav2.py \
            --dataset ./r2_dataset \
-           --ckpt ./logs/r2_sft/full_weights.pt \
+           --ckpt "$CKPT" \
            --model-config examples/embodiment/config/model/lingbotvlav2_r2.yaml \
            --model-path ./lingbot-vla-v2-6b \
            --tokenizer-path ./Qwen3-VL-4B-Instruct \
@@ -244,23 +255,34 @@ Setup and Run
 
       .. code-block:: bash
 
+         CKPT=$(ls -d ./logs/*-realworld_r2_sft_lingbotvlav2/realworld_r2_sft_lingbotvlav2/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt | tail -n 1)
          python -m toolkits.realworld_check.test_r2_lingbotvlav2 \
            --model-path ./lingbot-vla-v2-6b \
            --tokenizer-path ./Qwen3-VL-4B-Instruct \
-           --ckpt ./logs/r2_sft/full_weights.pt \
+           --ckpt "$CKPT" \
            --stats ./r2_robot_configs/r2_norm_stats.json \
            --rounds 5
 
-      Then launch closed-loop R2 evaluation with ``evaluations/realworld/realworld_r2_lingbotvlav2_eval.yaml`` (executes the first ``execute_steps: 30`` steps of each 50-step chunk and clips per-step joint motion to ``policy_max_joint_step: 0.03`` rad):
+      Fill in the checkpoint, model, and normalization paths in ``evaluations/realworld/realworld_r2_lingbotvlav2_eval.yaml`` (denoises 50-step chunks, executes the first ``rollout.model.num_action_chunks: 30`` steps, and clips per-step joint motion to ``policy_max_joint_step: 0.03`` rad):
+
+      .. code-block:: yaml
+
+         runner:
+           ckpt_path: ./logs/<timestamp>-realworld_r2_sft_lingbotvlav2/realworld_r2_sft_lingbotvlav2/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt
+
+         rollout:
+           model:
+             model_path: ./lingbot-vla-v2-6b
+             tokenizer_path: ./Qwen3-VL-4B-Instruct
+             lingbotvlav2:
+               stats_path: ./r2_robot_configs/r2_norm_stats.json
+
+      Launch closed-loop R2 evaluation:
 
       .. code-block:: bash
 
          export TRITON_PTXAS_BLACKWELL_PATH=/usr/local/cuda/bin/ptxas  # Jetson Thor only
-         rlinf eval realworld_r2_lingbotvlav2_eval \
-           runner.ckpt_path=./logs/r2_sft/full_weights.pt \
-           rollout.model.model_path=./lingbot-vla-v2-6b \
-           rollout.model.tokenizer_path=./Qwen3-VL-4B-Instruct \
-           rollout.model.lingbotvlav2.stats_path=./r2_robot_configs/r2_norm_stats.json
+         rlinf eval realworld_r2_lingbotvlav2_eval
 
       .. warning::
 

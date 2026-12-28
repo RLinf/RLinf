@@ -8366,45 +8366,45 @@ def test_lingbotvlav2_realworld_r2_eval_config_composes(monkeypatch):
     OmegaConf.resolve(cfg)
     assert cfg.runner.ckpt_path == "/path/to/full_weights.pt"
     assert "sft_ckpt_path" not in cfg.rollout.model.lingbotvlav2
-    assert cfg.env.eval.execute_steps == 30
+    assert "execute_steps" not in cfg.env.eval
+    assert cfg.rollout.model.num_action_chunks == 30
     assert cfg.env.eval.override_cfg.policy_max_joint_step == 0.03
     assert list(cfg.env.eval.override_cfg.camera_image_size) == [256, 256]
     assert cfg.env.eval.override_cfg.camera_center_crop is False
     assert list(cfg.env.eval.override_cfg.hold_arms) == []
     assert cfg.rollout.model.action_dim == 19
     assert cfg.rollout.model.enable_alignment_heads is False
-    assert cfg.rollout.model.lingbotvlav2.env_state_dim == 34
-    assert cfg.rollout.model.lingbotvlav2.pad_action_dim == 3
+    assert cfg.rollout.model.lingbotvlav2.io_adapter == "r2"
+    assert list(cfg.rollout.model.lingbotvlav2.camera_names) == [
+        "head",
+        "wrist_left",
+        "wrist_right",
+    ]
+    assert cfg.rollout.model.lingbotvlav2.enable_base is True
+    assert "env_state_dim" not in cfg.rollout.model.lingbotvlav2
+    assert "pad_action_dim" not in cfg.rollout.model.lingbotvlav2
     assert cfg.rollout.model.lingbotvlav2.eval_zero_noise is True
     assert (root / cfg.rollout.model.lingbotvlav2.training_config_path).is_file()
     assert (root / cfg.rollout.model.lingbotvlav2.robot_config_path).is_file()
     validate_embodied_cfg(cfg)
 
-    sim_eval_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
-    sim_eval_cfg.env.eval.env_type = "robotwin"
-    with pytest.raises(ValueError, match="env_type='real'"):
-        validate_embodied_cfg(sim_eval_cfg)
-
-    bad_exec_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
-    bad_exec_cfg.env.eval.execute_steps = 0
-    with pytest.raises(ValueError, match="execute_steps"):
-        validate_embodied_cfg(bad_exec_cfg)
-
-    from rlinf.envs.layout import EnvLayout
-    from rlinf.workers.env.env_worker import EnvWorker
-
-    env_worker = object.__new__(EnvWorker)
-    env_worker.eval_assignment = EnvLayout(cfg.env.eval, 1, "env.eval").assign(0)
-    env_worker.eval_rollout_epoch = int(env_worker.eval_assignment.cfg.rollout_epoch)
-    env_worker.n_eval_chunk_steps = env_worker.eval_assignment.chunk_steps(
-        cfg.rollout.model.num_action_chunks
-    )
-    assert env_worker.n_eval_chunk_steps == 30
-    assert env_worker._eval_budget_steps() == 9000
+    monkeypatch.setenv("REPO_PATH", str(root))
+    with initialize_config_dir(
+        config_dir=str(root / "tests/e2e_tests/evaluations"), version_base="1.1"
+    ):
+        mock_cfg = compose(config_name="realworld_r2_lingbotvlav2_mock_eval")
+    OmegaConf.resolve(mock_cfg)
+    assert mock_cfg.rollout.model.num_action_chunks == 5
+    assert Path(mock_cfg.rollout.model.lingbotvlav2.stats_path).is_file()
+    validate_embodied_cfg(mock_cfg)
 
 
-def test_lingbotvlav2_eval_zero_noise_uses_deterministic_zeros(monkeypatch):
+def test_lingbotvlav2_eval_zero_noise_and_chunk_slicing(monkeypatch):
     from rlinf.models.embodiment.lingbotvlav2 import lingbotvlav2_action_model as mod
+    from rlinf.models.embodiment.lingbotvlav2.policies import (
+        GenericRobotIOAdapter,
+        RobotConfigSchema,
+    )
 
     seen_noise = []
 
@@ -8418,15 +8418,27 @@ def test_lingbotvlav2_eval_zero_noise_uses_deterministic_zeros(monkeypatch):
 
     monkeypatch.setattr(mod, "sample_with_one_sde_step", fake_sample)
 
+    schema = RobotConfigSchema(
+        state_column="state",
+        min_state_dim=4,
+        action_column="actions",
+        decoded_action_dim=4,
+        camera_columns=("image",),
+        state_slices={},
+        action_slices={},
+    )
     model = object.__new__(mod.LingbotVLAV2ActionModel)
     model.horizon = 4
+    model.num_action_chunks = 4
     model.latent_dim = 6
     model.num_steps = 2
     model.noise_level = 0.3
     model.eval_noise_sampler = mod.EvalNoiseSampler(0)
-    model.pad_action_dim = 0
     model.decoded_action_dim = 4
-    model.config = OmegaConf.create({"action_dim": 4})
+    model.config = OmegaConf.create({"action_dim": 4, "num_action_chunks": 4})
+    model.io_adapter = GenericRobotIOAdapter(
+        schema, env_action_dim=4, image_size=8, camera_names=None
+    )
     model.transform = SimpleNamespace(
         org_features={"actions": ["actions"]},
         unapply=lambda item: {"actions": item["actions"][:, :4]},
@@ -8458,6 +8470,19 @@ def test_lingbotvlav2_eval_zero_noise_uses_deterministic_zeros(monkeypatch):
     assert not torch.equal(seen_noise[-1][0], torch.zeros((1, 4, 6)))
     assert seen_noise[-1][1] is None
 
+    # Eval allows 1 <= num_action_chunks <= horizon while denoising at full horizon.
+    model.config = OmegaConf.create({"action_dim": 4, "num_action_chunks": 2})
+    sliced_actions, sliced_info = model._sample_actions(prepared, mode="eval")
+    assert tuple(seen_noise[-1][0].shape) == (1, 4, 6)
+    assert tuple(sliced_actions.shape) == (1, 2, 4)
+    assert tuple(sliced_info["prev_logprobs"].shape) == (1, 8)
+    with pytest.raises(ValueError, match="RL training requires num_action_chunks"):
+        model._sample_actions(prepared, mode="train")
+    with pytest.raises(ValueError, match="RL actor forward requires num_action_chunks"):
+        model.default_forward(
+            {"sde_states": torch.zeros((1, 2, 4, 6), dtype=torch.float32)}
+        )
+
 
 def test_lingbotvlav2_r2_real_and_sim_robot_configs_share_canonical_slots():
     import yaml
@@ -8477,7 +8502,11 @@ def test_lingbotvlav2_r2_real_and_sim_robot_configs_share_canonical_slots():
     )
     real_states = {s["name"]: s for s in feature_specs(real_cfg["states"])}
     sim_states = {s["name"]: s for s in feature_specs(sim_cfg["states"])}
+    real_actions = {s["name"]: s for s in feature_specs(real_cfg["actions"])}
+    sim_actions = {s["name"]: s for s in feature_specs(sim_cfg["actions"])}
     assert set(real_states) == set(sim_states)
+    assert set(real_actions) == set(sim_actions)
+    assert real_cfg["images"] == sim_cfg["images"]
 
     raw_34 = np.arange(34, dtype=np.float32).reshape(1, 34)
     interleaved_16 = np.concatenate(
@@ -8485,31 +8514,57 @@ def test_lingbotvlav2_r2_real_and_sim_robot_configs_share_canonical_slots():
     )
     for slot_name in real_states:
         np.testing.assert_array_equal(
-            assemble({"observation.state": raw_34}, real_states[slot_name]["slices"]),
+            assemble({"state": raw_34}, real_states[slot_name]["slices"]),
             assemble({"state": interleaved_16}, sim_states[slot_name]["slices"]),
+        )
+    raw_19_action = np.arange(19, dtype=np.float32).reshape(1, 19)
+    for slot_name in real_actions:
+        np.testing.assert_array_equal(
+            assemble({"actions": raw_19_action}, real_actions[slot_name]["slices"]),
+            assemble(
+                {"actions": raw_19_action[:, :16]}, sim_actions[slot_name]["slices"]
+            ),
         )
 
 
-def test_lingbotvlav2_action_model_real_robot_observations_and_padding():
+def test_lingbotvlav2_robot_io_adapters_handle_r2_variants_and_camera_order():
     from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_action_model import (
         LingbotVLAV2ActionModel,
     )
+    from rlinf.models.embodiment.lingbotvlav2.policies import (
+        GenericRobotIOAdapter,
+        R2RobotIOAdapter,
+        RobotConfigSchema,
+    )
     from rlinf.models.embodiment.lingbotvlav2.utils import EvalNoiseSampler
+
+    root = Path(__file__).resolve().parents[2]
+    r2_schema = RobotConfigSchema.from_yaml(
+        root / "examples/embodiment/config/model/lingbotvlav2_r2_robot.yaml"
+    )
 
     model = LingbotVLAV2ActionModel.__new__(LingbotVLAV2ActionModel)
     torch.nn.Module.__init__(model)
     model._dummy = torch.nn.Parameter(torch.zeros(1))
-    model.config = OmegaConf.create({"action_dim": 19})
+    model.config = OmegaConf.create({"action_dim": 19, "num_action_chunks": 3})
     model.image_size = 8
     model.horizon = 4
+    model.num_action_chunks = 3
     model.latent_dim = 6
     model.num_steps = 2
     model.noise_level = 0.3
     model.eval_noise_sampler = EvalNoiseSampler(0)
-    model.env_state_dim = 16
-    model.pad_action_dim = 3
     model.decoded_action_dim = 16
     model.value_head = None
+    # Non-alphabetical wrist camera names: RealWorldEnv sorts extra_view_images as
+    # ["alpha_right", "zeta_left"], while camera_names requests left then right.
+    model.io_adapter = R2RobotIOAdapter(
+        r2_schema,
+        env_action_dim=19,
+        image_size=8,
+        camera_names=("head", "zeta_left", "alpha_right"),
+        enable_base=True,
+    )
 
     seen_raw = []
 
@@ -8548,10 +8603,19 @@ def test_lingbotvlav2_action_model_real_robot_observations_and_padding():
             return {"actions": torch.ones(4, 16)}
 
     model.transform = FakeTransform()
+    packed_views = model.io_adapter.pack_named_frames(
+        {
+            "head": np.full((8, 8, 3), 10, dtype=np.uint8),
+            "zeta_left": np.full((8, 8, 3), 77, dtype=np.uint8),
+            "alpha_right": np.full((8, 8, 3), 199, dtype=np.uint8),
+        }
+    )
     env_obs = {
-        "states": torch.arange(32, dtype=torch.float32).reshape(2, 16),
-        "main_images": torch.zeros((2, 12, 12, 3), dtype=torch.uint8),
-        "extra_view_images": torch.zeros((2, 2, 12, 12, 3), dtype=torch.uint8),
+        "states": torch.arange(68, dtype=torch.float32).reshape(2, 34),
+        "main_images": packed_views["main_images"].expand(2, -1, -1, -1),
+        "extra_view_images": packed_views["extra_view_images"].expand(
+            2, -1, -1, -1, -1
+        ),
         "task_descriptions": ["twist cube", "place cube"],
     }
     prepared = model.prepare_observations(env_obs)
@@ -8564,15 +8628,63 @@ def test_lingbotvlav2_action_model_real_robot_observations_and_padding():
         "extra_view_image-1",
     }
     assert tuple(seen_raw[0]["image"].shape) == (3, 8, 8)
+    assert seen_raw[0]["extra_view_image-0"].mean().item() == pytest.approx(77.0)
+    assert seen_raw[0]["extra_view_image-1"].mean().item() == pytest.approx(199.0)
 
     model.decoded_action_dim = 4
     model._prefix = lambda inputs: (None, None, None, torch.zeros(2, 4))
     model._velocity = lambda latent, time, inputs, context: torch.zeros_like(latent)
     actions, info = model._sample_actions(prepared, mode="eval")
-    assert tuple(actions.shape) == (2, 4, 19)
+    assert tuple(actions.shape) == (2, 3, 19)
     assert torch.all(actions[..., :16] == 1.0)
     assert torch.all(actions[..., 16:] == 0.0)
-    assert tuple(info["prev_logprobs"].shape) == (2, 16)
+    assert tuple(info["prev_logprobs"].shape) == (2, 12)
+
+    # Disabling mobile base (28-D live R2 state, 16-D action): gripper_position
+    # at [14:16) is shifted to [20:22) rather than slicing tcp_pose.
+    no_base_adapter = R2RobotIOAdapter(
+        r2_schema, env_action_dim=16, image_size=8, enable_base=False
+    )
+    state_28 = torch.zeros((1, 28), dtype=torch.float32)
+    state_28[0, :14] = torch.arange(1, 15, dtype=torch.float32)
+    state_28[0, 14:16] = torch.tensor([0.25, 0.75])  # gripper_position
+    state_28[0, 16:28] = 99.0  # tcp_pose
+    no_base_raw = no_base_adapter.build_raw_samples(
+        {
+            "states": state_28,
+            "main_images": torch.zeros((1, 8, 8, 3), dtype=torch.uint8),
+            "extra_view_images": torch.zeros((1, 2, 8, 8, 3), dtype=torch.uint8),
+            "task_descriptions": ["grasp"],
+        }
+    )[0]
+    assert tuple(no_base_raw["state"].shape) == (34,)
+    assert torch.allclose(no_base_raw["state"][20:22], torch.tensor([0.25, 0.75]))
+    assert torch.all(no_base_raw["state"][14:20] == 0.0)
+    assert tuple(no_base_adapter.format_env_action(torch.ones(1, 4, 16)).shape) == (
+        1,
+        4,
+        16,
+    )
+
+    # Generic single-camera adapter requires no extra_view_images / wrist_images.
+    one_cam_schema = RobotConfigSchema(
+        state_column="state",
+        min_state_dim=7,
+        action_column="actions",
+        decoded_action_dim=7,
+        camera_columns=("image",),
+        state_slices={},
+        action_slices={},
+    )
+    one_cam = GenericRobotIOAdapter(one_cam_schema, env_action_dim=7, image_size=8)
+    one_cam_samples = one_cam.build_raw_samples(
+        {
+            "states": torch.zeros((1, 7)),
+            "main_images": torch.zeros((1, 8, 8, 3), dtype=torch.uint8),
+            "task_descriptions": ["push"],
+        }
+    )
+    assert set(one_cam_samples[0]) == {"task", "state", "image"}
 
 
 @pytest.mark.parametrize("future_images", [{}, {"future_pil_images": None}])

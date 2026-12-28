@@ -1,0 +1,88 @@
+defaults:
+  - env/realworld_r2_joint@env.eval
+  - model/lingbotvlav2_r2@rollout.model
+  - override hydra/job_logging: stdout
+  - _self_
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:REPO_PATH}/examples/embodiment/config
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    rollout: 0
+    env:
+      node_group: r2
+      placement: 0
+  node_groups:
+    - label: r2
+      node_ranks: 0
+      hardware:
+        type: R2
+        configs:
+          - node_rank: 0
+            enable_base: true
+            end_effector_type: gripper
+            cameras: [head, wrist_left, wrist_right]
+            motion_profile:
+              max_extrapolation_s: 0.0
+
+runner:
+  type: embodied
+  task_type: embodied_eval
+  logger:
+    log_path: /workspace/results/realworld_r2_lingbotvlav2_mock_eval
+    project_name: rlinf
+    experiment_name: ci-test
+    logger_backends: null
+  max_epochs: 1
+  max_steps: 1
+  only_eval: true
+  val_check_interval: -1
+
+env:
+  group_name: EnvGroup
+  enable_offload: false
+  eval:
+    total_num_envs: 1
+    max_episode_steps: 10
+    max_steps_per_rollout_epoch: 10
+    rollout_epoch: 1
+    teleop: none
+    video_cfg:
+      save_video: false
+    override_cfg:
+      task_description: pick up the cube and place into the bowl
+      step_frequency: 30.0
+      policy_max_joint_step: 0.03
+      policy_max_joint_offset: 1.3
+      camera_image_size: [256, 256]
+      camera_center_crop: false
+      max_num_steps: 10
+      manual_episode_control_only: false
+      reset_on_init: false
+      reset_on_episode: false
+
+rollout:
+  group_name: RolloutGroup
+  rollout_backend: huggingface
+  recompute_logprobs: false
+  enable_offload: false
+  pipeline_stage_num: 1
+  collect_transitions: false
+  collect_prev_infos: false
+  model:
+    model_path: /workspace/dataset/lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt
+    tokenizer_path: /workspace/dataset/Qwen3-VL-4B-Instruct
+    precision: bf16
+    num_action_chunks: 5
+    action_dim: 19
+    lingbotvlav2:
+      training_config_path: ${oc.env:REPO_PATH}/examples/sft/config/lingbotvlav2_r2_real.yaml
+      robot_config_path: ${oc.env:REPO_PATH}/examples/embodiment/config/model/lingbotvlav2_r2_robot.yaml
+      stats_path: ${oc.env:REPO_PATH}/tests/e2e_tests/evaluations/assets/r2_mock_norm_stats.json
+      eval_zero_noise: true

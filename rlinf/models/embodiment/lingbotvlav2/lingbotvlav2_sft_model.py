@@ -216,6 +216,7 @@ class LingbotVLAV2SftModel(nn.Module, BasePolicy):
             checkpoint_dir,
             enable_alignment_heads=self.enable_alignment_heads,
             pre_load_dtype=torch_dtype,
+            require_full_horizon=True,
         )
         if vision_lr_multiplier != 1.0:
             vision_module = self.vla_model.model.qwenvl_with_expert.qwenvl.visual

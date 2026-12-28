@@ -190,12 +190,12 @@ LingbotVLA 2.0 监督微调
            - 映射字段
          * - 真机遥操作数据
            - ``examples/embodiment/config/model/lingbotvlav2_r2_robot.yaml``
-           - 34 维 ``observation.state``、16 维 ``action``、``cam_high`` 与双腕相机
+           - 34 维 ``state``、16 维 ``actions``\ （含底盘时取前 16 维）、``image`` 与 ``extra_view_image-{0,1}``
          * - 仿真演示数据
            - ``examples/embodiment/config/model/lingbotvlav2_r2_sim_robot.yaml``
            - 16 维交错排列 ``state`` / ``actions``、``image`` 与 ``extra_view_image-{0,1}``
 
-      将对应模板复制为 ``./r2_robot_configs/r2.yaml``，按动作 chunk 窗口计算归一化统计量：
+      将对应模板复制为 ``./r2_robot_configs/r2.yaml``\ （若数据来自使用 ``observation.state`` 或 ``observation.images.cam_*`` 等自定义列名的外部导出工具，可在 ``./r2_robot_configs/r2.yaml`` 中将 ``origin_keys`` 改为对应列名），按动作 chunk 窗口计算归一化统计量：
 
       .. code-block:: bash
 
@@ -206,32 +206,43 @@ LingbotVLA 2.0 监督微调
            --robot-config ./r2_robot_configs/r2.yaml \
            --output ./r2_robot_configs/r2_norm_stats.json
 
-      把 ``./r2_robot_configs/r2.yaml`` 中的 ``norm_stats`` 改为 ``./r2_robot_configs/r2_norm_stats.json`` 的绝对路径。使用真机遥操作数据时，改为复制 ``lingbotvlav2_r2_robot.yaml``。
+      把 ``./r2_robot_configs/r2.yaml`` 中的 ``norm_stats`` 改为 ``./r2_robot_configs/r2_norm_stats.json`` 的绝对路径。使用 RLinf 采集的真机遥操作数据时，改为复制 ``lingbotvlav2_r2_robot.yaml``。
 
       **4. 训练**
 
-      使用 ``examples/sft/config/realworld_r2_sft_lingbotvlav2.yaml``\ （配套 ``examples/sft/config/lingbotvlav2_r2_real.yaml``，每卡 32 个样本，global batch 为 256，Muon，共 10,000 次更新）启动单机 8 卡全参数 SFT：
+      在 ``examples/sft/config/realworld_r2_sft_lingbotvlav2.yaml``\ （配套 ``examples/sft/config/lingbotvlav2_r2_real.yaml``）中填写数据与模型路径：
+
+      .. code-block:: yaml
+
+         data:
+           train_data_paths: ./r2_dataset
+
+         actor:
+           model:
+             model_path: ./lingbot-vla-v2-6b
+             tokenizer_path: ./Qwen3-VL-4B-Instruct
+             lingbotvlav2:
+               config_path: ./.venv/lingbot-vla-v2
+               robot_config_root: ./r2_robot_configs
+
+      使用 Muon 启动单机 8 卡全参数 SFT（每卡 32 个样本，global batch 为 256，共 10,000 次更新）：
 
       .. code-block:: bash
 
-         rlinf train realworld_r2_sft_lingbotvlav2 \
-           data.train_data_paths=./r2_dataset \
-           actor.model.model_path=./lingbot-vla-v2-6b \
-           actor.model.tokenizer_path=./Qwen3-VL-4B-Instruct \
-           actor.model.lingbotvlav2.config_path=./.venv/lingbot-vla-v2 \
-           actor.model.lingbotvlav2.robot_config_root=./r2_robot_configs
+         rlinf train realworld_r2_sft_lingbotvlav2
 
       checkpoint 保存在 ``logs/<timestamp>-realworld_r2_sft_lingbotvlav2/realworld_r2_sft_lingbotvlav2/checkpoints/``。
 
       **5. 评测**
 
-      在未见仿真或真机 LeRobot 轨迹上运行开环轨迹回放，导出 ``MAE(all)``、``MAE(step1)``、逐关节误差（``summary.json``）及轨迹对比图：
+      使用第 4 步保存的 checkpoint（``logs/<timestamp>-realworld_r2_sft_lingbotvlav2/realworld_r2_sft_lingbotvlav2/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt``）在未见仿真或真机 LeRobot 轨迹上运行开环轨迹回放，导出 ``MAE(all)``、``MAE(step1)``、逐关节误差（``summary.json``）及轨迹对比图：
 
       .. code-block:: bash
 
+         CKPT=$(ls -d ./logs/*-realworld_r2_sft_lingbotvlav2/realworld_r2_sft_lingbotvlav2/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt | tail -n 1)
          PYTHONPATH="$PWD" python toolkits/lerobot/replay_lingbotvlav2.py \
            --dataset ./r2_dataset \
-           --ckpt ./logs/r2_sft/full_weights.pt \
+           --ckpt "$CKPT" \
            --model-config examples/embodiment/config/model/lingbotvlav2_r2.yaml \
            --model-path ./lingbot-vla-v2-6b \
            --tokenizer-path ./Qwen3-VL-4B-Instruct \
@@ -244,23 +255,34 @@ LingbotVLA 2.0 监督微调
 
       .. code-block:: bash
 
+         CKPT=$(ls -d ./logs/*-realworld_r2_sft_lingbotvlav2/realworld_r2_sft_lingbotvlav2/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt | tail -n 1)
          python -m toolkits.realworld_check.test_r2_lingbotvlav2 \
            --model-path ./lingbot-vla-v2-6b \
            --tokenizer-path ./Qwen3-VL-4B-Instruct \
-           --ckpt ./logs/r2_sft/full_weights.pt \
+           --ckpt "$CKPT" \
            --stats ./r2_robot_configs/r2_norm_stats.json \
            --rounds 5
 
-      随后使用 ``evaluations/realworld/realworld_r2_lingbotvlav2_eval.yaml`` 启动 R2 真机闭环评测（每个 50 步 chunk 执行前 ``execute_steps: 30`` 步即重规划，并将单步关节变化限制在 ``policy_max_joint_step: 0.03`` rad 内）：
+      在 ``evaluations/realworld/realworld_r2_lingbotvlav2_eval.yaml`` 中填写权重、模型与归一化统计文件路径（每次预测 50 步 chunk，返回并执行前 ``rollout.model.num_action_chunks: 30`` 步后重规划，并将单步关节变化限制在 ``policy_max_joint_step: 0.03`` rad 内）：
+
+      .. code-block:: yaml
+
+         runner:
+           ckpt_path: ./logs/<timestamp>-realworld_r2_sft_lingbotvlav2/realworld_r2_sft_lingbotvlav2/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt
+
+         rollout:
+           model:
+             model_path: ./lingbot-vla-v2-6b
+             tokenizer_path: ./Qwen3-VL-4B-Instruct
+             lingbotvlav2:
+               stats_path: ./r2_robot_configs/r2_norm_stats.json
+
+      启动 R2 真机闭环评测：
 
       .. code-block:: bash
 
          export TRITON_PTXAS_BLACKWELL_PATH=/usr/local/cuda/bin/ptxas  # 仅 Jetson Thor 需要
-         rlinf eval realworld_r2_lingbotvlav2_eval \
-           runner.ckpt_path=./logs/r2_sft/full_weights.pt \
-           rollout.model.model_path=./lingbot-vla-v2-6b \
-           rollout.model.tokenizer_path=./Qwen3-VL-4B-Instruct \
-           rollout.model.lingbotvlav2.stats_path=./r2_robot_configs/r2_norm_stats.json
+         rlinf eval realworld_r2_lingbotvlav2_eval
 
       .. warning::
 

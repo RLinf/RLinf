@@ -16,8 +16,9 @@
 """Run LingBot-VLA 2.0 on live R2 observations without commanding the robot.
 
 The robot is connected for its cameras and state only: no reset, no step, so
-nothing moves. Each round prints how far the predicted chunk would take every
-joint from where it is, and saves the chunk for inspection.
+nothing moves unless ``--execute`` is passed. Each round prints how far the
+predicted chunk would take every joint from where it is, and saves the chunk
+for inspection.
 
 Example::
 
@@ -34,56 +35,67 @@ from typing import Any
 
 import numpy as np
 import torch
-from omegaconf import OmegaConf
+
+from rlinf.models.embodiment.lingbotvlav2.policies import (
+    RobotConfigSchema,
+    RobotIOAdapter,
+)
+from rlinf.models.embodiment.lingbotvlav2.utils import load_lingbotvlav2_model_config
 
 _MODEL_CONFIG = Path("examples/embodiment/config/model/lingbotvlav2_r2.yaml")
 _DEFAULT_OUT = Path("logs/lingbotvlav2_dry_run")
-_JOINTS = [f"L{i}" for i in range(1, 8)] + [f"R{i}" for i in range(1, 8)]
 
 
-def _model_config(path: Path):
-    """Resolve the model YAML and its ``defaults`` parent without Hydra."""
-    cfg = OmegaConf.load(path)
-    parents = [d for d in cfg.pop("defaults", []) if d != "_self_"]
-    merged = OmegaConf.create()
-    for parent in parents:
-        merged = OmegaConf.merge(merged, OmegaConf.load(path.parent / f"{parent}.yaml"))
-    return OmegaConf.merge(merged, cfg)
+def _joint_labels(active_arms: tuple[str, ...]) -> list[str]:
+    labels: list[str] = []
+    for side in active_arms:
+        prefix = "L" if side == "left" else "R"
+        labels.extend(f"{prefix}{i}" for i in range(1, 8))
+    return labels
 
 
-def _env_obs(obs: dict, task: str, main: str, wrists: list[str]) -> dict:
-    """Batch one R2 observation the way the real-world env wrapper does."""
+def _env_obs(obs: dict, task: str, io_adapter: RobotIOAdapter) -> dict:
+    """Batch one R2 observation via the policy's configured :class:`RobotIOAdapter`."""
     state = obs["state"]
     states = np.concatenate([np.asarray(state[k], np.float32) for k in sorted(state)])
-    frames = obs["frames"]
     return {
         "states": torch.from_numpy(states)[None],
-        "main_images": torch.from_numpy(np.asarray(frames[main]))[None],
-        "extra_view_images": torch.from_numpy(
-            np.stack([np.asarray(frames[w]) for w in wrists])
-        )[None],
+        **io_adapter.pack_named_frames(obs["frames"]),
         "task_descriptions": [task],
     }
 
 
-def _execute_chunk(env: Any, chunk: np.ndarray, ticks: int) -> None:
-    """Send the first ``ticks`` steps of a chunk with the base held at zero.
+def _execute_chunk(
+    env: Any,
+    chunk: np.ndarray,
+    ticks: int,
+    *,
+    initial_q: np.ndarray,
+    schema: RobotConfigSchema,
+) -> None:
+    """Send the first ``ticks`` steps of a chunk with any base channels held at zero.
 
     The env clips each arm target to ``policy_max_joint_step`` from the
     measured joints, the bound the formal evaluation uses too.
     """
+    before = np.asarray(initial_q, np.float32).copy()
+    has_effector = "action.effector.position" in schema.action_slices
     for i in range(min(ticks, len(chunk))):
-        before = np.asarray(
-            env._get_observation()["state"]["arm_joint_position"], np.float32
-        )
         action = chunk[i].astype(np.float32).copy()
-        action[16:] = 0.0
+        action[schema.decoded_action_dim :] = 0.0
         obs, *_ = env.step(action)
         after = np.asarray(obs["state"]["arm_joint_position"], np.float32)
+        ee_note = ""
+        if has_effector:
+            eff = np.asarray(
+                schema.extract_action_feature(action, "action.effector.position")
+            ).reshape(-1)
+            ee_note = ", effector=" + " ".join(f"{val:.2f}" for val in eff)
         print(
-            f"    tick {i + 1}: measured move {np.abs(after - before).max():.3f} rad, "
-            f"gripper L={action[7]:.2f} R={action[15]:.2f}"
+            f"    tick {i + 1}: measured move {np.abs(after - before).max():.3f} rad"
+            f"{ee_note}"
         )
+        before = after
 
 
 def main() -> None:
@@ -134,44 +146,61 @@ def main() -> None:
     from rlinf.models.embodiment.lingbotvlav2 import get_model
     from rlinf.robotics import R2Config, RobotInfo
 
-    cameras = ["head", "wrist_left", "wrist_right"]
-    hw = R2Config(enable_base=True, end_effector_type="gripper", cameras=cameras)
+    cfg = load_lingbotvlav2_model_config(
+        args.model_config,
+        model_path=args.model_path,
+        tokenizer_path=args.tokenizer_path,
+        stats_path=args.stats,
+        robot_config_path=args.robot_config,
+        training_config_path=args.training_config,
+        zero_noise=bool(args.zero_noise),
+    )
+    t0 = time.monotonic()
+    model = get_model(cfg, torch_dtype=torch.bfloat16)
+    if args.ckpt is not None:
+        state = torch.load(
+            str(args.ckpt.expanduser()),
+            map_location="cpu",
+            mmap=True,
+            weights_only=True,
+        )
+        model.load_state_dict(state, strict=True)
+    model = model.to(args.device).eval()
+    load_elapsed = time.monotonic() - t0
+
+    io_adapter = model.io_adapter
+    schema = io_adapter.schema
+    vla_cfg = cfg.lingbotvlav2
+    enable_base = bool(vla_cfg.get("enable_base", True))
+    end_effector_type = str(vla_cfg.get("end_effector_type", "gripper"))
+    active_arms = tuple(str(s) for s in vla_cfg.get("active_arms", ("left", "right")))
+    cameras = list(
+        io_adapter.camera_names
+        if io_adapter.camera_names is not None
+        else ("head", "wrist_left", "wrist_right")[: len(schema.camera_columns)]
+    )
+    joints = _joint_labels(active_arms)
+
+    hw = R2Config(
+        enable_base=enable_base,
+        end_effector_type=end_effector_type,
+        cameras=cameras,
+    )
     env = R2ReachEnv(
         {
             "enable_camera_player": False,
             "reset_on_init": False,
+            "active_arms": list(active_arms),
+            "camera_image_size": [model.image_size, model.image_size],
+            "camera_center_crop": False,
             "policy_max_joint_step": args.max_step,
             "step_frequency": args.step_hz,
         },
         robot_info=RobotInfo(type="R2", model=hw.hardware_model("R2"), config=hw),
     )
     try:
-        cfg = _model_config(args.model_config)
-        if args.model_path is not None:
-            cfg.model_path = str(args.model_path)
-        if args.tokenizer_path is not None:
-            cfg.tokenizer_path = str(args.tokenizer_path)
-        if args.robot_config is not None:
-            cfg.lingbotvlav2.robot_config_path = str(args.robot_config)
-        if args.training_config is not None:
-            cfg.lingbotvlav2.training_config_path = str(args.training_config)
-        if args.stats is not None:
-            cfg.lingbotvlav2.stats_path = str(args.stats)
-        if args.zero_noise:
-            cfg.lingbotvlav2.eval_zero_noise = True
-        t0 = time.monotonic()
-        model = get_model(cfg, torch_dtype=torch.bfloat16)
-        if args.ckpt is not None:
-            state = torch.load(
-                str(args.ckpt.expanduser()),
-                map_location="cpu",
-                mmap=True,
-                weights_only=True,
-            )
-            model.load_state_dict(state, strict=True)
-        model = model.to(args.device).eval()
         print(
-            f"Model loaded in {time.monotonic() - t0:.1f} s. "
+            f"Model loaded in {load_elapsed:.1f} s. "
             + (
                 f"Executing {args.ticks} ticks per chunk at {args.step_hz:g} Hz, "
                 f"at most {args.max_step} rad per tick."
@@ -183,28 +212,38 @@ def main() -> None:
         np.set_printoptions(precision=3, suppress=True, linewidth=150)
         for r in range(args.rounds):
             obs = env._get_observation()
-            batch = _env_obs(obs, args.task, "head", sorted(cameras[1:]))
+            batch = _env_obs(obs, args.task, io_adapter)
             t0 = time.monotonic()
             actions, _ = model.predict_action_batch(batch, mode="eval")
             dt = time.monotonic() - t0
-            chunk = actions[0].numpy()  # [horizon, 19]
+            chunk = actions[0].float().cpu().numpy()
             q = np.asarray(obs["state"]["arm_joint_position"], np.float32)
-            grip = np.asarray(obs["state"]["gripper_position"], np.float32)
-            arm = np.concatenate([chunk[:, 0:7], chunk[:, 8:15]], axis=1)
+            arm = np.asarray(
+                schema.extract_action_feature(chunk, "action.arm.position"), np.float32
+            )
             delta = arm - q
             print(
                 f"\n=== round {r + 1}/{args.rounds}: inference {dt:.2f} s, chunk {chunk.shape}"
             )
-            print("joint          ", "  ".join(f"{j:>6}" for j in _JOINTS))
+            print("joint          ", "  ".join(f"{j:>6}" for j in joints))
             print("current q      ", q)
             print("step-1 delta   ", delta[0])
             print("max |delta|    ", np.abs(delta).max(0))
-            print(
-                f"grippers now {grip}, predicted step-1 L={chunk[0, 7]:.3f} R={chunk[0, 15]:.3f}"
+            grip = np.asarray(
+                obs["state"].get("gripper_position", np.zeros(0, np.float32)),
+                np.float32,
             )
-            print(f"base velocity (padded) {chunk[0, 16:]}")
+            if "action.effector.position" in schema.action_slices:
+                pred_eff = np.asarray(
+                    schema.extract_action_feature(chunk[0], "action.effector.position"),
+                    np.float32,
+                )
+                print(f"effector now {grip}, predicted step-1 {pred_eff}")
+            if enable_base and chunk.shape[-1] > schema.decoded_action_dim:
+                print(f"base velocity (padded) {chunk[0, schema.decoded_action_dim :]}")
             print(
-                f"largest move in chunk: {np.abs(delta).max():.3f} rad on {_JOINTS[int(np.abs(delta).max(0).argmax())]}"
+                f"largest move in chunk: {np.abs(delta).max():.3f} rad on "
+                f"{joints[int(np.abs(delta).max(0).argmax())]}"
             )
             np.savez(
                 args.out / f"round_{r + 1:02d}.npz",
@@ -215,7 +254,7 @@ def main() -> None:
                 task=args.task,
             )
             if args.execute:
-                _execute_chunk(env, chunk, args.ticks)
+                _execute_chunk(env, chunk, args.ticks, initial_q=q, schema=schema)
             elif r + 1 < args.rounds and args.interval > 0:
                 time.sleep(args.interval)
         print(f"\nSaved chunks to {args.out}")

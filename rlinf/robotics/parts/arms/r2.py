@@ -309,15 +309,8 @@ _R2_WAIST_STEPS = tuple(
     ("rev", xyz, np.zeros(3), axis) for xyz, axis in _R2_WAIST_URDF_CHAIN
 )
 
-#: Gripper-mount to TCP step, shared by both arms; the URDF defines it only
-#: for the right arm.
-_R2_TCP_STEP = (
-    "fixed",
-    np.array([0.0, 0.0, 0.122]),
-    np.array([0.0, 0.0, -1.57]),
-    np.zeros(3),
-)
-
+#: Supported URDF kinematics loading modes on :class:`R2Connection`.
+R2_URDF_KINEMATICS_MODES: tuple[str, ...] = ("auto", "required", "nominal")
 
 _R2UrdfStep = tuple[str, np.ndarray, np.ndarray, np.ndarray]
 _R2RevSteps = tuple[tuple[np.ndarray, np.ndarray, bool, int, float], ...]
@@ -342,21 +335,50 @@ _NOMINAL_KINEMATICS: R2CompiledKinematics = _compile_kinematics(
 )
 
 
-def compile_r2_kinematics_from_urdf(urdf_xml: str) -> R2CompiledKinematics:
+def compile_nominal_r2_kinematics(
+    *,
+    tcp_offset_xyz: Optional[Sequence[float]] = None,
+    tcp_offset_rpy: Optional[Sequence[float]] = None,
+) -> R2CompiledKinematics:
+    """Return nominal R2 kinematics, optionally overriding the gripper-to-TCP offset."""
+    if tcp_offset_xyz is None and tcp_offset_rpy is None:
+        return _NOMINAL_KINEMATICS
+    from .r2_urdf import make_r2_tcp_step
+
+    tcp_step = make_r2_tcp_step(tcp_offset_xyz, tcp_offset_rpy)
+    return _compile_kinematics(
+        _R2_WAIST_STEPS,
+        {
+            "left": (*_R2_LEFT_ARM_URDF_CHAIN[:-1], tcp_step),
+            "right": (*_R2_RIGHT_ARM_URDF_CHAIN[:-1], tcp_step),
+        },
+    )
+
+
+def compile_r2_kinematics_from_urdf(
+    urdf_xml: str,
+    *,
+    tcp_offset_xyz: Optional[Sequence[float]] = None,
+    tcp_offset_rpy: Optional[Sequence[float]] = None,
+) -> R2CompiledKinematics:
     """Compile the waist and arm chains of ``urdf_xml`` for FK and IK calls.
 
     Args:
         urdf_xml: URDF text as published on ``/robot_description``.
+        tcp_offset_xyz: Optional ``[x, y, z]`` gripper-mount-to-TCP offset (m).
+        tcp_offset_rpy: Optional ``[r, p, y]`` gripper-mount-to-TCP Euler offset (rad).
 
     Returns:
         Compiled waist and arm kinematic chains.
     """
-    from .r2_urdf import parse_r2_urdf_chains
+    from .r2_urdf import resolve_r2_urdf_kinematics
 
-    waist, arms = parse_r2_urdf_chains(urdf_xml)
-    return _compile_kinematics(
-        waist, {side: (*chain, _R2_TCP_STEP) for side, chain in arms.items()}
+    waist, arms = resolve_r2_urdf_kinematics(
+        urdf_xml,
+        tcp_offset_xyz=tcp_offset_xyz,
+        tcp_offset_rpy=tcp_offset_rpy,
     )
+    return _compile_kinematics(waist, arms)
 
 
 def _apply_cardinal_rot(R_mat: np.ndarray, axis_idx: int, angle: float) -> None:
@@ -1507,7 +1529,10 @@ class R2Connection(Connection):
         recovery_cooldown_window: float = 10.0,
         motion_profile: Optional[MotionProfile | Mapping[str, Any]] = None,
         gripper_min_closure: Sequence[float] = (0.0, 0.15),
-        robot_description_timeout: float = 15.0,
+        urdf_kinematics_mode: str = "auto",
+        robot_description_timeout: float = 2.0,
+        tcp_offset_xyz: Optional[Sequence[float]] = None,
+        tcp_offset_rpy: Optional[Sequence[float]] = None,
         node_name: str = "rlinf_r2_controller",
     ) -> None:
         if body_dof in (None, "auto"):
@@ -1548,11 +1573,26 @@ class R2Connection(Connection):
                 "R2 gripper_min_closure must be (left, right) closures in [0, 1), "
                 f"got {gripper_min_closure!r}."
             )
+        if urdf_kinematics_mode not in R2_URDF_KINEMATICS_MODES:
+            raise ValueError(
+                f"R2 urdf_kinematics_mode must be one of {R2_URDF_KINEMATICS_MODES}, "
+                f"got {urdf_kinematics_mode!r}."
+            )
         if not np.isfinite(robot_description_timeout) or robot_description_timeout <= 0:
             raise ValueError(
                 "R2 robot_description_timeout must be finite and positive, "
                 f"got {robot_description_timeout!r}."
             )
+        resolved_tcp_xyz = (
+            None if tcp_offset_xyz is None else tuple(float(x) for x in tcp_offset_xyz)
+        )
+        resolved_tcp_rpy = (
+            None if tcp_offset_rpy is None else tuple(float(x) for x in tcp_offset_rpy)
+        )
+        nominal_kinematics = compile_nominal_r2_kinematics(
+            tcp_offset_xyz=resolved_tcp_xyz,
+            tcp_offset_rpy=resolved_tcp_rpy,
+        )
         self.body_dof = resolved_body_dof
         self.end_effector_type = resolved_ee_type
         self.detected_body_dof: Optional[int] = None
@@ -1563,9 +1603,13 @@ class R2Connection(Connection):
         self.use_compressed_camera = use_compressed_camera
         self.controller_mode = controller_mode
         self.gripper_min_closure = closure
+        self.urdf_kinematics_mode = str(urdf_kinematics_mode)
         self.robot_description_timeout = float(robot_description_timeout)
+        self.tcp_offset_xyz = resolved_tcp_xyz
+        self.tcp_offset_rpy = resolved_tcp_rpy
         self.node_name = node_name
-        self._kinematics: R2CompiledKinematics = _NOMINAL_KINEMATICS
+        self._nominal_kinematics: R2CompiledKinematics = nominal_kinematics
+        self._kinematics: R2CompiledKinematics = nominal_kinematics
         self._logger = get_logger()
         self.configure_fault_recovery(
             enable_fault_recovery=enable_fault_recovery,
@@ -1860,9 +1904,27 @@ class R2Connection(Connection):
         )
         from std_srvs.srv import Trigger
 
-        self._kinematics = compile_r2_kinematics_from_urdf(
-            _read_r2_robot_description(timeout=self.robot_description_timeout)
-        )
+        self._kinematics = self._nominal_kinematics
+        if self.urdf_kinematics_mode != "nominal":
+            import xml.etree.ElementTree as ET
+
+            try:
+                urdf_xml = _read_r2_robot_description(
+                    timeout=self.robot_description_timeout
+                )
+                self._kinematics = compile_r2_kinematics_from_urdf(
+                    urdf_xml,
+                    tcp_offset_xyz=self.tcp_offset_xyz,
+                    tcp_offset_rpy=self.tcp_offset_rpy,
+                )
+            except (ImportError, RuntimeError, ValueError, ET.ParseError) as exc:
+                if self.urdf_kinematics_mode == "required":
+                    raise
+                self._logger.warning(
+                    "R2 /robot_description unavailable or unparsable (%s); "
+                    "falling back to nominal kinematics.",
+                    exc,
+                )
         if not rclpy.ok():
             rclpy.init()
         self._rclpy = rclpy

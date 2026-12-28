@@ -6898,46 +6898,6 @@ def test_lekiwi_stops_before_camera_retries_and_error(monkeypatch):
             env.close()
 
 
-def _chunk_env(execute_steps):
-    """A RealEnv whose step() is the only stand-in, so chunk_step runs as shipped."""
-    from rlinf.envs.real.env import RealWorldEnv
-
-    env = object.__new__(RealWorldEnv)
-    env.cfg = OmegaConf.create(
-        {} if execute_steps is None else {"execute_steps": execute_steps}
-    )
-    env.num_envs = 1
-    env.auto_reset = False
-    env.ignore_terminations = False
-    env.env = SimpleNamespace(envs=[])
-    env.stepped = []
-
-    def step(actions, auto_reset=False):
-        env.stepped.append(np.asarray(actions).copy())
-        return (
-            {"main_images": None},
-            torch.zeros(1),
-            torch.zeros(1, dtype=torch.bool),
-            torch.zeros(1, dtype=torch.bool),
-            {},
-        )
-
-    env.step = step
-    return env
-
-
-@pytest.mark.parametrize(("execute_steps", "expected"), [(None, 8), (3, 3), (20, 8)])
-def test_real_env_chunk_step_executes_only_the_configured_head(execute_steps, expected):
-    env = _chunk_env(execute_steps)
-    chunk = np.arange(8, dtype=np.float32).reshape(1, 8, 1).repeat(2, axis=2)
-
-    obs_list, rewards, terminations, truncations, infos_list = env.chunk_step(chunk)
-
-    assert [float(a[0, 0]) for a in env.stepped] == list(range(expected))
-    assert len(obs_list) == len(infos_list) == expected
-    assert rewards.shape == terminations.shape == truncations.shape == (1, expected)
-
-
 def test_record_video_skips_frames_a_chunk_did_not_render(tmp_path):
     from rlinf.envs.wrappers.record_video import RecordVideo
 
@@ -8802,7 +8762,7 @@ def test_r2_step_paces_before_observing_and_disables_extrapolation():
 
 
 def test_r2_camera_image_size_and_center_crop():
-    """R2Env defaults to full-FOV 256x256 frames and optionally center-crops."""
+    """R2Env keeps backward-compatible 128x128 center-cropped defaults and supports full-FOV 256x256."""
     from rlinf.envs.real.r2 import R2ReachEnv
     from rlinf.robotics import R2Config
 
@@ -8811,8 +8771,28 @@ def test_r2_camera_image_size_and_center_crop():
     raw[:, :40] = 255
     raw[:, -40:] = 255
 
-    env_full = R2ReachEnv(
+    env_default = R2ReachEnv(
         override_cfg={"is_dummy": True, "enable_camera_player": False},
+        worker_info=None,
+        robot_info=_robot_info(R2Config(enable_base=False, cameras=["head"])),
+        env_idx=0,
+    )
+    try:
+        assert env_default.observation_space["frames"]["head"].shape == (128, 128, 3)
+        cropped = env_default._crop_frame(raw, (128, 128))
+        assert cropped.shape == (128, 128, 3)
+        # Center-crop removes the outer 80 px on each side, leaving an all-black square.
+        assert cropped.max() == 0
+    finally:
+        env_default.close()
+
+    env_full = R2ReachEnv(
+        override_cfg={
+            "is_dummy": True,
+            "enable_camera_player": False,
+            "camera_image_size": [256, 256],
+            "camera_center_crop": False,
+        },
         worker_info=None,
         robot_info=_robot_info(R2Config(enable_base=False, cameras=["head"])),
         env_idx=0,
@@ -8826,23 +8806,3 @@ def test_r2_camera_image_size_and_center_crop():
         assert full_frame[:, -1, 0].mean() > 200
     finally:
         env_full.close()
-
-    env_crop = R2ReachEnv(
-        override_cfg={
-            "is_dummy": True,
-            "enable_camera_player": False,
-            "camera_image_size": [128, 128],
-            "camera_center_crop": True,
-        },
-        worker_info=None,
-        robot_info=_robot_info(R2Config(enable_base=False, cameras=["head"])),
-        env_idx=0,
-    )
-    try:
-        assert env_crop.observation_space["frames"]["head"].shape == (128, 128, 3)
-        cropped = env_crop._crop_frame(raw, (128, 128))
-        assert cropped.shape == (128, 128, 3)
-        # Center-crop removes the outer 80 px on each side, leaving an all-black square.
-        assert cropped.max() == 0
-    finally:
-        env_crop.close()

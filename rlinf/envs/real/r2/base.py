@@ -66,10 +66,10 @@ class R2EnvConfig:
     camera_max_age: float = 0.5
     """Maximum age in seconds of a camera frame reused between control steps."""
 
-    camera_image_size: tuple[int, int] = (256, 256)
+    camera_image_size: tuple[int, int] = (128, 128)
     """Output ``(height, width)`` of each camera frame in observations."""
 
-    camera_center_crop: bool = False
+    camera_center_crop: bool = True
     """Whether to center-crop rectangular camera frames to a square before resizing."""
 
     active_arms: tuple[str, ...] = ("left", "right")
@@ -414,6 +414,10 @@ class R2Env(gym.Env):
             recovery_cooldown_window=hardware.recovery_cooldown_window,
             motion_profile=motion_profile,
             gripper_min_closure=hardware.gripper_min_closure,
+            urdf_kinematics_mode=hardware.urdf_kinematics_mode,
+            robot_description_timeout=hardware.robot_description_timeout,
+            tcp_offset_xyz=hardware.tcp_offset_xyz,
+            tcp_offset_rpy=hardware.tcp_offset_rpy,
             env_idx=self.env_idx,
             node_rank=controller_node_rank,
             worker_rank=self.env_worker_rank,

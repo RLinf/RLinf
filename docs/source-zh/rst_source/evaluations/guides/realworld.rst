@@ -161,7 +161,7 @@ RealWorld 评测
         - :doc:`UR5e <../../examples/embodied/ur5e>`\ （单机）
         - π₀.₅
       * - ``realworld_r2_lingbotvlav2_eval.yaml``
-        - :doc:`Robbyant R2 <../../examples/embodied/sft_lingbotvlav2>`\ （单机或双节点）
+        - :doc:`Robbyant R2 <../../examples/embodied/sft_lingbotvlav2>`\ （单机）
         - LingbotVLA 2.0
 
    真机配置需重点核对以下字段：

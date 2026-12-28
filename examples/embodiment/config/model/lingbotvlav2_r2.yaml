@@ -1,6 +1,6 @@
 # LingBot-VLA 2.0 on a Robbyant R2 (dual 7-DoF arms, grippers, base).
-# The robot config maps the env's 34D state and decodes 16 arm and gripper
-# controls; the 3 base-velocity channels are appended as zeros.
+# R2RobotIOAdapter translates live R2 observations (34-D with base or 28-D
+# without base) and appends zero base-velocity channels when enable_base=true.
 defaults:
   - lingbotvlav2
   - _self_
@@ -11,9 +11,12 @@ action_dim: 19
 add_value_head: false
 enable_alignment_heads: false
 lingbotvlav2:
+  io_adapter: r2
+  camera_names: [head, wrist_left, wrist_right]
+  enable_base: true
+  active_arms: [left, right]
+  end_effector_type: gripper
   training_config_path: examples/sft/config/lingbotvlav2_r2_real.yaml
   robot_config_path: examples/embodiment/config/model/lingbotvlav2_r2_robot.yaml
   stats_path: /path/to/r2_norm_stats.json
   attention_implementation: eager
-  env_state_dim: 34
-  pad_action_dim: 3

@@ -27,10 +27,11 @@ from typing import Any
 import numpy as np
 import pyarrow.parquet as pq
 import torch
-import yaml
-from omegaconf import DictConfig, OmegaConf, open_dict
+from omegaconf import DictConfig, OmegaConf
 from PIL import Image
 
+from rlinf.models.embodiment.lingbotvlav2.policies import RobotConfigSchema
+from rlinf.models.embodiment.lingbotvlav2.utils import load_lingbotvlav2_model_config
 from rlinf.utils.logging import get_logger
 
 logger = get_logger()
@@ -120,65 +121,29 @@ def parse_args() -> argparse.Namespace:
 
 def load_model_config(path: Path, args: argparse.Namespace) -> DictConfig:
     """Resolve the model YAML and apply CLI path overrides."""
-    cfg = OmegaConf.load(path)
-    merged = OmegaConf.create()
-    for parent in [d for d in cfg.pop("defaults", []) if d != "_self_"]:
-        merged = OmegaConf.merge(merged, OmegaConf.load(path.parent / f"{parent}.yaml"))
-    cfg = OmegaConf.merge(merged, cfg)
-    if args.model_path is not None:
-        cfg.model_path = str(args.model_path)
-    if args.tokenizer_path is not None:
-        cfg.tokenizer_path = str(args.tokenizer_path)
-    cfg.lingbotvlav2.stats_path = str(args.stats)
-    if args.robot_config is not None:
-        cfg.lingbotvlav2.robot_config_path = str(args.robot_config)
-    if args.training_config is not None:
-        cfg.lingbotvlav2.training_config_path = str(args.training_config)
-    with open_dict(cfg):
-        cfg.eval_seed = int(args.seed)
-    if args.zero_noise:
-        cfg.lingbotvlav2.eval_zero_noise = True
-    return cfg
+    return load_lingbotvlav2_model_config(
+        path,
+        model_path=args.model_path,
+        tokenizer_path=args.tokenizer_path,
+        stats_path=args.stats,
+        robot_config_path=args.robot_config,
+        training_config_path=args.training_config,
+        eval_seed=int(args.seed),
+        zero_noise=bool(args.zero_noise),
+    )
 
 
 def parse_robot_schema(
     robot_config_path: Path,
 ) -> tuple[str, str, int, tuple[str, ...]]:
     """Extract raw state column, action column, action width, and camera columns."""
-    robot_cfg = yaml.safe_load(robot_config_path.read_text(encoding="utf-8"))
-    state_cols = {
-        column
-        for entry in robot_cfg["states"]
-        for spec in entry.values()
-        for item in spec["origin_keys"]
-        for column in item
-    }
-    if len(state_cols) != 1:
-        raise ValueError(f"Expected one raw state column, got {sorted(state_cols)}.")
-
-    action_cols: set[str] = set()
-    action_end = 0
-    for entry in robot_cfg["actions"]:
-        spec = next(iter(entry.values()))
-        for item in spec["origin_keys"]:
-            for column, bounds in item.items():
-                action_cols.add(column)
-                action_end = max(action_end, int(bounds["end"]))
-    if len(action_cols) != 1 or action_end <= 0:
-        raise ValueError(
-            f"Expected one positive-width raw action column, got {sorted(action_cols)}."
-        )
-
-    cameras: list[str] = []
-    for entry in robot_cfg["images"]:
-        if isinstance(entry, str):
-            cameras.append(entry)
-        else:
-            spec = next(iter(entry.values()))
-            cameras.append(str(spec["origin_keys"]))
-    if len(cameras) != 3:
-        raise ValueError(f"Expected 3 camera columns in robot config, got {cameras}.")
-    return next(iter(state_cols)), next(iter(action_cols)), action_end, tuple(cameras)
+    schema = RobotConfigSchema.from_yaml(robot_config_path)
+    return (
+        schema.state_column,
+        schema.action_column,
+        schema.decoded_action_dim,
+        schema.camera_columns,
+    )
 
 
 def load_action_names(root: Path, action_col: str, action_dim: int) -> list[str]:
@@ -321,6 +286,23 @@ def plot_episode(
     plt.close(fig)
 
 
+def _pack_dataset_cameras(
+    model: Any,
+    ep_images: dict[str, list[bytes]],
+    cameras: tuple[str, ...],
+    frame_idx: int,
+) -> dict[str, torch.Tensor]:
+    decoded = [decode_image(ep_images[cam][frame_idx]) for cam in cameras]
+    io_adapter = model.io_adapter
+    if io_adapter is not None and io_adapter.camera_names is not None:
+        named = dict(zip(io_adapter.camera_names, decoded, strict=True))
+        return io_adapter.pack_named_frames(named)
+    packed: dict[str, torch.Tensor] = {"main_images": decoded[0][None]}
+    if len(decoded) > 1:
+        packed["extra_view_images"] = torch.stack(decoded[1:])[None]
+    return packed
+
+
 def run_replay(
     model: Any,
     cfg: DictConfig,
@@ -353,17 +335,14 @@ def run_replay(
         gts: list[np.ndarray] = []
         steps: list[int] = []
         for t in range(0, num_frames, stride):
-            batch = {
+            batch: dict[str, Any] = {
                 "states": torch.from_numpy(ep_data["state"][t])[None],
-                "main_images": decode_image(ep_data["images"][cameras[0]][t])[None],
-                "extra_view_images": torch.stack(
-                    [decode_image(ep_data["images"][cam][t]) for cam in cameras[1:]]
-                )[None],
+                **_pack_dataset_cameras(model, ep_data["images"], cameras, t),
                 "task_descriptions": [prompt],
             }
             with torch.no_grad():
                 actions, _ = model.predict_action_batch(batch, mode="eval")
-            valid = min(horizon, num_frames - t)
+            valid = min(horizon, actions.shape[1], num_frames - t)
             preds.append(actions[0].float().cpu().numpy()[:valid, :action_dim])
             gts.append(ep_data["actions"][t : t + valid, :action_dim])
             steps.append(t)
@@ -444,19 +423,18 @@ def main() -> None:
     tasks = load_tasks(args.dataset)
     episodes = load_episodes(args.dataset, wanted, state_col, action_col, cameras)
     joint_names = load_action_names(args.dataset, action_col, action_dim)
-    if episodes:
-        cfg.lingbotvlav2.env_state_dim = int(
-            next(iter(episodes.values()))["state"].shape[-1]
-        )
+
     model = get_model(cfg, torch_dtype=torch.bfloat16)
-    state = torch.load(
+    ckpt_state = torch.load(
         str(args.ckpt.expanduser()),
         map_location="cpu",
         mmap=True,
         weights_only=True,
     )
-    model.load_state_dict(state, strict=True)
+    model.load_state_dict(ckpt_state, strict=True)
+    del ckpt_state
     model = model.to(args.device).eval()
+
     run_replay(
         model,
         cfg,

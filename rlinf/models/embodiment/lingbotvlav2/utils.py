@@ -53,6 +53,9 @@ def read_checkpoint_metadata(
 
     fallback_config = load_training_config(training_config_path)
     metadata = {**fallback_config["model"], **fallback_config["train"]}
+    data_chunk_size = (fallback_config.get("data") or {}).get("chunk_size")
+    if "chunk_size" not in metadata and data_chunk_size is not None:
+        metadata["chunk_size"] = int(data_chunk_size)
     metadata.setdefault("chunk_size", action_chunk_size)
     for field in ("max_action_dim", "max_state_dim", "chunk_size"):
         if not isinstance(metadata.get(field), int) or metadata[field] <= 0:
@@ -61,6 +64,44 @@ def read_checkpoint_metadata(
                 f"got {metadata.get(field)!r}."
             )
     return metadata
+
+
+def load_lingbotvlav2_model_config(
+    path: str | Path,
+    *,
+    model_path: str | Path | None = None,
+    tokenizer_path: str | Path | None = None,
+    stats_path: str | Path | None = None,
+    robot_config_path: str | Path | None = None,
+    training_config_path: str | Path | None = None,
+    eval_seed: int | None = None,
+    zero_noise: bool = False,
+) -> DictConfig:
+    """Load an embodiment LingBot-VLA V2 YAML, merging its ``defaults`` parents."""
+    config_path = Path(path).expanduser()
+    cfg = OmegaConf.load(config_path)
+    merged = OmegaConf.create()
+    for parent in [d for d in cfg.pop("defaults", []) if d != "_self_"]:
+        merged = OmegaConf.merge(
+            merged, OmegaConf.load(config_path.parent / f"{parent}.yaml")
+        )
+    cfg = OmegaConf.merge(merged, cfg)
+    if model_path is not None:
+        cfg.model_path = str(model_path)
+    if tokenizer_path is not None:
+        cfg.tokenizer_path = str(tokenizer_path)
+    if stats_path is not None:
+        cfg.lingbotvlav2.stats_path = str(stats_path)
+    if robot_config_path is not None:
+        cfg.lingbotvlav2.robot_config_path = str(robot_config_path)
+    if training_config_path is not None:
+        cfg.lingbotvlav2.training_config_path = str(training_config_path)
+    if eval_seed is not None:
+        with open_dict(cfg):
+            cfg.eval_seed = int(eval_seed)
+    if zero_noise:
+        cfg.lingbotvlav2.eval_zero_noise = True
+    return cfg
 
 
 def resolve_image_size(data_config: dict[str, Any]) -> int:
@@ -374,6 +415,8 @@ def build_vla_policy(
     *,
     enable_alignment_heads: bool,
     pre_load_dtype: torch.dtype | None = None,
+    decoded_action_dim: int | None = None,
+    require_full_horizon: bool = False,
 ) -> tuple[nn.Module, int, int]:
     """Build, patch, and load the upstream LingBot-VLA V2 policy."""
     from lingbotvla.models.vla.lingbot_vla.modeling_lingbot_vla_v2 import (
@@ -393,21 +436,29 @@ def build_vla_policy(
 
     horizon = int(model_config.n_action_steps)
     latent_dim = int(model_config.max_action_dim)
-    if config.num_action_chunks != horizon:
-        raise ValueError("num_action_chunks must match the V2 checkpoint horizon")
-    pad_action_dim = int(
-        OmegaConf.select(config, "lingbotvlav2.pad_action_dim", default=0)
-    )
-    decoded_action_dim = int(config.action_dim) - pad_action_dim
-    if pad_action_dim < 0 or decoded_action_dim <= 0:
+    num_action_chunks = int(config.num_action_chunks)
+    if require_full_horizon:
+        if num_action_chunks != horizon:
+            raise ValueError("num_action_chunks must match the V2 checkpoint horizon")
+    elif not (1 <= num_action_chunks <= horizon):
         raise ValueError(
-            "Expected 0 <= lingbotvlav2.pad_action_dim < action_dim "
-            f"{config.action_dim}, got {pad_action_dim}."
+            f"Expected 1 <= num_action_chunks <= V2 checkpoint horizon ({horizon}), "
+            f"got {num_action_chunks}."
         )
-    if decoded_action_dim > latent_dim or model_config.max_state_dim != 55:
+
+    check_action_dim = (
+        int(config.action_dim)
+        if decoded_action_dim is None
+        else int(decoded_action_dim)
+    )
+    if (
+        check_action_dim <= 0
+        or check_action_dim > latent_dim
+        or model_config.max_state_dim != 55
+    ):
         raise ValueError(
-            f"Expected decoded action dim <= max_action_dim={latent_dim} "
-            f"and max_state_dim=55, got {decoded_action_dim} and "
+            f"Expected 1 <= decoded action dim <= max_action_dim={latent_dim} "
+            f"and max_state_dim=55, got {check_action_dim} and "
             f"max_state_dim={model_config.max_state_dim}."
         )
 

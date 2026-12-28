@@ -1,13 +1,13 @@
 # Closed-loop LingBot-VLA 2.0 evaluation on a Robbyant R2.
 #
-# The policy predicts 50-step chunks of absolute joint targets for both arms
-# and grippers. override_cfg clips each step to policy_max_joint_step from the
-# measured joints and every target to policy_max_joint_offset around the pose
-# the episode began in, so an untuned checkpoint cannot swing the arms far;
+# The policy denoises 50-step chunks of absolute joint targets for both arms
+# and grippers and returns the first num_action_chunks=30 steps (1.0 s at 30 Hz)
+# before replanning. override_cfg clips each step to policy_max_joint_step from
+# the measured joints and every target to policy_max_joint_offset around the
+# pose the episode began in, so an untuned checkpoint cannot swing the arms far;
 # the base velocity is always zero. Keep the emergency stop at hand.
 #
-# Run from the repository root, with the R2 runtime and venv active:
-#   source env.sh && source .venv/bin/activate
+# Run from the repository root, with the R2 runtime and environment active:
 #   # Triton's bundled ptxas predates sm_110 (Jetson Thor).
 #   export TRITON_PTXAS_BLACKWELL_PATH=/usr/local/cuda/bin/ptxas
 #   rlinf eval realworld_r2_lingbotvlav2_eval
@@ -72,10 +72,6 @@ env:
   eval:
     total_num_envs: 1
     rollout_epoch: 10
-    # Execute the first 30 steps of each 50-step chunk (1.0 s at 30 Hz) before
-    # replanning so the policy advances past initial approach/grasp instead of
-    # repeatedly truncating at t=0..9.
-    execute_steps: 30
     max_episode_steps: 900
     max_steps_per_rollout_epoch: 900
     teleop: none
@@ -95,8 +91,8 @@ env:
       camera_center_crop: false
       max_num_steps: 900
       manual_episode_control_only: false
-      # Same start pose as data collection (realworld_r2_collect_data_pico):
-      # every episode begins from it, and the robot returns to it afterwards.
+      # Start pose matching demonstration collection: every episode begins from
+      # it, and the robot returns to it afterwards.
       reset_on_init: true
       reset_on_episode: true
       reset_joint_qpos: [-0.5864, 1.0891, 0.4922, -1.0769, -0.9303, 0.843, -0.6004,
@@ -116,5 +112,9 @@ rollout:
   collect_transitions: false
   collect_prev_infos: false
   model:
+    # Execute the first 30 steps of each 50-step chunk (1.0 s at 30 Hz) before
+    # replanning so the policy advances past initial approach/grasp instead of
+    # repeatedly truncating at t=0..9.
+    num_action_chunks: 30
     lingbotvlav2:
       eval_zero_noise: true

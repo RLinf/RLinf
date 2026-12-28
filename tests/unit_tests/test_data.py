@@ -4060,14 +4060,10 @@ def test_replay_lingbotvlav2_supports_real_and_sim_robot_configs_and_writes_summ
         root / "examples/embodiment/config/model/lingbotvlav2_r2_sim_robot.yaml"
     )
     assert parse_robot_schema(real_robot_cfg) == (
-        "observation.state",
-        "action",
+        "state",
+        "actions",
         16,
-        (
-            "observation.images.cam_high",
-            "observation.images.cam_left_wrist",
-            "observation.images.cam_right_wrist",
-        ),
+        ("image", "extra_view_image-0", "extra_view_image-1"),
     )
     state_col, action_col, action_dim, cameras = parse_robot_schema(sim_robot_cfg)
     assert (state_col, action_col, action_dim, cameras) == (
@@ -4076,6 +4072,28 @@ def test_replay_lingbotvlav2_supports_real_and_sim_robot_configs_and_writes_summ
         16,
         ("image", "extra_view_image-0", "extra_view_image-1"),
     )
+
+    one_cam_cfg = tmp_path / "one_cam_robot.yaml"
+    one_cam_cfg.write_text(
+        "\n".join(
+            [
+                "states:",
+                "  - observation.state.arm.position:",
+                "      origin_keys:",
+                "        - state: {start: 0, end: 7}",
+                "actions:",
+                "  - action.arm.position:",
+                "      origin_keys:",
+                "        - actions: {start: 0, end: 7}",
+                "      subtract_state: true",
+                "images:",
+                "  - observation.images.camera_top:",
+                "      origin_keys: image",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert parse_robot_schema(one_cam_cfg) == ("state", "actions", 7, ("image",))
 
     dataset_root = tmp_path / "sim_dataset"
     (dataset_root / "data/chunk-000").mkdir(parents=True)
@@ -4116,6 +4134,8 @@ def test_replay_lingbotvlav2_supports_real_and_sim_robot_configs_and_writes_summ
     assert joint_names[0] == "J_0" and len(joint_names) == 16
 
     class FakeModel:
+        io_adapter = None
+
         def predict_action_batch(self, batch, mode="eval"):
             # Return exact ground truth + 0.5 offset on the 16 controls plus 3 padded zeros.
             t0 = float(batch["states"][0, 0].item())
@@ -4178,6 +4198,31 @@ def test_replay_lingbotvlav2_supports_real_and_sim_robot_configs_and_writes_summ
     assert (out_dir / "summary.json").is_file()
     assert (out_dir / "episode_000.npz").is_file()
     assert (out_dir / "episode_000.png").is_file()
+
+    from rlinf.models.embodiment.lingbotvlav2.policies import RobotConfigSchema
+    from toolkits.realworld_check.test_r2_lingbotvlav2 import _execute_chunk
+
+    stepped_actions = []
+
+    class _ProbeEnv:
+        def _get_observation(self):
+            raise AssertionError("_execute_chunk must not re-capture cameras per tick")
+
+        def step(self, action):
+            stepped_actions.append(action.copy())
+            q_next = np.full(14, 0.02 * len(stepped_actions), dtype=np.float32)
+            return {"state": {"arm_joint_position": q_next}}, 0.0, False, False, {}
+
+    chunk = np.ones((3, 19), dtype=np.float32)
+    _execute_chunk(
+        _ProbeEnv(),
+        chunk,
+        2,
+        initial_q=np.zeros(14, dtype=np.float32),
+        schema=RobotConfigSchema.from_yaml(real_robot_cfg),
+    )
+    assert len(stepped_actions) == 2
+    assert np.all(stepped_actions[0][16:] == 0.0)
 
 
 @pytest.mark.parametrize(

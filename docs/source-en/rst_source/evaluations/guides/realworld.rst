@@ -161,7 +161,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
         - :doc:`UR5e <../../examples/embodied/ur5e>` (1 workstation)
         - π₀.₅
       * - ``realworld_r2_lingbotvlav2_eval.yaml``
-        - :doc:`Robbyant R2 <../../examples/embodied/sft_lingbotvlav2>` (1–2 nodes)
+        - :doc:`Robbyant R2 <../../examples/embodied/sft_lingbotvlav2>` (1 node)
         - LingbotVLA 2.0
 
    Core fields to update in real-robot configs:
