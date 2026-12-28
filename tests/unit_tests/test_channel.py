@@ -1609,17 +1609,15 @@ def _ctx(consumers=ACTORS, **kwargs):
 
 
 def _stub_worker(collector=None, dispatcher=None, ctx=None):
-    """A ChannelWorker with hooks wired but no Ray actor behind it."""
-    worker = object.__new__(ChannelWorker)
-    worker._queue_map = {DEFAULT_KEY: PeekQueue(maxsize=0)}
-    worker._consumer_queues = {}
-    worker._context = ctx or _ctx()
-    worker._collector = resolve_collector(collector)
-    worker._dispatcher = resolve_dispatcher(dispatcher)
-    worker._collector.setup(worker._context)
-    worker._dispatcher.setup(worker._context)
-    worker._deals = worker._dispatcher.deals
-    return worker
+    """A ChannelCore with hooks wired and no Ray actor behind it."""
+    from rlinf.scheduler.channel.channel_worker import ChannelCore
+
+    return ChannelCore(
+        maxsize=0,
+        collector=collector,
+        dispatcher=dispatcher,
+        context=ctx or _ctx(),
+    )
 
 
 # --- defaults reproduce today's channel -------------------------------------
@@ -3142,4 +3140,140 @@ def test_local_channel_and_dispatchers_state_machine() -> None:
     run_state_machine_as_test(
         LocalChannelAndDispatcherStateMachine,
         settings=settings(max_examples=25, stateful_step_count=18, deadline=None),
+    )
+
+
+@pytest.mark.cpu_only
+def test_channel_core_fencing_and_queue_state_machine() -> None:
+    """Hypothesis stateful model for ChannelCore queue, removal, and sender-generation fencing."""
+    from hypothesis import settings
+    from hypothesis import strategies as st
+    from hypothesis.stateful import (
+        RuleBasedStateMachine,
+        invariant,
+        rule,
+        run_state_machine_as_test,
+    )
+
+    from rlinf.scheduler.channel.channel_worker import (
+        ChannelCore,
+        StaleGenerationError,
+    )
+    from rlinf.scheduler.worker import WorkerAddress
+
+    senders = [WorkerAddress("prod", 0), WorkerAddress("prod", 1)]
+    keys = [DEFAULT_KEY, "k0", "k1"]
+
+    class ChannelCoreStateMachine(RuleBasedStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.maxsize = 3
+            self.core = ChannelCore(maxsize=self.maxsize, group_name="ch_prop")
+            self.ref: dict[Any, list[tuple[int, int]]] = {k: [] for k in keys}
+            self.min_gen: dict[WorkerAddress, int] = dict.fromkeys(senders, 0)
+            self.next_val = 0
+
+        @rule(
+            sender=st.sampled_from(senders),
+            gen=st.integers(min_value=1, max_value=5),
+            key=st.sampled_from(keys),
+            weight=st.integers(min_value=0, max_value=4),
+        )
+        def put_item(
+            self, sender: WorkerAddress, gen: int, key: Any, weight: int
+        ) -> None:
+            val = self.next_val
+            self.next_val += 1
+            if gen < self.min_gen[sender]:
+                with pytest.raises(StaleGenerationError):
+                    asyncio.run(
+                        self.core.put_via_ray(
+                            val,
+                            weight=weight,
+                            key=key,
+                            nowait=True,
+                            src_addr=sender,
+                            src_generation=gen,
+                        )
+                    )
+                return
+
+            # Valid generation advances sender high-water mark before queue check.
+            self.min_gen[sender] = max(self.min_gen[sender], gen)
+            if len(self.ref[key]) >= self.maxsize:
+                with pytest.raises(asyncio.QueueFull):
+                    asyncio.run(
+                        self.core.put_via_ray(
+                            val,
+                            weight=weight,
+                            key=key,
+                            nowait=True,
+                            src_addr=sender,
+                            src_generation=gen,
+                        )
+                    )
+            else:
+                asyncio.run(
+                    self.core.put_via_ray(
+                        val,
+                        weight=weight,
+                        key=key,
+                        nowait=True,
+                        src_addr=sender,
+                        src_generation=gen,
+                    )
+                )
+                self.ref[key].append((val, weight))
+
+        @rule(key=st.sampled_from(keys))
+        def get_item(self, key: Any) -> None:
+            if not self.ref[key]:
+                with pytest.raises(asyncio.QueueEmpty):
+                    asyncio.run(self.core.get_via_ray(key=key, nowait=True))
+            else:
+                expected_val, _ = self.ref[key].pop(0)
+                assert (
+                    asyncio.run(self.core.get_via_ray(key=key, nowait=True))
+                    == expected_val
+                )
+
+        @rule(
+            sender=st.sampled_from(senders),
+            fence_gen=st.integers(min_value=1, max_value=5),
+        )
+        def fence(self, sender: WorkerAddress, fence_gen: int) -> None:
+            self.min_gen[sender] = max(self.min_gen[sender], fence_gen)
+            assert self.core.fence_sender(sender, fence_gen) == self.min_gen[sender]
+
+        @rule(key=st.sampled_from(["k0", "k1"]))
+        def remove_non_default_key(self, key: str) -> None:
+            expected_dropped = len(self.ref[key])
+            assert self.core.remove_key(key) == expected_dropped
+            self.ref[key].clear()
+
+        @rule(key=st.sampled_from([None, *keys]))
+        def clear_queue(self, key: Any) -> None:
+            self.core.clear(key)
+            if key is None:
+                for q in self.ref.values():
+                    q.clear()
+            else:
+                self.ref[key].clear()
+
+        @invariant()
+        def queue_and_fence_invariants(self) -> None:
+            total_items = 0
+            total_weight = 0
+            for k in keys:
+                q = self.ref[k]
+                assert self.core.qsize(k) == len(q)
+                assert self.core.empty(k) is (len(q) == 0)
+                assert [w.item for w in self.core.peek_all(k)] == [v for v, _ in q]
+                total_items += len(q)
+                total_weight += sum(w for _, w in q)
+            assert self.core.queued_summary() == (total_items, total_weight)
+
+    run_state_machine_as_test(
+        ChannelCoreStateMachine,
+        settings=settings(max_examples=25, stateful_step_count=20, deadline=None),
     )

@@ -3756,15 +3756,7 @@ class TestSchedulerRuntimeVerification:
         """fence_sender must unregister ConnectionManager before reset_on_failure(peer_dead=True)."""
         from unittest import mock
 
-        from rlinf.scheduler.channel.channel_worker import ChannelWorker
-
-        cw = ChannelWorker.__new__(ChannelWorker)
-        cw._group_name = "ch_fence_order"
-        cw._rank = 0
-        cw._generation_fence_lock = threading.Lock()
-        cw._min_valid_generation_by_sender = {}
-        cw._inflight_put_recvs = {}
-        cw._comm_lock = _TrackedRLock()
+        from rlinf.scheduler.channel.channel_worker import ChannelCore
 
         src_addr = WorkerAddress("prod", 0)
         peer_info = mock.Mock(address=src_addr, generation=1, unique_id="uid-1")
@@ -3778,8 +3770,14 @@ class TestSchedulerRuntimeVerification:
         group.reset_on_failure.side_effect = lambda **kw: call_order.append(
             f"reset(peer_dead={kw.get('peer_dead')})"
         )
-        cw._rendezvous = mock.Mock(_name_conn_map={group._name: group})
-        cw._rendezvous.snapshot_local_connections.return_value = [(group._name, group)]
+        rendezvous = mock.Mock(_name_conn_map={group._name: group})
+        rendezvous.snapshot_local_connections.return_value = [(group._name, group)]
+        cw = ChannelCore(
+            group_name="ch_fence_order",
+            rank=0,
+            comm_lock=_TrackedRLock(),
+            rendezvous=rendezvous,
+        )
 
         conn_mgr = mock.Mock()
         conn_mgr.unregister_connection_if_stale.side_effect = lambda *_: (
@@ -3889,8 +3887,6 @@ class TestSchedulerRuntimeVerification:
         from unittest import mock
 
         from rlinf.scheduler.channel import StaleGenerationError
-        from rlinf.scheduler.channel.channel_worker import ChannelWorker
-        from rlinf.scheduler.channel.hooks import resolve_collector
 
         trace_path = str(tmp_path / "channel_fence_inflight_recv.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
@@ -3904,22 +3900,14 @@ class TestSchedulerRuntimeVerification:
             start_work_queues=True,
         )
 
-        cw = ChannelWorker.__new__(ChannelWorker)
-        cw._group_name = "ch_no_steal"
-        cw._rank = 0
-        cw._generation_fence_lock = threading.Lock()
-        cw._min_valid_generation_by_sender = {}
-        cw._inflight_put_recvs = {}
-        cw._comm_lock = _TrackedRLock()
-        cw._death_handler_lock = threading.Lock()
-        cw._pending_death_peers = {}
-        cw._worker_manager = None
-        cw._rendezvous = None
-        cw._collector = resolve_collector(None)
-        cw._deals = False
-        cw._queue_map = {}
-        cw._consumer_queues = {}
-        cw._logger = logging.getLogger("test_ch_no_steal")
+        from rlinf.scheduler.channel.channel_worker import ChannelCore
+
+        cw = ChannelCore(
+            group_name="ch_no_steal",
+            rank=0,
+            comm_lock=_TrackedRLock(),
+            logger=logging.getLogger("test_ch_no_steal"),
+        )
 
         delivered: list[tuple[int, str]] = []
         allow_deliver = threading.Event()
@@ -4182,28 +4170,18 @@ class TestSchedulerRuntimeVerification:
     ):
         """A delayed gen-1 put() must re-check fence under _comm_lock before calling recv()."""
         from rlinf.scheduler.channel import StaleGenerationError
-        from rlinf.scheduler.channel.channel_worker import ChannelWorker
-        from rlinf.scheduler.channel.hooks import resolve_collector
 
         trace_path = str(tmp_path / "ch_put_toctou.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
 
-        cw = ChannelWorker.__new__(ChannelWorker)
-        cw._group_name = "ch_toctou"
-        cw._rank = 0
-        cw._generation_fence_lock = threading.Lock()
-        cw._min_valid_generation_by_sender = {}
-        cw._inflight_put_recvs = {}
-        cw._comm_lock = _TrackedRLock()
-        cw._death_handler_lock = threading.Lock()
-        cw._pending_death_peers = {}
-        cw._worker_manager = None
-        cw._rendezvous = None
-        cw._collector = resolve_collector(None)
-        cw._deals = False
-        cw._queue_map = {}
-        cw._consumer_queues = {}
-        cw._logger = logging.getLogger("test_ch_toctou")
+        from rlinf.scheduler.channel.channel_worker import ChannelCore
+
+        cw = ChannelCore(
+            group_name="ch_toctou",
+            rank=0,
+            comm_lock=_TrackedRLock(),
+            logger=logging.getLogger("test_ch_toctou"),
+        )
 
         src = WorkerAddress("prod", 0)
         recv_called = [False]
@@ -4347,7 +4325,6 @@ class TestSchedulerRuntimeVerification:
         from unittest import mock
 
         from rlinf.scheduler.channel import StaleGenerationError
-        from rlinf.scheduler.channel.channel_worker import ChannelWorker
 
         src = WorkerAddress("prod", 0)
         cg = Connection(
@@ -4373,14 +4350,8 @@ class TestSchedulerRuntimeVerification:
 
             # 2. fence_sender() and _validate_sender_generation() must abort & reset an
             #    uninitialized (_spec=None) connection referencing src_addr without touching ConnectionManager.
-            cw = ChannelWorker.__new__(ChannelWorker)
-            cw._group_name = "ch_uninit_fence"
-            cw._rank = 0
-            cw._generation_fence_lock = threading.Lock()
-            cw._min_valid_generation_by_sender = {src: 1}
-            cw._inflight_put_recvs = {}
-            cw._comm_lock = _TrackedRLock()
-            cw._worker_manager = None
+            from rlinf.scheduler.channel.channel_worker import ChannelCore
+
             calls: list[str] = []
             uninit_group = mock.Mock()
             uninit_group._name = "cg-ch-prod"
@@ -4392,10 +4363,17 @@ class TestSchedulerRuntimeVerification:
             uninit_group.reset_on_failure.side_effect = lambda **kw: calls.append(
                 f"reset(peer_dead={kw.get('peer_dead')})"
             )
-            cw._rendezvous = mock.Mock(_name_conn_map={"cg-ch-prod": uninit_group})
-            cw._rendezvous.snapshot_local_connections.return_value = [
+            rendezvous = mock.Mock(_name_conn_map={"cg-ch-prod": uninit_group})
+            rendezvous.snapshot_local_connections.return_value = [
                 ("cg-ch-prod", uninit_group)
             ]
+            cw = ChannelCore(
+                group_name="ch_uninit_fence",
+                rank=0,
+                comm_lock=_TrackedRLock(),
+                rendezvous=rendezvous,
+            )
+            cw._min_valid_generation_by_sender = {src: 1}
             conn_mgr = mock.Mock()
             with mock.patch(
                 "rlinf.scheduler.manager.ConnectionManager.get_proxy",
@@ -6167,29 +6145,17 @@ class TestSchedulerRuntimeVerification:
         assert spec_dead.consume_trace_file(trace_path) > 0
 
     def test_channel_worker_put_propagates_transport_error(self):
-        """ChannelWorker.put propagates TransportError instead of silently dropping the item."""
-        from rlinf.scheduler.channel.channel_worker import ChannelWorker
-        from rlinf.scheduler.channel.hooks import resolve_collector
+        """ChannelCore.put propagates TransportError instead of silently dropping the item."""
+        from rlinf.scheduler.channel.channel_worker import ChannelCore
         from rlinf.scheduler.worker.worker import _TrackedRLock
 
         src_addr = WorkerAddress("prod", 0)
-        cw_err = ChannelWorker.__new__(ChannelWorker)
-        cw_err._group_name = "ch_err"
-        cw_err._rank = 0
-        cw_err._generation_fence_lock = threading.Lock()
-        cw_err._min_valid_generation_by_sender = {}
-        cw_err._inflight_put_recvs = {}
-        cw_err._comm_lock = _TrackedRLock()
-        cw_err._death_handler_lock = threading.Lock()
-        cw_err._pending_death_peers = {}
-        cw_err._worker_manager = None
-        cw_err._rendezvous = None
-        cw_err._collector = resolve_collector(None)
-        cw_err._deals = False
-        cw_err._queue_map = {}
-        cw_err._consumer_queues = {}
-        cw_err._logger = logging.getLogger("test_ch_err")
-        cw_err._stacklevel = 2
+        cw_err = ChannelCore(
+            group_name="ch_err",
+            rank=0,
+            comm_lock=_TrackedRLock(),
+            logger=logging.getLogger("test_ch_err"),
+        )
         fail_work = AsyncFuncWork(
             lambda: (_ for _ in ()).throw(TransportError("link dropped"))
         )
@@ -6918,9 +6884,7 @@ class TestSchedulerRuntimeVerification:
         from rlinf.scheduler.channel.channel_worker import (
             DEFAULT_KEY,
             ChannelWorker,
-            PeekQueue,
         )
-        from rlinf.scheduler.channel.hooks import resolve_collector, resolve_dispatcher
 
         trace_path = str(tmp_path / "ch_f5_f6_f7.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
@@ -6928,23 +6892,16 @@ class TestSchedulerRuntimeVerification:
         def _make_cw(
             *, maxsize: int = 1, wm=None, node_map: dict[int, int] | None = None
         ) -> ChannelWorker:
-            cw = ChannelWorker.__new__(ChannelWorker)
-            cw._group_name = "ch_f567"
-            cw._rank = 0
-            cw._world_size = 2
-            cw._queue_map = {DEFAULT_KEY: PeekQueue(maxsize=maxsize)}
-            cw._consumer_queues = {}
-            cw._key_to_channel_rank = {}
-            cw._node_rank_to_channel_rank = dict(node_map or {})
-            cw._collector = resolve_collector(None)
-            cw._dispatcher = resolve_dispatcher(None)
-            cw._deals = False
-            cw._generation_fence_lock = threading.Lock()
-            cw._min_valid_generation_by_sender = {}
-            cw._inflight_put_recvs = {}
-            cw._worker_manager = wm
-            cw._rendezvous = None
-            return cw
+            from rlinf.scheduler.channel.channel_worker import ChannelCore
+
+            return ChannelCore(
+                maxsize=maxsize,
+                node_rank_to_channel_rank=node_map,
+                group_name="ch_f567",
+                rank=0,
+                world_size=2,
+                worker_manager=wm,
+            )
 
         # Blocked gen-1 put_via_ray on a full bounded queue must not insert after fence + drain.
         async def _run_f5():
@@ -7051,7 +7008,6 @@ class TestSchedulerRuntimeVerification:
             ChannelWorker,
             PeekQueue,
         )
-        from rlinf.scheduler.channel.hooks import resolve_collector, resolve_dispatcher
 
         trace_path = str(tmp_path / "ch_collector_wakeup.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
@@ -7069,23 +7025,15 @@ class TestSchedulerRuntimeVerification:
                 return []
 
         def _make_cw(maxsize: int, collector=None) -> ChannelWorker:
-            cw = ChannelWorker.__new__(ChannelWorker)
-            cw._group_name = "ch_f1_f2"
-            cw._rank = 0
-            cw._world_size = 1
-            cw._queue_map = {DEFAULT_KEY: PeekQueue(maxsize=maxsize)}
-            cw._consumer_queues = {}
-            cw._key_to_channel_rank = {}
-            cw._node_rank_to_channel_rank = {}
-            cw._collector = resolve_collector(collector)
-            cw._dispatcher = resolve_dispatcher(None)
-            cw._deals = False
-            cw._generation_fence_lock = threading.Lock()
-            cw._min_valid_generation_by_sender = {}
-            cw._inflight_put_recvs = {}
-            cw._worker_manager = None
-            cw._rendezvous = None
-            return cw
+            from rlinf.scheduler.channel.channel_worker import ChannelCore
+
+            return ChannelCore(
+                maxsize=maxsize,
+                collector=collector,
+                group_name="ch_f1_f2",
+                rank=0,
+                world_size=1,
+            )
 
         # Rejected gen-1 write must not enter stateful collector buffer.
         async def _run_f1():
@@ -8673,16 +8621,14 @@ class TestSchedulerRuntimeVerification:
         from types import SimpleNamespace
         from unittest import mock
 
-        from rlinf.scheduler.channel.channel_worker import ChannelWorker
+        from rlinf.scheduler.channel.channel_worker import ChannelCore
         from rlinf.scheduler.connection.async_work import AsyncFuncWork
 
-        cw_gen1 = ChannelWorker.__new__(ChannelWorker)
-        cw_gen1._group_name = "ch_gen1"
-        cw_gen1._rank = 0
-        cw_gen1._generation_fence_lock = threading.Lock()
-        cw_gen1._min_valid_generation_by_sender = {}
-        cw_gen1._inflight_put_recvs = {}
-        cw_gen1._worker_manager = SimpleNamespace(get_min_valid_generation=lambda _a: 1)
+        cw_gen1 = ChannelCore(
+            group_name="ch_gen1",
+            rank=0,
+            worker_manager=SimpleNamespace(get_min_valid_generation=lambda _a: 1),
+        )
         cw_gen1.fence_sender = mock.Mock()
         cw_gen1._teardown_fenced_sender_groups = mock.Mock()
         src_gen1 = WorkerAddress("healthy_sender", 0)

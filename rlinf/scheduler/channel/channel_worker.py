@@ -18,6 +18,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
+from ...utils.logging import get_logger
 from ..trace import emit_scheduler_trace
 from ..worker import Worker, WorkerAddress
 from .channel import DEFAULT_KEY, _QueueEmptySentinel
@@ -322,11 +323,12 @@ class LocalChannel:
         return queue.qsize() if queue is not None else 0
 
 
-class ChannelWorker(Worker):
-    """The actual worker that holds the channel."""
+class ChannelCore:
+    """Pure-Python channel queue, hook, and sender-generation fencing core.
 
-    MEM_CLEAN_THRESHOLD = 0.4
-    MEM_CLEAN_PERIOD_SECONDS = 5
+    Manages multi-key queues, collector/dispatcher hooks, generation fencing,
+    and replica routing without requiring Ray worker initialization.
+    """
 
     def __init__(
         self,
@@ -336,22 +338,42 @@ class ChannelWorker(Worker):
         context: ChannelContext | None = None,
         auto_recovery: bool = False,
         node_rank_to_channel_rank: Optional[dict[int, int]] = None,
+        *,
+        group_name: str = "Channel",
+        rank: int = 0,
+        world_size: int = 1,
+        worker_manager: Any = None,
+        rendezvous: Any = None,
+        comm_lock: Any = None,
+        logger: Any = None,
     ):
-        """Initialize the ChannelWorker with a maximum size for the queue.
+        """Initialize the ChannelCore with queue bounds, hooks, and fencing state.
 
         Args:
-            maxsize (int): The maximum size of the default channel queue. Defaults to 0 (unbounded).
-            collector (Any): Collector spec transforming items on the way in. See
-                :func:`~rlinf.scheduler.channel.hooks.resolve_collector`. Defaults to pass-through.
-            dispatcher (Any): Dispatcher spec choosing each item's consumer. See
-                :func:`~rlinf.scheduler.channel.hooks.resolve_dispatcher`. Defaults to one shared queue per key.
-            context (ChannelContext): Description of the channel handed to both hooks' ``setup``.
-            auto_recovery (bool): Whether the channel owner restarts crashed channel actors.
-            node_rank_to_channel_rank (Optional[dict[int, int]]): Mapping from cluster node rank
-                to channel replica rank for distributed locality routing.
+            maxsize: Maximum size of the default channel queue. Defaults to 0 (unbounded).
+            collector: Collector spec transforming items on ingress.
+            dispatcher: Dispatcher spec choosing each item's consumer queue.
+            context: Channel metadata passed to both hooks' ``setup``.
+            auto_recovery: Whether owner-side actor auto-recovery is enabled.
+            node_rank_to_channel_rank: Optional cluster node rank to channel replica rank map.
+            group_name: Channel group name used for trace events and replica lookup.
+            rank: Channel replica rank.
+            world_size: Total number of channel replicas.
+            worker_manager: Optional worker manager for generation seeding and replica lookup.
+            rendezvous: Optional rendezvous handle for fencing stale P2P connections.
+            comm_lock: Optional lock serializing P2P communication and fence teardown.
+            logger: Optional logger; defaults to the module logger.
 
         """
-        super().__init__(auto_recovery=auto_recovery)
+        self._group_name = str(group_name)
+        self._rank = int(rank)
+        self._world_size = int(world_size)
+        self._auto_recovery = bool(auto_recovery)
+        self._worker_manager = worker_manager
+        self._rendezvous = rendezvous
+        self._comm_lock = comm_lock if comm_lock is not None else threading.RLock()
+        self._logger = logger if logger is not None else get_logger()
+
         self._queue_map: dict[str, PeekQueue] = {}
         self._queue_map[DEFAULT_KEY] = PeekQueue(maxsize=maxsize)
         self._key_to_channel_rank: dict[Any, int] = {}
@@ -359,7 +381,9 @@ class ChannelWorker(Worker):
             node_rank_to_channel_rank or {}
         )
 
-        self._context = context or ChannelContext(name=self.worker_address.get_name())
+        self._context = context or ChannelContext(
+            name=f"{self._group_name}:{self._rank}"
+        )
         self._collector = resolve_collector(collector)
         self._dispatcher = resolve_dispatcher(dispatcher)
         self._collector.setup(self._context)
@@ -371,7 +395,13 @@ class ChannelWorker(Worker):
         self._min_valid_generation_by_sender: dict[WorkerAddress, int] = {}
         self._inflight_put_recvs: dict[WorkerAddress, list[tuple[int, Any]]] = {}
 
-        self._mem_cleaner_task = asyncio.create_task(self._mem_cleaner())
+    def log_debug(self, msg: str) -> None:
+        """Emit a debug message through the configured logger."""
+        self._logger.debug(msg)
+
+    def log_warning(self, msg: str) -> None:
+        """Emit a warning message through the configured logger."""
+        self._logger.warning(msg)
 
     def _check_sender_fence_locked(
         self, src_addr: WorkerAddress, src_generation: int
@@ -551,30 +581,6 @@ class ChannelWorker(Worker):
                     src_addr, advanced_to, force_local_reset=failed_count > 0
                 )
 
-    def on_concerned_worker_death(
-        self,
-        dead_worker_address: WorkerAddress,
-        dead_unique_id: str | None = None,
-        dead_generation: int | None = None,
-    ) -> dict[str, Any]:
-        """Fence the dead sender's generation before tearing down its collective links."""
-        fenced_min = 0
-        failed_count = 0
-        if dead_generation is not None and dead_generation > 0:
-            fenced_min, failed_count = self._advance_sender_fence(
-                dead_worker_address, dead_generation + 1
-            )
-        result = super().on_concerned_worker_death(
-            dead_worker_address=dead_worker_address,
-            dead_unique_id=dead_unique_id,
-            dead_generation=dead_generation,
-        )
-        if failed_count > 0 and not result.get("removed_groups"):
-            self._teardown_fenced_sender_groups(
-                dead_worker_address, fenced_min, force_local_reset=True
-            )
-        return result
-
     def _consumer_queue(self, key: Any, consumer: str) -> PeekQueue:
         """Return the private queue holding ``key`` items dealt to ``consumer``."""
         queues = self._consumer_queues.setdefault(key, {})
@@ -680,55 +686,6 @@ class ChannelWorker(Worker):
             if donor is not None and donor in self._consumer_queues.get(key, {}):
                 return self._consumer_queues[key][donor].get_nowait()
         return await queue.get()
-
-    async def _mem_cleaner(self):
-        """A background task that cleans up memory when triggered."""
-        mem_util_after_clean = 1.0
-        current_mem_util = 1.0
-        mem_clean_threshold = ChannelWorker.MEM_CLEAN_THRESHOLD
-        while True:
-            await asyncio.sleep(ChannelWorker.MEM_CLEAN_PERIOD_SECONDS)
-            if self.has_accelerator and Worker.torch_platform.is_initialized():
-                memory_reserved = Worker.torch_platform.memory_reserved()
-                memory_allocated = Worker.torch_platform.memory_allocated()
-                current_mem_util = (
-                    memory_allocated / memory_reserved if memory_reserved > 0 else 1.0
-                )
-                if current_mem_util < mem_clean_threshold:
-                    gc.collect()
-                    Worker.torch_platform.synchronize()
-                    Worker.torch_platform.empty_cache()
-                    memory_reserved = Worker.torch_platform.memory_reserved()
-                    memory_allocated = Worker.torch_platform.memory_allocated()
-                    mem_util_after_clean = (
-                        memory_allocated / memory_reserved
-                        if memory_reserved > 0
-                        else 1.0
-                    )
-                    if mem_util_after_clean < mem_clean_threshold:
-                        mem_clean_threshold = mem_util_after_clean
-                        self.log_debug(
-                            f"ChannelWorker memory cleaned but still below threshold. Updated MEM_CLEAN_THRESHOLD to {mem_clean_threshold:.2f}"
-                        )
-                    else:
-                        mem_clean_threshold = ChannelWorker.MEM_CLEAN_THRESHOLD
-
-                    self.log_debug(
-                        f"ChannelWorker memory after cleanup {Worker.torch_platform.memory_allocated()}, {Worker.torch_platform.memory_reserved()}"
-                    )
-
-    def get_memory_usage(self) -> tuple[int, int]:
-        """Get the current device memory usage of the ChannelWorker.
-
-        Returns:
-            Tuple[int, int]: A tuple containing the allocated and reserved memory in bytes.
-
-        """
-        if self.has_accelerator and Worker.torch_platform.is_initialized():
-            allocated = Worker.torch_platform.memory_allocated()
-            reserved = Worker.torch_platform.memory_reserved()
-            return allocated, reserved
-        return 0, 0
 
     def create_queue(self, key: Any, maxsize: int = 0):
         """Create a new queue in the channel. No effect if a queue with the same name already exists.
@@ -1157,3 +1114,237 @@ class ChannelWorker(Worker):
         """
         default_rank = self._resolve_replica_rank_for_node(src_node_rank)
         return self._key_to_channel_rank.setdefault(key, default_rank)
+
+
+class ChannelWorker(Worker, ChannelCore):
+    """The actual worker that holds the channel."""
+
+    MEM_CLEAN_THRESHOLD = 0.4
+    MEM_CLEAN_PERIOD_SECONDS = 5
+
+    def __init__(
+        self,
+        maxsize: int = 0,
+        collector: Any = None,
+        dispatcher: Any = None,
+        context: ChannelContext | None = None,
+        auto_recovery: bool = False,
+        node_rank_to_channel_rank: Optional[dict[int, int]] = None,
+    ):
+        """Initialize the ChannelWorker with a maximum size for the queue.
+
+        Args:
+            maxsize (int): The maximum size of the default channel queue. Defaults to 0 (unbounded).
+            collector (Any): Collector spec transforming items on the way in. See
+                :func:`~rlinf.scheduler.channel.hooks.resolve_collector`. Defaults to pass-through.
+            dispatcher (Any): Dispatcher spec choosing each item's consumer. See
+                :func:`~rlinf.scheduler.channel.hooks.resolve_dispatcher`. Defaults to one shared queue per key.
+            context (ChannelContext): Description of the channel handed to both hooks' ``setup``.
+            auto_recovery (bool): Whether the channel owner restarts crashed channel actors.
+            node_rank_to_channel_rank (Optional[dict[int, int]]): Mapping from cluster node rank
+                to channel replica rank for distributed locality routing.
+
+        """
+        Worker.__init__(self, auto_recovery=auto_recovery)
+        ChannelCore.__init__(
+            self,
+            maxsize=maxsize,
+            collector=collector,
+            dispatcher=dispatcher,
+            context=context or ChannelContext(name=self.worker_address.get_name()),
+            auto_recovery=auto_recovery,
+            node_rank_to_channel_rank=node_rank_to_channel_rank,
+            group_name=self._group_name,
+            rank=self._rank,
+            world_size=self._world_size,
+            worker_manager=self._worker_manager,
+            rendezvous=self._rendezvous,
+            comm_lock=self._comm_lock,
+            logger=self._logger,
+        )
+        self._mem_cleaner_task = asyncio.create_task(self._mem_cleaner())
+
+    async def _mem_cleaner(self):
+        """Run a background loop that cleans up accelerator memory when under-utilized."""
+        mem_clean_threshold = ChannelWorker.MEM_CLEAN_THRESHOLD
+        while True:
+            await asyncio.sleep(ChannelWorker.MEM_CLEAN_PERIOD_SECONDS)
+            if self.has_accelerator and Worker.torch_platform.is_initialized():
+                memory_reserved = Worker.torch_platform.memory_reserved()
+                memory_allocated = Worker.torch_platform.memory_allocated()
+                current_mem_util = (
+                    memory_allocated / memory_reserved if memory_reserved > 0 else 1.0
+                )
+                if current_mem_util < mem_clean_threshold:
+                    gc.collect()
+                    Worker.torch_platform.synchronize()
+                    Worker.torch_platform.empty_cache()
+                    memory_reserved = Worker.torch_platform.memory_reserved()
+                    memory_allocated = Worker.torch_platform.memory_allocated()
+                    mem_util_after_clean = (
+                        memory_allocated / memory_reserved
+                        if memory_reserved > 0
+                        else 1.0
+                    )
+                    if mem_util_after_clean < mem_clean_threshold:
+                        mem_clean_threshold = mem_util_after_clean
+                        self.log_debug(
+                            f"ChannelWorker memory cleaned but still below threshold. Updated MEM_CLEAN_THRESHOLD to {mem_clean_threshold:.2f}"
+                        )
+                    else:
+                        mem_clean_threshold = ChannelWorker.MEM_CLEAN_THRESHOLD
+
+                    self.log_debug(
+                        f"ChannelWorker memory after cleanup {Worker.torch_platform.memory_allocated()}, {Worker.torch_platform.memory_reserved()}"
+                    )
+
+    def get_memory_usage(self) -> tuple[int, int]:
+        """Get the current device memory usage of the ChannelWorker.
+
+        Returns:
+            Tuple[int, int]: A tuple containing the allocated and reserved memory in bytes.
+
+        """
+        if self.has_accelerator and Worker.torch_platform.is_initialized():
+            allocated = Worker.torch_platform.memory_allocated()
+            reserved = Worker.torch_platform.memory_reserved()
+            return allocated, reserved
+        return 0, 0
+
+    def on_concerned_worker_death(
+        self,
+        dead_worker_address: WorkerAddress,
+        dead_unique_id: str | None = None,
+        dead_generation: int | None = None,
+    ) -> dict[str, Any]:
+        """Fence the dead sender's generation before tearing down its collective links."""
+        fenced_min = 0
+        failed_count = 0
+        if dead_generation is not None and dead_generation > 0:
+            fenced_min, failed_count = self._advance_sender_fence(
+                dead_worker_address, dead_generation + 1
+            )
+        result = Worker.on_concerned_worker_death(
+            self,
+            dead_worker_address=dead_worker_address,
+            dead_unique_id=dead_unique_id,
+            dead_generation=dead_generation,
+        )
+        if failed_count > 0 and not result.get("removed_groups"):
+            self._teardown_fenced_sender_groups(
+                dead_worker_address, fenced_min, force_local_reset=True
+            )
+        return result
+
+    def fence_sender(self, src_addr: WorkerAddress, min_valid_generation: int) -> int:
+        """Advance the sender fence and tear down any pre-existing stale P2P link."""
+        return ChannelCore.fence_sender(self, src_addr, min_valid_generation)
+
+    def create_queue(self, key: Any, maxsize: int = 0):
+        """Create a new queue in the channel. No effect if a queue with the same name already exists."""
+        return ChannelCore.create_queue(self, key, maxsize=maxsize)
+
+    def qsize(self, key: Any = DEFAULT_KEY, consumer: str | None = None) -> int:
+        """Get the size of the channel queue."""
+        return ChannelCore.qsize(self, key=key, consumer=consumer)
+
+    def empty(self, key: Any = DEFAULT_KEY) -> bool:
+        """Check if the channel queue is empty."""
+        return ChannelCore.empty(self, key=key)
+
+    def queued_summary(self) -> tuple[int, int]:
+        """Sum queued elements and weights over every key."""
+        return ChannelCore.queued_summary(self)
+
+    def full(self, key: Any = DEFAULT_KEY) -> bool:
+        """Check if the channel queue is full."""
+        return ChannelCore.full(self, key=key)
+
+    def maxsize(self, key: Any = DEFAULT_KEY) -> int:
+        """Get the maximum size of the channel queue."""
+        return ChannelCore.maxsize(self, key=key)
+
+    def auto_recovery(self) -> bool:
+        """Return whether this channel uses owner-side actor auto-recovery."""
+        return ChannelCore.auto_recovery(self)
+
+    async def put(
+        self,
+        src_addr: WorkerAddress,
+        nowait: bool = False,
+        src_generation: Optional[int] = None,
+    ):
+        """Put an item into the channel queue."""
+        return await ChannelCore.put(
+            self, src_addr, nowait=nowait, src_generation=src_generation
+        )
+
+    async def put_via_ray(
+        self,
+        item: Any,
+        weight: int,
+        key: Any = DEFAULT_KEY,
+        nowait: bool = False,
+        src_addr: Optional[WorkerAddress] = None,
+        src_generation: Optional[int] = None,
+    ):
+        """Put an item into the channel queue via Ray's communication."""
+        return await ChannelCore.put_via_ray(
+            self,
+            item,
+            weight,
+            key=key,
+            nowait=nowait,
+            src_addr=src_addr,
+            src_generation=src_generation,
+        )
+
+    async def get(
+        self,
+        dst_addr: WorkerAddress,
+        query_id: int,
+        key: Any = DEFAULT_KEY,
+        nowait: bool = False,
+    ) -> Any:
+        """Get an item from the channel queue."""
+        return await ChannelCore.get(self, dst_addr, query_id, key=key, nowait=nowait)
+
+    async def get_via_ray(self, key: Any = DEFAULT_KEY, nowait: bool = False) -> Any:
+        """Get an item from the channel queue via Ray's communication."""
+        return await ChannelCore.get_via_ray(self, key=key, nowait=nowait)
+
+    async def get_batch(
+        self,
+        dst_addr: WorkerAddress,
+        query_id: int,
+        target_weight: int,
+        key: str = DEFAULT_KEY,
+    ) -> list[Any]:
+        """Get a batch of items from the channel queue based on the batch weight."""
+        return await ChannelCore.get_batch(
+            self, dst_addr, query_id, target_weight, key=key
+        )
+
+    async def get_batch_via_ray(
+        self, target_weight: int, key: Any = DEFAULT_KEY
+    ) -> list[Any]:
+        """Get a batch of items from the channel queue via Ray's communication based on the batch weight."""
+        return await ChannelCore.get_batch_via_ray(self, target_weight, key=key)
+
+    def peek_all(self, key: Any = DEFAULT_KEY) -> list[Any]:
+        """Get all items from the channel queue without removing them."""
+        return ChannelCore.peek_all(self, key=key)
+
+    def clear(self, key: Any = None):
+        """Clear the channel queue for a specific key, or all queues if key is None."""
+        return ChannelCore.clear(self, key=key)
+
+    def remove_key(self, key: Any = DEFAULT_KEY) -> int:
+        """Drop every queued item for ``key`` and delete the key's queues."""
+        return ChannelCore.remove_key(self, key=key)
+
+    async def ensure_key_replica(self, key: Any, src_node_rank: int = -1) -> int:
+        """Assign (or fetch) the replica rank that should host the given key."""
+        return await ChannelCore.ensure_key_replica(
+            self, key, src_node_rank=src_node_rank
+        )
