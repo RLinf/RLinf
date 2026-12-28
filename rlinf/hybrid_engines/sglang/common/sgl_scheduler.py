@@ -391,6 +391,20 @@ class Scheduler(_Scheduler):
             else None
         )
         fp32_modules = tuple(raw_fp32_modules or ())
+
+        def _is_fp32_param(param_name: str) -> bool:
+            return any(
+                param_name == target
+                or param_name.startswith(f"{target}.")
+                or (
+                    f".{target}" in param_name
+                    and (
+                        param_name.endswith(f".{target}") or f".{target}." in param_name
+                    )
+                )
+                for target in fp32_modules
+            )
+
         batch_weight = []
         if rollout_sync_mode_collocated:
             for name, handle in state_dict.items():
@@ -403,7 +417,7 @@ class Scheduler(_Scheduler):
                 mapped_name = rename(name)
                 if (
                     fp32_modules
-                    and any(key in mapped_name or key in name for key in fp32_modules)
+                    and (_is_fp32_param(mapped_name) or _is_fp32_param(name))
                     and new_weight.is_floating_point()
                     and new_weight.dtype != torch.float32
                 ):
@@ -415,7 +429,7 @@ class Scheduler(_Scheduler):
                 mapped_name = rename(name)
                 if (
                     fp32_modules
-                    and any(key in mapped_name or key in name for key in fp32_modules)
+                    and (_is_fp32_param(mapped_name) or _is_fp32_param(name))
                     and tensor.is_floating_point()
                     and tensor.dtype != torch.float32
                 ):

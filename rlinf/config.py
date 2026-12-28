@@ -934,6 +934,28 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
         cfg.fsdp_config = validate_amp_cfg(cfg.fsdp_config)
         validate_fsdp_wrapper_config(cfg.fsdp_config)
 
+        fp32_modules = mixed_precision_config.get("fp32_modules", None)
+        if fp32_modules is not None and (
+            isinstance(fp32_modules, (str, bytes))
+            or not isinstance(fp32_modules, (list, tuple, ListConfig))
+        ):
+            raise ValueError(
+                "fsdp_config.mixed_precision.fp32_modules must be a sequence of "
+                f"module names, got {type(fp32_modules).__name__}."
+            )
+        fp32_residual = bool(mixed_precision_config.get("fp32_residual", False))
+        if (fp32_modules or fp32_residual) and cfg.fsdp_config.strategy != "fsdp2":
+            raise ValueError(
+                "fsdp_config.mixed_precision.fp32_modules and fp32_residual require "
+                f"fsdp_config.strategy='fsdp2', got {cfg.fsdp_config.strategy!r}."
+            )
+        fp32_modules_tf32 = mixed_precision_config.get("fp32_modules_tf32", None)
+        if fp32_modules_tf32 is not None and not isinstance(fp32_modules_tf32, bool):
+            raise ValueError(
+                "fsdp_config.mixed_precision.fp32_modules_tf32 must be a boolean "
+                f"or None, got {fp32_modules_tf32!r}."
+            )
+
         if model_type is not None and str(model_type) == SupportedModel.OPENPI.value:
             low_precision = any(
                 torch_dtype_from_precision(mixed_precision_config[field])

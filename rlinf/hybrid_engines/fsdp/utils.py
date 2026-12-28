@@ -30,8 +30,7 @@ import functools
 import math
 import warnings
 from enum import Enum
-from importlib import import_module
-from typing import ContextManager, Iterable, Optional, Union
+from typing import Any, ContextManager, Iterable, Optional, Union
 
 import torch
 from accelerate import init_empty_weights
@@ -478,7 +477,7 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False, model_type=None):
         return functools.partial(_or_policy, policies=policies)
 
 
-def _matches_fp32_module(name: str, fp32_modules: tuple[str, ...]) -> bool:
+def matches_fp32_module(name: str, fp32_modules: tuple[str, ...]) -> bool:
     """Return whether module path ``name`` belongs to any configured fp32 prefix."""
     if not name or not fp32_modules:
         return False
@@ -493,6 +492,39 @@ def _matches_fp32_module(name: str, fp32_modules: tuple[str, ...]) -> bool:
         ):
             return True
     return False
+
+
+_matches_fp32_module = matches_fp32_module
+
+
+_FP32_RESIDUAL_LAYER_NORM_ATTRS = (
+    "input_layernorm",
+    "post_attention_layernorm",
+    "pre_feedforward_layernorm",
+    "post_feedforward_layernorm",
+    "ln_1",
+    "ln_2",
+)
+_FP32_RESIDUAL_FINAL_NORM_ATTRS = ("norm", "final_layernorm", "ln_f")
+_FP32_RESIDUAL_ROTARY_ATTRS = ("rotary_emb", "rotary_emb_local", "rotary_pos_emb")
+
+
+def _resolve_fp32_residual_backbone(module: torch.nn.Module) -> torch.nn.Module:
+    """Locate the text transformer backbone whose residual stream runs in FP32."""
+    cur = module
+    for _ in range(4):
+        lm = getattr(cur, "language_model", None)
+        if isinstance(lm, torch.nn.Module):
+            cur = lm
+            continue
+        child = getattr(cur, "model", None)
+        if isinstance(child, torch.nn.Module) and not any(
+            hasattr(cur, attr) for attr in ("layers", "h", "blocks")
+        ):
+            cur = child
+            continue
+        break
+    return cur
 
 
 def _wrap_fp32_disable_autocast(submodule: torch.nn.Module) -> None:
@@ -528,10 +560,11 @@ def install_fp32_residual_stream(
 ) -> None:
     """Keep the residual stream in FP32 while running layer projections in ``compute_dtype``.
 
-    Promotes token embeddings to FP32, casts ``input_layernorm`` and
-    ``post_attention_layernorm`` outputs to ``compute_dtype`` so linear
-    projections match ``param_dtype`` when FSDP2 sets ``cast_forward_inputs=False``,
-    and preserves query/key dtypes across ``apply_rotary_pos_emb``.
+    Promotes token embeddings to FP32, casts transformer block norms and final
+    backbone norm outputs to ``compute_dtype`` so linear projections match
+    ``param_dtype`` when FSDP2 sets ``cast_forward_inputs=False``, and attaches
+    instance-scoped forward hooks to text ``rotary_emb`` modules so rotary
+    ``(cos, sin)`` stay in ``compute_dtype`` without mutating module globals.
     """
     if getattr(module, "_rlinf_fp32_residual_installed", False):
         return
@@ -548,67 +581,89 @@ def install_fp32_residual_stream(
         raise ValueError(
             "fp32_residual=True requires the model to expose get_input_embeddings()."
         )
-    embed.register_forward_hook(
-        lambda _m, _args, out: _cast_output_dtype(out, torch.float32)
+
+    registered_handles: list[Any] = []
+    tagged_norms: list[torch.nn.Module] = []
+
+    registered_handles.append(
+        embed.register_forward_hook(
+            lambda _m, _args, out: _cast_output_dtype(out, torch.float32)
+        )
     )
 
     if compute_dtype != torch.float32:
-        for submodule in inner.modules():
-            for norm_attr in ("input_layernorm", "post_attention_layernorm"):
+        text_backbone = _resolve_fp32_residual_backbone(inner)
+        hooked_layer_norms = 0
+        for submodule in text_backbone.modules():
+            for norm_attr in _FP32_RESIDUAL_LAYER_NORM_ATTRS:
                 norm_mod = getattr(submodule, norm_attr, None)
                 if isinstance(norm_mod, torch.nn.Module) and not getattr(
                     norm_mod, "_rlinf_fp32_residual_norm_hooked", False
                 ):
-                    norm_mod.register_forward_hook(
+                    registered_handles.append(
+                        norm_mod.register_forward_hook(
+                            lambda _m, _args, out, dt=compute_dtype: _cast_output_dtype(
+                                out, dt
+                            )
+                        )
+                    )
+                    norm_mod._rlinf_fp32_residual_norm_hooked = True
+                    tagged_norms.append(norm_mod)
+                    hooked_layer_norms += 1
+
+        # Cast the final language-model norm output back to compute_dtype so
+        # lm_head and Fp32HeadLogProbs receive bf16 matching lm_head.weight.
+        hooked_final_norms = 0
+        final_norm_parents = [text_backbone]
+        if inner is not text_backbone:
+            final_norm_parents.append(inner)
+        for parent in final_norm_parents:
+            for norm_attr in _FP32_RESIDUAL_FINAL_NORM_ATTRS:
+                final_norm = getattr(parent, norm_attr, None)
+                if isinstance(final_norm, torch.nn.Module) and not getattr(
+                    final_norm, "_rlinf_fp32_residual_norm_hooked", False
+                ):
+                    registered_handles.append(
+                        final_norm.register_forward_hook(
+                            lambda _m, _args, out, dt=compute_dtype: _cast_output_dtype(
+                                out, dt
+                            )
+                        )
+                    )
+                    final_norm._rlinf_fp32_residual_norm_hooked = True
+                    tagged_norms.append(final_norm)
+                    hooked_final_norms += 1
+            if hooked_final_norms > 0:
+                break
+
+        if hooked_layer_norms == 0 or hooked_final_norms == 0:
+            for handle in registered_handles:
+                handle.remove()
+            for norm_mod in tagged_norms:
+                norm_mod._rlinf_fp32_residual_norm_hooked = False
+            raise ValueError(
+                "fp32_residual=True is not supported for architecture "
+                f"{type(module).__name__} (backbone {type(text_backbone).__name__}): "
+                f"matched {hooked_layer_norms} layer norm(s) and "
+                f"{hooked_final_norms} final norm(s)."
+            )
+
+        # Keep rotary (cos, sin) in compute_dtype via instance-scoped forward
+        # hooks on text rotary_emb submodules (rotary_emb casts outputs to
+        # hidden_states.dtype, which is FP32 on the residual stream).
+        for name, submodule in text_backbone.named_modules():
+            attr_name = name.rsplit(".", 1)[-1]
+            if attr_name in _FP32_RESIDUAL_ROTARY_ATTRS and not getattr(
+                submodule, "_rlinf_fp32_residual_rotary_hooked", False
+            ):
+                registered_handles.append(
+                    submodule.register_forward_hook(
                         lambda _m, _args, out, dt=compute_dtype: _cast_output_dtype(
                             out, dt
                         )
                     )
-                    norm_mod._rlinf_fp32_residual_norm_hooked = True
-
-        # Cast the final language-model norm output back to compute_dtype so
-        # lm_head and Fp32HeadLogProbs receive bf16 matching lm_head.weight.
-        lm_parents = [inner]
-        for attr in ("model", "language_model"):
-            child = getattr(inner, attr, None)
-            if isinstance(child, torch.nn.Module):
-                lm_parents.append(child)
-                grandchild = getattr(child, "language_model", None)
-                if isinstance(grandchild, torch.nn.Module):
-                    lm_parents.append(grandchild)
-        for parent in lm_parents:
-            final_norm = getattr(parent, "norm", None)
-            if isinstance(final_norm, torch.nn.Module) and not getattr(
-                final_norm, "_rlinf_fp32_residual_norm_hooked", False
-            ):
-                final_norm.register_forward_hook(
-                    lambda _m, _args, out, dt=compute_dtype: _cast_output_dtype(out, dt)
                 )
-                final_norm._rlinf_fp32_residual_norm_hooked = True
-
-    candidate_modules = {type(inner).__module__}
-    for attr in ("model", "language_model"):
-        child = getattr(inner, attr, None)
-        if isinstance(child, torch.nn.Module):
-            candidate_modules.add(type(child).__module__)
-            grandchild = getattr(child, "language_model", None)
-            if isinstance(grandchild, torch.nn.Module):
-                candidate_modules.add(type(grandchild).__module__)
-
-    for mod_name in candidate_modules:
-        modeling = import_module(mod_name)
-        rotate = getattr(modeling, "apply_rotary_pos_emb", None)
-        if callable(rotate) and not getattr(
-            rotate, "_rlinf_fp32_residual_wrapped", False
-        ):
-
-            @functools.wraps(rotate)
-            def _wrapped_rope(q, k, cos, sin, *args, _orig=rotate, **kwargs):
-                q_embed, k_embed = _orig(q, k, cos, sin, *args, **kwargs)
-                return q_embed.to(q.dtype), k_embed.to(k.dtype)
-
-            _wrapped_rope._rlinf_fp32_residual_wrapped = True
-            modeling.apply_rotary_pos_emb = _wrapped_rope
+                submodule._rlinf_fp32_residual_rotary_hooked = True
 
     module._rlinf_fp32_residual_installed = True
 
@@ -684,14 +739,16 @@ def apply_fsdp2_to_model(
 
     modules_to_shard = []
     fp32_targets = tuple(fp32_modules or ())
+    matched_fp32_targets: set[str] = set()
 
     for name, submodule in module.named_modules():
-        is_fp32_root = bool(
-            fp32_targets
-            and any(
-                name == target or name.endswith(f".{target}") for target in fp32_targets
-            )
-        )
+        matched_here = [
+            target
+            for target in fp32_targets
+            if name == target or name.endswith(f".{target}")
+        ]
+        matched_fp32_targets.update(matched_here)
+        is_fp32_root = bool(matched_here)
         if is_fp32_root and fp32_mp_policy is not None:
             sub_cfg = getattr(submodule, "config", None)
             if sub_cfg is not None:
@@ -707,11 +764,21 @@ def apply_fsdp2_to_model(
             or (isinstance(submodule, torch.nn.Embedding) and wrap_embeddings)
             or is_fp32_root
         ):
-            use_fp32 = fp32_mp_policy is not None and _matches_fp32_module(
+            use_fp32 = fp32_mp_policy is not None and matches_fp32_module(
                 name, fp32_targets
             )
             modules_to_shard.append(
                 (name, submodule, "fp32" if use_fp32 else "transformer_or_embedding")
+            )
+
+    if fp32_targets:
+        unmatched = [
+            target for target in fp32_targets if target not in matched_fp32_targets
+        ]
+        if unmatched:
+            raise ValueError(
+                "fsdp_config.mixed_precision.fp32_modules did not match any "
+                f"submodule in {type(module).__name__}: {unmatched}."
             )
 
     # named_modules() returns submodules outermost-first, but fully_shard should

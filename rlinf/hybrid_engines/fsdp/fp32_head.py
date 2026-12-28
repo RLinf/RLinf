@@ -22,7 +22,8 @@ The backward recomputes that same chunk from the saved hidden state.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Optional
+from contextlib import nullcontext
+from typing import Any, Optional
 
 import torch
 
@@ -265,195 +266,255 @@ def response_logprobs_and_heads_from_hidden(
     return log_probs, entropy, train_head_log_probs
 
 
-def forward_chunked_fp32_head(
-    model: torch.nn.Module,
-    m_batch: dict[str, Any],
-    *,
-    device: torch.device | int,
+def _chunked_fp32_logprobs_no_grad(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    ids: torch.Tensor,
     temperature: float,
-    amp_context: Any,
-    activation_offload_context_fn: Callable[[], Any],
-    collect_heads: bool = False,
-    accepts_mm_token_type_ids: bool = True,
-    dummy_visual_row_fn: Optional[
-        Callable[
-            [Optional[dict[str, Any]]],
-            Optional[tuple[torch.Tensor, dict[str, torch.Tensor]]],
-        ]
-    ] = None,
-) -> tuple[list[torch.Tensor], list[torch.Tensor], Optional[list[torch.Tensor]]]:
-    """Run unpadded backbone forward + chunked FP32 LM head on response tokens.
+) -> torch.Tensor:
+    """Compute FP32 target log-probs in chunks without autograd or entropy overhead."""
+    hidden_states = hidden_states.contiguous()
+    ids = ids.contiguous()
+    temperature = float(temperature)
+    count = hidden_states.shape[0]
+    log_probs = hidden_states.new_empty(ids.shape, dtype=torch.float32)
 
-    Avoids materializing full ``[seq_len, vocab_size]`` logits on long
-    sequences. When ``collect_heads`` is True and ``m_batch`` carries
-    ``rollout_topk_ids``, also evaluates trainer log-probs on those candidate
-    token ids in the same chunked GEMM.
-    """
-    backbone = model.model
-    lm_head = model.get_output_embeddings()
-    mm_list = m_batch.get("multi_modal_inputs")
-    topk_ids_list = m_batch.get("rollout_topk_ids") if collect_heads else None
+    for rows in Fp32HeadLogProbs.chunks(count):
+        logits = _fp32_mm(hidden_states[rows], weight.t()).div_(temperature)
+        log_z = logits.logsumexp(-1, keepdim=True)
+        log_probs[rows] = logits.gather(1, ids[rows]) - log_z
+        del logits, log_z
 
-    logprobs_rows: list[torch.Tensor] = []
-    entropy_rows: list[torch.Tensor] = []
-    train_head_rows: Optional[list[torch.Tensor]] = (
-        [] if topk_ids_list is not None else None
+    return log_probs
+
+
+def _extract_hidden_states(output: Any) -> torch.Tensor:
+    """Extract the ``[batch, seq, hidden]`` tensor from a backbone forward output."""
+    if torch.is_tensor(output):
+        return output
+    last_hidden = getattr(output, "last_hidden_state", None)
+    if torch.is_tensor(last_hidden):
+        return last_hidden
+    if isinstance(output, (tuple, list)) and output and torch.is_tensor(output[0]):
+        return output[0]
+    raise TypeError(
+        "actor.use_fp32_head=True expects backbone output to be a Tensor or expose "
+        f"`last_hidden_state` / `tuple[0]`, got {type(output).__name__}."
     )
 
-    for idx, (row, mask_row) in enumerate(
-        zip(m_batch["input_ids"], m_batch["response_mask"])
+
+def validate_fp32_head_model(
+    model: torch.nn.Module,
+) -> tuple[torch.nn.Module, torch.nn.Module]:
+    """Validate and return ``(backbone, lm_head)`` for chunked FP32 head execution."""
+    backbone = getattr(model, "model", None)
+    get_head = getattr(model, "get_output_embeddings", None)
+    lm_head = get_head() if callable(get_head) else None
+    if not isinstance(backbone, torch.nn.Module) or not isinstance(
+        lm_head, torch.nn.Module
     ):
-        row_mm = mm_list[idx] if mm_list is not None else None
-        dummy_visual = (
-            dummy_visual_row_fn(row_mm) if dummy_visual_row_fn is not None else None
+        raise ValueError(
+            "actor.use_fp32_head=True requires the model to expose both `.model` "
+            "and `get_output_embeddings()`."
         )
-        sample_mask = mask_row.to(device=device, dtype=torch.bool)
-        resp_pos = sample_mask.nonzero(as_tuple=False).flatten()
-        effective_mm = row_mm
-        appended_dummy_len = 0
-        if dummy_visual is not None:
-            dummy_ids, dummy_mm = dummy_visual
-            if resp_pos.numel() == 0:
-                sample_ids = dummy_ids.to(device).unsqueeze(0)
-                effective_mm = dummy_mm
-            else:
-                sample_ids = torch.cat(
-                    [row.to(device), dummy_ids.to(device)], dim=0
-                ).unsqueeze(0)
-                appended_dummy_len = int(dummy_ids.shape[0])
-                merged_mm: dict[str, Any] = dict(row_mm) if row_mm is not None else {}
-                for key, val in dummy_mm.items():
-                    if key == "mm_token_type_ids":
-                        base_types = (
-                            merged_mm[key].to(device=device, dtype=torch.long).flatten()
-                            if key in merged_mm
-                            else torch.zeros(
-                                row.shape[0], dtype=torch.long, device=device
-                            )
-                        )
-                        merged_mm[key] = torch.cat(
-                            [
-                                base_types,
-                                val.to(device=device, dtype=torch.long).flatten(),
-                            ],
-                            dim=0,
-                        )
-                    else:
-                        merged_mm[key] = val
-                effective_mm = merged_mm
-        else:
-            sample_ids = row.to(device).unsqueeze(0)
-        sample_attn = torch.ones_like(sample_ids, dtype=torch.long)
-        model_inputs: dict[str, Any] = {
-            "input_ids": sample_ids,
-            "attention_mask": sample_attn,
-            "use_cache": False,
-            "return_dict": False,
-            "logits_to_keep": slice(0, 0),
-        }
-        if effective_mm is not None:
-            for key, val in effective_mm.items():
-                if key == "mm_token_type_ids" and not accepts_mm_token_type_ids:
-                    continue
-                tensor = val.to(device)
-                if key == "mm_token_type_ids" and tensor.ndim == 1:
-                    tensor = tensor.unsqueeze(0)
-                model_inputs[key] = tensor
+    if getattr(lm_head, "weight", None) is None:
+        raise ValueError(
+            "actor.use_fp32_head=True requires `get_output_embeddings()` to expose `.weight`."
+        )
+    if getattr(lm_head, "bias", None) is not None:
+        raise ValueError(
+            "actor.use_fp32_head=True does not support an lm_head with bias."
+        )
+    return backbone, lm_head
 
-        captured_hidden: list[torch.Tensor] = []
 
-        def _capture_backbone(_module, _args, output):
-            captured_hidden.append(output[0])
+def _unwrap_fp32_head_output(raw_out: Any) -> dict[str, torch.Tensor]:
+    """Locate the hooked FP32 head output dict returned through the root forward."""
+    if isinstance(raw_out, dict) and "_rlinf_fp32_head_lp" in raw_out:
+        return raw_out
+    logits_attr = getattr(raw_out, "logits", None)
+    if isinstance(logits_attr, dict) and "_rlinf_fp32_head_lp" in logits_attr:
+        return logits_attr
+    if (
+        isinstance(raw_out, (tuple, list))
+        and raw_out
+        and isinstance(raw_out[0], dict)
+        and "_rlinf_fp32_head_lp" in raw_out[0]
+    ):
+        return raw_out[0]
+    raise RuntimeError(
+        "actor.use_fp32_head=True failed to receive chunked FP32 head outputs "
+        f"from {type(raw_out).__name__}."
+    )
 
-        def _chunked_head_hook(_module, _args, _output):
-            hidden = captured_hidden.pop()
-            lm_weight = lm_head.weight
-            if resp_pos.numel() == 0:
-                sel_lp = hidden.new_zeros((1, 0), dtype=torch.float32)
-                if torch.is_grad_enabled() and (
-                    hidden.requires_grad or lm_weight.requires_grad
-                ):
-                    # Keep both backbone hidden states and lm_head.weight in the
-                    # autograd graph so all-masked / DP-padded rows still run
-                    # backward() with exact zero grads and trigger FSDP2 hooks.
-                    zero_anchor = (
-                        hidden.float().sum() * 0.0 + lm_weight.float().sum() * 0.0
-                    )
-                    sel_lp = sel_lp + zero_anchor
-                sel_ent = hidden.new_zeros((1, 0), dtype=torch.float32)
-                if train_head_rows is not None:
-                    k = (
-                        int(topk_ids_list[idx].shape[-1])
-                        if topk_ids_list[idx].ndim == 2
-                        else 0
-                    )
-                    return (
-                        sel_lp,
-                        sel_ent,
-                        hidden.new_zeros((1, 0, k), dtype=torch.float32),
-                    )
-                return (sel_lp, sel_ent)
-            dummy_anchor = (
-                hidden[:, -appended_dummy_len:, :].float().sum() * 0.0
-                if appended_dummy_len > 0
-                and torch.is_grad_enabled()
-                and hidden.requires_grad
-                else None
+
+def forward_chunked_fp32_head(
+    model: torch.nn.Module,
+    model_inputs: dict[str, Any],
+    *,
+    batch_indices: torch.Tensor,
+    predict_positions: torch.Tensor,
+    target_ids: torch.Tensor,
+    temperature: float,
+    amp_context: Any,
+    activation_offload_context: Any = None,
+    calculate_entropy: bool = True,
+    head_ids: Optional[torch.Tensor] = None,
+    dummy_hidden_slice: Optional[tuple[slice, slice]] = None,
+) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Run one batched or packed forward pass with a chunked FP32 LM head.
+
+    Avoids materializing ``[batch, seq_len, vocab_size]`` logits for both
+    padded and packed (``enable_dynamic_batch_size``) batches across training
+    and inference/recompute passes. Backbone hidden states are captured via a
+    forward hook and projected in chunks inside the ``lm_head`` forward hook so
+    FSDP2 root unsharding and post-backward hook registration stay intact.
+
+    Args:
+        model: Root causal LM / VLM (optionally FSDP2-wrapped).
+        model_inputs: Keyword arguments forwarded to ``model(...)``
+            (``input_ids``, ``attention_mask``, ``position_ids``, ``use_cache``,
+            and any multimodal inputs).
+        batch_indices: 1D long tensor ``[N]`` selecting batch rows in the
+            backbone hidden state tensor.
+        predict_positions: 1D long tensor ``[N]`` selecting sequence positions
+            in the backbone hidden states that predict ``target_ids``.
+        target_ids: 1D long tensor ``[N]`` of target vocabulary token ids.
+        temperature: Softmax temperature dividing FP32 logits.
+        amp_context: AMP autocast context manager.
+        activation_offload_context: Optional activation CPU offload context
+            manager (defaults to ``nullcontext()``).
+        calculate_entropy: Whether to also compute per-token entropy in FP32.
+        head_ids: Optional 2D long tensor ``[N, K]`` of top-K candidate ids for
+            score centering.
+        dummy_hidden_slice: Optional ``(batch_slice, seq_slice)`` locating a
+            dummy visual row in the backbone hidden states so its zero-weighted
+            sum stays in the autograd graph when gradients are enabled.
+
+    Returns:
+        ``(selected_logprobs, selected_entropy, selected_head_logprobs)`` in
+        FP32 with shapes ``[N]``, ``[N]`` (or ``None`` when
+        ``calculate_entropy=False``), and ``[N, K]`` (or ``None`` when
+        ``head_ids is None``).
+    """
+    backbone, lm_head = validate_fp32_head_model(model)
+    call_inputs = dict(model_inputs)
+    call_inputs["use_cache"] = False
+
+    captured_hidden: list[torch.Tensor] = []
+
+    def _capture_backbone(_module, _args, output):
+        captured_hidden.append(_extract_hidden_states(output))
+
+    def _slice_empty_lm_head_input(_module, args):
+        # Guarantee lm_head never materializes [B, S, V] logits even on models
+        # whose forward() ignores logits_to_keep.
+        if (
+            args
+            and torch.is_tensor(args[0])
+            and args[0].ndim >= 2
+            and args[0].shape[1] > 0
+        ):
+            return (args[0][:, :0, :], *args[1:])
+        return None
+
+    def _chunked_head_hook(_module, _args, _output):
+        if not captured_hidden:
+            raise RuntimeError(
+                "actor.use_fp32_head=True did not capture backbone hidden states "
+                "before lm_head executed."
             )
-            if train_head_rows is not None:
-                head_ids = topk_ids_list[idx].to(device=device, dtype=torch.long)
-                sel_lp, sel_ent, sel_head = response_logprobs_and_heads_from_hidden(
-                    hidden,
-                    lm_weight,
-                    sample_ids,
-                    resp_pos.unsqueeze(0),
-                    head_ids.unsqueeze(0),
-                    temperature=temperature,
+        hidden = captured_hidden.pop()
+        lm_weight = lm_head.weight
+        dev = hidden.device
+
+        if batch_indices.numel() == 0:
+            sel_lp = hidden.new_zeros((0,), dtype=torch.float32)
+            if torch.is_grad_enabled() and (
+                hidden.requires_grad or lm_weight.requires_grad
+            ):
+                # Keep both backbone hidden states and lm_head.weight in the
+                # autograd graph so all-masked / DP-padded rows still run
+                # backward() with exact zero grads and trigger FSDP2 hooks.
+                zero_anchor = hidden.float().sum() * 0.0 + lm_weight.float().sum() * 0.0
+                sel_lp = sel_lp + zero_anchor
+            out: dict[str, torch.Tensor] = {"_rlinf_fp32_head_lp": sel_lp}
+            if calculate_entropy:
+                out["_rlinf_fp32_head_ent"] = hidden.new_zeros(
+                    (0,), dtype=torch.float32
                 )
-                if dummy_anchor is not None:
-                    sel_lp = sel_lp + dummy_anchor
-                return sel_lp, sel_ent, sel_head
-            sel_lp, sel_ent = response_logprobs_from_hidden(
-                hidden,
-                lm_weight,
-                sample_ids,
-                resp_pos.unsqueeze(0),
-                temperature=temperature,
+            if head_ids is not None:
+                k = int(head_ids.shape[-1]) if head_ids.ndim == 2 else 0
+                out["_rlinf_fp32_head_topk"] = hidden.new_zeros(
+                    (0, k), dtype=torch.float32
+                )
+            return out
+
+        b_idx = batch_indices.to(device=dev, dtype=torch.long)
+        p_idx = predict_positions.to(device=dev, dtype=torch.long)
+        tgt = target_ids.to(device=dev, dtype=torch.long).unsqueeze(-1)
+        selected_hidden = hidden[b_idx, p_idx].to(dtype=lm_weight.dtype)
+        if head_ids is not None:
+            combined_ids = torch.cat(
+                [tgt, head_ids.to(device=dev, dtype=torch.long)], dim=-1
             )
-            if dummy_anchor is not None:
-                sel_lp = sel_lp + dummy_anchor
-            return sel_lp, sel_ent
-
-        # Call the root module so FSDP2 unshards root-level parameters (final
-        # norm and lm_head) and attaches pre-/post-backward hooks to the
-        # returned chunked logprob tensors, while logits_to_keep=slice(0, 0)
-        # keeps the full [seq_len, vocab] logits unallocated.
-        backbone_hook = backbone.register_forward_hook(_capture_backbone)
-        head_hook = lm_head.register_forward_hook(_chunked_head_hook)
-        try:
-            with amp_context, activation_offload_context_fn():
-                head_out = model(**model_inputs)[0]
-        finally:
-            backbone_hook.remove()
-            head_hook.remove()
-
-        if train_head_rows is not None:
-            sel_lp, sel_ent, sel_head = head_out
         else:
-            sel_lp, sel_ent = head_out
-            sel_head = None
+            combined_ids = tgt
 
-        seq_lp = sel_lp.new_zeros(row.shape[0], dtype=torch.float32)
-        seq_ent = sel_ent.new_zeros(row.shape[0], dtype=torch.float32)
-        if resp_pos.numel() > 0:
-            seq_lp[resp_pos] = sel_lp[0]
-            seq_ent[resp_pos] = sel_ent[0]
-        elif sel_lp.requires_grad:
-            seq_lp = seq_lp + sel_lp.sum()
-        if train_head_rows is not None and sel_head is not None:
-            train_head_rows.append(sel_head[0])
+        if not torch.is_grad_enabled() and not calculate_entropy:
+            combined_lp = _chunked_fp32_logprobs_no_grad(
+                selected_hidden, lm_weight, combined_ids, float(temperature)
+            )
+            sel_ent = None
+        else:
+            combined_lp, sel_ent = Fp32HeadLogProbs.apply(
+                selected_hidden, lm_weight, combined_ids, float(temperature)
+            )
 
-        logprobs_rows.append(seq_lp)
-        entropy_rows.append(seq_ent)
+        # Clone sliced outputs so FSDP2 root post-forward never registers
+        # pre-backward hooks on view tensors.
+        sel_lp = combined_lp[:, 0].clone()
+        if (
+            dummy_hidden_slice is not None
+            and torch.is_grad_enabled()
+            and hidden.requires_grad
+        ):
+            dummy_anchor = (
+                hidden[dummy_hidden_slice[0], dummy_hidden_slice[1], :].float().sum()
+                * 0.0
+            )
+            sel_lp = sel_lp + dummy_anchor
 
-    return logprobs_rows, entropy_rows, train_head_rows
+        out = {"_rlinf_fp32_head_lp": sel_lp}
+        if calculate_entropy:
+            assert sel_ent is not None
+            out["_rlinf_fp32_head_ent"] = sel_ent
+        if head_ids is not None:
+            out["_rlinf_fp32_head_topk"] = combined_lp[:, 1:].clone()
+        return out
+
+    # Call the root module so FSDP2 unshards root-level parameters (final
+    # norm and lm_head) and attaches pre-/post-backward hooks to the returned
+    # chunked logprob tensors, while never allocating [B, S, V] logits.
+    backbone_hook = backbone.register_forward_hook(_capture_backbone)
+    head_pre_hook = lm_head.register_forward_pre_hook(_slice_empty_lm_head_input)
+    head_hook = lm_head.register_forward_hook(_chunked_head_hook)
+    offload_ctx = (
+        activation_offload_context
+        if activation_offload_context is not None
+        else nullcontext()
+    )
+    try:
+        with amp_context, offload_ctx:
+            raw_out = model(**call_inputs)
+    finally:
+        backbone_hook.remove()
+        head_pre_hook.remove()
+        head_hook.remove()
+
+    head_dict = _unwrap_fp32_head_output(raw_out)
+    return (
+        head_dict["_rlinf_fp32_head_lp"],
+        head_dict.get("_rlinf_fp32_head_ent"),
+        head_dict.get("_rlinf_fp32_head_topk"),
+    )

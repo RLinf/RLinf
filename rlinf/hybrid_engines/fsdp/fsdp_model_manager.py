@@ -46,6 +46,10 @@ from rlinf.hybrid_engines.fsdp import (
     FSDP,
     FSDPModule,
 )
+from rlinf.hybrid_engines.fsdp.activation_offload import (
+    PinnedActivationPool,
+    activation_cpu_offload_context,
+)
 from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
 from rlinf.hybrid_engines.fsdp.muon import build_muon
 from rlinf.hybrid_engines.fsdp.optim import (
@@ -64,6 +68,7 @@ from rlinf.hybrid_engines.fsdp.utils import (
     create_device_mesh,
     get_lr_scheduler,
     gradient_reduction_group,
+    matches_fp32_module,
 )
 from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Worker
@@ -83,8 +88,12 @@ class FSDPModelManager:
     FSDP Model Manager for RL training
     """
 
-    _cfg: Optional[DictConfig] = None
     _critic_param_group_idx: int | None = None
+    _activation_cpu_offload: bool = False
+    _activation_cpu_offload_pin_memory: bool = True
+    _activation_cpu_offload_gpu_limit_bytes: int = 0
+    _activation_cpu_offload_pinned_pool_bytes: Optional[int] = None
+    _activation_offload_pool: Optional[PinnedActivationPool] = None
 
     def __init__(self, cfg: DictConfig, world_size: int, rank: int) -> None:
         """
@@ -161,6 +170,55 @@ class FSDPModelManager:
             pin_memory=cfg.fsdp_config.get("async_save_pinned_memory", True),
             thread_count=cfg.fsdp_config.get("async_save_thread_count", 1),
         )
+
+        fsdp_cfg = self._cfg.get("fsdp_config", {})
+        self._activation_cpu_offload = bool(
+            fsdp_cfg.get("activation_cpu_offload", False)
+        )
+        self._activation_cpu_offload_pin_memory = bool(
+            fsdp_cfg.get("activation_cpu_offload_pin_memory", True)
+        )
+        gpu_limit_gb = float(fsdp_cfg.get("activation_cpu_offload_gpu_limit_gb", 0.0))
+        self._activation_cpu_offload_gpu_limit_bytes = int(
+            max(gpu_limit_gb, 0.0) * (1024**3)
+        )
+        pinned_pool_gb = fsdp_cfg.get("activation_cpu_offload_pinned_pool_gb", None)
+        self._activation_cpu_offload_pinned_pool_bytes = (
+            int(max(float(pinned_pool_gb), 0.0) * (1024**3))
+            if pinned_pool_gb is not None
+            else None
+        )
+        self._activation_offload_pool = None
+
+    def _activation_offload_context(self) -> ContextManager:
+        """Return an activation CPU offload context active only during autograd."""
+        enabled = self._activation_cpu_offload and torch.is_grad_enabled()
+        pinned_pool = None
+        if enabled and self._activation_cpu_offload_pin_memory:
+            if self._activation_offload_pool is None:
+                self._activation_offload_pool = PinnedActivationPool(
+                    max_pool_bytes=self._activation_cpu_offload_pinned_pool_bytes
+                )
+            pinned_pool = self._activation_offload_pool
+        return activation_cpu_offload_context(
+            enabled=enabled,
+            pin_memory=self._activation_cpu_offload_pin_memory,
+            gpu_memory_threshold_bytes=self._activation_cpu_offload_gpu_limit_bytes,
+            pinned_pool=pinned_pool,
+        )
+
+    def _resolve_sync_fp32_modules(
+        self, rollout_cfg: Optional[DictConfig] = None
+    ) -> tuple[str, ...]:
+        """Resolve module names kept in FP32 during actor-to-rollout weight sync."""
+        raw = (
+            rollout_cfg.get("sync_fp32_modules", None)
+            if rollout_cfg is not None
+            else None
+        )
+        if not raw and self._cfg is not None:
+            raw = self._cfg.get("sync_fp32_modules", None)
+        return tuple(str(name) for name in (raw or ()))
 
     def _create_amp_context(self) -> ContextManager:
         """
@@ -500,15 +558,9 @@ class FSDPModelManager:
             self.load_optimizer(self.device)
             self.is_optimizer_offloaded = False
 
-        configured_lrs = [float(group["lr"]) for group in self.optimizer.param_groups]
-
         self._strategy.load_checkpoint(
             self.model, self.optimizer, self.lr_scheduler, load_path
         )
-        if self._cfg is not None and self._cfg.get("optim", {}).get(
-            "override_lr_on_resume", False
-        ):
-            self._override_resumed_lr(configured_lrs)
         if isinstance(self.optimizer, StreamedAdamW):
             self.optimizer.restore_host_state()
             if (
@@ -518,39 +570,6 @@ class FSDPModelManager:
                 Worker.torch_platform.empty_cache()
         if self.ema is not None:
             self.ema.load_checkpoint(self.model, load_path)
-
-    def _override_resumed_lr(self, configured_lrs: list[float]) -> None:
-        """Re-apply configured LR(s) after restoring optimizer and scheduler state."""
-        restored_lrs = [float(group["lr"]) for group in self.optimizer.param_groups]
-        if len(configured_lrs) != len(self.optimizer.param_groups):
-            raise ValueError(
-                f"Cannot override resumed LR: configured {len(configured_lrs)} "
-                f"param group(s), but checkpoint restored "
-                f"{len(self.optimizer.param_groups)}."
-            )
-        for group, new_lr in zip(
-            self.optimizer.param_groups, configured_lrs, strict=True
-        ):
-            group["lr"] = new_lr
-            group["initial_lr"] = new_lr
-        if self.lr_scheduler is not None:
-            restored_last_epoch = self.lr_scheduler.last_epoch
-            rebuild_last_epoch = (
-                restored_last_epoch - 1 if restored_last_epoch >= 0 else -1
-            )
-            self.lr_scheduler = self.build_lr_scheduler(
-                optimizer=self.optimizer,
-                optim_config=self._cfg.optim,
-                last_epoch=rebuild_last_epoch,
-            )
-        applied_lrs = [float(group["lr"]) for group in self.optimizer.param_groups]
-        last_epoch = (
-            self.lr_scheduler.last_epoch if self.lr_scheduler is not None else None
-        )
-        self._logger.info(
-            f"[FSDP] override_lr_on_resume=True: updated optimizer LR "
-            f"from {restored_lrs} to {applied_lrs} (scheduler last_epoch={last_epoch})"
-        )
 
     def poll_checkpoint(self) -> bool:
         """Return whether writes have finished, propagating any write error."""
@@ -1069,7 +1088,7 @@ class FSDPModelManager:
             names = list(bucket.keys())
             if fp32_modules:
                 target_dtypes: list[torch.dtype | None] | None = [
-                    torch.float32 if any(mod in name for mod in fp32_modules) else dtype
+                    torch.float32 if matches_fp32_module(name, fp32_modules) else dtype
                     for name in names
                 ]
             elif dtype is not None:
@@ -1128,7 +1147,7 @@ class FSDPModelManager:
             if (
                 fp32_modules
                 and val.is_floating_point()
-                and any(mod in name for mod in fp32_modules)
+                and matches_fp32_module(name, fp32_modules)
             ):
                 elem_size = torch.float32.itemsize
             elif dtype is not None and val.is_floating_point():
