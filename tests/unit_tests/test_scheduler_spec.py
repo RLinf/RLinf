@@ -1668,34 +1668,20 @@ class TestSchedulerRuntimeVerification:
                 max_restarts: int,
                 max_func_retries: int,
             ) -> WorkerGroupFuncResult:
-                res = object.__new__(WorkerGroupFuncResult)
-                res._worker_group = self.wg
-                res._call_id = f"call-{len(self.calls)}"
-                res._func_name = "step"
-                res._cls_name = "ModelWorker"
-                res._target_ranks = list(target_ranks)
-                res._args = ()
-                res._kwargs = {}
-                res._max_restarts = max_restarts
-                res._max_func_retries = max_func_retries
-                res._failover = False
                 active = set(self.wg._active_ranks())
-                res._recovery = CallRecoveryState(
-                    target_ranks,
+                res = WorkerGroupFuncResult(
+                    worker_group=self.wg,
+                    results={r: f"init-{r}" for r in target_ranks if r in active},
+                    func_name="step",
+                    cls_name="ModelWorker",
+                    target_ranks=list(target_ranks),
+                    args=(),
+                    kwargs={},
                     max_restarts=max_restarts,
                     max_func_retries=max_func_retries,
-                    initial_dispatched_ranks=active,
+                    failover=False,
+                    start_wait_thread=False,
                 )
-                res._last_errors = {}
-                res._failure_exception = None
-                res._wait_done = False
-                res._done_event = threading.Event()
-                res._state_lock = threading.RLock()
-                res._replay_condition = threading.Condition(res._state_lock)
-                res._remote_results_by_rank = {
-                    r: f"init-{r}" for r in target_ranks if r in active
-                }
-                res._dispatched_workers_by_rank = {}
 
                 def _sched(ranks: list[int]) -> dict[int, str]:
                     out: dict[int, str] = {}
@@ -1707,18 +1693,6 @@ class TestSchedulerRuntimeVerification:
                     return out
 
                 res._schedule_on_ranks = _sched
-                from rlinf.scheduler.trace import emit_scheduler_trace
-
-                emit_scheduler_trace(
-                    "ar_call_start",
-                    call_id=res._call_id,
-                    group_name=self.wg._worker_group_name,
-                    target_ranks=list(target_ranks),
-                    max_restarts=max_restarts,
-                    max_func_retries=max_func_retries,
-                    failover=False,
-                )
-                self.wg._register_inflight_result(res)
                 self.calls.append(res)
                 return res
 
@@ -2582,20 +2556,17 @@ class TestSchedulerRuntimeVerification:
                 self.seq = 0
                 self.closed = False
 
-                self.ch = object.__new__(Channel)
-                self.ch._channel_name = self.ch_name
-                self.ch._local_channel = None
-                self.ch._local_channel_id = None
-                self.ch._is_owner = False
-                self.ch._channel_worker_group = None
-                self.ch._closed = False
-                self.ch._recovery_thread = None
+                self.ch = Channel()
+                self.ch._initialize(
+                    channel_name=self.ch_name,
+                    channel_worker_group=None,
+                    channel_worker_actor=self.actor,
+                    current_worker=None,
+                    channel_actors={0: self.actor},
+                    is_owner=False,
+                    auto_recovery=False,
+                )
                 self.ch._recovery_stop_event = threading.Event()
-                self.ch._recovery_condition = threading.Condition()
-                self.ch._actors_lock = threading.RLock()
-                self.ch._recovering_channel_ranks = set()
-                self.ch._channel_actors_by_rank = {0: self.actor}
-                self.ch._main_channel_worker_actor = self.actor
 
             def _sync(self) -> None:
                 nonlocal total_events
@@ -4209,21 +4180,21 @@ class TestSchedulerRuntimeVerification:
         wg._pending_recovery_ranks = {0}
         wg._workers = [WorkerGroup.WorkerRank(rank=0, worker="actor-v0")]
 
-        res = object.__new__(WorkerGroupFuncResult)
-        res._call_id = "c_ar6"
-        res._worker_group = wg
-        res._target_ranks = [0]
-        res._max_restarts = 2
-        res._max_func_retries = 2
-        res._failover = False
-        res._on_error = None
-        res._recovery = CallRecoveryState([0], max_restarts=2, max_func_retries=2)
+        res = WorkerGroupFuncResult(
+            worker_group=wg,
+            results={0: "ref-init-0"},
+            func_name="step",
+            cls_name="Worker",
+            target_ranks=[0],
+            args=(),
+            kwargs={},
+            max_restarts=2,
+            max_func_retries=2,
+            failover=False,
+            start_wait_thread=False,
+        )
         res._recovery.failed_ranks.add(0)
-        res._state_lock = threading.RLock()
-        res._replay_condition = threading.Condition(res._state_lock)
-        res._wait_done = False
         res._schedule_on_ranks = lambda ranks: {r: f"ref-{r}" for r in ranks}
-        wg._register_inflight_result(res)
 
         entered_shutdown_worker = threading.Event()
         release_shutdown_worker = threading.Event()
@@ -5620,9 +5591,13 @@ class TestSchedulerRuntimeVerification:
         rv_abort._name_conn_map = {canonical_name: fake_conn}
         w_abort._rendezvous = rv_abort
 
-        ch_obj = object.__new__(Channel)
-        ch_obj._channel_name = "prod"
-        ch_obj._current_worker = w_abort
+        ch_obj = Channel()
+        ch_obj._initialize(
+            channel_name="prod",
+            channel_worker_group=None,
+            channel_worker_actor=None,
+            current_worker=w_abort,
+        )
         send_w = AsyncFuncWork(lambda: None)
         put_w = AsyncFuncWork(lambda: (_ for _ in ()).throw(RuntimeError("fenced")))
         ch_obj._abort_send_on_put_error(put_w, [send_w], target_rank=2)
@@ -8288,7 +8263,6 @@ class TestSchedulerRuntimeVerification:
         from unittest import mock
 
         from rlinf.scheduler.worker.worker_group import (
-            CallRecoveryState,
             ErrorPolicy,
             WorkerGroup,
             WorkerGroupFuncResult,
@@ -8300,14 +8274,19 @@ class TestSchedulerRuntimeVerification:
         w1 = object()
         w2 = object()
         wg2._workers = [WorkerGroup.WorkerRank(worker=w2, rank=1, unique_id="u2")]
-        sibling = WorkerGroupFuncResult.__new__(WorkerGroupFuncResult)
-        sibling._call_id = "sib-1"
-        sibling._target_ranks = [1]
-        sibling._recovery = CallRecoveryState([1], max_restarts=0, max_func_retries=0)
-        sibling._state_lock = threading.RLock()
-        sibling._replay_condition = threading.Condition(sibling._state_lock)
-        sibling._worker_group = wg2
-        wg2._register_inflight_result(sibling)
+        sibling = WorkerGroupFuncResult(
+            worker_group=wg2,
+            results={1: object()},
+            func_name="work",
+            cls_name="Worker",
+            target_ranks=[1],
+            args=(),
+            kwargs={},
+            max_restarts=0,
+            max_func_retries=0,
+            failover=False,
+            start_wait_thread=False,
+        )
 
         stale_ref = object()
         with (
@@ -8760,12 +8739,16 @@ class TestSchedulerRuntimeVerification:
         ch_group._watch_work(send_work, "send", 0, is_async=True)
 
         fake_put_work = AsyncFuncWork(lambda: None)
-        ch_obj = Channel.__new__(Channel)
-        ch_obj._channel_name = "ch_poison"
-        ch_obj._current_worker = SimpleNamespace(
-            worker_address=WorkerAddress("w_sender", 0),
-            abort_peer_connection=lambda _addr, reason="": ch_group.abort_local(
-                reason=reason
+        ch_obj = Channel()
+        ch_obj._initialize(
+            channel_name="ch_poison",
+            channel_worker_group=None,
+            channel_worker_actor=None,
+            current_worker=SimpleNamespace(
+                worker_address=WorkerAddress("w_sender", 0),
+                abort_peer_connection=lambda _addr, reason="": ch_group.abort_local(
+                    reason=reason
+                ),
             ),
         )
         ch_obj._abort_send_on_put_error(fake_put_work, [send_work], target_rank=0)

@@ -3512,11 +3512,10 @@ def test_local_worker_layout_stage_context_lp_recompute_and_numa_remainder(
 
 def test_env_server_stage_context_and_concurrent_bootstrap_real_client(monkeypatch):
     import threading
-    from types import SimpleNamespace
 
     from rlinf.envs.process import ProcessConfig
     from rlinf.envs.serving import EnvClient
-    from rlinf.workers.env.env_worker import EnvWorker
+    from rlinf.workers.env.env_worker import EmbodiedEnvCore
 
     barrier = threading.Barrier(2)
     seen_layouts: list[tuple[int, int]] = []
@@ -3554,20 +3553,26 @@ def test_env_server_stage_context_and_concurrent_bootstrap_real_client(monkeypat
         # even when worker_info=None and total_num_processes=1.
         assert seen_layouts == [(4, 16), (6, 16)]
 
-        worker = object.__new__(EnvWorker)
-        worker.stage_num = 2
-        worker.train_num_envs_per_stage = 2
-        worker.model_cfg = SimpleNamespace(num_action_chunks=2)
-        worker.train_assignment = SimpleNamespace(
-            cfg=OmegaConf.create({"env_type": "libero", "auto_reset": False})
+        worker = EmbodiedEnvCore(
+            OmegaConf.create(
+                {
+                    "rollout": {"pipeline_stage_num": 2},
+                    "env": {
+                        "train": {
+                            "env_type": "libero",
+                            "auto_reset": False,
+                            "total_num_envs": 4,
+                        }
+                    },
+                    "actor": {"model": {"num_action_chunks": 2}},
+                }
+            ),
+            rank=0,
+            world_size=1,
         )
         worker.env_list = [root[0], root[1]]
-        worker.enable_offload = False
-        worker.train_enable_offload = False
-        worker._accelerator_type = EnvWorker.accelerator_type
-        worker._timer_metrics = {}
 
-        outputs = EnvWorker.bootstrap_step.__wrapped__(worker)
+        outputs = worker.bootstrap_step()
         assert [int(out.obs["stage"].item()) for out in outputs] == [0, 1]
 
 

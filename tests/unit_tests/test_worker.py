@@ -403,7 +403,7 @@ class TestWorkerGroup:
         assert restored._pending_recovery_ranks == set()
 
     def test_shutdown_worker_waits_for_actor_death(self):
-        worker_group = object.__new__(WorkerGroup)
+        worker_group = WorkerGroup(Worker, (), {})
         worker_group._worker_group_name = "shutdown_wait_group"
         worker = mock.Mock()
         worker._shutdown.remote.return_value = "shutdown-ok"
@@ -444,7 +444,7 @@ class TestWorkerGroup:
         wait_cmd_mock.assert_called_once_with("req-shutdown-1", 2, timeout_s=5.0)
 
     def test_shutdown_worker_kills_actor_when_shutdown_rpc_times_out(self):
-        worker_group = object.__new__(WorkerGroup)
+        worker_group = WorkerGroup(Worker, (), {})
         worker_group._worker_group_name = "shutdown_timeout_group"
         worker = mock.Mock()
         worker._shutdown.remote.return_value = "shutdown-hanging"
@@ -2657,7 +2657,7 @@ def test_patcher_apply_skips_non_module_sys_modules_entries(monkeypatch):
 
 def test_shutdown_workers_parallel_uses_batched_liveness_check():
     """_shutdown_workers shuts down multiple ranks concurrently with batched checks."""
-    worker_group = object.__new__(WorkerGroup)
+    worker_group = WorkerGroup(Worker, (), {})
     worker_group._worker_group_name = "parallel_shutdown_group"
 
     w0 = mock.Mock()

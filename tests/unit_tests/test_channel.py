@@ -2890,13 +2890,17 @@ class _FailingHandle:
 
 def _get_channel(channel_name, recv_factory, actor_handle):
     """A Channel stub whose recv and channel-actor handle are injectable."""
-    channel = Channel.__new__(Channel)
-    channel._local_channel = None
-    channel._auto_recovery = False
-    channel._channel_name = channel_name
-    channel._current_worker = SimpleNamespace(
-        worker_address=WorkerAddress("Worker", ranks=0),
-        recv=lambda *args, **kwargs: recv_factory(),
+    channel = Channel()
+    channel._initialize(
+        channel_name=channel_name,
+        channel_worker_group=None,
+        channel_worker_actor=actor_handle,
+        current_worker=SimpleNamespace(
+            worker_address=WorkerAddress("Worker", ranks=0),
+            recv=lambda *args, **kwargs: recv_factory(),
+        ),
+        channel_actors={0: actor_handle},
+        auto_recovery=False,
     )
     channel._get_channel_rank_by_key = lambda key: 0
     channel._get_channel_actor = lambda rank: actor_handle
@@ -2913,20 +2917,25 @@ def _put_channel(send_work):
     Every part a real put needs beyond the send is a stand-in: the channel
     rank and the channel worker's actor, whose call never returns.
     """
-    channel = Channel.__new__(Channel)
-    channel._local_channel = None
-    channel._auto_recovery = False
-    channel._channel_name = "chan"
+    actor_handle = _PendingHandle()
     # A send that has already finished when it returns, the way a fast remote
     # call does: the failure is there for the put to pick up.
     send_work(None)
-    channel._current_worker = SimpleNamespace(
-        worker_address=WorkerAddress("Worker", ranks=0),
-        generation=0,
-        send=lambda *args, **kwargs: send_work,
+    channel = Channel()
+    channel._initialize(
+        channel_name="chan",
+        channel_worker_group=None,
+        channel_worker_actor=actor_handle,
+        current_worker=SimpleNamespace(
+            worker_address=WorkerAddress("Worker", ranks=0),
+            generation=0,
+            send=lambda *args, **kwargs: send_work,
+        ),
+        channel_actors={0: actor_handle},
+        auto_recovery=False,
     )
     channel._get_channel_rank_by_key = lambda key: 0
-    channel._get_channel_actor = lambda rank: _PendingHandle()
+    channel._get_channel_actor = lambda rank: actor_handle
     return channel
 
 
@@ -2940,10 +2949,14 @@ def _raise_zero_division():
 
 def test_queued_summary_routes_through_call_channel_actor():
     """queued_summary must use _call_channel_actor so it survives channel recovery."""
-    channel = Channel.__new__(Channel)
-    channel._local_channel = None
-    channel._actors_lock = threading.RLock()
-    channel._channel_actors_by_rank = {0: object(), 1: object()}
+    channel = Channel()
+    channel._initialize(
+        channel_name="summary",
+        channel_worker_group=None,
+        channel_worker_actor=None,
+        current_worker=None,
+        channel_actors={0: object(), 1: object()},
+    )
     called_ranks: list[int] = []
 
     def fake_call(rank, method_name, **kwargs):

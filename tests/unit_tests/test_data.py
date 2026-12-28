@@ -6218,20 +6218,30 @@ def test_env_interact_step_forwards_valid_action_mask_uniformly():
     assert torch.equal(step_het.valid_action_mask, mask)
 
     # 4. env_evaluate_step strips valid_action_mask from eval env_infos after wrappers run.
-    eval_worker = object.__new__(EnvWorker)
     eval_cfg = OmegaConf.create(
         {
             "env_type": "libero",
             "auto_reset": True,
             "ignore_terminations": False,
+            "total_num_envs": 2,
         }
     )
-    eval_worker.cfg = OmegaConf.create({"env": {"eval": eval_cfg}})
-    eval_worker.eval_assignment = SimpleNamespace(name=None, cfg=eval_cfg)
-    eval_worker.model_cfg = OmegaConf.create(
-        {"model_type": "openpi", "num_action_chunks": 4, "action_dim": 7}
+    eval_worker = EmbodiedEnvCore(
+        OmegaConf.create(
+            {
+                "env": {"eval": eval_cfg},
+                "actor": {
+                    "model": {
+                        "model_type": "openpi",
+                        "num_action_chunks": 4,
+                        "action_dim": 7,
+                    }
+                },
+            }
+        ),
+        rank=0,
+        world_size=1,
     )
-    eval_worker.use_external_reward_model = False
     eval_worker.eval_env_list = [
         SimpleNamespace(
             chunk_step=lambda actions: (

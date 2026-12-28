@@ -2864,10 +2864,12 @@ class WorkerGroupFuncResult:
         failover: bool = True,
         dispatched_workers: Optional[dict[int, Any]] = None,
         on_error: Optional[ErrorPolicy] = None,
+        start_wait_thread: bool = True,
     ):
         """Initialize the WorkerGroupFuncResult with the results of the Ray function execution.
 
-        Upon creation, it starts a thread to wait for the results to complete.
+        Upon creation, it starts a thread to wait for the results to complete
+        unless ``start_wait_thread`` is False.
 
         Args:
             worker_group (WorkerGroup): The worker group that the function was executed on.
@@ -2892,6 +2894,8 @@ class WorkerGroupFuncResult:
                 a newly recovered replacement actor.
             on_error (Optional[ErrorPolicy]): Optional per-call error policy
                 override (:class:`ErrorPolicy`).
+            start_wait_thread (bool): Whether to start the background wait
+                thread immediately. Defaults to True.
 
         """
         self._worker_group: WorkerGroup = worker_group
@@ -2947,8 +2951,12 @@ class WorkerGroupFuncResult:
             ),
         )
         self._worker_group._register_inflight_result(self)
-        self._wait_thread = threading.Thread(target=self._wait_for_results, daemon=True)
-        self._wait_thread.start()
+        self._wait_thread: Optional[threading.Thread] = None
+        if start_wait_thread:
+            self._wait_thread = threading.Thread(
+                target=self._wait_for_results, daemon=True
+            )
+            self._wait_thread.start()
 
     @property
     def call_id(self) -> str:
