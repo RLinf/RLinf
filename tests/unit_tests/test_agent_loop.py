@@ -31,9 +31,9 @@ from omegaconf import OmegaConf
 
 from rlinf.data.schema import DiscardedGroup
 from rlinf.workers.agent.agent_loop import (
-    AgentLoopWorker,
+    AgentLoopCore,
     GroupDiscarded,
-    MultiAgentLoopWorker,
+    MultiAgentLoopCore,
 )
 
 
@@ -61,14 +61,9 @@ class _QueueChannel:
         return self._queue.get_nowait()
 
 
-def _make_worker() -> AgentLoopWorker:
-    """An AgentLoopWorker with the loop state but no Worker init."""
-    worker = AgentLoopWorker.__new__(AgentLoopWorker)
-    worker.session_proxy = None
-    worker._agentloop_task = None
-    worker._agent_metric_channel = None
-    worker._producer_error = None
-    worker._inflight_groups = set()
+def _make_worker() -> AgentLoopCore:
+    """An AgentLoopCore with the loop state and no Ray worker."""
+    worker = AgentLoopCore()
     worker.log_error = mock.MagicMock()
     return worker
 
@@ -84,29 +79,28 @@ def _request(n_groups=1, group_size=2, group_ids=None, task_names=None):
     )
 
 
-def _make_group_worker(worker_cls=AgentLoopWorker):
-    """A group-method worker: enough state to build one group result."""
-    worker = worker_cls.__new__(worker_cls)
-    worker.session_proxy = None
-    worker.print_outputs = False
-    worker.return_logprobs = False
-    worker.cfg = OmegaConf.create(
-        {
-            "data": {
-                "rollout_batch_size": 4,
-                "shuffle": False,
-                "num_workers": 0,
-                "seed": 1,
-                "max_prompt_length": 8,
-            },
-            "runner": {"seq_length": 16},
-            "algorithm": {
-                "group_size": 2,
-                "max_num_gen_batches": 1,
-            },
-        }
+def _make_group_worker(worker_cls=AgentLoopCore):
+    """A group-method core: enough state to build one group result."""
+    return worker_cls(
+        OmegaConf.create(
+            {
+                "data": {
+                    "rollout_batch_size": 4,
+                    "shuffle": False,
+                    "num_workers": 0,
+                    "seed": 1,
+                    "max_prompt_length": 8,
+                },
+                "runner": {"seq_length": 16},
+                "algorithm": {
+                    "group_size": 2,
+                    "max_num_gen_batches": 1,
+                    "recompute_logprobs": True,
+                },
+                "agentloop": {"print_outputs": False},
+            }
+        )
     )
-    return worker
 
 
 async def _single_query_output(input_ids):
@@ -417,29 +411,7 @@ class TestGroupDiscarded:
 
     @staticmethod
     def _make_group_worker():
-        from rlinf.workers.agent.agent_loop import AgentLoopWorker
-
-        worker = AgentLoopWorker.__new__(AgentLoopWorker)
-        worker.session_proxy = None
-        worker.print_outputs = False
-        worker.return_logprobs = False
-        worker.cfg = OmegaConf.create(
-            {
-                "data": {
-                    "rollout_batch_size": 4,
-                    "shuffle": False,
-                    "num_workers": 0,
-                    "seed": 1,
-                    "max_prompt_length": 8,
-                },
-                "runner": {"seq_length": 16},
-                "algorithm": {
-                    "group_size": 2,
-                    "max_num_gen_batches": 1,
-                },
-            }
-        )
-        return worker
+        return _make_group_worker(AgentLoopCore)
 
     def test_discard_puts_a_record_and_the_group_ends_normally(self):
         """A GroupDiscarded with a group id yields a DiscardedGroup."""
@@ -618,11 +590,14 @@ def _single_turn_output(
 
 
 def _make_multi_worker():
-    worker = MultiAgentLoopWorker.__new__(MultiAgentLoopWorker)
-    worker.session_proxy = None
-    worker.print_outputs = False
-    worker.return_logprobs = True
-    return worker
+    return MultiAgentLoopCore(
+        OmegaConf.create(
+            {
+                "agentloop": {"print_outputs": False},
+                "rollout": {"return_logprobs": True},
+            }
+        )
+    )
 
 
 class TestGetRolloutResultVersions:
@@ -685,14 +660,7 @@ class TestIdleStats:
 
     @staticmethod
     def _make_worker():
-        worker = AgentLoopWorker.__new__(AgentLoopWorker)
-        worker.session_proxy = None
-        worker._agentloop_task = None
-        worker._agent_metric_channel = None
-        worker._producer_error = None
-        worker._inflight_groups = set()
-        worker.log_error = mock.MagicMock()
-        return worker
+        return _make_worker()
 
     def test_idle_window_and_reset(self):
         worker = self._make_worker()
@@ -853,7 +821,7 @@ class TestTaskNamePassthrough:
         """MultiAgentLoopWorker.run_agentloop_rollout_group stamps it too."""
 
         async def run():
-            worker = _make_group_worker(MultiAgentLoopWorker)
+            worker = _make_group_worker(MultiAgentLoopCore)
             worker.return_logprobs = True
             worker.extra_keys_turn = None
             worker.extra_keys_traj = None

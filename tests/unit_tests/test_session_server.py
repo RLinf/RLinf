@@ -113,6 +113,7 @@ from rlinf.utils.http_client import no_proxy_env  # noqa: E402
 from rlinf.workers.agent.agent_loop import (  # noqa: E402
     AgentLoopOutput,
     GroupDiscarded,
+    MultiAgentLoopCore,
     MultiAgentLoopOutput,
     MultiAgentLoopWorker,
 )
@@ -932,10 +933,14 @@ class TestAssembly:
                 single_turn_outputs=[agent_output(traj1_turn0, 8, 0.4)]
             ),
         ]
-        # get_rollout_result only reads these two attributes.
-        worker = MultiAgentLoopWorker.__new__(MultiAgentLoopWorker)
-        worker.print_outputs = False
-        worker.return_logprobs = True
+        worker = MultiAgentLoopCore(
+            OmegaConf.create(
+                {
+                    "agentloop": {"print_outputs": False},
+                    "rollout": {"return_logprobs": True},
+                }
+            )
+        )
         reference = worker.get_rollout_result(
             task_results, None, None, None, {"idx_to_sub_traj": [0, 0, 0]}
         )
@@ -2370,7 +2375,7 @@ class TestChatCompletions:
         assert second.status_code == 409, second.text
 
 
-class ChatCompletionsTestLoopWorker(MultiAgentLoopWorker):
+class ChatCompletionsTestLoopWorker(MultiAgentLoopCore):
     """The minimal agent loop the chat completions endpoint needs.
 
     It overrides the hook and nothing else: the group runner opens each
@@ -2457,26 +2462,20 @@ class TestChatCompletionsAgentLoop:
         request = next_request(env)
         group_id = request.group_ids[0]
 
-        worker = ChatCompletionsTestLoopWorker.__new__(ChatCompletionsTestLoopWorker)
-        worker.print_outputs = False
-        worker.return_logprobs = False
-        worker.extra_keys_turn = None
-        worker.extra_keys_traj = None
-        worker.cfg = validate_session_server_cfg(
-            OmegaConf.create(
-                {
-                    "agentloop": {"max_turns": 2},
-                    "session_server": {"enable": False},
-                    "data": {"max_prompt_length": 512},
-                    "runner": {"seq_length": 1024},
-                    "rollout": {"return_logprobs": True},
-                }
-            )
-        )
-        worker._rank = 0
-        worker._cluster_node_rank = 0
-        worker._session_binding = contextvars.ContextVar(
-            "rlinf_agent_session_binding", default=None
+        worker = ChatCompletionsTestLoopWorker(
+            validate_session_server_cfg(
+                OmegaConf.create(
+                    {
+                        "agentloop": {"max_turns": 2, "print_outputs": False},
+                        "session_server": {"enable": False},
+                        "data": {"max_prompt_length": 512},
+                        "runner": {"seq_length": 1024},
+                        "rollout": {"return_logprobs": False},
+                    }
+                )
+            ),
+            rank=0,
+            cluster_node_rank=0,
         )
         worker.init_worker(
             None,

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import contextlib
 import contextvars
 import copy
 import json
@@ -21,7 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 from uuid import uuid4
 
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from rlinf.agents.tool_call.schema import (
     ToolChannelRequest,
@@ -38,6 +39,7 @@ from rlinf.data.schema.reasoning_results import (
 )
 from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Channel, Worker
+from rlinf.utils.logging import get_logger
 from rlinf.utils.metric_utils import aggregate_agent_metrics
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.workers.agent.tool_worker import ToolChannelInfo
@@ -143,47 +145,74 @@ class SessionBinding:
         )
 
 
-class AgentLoopWorker(Worker):
-    """
-    Abstract agent loop worker.
+class AgentLoopCore:
+    """Pure-Python single-turn agent loop execution core.
 
-    Subclasses must implement the run_one_query method.
+    Manages continuous/synchronous rollout loops, session bindings, idle-time
+    accounting, and result assembly without requiring Ray worker initialization.
     """
 
     def __init__(
         self,
-        cfg: DictConfig,
-        placement: ModelParallelComponentPlacement,
+        cfg: Optional[DictConfig] = None,
+        placement: Optional[ModelParallelComponentPlacement] = None,
+        *,
+        rank: int = 0,
+        world_size: int = 1,
+        cluster_node_rank: int = 0,
+        tokenizer: Any = None,
+        toolcall_parser: Any = None,
+        load_tokenizer: bool = False,
+        logger: Any = None,
     ):
-        super().__init__()
-        self.cfg = cfg
-        self.print_outputs = cfg.agentloop.print_outputs
-        if cfg.runner.task_type == "reasoning_eval":
+        del placement
+        self._rank = int(rank)
+        self._world_size = int(world_size)
+        self._cluster_node_rank = int(cluster_node_rank)
+        self._logger = logger if logger is not None else get_logger()
+
+        self.cfg = cfg if cfg is not None else OmegaConf.create({})
+        agentloop_cfg = self.cfg.get("agentloop", {}) or {}
+        runner_cfg = self.cfg.get("runner", {}) or {}
+        rollout_cfg = self.cfg.get("rollout", None)
+        algorithm_cfg = self.cfg.get("algorithm", {}) or {}
+
+        self.print_outputs = bool(agentloop_cfg.get("print_outputs", False))
+        if runner_cfg.get("task_type", None) == "reasoning_eval":
             self.return_logprobs = False
+        elif (
+            rollout_cfg is not None
+            and rollout_cfg.get("return_logprobs", None) is not None
+        ):
+            self.return_logprobs = bool(rollout_cfg.return_logprobs)
         else:
-            rollout_cfg = cfg.get("rollout", None)
-            if (
-                rollout_cfg is not None
-                and rollout_cfg.get("return_logprobs", None) is not None
-            ):
-                self.return_logprobs = bool(rollout_cfg.return_logprobs)
-            else:
-                self.return_logprobs = not cfg.algorithm.recompute_logprobs
-        self.is_dynamic_rollout_batch = cfg.agentloop.get(
-            "is_dynamic_rollout_batch", False
+            self.return_logprobs = not bool(
+                algorithm_cfg.get("recompute_logprobs", True)
+            )
+        self.is_dynamic_rollout_batch = bool(
+            agentloop_cfg.get("is_dynamic_rollout_batch", False)
         )
         if self.is_dynamic_rollout_batch:
-            assert isinstance(self, MultiAgentLoopWorker), (
+            assert isinstance(self, (MultiAgentLoopCore, MultiAgentLoopWorker)), (
                 "agent loop worker must be MultiAgentLoopWorker if is_dynamic_rollout_batch is True"
             )
 
-        self.tokenizer = hf_tokenizer(
-            cfg.rollout.model.model_path,
-            trust_remote_code=cfg.rollout.model.trust_remote_code,
-        )
-        self.toolcall_parser = None
-        if cfg.agentloop.get("toolcall_parser", None) is not None:
-            self.toolcall_parser = get_toolcall_parser(cfg.agentloop.toolcall_parser)
+        if tokenizer is not None:
+            self.tokenizer = tokenizer
+        elif load_tokenizer:
+            self.tokenizer = hf_tokenizer(
+                self.cfg.rollout.model.model_path,
+                trust_remote_code=self.cfg.rollout.model.trust_remote_code,
+            )
+        else:
+            self.tokenizer = None
+
+        if toolcall_parser is not None:
+            self.toolcall_parser = toolcall_parser
+        elif agentloop_cfg.get("toolcall_parser", None) is not None:
+            self.toolcall_parser = get_toolcall_parser(agentloop_cfg.toolcall_parser)
+        else:
+            self.toolcall_parser = None
 
         # Task running run_agentloop_rollout_continuously, None while idle.
         self._agentloop_task = None
@@ -205,6 +234,16 @@ class AgentLoopWorker(Worker):
         self._idle_seconds = 0.0
         self._idle_window_start = None
         self._idle_since = None
+
+    def log_warning(self, msg: str) -> None:
+        self._logger.warning(msg)
+
+    def log_error(self, msg: str) -> None:
+        self._logger.error(msg)
+
+    def worker_timer(self, *args: Any, **kwargs: Any):
+        del args, kwargs
+        return contextlib.nullcontext()
 
     def init_worker(
         self,
@@ -758,18 +797,23 @@ class AgentLoopWorker(Worker):
         return await self.post_process(generate_context, output)
 
 
-class MultiAgentLoopWorker(AgentLoopWorker):
-    """Multi-turn agent loop worker."""
+class MultiAgentLoopCore(AgentLoopCore):
+    """Pure-Python multi-turn agent loop execution core."""
 
     def __init__(
         self,
-        cfg: DictConfig,
-        placement: ModelParallelComponentPlacement,
+        cfg: Optional[DictConfig] = None,
+        placement: Optional[ModelParallelComponentPlacement] = None,
+        **kwargs: Any,
     ):
-        super().__init__(cfg, placement)
+        super().__init__(cfg, placement, **kwargs)
+        self._init_multi_turn_state()
+
+    def _init_multi_turn_state(self) -> None:
         self.extra_keys_turn = None
         self.extra_keys_traj = None
-        self.is_eval = self.cfg.runner.task_type == "reasoning_eval"
+        runner_cfg = self.cfg.get("runner", {}) or {}
+        self.is_eval = runner_cfg.get("task_type", None) == "reasoning_eval"
 
     async def run_agentloop_rollout_group(
         self,
@@ -1356,3 +1400,96 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         )
 
         return await self.post_process_query(generate_context, output)
+
+
+class AgentLoopWorker(Worker, AgentLoopCore):
+    """
+    Abstract agent loop worker.
+
+    Subclasses must implement the run_one_query method.
+    """
+
+    def __init__(
+        self,
+        cfg: DictConfig,
+        placement: ModelParallelComponentPlacement,
+    ):
+        Worker.__init__(self)
+        AgentLoopCore.__init__(
+            self,
+            cfg,
+            placement,
+            rank=self._rank,
+            world_size=self._world_size,
+            cluster_node_rank=self._cluster_node_rank,
+            load_tokenizer=True,
+            logger=self._logger,
+        )
+
+    def init_worker(
+        self,
+        generate_input_channel: Channel,
+        generate_output_channel: Channel,
+        tool_channel_info_map: dict[str, ToolChannelInfo],
+        tool_name_map: dict[str, str],
+        tool_worker_output_channel: Channel,
+        solid_generate_input_channels: dict[str, Channel] = {},
+        session_proxy: Optional[SessionProxy] = None,
+    ):
+        return AgentLoopCore.init_worker(
+            self,
+            generate_input_channel,
+            generate_output_channel,
+            tool_channel_info_map,
+            tool_name_map,
+            tool_worker_output_channel,
+            solid_generate_input_channels=solid_generate_input_channels,
+            session_proxy=session_proxy,
+        )
+
+    async def run_agentloop_rollout(
+        self, input_channel: Channel, output_channel: Channel
+    ):
+        return await AgentLoopCore.run_agentloop_rollout(
+            self, input_channel, output_channel
+        )
+
+    async def run_agentloop_rollout_continuously(
+        self,
+        input_channel: Channel,
+        output_channel: Channel,
+        agent_metric_channel: Channel,
+    ):
+        return await AgentLoopCore.run_agentloop_rollout_continuously(
+            self, input_channel, output_channel, agent_metric_channel
+        )
+
+    def stop(self):
+        return AgentLoopCore.stop(self)
+
+    def num_inflight_groups(self) -> int:
+        return AgentLoopCore.num_inflight_groups(self)
+
+    def pop_idle_stats(self) -> tuple[float, float]:
+        return AgentLoopCore.pop_idle_stats(self)
+
+
+class MultiAgentLoopWorker(AgentLoopWorker, MultiAgentLoopCore):
+    """Multi-turn agent loop worker."""
+
+    def __init__(
+        self,
+        cfg: DictConfig,
+        placement: ModelParallelComponentPlacement,
+    ):
+        AgentLoopWorker.__init__(self, cfg, placement)
+        self._init_multi_turn_state()
+
+    async def run_agentloop_rollout(
+        self,
+        input_channel: Channel,
+        output_channel: Channel,
+    ):
+        return await MultiAgentLoopCore.run_agentloop_rollout(
+            self, input_channel, output_channel
+        )
