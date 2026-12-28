@@ -305,11 +305,23 @@ EGL Device ID Out of Range (MUJOCO_EGL_DEVICE_ID)
 Black Frames in LIBERO
 ~~~~~~~~~~~~~~~~~~~~~~
 
-If LIBERO returns black frames only when multiple EGL processes share a GPU, assign one environment worker per GPU. Remove any custom ``process`` settings from the affected environment configs.
+**Symptom:** LIBERO camera images are black or nearly black under EGL, but simulation states and rewards look normal.
 
-Add ``+env.train.use_subproc_vector_env=false`` for training and ``+env.eval.use_subproc_vector_env=false`` for evaluation. Use both if you evaluate during training.
+**Cause:** LIBERO starts one subprocess per environment by default. On some GPU and driver combinations, EGL can return black frames when multiple processes render on the same GPU.
 
-Each worker uses one rendering subprocess across training, evaluation, and all pipeline stages. It steps environments one at a time, which can reduce throughput. To keep separate simulator processes, follow the OSMesa instructions above to render on the CPU.
+**Fix:** Assign one environment worker per GPU. In your YAML config, enable shared rendering for training or evaluation as needed. If you evaluate during training, enable both settings.
+
+.. code-block:: yaml
+
+   env:
+     train:
+       share_render_process: true
+     eval:
+       share_render_process: true
+
+Leave ``process.offload`` at its default of ``none``. If you run both training and evaluation, use the same ``process`` settings for both.
+
+Each worker uses one rendering subprocess that steps environments in sequence, which can reduce throughput. To keep separate processes, follow the OSMesa instructions above to render on the CPU.
 
 Vulkan Incompatible GPU Driver
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

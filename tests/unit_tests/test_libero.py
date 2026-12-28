@@ -309,6 +309,7 @@ class OffScreenRenderEnv(gym.Env):
     def get_sim_state(self):
         return {
             "pid": os.getpid(),
+            "render_env": os.environ.get("LIBERO_TEST_RENDERER"),
             "reset_seed": self.reset_seed,
             "fixture_pos": self.fixture_pos.copy(),
             "dynamic_state": self.dynamic_state.copy(),
@@ -327,6 +328,7 @@ class OffScreenRenderEnv(gym.Env):
 
     def close(self):
         assert Context.current is self.context
+        del self.sim
         if self.close_log is not None:
             with open(self.close_log, "a") as log:
                 print(self.reset_seed, file=log)
@@ -381,7 +383,7 @@ def _shared_libero_env(template, **params):
     env.cfg = OmegaConf.create(
         OmegaConf.to_container(template.cfg), flags={"allow_objects": True}
     )
-    env.cfg.use_subproc_vector_env = False
+    env.cfg.share_render_process = True
     env.cfg.init_params = params
     env.task_ids = template.task_ids[:2].copy()
     env.trial_ids = template.trial_ids[:2].copy()
@@ -489,18 +491,77 @@ def test_libero_shared_renderer_rolls_back_failed_batch(libero_reset_env, tmp_pa
     assert {proc.pid for proc in multiprocessing.active_children()} == before
 
 
-def test_libero_in_process_config():
+def test_libero_share_render_process_config():
     pytest.importorskip("gymnasium")
     from rlinf.envs.sim.libero.libero_env import LiberoEnv
 
     env = LiberoEnv.__new__(LiberoEnv)
-    env.cfg = OmegaConf.create({"use_subproc_vector_env": "false"})
-    with pytest.raises(TypeError, match="use_subproc_vector_env"):
+    env.cfg = OmegaConf.create({"share_render_process": "true"})
+    with pytest.raises(TypeError, match="share_render_process"):
         env._init_env()
-    env.cfg.use_subproc_vector_env = False
-    env.cfg.process = {"rpc_timeout_s": 30}
-    with pytest.raises(ValueError, match="process block"):
+    env.cfg.share_render_process = True
+    env.cfg.process = {"offload": "process_respawn"}
+    with pytest.raises(ValueError, match="process_respawn"):
         env._init_env()
+
+
+def test_libero_shared_renderer_process_settings(libero_reset_env):
+    train = _shared_libero_env(libero_reset_env)
+    train.cfg.process = {
+        "rpc_timeout_s": 30,
+        "num_threads": 1,
+        "env_vars": {"LIBERO_TEST_RENDERER": "shared"},
+    }
+    evaluation = _shared_libero_env(libero_reset_env)
+    evaluation.is_eval = True
+    evaluation.cfg.process = train.cfg.process
+    train._init_env()
+    with train.env as batch:
+        state = batch[0].get_sim_state()
+        assert state["render_env"] == "shared"
+        assert batch.process_config.rpc_timeout_s == 30
+        evaluation._init_env()
+        with evaluation.env as other:
+            assert other[0].get_sim_state()["pid"] == state["pid"]
+        evaluation.cfg.process.rpc_timeout_s = 60
+        with pytest.raises(ValueError, match="process settings"):
+            evaluation._init_env()
+        assert batch[0].get_sim_state()["pid"] == state["pid"]
+
+
+def test_libero_shared_renderer_closes_dead_process(libero_reset_env):
+    from rlinf.envs.sim.libero.libero_env import _LiberoWorkerProxy
+
+    first = _shared_libero_env(libero_reset_env)
+    first._init_env()
+    with first.env as batch:
+        old = _LiberoWorkerProxy._shared
+        pid = batch[0].get_sim_state()["pid"]
+        child = next(p for p in multiprocessing.active_children() if p.pid == pid)
+        child.kill()
+        child.join(timeout=10)
+        assert not child.is_alive()
+
+        replacement = _shared_libero_env(libero_reset_env)
+        replacement._init_env()
+        with replacement.env as current:
+            assert old.is_closed
+            first.close()
+            assert current[0].get_sim_state()["pid"] != pid
+
+
+def test_libero_shared_renderer_failed_reconfigure(libero_reset_env, tmp_path):
+    log = tmp_path / "closed"
+    env = _shared_libero_env(libero_reset_env, close_log=str(log))
+    env._init_env()
+    with env.env as batch:
+        batch[0].seed(11)
+        batch[1].seed(12)
+        with pytest.raises(ValueError, match="invalid simulator"):
+            batch[0].reconfigure({"seed": 13, "bddl_file_name": "task1.bddl"})
+        batch[0].close()
+        assert batch[1].get_sim_state()["reset_seed"] == 12
+    assert log.read_text().splitlines() == ["11", "12"]
 
 
 def test_art_grouped_reset_matches_static_fixtures(libero_reset_env):

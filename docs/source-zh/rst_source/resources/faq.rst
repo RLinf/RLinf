@@ -305,11 +305,23 @@ MUJOCO_EGL_DEVICE_ID 超出范围
 LIBERO 相机画面全黑
 ~~~~~~~~~~~~~~~~~~~~
 
-如果只有在多个 EGL 进程共用一张 GPU 时画面才会全黑，请给每张 GPU 分配一个环境 worker，并移除相关环境中自定义的 ``process`` 配置。
+**现象：** LIBERO 使用 EGL 渲染时，相机画面全黑或接近全黑，但仿真状态和奖励正常。
 
-训练时加上 ``+env.train.use_subproc_vector_env=false``\ ，评估时加上 ``+env.eval.use_subproc_vector_env=false``\ 。训练期间也要评估时，两个参数都要加。
+**原因：** LIBERO 默认为每个环境启动一个子进程。在某些 GPU 和驱动组合下，多个进程同时在同一张 GPU 上用 EGL 渲染时，可能会出现黑帧。
 
-同一环境 worker 的训练、评估和各个流水线阶段共用一个渲染子进程。多个环境串行运行，吞吐量可能下降。如需保留多个模拟器进程，按上文说明改用 OSMesa 在 CPU 上渲染。
+**修复：** 每张 GPU 只分配一个环境 worker。在 YAML 配置中按需为训练或评估开启共享渲染。如果训练期间还要评估，两处都要开启。
+
+.. code-block:: yaml
+
+   env:
+     train:
+       share_render_process: true
+     eval:
+       share_render_process: true
+
+``process.offload`` 保持默认值 ``none``\ 。训练和评估共用渲染子进程时，两者的 ``process`` 配置要一致。
+
+每个 worker 用一个渲染子进程依次推进各个环境，吞吐量可能下降。如需保留独立进程，可按上文说明改用 OSMesa 在 CPU 上渲染。
 
 Vulkan 驱动不兼容
 ~~~~~~~~~~~~~~~~~

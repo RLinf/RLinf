@@ -33,7 +33,7 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 
 from rlinf.envs.env import ActionContext
-from rlinf.envs.process import ProcessConfig, ProcessEnv, per_env
+from rlinf.envs.process import OffloadMode, ProcessConfig, ProcessEnv, per_env
 from rlinf.envs.sim.libero.art_state import ART_PHASES, cluster_features, object_state
 from rlinf.envs.sim.libero.utils import (
     build_interleaved_eval_reset_state_ids,
@@ -181,12 +181,11 @@ class _LiberoWorkerEnv:
         return env
 
     def reconfigure(self, params: dict[str, Any]) -> None:
-        self.env.close()
+        self.close()
         self.env = self._create_simulator(params)
         self._track_subgoals = False
         self._last_seed = params["seed"]
         self._last_hard_seed = None
-        self._saved_camera_sensors.clear()
 
     def reset_memory_progress(self) -> None:
         core = self.env.env
@@ -255,7 +254,10 @@ class _LiberoWorkerEnv:
         )
 
     def close(self) -> None:
-        self.env.close()
+        if self.env is not None:
+            self.env.close()
+            self.env = None
+            self._saved_camera_sensors.clear()
 
 
 class _LiberoRenderer:
@@ -281,7 +283,7 @@ class _LiberoRenderer:
         worker, state = self._workers[key]
         np.random.set_state(state)
         try:
-            if method != "seed":
+            if method != "seed" and worker.env is not None:
                 # A hard reset replaces the offscreen context.
                 sim = worker._unwrap_robosuite(worker.env).sim
                 sim._render_context_offscreen.gl_ctx.make_current()
@@ -304,12 +306,22 @@ class _LiberoWorkerProxy:
     _shared: ClassVar[ProcessEnv[_LiberoRenderer] | None] = None
     _users: ClassVar[int] = 0
 
-    def __init__(self, params: dict[str, Any], *, is_libero_mem: bool) -> None:
+    def __init__(
+        self, params: dict[str, Any], *, is_libero_mem: bool, process: ProcessConfig
+    ) -> None:
         cls = type(self)
         with cls._lock:
-            if cls._shared is None or not cls._shared.is_healthy:
-                cls._shared = ProcessEnv(_LiberoRenderer)
+            if cls._shared is not None and not cls._shared.is_healthy:
+                cls._shared.close()
+                cls._shared = None
                 cls._users = 0
+            if cls._shared is None:
+                cls._shared = ProcessEnv(_LiberoRenderer, process=process)
+            elif cls._shared.process_config != process:
+                raise ValueError(
+                    "LIBERO environments sharing a renderer must use identical "
+                    "process settings across training and evaluation."
+                )
             self._renderer = cls._shared
             try:
                 self._key = self._renderer.call("add", params, is_libero_mem)
@@ -496,41 +508,54 @@ class LiberoEnv(gym.Env):
             logger.info("Evaluation Mode: Standard LIBERO")
 
     def _init_env(self) -> None:
-        use_subproc = self.cfg.get("use_subproc_vector_env", True)
-        if not isinstance(use_subproc, bool):
+        share_render_process = self.cfg.get("share_render_process", False)
+        if not isinstance(share_render_process, bool):
             raise TypeError(
-                f"Expected use_subproc_vector_env to be a bool, got {use_subproc!r}."
+                f"Expected share_render_process to be a bool, got {share_render_process!r}."
             )
         process = ProcessConfig.from_cfg(self.cfg)
-        if not use_subproc and process is not None and process != ProcessConfig():
-            raise ValueError(
-                "LIBERO shares one renderer when use_subproc_vector_env=false. "
-                "Remove the subprocess settings from the process block."
-            )
-        if use_subproc:
-            workers = [
-                functools.partial(
-                    _LiberoWorkerEnv, fn, is_libero_mem=self.is_libero_mem
+        if share_render_process:
+            if process is not None and process.offload is OffloadMode.PROCESS_RESPAWN:
+                raise ValueError(
+                    "LIBERO share_render_process=true is incompatible with "
+                    "process.offload=process_respawn."
                 )
-                for fn in self.get_env_fns()
-            ]
-        else:
-            # The batch holds local proxies. Only the renderer creates EGL contexts.
+            # All pipeline stages in this worker use the same child process.
+            offset, total = ProcessConfig.local_worker_layout(1, stages_per_worker=1)
+            (renderer_process,) = ProcessConfig.resolve_pool(
+                process,
+                num_workers=1,
+                worker_offset=offset,
+                total_local_workers=total,
+                render_api="opengl",
+            )
             workers = [
                 functools.partial(
-                    _LiberoWorkerProxy, params, is_libero_mem=self.is_libero_mem
+                    _LiberoWorkerProxy,
+                    params,
+                    is_libero_mem=self.is_libero_mem,
+                    process=renderer_process,
                 )
                 for params in self.get_env_fn_params()
             ]
+            self.env = BatchVectorEnv(
+                workers, in_process=True, process=renderer_process
+            )
+            return
+
         worker_offset, total_local_workers = ProcessConfig.local_worker_layout(
-            self.num_envs if use_subproc else 1,
+            self.num_envs,
             seed_offset=self.seed_offset,
             total_num_processes=self.total_num_processes,
             worker_info=self.worker_info,
         )
         self.env = BatchVectorEnv(
-            workers,
-            in_process=not use_subproc,
+            [
+                functools.partial(
+                    _LiberoWorkerEnv, fn, is_libero_mem=self.is_libero_mem
+                )
+                for fn in self.get_env_fns()
+            ],
             process=process,
             worker_offset=worker_offset,
             total_local_workers=total_local_workers,
