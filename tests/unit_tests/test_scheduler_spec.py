@@ -6260,7 +6260,7 @@ class TestSchedulerRuntimeVerification:
             with contextlib.suppress(asyncio.CancelledError):
                 await cli_close_caller
             await asyncio.wait_for(cli_shield.close(), timeout=3.0)
-            assert cli_shield._session is None
+            assert cli_shield._handles.session is None
 
             # Round 6 R6-M2: HTTPServer.start() racing with close() must raise
             # RuntimeError and leave no listening socket behind.
@@ -6345,10 +6345,13 @@ class TestSchedulerRuntimeVerification:
             assert loop_open.run_until_complete(
                 cli_open.post("/ping", {"open": 1})
             ) == {"open": 1}
-            assert cli_open._session is not None and not cli_open._session.closed
+            assert (
+                cli_open._handles.session is not None
+                and not cli_open._handles.session.closed
+            )
             cli_open.sync().close()
             srv_open.close_sync()
-            assert cli_open._session is None
+            assert cli_open._handles.session is None
             assert srv_open._site is None and srv_open._runner is None
             assert open_on_close_count[0] == 1
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
@@ -6385,7 +6388,7 @@ class TestSchedulerRuntimeVerification:
             asyncio.run(_close_from_loop_b())
             assert srv_stopped._closed is True
             assert srv_stopped._site is None and srv_stopped._runner is None
-            assert cli_stopped._session is None
+            assert cli_stopped._handles.session is None
             assert closed_on_close_count[0] == 1
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
                 assert probe.connect_ex(("127.0.0.1", stopped_port)) != 0
@@ -6408,8 +6411,8 @@ class TestSchedulerRuntimeVerification:
                 port_box.append(s.port)
                 c = HTTPClient(u, transport=mode)
                 assert await c.post("/ping", {"m": mode}) == {"m": mode}
-                session_box.append(c._session)
-                conn_box.append(c._conn)
+                session_box.append(c._handles.session)
+                conn_box.append(c._handles.conn)
                 cli_box.append(c)
                 srv_box.append(s)
                 c.sync().close()
@@ -6448,7 +6451,7 @@ class TestSchedulerRuntimeVerification:
             await srv_foreign.close()
 
         asyncio.run(_async_close_from_foreign_loop())
-        assert srv_foreign._site is None and cli_foreign._session is None
+        assert srv_foreign._site is None and cli_foreign._handles.session is None
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             assert probe.connect_ex(("127.0.0.1", foreign_port)) != 0
 

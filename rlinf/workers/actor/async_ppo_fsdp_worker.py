@@ -308,10 +308,19 @@ class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
                 (pool_index, slice(first, first + rows))
                 for pool_index, first, rows in group
             ]
-            normalized = masked_normalization(
-                torch.cat([pools[index]["advantages"][part] for index, part in parts]),
-                torch.cat([pools[index]["loss_mask"][part] for index, part in parts]),
-            ).cpu()
+            group_mask = torch.cat(
+                [pools[index]["loss_mask"][part] for index, part in parts]
+            ).bool()
+            normalized = (
+                masked_normalization(
+                    torch.cat(
+                        [pools[index]["advantages"][part] for index, part in parts]
+                    ),
+                    group_mask,
+                )
+                .cpu()
+                .masked_fill(~group_mask.cpu(), 0.0)
+            )
             for (index, part), values in zip(
                 parts, normalized.split([part.stop - part.start for _, part in parts])
             ):
@@ -358,6 +367,7 @@ class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
                     prev_values = data.get("prev_values", None)
                     loss_mask = data.get("loss_mask", None)
                     loss_mask_ratio = data.get("loss_mask_ratio", None)
+                    valid_action_mask = data.get("valid_action_mask", None)
 
                     versions = data.get("versions", None)
                     proximal_logprobs = data.get("proximal_logprobs", None)
@@ -413,6 +423,7 @@ class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
                         old_logprobs=old_logprobs,
                         advantages=advantages,
                         loss_mask=loss_mask,
+                        valid_action_mask=valid_action_mask,
                         fast_path_zero_loss_mask=False,
                         logprob_type=self.cfg.algorithm.logprob_type,
                         reward_type=self.cfg.algorithm.reward_type,
@@ -449,6 +460,7 @@ class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
                             loss_mask=loss_mask,
                             action_dim=self.cfg.actor.model.get("action_dim", 7),
                             batch_size=out["logprobs"].shape[0],
+                            valid_action_mask=valid_action_mask,
                         )
                         loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
 
