@@ -211,8 +211,8 @@ class AgentLoopWorker(Worker):
         )
         # Active query group_id for the current trajectory task; read by open_env()
         # so EnvServer allocations inherit group_id for discard cancellation.
-        self._group_id_binding: contextvars.ContextVar[Any] = contextvars.ContextVar(
-            "rlinf_agent_group_id", default=None
+        self._group_id_binding: contextvars.ContextVar[Optional[Union[str, int]]] = (
+            contextvars.ContextVar("rlinf_agent_group_id", default=None)
         )
         # Idle-time accounting for the continuous loop: seconds with no
         # in-flight group, accumulated over the window since the last
@@ -258,7 +258,7 @@ class AgentLoopWorker(Worker):
             self.return_logprobs = self.return_logprobs and self._verify_assembly
 
     @property
-    def current_group_id(self) -> Any:
+    def current_group_id(self) -> Optional[Union[str, int]]:
         """Return the ``group_id`` bound to the current rollout task, if any."""
         return self._group_id_binding.get()
 
@@ -287,7 +287,7 @@ class AgentLoopWorker(Worker):
             default_group_id=bound_group_id,
         )
 
-    async def _cancel_env_group(self, group_id: Any) -> None:
+    async def _cancel_env_group(self, group_id: Optional[Union[str, int]]) -> None:
         """Best-effort cancel of all EnvServer allocations tagged with ``group_id``."""
         if self.env_endpoint is None or group_id is None:
             return

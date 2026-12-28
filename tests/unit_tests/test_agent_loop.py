@@ -1109,7 +1109,6 @@ class TestAgentLoopEnvServerIntegration:
             ) as srv:
                 # 1. open_env() requires env_endpoint; once set, drives real AgentEnv end-to-end.
                 worker = _make_group_worker(MultiAgentLoopWorker)
-                worker.log_warning = mock.MagicMock()
                 with pytest.raises(RuntimeError, match="No EnvServer endpoint"):
                     worker.open_env()
 
@@ -1186,14 +1185,20 @@ class TestAgentLoopEnvServerIntegration:
                 assert isinstance(record, DiscardedGroup)
                 assert record.group_id == 77
                 # All EnvServer allocations for group 77 were released.
-                assert srv._pool.allocations == {}
+                import aiohttp
+
+                async with aiohttp.ClientSession() as http:
+                    async with http.get(f"{srv.url}/health") as resp:
+                        health = await resp.json()
+                assert health["active_envs"] == 0
 
         asyncio.run(run())
 
-    def test_start_for_runner_endpoint_and_managed_server(self):
+    def test_runner_env_server_endpoint_and_managed_lifecycle(self):
         from uuid import uuid4
 
-        from rlinf.envs import AgentEnv, EnvClient, EnvRegistry, EnvServer, register_env
+        from rlinf.envs import AgentEnv, EnvClient, EnvRegistry, register_env
+        from rlinf.runners.agent_runner import RunnerEnvServer
 
         class _DemoLifecycleAgentEnv(AgentEnv):
             async def setup(self, sample: dict) -> str:
@@ -1204,17 +1209,13 @@ class TestAgentLoopEnvServerIntegration:
                 del sample
                 return 1.0
 
-        fake_placement = SimpleNamespace(components=[])
-
         # 1. Explicit env.train.endpoint returns immediately without starting a server.
         cfg_ext = OmegaConf.create(
             {"env": {"train": {"endpoint": "http://127.0.0.1:9999"}}}
         )
-        ep_ext, srv_ext = EnvServer.start_for_runner(
-            cfg_ext, split="train", placement=fake_placement
-        )
-        assert ep_ext == "http://127.0.0.1:9999"
-        assert srv_ext is None
+        ctrl_ext = RunnerEnvServer(cfg_ext, split="train")
+        assert ctrl_ext.start() == "http://127.0.0.1:9999"
+        assert ctrl_ext.server is None
 
         # 2. Config with env.train.env_type + sandboxes starts and stops a managed EnvServer cleanly.
         reg_name = f"demo_lc_agent_{uuid4().hex[:8]}"
@@ -1232,10 +1233,9 @@ class TestAgentLoopEnvServerIntegration:
                     },
                 }
             )
-            endpoint, srv = EnvServer.start_for_runner(
-                cfg_managed, split="train", placement=fake_placement
-            )
-            assert srv is not None
+            ctrl = RunnerEnvServer(cfg_managed, split="train")
+            endpoint = ctrl.start()
+            assert ctrl.server is not None
             try:
                 assert isinstance(endpoint, str) and endpoint.startswith("http://")
                 with EnvClient(endpoint).sync() as client:
@@ -1243,7 +1243,8 @@ class TestAgentLoopEnvServerIntegration:
                     assert obs == "ready"
                     assert client.evaluate().reward == 1.0
             finally:
-                srv.stop_background()
+                ctrl.stop()
+            assert ctrl.server is None and ctrl.endpoint is None
 
             # 3. Multi-node cluster.num_nodes > 1 advertises a routable IP instead of 127.0.0.1.
             cfg_multi = OmegaConf.create(
@@ -1259,15 +1260,14 @@ class TestAgentLoopEnvServerIntegration:
                     },
                 }
             )
-            multi_ep, multi_srv = EnvServer.start_for_runner(
-                cfg_multi, split="train", placement=fake_placement
-            )
-            assert multi_srv is not None
+            ctrl_multi = RunnerEnvServer(cfg_multi, split="train")
+            multi_ep = ctrl_multi.start()
+            assert ctrl_multi.server is not None
             try:
                 assert isinstance(multi_ep, str)
-                assert multi_ep == multi_srv.routable_url()
+                assert multi_ep == ctrl_multi.server.routable_url()
                 assert "0.0.0.0" not in multi_ep
             finally:
-                multi_srv.stop_background()
+                ctrl_multi.stop()
         finally:
             EnvRegistry.unregister(reg_name)

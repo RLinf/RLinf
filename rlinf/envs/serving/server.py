@@ -45,21 +45,21 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, overload
-
-from aiohttp import web
+from urllib.parse import urlsplit
 
 from rlinf.cli.launcher import VenvResolver
 from rlinf.scheduler.connection.http import (
+    HTTPResponse,
     HTTPServer,
     RPCError,
     TransportMode,
 )
 from rlinf.scheduler.transport.codec import CompressionCodec
 
-from ..agent_env import collect_tools
+from ..agent_env import ToolSpec
 from ..env import EvalResult, ShardConfig
 from ..manifest import EnvManifest
-from ..mcp import MCPInvalidParamsError, handle_mcp_request
+from ..mcp import MCPDispatcher, MCPInvalidParamsError
 from ..process import OffloadMode
 from ..registry import EnvRegistry
 from ..sandbox import (
@@ -90,6 +90,7 @@ from .topology import _ShardHeadAggregator, merge_env_meta
 
 if TYPE_CHECKING:
     import torch
+    from omegaconf import DictConfig
 
     from rlinf.scheduler.cluster import Cluster
     from rlinf.scheduler.placement import PlacementStrategy
@@ -223,26 +224,12 @@ class EnvServer(Generic[EnvT]):
         is_physical = bool(
             isinstance(target_cls, type) and getattr(target_cls, "physical", False)
         )
-        manifest_sb: str | dict[str, str] | None = None
-        if isinstance(sandbox, Sandbox):
-            manifest_sb = sandbox.sandbox_name
-        elif (
-            isinstance(sandbox, Mapping)
-            and sandbox
-            and all(
-                isinstance(role, str) and role.strip() and isinstance(sb, Sandbox)
-                for role, sb in sandbox.items()
-            )
-        ):
-            manifest_sb = {
-                role.strip(): sb.sandbox_name for role, sb in sandbox.items()
-            }
         manifest = EnvManifest(
             name=name
             or _EnvInspector.sanitize_env_name(getattr(target_cls, "__name__", None)),
             batched=is_batched,
             physical=is_physical,
-            sandbox=manifest_sb,
+            sandbox=None,
             loader=env_cls_or_factory,
         )
         self._init_from_manifest(
@@ -263,6 +250,7 @@ class EnvServer(Generic[EnvT]):
             idle_timeout_s=idle_timeout_s,
             shard=shard,
             wrappers=wrappers,
+            sync_manifest_sandbox=True,
         )
 
     def _on_env_committed(self, entry: _HostedEnv, entry_meta: dict[str, Any]) -> None:
@@ -285,9 +273,13 @@ class EnvServer(Generic[EnvT]):
             )
             # An isolated child only sees its assigned GPU as logical cuda:0,
             # so keep the server's configured device over entry_meta["device"].
+            sole_sb = (
+                next(iter(entry.sandboxes.values()))
+                if len(entry.sandboxes) == 1
+                else None
+            )
             is_isolated_proc = (
-                isinstance(entry.sandbox, ProcessSandbox)
-                and entry.sandbox.isolate_device
+                isinstance(sole_sb, ProcessSandbox) and sole_sb.isolate_device
             )
             device_meta = {
                 "device": (
@@ -323,6 +315,7 @@ class EnvServer(Generic[EnvT]):
         shard: ShardConfig | None,
         wrappers: Sequence[WrapperLike] | None = None,
         federated_endpoints: Sequence[str] = (),
+        sync_manifest_sandbox: bool = False,
     ) -> None:
         env_sizes = self.normalize_env_sizes(manifest.batched, num_envs)
         if warm_size < 0:
@@ -378,18 +371,28 @@ class EnvServer(Generic[EnvT]):
             ) = SandboxRegistry.resolve_with_caps(manifest, override=sandbox)
         self._sandbox_blueprints: dict[str, Sandbox] = sandbox_blueprints
         self._named_sandboxes: bool = named_sandboxes
-        self._sandbox_blueprint: Sandbox | None = (
-            next(iter(sandbox_blueprints.values()))
-            if len(sandbox_blueprints) == 1
-            else None
-        )
+        if sync_manifest_sandbox and sandbox_blueprints:
+            manifest = replace(
+                manifest,
+                sandbox=(
+                    {role: bp.sandbox_name for role, bp in sandbox_blueprints.items()}
+                    if named_sandboxes
+                    else next(iter(sandbox_blueprints.values())).sandbox_name
+                ),
+            )
+            self._manifest = manifest
         if len(self._env_devices) > 1:
             if self._cluster is not None:
                 raise ValueError(
                     f"Multiple devices ({self._env_devices!r}) cannot be combined with "
                     "cluster placement; assign per-shard GPUs via placement instead."
                 )
-            if not isinstance(self._sandbox_blueprint, ProcessSandbox):
+            sole_bp = (
+                next(iter(sandbox_blueprints.values()))
+                if len(sandbox_blueprints) == 1
+                else None
+            )
+            if not isinstance(sole_bp, ProcessSandbox):
                 raise ValueError(
                     f"Multiple devices ({self._env_devices!r}) require "
                     "ProcessSandbox (sandbox=ProcessSandbox())."
@@ -676,29 +679,6 @@ class EnvServer(Generic[EnvT]):
             wrappers=wrappers,
         )
 
-    @staticmethod
-    def resolve_endpoint_from_cfg(
-        cfg: Any, *, split: str = "train"
-    ) -> str | tuple[str, ...] | None:
-        """Return configured ``env.<split>.endpoint`` (or ``env.endpoint``) from ``cfg``, if any."""
-        env_cfg = cfg.get("env", None) if isinstance(cfg, Mapping) else None
-        if not isinstance(env_cfg, Mapping):
-            return None
-        split_cfg = env_cfg.get(split, None)
-        raw = (
-            split_cfg.get("endpoint", None) if isinstance(split_cfg, Mapping) else None
-        )
-        if raw is None:
-            raw = env_cfg.get("endpoint", None)
-        if raw is None:
-            return None
-        if isinstance(raw, str):
-            return raw
-        plain = _EnvInspector.to_plain_data(raw)
-        if isinstance(plain, list):
-            return tuple(str(u) for u in plain)
-        return str(plain)
-
     @classmethod
     def _build_from_slices(
         cls,
@@ -881,7 +861,7 @@ class EnvServer(Generic[EnvT]):
     @classmethod
     def from_cfg(
         cls,
-        cfg: Any,
+        cfg: DictConfig | Mapping[str, Any],
         *,
         split: str = "train",
         host: str = "127.0.0.1",
@@ -914,56 +894,6 @@ class EnvServer(Generic[EnvT]):
             idle_timeout_s=idle_timeout_s,
             wrappers=wrappers,
         )
-
-    @classmethod
-    def start_for_runner(
-        cls,
-        cfg: Any,
-        *,
-        split: str = "train",
-        placement: Any = None,
-    ) -> tuple[str | tuple[str, ...] | None, EnvServer[Any] | None]:
-        """Resolve an external endpoint or start a background :class:`EnvServer` for a runner.
-
-        Returns ``(advertised_endpoint, managed_server)``. ``managed_server`` is
-        ``None`` when ``cfg`` declares an external ``endpoint`` or no ``env_type``.
-        """
-        endpoint = cls.resolve_endpoint_from_cfg(cfg, split=split)
-        if endpoint is not None:
-            return endpoint, None
-
-        env_cfg = cfg.get("env", None) if isinstance(cfg, Mapping) else None
-        if not isinstance(env_cfg, Mapping):
-            return None, None
-        split_cfg = env_cfg.get(split, None)
-        if not isinstance(split_cfg, Mapping) or not split_cfg.get("env_type", None):
-            return None, None
-
-        cluster = None
-        env_placement = None
-        if placement is not None and "env" in placement.components:
-            from rlinf.scheduler.cluster import Cluster
-
-            cluster = Cluster()
-            env_placement = placement.get_strategy("env")
-
-        cluster_cfg = cfg.get("cluster", None) if isinstance(cfg, Mapping) else None
-        num_nodes = (
-            int(cluster_cfg.get("num_nodes", 1) or 1)
-            if isinstance(cluster_cfg, Mapping)
-            else 1
-        )
-        host = "0.0.0.0" if (cluster is not None or num_nodes > 1) else "127.0.0.1"
-        server = cls.from_cfg(
-            cfg,
-            split=split,
-            host=host,
-            port=0,
-            cluster=cluster,
-            placement=env_placement,
-        )
-        server.start_background(thread_name=f"rlinf-agent-envsrv-{split}")
-        return server.routable_url(), server
 
     @classmethod
     def from_yaml(
@@ -1012,6 +942,11 @@ class EnvServer(Generic[EnvT]):
     def wrappers(self) -> tuple[str, ...]:
         """Ordered server-side wrapper names (innermost to outermost)."""
         return tuple(w.display_name for w in self._wrappers)
+
+    @property
+    def compression(self) -> CompressionCodec:
+        """Configured binary frame compression codec for this server."""
+        return self._compression
 
     @property
     def name(self) -> str:
@@ -1070,19 +1005,24 @@ class EnvServer(Generic[EnvT]):
             return raw_url
         from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
 
+        parsed = urlsplit(raw_url)
+        if parsed.port is None:
+            raise ValueError(
+                f"Expected explicit port in EnvServer URL, got {raw_url!r}."
+            )
         resolved_ip = SocketStreamIO.resolve_local_ip(node_ip)
-        port = int(raw_url.rsplit(":", 1)[1])
         host_part = (
             f"[{resolved_ip}]"
             if ":" in resolved_ip and not resolved_ip.startswith("[")
             else resolved_ip
         )
-        return f"http://{host_part}:{port}"
+        return f"{parsed.scheme}://{host_part}:{parsed.port}"
 
     def start_background(self, *, thread_name: str = "rlinf-env-server") -> str:
         """Start this server on a dedicated daemon event-loop thread and return its URL."""
         if self.is_running:
             return self.url
+        # Phase 1: spin up the daemon event-loop thread and wait until its loop is active.
         loop = asyncio.new_event_loop()
         ready = threading.Event()
 
@@ -1094,6 +1034,7 @@ class EnvServer(Generic[EnvT]):
         thread = threading.Thread(target=_run_loop, name=thread_name, daemon=True)
         thread.start()
         ready.wait()
+        # Phase 2: drive async startup on that loop; roll back server and thread on error.
         start_fut = asyncio.run_coroutine_threadsafe(self.start(), loop)
         try:
             start_fut.result()
@@ -1116,6 +1057,7 @@ class EnvServer(Generic[EnvT]):
 
     def stop_background(self, *, timeout_s: float = 30.0) -> None:
         """Idempotently stop a server started via :meth:`start_background`."""
+        # Detach loop/thread handles first so repeated calls are idempotent.
         loop = self._bg_loop
         thread = self._bg_thread
         self._bg_loop = None
@@ -1211,7 +1153,7 @@ class EnvServer(Generic[EnvT]):
         tools_list = (
             [
                 spec.to_mcp_dict()
-                for spec in collect_tools(entry.env, layers=entry.env_layers)
+                for spec in ToolSpec.collect(entry.env, layers=entry.env_layers)
             ]
             if entry.env is not None
             else []
@@ -1696,15 +1638,15 @@ class EnvServer(Generic[EnvT]):
 
     async def _handle_mcp_post(
         self, payload: Any, params: dict[str, str]
-    ) -> web.Response:
+    ) -> HTTPResponse:
         """Serve MCP Streamable HTTP JSON-RPC 2.0 requests bound to ``client_id``."""
+        # Phase 1: verify client_id owns a live allocation before dispatching MCP.
         client_id = str(params.get("client_id") or "")
         async with self._pool.lock:
             if client_id not in self._pool.allocations:
-                return web.json_response(
-                    {"error": f"Unknown MCP session {client_id!r}."}, status=404
-                )
+                raise RPCError(404, f"Unknown MCP session {client_id!r}.")
 
+        # Phase 2: bind tool discovery and serialized tool execution to this allocation.
         async def _list_tools() -> list[dict[str, Any]]:
             async with self._pool.lock:
                 _, entry = self._pool.resolve_allocated_env_locked(client_id, None)
@@ -1716,7 +1658,7 @@ class EnvServer(Generic[EnvT]):
                     )
                 return [
                     spec.to_mcp_dict()
-                    for spec in collect_tools(entry.env, layers=entry.env_layers)
+                    for spec in ToolSpec.collect(entry.env, layers=entry.env_layers)
                 ]
 
         async def _call_tool(tool_name: str, arguments: dict[str, Any]) -> Any:
@@ -1728,7 +1670,7 @@ class EnvServer(Generic[EnvT]):
                     )
                 specs = {
                     spec.name: spec
-                    for spec in collect_tools(snap.env, layers=snap.env_layers)
+                    for spec in ToolSpec.collect(snap.env, layers=snap.env_layers)
                 }
                 spec = specs.get(tool_name)
                 if spec is None:
@@ -1745,26 +1687,29 @@ class EnvServer(Generic[EnvT]):
 
             return await self._runtime.run_env_op(client_id, None, _op)
 
-        status, body = await handle_mcp_request(
-            payload,
+        # Phase 3: dispatch JSON-RPC payload and encode status/body without leaking aiohttp.
+        dispatcher = MCPDispatcher(
             server_name=self.name,
             list_tools=_list_tools,
             call_tool=_call_tool,
         )
+        status, body = await dispatcher.handle(payload)
         if body is None:
-            return web.Response(status=status)
-        return web.json_response(body, status=status)
+            return HTTPResponse(status=status, headers={}, body=b"")
+        return HTTPResponse(
+            status=status,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        )
 
-    async def _handle_mcp_delete(self, params: dict[str, str]) -> web.Response:
+    async def _handle_mcp_delete(self, params: dict[str, str]) -> HTTPResponse:
         """Acknowledge MCP session close while leaving EnvClient allocation ownership intact."""
         client_id = str(params.get("client_id") or "")
         async with self._pool.lock:
             exists = client_id in self._pool.allocations
         if not exists:
-            return web.json_response(
-                {"error": f"Unknown MCP session {client_id!r}."}, status=404
-            )
-        return web.Response(status=204)
+            raise RPCError(404, f"Unknown MCP session {client_id!r}.")
+        return HTTPResponse(status=204, headers={}, body=b"")
 
     def _register_routes(self, http: HTTPServer) -> None:
         http.get("/health", self._handle_health)
@@ -1811,15 +1756,13 @@ class EnvServer(Generic[EnvT]):
 
     def _build_launch_spec(self, *, context: str) -> dict[str, Any]:
         """Build the JSON-serializable launch payload shared by isolated venvs and Ray shards."""
-        serialized_sandbox: dict[str, Any] | None = None
-        if self._explicit_sandbox_override and self._sandbox_blueprints:
-            if self._named_sandboxes:
-                serialized_sandbox = {
-                    role: sb.to_config()
-                    for role, sb in self._sandbox_blueprints.items()
-                }
-            elif self._sandbox_blueprint is not None:
-                serialized_sandbox = self._sandbox_blueprint.to_config()
+        serialized_sandbox = (
+            SandboxRegistry.serialize_blueprints(
+                self._sandbox_blueprints, named=self._named_sandboxes
+            )
+            if self._explicit_sandbox_override
+            else None
+        )
         return {
             "manifest": self._manifest.to_dict(strict_loader=True, context=context),
             "num_envs": list(self._env_sizes),

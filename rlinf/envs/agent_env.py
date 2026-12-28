@@ -42,20 +42,21 @@ from .mcp import MCPInvalidParamsError
 from .sandbox.base import Sandbox, SandboxCapabilities
 
 _ToolTargetT = TypeVar("_ToolTargetT")
-_TOOL_ATTR = "_rlinf_tool_meta"
-_BASE_TYPING_NS: dict[str, Any] = {
-    "Any": Any,
-    "Literal": Literal,
-    "Mapping": Mapping,
-    "Optional": typing.Optional,
-    "Sequence": Sequence,
-    "Union": Union,
-}
 
 
 @dataclass(frozen=True)
 class ToolSpec:
-    """Typed descriptor for a ``@tool``-decorated :class:`AgentEnv` method."""
+    """Typed descriptor and schema builder for ``@tool``-decorated :class:`AgentEnv` methods."""
+
+    TOOL_ATTR: ClassVar[str] = "_rlinf_tool_meta"
+    _BASE_TYPING_NS: ClassVar[dict[str, Any]] = {
+        "Any": Any,
+        "Literal": Literal,
+        "Mapping": Mapping,
+        "Optional": typing.Optional,
+        "Sequence": Sequence,
+        "Union": Union,
+    }
 
     name: str
     description: str
@@ -84,6 +85,234 @@ class ToolSpec:
                 f"Invalid arguments for tool {self.name!r}: {exc}"
             ) from None
 
+    @classmethod
+    def mark(
+        cls,
+        target: _ToolTargetT,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+    ) -> _ToolTargetT:
+        """Attach ``@tool`` metadata to a method, ``staticmethod``, or ``classmethod``."""
+        raw: Any = target
+        inner: Any = (
+            raw.__func__ if isinstance(raw, (staticmethod, classmethod)) else raw
+        )
+        if not inspect.isfunction(inner):
+            raise TypeError(
+                f"@tool expects a Python function or method, got {target!r}."
+            )
+        if inner.__dict__.get("_rlinf_local_only"):
+            raise ValueError(
+                f"Method {inner.__name__!r} cannot combine @tool with @local_only."
+            )
+        tool_name = (name or inner.__name__).strip()
+        if not tool_name:
+            raise ValueError("@tool target must have a non-empty name.")
+        if description is not None:
+            tool_desc = str(description).strip()
+        else:
+            doc = inspect.getdoc(inner) or ""
+            tool_desc = doc.splitlines()[0].strip() if doc else ""
+        setattr(inner, cls.TOOL_ATTR, (tool_name, tool_desc))
+        return target
+
+    @classmethod
+    def from_method(
+        cls,
+        fn: Callable[..., Any],
+        *,
+        method_name: str,
+        is_staticmethod: bool = False,
+    ) -> ToolSpec:
+        """Build a :class:`ToolSpec` and JSON Schema from a ``@tool``-decorated method."""
+        if not inspect.isfunction(fn):
+            raise TypeError(
+                f"Expected Python function for tool {method_name!r}, got {fn!r}."
+            )
+        meta = fn.__dict__.get(cls.TOOL_ATTR)
+        if meta is None:
+            raise ValueError(f"Method {method_name!r} is not decorated with @tool.")
+        if fn.__dict__.get("_rlinf_local_only"):
+            raise ValueError(
+                f"Method {method_name!r} cannot combine @tool with @local_only."
+            )
+        tool_name, tool_desc = meta
+        sig = inspect.signature(fn)
+        hints = cls._resolve_param_hints(fn)
+
+        properties: dict[str, Any] = {}
+        required: list[str] = []
+        params = list(sig.parameters.values())
+        if not is_staticmethod and params:
+            params = params[1:]
+        has_var_kw = False
+        for param in params:
+            if param.kind is inspect.Parameter.POSITIONAL_ONLY:
+                raise TypeError(
+                    f"@tool method {method_name!r} parameter {param.name!r} cannot be "
+                    "positional-only; MCP tools are invoked with keyword arguments."
+                )
+            if param.kind is inspect.Parameter.VAR_POSITIONAL:
+                continue
+            if param.kind is inspect.Parameter.VAR_KEYWORD:
+                has_var_kw = True
+                continue
+            ann = hints.get(param.name, param.annotation)
+            prop_schema = cls._annotation_to_json_schema(ann)
+            if param.default is not inspect.Parameter.empty:
+                if (
+                    isinstance(param.default, (str, int, float, bool))
+                    or param.default is None
+                ):
+                    prop_schema = {**prop_schema, "default": param.default}
+            else:
+                required.append(param.name)
+            properties[param.name] = prop_schema
+
+        input_schema: dict[str, Any] = {
+            "type": "object",
+            "properties": properties,
+        }
+        if not has_var_kw:
+            input_schema["additionalProperties"] = False
+        if required:
+            input_schema["required"] = required
+        return cls(
+            name=tool_name,
+            description=tool_desc,
+            input_schema=input_schema,
+            method_name=method_name,
+            _bound_signature=inspect.Signature(params),
+        )
+
+    @classmethod
+    def collect(
+        cls,
+        env_or_cls: Env | type[Env] | object,
+        *,
+        layers: Sequence[object] | None = None,
+    ) -> tuple[ToolSpec, ...]:
+        """Discover all ``@tool``-decorated methods on an env class, instance, or wrapper chain."""
+        targets = tuple(layers) if layers else (env_or_cls,)
+        classes = tuple(t if isinstance(t, type) else type(t) for t in targets)
+        return cls._collect_for_classes(classes)
+
+    @staticmethod
+    @functools.lru_cache(maxsize=256)
+    def _collect_for_classes(classes: tuple[type, ...]) -> tuple[ToolSpec, ...]:
+        seen_methods: set[str] = set()
+        seen_tool_names: dict[str, str] = {}
+        specs: list[ToolSpec] = []
+        for target_cls in classes:
+            for cls in target_cls.__mro__:
+                if cls is object:
+                    continue
+                for attr_name, raw_attr in cls.__dict__.items():
+                    if attr_name in seen_methods:
+                        continue
+                    seen_methods.add(attr_name)
+                    is_static = isinstance(raw_attr, staticmethod)
+                    fn = (
+                        raw_attr.__func__
+                        if isinstance(raw_attr, (staticmethod, classmethod))
+                        else raw_attr
+                    )
+                    if not inspect.isfunction(fn):
+                        continue
+                    if ToolSpec.TOOL_ATTR not in fn.__dict__:
+                        continue
+                    spec = ToolSpec.from_method(
+                        fn, method_name=attr_name, is_staticmethod=is_static
+                    )
+                    if spec.name in seen_tool_names:
+                        raise ValueError(
+                            f"Duplicate @tool name {spec.name!r} declared on methods "
+                            f"{seen_tool_names[spec.name]!r} and {attr_name!r}."
+                        )
+                    seen_tool_names[spec.name] = attr_name
+                    specs.append(spec)
+        return tuple(specs)
+
+    @classmethod
+    def _annotation_to_json_schema(cls, annotation: Any) -> dict[str, Any]:
+        """Convert a Python type annotation into a minimal JSON Schema fragment."""
+        if annotation is inspect.Parameter.empty or annotation is Any:
+            return {}
+        if annotation is str:
+            return {"type": "string"}
+        if annotation is bool:
+            return {"type": "boolean"}
+        if annotation is int:
+            return {"type": "integer"}
+        if annotation is float:
+            return {"type": "number"}
+        if annotation is type(None):
+            return {"type": "null"}
+
+        origin = get_origin(annotation)
+        args = get_args(annotation)
+
+        if origin is Literal:
+            values = list(args)
+            schema: dict[str, Any] = {"enum": values}
+            types_found = {type(v) for v in values}
+            if len(types_found) == 1:
+                base = cls._annotation_to_json_schema(next(iter(types_found)))
+                if "type" in base:
+                    schema["type"] = base["type"]
+            return schema
+
+        if origin in (Union, types.UnionType):
+            non_none = [arg for arg in args if arg is not type(None)]
+            if len(non_none) == 1 and len(args) == 2:
+                inner = cls._annotation_to_json_schema(non_none[0])
+                if "type" in inner:
+                    return {**inner, "type": [inner["type"], "null"]}
+                return {"anyOf": [inner, {"type": "null"}]}
+            return {"anyOf": [cls._annotation_to_json_schema(arg) for arg in args]}
+
+        if origin in (list, tuple, set, frozenset, Sequence):
+            item_schema = cls._annotation_to_json_schema(args[0]) if args else {}
+            return {"type": "array", "items": item_schema}
+
+        if origin in (dict, Mapping):
+            val_schema = (
+                cls._annotation_to_json_schema(args[1]) if len(args) >= 2 else {}
+            )
+            return (
+                {"type": "object", "additionalProperties": val_schema}
+                if val_schema
+                else {"type": "object"}
+            )
+
+        return {}
+
+    @classmethod
+    def _resolve_param_hints(cls, fn: types.FunctionType) -> dict[str, Any]:
+        """Resolve parameter type hints, tolerating TYPE_CHECKING-only return hints."""
+        mod = sys.modules.get(fn.__module__)
+        globalns = dict(cls._BASE_TYPING_NS)
+        if mod is not None:
+            globalns.update(vars(mod))
+        try:
+            return get_type_hints(fn, globalns=globalns)
+        except (NameError, TypeError, AttributeError, SyntaxError):
+            pass
+        resolved: dict[str, Any] = {}
+        for key, val in fn.__annotations__.items():
+            if key == "return":
+                continue
+            if not isinstance(val, str):
+                resolved[key] = val
+                continue
+            try:
+                stub = types.SimpleNamespace(__annotations__={key: val})
+                resolved[key] = get_type_hints(stub, globalns=globalns)[key]
+            except (NameError, TypeError, AttributeError, SyntaxError):
+                resolved[key] = val
+        return resolved
+
 
 @overload
 def tool(fn: _ToolTargetT) -> _ToolTargetT: ...
@@ -108,225 +337,14 @@ def tool(
 
     Works both bare (``@tool``) and parameterized (``@tool(name=..., description=...)``),
     and composes with ``@staticmethod`` and ``@classmethod`` in either decorator order.
-    Parameter JSON Schema is derived from Python type annotations and defaults.
     """
+    if fn is not None:
+        return ToolSpec.mark(fn, name=name, description=description)
 
     def _decorate(target: _ToolTargetT) -> _ToolTargetT:
-        raw: Any = target
-        inner: Any = (
-            raw.__func__ if isinstance(raw, (staticmethod, classmethod)) else raw
-        )
-        if not callable(inner):
-            raise TypeError(f"@tool expects a callable method, got {target!r}.")
-        inner_dict = inner.__dict__ if isinstance(inner.__dict__, dict) else {}
-        if inner_dict.get("_rlinf_local_only"):
-            raise ValueError(
-                f"Method {inner.__name__!r} cannot combine @tool with @local_only."
-            )
-        default_name = inner.__name__ if isinstance(inner.__name__, str) else ""
-        tool_name = (name or default_name).strip()
-        if not tool_name:
-            raise ValueError("@tool target must have a non-empty name.")
-        if description is not None:
-            tool_desc = str(description).strip()
-        else:
-            doc = inspect.getdoc(inner) or ""
-            tool_desc = doc.splitlines()[0].strip() if doc else ""
-        setattr(inner, _TOOL_ATTR, (tool_name, tool_desc))
-        return target
+        return ToolSpec.mark(target, name=name, description=description)
 
-    if fn is not None:
-        return _decorate(fn)
     return _decorate
-
-
-def _annotation_to_json_schema(annotation: Any) -> dict[str, Any]:
-    """Convert a Python type annotation into a minimal JSON Schema fragment."""
-    if annotation is inspect.Parameter.empty or annotation is Any:
-        return {}
-    if annotation is str:
-        return {"type": "string"}
-    if annotation is bool:
-        return {"type": "boolean"}
-    if annotation is int:
-        return {"type": "integer"}
-    if annotation is float:
-        return {"type": "number"}
-    if annotation is type(None):
-        return {"type": "null"}
-
-    origin = get_origin(annotation)
-    args = get_args(annotation)
-
-    if origin is Literal:
-        values = list(args)
-        schema: dict[str, Any] = {"enum": values}
-        types_found = {type(v) for v in values}
-        if len(types_found) == 1:
-            base = _annotation_to_json_schema(next(iter(types_found)))
-            if "type" in base:
-                schema["type"] = base["type"]
-        return schema
-
-    if origin in (Union, types.UnionType):
-        non_none = [arg for arg in args if arg is not type(None)]
-        if len(non_none) == 1 and len(args) == 2:
-            inner = _annotation_to_json_schema(non_none[0])
-            if "type" in inner:
-                return {**inner, "type": [inner["type"], "null"]}
-            return {"anyOf": [inner, {"type": "null"}]}
-        return {"anyOf": [_annotation_to_json_schema(arg) for arg in args]}
-
-    if origin in (list, tuple, set, frozenset, Sequence):
-        item_schema = _annotation_to_json_schema(args[0]) if args else {}
-        return {"type": "array", "items": item_schema}
-
-    if origin in (dict, Mapping):
-        val_schema = _annotation_to_json_schema(args[1]) if len(args) >= 2 else {}
-        return (
-            {"type": "object", "additionalProperties": val_schema}
-            if val_schema
-            else {"type": "object"}
-        )
-
-    return {}
-
-
-def _resolve_param_hints(fn: Callable[..., Any]) -> dict[str, Any]:
-    """Resolve parameter type hints, tolerating unresolvable return annotations."""
-    mod = sys.modules.get(fn.__module__)
-    globalns = dict(_BASE_TYPING_NS)
-    if mod is not None:
-        globalns.update(vars(mod))
-    try:
-        return get_type_hints(fn, globalns=globalns)
-    except Exception:
-        pass
-    raw_anns = fn.__annotations__ if isinstance(fn.__annotations__, dict) else {}
-    resolved: dict[str, Any] = {}
-    for key, val in raw_anns.items():
-        if key == "return":
-            continue
-        if not isinstance(val, str):
-            resolved[key] = val
-            continue
-        try:
-            stub = types.SimpleNamespace(__annotations__={key: val})
-            resolved[key] = get_type_hints(stub, globalns=globalns)[key]
-        except Exception:
-            resolved[key] = val
-    return resolved
-
-
-def _build_tool_spec(
-    fn: Callable[..., Any],
-    *,
-    method_name: str,
-    is_staticmethod: bool = False,
-) -> ToolSpec:
-    """Build a :class:`ToolSpec` from a ``@tool``-decorated method."""
-    fn_dict = fn.__dict__ if isinstance(fn.__dict__, dict) else {}
-    meta = fn_dict.get(_TOOL_ATTR)
-    if meta is None:
-        raise ValueError(f"Method {method_name!r} is not decorated with @tool.")
-    if fn_dict.get("_rlinf_local_only"):
-        raise ValueError(
-            f"Method {method_name!r} cannot combine @tool with @local_only."
-        )
-    tool_name, tool_desc = meta
-    sig = inspect.signature(fn)
-    hints = _resolve_param_hints(fn)
-
-    properties: dict[str, Any] = {}
-    required: list[str] = []
-    params = list(sig.parameters.values())
-    if not is_staticmethod and params:
-        params = params[1:]
-    has_var_kw = False
-    for param in params:
-        if param.kind is inspect.Parameter.POSITIONAL_ONLY:
-            raise TypeError(
-                f"@tool method {method_name!r} parameter {param.name!r} cannot be "
-                "positional-only; MCP tools are invoked with keyword arguments."
-            )
-        if param.kind is inspect.Parameter.VAR_POSITIONAL:
-            continue
-        if param.kind is inspect.Parameter.VAR_KEYWORD:
-            has_var_kw = True
-            continue
-        ann = hints.get(param.name, param.annotation)
-        prop_schema = _annotation_to_json_schema(ann)
-        if param.default is not inspect.Parameter.empty:
-            if (
-                isinstance(param.default, (str, int, float, bool))
-                or param.default is None
-            ):
-                prop_schema = {**prop_schema, "default": param.default}
-        else:
-            required.append(param.name)
-        properties[param.name] = prop_schema
-
-    input_schema: dict[str, Any] = {
-        "type": "object",
-        "properties": properties,
-    }
-    if not has_var_kw:
-        input_schema["additionalProperties"] = False
-    if required:
-        input_schema["required"] = required
-    return ToolSpec(
-        name=tool_name,
-        description=tool_desc,
-        input_schema=input_schema,
-        method_name=method_name,
-        _bound_signature=inspect.Signature(params),
-    )
-
-
-@functools.lru_cache(maxsize=256)
-def _collect_tools_for_classes(classes: tuple[type, ...]) -> tuple[ToolSpec, ...]:
-    seen_methods: set[str] = set()
-    seen_tool_names: dict[str, str] = {}
-    specs: list[ToolSpec] = []
-    for target_cls in classes:
-        for cls in target_cls.__mro__:
-            if cls is object:
-                continue
-            for attr_name, raw_attr in cls.__dict__.items():
-                if attr_name in seen_methods:
-                    continue
-                seen_methods.add(attr_name)
-                is_static = isinstance(raw_attr, staticmethod)
-                fn = (
-                    raw_attr.__func__
-                    if isinstance(raw_attr, (staticmethod, classmethod))
-                    else raw_attr
-                )
-                if not callable(fn):
-                    continue
-                fn_dict = fn.__dict__ if isinstance(fn.__dict__, dict) else {}
-                if _TOOL_ATTR not in fn_dict:
-                    continue
-                spec = _build_tool_spec(
-                    fn, method_name=attr_name, is_staticmethod=is_static
-                )
-                if spec.name in seen_tool_names:
-                    raise ValueError(
-                        f"Duplicate @tool name {spec.name!r} declared on methods "
-                        f"{seen_tool_names[spec.name]!r} and {attr_name!r}."
-                    )
-                seen_tool_names[spec.name] = attr_name
-                specs.append(spec)
-    return tuple(specs)
-
-
-def collect_tools(
-    env_or_cls: Any, *, layers: Sequence[Any] | None = None
-) -> tuple[ToolSpec, ...]:
-    """Discover all ``@tool``-decorated methods on an env class, instance, or wrapper chain."""
-    targets = tuple(layers) if layers else (env_or_cls,)
-    classes = tuple(t if isinstance(t, type) else type(t) for t in targets)
-    return _collect_tools_for_classes(classes)
 
 
 class AgentEnv(Env):
@@ -425,13 +443,7 @@ class AgentEnv(Env):
                 )
 
         for role, sb in normalized.items():
-            resolved_caps = None
-            if caps_map is not None:
-                if role in caps_map:
-                    resolved_caps = caps_map[role]
-                elif not named and len(caps_map) == 1:
-                    resolved_caps = next(iter(caps_map.values()))
-            resolved_caps = resolved_caps or type(sb).probe()
+            resolved_caps = cls._lookup_sandbox_caps(role, sb, caps_map, named=named)
             if not resolved_caps.supports_exec:
                 raise ValueError(
                     f"Environment {label!r} role {role!r} requires an exec-capable "
@@ -501,7 +513,7 @@ class AgentEnv(Env):
                 raise ValueError(
                     f"Expected mapping for action['arguments'], got {raw_args!r}."
                 )
-            spec_by_name = {spec.name: spec for spec in collect_tools(self)}
+            spec_by_name = {spec.name: spec for spec in ToolSpec.collect(self)}
             spec = spec_by_name.get(tool_name)
             if spec is None:
                 raise ValueError(
@@ -557,6 +569,5 @@ class AgentEnv(Env):
 __all__ = [
     "AgentEnv",
     "ToolSpec",
-    "collect_tools",
     "tool",
 ]

@@ -23,14 +23,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import Any
 
 from rlinf.scheduler import NodePlacementStrategy, Worker
 from rlinf.scheduler.connection.http import HTTPServer
 
 from ..manifest import EnvManifest
-from ..sandbox import Sandbox, SandboxRegistry
+from ..sandbox import SandboxRegistry
 from ..wrappers.spec import WrapperSpec
 from .topology import _ShardHeadAggregator, merge_env_meta
 
@@ -63,16 +63,7 @@ class EnvServerShardWorker(Worker):
         total_shards = self._world_size
         base_seed_offset = int(spec["seed_offset"]) + self._rank * envs_per_shard
         total_procs = total_shards * envs_per_shard
-        sandbox_cfg = spec.get("sandbox")
-        sb: Sandbox | dict[str, Sandbox] | None = None
-        if isinstance(sandbox_cfg, Mapping) and sandbox_cfg:
-            if isinstance(sandbox_cfg.get("type"), str):
-                sb = SandboxRegistry.from_config(sandbox_cfg)
-            else:
-                sb = {
-                    str(role): SandboxRegistry.from_config(cfg)
-                    for role, cfg in sandbox_cfg.items()
-                }
+        sb = SandboxRegistry.deserialize_blueprints(spec.get("sandbox"))
         raw_env_cfg = spec.get("env_cfg")
         env_cfg = (
             _EnvInspector.to_cfg_obj(raw_env_cfg) if raw_env_cfg is not None else None

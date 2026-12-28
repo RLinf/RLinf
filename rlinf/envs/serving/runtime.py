@@ -144,13 +144,6 @@ class EnvRuntimeManager:
         self.deferred_releases: set[asyncio.Task[None]] = set()
 
     @property
-    def warm_sandboxes(self) -> list[Sandbox]:
-        """Flat snapshot of standby warm sandboxes across all roles."""
-        return [
-            sb for role_pool in self.warm_sandboxes_by_role.values() for sb in role_pool
-        ]
-
-    @property
     def closed(self) -> bool:
         """Whether the owning :class:`EnvPool` has begun shutdown."""
         return self.pool.closed
@@ -269,6 +262,7 @@ class EnvRuntimeManager:
     ) -> dict[str, Sandbox]:
         """Atomically acquire all sandboxes in ``blueprints``, rolling back on partial failure."""
         acquired: dict[str, Sandbox] = {}
+        # Phase 1: acquire each role deterministically from its warm pool or fresh startup.
         try:
             for role in sorted(blueprints):
                 bp = blueprints[role]
@@ -284,6 +278,8 @@ class EnvRuntimeManager:
                     task=task,
                 )
         except BaseException:
+            # Phase 2: on any failure or cancellation, close all already-started roles
+            # inside a shielded task tracked by pending_teardowns so shutdown drains it.
             if acquired:
                 to_close = list(acquired.values())
                 acquired.clear()

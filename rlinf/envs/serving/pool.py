@@ -76,13 +76,6 @@ class _HostedEnv:
     _idle_event: asyncio.Event | None = None
 
     @property
-    def sandbox(self) -> Sandbox | None:
-        """Sole attached sandbox when this instance has exactly one, else ``None``."""
-        if len(self.sandboxes) == 1:
-            return next(iter(self.sandboxes.values()))
-        return None
-
-    @property
     def paused(self) -> bool:
         """Return whether this hosted environment is currently paused or offloaded."""
         if self.env is None and not self.sandboxes:

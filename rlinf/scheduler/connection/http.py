@@ -1000,6 +1000,30 @@ class HTTPServer:
     @staticmethod
     def _response_to_rpc_envelope(result: Any) -> dict[str, Any]:
         """Convert a route handler return value into a ``ws-stream`` / ``connection`` envelope."""
+        if isinstance(result, HTTPResponse):
+            raw = result.body
+            ct = next(
+                (
+                    v.lower()
+                    for k, v in result.headers.items()
+                    if k.lower() == "content-type"
+                ),
+                "",
+            )
+            if result.status >= 400:
+                err_msg = _extract_error_text(raw, ct, f"HTTP {result.status}")
+                return {"__err__": err_msg, "__status__": int(result.status)}
+            if _is_msgpack_content_type(ct):
+                return {
+                    "__ok__": (
+                        None
+                        if not raw
+                        else msgpack.unpackb(raw, raw=False, strict_map_key=False)
+                    )
+                }
+            if raw and (ct == "application/json" or ct.endswith("+json")):
+                return {"__ok__": json.loads(raw.decode("utf-8"))}
+            return {"__ok__": raw}
         if isinstance(result, web.Response):
             raw = (
                 bytes(result.body)
@@ -1735,6 +1759,16 @@ class HTTPServer:
                     {"error": str(exc)},
                     status=500,
                     headers={self.RPC_ERROR_HEADER: "1"},
+                )
+
+            if isinstance(result, HTTPResponse):
+                resp_headers = dict(result.headers)
+                if result.status >= 400:
+                    resp_headers[self.RPC_ERROR_HEADER] = "1"
+                return web.Response(
+                    status=result.status,
+                    headers=resp_headers,
+                    body=result.body,
                 )
 
             if isinstance(result, web.StreamResponse):

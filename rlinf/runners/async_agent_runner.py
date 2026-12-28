@@ -309,7 +309,7 @@ class AsyncAgentRunner(AgentRunner):
         if self.global_steps >= self.max_steps:
             self._checkpoint_manager.close()
             self._stop_rollouts()
-            self._stop_managed_env_server()
+            self._env_server.stop()
             self.metric_logger.finish()
             return
 
@@ -359,7 +359,7 @@ class AsyncAgentRunner(AgentRunner):
             for tool_worker in self.tool_workers:
                 tool_worker.start_server()
         except BaseException:
-            self._stop_managed_env_server()
+            self._env_server.stop()
             global_pbar.close()
             raise
 
@@ -619,7 +619,7 @@ class AsyncAgentRunner(AgentRunner):
                     self._stop_rollouts()
                 except Exception as e:
                     logging.error(f"Stopping rollouts failed: {e}")
-            self._stop_managed_env_server()
+            self._env_server.stop()
             for tool_worker in self.tool_workers:
                 try:
                     tool_worker.stop_server()

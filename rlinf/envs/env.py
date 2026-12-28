@@ -398,6 +398,22 @@ class Env(ABC, metaclass=EnvMeta):
         del cfg
         return {}
 
+    @staticmethod
+    def _lookup_sandbox_caps(
+        role: str,
+        sb: Sandbox,
+        caps_map: Mapping[str, SandboxCapabilities] | None,
+        *,
+        named: bool = True,
+    ) -> SandboxCapabilities:
+        """Resolve cached capabilities for ``role`` or fall back to ``type(sb).probe()``."""
+        if caps_map is not None:
+            if role in caps_map:
+                return caps_map[role]
+            if not named and len(caps_map) == 1:
+                return next(iter(caps_map.values()))
+        return type(sb).probe()
+
     @classmethod
     @local_only
     def resolve_sandboxes(
@@ -409,7 +425,6 @@ class Env(ABC, metaclass=EnvMeta):
         env_name: str | None = None,
     ) -> tuple[dict[str, Sandbox], SandboxMode]:
         """Validate ``sandboxes`` against this class's contract and return ``(normalized, mode)``."""
-        del named
         label = env_name or cls.__name__
         normalized = dict(sandboxes) if sandboxes else {}
         if len(normalized) > 1:
@@ -430,16 +445,7 @@ class Env(ABC, metaclass=EnvMeta):
             return {}, SandboxMode.NONE
 
         role, sole_sb = next(iter(normalized.items()))
-        resolved_caps = (
-            caps_map.get(role)
-            if caps_map is not None and role in caps_map
-            else (
-                next(iter(caps_map.values()))
-                if caps_map and len(caps_map) == 1
-                else None
-            )
-        )
-        resolved_caps = resolved_caps or type(sole_sb).probe()
+        resolved_caps = cls._lookup_sandbox_caps(role, sole_sb, caps_map, named=named)
         if not resolved_caps.supports_env_host:
             raise ValueError(
                 f"Environment {label!r} uses hosted mode, and sandbox "
@@ -505,7 +511,6 @@ class SandboxedEnv(Env):
         named: bool = True,
         env_name: str | None = None,
     ) -> tuple[dict[str, Sandbox], SandboxMode]:
-        del named
         label = env_name or cls.__name__
         normalized = dict(sandboxes) if sandboxes else {}
         if not normalized:
@@ -519,16 +524,7 @@ class SandboxedEnv(Env):
                 f"sandbox (got {sorted(normalized)}); subclass AgentEnv for multiple sandboxes."
             )
         role, sole_sb = next(iter(normalized.items()))
-        resolved_caps = (
-            caps_map.get(role)
-            if caps_map is not None and role in caps_map
-            else (
-                next(iter(caps_map.values()))
-                if caps_map and len(caps_map) == 1
-                else None
-            )
-        )
-        resolved_caps = resolved_caps or type(sole_sb).probe()
+        resolved_caps = cls._lookup_sandbox_caps(role, sole_sb, caps_map, named=named)
         if not resolved_caps.supports_exec:
             raise ValueError(
                 f"Environment {label!r} requires an exec-capable sandbox "

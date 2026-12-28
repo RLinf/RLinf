@@ -345,6 +345,53 @@ class SandboxRegistry:
         return blueprints, caps_map, is_named
 
     @classmethod
+    def serialize_blueprints(
+        cls,
+        blueprints: Mapping[str, Sandbox],
+        *,
+        named: bool,
+    ) -> dict[str, Any] | None:
+        """Serialize resolved sandbox blueprints into an explicit launch-spec payload."""
+        if not blueprints:
+            return None
+        if named:
+            return {
+                "named": True,
+                "sandboxes": {role: sb.to_config() for role, sb in blueprints.items()},
+            }
+        sole_sb = next(iter(blueprints.values()))
+        return {"named": False, "sandbox": sole_sb.to_config()}
+
+    @classmethod
+    def deserialize_blueprints(
+        cls,
+        data: Mapping[str, Any] | None,
+    ) -> Sandbox | dict[str, Sandbox] | None:
+        """Reconstruct a single :class:`Sandbox` or ``{role: Sandbox}`` map from a launch spec."""
+        if not isinstance(data, Mapping) or not data:
+            return None
+        if "named" not in data:
+            raise ValueError(
+                f"Expected explicit 'named' field in serialized sandbox payload, got {sorted(data)}."
+            )
+        if bool(data["named"]):
+            raw_map = data.get("sandboxes")
+            if not isinstance(raw_map, Mapping) or not raw_map:
+                raise ValueError(
+                    f"Expected non-empty 'sandboxes' mapping in serialized sandbox payload, got {raw_map!r}."
+                )
+            return {
+                str(role): cls.from_config(cfg, path=f"sandboxes.{role}")
+                for role, cfg in raw_map.items()
+            }
+        raw_single = data.get("sandbox")
+        if not isinstance(raw_single, Mapping):
+            raise ValueError(
+                f"Expected 'sandbox' mapping in serialized sandbox payload, got {raw_single!r}."
+            )
+        return cls.from_config(raw_single)
+
+    @classmethod
     def list_sandboxes(cls) -> list[str]:
         """Return sorted names of all registered sandbox classes."""
         cls._ensure_loaded()

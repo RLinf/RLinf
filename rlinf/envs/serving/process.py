@@ -37,7 +37,7 @@ from rlinf.cli.launcher import VenvResolver
 
 from ..env import ShardConfig
 from ..manifest import EnvManifest
-from ..sandbox import ProcessGroupMixin, Sandbox, SandboxRegistry
+from ..sandbox import ProcessGroupMixin, SandboxRegistry
 from ..wrappers.spec import WrapperSpec
 from .inspector import _EnvInspector
 
@@ -238,16 +238,7 @@ class IsolatedVenvProcess:
 
         async def _main() -> int:
             manifest = EnvManifest.from_dict(spec["manifest"])
-            sandbox_cfg = spec.get("sandbox")
-            sandbox: Sandbox | dict[str, Sandbox] | None = None
-            if isinstance(sandbox_cfg, Mapping) and sandbox_cfg:
-                if isinstance(sandbox_cfg.get("type"), str):
-                    sandbox = SandboxRegistry.from_config(sandbox_cfg)
-                else:
-                    sandbox = {
-                        str(role): SandboxRegistry.from_config(cfg)
-                        for role, cfg in sandbox_cfg.items()
-                    }
+            sandbox = SandboxRegistry.deserialize_blueprints(spec.get("sandbox"))
             raw_env_cfg = spec.get("env_cfg")
             env_cfg = (
                 _EnvInspector.to_cfg_obj(raw_env_cfg)

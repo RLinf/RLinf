@@ -1217,8 +1217,7 @@ class EnvClient(Generic[EnvT]):
             self._alloc_lock = asyncio.Lock()
         async with self._alloc_lock:
             if self._allocation is stale:
-                self._allocation = None
-                self._clear_runtime_info()
+                self._clear_allocation()
                 await self._cancel_heartbeat()
 
     async def _post_allocate_attempt(
@@ -1933,8 +1932,7 @@ class EnvClient(Generic[EnvT]):
             return 0
         http = self._shared_clients.get(alloc.url)
         if http is None:
-            self._allocation = None
-            self._clear_runtime_info()
+            self._clear_allocation()
             await self._cancel_heartbeat()
             await self._release_remote_ids(alloc.url, (self._client_id,))
             return 0
@@ -1946,12 +1944,10 @@ class EnvClient(Generic[EnvT]):
             )
         except BaseException as exc:
             if _is_shard_unavailable_error(exc):
-                self._allocation = None
-                self._clear_runtime_info()
+                self._clear_allocation()
                 await self._cancel_heartbeat()
             raise
-        self._allocation = None
-        self._clear_runtime_info()
+        self._clear_allocation()
         await self._cancel_heartbeat()
         released = int(reply.get("released", 0))
         if released > 0 and alloc.url in self._shard_free_envs:

@@ -15,6 +15,7 @@
 import itertools
 import logging
 import typing
+from collections.abc import Mapping
 from typing import Any, Optional, Union
 
 from omegaconf.dictconfig import DictConfig
@@ -32,6 +33,7 @@ from rlinf.workers.reward.reward_worker import RewardWorker
 
 if typing.TYPE_CHECKING:
     from rlinf.envs.serving.server import EnvServer
+    from rlinf.scheduler.placement.placement import ComponentPlacement
     from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
     from rlinf.workers.actor.megatron_actor_worker import MegatronActor
     from rlinf.workers.critic.ma_megatron_critic_worker import MAMegatronCritic
@@ -41,6 +43,116 @@ if typing.TYPE_CHECKING:
     from rlinf.workers.rollout.vllm.vllm_worker import VLLMWorker
 
 logging.getLogger().setLevel(logging.INFO)
+
+
+class RunnerEnvServer:
+    """Owns the runner-managed :class:`EnvServer` lifecycle for one split."""
+
+    def __init__(
+        self,
+        cfg: Union[DictConfig, Mapping[str, Any]],
+        *,
+        split: str = "train",
+        placement: Optional["ComponentPlacement"] = None,
+    ) -> None:
+        self._cfg = cfg
+        self._split = split
+        self._placement = placement
+        self._server: Optional["EnvServer[Any]"] = None
+        self._endpoint: Optional[Union[str, tuple[str, ...]]] = None
+
+    @property
+    def endpoint(self) -> Optional[Union[str, tuple[str, ...]]]:
+        """Advertised HTTP endpoint(s) after :meth:`start`, or ``None``."""
+        return self._endpoint
+
+    @property
+    def server(self) -> Optional["EnvServer[Any]"]:
+        """Managed :class:`EnvServer` started by this controller, if any."""
+        return self._server
+
+    @staticmethod
+    def _resolve_external_endpoint(
+        cfg: Union[DictConfig, Mapping[str, Any]], *, split: str
+    ) -> Optional[Union[str, tuple[str, ...]]]:
+        env_cfg = cfg.get("env", None)
+        if not isinstance(env_cfg, Mapping):
+            return None
+        split_cfg = env_cfg.get(split, None)
+        raw = (
+            split_cfg.get("endpoint", None) if isinstance(split_cfg, Mapping) else None
+        )
+        if raw is None:
+            raw = env_cfg.get("endpoint", None)
+        if raw is None:
+            return None
+        if isinstance(raw, str):
+            return raw
+        from rlinf.envs.manifest import to_plain_data
+
+        plain = to_plain_data(raw)
+        if isinstance(plain, list):
+            return tuple(str(u) for u in plain)
+        return str(plain)
+
+    def start(self) -> Optional[Union[str, tuple[str, ...]]]:
+        """Resolve an external endpoint or start a background :class:`EnvServer`."""
+        if self._endpoint is not None:
+            return self._endpoint
+
+        # Phase 1: honor an explicit external endpoint without spawning a server.
+        external = self._resolve_external_endpoint(self._cfg, split=self._split)
+        if external is not None:
+            self._endpoint = external
+            return self._endpoint
+
+        env_cfg = self._cfg.get("env", None)
+        if not isinstance(env_cfg, Mapping):
+            return None
+        split_cfg = env_cfg.get(self._split, None)
+        if not isinstance(split_cfg, Mapping) or not split_cfg.get("env_type", None):
+            return None
+
+        # Phase 2: resolve optional Ray cluster placement and bind address.
+        cluster = None
+        env_placement = None
+        if self._placement is not None and "env" in self._placement.components:
+            from rlinf.scheduler.cluster import Cluster
+
+            cluster = Cluster()
+            env_placement = self._placement.get_strategy("env")
+
+        cluster_cfg = self._cfg.get("cluster", None)
+        num_nodes = (
+            int(cluster_cfg.get("num_nodes", 1) or 1)
+            if isinstance(cluster_cfg, Mapping)
+            else 1
+        )
+        host = "0.0.0.0" if (cluster is not None or num_nodes > 1) else "127.0.0.1"
+
+        # Phase 3: start the server on a daemon event-loop thread and cache its URL.
+        from rlinf.envs.serving.server import EnvServer
+
+        server = EnvServer.from_cfg(
+            self._cfg,
+            split=self._split,
+            host=host,
+            port=0,
+            cluster=cluster,
+            placement=env_placement,
+        )
+        server.start_background(thread_name=f"rlinf-agent-envsrv-{self._split}")
+        self._server = server
+        self._endpoint = server.routable_url()
+        return self._endpoint
+
+    def stop(self, *, timeout_s: float = 30.0) -> None:
+        """Idempotently stop any :class:`EnvServer` owned by this controller."""
+        server = self._server
+        self._server = None
+        self._endpoint = None
+        if server is not None:
+            server.stop_background(timeout_s=timeout_s)
 
 
 class AgentRunner(ReasoningRunner):
@@ -113,22 +225,17 @@ class AgentRunner(ReasoningRunner):
                 self.tool_name_map[tool_name] = worker.worker_group_name
 
         self.tool_output_channel = Channel.create("ToolOutput")
-        self._managed_env_server: Optional["EnvServer[Any]"] = None
+        self._env_server = RunnerEnvServer(
+            self.cfg, split="train", placement=self.component_placement
+        )
         if self.recompute_logprobs:
             self.inference_channel = Channel.create("Inference", local=True)
 
-    def _stop_managed_env_server(self) -> None:
-        """Idempotently stop any runner-managed :class:`EnvServer`."""
-        server = self._managed_env_server
-        self._managed_env_server = None
-        if server is not None:
-            server.stop_background(timeout_s=30.0)
-
-    def init_workers(self):
+    def init_workers(self) -> None:
         try:
             super().init_workers()
         except BaseException:
-            self._stop_managed_env_server()
+            self._env_server.stop()
             raise
 
     def _stop_rollouts(self):
@@ -176,11 +283,7 @@ class AgentRunner(ReasoningRunner):
 
         # A SessionProxy exists only on runners launched with a session server.
         session_proxy = self._start_session_servers()
-        from rlinf.envs.serving.server import EnvServer
-
-        env_endpoint, self._managed_env_server = EnvServer.start_for_runner(
-            self.cfg, split="train", placement=self.component_placement
-        )
+        env_endpoint = self._env_server.start()
         try:
             self.agent_loop.init_worker(
                 self.generate_input_channel,
@@ -193,7 +296,7 @@ class AgentRunner(ReasoningRunner):
                 env_endpoint=env_endpoint,
             ).wait()
         except BaseException:
-            self._stop_managed_env_server()
+            self._env_server.stop()
             raise
 
     def _start_session_servers(self) -> Optional["SessionProxy"]:
@@ -248,7 +351,7 @@ class AgentRunner(ReasoningRunner):
         if len(epoch_iter) <= 0 or self.global_steps >= self.max_steps:
             self._checkpoint_manager.close()
             self._stop_rollouts()
-            self._stop_managed_env_server()
+            self._env_server.stop()
             self.metric_logger.finish()
             return
 
@@ -359,7 +462,7 @@ class AgentRunner(ReasoningRunner):
             self._checkpoint_manager.abort()
             raise
         finally:
-            self._stop_managed_env_server()
+            self._env_server.stop()
             for tool_worker in self.tool_workers:
                 tool_worker.stop_server()
             global_pbar.close()

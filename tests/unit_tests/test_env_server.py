@@ -2179,7 +2179,7 @@ def test_reset_fork_cancel_race_atomic_cleanup_and_fork_task_preservation():
                     await reset_task
                 assert err.value.status == 410
                 assert srv._pool.envs[0].owner_id is None
-                assert srv._pool.envs[0].sandbox is None
+                assert not srv._pool.envs[0].sandboxes
                 assert len(created) == 1
                 assert not await created[0].health()
                 assert (
@@ -2202,7 +2202,7 @@ def test_reset_fork_cancel_race_atomic_cleanup_and_fork_task_preservation():
                     await fork_task
                 assert fork_err.value.status == 409
                 assert all(
-                    e.owner_id is None and e.sandbox is None for e in srv._pool.envs
+                    e.owner_id is None and not e.sandboxes for e in srv._pool.envs
                 )
                 for sb in created:
                     assert not await sb.health()
@@ -2789,7 +2789,9 @@ def test_review_lifecycle_concurrency_shards_task_sandbox_and_plain_overrides(
             sandbox="local",
         ).to_dict(),
         "num_envs": 4,
-        "sandbox": LocalSandbox().to_config(),
+        "sandbox": SandboxRegistry.serialize_blueprints(
+            {"default": LocalSandbox()}, named=False
+        ),
         "dir": str(tmp_path / "rlinf_root"),
         "warm_size": 0,
         "env_cfg": None,
@@ -3027,7 +3029,7 @@ def test_review_lifecycle_concurrency_shards_task_sandbox_and_plain_overrides(
             sandbox=ContainerSandbox(image="repo/{task_id}:latest"),
             warm_size=1,
         ) as srv:
-            assert len(srv._runtime.warm_sandboxes) == 0
+            assert srv.warm_count == 0
 
         # F8c: task-independent sandboxes pop warm pool, reuse across options changes,
         # and recycle back into the warm pool on release.
@@ -3037,14 +3039,14 @@ def test_review_lifecycle_concurrency_shards_task_sandbox_and_plain_overrides(
         async with EnvServer.from_manifest(
             warm_manifest, num_envs=2, sandbox=LocalSandbox(), warm_size=2
         ) as srv:
-            assert len(srv._runtime.warm_sandboxes) == 2
+            assert srv.warm_count == 2
             async with srv.client() as c:
                 _, info1 = await c.reset(options={"instruction": "solve task 1"})
-                assert len(srv._runtime.warm_sandboxes) == 1
+                assert srv.warm_count == 1
                 _, info2 = await c.reset(options={"instruction": "solve task 2"})
                 assert info2["workdir"] == info1["workdir"]
-                assert len(srv._runtime.warm_sandboxes) == 1
-            assert len(srv._runtime.warm_sandboxes) == 2
+                assert srv.warm_count == 1
+            assert srv.warm_count == 2
 
     asyncio.run(_run_async_checks())
 
@@ -3210,10 +3212,10 @@ def test_collocated_placement_container_isolation_teardown_shield_phase_and_asyn
             warm_size=1,
         ) as srv:
             assert started_cids == ["cid-1"]
-            assert len(srv._runtime.warm_sandboxes) == 1
+            assert srv.warm_count == 1
             async with srv.client() as c:
                 await c.reset()
-                sb1 = srv._pool.envs[0].sandbox
+                sb1 = srv._pool.envs[0].sandboxes.get("default")
                 assert sb1 is not None and sb1.container_id == "cid-1"
                 assert sb1.is_recyclable() is True
                 await c.exec("echo hi > /tmp/ep1")
@@ -3222,15 +3224,16 @@ def test_collocated_placement_container_isolation_teardown_shield_phase_and_asyn
                 # Second reset on same client replaces executed container instead of reusing it.
                 await c.reset()
                 assert "cid-1" in removed_cids
-                sb2 = srv._pool.envs[0].sandbox
+                sb2 = srv._pool.envs[0].sandboxes.get("default")
                 assert sb2 is not None and sb2.container_id != "cid-1"
                 await c.exec("echo hi2 > /tmp/ep2")
             # Release closed executed container cid-2 and replenished warm pool with a fresh cid.
             assert "cid-2" in removed_cids
             if srv._runtime.warm_refill_task is not None:
                 await srv._runtime.warm_refill_task
-            assert len(srv._runtime.warm_sandboxes) == 1
-            assert srv._runtime.warm_sandboxes[0].container_id not in removed_cids
+            warm_default = srv._runtime.warm_sandboxes_by_role.get("default", [])
+            assert len(warm_default) == 1
+            assert warm_default[0].container_id not in removed_cids
 
         # F4: EnvServer.close() shields and awaits in-flight reaper teardown
         close_started = asyncio.Event()
@@ -5744,7 +5747,7 @@ def test_env_server_sandbox_modes_venv_process_sandbox_and_injected_sandbox(
         )
         async with EnvServer.from_yaml(top_yaml, split="train") as top_srv:
             assert top_srv.warm_count == 1
-            assert isinstance(top_srv._sandbox_blueprint, LocalSandbox)
+            assert isinstance(top_srv._sandbox_blueprints["default"], LocalSandbox)
 
     asyncio.run(_run())
 
@@ -6221,8 +6224,9 @@ def test_process_consolidation_audit_regressions(tmp_path: Path):
             spec_proc = tmp_path / "spec_proc.json"
             offload_proc_srv.write_launch_spec(spec_proc)
             spec_data = json.loads(spec_proc.read_text(encoding="utf-8"))
-            assert spec_data["sandbox"]["type"] == "process"
-            assert spec_data["sandbox"]["num_threads"] == 2
+            assert spec_data["sandbox"]["named"] is False
+            assert spec_data["sandbox"]["sandbox"]["type"] == "process"
+            assert spec_data["sandbox"]["sandbox"]["num_threads"] == 2
             proc_env = _EnvInspector.find_process_env(
                 offload_proc_srv._pool.envs[0].env
             )
@@ -7060,7 +7064,7 @@ def test_launch_spec_sandbox_inheritance_phase_rollback_start_close_race_and_con
     rebuilt_explicit = EnvServer.from_manifest(
         EnvManifest.from_dict(explicit_spec["manifest"]),
         num_envs=explicit_spec["num_envs"],
-        sandbox=SandboxRegistry.from_config(explicit_spec["sandbox"]),
+        sandbox=SandboxRegistry.deserialize_blueprints(explicit_spec["sandbox"]),
         env_cfg=explicit_spec["env_cfg"],
         dir=tmp_path,
     )
@@ -7148,7 +7152,7 @@ def test_launch_spec_sandbox_inheritance_phase_rollback_start_close_race_and_con
         assert racing_srv._started is False
         assert racing_srv._http_server is None
         assert racing_srv._pool.reaper_task is None
-        assert len(racing_srv._runtime.warm_sandboxes) == 0
+        assert racing_srv.warm_count == 0
         with pytest.raises(RuntimeError, match="closed during startup"):
             await start_task
 
@@ -8513,7 +8517,9 @@ def test_clean_review_f1_to_f11_regressions(
         )
         cluster_srv = EnvServer.from_manifest(worker_manifest, cluster=_FakeCluster())
         assert probe_calls["count"] == 0
-        assert isinstance(cluster_srv._sandbox_blueprint, _UnavailableWorkerOnlySandbox)
+        assert isinstance(
+            cluster_srv._sandbox_blueprints["default"], _UnavailableWorkerOnlySandbox
+        )
         with pytest.raises(RuntimeError, match="worker-only binary missing"):
             EnvServer.from_manifest(worker_manifest)
         assert probe_calls["count"] == 1
@@ -10006,7 +10012,7 @@ def test_review_r6_invariants_physical_real_device_lease_fork_fault_watchdog_and
             async with srv_crash.client() as c_crash1:
                 o_before, _ = await c_crash1.reset()
                 pid_before = o_before["pid"]
-                host_sb = srv_crash._pool.envs[0].sandbox
+                host_sb = srv_crash._pool.envs[0].sandboxes.get("default")
                 assert host_sb is not None and await host_sb.health() is True
                 with pytest.raises(RPCError):
                     await c_crash1.step("crash")
@@ -10485,7 +10491,7 @@ def test_review_r7_concurrency_sandbox_kill_daemon_fork_cwd_health_and_point_rea
                 obs_k1, _ = await c_k1.reset()
                 pid_k1 = obs_k1["pid"]
                 proc_env1 = kill_srv._pool.envs[0].env
-                sb1 = kill_srv._pool.envs[0].sandbox
+                sb1 = kill_srv._pool.envs[0].sandboxes.get("default")
                 assert proc_env1 is not None and sb1 is not None
                 assert proc_env1.is_healthy is True and await sb1.health() is True
                 os.kill(pid_k1, signal.SIGKILL)
@@ -10919,7 +10925,7 @@ def test_review_r8_fork_preclaim_double_cancel_pause_race_deferred_close_and_fau
         try:
             async with deferred_srv.client() as c_def:
                 await c_def.reset()
-                sb_ref = deferred_srv._pool.envs[0].sandbox
+                sb_ref = deferred_srv._pool.envs[0].sandboxes.get("default")
                 assert sb_ref is not None and sb_ref.workdir is not None
                 sb_workdir = sb_ref.workdir
                 step_task = asyncio.create_task(c_def.step(1))
@@ -13964,7 +13970,7 @@ def test_agent_env_multi_sandbox_lifecycle_fork_and_group_views():
                     "db": {"pg": "127.0.0.1:5432"},
                 }
                 assert info["endpoints"] == c.endpoints
-                assert "setup" not in c._methods
+                assert "setup" not in srv.allowed_methods
 
                 with pytest.raises(RPCError, match="multiple sandboxes"):
                     await c.exec(["echo", "hi"])
@@ -14034,44 +14040,68 @@ def test_agent_env_multi_sandbox_lifecycle_fork_and_group_views():
 
 
 def test_agent_env_yaml_and_installer(tmp_path: Path):
-    """Multi-sandbox YAML/compression, EnvInstaller multi-role artifacts, and fork fail-fast."""
-    from dataclasses import replace
+    """Multi-sandbox YAML/compression, explicit blueprint codec, EnvInstaller artifacts, and fork fail-fast."""
+    import json
 
     from rlinf.envs import (
         BwrapSandbox,
-        ContainerSandbox,
         EnvInstaller,
         EnvRegistry,
         LocalSandbox,
+        SandboxRegistry,
         register_env,
     )
+    from rlinf.envs.sandbox.base import ArtifactRef
 
     reg_name = f"appdb_yaml_{uuid.uuid4().hex[:8]}"
     register_env(reg_name, sandbox={"app": "local", "db": "local"}, override=True)(
         _MultiSandboxAppDbEnv
     )
+    art_sb_name = f"image_art_sb_{uuid.uuid4().hex[:8]}"
+
+    class _ImageArtifactSandbox(LocalSandbox):
+        def prepare(self, manifest: EnvManifest, env_dir: Path) -> ArtifactRef:
+            del manifest
+            return ArtifactRef(
+                path=env_dir / "img_marker",
+                image="app:v1",
+                metadata={"driver": "custom"},
+            )
+
+    SandboxRegistry.register(art_sb_name, _ImageArtifactSandbox)
 
     async def _run():
         try:
+            # Explicit blueprint codec preserves role names including "type".
+            payload = SandboxRegistry.serialize_blueprints(
+                {"type": LocalSandbox(ports={"http": 8000}), "db": LocalSandbox()},
+                named=True,
+            )
+            restored = SandboxRegistry.deserialize_blueprints(payload)
+            assert isinstance(restored, dict) and set(restored) == {"type", "db"}
+            assert restored["type"].ports == {"http": 8000}
+
             installer = EnvInstaller(env_dir=tmp_path / "inst")
             plan = installer.resolve_plan(reg_name)
             assert plan.manifest.sandbox == {"app": "local", "db": "local"}
             assert (await installer.verify(reg_name)).passed is True
 
-            # Multi-sandbox _provision_slot preserves per-role ArtifactRef metadata and image.
-            record, artifact = installer._provision_slot(
-                replace(
-                    plan,
-                    sandbox={
-                        "app": ContainerSandbox(image="app:v1"),
-                        "db": LocalSandbox(),
-                    },
-                ),
-                now=0.0,
+            # Public install() persists per-role sandbox metadata and image in registry.json.
+            plan_art = installer.resolve_plan(
+                reg_name,
+                sandbox={"app": _ImageArtifactSandbox(), "db": LocalSandbox()},
             )
-            assert record.sandbox == {"app": "container", "db": "local"}
-            assert artifact.image == "app:v1"
-            assert set(artifact.metadata["sandboxes"].keys()) == {"app", "db"}
+            record, _ = installer.install(plan_art, verify=False)
+            assert record.sandbox == {"app": art_sb_name, "db": "local"}
+            reg_data = json.loads(
+                (tmp_path / "inst" / "registry.json").read_text(encoding="utf-8")
+            )
+            env_entry = reg_data["envs"][reg_name]
+            assert env_entry["artifact"]["image"] == "app:v1"
+            assert set(env_entry["artifact"]["metadata"]["sandboxes"].keys()) == {
+                "app",
+                "db",
+            }
 
             yaml_map = tmp_path / "multi_map.yaml"
             yaml_map.write_text(
@@ -14091,13 +14121,14 @@ def test_agent_env_yaml_and_installer(tmp_path: Path):
                 encoding="utf-8",
             )
             async with EnvServer.from_yaml(yaml_map, split="train") as y_srv:
-                assert y_srv._compression == "lz4"
-                async with y_srv.client() as yc:
+                assert y_srv.compression == "lz4"
+                async with EnvClient(y_srv.url, transport="http-frame") as yc:
                     await yc.reset(options={"token": "from_yaml"})
                     assert yc.endpoints["app"] == {"http": "127.0.0.1:8000"}
                     assert yc.endpoints["db"] == {"pg": "127.0.0.1:5432"}
         finally:
             EnvRegistry.unregister(reg_name)
+            SandboxRegistry.unregister(art_sb_name)
 
         # AgentEnv without get_state/load_state fails fast on fork().
         code_sb: Sandbox = (
@@ -14125,8 +14156,7 @@ def test_tool_decorator_schema_and_binding():
     """@tool JSON Schema generation, staticmethod/classmethod composition, **kwargs, and MRO shadowing."""
     from typing import Literal
 
-    from rlinf.envs import AgentEnv, local_only, tool
-    from rlinf.envs.agent_env import collect_tools
+    from rlinf.envs import AgentEnv, ToolSpec, local_only, tool
     from rlinf.envs.mcp import MCPInvalidParamsError
 
     class _SchemaEnv(AgentEnv):
@@ -14164,7 +14194,7 @@ def test_tool_decorator_schema_and_binding():
             """Accept arbitrary keyword options."""
             return {"a": a, **extra}
 
-    by_name = {spec.name: spec for spec in collect_tools(_SchemaEnv)}
+    by_name = {spec.name: spec for spec in ToolSpec.collect(_SchemaEnv)}
     assert set(by_name) == {"search", "static_add", "cls_name", "flex"}
     search_spec = by_name["search"]
     assert search_spec.description == "Search items by query."
@@ -14192,7 +14222,7 @@ def test_tool_decorator_schema_and_binding():
         async def search(self, query: str) -> list[str]:  # type: ignore[override]
             return [query]
 
-    assert "search" not in {s.name for s in collect_tools(_OverrideWithoutToolEnv)}
+    assert "search" not in {s.name for s in ToolSpec.collect(_OverrideWithoutToolEnv)}
 
     class _PosOnlyEnv(AgentEnv):
         async def setup(self, sample: dict[str, Any]) -> str:
@@ -14206,7 +14236,7 @@ def test_tool_decorator_schema_and_binding():
             return x
 
     with pytest.raises(TypeError, match="positional-only"):
-        collect_tools(_PosOnlyEnv)
+        ToolSpec.collect(_PosOnlyEnv)
 
     with pytest.raises(ValueError, match="cannot combine @tool with @local_only"):
 
@@ -14226,7 +14256,7 @@ def test_tool_decorator_schema_and_binding():
 def test_mcp_streamable_http_protocol():
     """Live MCP Streamable HTTP (2025-03-26) routing, error semantics, batching, and DELETE ownership."""
     from rlinf.envs import AgentEnv, LocalSandbox
-    from rlinf.envs.mcp import MCP_PROTOCOL_VERSION
+    from rlinf.envs.mcp import MCPDispatcher
 
     class _NoToolsEnv(AgentEnv):
         async def setup(self, sample: dict[str, Any]) -> str:
@@ -14270,7 +14300,7 @@ def test_mcp_streamable_http_protocol():
                 ) as resp:
                     assert (await resp.json())["result"][
                         "protocolVersion"
-                    ] == MCP_PROTOCOL_VERSION
+                    ] == MCPDispatcher.PROTOCOL_VERSION
                 async with http.post(
                     mcp_url,
                     json={"jsonrpc": "2.0", "method": "notifications/initialized"},
