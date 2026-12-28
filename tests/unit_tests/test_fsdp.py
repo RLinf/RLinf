@@ -2306,31 +2306,28 @@ class _CausalLanguageModel(nn.Module):
 
 
 def _multi_turn_actor(dynamic):
-    from contextlib import nullcontext
     from types import SimpleNamespace
 
-    from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
+    from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActorCore
 
-    actor = object.__new__(MAFSDPActor)
-    actor._payload_channels = None
-    actor._mm_image_cache = {}
-    actor._blob_client_pool = None
-    actor.torch_platform = torch.cpu
-    actor.reinpp_kl_beta = 0.0
-    actor.enable_dynamic_batch_size = dynamic
-    actor.max_tokens_per_mbs = 20
-    actor.tokenizer = SimpleNamespace(eos_token_id=0)
-    actor.amp_context = nullcontext()
-    actor.entropy_op_type = "torch"
-    actor.cfg = OmegaConf.create(
-        {
-            "algorithm": {
-                "sampling_params": {"temperature": 0.8},
-                "logprob_forward_micro_batch_size": 3,
-            },
-            "actor": {"model": {"encoder_seq_length": 32}},
-        }
+    actor = MAFSDPActorCore(
+        OmegaConf.create(
+            {
+                "algorithm": {
+                    "sampling_params": {"temperature": 0.8},
+                    "logprob_forward_micro_batch_size": 3,
+                    "entropy_op_type": "torch",
+                },
+                "actor": {"model": {"encoder_seq_length": 32}},
+                "runner": {
+                    "enable_dynamic_batch_size": dynamic,
+                    "max_tokens_per_mbs": 20,
+                },
+            }
+        ),
+        create_blob_pool=False,
     )
+    actor.tokenizer = SimpleNamespace(eos_token_id=0)
     torch.manual_seed(42)
     actor.model = _CausalLanguageModel()
     return actor
@@ -2751,10 +2748,7 @@ def test_multi_turn_fsdp_forwards_extra_fields_and_algorithm_cfg():
 
 
 def test_single_turn_fsdp_forwards_algorithm_cfg_to_custom_advantage(monkeypatch):
-    from contextlib import nullcontext
-
     from rlinf.algorithms.registry import ADV_REGISTRY, register_advantage
-    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
 
     captured = {}
 
@@ -2777,24 +2771,21 @@ def test_single_turn_fsdp_forwards_algorithm_cfg_to_custom_advantage(monkeypatch
             None,
         )
 
-    actor = object.__new__(FSDPActor)
-    actor.cfg = OmegaConf.create(
-        {
-            "algorithm": {
-                "adv_type": "test_fsdp_single_turn_custom",
-                "group_size": 2,
-                "custom_scale": 1.5,
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActorCore
+
+    actor = FSDPActorCore(
+        OmegaConf.create(
+            {
+                "algorithm": {
+                    "adv_type": "test_fsdp_single_turn_custom",
+                    "group_size": 2,
+                    "custom_scale": 1.5,
+                },
+                "runner": {"task_type": "reasoning"},
             }
-        }
+        )
     )
-    actor.task_type = "reasoning"
     actor.response_len = 3
-    actor.reinpp_kl_beta = 0.0
-    actor.kl_penalty_type = "low_var_kl"
-    actor._accelerator_type = None
-    actor._timer_metrics = {}
-    actor.worker_timer = lambda *_args, **_kwargs: nullcontext()
-    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
 
     batch = {
         "rewards": torch.tensor([1.0, 3.0]),
@@ -4365,7 +4356,6 @@ def test_fsdp_actors_forward_algorithm_cfg_and_seq_mean_token_sum_norm(monkeypat
     )
     from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
     from rlinf.scheduler import Worker
-    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
 
     monkeypatch.setattr(Worker, "torch_device_type", "cpu")
     monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
@@ -4427,44 +4417,32 @@ def test_fsdp_actors_forward_algorithm_cfg_and_seq_mean_token_sum_norm(monkeypat
             for p in ma_actor.model.parameters()
         )
 
-        # 2. Single-turn FSDPActor
-        from contextlib import nullcontext
+        # 2. Single-turn FSDPActorCore
+        from rlinf.workers.actor.fsdp_actor_worker import FSDPActorCore
 
-        st_actor = object.__new__(FSDPActor)
-        st_actor.torch_platform = torch.cpu
-        st_actor.amp_context = nullcontext()
-        st_actor.entropy_op_type = "torch"
-        st_actor.cfg = OmegaConf.create(
-            {
-                "algorithm": {
-                    "loss_type": "test_fsdp_custom_cfg_loss",
-                    "loss_agg_func": "seq-mean-token-sum-norm",
-                    "loss_agg_norm_constant": 8.0,
-                    "ratio_clip_eps": 0.2,
-                    "custom_weight": 0.5,
-                    "sampling_params": {"temperature": 1.0},
-                },
-                "runner": {"seq_length": 12},
-            }
+        st_actor = FSDPActorCore(
+            OmegaConf.create(
+                {
+                    "algorithm": {
+                        "loss_type": "test_fsdp_custom_cfg_loss",
+                        "loss_agg_func": "seq-mean-token-sum-norm",
+                        "loss_agg_norm_constant": 8.0,
+                        "ratio_clip_eps": 0.2,
+                        "custom_weight": 0.5,
+                        "entropy_op_type": "torch",
+                        "sampling_params": {"temperature": 1.0},
+                    },
+                    "actor": {"model": {"encoder_seq_length": 12}},
+                    "data": {"max_prompt_length": 6},
+                    "runner": {"seq_length": 12, "max_tokens_per_mbs": 64},
+                }
+            )
         )
-        st_actor.task_type = "reasoning"
-        st_actor.response_len = 6
         st_actor.gradient_accumulation = 1
-        st_actor.calculate_entropy = st_actor.calculate_entropy_loss = False
-        st_actor.kl_beta = 0.0
-        st_actor.kl_penalty_type = "low_var_kl"
-        st_actor.max_tokens_per_mbs = 64
-        st_actor.enable_dynamic_batch_size = False
-        st_actor.variable_seq_lengths = False
         st_actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
         st_actor._strategy = FSDPStrategy(
             OmegaConf.create({"fsdp_config": {"enable_gradient_accumulation": False}}),
             1,
-        )
-        st_actor.loss_agg_func = get_loss_agg_func(
-            st_actor.cfg.algorithm.loss_agg_func,
-            algorithm_cfg=st_actor.cfg.algorithm,
-            default_norm_constant=st_actor.response_len,
         )
         torch.manual_seed(42)
         st_actor.model = _CausalLanguageModel()
@@ -4586,8 +4564,6 @@ def test_embodied_fsdp_actor_forwards_algorithm_cfg_to_policy_loss(monkeypatch):
 
 
 def test_fsdp_actors_forward_ref_rollout_logprobs_and_handle_is_fix(monkeypatch):
-    from contextlib import nullcontext
-
     from rlinf.algorithms.registry import (
         LOSS_REGISTRY,
         get_loss_agg_func,
@@ -4596,7 +4572,6 @@ def test_fsdp_actors_forward_ref_rollout_logprobs_and_handle_is_fix(monkeypatch)
     from rlinf.algorithms.utils import apply_importance_sampling_correction
     from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
     from rlinf.scheduler import Worker
-    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
 
     monkeypatch.setattr(Worker, "torch_device_type", "cpu")
     monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
@@ -4626,42 +4601,36 @@ def test_fsdp_actors_forward_ref_rollout_logprobs_and_handle_is_fix(monkeypatch)
         return loss, {"actor/policy_loss": loss.detach()}
 
     try:
-        # 1. Single-turn FSDPActor
-        st_actor = object.__new__(FSDPActor)
-        st_actor.torch_platform = torch.cpu
-        st_actor.amp_context = nullcontext()
-        st_actor.entropy_op_type = "torch"
-        st_actor.cfg = OmegaConf.create(
-            {
-                "algorithm": {
-                    "loss_type": "test_fsdp_stage2_capture",
-                    "loss_agg_func": "token-mean",
-                    "clip_ratio_low": 0.2,
-                    "clip_ratio_high": 0.2,
-                    "clip_ratio_c": None,
-                    "entropy_bonus": 0.0,
-                    "importance_sampling_fix": False,
-                    "importance_sampling_clip": 2.0,
-                    "sampling_params": {"temperature": 1.0},
-                },
-                "runner": {"seq_length": 12},
-            }
+        # 1. Single-turn FSDPActorCore
+        from rlinf.workers.actor.fsdp_actor_worker import FSDPActorCore
+
+        st_actor = FSDPActorCore(
+            OmegaConf.create(
+                {
+                    "algorithm": {
+                        "loss_type": "test_fsdp_stage2_capture",
+                        "loss_agg_func": "token-mean",
+                        "clip_ratio_low": 0.2,
+                        "clip_ratio_high": 0.2,
+                        "clip_ratio_c": None,
+                        "entropy_bonus": 0.0,
+                        "entropy_op_type": "torch",
+                        "importance_sampling_fix": False,
+                        "importance_sampling_clip": 2.0,
+                        "sampling_params": {"temperature": 1.0},
+                    },
+                    "actor": {"model": {"encoder_seq_length": 12}},
+                    "data": {"max_prompt_length": 6},
+                    "runner": {"seq_length": 12, "max_tokens_per_mbs": 64},
+                }
+            )
         )
-        st_actor.task_type = "reasoning"
-        st_actor.response_len = 6
         st_actor.gradient_accumulation = 1
-        st_actor.calculate_entropy = st_actor.calculate_entropy_loss = False
-        st_actor.kl_beta = 0.0
-        st_actor.kl_penalty_type = "low_var_kl"
-        st_actor.max_tokens_per_mbs = 64
-        st_actor.enable_dynamic_batch_size = False
-        st_actor.variable_seq_lengths = False
         st_actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
         st_actor._strategy = FSDPStrategy(
             OmegaConf.create({"fsdp_config": {"enable_gradient_accumulation": False}}),
             1,
         )
-        st_actor.loss_agg_func = get_loss_agg_func("token-mean")
         torch.manual_seed(42)
         st_actor.model = _CausalLanguageModel()
         st_actor.model.train()
@@ -4908,49 +4877,35 @@ def test_embodied_fsdp_actor_honors_clip_ratio_c_and_fallback_across_models(
 
 
 def test_fsdp_and_ma_fsdp_actors_default_omitted_clip_ratio_c_to_none(monkeypatch):
-    from contextlib import nullcontext
-
     from rlinf.algorithms.registry import get_loss_agg_func
     from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
-    from rlinf.scheduler import Worker
-    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
-
-    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
-    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActorCore
 
     loss_name = "test_unified_clip_ratio_c_capture"
     with _capture_policy_loss_clip_kwargs(loss_name) as seen:
-        st_actor = object.__new__(FSDPActor)
-        st_actor.torch_platform = torch.cpu
-        st_actor.amp_context = nullcontext()
-        st_actor.entropy_op_type = "torch"
-        st_actor.cfg = OmegaConf.create(
-            {
-                "algorithm": {
-                    "loss_type": loss_name,
-                    "loss_agg_func": "token-mean",
-                    "clip_ratio_low": 0.2,
-                    "clip_ratio_high": 0.2,
-                    "sampling_params": {"temperature": 1.0},
-                },
-                "runner": {"seq_length": 12},
-            }
+        st_actor = FSDPActorCore(
+            OmegaConf.create(
+                {
+                    "algorithm": {
+                        "loss_type": loss_name,
+                        "loss_agg_func": "token-mean",
+                        "clip_ratio_low": 0.2,
+                        "clip_ratio_high": 0.2,
+                        "entropy_op_type": "torch",
+                        "sampling_params": {"temperature": 1.0},
+                    },
+                    "actor": {"model": {"encoder_seq_length": 12}},
+                    "data": {"max_prompt_length": 6},
+                    "runner": {"seq_length": 12, "max_tokens_per_mbs": 64},
+                }
+            )
         )
-        st_actor.task_type = "reasoning"
-        st_actor.response_len = 6
         st_actor.gradient_accumulation = 1
-        st_actor.calculate_entropy = st_actor.calculate_entropy_loss = False
-        st_actor.kl_beta = 0.0
-        st_actor.kl_penalty_type = "low_var_kl"
-        st_actor.max_tokens_per_mbs = 64
-        st_actor.enable_dynamic_batch_size = False
-        st_actor.variable_seq_lengths = False
         st_actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
         st_actor._strategy = FSDPStrategy(
             OmegaConf.create({"fsdp_config": {"enable_gradient_accumulation": False}}),
             1,
         )
-        st_actor.loss_agg_func = get_loss_agg_func("token-mean")
         st_actor.model = _CausalLanguageModel()
         st_actor.model.train()
         st_batch = {
@@ -8008,31 +7963,38 @@ def _make_single_turn_fsdp_actor(
 ):
     from types import SimpleNamespace
 
-    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActorCore
 
-    actor = object.__new__(FSDPActor)
-    actor.torch_platform = torch.cpu
-    actor.enable_dynamic_batch_size, actor.variable_seq_lengths = dynamic, False
-    actor.max_tokens_per_mbs, actor.micro_batch_size = max_tokens_per_mbs, mbs
-    actor.response_len = 6
-    actor.tokenizer = SimpleNamespace(eos_token_id=0)
-    actor.amp_context, actor.entropy_op_type = nullcontext(), "torch"
-    actor.cfg = OmegaConf.create(
-        {
-            "algorithm": {
-                "sampling_params": {"temperature": 0.8},
-                "ratio_clip_eps": 0.2,
-                "loss_type": "actor",
-                "loss_agg_func": aggregation,
-                "entropy_bonus": entropy_bonus if calculate_entropy else 0.0,
-                "use_valid_token_scale": valid_token_scale,
-                "log_logprob_diagnostics": log_logprob_diagnostics,
-            },
-            "actor": {"model": {"encoder_seq_length": 12}},
-            "data": {"max_prompt_length": 6},
-            "runner": {"seq_length": 12},
-        }
+    actor = FSDPActorCore(
+        OmegaConf.create(
+            {
+                "algorithm": {
+                    "sampling_params": {"temperature": 0.8},
+                    "ratio_clip_eps": 0.2,
+                    "loss_type": "actor",
+                    "loss_agg_func": aggregation,
+                    "entropy_bonus": entropy_bonus if calculate_entropy else 0.0,
+                    "entropy_op_type": "torch",
+                    "use_valid_token_scale": valid_token_scale,
+                    "log_logprob_diagnostics": log_logprob_diagnostics,
+                },
+                "actor": {
+                    "micro_batch_size": mbs,
+                    "model": {
+                        "encoder_seq_length": 12,
+                        "variable_seq_lengths": False,
+                    },
+                },
+                "data": {"max_prompt_length": 6},
+                "runner": {
+                    "seq_length": 12,
+                    "enable_dynamic_batch_size": dynamic,
+                    "max_tokens_per_mbs": max_tokens_per_mbs,
+                },
+            }
+        )
     )
+    actor.tokenizer = SimpleNamespace(eos_token_id=0)
     torch.manual_seed(42)
     actor.model = _CausalLanguageModel()
     actor.model.train()

@@ -68,6 +68,7 @@ from rlinf.utils.utils import (
 )
 from rlinf.workers.actor.fsdp_actor_worker import (
     FSDPActor,
+    FSDPActorCore,
 )
 from rlinf.workers.rollout.session_server.assembly import receive_rollout_result
 from rlinf.workers.rollout.session_server.payload_disk_store import (
@@ -75,8 +76,8 @@ from rlinf.workers.rollout.session_server.payload_disk_store import (
 )
 
 
-class MAFSDPActor(FSDPActor):
-    """FSDP actor for multi-agent dynamic rollouts."""
+class MAFSDPActorCore(FSDPActorCore):
+    """Pure-Python FSDP actor core for multi-agent dynamic rollouts."""
 
     _score_centering: bool = False
     _dummy_visual_rows: Optional[
@@ -93,48 +94,65 @@ class MAFSDPActor(FSDPActor):
 
     def __init__(
         self,
-        cfg: DictConfig,
-        placement: ModelParallelComponentPlacement,
+        cfg: Optional[DictConfig] = None,
+        placement: Optional[ModelParallelComponentPlacement] = None,
         cfg_fsdp: Optional[DictConfig] = None,
+        *,
+        create_blob_pool: bool = True,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(cfg, placement, cfg_fsdp)
+        super().__init__(cfg, placement, cfg_fsdp, **kwargs)
+        self._init_ma_state(placement, create_blob_pool=create_blob_pool)
+
+    def _init_ma_state(
+        self,
+        placement: Optional[ModelParallelComponentPlacement],
+        *,
+        create_blob_pool: bool = True,
+    ) -> None:
         # Set by run_training for the duration of get_step_batch and read by
         # _receive_rollout_result.
         self._payload_channels: Optional[list[Channel]] = None
         self._mm_processor = None
         self._mm_image_cache: dict[Any, Any] = {}
-        self._blob_client_pool = PayloadBlobClientPool()
+        self._blob_client_pool = PayloadBlobClientPool() if create_blob_pool else None
         self._dummy_visual_rows = None
-        self.is_dynamic_rollout_batch = self.cfg.agentloop.is_dynamic_rollout_batch
+        agentloop_cfg = self.cfg.get("agentloop", {}) or {}
+        algo_cfg = self.cfg.get("algorithm", {}) or {}
+        actor_cfg = self.cfg.get("actor", {}) or {}
+
+        self.is_dynamic_rollout_batch = bool(
+            agentloop_cfg.get("is_dynamic_rollout_batch", True)
+        )
         assert self.is_dynamic_rollout_batch, (
             "MAFSDPActor requires agentloop.is_dynamic_rollout_batch=True"
         )
         self.placement = placement
-        assert self.placement.placement_mode in (
-            PlacementMode.COLLOCATED,
-            PlacementMode.DISAGGREGATED,
-        ), (
-            "Multi-agent FSDP actor supports only collocated or disaggregated "
-            f"placement, got {self.placement.placement_mode}"
-        )
-        if self.cfg.algorithm.get("importance_sampling_fix", False):
+        if self.placement is not None:
+            assert self.placement.placement_mode in (
+                PlacementMode.COLLOCATED,
+                PlacementMode.DISAGGREGATED,
+            ), (
+                "Multi-agent FSDP actor supports only collocated or disaggregated "
+                f"placement, got {self.placement.placement_mode}"
+            )
+        if algo_cfg.get("importance_sampling_fix", False):
             raise ValueError(
                 "importance_sampling_fix is not supported for dynamic rollout batch"
             )
-        loss_scales = self.cfg.algorithm.get("loss_scales", [])
+        loss_scales = algo_cfg.get("loss_scales", [])
         self.loss_scale_fns = get_loss_scales(loss_scales)
-        self.pack_traj = self.cfg.actor.get("pack_traj", True)
-        self._score_centering = bool(self.cfg.algorithm.get("score_centering", False))
+        self.pack_traj = bool(actor_cfg.get("pack_traj", True))
+        self._score_centering = bool(algo_cfg.get("score_centering", False))
 
     def _use_streaming_pipeline(self) -> bool:
         """MAFSDPActor gathers the full step batch instead of streaming chunks."""
         return False
 
-    def _shutdown(self, unregister: bool = True):
-        try:
+    def close_blob_pool(self) -> None:
+        """Close the payload blob client pool idempotently."""
+        if self._blob_client_pool is not None:
             self._blob_client_pool.close()
-        finally:
-            super()._shutdown(unregister=unregister)
 
     def _preserve_row_mean(self) -> bool:
         """Keep per-row normalization when row-level or pack-traj scaling is active.
@@ -950,3 +968,55 @@ class MAFSDPActor(FSDPActor):
                     batch["returns"] = [row.detach().cpu() for row in returns]
 
         return batch
+
+
+class MAFSDPActor(FSDPActor, MAFSDPActorCore):
+    """FSDP actor for multi-agent dynamic rollouts."""
+
+    def __init__(
+        self,
+        cfg: DictConfig,
+        placement: ModelParallelComponentPlacement,
+        cfg_fsdp: Optional[DictConfig] = None,
+    ) -> None:
+        FSDPActor.__init__(self, cfg, placement, cfg_fsdp)
+        self._init_ma_state(placement, create_blob_pool=True)
+
+    def _shutdown(self, unregister: bool = True):
+        try:
+            self.close_blob_pool()
+        finally:
+            super()._shutdown(unregister=unregister)
+
+    def run_inference(
+        self,
+        input_channel: Channel,
+        output_channel: Channel,
+        compute_ref_logprobs: bool,
+        do_offload: bool = False,
+    ) -> None:
+        return MAFSDPActorCore.run_inference(
+            self,
+            input_channel,
+            output_channel,
+            compute_ref_logprobs,
+            do_offload=do_offload,
+        )
+
+    def run_training(
+        self,
+        input_channel: Channel,
+        do_offload: bool = False,
+        payload_channels: Optional[list[Channel]] = None,
+    ) -> tuple[dict, list]:
+        return MAFSDPActorCore.run_training(
+            self,
+            input_channel,
+            do_offload=do_offload,
+            payload_channels=payload_channels,
+        )
+
+    def compute_advantages_and_returns(
+        self, batch: DynamicActorBatch
+    ) -> DynamicActorBatch:
+        return MAFSDPActorCore.compute_advantages_and_returns(self, batch)

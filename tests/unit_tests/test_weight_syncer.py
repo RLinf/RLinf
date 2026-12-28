@@ -2813,7 +2813,8 @@ def test_actor_weight_dst_mapping_is_a_tuple_sent_as_a_list(
 def test_fsdp_llm_actor_cuda_ipc_weight_sync():
     from types import SimpleNamespace
 
-    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActorCore
 
     sent = []
     events = []
@@ -2822,22 +2823,28 @@ def test_fsdp_llm_actor_cuda_ipc_weight_sync():
     sender, receiver = ctx.Pipe()
     process = ctx.Process(target=_receive_test_cuda_weight_buckets, args=(receiver,))
 
-    class LocalActor(FSDPActor):
+    class LocalActor(FSDPModelManager, FSDPActorCore):
         """Exercise actor synchronization with a pipe to the IPC receiver."""
 
         def __init__(self):
-            self._cfg = OmegaConf.create({"model": {}, "sync_precision": "bf16"})
-            self._component_placement = None
-            self._rank = 0
-            self._rollout_group_name = "RolloutGroup"
-            self._logger = logging.getLogger(__name__)
-            self._stacklevel = 1
-            self.is_pipeline = False
-            self.is_disaggregated = False
-            self.enable_offload = False
-            self.device = Worker.torch_platform.current_device()
+            FSDPActorCore.__init__(
+                self,
+                OmegaConf.create(
+                    {
+                        "rollout": {"group_name": "RolloutGroup"},
+                        "actor": {
+                            "model": {},
+                            "sync_precision": "bf16",
+                            "sync_bucket_capacity": 32,
+                            "enable_offload": False,
+                        },
+                    }
+                ),
+                rank=0,
+                device=Worker.torch_platform.current_device(),
+                logger=logging.getLogger(__name__),
+            )
             self.model = _TinyWeightSyncModel().to(self.device)
-            self.bucket_capacity = 32
             self._weight_dst_rank_in_rollout = (0, 0)
 
         def get_model_state_dict(self, cpu_offload, full_state_dict):
@@ -2865,7 +2872,7 @@ def test_fsdp_llm_actor_cuda_ipc_weight_sync():
     process.start()
     receiver.close()
     try:
-        inspect.unwrap(FSDPActor.sync_model_to_rollout)(actor)
+        actor.sync_model_to_rollout()
         sender.send(None)
         process.join(timeout=30)
         assert process.exitcode == 0
@@ -6199,18 +6206,21 @@ class TestMegatronSGLangWeightSync:
 def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
     """Disaggregated non-pipeline actors (e.g. MAFSDPActor) must pass flat target
     ranks and disable CUDA IPC when syncing weights to rollout."""
-    import inspect
 
     import rlinf.workers.actor.fsdp_actor_worker as fsdp_actor_mod
 
     monkeypatch.setattr(fsdp_actor_mod, "clear_memory", lambda sync=False: None)
-    FSDPActor = fsdp_actor_mod.FSDPActor
+    FSDPActorCore = fsdp_actor_mod.FSDPActorCore
 
     captured: dict = {}
-    worker = FSDPActor.__new__(FSDPActor)
-    worker._cfg = OmegaConf.create({})
-    worker._rollout_group_name = "RolloutGroup"
-    worker.enable_offload = False
+    worker = FSDPActorCore(
+        OmegaConf.create(
+            {
+                "rollout": {"group_name": "RolloutGroup"},
+                "actor": {"enable_offload": False},
+            }
+        )
+    )
     worker.is_disaggregated = True
     worker.is_pipeline = False
     worker._weight_dst_rank_in_rollout = [(0, 0), (1, 0)]
@@ -6226,7 +6236,7 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
         )
     )
 
-    inspect.unwrap(FSDPActor.sync_model_to_rollout)(worker)
+    worker.sync_model_to_rollout()
     assert captured == {
         "group_name": "RolloutGroup",
         "targets": [(0, 0), (1, 0)],
@@ -6237,7 +6247,7 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
     captured.clear()
     worker.is_disaggregated = False
     worker._weight_dst_rank_in_rollout = (0, 0)
-    inspect.unwrap(FSDPActor.sync_model_to_rollout)(worker)
+    worker.sync_model_to_rollout()
     assert captured == {
         "group_name": "RolloutGroup",
         "targets": [(0, 0)],
@@ -7848,7 +7858,6 @@ def test_materialize_tensors_coalesced_dtensor_and_bucket_sizing(tmp_path):
 
 def test_fsdp_actor_sync_model_to_rollout_clear_memory_policy(monkeypatch):
     """Disaggregated non-offload and offload paths must skip redundant clear_memory."""
-    import inspect
 
     import rlinf.workers.actor.fsdp_actor_worker as fsdp_actor_mod
 
@@ -7857,14 +7866,19 @@ def test_fsdp_actor_sync_model_to_rollout_clear_memory_policy(monkeypatch):
     monkeypatch.setattr(
         fsdp_actor_mod, "clear_memory", lambda sync=True: clear_calls.append(sync)
     )
-    FSDPActor = fsdp_actor_mod.FSDPActor
+    FSDPActorCore = fsdp_actor_mod.FSDPActorCore
 
     def _make_worker(*, is_disaggregated: bool, enable_offload: bool):
-        worker = FSDPActor.__new__(FSDPActor)
-        worker._cfg = OmegaConf.create({})
-        worker._rollout_group_name = "RolloutGroup"
-        worker.enable_offload = enable_offload
+        worker = FSDPActorCore(
+            OmegaConf.create(
+                {
+                    "rollout": {"group_name": "RolloutGroup"},
+                    "actor": {"enable_offload": enable_offload},
+                }
+            )
+        )
         worker.is_disaggregated = is_disaggregated
+        worker.enable_offload = enable_offload
         worker.is_optimizer_offloaded = True
         worker.is_weight_offloaded = False
         worker._weight_dst_rank_in_rollout = [(0, 0)] if is_disaggregated else (0, 0)
@@ -7874,23 +7888,17 @@ def test_fsdp_actor_sync_model_to_rollout_clear_memory_policy(monkeypatch):
         return worker
 
     # Disaggregated without offload: no clear_memory needed.
-    inspect.unwrap(FSDPActor.sync_model_to_rollout)(
-        _make_worker(is_disaggregated=True, enable_offload=False)
-    )
+    _make_worker(is_disaggregated=True, enable_offload=False).sync_model_to_rollout()
     assert clear_calls == []
     assert offload_calls == []
 
     # Offload enabled: offload_param_and_grad owns cleanup; no duplicate clear_memory.
-    inspect.unwrap(FSDPActor.sync_model_to_rollout)(
-        _make_worker(is_disaggregated=False, enable_offload=True)
-    )
+    _make_worker(is_disaggregated=False, enable_offload=True).sync_model_to_rollout()
     assert offload_calls == [1]
     assert clear_calls == []
 
     # Collocated without offload: still reclaims IPC handles and cached GPU blocks.
-    inspect.unwrap(FSDPActor.sync_model_to_rollout)(
-        _make_worker(is_disaggregated=False, enable_offload=False)
-    )
+    _make_worker(is_disaggregated=False, enable_offload=False).sync_model_to_rollout()
     assert clear_calls == [False]
 
 
