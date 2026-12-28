@@ -151,7 +151,9 @@ class RunnerEnvServer:
         server.start_background(thread_name=f"rlinf-agent-envsrv-{self._split}")
         self._server = server
         if cluster is not None:
-            head_ip = cluster.get_node_ip(0)
+            from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
+
+            head_ip = SocketStreamIO.resolve_local_ip(cluster.get_node_ip(0))
             host_part = (
                 f"[{head_ip}]"
                 if ":" in head_ip and not head_ip.startswith("[")
