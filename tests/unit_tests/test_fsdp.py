@@ -3089,22 +3089,19 @@ def _make_ema_model_manager(
             },
         }
     )
-    mgr = object.__new__(FSDPModelManager)
-    mgr._cfg = cfg
-    mgr._logger = MagicMock()
-    mgr.device = torch.device("cpu")
+    mgr = FSDPModelManager(
+        cfg,
+        init_distributed=False,
+        device=torch.device("cpu"),
+        logger=MagicMock(),
+    )
     mgr.model = model
     mgr.optimizer = torch.optim.SGD(
         [p for p in model.parameters() if p.requires_grad], lr=0.1
     )
     mgr.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(mgr.optimizer, lambda _: 1.0)
     mgr.grad_scaler = torch.amp.GradScaler(enabled=False)
-    mgr.optimizer_steps = 0
-    mgr.critic_warmup_steps = 0
-    mgr.is_weight_offloaded = False
-    mgr.is_optimizer_offloaded = False
     mgr.ema = FSDPEMA.from_config(model, cfg.optim, logger=mgr._logger)
-    mgr._checkpoint_task = FSDPCheckpointTask()
 
     strategy = FSDP2Strategy(cfg, world_size=1)
     strategy.clip_grad_norm_ = MagicMock()
@@ -3321,8 +3318,7 @@ def test_build_lr_scheduler_ignores_legacy_warmup_style_with_warning():
 
     from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
 
-    mgr = object.__new__(FSDPModelManager)
-    mgr._logger = MagicMock()
+    mgr = FSDPModelManager(init_distributed=False, logger=MagicMock())
     param = torch.nn.Parameter(torch.zeros(2))
     optimizer = torch.optim.AdamW([param], lr=1e-3)
     optim_cfg = OmegaConf.create(
@@ -5394,11 +5390,11 @@ def test_fsdp_model_manager_build_optimizer_dispatch_and_validation():
             )
 
     def make_mgr(optim_cfg, fsdp_cfg):
-        mgr = object.__new__(FSDPModelManager)
-        mgr._logger = MagicMock()
-        mgr.store_requires_grad_param_name = []
-        mgr._cfg = OmegaConf.create({"optim": optim_cfg, "fsdp_config": fsdp_cfg})
-        return mgr
+        return FSDPModelManager(
+            OmegaConf.create({"optim": optim_cfg, "fsdp_config": fsdp_cfg}),
+            init_distributed=False,
+            logger=MagicMock(),
+        )
 
     # Existing configs setting optimizer: adam, adamw, null, or omitted all build AdamW.
     for opt_name in ("adam", "adamw", None):
@@ -7414,14 +7410,10 @@ def test_fsdp_model_manager_load_checkpoint_preserves_streamed_adamw(monkeypatch
     p = torch.nn.Parameter(torch.randn(8, dtype=torch.bfloat16, device=device))
     opt = build_adamw([p], eps=1e-8, weight_decay=0.01, streamed_adamw=True)
 
-    mgr = FSDPModelManager.__new__(FSDPModelManager)
-    mgr.is_weight_offloaded = False
-    mgr.is_optimizer_offloaded = False
+    mgr = FSDPModelManager(init_distributed=False)
     mgr.model = torch.nn.Module()
     mgr.optimizer = opt
-    mgr._checkpoint_task = FSDPCheckpointTask()
     mgr.lr_scheduler = MagicMock()
-    mgr.ema = None
 
     fake_platform = MagicMock()
     fake_platform.is_available.return_value = True
@@ -7472,35 +7464,34 @@ def test_fsdp_model_manager_streamed_adamw_ema_and_critic_warmup():
     for p in model.parameters():
         p.grad = torch.ones_like(p)
 
-    mgr = FSDPModelManager.__new__(FSDPModelManager)
-    mgr._cfg = OmegaConf.create(
-        {
-            "optim": {
-                "lr": 1e-3,
-                "value_lr": 1e-3,
-                "adam_beta1": 0.9,
-                "adam_beta2": 0.999,
-                "adam_eps": 1e-8,
-                "weight_decay": 0.0,
-                "streamed_adamw": True,
-                "lr_scheduler": "constant",
-                "total_training_steps": 10,
-            },
-            "fsdp_config": {
-                "sharding_strategy": "full_shard",
-                "grad_scaler": {"enabled": False},
-            },
-        }
+    mgr = FSDPModelManager(
+        OmegaConf.create(
+            {
+                "optim": {
+                    "lr": 1e-3,
+                    "value_lr": 1e-3,
+                    "adam_beta1": 0.9,
+                    "adam_beta2": 0.999,
+                    "adam_eps": 1e-8,
+                    "weight_decay": 0.0,
+                    "streamed_adamw": True,
+                    "lr_scheduler": "constant",
+                    "total_training_steps": 10,
+                },
+                "fsdp_config": {
+                    "sharding_strategy": "full_shard",
+                    "grad_scaler": {"enabled": False},
+                },
+            }
+        ),
+        init_distributed=False,
+        strategy=MagicMock(),
+        logger=MagicMock(),
     )
-    mgr._logger = MagicMock()
     mgr.model = model
     mgr.optimizer = opt
-    mgr.store_requires_grad_param_name = []
-    mgr.optimizer_steps = 0
     mgr.critic_warmup_steps = 1
-    mgr._checkpoint_task = FSDPCheckpointTask()
     mgr.ema = MagicMock()
-    mgr._strategy = MagicMock()
     mgr._strategy.clip_grad_norm_.return_value = 0.5
     mgr.grad_scaler = torch.amp.GradScaler(enabled=False)
 
@@ -8553,16 +8544,18 @@ def test_selective_gradient_checkpointing_ratios_and_safety():
 
     # 3. Skipped submodules (gradient_checkpointing=False, no _gradient_checkpointing_func)
     # are never flipped to True and forward/backward runs cleanly via _configure_gradient_checkpointing.
-    mgr = object.__new__(FSDPModelManager)
-    mgr._logger = MagicMock()
-    mgr._cfg = OmegaConf.create(
-        {
-            "fsdp_config": {
-                "gradient_checkpointing": True,
-                "gradient_checkpointing_use_reentrant": False,
-                "gradient_checkpointing_ratio": 0.5,
+    mgr = FSDPModelManager(
+        OmegaConf.create(
+            {
+                "fsdp_config": {
+                    "gradient_checkpointing": True,
+                    "gradient_checkpointing_use_reentrant": False,
+                    "gradient_checkpointing_ratio": 0.5,
+                }
             }
-        }
+        ),
+        init_distributed=False,
+        logger=MagicMock(),
     )
     composite = _CompositeModel(num_enabled=8, num_skipped=2)
     mgr._configure_gradient_checkpointing(composite)

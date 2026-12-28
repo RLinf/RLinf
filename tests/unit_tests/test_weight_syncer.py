@@ -7664,10 +7664,12 @@ def _materialize_tensors_gloo_worker(rank: int, world_size: int, store_path: str
         # Verify divide_model_to_bucket uses global target-dtype bytes without world_size overcounting.
         from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
 
-        mgr = FSDPModelManager.__new__(FSDPModelManager)
+        mgr = FSDPModelManager(
+            OmegaConf.create({"sync_bucket_capacity": 100}),
+            init_distributed=False,
+        )
         # 2 tensors x (6*4 elems * 2 bytes fp16 = 48 B) = 96 B -> fits in one 100 B bucket
         # (old buggy formula counted 6*4*4*3 = 288 B per tensor -> 2 buckets).
-        mgr.bucket_capacity = 100
         sd = {"w0": dt_even_d0, "w1": dt_even_d0}
         buckets = mgr.divide_model_to_bucket(sd, dtype=torch.float16)
         assert len(buckets) == 1, (
