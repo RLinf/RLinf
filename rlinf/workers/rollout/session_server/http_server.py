@@ -12,37 +12,103 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Lazy FastAPI + uvicorn application builder for :class:`SessionServerWorker`.
-
-Keeping ``fastapi`` and ``uvicorn`` inside this module lets
-:class:`SessionServerWorker` run channel-based workflows and CPU unit tests in
-environments that do not install HTTP server extras.
-"""
+"""HTTP server builder for :class:`SessionServerWorker` over :class:`HTTPServer`."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import json
+from typing import TYPE_CHECKING, Any, Optional
 
-import uvicorn
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from aiohttp import web
 
+from rlinf.scheduler import HTTPServer
 from rlinf.workers.rollout.session_server.agentic_entry import AgenticHttpResponse
 
 if TYPE_CHECKING:
     from rlinf.workers.rollout.session_server.agentic_entry import AgenticEntry
+    from rlinf.workers.rollout.session_server.payload_disk_store import (
+        PayloadDiskStore,
+    )
 
 
-def _to_fastapi_response(response: AgenticHttpResponse) -> Response:
-    """Convert a pure-Python :class:`AgenticHttpResponse` into a FastAPI Response."""
-    if response.is_raw:
-        return Response(
-            content=response.content,
-            status_code=response.status_code,
-            media_type=response.media_type,
-            headers=response.headers,
-        )
-    return JSONResponse(status_code=response.status_code, content=response.content)
+def register_blob_routes(
+    server: HTTPServer,
+    disk_store: PayloadDiskStore,
+) -> None:
+    """Mount local-disk offloaded payload blob routes onto an :class:`HTTPServer`.
+
+    The GET route returns a plain Python dict containing ``torch.Tensor`` leaves
+    (not a ``web.Response``) so :class:`HTTPServer` streams blobs over the
+    binary tensor fast path (shared memory or direct TCP, without extra HTTP
+    wire compression) when called from an RLinf :class:`HTTPClient`.
+    """
+
+    @server.get("/payload-blobs/{token}")
+    async def handle_get_payload_blobs(params: dict[str, str]):
+        token = params["token"]
+        raw_consume = params.get("consume", "1").strip().lower()
+        if raw_consume in ("1", "true", "yes"):
+            consume = True
+        elif raw_consume in ("0", "false", "no"):
+            consume = False
+        else:
+            return web.json_response(
+                {"error": f"Invalid consume flag: {raw_consume!r}"}, status=400
+            )
+
+        keys: Optional[list[str]] = None
+        if "keys" in params and params["keys"]:
+            try:
+                parsed_keys = json.loads(params["keys"])
+                if not isinstance(parsed_keys, list) or not all(
+                    isinstance(k, str) for k in parsed_keys
+                ):
+                    raise ValueError("keys must be a JSON list of strings")
+                keys = parsed_keys
+            except (json.JSONDecodeError, ValueError) as exc:
+                return web.json_response(
+                    {"error": f"Invalid keys parameter: {exc}"}, status=400
+                )
+
+        slices: Optional[dict[str, tuple[int, int]]] = None
+        if "slices" in params and params["slices"]:
+            try:
+                parsed_slices = json.loads(params["slices"])
+                if not isinstance(parsed_slices, dict):
+                    raise ValueError("slices must be a JSON object")
+                slices = {}
+                for blob_key, bounds in parsed_slices.items():
+                    if (
+                        not isinstance(blob_key, str)
+                        or not isinstance(bounds, list)
+                        or len(bounds) != 2
+                        or not all(
+                            type(bound) is int and bound >= 0 for bound in bounds
+                        )
+                        or bounds[0] > bounds[1]
+                    ):
+                        raise ValueError(
+                            f"Invalid slice bounds for {blob_key!r}: {bounds!r}"
+                        )
+                    slices[blob_key] = (bounds[0], bounds[1])
+            except (json.JSONDecodeError, ValueError) as exc:
+                return web.json_response(
+                    {"error": f"Invalid slices parameter: {exc}"}, status=400
+                )
+
+        try:
+            return await disk_store.handle_http_get(
+                token, keys=keys, slices=slices, consume=consume
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+    @server.delete("/payload-blobs/{token}")
+    async def handle_delete_payload_blobs(params: dict[str, str]):
+        deleted = await disk_store.handle_http_delete(params["token"])
+        return {"deleted": deleted}
 
 
 def build_http_server(
@@ -52,56 +118,69 @@ def build_http_server(
     host: str,
     port: int,
     keep_alive_s: int,
-) -> uvicorn.Server:
-    """Build the FastAPI app and uvicorn server bound to ``entry``."""
-    app = FastAPI(title="RLinf-SessionServer", version="1.0.0")
+    disk_store: Optional[PayloadDiskStore] = None,
+) -> HTTPServer:
+    """Build an :class:`HTTPServer` exposing :class:`AgenticEntry` routes."""
+    del keep_alive_s
+    server = HTTPServer(host=host, port=port)
 
-    @app.post("/sessions")
-    async def handle_create_session(raw_request: Request):
-        body = await raw_request.json()
-        return _to_fastapi_response(await entry.create_session(body))
+    def _to_http_response(response: AgenticHttpResponse) -> Any:
+        if response.is_raw:
+            return web.Response(
+                body=response.content,
+                status=response.status_code,
+                content_type=response.media_type,
+                headers=response.headers,
+            )
+        if response.status_code == 200 and not response.headers:
+            return response.content
+        return web.json_response(
+            response.content,
+            status=response.status_code,
+            headers=response.headers,
+        )
 
-    @app.post("/sessions/{sid}/generate")
-    async def handle_generate(sid: str, raw_request: Request):
-        body = await raw_request.json()
-        return _to_fastapi_response(await entry.generate(sid, body))
+    @server.post("/sessions")
+    async def handle_create_session(body: Any):
+        return _to_http_response(await entry.create_session(body or {}))
 
-    @app.post("/sessions/{sid}/v1/chat/completions")
-    async def handle_chat_completions(sid: str, raw_request: Request):
-        body = await raw_request.json()
-        return _to_fastapi_response(await entry.chat_completions(sid, body))
+    @server.post("/sessions/{sid}/generate")
+    async def handle_generate(body: Any, params: dict[str, str]):
+        return _to_http_response(await entry.generate(params["sid"], body or {}))
 
-    @app.post("/sessions/{sid}/close")
-    async def handle_close(sid: str, raw_request: Request):
-        body = await raw_request.json()
-        return _to_fastapi_response(await entry.close_session(sid, body))
+    @server.post("/sessions/{sid}/v1/chat/completions")
+    async def handle_chat_completions(body: Any, params: dict[str, str]):
+        return _to_http_response(
+            await entry.chat_completions(params["sid"], body or {})
+        )
 
-    @app.post("/sessions/{sid}/reward")
-    async def handle_reward(sid: str, raw_request: Request):
-        body = await raw_request.json()
-        return _to_fastapi_response(await entry.reward(sid, body))
+    @server.post("/sessions/{sid}/close")
+    async def handle_close(body: Any, params: dict[str, str]):
+        return _to_http_response(await entry.close_session(params["sid"], body or {}))
 
-    @app.post("/groups/{group_id}/abort")
-    async def handle_abort(group_id: int, raw_request: Request):
-        body = await raw_request.json()
-        return _to_fastapi_response(await entry.abort(group_id, body))
+    @server.post("/sessions/{sid}/reward")
+    async def handle_reward(body: Any, params: dict[str, str]):
+        return _to_http_response(await entry.reward(params["sid"], body or {}))
 
-    @app.get("/media/{digest}")
-    async def handle_get_media(digest: str):
-        return _to_fastapi_response(entry.get_media(digest))
+    @server.post("/groups/{group_id}/abort")
+    async def handle_abort(body: Any, params: dict[str, str]):
+        try:
+            group_id = int(params["group_id"])
+        except ValueError:
+            return web.json_response(
+                {"error": f"Invalid group_id {params['group_id']!r}"}, status=422
+            )
+        return _to_http_response(await entry.abort(group_id, body or {}))
 
-    @app.get("/health")
+    @server.get("/media/{digest}")
+    async def handle_get_media(params: dict[str, str]):
+        return _to_http_response(entry.get_media(params["digest"]))
+
+    if disk_store is not None:
+        register_blob_routes(server, disk_store)
+
+    @server.get("/health")
     async def handle_health():
         return {"status": "healthy", "server_index": server_index}
 
-    return uvicorn.Server(
-        uvicorn.Config(
-            app,
-            host=host,
-            port=port,
-            log_level="warning",
-            access_log=False,
-            timeout_keep_alive=keep_alive_s,
-            timeout_graceful_shutdown=5,
-        )
-    )
+    return server

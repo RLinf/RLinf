@@ -70,6 +70,8 @@ RLinf supports GRPO across embodied manipulation, math reasoning, VQA, and agent
 - **Embodied (VLA)**: :doc:`LIBERO <../../examples/embodied/libero>` and :doc:`π₀ / π₀.₅ <../../examples/embodied/pi0>` (``examples/embodiment/config/libero_10_grpo_openpi.yaml``, ``examples/embodiment/config/libero_10_grpo_openvlaoft.yaml``, preset ``examples/embodiment/config/algorithm/grpo.yaml``).
 - **Math reasoning**: :doc:`Math Reasoning <../../examples/agentic/math_reasoning/reasoning>` (``examples/reasoning/config/math/qwen2.5-1.5b-grpo-megatron.yaml``, ``examples/reasoning/config/math/qwen2.5-1.5b-grpo-fsdp.yaml``).
 
+For KL-adaptive clip bounds in synchronous FSDP OpenPI GRPO (``algorithm.kl_clip_target``), see :ref:`KL-Adaptive Clip Bounds <kl-adaptive-clip-bounds>`.
+
 An example configuration for LLM math reasoning is shown below:
 
 .. code-block:: yaml
@@ -101,3 +103,4 @@ An example configuration for LLM math reasoning is shown below:
 - Always batch prompts with multiple completions (≥ 2 per prompt).  
 - Use higher sampling temperature (0.7–1.0) to encourage diverse candidate responses.  
 - Rewards must be comparable within the same prompt group, since the advantage is computed relatively.  
+- For multi-turn rollouts, ``algorithm.advantage_mode`` controls group normalization granularity: ``"turn"`` (default) normalizes all turns in a prompt group together so longer trajectories carry more samples in the group statistics, whereas ``"trajectory"`` averages rewards per trajectory first so every trajectory has equal weight before broadcasting to its turns. Both modes are identical for single-turn tasks.

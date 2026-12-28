@@ -43,6 +43,8 @@ session server 数据面与调度方式、placement 相互独立，同步或共�
 
 同一组的所有轨迹固定路由到同一个 session server 和同一个 SGLang Server 实例，让同组样本与多轮交互共享前缀 KV Cache。每轮先返回结果再后台写入，可以把序列化开销隐藏在工具调用或环境步进期间；未通过过滤的组直接按 key 在 rollout 节点原地释放，不占用训练节点带宽。
 
+如果高清图像、top-K logprob 表或大体积逐 token 张量超出 rollout 节点内存，排队内存超过水位线后，session server 会将大块数据写入按组隔离的临时文件，只在 Payload Channel 中保留轻量引用。使用共享文件系统时，Actor 直接读盘并在消费后删除；使用节点本地盘时，Actor 从 rollout 侧 session server 拉取数据并在读取后立即删除。具体存储模式与阈值配置见 :ref:`将大 payload 落盘 <session-server-disk-offload>`。
+
 接入新训练任务
 --------------
 
@@ -65,7 +67,7 @@ Runner、Rollout Buffer、session server、Payload Channel、SGLang Server 与 A
      - 必选
      - 提供任务 prompt 或初始状态数据集，在 YAML 中开启 ``runner.async_mode: true`` 与 ``session_server.enable: true``，设置 ``agentloop.task_name``，并为 Actor 与 Rollout 分配独立 GPU。
 
-内置配置支持使用 Megatron 或 FSDP Actor 运行多轮文本与工具调用 Agent。多模态 Agent 训练使用 FSDP Actor，通过共享 SGLang Router 转发多模态 TITO ``input_ids + image_data`` 并以内容寻址 ``/media/<sha256>`` URL 缓存历史图像；Megatron Actor 收到多模态 payload 时会直接报错退出。白盒与黑盒的代码接入边界见 :doc:`新增 Agent <../extending/agents/index>`。如果工作流需要不同的执行调度循环，可按下一节方式在自定义 Runner 中复用同一套数据面。
+内置配置支持使用 Megatron 或 FSDP Actor 运行多轮文本与工具调用 Agent。多模态 Agent 训练支持 FSDP 与 Megatron-Bridge Qwen3-VL / Qwen3.5-VL Actor，通过共享 SGLang Router 转发多模态 TITO ``input_ids + image_data`` 并以内容寻址 ``/media/<sha256>`` URL 缓存历史图像；其他 Megatron 模型在收到多模态 payload 时会直接报错退出。白盒与黑盒的代码接入边界见 :doc:`新增 Agent <../extending/agents/index>`。如果工作流需要不同的执行调度循环，可按下一节方式在自定义 Runner 中复用同一套数据面。
 
 .. _session-server-custom-runner:
 

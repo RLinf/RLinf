@@ -74,6 +74,16 @@ class VenvResolver:
         env["PATH"] = os.pathsep.join([entry, *(p for p in existing if p != entry)])
 
     @staticmethod
+    def python_env_identity(exe: str | Path) -> Path:
+        """Return a venv's root path (or executable path) without dereferencing python symlinks."""
+        path = Path(exe)
+        resolved_dir = path.parent.resolve()
+        venv_root = resolved_dir.parent
+        if (venv_root / "pyvenv.cfg").is_file():
+            return venv_root
+        return resolved_dir / path.name
+
+    @staticmethod
     def _is_within(path: Path, parent: Path) -> bool:
         try:
             path.resolve().relative_to(parent.resolve())
@@ -95,9 +105,10 @@ class VenvResolver:
         1. Explicit ``--venv`` path (raises ``FileNotFoundError`` if missing).
         2. Active ``VIRTUAL_ENV`` inside ``repo_root`` (e.g. ``.venv-openpi``
            selected via ``rlinf use`` or ``source``).
-        3. Repository default ``<repo_root>/.venv`` when present (takes
-           precedence over external/container-default venvs such as
-           ``/opt/venv/openvla`` or the venv where ``rlinf-cli`` is installed).
+        3. Repository default ``<repo_root>/.venv`` or ``<repo_root>/.rlinf/venv``
+           when present (takes precedence over external/container-default venvs
+           such as ``/opt/venv/openvla`` or the venv where ``rlinf-cli`` is
+           installed).
         4. External active ``VIRTUAL_ENV`` when it points to a valid Python
            interpreter (e.g. Docker ``switch_env`` when no repo ``.venv`` exists).
         5. Current ``sys.executable`` when running inside an active environment
@@ -155,18 +166,18 @@ class VenvResolver:
                     return active_pair
                 external_active = active_pair
 
-        default_venv = repo_root / ".venv"
-        default_py = cls.venv_python_path(default_venv)
-        if default_py.is_file():
-            default_py_abs = os.path.abspath(str(default_py))
-            return (
-                (
-                    sys.executable
-                    if current_py_abs == default_py_abs
-                    else default_py_abs
-                ),
-                default_venv.resolve(),
-            )
+        for default_venv in (repo_root / ".venv", repo_root / ".rlinf" / "venv"):
+            default_py = cls.venv_python_path(default_venv)
+            if default_py.is_file():
+                default_py_abs = os.path.abspath(str(default_py))
+                return (
+                    (
+                        sys.executable
+                        if current_py_abs == default_py_abs
+                        else default_py_abs
+                    ),
+                    default_venv.resolve(),
+                )
 
         if external_active is not None:
             return external_active

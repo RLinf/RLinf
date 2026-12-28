@@ -41,6 +41,13 @@ class IsaaclabStackCubeEnv(IsaaclabBaseEnv):
         """
         function for make isaaclab
         """
+        isaaclab_env_id = self.isaaclab_env_id
+        seed = self.seed
+        num_envs = self.cfg.init_params.num_envs
+        wrist_cam_height = self.cfg.init_params.wrist_cam.height
+        wrist_cam_width = self.cfg.init_params.wrist_cam.width
+        table_cam_height = self.cfg.init_params.table_cam.height
+        table_cam_width = self.cfg.init_params.table_cam.width
 
         def make_env_isaaclab():
             import os
@@ -54,22 +61,20 @@ class IsaaclabStackCubeEnv(IsaaclabBaseEnv):
             from isaaclab_tasks.utils import load_cfg_from_registry
 
             isaac_env_cfg = load_cfg_from_registry(
-                self.isaaclab_env_id, "env_cfg_entry_point"
+                isaaclab_env_id, "env_cfg_entry_point"
             )
             # Seed the IsaacLab env config before construction so the simulator's
             # initial reset path is deterministic and doesn't warn about an unset seed.
-            isaac_env_cfg.seed = self.seed
-            isaac_env_cfg.scene.num_envs = (
-                self.cfg.init_params.num_envs
-            )  # default 4096 ant_env_spaces.pkl
+            isaac_env_cfg.seed = seed
+            isaac_env_cfg.scene.num_envs = num_envs  # default 4096 ant_env_spaces.pkl
 
-            isaac_env_cfg.scene.wrist_cam.height = self.cfg.init_params.wrist_cam.height
-            isaac_env_cfg.scene.wrist_cam.width = self.cfg.init_params.wrist_cam.width
-            isaac_env_cfg.scene.table_cam.height = self.cfg.init_params.table_cam.height
-            isaac_env_cfg.scene.table_cam.width = self.cfg.init_params.table_cam.width
+            isaac_env_cfg.scene.wrist_cam.height = wrist_cam_height
+            isaac_env_cfg.scene.wrist_cam.width = wrist_cam_width
+            isaac_env_cfg.scene.table_cam.height = table_cam_height
+            isaac_env_cfg.scene.table_cam.width = table_cam_width
 
             env = gym.make(
-                self.isaaclab_env_id, cfg=isaac_env_cfg, render_mode="rgb_array"
+                isaaclab_env_id, cfg=isaac_env_cfg, render_mode="rgb_array"
             ).unwrapped
             return env, sim_app
 

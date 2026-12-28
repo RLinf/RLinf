@@ -14,7 +14,8 @@
 
 import copy
 import os
-from typing import Callable, Optional
+from collections.abc import Mapping
+from typing import Any, Callable, Optional
 
 from omegaconf import DictConfig, open_dict
 
@@ -31,11 +32,15 @@ from rlinf.utils.logging import get_logger
 
 ModelBuilder = Callable[[DictConfig, Optional[object]], object]
 ModelEnvCfgValidator = Callable[[DictConfig, str, DictConfig], None]
+ModelKLCfgValidator = Callable[[DictConfig, bool], None]
+ModelKLControllerBuilder = Callable[..., Any]
 VqaDataLoaderBuilder = Callable[
     [DictConfig, int, int, DictConfig], tuple[object, object]
 ]
 _MODEL_REGISTRY: dict[str, ModelBuilder] = {}
 _MODEL_ENV_CFG_VALIDATORS: dict[str, ModelEnvCfgValidator] = {}
+_MODEL_KL_CFG_VALIDATORS: dict[str, ModelKLCfgValidator] = {}
+_MODEL_KL_CONTROLLER_BUILDERS: dict[str, ModelKLControllerBuilder] = {}
 _MODEL_VQA_DATALOADER_BUILDERS: dict[str, VqaDataLoaderBuilder] = {}
 
 _LOCAL_FILE_SUFFIXES = (
@@ -117,9 +122,11 @@ def register_model(
     force: bool = False,
     obs_contract: ObsContract = ObsContract.STATE,
     validate_env_cfg: Optional[ModelEnvCfgValidator] = None,
+    validate_kl_cfg: Optional[ModelKLCfgValidator] = None,
+    build_kl_controller: Optional[ModelKLControllerBuilder] = None,
     vqa_dataloader_builder: Optional[VqaDataLoaderBuilder] = None,
 ):
-    """Register a model builder and optional capability hooks for ``cfg.model_type``.
+    """Register a model builder and optional config/runtime hooks for ``cfg.model_type``.
 
     ``obs_contract`` declares the observation shape the policy consumes at its
     training entry point, so config validation can match a policy to an
@@ -131,6 +138,10 @@ def register_model(
         raise TypeError("model_builder must be callable.")
     if validate_env_cfg is not None and not callable(validate_env_cfg):
         raise TypeError("validate_env_cfg must be callable.")
+    if validate_kl_cfg is not None and not callable(validate_kl_cfg):
+        raise TypeError("validate_kl_cfg must be callable.")
+    if build_kl_controller is not None and not callable(build_kl_controller):
+        raise TypeError("build_kl_controller must be callable.")
     if vqa_dataloader_builder is not None and not callable(vqa_dataloader_builder):
         raise TypeError("vqa_dataloader_builder must be callable.")
     if not force and model_type in _MODEL_REGISTRY:
@@ -143,6 +154,14 @@ def register_model(
         _MODEL_ENV_CFG_VALIDATORS[model_type] = validate_env_cfg
     elif force:
         _MODEL_ENV_CFG_VALIDATORS.pop(model_type, None)
+    if validate_kl_cfg is not None:
+        _MODEL_KL_CFG_VALIDATORS[model_type] = validate_kl_cfg
+    elif force:
+        _MODEL_KL_CFG_VALIDATORS.pop(model_type, None)
+    if build_kl_controller is not None:
+        _MODEL_KL_CONTROLLER_BUILDERS[model_type] = build_kl_controller
+    elif force:
+        _MODEL_KL_CONTROLLER_BUILDERS.pop(model_type, None)
     if vqa_dataloader_builder is not None:
         _MODEL_VQA_DATALOADER_BUILDERS[model_type] = vqa_dataloader_builder
     elif force:
@@ -200,6 +219,67 @@ def validate_model_env_cfg(
     validator(model_cfg, env_name, env_model_cfg)
 
 
+def validate_model_kl_cfg(
+    cfg: DictConfig, model_type: SupportedModel | str, only_eval: bool = False
+) -> None:
+    """Validate model-owned KL update controls (``kl_clip_target``, ``kl_stop``)."""
+    if only_eval:
+        return
+    key = (
+        model_type.value if isinstance(model_type, SupportedModel) else str(model_type)
+    )
+    validator = _MODEL_KL_CFG_VALIDATORS.get(key)
+    if validator is not None:
+        validator(cfg, only_eval)
+        return
+
+    algorithm = cfg.get("algorithm") or {}
+    supported = ", ".join(sorted(_MODEL_KL_CFG_VALIDATORS))
+    if algorithm.get("kl_clip_target") is not None:
+        raise ValueError(
+            f"algorithm.kl_clip_target currently only supports {supported}, "
+            f"got model_type={key!r}."
+        )
+    raw_kl_stop = algorithm.get("kl_stop")
+    if raw_kl_stop is None:
+        return
+    if not isinstance(raw_kl_stop, Mapping):
+        raise ValueError(
+            f"Expected mapping for algorithm.kl_stop, got {raw_kl_stop!r}."
+        )
+    if raw_kl_stop.get("enabled", False):
+        raise ValueError(
+            f"algorithm.kl_stop currently only supports {supported}, "
+            f"got model_type={key!r}."
+        )
+
+
+def build_model_kl_controller(
+    cfg: DictConfig,
+    model: Any,
+    *,
+    score_fn: Callable[..., dict[str, Any]],
+    group: Any,
+) -> Any:
+    """Build the model's KL update controller when ``kl_clip_target`` or ``kl_stop`` is active."""
+    algorithm = cfg.get("algorithm") or {}
+    raw_kl_stop = algorithm.get("kl_stop")
+    kl_stop_enabled = isinstance(raw_kl_stop, Mapping) and bool(
+        raw_kl_stop.get("enabled", False)
+    )
+    if algorithm.get("kl_clip_target") is None and not kl_stop_enabled:
+        return None
+    model_type = str(cfg.actor.model.model_type)
+    builder = _MODEL_KL_CONTROLLER_BUILDERS.get(model_type)
+    if builder is None:
+        supported = ", ".join(sorted(_MODEL_KL_CONTROLLER_BUILDERS))
+        raise NotImplementedError(
+            f"KL update controls currently only support {supported}, "
+            f"unsupported by model_type={model_type!r} ({type(model).__name__})."
+        )
+    return builder(cfg, model, score_fn=score_fn, group=group)
+
+
 def _register_builtin_models():
     def _build_openvla(cfg: DictConfig, torch_dtype):
         from rlinf.models.embodiment.openvla import get_model
@@ -227,6 +307,22 @@ def _register_builtin_models():
         from rlinf.models.embodiment.openpi import validate_env_cfg
 
         validate_env_cfg(model_cfg, env_name, env_model_cfg)
+
+    def _validate_openpi_kl_cfg(cfg: DictConfig, only_eval: bool) -> None:
+        from rlinf.models.embodiment.openpi.kl import validate_openpi_kl_cfg
+
+        validate_openpi_kl_cfg(cfg, only_eval=only_eval)
+
+    def _build_openpi_kl_controller(
+        cfg: DictConfig,
+        model: Any,
+        *,
+        score_fn: Callable[..., dict[str, Any]],
+        group: Any,
+    ) -> Any:
+        from rlinf.models.embodiment.openpi.kl import build_openpi_kl_controller
+
+        return build_openpi_kl_controller(cfg, model, score_fn=score_fn, group=group)
 
     def _build_openpi_vqa_dataloader(
         cfg: DictConfig, world_size: int, rank: int, vqa_cfg: DictConfig
@@ -345,11 +441,6 @@ def _register_builtin_models():
 
         return get_model(cfg, torch_dtype)
 
-    def _build_openpi_cfg(cfg: DictConfig, torch_dtype):
-        from rlinf.models.embodiment.openpi_cfg import get_model
-
-        return get_model(cfg, torch_dtype)
-
     def _build_recap_value_model(cfg: DictConfig, torch_dtype):
         from rlinf.models.embodiment.value_model.recap import get_model
 
@@ -399,6 +490,8 @@ def _register_builtin_models():
         category="embodied",
         force=True,
         validate_env_cfg=_validate_openpi_env_cfg,
+        validate_kl_cfg=_validate_openpi_kl_cfg,
+        build_kl_controller=_build_openpi_kl_controller,
         vqa_dataloader_builder=_build_openpi_vqa_dataloader,
     )
     register_model(
@@ -513,12 +606,6 @@ def _register_builtin_models():
     register_model(
         SupportedModel.OPENWAM.value,
         _build_openwam,
-        category="embodied",
-        force=True,
-    )
-    register_model(
-        SupportedModel.CFG_MODEL.value,
-        _build_openpi_cfg,
         category="embodied",
         force=True,
     )
@@ -682,12 +769,6 @@ def get_model(cfg: DictConfig):
                 for param in model.parameters():
                     param.requires_grad_(False)
                 model = inject_adapter_in_model(lora_config, model)
-            elif SupportedModel(model_type) == SupportedModel.CFG_MODEL:
-                module_to_lora = model.paligemma_with_expert.paligemma
-                module_to_lora = get_peft_model(module_to_lora, lora_config)
-                tag_vlm_subtree(model, False)
-                tag_vlm_subtree(module_to_lora, True)
-                model.paligemma_with_expert.paligemma = module_to_lora
             else:
                 model = get_peft_model(model, lora_config)
         else:
@@ -699,8 +780,3 @@ def get_model(cfg: DictConfig):
                 param.requires_grad = True
 
     return model
-
-
-def tag_vlm_subtree(model, is_vlm: bool):
-    for n, m in model.named_modules():
-        setattr(m, "_to_lora", is_vlm)

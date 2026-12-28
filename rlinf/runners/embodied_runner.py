@@ -34,7 +34,11 @@ from rlinf.utils.distributed import ScopedTimer
 from rlinf.utils.logging import get_logger
 from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.metric_utils import compute_evaluate_metrics, print_metrics_table
-from rlinf.utils.runner_utils import check_progress, cleanup_old_checkpoints
+from rlinf.utils.runner_utils import (
+    check_progress,
+    cleanup_old_checkpoints,
+    validate_rollout_versions,
+)
 from rlinf.utils.timers import Timer
 
 logger = logging.getLogger(__name__)
@@ -89,6 +93,7 @@ class EmbodiedRunner:
         )
         self._session_stopped = False
         self._session_serve_handles: list[Handle] = []
+        self._env_stopped = False
         self._log_stopped = False
         self.env = env
         self.critic = critic
@@ -149,6 +154,7 @@ class EmbodiedRunner:
         self.consumed_samples = 0
         # the step here is GRPO step
         self.global_step = 0
+        self.publication_version = 0
 
         # compute `max_steps`
         self.set_max_steps()
@@ -264,9 +270,18 @@ class EmbodiedRunner:
             self._finish_run(close_env_proxy=env_proxy_bound)
             raise
 
-    def update_rollout_weights(self):
+    def update_rollout_weights(self) -> None:
+        """Publish actor weights and verify the version confirmed by all rollout workers."""
+        # Training and evaluation can publish different weights at the same step.
+        # Reserve the version before sending in case only some workers commit.
+        self.publication_version += 1
+        num_workers = len(self.rollout.worker_info_list)
+
         rollout_handle: Handle = self.rollout.sync_model_from_actor()
-        actor_handle: Handle = self.actor.sync_model_to_rollout()
+        actor_handle: Handle = self.actor.sync_model_to_rollout(
+            publication_version=self.publication_version
+        )
+        # Surface errors from either side without waiting on a blocked peer.
         if isinstance(actor_handle, Handle) and isinstance(rollout_handle, Handle):
             while not actor_handle.done() and not rollout_handle.done():
                 time.sleep(0.05)
@@ -276,10 +291,12 @@ class EmbodiedRunner:
         else:
             actor_handle.wait()
             versions = rollout_handle.wait()
+
+        validate_rollout_versions(versions, self.publication_version, num_workers)
         if self.session_server is not None:
-            self.session_server.set_loaded_versions(
-                {idx: int(version) for idx, version in enumerate(versions)}
-            ).wait()
+            # SessionServer does not receive weights directly; forward the
+            # confirmed serving versions so it can gate and stamp train rollouts.
+            self.session_server.set_loaded_versions(dict(enumerate(versions))).wait()
 
     def _wait_with_session_server(self, handle: Handle):
         from rlinf.workers.rollout.sglang.launcher import wait_with_session_server
@@ -617,6 +634,13 @@ class EmbodiedRunner:
                     close_env_proxy=close_env_proxy,
                 )
             )
+        if not self._env_stopped:
+            self._env_stopped = True
+            try:
+                self.env.shutdown()
+            except BaseException as exc:
+                self.logger.warning(f"Teardown step env.shutdown failed: {exc!r}")
+                errors.append(exc)
         try:
             self.metric_logger.finish()
         except BaseException as exc:

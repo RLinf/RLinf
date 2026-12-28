@@ -76,7 +76,8 @@ def _load_openpi_vqa_tokenizer(tokenizer_path: str | None) -> Any:
         return AutoTokenizer.from_pretrained(resolved)
 
     import sentencepiece
-    from openpi.shared import download
+
+    from rlinf.models.embodiment.openpi.transforms import download
 
     path = download.maybe_download(_PALIGEMMA_TOKENIZER_GCS_URL, gs={"token": "anon"})
     with path.open("rb") as f:
