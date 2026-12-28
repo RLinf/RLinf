@@ -12,14 +12,14 @@ We trained **RUA-R1** from Qwen3.8-27B with online reinforcement learning across
 
 ## Quick Start
 
-Both training stages use **128 H100s for training and rollout** and **64 H100s for simulation**.
+| Goal | H100s | Guide |
+| --- | ---: | --- |
+| Train Stage 1 | 128 + 64 | [5 simulators · steps 1–65](examples/agent/rpent/README.md) |
+| Continue to Stage 2 | 128 + 64 | [7 simulators · steps 66–200](examples/agent/rpent/README.md#stage-2) |
+| Try RUA-R1 | 8 | [Run 2 LIBERO episodes](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#quick-start) |
+| Evaluate a checkpoint | 8 | [4 benchmarks · 1,469 valid episodes](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#four-benchmark-evaluation) |
 
-**[Train to step 65 (5 simulators)](examples/agent/rpent/README.md)** · [Continue to step 200 (7 simulators)](examples/agent/rpent/README.md#stage-2) · [Evaluate on four benchmarks (8 H100s)](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#quick-start)
-
-| Repository and branch | Role |
-| --- | --- |
-| [RLinf](https://github.com/RLinf/RLinf) · [`reproduce/rua-r1`](https://github.com/RLinf/RLinf/tree/reproduce/rua-r1) | Training data, asynchronous rollouts, policy updates and checkpoint recovery |
-| [RPent](https://github.com/RLinf/RPent) · [`reproduce/rua-r1`](https://github.com/RLinf/RPent/tree/reproduce/rua-r1) | RUA-Harness, simulators, nine simulation benchmarks and robot deployment |
+Use the `reproduce/rua-r1` branch of both repositories. [RLinf](https://github.com/RLinf/RLinf/tree/reproduce/rua-r1) uses 128 GPUs for training and rollout. [RPent](https://github.com/RLinf/RPent/tree/reproduce/rua-r1) uses 64 more to [run the simulators](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md). For either evaluation, use one dedicated node with eight 80 GB H100s.
 
 <details>
 <summary>Compare the two training configurations</summary>
@@ -38,7 +38,7 @@ Both configurations use 128 groups of 8 episodes per update and a constant learn
 
 ## Paper Results
 
-[Table 2](https://rua-r1.github.io/#results) averages eight success rates (%) and the ArkPaint visual similarity score (0–100) with equal weight. The evaluation Quick Start reports the mean success rate on LIBERO, LIBERO-PRO, RoboLab-120 and RoboTwin 2.0.
+[Table 2](https://rua-r1.github.io/#results) averages eight success rates (%) and the ArkPaint visual similarity score (0–100) with equal weight. The four-benchmark report averages success rates on LIBERO, LIBERO-PRO, RoboLab-120 and RoboTwin 2.0.
 
 | Weights | Training step | Simulators | Nine-benchmark average |
 | --- | ---: | ---: | ---: |

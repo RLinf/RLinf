@@ -1,6 +1,6 @@
 # RUA-R1 Training Quick Start
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [Paper results](../../../README.md#paper-results) · [Evaluate a checkpoint](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#quick-start)
+[English](README.md) · [简体中文](README.zh-CN.md) · [Paper results](../../../README.md#paper-results) · [Evaluate on four benchmarks](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#four-benchmark-evaluation)
 
 Train [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) for **65 steps** on LIBERO, RoboLab-120, ManiSkill 3, Meta-World and ArkPaint (RoboPaint in the code) with the [Stage 1 configuration](config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml). Evaluate the checkpoint or [continue to step 200](#stage-2).
 
@@ -41,11 +41,11 @@ cd "$RPENT_ROOT/repos/RLinf"
 bash examples/agent/rpent/prepare_rua_r1.sh stage1
 ```
 
-Check the JSONL files and manifests under `$RPENT_ROOT/data`. Stage 1 reads five splits totaling **7,650 scenes**, including 400 from RoboPaint S1.
+The script writes JSONL files and manifests to `$RPENT_ROOT/data` and checks the size of each split.
 
 ## 3. Start the simulators and Ray
 
-[Start the Stage 1 pools and routers](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#start-the-pools) and check all five environments. Run this block in a separate shell on each training node. Start rank 0 first, then assign ranks 1–15 once each. With multiple network interfaces, set `RLINF_COMM_NET_DEVICES` [before starting Ray](https://rlinf.readthedocs.io/en/latest/rst_source/guides/multi_node.html).
+[Start the Stage 1 pools and routers](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#start-the-pools). Run this block in a separate shell on each training node. Start rank 0 first, then assign ranks 1–15 once each. With multiple network interfaces, set `RLINF_COMM_NET_DEVICES` [before starting Ray](https://rlinf.readthedocs.io/en/latest/rst_source/guides/multi_node.html).
 
 ```bash
 export RPENT_ROOT="${RPENT_ROOT:-$HOME/rua-r1}"
@@ -64,7 +64,13 @@ fi
 
 ## 4. Train and evaluate
 
-Run `ray status` in the rank 0 shell. Once you see 16 nodes and 128 GPUs, start Stage 1 training.
+Check these three items on rank 0 before you launch Stage 1.
+
+| Check | Expected result |
+| --- | --- |
+| Data script in step 2 | 5 training splits with 7,650 scenes in total |
+| [Simulator health check](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#start-the-routers-and-check-capacity) | 5 lines, one per environment, with no errors |
+| `ray status` | 16 training nodes and 128 GPUs |
 
 ```bash
 bash examples/agent/rpent/run_train.sh \
@@ -72,7 +78,7 @@ bash examples/agent/rpent/run_train.sh \
   runner.experiment_name=rua-stage1
 ```
 
-RLinf saves a checkpoint every 13 steps. Once step 65 has written `data/data.pt`, [evaluate](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#quick-start) `$RPENT_ROOT/runs/rua-stage1/checkpoints/global_step_65/actor/hf_checkpoint`.
+RLinf saves a checkpoint every 13 steps. At step 65, check for `data/data.pt` and `actor/hf_checkpoint/` under `$RPENT_ROOT/runs/rua-stage1/checkpoints/global_step_65/`. Use `actor/hf_checkpoint/` for [evaluation](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#four-benchmark-evaluation).
 
 **Resume after interruption** · Repeat the same command with `runner.resume_dir=auto` to load the latest checkpoint with both `actor/` and `data/data.pt`. Without a complete checkpoint, training starts from the base model.
 
@@ -107,7 +113,7 @@ Switch both [pools and routers](https://github.com/RLinf/RPent/blob/reproduce/ru
 
 Updates start at step 66. If training stops before the first Stage 2 checkpoint finishes saving at step 70, rerun the block above. After that, replace `"runner.resume_dir=$handoff"` with `runner.resume_dir=auto` to resume.
 
-At step 200, [evaluate](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#quick-start) `$RPENT_ROOT/runs/rua-stage2/checkpoints/global_step_200/actor/hf_checkpoint`.
+At step 200, [evaluate](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#four-benchmark-evaluation) `$RPENT_ROOT/runs/rua-stage2/checkpoints/global_step_200/actor/hf_checkpoint`.
 
 ## Simulator scaling
 
