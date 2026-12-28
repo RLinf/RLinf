@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Iterable
+import copy
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
-from typing import TypedDict
+from threading import Lock
+from typing import Any, TypedDict
 
 import torch
 from torch.distributed import checkpoint as dcp
@@ -27,16 +31,169 @@ from torch.distributed.checkpoint.state_dict import (
 from torch.distributed.checkpoint.stateful import Stateful
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
+from torch.utils._pytree import tree_map_with_path
 
 from rlinf.hybrid_engines.fsdp import FSDP, DTensor, FSDPModule
 from rlinf.hybrid_engines.fsdp.optim import (
+    StreamedAdamW,
     collect_composite_optimizers,
     unwrap_optimizers,
 )
 from rlinf.hybrid_engines.fsdp.utils import FSDPVersion, to_local_if_dtensor
-from rlinf.scheduler import Worker
+from rlinf.scheduler import Cluster, Worker
+from rlinf.utils.checkpoint import CheckpointTask
 from rlinf.utils.logging import get_logger
 from rlinf.utils.utils import clear_memory, get_rng_state, set_rng_state
+
+try:
+    from torch.distributed._shard.sharded_tensor import ShardedTensor
+except ImportError:  # pragma: no cover - optional in newer/CPU builds
+    ShardedTensor = None  # type: ignore[assignment]
+
+
+@torch.no_grad()
+def stage_checkpoint_state(
+    state: dict[str, Any], *, pin_memory: bool, streamed_adamw: bool = False
+) -> dict[str, Any]:
+    """Snapshot training state, borrowing only StreamedAdamW's host FP32 tensors."""
+    pending_copy = False
+
+    def copy_tensor(tensor: torch.Tensor) -> torch.Tensor:
+        nonlocal pending_copy
+        if tensor.device.type == "cpu":
+            return tensor.detach().clone()
+        pin = pin_memory and tensor.numel() * tensor.element_size() >= 4096
+        buf = torch.empty(
+            tensor.shape, dtype=tensor.dtype, device="cpu", pin_memory=pin
+        )
+        pending_copy |= pin
+        return buf.copy_(tensor, non_blocking=pin)
+
+    def snapshot(path, value):
+        if not isinstance(value, torch.Tensor):
+            return copy.deepcopy(value)
+        if ShardedTensor is not None and isinstance(value, ShardedTensor):
+            cpu = value.cpu()
+            return cpu.clone() if cpu is value else cpu
+        local = to_local_if_dtensor(value)
+        if (
+            streamed_adamw
+            and local.device.type == "cpu"
+            and len(path) == 4
+            and path[0].key == "optimizers"
+            and path[1].key == "state"
+            and path[3].key in StreamedAdamW.HOST_FP32_STATE_KEYS
+        ):
+            return value
+        buf = copy_tensor(local)
+        if isinstance(value, DTensor):
+            return DTensor(buf, value._spec, requires_grad=False)
+        return buf
+
+    try:
+        return tree_map_with_path(snapshot, state)
+    finally:
+        if pending_copy:
+            Worker.torch_platform.synchronize()
+
+
+class FSDPCheckpointTask(CheckpointTask):
+    """Serialize background writes on one thread and a separate Gloo group."""
+
+    def __init__(self, *, pin_memory: bool = True, thread_count: int = 1) -> None:
+        super().__init__()
+        self.pin_memory = pin_memory
+        self.thread_count = thread_count
+        self.group = None
+        self._executor: ThreadPoolExecutor | None = None
+        self._futures: list[Future] = []
+        self._finish_lock = Lock()
+
+    def _finish(self, blocking: bool) -> bool:
+        # Polling must not report an empty queue while a step is draining it.
+        if not self._finish_lock.acquire(blocking=blocking):
+            return False
+        try:
+            return super()._finish(blocking)
+        finally:
+            self._finish_lock.release()
+
+    def start(self) -> None:
+        """Initialize the group on all ranks before any rank-specific writes."""
+        if self.group is None and torch.distributed.is_initialized():
+            self.group = torch.distributed.new_group(
+                backend="gloo", timeout=Cluster.get_collective_timeout()
+            )
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="FSDPAsyncSaveIO"
+            )
+
+    def submit(self, write: Callable[[], None]) -> None:
+        """Enqueue a write with its own immutable snapshot."""
+        if self._executor is None:
+            raise RuntimeError("Start the checkpoint task before submitting writes.")
+        self._futures.append(self._executor.submit(write))
+        self.pending = True
+
+    def _drain(self, blocking: bool) -> bool:
+        if not blocking and not all(future.done() for future in self._futures):
+            return False
+        futures, self._futures = self._futures, []
+        first_error = None
+        for future in futures:
+            try:
+                future.result()
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+        return True
+
+    def abort(self) -> None:
+        """Drain submitted writes before releasing their buffers and process group."""
+        self._release()
+        self._futures.clear()
+        self.pending = False
+
+    def _release(self) -> None:
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
+        if self.group is not None and torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group(self.group)
+        self.group = None
+
+    @contextmanager
+    def stage_shards(self) -> Iterator[Future[bool] | None]:
+        """Require every rank to finish staging before any rank starts DCP."""
+        if (
+            not torch.distributed.is_initialized()
+            or torch.distributed.get_world_size() == 1
+        ):
+            yield
+            return
+        # The background Gloo group may still be writing a preceding component.
+        device = (
+            "cpu"
+            if torch.distributed.get_backend() == "gloo"
+            else Worker.torch_device_type
+        )
+        ready = torch.zeros(1, dtype=torch.int32, device=device)
+        gate = Future()
+        try:
+            try:
+                yield gate
+                ready.fill_(1)
+            finally:
+                torch.distributed.all_reduce(ready, op=torch.distributed.ReduceOp.MIN)
+            if not ready.item():
+                raise RuntimeError("Another rank failed to stage the FSDP checkpoint.")
+        except BaseException:
+            gate.set_result(False)
+            raise
+        gate.set_result(True)
 
 
 def save_model_state_dict(state_dict: dict, weights_path: Path | str) -> None:
@@ -73,6 +230,8 @@ class _TrainingState(Stateful):
         checkpoint_format: str = "dcp",
         optimizer_progress: OptimizerProgress | None = None,
     ):
+        if checkpoint_format not in ("dcp", "local_shard"):
+            raise ValueError(f"Expected dcp or local_shard, got {checkpoint_format!r}.")
         self.model = model
         is_single_optimizer = isinstance(optimizers, Optimizer)
         raw_optimizers = (optimizers,) if is_single_optimizer else tuple(optimizers)
@@ -353,20 +512,36 @@ class Checkpoint:
         *,
         save_full_model_weights: bool = True,
         optimizer_progress: OptimizerProgress | None = None,
+        async_task: FSDPCheckpointTask | None = None,
     ) -> None:
-        """Save training state collectively and optionally export full model weights.
+        """Export full weights if requested, then save the training state shards.
 
         All ranks must call this function with initialized optimizer state.
+        When ``async_task`` is provided, DCP shards are staged to CPU and written
+        in the background after any synchronous full-weight export completes.
         """
+        if async_task is not None and self._format != "dcp":
+            raise ValueError(f"Async FSDP saves require dcp, got {self._format!r}.")
         self._source = None
         clear_memory()
         torch.distributed.barrier()
         rank = torch.distributed.get_rank()
+
+        if save_full_model_weights:
+            opts = StateDictOptions(full_state_dict=True, cpu_offload=True)
+            model_state = get_model_state_dict(model=model, options=opts)
+            if rank == 0:
+                weights_dir = self._path / "model_state_dict"
+                weights_dir.mkdir(parents=True, exist_ok=True)
+                save_model_state_dict(model_state, weights_dir / "full_weights.pt")
+            del model_state
+            torch.distributed.barrier()
+
         training_state = _TrainingState(
             model,
             optimizers,
             lr_schedulers,
-            StateDictOptions(full_state_dict=False, cpu_offload=True),
+            StateDictOptions(full_state_dict=False, cpu_offload=async_task is None),
             fsdp_version=self._fsdp_version,
             checkpoint_format=self._format,
             optimizer_progress=optimizer_progress,
@@ -377,18 +552,35 @@ class Checkpoint:
             torch.save(
                 training_state.state_dict(), shard_dir / f"checkpoint_rank_{rank}.pt"
             )
-        else:
-            dcp.save(
-                {"fsdp_checkpoint": training_state},
-                checkpoint_id=self._path / "dcp_checkpoint",
-            )
-        torch.distributed.barrier()
-
-        if save_full_model_weights:
-            opts = StateDictOptions(full_state_dict=True, cpu_offload=True)
-            model_state = get_model_state_dict(model=model, options=opts)
-            if rank == 0:
-                weights_dir = self._path / "model_state_dict"
-                weights_dir.mkdir(parents=True, exist_ok=True)
-                save_model_state_dict(model_state, weights_dir / "full_weights.pt")
             torch.distributed.barrier()
+            return
+
+        dcp_dir = self._path / "dcp_checkpoint"
+        if async_task is None:
+            dcp.save({"fsdp_checkpoint": training_state}, checkpoint_id=dcp_dir)
+            torch.distributed.barrier()
+            return
+
+        async_task.start()
+        with async_task.stage_shards() as gate:
+            snapshot = stage_checkpoint_state(
+                training_state.state_dict(),
+                pin_memory=async_task.pin_memory,
+                streamed_adamw=isinstance(training_state.optimizers, StreamedAdamW),
+            )
+            writer = dcp.FileSystemWriter(
+                str(dcp_dir),
+                thread_count=async_task.thread_count,
+                per_thread_copy_ahead=0,
+            )
+
+            @torch.no_grad()
+            def write() -> None:
+                if gate is None or gate.result():
+                    dcp.save(
+                        {"fsdp_checkpoint": snapshot},
+                        storage_writer=writer,
+                        process_group=async_task.group,
+                    )
+
+            async_task.submit(write)

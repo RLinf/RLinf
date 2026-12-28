@@ -19,6 +19,7 @@ cluster:
     actor,env,rollout: 0-1
 
 runner:
+  type: embodied/async
   task_type: embodied
   logger:
     log_path: /workspace/results/maniskill_async_ppo_openpi

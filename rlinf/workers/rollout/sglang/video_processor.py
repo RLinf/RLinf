@@ -31,6 +31,14 @@ class RewardVideoProcessor:
     def __init__(self, processor: Any) -> None:
         self.processor = processor
 
+    def __getattr__(self, name: str) -> Any:
+        processor = self.__dict__.get("processor")
+        if processor is None:
+            raise AttributeError(
+                f"{type(self).__name__!r} object has no attribute {name!r}"
+            )
+        return getattr(processor, name)
+
     async def process_mm_data_async(
         self, image_data: Any, input_text: Any, request_obj: Any, *args, **kwargs
     ) -> dict[str, Any]:

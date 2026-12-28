@@ -20,6 +20,7 @@ cluster:
     actor,env,rollout: 0
 
 runner:
+  type: embodied
   task_type: embodied
   max_epochs: 1
   max_steps: -1

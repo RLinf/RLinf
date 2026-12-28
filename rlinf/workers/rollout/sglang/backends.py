@@ -29,12 +29,17 @@ from omegaconf import OmegaConf
 from rlinf.utils.http_client import InferenceHTTPClient
 from rlinf.workers.rollout.backend import RlinfContext, RolloutBackend
 from rlinf.workers.rollout.sglang.process import SGLangServerProcess
+from rlinf.workers.rollout.sglang.server_args import resolve_extra_env
 from rlinf.workers.rollout.utils import RolloutEngineStats
-
-from . import io_struct
 
 if TYPE_CHECKING:
     from . import Engine
+
+
+def _io_struct():
+    from . import io_struct
+
+    return io_struct
 
 
 class SGLangEngineBackend(RolloutBackend):
@@ -69,7 +74,7 @@ class SGLangEngineBackend(RolloutBackend):
 
         self._engine = Engine(**self._server_args)
         await self.engine.tokenizer_manager.run_task_method(
-            io_struct.TaskMethodInput(
+            _io_struct().TaskMethodInput(
                 method_name="init_rlinf_worker",
                 args=(
                     self._rlinf_ctx.parent_address,
@@ -100,7 +105,7 @@ class SGLangEngineBackend(RolloutBackend):
 
     async def sync_weights(self, pause_mode: Optional[str] = None) -> None:
         await self.engine.tokenizer_manager.sync_hf_weight(
-            obj=io_struct.SyncHFWeightInput(pause_mode=pause_mode)
+            obj=_io_struct().SyncHFWeightInput(pause_mode=pause_mode)
         )
 
     async def offload(self, tags: Optional[list[str]] = None) -> None:
@@ -119,7 +124,7 @@ class SGLangEngineBackend(RolloutBackend):
 
     async def abort_generation(self) -> None:
         await self.engine.tokenizer_manager.abort_generation(
-            obj=io_struct.AbortGenerationInput()
+            obj=_io_struct().AbortGenerationInput()
         )
 
     async def pause_generation(self, mode: str) -> None:
@@ -140,7 +145,7 @@ class SGLangEngineBackend(RolloutBackend):
 
     async def get_running_state(self) -> RolloutEngineStats:
         state = await self.engine.tokenizer_manager.run_task_method(
-            io_struct.TaskMethodInput(method_name="get_scheduler_running_state")
+            _io_struct().TaskMethodInput(method_name="get_scheduler_running_state")
         )
         return RolloutEngineStats(**state)
 
@@ -171,6 +176,7 @@ class SGLangServerBackend(RolloutBackend):
         acquire_free_port: Callable[[Optional[int]], int],
         log_info: Callable[[str], None],
         log_error: Callable[[str], None],
+        extra_env: Optional[dict[str, str]] = None,
         nnodes: int = 1,
         node_rank: int = 0,
         dist_init_addr: Optional[str] = None,
@@ -183,6 +189,9 @@ class SGLangServerBackend(RolloutBackend):
         self._acquire_free_port = acquire_free_port
         self._log_info = log_info or (lambda msg: None)
         self._log_error = log_error or (lambda msg: None)
+        self._extra_env: Optional[dict[str, str]] = (
+            dict(extra_env) if extra_env is not None else None
+        )
         self._nnodes = nnodes
         self._node_rank = node_rank
         self._dist_init_addr = dist_init_addr
@@ -241,14 +250,6 @@ class SGLangServerBackend(RolloutBackend):
             )
         )
         server_args_kwargs = dict(self._server_args)
-        # The server's /server_info serializes ServerArgs to JSON and the
-        # router's registration reads it; torch.dtype objects fail that
-        # encoding. Hand the subprocess sglang's string dtype name (same
-        # choices as ServerArgs --dtype); None stays None.
-        if server_args_kwargs.get("dtype") is not None:
-            server_args_kwargs["dtype"] = str(server_args_kwargs["dtype"]).removeprefix(
-                "torch."
-            )
         # With the session server, the router's forwarding client holds
         # idle connections to the engines for 50 s (sgl-model-gateway
         # app_context.rs, hardcoded `.pool_idle_timeout(50s)` in
@@ -258,13 +259,27 @@ class SGLangServerBackend(RolloutBackend):
         # (ECONNRESET race); validate_session_server_cfg checks the
         # configured values. Without the session server, uvicorn's
         # default of 5 s stays.
-        extra_env = None
-        if session_server_enabled:
-            extra_env = {
-                "SGLANG_TIMEOUT_KEEP_ALIVE": str(
+        if self._extra_env is not None:
+            extra_env_arg = dict(self._extra_env) or None
+        else:
+            extra_env_arg = resolve_extra_env(
+                OmegaConf.select(self._rlinf_ctx.cfg, "rollout.sglang", default=None),
+                backend_type="server",
+                server_type=self._server_type,
+                session_server_enabled=session_server_enabled,
+                engine_keep_alive_s=(
                     self._rlinf_ctx.cfg.session_server.engine_keep_alive_s
-                )
-            }
+                    if session_server_enabled
+                    else None
+                ),
+                use_media_urls=bool(
+                    OmegaConf.select(
+                        self._rlinf_ctx.cfg,
+                        "session_server.use_media_urls",
+                        default=True,
+                    )
+                ),
+            )
         expose_to_router = (
             session_server_enabled and self._server_type == "srt"
         ) or self._expose_to_router
@@ -278,7 +293,7 @@ class SGLangServerBackend(RolloutBackend):
             bind_host="0.0.0.0" if expose_to_router else "127.0.0.1",
             advertise_host=None if expose_to_router else "127.0.0.1",
             apply_rlinf_patch=self._apply_rlinf_patch,
-            extra_env=extra_env,
+            extra_env=extra_env_arg,
             allowed_paths=self._allowed_paths,
             log_info=self._log_info,
             log_error=self._log_error,
@@ -309,7 +324,7 @@ class SGLangServerBackend(RolloutBackend):
         )
         if self._apply_rlinf_patch:
             await self._client.async_run_task_method(
-                io_struct.TaskMethodInput(
+                _io_struct().TaskMethodInput(
                     method_name="init_rlinf_worker",
                     args=(
                         self._rlinf_ctx.parent_address,
@@ -360,7 +375,7 @@ class SGLangServerBackend(RolloutBackend):
 
     async def sync_weights(self, pause_mode: Optional[str] = None) -> dict:
         return await self.http_client.async_sync_hf_weight(
-            obj=io_struct.SyncHFWeightInput(pause_mode=pause_mode)
+            obj=_io_struct().SyncHFWeightInput(pause_mode=pause_mode)
         )
 
     async def update_weight_version(self, version: int) -> None:
@@ -383,7 +398,7 @@ class SGLangServerBackend(RolloutBackend):
     async def offload(self, tags: Optional[list[str]] = None) -> Optional[dict]:
         if self._server_type == "embodied":
             return await self.http_client.async_run_task_method(
-                io_struct.TaskMethodInput(
+                _io_struct().TaskMethodInput(
                     method_name="release_memory_occupation",
                     kwargs={"tags": tags},
                 )
@@ -394,7 +409,7 @@ class SGLangServerBackend(RolloutBackend):
     async def onload(self, tags: Optional[list[str]] = None) -> Optional[dict]:
         if self._server_type == "embodied":
             return await self.http_client.async_run_task_method(
-                io_struct.TaskMethodInput(
+                _io_struct().TaskMethodInput(
                     method_name="resume_memory_occupation",
                     kwargs={"tags": tags},
                 )
@@ -404,7 +419,7 @@ class SGLangServerBackend(RolloutBackend):
 
     async def abort_generation(self) -> None:
         await self.http_client.async_abort_generation(
-            obj=io_struct.AbortGenerationInput()
+            obj=_io_struct().AbortGenerationInput()
         )
 
     async def pause_generation(self, mode: str) -> None:
@@ -416,7 +431,7 @@ class SGLangServerBackend(RolloutBackend):
 
     async def get_running_state(self) -> RolloutEngineStats:
         state = await self.http_client.async_run_task_method(
-            io_struct.TaskMethodInput(method_name="get_scheduler_running_state")
+            _io_struct().TaskMethodInput(method_name="get_scheduler_running_state")
         )
         return RolloutEngineStats(**state)
 
@@ -438,11 +453,7 @@ class SGLangServerBackend(RolloutBackend):
             if self._client is not None:
                 client = self._client
                 self._client = None
-                try:
-                    loop = asyncio.get_running_loop()
-                    loop.create_task(client.aclose())
-                except RuntimeError:
-                    asyncio.run(client.aclose())
+                client.close()
         finally:
             if self._process is not None:
                 proc = self._process
@@ -458,6 +469,7 @@ def make_backend(
     acquire_free_port: Optional[Callable[[Optional[int]], int]] = None,
     log_info: Optional[Callable[[str], None]] = None,
     log_error: Optional[Callable[[str], None]] = None,
+    extra_env: Optional[dict[str, str]] = None,
     nnodes: int = 1,
     node_rank: int = 0,
     dist_init_addr: Optional[str] = None,
@@ -478,6 +490,8 @@ def make_backend(
             port lock); required by the server backend.
         log_info: Worker-bound info logger (server backend only).
         log_error: Worker-bound error logger (server backend only).
+        extra_env: Environment variable overrides for the spawned server
+            subprocess (server backend only).
         nnodes: Nodes spanned by one model instance (server backend only,
             multi-node; the engine backend is always single-node).
         node_rank: This process's node rank within its model instance
@@ -509,6 +523,7 @@ def make_backend(
             acquire_free_port=acquire_free_port,
             log_info=log_info,
             log_error=log_error,
+            extra_env=extra_env,
             nnodes=nnodes,
             node_rank=node_rank,
             dist_init_addr=dist_init_addr,

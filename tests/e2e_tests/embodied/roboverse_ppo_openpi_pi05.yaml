@@ -21,6 +21,7 @@ cluster:
     env: 1
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: "/workspace/results/roboverse_ppo_openpi_pi05"

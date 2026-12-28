@@ -9,18 +9,21 @@ LingbotVLA 2.0 RL
 
 Fine-tune the action expert of
 `LingbotVLA 2.0 <https://huggingface.co/robbyant/lingbot-vla-v2-6b-robotwin>`__
-with PPO on RoboTwin 2.0. RLinf loads the released RoboTwin checkpoint
+with PPO or GRPO on RoboTwin 2.0. RLinf loads the released RoboTwin checkpoint
 **natively** and starts training from it. LingbotVLA 2.0 is a
 vision-language-action model built on a Qwen3-VL backbone. Its mixture-of-experts
 action expert generates 50-step action chunks by flow matching in a 55-dimensional
 latent action space, which the robot configuration maps to RoboTwin's 14 joint
-commands. PPO updates only the action expert; the Qwen3-VL backbone and the
+commands. Both algorithms update only the action expert; the Qwen3-VL backbone and the
 action expert's MoE routers stay frozen.
+
+For supervised fine-tuning from the Foundation Base, follow :doc:`LingbotVLA 2.0 SFT <sft_lingbotvlav2>`.
 
 Overview
 --------
 
-Train LingbotVLA 2.0 with PPO on the RoboTwin 2.0 ``click_bell`` task.
+Train LingbotVLA 2.0 with PPO or GRPO on the RoboTwin 2.0 ``click_bell`` task,
+and with GRPO on the ``hanging_mug`` task.
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -33,19 +36,19 @@ Train LingbotVLA 2.0 with PPO on the RoboTwin 2.0 ``click_bell`` task.
    .. grid-item-card:: Algorithms
       :text-align: center
 
-      PPO
+      PPO / GRPO
 
    .. grid-item-card:: Tasks
       :text-align: center
 
-      Click Bell
+      Click Bell · Hanging Mug
 
    .. grid-item-card:: Hardware
       :text-align: center
 
       1 node · 4 GPUs (48 GB)
 
-| **You'll do:** install (native) → clone RoboTwin + assets → download checkpoints → fill in the model paths → PPO → watch ``env/success_once``.
+| **You'll do:** install (native) → clone RoboTwin + assets → download checkpoints → fill in the model paths → PPO / GRPO → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · the RoboTwin repo and assets · the LingbotVLA 2.0 and Qwen3-VL checkpoints (steps below).
 
 Tasks
@@ -63,6 +66,14 @@ Tasks
      - Click Bell
      - ``robotwin_click_bell_ppo_lingbotvlav2``
      - PPO training of the action expert from the released RoboTwin checkpoint.
+   * - RoboTwin
+     - Click Bell
+     - ``robotwin_click_bell_grpo_lingbotvlav2``
+     - GRPO training with groups of eight rollouts and no value head.
+   * - RoboTwin
+     - Hanging Mug
+     - ``robotwin_hanging_mug_grpo_lingbotvlav2``
+     - GRPO training with random seeds and up to 900 steps per episode.
 
 Observation and Action
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -126,42 +137,108 @@ LingbotVLA 1.0 and 2.0 both install a Python package named ``lingbotvla``, so ea
            - Config
          * - PPO (Click Bell)
            - ``examples/embodiment/config/robotwin_click_bell_ppo_lingbotvlav2.yaml``
+         * - GRPO (Click Bell)
+           - ``examples/embodiment/config/robotwin_click_bell_grpo_lingbotvlav2.yaml``
+         * - GRPO (Hanging Mug)
+           - ``examples/embodiment/config/robotwin_hanging_mug_grpo_lingbotvlav2.yaml``
          * - Model defaults (shared with eval)
            - ``examples/embodiment/config/model/lingbotvlav2.yaml``
 
-      Fill in the empty paths in ``examples/embodiment/config/model/lingbotvlav2.yaml`` (shared by training and standalone evaluation; startup reports any path left empty):
+      Set the model paths and RoboTwin asset directory in the PPO or GRPO
+      experiment config:
 
       .. code-block:: yaml
 
-         model_path: ./lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt
-         tokenizer_path: ./Qwen3-VL-4B-Instruct
-         lingbotvlav2:
-           training_config_path: ./lingbot-vla-v2-6b-robotwin/lingbotvla_cli.yaml
-           robot_config_path: ./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
-           stats_path: ./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
+         env:
+           train:
+             assets_path: ./RoboTwin
+           eval:
+             assets_path: ./RoboTwin
 
-      Export the RoboTwin paths, then start PPO training:
+         actor:
+           model:
+             model_path: ./lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt
+             tokenizer_path: ./Qwen3-VL-4B-Instruct
+             lingbotvlav2:
+               training_config_path: ./lingbot-vla-v2-6b-robotwin/lingbotvla_cli.yaml
+               robot_config_path: ./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
+               stats_path: ./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
+
+      Export the RoboTwin path and launch PPO training:
 
       .. code-block:: bash
 
          export ROBOTWIN_PATH=$PWD/RoboTwin
-         export ROBOTWIN_ASSETS_PATH=$ROBOTWIN_PATH
          rlinf train robotwin_click_bell_ppo_lingbotvlav2
+
+      For GRPO, use the same YAML edits and run:
+
+      .. code-block:: bash
+
+         rlinf train robotwin_click_bell_grpo_lingbotvlav2
+
+      For Hanging Mug, set the same paths in the GRPO config. Each episode
+      lasts up to 900 steps (``max_episode_steps: 900``). At each training step,
+      64 environments (``total_num_envs: 64``) collect 256 trajectories over
+      four rollout epochs (``rollout_epoch: 4``).
+
+      Each actor optimizer update uses a global batch of 256 action-chunk
+      samples (``actor.global_batch_size: 256``).
+
+      RLinf bundles seed lists for 22 RoboTwin tasks. Since ``hanging_mug``
+      has no bundled list, the config sets ``seeds_path: null`` to use random seeds.
+
+      .. code-block:: bash
+
+         rlinf train robotwin_hanging_mug_grpo_lingbotvlav2
 
       .. dropdown:: Advanced configuration (optional)
 
          - **Resume training**: set ``runner.resume_dir`` in the training config to a saved checkpoint directory.
+         - **Attention backend**: PPO rollouts and evaluation use ``eager`` because the cached prefix makes the key sequence longer than the query sequence. The :doc:`SFT recipe <sft_lingbotvlav2>` uses ``flex_cached`` for the full sequence.
          - **Flow-SDE PPO & critic warmup**: rollout samples one random denoising step per chunk from the flow-SDE and integrates the rest with the ODE. PPO scores that step over the 14 decoded latent coordinates with ``logprob_type: token_level``, dual-clip ``clip_ratio_c: 3.0``, chunk-level rewards, and ``actor.optim.critic_warmup_steps: 20``.
          - **Mixed precision**: the actor stores trainable action-expert weights in ``fp32`` so small updates do not round away, while FSDP2 computes in ``bf16`` and rollout keeps a ``bf16`` copy.
+         - **Gradient checkpointing**: the configs keep ``actor.fsdp_config.gradient_checkpointing`` enabled to lower the fp32 6B actor's activation memory; on GPUs with spare memory, set it to ``false`` to trade memory for throughput.
          - **Log-prob drift guard**: before each update, the actor re-scores every sampled SDE step. ``algorithm.max_recompute_logprob_gap: 1.0e-3`` halts training if the summed log-probability differs between rollout and actor by more than the threshold (logged under ``actor/rollout_train_joint_logprob_gap_max``).
-         - **Standalone evaluation**: follow the :doc:`RoboTwin evaluation guide <../../evaluations/guides/robotwin>` with ``robotwin_click_bell_lingbotvlav2_eval`` (in a new shell, export the two variables above first). To evaluate a PPO checkpoint instead of the released weights, pass its full weights file:
-
-           .. code-block:: bash
-
-              rlinf eval robotwin_click_bell_lingbotvlav2_eval \
-                runner.ckpt_path=./logs/checkpoints/global_step_100/actor/model_state_dict/full_weights.pt
+         - **Standalone evaluation for Click Bell**: follow the LingbotVLA 2.0 tab in the
+           :doc:`RoboTwin evaluation guide <../../evaluations/guides/robotwin>` to evaluate a PPO or GRPO checkpoint.
 
 Visualization and Results
 -------------------------
 
 Launch TensorBoard with ``tensorboard --logdir ./logs --port 6006`` and watch ``env/success_once``. Pass ``env.eval.video_cfg.save_video=True`` to record evaluation videos; see :doc:`Training metrics <../../reference/metrics>` for all logged metrics and logger backends.
+
+Training Curves
+~~~~~~~~~~~~~~~
+
+On RoboTwin ``click_bell``, PPO and GRPO each ran for 100 training steps on four H20 GPUs.
+
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/lingbotvlav2_robotwin_click_bell_ppo_grpo_success_once.png
+   :align: center
+
+   Training success rate (``env/success_once``) by TensorBoard step for GRPO (green)
+   and PPO (blue). Light lines show the recorded values and dark lines show the smoothed curves.
+
+Checkpoint Evaluation
+~~~~~~~~~~~~~~~~~~~~~
+
+The Click Bell results below use the same 64 fixed environment seeds for all
+checkpoints, a limit of 400 steps per trajectory, and ``rollout.model.eval_seed=0``.
+
+.. list-table:: LingbotVLA 2.0 Evaluation Results on RoboTwin (n=64)
+   :header-rows: 1
+
+   * - Task
+     - Released Weights
+     - RLinf-GRPO (Step 100)
+     - RLinf-PPO (Step 100)
+   * - ``click_bell``
+     - **100.00%**
+     - **100.00%**
+     - **100.00%**
+
+The released checkpoint reaches 100.00% (64/64) with the default 0.01 m camera near plane. At ``env.eval.camera_near=0.1`` the same checkpoint scores 78.13% (50/64): the wrist views lose the gripper fingers, so the lower score comes from the camera setting.
+
+To compare checkpoints, keep environment seeds, worker placement, batch sizes, and
+``rollout.model.eval_seed`` identical. ``eval_seed`` sets the initial evaluation
+noise independently of model initialization.

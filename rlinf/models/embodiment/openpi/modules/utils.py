@@ -73,11 +73,19 @@ def _gelu_glu_eager(
 
 
 _gelu_glu_compiled = torch.compile(_gelu_glu_eager)
+_gelu_glu_dynamic = torch.compile(_gelu_glu_eager, dynamic=True)
 
 
-def gelu_glu(gate_input: torch.Tensor, value_input: torch.Tensor) -> torch.Tensor:
+def gelu_glu(
+    gate_input: torch.Tensor, value_input: torch.Tensor, *, dynamic: bool = False
+) -> torch.Tensor:
     """Fused GELU-GLU activation: ``gelu(gate_input) * value_input``."""
-    fn = _gelu_glu_compiled if _torch_compile_enabled else _gelu_glu_eager
+    if not _torch_compile_enabled:
+        fn = _gelu_glu_eager
+    elif dynamic:
+        fn = _gelu_glu_dynamic
+    else:
+        fn = _gelu_glu_compiled
     return fn(gate_input, value_input)
 
 

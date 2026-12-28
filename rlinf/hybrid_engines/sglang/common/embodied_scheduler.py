@@ -60,8 +60,11 @@ class Scheduler(_Scheduler):
 
     def run_task_method(self, requests: list[TaskMethodInput]) -> OutputBatch:
         req = requests[0]
-        result = getattr(self, req.method_name)(*req.args, **req.kwargs)
-        return OutputBatch(output=TaskMethodOutput(req.method_name, result))
+        args, kwargs = req.unpacked_args()
+        result = getattr(self, req.method_name)(*args, **kwargs)
+        return OutputBatch(
+            output=TaskMethodOutput(method_name=req.method_name, result=result)
+        )
 
     def init_rlinf_worker(
         self,
@@ -532,7 +535,9 @@ class _SchedulerManager:
 
     async def run_task_method(self, obj, request):
         output = await self._forward(obj)
-        return output.result if isinstance(output, TaskMethodOutput) else output
+        return (
+            output.unpacked_result() if isinstance(output, TaskMethodOutput) else output
+        )
 
     async def sync_hf_weight(self, obj, request):
         return await self._forward(obj)

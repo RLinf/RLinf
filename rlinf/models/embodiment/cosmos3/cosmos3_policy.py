@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import torch
 
 from rlinf.models.embodiment.cosmos3.action_codec import (
@@ -38,7 +40,7 @@ class Cosmos3Policy:
     def _observations(self, env_obs: dict) -> tuple[torch.Tensor, torch.Tensor]:
         return self._codec().encode_observations(env_obs)
 
-    def _env_actions(self, action_list: list[torch.Tensor]) -> torch.Tensor:
+    def _env_actions(self, action_list: Iterable[torch.Tensor]) -> torch.Tensor:
         import numpy as np
 
         codec = self._codec()
@@ -50,11 +52,39 @@ class Cosmos3Policy:
     @torch.no_grad()
     def predict_action_batch(self, env_obs: dict, mode: str = "eval", **kwargs):
         """Adapt observations, sample actions, and return environment chunks."""
-        del kwargs
         images, prompts = self._observations(env_obs)
         n = images.shape[0]
-        if mode == "eval":
-            action_list = self.generate_eval_actions(images, prompts)
+        is_dagger = self._codec().is_dagger
+        if mode == "eval" or (is_dagger and mode == "train"):
+            action_list = self.generate_eval_actions(
+                images,
+                prompts,
+                seed=kwargs.get("seed"),
+                num_steps=kwargs.get("num_steps"),
+                guidance=kwargs.get("guidance"),
+                has_wrist=env_obs.get("wrist_images") is not None,
+            )
+            if is_dagger:
+                from cosmos_framework.data.generator.action.action_processing import (
+                    pad_action_to_max_dim,
+                )
+
+                # Relabeling needs the full normalized expert target, even when
+                # the environment executes only a prefix of the predicted chunk.
+                normalized = torch.stack(action_list).float()
+                model_actions = pad_action_to_max_dim(
+                    normalized, int(self.omni.config.max_action_dim)
+                )
+                actions = self._env_actions(normalized.cpu()).to(self.device)
+                return actions, {
+                    "prev_logprobs": None,
+                    "prev_values": None,
+                    "forward_inputs": {
+                        "action": actions.flatten(1),
+                        "model_action": model_actions.flatten(1),
+                    },
+                    "model_actions": model_actions,
+                }
             actions = self._env_actions(action_list)
             flat = actions.reshape(n, -1)
             return actions, {

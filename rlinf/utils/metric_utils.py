@@ -438,6 +438,9 @@ TOKEN_WEIGHTED_METRIC_KEYS = frozenset(
         "actor/logprob_finite_fraction",
         "actor/opd_reward",
         "actor/opd_reverse_kl",
+        "actor/sc_correction",
+        "actor/sc_sampler_head_mass",
+        "actor/sc_train_head_mass",
         "critic/value_clip_ratio",
     }
 )

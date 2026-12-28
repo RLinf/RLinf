@@ -20,6 +20,7 @@ cluster:
     actor,env,rollout: all
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: "../results/robocasa365_ppo_openpi"

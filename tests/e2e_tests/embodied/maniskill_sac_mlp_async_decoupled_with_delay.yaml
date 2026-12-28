@@ -36,6 +36,7 @@ cluster:
         bandwidth_mbps: 1000
 
 runner:
+  type: embodied/async
   task_type: embodied
   # When decoupled mode is enabled, the communication mechanism between the env
   # worker and the rollout worker changes. The rollout and env workers are fully

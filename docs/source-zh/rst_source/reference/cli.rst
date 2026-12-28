@@ -11,7 +11,7 @@ CLI 参考
 
 在 Debian/Ubuntu 24.04+（启用 PEP 668 托管环境）上建议使用 ``uv tool install rlinf-cli``。请将 ``rlinf-cli`` 安装在全局或独立工具环境中，避免装进会被 ``rlinf install`` 重建的 ``.venv``；使用未发版源码时可执行 ``pip install ./cli``。
 
-各子命令按优先级解析目标虚拟环境（显式 ``--venv`` > 当前已激活的 ``VIRTUAL_ENV`` > 仓库根目录 ``.venv``），加载其 ``bin/activate`` 导出变量，并在当前 RLinf 仓库中执行。也可以不全局安装，直接用 ``uvx --from rlinf-cli rlinf <subcommand>`` 临时调用。
+各子命令按优先级解析目标虚拟环境（显式 ``--venv`` > 仓库内已激活的 ``VIRTUAL_ENV`` > 仓库根目录 ``.venv`` > 外部已激活虚拟环境），自动加载其激活环境变量，并在当前 RLinf 仓库中执行。也可以不全局安装，直接用 ``uvx --from rlinf-cli rlinf <subcommand>`` 临时调用。
 
 子命令一览
 ----------
@@ -33,7 +33,7 @@ CLI 参考
    * - ``rlinf doctor``
      - 检查 Python、仓库根目录、加速卡、EGL / Vulkan / OSMesa 渲染库、Ray 与 Hugging Face（追加 ``--network`` 检测 ``HF_ENDPOINT`` 连通性）。
    * - ``rlinf list``
-     - 列出精选配方，或用 ``--all``、``--family``、``--mode``、``--env``、``--model``、``--search`` 筛选全部配方。
+     - 列出精选配方，或用 ``--all``、``--runner``、``--mode``、``--env``、``--model``、``--search`` 筛选全部配方。
    * - ``rlinf show <target>``
      - 查看配方的配置文件路径、入口脚本、节点数、placement、必需环境变量及启动命令（``--raw`` 输出原始 YAML；``--venv`` 指定用于解析 YAML 元数据的虚拟环境）。
    * - ``rlinf train <target>``
@@ -81,7 +81,7 @@ CLI 参考
 
    # 浏览精选配方或按条件筛选全量目录
    rlinf list
-   rlinf list --family embodied --env libero
+   rlinf list --runner embodied --env libero
    rlinf list --search "openpi pi05" -v
 
    # 查看元数据、必需环境变量或原始 YAML
@@ -98,7 +98,7 @@ CLI 参考
 启动任务
 --------
 
-向启动子命令传入 ``rlinf list`` 中的配方名（可带 ``<subgroup>/<name>`` 前缀）或本地 YAML 路径。末尾追加的 Hydra 覆盖项会原样透传；透传原生标志时在前面加 ``--``。
+向启动子命令传入 ``rlinf list`` 中的配方名（可带 ``<scope>/<name>`` 前缀）或本地 YAML 路径。外部 YAML 文件通过配置中的 ``runner.type`` 或命令行 ``--runner <name>`` 指定 Runner。末尾追加的 Hydra 覆盖项会原样透传；透传原生标志时在前面加 ``--``。
 
 .. list-table::
    :header-rows: 1
@@ -113,13 +113,11 @@ CLI 参考
    * - ``--log-dir <dir>``
      - 显式指定 ``runner.logger.log_path``，覆盖默认带时间戳的 ``logs/`` 目录。
    * - ``--async``
-     - 强制使用异步具身训练入口（仅 ``train``；名称含 ``async`` 的配方会自动启用）。
+     - 强制使用 ``embodied/async`` Runner（仅 ``train``；名称含 ``async`` 的内置配方或声明 ``runner.type: embodied/async`` 的 YAML 会自动启用）。
    * - ``--benchmark <name>``
-     - 指定评测 benchmark 子组（仅 ``eval``，等价于 ``<benchmark>/<name>``）。
-   * - ``--family <name>``
-     - 消除重名配方歧义，或为外部 YAML 指定任务族（``embodied``、``sft``、``offline_rl``、``diffusion``、``reasoning``、``agent``、``reward``）。
-   * - ``--subgroup <name>``
-     - 指定子组（例如 ``searchr1``、``wideseek_r1``、``rstar2``、``coding_online_rl``、``calc_x``、``libero``）。
+     - 限定评测配方所属 benchmark 目录（仅 ``eval``，等价于 ``<benchmark>/<name>``）。
+   * - ``--runner <name>``
+     - 指定或覆盖 Runner（外部 YAML 默认读取其中的 ``runner.type``；支持 ``embodied``、``embodied/async``、``sft/vla``、``sft/vlm``、``offline_rl/embodied``、``offline_rl/cfg_rl``、``offline_rl/recap``、``offline_rl/steam``、``diffusion``、``reasoning``、``reward``、``agent/searchr1``、``agent/wideseek_r1``、``agent/rstar2``、``agent/coding_online_rl``、``agent/calc_x`` 等）。
    * - ``--dry-run``
      - 打印解析后的完整命令与关键环境变量，不启动任务。
    * - ``--check``

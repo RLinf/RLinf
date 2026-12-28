@@ -256,6 +256,11 @@ class _Patcher:
                     del sys.modules[k]
 
         for key, value in sys.modules.copy().items():
+            # Python allows negative-cache None entries and third-party packages
+            # (e.g. sgl-deep-gemm) may register non-module symbols such as bool
+            # or typing._SpecialForm in sys.modules.
+            if not inspect.ismodule(value):
+                continue
             for k, v in value.__dict__.copy().items():
                 if k.startswith("ORIG__"):
                     continue

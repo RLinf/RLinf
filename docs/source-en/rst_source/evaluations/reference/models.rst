@@ -42,7 +42,7 @@ Eval configs compose model presets from ``examples/embodiment/config/model/`` vi
      - ``robotwin_click_bell_lingbotvla_eval``, ``robotwin_place_shoe_lingbotvla_eval``
    * - LingbotVLA 2.0
      - ``lingbotvlav2``
-     - ``robotwin_click_bell_lingbotvlav2_eval``
+     - ``robotwin_click_bell_lingbotvlav2_eval``, ``robotwin_click_bell_lingbotvlav2_sft_eval``
    * - π₀-FAST (LeRobot)
      - ``pi0_fast``
      - ``libero_10_pi0_fast_eval``
