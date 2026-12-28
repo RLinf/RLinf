@@ -43,10 +43,6 @@ from rlinf.data.schema.reasoning_results import (
     DynamicRolloutResult,
     RolloutResult,
 )
-from rlinf.hybrid_engines.fsdp.activation_offload import (
-    PinnedActivationPool,
-    activation_cpu_offload_context,
-)
 from rlinf.hybrid_engines.fsdp.fp32_head import forward_chunked_fp32_head
 from rlinf.hybrid_engines.fsdp.utils import (
     pack_fsdp_input,
@@ -116,12 +112,6 @@ class MAFSDPActor(FSDPActor):
     """FSDP actor for multi-agent dynamic rollouts."""
 
     _score_centering: bool = False
-    _use_fp32_head: bool = False
-    _activation_cpu_offload: bool = False
-    _activation_cpu_offload_pin_memory: bool = True
-    _activation_cpu_offload_gpu_limit_bytes: int = 0
-    _activation_cpu_offload_pinned_pool_bytes: Optional[int] = None
-    _activation_offload_pool: Optional[PinnedActivationPool] = None
     _dummy_visual_rows: Optional[
         dict[
             tuple[str, ...],
@@ -176,25 +166,6 @@ class MAFSDPActor(FSDPActor):
         self.loss_scale_fns = get_loss_scales(loss_scales)
         self.pack_traj = self.cfg.actor.get("pack_traj", True)
         self._score_centering = bool(self.cfg.algorithm.get("score_centering", False))
-        self._use_fp32_head = bool(self.cfg.actor.get("use_fp32_head", False))
-        fsdp_cfg = self.cfg.actor.get("fsdp_config", {})
-        self._activation_cpu_offload = bool(
-            fsdp_cfg.get("activation_cpu_offload", False)
-        )
-        self._activation_cpu_offload_pin_memory = bool(
-            fsdp_cfg.get("activation_cpu_offload_pin_memory", True)
-        )
-        gpu_limit_gb = float(fsdp_cfg.get("activation_cpu_offload_gpu_limit_gb", 0.0))
-        self._activation_cpu_offload_gpu_limit_bytes = int(
-            max(gpu_limit_gb, 0.0) * (1024**3)
-        )
-        pinned_pool_gb = fsdp_cfg.get("activation_cpu_offload_pinned_pool_gb", None)
-        self._activation_cpu_offload_pinned_pool_bytes = (
-            int(max(float(pinned_pool_gb), 0.0) * (1024**3))
-            if pinned_pool_gb is not None
-            else None
-        )
-        self._activation_offload_pool: Optional[PinnedActivationPool] = None
 
     def _use_streaming_pipeline(self) -> bool:
         """MAFSDPActor gathers the full step batch instead of streaming chunks."""
@@ -215,22 +186,6 @@ class MAFSDPActor(FSDPActor):
         uniform action-token weights instead.
         """
         return bool(self.loss_scale_fns) or bool(self.pack_traj)
-
-    def _activation_offload_context(self):
-        enabled = self._activation_cpu_offload and torch.is_grad_enabled()
-        pinned_pool = None
-        if enabled and self._activation_cpu_offload_pin_memory:
-            if self._activation_offload_pool is None:
-                self._activation_offload_pool = PinnedActivationPool(
-                    max_pool_bytes=self._activation_cpu_offload_pinned_pool_bytes
-                )
-            pinned_pool = self._activation_offload_pool
-        return activation_cpu_offload_context(
-            enabled=enabled,
-            pin_memory=self._activation_cpu_offload_pin_memory,
-            gpu_memory_threshold_bytes=self._activation_cpu_offload_gpu_limit_bytes,
-            pinned_pool=pinned_pool,
-        )
 
     def _get_mm_processor(self) -> Any:
         """Lazily load the HuggingFace processor when a multimodal payload arrives."""
@@ -664,6 +619,20 @@ class MAFSDPActor(FSDPActor):
             multi_modal_inputs=multi_modal_inputs,
             device=device,
         )
+        if self._use_fp32_head:
+            return self._forward_ma_batch_fp32_head(
+                m_batch=m_batch,
+                rows=rows,
+                lengths=lengths,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                model_position_ids=model_position_ids,
+                multi_modal_inputs=multi_modal_inputs,
+                dummy_len=dummy_len,
+                calculate_entropy=calculate_entropy,
+                collect_heads=collect_heads,
+                device=device,
+            )
         with self.amp_context, self._activation_offload_context():
             outputs = self.model(
                 input_ids=input_ids,
@@ -734,6 +703,199 @@ class MAFSDPActor(FSDPActor):
                 if "rollout_topk_ids" in m_batch
                 else None
             )
+            return (
+                (logprobs, entropy, train_head_rows)
+                if calculate_entropy
+                else (logprobs, train_head_rows)
+            )
+        return (logprobs, entropy) if calculate_entropy else logprobs
+
+    def _forward_ma_batch_fp32_head(
+        self,
+        *,
+        m_batch: DynamicActorBatch,
+        rows: list[torch.Tensor],
+        lengths: list[int],
+        input_ids: torch.Tensor,
+        attention_mask: Optional[torch.Tensor],
+        model_position_ids: Optional[torch.Tensor],
+        multi_modal_inputs: dict[str, torch.Tensor],
+        dummy_len: int,
+        calculate_entropy: bool,
+        collect_heads: bool,
+        device: torch.device | str,
+    ) -> (
+        TokenRows
+        | tuple[TokenRows, TokenRows]
+        | tuple[TokenRows, Optional[list[torch.Tensor]]]
+        | tuple[TokenRows, TokenRows, Optional[list[torch.Tensor]]]
+    ):
+        """Run batched or packed ``MAFSDPActor.forward_batch`` with chunked FP32 head."""
+        response_masks = m_batch.get("response_mask")
+        topk_ids_list = (
+            m_batch.get("rollout_topk_ids")
+            if collect_heads and "rollout_topk_ids" in m_batch
+            else None
+        )
+        if topk_ids_list is not None and len(topk_ids_list) != len(rows):
+            raise ValueError(
+                "Score centering row count mismatch: "
+                f"lengths={len(rows)}, rollout_topk_ids={len(topk_ids_list)}."
+            )
+
+        row_specs: list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        row_head_ks: list[int] = []
+        batch_idx_chunks: list[torch.Tensor] = []
+        predict_pos_chunks: list[torch.Tensor] = []
+        target_id_chunks: list[torch.Tensor] = []
+        head_id_chunks: list[torch.Tensor] = []
+        active_k: Optional[int] = None
+        offset = 0
+
+        for row_idx, (row_ids, length) in enumerate(zip(rows, lengths)):
+            if response_masks is not None:
+                resp_pos = (
+                    response_masks[row_idx][:length]
+                    .to(device=device, dtype=torch.bool)
+                    .nonzero(as_tuple=False)
+                    .flatten()
+                )
+            else:
+                resp_pos = torch.arange(1, length, device=device, dtype=torch.long)
+            valid = resp_pos > 0
+            valid_pos = resp_pos[valid]
+            row_specs.append((length, resp_pos, valid, valid_pos))
+
+            if valid_pos.numel() > 0:
+                if self.enable_dynamic_batch_size:
+                    batch_idx_chunks.append(torch.zeros_like(valid_pos))
+                    predict_pos_chunks.append(offset + valid_pos - 1)
+                else:
+                    batch_idx_chunks.append(torch.full_like(valid_pos, row_idx))
+                    predict_pos_chunks.append(valid_pos - 1)
+                target_id_chunks.append(row_ids[valid_pos].to(dtype=torch.long))
+
+            if topk_ids_list is not None:
+                head_ids_row = topk_ids_list[row_idx].to(
+                    device=device, dtype=torch.long
+                )
+                if resp_pos.numel() == 0:
+                    if head_ids_row.ndim not in (1, 2) or head_ids_row.shape[0] != 0:
+                        raise ValueError(
+                            f"Score centering rollout_topk_ids shape mismatch on row {row_idx}: "
+                            f"got {tuple(head_ids_row.shape)}, expected (0, K)."
+                        )
+                    row_k = int(head_ids_row.shape[-1]) if head_ids_row.ndim == 2 else 0
+                else:
+                    if (
+                        head_ids_row.ndim != 2
+                        or head_ids_row.shape[0] != resp_pos.numel()
+                    ):
+                        raise ValueError(
+                            f"Score centering rollout_topk_ids shape mismatch on row {row_idx}: "
+                            f"got {tuple(head_ids_row.shape)}, expected ({resp_pos.numel()}, K)."
+                        )
+                    row_k = int(head_ids_row.shape[-1])
+                row_head_ks.append(row_k)
+                if valid_pos.numel() > 0:
+                    if active_k is not None and row_k != active_k:
+                        raise ValueError(
+                            "Score centering rollout_topk_ids K mismatch across rows: "
+                            f"expected {active_k}, got {row_k} on row {row_idx}."
+                        )
+                    active_k = row_k
+                    head_id_chunks.append(head_ids_row[valid])
+
+            offset += length
+
+        if batch_idx_chunks:
+            batch_indices = torch.cat(batch_idx_chunks)
+            predict_positions = torch.cat(predict_pos_chunks)
+            target_ids = torch.cat(target_id_chunks)
+            combined_head_ids = (
+                torch.cat(head_id_chunks, dim=0) if head_id_chunks else None
+            )
+        else:
+            empty = torch.empty((0,), device=device, dtype=torch.long)
+            batch_indices = predict_positions = target_ids = empty
+            combined_head_ids = None
+
+        dummy_hidden_slice: Optional[tuple[slice, slice]] = None
+        if dummy_len > 0:
+            if self.enable_dynamic_batch_size:
+                real_tokens = sum(lengths)
+                dummy_hidden_slice = (
+                    slice(None),
+                    slice(real_tokens, real_tokens + dummy_len),
+                )
+            else:
+                dummy_hidden_slice = (slice(len(rows), None), slice(0, dummy_len))
+
+        model_inputs: dict[str, Any] = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "position_ids": model_position_ids,
+            "use_cache": False,
+            **multi_modal_inputs,
+        }
+        sel_lp, sel_ent, sel_heads = forward_chunked_fp32_head(
+            self.model,
+            model_inputs,
+            batch_indices=batch_indices,
+            predict_positions=predict_positions,
+            target_ids=target_ids,
+            temperature=float(self.cfg.algorithm.sampling_params.temperature),
+            amp_context=self.amp_context,
+            activation_offload_context=self._activation_offload_context(),
+            calculate_entropy=calculate_entropy,
+            head_ids=combined_head_ids,
+            dummy_hidden_slice=dummy_hidden_slice,
+        )
+
+        logprobs: TokenRows = []
+        entropy: TokenRows = []
+        train_head_rows: Optional[list[torch.Tensor]] = (
+            [] if topk_ids_list is not None else None
+        )
+        cursor = 0
+        for row_idx, (length, resp_pos, valid, valid_pos) in enumerate(row_specs):
+            n_valid = int(valid_pos.numel())
+            row_lp = sel_lp.new_zeros(length, dtype=torch.float32)
+            if n_valid > 0:
+                row_lp[valid_pos] = sel_lp[cursor : cursor + n_valid]
+            logprobs.append(row_lp)
+
+            if calculate_entropy:
+                assert sel_ent is not None
+                row_ent = sel_ent.new_zeros(length, dtype=torch.float32)
+                if n_valid > 0:
+                    row_ent[valid_pos] = sel_ent[cursor : cursor + n_valid]
+                entropy.append(row_ent)
+
+            if train_head_rows is not None:
+                row_k = row_head_ks[row_idx]
+                if resp_pos.numel() == 0 or n_valid == 0:
+                    train_head_rows.append(
+                        sel_lp.new_zeros((resp_pos.numel(), row_k), dtype=torch.float32)
+                    )
+                else:
+                    assert sel_heads is not None
+                    row_slice = sel_heads[cursor : cursor + n_valid]
+                    if bool(valid.all()):
+                        train_head_rows.append(row_slice)
+                    else:
+                        row_head = sel_heads.new_zeros(
+                            (resp_pos.numel(), row_k), dtype=torch.float32
+                        )
+                        row_head[valid] = row_slice
+                        train_head_rows.append(row_head)
+
+            cursor += n_valid
+
+        if batch_indices.numel() == 0 and sel_lp.requires_grad and logprobs:
+            logprobs[0] = logprobs[0] + sel_lp.sum()
+
+        if collect_heads:
             return (
                 (logprobs, entropy, train_head_rows)
                 if calculate_entropy
@@ -819,49 +981,18 @@ class MAFSDPActor(FSDPActor):
             is_last_micro_batch=(idx + 1) == micro_batch_cnt,
         )
         device = self.torch_platform.current_device()
-        can_use_fp32_head = (
-            self._use_fp32_head
-            and not self.enable_dynamic_batch_size
-            and hasattr(self.model, "model")
-            and hasattr(self.model, "get_output_embeddings")
-            and self.model.get_output_embeddings() is not None
-        )
         train_head_rows: Optional[list[torch.Tensor]] = None
-        if can_use_fp32_head:
-
-            def _dummy_visual_row_for_sample(
-                row_mm: Optional[dict[str, Any]],
-            ) -> Optional[tuple[torch.Tensor, dict[str, torch.Tensor]]]:
-                dummy_modalities = self._dummy_visual_modalities(
-                    [row_mm] if row_mm is not None else None, device
-                )
-                if not dummy_modalities:
-                    return None
-                dummy_ids, _dummy_pos, dummy_mm = self._get_dummy_visual_row(
-                    device, dummy_modalities
-                )
-                return dummy_ids, dummy_mm
-
-            logprobs, entropy, train_head_rows = forward_chunked_fp32_head(
-                self.model,
-                m_batch,
-                device=device,
-                temperature=float(self.cfg.algorithm.sampling_params.temperature),
-                amp_context=self.amp_context,
-                activation_offload_context_fn=self._activation_offload_context,
-                collect_heads=self._score_centering,
-                accepts_mm_token_type_ids=self._accepts_mm_token_type_ids(),
-                dummy_visual_row_fn=_dummy_visual_row_for_sample,
+        if self._score_centering:
+            logprobs, entropy, train_head_rows = self.forward_batch(
+                m_batch, True, collect_heads=True
             )
-            width = max(len(row) for row in logprobs)
         else:
-            if self._score_centering:
-                logprobs, entropy, train_head_rows = self.forward_batch(
-                    m_batch, True, collect_heads=True
-                )
-            else:
-                logprobs, entropy = self.forward_batch(m_batch, True)
-            width = self.cfg.actor.model.encoder_seq_length
+            logprobs, entropy = self.forward_batch(m_batch, True)
+        width = (
+            max((len(row) for row in logprobs), default=0)
+            if self._use_fp32_head
+            else self.cfg.actor.model.encoder_seq_length
+        )
         outputs = DynamicRolloutResult.materialize_actor_batch(
             {"logprobs": logprobs, "entropy": entropy},
             width,

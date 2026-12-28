@@ -83,8 +83,13 @@ class FSDP2Strategy(FSDPStrategyBase):
                 compute_dtype=param_dtype or torch.bfloat16,
             )
         fp32_modules = tuple(mixed_precision_config.get("fp32_modules", None) or ())
-        if fp32_modules:
-            allow_tf32 = bool(mixed_precision_config.get("fp32_modules_tf32", False))
+        fp32_modules_tf32 = mixed_precision_config.get("fp32_modules_tf32", None)
+        if fp32_modules and fp32_modules_tf32 is not None:
+            allow_tf32 = bool(fp32_modules_tf32)
+            self._logger.info(
+                f"[FSDP2] Setting process-wide CUDA/cuDNN allow_tf32={allow_tf32} "
+                "from fsdp_config.mixed_precision.fp32_modules_tf32."
+            )
             if hasattr(torch.backends, "cuda") and hasattr(
                 torch.backends.cuda, "matmul"
             ):

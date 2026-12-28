@@ -29,6 +29,7 @@ from rlinf.algorithms.utils import (
 from rlinf.config import torch_dtype_from_precision
 from rlinf.data.schema.actor_batch import DynamicActorBatch, TokenRows
 from rlinf.data.schema.reasoning_results import BatchResizingIterator, RolloutResult
+from rlinf.hybrid_engines.fsdp.fp32_head import forward_chunked_fp32_head
 from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
 from rlinf.hybrid_engines.fsdp.utils import (
     pack_fsdp_input,
@@ -117,6 +118,8 @@ class FSDPActor(FSDPModelManager, Worker):
     policy updates, and syncs updated weights to rollout workers.
     """
 
+    _use_fp32_head: bool = False
+
     def __init__(
         self,
         cfg: DictConfig,
@@ -199,6 +202,7 @@ class FSDPActor(FSDPModelManager, Worker):
         self.variable_seq_lengths = self.cfg.actor.model.get(
             "variable_seq_lengths", False
         )
+        self._use_fp32_head = bool(cfg_fsdp.get("use_fp32_head", False))
 
     def _use_streaming_pipeline(self) -> bool:
         """Whether this actor streams rollout chunks through the base pipeline path."""
@@ -305,19 +309,7 @@ class FSDPActor(FSDPModelManager, Worker):
         rollout_dtype = None
         if self._cfg.get("sync_precision", None) is not None:
             rollout_dtype = torch_dtype_from_precision(self._cfg.sync_precision)
-        rollout_cfg = self.cfg.get("rollout", None)
-        fp32_modules = tuple(
-            str(name)
-            for name in (
-                (
-                    rollout_cfg.get("sync_fp32_modules", None)
-                    if rollout_cfg is not None
-                    else None
-                )
-                or self._cfg.get("sync_fp32_modules", None)
-                or ()
-            )
-        )
+        fp32_modules = self._resolve_sync_fp32_modules(self.cfg.get("rollout", None))
 
         rollout_state_dict = self.get_model_state_dict(
             cpu_offload=False, full_state_dict=False
@@ -480,6 +472,8 @@ class FSDPActor(FSDPModelManager, Worker):
         input_ids = m_batch["input_ids"]
         attention_mask = m_batch["attention_mask"]
         position_ids = m_batch["position_ids"]
+        device = input_ids.device
+        orig_batch_size = input_ids.shape[0]
 
         multi_modal_inputs = {}
         if "multi_modal_inputs" in m_batch.keys():
@@ -489,7 +483,8 @@ class FSDPActor(FSDPModelManager, Worker):
                     dim=0,
                 ).to(Worker.torch_device_type)
 
-        if self.enable_dynamic_batch_size or self.variable_seq_lengths:
+        is_packed = bool(self.enable_dynamic_batch_size or self.variable_seq_lengths)
+        if is_packed:
             max_seq_len_pack = self.max_tokens_per_mbs
             max_seq_len_unpack = self.cfg.actor.model.encoder_seq_length
             max_prompt_len = self.cfg.data.max_prompt_length
@@ -506,7 +501,24 @@ class FSDPActor(FSDPModelManager, Worker):
                 pad_to_fixed_len=not self.variable_seq_lengths,
             )
 
-        with self.amp_context:
+        if self._use_fp32_head:
+            return self._forward_batch_fp32_head(
+                m_batch=m_batch,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                multi_modal_inputs=multi_modal_inputs,
+                calculate_entropy=calculate_entropy,
+                is_packed=is_packed,
+                orig_batch_size=orig_batch_size,
+                device=device,
+                idx_starts=idx_starts if is_packed else None,
+                idx_ends=idx_ends if is_packed else None,
+                max_seq_len_unpack=max_seq_len_unpack if is_packed else None,
+                max_prompt_len=max_prompt_len if is_packed else None,
+            )
+
+        with self.amp_context, self._activation_offload_context():
             outputs = self.model(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -519,7 +531,7 @@ class FSDPActor(FSDPModelManager, Worker):
 
         logits.div_(self.cfg.algorithm.sampling_params.temperature)
 
-        if self.enable_dynamic_batch_size or self.variable_seq_lengths:
+        if is_packed:
             logprobs = unpack_fsdp_logprobs(
                 logits,
                 input_ids,
@@ -539,13 +551,140 @@ class FSDPActor(FSDPModelManager, Worker):
         if calculate_entropy:
             entropy = compute_entropy_from_logits(logits)
 
-            if self.enable_dynamic_batch_size or self.variable_seq_lengths:
+            if is_packed:
                 entropy = unpack_sequences(
                     entropy, idx_starts, idx_ends, max_seq_len_unpack, pad_val=0
                 )[:, -self.response_len - 1 : -1]
 
             return logprobs, entropy
 
+        return logprobs
+
+    def _forward_batch_fp32_head(
+        self,
+        *,
+        m_batch: dict[str, torch.Tensor],
+        input_ids: torch.Tensor,
+        attention_mask: Optional[torch.Tensor],
+        position_ids: torch.Tensor,
+        multi_modal_inputs: dict[str, torch.Tensor],
+        calculate_entropy: bool,
+        is_packed: bool,
+        orig_batch_size: int,
+        device: torch.device,
+        idx_starts: Optional[list[int]],
+        idx_ends: Optional[list[int]],
+        max_seq_len_unpack: Optional[int],
+        max_prompt_len: Optional[int],
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Execute ``forward_batch`` using the chunked FP32 LM head."""
+        raw_resp_mask = m_batch.get("response_mask")
+        if is_packed:
+            assert idx_starts is not None and idx_ends is not None
+            assert max_seq_len_unpack is not None and max_prompt_len is not None
+            out_resp_len = max_seq_len_unpack - max_prompt_len
+            resp_mask = (
+                raw_resp_mask[:, -out_resp_len:].to(device=device, dtype=torch.bool)
+                if raw_resp_mask is not None
+                else None
+            )
+            batch_idx_chunks: list[torch.Tensor] = []
+            predict_pos_chunks: list[torch.Tensor] = []
+            target_id_chunks: list[torch.Tensor] = []
+            out_row_chunks: list[torch.Tensor] = []
+            out_col_chunks: list[torch.Tensor] = []
+            cu_len = 0
+            for b, (seg_start, seg_end) in enumerate(zip(idx_starts, idx_ends)):
+                seg_len = seg_end - seg_start
+                u_start = max(seg_start, max_prompt_len)
+                u_end = min(seg_end, max_seq_len_unpack)
+                if u_end > u_start:
+                    u_pos = torch.arange(
+                        u_start, u_end, device=device, dtype=torch.long
+                    )
+                    local_pos = u_pos - seg_start
+                    r_pos = u_pos - max_prompt_len
+                    valid = local_pos > 0
+                    if resp_mask is not None:
+                        valid = valid & resp_mask[b, r_pos]
+                    if bool(valid.any()):
+                        v_local = local_pos[valid]
+                        v_r = r_pos[valid]
+                        packed_pos = cu_len + v_local
+                        batch_idx_chunks.append(torch.zeros_like(packed_pos))
+                        predict_pos_chunks.append(packed_pos - 1)
+                        target_id_chunks.append(
+                            input_ids[0, packed_pos].to(dtype=torch.long)
+                        )
+                        out_row_chunks.append(torch.full_like(v_r, b))
+                        out_col_chunks.append(v_r)
+                cu_len += seg_len
+            if batch_idx_chunks:
+                batch_indices = torch.cat(batch_idx_chunks)
+                predict_positions = torch.cat(predict_pos_chunks)
+                target_ids = torch.cat(target_id_chunks)
+                out_rows = torch.cat(out_row_chunks)
+                out_cols = torch.cat(out_col_chunks)
+            else:
+                empty = torch.empty((0,), device=device, dtype=torch.long)
+                batch_indices = predict_positions = target_ids = out_rows = out_cols = (
+                    empty
+                )
+        else:
+            out_resp_len = self.response_len
+            seq_len = input_ids.shape[1]
+            start_col = seq_len - out_resp_len
+            valid_cols = (
+                torch.arange(start_col, seq_len, device=device, dtype=torch.long) > 0
+            )
+            if raw_resp_mask is not None:
+                active_mask = raw_resp_mask[:, -out_resp_len:].to(
+                    device=device, dtype=torch.bool
+                ) & valid_cols.unsqueeze(0)
+            else:
+                active_mask = valid_cols.unsqueeze(0).expand(
+                    orig_batch_size, out_resp_len
+                )
+            out_rows, out_cols = active_mask.nonzero(as_tuple=True)
+            seq_pos = start_col + out_cols
+            batch_indices = out_rows
+            predict_positions = seq_pos - 1
+            target_ids = input_ids[out_rows, seq_pos].to(dtype=torch.long)
+
+        model_inputs: dict[str, Any] = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "position_ids": position_ids,
+            "use_cache": False,
+            **multi_modal_inputs,
+        }
+        sel_lp, sel_ent, _ = forward_chunked_fp32_head(
+            self.model,
+            model_inputs,
+            batch_indices=batch_indices,
+            predict_positions=predict_positions,
+            target_ids=target_ids,
+            temperature=float(self.cfg.algorithm.sampling_params.temperature),
+            amp_context=self.amp_context,
+            activation_offload_context=self._activation_offload_context(),
+            calculate_entropy=calculate_entropy,
+        )
+        logprobs = sel_lp.new_zeros(
+            (orig_batch_size, out_resp_len), dtype=torch.float32
+        )
+        if out_rows.numel() > 0:
+            logprobs[out_rows, out_cols] = sel_lp
+        elif sel_lp.requires_grad:
+            logprobs = logprobs + sel_lp.sum()
+
+        if calculate_entropy:
+            assert sel_ent is not None
+            entropy = sel_ent.new_zeros(
+                (orig_batch_size, out_resp_len), dtype=torch.float32
+            )
+            if out_rows.numel() > 0:
+                entropy[out_rows, out_cols] = sel_ent
+            return logprobs, entropy
         return logprobs
 
     def inference_step(

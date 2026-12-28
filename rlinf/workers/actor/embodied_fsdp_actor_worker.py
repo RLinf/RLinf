@@ -306,6 +306,9 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     dtype=rollout_dtype,
                     cpu_offload=True,
                     version=publication_version,
+                    fp32_modules=self._resolve_sync_fp32_modules(
+                        self.cfg.get("rollout", None)
+                    ),
                 )
         elif self.rollout_backend in ("huggingface", "phyai"):
 
@@ -1339,7 +1342,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             self.cfg.algorithm.entropy_bonus > 0
             or self.cfg.algorithm.get("log_entropy_metrics", False)
         )
-        with self.amp_context:
+        with self.amp_context, self._activation_offload_context():
             output_dict = self.model(
                 forward_inputs=forward_inputs,
                 compute_logprobs=True,
