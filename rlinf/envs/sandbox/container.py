@@ -39,10 +39,10 @@ from .base import (
     CoWWorkspaceMixin,
     ExecResult,
     IsolationLevel,
-    LeaseSpec,
     ProcessGroupMixin,
     Sandbox,
     SandboxCapabilities,
+    SandboxSpec,
 )
 from .registry import SandboxRegistry
 
@@ -159,14 +159,14 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         cli: str,
         image: str,
         workdir: Path,
-        lease: LeaseSpec,
+        spec: SandboxSpec,
         network: bool,
         env_vars: Mapping[str, str],
         container_name: str | None = None,
         cidfile: Path | None = None,
     ) -> list[str]:
-        """Assemble the ``docker``/``podman run`` command for a container lease."""
-        resolved_name = container_name or f"rlinf-{lease.lease_id}"
+        """Assemble the ``docker``/``podman run`` command for a container instance."""
+        resolved_name = container_name or f"rlinf-{spec.instance_id}"
         argv = [
             cli,
             "run",
@@ -180,11 +180,11 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         argv.extend(
             [
                 "--cpus",
-                f"{lease.resources.cpu:g}",
+                f"{spec.resources.cpu:g}",
                 "--memory",
-                f"{lease.resources.memory_mb}m",
+                f"{spec.resources.memory_mb}m",
                 "--pids-limit",
-                str(lease.resources.pids_limit),
+                str(spec.resources.pids_limit),
                 "-v",
                 f"{workdir}:/workspace:rw",
                 "-w",
@@ -246,14 +246,14 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
     async def start(
         self,
         manifest: EnvManifest | None = None,
-        lease: LeaseSpec | None = None,
+        spec: SandboxSpec | None = None,
     ) -> ContainerSandbox:
         self._require_unstarted()
         cli, reason = await asyncio.to_thread(self._detect_cli)
         if cli is None:
             raise RuntimeError(f"Container sandbox unavailable: {reason}")
 
-        resolved = self._resolve_lease(manifest, lease)
+        resolved = self._resolve_spec(manifest, spec)
         image = self._effective_image(manifest)
         if "{" in image:
             try:
@@ -265,13 +265,13 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
                 ) from exc
 
         workdir = self.create_workspace(
-            lease_id=resolved.lease_id,
+            instance_id=resolved.instance_id,
             base_workdir=resolved.base_workdir,
             scratch_root=resolved.scratch_root,
             explicit_workdir=resolved.workdir,
         )
         owns_workdir = resolved.workdir is None
-        container_name = f"rlinf-{resolved.lease_id}-{uuid.uuid4().hex[:8]}"
+        container_name = f"rlinf-{resolved.instance_id}-{uuid.uuid4().hex[:8]}"
         cid_path = Path(tempfile.gettempdir()) / f"{container_name}.cid"
         with contextlib.suppress(OSError):
             cid_path.unlink()
@@ -289,7 +289,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
                 cli=cli,
                 image=image,
                 workdir=workdir,
-                lease=resolved,
+                spec=resolved,
                 network=network,
                 env_vars=merged_env,
                 container_name=container_name,
@@ -331,7 +331,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
 
         self._cli = cli
         self.container_id = container_id
-        self.instance_id = resolved.lease_id
+        self.instance_id = resolved.instance_id
         self.workdir = workdir
         self._owns_workdir = owns_workdir
         self._started = True

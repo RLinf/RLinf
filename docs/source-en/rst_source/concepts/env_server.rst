@@ -3,7 +3,7 @@ Environment Server and Sandboxes
 
 RLinf separates environment execution from training behind an HTTP environment server, an optional Python virtual environment for package isolation, and a unified sandbox boundary shared by single-instance and batched environments. This separation keeps conflicting simulator dependencies out of the training stack, keeps slow-starting engines warm across runs, isolates thread-unsafe or offloaded simulators in child processes, and contains untrusted agent code in restricted workspaces or containers.
 
-This page covers how client handles map to hosted instances and parallel environments, how the virtual environment and sandbox layers compose, and how lease ownership coordinates rollouts with training updates.
+This page covers how client handles map to hosted instances and parallel environments, how the virtual environment and sandbox layers compose, and how instance allocation and lifecycle operations coordinate rollouts with training updates.
 
 Unified Client-Server Runtime
 -----------------------------
@@ -96,9 +96,9 @@ All workspace and container sandboxes reject file paths outside the session work
 Instance Ownership and Lifecycle
 --------------------------------
 
-Exclusive instance ownership keeps shared and resident servers consistent across concurrent runs and crashes. Allocation is atomic: if capacity is full or the initial reset fails, the server releases every reserved instance before returning an error.
+Exclusive instance ownership keeps shared and resident servers consistent across concurrent runs and crashes. Allocation is explicit and separate from execution: a client reserves an instance before its first reset and keeps ownership across failed or interrupted resets until it releases or closes the client.
 
-Active clients release their occupied instance immediately on close. By default, no inactivity timeout is enforced so long training updates never lose instances; if a shared or resident server sets a lease timeout, clients automatically send lightweight background heartbeats and crashed clients are reclaimed after expiry. Before returning an instance to the idle pool, the server cancels async calls, signals cooperative stop when supported (or terminates active sandbox commands), and waits for the in-flight call to exit. Physical robot environments run in-process rather than in the ``process`` sandbox and are closed on lease release, expiry, group cancellation, or explicit close rather than reused across leases.
+Active clients release their occupied instance immediately on close. By default, no inactivity timeout is enforced so long training updates never lose instances; if a shared or resident server sets an idle timeout, clients automatically send lightweight background heartbeats and crashed clients are reclaimed after the timeout elapses. Before returning an instance to the idle pool, the server cancels async calls, signals cooperative stop when supported (or terminates active sandbox commands), and waits for the in-flight call to exit. Physical robot environments run in-process and close directly on release, idle timeout, group cancellation, or explicit close so hardware always parks between clients.
 
 Four lifecycle operations coordinate rollouts with training updates:
 
