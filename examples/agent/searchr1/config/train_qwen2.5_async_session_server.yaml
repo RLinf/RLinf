@@ -16,10 +16,11 @@
 #   bash examples/agent/searchr1/run_train.sh train_qwen2.5_async_session_server
 #
 # With session_server.enable, the entry script additionally launches one
-# session server worker group per session_server.num_servers (round-robin
-# over the rollout nodes, so with one rollout node everything data-plane
-# side — session servers, router, payload channels — sits on that node)
-# plus the single sglang router the servers forward generates through.
+# multi-rank session server worker group (session_server.num_servers ranks,
+# placed round-robin over the rollout nodes, so with one rollout node
+# everything data-plane side — session servers, router, payload channels —
+# sits on that node) plus the single sglang router the servers forward
+# generates through.
 
 defaults:
   - train_qwen2.5_async

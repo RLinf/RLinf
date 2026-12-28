@@ -86,7 +86,7 @@ ART 根据同一提示词下各候选的奖励和最终潜变量计算共享更�
 安装与运行
 ----------
 
-中国大陆用户在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__。两个 ART 配置均使用 CPU OCR，完整共用说明见 :doc:`video_models`。
+中国大陆用户在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__。两个 ART 配置均使用 CPU OCR，完整共用说明见 :doc:`video_models`。
 
 .. tab-set::
 
@@ -97,7 +97,8 @@ ART 根据同一提示词下各候选的奖励和最终潜变量计算共享更�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model diffusion && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model diffusion && source .venv/bin/activate
 
       **2. 下载模型与数据**
 
@@ -116,7 +117,7 @@ ART 根据同一提示词下各候选的奖励和最终潜变量计算共享更�
 
       .. code-block:: bash
 
-         bash examples/diffusion/run_diffusion.sh sd3_art_ocr
+         rlinf train sd3_art_ocr
 
    .. tab-item:: Wan2.2 TI2V 5B（视频 OCR）
 
@@ -125,7 +126,8 @@ ART 根据同一提示词下各候选的奖励和最终潜变量计算共享更�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model diffusion && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model diffusion && source .venv/bin/activate
 
       **2. 下载模型与数据**
 
@@ -142,7 +144,7 @@ ART 根据同一提示词下各候选的奖励和最终潜变量计算共享更�
 
       .. code-block:: bash
 
-         bash examples/diffusion/run_diffusion.sh wan22_ti2v_5b_art_video_ocr
+         rlinf train wan22_ti2v_5b_art_video_ocr
 
 训练日志写入 ``logs/<timestamp>-<config>/``。图像 OCR 分数记录为 ``env/avg``，视频 OCR 分数记录为 ``env/video_ocr``，指标定义见 :doc:`训练指标 </rst_source/reference/metrics>`。
 
@@ -341,7 +343,8 @@ LIBERO Object 与 Spatial
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env libero && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -355,14 +358,14 @@ LIBERO Object 与 Spatial
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_object_0_art_openpi \
+         rlinf train libero_object_0_art_openpi \
            actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT
 
       用状态聚类训练 Spatial task 6：
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_spatial_0_art_cluster_openpi \
+         rlinf train libero_spatial_0_art_cluster_openpi \
            actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT \
            'env.train.task_id_filter=[6]' 'env.eval.task_id_filter=[6]'
 
@@ -374,7 +377,7 @@ LIBERO Object 与 Spatial
 
    .. code-block:: bash
 
-      bash examples/embodiment/run_embodiment.sh libero_object_0_art_openpi \
+      rlinf train libero_object_0_art_openpi \
         actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT \
         env.train.total_num_envs=64 actor.global_batch_size=1536 \
         runner.val_check_interval=-1 runner.save_interval=10
@@ -389,7 +392,7 @@ LIBERO Object 与 Spatial
 
    .. code-block:: bash
 
-      bash examples/embodiment/run_embodiment.sh libero_spatial_0_art_openpi \
+      rlinf train libero_spatial_0_art_openpi \
         actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT \
         runner.max_steps=200 runner.max_epochs=200 \
         env.train.task_id_filter=null env.eval.task_id_filter=null \

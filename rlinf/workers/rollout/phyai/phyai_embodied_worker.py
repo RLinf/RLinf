@@ -33,6 +33,7 @@ import numpy as np
 import torch
 from omegaconf import DictConfig
 
+from rlinf.scheduler import ComponentPlacement
 from rlinf.utils.obs_compression import infer_obs_batch_size
 from rlinf.workers.rollout.embodied_http_worker import EmbodiedRolloutRouterWorker
 
@@ -69,8 +70,12 @@ class PhyAIGatewayRolloutWorker(EmbodiedRolloutRouterWorker):
         "call set_phyai_server_urls(urls) first."
     )
 
-    def __init__(self, config: DictConfig):
-        super().__init__(config)
+    def __init__(
+        self,
+        config: DictConfig,
+        placement: Optional[ComponentPlacement] = None,
+    ):
+        super().__init__(config, placement=placement)
         phyai_cfg = config.rollout.get("phyai", {})
         self._model_name = str(phyai_cfg.get("model_name", "pi05"))
         max_batch_size = phyai_cfg.get("max_batch_size", None)

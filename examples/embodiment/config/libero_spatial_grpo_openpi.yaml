@@ -9,6 +9,7 @@ defaults:
 runner:
   logger:
     experiment_name: "libero_spatial_grpo_openpi"
+  overlap_env_bootstrap: True
 
 algorithm:
   update_epoch: 2

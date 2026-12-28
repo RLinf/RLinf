@@ -53,7 +53,7 @@ def _pinned_tensor_to(self: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Te
         device is not None
         and dtype is None
         and torch.device(device).type == "cpu"
-        and self.device.type not in ("cpu", "musa")
+        and self.device.type not in ("cpu", "musa", "meta")
     ):
         try:
             buffer = torch.empty_like(

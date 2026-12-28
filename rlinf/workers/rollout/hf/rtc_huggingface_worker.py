@@ -27,8 +27,7 @@ from omegaconf.omegaconf import DictConfig
 from tqdm import tqdm
 
 from rlinf.data.schema.embodied_types import RTCActionResponse, RTCRequest
-from rlinf.envs import SupportedEnvType
-from rlinf.scheduler import Channel, Worker
+from rlinf.scheduler import Channel, ComponentPlacement, Worker
 from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 
 
@@ -40,8 +39,8 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
     carries data sent to the env worker (RTC action responses).
     """
 
-    def __init__(self, cfg: DictConfig):
-        super().__init__(cfg)
+    def __init__(self, cfg: DictConfig, placement: ComponentPlacement | None = None):
+        super().__init__(cfg, placement)
         self._rtc_eval_model_actions: torch.Tensor | None = None
         rtc_cfg = self.cfg.runner.get("rtc", {})
         self.inject_delay_ms = float(rtc_cfg.get("inject_delay_ms", 0.0))
@@ -101,11 +100,15 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
             )
 
         if rtc_request.request_type == "replan":
-            if (
-                SupportedEnvType(self.cfg.env.eval.env_type)
-                is not SupportedEnvType.REAL
-                and self.eval_chunk_pause_seconds > 0
-            ):
+            from rlinf.envs import EnvRegistry
+
+            eval_env_dir = (
+                self.cfg.env.eval.get("dir") or self.cfg.env.get("dir") or ".rlinf"
+            )
+            is_physical = EnvRegistry.get(
+                self.cfg.env.eval.env_type, env_dir=eval_env_dir
+            ).physical
+            if not is_physical and self.eval_chunk_pause_seconds > 0:
                 delay_steps = max(
                     self.fixed_delay_steps, rtc_request.predicted_delay_steps
                 )
@@ -113,10 +116,7 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
                 elapsed = time.time() - start_time
                 if elapsed < target_time:
                     time.sleep(target_time - elapsed)
-            elif (
-                SupportedEnvType(self.cfg.env.eval.env_type) is SupportedEnvType.REAL
-                and self.inject_delay_ms > 0
-            ):
+            elif is_physical and self.inject_delay_ms > 0:
                 target_time = self.inject_delay_ms / 1000.0
                 elapsed = time.time() - start_time
                 if elapsed < target_time:

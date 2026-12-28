@@ -1,0 +1,100 @@
+name: Publish rlinf to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      allow_dev:
+        description: "Allow publishing .dev pre-release versions"
+        type: boolean
+        default: false
+
+concurrency:
+  group: publish-rlinf
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Build and publish rlinf
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Check whether version is eligible and unpublished on PyPI
+        id: check_version
+        shell: bash
+        env:
+          ALLOW_DEV: ${{ inputs.allow_dev || false }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || '' }}
+          IS_PRERELEASE: ${{ github.event.release.prerelease || false }}
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          is_pep440_pre="$(python3 -c 'import re, sys; print("true" if re.search(r"(?:a|b|rc)\d+|\.dev\d+", sys.argv[1]) else "false")' "$version")"
+          if [ "${EVENT_NAME}" = "release" ]; then
+            if [ "${RELEASE_TAG}" != "v${version}" ] && [ "${RELEASE_TAG}" != "${version}" ]; then
+              echo "Release tag '${RELEASE_TAG}' does not match pyproject.toml version '${version}'." >&2
+              exit 1
+            fi
+            if [ "${IS_PRERELEASE}" = "true" ] && [ "${is_pep440_pre}" != "true" ]; then
+              echo "Refusing to publish non-prerelease version '${version}' from a GitHub pre-release ('${RELEASE_TAG}')." >&2
+              exit 1
+            fi
+            if [ "${IS_PRERELEASE}" != "true" ] && [[ "$version" == *".dev"* ]]; then
+              echo "Refusing to publish dev version '${version}' from a non-prerelease GitHub release ('${RELEASE_TAG}')." >&2
+              exit 1
+            fi
+          elif [[ "$version" == *".dev"* ]] && [ "${ALLOW_DEV}" != "true" ]; then
+            echo "Refusing to publish dev version '${version}' without allow_dev=true." >&2
+            exit 1
+          fi
+          status="$(curl -s -o /dev/null -w "%{http_code}" "https://pypi.org/pypi/rlinf/${version}/json")"
+          if [ "$status" = "200" ]; then
+            if [ "${EVENT_NAME}" = "release" ]; then
+              echo "Release tag '${RELEASE_TAG}' targets rlinf ${version}, which already exists on PyPI." >&2
+              exit 1
+            fi
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### rlinf ${version} already published"
+              echo "Skipped upload because \`rlinf==${version}\` already exists on PyPI. Bump \`version\` in root \`pyproject.toml\` to publish a new release."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "rlinf ${version} is already on PyPI; skipping publish."
+          elif [ "$status" = "404" ]; then
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+            echo "rlinf ${version} not found on PyPI; proceeding with build and publish."
+          else
+            echo "Unexpected HTTP status ${status} querying PyPI for rlinf ${version}." >&2
+            exit 1
+          fi
+
+      - name: Build rlinf distributions
+        if: steps.check_version.outputs.should_publish == 'true'
+        run: uv build . --out-dir dist
+
+      - name: Publish to PyPI
+        if: steps.check_version.outputs.should_publish == 'true'
+        env:
+          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "${PYPI_API_TOKEN:-}" ]; then
+            uv publish --token "$PYPI_API_TOKEN" dist/rlinf-*.tar.gz dist/rlinf-*.whl
+          else
+            uv publish --trusted-publishing always dist/rlinf-*.tar.gz dist/rlinf-*.whl
+          fi
+          {
+            echo "### Published rlinf ${{ steps.check_version.outputs.version }}"
+            echo "Uploaded to https://pypi.org/project/rlinf/${{ steps.check_version.outputs.version }}/"
+          } >> "$GITHUB_STEP_SUMMARY"

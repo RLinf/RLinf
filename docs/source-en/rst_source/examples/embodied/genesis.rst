@@ -39,7 +39,7 @@ Train a Franka Panda policy to pick up a cube in Genesis.
 
       1 node · 1 GPU
 
-| **You'll do:** install → optionally download ResNet → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install → optionally download ResNet → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · Genesis dependencies from the install step.
 
 Tasks
@@ -86,7 +86,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env genesis && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env genesis && source .venv/bin/activate
 
       **2. Download**
 
@@ -116,15 +117,15 @@ Setup and Run
 
       .. include:: _model_path.rst
 
-      Launch training with ``run_embodiment.sh``:
+      Launch training with ``rlinf train``:
 
       .. code-block:: bash
 
          # State-observation MLP + PPO
-         bash examples/embodiment/run_embodiment.sh genesis_cubepick_ppo_mlp
+         rlinf train genesis_cubepick_ppo_mlp
 
          # Vision CNN + PPO
-         bash examples/embodiment/run_embodiment.sh genesis_cubepick_ppo_cnn actor.model.model_path=$PWD/RLinf-ResNet10-pretrained
+         rlinf train genesis_cubepick_ppo_cnn actor.model.model_path=$PWD/RLinf-ResNet10-pretrained
 
       .. dropdown:: Advanced configuration (optional)
 

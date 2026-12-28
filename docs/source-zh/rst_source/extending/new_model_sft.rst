@@ -21,7 +21,7 @@
    * - 必选方法
      - ``build_dataloader``、``get_train_model_output`` 与 ``get_eval_model_output``
    * - 启动命令
-     - ``bash examples/sft/run_vla_sft.sh <config_name>``\ （VLM 任务使用 ``bash examples/sft/run_vlm_sft.sh <config_name>``\ ）
+     - ``rlinf train <config_name>``\ （VLM 任务使用 ``rlinf train <config_name>``\ ）
 
 1. 注册模型构建函数
 -------------------
@@ -219,9 +219,9 @@
 
 .. code-block:: bash
 
-   bash examples/sft/run_vla_sft.sh <config_name>
+   rlinf train <config_name>
 
-VLM SFT 配置改用 ``bash examples/sft/run_vlm_sft.sh <config_name>``。短程试跑通过后，再按需调大 ``global_batch_size`` 并开启 ``save_interval``。
+VLM SFT 配置改用 ``rlinf train <config_name>``。短程试跑通过后，再按需调大 ``global_batch_size`` 并开启 ``save_interval``。
 
 4. 在本地 CPU 上验证
 --------------------

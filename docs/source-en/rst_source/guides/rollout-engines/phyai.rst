@@ -29,7 +29,8 @@ one virtual environment, then activate it:
 
 .. code-block:: bash
 
-   bash requirements/install.sh \
+   pip install rlinf-cli
+   rlinf install \
      --python 3.12 \
      --install-rlinf \
      embodied \
@@ -127,8 +128,7 @@ With the checkpoint path set, launch the example from the repository root:
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_embodiment.sh \
-     libero_spatial_ppo_openpi_pi05_phyai
+   rlinf train libero_spatial_ppo_openpi_pi05_phyai
 
 What this does: starts the embodied training entry point with an FSDP actor,
 PhyAI rollout workers, and LIBERO environment workers. Each step collects
@@ -212,7 +212,7 @@ RLinf repository root, passing your checkpoint and tokenizer directories:
 .. code-block:: bash
 
    source .venv/bin/activate
-   bash evaluations/run_eval.sh libero libero_spatial_pi05_eval_phyai \
+   rlinf eval libero/libero_spatial_pi05_eval_phyai \
      rollout.phyai.checkpoint_dir=./pi05_libero_finetuned_v044 \
      rollout.phyai.tokenizer_dir=./paligemma-3b-pt-224
 
@@ -234,7 +234,7 @@ another host, pass ``rollout.phyai.gateway_url``:
 .. code-block:: bash
 
    source .venv/bin/activate
-   bash evaluations/run_eval.sh libero libero_spatial_pi05_eval_phyai \
+   rlinf eval libero/libero_spatial_pi05_eval_phyai \
      rollout.phyai.gateway_url=http://127.0.0.1:30000
 
 Configure the checkpoint and tokenizer on the external model server directly.

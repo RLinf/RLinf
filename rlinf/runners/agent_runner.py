@@ -35,6 +35,7 @@ if typing.TYPE_CHECKING:
     from rlinf.workers.actor.megatron_actor_worker import MegatronActor
     from rlinf.workers.critic.ma_megatron_critic_worker import MAMegatronCritic
     from rlinf.workers.inference.megatron_inference_worker import MegatronInference
+    from rlinf.workers.rollout.session_server.proxy import SessionProxy
     from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
     from rlinf.workers.rollout.vllm.vllm_worker import VLLMWorker
 
@@ -157,11 +158,8 @@ class AgentRunner(ReasoningRunner):
         if self.use_pre_process_policy:
             self.rollout.offload_engine().wait()
 
-        # Session server URLs exist only on the async runner with the
-        # session server enabled.
-        session_server_urls, session_server_generate_timeout_s, session_keepalive = (
-            self._start_session_servers()
-        )
+        # A SessionProxy exists only on runners launched with a session server.
+        session_proxy = self._start_session_servers()
         self.agent_loop.init_worker(
             self.generate_input_channel,
             self.generate_output_channel,
@@ -169,22 +167,16 @@ class AgentRunner(ReasoningRunner):
             self.tool_name_map,
             self.tool_output_channel,
             self.solid_generate_input_channels,
-            session_server_urls=session_server_urls,
-            session_server_generate_timeout_s=session_server_generate_timeout_s,
-            session_server_keepalive_timeout_s=session_keepalive,
+            session_proxy=session_proxy,
         ).wait()
 
-    def _start_session_servers(
-        self,
-    ) -> tuple[Optional[list[str]], Optional[float], Optional[float]]:
-        """Start the session servers, if this runner has any.
+    def _start_session_servers(self) -> Optional["SessionProxy"]:
+        """Start the session server group, if this runner has one.
 
-        Returns the URLs the agent loop's transport connects to, the
-        generate timeout for its HTTP client, and its keepalive timeout,
-        or ``(None, None, None)`` when the run uses the generate channel
-        pair instead.
+        Returns the serializable :class:`SessionProxy` passed to the agent loop,
+        or ``None`` when the run uses the generate channel pair instead.
         """
-        return None, None, None
+        return None
 
     def _sync_weights(self):
         super()._sync_weights()
@@ -228,8 +220,9 @@ class AgentRunner(ReasoningRunner):
     def run(self):
         epoch_iter = range(self.epoch, self.cfg.runner.max_epochs)
         if len(epoch_iter) <= 0 or self.global_steps >= self.max_steps:
-            # epoch done
+            self._checkpoint_manager.close()
             self._stop_rollouts()
+            self.metric_logger.finish()
             return
 
         global_pbar = tqdm(
@@ -292,8 +285,7 @@ class AgentRunner(ReasoningRunner):
                             run_time_exceeded=run_time_exceeded,
                         )
 
-                        if save_model:
-                            self._save_checkpoint()
+                        self._maybe_save_checkpoint(save_model)
 
                     time_metrics = self.timer.consume_durations()
                     time_metrics.update(training_times)
@@ -330,10 +322,15 @@ class AgentRunner(ReasoningRunner):
                     global_pbar.update(1)
 
                     if is_train_end or run_time_exceeded:
+                        self._checkpoint_manager.close()
                         self._stop_rollouts()
                         return
 
+            self._checkpoint_manager.close()
             self._stop_rollouts()
+        except BaseException:
+            self._checkpoint_manager.abort()
+            raise
         finally:
             for tool_worker in self.tool_workers:
                 tool_worker.stop_server()

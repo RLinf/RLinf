@@ -22,7 +22,7 @@ Choose an entry point by benchmark, model family, or training paradigm:
       :link: sft_index
       :link-type: doc
 
-      Supervised fine-tuning and imitation recipes — DreamZero, FastWAM, Cosmos3, Qwen-VL, and DAgger.
+      Supervised fine-tuning and imitation recipes — DreamZero, FastWAM, Cosmos3, OpenWAM, Qwen-VL, and DAgger.
 
    .. grid-item-card:: RL Recipes
       :link: methods_index

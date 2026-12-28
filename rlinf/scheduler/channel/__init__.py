@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from .channel import Channel
-from .channel_worker import ChannelWorker, WeightedItem
+from .channel_worker import ChannelWorker, StaleGenerationError, WeightedItem
 from .hooks import (
     ChannelContext,
     Collector,
@@ -38,6 +38,7 @@ __all__ = [
     "LeastLoadedStealingDispatcher",
     "RoundRobinDispatcher",
     "SharedDispatcher",
+    "StaleGenerationError",
     "WeightedItem",
     "register_collector",
     "register_dispatcher",

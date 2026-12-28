@@ -51,7 +51,7 @@ Env workers are assigned in listing order in proportion to ``total_num_envs``:
 
 Each env configuration must fill whole env workers, and its GRPO groups must divide evenly across actor workers. Use ``cluster.component_placement.env`` to place workers on specific GPUs or robot nodes (see :doc:`hetero`). Reordering ``envs`` or changing env counts shifts worker assignments, so recheck placement after either change.
 
-Workers on one node can host different simulators in separate Python environments. With three environments and two workers each, give ``env`` six ranks (for example ``env: 1-6``), give each environment the same ``total_num_envs``, and set ``python_interpreter_path`` on every environment:
+Workers on one node can host different simulators in separate Python environments. Set ``python`` on each environment entry (or install isolated environments with ``rlinf env install``; see :doc:`env_server`):
 
 .. code-block:: yaml
 
@@ -60,9 +60,9 @@ Workers on one node can host different simulators in separate Python environment
        envs:
          libero:
            total_num_envs: 2
-           python_interpreter_path: /opt/venv/libero/bin/python
+           python: /opt/venv/libero/bin/python
 
-Set ``python_interpreter_path`` on every environment under ``env.train.envs``, or omit it on all of them to use the node's default Python. The same rule applies to ``env.eval.envs`` when validation or evaluation is enabled. Because train and eval on the same env rank share one process, both must set the same ``python_interpreter_path`` (or neither sets one). Each interpreter needs ``rlinf``, Ray, and its simulator installed, and all virtual environments should use the same Ray version to avoid worker startup errors.
+Each env worker stays in the training virtual environment and runs the simulator in that interpreter. Simulator virtual environments do not need Ray; each ``train`` or ``eval`` entry can choose its own interpreter, or omit ``python`` to use the worker's environment.
 
 On its workers, an env configuration behaves as if it ran alone: seeds and reset
 states are split among its own workers, and an ``override_cfgs`` list has one
@@ -160,7 +160,8 @@ Prerequisites:
 
    .. code-block:: bash
 
-      bash requirements/install.sh embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
+      pip install rlinf-cli
+      rlinf install embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
 2. Download the checkpoints (set ``HF_ENDPOINT=https://hf-mirror.com`` in mainland China):
 
@@ -179,7 +180,7 @@ Prerequisites:
 
    .. code-block:: bash
 
-      bash examples/embodiment/run_embodiment.sh maniskill_libero_grpo_openvlaoft
+      rlinf train maniskill_libero_grpo_openvlaoft
 
 5. Verify both environments in the terminal table or TensorBoard (under ``logs/<timestamp>-maniskill_libero_grpo_openvlaoft/``): look for ``env/libero_10/success_once`` (starting around 0.2) and ``env/maniskill/success_once`` (starting around 0.09) alongside the pooled ``env/success_once``. Eval and rollout metrics use the same ``<group>/<name>/<metric>`` naming, and videos save to ``<video_base_dir>/seed_<n>/<name>/``. To check per-env step latency, set ``runner.per_worker_log: True`` and read ``time/env/interact``.
 
@@ -197,13 +198,13 @@ Prerequisites:
 
    .. code-block:: bash
 
-      bash requirements/install.sh embodied --model openpi --env libero --venv .venv-libero
-      bash requirements/install.sh embodied --model openpi --env robodojo --venv .venv-robodojo
-      bash requirements/install.sh embodied --model openpi --env robolab --venv .venv-robolab
+      rlinf install embodied --model openpi --env libero --venv .venv-libero
+      rlinf install embodied --model openpi --env robodojo --venv .venv-robodojo
+      rlinf install embodied --model openpi --env robolab --venv .venv-robolab
 
 2. Set your local paths in ``examples/embodiment/config/libero_robodojo_robolab_ppo_openpi_pi05.yaml`` (or pass them as Hydra CLI overrides on launch):
 
-   - ``env.train.envs.<name>.python_interpreter_path``: Python binaries for ``libero``, ``robodojo``, and ``robolab``. Use absolute paths (or repo-relative paths on single-node runs) and set ``env.eval.envs.<name>.python_interpreter_path`` to the same paths when validation is enabled.
+   - ``env.train.envs.<name>.python`` and ``env.eval.envs.<name>.python``: Python binaries for LIBERO, RoboDojo, and RoboLab. Use absolute paths (or repo-relative paths on single-node runs).
    - ``actor.model.model_path``: path to the shared OpenPI π₀.₅ checkpoint (``rollout.model.model_path`` inherits it).
    - ``actor.model.envs.<name>.norm_stats_path``: normalization stats for each simulator. Point RoboDojo and RoboLab at their own ``norm_stats.json`` before full training so their states and actions use the right scale.
 
@@ -213,7 +214,7 @@ Prerequisites:
 
       source .venv-libero/bin/activate
       export ROBODOJO_ASSETS_ROOT=$PWD/data/robodojo
-      bash examples/embodiment/run_embodiment.sh libero_robodojo_robolab_ppo_openpi_pi05
+      rlinf train libero_robodojo_robolab_ppo_openpi_pi05
 
 4. Check ``env/libero/success_once``, ``env/robodojo/success_once``, and ``env/robolab/success_once`` in the terminal table or TensorBoard under ``logs/<timestamp>-libero_robodojo_robolab_ppo_openpi_pi05/``.
 

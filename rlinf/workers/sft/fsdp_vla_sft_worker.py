@@ -53,6 +53,14 @@ class FSDPVlaSftWorker(FSDPSftWorker):
             return build_lingbot_sft_dataloader(
                 self.cfg, self._world_size, self._rank, data_paths
             )
+        elif model_type == SupportedModel.LINGBOTVLAV2:
+            from rlinf.data.datasets.lingbotvlav2 import (
+                build_lingbotvlav2_sft_dataloader,
+            )
+
+            return build_lingbotvlav2_sft_dataloader(
+                self.cfg, self._world_size, self._rank, data_paths, eval_dataset
+            )
         elif model_type == SupportedModel.DREAMZERO:
             from rlinf.data.datasets.dreamzero import (
                 build_dreamzero_sft_dataloader,
@@ -67,6 +75,12 @@ class FSDPVlaSftWorker(FSDPSftWorker):
             )
 
             return build_cosmos3_sft_dataloader(self.cfg, data_paths, eval_dataset)
+        elif model_type == SupportedModel.OPENWAM:
+            from rlinf.data.datasets.openwam import build_openwam_sft_dataloader
+
+            return build_openwam_sft_dataloader(
+                self.cfg, self._world_size, self._rank, data_paths, eval_dataset
+            )
         elif model_type == SupportedModel.EVO1:
             from rlinf.models.embodiment.evo1.sft_builder import (
                 build_evo1_sft_dataloader,

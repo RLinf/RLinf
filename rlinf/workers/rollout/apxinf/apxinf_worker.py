@@ -22,16 +22,17 @@ import torch
 from omegaconf import DictConfig
 from tqdm import tqdm
 
-from rlinf.scheduler import Worker
+from rlinf.scheduler import ComponentPlacement, Worker
 from rlinf.utils.obs_compression import decompress_obs, infer_obs_batch_size
 
 
 class ApxInfRolloutWorker(Worker):
     """Drive ApxInf PI0.5 inference over RLinf eval channels."""
 
-    def __init__(self, cfg: DictConfig):
+    def __init__(self, cfg: DictConfig, placement: ComponentPlacement | None = None):
         Worker.__init__(self)
         self.cfg = cfg
+        self.placement = placement
         self.model_cfg = cfg.rollout.model
         assert cfg.runner.get("only_eval", True), (
             "ApxInfRolloutWorker is eval-only; set runner.only_eval: true"

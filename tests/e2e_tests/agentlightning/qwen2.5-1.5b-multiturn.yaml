@@ -15,6 +15,7 @@ cluster:
     actor,rollout,reward: all
 
 runner:
+  type: agent/calc_x
   task_type: reasoning
   logger:
     log_path: ${runner.output_dir}/${runner.experiment_name}

@@ -26,8 +26,11 @@ from omegaconf import DictConfig
 
 from rlinf.agents.tool_call.schema import ToolChannelRequest, ToolChannelResponse
 from rlinf.agents.wideseek_r1.utils.webpage import WebPageCache
-from rlinf.scheduler import Channel
+from rlinf.scheduler import Channel, HTTPClient
+from rlinf.utils.logging import get_logger
 from rlinf.workers.agent.tool_worker import ToolWorker
+
+logger = get_logger()
 
 SERPER_STATS = {"num_requests": 0}
 
@@ -429,57 +432,44 @@ class AsyncOnlineSearchClient:
 class AsyncSearchClient:
     """Local/offline search client that connects to a local RAG server."""
 
-    # Class-level shared session for connection pooling
-    _shared_session = None
-    _session_lock = threading.Lock()
-
-    @classmethod
-    async def get_session(cls):
-        """Get or create shared aiohttp session with connection pooling."""
-        if cls._shared_session is None or cls._shared_session.closed:
-            with cls._session_lock:
-                if cls._shared_session is None or cls._shared_session.closed:
-                    # Use Unix domain socket if localhost, otherwise TCP
-                    connector = aiohttp.TCPConnector(
-                        limit=2000,  # Max total connections
-                        limit_per_host=1000,  # Max connections per host
-                        ttl_dns_cache=1000,  # DNS cache TTL
-                        enable_cleanup_closed=True,
-                    )
-                    cls._shared_session = aiohttp.ClientSession(
-                        connector=connector,
-                        timeout=aiohttp.ClientTimeout(total=300, sock_connect=100),
-                        trust_env=False,
-                    )
-        return cls._shared_session
-
     def __init__(self, cfg: DictConfig):
         self.cfg = cfg
         self.server_addr = self.cfg.tools.search.server_addr
-        print(f"[INFO] AsyncSearchClient: Using local server at {self.server_addr}")
+        self._http = HTTPClient(
+            f"http://{self.server_addr}",
+            transport="http-json",
+            timeout_s=300.0,
+            connect_timeout_s=100.0,
+            max_connections=2000,
+        )
+        logger.info("AsyncSearchClient: Using local server at %s", self.server_addr)
+
+    async def aclose(self) -> None:
+        """Close the underlying HTTP client asynchronously."""
+        await self._http.close()
+
+    def close(self) -> None:
+        """Close the underlying HTTP client synchronously."""
+        self._http.close_sync()
 
     async def query_async(self, req_meta: dict[str, Any]) -> list[dict]:
         """Query local search server."""
         cnt = 0
         last_exception = None
-        session = await self.get_session()
 
         while cnt < 10:
             try:
-                async with session.post(
-                    f"http://{self.server_addr}/retrieve",
-                    json=req_meta,
-                ) as response:
-                    response.raise_for_status()
-                    res = await response.json()
-                    return [
-                        {
-                            "documents": [r["contents"] for r in result],
-                            "urls": [r["url"] for r in result],
-                            "server_type": "async-search-browser",
-                        }
-                        for result in res["result"]
-                    ]
+                response = await self._http.request("POST", "/retrieve", json=req_meta)
+                response.raise_for_status(f"http://{self.server_addr}/retrieve")
+                res = response.json()
+                return [
+                    {
+                        "documents": [r["contents"] for r in result],
+                        "urls": [r["url"] for r in result],
+                        "server_type": "async-search-browser",
+                    }
+                    for result in res["result"]
+                ]
             except Exception as e:
                 last_exception = e
                 cnt += 1
@@ -493,24 +483,22 @@ class AsyncSearchClient:
         """Access URLs via local server following ASearcher's AsyncSearchBrowserClient logic."""
         cnt = 0
         last_exception = None
-        session = await self.get_session()
 
         while cnt < 10:
             try:
-                async with session.post(
-                    f"http://{self.server_addr}/access",
-                    json={"urls": urls},
-                ) as response:
-                    response.raise_for_status()
-                    res = await response.json()
-                    return [
-                        {
-                            "page": result["contents"] if result is not None else "",
-                            "type": "access",
-                            "server_type": "async-search-browser",
-                        }
-                        for result in res["result"]
-                    ]
+                response = await self._http.request(
+                    "POST", "/access", json={"urls": urls}
+                )
+                response.raise_for_status(f"http://{self.server_addr}/access")
+                res = response.json()
+                return [
+                    {
+                        "page": result["contents"] if result is not None else "",
+                        "type": "access",
+                        "server_type": "async-search-browser",
+                    }
+                    for result in res["result"]
+                ]
             except Exception as e:
                 last_exception = e
                 cnt += 1
@@ -554,9 +542,10 @@ class WideSeekR1ToolWorker(ToolWorker):
 
     def stop_server(self):
         """Stop request processing by cancelling the background task."""
-        # Cancel request processor task
         if self.request_processor_task and not self.request_processor_task.done():
             self.request_processor_task.cancel()
+        if isinstance(self.search_client, AsyncSearchClient):
+            self.search_client.close()
 
     async def _process_requests(self):
         """Continuously consume tool requests and respond on per-session keys."""
@@ -772,6 +761,8 @@ if __name__ == "__main__":
             print("\n[TEST 3] Cache statistics...")
             stats = client.get_cache_stats()
             print(f"[INFO] Cache stats: {json.dumps(stats, indent=2)}")
+        elif isinstance(client, AsyncSearchClient):
+            await client.aclose()
 
         print(f"\n[INFO] All {mode} mode tests completed!")
 

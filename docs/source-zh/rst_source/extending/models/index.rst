@@ -17,8 +17,8 @@
      - 接入自定义监督微调模型与数据格式
      - FSDP SFT Worker
    * - :doc:`具身 Rollout 模型（SGLang） <../sglang_embodied_model>`
-     - 为具身或世界动作模型接入高速评测 Rollout
-     - SGLang Embodied Worker
+     - 为具身或世界动作模型接入评测与 RL Rollout
+     - SGLangWorker + SessionServerWorker
    * - :doc:`LLM 模型（Megatron-Bridge） <../mbridge>`
      - 推荐：免手写权重切分，接入 Hugging Face LLM
      - Megatron-Bridge

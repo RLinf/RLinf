@@ -43,9 +43,9 @@ RL-finetune a VLA on ManiSkill3; OpenVLA and OpenVLA-OFT exceed 90% success on p
    .. grid-item-card:: Hardware
       :text-align: center
 
-      NVIDIA CUDA · AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA (model-dependent)
+      NVIDIA CUDA · AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA · Kunlunxin XPU (model-dependent)
 
-| **You'll do:** install deps → download assets + base model → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install deps → download assets + base model → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · the ManiSkill assets and a base checkpoint (steps below).
 
 Tasks
@@ -69,6 +69,8 @@ evaluates both in-distribution (IND) and on out-of-distribution (OOD) settings:
    * - Execution (OOD)
      - Execution-time variations.
 
+For EEF preinsert and joint-action peg insertion with a frozen π₀.₅ policy, see :doc:`the FlexRLT examples <flexrlt>`.
+
 Observation and Action
 ~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -91,7 +93,7 @@ The walkthrough below uses **OpenVLA / OpenVLA-OFT** with **PPO/GRPO**; switch t
 
 .. seealso::
 
-   Backend-specific ManiSkill setup is documented with each model: :ref:`OpenVLA-OFT <openvla-oft-hardware>`, :ref:`GR00T N1.5 <gr00t-hardware>`, and :ref:`OpenPI π₀ / π₀.₅ <pi0-hardware>`. AMD, Ascend, and MUSA use CPU PhysX simulation while the model remains on its selected accelerator. GR00T requires a compatible checkpoint with a ``maniskill_widowx`` embodiment head, and MUSA requires the vendor simulator packages.
+   Backend-specific ManiSkill setup is documented with each model: :ref:`OpenVLA-OFT <openvla-oft-hardware>`, :ref:`GR00T N1.5 <gr00t-hardware>`, and :ref:`OpenPI π₀ / π₀.₅ <pi0-hardware>`. AMD, Ascend, MUSA, and Kunlunxin XPU use CPU PhysX simulation while the model remains on its selected accelerator. GR00T requires a compatible checkpoint with a ``maniskill_widowx`` embodiment head, and MUSA requires the vendor simulator packages.
 
 Setup and Run
 -------------
@@ -108,7 +110,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openvla --env maniskill_libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -134,11 +137,11 @@ Setup and Run
          * - GRPO
            - ``maniskill_grpo_openvla.yaml``
 
-      Launch training with ``run_embodiment.sh``, passing ``actor.model.model_path`` on the command line (rollout inherits it automatically):
+      Launch training with ``rlinf train``, passing ``actor.model.model_path`` on the command line (rollout inherits it automatically):
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openvla \
+         rlinf train maniskill_ppo_openvla \
            actor.model.model_path=./openvla-7b-rlvla-warmup
 
       .. dropdown:: Advanced configuration (optional)
@@ -171,7 +174,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -198,11 +202,11 @@ Setup and Run
          * - GRPO
            - ``maniskill_grpo_openvlaoft.yaml``
 
-      Launch training with ``run_embodiment.sh``, passing ``actor.model.model_path`` and ``actor.model.lora_path`` on the command line (rollout inherits ``model_path`` automatically):
+      Launch training with ``rlinf train``, passing ``actor.model.model_path`` and ``actor.model.lora_path`` on the command line (rollout inherits ``model_path`` automatically):
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openvlaoft \
+         rlinf train maniskill_ppo_openvlaoft \
            actor.model.model_path=./RLinf-OpenVLAOFT-ManiSkill-Base-Main \
            actor.model.lora_path=./RLinf-OpenVLAOFT-ManiSkill-Base-Lora
 
