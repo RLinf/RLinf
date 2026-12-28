@@ -31,6 +31,7 @@ import torch
 from omegaconf import OmegaConf
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
+from rlinf.envs.env import ActionContext
 from rlinf.envs.sim.robolab.robolab_process import RoboLabProcess
 from rlinf.envs.utils import valid_action_mask_from_counts
 
@@ -210,7 +211,7 @@ class RoboLabEnv:
         }
         info = {"episode": episode}
         executed_steps = result.get("executed_steps")
-        if executed_steps is not None and not self.cfg.get("is_eval", False):
+        if executed_steps is not None:
             info["valid_action_mask"] = valid_action_mask_from_counts(
                 np.array(executed_steps, copy=True), actions.shape[1]
             )
@@ -302,3 +303,13 @@ class RoboLabEnv:
 
     def __del__(self):
         self.close()
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> np.ndarray:
+        """Binarize RoboLab gripper actions for OpenPI policies."""
+        chunk_actions = np.asarray(
+            context.to_numpy(raw_chunk_actions), dtype=np.float32
+        ).copy()
+        if context.is_openpi:
+            chunk_actions[..., -1] = (chunk_actions[..., -1] > 0.5).astype(np.float32)
+        return chunk_actions

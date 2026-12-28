@@ -110,6 +110,7 @@ rollout
     cuda_graph_max_bs: 128
 
     sglang:
+      backend_type: server        # [server, engine]
       attention_backend: triton   # [flashinfer, triton]
       decode_log_interval: 500000
       use_torch_compile: False
@@ -167,6 +168,8 @@ rollout
 
    * - 参数
      - 说明
+   * - ``rollout.sglang.backend_type``
+     - 以独立 HTTP 子进程（``server``，推荐）或进程内引擎（``engine``，兼容存量同步配置的默认值）启动 SGLang。异步训练、 :doc:`session_server` 与 ``rollout.sglang.env`` 均要求设为 ``server``。
    * - ``rollout.sglang.attention_backend``
      - 注意力内核后端（``flashinfer`` 或 ``triton``）。
    * - ``rollout.sglang.decode_log_interval``
@@ -175,6 +178,37 @@ rollout
      - 在 SGLang 内启用 ``torch.compile``。
    * - ``rollout.sglang.torch_compile_max_bs``
      - 可使用 ``torch.compile`` 的最大批大小。
+   * - ``rollout.sglang.env``
+     - 注入到 ``server`` 子进程的环境变量，键值须为字符串（YAML 中的数字加引号，如 ``"1"``）。启用 :doc:`session_server` 时，改用 ``session_server.engine_keep_alive_s``，不要设置 ``SGLANG_TIMEOUT_KEEP_ALIVE``。
+   * - ``rollout.sglang.<option>``
+     - 其余 SGLang 原生选项，在 ``engine`` 与 ``server`` 模式下均直接透传，并在 rollout worker 初始化时按已安装的 SGLang 版本校验。
+
+``rollout.sglang`` 调优示例：
+
+.. code:: yaml
+
+  rollout:
+    sglang:
+      backend_type: server
+      attention_backend: flashinfer
+      # 投机解码（仅适用于含 NEXTN / MTP draft 头的权重）
+      # speculative_algorithm: NEXTN
+      # speculative_eagle_topk: 1
+      # speculative_num_steps: 3
+      # speculative_num_draft_tokens: 4
+      # speculative_attention_mode: decode
+      # 混合 Mamba 缓存调优（仅适用于混合 Mamba 模型）
+      # max_mamba_cache_size: 160
+      # mamba_scheduler_strategy: extra_buffer   # SGLang 0.5.22+ 使用 mamba_radix_cache_strategy
+      # 子进程环境变量（仅 backend_type: server 支持）
+      # env:
+      #   SGLANG_MM_PRECOMPUTE_HASH: "1"
+
+不要在此块中设置运行时分配或由 RLinf 管理的字段（如 ``host``、``port``、``pp_size``、``load_format``），也不要重复配置已在 ``rollout`` 顶层管理的选项（如 TP 并行度、显存占比或 CUDA 图批大小）。
+
+.. note::
+
+   在 RL 训练中开启投机解码时，SGLang 接受阈值须保持默认或设为 ``1.0``；为保证 rollout 采样无偏，系统会拒绝其他值。仅 Megatron Qwen3.5 开启 ``actor.model.load_mtp: true`` 时会从 actor 同步 draft 权重；其他模型的 draft 权重直接从 checkpoint 加载，并在显存卸载与恢复期间自动保留。
 
 **vLLM 后端（``rollout.vllm``）：**
 
@@ -560,9 +594,21 @@ actor
    * - ``actor.megatron.distributed_timeout_minutes``
      - 后端通信超时。
    * - ``actor.megatron.ckpt_format``
-     - 检查点格式（例如 ``torch``）。
+     - checkpoint 格式：``use_dist_ckpt`` 为 ``true`` 时默认为 ``torch_dist``，否则为 ``torch``；显式指定时必须与 ``use_dist_ckpt`` 一致。
    * - ``actor.megatron.use_dist_ckpt``
      - 使用分布式（分片）检查点。
+   * - ``actor.megatron.async_save``
+     - 布尔值，默认 ``false``。后台异步写入 checkpoint（需 ``runner.task_type: reasoning`` 且 ``use_dist_ckpt: true``）。详见 :doc:`resume`。
+   * - ``actor.megatron.async_strategy``
+     - 异步保存队列策略，仅支持 ``mcore``\ （默认）。
+   * - ``actor.megatron.ckpt_fully_parallel_save``
+     - 布尔值，默认 ``false``。在数据并行 rank 间并行保存分布式 checkpoint。
+   * - ``actor.megatron.ckpt_fully_parallel_save_process_group``
+     - 开启全并行保存后，默认由数据并行组（``dp``）分担写盘任务。Megatron-Core 0.17 及以上版本支持改用专家数据并行组（``ep_dp``）。
+   * - ``actor.megatron.dist_ckpt_strictness``
+     - 加载分布式 checkpoint 时，默认值 ``assume_ok_unexpected`` 会跳过对 key 的预检查。设为 ``raise_all`` 后，缺少或多出 key 都会报错。
+   * - ``actor.megatron.save_hf_ckpt``
+     - 布尔值，默认 ``true``。使用 Megatron-Bridge 定期保存时同时导出 Hugging Face 权重。
    * - ``actor.megatron.tp_comm_bootstrap_backend``
      - 用于 TP 引导的后端（例如 ``nccl``）。
    * - ``actor.megatron.tp_comm_overlap_cfg``
@@ -609,6 +655,14 @@ actor
      - 说明
    * - ``actor.fsdp_config.strategy``
      - FSDP 策略：``fsdp`` 或 ``fsdp2``\ （不区分大小写）。
+   * - ``actor.fsdp_config.async_save``
+     - 布尔值，默认 ``false``。后台异步写入 actor 的 DCP checkpoint（需 ``runner.task_type: reasoning``；开启 EMA 时自动回退为同步保存）。详见 :doc:`resume`。
+   * - ``actor.fsdp_config.async_save_pinned_memory``
+     - 布尔值，默认 ``true``。为异步保存缓冲区使用固定（pinned）CPU 内存。
+   * - ``actor.fsdp_config.async_save_thread_count``
+     - 整数（>= 1），默认 ``1``。每个 rank 异步写入 DCP 时的写盘线程数。
+   * - ``actor.fsdp_config.save_full_model_weights``
+     - 布尔值，默认 ``true``。定期保存时导出完整模型权重。
    * - ``actor.fsdp_config.sharding_strategy``
      - 分片策略：``full_shard``、``shard_grad_op``、``hybrid_shard`` 或 ``no_shard``。
    * - ``actor.fsdp_config.cpu_offload``
