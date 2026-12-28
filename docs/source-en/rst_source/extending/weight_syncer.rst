@@ -190,17 +190,17 @@ the top level of ``weight_syncer``:
        compression: none
 
 ``use_ring_sync``
-  When set to ``true``, force weight-sync broadcasts to use the ring broadcast
-  path in ``CollectiveGroupOptions``.
+  When set to ``true``, forwarded to ``ConnectionOptions.use_ring_broadcast`` to
+  force weight-sync broadcasts to use the ring broadcast path.
 
 ``nccl_max_ctas`` / ``nccl_min_ctas``
-  Forwarded to ``CollectiveGroupOptions.accel_max_ctas`` and
-  ``CollectiveGroupOptions.accel_min_ctas`` to tune accelerator communication
+  Forwarded to ``ConnectionOptions.accel_max_ctas`` and
+  ``ConnectionOptions.accel_min_ctas`` to tune accelerator communication
   resource usage during weight sync.
 
 These options are shared by both syncer types, so they must be placed directly
 under ``weight_syncer`` rather than under ``patch`` or ``bucket``. They only
-change the collective options passed to broadcast/send/recv calls; they do not
+change the connection options passed to broadcast/send/recv calls; they do not
 change the bucket or patch payload format.
 
 
@@ -408,7 +408,7 @@ If you enable ``nvcomp_lz4``, you need:
 - ``nvidia-nvcomp-cu12`` installed in the runtime environment
 
 If you install embodied environments through
-``bash requirements/install.sh embodied ...``, this dependency is installed as
+``rlinf install embodied ...``, this dependency is installed as
 part of the common embodied requirements.
 
 

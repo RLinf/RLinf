@@ -7,12 +7,12 @@ SFT 与模仿学习
    :gutter: 3
 
    .. grid-item-card:: Cosmos3 监督微调
-      :img-top: https://raw.githubusercontent.com/NVIDIA/cosmos/main/cookbooks/cosmos3/cosmos3-model-architecture.png
+      :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/cosmos3-architecture.png
       :img-alt: Cosmos3 架构
       :link: embodied/sft_cosmos3
       :link-type: doc
 
-      在 NVIDIA Cosmos3-Nano（OmniMoT）上训练 LIBERO 动作 policy SFT。
+      在 NVIDIA Cosmos3-Edge 与 Cosmos3-Nano（OmniMoT）上训练 LIBERO 动作 policy SFT。
 
    .. grid-item-card:: DAgger
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/dagger.jpg
@@ -38,6 +38,22 @@ SFT 与模仿学习
 
       在 LIBERO 上评测 FastWAM 并运行全参数 FSDP SFT。
 
+   .. grid-item-card:: LingbotVLA 2.0 监督微调
+      :img-top: https://raw.githubusercontent.com/robbyant/lingbot-vla-v2/ecca77bb259b9592d5fc0eb2b4972d4a236ed2c8/assets/lingbot_vla2_framework.png
+      :img-alt: LingbotVLA 2.0 SFT
+      :link: embodied/sft_lingbotvlav2
+      :link-type: doc
+
+      从 Foundation Base 出发，在 RoboTwin 上做全参数 SFT。
+
+   .. grid-item-card:: OpenWAM 监督微调
+      :img-top: https://raw.githubusercontent.com/OpenWAM-Official/OpenWAM/main/assets/repo_images/teaser.jpg
+      :img-alt: OpenWAM 概览
+      :link: embodied/sft_openwam
+      :link-type: doc
+
+      在 LIBERO 上用视频与动作联合 loss 微调 OpenWAM，并导出 checkpoint 用于评测。
+
    .. grid-item-card:: Qwen-VL 监督微调
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/release_0.2/qwen2_5_sft_vlm.png
       :img-alt: Qwen-VL 监督微调
@@ -54,4 +70,6 @@ SFT 与模仿学习
    DAgger <embodied/dagger>
    DreamZero <embodied/sft_dreamzero>
    FastWAM <embodied/sft_fastwam>
+   LingbotVLA 2.0 <embodied/sft_lingbotvlav2>
+   OpenWAM <embodied/sft_openwam>
    Qwen-VL <embodied/sft_vlm>

@@ -34,7 +34,7 @@ Evaluate and GRPO-fine-tune LeRobot π₀-FAST on LIBERO-10 (Long).
 
       2 nodes · 16 GPUs (or 1 node override)
 
-| **You'll do:** install the validated π₀-FAST runtime → download the three pinned checkpoints → launch ``run_embodiment.sh`` (or ``run_eval.sh``) → watch ``eval/success_once``.
+| **You'll do:** install the validated π₀-FAST runtime → download the three pinned checkpoints → run ``rlinf train`` (or ``rlinf eval``) → watch ``eval/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · Hugging Face access to ``google/paligemma-3b-pt-224``.
 
 Tasks
@@ -92,7 +92,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         UV_TORCH_BACKEND=cu128 bash requirements/install.sh embodied \
+         pip install rlinf-cli
+         UV_TORCH_BACKEND=cu128 rlinf install embodied \
             --model pi0_fast --env libero \
             --python 3.12.12 --torch 2.11.0 --no-flash-attn && source .venv/bin/activate
 
@@ -130,10 +131,10 @@ Setup and Run
       .. code-block:: bash
 
          # 2-node (16-GPU) reference run:
-         bash examples/embodiment/run_embodiment.sh libero_10_grpo_pi0_fast
+         rlinf train libero_10_grpo_pi0_fast
 
          # Single-node quick start (override cluster.num_nodes=1):
-         bash examples/embodiment/run_embodiment.sh libero_10_grpo_pi0_fast cluster.num_nodes=1
+         rlinf train libero_10_grpo_pi0_fast cluster.num_nodes=1
 
    .. tab-item:: Baseline Evaluation
       :sync: eval
@@ -145,7 +146,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         UV_TORCH_BACKEND=cu128 bash requirements/install.sh embodied \
+         pip install rlinf-cli
+         UV_TORCH_BACKEND=cu128 rlinf install embodied \
             --model pi0_fast --env libero \
             --python 3.12.12 --torch 2.11.0 --no-flash-attn && source .venv/bin/activate
 
@@ -171,7 +173,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_10_pi0_fast_eval
+         rlinf eval libero_10_pi0_fast_eval
 
 .. dropdown:: Policy semantics & advanced options
 

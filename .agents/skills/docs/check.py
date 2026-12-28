@@ -334,10 +334,9 @@ def check_duplicate_commands(pages: list[str]) -> list[route.Finding]:
             if len(cmds) < 2:
                 continue
             norm = "\n".join(cmds)
-            if (
-                "requirements/install.sh" not in norm
-                and not check_recipe.LAUNCH_SCRIPT.search(norm)
-            ):
+            if not check_recipe.INSTALL_CMD.search(
+                norm
+            ) and not check_recipe.LAUNCH_SCRIPT.search(norm):
                 continue
             key = (lang, norm)
             first = seen.get(key)

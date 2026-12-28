@@ -82,12 +82,10 @@ def split_short_memory_transforms(
     The first stage retains the prompt for the second stage. Normalization and
     camera transforms run before this boundary without changing their order.
     """
-    import openpi.transforms as transforms
+    from rlinf.models.embodiment.openpi.transforms import core as transforms
 
     for index, transform in enumerate(input_transforms):
-        if isinstance(
-            transform, (transforms.TokenizePrompt, transforms.TokenizeFASTInputs)
-        ):
+        if isinstance(transform, transforms.TokenizePrompt):
             return (
                 transforms.compose(input_transforms[:index]),
                 transforms.compose(input_transforms[index:]),
@@ -144,7 +142,8 @@ def build_openpi_transforms(
 ) -> tuple[Sequence, Sequence]:
     """Build ``(input_transforms, output_transforms)`` for ``config_name``.
 
-    Returns two lists ready for :func:`openpi.transforms.compose`:
+    Returns two lists ready for
+    :func:`rlinf.models.embodiment.openpi.transforms.core.compose`:
 
     * input:  ``[InjectDefaultPrompt(None), *data.inputs, Normalize, *model.inputs]``
     * output: ``[*model.outputs, Unnormalize, *data.outputs]``
@@ -157,9 +156,8 @@ def build_openpi_transforms(
     Set ``use_model_path_assets=False`` for extra per-env pipelines so they do
     not inherit the shared checkpoint's norm stats.
     """
-    import openpi.transforms as transforms
-
     from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
+    from rlinf.models.embodiment.openpi.transforms import core as transforms
 
     resolved_model_path = (
         str(model_path) if use_model_path_assets and model_path else None

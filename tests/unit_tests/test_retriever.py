@@ -70,7 +70,7 @@ def model_path(tmp_path_factory):
     return str(path)
 
 
-@pytest.fixture(params=["cpu", "cuda", "npu"])
+@pytest.fixture(params=[pytest.param("cpu", marks=pytest.mark.cpu_only), "cuda", "npu"])
 def device(request, encoder_module):
     name = request.param
     if name == "npu":

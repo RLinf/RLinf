@@ -3,7 +3,7 @@ Agent & LLM
 
 Train text and multimodal reasoning models, multi-turn tool-using agents, multi-agent systems, and diffusion models with RLinf's distributed worker runtime, Megatron / FSDP training backends, and SGLang / vLLM rollout engines.
 
-Before starting a reasoning or agent recipe, install the agentic stack with ``bash requirements/install.sh agentic`` (see :doc:`Installation <../../start/installation>`). Image and video generation recipes use ``bash requirements/install.sh embodied --model diffusion``.
+Before starting a reasoning or agent recipe, install the agentic stack with ``rlinf install agentic`` (see :doc:`Installation <../../start/installation>`). Image and video generation recipes use ``rlinf install embodied --model diffusion``.
 
 Choose a Track
 --------------

@@ -42,7 +42,7 @@ RoboVerse 强化学习
 
       1 节点 · 4 GPUs
 
-| **你将完成：** 安装 → 下载资源 + 模型 → 启动 ``run_embodiment.sh`` → 观察 ``env/success_once``。
+| **你将完成：** 安装 → 下载资源 + 模型 → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · RoboVerse 资源 · SFT 检查点。
 
 任务
@@ -90,7 +90,8 @@ RoboVerse 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env roboverse && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env roboverse && source .venv/bin/activate
 
       **2. 下载资源与模型**
 
@@ -121,7 +122,7 @@ RoboVerse 强化学习
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh roboverse_ppo_openpi_pi05
+         rlinf train roboverse_ppo_openpi_pi05
 
 独立评测请使用统一的 :doc:`Evaluation CLI <../../evaluations/reference/cli>`，通过配置回退机制复用相同后缀 ``roboverse_ppo_openpi_pi05``。
 

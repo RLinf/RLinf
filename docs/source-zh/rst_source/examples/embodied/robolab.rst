@@ -88,7 +88,8 @@ RoboLab 是基于 Isaac Sim 的机器人操作 benchmark，包含 120 个任务�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robolab && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env robolab && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -118,7 +119,7 @@ RoboLab 是基于 Isaac Sim 的机器人操作 benchmark，包含 120 个任务�
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh \
+         rlinf train \
            robolab_banana_in_bowl_ppo_openpi_pi05 \
            actor.model.model_path=./RLinf-Pi05-RoboLab-droid-jointpos
 
@@ -126,7 +127,7 @@ RoboLab 是基于 Isaac Sim 的机器人操作 benchmark，包含 120 个任务�
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh robolab robolab_pi05_droid_jointpos \
+         rlinf eval robolab_pi05_droid_jointpos \
            rollout.model.model_path=./RLinf-Pi05-RoboLab-droid-jointpos
 
       日志与 TensorBoard 事件写入 ``logs/<timestamp>-<config_name>/``。

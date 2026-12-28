@@ -42,7 +42,7 @@ IsaacLab 强化学习
 
       1 节点 · 8 GPUs
 
-| **你将完成：** 安装 → 下载 Isaac Sim + SFT 模型 → 启动 ``run_embodiment.sh`` → 观察 ``env/success_once``。
+| **你将完成：** 安装 → 下载 Isaac Sim + SFT 模型 → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · Isaac Sim · SFT 检查点（见下文）。
 
 任务
@@ -92,7 +92,8 @@ IsaacLab 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model gr00t --env isaaclab && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model gr00t --env isaaclab && source .venv/bin/activate
 
       下载 Isaac Sim 5.1.0 并初始化其 shell 环境：
 
@@ -124,7 +125,7 @@ IsaacLab 强化学习
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh isaaclab_franka_stack_cube_ppo_gr00t
+         rlinf train isaaclab_franka_stack_cube_ppo_gr00t
 
       GR00T 默认配置会分离 env、rollout 和 actor placement；按 GPU 显存预算调整 ``cluster.component_placement``、``rollout.pipeline_stage_num`` 和 ``actor.enable_offload``。独立评测请使用统一的 :doc:`Evaluation CLI <../../evaluations/reference/cli>` 并传入后缀 ``isaaclab_franka_stack_cube_ppo_gr00t``。
 
@@ -138,7 +139,8 @@ IsaacLab 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env isaaclab && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env isaaclab && source .venv/bin/activate
 
       下载 Isaac Sim 5.1.0 并初始化其 shell 环境：
 
@@ -170,7 +172,7 @@ IsaacLab 强化学习
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh isaaclab_franka_stack_cube_ppo_openpi_pi05
+         rlinf train isaaclab_franka_stack_cube_ppo_openpi_pi05
 
       OpenPI 默认配置使用 ``actor,env,rollout: all`` 共置；按 GPU 显存预算调整 ``cluster.component_placement``、``rollout.pipeline_stage_num`` 和 ``actor.enable_offload``。独立评测请使用统一的 :doc:`Evaluation CLI <../../evaluations/reference/cli>` 并传入后缀 ``isaaclab_franka_stack_cube_ppo_openpi_pi05``。
 

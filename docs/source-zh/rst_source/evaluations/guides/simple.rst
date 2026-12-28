@@ -40,7 +40,7 @@ SIMPLE 评测
 
 先按 :doc:`Psi0 指南 </rst_source/examples/embodied/psi0>` 完成共用准备：:ref:`环境安装 <psi0-setup-env>`、:ref:`下载 Qwen3-VL 元数据 <psi0-qwen-metadata>`\ （通过 ``HF_HOME`` 缓存，不使用 ``--local-dir``）、将 :ref:`SIMPLE 仿真资源 <simple-sim-assets>` 下载到 ``SIMPLE_ASSETS_DIR``，并 :ref:`软链资源 <simple-link-assets>` 到 ``${VIRTUAL_ENV}/SIMPLE/data``。
 
-中国大陆用户在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
+中国大陆用户在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
 
 .. tab-set::
 
@@ -51,7 +51,8 @@ SIMPLE 评测
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model psi0 --env simple && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model psi0 --env simple && source .venv/bin/activate
 
       **2. 下载权重与 Reset 数据**
 
@@ -86,7 +87,7 @@ SIMPLE 评测
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh simple simple_psi0_eval \
+         rlinf eval simple_psi0_eval \
            rollout.model.model_path="${PSI0_RUN_DIR}" \
            env.eval.reset_dataset.path="${SIMPLE_RESET_DIR}"
 
@@ -99,7 +100,8 @@ SIMPLE 评测
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model psi0 --env simple && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model psi0 --env simple && source .venv/bin/activate
 
       **2. 下载权重与 Reset 数据**
 
@@ -133,7 +135,7 @@ SIMPLE 评测
       .. code-block:: bash
 
          for SIMPLE_DR_LEVEL in 0 1 2; do
-           bash evaluations/run_eval.sh simple simple_psi0_eval \
+           rlinf eval simple_psi0_eval \
              rollout.model.model_path="${PSI0_RUN_DIR}" \
              env.eval.reset_dataset.path="${SIMPLE_RESET_DIR}" \
              env.eval.reset_dataset.dr_level="${SIMPLE_DR_LEVEL}" \
@@ -211,7 +213,7 @@ SIMPLE 评测
       export PSI0_RUN_DIR="${PSI0_ARTIFACT_ROOT}/psi-model/${PSI0_RUN_REL}"
       export SIMPLE_RESET_DIR="${PSI0_ARTIFACT_ROOT}/reset-states/${SIMPLE_TASK}"
 
-      bash evaluations/run_eval.sh simple simple_psi0_eval \
+      rlinf eval simple_psi0_eval \
         rollout.model.model_path="${PSI0_RUN_DIR}" \
         env.eval.reset_dataset.path="${SIMPLE_RESET_DIR}" \
         env.eval.init_params.task_id="simple/${SIMPLE_TASK}" \
@@ -253,7 +255,7 @@ SIMPLE 评测
       export SIMPLE_RESET_DIR="${PSI0_ARTIFACT_ROOT}/reset-states/${SIMPLE_TASK}"
       export PSI0_PPO_CHECKPOINT=./logs/psi0_ppo/checkpoints/global_step_20
 
-      bash evaluations/run_eval.sh simple simple_psi0_eval \
+      rlinf eval simple_psi0_eval \
         rollout.model.model_path="${PSI0_RUN_DIR}" \
         rollout.model.add_value_head=true \
         runner.ckpt_path="${PSI0_PPO_CHECKPOINT}/actor/model_state_dict/full_weights.pt" \

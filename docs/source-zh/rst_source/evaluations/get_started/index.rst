@@ -18,7 +18,7 @@
       :link: ../../start/installation
       :link-type: doc
 
-      使用 ``requirements/install.sh`` 安装具身依赖，并配置各 benchmark 环境变量。
+      使用 ``rlinf install`` 安装具身依赖，并配置各 benchmark 环境变量。
 
    .. grid-item-card:: 快速上手
       :link: quick_tour

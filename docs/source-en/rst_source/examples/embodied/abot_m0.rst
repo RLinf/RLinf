@@ -42,7 +42,7 @@ Fine-tune ABot-M0 on LIBERO-10 / LIBERO-Plus with PPO (actor-critic).
 
       1 node · GPUs
 
-| **You'll do:** install → download the ABot-M0 checkpoint + backbones → set ``model_path`` → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install → download the ABot-M0 checkpoint + backbones → set ``model_path`` → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · an ABot-M0 LIBERO checkpoint and its backbone weights (steps below).
 
 ABot-M0 is the VLA policy: the RLinf wrapper keeps pretrained perception
@@ -107,7 +107,8 @@ The installer clones ABot-M0 and VGGT automatically; set ``ABOT_PATH`` and ``VGG
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model abot_m0 --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model abot_m0 --env maniskill_libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -131,7 +132,7 @@ The installer clones ABot-M0 and VGGT automatically; set ``ABOT_PATH`` and ``VGG
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_10_ppo_abot_m0 \
+         rlinf train libero_10_ppo_abot_m0 \
            actor.model.model_path=./ABot-m0-LIBERO-10k-step/checkpoints/steps_10000_pytorch_model.pt
 
       .. dropdown:: Advanced configuration (optional)
@@ -159,7 +160,8 @@ The installer clones ABot-M0 and VGGT automatically; set ``ABOT_PATH`` and ``VGG
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model abot_m0 --env liberoplus && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model abot_m0 --env liberoplus && source .venv/bin/activate
 
       **2. Download**
 
@@ -201,7 +203,7 @@ The installer clones ABot-M0 and VGGT automatically; set ``ABOT_PATH`` and ``VGG
       .. code-block:: bash
 
          export LIBERO_TYPE=plus
-         bash examples/embodiment/run_embodiment.sh libero_10_plus_ppo_abot_m0 \
+         rlinf train libero_10_plus_ppo_abot_m0 \
            actor.model.model_path=./ABot-m0-LIBERO-10k-step/checkpoints/steps_10000_pytorch_model.pt
 
       .. dropdown:: Advanced configuration (optional)

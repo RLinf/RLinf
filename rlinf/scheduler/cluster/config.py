@@ -19,7 +19,7 @@ import yaml
 from omegaconf import DictConfig, ListConfig
 
 if TYPE_CHECKING:
-    from ..collective.tensor_compression import TensorCodecProvider
+    from ..transport.compression import TensorCodecProvider
 
 from ..hardware import HardwareConfig, NodeHardwareConfig
 from ..hardware.accelerators.accelerator import AcceleratorManager, ProfileConfig
@@ -343,7 +343,7 @@ class CollectiveConfig:
                 f"But got {type(self.tensor_compression)}: {self.tensor_compression}"
             )
             # Import the concrete codec configs for their registrations.
-            from ..collective import tensor_compression  # noqa: F401
+            from ..transport import compression  # noqa: F401
 
             codec = str(self.tensor_compression.get("codec", ""))
             if not codec:

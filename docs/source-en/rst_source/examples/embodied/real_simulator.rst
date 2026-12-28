@@ -31,7 +31,7 @@ Inject sensor latency and cross-worker network constraints into simulated traini
 
       Single-node or multi-node GPU
 
-| **You'll do:** enable ``delay_sampler`` or ``net_emulation`` in YAML → launch ``run_async.sh`` (or ``run_embodiment.sh``) → evaluate policy robustness.
+| **You'll do:** enable ``delay_sampler`` or ``net_emulation`` in YAML → run ``rlinf train`` (add ``--async`` for async mode) → evaluate policy robustness.
 | **Prerequisites:** :doc:`RoboTwin <robotwin>` (for the shipped example) · :doc:`DAgger <dagger>`.
 
 Observation Delay
@@ -111,7 +111,7 @@ Prepare the RoboTwin environment and checkpoints as described in :doc:`RoboTwin 
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_async.sh realsimulator_robotwin_adjust_bottle_dagger_openpi
+   rlinf train --async realsimulator_robotwin_adjust_bottle_dagger_openpi
 
 .. dropdown:: Advanced configuration (optional)
 

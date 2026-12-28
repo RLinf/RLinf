@@ -10,7 +10,7 @@ Pick this section to look up evaluation YAML fields, CLI usage, supported models
       :link: cli
       :link-type: doc
 
-      ``evaluations/run_eval.sh`` syntax, benchmark prefix inference, config fallback, and Hydra overrides.
+      ``rlinf eval`` syntax, benchmark options, config fallback, and Hydra overrides.
 
    .. grid-item-card:: Configuration
       :link: configuration

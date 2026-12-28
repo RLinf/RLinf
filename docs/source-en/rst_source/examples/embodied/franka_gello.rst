@@ -76,7 +76,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env franka && source .venv/bin/activate
 
          git clone https://github.com/wuphilipp/gello_software.git ../gello_software
          git -C ../gello_software submodule update --init third_party/DynamixelSDK
@@ -120,9 +121,7 @@ Setup and Run
       .. code-block:: bash
 
          # Terminal 1 — launch single-arm collection (or realworld_collect_data_gello_joint_dual_franka for dual-arm)
-         bash examples/embodiment/collect_data.sh \
-             realworld_collect_data_gello 2>&1 \
-             | tee logs/collect.log
+         rlinf collect realworld_collect_data_gello 2>&1 | tee logs/collect.log
 
          # Terminal 2 — live progress bar (pass --no-replay to tail from EOF)
          python -m toolkits.realworld_check.collect_monitor logs/collect.log
@@ -143,7 +142,7 @@ Setup and Run
         - ``null``
         - Serial port path of the GELLO device. Required when ``teleop`` is ``gello``.
 
-   For dual-arm joint-space collection, pass ``realworld_collect_data_gello_joint_dual_franka`` to ``examples/embodiment/collect_data.sh``. Full demonstration collection options and replay-buffer exports are covered in :doc:`franka`.
+   For dual-arm joint-space collection (two-node cluster, ``cluster.num_nodes=2``), run ``rlinf collect realworld_collect_data_gello_joint_dual_franka``. Full demonstration collection options and replay-buffer exports are covered in :doc:`franka`.
 
 .. dropdown:: Cluster setup notes
 

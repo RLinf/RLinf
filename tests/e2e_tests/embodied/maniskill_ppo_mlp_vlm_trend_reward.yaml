@@ -22,6 +22,7 @@ cluster:
     reward: 0-0
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: "/workspace/results/maniskill_ppo_mlp_vlm_trend_reward"
@@ -61,7 +62,7 @@ algorithm:
   entropy_bonus: 0
   clip_ratio_high: 0.2
   clip_ratio_low: 0.2
-  clip_ratio_c: 3.0
+  clip_ratio_c: null
   value_clip: 1.0
   huber_delta: 10.0
 

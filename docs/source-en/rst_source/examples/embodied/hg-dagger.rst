@@ -98,7 +98,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         LIBFRANKA_VERSION=0.19.0 bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         LIBFRANKA_VERSION=0.19.0 rlinf install embodied --env franka && source .venv/bin/activate
 
       **2. Join the Ray cluster**
 
@@ -138,7 +139,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/collect_data.sh my_realworld_pnp_collect
+         rlinf collect my_realworld_pnp_collect
 
       Collection writes replay-buffer trajectories under ``logs/{timestamp}/demo_buffer/`` and LeRobot data under ``logs/{timestamp}/lerobot_dataset/`` (see :doc:`../../guides/data_collection`).
 
@@ -185,7 +186,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
       **2. Start the Ray head node**
 
@@ -221,7 +223,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh realworld_bin_relocation_sft_openpi
+         rlinf train realworld_bin_relocation_sft_openpi
 
       **4. Launch online async HG-DAgger**
 
@@ -242,7 +244,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_realworld_async.sh realworld_pnp_dagger_openpi
+         rlinf train --async realworld_pnp_dagger_openpi
 
       .. dropdown:: Advanced configuration (optional)
 
@@ -313,7 +315,7 @@ Setup and Run
          Key behaviors:
 
          - ``online_lerobot.enabled: True`` streams filtered episodes directly to the actor's rolling LeRobot dataset instead of using a trajectory replay buffer.
-         - ``smooth_intervene: True`` skips policy inference while PICO ``grip`` intervention stays active at the end of an action chunk and resumes inference once ``grip`` is released or the episode ends (PICO-only; requires one environment per env-worker pipeline stage). ``env.eval.teleop: none`` keeps evaluation policy-only.
+         - ``smooth_intervene: True`` skips policy inference while PICO ``grip`` intervention stays active at the end of an action chunk and resumes inference once ``grip`` is released or the episode ends (requires one environment per env-worker pipeline stage). ``env.eval.teleop: none`` keeps evaluation policy-only.
          - ``only_success: True`` discards failed episodes; ``only_save_expert: True`` archives full successful episodes on disk while sampling only chunk starts where every non-padded frame has ``intervene_flag=True`` (reduces to per-frame filtering when ``num_action_chunks: 1``).
          - ``finalize_interval: 1`` writes a LeRobot shard after every successful episode, and ``rolling_lerobot_window_size: 50000`` limits online sampling to the latest 50,000 expert-valid chunk starts while keeping older shards on disk.
          - Beta mixing fields are omitted because real-world human intervention comes from the PICO wrapper rather than ``rollout.expert_model``.

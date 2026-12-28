@@ -24,7 +24,7 @@ worker:
 1. convert RLinf env observations to DreamZero modality keys;
 2. run DreamZero dataset transforms and metadata-based normalization;
 3. build the request for the SGLang ``/v1/actions/generations`` action endpoint
-   (the HTTP POST itself is performed by ``SGLangEmbodiedWorker``);
+   (the HTTP POST itself is performed by ``SessionServerWorker``);
 4. invert normalized actions back to environment-scale action chunks.
 
 For a Libero batch of size ``B`` and action horizon ``H``, the main shape flow is
@@ -43,34 +43,27 @@ from typing import Any, Literal
 import numpy as np
 import torch
 
-from rlinf.data.datasets.dreamzero.data_transforms import (
-    build_dreamzero_composed_transform,
-    collect_dreamzero_dataset_keys,
-    convert_rollout_env_obs,
-    format_training_prompt,
-    load_dreamzero_dataset_metadata,
-    normalize_instruction_text,
-    rollout_obs_layout_for_embodiment,
+from rlinf.models.embodiment.sglang_adapter import (
+    RequestContext,
+    SGLangEmbodiedAdapter,
 )
 
-_RLINF_POLICY_CONTEXT_KEYS = ("_rlinf_stage_id", "_rlinf_reset")
 
-
-class DreamZeroSGLangAdapter:
+class DreamZeroSGLangAdapter(SGLangEmbodiedAdapter):
     """DreamZero env-obs <-> action-chunks adapter for the sglang serve path.
 
     Combines the DreamZero dataset transforms (reused without the HF model) with
     the sglang action-request assembly:
 
-    - :meth:`build_request` turns an env observation into the msgpack action
-      payload (plus a state handed back to :meth:`parse_response`);
-    - :meth:`parse_response` turns the server response into action chunks.
+    - :meth:`encode_request` turns an env observation into the msgpack action
+      payload (plus a state handed back to :meth:`decode_response`);
+    - :meth:`decode_response` turns the server response into action chunks.
 
-    The HTTP round-trip itself is performed by :class:`SGLangEmbodiedWorker`,
-    which posts :attr:`action_path`.
+    The HTTP round-trip itself is performed by :class:`EmbodiedEntry` inside
+    :class:`SessionServerWorker`.
     """
 
-    action_path = "/v1/actions/generations"
+    supports_router = False
 
     def __init__(self, cfg: Any, rank: int):
         self.cfg_rollout = cfg.rollout
@@ -81,6 +74,13 @@ class DreamZeroSGLangAdapter:
         self._seed = int(sglang_cfg.get("seed", 1140))
 
         # DreamZero dataset transforms (obs normalization + action unnormalization).
+        from rlinf.data.datasets.dreamzero.data_transforms import (
+            build_dreamzero_composed_transform,
+            collect_dreamzero_dataset_keys,
+            load_dreamzero_dataset_metadata,
+            rollout_obs_layout_for_embodiment,
+        )
+
         model_cfg = self.model_cfg.copy()
         self.embodiment_tag = str(model_cfg.embodiment_tag)
         self._rollout_obs_layout = rollout_obs_layout_for_embodiment(
@@ -103,33 +103,58 @@ class DreamZeroSGLangAdapter:
         )
         self._relative_action_keys = list(model_cfg.get("relative_action_keys") or [])
 
-    def build_request(
-        self, env_obs: dict, mode: Literal["train", "eval"] = "eval"
+    def encode_request(
+        self,
+        env_obs: dict,
+        mode: Literal["train", "eval"] = "eval",
+        context: RequestContext | None = None,
     ) -> tuple[dict, dict]:
-        """env_obs -> (msgpack action payload, state for :meth:`parse_response`).
+        """env_obs -> (msgpack action payload, state for :meth:`decode_response`).
 
         The returned state (converted observation) is handed back to
-        :meth:`parse_response` so action unnormalization can use it. The worker
-        performs the HTTP POST in between.
+        :meth:`decode_response` so action unnormalization can use it.
         """
         if mode != "eval":
             raise NotImplementedError("DreamZero sglang adapter supports eval only.")
-        rollout_obs, context = self._split_context(env_obs)
-        converted = self._observation_convert(rollout_obs)
+        request_context = context if context is not None else RequestContext(mode=mode)
+        converted = self._observation_convert(env_obs)
         normalized = self._normalize_obs(converted)
-        return self._build_payload(normalized, context), converted
+        return self._build_payload(normalized, request_context), converted
 
-    def parse_response(
-        self, resp: dict, converted_obs: dict[str, Any]
+    def decode_response(
+        self,
+        resp: dict,
+        converted_obs: dict[str, Any],
+        mode: Literal["train", "eval"] = "eval",
     ) -> tuple[torch.Tensor, dict]:
         """Server response -> action chunks ``[B, H, action_dim]`` and info dict."""
+        if mode != "eval":
+            raise NotImplementedError("DreamZero sglang adapter supports eval only.")
         try:
-            values = resp["data"][0]["action"]["values"]
-        except (KeyError, IndexError) as exc:
+            data = resp["data"]
+            if not data:
+                raise IndexError("empty data list")
+            indexed = sorted(
+                enumerate(data),
+                key=lambda pair: (
+                    pair[1].get("input_index", pair[1].get("index", pair[0]))
+                    if isinstance(pair[1], Mapping)
+                    else pair[0]
+                ),
+            )
+            items = [
+                torch.as_tensor(entry["action"]["values"], dtype=torch.float32)
+                for _, entry in indexed
+            ]
+        except (KeyError, IndexError, TypeError) as exc:
             raise RuntimeError(
-                f"DreamZero action response missing data[0].action.values: {resp}"
+                f"DreamZero action response missing data[*].action.values: {resp}"
             ) from exc
-        act = self._unapply(torch.as_tensor(values, dtype=torch.float32), converted_obs)
+        if len(items) == 1 and items[0].ndim == 3:
+            normalized_action = items[0]
+        else:
+            normalized_action = torch.stack(items, dim=0)
+        act = self._unapply(normalized_action, converted_obs)
         actions = torch.as_tensor(
             self._actions_from_unapply(act).astype(np.float32, copy=False),
             dtype=torch.float32,
@@ -149,6 +174,10 @@ class DreamZeroSGLangAdapter:
         ``task_descriptions``.  The converted observation is the same structure
         consumed by the HF policy's DreamZero data transforms.
         """
+        from rlinf.data.datasets.dreamzero.data_transforms import (
+            convert_rollout_env_obs,
+        )
+
         converted = convert_rollout_env_obs(self.embodiment_tag, env_obs)
         tasks = converted.get("annotation.task")
         if isinstance(tasks, list) and all(isinstance(item, str) for item in tasks):
@@ -190,6 +219,11 @@ class DreamZeroSGLangAdapter:
     def _collate_server_dream_batch(
         self, features: list[dict[str, Any]]
     ) -> dict[str, Any]:
+        from rlinf.data.datasets.dreamzero.data_transforms import (
+            format_training_prompt,
+            normalize_instruction_text,
+        )
+
         batch: dict[str, Any] = {}
         for key in features[0]:
             if key == "text":
@@ -287,21 +321,8 @@ class DreamZeroSGLangAdapter:
             )
         return actions
 
-    @staticmethod
-    def _split_context(env_obs: Any) -> tuple[Any, dict[str, Any]]:
-        """Separate RLinf routing metadata (e.g. stage id) from the observation."""
-        if not isinstance(env_obs, Mapping):
-            return env_obs, {}
-        context = {k: env_obs[k] for k in _RLINF_POLICY_CONTEXT_KEYS if k in env_obs}
-        if not context:
-            return env_obs, {}
-        cleaned = {
-            k: v for k, v in env_obs.items() if k not in _RLINF_POLICY_CONTEXT_KEYS
-        }
-        return cleaned, context
-
     def _build_payload(
-        self, normalized: dict[str, Any], context: dict[str, Any]
+        self, normalized: dict[str, Any], context: RequestContext
     ) -> dict:
         """Assemble the DreamZero action-endpoint request payload."""
         observation = dict(normalized)
@@ -316,13 +337,28 @@ class DreamZeroSGLangAdapter:
             observation.pop(key, None)
 
         batch_size = self._infer_batch_size(observation)
-        stage_id = self._stage_id(context)
+        stage_id = 0 if context.stage_id is None else int(context.stage_id)
+        shard_id = self.rank if context.shard_id is None else int(context.shard_id)
+        caller_tag = (
+            f"r{self.rank}"
+            if context.caller_rank is None
+            else f"r{self.rank}-c{int(context.caller_rank)}"
+        )
         session_ids = [
-            f"rlinf-eval-r{self.rank}-stage{stage_id}-slot{i}"
+            f"rlinf-eval-{caller_tag}-s{shard_id}-stage{stage_id}-slot{i}"
             for i in range(batch_size)
         ]
-        reset = bool(context.get("_rlinf_reset", False))
-        reset_mask = [reset] * batch_size
+        if isinstance(context.reset, Sequence) and not isinstance(
+            context.reset, (str, bytes)
+        ):
+            if len(context.reset) != batch_size:
+                raise ValueError(
+                    f"DreamZero reset_mask length ({len(context.reset)}) "
+                    f"must match batch_size ({batch_size})."
+                )
+            reset_mask = [bool(flag) for flag in context.reset]
+        else:
+            reset_mask = [bool(context.reset)] * batch_size
         return {
             "model": self._model,
             "input": {
@@ -339,13 +375,6 @@ class DreamZeroSGLangAdapter:
             },
             "runtime": {"response_format": "envelope", "output_format": "numpy"},
         }
-
-    @staticmethod
-    def _stage_id(context: dict[str, Any]) -> int:
-        stage_id = context.get("_rlinf_stage_id", 0)
-        if torch.is_tensor(stage_id) or isinstance(stage_id, np.ndarray):
-            stage_id = stage_id.item()
-        return int(stage_id)
 
     @staticmethod
     def _infer_batch_size(value: Any) -> int:

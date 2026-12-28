@@ -16,7 +16,7 @@ Start here once your first run works: monitor training curves, resume interrupte
       :link: ../resume
       :link-type: doc
 
-      Save periodic checkpoints and resume interrupted training cleanly.
+      Configure periodic, per-step, and asynchronous checkpoints, and resume interrupted runs.
 
    .. grid-item-card:: Checkpoint Conversion
       :link: ../convertor
@@ -36,6 +36,12 @@ Start here once your first run works: monitor training curves, resume interrupte
 
       Train or evaluate one policy across multiple environment configurations in a single run.
 
+   .. grid-item-card:: Serve and Isolate Environments
+      :link: ../env_server
+      :link-type: doc
+
+      Install environments under ``--dir``, configure ``sandboxes:`` in YAML, and run resident servers.
+
 .. toctree::
    :hidden:
 
@@ -44,3 +50,4 @@ Start here once your first run works: monitor training curves, resume interrupte
    Checkpoint Conversion <../convertor>
    LoRA Fine-Tuning <../lora>
    Multi-Env Training <../hetero_envs>
+   Serve and Isolate Environments <../env_server>
