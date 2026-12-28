@@ -35,6 +35,7 @@ class Pi0DAgger(EnvIO, Pi0):
         config: Pi0Config,
         *,
         num_steps: int = 10,
+        train_expert_only: bool = False,
         action_env_dim: int | None = None,
         action_chunk: int | None = None,
         config_name: str = "",
@@ -48,6 +49,14 @@ class Pi0DAgger(EnvIO, Pi0):
             config_name=config_name,
             state_indices=state_indices,
         )
+        self.train_expert_only = train_expert_only
+
+    def train(self, mode: bool = True) -> Pi0DAgger:
+        """Keep the frozen vision encoder in evaluation mode during expert updates."""
+        super().train(mode)
+        if self.train_expert_only:
+            self.img.eval()
+        return self
 
     @torch.no_grad()
     def predict_action_batch(

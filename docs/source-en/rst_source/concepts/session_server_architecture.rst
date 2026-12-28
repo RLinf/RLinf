@@ -43,6 +43,8 @@ Each task group runs through four phases from session open to actor fetch or loc
 
 Pinning every trajectory in a group to one session server and one rollout server lets sibling trajectories and successive turns reuse the same KV prefix cache. Replying before writing each turn overlaps payload serialization with tool or environment latency, and deleting dropped keys locally keeps discarded groups off the actor network.
 
+When high-resolution images, top-K logprob tables, or large per-token tensors outgrow rollout-node memory, the session server offloads them to per-group temporary files once queued memory crosses a watermark. Only lightweight references remain in the payload channel. On a shared filesystem, actors read and delete those files directly; on local disks, actors fetch offloaded blobs over HTTP from the rollout node's session server and delete them on read. See :ref:`Offload Large Payloads to Disk <session-server-disk-offload>` to configure storage modes and thresholds.
+
 Adapting a New Training Task
 ----------------------------
 
@@ -65,7 +67,7 @@ The runner, rollout buffer, session server, payload channels, rollout servers, a
      - Required
      - Provides task prompts or initial states, enables ``runner.async_mode: true`` and ``session_server.enable: true``, sets ``agentloop.task_name``, and assigns disjoint GPU placements for actor and rollout.
 
-The built-in configuration supports a Megatron or FSDP actor for multi-turn text and tool-calling agents. Multimodal agent training uses an FSDP actor with TITO ``input_ids + image_data`` forwarding and content-addressed ``/media/<sha256>`` URL caching through the shared SGLang router, while Megatron actors fail fast on multimodal payloads. See :doc:`Add an Agent <../extending/agents/index>` for the white-box and black-box code interfaces. When a workflow needs a different execution schedule, keep the same data plane and wire it into another runner as described next.
+The built-in configuration supports a Megatron or FSDP actor for multi-turn text and tool-calling agents. Multimodal agent training supports FSDP and Megatron-Bridge Qwen3-VL / Qwen3.5-VL actors with TITO ``input_ids + image_data`` forwarding and content-addressed ``/media/<sha256>`` URL caching through the shared SGLang router, while other Megatron models fail fast on multimodal payloads. See :doc:`Add an Agent <../extending/agents/index>` for the white-box and black-box code interfaces. When a workflow needs a different execution schedule, keep the same data plane and wire it into another runner as described next.
 
 .. _session-server-custom-runner:
 
