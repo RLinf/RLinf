@@ -17,6 +17,11 @@ cluster:
   num_nodes: 1
   component_placement:
     actor,env,rollout: all
+  mps:
+    enabled: true
+    worker_groups:
+      EnvGroup: 100
+      RolloutGroup: 89
 
 runner:
   task_type: embodied
@@ -45,11 +50,11 @@ algorithm:
   logprob_type: chunk_level
   entropy_type: chunk_level
   update_epoch: 5
-  
+
   adv_type: gae
   loss_type: actor_critic
-  loss_agg_func: "token-mean" 
-  
+  loss_agg_func: "token-mean"
+
   bootstrap_type: always # [standard, always]. Bootstrap Q-values according to terminations and truncations. "standard" only bootstraps when truncations, while "always" bootstraps when truncations or terminations.
   kl_beta: 0.0
   entropy_bonus: 0.005
@@ -128,7 +133,7 @@ actor:
       noise_method: "flow_noise"
       action_horizon: 8
       noise_params: [0.16, 0.12, 200]
-      joint_logprob: True # False for flow_sde, True for flow_noise     
+      joint_logprob: True # False for flow_sde, True for flow_noise
     policy_setup: widowx_bridge
 
   optim:
@@ -143,7 +148,7 @@ actor:
   # Override the default values in hybrid_engines/fsdp
   fsdp_config:
     strategy: "fsdp"
-    sharding_strategy: "no_shard"   
+    sharding_strategy: "no_shard"
     gradient_checkpointing: False
     mixed_precision:
       param_dtype: ${actor.model.precision}
@@ -154,8 +159,3 @@ reward:
 
 critic:
   use_critic_model: False
-
-mps:
-  enabled: true
-  env_percentage: 100
-  rollout_percentage: 89

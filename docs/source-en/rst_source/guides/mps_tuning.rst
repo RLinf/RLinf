@@ -3,18 +3,18 @@ MPS GPU Sharing and Auto-Tuning
 
 When environment simulation (``env``) and policy inference (``rollout``) share
 an NVIDIA GPU across pipeline stages, their kernels normally take turns.
-NVIDIA MPS (Multi-Process Service) lets them execute concurrently, and a quota
-caps the share of the GPU's compute units (SMs) each worker group can use.
+NVIDIA MPS (Multi-Process Service) lets them execute concurrently, and
+per-group quotas cap the share of the GPU's compute units (SMs) each worker
+group can use.
 
 To use MPS GPU sharing in RLinf:
 
 1. (Optional) Run ``toolkits/auto_mps_tuning/tuning.py`` on your training
    config to search for the best SM quotas for your GPU and workload, and to
    check whether disabling pipelining (``pipeline_stage_num: 1``) is faster.
-2. Add ``mps.enabled: true`` and your chosen ``env_percentage`` and
-   ``rollout_percentage`` to your training YAML (omitted or ``null`` quotas
-   default to 100, giving 100/100 when both are omitted), then start training
-   as usual.
+2. Add ``cluster.mps`` to your training YAML with the worker groups that should
+   attach to MPS and their optional SM percentages (omitted or ``null`` values
+   default to 100), then start training as usual.
 
 When to Use MPS
 ---------------
@@ -51,56 +51,63 @@ Quick Start
 Step 1: Tune MPS Quotas (Optional)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Run the tuning script on any colocated synchronous embodied config. You do not
-need to enable ``mps.enabled`` in the YAML beforehand:
+Run the tuning script on any colocated synchronous embodied config with at
+least two rollout pipeline stages. You do not need to enable ``cluster.mps``
+in the YAML beforehand:
 
 .. code-block:: bash
 
-   python toolkits/auto_mps_tuning/tuning.py --config-name maniskill_ppo_mlp
+   python toolkits/auto_mps_tuning/tuning.py \
+     --config-name maniskill_ppo_mlp \
+     rollout.pipeline_stage_num=2
 
 To tune a config located outside ``examples/embodiment/config``, pass
-``--config-path`` and ``--config-name`` (along with any Hydra overrides):
+``--config-path`` and ``--config-name`` (along with any tuning flags or Hydra
+overrides):
 
 .. code-block:: bash
 
-   python toolkits/auto_mps_tuning/tuning.py --config-path tests/e2e_tests/embodied --config-name maniskill_ppo_mlp_mps
+   python toolkits/auto_mps_tuning/tuning.py \
+     --config-path tests/e2e_tests/embodied \
+     --config-name maniskill_ppo_mlp_mps
 
-With default settings, tuning runs up to about 30 short and full-window trials,
-saves the recommendation to ``mps_tuning/recommendation.json`` under
-``runner.logger.log_path``, and prints a YAML snippet to copy into your
-training config:
+With default settings, tuning runs up to about 30 short and full-window trials
+under a unique directory in ``mps_tuning/runs/``, updates
+``mps_tuning/recommendation.json`` under ``runner.logger.log_path`` once
+complete, and prints a YAML snippet to copy into your training config:
 
 - If MPS 100/100 is slower than the no-MPS baseline, the tuner recommends
-  keeping ``mps.enabled: false``.
+  keeping ``cluster.mps.enabled: false``.
 - After full-window MPS validation, the tuner also checks a full-window no-MPS
   trial with ``rollout.pipeline_stage_num: 1``. If that trial hits OOM at the
   current env count, the tuner logs a warning and recommends the best MPS
   quotas. If ``pipeline_stage_num: 1`` is faster, the tuner recommends setting
-  ``rollout.pipeline_stage_num: 1`` with ``mps.enabled: false``.
+  ``rollout.pipeline_stage_num: 1`` with ``cluster.mps.enabled: false``.
 
 Step 2: Configure Quotas and Train
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Add the ``mps`` block to your training YAML (see
-:doc:`Embodiment Configuration <embodiment_config>`). Each side independently
-caps its worker group's SM usage (1-100; values do not need to sum to 100):
+Add ``cluster.mps`` to your training YAML (see
+:doc:`Embodiment Configuration <embodiment_config>`). Under ``worker_groups``,
+map explicit worker group names (matching each component's ``group_name``) to
+independent SM percentage caps (1-100; values do not need to sum to 100):
 
 .. code-block:: yaml
 
    cluster:
+     num_nodes: 1
      component_placement:
        actor,env,rollout: all
+     mps:
+       enabled: true
+       worker_groups:
+         EnvGroup: 100
+         RolloutGroup: 89
 
-   rollout:
-     pipeline_stage_num: 2
-
-   mps:
-     enabled: true
-     env_percentage: 100
-     rollout_percentage: 89
-
-With ``mps.enabled`` set to true, any omitted or ``null`` quota defaults to 100
-(100/100 when both are omitted). Otherwise, normal training runs without MPS.
+You can also pass ``worker_groups`` as a YAML list (such as
+``[EnvGroup, RolloutGroup]`` or ``[${env.group_name}, ${rollout.group_name}]``)
+to default every listed group to 100%. Mapping keys must use explicit group
+names because OmegaConf does not interpolate YAML mapping keys.
 
 Runnable examples:
 
@@ -119,51 +126,51 @@ Runnable examples:
 
    rlinf train maniskill_ppo_openpi_pi05_mps
 
-Auto-Tuning Parameters
-----------------------
+Auto-Tuning CLI Options
+-----------------------
 
-Override fields under ``mps.auto_tuning`` (either in the YAML or as Hydra CLI
-overrides passed to ``tuning.py``) to adjust the tuning budget:
+Pass tuning budget options directly to ``toolkits/auto_mps_tuning/tuning.py``
+before or alongside Hydra arguments:
 
-.. list-table:: Auto-Tuning Parameters
+.. list-table:: Auto-Tuning CLI Options
    :header-rows: 1
-   :widths: 28 12 60
+   :widths: 32 12 56
 
-   * - Parameter
+   * - Option
      - Default
      - Description
-   * - ``warmup_windows``
+   * - ``--warmup-windows``
      - 1
      - Unmeasured warmup windows per short search trial.
-   * - ``measure_windows``
+   * - ``--measure-windows``
      - 2
      - Measured windows per short search trial (compared by median).
-   * - ``window_chunks``
+   * - ``--window-chunks``
      - 4
-     - Action chunks per epoch in short trials, capped at the full epoch; ``null`` uses the full epoch.
-   * - ``validation_warmup_windows``
+     - Action chunks per epoch in short trials, capped at the full epoch; ``none`` uses the full epoch.
+   * - ``--validation-warmup-windows``
      - 1
      - Warmup epochs for full-window validation.
-   * - ``validation_windows``
+   * - ``--validation-windows``
      - 1
      - Measured epochs per full-window validation trial (median).
-   * - ``min_percentage``
+   * - ``--min-percentage``
      - 10
      - Lower bound of the percentage quota search.
-   * - ``max_trials``
+   * - ``--max-trials``
      - 24
      - Maximum MPS short search trials, including 100/100; native baseline and validation trials are counted separately.
-   * - ``trial_timeout_s``
+   * - ``--trial-timeout-s``
      - 3600
      - Timeout in seconds per trial, covering worker setup and measurement.
 
 Compatibility and Constraints
 -----------------------------
 
-- MPS GPU sharing (``mps.enabled: true``) applies to synchronous embodied
-  training (``examples/embodiment/train_embodied_agent.py``). Asynchronous
-  training, offline RL, and standalone evaluation do not support
-  ``mps.enabled: true``.
+- Managed MPS requires a single-node NVIDIA GPU cluster
+  (``cluster.num_nodes: 1``). Only worker groups listed in
+  ``cluster.mps.worker_groups`` attach to the private MPS daemon; unlisted
+  groups (such as ``ActorGroup``) bypass MPS.
 - Subprocess or CPU simulators (such as LIBERO, CALVIN, or Habitat) never open
   a CUDA context in the env worker process and time out during MPS attachment
   verification.
@@ -173,30 +180,35 @@ Compatibility and Constraints
   HuggingFace backend.
 - For ``runner.use_training_pipeline``, heterogeneous multi-env configs, reward
   models, ART, ReFL, SuperMimic, RLT, prefix off-policy training, or other
-  in-process CUDA rollout backends such as PhyAI engine, configure MPS quotas
-  directly in your training YAML instead of running the auto-tuner. Subprocess
-  rollout backends such as SGLang are not supported.
+  in-process CUDA rollout backends such as PhyAI engine, configure
+  ``cluster.mps`` directly in your training YAML instead of running the
+  auto-tuner. Subprocess rollout backends such as SGLang are not supported.
 - Calibration runs with frozen weights; verify overall speedup against full
   training step times.
 
 Outputs
 -------
 
-Auto-tuning artifacts are written under ``runner.logger.log_path``:
+Auto-tuning artifacts are written under ``runner.logger.log_path``. Each run
+writes into its own timestamped directory so repeated tuning runs do not
+overwrite earlier measurements, and updates the top-level recommendation only
+after the run succeeds:
 
 .. list-table:: MPS Tuning Output Paths
    :header-rows: 1
-   :widths: 44 56
+   :widths: 48 52
 
    * - Path (relative to ``runner.logger.log_path``)
      - Description
    * - ``mps_tuning/recommendation.json``
-     - Structured tuning summary and recommended ``mps`` / ``pipeline_stage_num`` settings.
-   * - ``mps_tuning/resource_probe/resources.json``
+     - Latest completed tuning summary and recommended ``cluster.mps`` / ``pipeline_stage_num`` settings.
+   * - ``mps_tuning/runs/<run_id>/recommendation.json``
+     - Recommendation archived for a specific tuning run.
+   * - ``mps_tuning/runs/<run_id>/resource_probe/resources.json``
      - Measured mapping from MPS percentages to GPU SM limits.
-   * - ``mps_tuning/<trial>/run.log``
+   * - ``mps_tuning/runs/<run_id>/<trial>/run.log``
      - Worker output for a single calibration trial.
-   * - ``mps_tuning/<trial>/measurement.json``
+   * - ``mps_tuning/runs/<run_id>/<trial>/measurement.json``
      - Median window and service timings recorded by a trial.
-   * - ``mps_tuning/<trial>/input.yaml``
+   * - ``mps_tuning/runs/<run_id>/<trial>/input.yaml``
      - Resolved configuration used by a trial.

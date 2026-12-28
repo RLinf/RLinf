@@ -577,17 +577,21 @@ actor
      - 相机图像宽度（像素）。
 
 
-mps 配置
---------
+Cluster MPS 配置
+----------------
 
-用于同卡 env 与 rollout worker 的可选 NVIDIA MPS GPU 共享。配额调优方法、可运行示例与使用限制详见 :doc:`MPS GPU 共享与自动调优 <mps_tuning>`。
+在 ``cluster.mps`` 下配置的可选单节点 NVIDIA MPS GPU 共享。配额调优方法、可运行示例与使用限制详见 :doc:`MPS GPU 共享与自动调优 <mps_tuning>`。
 
 .. code:: yaml
 
-  mps:
-    enabled: false
-    env_percentage: 100
-    rollout_percentage: 100
+  cluster:
+    num_nodes: 1
+    mps:
+      enabled: false
+      worker_groups:
+        EnvGroup: 100
+        RolloutGroup: 100
+      log_dir: null
 
 .. list-table::
    :header-rows: 1
@@ -596,8 +600,8 @@ mps 配置
    * - 参数
      - 说明
    * - ``enabled``
-     - 是否在同步具身训练中启用 NVIDIA MPS GPU 共享（仅支持 ``examples/embodiment/train_embodied_agent.py``；默认 ``false``）。
-   * - ``env_percentage``
-     - 可选的 env worker SM 百分比上限（1–100）；省略或为 ``null`` 时默认为 100。
-   * - ``rollout_percentage``
-     - 可选的 rollout worker SM 百分比上限（1–100）；省略或为 ``null`` 时默认为 100。
+     - 是否在单节点 NVIDIA GPU 集群上启用托管 MPS GPU 共享（默认 ``false``）。
+   * - ``worker_groups``
+     - 显式 worker 组名到 SM 百分比上限（1–100，或 ``null`` 表示 100）的映射，或默认均为 100 的组名列表。
+   * - ``log_dir``
+     - 可选的 MPS 服务端日志目录；省略时默认为 ``<runner.logger.log_path>/mps``。

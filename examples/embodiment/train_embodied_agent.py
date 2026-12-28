@@ -39,17 +39,7 @@ _REWARD_SERVER_COMPONENT_NAME = "reward_server"
     version_base="1.1", config_path="config", config_name="maniskill_ppo_openvlaoft"
 )
 def main(cfg) -> None:
-    if bool((cfg.get("mps") or {}).get("enabled", False)):
-        from toolkits.auto_mps_tuning.mps import managed_mps_context
-
-        with managed_mps_context(cfg):
-            _main(cfg)
-        return
-    _main(cfg)
-
-
-def _main(cfg) -> None:
-    cfg = validate_cfg(cfg, allow_mps=True)
+    cfg = validate_cfg(cfg)
     print(json.dumps(OmegaConf.to_container(cfg, resolve=True), indent=2))
 
     cluster = Cluster(
@@ -246,9 +236,6 @@ def _main(cfg) -> None:
     runner = runner_cls(**runner_kwargs)
 
     runner.init_workers()
-    if bool((cfg.get("mps") or {}).get("enabled", False)):
-        for group in (rollout_group, env_group):
-            group.verify_accelerator_runtime().wait()
     runner.run()
 
     if reward_group is not None:

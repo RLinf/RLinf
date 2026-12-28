@@ -14,19 +14,25 @@
 
 """Standalone NVIDIA MPS quota auto-tuner for colocated env/rollout rollouts."""
 
+import argparse
 import json
 import math
 import os
 import select
-import shutil
 import signal
 import subprocess
 import sys
-from collections.abc import Callable, Mapping, Sequence
+import tempfile
+import threading
+import time
+import uuid
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import hydra
+import yaml
 from omegaconf import DictConfig, OmegaConf, open_dict
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -35,24 +41,22 @@ if str(_REPO_ROOT) not in sys.path:
 os.environ.setdefault("REPO_PATH", str(_REPO_ROOT))
 os.environ.setdefault("EMBODIED_PATH", str(_REPO_ROOT / "examples" / "embodiment"))
 
-from rlinf.scheduler.hardware.accelerators.nvidia_gpu import (  # noqa: E402
+from rlinf.config import resolve_mps_config  # noqa: E402
+from rlinf.scheduler.hardware.accelerators.nvidia_mps import (  # noqa: E402
+    check_mps_prerequisites,
+    component_placement_gpus,
+    disabled_mps_environment,
+    gpu_inventory,
+    mps_daemon,
     wait_for_mps_clients,
 )
 from rlinf.utils.logging import get_logger  # noqa: E402
-from toolkits.auto_mps_tuning.mps import (  # noqa: E402
-    FULL_CAPS,
-    check_mps_prerequisites,
-    component_placements,
-    disabled_mps_environment,
-    gpu_inventory,
-    handle_shutdown_signals,
-    mps_daemon,
-    mps_session,
-    parse_placement_gpus,
-    resolve_group_caps,
-    validate_int,
-    validate_mps_config,
+from toolkits.auto_mps_tuning.run_trial import (  # noqa: E402
+    MEASURE_WINDOWS_ENV,
+    WARMUP_WINDOWS_ENV,
 )
+
+FULL_CAPS = {"env": 100, "rollout": 100}
 
 _OOM_MARKERS = (
     "out of memory",
@@ -72,9 +76,119 @@ _UNSUPPORTED_AUTO_TUNING_LOSS_TYPES = frozenset(
     }
 )
 
+_CLI_TUNING_OVERRIDES: dict[str, Any] = {}
+
 
 class _TrialOOMError(RuntimeError):
     """Raised when an optional pipeline=1 validation trial fails due to OOM."""
+
+
+def _validate_int(
+    name: str, value: Any, *, minimum: int, maximum: int | None = None
+) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < minimum
+        or (maximum is not None and value > maximum)
+    ):
+        bound = f"[{minimum}, {maximum}]" if maximum is not None else f">= {minimum}"
+        raise ValueError(f"{name} must be an integer {bound}, got {value!r}")
+    return value
+
+
+def _parse_optional_window_chunks(raw: str) -> int | None:
+    if raw.strip().lower() in ("none", "null"):
+        return None
+    try:
+        return int(raw)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            f"--window-chunks must be an integer >= 1 or 'none', got {raw!r}"
+        ) from error
+
+
+def _build_tuning_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--warmup-windows", type=int, default=None)
+    parser.add_argument("--measure-windows", type=int, default=None)
+    parser.add_argument(
+        "--window-chunks", type=_parse_optional_window_chunks, default=argparse.SUPPRESS
+    )
+    parser.add_argument("--validation-warmup-windows", type=int, default=None)
+    parser.add_argument("--validation-windows", type=int, default=None)
+    parser.add_argument("--min-percentage", type=int, default=None)
+    parser.add_argument("--max-trials", type=int, default=None)
+    parser.add_argument("--trial-timeout-s", type=float, default=None)
+    return parser
+
+
+def parse_tuning_cli_args(argv: Sequence[str]) -> tuple[dict[str, Any], list[str]]:
+    """Strip tuning budget CLI flags before forwarding remaining args to Hydra."""
+    parser = _build_tuning_arg_parser()
+    parsed, remaining = parser.parse_known_args(list(argv))
+    overrides: dict[str, Any] = {}
+    for key, value in vars(parsed).items():
+        if key == "window_chunks" or value is not None:
+            overrides[key] = value
+    return overrides, remaining
+
+
+def _validate_tuning_settings(
+    overrides: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    defaults = OmegaConf.to_container(
+        OmegaConf.load(Path(__file__).with_name("defaults.yaml")), resolve=True
+    )
+    assert isinstance(defaults, dict)
+    settings = {**defaults, **dict(overrides or {})}
+    _validate_int("--warmup-windows", settings["warmup_windows"], minimum=0)
+    _validate_int("--measure-windows", settings["measure_windows"], minimum=1)
+    if settings.get("window_chunks") is not None:
+        _validate_int("--window-chunks", settings["window_chunks"], minimum=1)
+    _validate_int(
+        "--validation-warmup-windows", settings["validation_warmup_windows"], minimum=0
+    )
+    _validate_int("--validation-windows", settings["validation_windows"], minimum=1)
+    _validate_int("--min-percentage", settings["min_percentage"], minimum=1, maximum=99)
+    _validate_int("--max-trials", settings["max_trials"], minimum=1)
+    timeout = settings["trial_timeout_s"]
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise ValueError(f"--trial-timeout-s must be finite and > 0, got {timeout!r}")
+    return settings
+
+
+@contextmanager
+def _handle_tuning_signals() -> Iterator[None]:
+    """Convert SIGTERM to SystemExit(143) and shield teardown from repeat signals."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    prev_term = signal.getsignal(signal.SIGTERM)
+    prev_int = signal.getsignal(signal.SIGINT)
+
+    def _on_signal(signum: int, frame: Any) -> None:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if callable(prev_int):
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        if signum == signal.SIGTERM:
+            raise SystemExit(128 + signal.SIGTERM)
+        if callable(prev_int):
+            prev_int(signum, frame)
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    if callable(prev_int):
+        signal.signal(signal.SIGINT, _on_signal)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
 
 
 def _is_oom_log(log_path: Path) -> bool:
@@ -86,12 +200,16 @@ def _is_oom_log(log_path: Path) -> bool:
     return any(marker in content for marker in _OOM_MARKERS)
 
 
-def _child_launch_environment(environment: dict[str, str]) -> dict[str, str]:
-    """Isolate launched trial subprocesses on a local Ray cluster with repo on PYTHONPATH."""
+def _child_launch_environment(
+    environment: Mapping[str, str], trial_settings: Mapping[str, Any]
+) -> dict[str, str]:
+    """Build trial subprocess environment with local Ray and trial window settings."""
     child_env = dict(environment)
     child_env["RAY_ADDRESS"] = "local"
     child_env.setdefault("REPO_PATH", str(_REPO_ROOT))
     child_env.setdefault("EMBODIED_PATH", str(_REPO_ROOT / "examples" / "embodiment"))
+    child_env[WARMUP_WINDOWS_ENV] = str(trial_settings["warmup_windows"])
+    child_env[MEASURE_WINDOWS_ENV] = str(trial_settings["measure_windows"])
     repo_root = str(_REPO_ROOT)
     existing = child_env.get("PYTHONPATH", "")
     parts = [p for p in existing.split(os.pathsep) if p] if existing else []
@@ -114,7 +232,6 @@ def _run_child(
             return process.wait(timeout=timeout)
         finally:
             if process.poll() is None:
-                # Allow cleanup after SIGTERM before forcing the child to exit.
                 process.terminate()
                 try:
                     process.wait(timeout=15)
@@ -154,7 +271,6 @@ def _probe(environment: dict[str, str], *, mps: bool = False) -> dict[str, Any]:
             result = process.stdout.readline()
             if result and mps:
                 wait_for_mps_clients(environment, {process.pid})
-            # EOF releases the probe's CUDA contexts after client verification.
             _, stderr = process.communicate(timeout=60)
         except BaseException:
             process.kill()
@@ -168,14 +284,9 @@ def _probe(environment: dict[str, str], *, mps: bool = False) -> dict[str, Any]:
 def discover_resources(
     directory: Path, min_percentage: int, gpu_indices: Sequence[int] | None = None
 ) -> dict[str, Any]:
-    """Measure SM limits using fresh CUDA contexts in probe subprocesses.
-
-    The tuner process does not create CUDA contexts. The owned MPS daemon stops
-    after probing completes.
-    """
+    """Measure SM limits using fresh CUDA contexts in probe subprocesses."""
     directory.mkdir(parents=True, exist_ok=True)
     devices = gpu_inventory(gpu_indices)
-    # Inspect only the placed physical GPUs (same set mps_daemon exposes), ignoring shell masks.
     probe_env = disabled_mps_environment(directory)
     probe_env["CUDA_VISIBLE_DEVICES"] = ",".join(devices.values())
     inventory = _probe(probe_env)["devices"]
@@ -196,11 +307,11 @@ def discover_resources(
         f"{physical_sms} SMs/GPU, {len(inventory)} GPUs, driver={driver}",
     )
     mapping: dict[int, int] = {}
-    with mps_daemon(directory, gpu_indices=gpu_indices) as (environment, _):
+    with mps_daemon(directory / "mps", devices) as environment:
         for percentage in range(min_percentage, 101):
             environment["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] = str(percentage)
-            devices = _probe(environment, mps=True)["devices"]
-            limits = {device["sms"] for device in devices}
+            probe_devices = _probe(environment, mps=True)["devices"]
+            limits = {device["sms"] for device in probe_devices}
             if len(limits) != 1:
                 raise RuntimeError("MPS probe returned inconsistent GPU limits")
             mapping[percentage] = limits.pop()
@@ -241,11 +352,7 @@ def search_pair(
     max_trials: int,
     levels: list[int],
 ) -> dict[str, Any]:
-    """Search over distinct measured SM levels with coarse 3-level and fine 1-level steps.
-
-    Inputs have already passed configuration and measurement validation.
-    The supplied 100/100 baseline counts toward max_trials.
-    """
+    """Search over distinct measured SM levels with coarse 3-level and fine 1-level steps."""
     target = min(("rollout", "env"), key=mps_baseline["service_s"].get)
     baseline = {**mps_baseline, "caps": FULL_CAPS.copy()}
     cache = {100: baseline}
@@ -299,11 +406,7 @@ def validate_pair(
     levels: list[int],
     reuse_search: bool = False,
 ) -> dict[str, Any]:
-    """Compare the short winner and adjacent measured SM limits against 100/100.
-
-    Full validation measures at most four distinct quotas and does not hill-climb.
-    A neighbor is the nearest different measured SM count, not a fixed percentage.
-    """
+    """Compare the short winner and adjacent measured SM limits against 100/100."""
     target = search["target"]
     anchor = search["best"]["caps"][target]
     position = levels.index(anchor)
@@ -337,24 +440,28 @@ def validate_pair(
 
 def validate_auto_tuning(
     cfg: DictConfig,
-) -> tuple[dict[str, Any], tuple[int, ...] | None]:
-    """Validate config for offline MPS auto-tuning and return (settings, gpu_indices)."""
-    _, gpu_indices = validate_mps_config(cfg)
-    mps = dict(cfg.get("mps") or {})
+    tuning_overrides: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, Any], tuple[int, ...] | None, str, str]:
+    """Validate config for offline MPS auto-tuning.
+
+    Returns ``(settings, gpu_indices, env_group_name, rollout_group_name)``.
+    """
+    settings = _validate_tuning_settings(tuning_overrides)
     rollout_cfg = cfg.get("rollout") or {}
     rollout_backend = str(rollout_cfg.get("rollout_backend", "huggingface")).lower()
-    env_train = (cfg.get("env") or {}).get("train")
+    env_cfg = cfg.get("env") or {}
+    env_train = env_cfg.get("train")
     if not isinstance(env_train, Mapping):
         raise ValueError(
             "Automatic MPS tuning requires a non-null env.train config; "
-            "configure fixed MPS quotas in your training YAML instead"
+            "configure fixed cluster.mps quotas in your training YAML instead"
         )
     if env_train.get("envs") is not None:
         raise ValueError(
             "Automatic MPS tuning requires a single-env env.train config; "
-            "configure fixed MPS quotas in your training YAML instead"
+            "configure fixed cluster.mps quotas in your training YAML instead"
         )
-    validate_int(
+    _validate_int(
         "env.train.max_steps_per_rollout_epoch",
         env_train.get("max_steps_per_rollout_epoch"),
         minimum=1,
@@ -363,30 +470,31 @@ def validate_auto_tuning(
     if loss_type in _UNSUPPORTED_AUTO_TUNING_LOSS_TYPES:
         raise ValueError(
             f"Automatic MPS tuning does not support algorithm.loss_type={loss_type!r}; "
-            "configure fixed MPS quotas in your training YAML instead"
+            "configure fixed cluster.mps quotas in your training YAML instead"
         )
     if rollout_cfg.get("prefix_feature_model") or rollout_cfg.get("rlt_feature_model"):
         raise ValueError(
             "Automatic MPS tuning does not support rollout.prefix_feature_model "
-            "or rollout.rlt_feature_model; configure fixed MPS quotas in your training YAML instead"
+            "or rollout.rlt_feature_model; configure fixed cluster.mps quotas instead"
         )
     if rollout_backend != "huggingface":
         raise ValueError(
             f"Automatic MPS tuning requires rollout.rollout_backend='huggingface' "
-            f"(got {rollout_backend!r}); configure fixed MPS quotas for other in-process "
-            "CUDA rollout backends"
+            f"(got {rollout_backend!r}); configure fixed cluster.mps quotas for other "
+            "in-process CUDA rollout backends"
         )
     runner_cfg = cfg.get("runner") or {}
     if runner_cfg.get("use_training_pipeline", False):
         raise ValueError(
             "Automatic MPS tuning measures synchronous rollouts; "
-            "runner.use_training_pipeline requires fixed MPS quotas"
+            "runner.use_training_pipeline requires fixed cluster.mps quotas"
         )
     if runner_cfg.get("only_eval", False):
         raise ValueError("Automatic MPS tuning is not supported with runner.only_eval")
     if (cfg.get("reward") or {}).get("use_reward_model", False):
         raise ValueError(
-            "Automatic MPS tuning does not run compute_rewards; reward workers require fixed MPS quotas"
+            "Automatic MPS tuning does not run compute_rewards; reward workers require "
+            "fixed cluster.mps quotas"
         )
     pipeline_stage_num = rollout_cfg.get("pipeline_stage_num", 1)
     if pipeline_stage_num is None:
@@ -399,61 +507,36 @@ def validate_auto_tuning(
         raise ValueError(
             "MPS pair tuning requires at least two pipeline stages for overlap"
         )
-    placements = component_placements(cfg)
+
+    env_group = str(env_cfg.get("group_name") or "").strip()
+    rollout_group = str(rollout_cfg.get("group_name") or "").strip()
+    if not env_group or not rollout_group or env_group == rollout_group:
+        raise ValueError(
+            "Automatic MPS tuning requires distinct non-empty env.group_name and "
+            f"rollout.group_name (got {env_group!r}, {rollout_group!r})"
+        )
+
+    probe_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
+    with open_dict(probe_cfg):
+        probe_cfg.cluster.mps = {
+            "enabled": True,
+            "worker_groups": {env_group: 100, rollout_group: 100},
+        }
+    mps_cfg = resolve_mps_config(probe_cfg)
+    assert mps_cfg is not None
+
+    placements = component_placement_gpus(cfg.cluster.get("component_placement") or {})
     if "env" not in placements or "rollout" not in placements:
         raise ValueError(
             "MPS tuning requires matching env/rollout placement for colocated pairs"
         )
-    env_gpus = parse_placement_gpus(placements["env"])
-    rollout_gpus = parse_placement_gpus(placements["rollout"])
+    env_gpus = placements["env"]
+    rollout_gpus = placements["rollout"]
     if env_gpus == () or env_gpus != rollout_gpus:
         raise ValueError(
             "MPS tuning requires matching env/rollout placement for colocated pairs"
         )
-    settings = dict(
-        OmegaConf.merge(
-            OmegaConf.load(Path(__file__).with_name("defaults.yaml")),
-            mps.get("auto_tuning") or {},
-        )
-    )
-    validate_int(
-        "mps.auto_tuning.warmup_windows", settings["warmup_windows"], minimum=0
-    )
-    validate_int(
-        "mps.auto_tuning.measure_windows", settings["measure_windows"], minimum=1
-    )
-    if settings.get("window_chunks") is not None:
-        validate_int(
-            "mps.auto_tuning.window_chunks", settings["window_chunks"], minimum=1
-        )
-    validate_int(
-        "mps.auto_tuning.validation_warmup_windows",
-        settings["validation_warmup_windows"],
-        minimum=0,
-    )
-    validate_int(
-        "mps.auto_tuning.validation_windows",
-        settings["validation_windows"],
-        minimum=1,
-    )
-    validate_int(
-        "mps.auto_tuning.min_percentage",
-        settings["min_percentage"],
-        minimum=1,
-        maximum=99,
-    )
-    validate_int("mps.auto_tuning.max_trials", settings["max_trials"], minimum=1)
-    timeout = settings["trial_timeout_s"]
-    if (
-        isinstance(timeout, bool)
-        or not isinstance(timeout, (int, float))
-        or not math.isfinite(timeout)
-        or timeout <= 0
-    ):
-        raise ValueError(
-            f"mps.auto_tuning.trial_timeout_s must be finite and > 0, got {timeout!r}"
-        )
-    return settings, gpu_indices
+    return settings, mps_cfg.gpu_indices, env_group, rollout_group
 
 
 def trial_config(
@@ -461,12 +544,24 @@ def trial_config(
     directory: Path,
     settings: dict[str, Any],
     *,
+    worker_groups: Mapping[str, int] | None = None,
+    use_mps: bool = True,
     pipeline_stage_num: int | None = None,
 ) -> DictConfig:
     """Create a disposable, resolved calibration config without mutating the input."""
     trial = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
     with open_dict(trial):
-        trial.mps = {"enabled": False, "auto_tuning": settings}
+        if "mps" in trial:
+            del trial["mps"]
+        if use_mps:
+            assert worker_groups, "worker_groups must be non-empty when use_mps=True"
+            trial.cluster.mps = {
+                "enabled": True,
+                "worker_groups": dict(worker_groups),
+                "log_dir": str(directory / "mps"),
+            }
+        else:
+            trial.cluster.mps = {"enabled": False}
         if pipeline_stage_num is not None:
             trial.rollout.pipeline_stage_num = pipeline_stage_num
         trial.cluster.profiling = None
@@ -491,66 +586,82 @@ def trial_config(
             "output_subdir": None,
             "job": {"chdir": False},
         }
-    # Resolve output-path interpolations after assigning the private trial path.
     OmegaConf.resolve(trial)
     return trial
 
 
+def _recommended_yaml_dict(recommendation: Mapping[str, Any]) -> dict[str, Any]:
+    """Build the full reproducible YAML override dict from a recommendation summary."""
+    return {
+        "rollout": {
+            "pipeline_stage_num": int(recommendation["recommended_pipeline_stage_num"]),
+        },
+        "cluster": {
+            "mps": dict(recommendation["recommended_mps"]),
+        },
+    }
+
+
 def _format_recommendation(recommendation: dict[str, Any], path: Path) -> str:
     """Format a copy-pasteable YAML recommendation summary for the user."""
-    lines = [f"MPS auto-tuning complete. Summary saved to {path}"]
     reason = recommendation["reason"]
-    mps_rec = recommendation["recommended_mps"]
     if reason == "mps_tuned":
-        lines.extend(
-            [
-                "Add the following to your training YAML:",
-                "mps:",
-                "  enabled: true",
-                f"  env_percentage: {mps_rec['env_percentage']}",
-                f"  rollout_percentage: {mps_rec['rollout_percentage']}",
-            ]
-        )
+        heading = "Update your training YAML with:"
     elif reason == "pipeline_1_faster":
-        lines.extend(
-            [
-                "Disabling pipelining without MPS is faster for this workload. "
-                "Update your training YAML:",
-                "rollout:",
-                "  pipeline_stage_num: 1",
-                "mps:",
-                "  enabled: false",
-            ]
+        heading = (
+            "Disabling pipelining without MPS is faster for this workload. "
+            "Update your training YAML:"
         )
     else:
-        lines.extend(
-            [
-                "MPS 100/100 is slower than native no-MPS. Keep MPS disabled in your "
-                "training YAML:",
-                "mps:",
-                "  enabled: false",
-            ]
+        heading = (
+            "MPS 100/100 is slower than native no-MPS. Keep MPS disabled in your "
+            "training YAML:"
         )
-    return "\n".join(lines)
+    snippet = yaml.safe_dump(
+        _recommended_yaml_dict(recommendation), sort_keys=False
+    ).rstrip()
+    return f"MPS auto-tuning complete. Summary saved to {path}\n{heading}\n{snippet}"
 
 
-def _save_recommendation(root: Path, recommendation: dict[str, Any]) -> dict[str, Any]:
-    path = root / "recommendation.json"
-    path.write_text(json.dumps(recommendation, indent=2))
-    get_logger().info(_format_recommendation(recommendation, path))
-    return recommendation
+def _atomic_write_text(path: Path, text: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def _save_recommendation(
+    root: Path, run_dir: Path, recommendation: dict[str, Any]
+) -> dict[str, Any]:
+    payload = {**recommendation, "run_dir": str(run_dir)}
+    encoded = json.dumps(payload, indent=2)
+    (run_dir / "recommendation.json").write_text(encoded)
+    latest_path = root / "recommendation.json"
+    _atomic_write_text(latest_path, encoded)
+    get_logger().info(_format_recommendation(payload, latest_path))
+    return payload
 
 
 def tune_config(
     cfg: DictConfig,
     log_dir: Path | None = None,
     trial_script: Path | None = None,
+    tuning_overrides: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run offline MPS quota calibration and return the recommendation summary."""
     cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
-    settings, gpu_indices = validate_auto_tuning(cfg)
+    settings, gpu_indices, env_group, rollout_group = validate_auto_tuning(
+        cfg, tuning_overrides=tuning_overrides
+    )
     check_mps_prerequisites(gpu_indices)
-    num_action_chunks = validate_int(
+    num_action_chunks = _validate_int(
         "actor.model.num_action_chunks",
         ((cfg.get("actor") or {}).get("model") or {}).get("num_action_chunks", 1),
         minimum=1,
@@ -568,9 +679,9 @@ def tune_config(
         log_dir if log_dir is not None else cfg.runner.logger.log_path
     ).resolve()
     root = resolved_log_dir / "mps_tuning"
-    if root.exists():
-        shutil.rmtree(root)
-    root.mkdir(parents=True)
+    run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    run_dir = root / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
     script = trial_script or Path(__file__).with_name("run_trial.py")
     resources: dict[str, Any] | None = None
     index = 0
@@ -590,84 +701,90 @@ def tune_config(
             if resources is not None and use_mps
             else None
         )
+        active = trial_settings or settings
+        p_tag = f"_p{pipeline_stage_num}" if pipeline_stage_num is not None else ""
         label = (
-            "p1"
-            if pipeline_stage_num == 1
-            else "-".join(f"{side}{cap}" for side, cap in caps.items())
+            f"env{caps['env']}_rollout{caps['rollout']}{p_tag}"
+            if use_mps
+            else f"native_no_mps{p_tag}"
         )
-        directory = root / f"{index:02d}-{phase}-{label}"
-        if directory.exists():
-            shutil.rmtree(directory)
-        directory.mkdir(parents=True)
-        config = trial_config(
-            cfg,
-            directory,
-            trial_settings or settings,
-            pipeline_stage_num=pipeline_stage_num,
+        trial_dir = run_dir / f"{phase}_{index:02d}_{label}"
+        trial_dir.mkdir(parents=True)
+        worker_groups = {env_group: caps["env"], rollout_group: caps["rollout"]}
+        OmegaConf.save(
+            trial_config(
+                cfg,
+                trial_dir,
+                active,
+                worker_groups=worker_groups,
+                use_mps=use_mps,
+                pipeline_stage_num=pipeline_stage_num,
+            ),
+            trial_dir / "input.yaml",
         )
-        OmegaConf.save(config, directory / "input.yaml")
         command = [
             sys.executable,
             str(script),
             "--config-path",
-            str(directory),
+            str(trial_dir),
             "--config-name",
             "input",
         ]
-        with (
-            mps_session(
-                directory,
-                group_caps=resolve_group_caps(config, caps) if use_mps else None,
-                gpu_indices=gpu_indices,
-            ) as environment,
-            (directory / "run.log").open("w") as log,
-        ):
-            try:
-                returncode = _run_child(
-                    command,
-                    _child_launch_environment(environment),
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    timeout=settings["trial_timeout_s"],
+        log_path = trial_dir / "run.log"
+        base_env = dict(os.environ) if use_mps else disabled_mps_environment(trial_dir)
+        child_env = _child_launch_environment(base_env, active)
+        with log_path.open("w") as log:
+            returncode = _run_child(
+                command,
+                child_env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                timeout=active["trial_timeout_s"],
+            )
+        if returncode:
+            if not use_mps and pipeline_stage_num == 1 and _is_oom_log(log_path):
+                raise _TrialOOMError(
+                    f"pipeline_stage_num=1 trial OOMed (exit {returncode}); see {log_path}"
                 )
-            except subprocess.TimeoutExpired as error:
-                raise TimeoutError(
-                    f"MPS trial exceeded {settings['trial_timeout_s']}s; "
-                    f"inspect {directory / 'run.log'}"
-                ) from error
-            if returncode:
-                log_path = directory / "run.log"
-                if pipeline_stage_num == 1 and (
-                    returncode in (-signal.SIGKILL, 128 + signal.SIGKILL)
-                    or _is_oom_log(log_path)
-                ):
-                    raise _TrialOOMError(
-                        f"Pipeline=1 native validation OOMed (exit {returncode}); "
-                        f"inspect {log_path}"
-                    )
-                raise RuntimeError(f"MPS trial exited {returncode}; inspect {log_path}")
-        measured = json.loads((directory / "measurement.json").read_text())
+            raise RuntimeError(
+                f"Calibration trial {trial_dir.name} failed with exit code "
+                f"{returncode}; see {log_path}"
+            )
+        measurement_path = trial_dir / "measurement.json"
+        if not measurement_path.exists():
+            raise RuntimeError(
+                f"Calibration trial {trial_dir.name} did not write {measurement_path}"
+            )
+        measured = json.loads(measurement_path.read_text())
         _check_measurement(measured)
+        sms_note = f", sms={effective_sms}" if effective_sms is not None else ""
         get_logger().info(
-            f"Calibration trial {index} ({phase}) finished: use_mps={use_mps}, "
-            f"caps={caps}, SMs={effective_sms}; window={measured['window_s']:.3f}s, "
-            f"service rollout={measured['service_s']['rollout']:.3f}s/"
-            f"env={measured['service_s']['env']:.3f}s; log: {directory / 'run.log'}",
+            f"MPS {phase} trial {index:02d} ({label}{sms_note}): "
+            f"window={measured['window_s']:.3f}s, "
+            f"env={measured['service_s']['env']:.3f}s, "
+            f"rollout={measured['service_s']['rollout']:.3f}s"
         )
         return measured
 
-    with handle_shutdown_signals():
-        native_baseline = measure(FULL_CAPS.copy(), phase="native", use_mps=False)
-        baseline = measure(FULL_CAPS.copy())
+    with _handle_tuning_signals():
+        native_baseline = measure(FULL_CAPS.copy(), phase="baseline", use_mps=False)
+        resources = discover_resources(
+            run_dir / "resource_probe",
+            settings["min_percentage"],
+            gpu_indices=gpu_indices,
+        )
+        baseline = measure(FULL_CAPS.copy(), phase="baseline")
         if baseline["window_s"] > native_baseline["window_s"]:
-            get_logger().info(
-                f"MPS 100/100 window {baseline['window_s']:.3f}s exceeds "
-                f"native {native_baseline['window_s']:.3f}s; recommending no MPS."
+            get_logger().warning(
+                f"MPS 100/100 window {baseline['window_s']:.3f}s is slower than "
+                f"native no-MPS {native_baseline['window_s']:.3f}s; recommending "
+                "cluster.mps.enabled=false."
             )
             return _save_recommendation(
                 root,
+                run_dir,
                 {
-                    "reason": "native_faster_than_mps_100",
+                    "reason": "native_faster",
                     "recommended_mps": {"enabled": False},
                     "recommended_pipeline_stage_num": int(
                         cfg.rollout.pipeline_stage_num
@@ -675,13 +792,8 @@ def tune_config(
                     "native_window_s": native_baseline["window_s"],
                     "mps_100_window_s": baseline["window_s"],
                     "selected_window_s": native_baseline["window_s"],
-                    "pipeline_1_window_s": None,
-                    "pipeline_1_oom": False,
                 },
             )
-        resources = discover_resources(
-            root / "resource_probe", settings["min_percentage"], gpu_indices=gpu_indices
-        )
         search = search_pair(
             measure,
             mps_baseline=baseline,
@@ -731,11 +843,12 @@ def tune_config(
                 f"Pipeline=1 native window {native_p1['window_s']:.3f}s is faster than "
                 f"MPS {caps} ({validation['window_s']:.3f}s) at "
                 f"rollout.pipeline_stage_num={cfg.rollout.pipeline_stage_num}. "
-                "Consider setting rollout.pipeline_stage_num=1 and mps.enabled=false "
-                "for this workload."
+                "Consider setting rollout.pipeline_stage_num=1 and "
+                "cluster.mps.enabled=false for this workload."
             )
             return _save_recommendation(
                 root,
+                run_dir,
                 {
                     "reason": "pipeline_1_faster",
                     "recommended_mps": {"enabled": False},
@@ -758,12 +871,15 @@ def tune_config(
         )
         return _save_recommendation(
             root,
+            run_dir,
             {
                 "reason": "mps_tuned",
                 "recommended_mps": {
                     "enabled": True,
-                    "env_percentage": caps["env"],
-                    "rollout_percentage": caps["rollout"],
+                    "worker_groups": {
+                        env_group: caps["env"],
+                        rollout_group: caps["rollout"],
+                    },
                 },
                 "recommended_pipeline_stage_num": int(cfg.rollout.pipeline_stage_num),
                 "native_window_s": native_baseline["window_s"],
@@ -785,7 +901,7 @@ def tune_config(
 )
 def main(cfg: DictConfig) -> None:
     """CLI entry point for standalone NVIDIA MPS quota auto-tuning."""
-    tune_config(cfg)
+    tune_config(cfg, tuning_overrides=_CLI_TUNING_OVERRIDES)
 
 
 def _normalize_cli_config_path(argv: list[str]) -> list[str]:
@@ -805,5 +921,6 @@ def _normalize_cli_config_path(argv: list[str]) -> list[str]:
 
 
 if __name__ == "__main__":
-    sys.argv[:] = _normalize_cli_config_path(sys.argv)
+    _CLI_TUNING_OVERRIDES, _hydra_args = parse_tuning_cli_args(sys.argv[1:])
+    sys.argv[1:] = _normalize_cli_config_path(_hydra_args)
     main()

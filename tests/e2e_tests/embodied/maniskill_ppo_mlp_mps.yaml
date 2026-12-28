@@ -17,6 +17,11 @@ cluster:
   num_nodes: 1
   component_placement:
     actor,env,rollout: 0
+  mps:
+    enabled: true
+    worker_groups:
+      - ${env.group_name}
+      - ${rollout.group_name}
 
 runner:
   type: embodied
@@ -133,14 +138,3 @@ reward:
 
 critic:
   use_critic_model: False
-
-mps:
-  enabled: true
-  auto_tuning:
-    warmup_windows: 1
-    measure_windows: 1
-    window_chunks: 2
-    validation_warmup_windows: 1
-    validation_windows: 1
-    min_percentage: 90
-    max_trials: 3

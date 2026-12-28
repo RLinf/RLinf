@@ -47,6 +47,8 @@ if TYPE_CHECKING:
     from megatron.core.model_parallel_config import ModelParallelConfig
     from megatron.core.transformer.transformer_config import TransformerConfig
 
+    from rlinf.scheduler.cluster.config import MPSConfig
+
 logging.getLogger().setLevel(logging.INFO)
 
 
@@ -5156,15 +5158,48 @@ def _validate_ppo_clip_cfg(algorithm_cfg: DictConfig) -> None:
         )
 
 
-def validate_cfg(cfg: DictConfig, *, allow_mps: bool = False) -> DictConfig:
+def resolve_mps_config(cfg: DictConfig) -> "MPSConfig | None":
+    """Map configured worker group names to their component placements."""
+    from rlinf.scheduler.cluster.config import MPSConfig
+
+    mps = MPSConfig.parse(cfg.cluster.get("mps"))
+    if mps is None:
+        return None
+    components = {}
+    for name, section in cfg.items():
+        if not isinstance(section, Mapping) or name == "cluster":
+            continue
+        group = section.get("group_name")
+        if not isinstance(group, str) or group.strip() not in mps.worker_groups:
+            continue
+        group = group.strip()
+        if group in components:
+            raise ValueError(
+                f"Ambiguous worker group name {group!r} shared by components"
+            )
+        if (
+            name == "rollout"
+            and str(section.get("rollout_backend")).lower() == "sglang"
+        ):
+            raise ValueError("cluster.mps does not support SGLang rollout workers")
+        components[group] = name
+
+    missing = mps.worker_groups.keys() - components.keys()
+    if missing:
+        raise ValueError(
+            f"Unknown worker groups in cluster.mps.worker_groups: {sorted(missing)}"
+        )
+    return mps.resolve(
+        cfg.cluster.num_nodes,
+        cfg.cluster.get("component_placement"),
+        components,
+        OmegaConf.select(cfg, "runner.logger.log_path"),
+    )
+
+
+def validate_cfg(cfg: DictConfig) -> DictConfig:
     load_user_extension_module()
     OmegaConf.set_struct(cfg, True)
-    if not allow_mps and bool((cfg.get("mps") or {}).get("enabled", False)):
-        raise ValueError(
-            "mps.enabled=True is only supported by synchronous embodied training "
-            "(examples/embodiment/train_embodied_agent.py). Disable mps.enabled "
-            "for other entry points."
-        )
 
     with open_dict(cfg):
         cfg.runner.per_worker_log = cfg.runner.get("per_worker_log", False)
@@ -5246,12 +5281,24 @@ def validate_cfg(cfg: DictConfig, *, allow_mps: bool = False) -> DictConfig:
         raise ValueError("FSDP async_save is supported only for the actor, got critic.")
     cfg = validate_score_centering_cfg(cfg)
 
+    if cfg.cluster.get("mps") is not None:
+        mps = resolve_mps_config(cfg)
+        if mps is not None:
+            with Cluster.initializing(
+                {**cfg.cluster, "mps": mps}, cfg.runner.per_worker_log_path
+            ):
+                return _validate_task_cfg(cfg)
+
     # Init cluster
     Cluster(
         cluster_cfg=cfg.cluster,
         distributed_log_dir=cfg.runner.per_worker_log_path,
     )
+    return _validate_task_cfg(cfg)
 
+
+def _validate_task_cfg(cfg: DictConfig) -> DictConfig:
+    """Validate task settings that depend on the initialized cluster."""
     only_eval = cfg.runner.get("only_eval", False) or cfg.runner.task_type in {
         "embodied_eval",
         "reasoning_eval",

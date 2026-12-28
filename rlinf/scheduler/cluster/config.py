@@ -12,18 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, ClassVar, Optional
+from typing import TYPE_CHECKING, Any, ClassVar, Optional
 
 import yaml
-from omegaconf import DictConfig, ListConfig
+from omegaconf import ListConfig
 
 if TYPE_CHECKING:
     from ..transport.compression import TensorCodecProvider
 
 from ..hardware import HardwareConfig, NodeHardwareConfig
-from ..hardware.accelerators.accelerator import AcceleratorManager, ProfileConfig
+from ..hardware.accelerators.accelerator import (
+    AcceleratorManager,
+    AcceleratorUtil,
+    ClusterRuntime,
+    ProfileConfig,
+)
 from ..hardware.accelerators.nvidia_gpu import NsightConfig  # noqa: F401 – re-exported
+from ..hardware.accelerators.nvidia_mps import MPSConfig
 from .utils import dataclass_arg_check, parse_rank_config
 
 
@@ -526,12 +533,15 @@ class ClusterConfig:
     collective: Optional[CollectiveConfig] = None
     """Optional job-wide configuration for collective communication."""
 
+    mps: Optional[MPSConfig] = None
+    """Optional resolved single-node MPS runtime configuration."""
+
     @staticmethod
-    def from_dict_cfg(cfg_dict: DictConfig) -> "ClusterConfig":
+    def from_dict_cfg(cfg_dict: Mapping[str, Any]) -> "ClusterConfig":
         """Create a ClusterConfig instance from a dictionary configuration.
 
         Args:
-            cfg_dict (DictConfig): The dictionary configuration.
+            cfg_dict (Mapping[str, Any]): The dictionary configuration.
 
         Returns:
             ClusterConfig: The created ClusterConfig instance.
@@ -544,6 +554,22 @@ class ClusterConfig:
         )
         valid_cfg_dict = {key: cfg_dict[key] for key in valid_args if key in cfg_dict}
         return ClusterConfig(**valid_cfg_dict)
+
+    def create_runtime(self) -> Optional[ClusterRuntime]:
+        """Ask the accelerator backend for a runtime only when configured."""
+        if self.mps is None:
+            return None
+        manager = AcceleratorManager.manager_register[
+            AcceleratorUtil.get_accelerator_type()
+        ]
+        return manager.create_cluster_runtime(self)
+
+    @staticmethod
+    def check_runtime(
+        active: Optional["ClusterConfig"], requested: Mapping[str, Any]
+    ) -> None:
+        """Validate an explicit runtime request against the current singleton."""
+        MPSConfig.check_compatible(active.mps if active else None, requested)
 
     def get_node_labels_by_rank(self, node_rank: int) -> list[str]:
         """Get the node group labels for a given node rank.
@@ -645,6 +671,11 @@ class ClusterConfig:
                 error_suffix="in cluster collective yaml config",
             )
             self.collective = CollectiveConfig(**self.collective)
+
+        if self.mps is not None:
+            self.mps = MPSConfig.for_cluster(
+                self.mps, self.num_nodes, self.component_placement
+            )
 
         if self.node_groups is not None:
             # Arg check

@@ -34,15 +34,12 @@ os.environ.setdefault("EMBODIED_PATH", str(_REPO_ROOT / "examples" / "embodiment
 from rlinf.config import validate_cfg  # noqa: E402
 from rlinf.runners.embodied_runner import EmbodiedRunner  # noqa: E402
 from rlinf.scheduler import Cluster  # noqa: E402
-from rlinf.scheduler.hardware.accelerators.nvidia_gpu import (  # noqa: E402
-    MPS_SESSION_ENV,
-)
-from rlinf.scheduler.worker.worker_group import WorkerGroup  # noqa: E402
-from rlinf.utils.logging import get_logger  # noqa: E402
 from rlinf.utils.placement import EmbodiedComponentPlacement  # noqa: E402
 from rlinf.workers.env.env_worker import EnvWorker  # noqa: E402
 from rlinf.workers.rollout.utils import get_rollout_backend_worker  # noqa: E402
-from toolkits.auto_mps_tuning.mps import handle_shutdown_signals  # noqa: E402
+
+WARMUP_WINDOWS_ENV = "RLINF_MPS_TRIAL_WARMUP_WINDOWS"
+MEASURE_WINDOWS_ENV = "RLINF_MPS_TRIAL_MEASURE_WINDOWS"
 
 
 class CalibrationRunner(EmbodiedRunner):
@@ -59,13 +56,14 @@ class CalibrationRunner(EmbodiedRunner):
         times exclude waiting for the peer; window times include trajectory
         receipt and completion of both env and rollout workers.
         """
-        settings = self.cfg.mps.auto_tuning
+        warmup_windows = int(os.environ.get(WARMUP_WINDOWS_ENV, "1"))
+        measure_windows = int(os.environ.get(MEASURE_WINDOWS_ENV, "1"))
         windows = []
 
         try:
             self._set_global_step()
             self.update_rollout_weights()
-            for _ in range(settings.warmup_windows + settings.measure_windows):
+            for _ in range(warmup_windows + measure_windows):
                 self._set_global_step()
                 if self.overlap_env_bootstrap:
                     self.env.prefetch_train_bootstrap(
@@ -102,7 +100,7 @@ class CalibrationRunner(EmbodiedRunner):
                     }
                 )
                 self.global_step += 1
-            measured = windows[settings.warmup_windows :]
+            measured = windows[warmup_windows:]
             result = {
                 "window_s": statistics.median(w["window_s"] for w in measured),
                 "service_s": {
@@ -115,42 +113,6 @@ class CalibrationRunner(EmbodiedRunner):
         (Path(self.cfg.runner.logger.log_path) / "measurement.json").write_text(
             json.dumps(result)
         )
-
-
-def run_calibration_trial(
-    cfg: DictConfig,
-    cluster: Cluster,
-    actor: WorkerGroup,
-    rollout: WorkerGroup,
-    env: WorkerGroup,
-) -> None:
-    """Run one calibration trial with MPS runtime verification and Ray teardown."""
-    import ray
-
-    with handle_shutdown_signals() as mark_teardown:
-        try:
-            runner = CalibrationRunner(
-                cfg=cfg,
-                actor=actor,
-                rollout=rollout,
-                env=env,
-                reward=None,
-            )
-            runner.init_workers()
-            if os.environ.get(MPS_SESSION_ENV):
-                for group in (rollout, env):
-                    group.verify_accelerator_runtime().wait()
-            runner.run()
-        finally:
-            mark_teardown()
-            try:
-                cluster.stop_distributed_log_collector()
-            except Exception as error:
-                get_logger().warning(
-                    f"Failed to stop distributed log collector during MPS teardown: {error}"
-                )
-            if ray.is_initialized():
-                ray.shutdown()
 
 
 def _resolve_actor_worker_cls(loss_type: str):
@@ -177,12 +139,8 @@ def _resolve_actor_worker_cls(loss_type: str):
 @hydra.main(version_base="1.1")
 def main(cfg: DictConfig) -> None:
     """Launch embodied workers and execute one frozen-weight calibration trial."""
-    import ray
-
-    cfg = validate_cfg(cfg, allow_mps=True)
-    cluster = Cluster(
-        cluster_cfg=cfg.cluster, distributed_log_dir=cfg.runner.per_worker_log_path
-    )
+    cfg = validate_cfg(cfg)
+    cluster = Cluster()
     try:
         component_placement = EmbodiedComponentPlacement(cfg, cluster)
         actor_worker_cls = _resolve_actor_worker_cls(cfg.algorithm.loss_type)
@@ -204,21 +162,17 @@ def main(cfg: DictConfig) -> None:
             name=cfg.env.group_name,
             placement_strategy=component_placement.get_strategy("env"),
         )
-    except BaseException:
-        try:
-            cluster.stop_distributed_log_collector()
-        finally:
-            if ray.is_initialized():
-                ray.shutdown()
-        raise
-
-    run_calibration_trial(
-        cfg=cfg,
-        cluster=cluster,
-        actor=actor_group,
-        rollout=rollout_group,
-        env=env_group,
-    )
+        runner = CalibrationRunner(
+            cfg=cfg,
+            actor=actor_group,
+            rollout=rollout_group,
+            env=env_group,
+            reward=None,
+        )
+        runner.init_workers()
+        runner.run()
+    finally:
+        cluster.close_runtime()
 
 
 if __name__ == "__main__":

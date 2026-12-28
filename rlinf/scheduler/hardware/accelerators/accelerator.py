@@ -15,7 +15,7 @@
 import contextlib
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, ClassVar, Optional
+from typing import TYPE_CHECKING, Callable, ClassVar, Optional, Protocol
 
 import torch
 from omegaconf import ListConfig
@@ -23,6 +23,7 @@ from omegaconf import ListConfig
 from ..hardware import Hardware, HardwareConfig, HardwareInfo, HardwareResource
 
 if TYPE_CHECKING:
+    from ...cluster.config import ClusterConfig
     from ...connection import ConnectionOptions
 
 
@@ -176,6 +177,26 @@ class DeviceIpcRuntime:
     def sync_stream(self, device: torch.device) -> None:
         """Synchronize the current stream on ``device``."""
         raise NotImplementedError
+
+
+class ClusterRuntime(Protocol):
+    """Driver-owned cluster-scoped accelerator runtime."""
+
+    @property
+    def is_owner(self) -> bool:
+        """Whether the current process owns this runtime."""
+
+    def start(self, shutdown_workers: Callable[[], None]) -> None:
+        """Start before Ray and release workers before the accelerator."""
+
+    def on_ray_initialized(self, stop_logs: Optional[Callable[[], None]]) -> None:
+        """Finish driver setup and arrange for logs to flush before Ray exits."""
+
+    def close(self) -> None:
+        """Release the driver-owned runtime."""
+
+    def worker_env(self, env_vars: dict[str, str]) -> dict[str, str]:
+        """Return pre-init environment overrides for an allocated worker."""
 
 
 class AcceleratorManager:
@@ -411,18 +432,17 @@ class AcceleratorManager:
         """
         return profiling_cfg.check()
 
-    # ------------------------------------------------------------------
-    # Worker runtime hooks — no-op defaults, overridden per accelerator.
-    # ------------------------------------------------------------------
+    @staticmethod
+    def create_cluster_runtime(
+        cluster_cfg: "ClusterConfig",
+    ) -> Optional[ClusterRuntime]:
+        """Create an optional cluster-scoped runtime for this accelerator backend."""
+        return None
 
     @staticmethod
-    def get_worker_env_vars(env_vars: dict[str, str]) -> dict[str, str]:
-        """Return pre-init accelerator environment overrides for a worker."""
-        return {}
-
-    @staticmethod
-    def verify_worker_runtime() -> None:
-        """Verify accelerator runtime setup on the current worker. No-op by default."""
+    def get_init_verifier() -> Optional[Callable[[], None]]:
+        """Return an optional post-init runtime verification callback for this worker."""
+        return None
 
 
 @Hardware.register(is_default_hw=True)
@@ -730,23 +750,15 @@ class AcceleratorUtil:
         return contextlib.nullcontext()
 
     @staticmethod
-    def get_worker_env_vars(
-        accelerator_type: AcceleratorType, env_vars: dict[str, str]
-    ) -> dict[str, str]:
-        """Return pre-init accelerator environment overrides for the given accelerator."""
+    def get_init_verifier(
+        accelerator_type: AcceleratorType,
+    ) -> Optional[Callable[[], None]]:
+        """Return an optional post-init verification callback for the given accelerator."""
         if accelerator_type in AcceleratorManager.manager_register:
             return AcceleratorManager.manager_register[
                 accelerator_type
-            ].get_worker_env_vars(env_vars)
-        return {}
-
-    @staticmethod
-    def verify_worker_runtime(accelerator_type: AcceleratorType) -> None:
-        """Verify accelerator runtime setup for the given accelerator."""
-        if accelerator_type in AcceleratorManager.manager_register:
-            AcceleratorManager.manager_register[
-                accelerator_type
-            ].verify_worker_runtime()
+            ].get_init_verifier()
+        return None
 
 
 def _register_builtins() -> None:

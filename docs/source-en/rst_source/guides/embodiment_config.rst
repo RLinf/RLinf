@@ -613,19 +613,23 @@ using LIBERO-10 as an example.
      - Camera image width in pixels.
 
 
-mps Configuration
------------------
+Cluster MPS Configuration
+-------------------------
 
-Optional NVIDIA MPS GPU sharing for colocated env and rollout workers during
-synchronous embodied training. See :doc:`MPS GPU Sharing and Auto-Tuning <mps_tuning>`
-for quota tuning, runnable examples, and constraints.
+Optional single-node NVIDIA MPS GPU sharing configured under ``cluster.mps``.
+See :doc:`MPS GPU Sharing and Auto-Tuning <mps_tuning>` for quota tuning,
+runnable examples, and constraints.
 
 .. code:: yaml
 
-  mps:
-    enabled: false
-    env_percentage: 100
-    rollout_percentage: 100
+  cluster:
+    num_nodes: 1
+    mps:
+      enabled: false
+      worker_groups:
+        EnvGroup: 100
+        RolloutGroup: 100
+      log_dir: null
 
 .. list-table::
    :header-rows: 1
@@ -634,8 +638,8 @@ for quota tuning, runnable examples, and constraints.
    * - Parameter
      - Description
    * - ``enabled``
-     - Enable NVIDIA MPS GPU sharing for synchronous embodied training (``examples/embodiment/train_embodied_agent.py`` only; default ``false``).
-   * - ``env_percentage``
-     - Optional SM percentage cap (1-100) for env workers; defaults to ``100`` when omitted or ``null``.
-   * - ``rollout_percentage``
-     - Optional SM percentage cap (1-100) for rollout workers; defaults to ``100`` when omitted or ``null``.
+     - Enable managed NVIDIA MPS GPU sharing on single-node NVIDIA GPU clusters (default ``false``).
+   * - ``worker_groups``
+     - Mapping from explicit worker group names to SM percentage caps (1-100, or ``null`` for 100), or a list of group names defaulting to 100.
+   * - ``log_dir``
+     - Optional directory for MPS server logs; defaults to ``<runner.logger.log_path>/mps``.
