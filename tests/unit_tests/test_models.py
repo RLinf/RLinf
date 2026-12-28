@@ -2073,11 +2073,12 @@ def test_openpi_batch_invariant_validate_cfg(caplog, monkeypatch, openwam_eval_c
                 overrides=overrides,
             )
 
-    def _make_eval_cfg(rollout_value):
+    def _make_eval_cfg(rollout_value, rollout_backend="huggingface"):
         eval_cfg = _compose_ppo([])
         OmegaConf.set_struct(eval_cfg, False)
         eval_cfg.runner.task_type = "embodied_eval"
         eval_cfg.runner.only_eval = True
+        eval_cfg.rollout.rollout_backend = rollout_backend
         eval_cfg.rollout.model = OmegaConf.create(
             OmegaConf.to_container(eval_cfg.actor.model, resolve=False)
         )
@@ -2111,15 +2112,73 @@ def test_openpi_batch_invariant_validate_cfg(caplog, monkeypatch, openwam_eval_c
         ):
             validate_cfg(_make_eval_cfg(invalid_value))
 
-    with pytest.raises(ValueError, match="rollout_backend='phyai'"):
-        validate_cfg(
-            _compose_ppo(
-                [
-                    "actor.model.openpi.batch_invariant_ops=true",
-                    "rollout.rollout_backend=phyai",
-                ]
+    for non_hf_backend in ("phyai", "apxinf"):
+        with pytest.raises(ValueError, match=f"rollout_backend={non_hf_backend!r}"):
+            validate_cfg(
+                _compose_ppo(
+                    [
+                        "actor.model.pi05=true",
+                        "actor.model.openpi.batch_invariant_ops=true",
+                        f"rollout.rollout_backend={non_hf_backend}",
+                    ]
+                )
             )
+        with pytest.raises(ValueError, match=f"rollout_backend={non_hf_backend!r}"):
+            validate_cfg(
+                _compose_ppo(
+                    [
+                        "actor.model.pi05=true",
+                        "+rollout.model.openpi.batch_invariant_ops=true",
+                        f"rollout.rollout_backend={non_hf_backend}",
+                    ]
+                )
+            )
+        eval_non_hf_true = _make_eval_cfg(True, rollout_backend=non_hf_backend)
+        OmegaConf.update(eval_non_hf_true, "rollout.model.pi05", True)
+        with pytest.raises(ValueError, match=f"rollout_backend={non_hf_backend!r}"):
+            validate_cfg(eval_non_hf_true)
+
+    monkeypatch.setenv("APXINF_PI05_MODEL_DIR", "/tmp/apxinf-pi05")
+    with initialize_config_dir(
+        version_base="1.1", config_dir=str(repo_root / "examples/embodiment/config")
+    ):
+        phyai_train_default = compose(
+            config_name="libero_spatial_ppo_openpi_pi05_phyai"
         )
+        phyai_train_actor_true = compose(
+            config_name="libero_spatial_ppo_openpi_pi05_phyai",
+            overrides=["actor.model.openpi.batch_invariant_ops=true"],
+        )
+        phyai_train_rollout_true = compose(
+            config_name="libero_spatial_ppo_openpi_pi05_phyai",
+            overrides=["rollout.model.openpi.batch_invariant_ops=true"],
+        )
+    validate_cfg(phyai_train_default)
+    with pytest.raises(ValueError, match="rollout_backend='phyai'"):
+        validate_cfg(phyai_train_actor_true)
+    with pytest.raises(ValueError, match="rollout_backend='phyai'"):
+        validate_cfg(phyai_train_rollout_true)
+
+    with initialize_config_dir(
+        version_base="1.1", config_dir=str(repo_root / "evaluations/libero")
+    ):
+        for eval_name, expected_backend, base_overrides in (
+            ("libero_spatial_pi05_eval_phyai", "phyai", []),
+            ("libero_10_apxinf_pi05_eval", "apxinf", ["env.eval.total_num_envs=8"]),
+        ):
+            validate_cfg(compose(config_name=eval_name, overrides=base_overrides))
+            with pytest.raises(
+                ValueError, match=f"rollout_backend={expected_backend!r}"
+            ):
+                validate_cfg(
+                    compose(
+                        config_name=eval_name,
+                        overrides=[
+                            *base_overrides,
+                            "rollout.model.openpi.batch_invariant_ops=true",
+                        ],
+                    )
+                )
 
     with caplog.at_level(logging.WARNING):
         caplog.clear()

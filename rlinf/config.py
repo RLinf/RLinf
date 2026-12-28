@@ -2033,15 +2033,23 @@ def _validate_openpi_batch_invariant_cfg(cfg: DictConfig, only_eval: bool) -> No
                 f"got {rollout_value!r}."
             )
 
+    rollout_cfg = cfg.get("rollout") or {}
+    rollout_backend = rollout_cfg.get("rollout_backend", "huggingface")
+
     if only_eval:
+        if rollout_value and rollout_backend != "huggingface":
+            raise ValueError(
+                "rollout.model.openpi.batch_invariant_ops=True requires "
+                "rollout.rollout_backend='huggingface', "
+                f"got rollout_backend={rollout_backend!r}."
+            )
         return
 
-    rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
-    if actor_value and rollout_backend == "phyai":
+    if (actor_value or rollout_value) and rollout_backend != "huggingface":
         raise ValueError(
-            "actor.model.openpi.batch_invariant_ops=True is not supported with "
-            "rollout.rollout_backend='phyai' because PhyAI rollout does not run "
-            "OpenPI batch-invariant kernels."
+            "openpi.batch_invariant_ops=True requires "
+            "rollout.rollout_backend='huggingface', "
+            f"got rollout_backend={rollout_backend!r}."
         )
     if (
         rollout_backend == "huggingface"
