@@ -14,9 +14,11 @@
 
 import asyncio
 import gc
+import threading
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable, Optional
 
+from ..trace import emit_scheduler_trace
 from ..worker import Worker, WorkerAddress
 from .channel import DEFAULT_KEY, _QueueEmptySentinel
 from .hooks import (
@@ -25,6 +27,10 @@ from .hooks import (
     resolve_collector,
     resolve_dispatcher,
 )
+
+
+class StaleGenerationError(RuntimeError):
+    """Raised when a channel write arrives from a fenced worker generation."""
 
 
 @dataclass(order=True)
@@ -74,6 +80,34 @@ class PeekQueue(asyncio.Queue):
     def peek_all(self):
         """Peek at all items in the queue without removing them."""
         return list(self._queue)
+
+    async def put_if_valid(self, try_insert: Callable[[], bool]) -> None:
+        """Wait for capacity and invoke ``try_insert`` atomically on each attempt.
+
+        ``try_insert`` returns True once it has inserted the item, False when
+        the queue is full and the caller should wait, or raises to abort.
+        """
+        while True:
+            try:
+                if try_insert():
+                    return
+            except BaseException:
+                if not self.full():
+                    self._wakeup_next(self._putters)
+                raise
+            putter = self._get_loop().create_future()
+            self._putters.append(putter)
+            try:
+                await putter
+            except BaseException:
+                putter.cancel()
+                try:
+                    self._putters.remove(putter)
+                except ValueError:
+                    pass
+                if not self.full() and not putter.cancelled():
+                    self._wakeup_next(self._putters)
+                raise
 
 
 def _clear_queue(queue: PeekQueue) -> None:
@@ -301,6 +335,7 @@ class ChannelWorker(Worker):
         dispatcher: Any = None,
         context: ChannelContext | None = None,
         auto_recovery: bool = False,
+        node_rank_to_channel_rank: Optional[dict[int, int]] = None,
     ):
         """Initialize the ChannelWorker with a maximum size for the queue.
 
@@ -312,13 +347,17 @@ class ChannelWorker(Worker):
                 :func:`~rlinf.scheduler.channel.hooks.resolve_dispatcher`. Defaults to one shared queue per key.
             context (ChannelContext): Description of the channel handed to both hooks' ``setup``.
             auto_recovery (bool): Whether the channel owner restarts crashed channel actors.
+            node_rank_to_channel_rank (Optional[dict[int, int]]): Mapping from cluster node rank
+                to channel replica rank for distributed locality routing.
 
         """
-        super().__init__()
-        self._auto_recovery = auto_recovery
+        super().__init__(auto_recovery=auto_recovery)
         self._queue_map: dict[str, PeekQueue] = {}
         self._queue_map[DEFAULT_KEY] = PeekQueue(maxsize=maxsize)
         self._key_to_channel_rank: dict[Any, int] = {}
+        self._node_rank_to_channel_rank: dict[int, int] = dict(
+            node_rank_to_channel_rank or {}
+        )
 
         self._context = context or ChannelContext(name=self.worker_address.get_name())
         self._collector = resolve_collector(collector)
@@ -328,8 +367,213 @@ class ChannelWorker(Worker):
         # Private per-consumer queues, only used when the dispatcher deals.
         self._deals = self._dispatcher.deals
         self._consumer_queues: dict[str, dict[str, PeekQueue]] = {}
+        self._generation_fence_lock = threading.Lock()
+        self._min_valid_generation_by_sender: dict[WorkerAddress, int] = {}
+        self._inflight_put_recvs: dict[WorkerAddress, list[tuple[int, Any]]] = {}
 
         self._mem_cleaner_task = asyncio.create_task(self._mem_cleaner())
+
+    def _check_sender_fence_locked(
+        self, src_addr: WorkerAddress, src_generation: int
+    ) -> None:
+        """Raise StaleGenerationError when ``src_generation`` is below the sender fence."""
+        min_valid = self._min_valid_generation_by_sender.get(src_addr, 0)
+        if src_generation < min_valid:
+            emit_scheduler_trace(
+                "ch_put_fenced",
+                channel_name=self._group_name,
+                channel_rank=self._rank,
+                sender_addr=src_addr.get_name(),
+                sender_generation=src_generation,
+                min_valid_generation=min_valid,
+            )
+            raise StaleGenerationError(
+                f"Channel {self._group_name} rejected stale put from "
+                f"{src_addr.get_name()} (generation={src_generation} < "
+                f"min_valid={min_valid})."
+            )
+
+    def _fail_fenced_put_recvs(
+        self, src_addr: WorkerAddress, min_valid_generation: int
+    ) -> int:
+        """Fail tracked in-flight put recvs from fenced generations so they cannot steal newer sends."""
+        to_fail: list[tuple[int, Any]] = []
+        with self._generation_fence_lock:
+            entries = self._inflight_put_recvs.get(src_addr)
+            if entries:
+                remaining: list[tuple[int, Any]] = []
+                for gen, recv_work in entries:
+                    if gen < min_valid_generation:
+                        to_fail.append((gen, recv_work))
+                    else:
+                        remaining.append((gen, recv_work))
+                if remaining:
+                    self._inflight_put_recvs[src_addr] = remaining
+                else:
+                    self._inflight_put_recvs.pop(src_addr, None)
+        for gen, recv_work in to_fail:
+            if not recv_work.done():
+                recv_work._fail_done(
+                    StaleGenerationError(
+                        f"Channel {self._group_name} fenced in-flight put recv from "
+                        f"{src_addr.get_name()} (generation={gen} < "
+                        f"min_valid={min_valid_generation})."
+                    )
+                )
+        return len(to_fail)
+
+    def _teardown_fenced_sender_groups(
+        self,
+        src_addr: WorkerAddress,
+        min_valid_generation: int,
+        *,
+        force_local_reset: bool = False,
+    ) -> None:
+        """Abort and reset stale, uninitialized, or fenced-recv P2P connections for ``src_addr``."""
+        if self._rendezvous is None:
+            return
+
+        def _stale_peer(conn) -> Any:
+            spec = conn._spec
+            if spec is None:
+                return None
+            peer_spec = next(
+                (p for p in spec.peers if p.address == src_addr),
+                None,
+            )
+            if (
+                peer_spec is not None
+                and peer_spec.generation > 0
+                and peer_spec.generation < min_valid_generation
+            ):
+                return peer_spec
+            return None
+
+        # Phase A (out-of-band): abort matching links so blocked threads exit
+        # rendezvous / transport and release _comm_lock.
+        phase_a_stale_peers: dict[str, Any] = {}
+        for _, conn in self._rendezvous.snapshot_local_connections():
+            if not any(w == src_addr for w in conn._worker_addresses):
+                continue
+            stale_peer = _stale_peer(conn)
+            if stale_peer is not None or conn._spec is None or force_local_reset:
+                if stale_peer is not None:
+                    phase_a_stale_peers[conn._name] = stale_peer
+                conn.abort_local(
+                    reason=(
+                        f"sender {src_addr.get_name()} fenced at gen "
+                        f"{min_valid_generation}"
+                    )
+                )
+
+        # Phase B (under _comm_lock): clean ConnectionManager state before local reset.
+        from ..manager import ConnectionManager
+
+        conn_manager = ConnectionManager.get_proxy()
+        with self._comm_lock:
+            for _, conn in self._rendezvous.snapshot_local_connections():
+                if not any(w == src_addr for w in conn._worker_addresses):
+                    continue
+                stale_peer = _stale_peer(conn)
+                if stale_peer is None and conn._spec is None:
+                    stale_peer = phase_a_stale_peers.get(conn._name)
+                if stale_peer is not None:
+                    if stale_peer.unique_id:
+                        conn_manager.unregister_connection_if_stale(
+                            conn._name, src_addr, stale_peer.unique_id
+                        )
+                    else:
+                        conn_manager.unregister_connection(conn._name)
+                    conn.reset_on_failure(peer_dead=True)
+                elif force_local_reset:
+                    conn_manager.advance_connection_epoch(conn._name)
+                    conn.reset_on_failure(peer_dead=True)
+                elif conn._spec is None:
+                    conn.reset_on_failure(peer_dead=True)
+
+    def _advance_sender_fence(
+        self, src_addr: WorkerAddress, min_valid_generation: int
+    ) -> tuple[int, int]:
+        """Advance the minimum valid generation for ``src_addr`` monotonically."""
+        with self._generation_fence_lock:
+            prev = self._min_valid_generation_by_sender.get(src_addr, 0)
+            new_min = max(prev, min_valid_generation)
+            self._min_valid_generation_by_sender[src_addr] = new_min
+            emit_scheduler_trace(
+                "ch_sender_fenced",
+                channel_name=self._group_name,
+                channel_rank=self._rank,
+                sender_addr=src_addr.get_name(),
+                min_valid_generation=new_min,
+            )
+        failed_count = self._fail_fenced_put_recvs(src_addr, new_min)
+        return new_min, failed_count
+
+    def fence_sender(self, src_addr: WorkerAddress, min_valid_generation: int) -> int:
+        """Advance the sender fence and tear down any pre-existing stale P2P link."""
+        new_min, failed_count = self._advance_sender_fence(
+            src_addr, min_valid_generation
+        )
+        self._teardown_fenced_sender_groups(
+            src_addr, new_min, force_local_reset=failed_count > 0
+        )
+        return new_min
+
+    def _validate_sender_generation(
+        self,
+        src_addr: Optional[WorkerAddress],
+        src_generation: Optional[int],
+    ) -> None:
+        """Reject writes from fenced generations and advance sender high-water mark."""
+        if src_addr is None or src_generation is None or src_generation <= 0:
+            return
+        with self._generation_fence_lock:
+            is_cold = src_addr not in self._min_valid_generation_by_sender
+        if is_cold and self._worker_manager is not None:
+            seeded_min = self._worker_manager.get_min_valid_generation(src_addr)
+            if seeded_min > 1:
+                self.fence_sender(src_addr, seeded_min)
+            elif seeded_min == 1:
+                with self._generation_fence_lock:
+                    self._min_valid_generation_by_sender.setdefault(src_addr, 1)
+        advanced_to: Optional[int] = None
+        prev_min = 0
+        with self._generation_fence_lock:
+            self._check_sender_fence_locked(src_addr, src_generation)
+            prev_min = self._min_valid_generation_by_sender.get(src_addr, 0)
+            if src_generation > prev_min:
+                self._min_valid_generation_by_sender[src_addr] = src_generation
+                advanced_to = src_generation
+        if advanced_to is not None:
+            failed_count = self._fail_fenced_put_recvs(src_addr, advanced_to)
+            if prev_min > 0 or failed_count > 0 or advanced_to > 1:
+                self._teardown_fenced_sender_groups(
+                    src_addr, advanced_to, force_local_reset=failed_count > 0
+                )
+
+    def on_concerned_worker_death(
+        self,
+        dead_worker_address: WorkerAddress,
+        dead_unique_id: str | None = None,
+        dead_generation: int | None = None,
+    ) -> dict[str, Any]:
+        """Fence the dead sender's generation before tearing down its collective links."""
+        fenced_min = 0
+        failed_count = 0
+        if dead_generation is not None and dead_generation > 0:
+            fenced_min, failed_count = self._advance_sender_fence(
+                dead_worker_address, dead_generation + 1
+            )
+        result = super().on_concerned_worker_death(
+            dead_worker_address=dead_worker_address,
+            dead_unique_id=dead_unique_id,
+            dead_generation=dead_generation,
+        )
+        if failed_count > 0 and not result.get("removed_groups"):
+            self._teardown_fenced_sender_groups(
+                dead_worker_address, fenced_min, force_local_reset=True
+            )
+        return result
 
     def _consumer_queue(self, key: Any, consumer: str) -> PeekQueue:
         """Return the private queue holding ``key`` items dealt to ``consumer``."""
@@ -350,19 +594,68 @@ class ChannelWorker(Worker):
             observe(consumer)
         return self._consumer_queue(key, consumer)
 
-    async def _enqueue(self, key: Any, item: Any, weight: int, nowait: bool = False):
-        """Route one collected item to its queue."""
-        consumer = self._dispatcher.route(item, key) if self._deals else None
+    async def _enqueue(
+        self,
+        key: Any,
+        item: Any,
+        weight: int,
+        nowait: bool = False,
+        *,
+        src_addr: Optional[WorkerAddress] = None,
+        src_generation: Optional[int] = None,
+        emit_accept: bool = False,
+    ):
+        """Route one collected item to its queue, enforcing sender fencing before dispatch and across waits."""
         weighted_item = WeightedItem(weight=weight, item=item)
+        if src_addr is None or src_generation is None or src_generation <= 0:
+            consumer = self._dispatcher.route(item, key) if self._deals else None
+            if consumer is None:
+                self.create_queue(key, self.maxsize())
+                queue = self._queue_map[key]
+            else:
+                queue = self._consumer_queue(key, consumer)
+            if nowait:
+                queue.put_nowait(weighted_item)
+            else:
+                await queue.put(weighted_item)
+            return
+
+        # Check sender fence before invoking stateful dispatchers so rejected
+        # writes never mutate routing state.
+        with self._generation_fence_lock:
+            self._check_sender_fence_locked(src_addr, src_generation)
+            consumer = self._dispatcher.route(item, key) if self._deals else None
+
         if consumer is None:
             self.create_queue(key, self.maxsize())
             queue = self._queue_map[key]
         else:
             queue = self._consumer_queue(key, consumer)
+
+        def _try_insert() -> bool:
+            with self._generation_fence_lock:
+                self._check_sender_fence_locked(src_addr, src_generation)
+                if nowait:
+                    queue.put_nowait(weighted_item)
+                else:
+                    if queue.full():
+                        return False
+                    queue.put_nowait(weighted_item)
+                if emit_accept:
+                    emit_scheduler_trace(
+                        "ch_put_accepted",
+                        channel_name=self._group_name,
+                        channel_rank=self._rank,
+                        sender_addr=src_addr.get_name(),
+                        sender_generation=src_generation,
+                    )
+                return True
+
         if nowait:
-            queue.put_nowait(weighted_item)
-        else:
-            await queue.put(weighted_item)
+            _try_insert()
+            return
+
+        await queue.put_if_valid(_try_insert)
 
     def _unrouted_queue(self, key: Any) -> PeekQueue | None:
         """Return the shared queue populated before consumer discovery."""
@@ -521,10 +814,35 @@ class ChannelWorker(Worker):
         """Return whether this channel uses owner-side actor auto-recovery."""
         return self._auto_recovery
 
+    def _collect_if_valid(
+        self,
+        item: Any,
+        key: Any,
+        src_addr: Optional[WorkerAddress],
+        src_generation: Optional[int],
+    ) -> list[tuple[Any, Any]]:
+        """Validate sender generation before invoking the collector, serialized with fence updates."""
+        self._validate_sender_generation(src_addr, src_generation)
+        if src_addr is None or src_generation is None or src_generation <= 0:
+            return list(iter_collected(self._collector, item, key))
+        with self._generation_fence_lock:
+            self._check_sender_fence_locked(src_addr, src_generation)
+            collected = list(iter_collected(self._collector, item, key))
+            if not collected:
+                emit_scheduler_trace(
+                    "ch_put_accepted",
+                    channel_name=self._group_name,
+                    channel_rank=self._rank,
+                    sender_addr=src_addr.get_name(),
+                    sender_generation=src_generation,
+                )
+            return collected
+
     async def put(
         self,
         src_addr: WorkerAddress,
         nowait: bool = False,
+        src_generation: Optional[int] = None,
     ):
         """Put an item into the channel queue.
 
@@ -532,17 +850,78 @@ class ChannelWorker(Worker):
             src_addr (WorkerAddress): The address of the source worker.
             When a key is given, the channel will put the item in the queue associated with that key.
             nowait (bool): If True, directly raise asyncio.QueueFull if the queue is full. Defaults to False.
+            src_generation (Optional[int]): Monotonic slot generation of ``src_addr`` for zombie fencing.
 
         """
-        try:
-            item, (key, weight) = await self.recv(
+        self._validate_sender_generation(src_addr, src_generation)
+        tracked_entry: Optional[tuple[int, Any]] = None
+        # Hold _comm_lock across fence re-check, async recv enqueue, and
+        # _inflight_put_recvs registration so a concurrent fence_sender /
+        # on_concerned_worker_death (which advances the fence before taking
+        # _comm_lock and resets the group under _comm_lock) cannot leave a
+        # stale-generation recv queued onto a replacement generation's link.
+        fenced_post_recv: Optional[tuple[int, StaleGenerationError]] = None
+        with self._comm_lock:
+            if src_generation is not None and src_generation > 0:
+                with self._generation_fence_lock:
+                    self._check_sender_fence_locked(src_addr, src_generation)
+            recv_work = self.recv(
                 src_addr.root_group_name, src_addr.rank_path, async_op=True
-            ).async_wait()
-        except BaseException as exc:
+            )
+            if src_generation is not None and src_generation > 0:
+                with self._generation_fence_lock:
+                    try:
+                        self._check_sender_fence_locked(src_addr, src_generation)
+                    except StaleGenerationError as err:
+                        min_valid = self._min_valid_generation_by_sender.get(
+                            src_addr, 0
+                        )
+                        if not recv_work.done():
+                            recv_work._fail_done(err)
+                        fenced_post_recv = (min_valid, err)
+                    else:
+                        tracked_entry = (src_generation, recv_work)
+                        self._inflight_put_recvs.setdefault(src_addr, []).append(
+                            tracked_entry
+                        )
+        if fenced_post_recv is not None:
+            post_min, post_err = fenced_post_recv
+            self._teardown_fenced_sender_groups(
+                src_addr, post_min, force_local_reset=True
+            )
+            raise post_err
+        try:
+            item, (key, weight) = await recv_work.async_wait()
+        except (StaleGenerationError, asyncio.CancelledError):
+            raise
+        except Exception as exc:
             self.log_warning(f"Channel put recv from {src_addr} failed: {exc}")
-            return
-        for out_key, out_item in iter_collected(self._collector, item, key):
-            await self._enqueue(out_key, out_item, weight, nowait=nowait)
+            raise
+        finally:
+            if tracked_entry is not None:
+                with self._generation_fence_lock:
+                    entries = self._inflight_put_recvs.get(src_addr)
+                    if entries is not None:
+                        try:
+                            entries.remove(tracked_entry)
+                        except ValueError:
+                            pass
+                        if not entries:
+                            self._inflight_put_recvs.pop(src_addr, None)
+        # Re-check after recv in case a death notification fenced src_addr mid-transfer,
+        # validate before mutating any stateful collector, and enforce the fence atomically
+        # on queue insertion (including across capacity waits).
+        collected = self._collect_if_valid(item, key, src_addr, src_generation)
+        for idx, (out_key, out_item) in enumerate(collected):
+            await self._enqueue(
+                out_key,
+                out_item,
+                weight,
+                nowait=nowait,
+                src_addr=src_addr,
+                src_generation=src_generation,
+                emit_accept=(idx == 0),
+            )
 
     async def put_via_ray(
         self,
@@ -550,6 +929,8 @@ class ChannelWorker(Worker):
         weight: int,
         key: Any = DEFAULT_KEY,
         nowait: bool = False,
+        src_addr: Optional[WorkerAddress] = None,
+        src_generation: Optional[int] = None,
     ):
         """Put an item into the channel queue via Ray's communication. Useful when there is no worker.
 
@@ -559,10 +940,21 @@ class ChannelWorker(Worker):
             key (Any): The key to get the item from. A unique identifier for a specific set of items.
             When a key is given, the channel will put the item in the queue associated with that key.
             nowait (bool): If True, directly raise asyncio.QueueFull if the queue is full. Defaults to False.
+            src_addr (Optional[WorkerAddress]): Optional sender address for generation fencing.
+            src_generation (Optional[int]): Optional monotonic slot generation of ``src_addr``.
 
         """
-        for out_key, out_item in iter_collected(self._collector, item, key):
-            await self._enqueue(out_key, out_item, weight, nowait=nowait)
+        collected = self._collect_if_valid(item, key, src_addr, src_generation)
+        for idx, (out_key, out_item) in enumerate(collected):
+            await self._enqueue(
+                out_key,
+                out_item,
+                weight,
+                nowait=nowait,
+                src_addr=src_addr,
+                src_generation=src_generation,
+                emit_accept=(idx == 0),
+            )
 
     async def get(
         self,
@@ -739,13 +1131,29 @@ class ChannelWorker(Worker):
         self._consumer_queues.pop(key, None)
         return dropped
 
+    def _resolve_replica_rank_for_node(self, src_node_rank: int) -> int:
+        """Resolve the channel replica rank hosted on ``src_node_rank``."""
+        if src_node_rank in self._node_rank_to_channel_rank:
+            return self._node_rank_to_channel_rank[src_node_rank]
+        if src_node_rank >= 0 and self._worker_manager is not None:
+            for rank in self._worker_manager.get_group_ranks(self._group_name):
+                info = self._worker_manager.get_worker_info(
+                    WorkerAddress(self._group_name, rank)
+                )
+                if info is not None and info.alive:
+                    self._node_rank_to_channel_rank[info.cluster_node_rank] = rank
+            if src_node_rank in self._node_rank_to_channel_rank:
+                return self._node_rank_to_channel_rank[src_node_rank]
+        if not self._node_rank_to_channel_rank:
+            return src_node_rank if 0 <= src_node_rank < self._world_size else 0
+        return 0
+
     async def ensure_key_replica(self, key: Any, src_node_rank: int = -1) -> int:
         """Assign (or fetch) the replica rank that should host the given key.
 
-        If the key is new, choose the replica whose rank matches the source node rank
-        (given NodePlacementStrategy launches workers in node order). If out of range,
-        fall back to rank 0.
+        If the key is new, choose the replica placed on ``src_node_rank`` using
+        the resolved node-to-replica mapping, falling back to rank 0 if no
+        replica lives on that node.
         """
-        # Fallback to rank 0 if out of range
-        default_rank = src_node_rank if 0 <= src_node_rank < self._world_size else 0
+        default_rank = self._resolve_replica_rank_for_node(src_node_rank)
         return self._key_to_channel_rank.setdefault(key, default_rank)

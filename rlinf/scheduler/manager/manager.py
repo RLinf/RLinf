@@ -19,7 +19,7 @@ from typing import TypeVar
 import ray
 from ray._private import worker
 
-from ..cluster import Cluster
+from ..cluster import Cluster, ClusterEnvVar
 
 ManagerClsType = TypeVar("ManagerClsType")
 
@@ -118,9 +118,14 @@ class Manager:
     """Ray-style global manager, which is launched from the driver process and offers a proxy singleton per worker process to access the global manager."""
 
     MANAGER_NAME = ""
+    MAX_CONCURRENCY: int | None = None
     proxy: ManagerProxy = None
     PID = None
-    ENV_LIST = ["RAY_ADDRESS", "CLUSTER_NAMESPACE"]
+    ENV_LIST = [
+        "RAY_ADDRESS",
+        "CLUSTER_NAMESPACE",
+        Cluster.get_full_env_var_name(ClusterEnvVar.SCHEDULER_TRACE_PATH),
+    ]
 
     @classmethod
     def sync_cluster_namespace(cls) -> None:

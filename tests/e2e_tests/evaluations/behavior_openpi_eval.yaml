@@ -16,6 +16,7 @@ cluster:
     rollout,env: 0-1
 
 runner:
+  type: embodied
   task_type: embodied_eval
   logger:
     log_path: "../results/behavior_openpi_eval"

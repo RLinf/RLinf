@@ -18,6 +18,7 @@ cluster:
     actor,env,rollout: 0-1
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: "../results"

@@ -211,6 +211,12 @@ class FlexiblePlacementStrategy(PlacementStrategy):
         for rank, (cluster_node_rank, hw_ranks) in enumerate(
             cluster_node_rank_hw_ranks
         ):
+            target_node = cluster.get_node_info(cluster_node_rank)
+            if not target_node.alive:
+                raise RuntimeError(
+                    f"Cannot place worker rank {rank} on dead node {cluster_node_rank} "
+                    f"(requested hardware ranks {hw_ranks})."
+                )
             local_hw_ranks = [
                 resolver.get_local_hardware_rank(hw_rank) for hw_rank in hw_ranks
             ]

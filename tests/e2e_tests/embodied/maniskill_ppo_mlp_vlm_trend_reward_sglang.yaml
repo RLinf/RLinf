@@ -37,6 +37,7 @@ router_server_args:
     grammar_backend: none
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: "/workspace/results/maniskill_ppo_mlp_vlm_trend_reward_sglang"

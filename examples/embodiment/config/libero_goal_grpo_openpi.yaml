@@ -32,6 +32,7 @@ runner:
   only_eval: False
   val_check_interval: -1
   save_interval: 40
+  overlap_env_bootstrap: True
 
   resume_dir: null # Optional: path to a saved checkpoint directory, such as 'checkpoints/global_step_10'. If not None, it will be used to resume training.
   ckpt_path: null  # Optional: path to a .pt checkpoint. If not None, it will be loaded after the model is instantiated (for evaluation).

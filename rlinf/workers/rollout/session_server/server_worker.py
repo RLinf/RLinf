@@ -18,7 +18,7 @@ A single :class:`SessionServerWorker` class mediates between callers
 (``AgentLoopWorker``, ``EnvWorker``, or external clients) and SGLang backends
 (a shared :class:`SGLangRouterWorker` or direct server URLs):
 
-- Transport is selectable per workflow: HTTP via lazy FastAPI + uvicorn
+- Transport is selectable per workflow: HTTP via :class:`~rlinf.scheduler.HTTPServer`
   (``http_server.py``) or RLinf channels (:class:`ChannelSessionProxy`).
 - Domain/protocol logic is delegated symmetrically to pure-Python plugins:
   :class:`AgenticEntry` (with :class:`ChatCompletions`) for agentic LLM
@@ -43,6 +43,10 @@ from rlinf.workers.rollout.session_server.embodied_entry import EmbodiedEntry
 from rlinf.workers.rollout.session_server.payload import (
     PayloadWriter,
     estimate_payload_bytes,
+)
+from rlinf.workers.rollout.session_server.payload_disk_store import (
+    PayloadDiskOffloadConfig,
+    PayloadDiskStore,
 )
 from rlinf.workers.rollout.session_server.proxy import (
     EmbodiedInferRequest,
@@ -69,8 +73,8 @@ class SessionServerWorker(Worker):
 
     - **Agentic mode**: mounts :class:`AgenticEntry` (with optional
       :class:`ChatCompletions`) and serves ``/sessions/*``, ``/groups/*``, and
-      OpenAI ``/v1/chat/completions`` over FastAPI + uvicorn, emitting
-      :class:`PayloadPart` records through :class:`PayloadWriter`.
+      OpenAI ``/v1/chat/completions`` over :class:`~rlinf.scheduler.HTTPServer`,
+      emitting :class:`PayloadPart` records through :class:`PayloadWriter`.
     - **Embodied mode**: mounts :class:`EmbodiedEntry` + ``SGLangEmbodiedAdapter``
       and serves concurrent :class:`EmbodiedInferRequest` RPCs over channels,
       emitting ``PolicyPart`` and ``EnvPart`` records through
@@ -129,6 +133,10 @@ class SessionServerWorker(Worker):
         self._backend_clients: list[InferenceHTTPClient] = []
         self._next_backend_index = 0
         self._payload_writer: Optional[PayloadWriter] = None
+        self._disk_offload_config: Optional[PayloadDiskOffloadConfig] = (
+            self._parse_disk_offload_config(cfg)
+        )
+        self._disk_store: Optional[PayloadDiskStore] = None
         self._http_server: Optional[Any] = None
         self._http_server_task: Optional[asyncio.Task] = None
         self._channel_server_task: Optional[asyncio.Task] = None
@@ -157,6 +165,27 @@ class SessionServerWorker(Worker):
             )
         else:
             self._only_eval = False
+
+    @staticmethod
+    def _parse_disk_offload_config(
+        cfg: DictConfig,
+    ) -> Optional[PayloadDiskOffloadConfig]:
+        """Parse optional ``session_server.disk_offload`` settings from ``cfg``."""
+        from rlinf.config import normalize_disk_offload_cfg
+
+        raw_offload = OmegaConf.select(cfg, "session_server.disk_offload", default=None)
+        normalized = normalize_disk_offload_cfg(raw_offload, validate_ranges=True)
+        if normalized["dir"] is None:
+            return None
+        return PayloadDiskOffloadConfig(
+            offload_dir=normalized["dir"],
+            shared_storage=normalized["shared_storage"],
+            max_memory_bytes=normalized["max_memory_bytes"],
+            min_offload_bytes=normalized["min_offload_bytes"],
+            max_disk_bytes=normalized["max_disk_bytes"],
+            io_threads=normalized["io_threads"],
+            compression=normalized["compression"],
+        )
 
     async def set_backend_endpoints(
         self,
@@ -255,6 +284,13 @@ class SessionServerWorker(Worker):
             else 0
         )
         metrics["session_server/pending_payload_bytes"] = pending
+        if self._agentic_entry is not None:
+            history_bytes, media_bytes = self._agentic_entry.multimodal_storage_bytes()
+            metrics["session_server/retained_history_bytes"] = history_bytes
+            metrics["session_server/media_store_bytes"] = media_bytes
+        if self._disk_store is not None:
+            for key, value in (await self._disk_store.collect_metrics()).items():
+                metrics[f"session_server/{key}"] = value
         return metrics
 
     async def init_worker(self) -> None:
@@ -279,6 +315,7 @@ class SessionServerWorker(Worker):
             metrics=self._metrics,
             generate_timeout_s=self._generate_timeout_s,
             payload_put_timeout_s=self._payload_put_timeout_s,
+            get_media_base_url=self._get_media_base_url,
         )
 
     def _init_embodied_entry(self) -> None:
@@ -405,6 +442,7 @@ class SessionServerWorker(Worker):
             host=self._host,
             port=self._port,
             keep_alive_s=self._keep_alive_s,
+            disk_store=self._disk_store,
         )
 
     async def _start_http_server(self) -> None:
@@ -416,20 +454,25 @@ class SessionServerWorker(Worker):
         self._fatal_error = None
         if self._http_server is None:
             self._setup_http_routes()
-        http_task = asyncio.create_task(self._run_http_server())
-        self._http_server_task = http_task
+        http_server = self._http_server
         try:
-            await self._wait_until_serving()
-        except BaseException:
-            self._http_server_task = None
-            http_server = self._http_server
+            await http_server.start()
+        except BaseException as exc:
+            err = RuntimeError(
+                f"session server {self._server_index} failed to start on "
+                f"{self._host}:{self._port}: {exc}"
+            )
+            self._serve_error = err
+            self._serve_ended = True
             self._http_server = None
-            if http_server is not None:
-                http_server.should_exit = True
-            if not http_task.done():
-                http_task.cancel()
-            await asyncio.gather(http_task, return_exceptions=True)
-            raise
+            try:
+                await http_server.close()
+            except BaseException:
+                pass
+            raise err from exc
+        if http_server.port:
+            self._port = http_server.port
+        self._http_server_task = asyncio.create_task(self._wait_http_server_loop())
         self.log_info(
             f"Session server {self._server_index} serving on {self._host}:{self._port}"
         )
@@ -525,12 +568,21 @@ class SessionServerWorker(Worker):
             await self.set_backend_endpoints(
                 router_url=router_url, keepalive_timeout=4.0
             )
+        disk_store: Optional[PayloadDiskStore] = None
+        if self._disk_offload_config is not None:
+            disk_store = PayloadDiskStore(
+                self._disk_offload_config,
+                server_index=self._server_index,
+                get_base_url=self._get_media_base_url,
+            )
+            self._disk_store = disk_store
         writer = PayloadWriter(
             my_payload_channels,
             max_pending_bytes=self._max_pending_payload_bytes,
             put_timeout_s=self._payload_put_timeout_s,
             on_write_failure=self._agentic_entry.note_write_failure,
             on_peer_failure=lambda exc: self._fail_serving("payload put", exc),
+            disk_store=disk_store,
         )
         self._payload_writer = writer
         self._agentic_entry.bind_runtime(
@@ -545,6 +597,13 @@ class SessionServerWorker(Worker):
                 await writer.aclose()
             except BaseException:
                 pass
+            if self._disk_store is not None:
+                store = self._disk_store
+                self._disk_store = None
+                try:
+                    await store.aclose()
+                except BaseException:
+                    pass
             raise
 
     async def _start_embodied_serving(
@@ -734,20 +793,10 @@ class SessionServerWorker(Worker):
         if self._fatal_error is not None:
             raise self._fatal_error
 
-    async def _run_http_server(self) -> None:
-        """Run uvicorn, turning its process-exit startup failures into errors."""
+    async def _wait_http_server_loop(self) -> None:
+        """Stay pending until :meth:`stop` or :meth:`_fail_serving` cancels the server."""
         try:
-            await self._http_server.serve()
-        except SystemExit as exc:
-            err = RuntimeError(
-                f"session server {self._server_index} failed to start on "
-                f"{self._host}:{self._port} (see the uvicorn error above)"
-            )
-            self._serve_error = err
-            raise err from exc
-        except BaseException as exc:
-            self._serve_error = exc
-            raise
+            await asyncio.Event().wait()
         finally:
             self._serve_ended = True
 
@@ -790,10 +839,11 @@ class SessionServerWorker(Worker):
             self._http_server_task = None
             self._http_server = None
             try:
+                if http_task is not None and not http_task.done():
+                    http_task.cancel()
+                    await asyncio.gather(http_task, return_exceptions=True)
                 if http_server is not None:
-                    http_server.should_exit = True
-                if http_task is not None:
-                    await http_task
+                    await http_server.close()
             except BaseException as exc:
                 self.log_error(f"Failed stopping HTTP server: {exc!r}")
                 if first_error is None:
@@ -811,37 +861,60 @@ class SessionServerWorker(Worker):
                 if first_error is None:
                     first_error = exc
 
+        if self._disk_store is not None:
+            store = self._disk_store
+            self._disk_store = None
+            try:
+                await store.aclose()
+            except BaseException as exc:
+                self.log_error(f"Failed closing PayloadDiskStore: {exc!r}")
+                if first_error is None:
+                    first_error = exc
+
         try:
             await self._close_backend_clients()
         except BaseException as exc:
             if first_error is None:
                 first_error = exc
 
+        if self._agentic_entry is not None:
+            self._agentic_entry.clear_media_and_history()
+
         if first_error is not None:
             raise first_error
 
-    async def _wait_until_serving(self) -> None:
-        """Wait until the HTTP server accepts connections.
+    def _shutdown(self, unregister: bool = True):
+        """Close any remaining disk offload store when the worker actor terminates."""
+        try:
+            if self._disk_store is not None:
+                store = self._disk_store
+                self._disk_store = None
+                store.close()
+        finally:
+            super()._shutdown(unregister=unregister)
 
-        Raises when serving ends before that, chaining serve()'s exception
-        if it had one.
-        """
-        while self._http_server is None or not self._http_server.started:
-            if self._serve_ended:
-                raise RuntimeError(
-                    f"session server {self._server_index} stopped serving "
-                    f"before accepting connections on {self._host}:{self._port}"
-                ) from self._serve_error
-            await asyncio.sleep(0.05)
+    def _resolve_advertised_host(self, *, fallback_loopback: bool = False) -> str:
+        host = self._host
+        if host in ("0.0.0.0", "::"):
+            try:
+                import ray.util
+
+                host = ray.util.get_node_ip_address()
+            except Exception:
+                if not fallback_loopback:
+                    raise
+                host = "::1" if host == "::" else "127.0.0.1"
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        return host
 
     def get_server_address(self) -> str:
         """Return the ``host:port`` callers reach this server on."""
-        host = self._host
-        if host == "0.0.0.0":
-            import ray.util
+        return f"{self._resolve_advertised_host()}:{self._port}"
 
-            host = ray.util.get_node_ip_address()
-        return f"{host}:{self._port}"
+    def _get_media_base_url(self) -> str:
+        """Return ``http://host:port`` for content-addressed ``/media/<digest>`` URLs."""
+        return f"http://{self._resolve_advertised_host(fallback_loopback=True)}:{self._port}"
 
     def _fail_serving(self, context: str, exc: BaseException) -> None:
         """Record a fatal serving error and stop the active serving loop.
@@ -855,8 +928,8 @@ class SessionServerWorker(Worker):
         if self._fatal_error is None:
             self._fatal_error = RuntimeError(f"{context} failed: {exc!r}")
         self.log_error(f"{context} failed ({exc!r}); stopping the session server.")
-        if self._http_server is not None:
-            self._http_server.should_exit = True
+        if self._http_server_task is not None and not self._http_server_task.done():
+            self._http_server_task.cancel()
         if (
             self._channel_server_task is not None
             and not self._channel_server_task.done()

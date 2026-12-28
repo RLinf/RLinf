@@ -121,7 +121,9 @@ def compute_decoupled_ppo_actor_loss(
     else:
         dual_clip_mask = torch.zeros_like(pg_loss, dtype=torch.bool)
 
-    behav_weight = torch.exp(proximal_logprobs - old_logprobs)
+    behav_weight = torch.exp(
+        torch.where(loss_mask, proximal_logprobs - old_logprobs, 0.0)
+    )
     behav_mask = (
         (behav_weight <= behave_weight_threshold).logical_and(loss_mask)
         if behave_weight_threshold is not None
@@ -191,8 +193,8 @@ def compute_decoupled_ppo_actor_loss(
 def compute_ppo_actor_loss(
     logprobs: torch.Tensor,
     old_logprobs: torch.Tensor,
-    clip_ratio_low: float,
-    clip_ratio_high: float,
+    clip_ratio_low: float | torch.Tensor,
+    clip_ratio_high: float | torch.Tensor,
     advantages: torch.Tensor,
     loss_mask: Optional[torch.Tensor] = None,
     clip_ratio_c: Optional[float] = None,
@@ -214,8 +216,10 @@ def compute_ppo_actor_loss(
     Args:
         logprobs (torch.FloatTensor): Log probabilities of actions.
         old_logprobs (torch.FloatTensor): Old log probabilities of actions.
-        clip_ratio_low (float): Lower bound of clipping ratio.
-        clip_ratio_high (float): Upper bound of clipping ratio.
+        clip_ratio_low (float | torch.Tensor): Lower bound of clipping ratio
+            (scalar or per-entry tensor matching ``logprobs``).
+        clip_ratio_high (float | torch.Tensor): Upper bound of clipping ratio
+            (scalar or per-entry tensor matching ``logprobs``).
         advantages (torch.FloatTensor): GAE (normalized) advantages.
         loss_mask (Optional[torch.BoolTensor], optional): Mask for valid entries. Defaults to None.
         clip_ratio_c (Optional[float], optional): Optional clipping coefficient. Defaults to None.
@@ -505,10 +509,13 @@ def compute_ppo_critic_loss(
         returns - value_pred_clipped, huber_delta
     )  # [bsz, ] | [bsz, chunk-step]
     value_loss = torch.max(value_loss_original, value_loss_clipped)
-    if loss_mask is None:
+    critic_mask = (
+        kwargs["critic_loss_mask"] if "critic_loss_mask" in kwargs else loss_mask
+    )
+    if critic_mask is None:
         agg_mask = torch.ones_like(value_loss, dtype=torch.bool)
     else:
-        agg_mask = loss_mask.to(device=value_loss.device, dtype=torch.bool)
+        agg_mask = critic_mask.to(device=value_loss.device, dtype=torch.bool)
         if agg_mask.shape != value_loss.shape:
             agg_mask = torch.broadcast_to(agg_mask, value_loss.shape)
     value_loss = _aggregate_loss(
@@ -520,7 +527,7 @@ def compute_ppo_critic_loss(
     # ``value_clip`` can never be true. Padded entries are excluded so the ratio
     # stays comparable with ``critic/value_loss`` and ``critic/explained_variance``.
     value_clip_indicator = ((values - prev_values).detach().abs() > value_clip).float()
-    if loss_mask is None:
+    if critic_mask is None:
         value_clip_ratio = value_clip_indicator.mean()
     else:
         value_clip_ratio = masked_mean(value_clip_indicator, agg_mask)
@@ -528,7 +535,7 @@ def compute_ppo_critic_loss(
     explained_variance_stats = compute_critic_explained_variance_stats(
         returns=returns,
         values=values,
-        loss_mask=loss_mask,
+        loss_mask=critic_mask,
     )
 
     # Compile metrics for logging
@@ -693,3 +700,50 @@ def compute_grpo_actor_loss_fn(**kwargs) -> tuple[torch.Tensor, dict]:
     metrics_data.update(actor_metrics_data)
 
     return actor_loss, metrics_data
+
+
+@register_policy_loss("reinforce")
+def compute_reinforce_score_centering_loss(
+    logprobs: torch.Tensor,
+    advantages: torch.Tensor,
+    loss_mask: Optional[torch.Tensor] = None,
+    loss_agg_func: Optional[Callable[..., torch.Tensor]] = None,
+    loss_mask_ratio: Optional[torch.Tensor] = None,
+    sc_correction: Optional[torch.Tensor] = None,
+    sc_sampler_head_mass: Optional[torch.Tensor] = None,
+    sc_train_head_mass: Optional[torch.Tensor] = None,
+    **kwargs,
+) -> tuple[torch.Tensor, dict]:
+    """REINFORCE policy loss with optional top-K score centering.
+
+    Computes ``pg_losses = -advantages * logprobs + advantages * sc_correction``
+    with no PPO clipping, KL term, or entropy bonus, aggregated via
+    ``loss_agg_func`` (defaulting to ``masked_mean``) or ``masked_mean_ratio``
+    when ``loss_mask_ratio`` is provided.
+    """
+    del kwargs
+    if loss_agg_func is None:
+        loss_agg_func = masked_mean
+    if loss_mask is None:
+        loss_mask = torch.ones_like(logprobs, dtype=torch.bool)
+    mask_bool = loss_mask.to(device=logprobs.device, dtype=torch.bool)
+    token_loss = -advantages * logprobs
+    if sc_correction is not None:
+        token_loss = token_loss + advantages * sc_correction
+    policy_loss = _aggregate_loss(token_loss, mask_bool, loss_agg_func, loss_mask_ratio)
+    metrics = {
+        "actor/policy_loss": policy_loss.detach(),
+        "actor/clip_fraction": torch.zeros((), device=policy_loss.device),
+        "actor/ratio": torch.ones((), device=policy_loss.device),
+    }
+    if sc_correction is not None:
+        metrics["actor/sc_correction"] = masked_mean(sc_correction.detach(), mask_bool)
+    if sc_sampler_head_mass is not None:
+        metrics["actor/sc_sampler_head_mass"] = masked_mean(
+            sc_sampler_head_mass.detach(), mask_bool
+        )
+    if sc_train_head_mass is not None:
+        metrics["actor/sc_train_head_mass"] = masked_mean(
+            sc_train_head_mass.detach(), mask_bool
+        )
+    return policy_loss, metrics

@@ -15,13 +15,16 @@
 """RoboCasa365 environment wrapper for RLinf."""
 
 import copy
+import functools
 from typing import Any, Optional, Union
 
 import gymnasium as gym
 import numpy as np
 import torch
 
-from rlinf.envs.sim.robocasa.venv import RobocasaSubprocEnv
+from rlinf.envs.env import ActionContext
+from rlinf.envs.process import ProcessConfig, per_env
+from rlinf.envs.sim.robocasa.utils import RobocasaWorkerEnv
 from rlinf.envs.sim.robocasa365.utils import (
     _build_benchmark_selection,
     _cfg_to_python,
@@ -32,7 +35,13 @@ from rlinf.envs.sim.robocasa365.utils import (
     resolve_robocasa365_episode_horizons,
     validate_robocasa365_eval_horizons,
 )
-from rlinf.envs.utils import list_of_dict_to_dict_of_list, to_tensor
+from rlinf.envs.utils import (
+    list_of_dict_to_dict_of_list,
+    resolve_skip_intermediate_renders,
+    restore_camera_rendering,
+    to_tensor,
+)
+from rlinf.envs.vector_env import BatchVectorEnv
 
 
 class Robocasa365Env(gym.Env):
@@ -163,6 +172,7 @@ class Robocasa365Env(gym.Env):
         self.current_info_list = None
 
         self.video_cfg = cfg.video_cfg
+        self.skip_intermediate_renders = resolve_skip_intermediate_renders(cfg)
 
     def _load_task_specs(self) -> list[dict[str, Any]]:
         return load_robocasa365_task_specs(self.cfg)
@@ -267,7 +277,7 @@ class Robocasa365Env(gym.Env):
             ]
             if changed_env_ids.size:
                 env_fns = self.get_env_fns(env_idx=changed_env_ids)
-                self.env.reconfigure_env_fns(env_fns, changed_env_ids)
+                self.env.on(changed_env_ids).reconfigure(per_env(env_fns))
 
         return affected_env_ids
 
@@ -275,7 +285,19 @@ class Robocasa365Env(gym.Env):
         self._refresh_task_context()
 
         env_fns = self.get_env_fns()
-        self.env = RobocasaSubprocEnv(env_fns)
+        worker_offset, total_local_workers = ProcessConfig.local_worker_layout(
+            self.num_envs,
+            seed_offset=self.seed_offset,
+            total_num_processes=self.total_num_processes,
+            worker_info=self.worker_info,
+        )
+        self.env = BatchVectorEnv(
+            [functools.partial(RobocasaWorkerEnv, fn) for fn in env_fns],
+            process=ProcessConfig.from_cfg(self.cfg),
+            worker_offset=worker_offset,
+            total_local_workers=total_local_workers,
+            render_api="opengl",
+        )
 
     def _refresh_task_context(self):
         self.task_descriptions = [
@@ -563,7 +585,9 @@ class Robocasa365Env(gym.Env):
         if isinstance(env_idx, int):
             env_idx = [env_idx]
 
-        raw_obs, info_list = self.env.reset(id=env_idx)
+        reset_results = self.env.on(env_idx).reset()
+        raw_obs = [r[0] for r in reset_results]
+        info_list = [r[1] for r in reset_results]
 
         if self.current_raw_obs is None:
             self.current_raw_obs = [None] * self.num_envs
@@ -582,8 +606,9 @@ class Robocasa365Env(gym.Env):
         self,
         actions: Optional[Union[torch.Tensor, np.ndarray]] = None,
         auto_reset: bool = True,
+        _skip_obs_wrap: bool = False,
     ) -> tuple[
-        dict[str, Any], torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]
+        dict[str, Any] | None, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]
     ]:
         """Step the vectorized RoboCasa365 environments once.
 
@@ -617,8 +642,9 @@ class Robocasa365Env(gym.Env):
 
         self._elapsed_steps += 1
 
-        raw_obs, rewards, dones, info_lists = self.env.step(actions)
-        del rewards, dones
+        step_results = self.env.call("step", per_env(actions))
+        raw_obs = [r[0] for r in step_results]
+        info_lists = [r[3] for r in step_results]
         self.current_raw_obs = raw_obs
         self.current_info_list = info_lists
 
@@ -626,7 +652,7 @@ class Robocasa365Env(gym.Env):
             [info.get("success", False) for info in info_lists]
         ).astype(bool)
         truncations = self._elapsed_steps >= self.task_horizons
-        obs = self._wrap_obs(raw_obs, info_lists)
+        obs = None if _skip_obs_wrap else self._wrap_obs(raw_obs, info_lists)
 
         step_reward = self._calc_step_reward(terminations)
 
@@ -651,7 +677,7 @@ class Robocasa365Env(gym.Env):
     def chunk_step(
         self, chunk_actions: np.ndarray
     ) -> tuple[
-        list[dict[str, Any]],
+        list[dict[str, Any] | None],
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
@@ -674,17 +700,38 @@ class Robocasa365Env(gym.Env):
 
         raw_chunk_terminations = []
         raw_chunk_truncations = []
-        for i in range(chunk_size):
-            actions = chunk_actions[:, i]
-            extracted_obs, step_reward, terminations, truncations, infos = self.step(
-                actions, auto_reset=False
-            )
-            obs_list.append(extracted_obs)
-            infos_list.append(infos)
+        rendering_disabled = False
+        try:
+            for i in range(chunk_size):
+                skip_this_step = (
+                    self.skip_intermediate_renders
+                    and (i < chunk_size - 1)
+                    and not self.is_start
+                )
+                if skip_this_step and not rendering_disabled:
+                    self.env.set_camera_rendering(False)
+                    rendering_disabled = True
+                elif not skip_this_step and rendering_disabled:
+                    self.env.set_camera_rendering(True)
+                    rendering_disabled = False
 
-            chunk_rewards.append(step_reward)
-            raw_chunk_terminations.append(terminations)
-            raw_chunk_truncations.append(truncations)
+                actions = chunk_actions[:, i]
+                extracted_obs, step_reward, terminations, truncations, infos = (
+                    self.step(
+                        actions,
+                        auto_reset=False,
+                        _skip_obs_wrap=skip_this_step,
+                    )
+                )
+                obs_list.append(extracted_obs)
+                infos_list.append(infos)
+
+                chunk_rewards.append(step_reward)
+                raw_chunk_terminations.append(terminations)
+                raw_chunk_truncations.append(truncations)
+        finally:
+            if rendering_disabled:
+                restore_camera_rendering(self.env)
 
         chunk_rewards = torch.stack(chunk_rewards, dim=1)
         raw_chunk_terminations = torch.stack(raw_chunk_terminations, dim=1)
@@ -749,3 +796,66 @@ class Robocasa365Env(gym.Env):
         """Close the vectorized RoboCasa365 environments."""
         if hasattr(self, "env"):
             self.env.close()
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> np.ndarray:
+        """Prepare actions for RoboCasa365 mobile-manipulation envs."""
+        from collections.abc import Mapping
+
+        from rlinf.envs.serving.inspector import _EnvInspector
+
+        raw = context.to_numpy(raw_chunk_actions)
+        action_space_cfg = _EnvInspector.cfg_get(context.env_cfg, "action_space")
+        if (
+            action_space_cfg is not None
+            and not isinstance(action_space_cfg, (str, bytes))
+            and (not isinstance(action_space_cfg, Mapping) or bool(action_space_cfg))
+        ):
+            env_action_dim = _EnvInspector.cfg_get(
+                action_space_cfg, "env_action_dim", context.action_dim
+            )
+            openpi_valid_action_slice = _EnvInspector.cfg_get(
+                action_space_cfg, "openpi_valid_action_slice", [0, env_action_dim]
+            )
+            disable_base_control = _EnvInspector.cfg_get(
+                action_space_cfg, "disable_base_control", False
+            )
+            base_mode_index = _EnvInspector.cfg_get(
+                action_space_cfg, "base_mode_index", env_action_dim - 1
+            )
+            binarize_gripper_control = _EnvInspector.cfg_get(
+                action_space_cfg, "binarize_gripper_control", True
+            )
+
+            if context.is_openpi:
+                start_idx, end_idx = openpi_valid_action_slice
+                actions_env = raw[..., start_idx:end_idx].copy().astype(np.float32)
+                if actions_env.shape[-1] != env_action_dim:
+                    raise ValueError(
+                        f"RoboCasa365 OpenPI expects {env_action_dim}D action, "
+                        f"but got {actions_env.shape[-1]}D from slice "
+                        f"{openpi_valid_action_slice}. raw shape={raw.shape}"
+                    )
+                if binarize_gripper_control and env_action_dim >= 12:
+                    actions_env[..., 6] = np.where(actions_env[..., 6] < 0.5, -1.0, 1.0)
+                    actions_env[..., 11] = np.where(
+                        actions_env[..., 11] < 0.5, -1.0, 1.0
+                    )
+                if disable_base_control and env_action_dim >= 12:
+                    actions_env[..., 7:10] = 0.0
+                    actions_env[..., 10] = 0.0
+                    if 0 <= base_mode_index < env_action_dim:
+                        actions_env[..., base_mode_index] = -1.0
+                return actions_env
+
+            chunk_actions = raw[..., :env_action_dim].copy()
+            if disable_base_control and env_action_dim >= 12:
+                chunk_actions[..., 7:10] = 0.0
+                chunk_actions[..., 10] = 0.0
+                if 0 <= base_mode_index < env_action_dim:
+                    chunk_actions[..., base_mode_index] = -1.0
+            return chunk_actions
+
+        from rlinf.envs.sim.robocasa.robocasa_env import RobocasaEnv
+
+        return RobocasaEnv.prepare_actions(raw_chunk_actions, context)

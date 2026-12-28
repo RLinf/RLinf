@@ -630,9 +630,9 @@ _RANK_ROWS = (
 )
 
 
-def _fold_merged_moments(rank: int, port: int, out: str) -> None:
+def _fold_merged_moments(rank: int, out: str) -> None:
     dist.init_process_group(
-        "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2
+        "gloo", init_method=f"file://{out}/rendezvous", rank=rank, world_size=2
     )
     try:
         norm = EmpiricalNorm(2)
@@ -644,11 +644,8 @@ def _fold_merged_moments(rank: int, port: int, out: str) -> None:
 
 @needs_gloo
 def test_merged_moments_over_ranks_fold_like_one_batch(tmp_path):
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
     torch.multiprocessing.spawn(
-        _fold_merged_moments, args=(port, str(tmp_path)), nprocs=2, join=True
+        _fold_merged_moments, args=(str(tmp_path),), nprocs=2, join=True
     )
     one_batch = EmpiricalNorm(2)
     one_batch.fold(pack_moments(torch.cat(_RANK_ROWS)))
@@ -795,8 +792,9 @@ def test_flat_tensor_packer_round_trips_plain_module():
 
     src_packer = FlatTensorPacker(src, names)
     dst_packer = FlatTensorPacker(dst, names)
-    dst_packer.buffer.copy_(src_packer.pack())
-    dst_packer.unpack()
+    for version in (1, 2, 4):
+        dst_packer.buffer.copy_(src_packer.pack(version))
+        assert dst_packer.unpack() == version
 
     for name in names:
         assert torch.equal(src.state_dict()[name], dst.state_dict()[name]), name
@@ -822,8 +820,8 @@ def test_flat_tensor_packer_round_trips_actor_weights_and_norm_buffers():
 
     src_packer = FlatTensorPacker(src, names)
     dst_packer = FlatTensorPacker(dst, names)
-    dst_packer.buffer.copy_(src_packer.pack())
-    dst_packer.unpack()
+    dst_packer.buffer.copy_(src_packer.pack(7))
+    assert dst_packer.unpack() == 7
 
     src_sd, dst_sd = src.state_dict(), dst.state_dict()
     for name in names:

@@ -62,7 +62,7 @@ Page findings count only on the lines the change adds, because many existing pag
 | `docs/zh-hard-wrap` | minor | Chinese prose wrapped inside a paragraph or list item, which renders as a space |
 | `docs/command-placeholder` | major | an `rlinf install` / `install.sh` or `hf download` command containing unrunnable `<...>` placeholders, or `/path/to/...` placeholders inside recipe/eval bash commands |
 | `docs/cli-prerequisite` | major | a native-install bash block (`git clone` or `--platform`) or standalone page that runs `rlinf install` without `pip install rlinf-cli` (or `_setup_common.rst`) |
-| `docs/command-launcher` | major | bare `python examples/embodiment/train_embodied_agent.py` in a recipe instead of `rlinf train <recipe>` |
+| `docs/command-launcher` | major | bypassing `rlinf-cli` in a recipe, eval guide, or guide (`requirements/install.sh`, `python -m rlinf.cli`, `tests/e2e_tests/.../run*.sh`, `examples/.../run_*.sh`, `evaluations/run_eval.sh`, bare `python examples/.../(train|eval|main|collect)*.py`, or redundant `source .venv/bin/activate` before `rlinf`) |
 | `docs/command-path` | minor | hardcoded root-level `/data/...` path in a recipe/eval bash command (prefer repo-relative `./data/...`) |
 | `docs/command-legacy` | major | `huggingface-cli download`, `pip install huggingface-hub`, `git lfs`, `git clone https://huggingface.co/`, or `CUDA_VISIBLE_DEVICES` (on recipes, eval guides, and `guides/`) |
 | `docs/command-cd` | major | `cd` immediately before `hf download`, or `--local-dir .` / `--local-dir /path/to/...` |
