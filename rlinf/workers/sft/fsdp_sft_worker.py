@@ -12,14 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import logging
 import os
 from abc import abstractmethod
-from typing import Any
+from typing import Any, Optional
 
 import numpy as np
 import torch
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from tqdm import tqdm
 
 from rlinf.data.datasets.common.epoch import forward_set_epoch
@@ -32,28 +33,36 @@ from rlinf.utils.placement import HybridComponentPlacement
 from rlinf.utils.utils import clear_memory
 
 
-class FSDPSftWorker(FSDPModelManager, Worker):
-    """FSDP-backed base worker for supervised fine-tuning (SFT).
+class FSDPSftCore:
+    """Pure-Python FSDP supervised fine-tuning (SFT) core.
 
-    Owns the sharded model, optimizer, and train/validation dataloaders.
-    Subclasses implement dataset construction and per-batch loss computation
-    while this base handles gradient accumulation, stepping, and checkpoints.
+    Holds dataloader, training/eval loop, step horizon inference, and model
+    provider logic without requiring Ray or distributed FSDP initialization.
     """
 
-    def __init__(self, cfg: DictConfig):
-        Worker.__init__(self)
-        super().__init__(cfg.actor, self._world_size, self._rank)
+    def __init__(
+        self,
+        cfg: Optional[DictConfig] = None,
+        *,
+        rank: int = 0,
+        world_size: int = 1,
+        device: Any = "cpu",
+        placement: Any = None,
+        build_dataloaders: bool = False,
+    ):
+        self.cfg = cfg if cfg is not None else OmegaConf.create({})
+        self._rank = int(rank)
+        self._world_size = int(world_size)
+        self.device = device
+        self._component_placement = placement
 
-        self.cfg = cfg
-        Worker.torch_platform.set_device(int(os.environ["LOCAL_RANK"]))
-        self.device = Worker.torch_platform.current_device()
-
-        self._component_placement = HybridComponentPlacement(cfg, Cluster())
-
-        # set the global batch size, micro batch size, eval batch size and gradient accumulation
-        self.global_batch_size = self.cfg.actor.global_batch_size
-        self.micro_batch_size = self.cfg.actor.micro_batch_size
-        self.eval_batch_size = self.cfg.actor.get("eval_batch_size", 1)
+        actor_cfg = self.cfg.get("actor", {}) or {}
+        data_cfg = self.cfg.get("data", {}) or {}
+        self.micro_batch_size = int(actor_cfg.get("micro_batch_size", 1))
+        self.global_batch_size = int(
+            actor_cfg.get("global_batch_size", self.micro_batch_size * self._world_size)
+        )
+        self.eval_batch_size = int(actor_cfg.get("eval_batch_size", 1))
 
         assert (
             self.global_batch_size % (self.micro_batch_size * self._world_size) == 0
@@ -62,31 +71,37 @@ class FSDPSftWorker(FSDPModelManager, Worker):
             self.global_batch_size // self.micro_batch_size // self._world_size
         )
 
-        # if train_data_paths is not set, the code will just eval the model
-        if self.cfg.data.get("train_data_paths") is None:
-            logging.warning("train_data_paths is not set, will just eval the model")
-            assert self.cfg.data.get("val_data_paths") is not None, (
-                "train_data_paths is not set, val_data_paths must be set"
-            )
-            self.data_loader = None
-            self.data_iter = None
-        else:
-            self.data_loader, self.data_config = self.build_dataloader(
-                self.cfg.data.train_data_paths, eval_dataset=False
-            )
-            self.data_iter = iter(self.data_loader)
+        self.data_loader = None
+        self.data_config = None
+        self.data_iter = None
+        self.eval_data_loader = None
+        self.eval_data_config = None
+        if build_dataloaders:
+            # if train_data_paths is not set, the code will just eval the model
+            if data_cfg.get("train_data_paths") is None:
+                logging.warning("train_data_paths is not set, will just eval the model")
+                assert data_cfg.get("val_data_paths") is not None, (
+                    "train_data_paths is not set, val_data_paths must be set"
+                )
+            else:
+                self.data_loader, self.data_config = self.build_dataloader(
+                    data_cfg.train_data_paths, eval_dataset=False
+                )
+                self.data_iter = iter(self.data_loader)
 
-        if self.cfg.data.get("val_data_paths") is not None:
-            self.eval_data_loader, self.eval_data_config = self.build_dataloader(
-                self.cfg.data.val_data_paths, eval_dataset=True
-            )
-        else:
-            self.eval_data_loader = None
+            if data_cfg.get("val_data_paths") is not None:
+                self.eval_data_loader, self.eval_data_config = self.build_dataloader(
+                    data_cfg.val_data_paths, eval_dataset=True
+                )
 
         self.global_step = 0
         # set the dataloader epoch and data iter offset
         self._data_epoch = 0
         self._data_iter_offset = 0
+
+    def worker_timer(self, *args: Any, **kwargs: Any):
+        del args, kwargs
+        return contextlib.nullcontext()
 
     def init_worker(self):
         self._infer_total_training_steps()
@@ -236,3 +251,49 @@ class FSDPSftWorker(FSDPModelManager, Worker):
     @abstractmethod
     def get_eval_model_output(self, batch: dict[str, Any]):
         raise NotImplementedError
+
+
+class FSDPSftWorker(FSDPModelManager, Worker, FSDPSftCore):
+    """FSDP-backed base worker for supervised fine-tuning (SFT).
+
+    Owns the sharded model, optimizer, and train/validation dataloaders.
+    Subclasses implement dataset construction and per-batch loss computation
+    while this base handles gradient accumulation, stepping, and checkpoints.
+    """
+
+    def __init__(self, cfg: DictConfig):
+        Worker.__init__(self)
+        FSDPModelManager.__init__(self, cfg.actor, self._world_size, self._rank)
+        Worker.torch_platform.set_device(int(os.environ["LOCAL_RANK"]))
+        device = Worker.torch_platform.current_device()
+        placement = HybridComponentPlacement(cfg, Cluster())
+        FSDPSftCore.__init__(
+            self,
+            cfg,
+            rank=self._rank,
+            world_size=self._world_size,
+            device=device,
+            placement=placement,
+            build_dataloaders=True,
+        )
+
+    def init_worker(self):
+        return FSDPSftCore.init_worker(self)
+
+    def model_provider_func(self):
+        model = get_model(self.cfg.actor.model)
+        if model is not None:
+            return model
+        return FSDPModelManager.model_provider_func(self)
+
+    def set_global_step(self, global_step):
+        return FSDPSftCore.set_global_step(self, global_step)
+
+    def get_max_steps_per_epoch(self):
+        return FSDPSftCore.get_max_steps_per_epoch(self)
+
+    def run_eval(self):
+        return FSDPSftCore.run_eval(self)
+
+    def run_training(self):
+        return FSDPSftCore.run_training(self)

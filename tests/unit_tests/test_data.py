@@ -1828,7 +1828,7 @@ def test_vla_sft_checkpoint_restores_data_order_and_rng(tmp_path, monkeypatch):
 
     from rlinf.data.datasets.common.epoch import forward_set_epoch
     from rlinf.utils.utils import get_rng_state, set_rng_state
-    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftCore
 
     def gather_object(gathered, state):
         gathered[0] = state
@@ -1841,10 +1841,7 @@ def test_vla_sft_checkpoint_restores_data_order_and_rng(tmp_path, monkeypatch):
         sampler = DistributedSampler(
             dataset, num_replicas=1, rank=0, shuffle=True, seed=19
         )
-        worker = object.__new__(FSDPVlaSftWorker)
-        worker._rank = 0
-        worker._world_size = 1
-        worker._data_epoch = 0
+        worker = FSDPVlaSftCore(rank=0, world_size=1)
         worker.data_loader = StatefulDataLoader(
             dataset,
             batch_size=4,
@@ -3828,7 +3825,7 @@ def test_robotwin_converter_cli_writes_hwc_lerobot_dataset(tmp_path):
 
 def test_lingbotvlav2_sft_restores_loader_and_rng(tmp_path, monkeypatch):
     from rlinf.data.datasets.lingbotvlav2 import _MicroBatchDataLoader
-    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftCore
 
     class _SplitCollator:
         num_micro_batch = 2
@@ -3837,10 +3834,7 @@ def test_lingbotvlav2_sft_restores_loader_and_rng(tmp_path, monkeypatch):
             return torch.stack(samples).split(2)
 
     def make_worker():
-        worker = object.__new__(FSDPVlaSftWorker)
-        worker._rank = 0
-        worker._world_size = 1
-        worker._data_epoch = 0
+        worker = FSDPVlaSftCore(rank=0, world_size=1)
         worker.data_loader = _MicroBatchDataLoader(
             torch.arange(12),
             batch_size=4,

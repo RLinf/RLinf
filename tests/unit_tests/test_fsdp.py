@@ -1478,7 +1478,7 @@ def test_openwam_sft_model_provider_preserves_config_references(
     import hydra
 
     import rlinf.models as models
-    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftCore
 
     config_dir = Path(__file__).resolve().parents[2] / "examples/sft/config"
     with hydra.initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
@@ -1496,8 +1496,7 @@ def test_openwam_sft_model_provider_preserves_config_references(
         return torch.nn.Linear(1, 1)
 
     monkeypatch.setitem(models._MODEL_REGISTRY, "openwam", build_model)
-    worker = object.__new__(FSDPVlaSftWorker)
-    worker.cfg = cfg
+    worker = FSDPVlaSftCore(cfg)
     assert isinstance(worker.model_provider_func(), torch.nn.Linear)
 
 
@@ -1511,7 +1510,7 @@ def test_openwam_sft_resume_forwards_the_epoch_via_shared_vla_worker(
     pytest.importorskip("torchdata")
     from rlinf.data.datasets.common.epoch import forward_set_epoch
     from rlinf.utils.utils import get_rng_state
-    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftCore
 
     class _FakeMixture(torch.utils.data.Dataset):
         def __init__(self):
@@ -1560,9 +1559,7 @@ def test_openwam_sft_resume_forwards_the_epoch_via_shared_vla_worker(
         }
     )
 
-    worker = object.__new__(FSDPVlaSftWorker)
-    worker.cfg = cfg
-    worker._rank, worker._world_size, worker._data_epoch = 0, 1, 0
+    worker = FSDPVlaSftCore(cfg, rank=0, world_size=1)
     source, _ = worker.build_dataloader("/root")
     forward_set_epoch(source, 2)
     iterator = iter(source)
@@ -1575,13 +1572,7 @@ def test_openwam_sft_resume_forwards_the_epoch_via_shared_vla_worker(
     torch.save([state], ckpt / "data.pt")
     torch.save([get_rng_state()], ckpt / "rng.pt")
 
-    resumed_worker = object.__new__(FSDPVlaSftWorker)
-    resumed_worker.cfg = cfg
-    resumed_worker._rank, resumed_worker._world_size, resumed_worker._data_epoch = (
-        0,
-        1,
-        0,
-    )
+    resumed_worker = FSDPVlaSftCore(cfg, rank=0, world_size=1)
     resumed_worker.data_loader, _ = resumed_worker.build_dataloader("/root")
     resumed_worker.data_iter = None
     resumed_worker._load_data_checkpoint(str(ckpt))

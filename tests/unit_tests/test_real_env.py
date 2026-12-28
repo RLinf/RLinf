@@ -478,10 +478,15 @@ def test_depth_reaches_the_policy_split_like_the_frames_beside_it():
     from rlinf.envs.real.env import RealWorldEnv
 
     def wrap(raw_observation):
-        env = RealWorldEnv.__new__(RealWorldEnv)
-        env.main_image_key = "wrist_1"
-        env.task_descriptions = ["pick up the cube"]
-        return env._wrap_obs(raw_observation)
+        env = RealWorldEnv(
+            OmegaConf.create({"main_image_key": "wrist_1"}),
+            env_fns=[lambda: gym.make("CartPole-v1")],
+            task_descriptions=["pick up the cube"],
+        )
+        try:
+            return env._wrap_obs(raw_observation)
+        finally:
+            env.close()
 
     frames = {
         "wrist_1": np.zeros((1, 4, 4, 3), dtype=np.uint8),
@@ -1738,6 +1743,9 @@ def test_so101_start_end_preserves_abort_lockout_and_episode_accounting(monkeypa
     from rlinf.envs.real.so101.wrappers import SO101StartEndWrapper
 
     class Env(gym.Env):
+        observation_space = gym.spaces.Dict({})
+        action_space = gym.spaces.Box(-1.0, 1.0, shape=(1,))
+
         def __init__(self):
             self.actions = []
 
@@ -1806,6 +1814,9 @@ def test_so101_hold_bypasses_inner_teleop_intervention(monkeypatch):
             return np.array([7.0])
 
     class Env(gym.Env):
+        observation_space = gym.spaces.Dict({})
+        action_space = gym.spaces.Box(-1.0, 1.0, shape=(1,))
+
         def __init__(self):
             self.actions = []
 
@@ -1910,8 +1921,7 @@ def test_realworld_env_exposes_optional_wrapper_smooth_control_state(so101_hg_da
     from rlinf.envs.real.env import RealWorldEnv
 
     wrapper, _, _ = so101_hg_dagger
-    env = object.__new__(RealWorldEnv)
-    env.env = SimpleNamespace(envs=[wrapper])
+    env = RealWorldEnv(OmegaConf.create({}), env_fns=[lambda: wrapper])
     wrapper.listener.batches = [["a"]]
     wrapper.step(np.zeros(1))
     assert env.smooth_intervention_active() is False
@@ -1926,11 +1936,16 @@ def test_realworld_chunk_retains_the_actual_terminal_step(timeout, stop_chunk):
     from rlinf.data.schema.embodied_trajectory import LeRobotEpisodeAccumulator
     from rlinf.envs.real.env import RealWorldEnv
 
-    env = object.__new__(RealWorldEnv)
-    env.num_envs = 1
-    env.auto_reset = True
-    env.ignore_terminations = False
-    env.use_fixed_reset_state_ids = False
+    env = RealWorldEnv(
+        OmegaConf.create(
+            {
+                "auto_reset": True,
+                "ignore_terminations": False,
+                "use_fixed_reset_state_ids": False,
+            }
+        ),
+        env_fns=[lambda: gym.make("CartPole-v1")],
+    )
     env._notify_action_chunk_begin = lambda: None
     results = iter(
         (
@@ -1990,11 +2005,17 @@ def test_real_world_env_multi_env_early_stop_aligns_valid_action_mask_and_dones(
 
     # Env 0 terminates on step 0 (with overlapping truncation) without end_action_chunk;
     # Env 1 triggers end_action_chunk on step 2 via a per-env array flag.
-    multi_env = object.__new__(RealWorldEnv)
-    multi_env.num_envs = 2
-    multi_env.auto_reset = True
-    multi_env.ignore_terminations = False
-    multi_env.use_fixed_reset_state_ids = False
+    multi_env = RealWorldEnv(
+        OmegaConf.create(
+            {
+                "auto_reset": True,
+                "ignore_terminations": False,
+                "use_fixed_reset_state_ids": False,
+            }
+        ),
+        num_envs=2,
+        env_fns=[lambda: gym.make("CartPole-v1"), lambda: gym.make("CartPole-v1")],
+    )
     multi_env._notify_action_chunk_begin = lambda: None
     multi_results = iter(
         [
@@ -2090,6 +2111,9 @@ def so101_hg_dagger(monkeypatch):
             return np.full_like(fallback_action, -1.0)
 
     class Env(gym.Env):
+        observation_space = gym.spaces.Dict({})
+        action_space = gym.spaces.Box(-1.0, 1.0, shape=(1,))
+
         def __init__(self):
             self.actions = []
 
@@ -5045,21 +5069,26 @@ def test_worker_passes_robot_descriptors_and_allows_dummy_cpu_placement(has_robo
         if has_robot
         else HardwareInfo(type="CPU", model="CPU")
     )
-    wrapper = RealWorldEnv.__new__(RealWorldEnv)
-    wrapper.worker_info = SimpleNamespace(
-        hardware_infos=[allocated], cluster_node_rank=0, rank=0
+    wrapper = RealWorldEnv(
+        OmegaConf.create(
+            {
+                "init_params": {"id": "SO101ReachEnv-v1"},
+                "teleop": "none",
+                "override_cfg": {"is_dummy": True, "enable_camera_player": False},
+            }
+        ),
+        worker_info=SimpleNamespace(
+            hardware_infos=[allocated], cluster_node_rank=0, rank=0
+        ),
+        skip_realworld_setup=True,
     )
-    wrapper.override_cfg = {"is_dummy": True, "enable_camera_player": False}
-    wrapper.cfg = OmegaConf.create(
-        {"init_params": {"id": "SO101ReachEnv-v1"}, "teleop": "none"}
-    )
-    env = wrapper._create_env(0)
+    env = wrapper.env.envs[0]
     try:
         observation, _ = env.reset()
         assert bool(observation.get("frames")) is has_robot
         assert env.unwrapped.robot_info is (allocated if has_robot else None)
     finally:
-        env.close()
+        wrapper.close()
 
 
 @pytest.fixture
@@ -7516,8 +7545,7 @@ def test_arx5_eval_keeps_noncooperative_simulators_on_original_thread(cooperativ
     from rlinf.workers.env.rtc_env_worker import RTCEnvWorker
 
     env = DualARX5Env({"is_dummy": True}) if cooperative else gym.make("CartPole-v1")
-    wrapped = object.__new__(RealWorldEnv)
-    wrapped.env = SimpleNamespace(envs=[env])
+    wrapped = RealWorldEnv(OmegaConf.create({}), env_fns=[lambda: env])
     worker = EmbodiedEnvCore(
         OmegaConf.create({"actor": {"model": {"num_action_chunks": 1}}})
     )
@@ -7560,8 +7588,7 @@ def test_eval_budget_steps_decoupled_from_cooperative_and_validated():
         with pytest.raises(ValueError, match="positive integer"):
             pico_env.set_eval_budget_steps(0)
 
-        wrapped = object.__new__(RealWorldEnv)
-        wrapped.env = SimpleNamespace(envs=[pico_env])
+        wrapped = RealWorldEnv(OmegaConf.create({}), env_fns=[lambda: pico_env])
         worker = EmbodiedEnvCore(
             OmegaConf.create({"actor": {"model": {"num_action_chunks": 5}}})
         )
