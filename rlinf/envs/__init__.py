@@ -36,6 +36,7 @@ if TYPE_CHECKING:
         ShardConfig,
         local_only,
     )
+    from .host import HostCapabilities
     from .install import EnvInstaller
     from .manifest import EnvManifest, LazyEnvLoader, ResourceSpec
     from .process import (
@@ -50,7 +51,6 @@ if TYPE_CHECKING:
         ContainerSandbox,
         ExecResult,
         IsolationLevel,
-        LeaseSpec,
         LocalSandbox,
         LocalWorkspaceSandbox,
         NonoSandbox,
@@ -58,6 +58,7 @@ if TYPE_CHECKING:
         Sandbox,
         SandboxCapabilities,
         SandboxRegistry,
+        SandboxSpec,
     )
     from .serving import (
         EnvClient,
@@ -93,8 +94,9 @@ _LAZY_EXPORTS: dict[str, str] = {
     "LazyEnvLoader": ".manifest",
     "ResourceSpec": ".manifest",
     "register_env": ".registry",
-    # installer
+    # host capabilities & installer
     "EnvInstaller": ".install",
+    "HostCapabilities": ".host",
     # server, client & openenv
     "EnvClient": ".serving.client",
     "EnvServer": ".serving.server",
@@ -110,7 +112,6 @@ _LAZY_EXPORTS: dict[str, str] = {
     "ContainerSandbox": ".sandbox",
     "ExecResult": ".sandbox",
     "IsolationLevel": ".sandbox",
-    "LeaseSpec": ".sandbox",
     "LocalSandbox": ".sandbox",
     "LocalWorkspaceSandbox": ".sandbox",
     "NonoSandbox": ".sandbox",
@@ -118,6 +119,7 @@ _LAZY_EXPORTS: dict[str, str] = {
     "Sandbox": ".sandbox",
     "SandboxCapabilities": ".sandbox",
     "SandboxRegistry": ".sandbox",
+    "SandboxSpec": ".sandbox",
     # wrappers
     "WrapperContext": ".wrappers",
     "WrapperSpec": ".wrappers",
@@ -138,9 +140,9 @@ __all__ = [
     "EnvServer",
     "EvalResult",
     "ExecResult",
+    "HostCapabilities",
     "IsolationLevel",
     "LazyEnvLoader",
-    "LeaseSpec",
     "LocalSandbox",
     "LocalWorkspaceSandbox",
     "NonoSandbox",
@@ -153,6 +155,7 @@ __all__ = [
     "SandboxCapabilities",
     "SandboxMode",
     "SandboxRegistry",
+    "SandboxSpec",
     "SandboxedEnv",
     "ShardConfig",
     "ShellEnv",

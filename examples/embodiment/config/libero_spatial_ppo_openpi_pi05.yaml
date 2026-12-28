@@ -9,6 +9,7 @@ defaults:
 runner:
   logger:
     experiment_name: "libero_spatial_ppo_openpi_pi05"
+  overlap_env_bootstrap: True
 
 algorithm:
   reward_coef: 1.0

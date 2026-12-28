@@ -108,11 +108,11 @@ def prepare_data(
     import h5py
     import tqdm
     from lerobot.common.datasets.lerobot_dataset import LeRobotDatasetMetadata
-    from openpi import transforms
-    from openpi.shared import normalize
 
     from rlinf.data.storage.lerobot.writer import write_embedded_episode
     from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
+    from rlinf.models.embodiment.openpi.transforms import core as transforms
+    from rlinf.models.embodiment.openpi.transforms import normalize
 
     if val_episodes_per_task < 0:
         raise ValueError(

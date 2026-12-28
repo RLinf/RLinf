@@ -194,15 +194,15 @@ class PhyAIRolloutWorker(Worker):
         self.per_node_eval_batch_size = (
             self.eval_batch_size // self._world_size if self.enable_eval else 0
         )
-        from rlinf.envs.layout import env_chunk_steps
-
         self.n_train_chunk_steps = (
-            env_chunk_steps(train_env_cfg, self.model_cfg.num_action_chunks)
+            int(train_env_cfg.max_steps_per_rollout_epoch)
+            // int(self.model_cfg.num_action_chunks)
             if self.enable_train
             else 0
         )
         self.n_eval_chunk_steps = (
-            env_chunk_steps(eval_env_cfg, self.model_cfg.num_action_chunks)
+            int(eval_env_cfg.max_steps_per_rollout_epoch)
+            // int(self.model_cfg.num_action_chunks)
             if self.enable_eval
             else 0
         )
@@ -340,7 +340,7 @@ class PhyAIRolloutWorker(Worker):
             config_name,
             data_kwargs=data_kwargs,
         )
-        from openpi.transforms import compose
+        from rlinf.models.embodiment.openpi.transforms.core import compose
 
         self._input_transform_fn = compose(input_transforms)
         self._output_transform_fn = compose(output_transforms)

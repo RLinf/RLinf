@@ -26,7 +26,10 @@ from rlinf.envs.registry import register_env
     "libero",
     batched=True,
     lazy=True,
-    config_policy=EnvConfigPolicy(skip_intermediate_renders_default=False),
+    config_policy=EnvConfigPolicy(
+        supports_concurrent_reset=True,
+        skip_intermediate_renders_default=True,
+    ),
 )
 def load_libero(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`LiberoEnv`."""

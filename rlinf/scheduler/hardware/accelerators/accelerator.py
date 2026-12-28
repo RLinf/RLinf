@@ -715,3 +715,13 @@ class AcceleratorUtil:
                 accelerator_type
             ].profiling_range(label, color=color, domain=domain)
         return contextlib.nullcontext()
+
+
+def _register_builtins() -> None:
+    """Ensure built-in accelerator managers are registered on direct module import."""
+    from . import _ensure_builtin_managers_registered
+
+    _ensure_builtin_managers_registered()
+
+
+_register_builtins()

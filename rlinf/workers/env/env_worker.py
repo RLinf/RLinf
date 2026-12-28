@@ -212,13 +212,15 @@ class EnvWorker(Worker):
             self.eval_batch_size = self.cfg.env.eval.total_num_envs // self.stage_num
         self.n_train_chunk_steps = 0
         if self.enable_train:
-            self.n_train_chunk_steps = self.train_assignment.chunk_steps(
-                self.model_cfg.num_action_chunks
+            self.n_train_chunk_steps = (
+                self.train_assignment.cfg.max_steps_per_rollout_epoch
+                // self.model_cfg.num_action_chunks
             )
         self.n_eval_chunk_steps = 0
         if self.enable_eval:
-            self.n_eval_chunk_steps = self.eval_assignment.chunk_steps(
-                self.model_cfg.num_action_chunks
+            self.n_eval_chunk_steps = (
+                self.eval_assignment.cfg.max_steps_per_rollout_epoch
+                // self.model_cfg.num_action_chunks
             )
         if self.enable_train:
             self.train_prev_done: list[torch.Tensor] = [
@@ -745,11 +747,13 @@ class EnvWorker(Worker):
         if isinstance(infos_list, (list, tuple)):
             infos = infos_list[-1] if infos_list else None
         infos = infos or {}
-        valid_action_mask = None
-        if self.enable_online_lerobot and isinstance(infos, dict):
-            # The train env publishes this after auto-reset. Removing it keeps
-            # the mask out of the stored step metadata.
-            valid_action_mask = infos.pop("valid_action_mask", None)
+        valid_action_mask = (
+            infos.pop("valid_action_mask", None) if isinstance(infos, dict) else None
+        )
+        if valid_action_mask is not None and not isinstance(
+            valid_action_mask, torch.Tensor
+        ):
+            valid_action_mask = torch.as_tensor(valid_action_mask, dtype=torch.bool)
         chunk_dones = torch.logical_or(chunk_terminations, chunk_truncations)
         final_obs = (
             self._build_chunk_final_obs(obs_list, infos_list)
@@ -762,8 +766,9 @@ class EnvWorker(Worker):
         )
         if not self.train_assignment.cfg.auto_reset:
             if self.train_assignment.cfg.ignore_terminations:
-                if chunk_truncations[:, -1].any():
-                    assert chunk_truncations[:, -1].all()
+                truncated_envs = chunk_truncations.any(dim=-1)
+                if truncated_envs.any():
+                    assert truncated_envs.all()
                     if "episode" in infos:
                         for key in infos["episode"]:
                             env_info[key] = infos["episode"][key].cpu()
@@ -774,8 +779,9 @@ class EnvWorker(Worker):
         elif chunk_dones.any():
             if "final_info" in infos:
                 final_info = infos["final_info"]
+                done_envs = chunk_dones.any(dim=-1)
                 for key in final_info["episode"]:
-                    env_info[key] = final_info["episode"][key][chunk_dones[:, -1]].cpu()
+                    env_info[key] = final_info["episode"][key][done_envs].cpu()
 
         intervene_actions = (
             infos["intervene_action"] if "intervene_action" in infos else None
@@ -801,7 +807,7 @@ class EnvWorker(Worker):
                 intervene_actions=intervene_actions,
                 intervene_flags=intervene_flags,
                 rlt_switch_flags=rlt_switch_flags,
-                executed_mask=infos.get("executed_mask"),
+                valid_action_mask=valid_action_mask,
             ),
         )
         chunk_step_payload = {
@@ -831,10 +837,14 @@ class EnvWorker(Worker):
                 need_prepared_actions=False,
             )
         )
+        extracted_obs = obs_list
+        infos = infos_list
         if isinstance(obs_list, (list, tuple)):
             extracted_obs = obs_list[-1] if obs_list else None
         if isinstance(infos_list, (list, tuple)):
             infos = infos_list[-1] if infos_list else None
+        if isinstance(infos, dict):
+            infos.pop("valid_action_mask", None)
         chunk_dones = torch.logical_or(chunk_terminations, chunk_truncations)
         final_obs = (
             self._build_chunk_final_obs(obs_list, infos_list)
@@ -1088,8 +1098,22 @@ class EnvWorker(Worker):
 
         env_outputs: list[EnvOutput] = []
         if not self.train_assignment.cfg.auto_reset:
-            for stage_id in range(self.stage_num):
-                extracted_obs, infos = self._reset_env_start(self.env_list[stage_id])
+            from concurrent.futures import ThreadPoolExecutor
+
+            from rlinf.envs import EnvRegistry
+
+            policy = EnvRegistry.get_config_policy(self.train_assignment.cfg.env_type)
+            if self.stage_num > 1 and policy.supports_concurrent_reset:
+                with ThreadPoolExecutor(max_workers=self.stage_num) as pool:
+                    reset_results = list(
+                        pool.map(self._reset_env_start, self.env_list[: self.stage_num])
+                    )
+            else:
+                reset_results = [
+                    self._reset_env_start(self.env_list[stage_id])
+                    for stage_id in range(self.stage_num)
+                ]
+            for extracted_obs, infos in reset_results:
                 dones = get_zero_dones()
                 terminations = dones.clone()
                 truncations = dones.clone()
@@ -1825,17 +1849,15 @@ class EnvWorker(Worker):
                     self._eval_future = None
         return result
 
-    def _eval_budget_steps(self) -> int:
-        """Return total executed environment steps across all evaluation epochs."""
-        return self.eval_rollout_epoch * int(
-            self.eval_assignment.cfg.max_steps_per_rollout_epoch
-        )
-
     async def _evaluate_with_proxy(self):
         eval_metrics = defaultdict(list)
         early_stop_on_done = self.eval_assignment.cfg.get("early_stop_on_done", False)
         if self.eval_rollout_epoch > 0:
-            eval_budget_steps = self._eval_budget_steps()
+            eval_budget_steps = (
+                self.eval_rollout_epoch
+                * self.n_eval_chunk_steps
+                * self.model_cfg.num_action_chunks
+            )
             for stage_id in range(self.stage_num):
                 set_budget = get_env_attr(
                     self.eval_env_list[stage_id], "set_eval_budget_steps"
@@ -2037,7 +2059,11 @@ class EnvWorker(Worker):
         eval_metrics = defaultdict(list)
         early_stop_on_done = self.eval_assignment.cfg.get("early_stop_on_done", False)
         if self.eval_rollout_epoch > 0:
-            eval_budget_steps = self._eval_budget_steps()
+            eval_budget_steps = (
+                self.eval_rollout_epoch
+                * self.n_eval_chunk_steps
+                * self.model_cfg.num_action_chunks
+            )
             for stage_id in range(self.stage_num):
                 set_budget = get_env_attr(
                     self.eval_env_list[stage_id], "set_eval_budget_steps"
@@ -2242,6 +2268,6 @@ class EnvWorker(Worker):
         self.eval_env_list.clear()
 
     def _shutdown(self, unregister: bool = True) -> None:
-        """Release remote leases and shut down owned EnvServers before worker teardown."""
+        """Release remote allocations and shut down owned EnvServers before worker teardown."""
         self._close_env_clients()
         super()._shutdown(unregister=unregister)

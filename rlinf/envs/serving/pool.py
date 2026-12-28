@@ -21,7 +21,7 @@ import contextlib
 import inspect
 import logging
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Future as ConcurrentFuture
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -43,7 +43,7 @@ class _EnvState(str, Enum):
     """Explicit lifecycle state for one hosted environment instance."""
 
     FREE = "free"
-    LEASED = "leased"
+    ALLOCATED = "allocated"
     RELEASING = "releasing"
 
 
@@ -63,7 +63,7 @@ class _HostedEnv:
     sandbox_caps: SandboxCapabilities | None = None
     executor: ThreadPoolExecutor | None = None
     state: _EnvState = _EnvState.FREE
-    owner_lease_id: str | None = None
+    owner_id: str | None = None
     step_count: int = 0
     _paused: bool = field(default=False, repr=False)
     last_options: dict[str, Any] | None = None
@@ -104,7 +104,7 @@ class _HostedEnv:
 
     @property
     def is_free(self) -> bool:
-        """Return whether this instance is idle and available to claim."""
+        """Return whether this instance is idle and available for allocation."""
         return (
             self.state is _EnvState.FREE
             and not self.is_busy
@@ -113,8 +113,8 @@ class _HostedEnv:
 
     @property
     def is_active(self) -> bool:
-        """Return whether this instance is currently leased by a live client."""
-        return self.state is _EnvState.LEASED and self.owner_lease_id is not None
+        """Return whether this instance is currently allocated to a live client."""
+        return self.state is _EnvState.ALLOCATED and self.owner_id is not None
 
     @property
     def is_releasing(self) -> bool:
@@ -128,14 +128,14 @@ class _HostedEnv:
             self._active_tasks or self._cleanup_tasks or self._active_thread_futs
         )
 
-    def claim(self, lease_id: str) -> None:
-        """Transition this hosted environment from ``FREE`` to ``LEASED``."""
+    def allocate(self, client_id: str) -> None:
+        """Transition this hosted environment from ``FREE`` to ``ALLOCATED``."""
         if not self.is_free:
             raise RuntimeError(
-                f"Cannot claim env[{self.env_index}] in state {self.state.value!r}."
+                f"Cannot allocate env[{self.env_index}] in state {self.state.value!r}."
             )
-        self.state = _EnvState.LEASED
-        self.owner_lease_id = lease_id
+        self.state = _EnvState.ALLOCATED
+        self.owner_id = client_id
 
     def _notify_idle_if_ready(self) -> None:
         if (
@@ -266,12 +266,22 @@ class _HostedEnv:
             self.executor = None
 
 
+@dataclass
+class _Allocation:
+    """Active client ownership record binding one ``client_id`` to one hosted env instance."""
+
+    client_id: str
+    env_index: int
+    group_id: str | None = None
+    last_heartbeat: float = field(default_factory=time.monotonic)
+
+
 @dataclass(frozen=True)
 class _EnvOpSnapshot:
     """Immutable runtime pointers captured under the pool lock for one active RPC."""
 
     entry: _HostedEnv
-    generation: int
+    allocation: _Allocation
     env: Any | None
     env_layers: tuple[Any, ...]
     sandbox: Sandbox | None
@@ -293,27 +303,8 @@ class _EnvTeardown:
     tasks_to_cancel: tuple[asyncio.Task[Any], ...] = ()
 
 
-@dataclass
-class _LeaseRecord:
-    """Active client ownership record binding one ``lease_id`` to one hosted env instance."""
-
-    lease_id: str
-    env_index: int
-    generation: int = 0
-    group_id: str | None = None
-    last_heartbeat: float = field(default_factory=time.monotonic)
-
-
-@dataclass
-class _PendingFork:
-    """In-flight fork request whose branch IDs may be released before claim."""
-
-    branch_ids: tuple[str, ...]
-    cancelled: bool = False
-
-
 class EnvPool:
-    """Single-owner pool tracking hosted env instances, ownership records, and expiry."""
+    """Single-owner pool tracking hosted env instances, allocations, and idle reclamation."""
 
     CANCELLED_GROUP_TTL_S: float = 60.0
     MAX_CANCELLED_GROUPS: int = 4096
@@ -323,18 +314,16 @@ class EnvPool:
         *,
         name: str,
         manifest_physical: bool,
-        lease_ttl_s: float | None = None,
+        idle_timeout_s: float | None = None,
     ) -> None:
         self.name: str = name
         self.manifest_physical: bool = manifest_physical
-        self.lease_ttl_s: float | None = lease_ttl_s
+        self.idle_timeout_s: float | None = idle_timeout_s
 
         self.lock: asyncio.Lock = asyncio.Lock()
         self.envs: list[_HostedEnv] = []
-        self.leases: dict[str, _LeaseRecord] = {}
+        self.allocations: dict[str, _Allocation] = {}
         self.cancelled_groups: dict[str, float] = {}
-        self.pending_forks: dict[str, _PendingFork] = {}
-        self.lease_gen: int = 0
         self.server_cancelled_tasks: set[asyncio.Task[Any]] = set()
         self.reaper_task: asyncio.Task[None] | None = None
         self.closed: bool = False
@@ -387,15 +376,8 @@ class EnvPool:
             "paused_envs": sum(1 for e in self.envs if e.paused),
         }
 
-    def parse_lease_request(
-        self, payload: Any
-    ) -> tuple[dict[str, Any], str, int | None]:
-        """Parse ``body``, ``lease_id``, and validated optional ``env_index``."""
-        body = dict(payload) if isinstance(payload, Mapping) else {}
-        lease_id = str(body.get("lease_id") or "")
-        raw_idx = body.get("env_index")
-        if raw_idx is None:
-            return body, lease_id, None
+    def validate_env_index(self, raw_idx: Any) -> int:
+        """Validate and convert an ``env_index`` field against hosted pool bounds."""
         if isinstance(raw_idx, bool):
             raise RPCError(400, f"Expected integer env_index, got {raw_idx!r}.")
         try:
@@ -409,121 +391,250 @@ class EnvPool:
                 400,
                 f"env_index {env_index} out of range [0, {len(self.envs)}).",
             )
-        return body, lease_id, env_index
+        return env_index
 
-    def resolve_owned_env_locked(
-        self, lease_id: str, env_index: int | None
-    ) -> tuple[_LeaseRecord, _HostedEnv, bool]:
-        """Validate ``lease_id`` ownership under ``lock`` and return ``(record, entry, created)``."""
-        if not lease_id:
-            raise RPCError(400, "Missing 'lease_id' in request.")
-        created_lease = False
-        rec = self.leases.get(lease_id)
-        if rec is None:
-            if env_index is not None and 0 <= env_index < len(self.envs):
-                entry = self.envs[env_index]
-                if entry.env is None and entry.sandbox is None:
-                    raise RPCError(
-                        404,
-                        f"Environment index {env_index} is not initialized; call reset() first.",
-                    )
-                if entry.is_free:
-                    self.lease_gen += 1
-                    entry.claim(lease_id)
-                    rec = _LeaseRecord(
-                        lease_id=lease_id,
-                        env_index=env_index,
-                        generation=self.lease_gen,
-                    )
-                    self.leases[lease_id] = rec
-                    created_lease = True
-                else:
-                    raise RPCError(
-                        409,
-                        f"Environment index {env_index} is currently owned by another active lease.",
-                    )
-            else:
+    def parse_client_request(
+        self, payload: Any
+    ) -> tuple[dict[str, Any], str, int | None]:
+        """Parse ``body``, ``client_id``, and validated optional ``env_index``."""
+        body = dict(payload) if isinstance(payload, Mapping) else {}
+        client_id = str(body.get("client_id") or "")
+        raw_idx = body.get("env_index")
+        if raw_idx is None:
+            return body, client_id, None
+        return body, client_id, self.validate_env_index(raw_idx)
+
+    def check_cancelled_group_locked(
+        self, group_id: Any, *, op_name: str
+    ) -> str | None:
+        """Validate ``group_id`` against recent ``cancel_group`` tombstones under ``lock``."""
+        if group_id is None:
+            return None
+        gid_str = str(group_id)
+        cancelled_at = self.cancelled_groups.get(gid_str)
+        if cancelled_at is not None:
+            if time.monotonic() - cancelled_at < self.CANCELLED_GROUP_TTL_S:
                 raise RPCError(
-                    404,
-                    f"Lease {lease_id!r} is not active; call reset() first.",
+                    410,
+                    f"Group {gid_str!r} was cancelled; rejecting late {op_name}.",
                 )
-        rec.last_heartbeat = time.monotonic()
-        if env_index is not None and env_index != rec.env_index:
-            raise RPCError(
-                409,
-                f"Lease {lease_id!r} does not own environment index {env_index}.",
-            )
-        return rec, self.envs[rec.env_index], created_lease
+            self.cancelled_groups.pop(gid_str, None)
+        return gid_str
 
-    def claim_for_reset_locked(
+    def is_allocation_live_locked(self, alloc: _Allocation, entry: _HostedEnv) -> bool:
+        """Return whether ``alloc`` is still the exact live ownership record on ``entry``."""
+        return (
+            self.allocations.get(alloc.client_id) is alloc
+            and entry.state is _EnvState.ALLOCATED
+            and entry.owner_id == alloc.client_id
+        )
+
+    def allocate_locked(
         self,
-        lease_id: str,
-        env_index: int | None,
+        client_id: str,
+        env_index: int | None = None,
         *,
-        group_id: Any,
-    ) -> tuple[_LeaseRecord, _HostedEnv, bool]:
-        """Claim or validate ownership for ``/reset`` under ``lock``."""
-        created_lease = False
-        if group_id is not None:
-            gid_str = str(group_id)
-            cancelled_at = self.cancelled_groups.get(gid_str)
-            if cancelled_at is not None:
-                if time.monotonic() - cancelled_at < self.CANCELLED_GROUP_TTL_S:
-                    raise RPCError(
-                        410,
-                        f"Group {gid_str!r} was cancelled; rejecting late /reset.",
-                    )
-                self.cancelled_groups.pop(gid_str, None)
+        group_id: Any = None,
+        require_initialized: bool = False,
+    ) -> tuple[_Allocation, _HostedEnv]:
+        """Allocate or confirm one hosted environment for ``client_id`` under ``lock``."""
+        if self.closed:
+            raise RPCError(503, f"EnvServer({self.name}) is closing.")
+        if not client_id:
+            raise RPCError(400, "Missing 'client_id' in /allocate request.")
+        gid_str = self.check_cancelled_group_locked(group_id, op_name="/allocate")
 
-        existing = self.leases.get(lease_id)
+        existing = self.allocations.get(client_id)
         if existing is not None:
             if env_index is not None and existing.env_index != env_index:
                 raise RPCError(
                     409,
-                    f"Lease {lease_id!r} already owns environment "
+                    f"Client {client_id!r} already owns environment "
                     f"{existing.env_index}, cannot switch to {env_index}.",
                 )
+            entry = self.envs[existing.env_index]
+            if require_initialized and entry.env is None and entry.sandbox is None:
+                raise RPCError(
+                    404,
+                    f"Environment index {entry.env_index} is not initialized; "
+                    "call reset() first.",
+                )
             existing.last_heartbeat = time.monotonic()
-            if group_id is not None:
-                existing.group_id = str(group_id)
+            if gid_str is not None:
+                existing.group_id = gid_str
+            return existing, entry
+
+        if env_index is not None:
+            candidate = self.envs[env_index]
+            if not candidate.is_free:
+                raise RPCError(
+                    409,
+                    f"Environment index {env_index} is already allocated to another client.",
+                )
+            if (
+                require_initialized
+                and candidate.env is None
+                and candidate.sandbox is None
+            ):
+                raise RPCError(
+                    404,
+                    f"Environment index {env_index} is not initialized; call reset() first.",
+                )
+            chosen = candidate
         else:
-            if env_index is not None:
-                candidate = self.envs[env_index]
-                if not candidate.is_free:
+            free_entries = [e for e in self.envs if e.is_free]
+            if require_initialized:
+                ready_free = [
+                    e
+                    for e in free_entries
+                    if e.env is not None or e.sandbox is not None
+                ]
+                if not ready_free:
+                    if not free_entries:
+                        raise RPCError(
+                            409,
+                            f"Requested 1 env but 0 of {len(self.envs)} are free.",
+                        )
                     raise RPCError(
-                        409,
-                        f"Environment index {env_index} is already leased by another client.",
+                        404,
+                        "No initialized environment available; call reset() first.",
                     )
-                chosen_idx = env_index
+                chosen = ready_free[0]
             else:
-                free_ids = [e.env_index for e in self.envs if e.is_free]
-                if not free_ids:
+                if not free_entries:
                     raise RPCError(
                         409,
                         f"Requested 1 env but 0 of {len(self.envs)} are free.",
                     )
-                chosen_idx = free_ids[0]
+                chosen = free_entries[0]
 
-            self.envs[chosen_idx].claim(lease_id)
-            created_lease = True
-            self.lease_gen += 1
-            existing = _LeaseRecord(
-                lease_id=lease_id,
-                env_index=chosen_idx,
-                generation=self.lease_gen,
-                group_id=str(group_id) if group_id is not None else None,
+        chosen.allocate(client_id)
+        alloc = _Allocation(
+            client_id=client_id,
+            env_index=chosen.env_index,
+            group_id=gid_str,
+        )
+        self.allocations[client_id] = alloc
+        return alloc, chosen
+
+    def allocate_batch_locked(
+        self,
+        client_ids: Sequence[str],
+        *,
+        source_client_id: str | None = None,
+        source_env_index: int | None = None,
+        group_id: Any = None,
+    ) -> list[tuple[_Allocation, _HostedEnv]]:
+        """Atomically allocate one free instance per entry in ``client_ids`` under ``lock``."""
+        if self.closed:
+            raise RPCError(503, f"EnvServer({self.name}) is closing.")
+        if not client_ids:
+            raise RPCError(400, "Expected non-empty 'client_ids' in /allocate request.")
+        normalized_ids = [str(cid) for cid in client_ids]
+        if any(not cid for cid in normalized_ids) or len(set(normalized_ids)) != len(
+            normalized_ids
+        ):
+            raise RPCError(
+                400,
+                f"Expected unique non-empty client_ids, got {list(client_ids)!r}.",
             )
-            self.leases[lease_id] = existing
-        return existing, self.envs[existing.env_index], created_lease
+        for cid in normalized_ids:
+            if cid in self.allocations:
+                raise RPCError(409, f"Client {cid!r} is already allocated.")
+
+        effective_group_id = group_id
+        effective_match_num_envs: int | None = None
+        if source_client_id is not None:
+            source_alloc, source_entry = self.resolve_allocated_env_locked(
+                source_client_id, source_env_index
+            )
+            if source_entry.env is None:
+                raise RPCError(
+                    409,
+                    f"Cannot fork environment index {source_entry.env_index}: "
+                    "reset/initialization has not completed yet.",
+                )
+            if self.manifest_physical or _EnvInspector.is_physical(
+                source_entry.env, layers=source_entry.env_layers
+            ):
+                raise RPCError(
+                    400,
+                    f"Cannot fork physical environment {self.name!r}.",
+                )
+            if effective_group_id is None:
+                effective_group_id = source_alloc.group_id
+            effective_match_num_envs = source_entry.num_envs
+
+        gid_str = self.check_cancelled_group_locked(
+            effective_group_id, op_name="/allocate"
+        )
+        free_entries = [
+            e
+            for e in self.envs
+            if e.is_free
+            and (
+                effective_match_num_envs is None
+                or e.num_envs == effective_match_num_envs
+            )
+        ]
+        count = len(normalized_ids)
+        if len(free_entries) < count:
+            if effective_match_num_envs is not None:
+                raise RPCError(
+                    409,
+                    f"Cannot allocate {count} env(s) with num_envs="
+                    f"{effective_match_num_envs}: only {len(free_entries)} "
+                    "matching env instance(s) are free.",
+                )
+            raise RPCError(
+                409,
+                f"Requested {count} env(s) but only {len(free_entries)} of "
+                f"{len(self.envs)} are free.",
+            )
+
+        now = time.monotonic()
+        allocated: list[tuple[_Allocation, _HostedEnv]] = []
+        for cid, entry in zip(normalized_ids, free_entries[:count]):
+            entry.allocate(cid)
+            alloc = _Allocation(
+                client_id=cid,
+                env_index=entry.env_index,
+                group_id=gid_str,
+                last_heartbeat=now,
+            )
+            self.allocations[cid] = alloc
+            allocated.append((alloc, entry))
+        return allocated
+
+    def resolve_allocated_env_locked(
+        self, client_id: str, env_index: int | None
+    ) -> tuple[_Allocation, _HostedEnv]:
+        """Validate existing ``client_id`` ownership under ``lock`` without implicit allocation."""
+        if not client_id:
+            raise RPCError(400, "Missing 'client_id' in request.")
+        alloc = self.allocations.get(client_id)
+        if alloc is None:
+            raise RPCError(
+                404,
+                f"Client {client_id!r} has no active allocation; "
+                "call allocate() or reset() first.",
+            )
+        if env_index is not None and env_index != alloc.env_index:
+            raise RPCError(
+                409,
+                f"Client {client_id!r} does not own environment index {env_index}.",
+            )
+        alloc.last_heartbeat = time.monotonic()
+        return alloc, self.envs[alloc.env_index]
 
     def select_controlled_envs_locked(
         self,
-        lease_id: str,
+        client_id: str,
         env_index: int | None,
         *,
         allow_releasing: bool = False,
     ) -> list[_HostedEnv]:
-        """Resolve hosted envs for ``/stop`` or ``/close_env`` while enforcing ownership."""
+        """Resolve hosted envs for ``/stop``, ``/close_env``, or ``/pause`` while enforcing ownership."""
         if env_index is not None:
             idx = int(env_index)
             if idx < 0 or idx >= len(self.envs):
@@ -533,17 +644,17 @@ class EnvPool:
                 )
             entry = self.envs[idx]
             if (not allow_releasing and entry.is_releasing) or (
-                entry.owner_lease_id is not None and entry.owner_lease_id != lease_id
+                entry.owner_id is not None and entry.owner_id != client_id
             ):
                 raise RPCError(
                     409,
-                    f"Environment index {idx} is owned by another active lease.",
+                    f"Environment index {idx} is allocated to another client.",
                 )
             return [entry]
-        rec = self.leases.get(lease_id)
-        if rec is None:
+        alloc = self.allocations.get(client_id)
+        if alloc is None:
             return []
-        return [self.envs[rec.env_index]]
+        return [self.envs[alloc.env_index]]
 
     def detach_env_locked(
         self,
@@ -556,12 +667,12 @@ class EnvPool:
         """Detach ``entry`` ownership and resources synchronously under ``lock``.
 
         Transitions ``entry.state`` to ``RELEASING`` whenever active work or async
-        teardown exists so no new client can claim the instance until it is truly idle.
+        teardown exists so no new client can allocate the instance until it is truly idle.
         """
         if entry.state is _EnvState.RELEASING:
             return None
         was_forked = entry.is_forked
-        entry.owner_lease_id = None
+        entry.owner_id = None
         entry.step_count = 0
         entry.last_options = None
         entry.sandbox_task = None
@@ -595,7 +706,7 @@ class EnvPool:
             entry.env = None
             entry.env_layers = ()
         # Hosting sandboxes share entry.env's lifetime; keep them attached while
-        # the hosted instance stays warm across leases and detach only on close.
+        # the hosted instance stays warm across allocations and detach only on close.
         detach_sb = entry.sandbox is not None and (
             close_env or entry.sandbox_mode is SandboxMode.INJECT
         )
@@ -631,32 +742,17 @@ class EnvPool:
             tasks_to_cancel=tuple(tasks_to_cancel),
         )
 
-    def detach_lease_locked(
+    def detach_client_locked(
         self,
-        lease_id: str,
+        client_id: str,
     ) -> tuple[int, list[_EnvTeardown]]:
-        """Detach ``lease_id`` (active lease or pending fork claim) under ``lock``."""
-        pending_fork = self.pending_forks.pop(lease_id, None)
-        if pending_fork is not None:
-            pending_fork.cancelled = True
-
-        record = self.leases.pop(lease_id, None)
-        if record is not None:
-            entry = self.envs[record.env_index]
-            if entry.owner_lease_id != lease_id:
-                return (1 if pending_fork is not None else 0), []
-        else:
-            matched = next(
-                (
-                    e
-                    for e in self.envs
-                    if e.state is _EnvState.LEASED and e.owner_lease_id == lease_id
-                ),
-                None,
-            )
-            if matched is None:
-                return (1 if pending_fork is not None else 0), []
-            entry = matched
+        """Detach ``client_id``'s active allocation under ``lock``."""
+        alloc = self.allocations.pop(client_id, None)
+        if alloc is None:
+            return 0, []
+        entry = self.envs[alloc.env_index]
+        if entry.owner_id != client_id:
+            return 0, []
 
         proc_env = (
             _EnvInspector.find_process_env(entry.env, layers=entry.env_layers)
@@ -667,7 +763,7 @@ class EnvPool:
             self.manifest_physical
             or _EnvInspector.is_physical(entry.env, layers=entry.env_layers)
         )
-        # Retire on lease end whenever the instance cannot safely stay warm:
+        # Retire on release whenever the instance cannot safely stay warm:
         # exec sandboxes, forked branches, physical hardware, busy cooperative-stop
         # instances (so Phase 1 interrupts them cleanly), or unhealthy ProcessEnvs.
         has_busy_stop = (
@@ -698,7 +794,7 @@ class EnvPool:
         self,
         group_id: str,
     ) -> tuple[int, list[_EnvTeardown]]:
-        """Record a cancelled-group tombstone and detach all active leases in ``group_id``."""
+        """Record a cancelled-group tombstone and detach all active allocations in ``group_id``."""
         now = time.monotonic()
         self.cancelled_groups.pop(group_id, None)
         self.cancelled_groups[group_id] = now
@@ -713,20 +809,19 @@ class EnvPool:
                     self.cancelled_groups.pop(oldest_gid, None)
                 else:
                     break
-        matching = [lid for lid, rec in self.leases.items() if rec.group_id == group_id]
+        matching = [
+            cid for cid, alloc in self.allocations.items() if alloc.group_id == group_id
+        ]
         cancelled = 0
         cancel_work: list[_EnvTeardown] = []
-        for lid in matching:
-            rel, work = self.detach_lease_locked(lid)
+        for cid in matching:
+            rel, work = self.detach_client_locked(cid)
             cancelled += rel
             cancel_work.extend(work)
         return cancelled, cancel_work
 
     def detach_all_locked(self) -> list[_EnvTeardown]:
-        """Cancel pending forks and detach every hosted env instance for shutdown."""
-        for pf in self.pending_forks.values():
-            pf.cancelled = True
-        self.pending_forks.clear()
+        """Detach every hosted env instance for server shutdown."""
         close_work: list[_EnvTeardown] = []
         for entry in self.envs:
             td = self.detach_env_locked(
@@ -738,12 +833,12 @@ class EnvPool:
                 close_work.append(td)
         return close_work
 
-    def heartbeat_locked(self, lease_id: str) -> bool:
-        """Refresh ``last_heartbeat`` for an active ``lease_id`` under ``lock``."""
-        rec = self.leases.get(lease_id)
-        if rec is None:
+    def heartbeat_locked(self, client_id: str) -> bool:
+        """Refresh ``last_heartbeat`` for an active ``client_id`` under ``lock``."""
+        alloc = self.allocations.get(client_id)
+        if alloc is None:
             return False
-        rec.last_heartbeat = time.monotonic()
+        alloc.last_heartbeat = time.monotonic()
         return True
 
     async def await_tracked_op(
@@ -751,12 +846,15 @@ class EnvPool:
         entry: _HostedEnv,
         coro: Awaitable[_ResultT],
         *,
-        lease_id: str | None = None,
+        extra_entries: Sequence[_HostedEnv] = (),
+        client_id: str | None = None,
         cancelled_status: int = 409,
     ) -> _ResultT:
         """Run ``coro`` in a tracked child task so server teardown cancels only this op."""
         op_task: asyncio.Task[_ResultT] = asyncio.create_task(coro)  # type: ignore[arg-type]
-        entry.register_task(op_task)
+        tracked = (entry, *extra_entries)
+        for tracked_entry in tracked:
+            tracked_entry.register_task(op_task)
         try:
             return await op_task
         except asyncio.CancelledError:
@@ -767,63 +865,65 @@ class EnvPool:
                     await asyncio.shield(op_task)
             if server_cancelled:
                 detail = (
-                    f"Lease {lease_id!r} was cancelled or released while operation was running."
-                    if lease_id
+                    f"Allocation for client {client_id!r} was cancelled or released "
+                    "while operation was running."
+                    if client_id
                     else f"Environment index {entry.env_index} was released while operation was running."
                 )
                 raise RPCError(cancelled_status, detail) from None
             raise
         finally:
             self.server_cancelled_tasks.discard(op_task)
-            entry.unregister_task(op_task)
+            for tracked_entry in tracked:
+                tracked_entry.unregister_task(op_task)
 
     def start_reaper(
         self,
         *,
         on_expired: Callable[[_EnvTeardown], Any],
     ) -> None:
-        """Start the background expiry loop when ``lease_ttl_s`` is configured."""
-        if self.lease_ttl_s is None:
+        """Start the background idle-reclamation loop when ``idle_timeout_s`` is configured."""
+        if self.idle_timeout_s is None:
             return
         self.reaper_task = asyncio.create_task(
-            self._reap_expired_leases_loop(on_expired=on_expired)
+            self._reap_expired_allocations_loop(on_expired=on_expired)
         )
 
     async def stop_reaper(self) -> None:
-        """Cancel and await the background expiry loop if running."""
+        """Cancel and await the background idle-reclamation loop if running."""
         if self.reaper_task is not None:
             self.reaper_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self.reaper_task
             self.reaper_task = None
 
-    async def _reap_expired_leases_loop(
+    async def _reap_expired_allocations_loop(
         self,
         *,
         on_expired: Callable[[_EnvTeardown], Any],
     ) -> None:
-        ttl = self.lease_ttl_s
-        if ttl is None:
+        timeout = self.idle_timeout_s
+        if timeout is None:
             return
-        interval = max(0.2, min(5.0, ttl / 3.0))
+        interval = max(0.2, min(5.0, timeout / 3.0))
         while not self.closed:
             await asyncio.sleep(interval)
             now = time.monotonic()
             reap_work: list[_EnvTeardown] = []
             async with self.lock:
                 expired = [
-                    lid
-                    for lid, rec in self.leases.items()
-                    if (now - rec.last_heartbeat) > ttl
+                    cid
+                    for cid, alloc in self.allocations.items()
+                    if (now - alloc.last_heartbeat) > timeout
                 ]
-                for lid in expired:
+                for cid in expired:
                     logger.warning(
-                        "EnvServer(%s) reaping expired lease %r after %.1fs idle",
+                        "EnvServer(%s) reclaiming idle allocation for client %r after %.1fs",
                         self.name,
-                        lid,
-                        ttl,
+                        cid,
+                        timeout,
                     )
-                    _, work = self.detach_lease_locked(lid)
+                    _, work = self.detach_client_locked(cid)
                     reap_work.extend(work)
             for td in reap_work:
                 on_expired(td)
