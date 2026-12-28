@@ -44,12 +44,18 @@ It prints findings in the shared format of [README.md](../README.md#findings):
 | `code/license` | major or minor | a new Python file without `# Copyright <year> The RLinf Authors.` (major), or with a year other than the current one (minor) |
 | `code/ci-filter` | major | a changed file that CI's `filter-coverage-test` would reject |
 | `code/defensive-attr-probe` | major or minor | an added `hasattr` or 3-arg `getattr(..., default)` in `rlinf/` product code (`major` when probing `self`, `minor` otherwise — reserve for optional external/runtime-version APIs, never to appease mocks/stubs) |
+| `code/frame-hack` | major | call-frame inspection (`sys._getframe`, `inspect.currentframe`, `inspect.stack`) in `rlinf/` product code |
+| `code/path-layout-hack` | major | repo-layout or `PYTHONPATH` heuristics (`Path(__file__)...parents[N]`, nested `dirname`, `PYTHONPATH` mutation, `site-packages` string checks) that break wheel installs |
+| `code/string-type-sniff` | minor | comparing `type(x).__module__`/`__name__` to strings instead of using `isinstance` or polymorphism |
+| `code/signature-sniff` | minor | added `inspect.signature` parameter-name sniffing in `rlinf/` instead of OOP encapsulation (`metaclass.__call__`, `__new__`, subclassing) |
+| `code/cross-private-access` | minor | reaching into another class's `_` private member across modules (`OtherClass._attr`) |
+| `code/hardcoded-name-set` | minor | large hardcoded identifier/module lists (`>= 8` items) that mirror another class, dataclass, or package instead of deriving dynamically |
 | `code/test-layout` | minor | a new file in `tests/unit_tests/` |
 
 Then go through what a script cannot decide, for every changed function, compared with its version on `main`. [mistakes.md](mistakes.md) lists the concrete forms these take:
 
 - [ ] The change extends an existing mechanism; shared code gains no branch that names a model, env, or accelerator (patterns.md § Generalize; don't special-case, § Contain component code).
-- [ ] Each resource has one owner, the fix solves the root cause at the owning layer rather than stacking symptom patches, and no brittle string-parsing or ad-hoc heuristics replace explicit data structures or parsers (§ Small abstractions with one owner, § Fix at the owning layer).
+- [ ] Each resource has one owner, class internals stay encapsulated inside the owning class (`metaclass.__call__`, `__new__`, subclasses, or `@` decorators rather than external signature sniffing, cross-module `_` access, or hardcoded mirror lists), proxies expose only the public methods they actually support, and no layout/frame/string-type heuristics replace standard Python packaging or explicit types (§ Small abstractions with one owner, § Fix at the owning layer).
 - [ ] Public APIs are minimal and intuitive for a first-time caller, with no protection code for states the caller cannot produce, no artificial sandbox/registration boilerplate, and boundary-only validation (§ Small abstractions with one owner, § No unnecessary protection code).
 - [ ] Behavior is preserved on every affected backend, env, model, and task, or the difference is named, documented, and tested (§ Preserve behavior).
 - [ ] No new function, field, or config key without a caller or consumer, and no changed line that does not serve the change.

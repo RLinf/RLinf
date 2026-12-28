@@ -41,6 +41,7 @@ from omegaconf import OmegaConf
 
 import rlinf.scheduler.hardware.accelerators.iluvatar_gpu as iluvatar_module
 import rlinf.scheduler.hardware.accelerators.intel_gpu as intel_module
+import rlinf.scheduler.hardware.accelerators.kunlun_xpu as kunlun_module
 import rlinf.scheduler.hardware.accelerators.nvidia_gpu as nv_module
 from rlinf.scheduler import (
     AcceleratorType,
@@ -56,6 +57,7 @@ from rlinf.scheduler.cluster.utils import DistributedRayLogCollector
 from rlinf.scheduler.hardware import AcceleratorUtil
 from rlinf.scheduler.hardware.accelerators.iluvatar_gpu import IluvatarGPUManager
 from rlinf.scheduler.hardware.accelerators.intel_gpu import IntelGPUManager
+from rlinf.scheduler.hardware.accelerators.kunlun_xpu import KunlunXPUManager
 from rlinf.scheduler.hardware.accelerators.nvidia_gpu import NvidiaGPUManager
 from rlinf.scheduler.manager.command_manager import CommandManager
 from rlinf.scheduler.manager.manager import Manager
@@ -2680,7 +2682,6 @@ def test_shutdown_workers_parallel_uses_batched_liveness_check():
         mock.patch(
             "ray.get_actor", side_effect=ValueError("released")
         ) as get_actor_mock,
-        mock.patch("ray.util.state.list_actors", return_value=[]),
         mock.patch.object(
             Worker,
             "list_alive_worker_names",
@@ -2703,6 +2704,8 @@ def test_shutdown_workers_parallel_uses_batched_liveness_check():
     assert kill_mock.call_args_list == [mock.call(w0), mock.call(w1)]
     assert list_alive_mock.call_count == 3
     assert get_actor_mock.call_args_list == [
+        mock.call(name="parallel_shutdown_group:0", namespace=Cluster.NAMESPACE),
+        mock.call(name="parallel_shutdown_group:1", namespace=Cluster.NAMESPACE),
         mock.call("parallel_shutdown_group:0", namespace=Cluster.NAMESPACE),
         mock.call("parallel_shutdown_group:1", namespace=Cluster.NAMESPACE),
     ]
@@ -2796,12 +2799,9 @@ def test_worker_manager_liveness_loop_batches_and_confirms_deaths():
         wm._liveness_stop_event.set()
         return True
 
-    def _confirm_list_actors(filters=None, **_kwargs):
+    def _confirm_via_gcs(name: str) -> bool:
         # BatchGroup:2 is transiently RESTARTING (still non-DEAD); BatchGroup:1 is DEAD.
-        names = [v for k, _, v in (filters or []) if k == "NAME"]
-        if names == ["BatchGroup:2"]:
-            return [{"name": "BatchGroup:2"}]
-        return []
+        return name == "BatchGroup:2"
 
     with (
         mock.patch.object(
@@ -2809,8 +2809,8 @@ def test_worker_manager_liveness_loop_batches_and_confirms_deaths():
             "list_alive_worker_names",
             return_value={"BatchGroup:0"},
         ) as batch_mock,
-        mock.patch(
-            "ray.util.state.list_actors", side_effect=_confirm_list_actors
+        mock.patch.object(
+            Worker, "_check_worker_alive_via_gcs", side_effect=_confirm_via_gcs
         ) as confirm_mock,
         mock.patch.object(
             wm,
@@ -2827,7 +2827,10 @@ def test_worker_manager_liveness_loop_batches_and_confirms_deaths():
 
     batch_mock.assert_called_once()
     # Alive BatchGroup:0 was NOT individually queried; only missing candidates were confirmed.
-    assert confirm_mock.call_count == 2
+    assert confirm_mock.call_args_list == [
+        mock.call("BatchGroup:1"),
+        mock.call("BatchGroup:2"),
+    ]
     assert unregistered == [(dead_addr, "u1")]
 
     # When dashboard/State API is unavailable (list_alive_worker_names -> None),
@@ -3373,3 +3376,227 @@ def test_port_lock_abstract_unix_socket_cross_process_and_exit_release():
             os.waitpid(pid, 0)
     finally:
         lock.close()
+
+
+class TestXprofilerProfiling:
+    @pytest.fixture(autouse=True)
+    def reset_state(self, monkeypatch):
+        monkeypatch.setattr(kunlun_module, "_kunlun_profiling_active", False)
+        monkeypatch.setenv("XPU_ENABLE_PROFILER_TRACING", "1")
+        monkeypatch.setenv("XPROFILER_PYBIND_DISABLE_DEVICES", "0")
+        self.nvtx = mock.Mock()
+        with (
+            patch("torch.cuda.nvtx.range_push", self.nvtx.range_push),
+            patch("torch.cuda.nvtx.range_pop", self.nvtx.range_pop),
+        ):
+            yield
+
+    def test_start_stop_are_idempotent(self):
+        assert not KunlunXPUManager.is_profiling_active()
+
+        KunlunXPUManager.stop_profiling()
+        KunlunXPUManager.start_profiling(step_idx=3)
+        KunlunXPUManager.start_profiling(step_idx=3)
+        assert KunlunXPUManager.is_profiling_active()
+
+        KunlunXPUManager.stop_profiling()
+        KunlunXPUManager.stop_profiling()
+        assert not KunlunXPUManager.is_profiling_active()
+
+        KunlunXPUManager.start_profiling(step_idx=5)
+        KunlunXPUManager.stop_profiling()
+
+        assert self.nvtx.mock_calls == [
+            mock.call.range_push("rlinf/profile/step_3"),
+            mock.call.range_pop(),
+            mock.call.range_push("rlinf/profile/step_5"),
+            mock.call.range_pop(),
+        ]
+
+    @pytest.mark.parametrize("operation", ["start", "stop"])
+    def test_api_failure_preserves_annotation_state(self, operation):
+        if operation == "stop":
+            KunlunXPUManager.start_profiling()
+            self.nvtx.range_pop.side_effect = RuntimeError("expected")
+            action = KunlunXPUManager.stop_profiling
+        else:
+            self.nvtx.range_push.side_effect = RuntimeError("expected")
+            action = KunlunXPUManager.start_profiling
+        with pytest.raises(RuntimeError, match="expected"):
+            action()
+        assert KunlunXPUManager.is_profiling_active() == (operation == "stop")
+
+    def test_start_ignores_workers_without_tracing(self, monkeypatch):
+        monkeypatch.delenv("XPU_ENABLE_PROFILER_TRACING")
+
+        KunlunXPUManager.start_profiling(step_idx=3)
+
+        assert not KunlunXPUManager.is_profiling_active()
+        assert self.nvtx.mock_calls == []
+
+    def test_range_is_transparent_when_inactive(self):
+        with KunlunXPUManager.profiling_range("inactive"):
+            result = 42
+
+        assert result == 42
+        assert self.nvtx.mock_calls == []
+
+    def test_range_emits_nvtx_only_while_active(self):
+        KunlunXPUManager.start_profiling()
+        with KunlunXPUManager.profiling_range("actor/train"):
+            pass
+        KunlunXPUManager.stop_profiling()
+        with KunlunXPUManager.profiling_range("actor/after"):
+            pass
+
+        assert self.nvtx.mock_calls == [
+            mock.call.range_push("rlinf/profile/step"),
+            mock.call.range_push("actor/train"),
+            mock.call.range_pop(),
+            mock.call.range_pop(),
+        ]
+
+    def test_nested_ranges_close_on_exception(self):
+        KunlunXPUManager.start_profiling()
+        self.nvtx.reset_mock()
+
+        with pytest.raises(ValueError, match="expected"):
+            with KunlunXPUManager.profiling_range("outer"):
+                with KunlunXPUManager.profiling_range("inner"):
+                    raise ValueError("expected")
+
+        assert self.nvtx.mock_calls == [
+            mock.call.range_push("outer"),
+            mock.call.range_push("inner"),
+            mock.call.range_pop(),
+            mock.call.range_pop(),
+        ]
+
+
+class TestKunlunXPUDeviceDetection:
+    @staticmethod
+    def _install_fake_xpuml(
+        monkeypatch,
+        *,
+        init_side_effect=None,
+        count_return_value=8,
+        count_side_effect=None,
+        shutdown_side_effect=None,
+    ):
+        fake_xpuml = ModuleType("xpuml")
+        fake_xpuml.xpumlInit = mock.Mock(side_effect=init_side_effect)
+        fake_xpuml.xpumlDeviceGetCount = mock.Mock(
+            return_value=count_return_value,
+            side_effect=count_side_effect,
+        )
+        fake_xpuml.xpumlShutdown = mock.Mock(side_effect=shutdown_side_effect)
+        monkeypatch.setitem(sys.modules, "xpuml", fake_xpuml)
+        return fake_xpuml
+
+    def test_get_num_devices_returns_count_and_shuts_down_once(self, monkeypatch):
+        fake_xpuml = self._install_fake_xpuml(monkeypatch, count_return_value=8)
+
+        assert KunlunXPUManager.get_num_devices() == 8
+        fake_xpuml.xpumlInit.assert_called_once_with()
+        fake_xpuml.xpumlDeviceGetCount.assert_called_once_with()
+        fake_xpuml.xpumlShutdown.assert_called_once_with()
+
+    def test_get_num_devices_returns_zero_on_count_error_and_shuts_down_once(
+        self, monkeypatch
+    ):
+        fake_xpuml = self._install_fake_xpuml(
+            monkeypatch, count_side_effect=RuntimeError("count failed")
+        )
+
+        assert KunlunXPUManager.get_num_devices() == 0
+        fake_xpuml.xpumlInit.assert_called_once_with()
+        fake_xpuml.xpumlShutdown.assert_called_once_with()
+
+    def test_get_num_devices_ignores_shutdown_error_after_count_succeeds(
+        self, monkeypatch
+    ):
+        fake_xpuml = self._install_fake_xpuml(
+            monkeypatch,
+            count_return_value=8,
+            shutdown_side_effect=RuntimeError("shutdown failed"),
+        )
+
+        assert KunlunXPUManager.get_num_devices() == 8
+        fake_xpuml.xpumlInit.assert_called_once_with()
+        fake_xpuml.xpumlDeviceGetCount.assert_called_once_with()
+        fake_xpuml.xpumlShutdown.assert_called_once_with()
+
+    def test_get_num_devices_skips_shutdown_when_init_fails(self, monkeypatch):
+        fake_xpuml = self._install_fake_xpuml(
+            monkeypatch, init_side_effect=RuntimeError("init failed")
+        )
+
+        assert KunlunXPUManager.get_num_devices() == 0
+        fake_xpuml.xpumlInit.assert_called_once_with()
+        fake_xpuml.xpumlDeviceGetCount.assert_not_called()
+        fake_xpuml.xpumlShutdown.assert_not_called()
+
+
+def test_check_worker_alive_uses_gcs_without_dashboard_list_actors(cluster):
+    """Worker.check_worker_alive queries GCS directly without hitting dashboard HTTP."""
+    actor_name = f"gcs-liveness-probe-{uuid.uuid4().hex[:8]}"
+
+    @ray.remote
+    class _ProbeActor:
+        def ping(self) -> bool:
+            return True
+
+    handle = _ProbeActor.options(name=actor_name, namespace=Cluster.NAMESPACE).remote()
+    assert ray.get(handle.ping.remote()) is True
+
+    with patch(
+        "ray.util.state.list_actors",
+        side_effect=AssertionError("check_worker_alive must not call list_actors"),
+    ):
+        assert Worker.check_worker_alive(actor_name) is True
+        assert Worker.check_worker_alive(f"{actor_name}-missing") is False
+
+        ray.kill(handle)
+        deadline = time.monotonic() + 10.0
+        while Worker.check_worker_alive(actor_name) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert Worker.check_worker_alive(actor_name) is False
+
+
+def test_command_manager_get_command_timeout_wakeup_and_supersede():
+    """CommandManager.get_command(timeout=...) returns None on idle, wakes on put, and isolates incarnations."""
+    from rlinf.scheduler.manager.command_manager import CommandManager
+
+    async def _run() -> None:
+        cm = CommandManager()
+        addr = WorkerAddress("cmd_timeout_worker", 0)
+        await cm.register_worker(addr, unique_id="uid-1", generation=1)
+
+        # Idle timeout returns None and removes the empty queue entry.
+        assert await cm.get_command(addr, timeout=0.03) is None
+        assert addr not in cm._request_queue_map
+
+        # Concurrent waiter wakes promptly when a command arrives.
+        waiter = asyncio.create_task(cm.get_command(addr, timeout=5.0))
+        await asyncio.sleep(0.01)
+        cmd1 = WorkerCMD(id="c1", function_name="ping", no_return=True)
+        await cm.put_command(addr, cmd1)
+        assert await waiter is cmd1
+
+        # Superseding an incarnation while an old waiter is pending on queue1 must
+        # not drop queue2 when the old waiter exits on timeout.
+        old_waiter = asyncio.create_task(cm.get_command(addr, timeout=0.05))
+        await asyncio.sleep(0.01)
+        await cm.register_worker(addr, unique_id="uid-2", generation=2)
+        cmd2 = WorkerCMD(
+            id="c2",
+            function_name="ping",
+            no_return=True,
+            target_unique_id="uid-2",
+            target_generation=2,
+        )
+        await cm.put_command(addr, cmd2)
+        assert await old_waiter is None
+        assert await cm.get_command(addr, timeout=0.5) is cmd2
+
+    asyncio.run(_run())

@@ -389,7 +389,7 @@ class StreamedAdamW(torch.optim.AdamW):
 
     DEFAULT_CHUNK_BYTES = 256 << 20
     STAGING_SLOTS = 3
-    _HOST_FP32_STATE_KEYS = ("exp_avg", "exp_avg_sq", "fp32_master_param")
+    HOST_FP32_STATE_KEYS = ("exp_avg", "exp_avg_sq", "fp32_master_param")
 
     def __init__(
         self,
@@ -572,7 +572,7 @@ class StreamedAdamW(torch.optim.AdamW):
                 if "step" in stripped_state:
                     extracted["step"] = self._coerce_step(stripped_state.pop("step"))
                 is_fp32_param = to_local_if_dtensor(param).dtype == torch.float32
-                for key in self._HOST_FP32_STATE_KEYS:
+                for key in self.HOST_FP32_STATE_KEYS:
                     value = stripped_state.pop(key, None)
                     if key == "fp32_master_param" and is_fp32_param:
                         continue

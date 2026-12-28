@@ -29,8 +29,7 @@ from omegaconf.dictconfig import DictConfig
 
 # Register built-in physical robots before parsing cluster hardware configs.
 import rlinf.robotics.robots  # noqa: F401
-from rlinf.envs import SupportedEnvType
-from rlinf.envs.layout import EnvLayout, EnvSpec, resolve_env_worker_interpreter
+from rlinf.envs.layout import EnvLayout, EnvSpec
 from rlinf.scheduler.cluster import Cluster, load_user_extension_module
 from rlinf.scheduler.placement import ComponentPlacement
 from rlinf.utils.fsdp_config import validate_fsdp_wrapper_config
@@ -872,6 +871,33 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
         cfg.fsdp_config.enable_gradient_accumulation = cfg.fsdp_config.get(
             "enable_gradient_accumulation", False
         )
+        cfg.fsdp_config.async_save = cfg.fsdp_config.get("async_save", False)
+        if not isinstance(cfg.fsdp_config.async_save, bool):
+            raise ValueError(
+                "fsdp_config.async_save must be a boolean, "
+                f"got {cfg.fsdp_config.async_save!r}."
+            )
+        cfg.fsdp_config.async_save_pinned_memory = cfg.fsdp_config.get(
+            "async_save_pinned_memory", True
+        )
+        if not isinstance(cfg.fsdp_config.async_save_pinned_memory, bool):
+            raise ValueError(
+                "fsdp_config.async_save_pinned_memory must be a boolean, "
+                f"got {cfg.fsdp_config.async_save_pinned_memory!r}."
+            )
+        cfg.fsdp_config.async_save_thread_count = cfg.fsdp_config.get(
+            "async_save_thread_count", 1
+        )
+        if (
+            not isinstance(cfg.fsdp_config.async_save_thread_count, int)
+            or isinstance(cfg.fsdp_config.async_save_thread_count, bool)
+            or cfg.fsdp_config.async_save_thread_count < 1
+        ):
+            raise ValueError(
+                "fsdp_config.async_save_thread_count must be an integer >= 1, "
+                f"got {cfg.fsdp_config.async_save_thread_count!r}."
+            )
+
         ckpt_ratio = validate_gradient_checkpointing_ratio(
             cfg.fsdp_config.get("gradient_checkpointing_ratio", 1.0)
         )
@@ -1086,6 +1112,11 @@ def validate_megatron_cfg(cfg: DictConfig) -> DictConfig:
 
         cfg.megatron.moe_use_upcycling = cfg.megatron.get("moe_use_upcycling", False)
         cfg.megatron.async_save = cfg.megatron.get("async_save", False)
+        cfg.megatron.async_strategy = cfg.megatron.get("async_strategy", "mcore")
+        assert cfg.megatron.async_strategy == "mcore", (
+            "RLinf only supports megatron.async_strategy='mcore', "
+            f"got {cfg.megatron.async_strategy!r}."
+        )
         cfg.megatron.use_dist_ckpt = cfg.megatron.get("use_dist_ckpt", False)
         cfg.megatron.no_load_optim = cfg.megatron.get("no_load_optim", False)
         cfg.megatron.no_load_rng = cfg.megatron.get("no_load_rng", False)
@@ -1094,7 +1125,41 @@ def validate_megatron_cfg(cfg: DictConfig) -> DictConfig:
         cfg.megatron.ckpt_fully_parallel_save = cfg.megatron.get(
             "ckpt_fully_parallel_save", False
         )
-        cfg.megatron.ckpt_format = cfg.megatron.get("ckpt_format", "torch")
+        # Fully parallel saves use the data-parallel group by default.
+        # The expert data-parallel group (ep_dp) requires Megatron-Core >= 0.17.
+        cfg.megatron.ckpt_fully_parallel_save_process_group = cfg.megatron.get(
+            "ckpt_fully_parallel_save_process_group", "dp"
+        )
+        assert cfg.megatron.ckpt_fully_parallel_save_process_group in (
+            "dp",
+            "ep_dp",
+        ), (
+            "Expected megatron.ckpt_fully_parallel_save_process_group to be "
+            f"'dp' or 'ep_dp', got {cfg.megatron.ckpt_fully_parallel_save_process_group!r}."
+        )
+        cfg.megatron.ckpt_fully_parallel_load_process_group = cfg.megatron.get(
+            "ckpt_fully_parallel_load_process_group", "dp"
+        )
+        cfg.megatron.ckpt_fully_parallel_load_exchange_algo = cfg.megatron.get(
+            "ckpt_fully_parallel_load_exchange_algo", "broadcast"
+        )
+        # This controls key mismatches when reading distributed checkpoint shards.
+        # The default leaves missing requested keys to the storage backend.
+        cfg.megatron.dist_ckpt_strictness = cfg.megatron.get(
+            "dist_ckpt_strictness", "assume_ok_unexpected"
+        )
+        expected_format = "torch_dist" if cfg.megatron.use_dist_ckpt else "torch"
+        cfg.megatron.ckpt_format = cfg.megatron.get("ckpt_format", expected_format)
+        if cfg.megatron.async_save:
+            assert cfg.megatron.use_dist_ckpt, (
+                "megatron.async_save requires megatron.use_dist_ckpt=True, "
+                f"got {cfg.megatron.use_dist_ckpt!r}."
+            )
+        assert cfg.megatron.ckpt_format == expected_format, (
+            f"megatron.use_dist_ckpt={cfg.megatron.use_dist_ckpt!r} requires "
+            f"megatron.ckpt_format={expected_format!r}, got {cfg.megatron.ckpt_format!r}."
+        )
+        cfg.megatron.save_hf_ckpt = cfg.megatron.get("save_hf_ckpt", True)
         cfg.megatron.ckpt_convert_format = cfg.megatron.get(
             "ckpt_convert_format", None
         )  # choices=[None, 'torch', 'torch_dist', 'zarr']
@@ -1107,15 +1172,13 @@ def validate_megatron_cfg(cfg: DictConfig) -> DictConfig:
         cfg.megatron.non_persistent_ckpt_type = cfg.megatron.get(
             "non_persistent_ckpt_type", None
         )
-        cfg.megatron.non_persistent_local_ckpt_dir = cfg.megatron.get(
-            "non_persistent_local_ckpt_dir", None
+        assert cfg.megatron.non_persistent_ckpt_type in (None, "global"), (
+            "Expected megatron.non_persistent_ckpt_type to be null or 'global', "
+            f"got {cfg.megatron.non_persistent_ckpt_type!r}."
         )
         cfg.megatron.non_persistent_global_ckpt_dir = cfg.megatron.get(
             "non_persistent_global_ckpt_dir", None
         )
-        cfg.megatron.non_persistent_local_ckpt_algo = cfg.megatron.get(
-            "non_persistent_local_ckpt_algo", "fully_parallel"
-        )  # choices=['fully_parallel', 'atomic']
         cfg.megatron.ckpt_convert_update_legacy_dist_opt_format = cfg.megatron.get(
             "ckpt_convert_update_legacy_dist_opt_format", False
         )
@@ -1502,7 +1565,8 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
     """Require per-step observations when online LeRobot collection is enabled.
 
     The collector stores one observation/action pair per environment step.
-    RoboTwin, LIBERO, and Behavior envs share the field
+    Simulators whose ``EnvConfigPolicy`` declares
+    ``skip_intermediate_renders_default`` share the field
     ``skip_intermediate_renders``; online LeRobot requires it to be false on
     every train env. Eval does not write the dataset.
     """
@@ -1518,35 +1582,84 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
     if only_eval:
         return
 
-    # RoboTwin skips intermediate renders unless the config turns them back on.
-    # LIBERO and Behavior render every step unless the config skips them.
-    skip_intermediate_renders_default = {
-        SupportedEnvType.ROBOTWIN: True,
-        SupportedEnvType.LIBERO: False,
-        SupportedEnvType.BEHAVIOR: False,
-    }
     from rlinf.envs import EnvRegistry
+    from rlinf.envs.utils import resolve_skip_intermediate_renders
 
     train_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("train", None), "env.train")
     env_dir = cfg.env.train.get("dir", None) or cfg.env.get("dir", None) or ".rlinf"
     for path, train_env in train_env_cfgs.items():
-        env_type = EnvRegistry.resolve_supported_env_type(
-            train_env.env_type, env_dir=train_env.get("dir", None) or env_dir
+        manifest = _get_env_manifest(
+            EnvRegistry,
+            train_env.env_type,
+            env_dir=train_env.get("dir", None) or env_dir,
         )
-        if env_type is None or env_type not in skip_intermediate_renders_default:
+        policy = EnvRegistry.get_config_policy(manifest.name)
+        if policy.skip_intermediate_renders_default is None:
             continue
-        skip_intermediate_renders = bool(
-            train_env.get(
-                "skip_intermediate_renders",
-                skip_intermediate_renders_default[env_type],
-            )
+        skip_intermediate_renders = resolve_skip_intermediate_renders(
+            train_env,
+            default=bool(policy.skip_intermediate_renders_default),
         )
         assert not skip_intermediate_renders, (
             "algorithm.dagger.online_lerobot.enabled requires "
             f"{path}.skip_intermediate_renders=False for env_type "
-            f"{env_type.value!r}. Skipped intermediate renders drop the "
+            f"{manifest.name!r}. Skipped intermediate renders drop the "
             "observation for each action."
         )
+
+
+def validate_env_per_step_obs_cfg(cfg: DictConfig) -> None:
+    """Reject explicit ``skip_intermediate_renders=True`` when per-step obs are required.
+
+    Environments using ``resolve_skip_intermediate_renders`` default
+    ``skip_intermediate_renders`` to ``False`` when ``data_collection.enabled``
+    or ``short_memory`` is set. Fail fast here if a config explicitly forces
+    ``skip_intermediate_renders=True`` alongside either feature.
+    """
+    env_root = cfg.get("env", None)
+    if env_root is None:
+        return
+
+    from rlinf.envs import EnvRegistry
+
+    root_env_dir = env_root.get("dir", None) or ".rlinf"
+    for mode in ("train", "eval"):
+        mode_cfg = env_root.get(mode, None)
+        if mode_cfg is None:
+            continue
+        mode_env_dir = mode_cfg.get("dir", None) or root_env_dir
+        for path, env_cfg in EnvLayout.env_cfgs(mode_cfg, f"env.{mode}").items():
+            explicit_skip = OmegaConf.select(
+                env_cfg, "skip_intermediate_renders", default=None
+            )
+            if not (explicit_skip is not None and bool(explicit_skip)):
+                continue
+            dc_cfg = env_cfg.get("data_collection", None)
+            collect_enabled = bool(
+                dc_cfg.get("enabled", False) if dc_cfg is not None else False
+            )
+            short_memory = env_cfg.get("short_memory", None)
+            if not collect_enabled and short_memory is None:
+                continue
+            manifest = _get_env_manifest(
+                EnvRegistry,
+                env_cfg.env_type,
+                env_dir=env_cfg.get("dir", None) or mode_env_dir,
+            )
+            policy = EnvRegistry.get_config_policy(manifest.name)
+            if policy.skip_intermediate_renders_default is None:
+                continue
+            if collect_enabled:
+                raise AssertionError(
+                    f"{path}.data_collection.enabled requires "
+                    f"{path}.skip_intermediate_renders=False for env_type "
+                    f"{manifest.name!r}."
+                )
+            raise AssertionError(
+                f"{path}.short_memory requires "
+                f"{path}.skip_intermediate_renders=False for env_type "
+                f"{manifest.name!r}."
+            )
 
 
 def resolve_env_mode_cfg(mode_cfg: DictConfig, path: str, env_world_size: int) -> None:
@@ -2148,28 +2261,11 @@ def validate_embodied_cfg(cfg):
                 "algorithm.reward_type=chunk_level, got "
                 f"{algorithm_cfg.reward_type!r}."
             )
-        fsdp_cfg = cfg.actor.fsdp_config
-        if fsdp_cfg.strategy != "fsdp2":
-            raise ValueError(
-                "Expected actor.fsdp_config.strategy=fsdp2 for LingBot-VLA V2, "
-                f"got {fsdp_cfg.strategy!r}."
-            )
-        param_dtype = fsdp_cfg.mixed_precision.get("param_dtype", None)
-        if (
-            torch_dtype_from_precision(model_cfg.precision) != torch.float32
-            or torch_dtype_from_precision(param_dtype) != torch.bfloat16
-        ):
-            raise ValueError(
-                "LingBot-VLA V2 PPO keeps trainable weights in fp32 and computes "
-                "in bf16; expected actor.model.precision=fp32 and "
-                "actor.fsdp_config.mixed_precision.param_dtype=bf16, got "
-                f"{model_cfg.precision!r} and {param_dtype!r}."
-            )
-        if fsdp_cfg.mixed_precision.get("cast_forward_inputs", True):
-            raise ValueError(
-                "Expected actor.fsdp_config.mixed_precision.cast_forward_inputs="
-                "false for LingBot-VLA V2, which keeps its SDE samples in fp32."
-            )
+        from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+            validate_actor_fsdp,
+        )
+
+        validate_actor_fsdp(cfg.actor)
 
     if not only_eval and algorithm_cfg.get("recompute_logprobs", False):
         # The actor-side recompute reshapes flat logprobs by ``action_dim`` for
@@ -2730,6 +2826,22 @@ def validate_embodied_cfg(cfg):
         assert cfg.env.train.total_num_envs // env_world_size // stage_num > 0, (
             "env.train.total_num_envs // env_world_size // rollout.pipeline_stage_num must be greater than 0"
         )
+        train_layout = EnvLayout(cfg.env.train, env_world_size, "env.train")
+        actor_world_size = component_placement.get_world_size("actor")
+        if model_type == SupportedModel.LINGBOTVLAV2 and algorithm_cfg.get(
+            "recompute_logprobs", False
+        ):
+            from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+                validate_batch_shape,
+            )
+
+            validate_batch_shape(
+                cfg,
+                train_layout,
+                rollout_world_size=component_placement.get_world_size("rollout"),
+                actor_world_size=actor_world_size,
+                stage_num=stage_num,
+            )
         train_envs_per_stage = (
             cfg.env.train.total_num_envs // env_world_size // stage_num
         )
@@ -2750,12 +2862,10 @@ def validate_embodied_cfg(cfg):
             )
         validate_env_training_cfg(
             cfg,
-            EnvLayout(cfg.env.train, env_world_size, "env.train"),
+            train_layout,
             stage_num=stage_num,
-            actor_world_size=component_placement.get_world_size("actor"),
+            actor_world_size=actor_world_size,
         )
-    for rank in range(env_world_size):
-        resolve_env_worker_interpreter(cfg, rank, env_world_size)
     with open_dict(cfg):
         weight_sync_interval = cfg.runner.get("weight_sync_interval", 1)
         assert weight_sync_interval > 0, "weight_sync_interval must be greater than 0"
@@ -2771,10 +2881,6 @@ def validate_embodied_cfg(cfg):
             env_cfg.get("enable_offload", False) for env_cfg in train_env_cfgs.values()
         )
         eval_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("eval", None), "env.eval")
-        terminal_offload_envs = {
-            SupportedEnvType.ROBODOJO,
-            SupportedEnvType.ROBOLAB,
-        }
         from rlinf.envs import EnvRegistry
 
         env_root_dir = cfg.env.get("dir", None) or ".rlinf"
@@ -2788,47 +2894,31 @@ def validate_embodied_cfg(cfg):
             if cfg.env.get("eval", None) is not None
             else None
         )
+        policy_setup = model_cfg.get("policy_setup", None)
         for env_path, env_cfg in {**train_env_cfgs, **eval_env_cfgs}.items():
-            mode_dir = (
-                train_mode_dir if env_path.startswith("env.train") else eval_mode_dir
-            )
-            env_type = EnvRegistry.resolve_supported_env_type(
-                env_cfg.env_type,
-                env_dir=env_cfg.get("dir", None) or mode_dir or env_root_dir,
-            )
-            if env_type in terminal_offload_envs:
-                assert not env_cfg.get("enable_offload", False), (
-                    f"{env_path}.enable_offload must be false for {env_type.value}; "
-                    "its Isaac simulator lifecycle does not support suspend/resume."
-                )
-        for env_cfg in eval_env_cfgs.values():
-            eval_env_type = EnvRegistry.resolve_supported_env_type(
-                env_cfg.env_type,
-                env_dir=env_cfg.get("dir", None) or eval_mode_dir or env_root_dir,
-            )
-            if eval_env_type == SupportedEnvType.MANISKILL:
+            is_eval_env = env_path.startswith("env.eval")
+            if is_eval_env and env_cfg.get("is_eval", None) is None:
                 with open_dict(env_cfg):
-                    env_cfg._reconfigure_on_full_reset = (
-                        env_cfg.use_fixed_reset_state_ids
-                    )
-
-        env_cfgs = {**train_env_cfgs, **eval_env_cfgs}
-        for env_path, env_cfg in env_cfgs.items():
-            mode_dir = (
-                train_mode_dir if env_path.startswith("env.train") else eval_mode_dir
-            )
-            env_type = EnvRegistry.resolve_supported_env_type(
+                    env_cfg.is_eval = True
+            mode_dir = eval_mode_dir if is_eval_env else train_mode_dir
+            manifest = _get_env_manifest(
+                EnvRegistry,
                 env_cfg.env_type,
                 env_dir=env_cfg.get("dir", None) or mode_dir or env_root_dir,
             )
-            if env_type == SupportedEnvType.MANISKILL:
-                env_cfg.init_params.control_mode = resolve_robot_control_mode(
-                    model_cfg.policy_setup
+            policy = EnvRegistry.get_config_policy(manifest.name)
+            if not policy.supports_offload:
+                assert not env_cfg.get("enable_offload", False), (
+                    f"{env_path}.enable_offload must be false for {manifest.name}; "
+                    "its simulator lifecycle does not support suspend/resume."
                 )
-            elif env_type == SupportedEnvType.BEHAVIOR:
-                assert env_cfg.base_config_name == "r1pro_behavior", (
-                    f"Only r1pro_behavior is supported for omnigibson, got "
-                    f"{env_path}.base_config_name={env_cfg.base_config_name!r}"
+            if policy.validate is not None:
+                policy.validate(
+                    env_cfg,
+                    env_path=env_path,
+                    mode="eval" if is_eval_env else "train",
+                    policy_setup=policy_setup,
+                    strict=True,
                 )
 
     if model_type == SupportedModel.SUPERMIMIC:
@@ -2842,79 +2932,33 @@ def validate_embodied_cfg(cfg):
             check_supermimic_placement(cfg, component_placement)
     validate_env_sandbox_cfg(cfg)
     validate_online_lerobot_env_cfg(cfg)
+    validate_env_per_step_obs_cfg(cfg)
     validate_weight_sync_overlap_cfg(cfg)
     return cfg
-
-
-def parse_sandboxes_cfg(sandboxes_cfg: Any) -> dict[str, Any]:
-    """Validate top-level ``sandboxes:`` mapping and build typed :class:`Sandbox` blueprints."""
-    if sandboxes_cfg is None:
-        return {}
-    if not isinstance(sandboxes_cfg, (dict, DictConfig)):
-        raise ValueError(
-            "Expected top-level 'sandboxes' to be a mapping of name -> sandbox config, "
-            f"got {sandboxes_cfg!r}."
-        )
-    from rlinf.envs.sandbox import SandboxRegistry
-
-    resolved: dict[str, Any] = {}
-    for name, entry in sandboxes_cfg.items():
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError(
-                f"Expected non-empty sandbox name under 'sandboxes', got {name!r}."
-            )
-        clean_name = name.strip()
-        if clean_name in resolved:
-            raise ValueError(
-                f"Duplicate sandbox name {clean_name!r} under top-level 'sandboxes:'."
-            )
-        container = (
-            OmegaConf.to_container(entry, resolve=True)
-            if OmegaConf.is_config(entry)
-            else entry
-        )
-        resolved[clean_name] = SandboxRegistry.from_config(
-            container, path=f"sandboxes.{clean_name}"
-        )
-    return resolved
-
-
-def resolve_env_sandbox(
-    sandbox_ref: Any,
-    sandboxes: Mapping[str, Any],
-    *,
-    path: str = "env",
-) -> Any:
-    """Resolve an ``env.<split>.sandbox`` name against top-level ``sandboxes:``."""
-    if sandbox_ref is None:
-        return None
-    if not isinstance(sandbox_ref, str) or not sandbox_ref.strip():
-        raise ValueError(
-            f"Expected {path}.sandbox to be a sandbox name defined under top-level "
-            f"'sandboxes:', got {sandbox_ref!r}."
-        )
-    ref = sandbox_ref.strip()
-    if ref not in sandboxes:
-        known = sorted(sandboxes)
-        raise ValueError(
-            f"{path}.sandbox references unknown sandbox {ref!r}; declare it under "
-            f"top-level 'sandboxes:' (defined: {known})."
-        )
-    return sandboxes[ref].clone()
 
 
 def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
     """Validate top-level ``sandboxes:`` plus env sandbox, endpoint, and compression settings."""
     from typing import get_args
 
+    from rlinf.envs.process.config import ProcessConfig
+    from rlinf.envs.sandbox import SandboxRegistry
     from rlinf.scheduler.transport.codec import CompressionCodec
 
-    sandboxes = parse_sandboxes_cfg(cfg.get("sandboxes", None))
+    sandboxes = SandboxRegistry.parse_named_configs(cfg.get("sandboxes", None))
     env_root = cfg.get("env", None)
     if env_root is None:
         return
     valid_compressions = get_args(CompressionCodec)
-    serving_keys = ("dir", "sandbox", "endpoint", "warm_size", "transport_compression")
+    serving_keys = (
+        "dir",
+        "python",
+        "process",
+        "sandbox",
+        "endpoint",
+        "warm_size",
+        "transport_compression",
+    )
     blocks: list[tuple[str, Any]] = [("env", env_root)]
     for mode in ("train", "eval"):
         sub = env_root.get(mode, None)
@@ -2934,7 +2978,23 @@ def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
         else:
             blocks.append((f"env.{mode}", sub))
     for path, block in blocks:
-        resolve_env_sandbox(block.get("sandbox", None), sandboxes, path=path)
+        EnvLayout.reject_removed_interpreter(block, path)
+        python_exec = block.get("python", None)
+        if python_exec is not None and (
+            not isinstance(python_exec, str) or not python_exec.strip()
+        ):
+            raise ValueError(
+                f"Expected non-empty string for {path}.python, got {python_exec!r}."
+            )
+        raw_process = block.get("process", None)
+        if raw_process is not None:
+            try:
+                ProcessConfig.parse(raw_process, path=f"{path}.process")
+            except TypeError as exc:
+                raise ValueError(str(exc)) from exc
+        SandboxRegistry.resolve_named_ref(
+            block.get("sandbox", None), sandboxes, path=path
+        )
         comp = block.get("transport_compression", None)
         if comp is not None and str(comp) not in valid_compressions:
             raise ValueError(
@@ -3016,35 +3076,34 @@ def resolve_robot_control_mode(robot: str) -> str:
         raise NotImplementedError(f"Robot {robot} not supported")
 
 
+def _get_env_manifest(env_registry: Any, env_type: Any, *, env_dir: Any = None) -> Any:
+    try:
+        return env_registry.get(env_type, env_dir=env_dir)
+    except KeyError as exc:
+        raise ValueError(
+            f"{env_type!r} is not a registered environment in EnvRegistry."
+        ) from exc
+
+
 def resolve_embodied_env_defaults(
     env_type: str,
     env_cfg: dict[str, Any],
     full_cfg: dict[str, Any],
     *,
     mode: str = "train",
+    env_dir: Any = None,
 ) -> None:
     """Fill derived embodied env defaults from a full training YAML dict."""
+    from rlinf.envs import EnvRegistry
+
     try:
-        resolved_type = SupportedEnvType(env_type)
-    except ValueError:
+        manifest = EnvRegistry.get(env_type, env_dir=env_dir)
+    except KeyError:
         return
-    if resolved_type == SupportedEnvType.BEHAVIOR:
-        base_name = env_cfg.get("base_config_name")
-        if base_name is not None and base_name != "r1pro_behavior":
-            raise ValueError(
-                f"Only r1pro_behavior is supported for omnigibson, got base_config_name={base_name!r}."
-            )
-        return
-    if resolved_type != SupportedEnvType.MANISKILL:
-        return
-    if mode == "eval" and "use_fixed_reset_state_ids" in env_cfg:
-        env_cfg.setdefault(
-            "_reconfigure_on_full_reset", env_cfg["use_fixed_reset_state_ids"]
-        )
-    init_params = env_cfg.get("init_params")
-    if not isinstance(init_params, dict):
-        return
-    if init_params.get("control_mode") not in (None, "None", ""):
+    if mode == "eval" and env_cfg.get("is_eval", None) is None:
+        env_cfg["is_eval"] = True
+    policy = EnvRegistry.get_config_policy(manifest.name)
+    if policy.validate is None:
         return
     policy_setup = None
     for section in ("actor", "rollout"):
@@ -3052,10 +3111,13 @@ def resolve_embodied_env_defaults(
         if isinstance(model_block, dict) and model_block.get("policy_setup"):
             policy_setup = str(model_block["policy_setup"])
             break
-    if not policy_setup:
-        init_params["control_mode"] = None
-        return
-    init_params["control_mode"] = resolve_robot_control_mode(policy_setup)
+    policy.validate(
+        env_cfg,
+        env_path=f"env.{mode}",
+        mode=mode,
+        policy_setup=policy_setup,
+        strict=False,
+    )
 
 
 def validate_openpi_art_cfg(cfg: DictConfig) -> None:
@@ -4200,6 +4262,126 @@ def _validate_agentic_session_server_cfg(cfg: DictConfig, *, only_eval: bool) ->
         )
 
 
+def normalize_disk_offload_cfg(
+    raw_disk_offload: Any,
+    *,
+    validate_ranges: bool = False,
+) -> dict[str, Any]:
+    """Normalize and validate a ``session_server.disk_offload`` mapping.
+
+    Single source of truth for defaults, unknown-key rejection, strict integer
+    and boolean coercion, and range validation shared by
+    :func:`validate_session_server_cfg` and :class:`SessionServerWorker`.
+    """
+    allowed_keys = (
+        "compression",
+        "dir",
+        "io_threads",
+        "max_disk_bytes",
+        "max_memory_bytes",
+        "min_offload_bytes",
+        "shared_storage",
+    )
+    if raw_disk_offload is None:
+        normalized: dict[str, Any] = {
+            "dir": None,
+            "shared_storage": True,
+            "max_memory_bytes": 4 * 1024**3,
+            "min_offload_bytes": 64 * 1024,
+            "max_disk_bytes": 0,
+            "io_threads": 4,
+            "compression": "none",
+        }
+    elif not isinstance(raw_disk_offload, (dict, DictConfig)):
+        raise ValueError(
+            "session_server.disk_offload must be a mapping of disk offload "
+            f"settings, found {raw_disk_offload!r}."
+        )
+    else:
+        unknown_keys = sorted(set(raw_disk_offload.keys()) - set(allowed_keys))
+        if unknown_keys:
+            raise ValueError(
+                f"Unexpected keys in session_server.disk_offload: {unknown_keys}; "
+                f"expected only {list(allowed_keys)}."
+            )
+        raw_offload_dir = raw_disk_offload.get("dir", None)
+        if raw_offload_dir is not None and not isinstance(raw_offload_dir, str):
+            raise ValueError(
+                "session_server.disk_offload.dir must be a string path or None, "
+                f"found {raw_offload_dir!r}."
+            )
+        raw_shared = raw_disk_offload.get("shared_storage", True)
+        if raw_shared is None:
+            resolved_shared = True
+        elif type(raw_shared) is not bool:
+            raise ValueError(
+                "session_server.disk_offload.shared_storage must be a bool, "
+                f"found {raw_shared!r}."
+            )
+        else:
+            resolved_shared = raw_shared
+        raw_compression = raw_disk_offload.get("compression", "none")
+        normalized = {
+            "dir": raw_offload_dir.strip() or None if raw_offload_dir else None,
+            "shared_storage": resolved_shared,
+            "max_memory_bytes": _coerce_cfg_int(
+                raw_disk_offload,
+                "max_memory_bytes",
+                4 * 1024**3,
+                path="session_server.disk_offload",
+            ),
+            "min_offload_bytes": _coerce_cfg_int(
+                raw_disk_offload,
+                "min_offload_bytes",
+                64 * 1024,
+                path="session_server.disk_offload",
+            ),
+            "max_disk_bytes": _coerce_cfg_int(
+                raw_disk_offload,
+                "max_disk_bytes",
+                0,
+                path="session_server.disk_offload",
+            ),
+            "io_threads": _coerce_cfg_int(
+                raw_disk_offload,
+                "io_threads",
+                4,
+                path="session_server.disk_offload",
+            ),
+            "compression": (
+                "none" if raw_compression is None else str(raw_compression).lower()
+            ),
+        }
+
+    if validate_ranges:
+        if normalized["max_memory_bytes"] < 0:
+            raise ValueError(
+                "session_server.disk_offload.max_memory_bytes must be >= 0, "
+                f"found {normalized['max_memory_bytes']!r}."
+            )
+        if normalized["min_offload_bytes"] < 0:
+            raise ValueError(
+                "session_server.disk_offload.min_offload_bytes must be >= 0, "
+                f"found {normalized['min_offload_bytes']!r}."
+            )
+        if normalized["max_disk_bytes"] < 0:
+            raise ValueError(
+                "session_server.disk_offload.max_disk_bytes must be >= 0, "
+                f"found {normalized['max_disk_bytes']!r}."
+            )
+        if normalized["io_threads"] < 1:
+            raise ValueError(
+                "session_server.disk_offload.io_threads must be >= 1, "
+                f"found {normalized['io_threads']!r}."
+            )
+        if normalized["compression"] not in ("none", "lz4", "zstd"):
+            raise ValueError(
+                "session_server.disk_offload.compression must be 'none', 'lz4', or "
+                f"'zstd', found {normalized['compression']!r}."
+            )
+    return normalized
+
+
 def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
     """Fill the session_server defaults and check the enabled path.
 
@@ -4356,6 +4538,10 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
                 f"template arguments, found {chat_template_kwargs!r}."
             )
         session_cfg.chat_template_kwargs = dict(chat_template_kwargs or {})
+        session_cfg.disk_offload = normalize_disk_offload_cfg(
+            session_cfg.get("disk_offload", None),
+            validate_ranges=False,
+        )
     if not cfg.session_server.enable:
         return cfg
 
@@ -4437,6 +4623,15 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         raise ValueError(
             "session_server.max_media_store_bytes must be a positive int "
             f"or None, found {cfg.session_server.max_media_store_bytes!r}."
+        )
+    normalize_disk_offload_cfg(cfg.session_server.disk_offload, validate_ranges=True)
+    if (
+        cfg.session_server.disk_offload.dir is not None
+        and default_task_type != "agentic"
+    ):
+        raise ValueError(
+            "session_server.disk_offload.dir is currently supported only for agentic "
+            f"session servers, found task_type={default_task_type!r}."
         )
     if (
         cfg.session_server.max_image_cache_bytes is not None
@@ -4988,6 +5183,13 @@ def validate_cfg(cfg: DictConfig, *, allow_mps: bool = False) -> DictConfig:
                     f"got {max_ckpt_to_keep!r}."
                 )
         cfg.runner.max_ckpt_to_keep = max_ckpt_to_keep
+        enable_per_step_save = cfg.runner.get("enable_per_step_save", False)
+        if not isinstance(enable_per_step_save, bool):
+            raise ValueError(
+                "runner.enable_per_step_save must be a boolean, "
+                f"got {enable_per_step_save!r}."
+            )
+        cfg.runner.enable_per_step_save = enable_per_step_save
         profiling_cfg = cfg.cluster.get("profiling", None)
         if profiling_cfg is not None and bool(profiling_cfg.get("enabled", True)):
             if not profiling_cfg.get("output_dir", None):
@@ -5017,6 +5219,31 @@ def validate_cfg(cfg: DictConfig, *, allow_mps: bool = False) -> DictConfig:
     assert cfg.runner.task_type in SUPPORTED_TASK_TYPE, (
         f"task_type must be one of {SUPPORTED_TASK_TYPE}"
     )
+    if cfg.runner.task_type != "reasoning":
+        if cfg.runner.enable_per_step_save:
+            raise ValueError(
+                "runner.enable_per_step_save requires runner.task_type='reasoning', "
+                f"got {cfg.runner.task_type!r}."
+            )
+        for role in ("actor", "critic"):
+            if role == "critic" and not OmegaConf.select(
+                cfg, "critic.use_critic_model"
+            ):
+                continue
+            backend = OmegaConf.select(cfg, f"{role}.training_backend")
+            section = "fsdp_config" if backend == "fsdp" else "megatron"
+            async_key = f"{role}.{section}.async_save"
+            if OmegaConf.select(cfg, async_key):
+                raise ValueError(
+                    f"{async_key} requires runner.task_type='reasoning', "
+                    f"got {cfg.runner.task_type!r}."
+                )
+    if (
+        OmegaConf.select(cfg, "critic.use_critic_model")
+        and OmegaConf.select(cfg, "critic.training_backend") == "fsdp"
+        and OmegaConf.select(cfg, "critic.fsdp_config.async_save") is True
+    ):
+        raise ValueError("FSDP async_save is supported only for the actor, got critic.")
     cfg = validate_score_centering_cfg(cfg)
 
     # Init cluster

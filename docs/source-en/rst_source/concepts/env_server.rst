@@ -1,117 +1,126 @@
 Environment Server and Sandboxes
 ================================
 
-Reinforcement learning workloads mix physics simulators, physical robots, and interactive coding or shell environments that rarely share compatible Python packages or isolation boundaries. Packing them into the training virtual environment causes dependency conflicts, while rebuilding simulators on every run wastes minutes of startup time and leaves agent tasks without a container or OS sandbox.
+RLinf separates environment execution from training behind an HTTP environment server, an optional Python virtual environment for package isolation, and a unified sandbox boundary shared by single-instance and batched environments. This separation keeps conflicting simulator dependencies out of the training stack, keeps slow-starting engines warm across runs, isolates thread-unsafe or offloaded simulators in child processes, and contains untrusted agent code in restricted workspaces or containers.
 
-RLinf separates environment hosting from training through two components: a client-server runtime (``EnvServer`` and ``EnvClient``) layered directly on :doc:`http_transport`, and a pluggable pure-Python ``Sandbox`` layer. This page explains how the runtime moves tensors and control messages over the shared HTTP transport, how sandboxes isolate workloads, and how leases coordinate concurrent rollouts across one process or a Ray cluster.
+This page covers how client handles map to hosted instances and parallel environments, how the virtual environment and sandbox layers compose, and how instance allocation and lifecycle operations coordinate rollouts with training updates.
 
-Client-Server Runtime Over HTTP Transport
------------------------------------------
+Unified Client-Server Runtime
+-----------------------------
 
-Every environment in RLinf—whether a batched GPU simulator, a single-instance Python task, or an isolated coding sandbox—runs behind ``EnvServer`` and is driven through ``EnvClient`` (or its blocking wrapper ``client.sync()``).
+Every environment in RLinf implements one of two core interfaces: a single-instance environment (one object per episode) or a batched environment (one object stepping multiple parallel scenes). Both run behind the same HTTP environment server, alongside physical robots and external OpenEnv services. Callers drive the server through an async or blocking client API, either from an RLinf training worker or from a standalone Python script.
 
-``EnvServer`` builds on ``rlinf.scheduler``'s HTTP gateway instead of adding a parallel RPC stack. When both client and server run with PyTorch, the client automatically upgrades its first HTTP call to a direct 2-rank connection: shared memory for local CPU tensors, CUDA IPC on the same GPU, CCL across GPUs or nodes, and TCP streams for remote CPU payloads. When either side runs in a lightweight Python environment without PyTorch or Ray, the same client negotiates binary WebSocket frames (``ws-stream``) with zero pickle, while plain JSON tools and OpenEnv clients keep working against the same ``http://host:port`` routes.
+The server builds on :doc:`http_transport`. When both sides have PyTorch installed, the first call upgrades automatically to the fastest path: shared memory for local CPU tensors, CUDA IPC on the same GPU, CCL across GPUs or nodes, and TCP for remote CPU data. When either side runs without PyTorch, the client falls back to binary WebSocket frames, while standard HTTP tools use plain JSON at the same URL. External OpenEnv services connect through RLinf's OpenEnv adapter, which wraps a remote OpenEnv server as an RLinf environment.
 
-The example below serves a single-instance environment class directly as a standalone library, invokes a custom method on the remote instance, and forks two independent branches from one state:
+Once connected, the client caches read-only metadata (parallel count, device, and static schemas) locally. It also forwards every public method on the hosted environment—such as loading reset states or updating sampling weights—directly to the server.
 
-.. code-block:: python
+Clients, Hosted Instances, and Parallel Envs
+--------------------------------------------
 
-   import asyncio
-   from rlinf.envs import Env, EnvServer
+Every active client handle exclusively occupies one hosted instance on the server. A client can claim any idle instance or bind instance ``i`` directly by index. Inside that hosted instance, the environment runs either a single episode or a batch of parallel scenes, and the server's total parallel environment count is always the sum across its hosted instances.
 
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/env_client_server.svg
+   :align: center
+   :width: 100%
+   :alt: Client handles mapping one-to-one to hosted instances across single-instance tasks, multi-process CPU simulators, and native batched GPU simulators
 
-   class CounterEnv(Env):
-       def __init__(self) -> None:
-           self.pos = 0
+   One-to-one mapping between client handles and hosted instances across the three parallelization patterns.
 
-       def reset(self, *, seed=None, options=None):
-           self.pos = int(seed or 0)
-           return {"pos": self.pos}, {}
+Three parallelization patterns fit this single model:
 
-       def step(self, action):
-           self.pos += int(action)
-           return {"pos": self.pos}, float(self.pos), False, False, {}
+1. **Single-instance tasks.** Each hosted instance runs one episode (agent, shell, or coding tasks). Configuring four parallel environments creates four independent hosted instances that four client handles drive concurrently.
+2. **Multi-process CPU simulators.** Single-scene CPU engines such as LIBERO, CALVIN, and RoboCasa cannot step a batch natively and often hit thread-unsafe rendering or Python GIL limits. RLinf provides a public multi-process batching utility that runs ``N`` single-scene worker processes behind one batched instance over local shared-memory IPC, supporting vectorized stepping, per-worker indexing, subset calls, and per-environment arguments.
+3. **Native batched GPU simulators.** Engines such as ManiSkill and IsaacLab step dozens of parallel scenes in one GPU batch. Configuring 64 parallel environments hosts one 64-environment instance; passing a list such as ``[32, 32]`` hosts two 32-environment instances inside one server process so rollout pipeline stages share a single GPU context.
 
-       def jump_to(self, target: int) -> int:
-           self.pos = int(target)
-           return self.pos
+Across multiple nodes, a cluster server launches one shard per node behind a single head URL. Clients read the global instance table from the head once on connect, then address individual indices to exchange tensors directly with the shard that owns that instance, keeping the head node off the data path.
 
-
-   async def main() -> None:
-       async with EnvServer(CounterEnv, num_envs=4) as server:
-           async with server.client() as env:
-               obs, _ = await env.reset(seed=10)
-               await env.jump_to(25)
-               b0, b1 = await env.fork(2)
-               obs0, *_ = await b0.step(1)
-               obs1, *_ = await b1.step(10)
-               print(obs, obs0, obs1)
-               await b0.close()
-               await b1.close()
-
-
-   asyncio.run(main())
-
-Passing a Python class or zero-arg factory to ``EnvServer`` starts immediately without registering a name. To serve an installed or registered environment from an isolated ``--dir`` virtual environment, call ``EnvServer.from_name(...)`` or ``EnvServer.from_yaml(...)``; when the target interpreter differs from the caller's Python, the server spawns that interpreter directly and hands clients the child URL so the parent never proxies traffic.
-
-Multi-Slot Hosting and Method Forwarding
+Dependency Isolation and Unified Sandbox
 ----------------------------------------
 
-Embodied training pipelines often run several simulator stages per GPU (``pipeline_stage_num > 1``) or spread shards across multiple nodes. Launching one process per stage duplicates CUDA contexts and GPU memory.
+RLinf separates package dependencies from runtime isolation with two orthogonal controls on the server: an optional target Python virtual environment for the server process, and an optional sandbox applied to any hosted single-instance or batched environment.
 
-The server avoids that overhead by hosting multiple slots inside one process (``num_slots = stage_num``) sharing a single CUDA context and keeping recording, delay, and episode-collection wrappers right next to the simulator. In multi-node runs, ``EnvServer(..., cluster=cluster)`` starts one shard worker per node and exposes a single head URL whose ``/health`` response lists every global slot and its owning shard URL. Callers connect to that single URL, pick a stage with ``client.slot(i)``, and exchange tensors directly with the owning shard.
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/env_isolation_layers.svg
+   :align: center
+   :width: 100%
+   :alt: Environment isolation model showing an optional target Python virtual environment around the server and three runtime modes: in-process, hosted child-process sandbox, or injected workspace and container sandboxes
 
-At startup, the server inspects the hosted environment and its server-side wrappers to build a validated whitelist of public callable methods served over ``POST /rpc``. Fine-grained controls such as resetting state IDs, observing tensors, or updating reset probabilities forward transparently as method calls on the client, while private methods starting with ``_`` return HTTP 403. Read-only metadata—environment count, device, static spec, and cooperative-stop support—is cached once during connection setup so attribute reads never trigger hidden network calls.
+   Optional dependency isolation via a target Python virtual environment, and the unified runtime sandbox boundary inside the server.
 
-Pure-Python Sandboxes
----------------------
+**Dependency isolation (target Python virtual environment).** When simulator packages conflict with the training environment, RLinf launches the server process directly inside the target virtual environment and hands its URL straight to the client, so traffic never proxies through the caller process.
 
-Agentic tasks and isolated simulators run inside a ``Sandbox`` subclass that moves through three explicit states: unstarted blueprint (serializable across Ray and YAML), running instance, and idempotently closed. Callers select a sandbox explicitly in Python or top-level YAML ``sandboxes:``; probing validates host support up front and fails fast when a binary, namespace capability, or container daemon is unavailable.
+**Runtime sandbox (hosted vs. injected).** Inside the server, any environment runs in one of three ways, determined by whether a sandbox is attached and whether the class subclasses ``SandboxedEnv`` or plain ``Env`` / ``VectorEnv``:
+
+- **In-process (no sandbox):** Trusted Python tasks, GPU simulators without memory offload, and CPU simulators with their own worker pool run directly inside the server process.
+- **Hosted inside a sandbox:** Plain ``Env`` and ``VectorEnv`` subclasses default to hosted mode; when a sandbox is attached, the server runs the entire environment inside a hosting sandbox (such as ``process``), providing child-process isolation, CPU/thread tuning, timeouts, and respawn offload without modifying environment code.
+- **Injected into an environment:** ``SandboxedEnv`` subclasses keep grading and episode logic on the trusted side while the server injects a sandbox handle—``local`` for trusted host commands inside a per-session working directory, or ``nono``, ``bwrap``, or ``container`` for untrusted agent execution.
+
+Before launch, RLinf verifies host prerequisites and fails fast if a required binary, namespace permission, or container runtime is missing, or if an environment is paired with an incompatible sandbox type.
 
 .. list-table::
    :header-rows: 1
-   :widths: 22 14 26 38
+   :widths: 14 14 16 24 32
 
-   * - Sandbox
-     - Level
+   * - Type
+     - Mode
+     - Boundary
      - Typical Workload
      - Isolation Mechanism
-   * - ``VenvSandbox``
-     - L0
-     - Embodied simulators, trusted Python envs
-     - Isolated ``--dir`` virtual environment and workspace directory
-   * - ``NonoSandbox``
-     - L1
+   * - ``process``
+     - Hosted
+     - OS process
+     - Thread-unsafe or GPU-offloaded sims
+     - Dedicated child process over local IPC with CPU tuning and respawn offload
+   * - ``local``
+     - Injected
+     - Directory
+     - Trusted shell and file tasks
+     - Isolated temporary working directory per session on the host
+   * - ``nono``
+     - Injected
+     - OS capability
      - Code execution and shell tasks
-     - OS capability sandbox (Landlock on Linux, Seatbelt on macOS)
-   * - ``BwrapSandbox``
-     - L1
+     - OS capability sandbox (Linux Landlock, macOS Seatbelt)
+   * - ``bwrap``
+     - Injected
+     - OS namespace
      - Untrusted scripts and file tasks
      - Linux user, mount, and network namespaces via ``bubblewrap``
-   * - ``ContainerSandbox``
-     - L2
+   * - ``container``
+     - Injected
+     - Container
      - SWE-bench and custom OCI images
-     - Native ``docker`` / ``podman`` exec with host bind-mounted ``/workspace`` I/O
+     - Native ``docker`` or ``podman`` execution with bind-mounted workspace I/O
 
-Every built-in sandbox runs in pure Python. The container backend executes commands with native ``docker`` or ``podman`` CLI calls and reads or writes workspace files directly on the host bind mount, keeping path-traversal checks enforced at the workspace root.
+All workspace and container sandboxes reject file paths outside the session workspace root; ``process`` and ``container`` also support pause and resume.
 
-Leases, Rollback, and RL Lifecycle
-----------------------------------
+Instance Ownership and Lifecycle
+--------------------------------
 
-Each client owns one lease backed by a single server-side capacity lock covering both dynamic ``reset()`` allocations and targeted ``slot(i)`` claims. This prevents deadlocks between batched and single-slot callers and guarantees atomic rollback: a rejected request or a failing initial reset releases every slot it touched before returning an error.
+Exclusive instance ownership keeps shared and resident servers consistent across concurrent runs and crashes. Allocation is explicit and separate from execution: a client reserves an instance before its first reset and keeps ownership across failed or interrupted resets until it releases or closes the client.
 
-Clients send lightweight background heartbeats while holding an active lease and send ``POST /release`` immediately on close so resident servers become reusable right away. If a client crashes without closing, the server reaps the lease after its TTL expires and calls ``hold()`` automatically on physical robot environments marked ``physical = True``.
+Active clients release their occupied instance immediately on close. By default, no inactivity timeout is enforced so long training updates never lose instances; if a shared or resident server sets an idle timeout, clients automatically send lightweight background heartbeats and crashed clients are reclaimed after the timeout elapses. Before returning an instance to the idle pool, the server cancels async calls, signals cooperative stop when supported (or terminates active sandbox commands), and waits for the in-flight call to exit. Physical robot environments run in-process and close directly on release, idle timeout, group cancellation, or explicit close so hardware always parks between clients.
 
-During training, RLinf coordinates rollout and update phases through four control primitives on the client:
+Four lifecycle operations coordinate rollouts with training updates:
 
-- ``pause()`` and ``resume()`` trigger GPU simulator offload/onload or container pause/unpause between rollout and actor updates.
-- ``prefetch()`` fills warm standby sandboxes ahead of the next rollout batch.
-- ``fork(n)`` creates ``n`` independent client handles by cloning environment state or copy-on-write forking the workspace directory, supporting recursive branching for group-based rollouts.
-- ``cancel_group(group_id)`` releases every active lease tagged with a given rollout group without disturbing other groups.
+.. list-table::
+   :header-rows: 1
+   :widths: 26 74
+
+   * - Operation
+     - Effect
+   * - Pause and resume
+     - Offload GPU simulator state by restarting the hosted child process, or pause containers during actor updates, then restore before the next rollout.
+   * - Pre-warming
+     - Start standby workspace or container sandboxes ahead of the next rollout batch to hide startup latency.
+   * - Branching
+     - Clone environment state or copy-on-write fork the workspace into ``n`` independent handles for grouped rollouts.
+   * - Group cancellation
+     - Release every active instance belonging to one rollout group without interrupting other groups.
 
 Where to Go Next
 ----------------
 
-- Review the underlying zero-pickle transport and automatic SHM/IPC/CCL upgrades in :doc:`http_transport`.
-- Follow :doc:`../guides/env_server` to install environments under ``--dir``, configure ``sandboxes:`` in YAML, and launch resident servers.
-- Follow :doc:`../extending/env_server` to implement and register a custom environment or sandbox backend.
+- Read :doc:`http_transport` for transport negotiation and automatic shared-memory, IPC, and CCL upgrades.
+- Follow :doc:`../guides/env_server` to install isolated environments, configure virtual environments and sandboxes in YAML, and run resident servers.
+- Follow :doc:`../extending/new_env` to build a single-instance task, an injected-sandbox coding task, a multi-process CPU simulator, a native batched simulator, or an OpenEnv integration.
+- Follow :doc:`../extending/new_sandbox` to implement a custom sandbox isolation backend.

@@ -141,13 +141,14 @@ class FSDPCfgWorker(FSDPSftWorker):
             import lerobot.datasets.lerobot_dataset as lerobot_dataset
         except ModuleNotFoundError:  # lerobot < 0.2
             import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
-        import openpi.training.data_loader as openpi_data_loader
-        import openpi.transforms as transforms
-
+        from rlinf.data.datasets.openpi import (
+            torch_data_loader as openpi_data_loader,
+        )
         from rlinf.data.datasets.openpi.official_sft_data_loader import (
             build_official_openpi_sft_config,
         )
         from rlinf.data.storage.lerobot import resolve_lerobot_dataset_root
+        from rlinf.models.embodiment.openpi.transforms import core as transforms
         from rlinf.models.embodiment.openpi.transforms.pipeline import (
             norm_stats_path_from_data_kwargs,
             select_openpi_norm_stats,

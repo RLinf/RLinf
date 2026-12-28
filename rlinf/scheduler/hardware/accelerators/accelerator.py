@@ -747,3 +747,13 @@ class AcceleratorUtil:
             AcceleratorManager.manager_register[
                 accelerator_type
             ].verify_worker_runtime()
+
+
+def _register_builtins() -> None:
+    """Ensure built-in accelerator managers are registered on direct module import."""
+    from . import _ensure_builtin_managers_registered
+
+    _ensure_builtin_managers_registered()
+
+
+_register_builtins()

@@ -31,7 +31,11 @@ from rlinf.envs.sim.behavior.utils import (
     convert_uint8_rgb,
     setup_omni_cfg,
 )
-from rlinf.envs.utils import list_of_dict_to_dict_of_list, to_tensor
+from rlinf.envs.utils import (
+    list_of_dict_to_dict_of_list,
+    resolve_skip_intermediate_renders,
+    to_tensor,
+)
 from rlinf.utils.logging import get_logger
 
 __all__ = ["BehaviorEnv"]
@@ -109,8 +113,8 @@ class BehaviorProcess:
             step_supports_kwargs or "render" in step_signature.parameters
         )
         self.step_supports_env_indices = "env_indices" in step_signature.parameters
-        self.skip_intermediate_renders = bool(
-            OmegaConf.select(cfg, "skip_intermediate_renders", default=False)
+        self.skip_intermediate_renders = resolve_skip_intermediate_renders(
+            cfg, default=False
         )
 
         if self.skip_intermediate_renders and not self.step_supports_get_obs:
@@ -304,8 +308,8 @@ class BehaviorProcessPool:
         self.total_num_envs = total_num_envs
         self.num_env_subprocess = num_env_subprocess
         self.num_env_shard = total_num_envs // num_env_subprocess
-        self.skip_intermediate_renders = bool(
-            OmegaConf.select(cfg, "skip_intermediate_renders", default=False)
+        self.skip_intermediate_renders = resolve_skip_intermediate_renders(
+            cfg, default=False
         )
 
         # Create subprocess actors with a retry/backoff loop. Actor startup

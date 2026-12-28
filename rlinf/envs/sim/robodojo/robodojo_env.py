@@ -41,10 +41,13 @@ the wrapper does not assume a particular robot or import simulator code.
 step returns batched observations and (N,) tensors. chunk_step returns
 observation/info lists (one entry normally, or one per simulated step when
 save_video is enabled) and (N, H) tensors: aggregate reward and terminal
-flags occupy the last column. elapsed_steps counts executed steps when the
-runtime reports executed_steps and ignore_terminations is false, and
-submitted control steps otherwise; simulator step limits are conveyed
-through truncations. RLinf also enforces cfg.max_episode_steps.
+flags are placed on each env's last executed action slot, with
+valid_action_mask marking the executed prefix whenever the runtime reports
+shortened chunks. elapsed_steps counts executed steps when the runtime reports
+executed_steps (preserving truncated mid-chunk counts under
+ignore_terminations), and submitted control steps otherwise; simulator step
+limits are conveyed through truncations. RLinf also enforces
+cfg.max_episode_steps.
 Keep enable_offload false: this adapter exposes terminal offload, not suspend/resume.
 """
 
@@ -67,6 +70,7 @@ from rlinf.envs.utils import (
     center_crop_image,
     list_of_dict_to_dict_of_list,
     partition_success_seeds,
+    scatter_at_last_valid_step,
     valid_action_mask_from_counts,
 )
 
@@ -292,8 +296,6 @@ class RoboDojoEnv(gym.Env):
             on ``self.venv`` (requires the main thread when ``num_envs == 1``).
         record_metrics: Whether to include episode summaries in infos.
     """
-
-    rewards_at_chunk_end = True
 
     def __init__(
         self,
@@ -588,10 +590,19 @@ class RoboDojoEnv(gym.Env):
                 self.prev_step_reward = current
         elif reward_active is not None:
             reward = torch.where(reward_active, reward, torch.zeros_like(reward))
-        if not self.ignore_terminations and "executed_steps" in infos:
-            step_delta = torch.as_tensor(
+        raw_truncated = truncated
+        if "executed_steps" in infos:
+            venv_executed = torch.as_tensor(
                 infos["executed_steps"], dtype=torch.long
             ).reshape(self.num_envs)
+            if self.ignore_terminations:
+                full_horizon = torch.full(
+                    (self.num_envs,), actions.shape[1], dtype=torch.long
+                )
+                step_delta = torch.where(raw_truncated, venv_executed, full_horizon)
+                infos["executed_steps"] = step_delta
+            else:
+                step_delta = venv_executed
         else:
             step_delta = torch.full(
                 (self.num_envs,), actions.shape[1], dtype=torch.long
@@ -643,16 +654,21 @@ class RoboDojoEnv(gym.Env):
     def chunk_step(
         self, chunk_actions: torch.Tensor | np.ndarray
     ) -> tuple[list[dict], torch.Tensor, torch.Tensor, torch.Tensor, list[dict]]:
-        """Return observations and place aggregate results at chunk end.
+        """Return observations with rewards and dones on executed steps.
 
-        Video runs step one action at a time so the recording has a frame per
-        sim step. The reward and done flags stay the chunk totals.
+        Video runs step one action at a time so each frame aligns with its own
+        reward and done flags; non-video chunks place aggregate outcomes on the
+        last executed action slot.
         """
         if chunk_actions.ndim != 3 or chunk_actions.shape[1] == 0:
             raise ValueError("Chunk actions must have shape (N, positive horizon, A).")
+        horizon = chunk_actions.shape[1]
+        shape = (self.num_envs, horizon)
         if self.cfg.video_cfg.save_video:
             obs_list = []
-            reward = torch.zeros(self.num_envs, dtype=torch.float32)
+            rewards = torch.zeros(shape, dtype=torch.float32)
+            terminations = torch.zeros(shape, dtype=torch.bool)
+            truncations = torch.zeros(shape, dtype=torch.bool)
             terminated = torch.zeros(self.num_envs, dtype=torch.bool)
             truncated = torch.zeros(self.num_envs, dtype=torch.bool)
             already_done = self._done.clone()
@@ -664,11 +680,13 @@ class RoboDojoEnv(gym.Env):
             )
             terminal_obs: dict[str, Any] | None = None
             executed_action_count = None
+            step_active_counts = torch.zeros(self.num_envs, dtype=torch.long)
             infos = {}
-            for index in range(chunk_actions.shape[1]):
+            for index in range(horizon):
                 if already_done.all() and obs_list:
                     break
                 active = ~already_done
+                step_active_counts += active.long()
                 step_kwargs: dict[str, Any] = {
                     "auto_reset": False,
                     "active_mask": active,
@@ -680,7 +698,9 @@ class RoboDojoEnv(gym.Env):
                     **step_kwargs,
                 )
                 obs_list.append(obs)
-                reward = reward + reward_t
+                rewards[:, index] = reward_t
+                terminations[:, index] = terminated_t
+                truncations[:, index] = truncated_t
                 if latch_custom_reward:
                     custom_reward_paid = custom_reward_paid | (reward_t != 0)
                 newly_done = terminated_t | truncated_t
@@ -718,6 +738,8 @@ class RoboDojoEnv(gym.Env):
                         else executed_action_count + executed_t
                     )
                 already_done = already_done | terminated | truncated
+            if executed_action_count is None and (step_active_counts < horizon).any():
+                executed_action_count = step_active_counts
             self._done = already_done
         else:
             obs_list = None
@@ -730,6 +752,15 @@ class RoboDojoEnv(gym.Env):
             )
             executed_action_count = infos.pop("executed_steps", None)
             self._done = self._done | terminated | truncated
+            rewards = scatter_at_last_valid_step(
+                reward, horizon, counts=executed_action_count
+            )
+            terminations = scatter_at_last_valid_step(
+                terminated, horizon, counts=executed_action_count
+            )
+            truncations = scatter_at_last_valid_step(
+                truncated, horizon, counts=executed_action_count
+            )
         dones = terminated | truncated
         if self.auto_reset and dones.any():
             final_obs = (
@@ -740,16 +771,9 @@ class RoboDojoEnv(gym.Env):
             obs, infos = self._auto_reset(dones, final_obs, infos)
             if obs_list is not None:
                 obs_list[-1] = obs
-        shape = (self.num_envs, chunk_actions.shape[1])
-        rewards = torch.zeros(shape, dtype=torch.float32)
-        terminations = torch.zeros(shape, dtype=torch.bool)
-        truncations = torch.zeros(shape, dtype=torch.bool)
-        rewards[:, -1] = reward
-        terminations[:, -1] = terminated
-        truncations[:, -1] = truncated
-        if executed_action_count is not None and not self.cfg.get("is_eval", False):
+        if executed_action_count is not None:
             infos["valid_action_mask"] = valid_action_mask_from_counts(
-                executed_action_count, chunk_actions.shape[1]
+                executed_action_count, horizon
             )
         if obs_list is None:
             obs_list = [obs]
