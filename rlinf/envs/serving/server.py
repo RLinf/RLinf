@@ -58,7 +58,7 @@ from rlinf.scheduler.transport.codec import CompressionCodec
 from ..agent_env import ToolSpec
 from ..env import EvalResult, ShardConfig
 from ..manifest import EnvManifest
-from ..mcp import MCPDispatcher, MCPInvalidParamsError
+from ..mcp import MCPDispatcher
 from ..process import OffloadMode
 from ..registry import EnvRegistry
 from ..sandbox import (
@@ -117,7 +117,6 @@ class EnvServer(Generic[EnvT]):
         sandbox: Sandbox | Mapping[str, Sandbox] | None = None,
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
-        warm_concurrency: int = 4,
         warm_background: bool = False,
         env_cfg: Any = None,
         cluster: Cluster | None = None,
@@ -147,7 +146,6 @@ class EnvServer(Generic[EnvT]):
         sandbox: Sandbox | Mapping[str, Sandbox] | None = None,
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
-        warm_concurrency: int = 4,
         warm_background: bool = False,
         env_cfg: Any = None,
         cluster: Cluster | None = None,
@@ -176,7 +174,6 @@ class EnvServer(Generic[EnvT]):
         sandbox: Sandbox | Mapping[str, Sandbox] | None = None,
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
-        warm_concurrency: int = 4,
         warm_background: bool = False,
         env_cfg: Any = None,
         cluster: Cluster | None = None,
@@ -247,7 +244,6 @@ class EnvServer(Generic[EnvT]):
             sandbox=sandbox,
             dir=dir,
             warm_size=warm_size,
-            warm_concurrency=warm_concurrency,
             warm_background=warm_background,
             env_cfg=env_cfg,
             cluster=cluster,
@@ -313,7 +309,6 @@ class EnvServer(Generic[EnvT]):
         sandbox: Sandbox | Mapping[str, Sandbox] | None,
         dir: str | Path,
         warm_size: int,
-        warm_concurrency: int = 4,
         warm_background: bool = False,
         env_cfg: Any,
         cluster: Cluster | None,
@@ -329,14 +324,6 @@ class EnvServer(Generic[EnvT]):
         env_sizes = self.normalize_env_sizes(manifest.batched, num_envs)
         if warm_size < 0:
             raise ValueError(f"Expected warm_size >= 0, got {warm_size}.")
-        if (
-            isinstance(warm_concurrency, bool)
-            or not isinstance(warm_concurrency, int)
-            or warm_concurrency <= 0
-        ):
-            raise ValueError(
-                f"Expected positive integer warm_concurrency, got {warm_concurrency!r}."
-            )
         if not isinstance(warm_background, bool):
             raise ValueError(
                 f"Expected bool for warm_background, got {warm_background!r}."
@@ -424,7 +411,6 @@ class EnvServer(Generic[EnvT]):
         self._warm_size = int(
             blueprint_warm if (warm_size == 0 and blueprint_warm) else warm_size
         )
-        self._warm_concurrency: int = int(warm_concurrency)
         self._warm_background: bool = warm_background
 
         if (
@@ -474,7 +460,6 @@ class EnvServer(Generic[EnvT]):
             worker_info=self._worker_info,
             rank=self._rank,
             warm_size=self._warm_size,
-            warm_concurrency=self._warm_concurrency,
             sandbox_blueprints=sandbox_blueprints,
             sandbox_caps_map=sandbox_caps_map,
             explicit_sandbox_override=self._explicit_sandbox_override,
@@ -561,7 +546,6 @@ class EnvServer(Generic[EnvT]):
         sandbox: Sandbox | Mapping[str, Sandbox] | None = None,
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
-        warm_concurrency: int = 4,
         warm_background: bool = False,
         env_cfg: Any = None,
         cluster: Cluster | None = None,
@@ -588,7 +572,6 @@ class EnvServer(Generic[EnvT]):
             sandbox=sandbox,
             dir=dir,
             warm_size=warm_size,
-            warm_concurrency=warm_concurrency,
             warm_background=warm_background,
             env_cfg=env_cfg,
             cluster=cluster,
@@ -671,7 +654,6 @@ class EnvServer(Generic[EnvT]):
         sandbox: Sandbox | Mapping[str, Sandbox] | None = None,
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
-        warm_concurrency: int = 4,
         warm_background: bool = False,
         env_cfg: Any = None,
         cluster: Cluster | None = None,
@@ -697,7 +679,6 @@ class EnvServer(Generic[EnvT]):
             sandbox=sandbox,
             dir=dir,
             warm_size=warm_size,
-            warm_concurrency=warm_concurrency,
             warm_background=warm_background,
             env_cfg=env_cfg,
             cluster=cluster,
@@ -828,10 +809,6 @@ class EnvServer(Generic[EnvT]):
         if raw_warm is None:
             raw_warm = slices.get("env_warm_size")
         warm_size = int(raw_warm) if raw_warm is not None else 0
-        raw_warm_conc = split_dict_mutable.get("warm_concurrency")
-        if raw_warm_conc is None:
-            raw_warm_conc = slices.get("env_warm_concurrency")
-        warm_concurrency = int(raw_warm_conc) if raw_warm_conc is not None else 4
         raw_warm_bg = split_dict_mutable.get("warm_background")
         if raw_warm_bg is None:
             raw_warm_bg = slices.get("env_warm_background")
@@ -883,7 +860,6 @@ class EnvServer(Generic[EnvT]):
             sandbox=sandbox_override,
             dir=resolved_dir,
             warm_size=warm_size,
-            warm_concurrency=warm_concurrency,
             warm_background=warm_background,
             env_cfg=split_env_cfg,
             cluster=cluster,
@@ -1170,7 +1146,7 @@ class EnvServer(Generic[EnvT]):
         """Build published sandbox endpoints and MCP tool metadata."""
         exec_sbs = entry.exec_sandboxes
         endpoints = {role: dict(sb.endpoints) for role, sb in exec_sbs.items()}
-        if entry.cached_tools:
+        if entry.cached_tools is not None:
             tools_list = [dict(spec) for spec in entry.cached_tools]
         elif entry.env is not None:
             tools_list = [
@@ -1693,48 +1669,9 @@ class EnvServer(Generic[EnvT]):
                         400,
                         f"Environment for client {client_id!r} is not initialized.",
                     )
-                # Outer wrapper @tool methods take precedence over the wrapped env.
-                outer_layers = snap.env_layers[:-1] if len(snap.env_layers) > 1 else ()
-                if outer_layers:
-                    outer_specs = {
-                        spec.name: spec
-                        for spec in ToolSpec.collect(snap.env, layers=outer_layers)
-                    }
-                    outer_spec = outer_specs.get(tool_name)
-                    if outer_spec is not None and outer_spec.method_name is not None:
-                        method = _EnvInspector.resolve_method(
-                            snap.env, outer_spec.method_name, layers=outer_layers
-                        )
-                        if not callable(method):
-                            raise RPCError(
-                                404,
-                                f"Tool method {outer_spec.method_name!r} not found.",
-                            )
-                        outer_spec.validate_arguments(arguments)
-                        return await snap.entry.call(method, **arguments)
-
-                # Core env handles both static @tool methods and dynamic call_tool() overrides.
-                inner = snap.env_layers[-1] if snap.env_layers else snap.env
-                call_tool_fn = _EnvInspector.resolve_method(inner, "call_tool")
-                if callable(call_tool_fn):
-                    return await snap.entry.call(call_tool_fn, tool_name, arguments)
-
-                specs = {
-                    spec.name: spec
-                    for spec in ToolSpec.collect(snap.env, layers=snap.env_layers)
-                }
-                spec = specs.get(tool_name)
-                if spec is None or spec.method_name is None:
-                    raise MCPInvalidParamsError(
-                        f"Unknown tool {tool_name!r}; available tools: {sorted(specs)}."
-                    )
-                method = _EnvInspector.resolve_method(
-                    snap.env, spec.method_name, layers=snap.env_layers
+                return await self._runtime.call_entry_tool(
+                    snap.entry, snap.env, snap.env_layers, tool_name, arguments
                 )
-                if not callable(method):
-                    raise RPCError(404, f"Tool method {spec.method_name!r} not found.")
-                spec.validate_arguments(arguments)
-                return await snap.entry.call(method, **arguments)
 
             return await self._runtime.run_env_op(client_id, None, _op)
 
@@ -1819,7 +1756,6 @@ class EnvServer(Generic[EnvT]):
             "sandbox": serialized_sandbox,
             "dir": str(self._env_dir),
             "warm_size": self._warm_size,
-            "warm_concurrency": self._warm_concurrency,
             "warm_background": self._warm_background,
             "env_cfg": _EnvInspector.to_plain_data(self._env_cfg),
             "compression": self._compression,

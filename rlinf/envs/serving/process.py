@@ -271,7 +271,6 @@ class IsolatedVenvProcess:
                 sandbox=sandbox,
                 dir=spec["dir"],
                 warm_size=int(spec["warm_size"]),
-                warm_concurrency=int(spec.get("warm_concurrency", 4)),
                 warm_background=bool(spec.get("warm_background", False)),
                 env_cfg=env_cfg,
                 compression=spec["compression"],

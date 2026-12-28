@@ -23,7 +23,7 @@ import types
 import typing
 from abc import abstractmethod
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass
 from typing import (
     Any,
     ClassVar,
@@ -46,7 +46,7 @@ _ToolTargetT = TypeVar("_ToolTargetT")
 
 @dataclass(frozen=True)
 class ToolSpec:
-    """Typed descriptor and schema builder for ``@tool``-decorated :class:`AgentEnv` methods."""
+    """Typed descriptor and schema builder for ``@tool``-decorated :class:`Env` or :class:`AgentEnv` methods."""
 
     TOOL_ATTR: ClassVar[str] = "_rlinf_tool_meta"
     _BASE_TYPING_NS: ClassVar[dict[str, Any]] = {
@@ -64,29 +64,21 @@ class ToolSpec:
     method_name: str | None = None
     annotations: dict[str, Any] | None = None
     output_schema: dict[str, Any] | None = None
-    _bound_signature: inspect.Signature | None = field(
-        default=None, repr=False, compare=False
-    )
+    bound_signature: InitVar[inspect.Signature | None] = None
+
+    def __post_init__(self, bound_signature: inspect.Signature | None) -> None:
+        # Store outside dataclass fields so dataclasses.asdict() stays JSON-serializable.
+        object.__setattr__(self, "_bound_signature", bound_signature)
 
     def __getstate__(self) -> dict[str, Any]:
         """Drop ``_bound_signature`` when pickling across ``ProcessEnv`` IPC."""
-        return {
-            "name": self.name,
-            "description": self.description,
-            "input_schema": self.input_schema,
-            "method_name": self.method_name,
-            "annotations": self.annotations,
-            "output_schema": self.output_schema,
-        }
+        state = dict(self.__dict__)
+        state.pop("_bound_signature", None)
+        return state
 
     def __setstate__(self, state: Mapping[str, Any]) -> None:
-        object.__setattr__(self, "name", state["name"])
-        object.__setattr__(self, "description", state["description"])
-        object.__setattr__(self, "input_schema", state["input_schema"])
-        object.__setattr__(self, "method_name", state.get("method_name"))
-        object.__setattr__(self, "annotations", state.get("annotations"))
-        object.__setattr__(self, "output_schema", state.get("output_schema"))
-        object.__setattr__(self, "_bound_signature", None)
+        self.__dict__.update(state)
+        self.__dict__.setdefault("_bound_signature", None)
 
     def to_mcp_dict(self) -> dict[str, Any]:
         """Serialize as an MCP ``tools/list`` entry."""
@@ -121,10 +113,11 @@ class ToolSpec:
 
     def validate_arguments(self, arguments: Mapping[str, Any]) -> None:
         """Validate keyword ``arguments`` against the cached tool signature."""
-        if self._bound_signature is None:
+        sig: inspect.Signature | None = self.__dict__.get("_bound_signature")
+        if sig is None:
             return
         try:
-            self._bound_signature.bind(**arguments)
+            sig.bind(**arguments)
         except TypeError as exc:
             raise MCPInvalidParamsError(
                 f"Invalid arguments for tool {self.name!r}: {exc}"
@@ -238,7 +231,7 @@ class ToolSpec:
             method_name=method_name,
             annotations=tool_annotations,
             output_schema=tool_output_schema,
-            _bound_signature=inspect.Signature(params),
+            bound_signature=inspect.Signature(params),
         )
 
     @classmethod

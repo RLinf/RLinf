@@ -948,9 +948,6 @@ class _YamlConfigLoader:
             else env_sandbox_node
         )
         env_warm_size = OmegaConf.select(cfg, "env.warm_size", default=None)
-        env_warm_concurrency = OmegaConf.select(
-            cfg, "env.warm_concurrency", default=None
-        )
         env_warm_background = OmegaConf.select(cfg, "env.warm_background", default=None)
         env_idle_timeout_s = OmegaConf.select(cfg, "env.idle_timeout_s", default=None)
         env_compression = OmegaConf.select(
@@ -975,7 +972,6 @@ class _YamlConfigLoader:
             "env_process": env_process,
             "env_sandbox": env_sandbox,
             "env_warm_size": env_warm_size,
-            "env_warm_concurrency": env_warm_concurrency,
             "env_warm_background": env_warm_background,
             "env_idle_timeout_s": env_idle_timeout_s,
             "env_compression": env_compression,
@@ -1068,7 +1064,6 @@ class _YamlConfigLoader:
             "env_process": env_root.get("process"),
             "env_sandbox": env_root.get("sandbox"),
             "env_warm_size": env_root.get("warm_size"),
-            "env_warm_concurrency": env_root.get("warm_concurrency"),
             "env_warm_background": env_root.get("warm_background"),
             "env_idle_timeout_s": env_root.get("idle_timeout_s"),
             "env_compression": env_root.get("transport_compression"),

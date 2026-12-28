@@ -34,6 +34,7 @@ from rlinf.scheduler.connection.http import RPCError
 from ..agent_env import ToolSpec
 from ..env import ActionContext
 from ..manifest import EnvManifest
+from ..mcp import MCPInvalidParamsError
 from ..process import OffloadMode, ProcessConfig
 from ..sandbox import (
     ProcessSandbox,
@@ -104,6 +105,8 @@ class _PreparedRuntime:
 class EnvRuntimeManager:
     """Single owner for env/sandbox construction, warm pool, teardown, pause, and fork."""
 
+    DEFAULT_WARM_CONCURRENCY: int = 4
+
     def __init__(
         self,
         *,
@@ -116,7 +119,6 @@ class EnvRuntimeManager:
         worker_info: Any,
         rank: int,
         warm_size: int,
-        warm_concurrency: int = 4,
         sandbox_blueprints: Mapping[str, Sandbox],
         sandbox_caps_map: Mapping[str, SandboxCapabilities],
         explicit_sandbox_override: bool,
@@ -132,7 +134,7 @@ class EnvRuntimeManager:
         self.worker_info: Any = worker_info
         self.rank: int = rank
         self.warm_size: int = warm_size
-        self.warm_concurrency: int = max(1, int(warm_concurrency))
+        self._warm_concurrency: int = self.DEFAULT_WARM_CONCURRENCY
         self.sandbox_blueprints: dict[str, Sandbox] = dict(sandbox_blueprints)
         self.sandbox_caps_map: dict[str, SandboxCapabilities] = dict(sandbox_caps_map)
         self.explicit_sandbox_override: bool = explicit_sandbox_override
@@ -302,7 +304,7 @@ class EnvRuntimeManager:
 
     def _get_warm_semaphore(self) -> asyncio.Semaphore:
         if self._warm_semaphore is None:
-            self._warm_semaphore = asyncio.Semaphore(self.warm_concurrency)
+            self._warm_semaphore = asyncio.Semaphore(self._warm_concurrency)
         return self._warm_semaphore
 
     async def fill_warm_pool(self, target: int) -> int:
@@ -330,7 +332,7 @@ class EnvRuntimeManager:
         if not work_items:
             return 0
 
-        # Phase 2: start reserved sandboxes concurrently, bounded by warm_concurrency.
+        # Phase 2: start reserved sandboxes concurrently, bounded by _warm_concurrency.
         async def _start_one(role: str, bp: Sandbox) -> int:
             sb: Sandbox | None = None
             released_inflight = False
@@ -357,13 +359,21 @@ class EnvRuntimeManager:
                 return 0
             finally:
                 if not released_inflight:
-                    async with self.pool.lock:
-                        self._warm_inflight_by_role[role] = max(
-                            0, self._warm_inflight_by_role.get(role, 1) - 1
-                        )
+                    self._warm_inflight_by_role[role] = max(
+                        0, self._warm_inflight_by_role.get(role, 1) - 1
+                    )
                 if sb is not None:
-                    with contextlib.suppress(Exception):
-                        await sb.close()
+                    sb_to_close = sb
+
+                    async def _close_unkept() -> None:
+                        with contextlib.suppress(Exception):
+                            await sb_to_close.close()
+
+                    close_task = asyncio.create_task(_close_unkept())
+                    self.pending_teardowns.add(close_task)
+                    close_task.add_done_callback(self.pending_teardowns.discard)
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await asyncio.shield(close_task)
 
         results = await asyncio.gather(
             *(_start_one(role, bp) for role, bp in work_items),
@@ -416,11 +426,14 @@ class EnvRuntimeManager:
         self.warm_refill_task = loop.create_task(self._run_warm_refill_loop())
 
     async def stop_warm_refill(self) -> None:
-        """Wait for any in-flight warm refill task to observe ``closed=True`` and finish."""
-        if self.warm_refill_task is not None:
+        """Cancel any in-flight warm refill task and wait for its cleanup to settle."""
+        task = self.warm_refill_task
+        self.warm_refill_task = None
+        if task is not None:
+            if not task.done():
+                task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self.warm_refill_task
-            self.warm_refill_task = None
+                await task
 
     @staticmethod
     async def invoke_env_hook(
@@ -786,11 +799,11 @@ class EnvRuntimeManager:
             entry.env_layers = resolved_layers
             entry.paused = False
             if env_obj is None:
-                entry.cached_tools = ()
+                entry.cached_tools = None
             elif tools is not None:
                 entry.cached_tools = tuple(dict(spec) for spec in tools)
             else:
-                entry.cached_tools = ()
+                entry.cached_tools = None
             if env_obj is not None:
                 self.allowed_methods.update(
                     _EnvInspector.collect_methods(env_obj, layers=resolved_layers)
@@ -880,6 +893,71 @@ class EnvRuntimeManager:
                     merged.append(spec.to_mcp_dict())
 
         return merged
+
+    @staticmethod
+    async def _call_static_tool(
+        entry: _HostedEnv,
+        env_obj: Any,
+        layers: Sequence[Any],
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        *,
+        missing_ok: bool,
+    ) -> tuple[bool, Any]:
+        """Look up and invoke one ``@tool`` method across ``layers``."""
+        specs = {spec.name: spec for spec in ToolSpec.collect(env_obj, layers=layers)}
+        spec = specs.get(tool_name)
+        if spec is None or spec.method_name is None:
+            if missing_ok:
+                return False, None
+            raise MCPInvalidParamsError(
+                f"Unknown tool {tool_name!r}; available tools: {sorted(specs)}."
+            )
+        method = _EnvInspector.resolve_method(env_obj, spec.method_name, layers=layers)
+        if not callable(method):
+            raise RPCError(404, f"Tool method {spec.method_name!r} not found.")
+        spec.validate_arguments(arguments)
+        return True, await entry.call(method, **arguments)
+
+    async def call_entry_tool(
+        self,
+        entry: _HostedEnv,
+        env_obj: Any,
+        env_layers: Sequence[Any],
+        tool_name: str,
+        arguments: Mapping[str, Any],
+    ) -> Any:
+        """Dispatch an MCP ``tools/call`` across outer wrapper ``@tool``s and ``env.call_tool()``."""
+        # Phase 1: outer wrapper @tool methods take precedence over the inner env.
+        outer_layers = tuple(env_layers[:-1]) if len(env_layers) > 1 else ()
+        if outer_layers:
+            found, result = await self._call_static_tool(
+                entry,
+                env_obj,
+                outer_layers,
+                tool_name,
+                arguments,
+                missing_ok=True,
+            )
+            if found:
+                return result
+
+        # Phase 2: delegate to the core env's call_tool() hook (static or dynamic),
+        # falling back to static @tool collection for non-Env instances.
+        inner = env_layers[-1] if env_layers else env_obj
+        call_tool_fn = _EnvInspector.resolve_method(inner, "call_tool")
+        if callable(call_tool_fn):
+            return await entry.call(call_tool_fn, tool_name, arguments)
+
+        _, result = await self._call_static_tool(
+            entry,
+            inner,
+            (inner,),
+            tool_name,
+            arguments,
+            missing_ok=False,
+        )
+        return result
 
     async def ensure_env_instance(
         self,
@@ -1045,7 +1123,7 @@ class EnvRuntimeManager:
                         env_layers = td.entry.env_layers
                         td.entry.env = None
                         td.entry.env_layers = ()
-                        td.entry.cached_tools = ()
+                        td.entry.cached_tools = None
                         td.entry.paused = False
                         if (
                             td.entry.sandboxes
@@ -1120,6 +1198,7 @@ class EnvRuntimeManager:
                             env_layers = td.entry.env_layers
                             td.entry.env = None
                             td.entry.env_layers = ()
+                            td.entry.cached_tools = None
                             td.entry.paused = False
                             if (
                                 td.entry.sandboxes
@@ -1962,7 +2041,7 @@ class EnvRuntimeManager:
                                 if env_to_clean is not None:
                                     b_entry.env = None
                                     b_entry.env_layers = ()
-                                    b_entry.cached_tools = ()
+                                    b_entry.cached_tools = None
                                 if sbs_to_clean:
                                     b_entry.sandboxes.clear()
                                     b_entry.sandbox_mode = SandboxMode.NONE

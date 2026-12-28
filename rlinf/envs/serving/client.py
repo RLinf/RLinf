@@ -434,8 +434,6 @@ class EnvClient(Generic[EnvT]):
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
         warm_size: int = 0,
-        warm_concurrency: int = 4,
-        warm_background: bool = False,
         compression: CompressionCodec = "none",
         device: str
         | int
@@ -466,8 +464,6 @@ class EnvClient(Generic[EnvT]):
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
         warm_size: int = 0,
-        warm_concurrency: int = 4,
-        warm_background: bool = False,
         compression: CompressionCodec = "none",
         device: str
         | int
@@ -497,8 +493,6 @@ class EnvClient(Generic[EnvT]):
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
         warm_size: int = 0,
-        warm_concurrency: int = 4,
-        warm_background: bool = False,
         compression: CompressionCodec = "none",
         device: str
         | int
@@ -528,8 +522,6 @@ class EnvClient(Generic[EnvT]):
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
         warm_size: int = 0,
-        warm_concurrency: int = 4,
-        warm_background: bool = False,
         compression: CompressionCodec = "none",
         device: str
         | int
@@ -564,8 +556,6 @@ class EnvClient(Generic[EnvT]):
                 sandbox=sandbox,
                 dir=dir,
                 warm_size=warm_size,
-                warm_concurrency=warm_concurrency,
-                warm_background=warm_background,
                 env_cfg=env_cfg,
                 cluster=cluster,
                 placement=placement,
@@ -586,8 +576,6 @@ class EnvClient(Generic[EnvT]):
                 sandbox=sandbox,
                 dir=dir,
                 warm_size=warm_size,
-                warm_concurrency=warm_concurrency,
-                warm_background=warm_background,
                 env_cfg=env_cfg,
                 cluster=cluster,
                 placement=placement,
@@ -1477,6 +1465,7 @@ class EnvClient(Generic[EnvT]):
         effective ``group_id`` drives deterministic shard routing and is
         propagated into ``options["group_id"]`` when omitted there.
         """
+        effective_timeout = self._resolve_call_timeout(timeout_s)
         await self.connect()
         opt_group_id = options.get("group_id") if isinstance(options, Mapping) else None
         if (
@@ -1525,7 +1514,6 @@ class EnvClient(Generic[EnvT]):
         if kwargs:
             base_payload["kwargs"] = kwargs
 
-        effective_timeout = self._resolve_call_timeout(timeout_s)
         while True:
             payload = {**base_payload, "env_index": alloc.env_index}
             http = self._get_http_client(alloc.url)

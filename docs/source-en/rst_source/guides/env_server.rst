@@ -86,7 +86,7 @@ For multi-sandbox agent tasks, enable networking and expose ports under ``sandbo
        total_num_envs: 16
        sandbox: {app: webapp, db: postgres}
 
-Set ``keep_entrypoint: true`` on service containers that start a daemon via their image entrypoint, and configure ``readiness_probe`` (TCP, HTTP, or exec) with ``start_timeout_s`` to wait until the service accepts requests.
+Set ``keep_entrypoint: true`` on service containers that start a daemon via their image entrypoint, and configure ``readiness_probe`` (TCP, HTTP, or exec) with ``start_timeout_s`` to wait until the service accepts requests. For slow-booting images, add ``warm_background: true`` under the environment block so standby containers pre-warm concurrently in the background without delaying server startup.
 
 Container sandboxes also support host ``devices``, extra ``volumes``, Linux capabilities (``cap_add``), and ``shm_size``. Published ports bind host loopback by default; set ``publish_host`` to a container-routable address when one container connects to another through its published port.
 

@@ -86,7 +86,7 @@
        total_num_envs: 16
        sandbox: {app: webapp, db: postgres}
 
-对于依靠镜像默认入口启动守护进程的服务容器，需设置 ``keep_entrypoint: true``，并可通过 ``readiness_probe``\ （支持 TCP、HTTP 或 exec 探测）和 ``start_timeout_s`` 等待服务就绪。
+对于依靠镜像默认入口启动守护进程的服务容器，需设置 ``keep_entrypoint: true``，并可通过 ``readiness_probe``\ （支持 TCP、HTTP 或 exec 探测）和 ``start_timeout_s`` 等待服务就绪。对于启动较慢的镜像，可在环境块下设置 ``warm_background: true``，让备用容器在后台并发预热而不阻塞服务启动。
 
 容器沙箱还支持透传宿主机 ``devices``、额外 ``volumes``、Linux 权限（``cap_add``）与 ``shm_size``。映射端口默认绑定到宿主机回环地址；若容器之间需要通过映射端口互访，请将 ``publish_host`` 设为容器可路由的地址。
 

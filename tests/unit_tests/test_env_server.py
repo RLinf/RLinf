@@ -14747,6 +14747,45 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
                 ) as resp:
                     assert (await resp.json())["error"]["code"] == -32602
 
+        # 4. Dynamic list_tools() -> () suppresses static @tool methods, on_release()
+        #    retirement clears cached_tools, and http-json client.list_tools() serializes cleanly.
+        class _SuppressedAndReleaseEnv(Env):
+            def __init__(self) -> None:
+                self.suppress = True
+
+            def reset(self, *, seed=None, options=None):
+                del seed
+                self.suppress = bool((options or {}).get("suppress", True))
+                return {}, {}
+
+            def step(self, action):
+                del action
+                return {}, 0.0, False, False, {}
+
+            @tool
+            def secret(self) -> str:
+                """Static tool hidden when suppress=True."""
+                return "hidden"
+
+            def list_tools(self):
+                return () if self.suppress else super().list_tools()
+
+            def on_release(self) -> None:
+                raise RuntimeError("retire me")
+
+        async with EnvServer(_SuppressedAndReleaseEnv, num_envs=1) as sup_srv:
+            async with EnvClient(sup_srv.url, transport="http-json") as sc:
+                await sc.reset(options={"suppress": True})
+                assert sc.tools == ()
+                assert sc.mcp_url is None
+                await sc.reset(options={"suppress": False})
+                assert [t["name"] for t in sc.tools] == ["secret"]
+                # http-json RPC to list_tools() must not fail on inspect.Signature.
+                rpc_tools = await sc.list_tools()
+                assert len(rpc_tools) == 1 and rpc_tools[0]["name"] == "secret"
+            assert sup_srv._pool.envs[0].env is None
+            assert sup_srv._pool.envs[0].cached_tools is None
+
     asyncio.run(_run())
 
 
@@ -14806,16 +14845,37 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
         env_vars={"DISPLAY": ":0"},
     )
     assert "--entrypoint" not in argv
+    assert "-w" not in argv
     assert argv[-1] == "happysixd/osworld-docker:latest"
     assert "--shm-size" in argv and "2g" in argv
     assert "--device" in argv and "/dev/kvm" in argv
     assert "/data/Ubuntu.qcow2:/System.qcow2:ro" in argv
     assert "--cap-add" in argv and "NET_ADMIN" in argv
 
+    default_argv = ContainerSandbox(image="python:3.11-slim").build_run_command(
+        cli="docker",
+        image="python:3.11-slim",
+        workdir=tmp_path,
+        spec=SandboxSpec(instance_id="def-1"),
+        network=False,
+        env_vars={},
+    )
+    assert "-w" in default_argv and "/workspace" in default_argv
+
     with pytest.raises(ValueError, match="not declared in ports"):
         ContainerSandbox(
             ports={"api": 5000},
             readiness_probe={"type": "tcp", "port": "missing"},
+        )
+    with pytest.raises(ValueError, match="not declared in ports"):
+        ContainerSandbox(
+            network=True,
+            readiness_probe={"type": "http", "port": "api"},
+        )
+    with pytest.raises(ValueError, match="Unexpected field"):
+        ContainerSandbox(
+            ports={"api": 5000},
+            readiness_probe={"type": "tcp", "port": "api", "path": "/health"},
         )
 
     async def _run():
@@ -14959,17 +15019,27 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
             probe_srv.close()
             await probe_srv.wait_closed()
 
-        # 3. Bounded concurrent warm-pool pre-warming & non-blocking warm_background.
+        # 3. Bounded concurrent warm-pool pre-warming, warm_background, and fast close() cancellation.
+        from rlinf.envs.serving.runtime import EnvRuntimeManager
+
+        monkeypatch.setattr(EnvRuntimeManager, "DEFAULT_WARM_CONCURRENCY", 2)
         active = 0
         peak = 0
 
         class _SlowStartSandbox(LocalSandbox):
+            def __init__(self, delay_s: float = 0.06) -> None:
+                super().__init__()
+                self._delay_s = delay_s
+
+            def clone(self):
+                return _SlowStartSandbox(self._delay_s)
+
             async def start(self, manifest=None, spec=None):
                 nonlocal active, peak
                 active += 1
                 peak = max(peak, active)
                 try:
-                    await asyncio.sleep(0.06)
+                    await asyncio.sleep(self._delay_s)
                     return await super().start(manifest, spec)
                 finally:
                     active -= 1
@@ -14977,9 +15047,8 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
         async with EnvServer(
             ShellEnv,
             num_envs=4,
-            sandbox=_SlowStartSandbox(),
+            sandbox=_SlowStartSandbox(0.06),
             warm_size=4,
-            warm_concurrency=2,
         ) as warm_srv:
             assert warm_srv.warm_count == 4
             assert peak == 2
@@ -14989,9 +15058,8 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
         async with EnvServer(
             ShellEnv,
             num_envs=2,
-            sandbox=_SlowStartSandbox(),
+            sandbox=_SlowStartSandbox(0.06),
             warm_size=3,
-            warm_concurrency=2,
             warm_background=True,
         ) as bg_srv:
             # Non-blocking start returns before slow warm containers finish.
@@ -15001,6 +15069,20 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
                 await asyncio.sleep(0.02)
             assert bg_srv.warm_count == 3
             assert peak == 2
+
+        # close() cancels an in-flight background warm refill immediately instead of hanging.
+        cancel_srv = EnvServer(
+            ShellEnv,
+            num_envs=1,
+            sandbox=_SlowStartSandbox(2.5),
+            warm_size=1,
+            warm_background=True,
+        )
+        await cancel_srv.start()
+        await asyncio.sleep(0.05)
+        t0 = time.monotonic()
+        await cancel_srv.close()
+        assert time.monotonic() - t0 < 0.8
 
         # 4. Per-call timeout_s on EnvClient.reset() / step() / chunk_step() / evaluate().
         class _TimedEnv(Env):
@@ -15026,6 +15108,12 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
                 return EvalResult(reward=1.0, success=True)
 
         async with EnvServer(_TimedEnv, num_envs=1) as timed_srv:
+            # Invalid timeout_s fails before allocating a server slot.
+            async with EnvClient(timed_srv.url, transport="http-json") as bad_c:
+                with pytest.raises(ValueError, match="positive timeout_s"):
+                    await bad_c.reset(timeout_s=0.0)
+                assert (await bad_c.health())["active_envs"] == 0
+
             # Client default timeout is short (0.08s), but reset() overrides to 2.0s.
             async with EnvClient(
                 timed_srv.url, transport="http-json", timeout_s=0.08
