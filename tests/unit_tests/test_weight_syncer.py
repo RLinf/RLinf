@@ -2030,18 +2030,28 @@ class _Rollout:
 
 def _make_runner(runner_cls, actor: _Actor, rollout: _Rollout, no_wait: bool = False):
     """Build a runner with only the attributes the weight-sync path touches."""
-    runner = object.__new__(runner_cls)
-    runner.actor = actor
-    runner.rollout = rollout
+    runner = runner_cls(
+        OmegaConf.create(
+            {
+                "cluster": {},
+                "rollout": {},
+                "env": {},
+                "actor": {"sync_weight_no_wait": no_wait},
+                "runner": {
+                    "max_epochs": 1,
+                    "weight_sync_interval": 1,
+                    "val_check_interval": -1,
+                },
+            }
+        ),
+        actor=actor,
+        rollout=rollout,
+        env=None,
+        create_channels=False,
+        start_log_thread=False,
+        logger=logging.getLogger("test_async_weight_sync"),
+    )
     rollout._runner = runner
-    runner.logger = logging.getLogger("test_async_weight_sync")
-    runner.sync_weight_no_wait = no_wait
-    runner.session_server = None
-    runner.publication_version = 0
-    runner._session_rollout_offload = False
-    runner._pending_rollout_weight_sync = None
-    runner._weight_sync_request_total = 0
-    runner._weight_sync_coalesced_total = 0
     return runner
 
 
@@ -2101,7 +2111,7 @@ def _weight_sync_cfg(no_wait: bool, syncer_type: str) -> OmegaConf:
 @pytest.mark.parametrize("syncer_type", ["patch", "bucket"])
 def test_mixin_reads_the_flag_for_either_syncer(syncer_type) -> None:
     """The mixin only reads the flag; the config layer rejects bad combos."""
-    runner = object.__new__(AsyncWeightSyncMixin)
+    runner = AsyncWeightSyncMixin()
     runner.cfg = _weight_sync_cfg(no_wait=True, syncer_type=syncer_type)
 
     runner.init_weight_sync_state()
@@ -2130,26 +2140,30 @@ def test_blocking_weight_sync_allows_bucket_syncer() -> None:
 
 
 def test_async_embodied_runner_startup_sync_is_blocking() -> None:
-    runner = object.__new__(AsyncEmbodiedRunner)
-    runner.global_step = 0
-    runner.max_steps = 0
-    runner.session_server = None
-    runner._session_stopped = False
-    runner._env_stopped = False
-    runner._log_stopped = True
-    runner.logger = MagicMock()
-    runner.metric_logger = MagicMock()
-    runner.actor = _LifecycleWorker()
-    runner.rollout = _LifecycleWorker()
-    runner.env = _LifecycleWorker()
-    runner.env.shutdown = MagicMock()
-    runner.reward = None
-    runner.env_channel = None
-    runner.rollout_channel = None
-    runner.reward_channel = None
-    runner.actor_channel = None
-    runner.env_metric_channel = None
-    runner.rollout_metric_channel = None
+    env = _LifecycleWorker()
+    env.shutdown = MagicMock()
+    runner = AsyncEmbodiedRunner(
+        OmegaConf.create(
+            {
+                "cluster": {},
+                "rollout": {},
+                "env": {},
+                "actor": {"sync_weight_no_wait": False},
+                "runner": {
+                    "max_epochs": 0,
+                    "weight_sync_interval": 1,
+                },
+            }
+        ),
+        actor=_LifecycleWorker(),
+        rollout=_LifecycleWorker(),
+        env=env,
+        reward=None,
+        create_channels=False,
+        metric_logger=MagicMock(),
+        start_log_thread=False,
+        logger=MagicMock(),
+    )
     runner.update_rollout_weights = MagicMock()
     runner.drain_pending_rollout_weight_sync = MagicMock()
 
@@ -4671,15 +4685,26 @@ def test_embodied_sglang_requires_fresh_integer_version(reply):
     )
     sync = inspect.unwrap(SGLangWorker.sync_model_from_actor)
 
-    runner = EmbodiedRunner.__new__(EmbodiedRunner)
-    runner.publication_version = 0
-    runner.actor = MagicMock()
-    runner.session_server = MagicMock()
-    runner.rollout = SimpleNamespace(
-        worker_info_list=[0],
-        sync_model_from_actor=lambda: SimpleNamespace(
-            wait=lambda: [asyncio.run(sync(worker))]
+    runner = EmbodiedRunner(
+        OmegaConf.create(
+            {
+                "cluster": {},
+                "rollout": {},
+                "env": {},
+                "runner": {"max_epochs": 1, "weight_sync_interval": 1},
+            }
         ),
+        actor=MagicMock(),
+        rollout=SimpleNamespace(
+            worker_info_list=[0],
+            sync_model_from_actor=lambda: SimpleNamespace(
+                wait=lambda: [asyncio.run(sync(worker))]
+            ),
+        ),
+        env=None,
+        session_server=MagicMock(),
+        create_channels=False,
+        start_log_thread=False,
     )
 
     # A mismatched first reply leaves the next expected version in the worker cache.
@@ -6340,25 +6365,37 @@ def test_embodied_weight_sync_drains_buckets_on_resume_failure_and_polls_handles
             if self._err is not None:
                 raise self._err
 
-    runner = EmbodiedRunner.__new__(EmbodiedRunner)
-    runner.publication_version = 0
+    runner = EmbodiedRunner(
+        OmegaConf.create(
+            {
+                "cluster": {},
+                "rollout": {"enable_offload": True},
+                "env": {},
+                "runner": {"max_epochs": 1, "weight_sync_interval": 1},
+            }
+        ),
+        actor=SimpleNamespace(
+            sync_model_to_rollout=lambda publication_version: _DoneHandle(
+                done=False,
+                err=AssertionError("actor.wait must not block before rollout error"),
+            )
+        ),
+        rollout=SimpleNamespace(
+            worker_info_list=[0],
+            reload_model=lambda: (_ for _ in ()).throw(
+                AssertionError(
+                    "update_rollout_weights must not call reload_model eagerly"
+                )
+            ),
+            sync_model_from_actor=lambda: _DoneHandle(
+                done=True, err=RuntimeError("rollout sync boom")
+            ),
+        ),
+        env=None,
+        create_channels=False,
+        start_log_thread=False,
+    )
     runner._session_rollout_offload = True
-    runner.session_server = None
-    runner.rollout = SimpleNamespace(
-        worker_info_list=[0],
-        reload_model=lambda: (_ for _ in ()).throw(
-            AssertionError("update_rollout_weights must not call reload_model eagerly")
-        ),
-        sync_model_from_actor=lambda: _DoneHandle(
-            done=True, err=RuntimeError("rollout sync boom")
-        ),
-    )
-    runner.actor = SimpleNamespace(
-        sync_model_to_rollout=lambda publication_version: _DoneHandle(
-            done=False,
-            err=AssertionError("actor.wait must not block before rollout error"),
-        )
-    )
     with pytest.raises(RuntimeError, match="rollout sync boom"):
         runner.update_rollout_weights()
 

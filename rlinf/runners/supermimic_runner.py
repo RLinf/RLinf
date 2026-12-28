@@ -144,10 +144,24 @@ class SuperMimicRunner(EmbodiedRunner):
         rollout: SuperMimicRolloutWorker,
         env: SuperMimicEnvWorker,
         reward=None,
+        *,
+        create_channels: bool = True,
+        metric_logger=None,
+        start_log_thread: bool = True,
+        logger=None,
     ):
         if reward is not None:
             raise ValueError("SuperMimic computes its rewards in the env worker.")
-        super().__init__(cfg, actor=actor, rollout=rollout, env=env)
+        super().__init__(
+            cfg,
+            actor=actor,
+            rollout=rollout,
+            env=env,
+            create_channels=create_channels,
+            metric_logger=metric_logger,
+            start_log_thread=start_log_thread,
+            logger=logger,
+        )
         self.ratio = update_ratio(cfg)
         self.k = int(cfg.algorithm.k)
         self.replay_length = int(cfg.algorithm.replay_length)

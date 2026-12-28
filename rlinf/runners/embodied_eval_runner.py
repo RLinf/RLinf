@@ -40,6 +40,10 @@ class EmbodiedEvalRunner:
         run_timer=None,
         session_server=None,
         session_router=None,
+        *,
+        create_channels: bool = True,
+        metric_logger=None,
+        logger=None,
     ):
         self.cfg = cfg
         self.rollout = rollout
@@ -51,7 +55,12 @@ class EmbodiedEvalRunner:
         self.env = env
 
         # Data channels
-        if self.session_server is None:
+        if not create_channels:
+            self.env_channel = None
+            self.rollout_channel = None
+            self.session_req_channel = None
+            self.session_resp_channel = None
+        elif self.session_server is None:
             self.env_channel = Channel.create("Env")
             self.rollout_channel = Channel.create("Rollout")
             self.session_req_channel = None
@@ -66,9 +75,14 @@ class EmbodiedEvalRunner:
         self.run_timer = run_timer
 
         self.timer = ScopedTimer(reduction="max", sync_cuda=False)
-        self.metric_logger = MetricLogger(cfg)
+        if metric_logger is not None:
+            self.metric_logger = metric_logger
+        elif create_channels:
+            self.metric_logger = MetricLogger(cfg)
+        else:
+            self.metric_logger = None
 
-        self.logger = get_logger()
+        self.logger = logger if logger is not None else get_logger()
 
     def init_workers(self):
         env_proxy_bound = False

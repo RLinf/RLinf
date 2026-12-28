@@ -7758,30 +7758,29 @@ def test_embodied_eval_runner_logs_metrics_before_close_eval_envs(tmp_path):
                 raise self._error
             return self._value
 
-    runner = object.__new__(EmbodiedEvalRunner)
-    runner.session_server = None
-    runner.session_router = None
-    runner._session_stopped = False
-    runner._env_stopped = False
-    runner._session_serve_handles = []
-    runner.logger = SimpleNamespace(
-        info=lambda msg: events.append(("log", msg)),
-        warning=lambda msg: events.append(("warn", msg)),
-    )
-    runner.metric_logger = SimpleNamespace(
-        log_path=str(tmp_path),
-        log=lambda step, data: events.append(("metric_log", data)),
-        finish=lambda: events.append(("metric_finish", None)),
+    runner = EmbodiedEvalRunner(
+        OmegaConf.create({}),
+        rollout=None,
+        env=SimpleNamespace(
+            supports_cooperative_stop=lambda: ImmediateHandle([True]),
+            close_eval_envs=lambda: (
+                events.append(("close_eval_envs", None))
+                or ImmediateHandle(error=RuntimeError("park timeout"))
+            ),
+            shutdown=lambda: events.append(("env_shutdown", None)),
+        ),
+        create_channels=False,
+        metric_logger=SimpleNamespace(
+            log_path=str(tmp_path),
+            log=lambda step, data: events.append(("metric_log", data)),
+            finish=lambda: events.append(("metric_finish", None)),
+        ),
+        logger=SimpleNamespace(
+            info=lambda msg: events.append(("log", msg)),
+            warning=lambda msg: events.append(("warn", msg)),
+        ),
     )
     runner.evaluate = lambda: {"success_rate": 1.0}
-    runner.env = SimpleNamespace(
-        supports_cooperative_stop=lambda: ImmediateHandle([True]),
-        close_eval_envs=lambda: (
-            events.append(("close_eval_envs", None))
-            or ImmediateHandle(error=RuntimeError("park timeout"))
-        ),
-        shutdown=lambda: events.append(("env_shutdown", None)),
-    )
 
     with pytest.raises(RuntimeError, match="park timeout"):
         runner.run()

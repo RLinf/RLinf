@@ -4664,16 +4664,33 @@ def test_decoupled_evaluation_service_is_reused_and_cancelled_on_stop():
 
 
 def test_async_runner_reuses_decoupled_evaluation_service_across_validations():
-    runner = object.__new__(AsyncEmbodiedRunner)
-    runner.cfg = OmegaConf.create({"runner": {"enable_decoupled_mode": True}})
+    rollout = Mock()
+    rollout.ensure_evaluate_service.return_value = Mock(wait=Mock(return_value=None))
+    env = Mock()
+    env.evaluate.return_value = Mock(wait=Mock(return_value=[{}]))
+    runner = AsyncEmbodiedRunner(
+        OmegaConf.create(
+            {
+                "cluster": {},
+                "rollout": {},
+                "env": {},
+                "actor": {"sync_weight_no_wait": False},
+                "runner": {
+                    "enable_decoupled_mode": True,
+                    "max_epochs": 1,
+                    "weight_sync_interval": 1,
+                },
+            }
+        ),
+        actor=None,
+        rollout=rollout,
+        env=env,
+        reward=None,
+        create_channels=False,
+        start_log_thread=False,
+    )
     runner.env_channel = Mock()
     runner.rollout_channel = Mock()
-    runner.rollout = Mock()
-    runner.rollout.ensure_evaluate_service.return_value = Mock(
-        wait=Mock(return_value=None)
-    )
-    runner.env = Mock()
-    runner.env.evaluate.return_value = Mock(wait=Mock(return_value=[{}]))
 
     with patch(
         "rlinf.runners.async_embodied_runner.compute_evaluate_metrics",
@@ -4749,28 +4766,29 @@ def test_embodied_eval_runner_stops_decoupled_evaluation_service():
     from rlinf.runners.embodied_eval_runner import EmbodiedEvalRunner
 
     def _make_runner(env_error: Exception | None = None):
-        runner = object.__new__(EmbodiedEvalRunner)
-        runner.cfg = OmegaConf.create({"runner": {"enable_decoupled_mode": True}})
-        runner.session_server = None
-        runner.env_channel = Mock()
-        runner.rollout_channel = Mock()
-        runner.logger = Mock()
-        runner.rollout = Mock()
-        runner.rollout.ensure_evaluate_service.return_value = Mock(
+        rollout = Mock()
+        rollout.ensure_evaluate_service.return_value = Mock(
             wait=Mock(return_value=None)
         )
-        runner.rollout.stop_evaluate_service.return_value = Mock(
-            wait=Mock(return_value=None)
-        )
-        runner.env = Mock()
-        runner.env.evaluate.return_value = Mock(
+        rollout.stop_evaluate_service.return_value = Mock(wait=Mock(return_value=None))
+        env = Mock()
+        env.evaluate.return_value = Mock(
             wait=Mock(side_effect=env_error)
             if env_error is not None
             else Mock(return_value=[{}])
         )
-        runner.env.execute_on.return_value.finalize_eval_results.return_value = Mock(
+        env.execute_on.return_value.finalize_eval_results.return_value = Mock(
             wait=Mock(return_value=[None])
         )
+        runner = EmbodiedEvalRunner(
+            OmegaConf.create({"runner": {"enable_decoupled_mode": True}}),
+            rollout=rollout,
+            env=env,
+            create_channels=False,
+            logger=Mock(),
+        )
+        runner.env_channel = Mock()
+        runner.rollout_channel = Mock()
         return runner
 
     runner = _make_runner()
@@ -5045,26 +5063,38 @@ def test_decoupled_nonzero_resume_syncs_step_through_async_runners(monkeypatch):
     class _StopRun(Exception):
         pass
 
+    runner_cfg = OmegaConf.create(
+        {
+            "cluster": {},
+            "rollout": {},
+            "env": {},
+            "actor": {"sync_weight_no_wait": False},
+            "runner": {
+                "max_epochs": 10,
+                "weight_sync_interval": 1,
+                "val_check_interval": -1,
+            },
+        }
+    )
     for runner_cls in (AsyncEmbodiedRunner, AsyncPPOEmbodiedRunner):
-        runner = object.__new__(runner_cls)
+        runner = runner_cls(
+            runner_cfg,
+            actor=SimpleNamespace(
+                set_global_step=Mock(return_value=SimpleNamespace(wait=Mock()))
+            ),
+            rollout=SimpleNamespace(
+                set_global_step=Mock(return_value=SimpleNamespace(wait=Mock()))
+            ),
+            env=SimpleNamespace(
+                set_global_step=Mock(return_value=SimpleNamespace(wait=Mock())),
+                shutdown=Mock(),
+            ),
+            create_channels=False,
+            metric_logger=SimpleNamespace(finish=Mock()),
+            start_log_thread=False,
+            logger=SimpleNamespace(warning=Mock()),
+        )
         runner.global_step = 7
-        runner.max_steps = 10
-        runner.session_server = None
-        runner._session_stopped = False
-        runner._env_stopped = False
-        runner._log_stopped = True
-        runner.logger = SimpleNamespace(warning=Mock())
-        runner.metric_logger = SimpleNamespace(finish=Mock())
-        runner.actor = SimpleNamespace(
-            set_global_step=Mock(return_value=SimpleNamespace(wait=Mock()))
-        )
-        runner.rollout = SimpleNamespace(
-            set_global_step=Mock(return_value=SimpleNamespace(wait=Mock()))
-        )
-        runner.env = SimpleNamespace(
-            set_global_step=Mock(return_value=SimpleNamespace(wait=Mock())),
-            shutdown=Mock(),
-        )
         runner.update_rollout_weights = Mock(side_effect=_StopRun)
         with pytest.raises(_StopRun):
             runner.run()

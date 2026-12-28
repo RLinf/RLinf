@@ -548,40 +548,52 @@ def test_embodied_runners_delegate_eval_finalization_to_env_hook():
         def evaluate(self, **_kwargs):
             return _Handle([None])
 
-    cfg = OmegaConf.create({"runner": {"enable_decoupled_mode": False}})
+    cfg = OmegaConf.create(
+        {
+            "cluster": {},
+            "rollout": {},
+            "env": {},
+            "runner": {
+                "enable_decoupled_mode": False,
+                "max_epochs": 1,
+                "weight_sync_interval": 1,
+            },
+        }
+    )
     logged = []
     fake_logger = SimpleNamespace(info=logged.append)
 
-    eval_runner = object.__new__(EmbodiedEvalRunner)
-    eval_runner.cfg = cfg
-    eval_runner.session_server = None
-    eval_runner.env = _FakeEnv(({"normalized_return": 0.85}, "/tmp/eval_out"))
-    eval_runner.rollout = _FakeRollout()
-    eval_runner.env_channel = eval_runner.rollout_channel = None
-    eval_runner.logger = fake_logger
+    eval_runner = EmbodiedEvalRunner(
+        cfg,
+        rollout=_FakeRollout(),
+        env=_FakeEnv(({"normalized_return": 0.85}, "/tmp/eval_out")),
+        create_channels=False,
+        logger=fake_logger,
+    )
     assert eval_runner.evaluate() == {"normalized_return": 0.85}
     assert eval_runner.env.calls == [((0,), 1, None)]
     assert any("/tmp/eval_out" in msg for msg in logged)
 
-    train_runner = object.__new__(EmbodiedRunner)
-    train_runner.cfg = cfg
-    train_runner.session_server = None
-    train_runner._session_rollout_offload = False
+    train_runner = EmbodiedRunner(
+        cfg,
+        actor=None,
+        rollout=_FakeRollout(),
+        env=_FakeEnv(({"normalized_return": 0.80}, None)),
+        create_channels=False,
+        start_log_thread=False,
+        logger=fake_logger,
+    )
     train_runner.global_step = 2000
-    train_runner.env = _FakeEnv(({"normalized_return": 0.80}, None))
-    train_runner.rollout = _FakeRollout()
-    train_runner.env_channel = train_runner.rollout_channel = None
-    train_runner.logger = fake_logger
     assert train_runner.evaluate() == {"normalized_return": 0.80}
     assert train_runner.env.calls == [((0,), 1, 2000)]
 
-    fallback_runner = object.__new__(EmbodiedEvalRunner)
-    fallback_runner.cfg = cfg
-    fallback_runner.session_server = None
-    fallback_runner.env = _FakeEnv(None)
-    fallback_runner.rollout = _FakeRollout()
-    fallback_runner.env_channel = fallback_runner.rollout_channel = None
-    fallback_runner.logger = fake_logger
+    fallback_runner = EmbodiedEvalRunner(
+        cfg,
+        rollout=_FakeRollout(),
+        env=_FakeEnv(None),
+        create_channels=False,
+        logger=fake_logger,
+    )
     assert fallback_runner.evaluate()["success_once"] == pytest.approx(0.5)
 
 
@@ -733,10 +745,49 @@ class _Done:
         return self.value
 
 
+def _minimal_supermimic_cfg(
+    *,
+    k: int = 8,
+    replay_length: int = 1000,
+    total_num_envs: int = 8,
+    wm_batches: int = 1,
+    wm_window_batch: int = 1,
+    replay_ratio: float = 0.4,
+    max_epochs: int = 100,
+    val_check_interval: int = -1,
+    save_interval: int = -1,
+):
+    return OmegaConf.create(
+        {
+            "cluster": {},
+            "rollout": {},
+            "env": {"train": {"total_num_envs": total_num_envs}},
+            "algorithm": {
+                "k": k,
+                "replay_length": replay_length,
+                "wm_batches": wm_batches,
+                "wm_window_batch": wm_window_batch,
+                "replay_ratio": replay_ratio,
+            },
+            "runner": {
+                "max_epochs": max_epochs,
+                "weight_sync_interval": 1,
+                "val_check_interval": val_check_interval,
+                "save_interval": save_interval,
+            },
+        }
+    )
+
+
 def _runner_with_replay_answers(answers: list[list[bool]], replay_length: int = 1000):
-    runner = object.__new__(SuperMimicRunner)
-    runner.ratio, runner.k, runner.replay_length = 0.4, 8, replay_length
-    runner.anchor, runner.env_steps, runner.replay_steps = None, 0, 0
+    runner = SuperMimicRunner(
+        _minimal_supermimic_cfg(k=8, replay_length=replay_length, replay_ratio=0.4),
+        actor=None,
+        rollout=None,
+        env=None,
+        create_channels=False,
+        start_log_thread=False,
+    )
     replies = iter(answers)
     runner.collected = []
 
@@ -751,7 +802,14 @@ def _runner_with_replay_answers(answers: list[list[bool]], replay_length: int = 
 
 
 def test_env_statistics_average_rank_means_and_add_episode_counts():
-    runner = object.__new__(SuperMimicRunner)
+    runner = SuperMimicRunner(
+        _minimal_supermimic_cfg(),
+        actor=None,
+        rollout=None,
+        env=None,
+        create_channels=False,
+        start_log_thread=False,
+    )
     per_rank = [
         {"sim/reward_mean": 0.02, "sim/episodes_finished": 30.0},
         {"sim/reward_mean": 0.04, "sim/episodes_finished": 10.0},
@@ -953,19 +1011,24 @@ def test_update_spans_evaluate_at_each_boundary_and_sum_their_times(monkeypatch)
     from rlinf.scheduler import Tracer
 
     monkeypatch.setattr(Tracer, "_unavailable", True)
-    runner = object.__new__(SuperMimicRunner)
-    runner.global_step, runner.max_steps = 8, 100
-    runner.cfg = SimpleNamespace(
-        runner=SimpleNamespace(val_check_interval=10, save_interval=-1)
-    )
     calls = []
-    runner.actor = SimpleNamespace(
-        run_updates=lambda count: calls.append(("update", count)) or _Done([{}])
+    runner = SuperMimicRunner(
+        _minimal_supermimic_cfg(
+            max_epochs=100, val_check_interval=10, save_interval=-1
+        ),
+        actor=SimpleNamespace(
+            run_updates=lambda count: calls.append(("update", count)) or _Done([{}])
+        ),
+        rollout=None,
+        env=None,
+        create_channels=False,
+        metric_logger=SimpleNamespace(log=lambda data, step: None),
+        start_log_thread=False,
     )
+    runner.global_step = 8
     runner._set_global_step = lambda: None
     runner.update_rollout_weights = lambda: calls.append(("sync", None))
     runner.evaluate = lambda: calls.append(("eval", runner.global_step)) or {"r": 1.0}
-    runner.metric_logger = SimpleNamespace(log=lambda data, step: None)
 
     spans = boundary_update_spans(8, 13, 100, -1, 10)
     *_, eval_metrics, last_step, durations = runner._execute_update_spans(spans)
