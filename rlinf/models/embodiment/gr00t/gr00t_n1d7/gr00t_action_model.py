@@ -989,7 +989,7 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         )
         backbone_inputs = self.backbone.prepare_input(inputs)
         action_inputs = self.action_head.prepare_input(inputs)
-        if getattr(self, "_backbone_frozen", False):
+        if self._backbone_frozen:
             with torch.no_grad():
                 backbone_output = self.backbone(backbone_inputs)
         else:
