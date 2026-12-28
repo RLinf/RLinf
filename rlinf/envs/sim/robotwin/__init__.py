@@ -26,7 +26,9 @@ from rlinf.envs.registry import register_env
     "robotwin",
     batched=True,
     lazy=True,
-    config_policy=EnvConfigPolicy(skip_intermediate_renders_default=True),
+    config_policy=EnvConfigPolicy(
+        skip_intermediate_renders_default=True,
+    ),
 )
 def load_robotwin(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`RoboTwinEnv`."""

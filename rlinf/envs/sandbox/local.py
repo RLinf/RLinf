@@ -24,9 +24,9 @@ from ..manifest import EnvManifest
 from .base import (
     ArtifactRef,
     IsolationLevel,
-    LeaseSpec,
     LocalWorkspaceSandbox,
     SandboxCapabilities,
+    SandboxSpec,
 )
 from .registry import SandboxRegistry
 
@@ -60,10 +60,10 @@ class LocalSandbox(LocalWorkspaceSandbox):
     async def start(
         self,
         manifest: EnvManifest | None = None,
-        lease: LeaseSpec | None = None,
+        spec: SandboxSpec | None = None,
     ) -> LocalSandbox:
         self._require_unstarted()
-        resolved = self._resolve_lease(manifest, lease)
+        resolved = self._resolve_spec(manifest, spec)
         merged_env = dict(os.environ)
         if manifest is not None:
             merged_env.update(manifest.env_vars)

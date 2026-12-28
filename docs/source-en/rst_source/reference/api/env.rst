@@ -45,11 +45,11 @@ Environment Serving
 -------------------
 
 .. autoclass:: rlinf.envs.serving.server.EnvServer
-   :members: from_name, from_yaml, from_manifest, start, close, client, num_envs, env_sizes, wrappers
+   :members: from_name, from_yaml, from_manifest, from_endpoints, start, close, client, num_envs, env_sizes, wrappers
    :member-order: bysource
 
 .. autoclass:: rlinf.envs.serving.client.EnvClient
-   :members: launch, connect, close, close_env, sync, reset, step, prepare_actions, chunk_step, evaluate, exec, put_file, get_file, pause, resume, prefetch, fork, cancel_group, wrappers
+   :members: launch, connect, allocate, refresh, release, close, close_env, sync, reset, step, prepare_actions, chunk_step, evaluate, exec, put_file, get_file, pause, resume, prefetch, fork, cancel_group, wrappers
    :member-order: bysource
 
 .. autoclass:: rlinf.envs.wrappers.spec.WrapperSpec
@@ -68,6 +68,10 @@ Environment Serving
 
 Process Configuration
 ---------------------
+
+.. autoclass:: rlinf.envs.host.HostCapabilities
+   :members:
+   :member-order: bysource
 
 .. autoclass:: rlinf.envs.process.config.ProcessConfig
    :members:
@@ -149,7 +153,7 @@ Sandbox Interface
    :members:
    :member-order: bysource
 
-.. autoclass:: rlinf.envs.sandbox.base.LeaseSpec
+.. autoclass:: rlinf.envs.sandbox.base.SandboxSpec
    :members:
    :member-order: bysource
 

@@ -122,6 +122,7 @@ class ProcessEnv(Generic[EnvT]):
         )
 
         self._child_methods: frozenset[str] = frozenset()
+        self._has_on_release: bool = False
         self._attached_methods: set[str] = set()
         self._remote_meta: dict[str, Any] = {
             "num_envs": self._default_num_envs,
@@ -228,6 +229,17 @@ class ProcessEnv(Generic[EnvT]):
     def remote_meta(self) -> dict[str, Any]:
         """Static metadata captured from the child environment on startup."""
         return dict(self._remote_meta)
+
+    @property
+    def has_on_release(self) -> bool:
+        """Whether the hosted child environment overrides ``on_release()``."""
+        return self._has_on_release
+
+    @local_only
+    def on_release(self) -> None:
+        """Invoke the hosted child environment's ``on_release()`` hook over IPC."""
+        if self._has_on_release:
+            self.call("on_release")
 
     def _attach_remote_methods(self) -> None:
         """Bind supported remote/respawn methods onto this instance like ``WorkerGroup``."""
@@ -357,6 +369,7 @@ class ProcessEnv(Generic[EnvT]):
                 if isinstance(payload.get("meta"), dict):
                     self._remote_meta = dict(payload["meta"])
                 self._child_methods = frozenset(payload.get("methods") or ())
+                self._has_on_release = bool(payload.get("has_on_release", False))
                 self._reset_has_var_kw = bool(payload.get("reset_has_var_kw", True))
                 self._reset_params = frozenset(payload.get("reset_params") or ())
                 self._remote_attrs = dict(payload.get("attrs") or {})

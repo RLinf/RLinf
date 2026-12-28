@@ -28,7 +28,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, overload
 from .env import ActionContext, local_only
 
 if TYPE_CHECKING:
-    from .process.config import OffloadMode, ProcessConfig, StartMethod
+    from .host import HostCapabilities
+    from .process.config import OffloadMode, ProcessConfig, RenderAPI, StartMethod
     from .process.worker import _ProcessPool
 
 EnvT = TypeVar("EnvT")
@@ -238,6 +239,10 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
         env_vars: Mapping[str, str] | None = None,
         cwd: str | os.PathLike[str] | None = None,
         daemon: bool | None = None,
+        worker_offset: int = 0,
+        total_local_workers: int | None = None,
+        render_api: RenderAPI | None = None,
+        host: HostCapabilities | None = None,
     ) -> None: ...
 
     @overload
@@ -256,6 +261,10 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
         env_vars: Mapping[str, str] | None = None,
         cwd: str | os.PathLike[str] | None = None,
         daemon: bool | None = None,
+        worker_offset: int = 0,
+        total_local_workers: int | None = None,
+        render_api: RenderAPI | None = None,
+        host: HostCapabilities | None = None,
     ) -> None: ...
 
     def __init__(
@@ -273,6 +282,10 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
         env_vars: Mapping[str, str] | None = None,
         cwd: str | os.PathLike[str] | None = None,
         daemon: bool | None = None,
+        worker_offset: int = 0,
+        total_local_workers: int | None = None,
+        render_api: RenderAPI | None = None,
+        host: HostCapabilities | None = None,
     ) -> None:
         """Create a parallel :class:`BatchVectorEnv` from one factory or ``N`` factories."""
         if num_envs is not None:
@@ -304,22 +317,54 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
                 "BatchVectorEnv does not accept process=False; pass in_process=True "
                 "to run workers in the current process."
             )
-        resolved_cfg = ProcessConfig.resolve(
-            process,
-            start_method=start_method,
-            offload=offload,
-            rpc_timeout_s=rpc_timeout_s,
-            num_threads=num_threads,
-            cpu_affinity=cpu_affinity,
-            env_vars=env_vars,
-            cwd=cwd,
-            daemon=daemon,
-        )
+        if in_process:
+            if worker_offset < 0:
+                raise ValueError(f"Expected worker_offset >= 0, got {worker_offset}.")
+            base_cfg = ProcessConfig.resolve(
+                process,
+                start_method=start_method,
+                offload=offload,
+                rpc_timeout_s=rpc_timeout_s,
+                num_threads=num_threads,
+                cpu_affinity=cpu_affinity,
+                env_vars=env_vars,
+                cwd=cwd,
+                daemon=daemon,
+            )
+            if render_api is not None:
+                ProcessConfig.apply_software_render_env(
+                    render_api,
+                    total_local_workers=(
+                        int(total_local_workers)
+                        if total_local_workers is not None
+                        else 1
+                    ),
+                    host=host,
+                    explicit_env=base_cfg.env_vars,
+                )
+            resolved_cfgs: tuple[ProcessConfig, ...] = (base_cfg,) * len(factories)
+        else:
+            resolved_cfgs = ProcessConfig.resolve_pool(
+                process,
+                num_workers=len(factories),
+                worker_offset=worker_offset,
+                total_local_workers=total_local_workers,
+                render_api=render_api,
+                host=host,
+                start_method=start_method,
+                offload=offload,
+                rpc_timeout_s=rpc_timeout_s,
+                num_threads=num_threads,
+                cpu_affinity=cpu_affinity,
+                env_vars=env_vars,
+                cwd=cwd,
+                daemon=daemon,
+            )
 
         self._pool: _ProcessPool[EnvT] = _ProcessPool(
             factories,
             in_process=in_process,
-            process_cfg=resolved_cfg,
+            process_cfg=resolved_cfgs,
         )
         self.num_envs = len(self._pool)
         self.physical = self._pool.is_physical
@@ -364,6 +409,11 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
     def process_config(self) -> ProcessConfig:
         """Resolved :class:`ProcessConfig` applied to worker subprocesses."""
         return self._pool.process_config
+
+    @property
+    def worker_process_configs(self) -> tuple[ProcessConfig, ...]:
+        """Per-worker :class:`ProcessConfig` objects resolved for this pool."""
+        return self._pool.worker_process_configs
 
     @local_only
     def normalize_indices(

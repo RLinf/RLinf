@@ -42,7 +42,7 @@ OpenPI 强化学习
    .. grid-item-card:: 硬件
       :text-align: center
 
-      NVIDIA CUDA · :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <pi0-hardware>`\ （π₀ / π₀.₅，LIBERO · ManiSkill）
+      NVIDIA CUDA · :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA · 昆仑芯 XPU <pi0-hardware>`\ （π₀ / π₀.₅，LIBERO · ManiSkill）
 
 | **你将完成：** 安装 → 下载 SFT checkpoint → 选择配置 → 启动 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 一个 π₀ / π₀.₅ SFT checkpoint（见下文）。
@@ -104,7 +104,7 @@ OpenPI 强化学习
 
 .. include:: _setup_common.rst
 
-NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 或 **π₀.₅** 标签页）。AMD ROCm、华为昇腾 CANN 和摩尔线程 MUSA 通过共用平台安装器与 scheduler 设备 API 支持 OpenPI π₀ / π₀.₅ 在 LIBERO 和 ManiSkill 上运行；非 CUDA 后端上的 ManiSkill 使用 CPU simulation，MUSA 还需要厂商模拟器包。
+NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 或 **π₀.₅** 标签页）。AMD ROCm、华为昇腾 CANN、摩尔线程 MUSA 和昆仑芯 XPU 通过共用平台安装器与 scheduler 设备 API 支持 OpenPI π₀ / π₀.₅ 在 LIBERO 和 ManiSkill 上运行；非 CUDA 后端上的 ManiSkill 使用 CPU simulation，MUSA 还需要厂商模拟器包。
 
 .. tab-set::
 
@@ -439,6 +439,75 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
       .. code-block:: bash
 
          rlinf train maniskill_ppo_openpi_pi05
+
+   .. tab-item:: 昆仑芯 XPU
+      :sync: kunlun
+
+      **1. 安装环境**
+
+      .. include:: _kunlun_libero.rst
+         :end-before: .. model-image
+
+      进入容器后，创建并激活 OpenPI 环境：
+
+      .. code-block:: bash
+
+         pip install rlinf-cli
+         rlinf install --platform kunlun embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+
+      .. include:: _kunlun_libero.rst
+         :start-after: .. model-image
+
+      模型镜像已预装 OpenPI 环境。进入容器后，激活该环境并安装 RLinf CLI。
+
+      .. code-block:: bash
+
+         source switch_env openpi
+         pip install rlinf-cli
+
+      **2. 下载模型**
+
+      下载 π₀.₅ LIBERO SFT checkpoint（或从 **π₀** / **π₀.₅** 标签页的模型列表中选择其他适用于 LIBERO 的权重）：
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-Pi05-LIBERO-SFT --local-dir ./RLinf-Pi05-LIBERO-SFT
+
+      .. include:: _model_path.rst
+
+      **3. 启动 LIBERO 训练**
+
+      选择与模型版本和训练任务匹配的 YAML 配置文件。以 π₀.₅ 在 LIBERO Spatial 上的 GRPO 训练为例，在 ``examples/embodiment/config/libero_spatial_grpo_openpi_pi05.yaml`` 中设置模型路径，并按需调整训练参数。
+
+      .. include:: _libero_osmesa.rst
+         :end-before: .. end-osmesa-env
+
+      启动训练：
+
+      .. code-block:: bash
+
+         rlinf train libero_spatial_grpo_openpi_pi05
+
+      **在昆仑芯 XPU 上运行 ManiSkill**
+
+      ManiSkill 和 LIBERO 共用第 1 步配置的 OpenPI 环境。运行以下命令前，确认环境已激活。
+
+      下载 π₀.₅ ManiSkill SFT checkpoint。
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-Pi05-ManiSkill-25Main-SFT --local-dir ./RLinf-Pi05-ManiSkill-25Main-SFT
+
+      在 ``examples/embodiment/config/maniskill_ppo_openpi_pi05.yaml`` 中，将 ``actor.model.model_path`` 设为下载的 checkpoint 目录。
+
+      .. include:: _kunlun_maniskill.rst
+
+      启动 PPO 训练。
+
+      .. code-block:: bash
+
+         rlinf train maniskill_ppo_openpi_pi05
+
 
 .. dropdown:: 进阶配置（可选）
 
