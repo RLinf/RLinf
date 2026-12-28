@@ -19,7 +19,7 @@ from unittest.mock import MagicMock
 import pytest
 from omegaconf import OmegaConf
 
-from rlinf.utils.runner_utils import cleanup_old_checkpoints
+from rlinf.utils.runner_utils import CheckpointManager, cleanup_old_checkpoints
 
 
 def _make_step_dir(ckpt_root: Path, step: int) -> Path:
@@ -164,6 +164,7 @@ def test_async_agent_runner_save_checkpoint_prunes_only_after_success(tmp_path: 
     from rlinf.runners.async_agent_runner import AsyncAgentRunner
 
     runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
+    runner._checkpoint_manager = CheckpointManager(max_ckpt_to_keep=2)
     runner.cfg = OmegaConf.create(
         {
             "runner": {
@@ -174,10 +175,10 @@ def test_async_agent_runner_save_checkpoint_prunes_only_after_success(tmp_path: 
         }
     )
 
-    def _fake_actor_save(path: str, step: int):
+    def _fake_actor_save(path: str, step: int, is_temporary: bool = False):
         os.makedirs(path, exist_ok=True)
         handle = MagicMock()
-        handle.wait.return_value = None
+        handle.wait.return_value = [False]
         return handle
 
     def _fake_buffer_save(path: str):

@@ -26,7 +26,12 @@ import torch
 from rlinf.envs.env import ActionContext
 from rlinf.envs.process import ProcessConfig, per_env
 from rlinf.envs.sim.calvin import CalvinBenchmark, make_env
-from rlinf.envs.utils import list_of_dict_to_dict_of_list, to_tensor
+from rlinf.envs.utils import (
+    list_of_dict_to_dict_of_list,
+    resolve_skip_intermediate_renders,
+    restore_camera_rendering,
+    to_tensor,
+)
 from rlinf.envs.vector_env import BatchVectorEnv
 
 
@@ -35,6 +40,18 @@ class _CalvinWorkerEnv:
 
     def __init__(self, env_fn: Callable[[], Any]) -> None:
         self.env = env_fn()
+        self._orig_get_camera_obs = getattr(self.env, "get_camera_obs", None)
+
+    @staticmethod
+    def _empty_camera_obs() -> tuple[dict[str, Any], dict[str, Any]]:
+        return {}, {}
+
+    def set_camera_rendering(self, enabled: bool) -> None:
+        if not callable(self._orig_get_camera_obs):
+            return
+        self.env.get_camera_obs = (
+            self._orig_get_camera_obs if enabled else self._empty_camera_obs
+        )
 
     def step(self, action: Any) -> Any:
         return self.env.step(action)
@@ -57,6 +74,7 @@ class _CalvinWorkerEnv:
     def reconfigure(self, params: dict[str, Any]) -> None:
         self.env.close()
         self.env = make_env(**params) if params else make_env()
+        self._orig_get_camera_obs = getattr(self.env, "get_camera_obs", None)
 
     def close(self) -> None:
         self.env.close()
@@ -101,22 +119,36 @@ class CalvinEnv(gym.Env):
         self._elapsed_steps = np.zeros(self.num_envs, dtype=np.int32)
 
         self.video_cfg = cfg.video_cfg
+        self.skip_intermediate_renders = resolve_skip_intermediate_renders(cfg)
 
     def _init_env(self):
         env_fns = self.get_env_fns()
+        worker_offset, total_local_workers = ProcessConfig.local_worker_layout(
+            self.num_envs,
+            seed_offset=self.seed_offset,
+            total_num_processes=self.total_num_processes,
+            worker_info=self.worker_info,
+        )
         self.env = BatchVectorEnv(
             [functools.partial(_CalvinWorkerEnv, fn) for fn in env_fns],
             process=ProcessConfig.from_cfg(self.cfg),
+            worker_offset=worker_offset,
+            total_local_workers=total_local_workers,
+            render_api="opengl",
         )
 
     def get_env_fns(self):
+        from rlinf.envs.host import HostCapabilities
+
         env_fn_params = self.get_env_fn_params()
-        egl_device = str(self.seed_offset)
+        has_hw_gfx = HostCapabilities.probe().has_hardware_graphics
+        egl_device = str(self.seed_offset) if has_hw_gfx else None
         env_fns = []
         for env_fn_param in env_fn_params:
 
             def env_fn(params=env_fn_param, egl_id=egl_device):
-                os.environ["EGL_VISIBLE_DEVICES"] = egl_id
+                if egl_id is not None:
+                    os.environ["EGL_VISIBLE_DEVICES"] = egl_id
                 env = make_env(**params)
                 return env
 
@@ -298,8 +330,10 @@ class CalvinEnv(gym.Env):
         return infos
 
     def _extract_image_and_state(self, obs):
-        img = obs["rgb_obs"]["rgb_static"]
-        wrist_img = obs["rgb_obs"]["rgb_gripper"]
+        # PyBullet's software TinyRenderer returns int64 RGB arrays; normalize
+        # to uint8 so downstream image transforms match EGL output.
+        img = np.asarray(obs["rgb_obs"]["rgb_static"], dtype=np.uint8)
+        wrist_img = np.asarray(obs["rgb_obs"]["rgb_gripper"], dtype=np.uint8)
         state = obs["robot_obs"][:7]
 
         return {
@@ -384,7 +418,7 @@ class CalvinEnv(gym.Env):
         infos = {}
         return obs, infos
 
-    def step(self, actions=None, auto_reset=True):
+    def step(self, actions=None, auto_reset=True, _skip_obs_wrap: bool = False):
         if isinstance(actions, torch.Tensor):
             actions = actions.detach().cpu().numpy()
 
@@ -397,7 +431,7 @@ class CalvinEnv(gym.Env):
         infos = list_of_dict_to_dict_of_list(info_lists)
         terminations = np.array(self.current_task_idx) == 5
         truncations = self.elapsed_steps >= self.cfg.max_episode_steps
-        obs = self._wrap_obs(raw_obs)
+        obs = None if _skip_obs_wrap else self._wrap_obs(raw_obs)
 
         step_reward = self._calc_step_reward(subtask_success)
 
@@ -428,17 +462,40 @@ class CalvinEnv(gym.Env):
 
         raw_chunk_terminations = []
         raw_chunk_truncations = []
-        for i in range(chunk_size):
-            actions = chunk_actions[:, i]
-            extracted_obs, step_reward, terminations, truncations, infos = self.step(
-                actions, auto_reset=False
-            )
-            obs_list.append(extracted_obs)
-            infos_list.append(infos)
+        rendering_disabled = False
+        try:
+            for i in range(chunk_size):
+                should_render = (not self.skip_intermediate_renders) or (
+                    i == chunk_size - 1
+                )
+                if self.skip_intermediate_renders and i == 0 and chunk_size > 1:
+                    self.env.set_camera_rendering(False)
+                    rendering_disabled = True
+                elif (
+                    self.skip_intermediate_renders
+                    and i == chunk_size - 1
+                    and rendering_disabled
+                ):
+                    self.env.set_camera_rendering(True)
+                    rendering_disabled = False
 
-            chunk_rewards.append(step_reward)
-            raw_chunk_terminations.append(terminations)
-            raw_chunk_truncations.append(truncations)
+                actions = chunk_actions[:, i]
+                extracted_obs, step_reward, terminations, truncations, infos = (
+                    self.step(
+                        actions,
+                        auto_reset=False,
+                        _skip_obs_wrap=not should_render,
+                    )
+                )
+                obs_list.append(extracted_obs)
+                infos_list.append(infos)
+
+                chunk_rewards.append(step_reward)
+                raw_chunk_terminations.append(terminations)
+                raw_chunk_truncations.append(truncations)
+        finally:
+            if rendering_disabled:
+                restore_camera_rendering(self.env)
 
         chunk_rewards = torch.stack(chunk_rewards, dim=1)  # [num_envs, chunk_steps]
         raw_chunk_terminations = torch.stack(

@@ -26,9 +26,9 @@ from .base import (
     CoWWorkspaceMixin,
     ExecResult,
     IsolationLevel,
-    LeaseSpec,
     LocalWorkspaceSandbox,
     SandboxCapabilities,
+    SandboxSpec,
 )
 from .registry import SandboxRegistry
 
@@ -114,7 +114,7 @@ class NonoSandbox(LocalWorkspaceSandbox):
     async def start(
         self,
         manifest: EnvManifest | None = None,
-        lease: LeaseSpec | None = None,
+        spec: SandboxSpec | None = None,
     ) -> NonoSandbox:
         self._require_unstarted()
         caps = self.probe()
@@ -123,7 +123,7 @@ class NonoSandbox(LocalWorkspaceSandbox):
         nono_bin = shutil.which("nono")
         if nono_bin is None:
             raise RuntimeError("`nono` binary not found in PATH.")
-        resolved = self._resolve_lease(manifest, lease)
+        resolved = self._resolve_spec(manifest, spec)
         workdir = self._init_local_workspace(resolved)
         self._nono_bin = nono_bin
         self._effective_network = self._resolve_network(manifest, resolved)
@@ -131,7 +131,7 @@ class NonoSandbox(LocalWorkspaceSandbox):
             home_dir=str(workdir),
             manifest_env=manifest.env_vars if manifest is not None else None,
             sandbox_env=self.env_vars,
-            lease_env=resolved.env_vars,
+            spec_env=resolved.env_vars,
         )
         return self
 

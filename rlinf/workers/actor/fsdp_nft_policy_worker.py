@@ -481,6 +481,7 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
                         batch["loss_mask"],
                         schedule=schedule,
                         config=self.cfg.algorithm,
+                        valid_action_mask=batch.get("valid_action_mask"),
                     )
                     step_metrics["actor/nft_tau"] = tau
                     if self.enable_sft_co_train:

@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import copy
+import multiprocessing as mp
+import threading
 from typing import Any, Optional, Union
 
 import gym
@@ -22,6 +25,7 @@ from metasim.task.registry import get_task_class
 from metasim.utils.ik_solver import setup_ik_solver
 
 from rlinf.envs.env import ActionContext
+from rlinf.envs.process import ProcessConfig
 from rlinf.envs.sim.roboverse.utils import (
     apply_action_guard,
     build_policy_states,
@@ -39,6 +43,8 @@ from rlinf.envs.utils import (
     to_tensor,
 )
 from rlinf.utils.logging import get_logger
+
+_FORKSERVER_PATCH_LOCK = threading.Lock()
 
 
 class RoboVerseEnv(gym.Env):
@@ -93,7 +99,37 @@ class RoboVerseEnv(gym.Env):
         )
         self.scenario = scenario
 
-        self.env = task_cls(scenario=scenario, device="cuda")
+        sim_backend = str(simulator or "").lower()
+        if sim_backend == "mujoco":
+            render_api = "opengl"
+        elif sim_backend.startswith("sapien"):
+            render_api = "vulkan"
+        else:
+            render_api = None
+        applied_soft_env: dict[str, str] = {}
+        if render_api is not None:
+            _, total_local_workers = ProcessConfig.local_worker_layout(
+                self.num_envs,
+                seed_offset=self.seed_offset,
+                total_num_processes=self.total_num_processes,
+                worker_info=self.worker_info,
+            )
+            applied_soft_env = ProcessConfig.apply_software_render_env(
+                render_api,
+                total_local_workers=total_local_workers,
+            )
+
+        # MetaSim GPU backends (SAPIEN / IsaacSim) require NVIDIA CUDA; on AMD
+        # ROCm torch.cuda.is_available() is True via HIP while torch.version.cuda
+        # is None, which fails on sapien.Device("cuda").
+        has_nvidia_cuda = torch.version.cuda is not None and torch.cuda.is_available()
+        default_device = "cuda" if has_nvidia_cuda else "cpu"
+        needs_soft_env = render_api is not None and (
+            bool(applied_soft_env)
+            or ProcessConfig.is_software_render_active(render_api)
+        )
+        with self._prefer_spawn_if_forkserver_stale(applied_soft_render=needs_soft_env):
+            self.env = task_cls(scenario=scenario, device=default_device)
         self.reorder_idx = self.env.handler.get_joint_reindex(self.robot_name)
         self.inverse_reorder_idx = [0] * len(self.reorder_idx)
         for new_idx, old_idx in enumerate(self.reorder_idx):
@@ -553,9 +589,36 @@ class RoboVerseEnv(gym.Env):
             device=self.device,
         )
 
+    @staticmethod
+    @contextlib.contextmanager
+    def _prefer_spawn_if_forkserver_stale(*, applied_soft_render: bool):
+        """Force ``spawn`` over a pre-started forkserver so children inherit GL/Vulkan env vars.
+
+        Runtimes such as CANN/torch_npu start Python's global forkserver during
+        device init before env setup modifies ``os.environ``; metasim's
+        ``ParallelSimWrapper`` would otherwise fork workers missing ``MUJOCO_GL``.
+        """
+        if not applied_soft_render:
+            yield
+            return
+        from multiprocessing import forkserver as mp_forkserver
+
+        if mp_forkserver._forkserver._forkserver_alive_fd is None:
+            yield
+            return
+        with _FORKSERVER_PATCH_LOCK:
+            orig_get_all = mp.get_all_start_methods
+            mp.get_all_start_methods = lambda: [
+                m for m in orig_get_all() if m != "forkserver"
+            ]
+            try:
+                yield
+            finally:
+                mp.get_all_start_methods = orig_get_all
+
     @property
     def device(self):
-        return "cuda:0"
+        return self.env.device
 
     @staticmethod
     def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> np.ndarray:

@@ -18,15 +18,27 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from rlinf.envs.env import EnvConfigPolicy
 from rlinf.envs.registry import register_env
 
 if TYPE_CHECKING:
     from rlinf.envs.sim.robocasa.robocasa_env import RobocasaEnv
 
 
-@register_env("robocasa", batched=True, lazy=True)
+@register_env(
+    "robocasa",
+    batched=True,
+    lazy=True,
+    config_policy=EnvConfigPolicy(
+        supports_concurrent_reset=True,
+        skip_intermediate_renders_default=True,
+    ),
+)
 def load_robocasa(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`RobocasaEnv`."""
+    from rlinf.envs.process import ProcessConfig
+
+    ProcessConfig.apply_software_render_env("opengl")
     from rlinf.envs.sim.robocasa.robocasa_env import RobocasaEnv
 
     return RobocasaEnv

@@ -412,18 +412,47 @@ class RecordVideo(gym.Wrapper):
                     obs_list = [obs_list[i] for i in valid_indices]
                     if isinstance(infos_list, (list, tuple)):
                         infos_list = [infos_list[i] for i in valid_indices]
+                    spans: list[tuple[int, int]] = []
+                    start = 0
+                    for idx in valid_indices:
+                        spans.append((start, idx + 1))
+                        start = idx + 1
                     if (
                         torch is not None
                         and isinstance(rewards, torch.Tensor)
                         and rewards.ndim == 2
                     ):
-                        rewards = rewards[:, valid_indices]
+                        rewards = torch.stack(
+                            [rewards[:, lo:hi].sum(dim=1) for lo, hi in spans],
+                            dim=1,
+                        )
+                    elif isinstance(rewards, np.ndarray) and rewards.ndim == 2:
+                        rewards = np.stack(
+                            [rewards[:, lo:hi].sum(axis=1) for lo, hi in spans],
+                            axis=1,
+                        )
                     if (
                         torch is not None
                         and isinstance(terminations, torch.Tensor)
                         and terminations.ndim == 2
                     ):
-                        terminations = terminations[:, valid_indices]
+                        terminations = torch.stack(
+                            [
+                                terminations[:, lo:hi].bool().any(dim=1)
+                                for lo, hi in spans
+                            ],
+                            dim=1,
+                        )
+                    elif (
+                        isinstance(terminations, np.ndarray) and terminations.ndim == 2
+                    ):
+                        terminations = np.stack(
+                            [
+                                terminations[:, lo:hi].astype(bool).any(axis=1)
+                                for lo, hi in spans
+                            ],
+                            axis=1,
+                        )
 
             final_obs = None
             last_info = None

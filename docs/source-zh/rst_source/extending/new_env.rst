@@ -54,6 +54,12 @@
    * - ``step(action)``
      - 是
      - 执行一步交互，返回 ``(obs, reward, terminated, truncated, info)``。
+   * - ``chunk_step(actions)``
+     - 可选
+     - 在单次请求中连续执行动作序列（或至少一维的数组、张量），遇到终止或截断时提前结束（默认循环调用 ``step``）。
+   * - ``on_release()``
+     - 可选
+     - 客户端释放常驻实例但保留环境时，执行轻量轨迹清理（仅服务端本地调用，不通过 RPC 暴露）。
    * - ``SandboxedEnv``
      - 可选
      - 需要沙箱执行不可信命令或读写工作区文件时改继承 ``SandboxedEnv``，``self.sandbox`` 会在 ``__init__`` 前自动绑定。
@@ -65,7 +71,7 @@
      - 保存与恢复环境状态，用于分支采样（``fork``）或子进程重启显存卸载。
    * - ``static_spec(cfg)``
      - 可选
-     - 返回静态元信息（如接口 schema），供客户端在首次 ``reset`` 前读取。
+     - 返回静态元信息（如接口 schema，或用于按 ``group_id`` 固定分片路由的 ``{"group_pinned": True}``），供客户端在首次 ``reset`` 前读取。
    * - 自定义公开方法
      - 可选
      - 所有公开的 ``def`` 或 ``async def`` 方法都会自动暴露在 ``EnvClient`` 上。
@@ -161,7 +167,7 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
 1. ``EnvServer`` 托管 ``num_envs`` 个单实例环境，并通过 HTTP 暴露类上的公开方法。
 2. 服务端根据环境类继承 ``SandboxedEnv`` 还是普通 ``Env``，自动选择向 ``self.sandbox`` 注入隔离的工作区/容器沙箱，或将整个实例托管进 ``ProcessSandbox``。
 3. ``EnvClient`` 连接后独占一个实例（或用 ``client[i]`` 指定索引），直接调用 ``reset``、``step``、``evaluate`` 及自定义方法。
-4. 关闭客户端后会立即释放该实例以供后续轨迹复用（健康且可复用的沙箱会同步回收到预热池）。
+4. 关闭或释放客户端后，实例会立即归还供后续轨迹复用：常驻实例自动调用 ``on_release`` 清理状态（失败则淘汰该实例，已卸载的 ``ProcessSandbox`` 实例保持卸载不重启），健康且可复用的沙箱同步回收到预热池。
 
 多进程 CPU Env（BatchVectorEnv）
 --------------------------------
@@ -178,7 +184,7 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
    * - 接口
      - 作用
    * - ``BatchVectorEnv(env_fns, ...)``
-     - 支持传入单个工厂函数配合 ``num_envs=N``，或直接传入 ``N`` 个工厂列表；可配置 ``process=ProcessConfig(...)``\ （传入 ``in_process=True`` 便于单进程调试）。
+     - 支持传入单个工厂函数配合 ``num_envs=N``，或直接传入 ``N`` 个工厂列表；可传 ``process=ProcessConfig(...)``，并配合 ``worker_offset``、``total_local_workers`` 与 ``render_api``\ （``"opengl"`` 或 ``"vulkan"``）自动应用线程限制、NUMA 绑核与软件渲染配置（传入 ``in_process=True`` 可单进程调试）。
    * - ``reset`` / ``step`` / ``chunk_step``
      - 并行调度全部或 ``env_ids`` 指定的子进程，自动堆叠同构的 NumPy 数组、PyTorch 张量或嵌套字典。
    * - ``vec[i].method(...)``
@@ -247,13 +253,15 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
 ~~~~~~~~
 
 1. ``EnvServer`` 将外层封装类视为普通 ``VectorEnv``，默认直接运行在服务端进程内。
-2. 在封装类内部，``BatchVectorEnv`` 启动 ``N`` 个常驻工作子进程，应用 ``ProcessConfig``\ （线程数、绑核与环境变量），并建立本地共享内存 IPC。
+2. 在封装类内部，``BatchVectorEnv`` 根据 ``HostCapabilities`` 为每个子进程解析 ``ProcessConfig``\ （多子进程池默认将数值库线程数设为 ``1``，多 NUMA 主机分配不相交本地核，缺少硬件图形接口时配置软件渲染），随后启动 ``N`` 个常驻工作子进程并建立本地共享内存 IPC。
 3. 批量调用并行分发输入并汇总观测，子集调用（``vec[i]`` 与 ``vec.on(ids)``）只触达目标子进程。
 
 原生批量模拟器 Env
 ------------------
 
-当模拟器本身就能在单次调用中推进 ``num_envs`` 个并行场景（例如 ManiSkill、IsaacLab 等 GPU 物理引擎）时，直接继承 ``VectorEnv``。
+当模拟器本身就能在单次调用中推进 ``num_envs`` 个并行场景（例如 ManiSkill、IsaacLab 等 GPU 物理引擎），或自带并发调度与子进程管理（如 RoboTwin、RMBench）时，直接继承 ``VectorEnv``。
+
+在缺少硬件图形接口的主机上初始化 OpenGL 或 Vulkan 渲染前，可调用 ``ProcessConfig.apply_software_render_env("opengl" | "vulkan", ...)`` 自动配置 OSMesa 或 Mesa lavapipe、着色器缓存与 ``LP_NUM_THREADS``。在无硬件图形接口的主机上，除非通过 ``process.env_vars`` 显式固定，它会替换父环境残留的 EGL 或硬件 Vulkan ICD 默认值，同时保留用户手动设置的线程数。
 
 需要实现的接口
 ~~~~~~~~~~~~~~

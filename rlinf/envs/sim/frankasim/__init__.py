@@ -29,6 +29,9 @@ if TYPE_CHECKING:
 @register_env("frankasim", batched=True, lazy=True)
 def load_frankasim(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`FrankaSimEnv`."""
+    from rlinf.envs.process import ProcessConfig
+
+    ProcessConfig.apply_software_render_env("opengl")
     from rlinf.envs.sim.frankasim.frankasim_env import FrankaSimEnv
 
     return FrankaSimEnv
