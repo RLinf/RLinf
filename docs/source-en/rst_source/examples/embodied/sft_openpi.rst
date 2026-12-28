@@ -65,6 +65,10 @@ Reference SFT configs under ``examples/sft/config/``:
      - ``libero_sft_openpi.yaml``
      - ``model/pi0``
      - ``pi0_libero``
+   * - :ref:`ManiSkill EEF preinsert <maniskill-eef-preinsert>`
+     - ``maniskill_peg_preinsert_eef_sft_openpi_pi05.yaml``
+     - ``model/pi0_5``
+     - ``pi05_maniskill_eef_rot6d``
    * - BEHAVIOR-1K π₀.₅
      - ``behavior_sft_openpi_pi05.yaml``
      - ``model/pi0_5``
@@ -319,7 +323,7 @@ Reference SFT configs under ``examples/sft/config/``:
 
 .. dropdown:: π₀.₅ FlashAttention
 
-   π₀.₅ uses ``eager`` attention by default. When backbone activations use FP16 or BF16 (``openpi.embed_dtype``), with ``openpi.pytorch_numerics`` and (for evaluation) ``openpi.sample_compile`` disabled, you can switch to FlashAttention-2 or FlashAttention-3.
+   π₀.₅ uses ``eager`` attention by default. When backbone activations use FP16 or BF16 (``openpi.embed_dtype``), with ``openpi.pytorch_numerics``, ``openpi.batch_invariant_ops``, and (for evaluation) ``openpi.sample_compile`` disabled, you can switch to FlashAttention-2 or FlashAttention-3.
 
    Set ``actor.model.openpi.attn_implementation`` (for SFT or RL) or ``rollout.model.openpi.attn_implementation`` (for standalone evaluation) to ``flash_attention_2`` or ``flash_attention_3``. On NVIDIA GPUs, ``eager`` computes attention scores in FP32, so FlashAttention outputs can differ slightly.
 
@@ -426,6 +430,8 @@ To export a standalone OpenPI deployment directory, inspect ``python -m rlinf.ut
         - BEHAVIOR-1K (streaming loader)
       * - ``pi0_maniskill`` · ``pi05_maniskill``
         - ManiSkill
+      * - ``pi05_maniskill_eef_rot6d``
+        - ManiSkill EEF preinsert (10D actions)
       * - ``pi05_metaworld``
         - MetaWorld
       * - ``pi05_calvin``

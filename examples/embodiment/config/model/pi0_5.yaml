@@ -16,8 +16,8 @@ add_value_head: False
 
 openpi:
   attn_implementation: eager
-  # Factory selector: sft | eval | rl | dagger | dsrl. Embodiment default is rl;
-  # eval / sft / dagger / dsrl experiments override this in the main YAML.
+  # Factory selector: sft | eval | rl | dagger | dsrl | cfg. Embodiment default is rl;
+  # eval / sft / dagger / dsrl / cfg experiments override this in the main YAML.
   task: rl
   config_name: "pi05_libero"
   num_images_in_input: 2
@@ -39,3 +39,4 @@ openpi:
   # Fused RoPE / GELU kernels. Isaac Sim jobs set this false: their bundled
   # torch cannot compile against the venv Triton.
   torch_compile: True
+  batch_invariant_ops: False

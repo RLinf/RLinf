@@ -26,13 +26,14 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Literal
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.utils.checkpoint
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from rlinf.utils.attention import resolve_flash_attention_varlen
 
@@ -146,10 +147,12 @@ class RMSNorm(nn.Module):
         self,
         dim: int,
         adaptive: bool = False,
+        rms_var_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ):
         super().__init__()
         self.dim = dim
         self.adaptive = adaptive
+        self.rms_var_fn = rms_var_fn
         if not self.adaptive:
             self.scale = nn.Parameter(torch.zeros(dim))
         else:
@@ -171,7 +174,11 @@ class RMSNorm(nn.Module):
         """
         dtype = x.dtype
         x_float = x.float()
-        var = torch.mean(x_float**2, dim=-1, keepdim=True)
+        var = (
+            self.rms_var_fn(x_float)
+            if self.rms_var_fn is not None
+            else torch.mean(x_float**2, dim=-1, keepdim=True)
+        )
         normed = x_float * torch.rsqrt(var + 1e-6)
 
         if not self.adaptive:
@@ -222,11 +229,18 @@ class Attention(nn.Module):
         configs: Sequence[Config],
         pytorch_numerics: bool = False,
         attn_implementation: str = "eager",
+        batch_invariant_attention: bool = False,
     ):
         super().__init__()
+        if batch_invariant_attention and attn_implementation != "eager":
+            raise ValueError(
+                "batch_invariant_attention=True requires attn_implementation='eager', "
+                f"got {attn_implementation!r}."
+            )
         self.expert_configs = configs
         self.pytorch_numerics = pytorch_numerics
         self.attn_implementation = attn_implementation
+        self.batch_invariant_attention = batch_invariant_attention
         self._flash_attn = (
             None
             if attn_implementation == "eager"
@@ -361,7 +375,14 @@ class Attention(nn.Module):
         v = torch.cat([v for v in v_parts if v is not None], dim=1)
 
         # Apply RoPE
-        rope = _apply_rope_pytorch if self.pytorch_numerics else _apply_rope
+        if self.pytorch_numerics:
+            rope = _apply_rope_pytorch
+        elif self.batch_invariant_attention:
+            # Keep RoPE eager so TorchInductor does not emit different kernels
+            # for 1-head keys under no_grad rollout vs grad-enabled training.
+            rope = _apply_rope_eager
+        else:
+            rope = _apply_rope
         q = rope(q, positions=positions)
         k = rope(k, positions=positions)
 
@@ -402,7 +423,7 @@ class Attention(nn.Module):
                     logits + additive_mask, dim=-1, dtype=torch.float32
                 ).to(dtype)
                 encoded = torch.matmul(probs, value).transpose(1, 2).contiguous()
-            elif sdpa_attention_enabled():
+            elif self.batch_invariant_attention or sdpa_attention_enabled():
                 # Fused SDPA in (B, heads, T, H) layout with keys/values repeated per
                 # query group. Selected per accelerator via Worker.accelerator_type so
                 # rollout and training use the same attention backend.
@@ -416,9 +437,15 @@ class Attention(nn.Module):
                 # that behavior, including zero query/key gradients for the row.
                 q_r = q_r.masked_fill(~has_keys, 0)
                 keep = keep | ~has_keys
-                encoded = F.scaled_dot_product_attention(
-                    q_r, k_r, v_r, attn_mask=keep, scale=1.0
-                )
+                if self.batch_invariant_attention:
+                    with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+                        encoded = F.scaled_dot_product_attention(
+                            q_r, k_r, v_r, attn_mask=keep, scale=1.0
+                        )
+                else:
+                    encoded = F.scaled_dot_product_attention(
+                        q_r, k_r, v_r, attn_mask=keep, scale=1.0
+                    )
                 encoded = encoded.transpose(1, 2).reshape(
                     q.shape[0], q.shape[1], K * G, self.head_dim
                 )
@@ -461,9 +488,16 @@ class Attention(nn.Module):
 class FeedForward(nn.Module):
     """Feed forward module."""
 
-    def __init__(self, features: int, hidden_dim: int, pytorch_numerics: bool = False):
+    def __init__(
+        self,
+        features: int,
+        hidden_dim: int,
+        pytorch_numerics: bool = False,
+        linear_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    ):
         super().__init__()
         self.pytorch_numerics = pytorch_numerics
+        self.linear_fn = linear_fn
         self.features = features
         self.hidden_dim = hidden_dim
         self.w_gating = nn.Parameter(torch.empty(2, features, hidden_dim))
@@ -477,6 +511,11 @@ class FeedForward(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         dtype = x.dtype
+        if self.linear_fn is not None:
+            gate = self.linear_fn(x, self.w_gating[0].T.to(dtype))
+            value = self.linear_fn(x, self.w_gating[1].T.to(dtype))
+            activations = gelu_glu(gate, value, dynamic=True)
+            return self.linear_fn(activations, self.w_linear.T.to(dtype))
         if self.pytorch_numerics:
             gate = F.linear(x, self.w_gating[0].T.contiguous().to(dtype))
             value = F.linear(x, self.w_gating[1].T.contiguous().to(dtype))
@@ -587,8 +626,9 @@ class Block(nn.Module):
         post_attn = [self.dropout(p) if p is not None else None for p in post_attn]
 
         # Gated residual for attention
+        dynamic_residual = self.attn.batch_invariant_attention
         xs = [
-            _gated_residual(x, y, gate)
+            _gated_residual(x, y, gate, dynamic=dynamic_residual)
             for x, y, gate in zip(xs, post_attn, gates, strict=True)
         ]
 
@@ -616,7 +656,7 @@ class Block(nn.Module):
         # Dropout and gated residual for FFN
         out = [self.dropout(o) if o is not None else None for o in out]
         xs = [
-            _gated_residual(x, y, gate)
+            _gated_residual(x, y, gate, dynamic=dynamic_residual)
             for x, y, gate in zip(xs, out, gates, strict=True)
         ]
 
@@ -829,20 +869,22 @@ def _fused_gated_residual_eager(x, y, gate):
 
 
 _fused_gated_residual_compiled = torch.compile(_fused_gated_residual_eager)
+_fused_gated_residual_dynamic = torch.compile(_fused_gated_residual_eager, dynamic=True)
 
 
-def _fused_gated_residual(x, y, gate):
-    fn = (
-        _fused_gated_residual_compiled
-        if torch_compile_enabled()
-        else _fused_gated_residual_eager
-    )
+def _fused_gated_residual(x, y, gate, *, dynamic: bool = False):
+    if not torch_compile_enabled():
+        fn = _fused_gated_residual_eager
+    elif dynamic:
+        fn = _fused_gated_residual_dynamic
+    else:
+        fn = _fused_gated_residual_compiled
     return fn(x, y, gate)
 
 
-def _gated_residual(x, y, gate):
+def _gated_residual(x, y, gate, *, dynamic: bool = False):
     if x is None:
         return None
     if gate is None:
         return x + y
-    return _fused_gated_residual(x, y, gate)
+    return _fused_gated_residual(x, y, gate, dynamic=dynamic)

@@ -65,6 +65,10 @@ OpenPI 监督微调
      - ``libero_sft_openpi.yaml``
      - ``model/pi0``
      - ``pi0_libero``
+   * - :ref:`ManiSkill 末端预插入 <maniskill-eef-preinsert>`
+     - ``maniskill_peg_preinsert_eef_sft_openpi_pi05.yaml``
+     - ``model/pi0_5``
+     - ``pi05_maniskill_eef_rot6d``
    * - BEHAVIOR-1K π₀.₅
      - ``behavior_sft_openpi_pi05.yaml``
      - ``model/pi0_5``
@@ -319,7 +323,7 @@ OpenPI 监督微调
 
 .. dropdown:: π₀.₅ 的 FlashAttention 配置
 
-   π₀.₅ 默认使用 ``eager`` attention。主干激活使用 FP16 或 BF16（``openpi.embed_dtype``），且关闭 ``openpi.pytorch_numerics`` 与评测时的 ``openpi.sample_compile`` 时，可以切换为 FlashAttention-2 或 FlashAttention-3。
+   π₀.₅ 默认使用 ``eager`` attention。主干激活使用 FP16 或 BF16（``openpi.embed_dtype``），且关闭 ``openpi.pytorch_numerics``、``openpi.batch_invariant_ops`` 与评测时的 ``openpi.sample_compile`` 时，可以切换为 FlashAttention-2 或 FlashAttention-3。
 
    SFT 与 RL 场景设置 ``actor.model.openpi.attn_implementation``，独立评测设置 ``rollout.model.openpi.attn_implementation``，取值为 ``flash_attention_2`` 或 ``flash_attention_3``。NVIDIA GPU 上 ``eager`` 以 FP32 计算 attention score，切换后数值可能略有差异。
 
@@ -426,6 +430,8 @@ JAX 对齐与收敛关键配置
         - BEHAVIOR-1K（流式加载）
       * - ``pi0_maniskill`` · ``pi05_maniskill``
         - ManiSkill
+      * - ``pi05_maniskill_eef_rot6d``
+        - ManiSkill 末端预插入（10 维动作）
       * - ``pi05_metaworld``
         - MetaWorld
       * - ``pi05_calvin``
