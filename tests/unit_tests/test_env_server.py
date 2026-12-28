@@ -37,8 +37,6 @@ import pytest
 import torch
 from omegaconf import DictConfig, OmegaConf
 
-from rlinf.algorithms.supermimic.reset_sampler import RECORD_STEPS, ReturnResetSampler
-from rlinf.config import validate_env_sandbox_cfg
 from rlinf.envs import (
     BatchVectorEnv,
     BwrapSandbox,
@@ -946,6 +944,8 @@ def test_extension_module_register_runs_exactly_once(tmp_path: Path, monkeypatch
 
 
 def test_sandboxes_yaml_parsing_and_validation():
+    from rlinf.config import validate_env_sandbox_cfg
+
     cfg = OmegaConf.create(
         {
             "sandboxes": {
@@ -1100,6 +1100,11 @@ def test_supermimic_worker_drives_env_via_sync_env_client_and_pushes_reset_probs
     tmp_path: Path,
 ):
     """SuperMimicEnvWorker runs ReturnResetSampler locally and pushes probs over SyncEnvClient."""
+    from rlinf.algorithms.supermimic.reset_sampler import (
+        RECORD_STEPS,
+        ReturnResetSampler,
+    )
+
     with EnvClient.launch(FakeG1MimicContractEnv, num_envs=2).sync() as root:
         env = root[0]
         spec = env.spec
@@ -1740,6 +1745,7 @@ def test_register_env_decorator_fork_guard_phase_cache_and_config_contracts(
     tmp_path: Path, monkeypatch
 ):
     from rlinf.cli.launcher import VenvResolver
+    from rlinf.config import validate_env_sandbox_cfg
     from rlinf.envs.install.installer import EnvInstaller
     from rlinf.envs.serving.inspector import _EnvInspector
     from rlinf.scheduler import Worker
