@@ -29,6 +29,7 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 from torch.utils._pytree import tree_map_only
 
+from rlinf.envs.process import ProcessConfig
 from rlinf.envs.utils import parse_short_memory_config
 
 
@@ -107,6 +108,11 @@ class RMBenchEnv:
         else:
             env.pop("VIRTUAL_ENV", None)
         env["PYTHONUTF8"] = "1"
+        ProcessConfig.apply_software_render_env(
+            "vulkan",
+            total_local_workers=1,
+            environ=env,
+        )
         try:
             self._process = subprocess.Popen(
                 [

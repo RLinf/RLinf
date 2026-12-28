@@ -24,11 +24,13 @@ class CommandManager(Manager):
     """Global manager that routes worker command requests and responses."""
 
     MANAGER_NAME = "CommandManager"
+    MAX_CONCURRENCY: Optional[int] = 10000
 
     def __init__(self):
         """Initialize the command manager."""
         super().__init__()
         self._request_queue_map: dict[WorkerAddress, asyncio.Queue[Any]] = {}
+        self._request_queue_waiters: dict[asyncio.Queue[Any], int] = {}
         self._response_queue_map: dict[str, asyncio.Queue[Any]] = {}
         self._request_owner_map: dict[str, WorkerAddress] = {}
         self._active_unique_ids: dict[WorkerAddress, str] = {}
@@ -262,19 +264,52 @@ class CommandManager(Manager):
             await queue.put(cmd)
 
     async def get_command(
-        self, worker_address: WorkerAddress, nowait: bool = False
+        self,
+        worker_address: WorkerAddress,
+        nowait: bool = False,
+        timeout: Optional[float] = None,
     ) -> Any:
-        """Pop a pending command for the specified worker address."""
+        """Pop a pending command for the specified worker address.
+
+        When ``nowait`` is ``False`` and ``timeout`` is set, waits up to
+        ``timeout`` seconds for a command and returns ``None`` if none arrives.
+        """
         async with self._lock:
             queue = self._get_request_queue(worker_address)
+            if not nowait:
+                self._request_queue_waiters[queue] = (
+                    self._request_queue_waiters.get(queue, 0) + 1
+                )
         if nowait:
             cmd = queue.get_nowait()
-        else:
-            cmd = await queue.get()
-        if queue.empty():
+            if queue.empty():
+                async with self._lock:
+                    if (
+                        queue.empty()
+                        and self._request_queue_waiters.get(queue, 0) == 0
+                        and self._request_queue_map.get(worker_address) is queue
+                    ):
+                        self._request_queue_map.pop(worker_address, None)
+            return cmd
+
+        try:
+            if timeout is None:
+                cmd = await queue.get()
+            else:
+                try:
+                    cmd = await asyncio.wait_for(queue.get(), timeout=timeout)
+                except asyncio.TimeoutError:
+                    cmd = None
+        finally:
             async with self._lock:
+                remaining = self._request_queue_waiters.get(queue, 1) - 1
+                if remaining <= 0:
+                    self._request_queue_waiters.pop(queue, None)
+                else:
+                    self._request_queue_waiters[queue] = remaining
                 if (
                     queue.empty()
+                    and self._request_queue_waiters.get(queue, 0) == 0
                     and self._request_queue_map.get(worker_address) is queue
                 ):
                     self._request_queue_map.pop(worker_address, None)

@@ -490,7 +490,7 @@ class RealWorldEnv(gym.Env):
 
             if (
                 self.auto_reset
-                and infos.get("end_action_chunk", False)
+                and np.asarray(infos.get("end_action_chunk", False), dtype=bool).any()
                 and (terminations | truncations).any()
             ):
                 # Only explicit stop requests cut a chunk short. Other policies
@@ -541,24 +541,47 @@ class RealWorldEnv(gym.Env):
             infos_list[-1] = infos_last
 
         self._check_stop_requested()
+
+        raw_chunk_dones = torch.logical_or(
+            raw_chunk_terminations, raw_chunk_truncations
+        )
+        valid_action_mask: torch.Tensor | None = None
+        valid_action_counts: torch.Tensor | None = None
+        if executed_steps is not None:
+            first_done_steps = raw_chunk_dones.to(torch.int64).argmax(dim=1) + 1
+            valid_action_counts = torch.where(
+                past_dones,
+                first_done_steps,
+                torch.full_like(first_done_steps, executed_steps),
+            )
+            valid_action_mask = valid_action_mask_from_counts(
+                valid_action_counts, chunk_size
+            )
+            chunk_rewards = chunk_rewards.masked_fill(~valid_action_mask, 0.0)
         if past_dones.any() and self.auto_reset:
             obs_list[-1], infos_list[-1] = self._handle_auto_reset(
                 past_dones.cpu().numpy(), obs_list[-1], infos_list[-1]
             )
-            if executed_steps is not None:
-                infos_list[-1]["valid_action_mask"] = valid_action_mask_from_counts(
-                    executed_steps, chunk_size
-                )
+            if valid_action_mask is not None:
+                infos_list[-1]["valid_action_mask"] = valid_action_mask
 
-        if self.auto_reset or self.ignore_terminations:
+        if valid_action_counts is not None:
+            done_step_mask = torch.arange(
+                chunk_size, device=raw_chunk_dones.device
+            ).unsqueeze(0) == (valid_action_counts - 1).unsqueeze(1)
+            chunk_terminations = raw_chunk_terminations & done_step_mask
+            chunk_truncations = (
+                raw_chunk_truncations & ~raw_chunk_terminations
+            ) & done_step_mask
+        elif self.auto_reset or self.ignore_terminations:
             chunk_terminations = torch.zeros_like(raw_chunk_terminations)
             chunk_terminations[:, -1] = past_terminations
 
             chunk_truncations = torch.zeros_like(raw_chunk_truncations)
-            chunk_truncations[:, -1] = past_truncations
+            chunk_truncations[:, -1] = past_truncations & ~past_terminations
         else:
             chunk_terminations = raw_chunk_terminations.clone()
-            chunk_truncations = raw_chunk_truncations.clone()
+            chunk_truncations = raw_chunk_truncations & ~raw_chunk_terminations
         return (
             obs_list,
             chunk_rewards,
