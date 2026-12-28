@@ -21,7 +21,7 @@ suite below, then follow its installation and configuration steps:
 - :ref:`LIBERO-Pro / LIBERO-Plus <liberopro-plus-benchmark>` — harder suites that stress generalization with anti-memorization perturbations.
 - :ref:`LIBERO-Mem <libero-mem-benchmark>` — ordered manipulation tasks with explicit observation history for OpenPI short memory.
 
-For backend setup, open the model instructions: :ref:`OpenVLA-OFT on AMD / Ascend <openvla-oft-hardware>`, :ref:`GR00T N1.5 on Ascend <gr00t-hardware>`, or :ref:`π₀.₅ on Moore Threads MUSA <pi0-hardware>`. These combinations cover standard LIBERO suites; LIBERO-Pro, LIBERO-Plus, and LIBERO-Mem require separate validation.
+For backend setup, open the model instructions: :ref:`OpenVLA-OFT on AMD / Ascend / Kunlunxin XPU <openvla-oft-hardware>`, :ref:`GR00T N1.5 on Ascend / Kunlunxin XPU <gr00t-hardware>`, or :ref:`π₀.₅ on Moore Threads MUSA / Kunlunxin XPU <pi0-hardware>`. These combinations cover standard LIBERO suites; LIBERO-Pro, LIBERO-Plus, and LIBERO-Mem require separate validation.
 
 Overview
 --------
@@ -49,7 +49,7 @@ RL-finetune a VLA on the LIBERO suites; OpenVLA-OFT + GRPO reaches ~98–99% suc
    .. grid-item-card:: Hardware
       :text-align: center
 
-      NVIDIA CUDA · AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA
+      NVIDIA CUDA · AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA · Kunlunxin XPU
 
 | **You'll do:** install deps → download the base model → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a downloaded base checkpoint (steps below).
@@ -352,6 +352,12 @@ Setup and Run
               - Seconds relative to the current frame, whose offset is zero. Padding also uses zero and is excluded by the mask.
 
          **Interpreting success:** completing the ordered sequence and retaining the final goal are both required. ``strict_success`` reports that condition at the current step (including the fork's overshoot check), and per-task evaluation statistics use ``strict_success`` at episode completion (``success_at_end`` records the same condition). ``success_once`` stays latched after any successful step even if the final condition is later lost. For diagnostics, inspect ``subgoals_completed``, ``subgoals_total``, ``subgoal_progress`` (completed / total), and ``overshot`` in episode info; progress advances once per control step and resets on episode reset (reset settling steps do not count).
+
+.. note::
+
+   LIBERO skips intermediate camera renders inside each action chunk during training (``skip_intermediate_renders: True``) and turns skipping off automatically for ``short_memory``, data collection, or evaluation video recording. Set ``skip_intermediate_renders: False`` explicitly for ``online_lerobot`` or full-frame training videos.
+
+   On hosts without hardware graphics (such as AMD CDNA or Huawei Ascend), RLinf configures OSMesa, Mesa shader caching, single-threaded numeric workers, and NUMA-local core affinity automatically. Set ``rollout.pipeline_stage_num=2`` to overlap simulation with policy inference, and keep ``runner.overlap_env_bootstrap=True`` to hide episode resets behind actor updates.
 
 **Other Supported Models on LIBERO:** :doc:`OpenPI π₀ / π₀.₅ <pi0>` · :doc:`GR00T <gr00t>` · :doc:`Dexbotic <dexbotic>` · :doc:`ABot-M0 <abot_m0>` · :doc:`StarVLA <starvla>`
 
