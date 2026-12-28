@@ -195,7 +195,7 @@ Agent Env（多沙箱与 MCP 工具）
 
 ``EnvServer`` 会一次性分配全部沙箱（任一角色启动失败则回滚），并在同一服务地址上通过 MCP Streamable HTTP 暴露 ``@tool`` 方法。客户端在命令和文件接口中传入 ``sandbox="<角色名>"`` 指定目标沙箱，用 ``env.endpoints`` 读取映射端口，用 ``env.mcp_url`` 获取 MCP 地址。
 
-在 ``MultiAgentLoopWorker`` 子类中调用 ``self.open_env()`` 即可直连 runner 管理的环境服务；丢弃分组时，服务端会自动取消该分组的沙箱。完整示例见 ``examples/agent/code_rlvr/code_rlvr_env.py``。
+在 ``MultiAgentLoopWorker`` 子类中调用 ``self.open_env()`` 即可直连 runner 管理的环境服务；丢弃分组时，服务端会自动取消该分组的沙箱。
 
 调用流程
 ~~~~~~~~

@@ -14033,8 +14033,8 @@ def test_agent_env_multi_sandbox_lifecycle_fork_and_group_views():
     asyncio.run(_run())
 
 
-def test_agent_env_yaml_installer_and_code_rlvr_example_config(tmp_path: Path):
-    """Multi-sandbox YAML/compression, EnvInstaller multi-role artifacts, and code_rlvr_agent.yaml."""
+def test_agent_env_yaml_and_installer(tmp_path: Path):
+    """Multi-sandbox YAML/compression, EnvInstaller multi-role artifacts, and fork fail-fast."""
     from dataclasses import replace
 
     from rlinf.envs import (
@@ -14098,24 +14098,6 @@ def test_agent_env_yaml_installer_and_code_rlvr_example_config(tmp_path: Path):
                     assert yc.endpoints["db"] == {"pg": "127.0.0.1:5432"}
         finally:
             EnvRegistry.unregister(reg_name)
-
-        # code_rlvr_agent.yaml parses cleanly through EnvServer.from_yaml.
-        import examples.agent.code_rlvr.code_rlvr_env  # noqa: F401
-
-        example_yaml = (
-            Path(__file__).resolve().parents[2]
-            / "examples"
-            / "agent"
-            / "code_rlvr"
-            / "config"
-            / "code_rlvr_agent.yaml"
-        )
-        if BwrapSandbox.probe().available:
-            srv_ex = EnvServer.from_yaml(example_yaml, split="train")
-            assert srv_ex.name == "code_rlvr_demo"
-        else:
-            with pytest.raises(RuntimeError, match="unavailable"):
-                EnvServer.from_yaml(example_yaml, split="train")
 
         # AgentEnv without get_state/load_state fails fast on fork().
         code_sb: Sandbox = (

@@ -600,7 +600,6 @@ jobs:
               - 'rlinf/runners/agent_ppo_runner.py'
               - 'rlinf/runners/async_agent_runner.py'
               - 'rlinf/runners/agent_eval_runner.py'
-              - 'examples/agent/code_rlvr/**'
               - 'examples/agent/tools/**'
             agent_rstar2: &agent_rstar2
               - 'rlinf/agents/rstar2/**'
