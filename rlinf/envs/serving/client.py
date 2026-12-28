@@ -434,6 +434,8 @@ class EnvClient(Generic[EnvT]):
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
         warm_size: int = 0,
+        warm_concurrency: int = 4,
+        warm_background: bool = False,
         compression: CompressionCodec = "none",
         device: str
         | int
@@ -464,6 +466,8 @@ class EnvClient(Generic[EnvT]):
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
         warm_size: int = 0,
+        warm_concurrency: int = 4,
+        warm_background: bool = False,
         compression: CompressionCodec = "none",
         device: str
         | int
@@ -493,6 +497,8 @@ class EnvClient(Generic[EnvT]):
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
         warm_size: int = 0,
+        warm_concurrency: int = 4,
+        warm_background: bool = False,
         compression: CompressionCodec = "none",
         device: str
         | int
@@ -522,6 +528,8 @@ class EnvClient(Generic[EnvT]):
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
         warm_size: int = 0,
+        warm_concurrency: int = 4,
+        warm_background: bool = False,
         compression: CompressionCodec = "none",
         device: str
         | int
@@ -556,6 +564,8 @@ class EnvClient(Generic[EnvT]):
                 sandbox=sandbox,
                 dir=dir,
                 warm_size=warm_size,
+                warm_concurrency=warm_concurrency,
+                warm_background=warm_background,
                 env_cfg=env_cfg,
                 cluster=cluster,
                 placement=placement,
@@ -576,6 +586,8 @@ class EnvClient(Generic[EnvT]):
                 sandbox=sandbox,
                 dir=dir,
                 warm_size=warm_size,
+                warm_concurrency=warm_concurrency,
+                warm_background=warm_background,
                 env_cfg=env_cfg,
                 cluster=cluster,
                 placement=placement,
@@ -1434,6 +1446,18 @@ class EnvClient(Generic[EnvT]):
         await self._ensure_allocated(group_id=effective_group_id, refresh_existing=True)
         return self
 
+    def _resolve_call_timeout(self, timeout_s: float | None) -> float | None:
+        """Resolve an optional per-call HTTP timeout against the client default."""
+        if timeout_s is None:
+            return self._timeout_s
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, (int, float))
+            or timeout_s <= 0
+        ):
+            raise ValueError(f"Expected positive timeout_s or None, got {timeout_s!r}.")
+        return float(timeout_s)
+
     async def reset(
         self,
         *,
@@ -1442,6 +1466,7 @@ class EnvClient(Generic[EnvT]):
         env_ids: Any = None,
         group_id: str | int | None = None,
         is_start: bool | None = None,
+        timeout_s: float | None = None,
         **kwargs: Any,
     ) -> tuple[Any, Any]:
         """Reset this client's environment, allocating an instance first if needed.
@@ -1500,11 +1525,12 @@ class EnvClient(Generic[EnvT]):
         if kwargs:
             base_payload["kwargs"] = kwargs
 
+        effective_timeout = self._resolve_call_timeout(timeout_s)
         while True:
             payload = {**base_payload, "env_index": alloc.env_index}
             http = self._get_http_client(alloc.url)
             try:
-                reply = await http.post("/reset", payload, timeout_s=self._timeout_s)
+                reply = await http.post("/reset", payload, timeout_s=effective_timeout)
                 break
             except RPCError as exc:
                 if exc.status == STOPPED_HTTP_STATUS:
@@ -1559,9 +1585,13 @@ class EnvClient(Generic[EnvT]):
                 raise KeyboardInterrupt(str(exc)) from None
             raise
 
-    async def step(self, action: Any) -> Any:
+    async def step(self, action: Any, *, timeout_s: float | None = None) -> Any:
         """Step the allocated environment with ``action``."""
-        reply = await self._post_op("/step", {"action": action})
+        reply = await self._post_op(
+            "/step",
+            {"action": action},
+            timeout_s=self._resolve_call_timeout(timeout_s),
+        )
         return reply["result"]
 
     async def prepare_actions(
@@ -1582,6 +1612,7 @@ class EnvClient(Generic[EnvT]):
         actions: Any,
         *,
         action_context: ActionContext | None = None,
+        timeout_s: float | None = None,
     ) -> Any:
         """Step an action chunk on the allocated environment.
 
@@ -1591,7 +1622,11 @@ class EnvClient(Generic[EnvT]):
         payload: dict[str, Any] = {"actions": actions}
         if action_context is not None:
             payload["action_context"] = action_context.to_dict()
-        reply = await self._post_op("/chunk_step", payload)
+        reply = await self._post_op(
+            "/chunk_step",
+            payload,
+            timeout_s=self._resolve_call_timeout(timeout_s),
+        )
         return reply["result"]
 
     async def exec(
@@ -1642,12 +1677,21 @@ class EnvClient(Generic[EnvT]):
         data = reply["content"]
         return data.encode("utf-8") if isinstance(data, str) else bytes(data)
 
-    async def evaluate(self, sample: dict[str, Any] | None = None) -> EvalResult:
+    async def evaluate(
+        self,
+        sample: dict[str, Any] | None = None,
+        *,
+        timeout_s: float | None = None,
+    ) -> EvalResult:
         """Evaluate the allocated environment and return a structured :class:`EvalResult`."""
         payload: dict[str, Any] = {}
         if sample is not None:
             payload["sample"] = sample
-        reply = await self._post_op("/evaluate", payload)
+        reply = await self._post_op(
+            "/evaluate",
+            payload,
+            timeout_s=self._resolve_call_timeout(timeout_s),
+        )
         return EvalResult.from_dict(reply)
 
     async def fork(self, n: int) -> list[EnvClient[EnvT]]:
@@ -2298,6 +2342,7 @@ class SyncEnvClient(Generic[EnvT]):
         env_ids: Any = None,
         group_id: str | int | None = None,
         is_start: bool | None = None,
+        timeout_s: float | None = None,
         **kwargs: Any,
     ) -> tuple[Any, Any]:
         return self._runner.run(
@@ -2307,12 +2352,13 @@ class SyncEnvClient(Generic[EnvT]):
                 env_ids=env_ids,
                 group_id=group_id,
                 is_start=is_start,
+                timeout_s=timeout_s,
                 **kwargs,
             )
         )
 
-    def step(self, action: Any) -> Any:
-        return self._runner.run(self._client.step(action))
+    def step(self, action: Any, *, timeout_s: float | None = None) -> Any:
+        return self._runner.run(self._client.step(action, timeout_s=timeout_s))
 
     def prepare_actions(self, raw_chunk_actions: Any, context: ActionContext) -> Any:
         return self._runner.run(
@@ -2324,9 +2370,12 @@ class SyncEnvClient(Generic[EnvT]):
         actions: Any,
         *,
         action_context: ActionContext | None = None,
+        timeout_s: float | None = None,
     ) -> Any:
         return self._runner.run(
-            self._client.chunk_step(actions, action_context=action_context)
+            self._client.chunk_step(
+                actions, action_context=action_context, timeout_s=timeout_s
+            )
         )
 
     def exec(
@@ -2352,8 +2401,13 @@ class SyncEnvClient(Generic[EnvT]):
     def get_file(self, path: str, *, sandbox: str | None = None) -> bytes:
         return self._runner.run(self._client.get_file(path, sandbox=sandbox))
 
-    def evaluate(self, sample: dict[str, Any] | None = None) -> EvalResult:
-        return self._runner.run(self._client.evaluate(sample))
+    def evaluate(
+        self,
+        sample: dict[str, Any] | None = None,
+        *,
+        timeout_s: float | None = None,
+    ) -> EvalResult:
+        return self._runner.run(self._client.evaluate(sample, timeout_s=timeout_s))
 
     def fork(self, n: int) -> list[SyncEnvClient[EnvT]]:
         branches = self._runner.run(self._client.fork(n))

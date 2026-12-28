@@ -58,6 +58,7 @@ class _HostedEnv:
     device: Any = None
     env: Any = None
     env_layers: tuple[Any, ...] = ()
+    cached_tools: tuple[dict[str, Any], ...] = ()
     sandboxes: dict[str, Sandbox] = field(default_factory=dict)
     sandbox_mode: SandboxMode = SandboxMode.NONE
     sandbox_caps_map: dict[str, SandboxCapabilities] = field(default_factory=dict)
@@ -723,6 +724,7 @@ class EnvPool:
         if close_env:
             entry.env = None
             entry.env_layers = ()
+            entry.cached_tools = ()
         # Hosting sandboxes share entry.env's lifetime; keep them attached while
         # the hosted instance stays warm across allocations and detach only on close.
         detach_sb = bool(entry.sandboxes) and (

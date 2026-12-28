@@ -195,6 +195,10 @@ For async agent tasks such as Code RLVR, SWE-bench, or multi-service web apps, s
 
 ``EnvServer`` allocates all configured sandboxes atomically (rolling back if any role fails) and serves ``@tool`` methods over MCP Streamable HTTP on the same server URL. Clients pass ``sandbox="<role>"`` on command and file calls, read published ports via ``env.endpoints``, and connect to tools via ``env.mcp_url``.
 
+``@tool`` also works on any ``Env`` subclass and accepts optional MCP ``annotations`` and ``output_schema`` metadata.
+
+To expose dynamic or externally composed toolkits, override ``list_tools()`` and ``call_tool()``. Tools that produce images or structured JSON can return ``MCPToolResult`` (for example, ``MCPToolResult.image(...)``).
+
 Inside a ``MultiAgentLoopWorker`` subclass, call ``self.open_env()`` to connect directly to the runner's server; discarding a group cancels its sandboxes automatically.
 
 Call Flow

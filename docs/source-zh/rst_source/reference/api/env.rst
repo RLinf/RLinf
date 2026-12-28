@@ -24,6 +24,10 @@ Env 接口
    :members:
    :member-order: bysource
 
+.. autoclass:: rlinf.envs.mcp.MCPToolResult
+   :members:
+   :member-order: bysource
+
 .. autofunction:: rlinf.envs.agent_env.tool
 
 .. autoclass:: rlinf.envs.env.ActionContext

@@ -61,18 +61,63 @@ class ToolSpec:
     name: str
     description: str
     input_schema: dict[str, Any]
-    method_name: str
+    method_name: str | None = None
+    annotations: dict[str, Any] | None = None
+    output_schema: dict[str, Any] | None = None
     _bound_signature: inspect.Signature | None = field(
         default=None, repr=False, compare=False
     )
 
+    def __getstate__(self) -> dict[str, Any]:
+        """Drop ``_bound_signature`` when pickling across ``ProcessEnv`` IPC."""
+        return {
+            "name": self.name,
+            "description": self.description,
+            "input_schema": self.input_schema,
+            "method_name": self.method_name,
+            "annotations": self.annotations,
+            "output_schema": self.output_schema,
+        }
+
+    def __setstate__(self, state: Mapping[str, Any]) -> None:
+        object.__setattr__(self, "name", state["name"])
+        object.__setattr__(self, "description", state["description"])
+        object.__setattr__(self, "input_schema", state["input_schema"])
+        object.__setattr__(self, "method_name", state.get("method_name"))
+        object.__setattr__(self, "annotations", state.get("annotations"))
+        object.__setattr__(self, "output_schema", state.get("output_schema"))
+        object.__setattr__(self, "_bound_signature", None)
+
     def to_mcp_dict(self) -> dict[str, Any]:
         """Serialize as an MCP ``tools/list`` entry."""
-        return {
+        out: dict[str, Any] = {
             "name": self.name,
             "description": self.description,
             "inputSchema": dict(self.input_schema),
         }
+        if self.annotations is not None:
+            out["annotations"] = dict(self.annotations)
+        if self.output_schema is not None:
+            out["outputSchema"] = dict(self.output_schema)
+        return out
+
+    @classmethod
+    def from_mcp_dict(cls, data: Mapping[str, Any]) -> ToolSpec:
+        """Construct a :class:`ToolSpec` from an MCP ``tools/list`` entry."""
+        raw_schema = data.get("inputSchema")
+        raw_ann = data.get("annotations")
+        raw_out = data.get("outputSchema")
+        return cls(
+            name=str(data["name"]),
+            description=str(data.get("description") or ""),
+            input_schema=(
+                dict(raw_schema)
+                if isinstance(raw_schema, Mapping)
+                else {"type": "object", "properties": {}}
+            ),
+            annotations=dict(raw_ann) if isinstance(raw_ann, Mapping) else None,
+            output_schema=dict(raw_out) if isinstance(raw_out, Mapping) else None,
+        )
 
     def validate_arguments(self, arguments: Mapping[str, Any]) -> None:
         """Validate keyword ``arguments`` against the cached tool signature."""
@@ -92,6 +137,8 @@ class ToolSpec:
         *,
         name: str | None = None,
         description: str | None = None,
+        annotations: Mapping[str, Any] | None = None,
+        output_schema: Mapping[str, Any] | None = None,
     ) -> _ToolTargetT:
         """Attach ``@tool`` metadata to a method, ``staticmethod``, or ``classmethod``."""
         raw: Any = target
@@ -114,7 +161,13 @@ class ToolSpec:
         else:
             doc = inspect.getdoc(inner) or ""
             tool_desc = doc.splitlines()[0].strip() if doc else ""
-        setattr(inner, cls.TOOL_ATTR, (tool_name, tool_desc))
+        tool_annotations = dict(annotations) if annotations is not None else None
+        tool_output_schema = dict(output_schema) if output_schema is not None else None
+        setattr(
+            inner,
+            cls.TOOL_ATTR,
+            (tool_name, tool_desc, tool_annotations, tool_output_schema),
+        )
         return target
 
     @classmethod
@@ -137,7 +190,7 @@ class ToolSpec:
             raise ValueError(
                 f"Method {method_name!r} cannot combine @tool with @local_only."
             )
-        tool_name, tool_desc = meta
+        tool_name, tool_desc, tool_annotations, tool_output_schema = meta
         sig = inspect.signature(fn)
         hints = cls._resolve_param_hints(fn)
 
@@ -183,6 +236,8 @@ class ToolSpec:
             description=tool_desc,
             input_schema=input_schema,
             method_name=method_name,
+            annotations=tool_annotations,
+            output_schema=tool_output_schema,
             _bound_signature=inspect.Signature(params),
         )
 
@@ -267,7 +322,7 @@ class ToolSpec:
             non_none = [arg for arg in args if arg is not type(None)]
             if len(non_none) == 1 and len(args) == 2:
                 inner = cls._annotation_to_json_schema(non_none[0])
-                if "type" in inner:
+                if "type" in inner and "enum" not in inner:
                     return {**inner, "type": [inner["type"], "null"]}
                 return {"anyOf": [inner, {"type": "null"}]}
             return {"anyOf": [cls._annotation_to_json_schema(arg) for arg in args]}
@@ -324,6 +379,8 @@ def tool(
     *,
     name: str | None = None,
     description: str | None = None,
+    annotations: Mapping[str, Any] | None = None,
+    output_schema: Mapping[str, Any] | None = None,
 ) -> Callable[[_ToolTargetT], _ToolTargetT]: ...
 
 
@@ -332,17 +389,32 @@ def tool(
     *,
     name: str | None = None,
     description: str | None = None,
+    annotations: Mapping[str, Any] | None = None,
+    output_schema: Mapping[str, Any] | None = None,
 ) -> _ToolTargetT | Callable[[_ToolTargetT], _ToolTargetT]:
-    """Mark an :class:`AgentEnv` method as an MCP / agent-callable tool.
+    """Mark an :class:`Env` or :class:`AgentEnv` method as an MCP / agent-callable tool.
 
     Works both bare (``@tool``) and parameterized (``@tool(name=..., description=...)``),
-    and composes with ``@staticmethod`` and ``@classmethod`` in either decorator order.
+    supports optional MCP ``annotations`` and ``output_schema``, and composes with
+    ``@staticmethod`` and ``@classmethod`` in either decorator order.
     """
     if fn is not None:
-        return ToolSpec.mark(fn, name=name, description=description)
+        return ToolSpec.mark(
+            fn,
+            name=name,
+            description=description,
+            annotations=annotations,
+            output_schema=output_schema,
+        )
 
     def _decorate(target: _ToolTargetT) -> _ToolTargetT:
-        return ToolSpec.mark(target, name=name, description=description)
+        return ToolSpec.mark(
+            target,
+            name=name,
+            description=description,
+            annotations=annotations,
+            output_schema=output_schema,
+        )
 
     return _decorate
 
@@ -507,15 +579,7 @@ class AgentEnv(Env):
                 raise ValueError(
                     f"Expected mapping for action['arguments'], got {raw_args!r}."
                 )
-            spec_by_name = {spec.name: spec for spec in ToolSpec.collect(self)}
-            spec = spec_by_name.get(tool_name)
-            if spec is None:
-                raise ValueError(
-                    f"Unknown tool {tool_name!r} on {type(self).__name__}; "
-                    f"available tools: {sorted(spec_by_name)}."
-                )
-            method = getattr(self, spec.method_name)
-            res = method(**kwargs)
+            res = self.call_tool(tool_name, kwargs)
             if inspect.isawaitable(res):
                 res = await res
             return res, 0.0, False, False, {"tool": tool_name}

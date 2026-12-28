@@ -31,6 +31,7 @@ from typing import Any, TypeVar
 
 from rlinf.scheduler.connection.http import RPCError
 
+from ..agent_env import ToolSpec
 from ..env import ActionContext
 from ..manifest import EnvManifest
 from ..process import OffloadMode, ProcessConfig
@@ -97,6 +98,7 @@ class _PreparedRuntime:
     sandbox_caps_map: dict[str, SandboxCapabilities]
     created_env: bool
     created_sandbox: bool
+    tools: tuple[dict[str, Any], ...] = ()
 
 
 class EnvRuntimeManager:
@@ -114,6 +116,7 @@ class EnvRuntimeManager:
         worker_info: Any,
         rank: int,
         warm_size: int,
+        warm_concurrency: int = 4,
         sandbox_blueprints: Mapping[str, Sandbox],
         sandbox_caps_map: Mapping[str, SandboxCapabilities],
         explicit_sandbox_override: bool,
@@ -129,6 +132,7 @@ class EnvRuntimeManager:
         self.worker_info: Any = worker_info
         self.rank: int = rank
         self.warm_size: int = warm_size
+        self.warm_concurrency: int = max(1, int(warm_concurrency))
         self.sandbox_blueprints: dict[str, Sandbox] = dict(sandbox_blueprints)
         self.sandbox_caps_map: dict[str, SandboxCapabilities] = dict(sandbox_caps_map)
         self.explicit_sandbox_override: bool = explicit_sandbox_override
@@ -136,6 +140,8 @@ class EnvRuntimeManager:
         self._on_env_committed = on_env_committed
 
         self.warm_sandboxes_by_role: dict[str, list[Sandbox]] = {}
+        self._warm_inflight_by_role: dict[str, int] = {}
+        self._warm_semaphore: asyncio.Semaphore | None = None
         self._warm_roles: tuple[str, ...] = ()
         self.warm_refill_task: asyncio.Task[int] | None = None
         self.pending_teardowns: set[asyncio.Task[None]] = set()
@@ -294,35 +300,108 @@ class EnvRuntimeManager:
             raise
         return acquired
 
+    def _get_warm_semaphore(self) -> asyncio.Semaphore:
+        if self._warm_semaphore is None:
+            self._warm_semaphore = asyncio.Semaphore(self.warm_concurrency)
+        return self._warm_semaphore
+
     async def fill_warm_pool(self, target: int) -> int:
-        """Start standby sandboxes for every role until each warm pool reaches ``target``."""
-        if not self.sandbox_supports_warm_pool():
+        """Start standby sandboxes up to ``target`` per role with bounded concurrency."""
+        if not self.sandbox_supports_warm_pool() or target <= 0:
             return 0
         effective_bps, _, _ = self.resolve_sandboxes_mode(self.resolve_factory())
-        created = 0
-        for role in sorted(effective_bps):
-            bp = effective_bps[role]
-            while not self.closed:
-                async with self.pool.lock:
-                    role_pool = self.warm_sandboxes_by_role.setdefault(role, [])
-                    if len(role_pool) >= target:
-                        break
-                sb = await self.create_sandbox_instance(
-                    bp, instance_id=f"warm-{role}-{uuid.uuid4().hex[:10]}"
-                )
+        sem = self._get_warm_semaphore()
+
+        # Phase 1: reserve exact per-role deficits under pool.lock so overlapping
+        # fill/refill calls do not overshoot target.
+        work_items: list[tuple[str, Sandbox]] = []
+        async with self.pool.lock:
+            if self.closed:
+                return 0
+            for role in sorted(effective_bps):
+                role_pool = self.warm_sandboxes_by_role.setdefault(role, [])
+                inflight = self._warm_inflight_by_role.get(role, 0)
+                deficit = max(0, target - len(role_pool) - inflight)
+                if deficit > 0:
+                    self._warm_inflight_by_role[role] = inflight + deficit
+                    bp = effective_bps[role]
+                    for _ in range(deficit):
+                        work_items.append((role, bp))
+        if not work_items:
+            return 0
+
+        # Phase 2: start reserved sandboxes concurrently, bounded by warm_concurrency.
+        async def _start_one(role: str, bp: Sandbox) -> int:
+            sb: Sandbox | None = None
+            released_inflight = False
+            try:
+                async with sem:
+                    if self.closed:
+                        return 0
+                    sb = await self.create_sandbox_instance(
+                        bp, instance_id=f"warm-{role}-{uuid.uuid4().hex[:10]}"
+                    )
                 kept = False
                 async with self.pool.lock:
+                    self._warm_inflight_by_role[role] = max(
+                        0, self._warm_inflight_by_role.get(role, 1) - 1
+                    )
+                    released_inflight = True
                     role_pool = self.warm_sandboxes_by_role.setdefault(role, [])
                     if not self.closed and len(role_pool) < target:
                         role_pool.append(sb)
                         kept = True
                 if kept:
-                    created += 1
-                else:
+                    sb = None
+                    return 1
+                return 0
+            finally:
+                if not released_inflight:
+                    async with self.pool.lock:
+                        self._warm_inflight_by_role[role] = max(
+                            0, self._warm_inflight_by_role.get(role, 1) - 1
+                        )
+                if sb is not None:
                     with contextlib.suppress(Exception):
                         await sb.close()
-                    break
+
+        results = await asyncio.gather(
+            *(_start_one(role, bp) for role, bp in work_items),
+            return_exceptions=True,
+        )
+
+        # Phase 3: tally successes and propagate the first startup error unless closing.
+        created = 0
+        first_error: BaseException | None = None
+        for res in results:
+            if isinstance(res, BaseException):
+                if first_error is None:
+                    first_error = res
+            else:
+                created += res
+        if first_error is not None and not self.closed:
+            raise first_error
         return created
+
+    async def _run_warm_refill_loop(self) -> int:
+        """Continuously top up standby warm sandboxes in the background until full."""
+        total_created = 0
+        while not self.closed:
+            try:
+                created = await self.fill_warm_pool(self.warm_size)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "EnvServer(%s) background warm-pool refill failed: %s",
+                    self.name,
+                    exc,
+                )
+                break
+            total_created += created
+            if created == 0:
+                break
+        return total_created
 
     def schedule_warm_refill(self) -> None:
         """Replenish standby warm sandboxes in the background when a non-recyclable one closes."""
@@ -334,7 +413,7 @@ class EnvRuntimeManager:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        self.warm_refill_task = loop.create_task(self.fill_warm_pool(self.warm_size))
+        self.warm_refill_task = loop.create_task(self._run_warm_refill_loop())
 
     async def stop_warm_refill(self) -> None:
         """Wait for any in-flight warm refill task to observe ``closed=True`` and finish."""
@@ -687,6 +766,7 @@ class EnvRuntimeManager:
         set_sandbox: bool = False,
         sandbox_task: dict[str, Any] | None = None,
         update_meta: bool = True,
+        tools: Sequence[Mapping[str, Any]] | None = None,
     ) -> tuple[Any | None, tuple[Any, ...], list[Sandbox]]:
         """Atomically swap ``entry``'s env/sandboxes under ``pool.lock`` and return displaced objects."""
         displaced_env: Any | None = None
@@ -705,6 +785,12 @@ class EnvRuntimeManager:
             entry.env = env_obj
             entry.env_layers = resolved_layers
             entry.paused = False
+            if env_obj is None:
+                entry.cached_tools = ()
+            elif tools is not None:
+                entry.cached_tools = tuple(dict(spec) for spec in tools)
+            else:
+                entry.cached_tools = ()
             if env_obj is not None:
                 self.allowed_methods.update(
                     _EnvInspector.collect_methods(env_obj, layers=resolved_layers)
@@ -734,6 +820,67 @@ class EnvRuntimeManager:
             self._on_env_committed(entry, committed_meta)
         return displaced_env, displaced_layers, displaced_sbs
 
+    async def resolve_entry_tools(
+        self,
+        entry: _HostedEnv,
+        env_obj: Any,
+        env_layers: Sequence[Any],
+    ) -> list[dict[str, Any]]:
+        """Resolve MCP tool descriptors from outer wrapper ``@tool``s and ``env.list_tools()``.
+
+        Must be called outside ``pool.lock`` because ``list_tools()`` may be
+        async or run over ``ProcessEnv`` IPC.
+        """
+        if env_obj is None:
+            return []
+        merged: list[dict[str, Any]] = []
+        seen_names: set[str] = set()
+
+        # Phase 1: outer wrapper @tool methods take precedence over the inner env.
+        outer_layers = tuple(env_layers[:-1]) if len(env_layers) > 1 else ()
+        if outer_layers:
+            for spec in ToolSpec.collect(env_obj, layers=outer_layers):
+                seen_names.add(spec.name)
+                merged.append(spec.to_mcp_dict())
+
+        # Phase 2: query the core env's list_tools() hook (static or dynamic),
+        # falling back to static @tool collection for non-Env instances.
+        inner = env_layers[-1] if env_layers else env_obj
+        list_tools_fn = _EnvInspector.resolve_method(inner, "list_tools")
+        if callable(list_tools_fn):
+            raw_tools = await entry.call(list_tools_fn)
+            if raw_tools is None:
+                raw_specs: Sequence[Any] = ()
+            elif isinstance(raw_tools, Sequence) and not isinstance(
+                raw_tools, (str, bytes)
+            ):
+                raw_specs = raw_tools
+            else:
+                raise TypeError(
+                    f"Expected sequence of ToolSpec or MCP tool dicts from "
+                    f"list_tools(), got {type(raw_tools).__name__}."
+                )
+            for item in raw_specs:
+                if isinstance(item, ToolSpec):
+                    tool_dict = item.to_mcp_dict()
+                elif isinstance(item, Mapping):
+                    tool_dict = ToolSpec.from_mcp_dict(item).to_mcp_dict()
+                else:
+                    raise TypeError(
+                        f"Expected ToolSpec or mapping in list_tools(), got "
+                        f"{type(item).__name__}."
+                    )
+                if tool_dict["name"] not in seen_names:
+                    seen_names.add(tool_dict["name"])
+                    merged.append(tool_dict)
+        else:
+            for spec in ToolSpec.collect(inner):
+                if spec.name not in seen_names:
+                    seen_names.add(spec.name)
+                    merged.append(spec.to_mcp_dict())
+
+        return merged
+
     async def ensure_env_instance(
         self,
         entry: _HostedEnv,
@@ -750,6 +897,11 @@ class EnvRuntimeManager:
             existing_sandbox_mode=entry.sandbox_mode,
             existing_sandbox_caps_map=entry.sandbox_caps_map,
         )
+        resolved_tools = (
+            await self.resolve_entry_tools(entry, prep.env, prep.env_layers)
+            if prep.created_env and prep.env is not None
+            else None
+        )
         self.commit_env_runtime_locked(
             entry,
             env_obj=prep.env,
@@ -760,6 +912,7 @@ class EnvRuntimeManager:
             sandbox_caps_map=prep.sandbox_caps_map,
             set_sandbox=prep.created_sandbox and bool(prep.sandboxes),
             sandbox_task=task,
+            tools=resolved_tools,
         )
 
     def schedule_deferred_release(
@@ -892,6 +1045,7 @@ class EnvRuntimeManager:
                         env_layers = td.entry.env_layers
                         td.entry.env = None
                         td.entry.env_layers = ()
+                        td.entry.cached_tools = ()
                         td.entry.paused = False
                         if (
                             td.entry.sandboxes
@@ -1400,12 +1554,25 @@ class EnvRuntimeManager:
                 extra_kwargs=extra_kwargs,
             )
 
+            # Refresh dynamic tool metadata after reset() outside pool.lock so
+            # environments that compose tools during reset advertise mcp_url/tools.
+            async with self.pool.lock:
+                reset_env = entry.env
+                reset_layers = entry.env_layers
+            resolved_tools = (
+                await self.resolve_entry_tools(entry, reset_env, reset_layers)
+                if reset_env is not None
+                else []
+            )
+
             async with self.pool.lock:
                 if not self.pool.is_allocation_live_locked(alloc, entry):
                     raise RPCError(
                         410,
                         f"Allocation for client {client_id!r} was cancelled or expired during reset.",
                     )
+                if entry.env is reset_env:
+                    entry.cached_tools = tuple(resolved_tools)
                 alloc.last_heartbeat = time.monotonic()
                 runtime_info = (
                     build_runtime_payload(entry, client_id)
@@ -1630,6 +1797,11 @@ class EnvRuntimeManager:
                                 b_env, b_env_layers = await parent_entry.run_sync(
                                     copy.deepcopy, (parent_env, parent_env_layers)
                                 )
+                            b_tools = tuple(
+                                await self.resolve_entry_tools(
+                                    b_entry, b_env, b_env_layers
+                                )
+                            )
                         except BaseException:
                             if b_env is not None or b_sbs:
                                 uncommitted_cleanup.append(
@@ -1649,6 +1821,7 @@ class EnvRuntimeManager:
                                     sandbox_caps_map=b_sb_caps_map,
                                     created_env=True,
                                     created_sandbox=bool(b_sbs),
+                                    tools=b_tools,
                                 ),
                             )
                         )
@@ -1688,6 +1861,7 @@ class EnvRuntimeManager:
                                     set_sandbox=True,
                                     sandbox_task=parent_options,
                                     update_meta=False,
+                                    tools=b_rt.tools,
                                 )
                                 b_entry.is_forked = True
                                 b_entry.step_count = parent_step_count
@@ -1788,6 +1962,7 @@ class EnvRuntimeManager:
                                 if env_to_clean is not None:
                                     b_entry.env = None
                                     b_entry.env_layers = ()
+                                    b_entry.cached_tools = ()
                                 if sbs_to_clean:
                                     b_entry.sandboxes.clear()
                                     b_entry.sandbox_mode = SandboxMode.NONE

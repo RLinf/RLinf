@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from .host import HostCapabilities
     from .install import EnvInstaller
     from .manifest import EnvManifest, LazyEnvLoader, ResourceSpec
+    from .mcp import MCPToolResult
     from .process import (
         OffloadMode,
         ProcessConfig,
@@ -96,6 +97,7 @@ _LAZY_EXPORTS: dict[str, str] = {
     "EnvManifest": ".manifest",
     "EnvRegistry": ".registry",
     "LazyEnvLoader": ".manifest",
+    "MCPToolResult": ".mcp",
     "ResourceSpec": ".manifest",
     "register_env": ".registry",
     # host capabilities & installer
@@ -150,6 +152,7 @@ __all__ = [
     "LazyEnvLoader",
     "LocalSandbox",
     "LocalWorkspaceSandbox",
+    "MCPToolResult",
     "NonoSandbox",
     "OffloadMode",
     "OpenEnvAdapter",

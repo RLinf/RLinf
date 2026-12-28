@@ -14183,10 +14183,11 @@ def test_tool_decorator_schema_and_binding():
             query: str,
             limit: int = 5,
             mode: Literal["fast", "full"] = "fast",
+            opt_mode: Literal["fast", "full"] | None = None,
             tags: list[str] | None = None,
         ) -> list[str]:
             """Search items by query."""
-            return [query, str(limit), mode, str(tags)]
+            return [query, str(limit), mode, str(opt_mode), str(tags)]
 
         @tool
         @staticmethod
@@ -14215,6 +14216,13 @@ def test_tool_decorator_schema_and_binding():
         "default": 5,
     }
     assert search_spec.input_schema["properties"]["mode"]["enum"] == ["fast", "full"]
+    assert search_spec.input_schema["properties"]["opt_mode"] == {
+        "anyOf": [
+            {"enum": ["fast", "full"], "type": "string"},
+            {"type": "null"},
+        ],
+        "default": None,
+    }
     assert search_spec.input_schema["properties"]["tags"] == {
         "type": ["array", "null"],
         "items": {"type": "string"},
@@ -14419,5 +14427,619 @@ def test_mcp_streamable_http_protocol():
                     mcp_url, json={"jsonrpc": "2.0", "id": 10, "method": "tools/list"}
                 ) as resp:
                     assert resp.status == 404
+
+    asyncio.run(_run())
+
+
+class _ProcessHostedToolEnv(Env):
+    """Module-level Env for verifying @tool + MCPToolResult across ProcessSandbox IPC."""
+
+    def __init__(self) -> None:
+        self.mode = "idle"
+        self.extra_enabled = False
+
+    def reset(self, *, seed: int | None = None, options: dict[str, Any] | None = None):
+        del seed
+        self.mode = str((options or {}).get("mode", "ready"))
+        self.extra_enabled = False
+        return {"mode": self.mode}, {}
+
+    def step(self, action: Any):
+        if isinstance(action, dict) and action.get("enable_extra"):
+            self.extra_enabled = True
+        return {"mode": self.mode}, 0.0, False, False, {}
+
+    def list_tools(self):
+        from rlinf.envs import ToolSpec
+
+        specs = list(ToolSpec.collect(self))
+        if self.extra_enabled:
+            specs.append(
+                ToolSpec(
+                    name="capture_camera",
+                    description="Capture an RGB frame.",
+                    input_schema={"type": "object", "properties": {}},
+                    annotations={"readOnlyHint": True},
+                )
+            )
+        return tuple(specs)
+
+    def call_tool(self, name: str, arguments: dict[str, Any] | None = None):
+        from rlinf.envs import MCPToolResult
+
+        if name == "capture_camera" and self.extra_enabled:
+            return MCPToolResult.image(
+                b"\x89PNG\r\n",
+                mime_type="image/png",
+                text=f"mode={self.mode}",
+                structured_content={"mode": self.mode},
+            )
+        return super().call_tool(name, arguments)
+
+    @tool(
+        annotations={"readOnlyHint": True},
+        output_schema={
+            "type": "object",
+            "properties": {"mode": {"type": "string"}},
+        },
+    )
+    def get_mode(self) -> dict[str, str]:
+        """Return current mode."""
+        return {"mode": self.mode}
+
+
+def test_env_tools_dynamic_multimodal_and_process_sandbox():
+    """Plain Env @tool metadata, dynamic list_tools/call_tool, MCPToolResult, and ProcessSandbox MCP."""
+    import base64
+
+    from rlinf.envs import MCPToolResult, ProcessSandbox, ToolSpec, tool
+    from rlinf.envs.mcp import MCPInvalidParamsError
+
+    class _PlainToolEnv(Env):
+        def __init__(self) -> None:
+            self.count = 0
+
+        def reset(
+            self, *, seed: int | None = None, options: dict[str, Any] | None = None
+        ):
+            del seed, options
+            self.count = 0
+            return {"count": 0}, {}
+
+        def step(self, action: Any):
+            self.count += int(action)
+            return {"count": self.count}, 0.0, False, False, {}
+
+        @tool(
+            annotations={"readOnlyHint": True, "idempotentHint": True},
+            output_schema={
+                "type": "object",
+                "properties": {"value": {"type": "integer"}},
+            },
+        )
+        def read_count(self) -> dict[str, Any]:
+            """Read counter with a payload containing a 'content' key."""
+            return {"value": self.count, "content": "plain-dict-field"}
+
+    class _DynamicToolkitEnv(Env):
+        def __init__(self) -> None:
+            self.mounted: dict[str, ToolSpec] = {}
+            self.last_target: str | None = None
+
+        def reset(
+            self, *, seed: int | None = None, options: dict[str, Any] | None = None
+        ):
+            del seed, options
+            self.mounted = {
+                "inspect_scene": ToolSpec(
+                    name="inspect_scene",
+                    description="Capture a camera observation.",
+                    input_schema={
+                        "type": "object",
+                        "properties": {"camera": {"type": "string"}},
+                        "required": ["camera"],
+                    },
+                    annotations={"readOnlyHint": True},
+                )
+            }
+            self.last_target = None
+            return {"mounted": sorted(self.mounted)}, {}
+
+        def step(self, action: Any):
+            if isinstance(action, dict) and "mount" in action:
+                name = str(action["mount"])
+                self.mounted[name] = ToolSpec(
+                    name=name,
+                    description=f"Dynamic tool {name}.",
+                    input_schema={
+                        "type": "object",
+                        "properties": {"target": {"type": "string"}},
+                        "required": ["target"],
+                    },
+                )
+            return {"mounted": sorted(self.mounted)}, 0.0, False, False, {}
+
+        def list_tools(self) -> tuple[ToolSpec, ...]:
+            return tuple(self.mounted.values())
+
+        def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
+            args = dict(arguments or {})
+            if name not in self.mounted:
+                raise MCPInvalidParamsError(f"Unknown dynamic tool {name!r}.")
+            if name == "inspect_scene":
+                cam = str(args.get("camera", "front"))
+                return MCPToolResult.image(
+                    b"fake-png-bytes",
+                    mime_type="image/png",
+                    text=f"frame from {cam}",
+                    structured_content={"camera": cam, "objects": ["cup"]},
+                )
+            if name == "grasp":
+                self.last_target = str(args["target"])
+                return MCPToolResult.text(
+                    f"grasped {self.last_target}",
+                    structured_content={"target": self.last_target},
+                )
+            return MCPToolResult.text("error", is_error=True)
+
+    async def _run():
+        # 1. Plain unsandboxed Env with @tool annotations/output_schema and dict non-collision.
+        async with EnvServer(_PlainToolEnv, num_envs=1) as plain_srv:
+            async with plain_srv.client() as env, aiohttp.ClientSession() as http:
+                await env.reset()
+                assert env.mcp_url == f"{plain_srv.url}/mcp/{env.client_id}"
+                assert len(env.tools) == 1
+                assert env.tools[0]["annotations"] == {
+                    "readOnlyHint": True,
+                    "idempotentHint": True,
+                }
+                assert env.tools[0]["outputSchema"] == {
+                    "type": "object",
+                    "properties": {"value": {"type": "integer"}},
+                }
+                async with http.post(
+                    env.mcp_url,
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                ) as resp:
+                    listed = (await resp.json())["result"]["tools"]
+                    assert listed[0]["annotations"]["readOnlyHint"] is True
+                    assert listed[0]["outputSchema"]["type"] == "object"
+                await env.step(3)
+                async with http.post(
+                    env.mcp_url,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "read_count", "arguments": {}},
+                    },
+                ) as resp:
+                    call_res = (await resp.json())["result"]
+                    assert call_res["isError"] is False
+                    assert len(call_res["content"]) == 1
+                    assert call_res["content"][0]["type"] == "text"
+                    assert "plain-dict-field" in call_res["content"][0]["text"]
+                    assert "structuredContent" not in call_res
+
+        # 2. Dynamic list_tools/call_tool with mid-episode changes, MCPToolResult.image, and fork.
+        async with EnvServer(_DynamicToolkitEnv, num_envs=2) as dyn_srv:
+            async with dyn_srv.client() as env, aiohttp.ClientSession() as http:
+                await env.reset()
+                assert env.mcp_url == f"{dyn_srv.url}/mcp/{env.client_id}"
+                assert [t["name"] for t in env.tools] == ["inspect_scene"]
+
+                # Mid-episode tool mount appears immediately on live MCP tools/list.
+                await env.step({"mount": "grasp"})
+                async with http.post(
+                    env.mcp_url,
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                ) as resp:
+                    names = [t["name"] for t in (await resp.json())["result"]["tools"]]
+                    assert names == ["inspect_scene", "grasp"]
+
+                # Multimodal image + text + structuredContent response.
+                async with http.post(
+                    env.mcp_url,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "inspect_scene",
+                            "arguments": {"camera": "wrist"},
+                        },
+                    },
+                ) as resp:
+                    res = (await resp.json())["result"]
+                    assert res["isError"] is False
+                    assert res["content"] == [
+                        {"type": "text", "text": "frame from wrist"},
+                        {
+                            "type": "image",
+                            "data": base64.b64encode(b"fake-png-bytes").decode("ascii"),
+                            "mimeType": "image/png",
+                        },
+                    ]
+                    assert res["structuredContent"] == {
+                        "camera": "wrist",
+                        "objects": ["cup"],
+                    }
+
+                # Unknown dynamic tool returns JSON-RPC -32602.
+                async with http.post(
+                    env.mcp_url,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {"name": "missing_tool", "arguments": {}},
+                    },
+                ) as resp:
+                    assert (await resp.json())["error"]["code"] == -32602
+
+                # Forked branch inherits dynamic tools and advertises its own mcp_url.
+                (branch,) = await env.fork(1)
+                try:
+                    assert branch.mcp_url == f"{dyn_srv.url}/mcp/{branch.client_id}"
+                    assert [t["name"] for t in branch.tools] == [
+                        "inspect_scene",
+                        "grasp",
+                    ]
+                    async with http.post(
+                        branch.mcp_url,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 4,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "grasp",
+                                "arguments": {"target": "mug"},
+                            },
+                        },
+                    ) as resp:
+                        b_res = (await resp.json())["result"]
+                        assert b_res["structuredContent"] == {"target": "mug"}
+                finally:
+                    await branch.close()
+
+        # 3. ProcessSandbox-hosted Env exposes @tool, dynamic list_tools, MCPToolResult, and -32602.
+        async with EnvServer(
+            _ProcessHostedToolEnv, num_envs=1, sandbox=ProcessSandbox()
+        ) as proc_srv:
+            async with proc_srv.client() as env, aiohttp.ClientSession() as http:
+                await env.reset(options={"mode": "subproc"})
+                assert env.mcp_url == f"{proc_srv.url}/mcp/{env.client_id}"
+                assert [t["name"] for t in env.tools] == ["get_mode"]
+                assert env.tools[0]["annotations"] == {"readOnlyHint": True}
+
+                await env.step({"enable_extra": True})
+                async with http.post(
+                    env.mcp_url,
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                ) as resp:
+                    names = [t["name"] for t in (await resp.json())["result"]["tools"]]
+                    assert names == ["get_mode", "capture_camera"]
+
+                async with http.post(
+                    env.mcp_url,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "capture_camera", "arguments": {}},
+                    },
+                ) as resp:
+                    res = (await resp.json())["result"]
+                    assert res["isError"] is False
+                    assert res["content"][0] == {"type": "text", "text": "mode=subproc"}
+                    assert res["content"][1]["type"] == "image"
+                    assert res["structuredContent"] == {"mode": "subproc"}
+
+                # MCPInvalidParamsError survives ProcessEnv IPC as JSON-RPC -32602.
+                async with http.post(
+                    env.mcp_url,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {"name": "no_such_tool", "arguments": {}},
+                    },
+                ) as resp:
+                    assert (await resp.json())["error"]["code"] == -32602
+
+    asyncio.run(_run())
+
+
+def test_container_service_options_readiness_warm_concurrency_and_client_timeouts(
+    tmp_path: Path, monkeypatch
+):
+    """ContainerSandbox service options, readiness probes, non-recycling, warm concurrency, and per-call timeout_s."""
+    from rlinf.envs import AgentEnv, ContainerSandbox, LocalSandbox, SandboxRegistry
+    from rlinf.envs.sandbox.base import SandboxSpec
+
+    # 1. ContainerSandbox options: build_run_command, to_config/from_config round-trip, validation.
+    kvm_sb = ContainerSandbox(
+        image="happysixd/osworld-docker:latest",
+        network=True,
+        ports={"api": 5000, "vnc": 8006},
+        keep_entrypoint=True,
+        devices=["/dev/kvm"],
+        volumes=["/data/Ubuntu.qcow2:/System.qcow2:ro", "/dev/shm:/storage:rw"],
+        cap_add=["NET_ADMIN"],
+        shm_size="2g",
+        readiness_probe={
+            "type": "http",
+            "port": "api",
+            "path": "/screenshot",
+            "expected_status": 200,
+            "interval_s": 0.05,
+        },
+        start_timeout_s=30.0,
+    )
+    cfg_dict = kvm_sb.to_config()
+    restored_sb = SandboxRegistry.from_config(cfg_dict)
+    assert isinstance(restored_sb, ContainerSandbox)
+    assert restored_sb.keep_entrypoint is True
+    assert restored_sb.devices == ("/dev/kvm",)
+    assert restored_sb.volumes == (
+        "/data/Ubuntu.qcow2:/System.qcow2:ro",
+        "/dev/shm:/storage:rw",
+    )
+    assert restored_sb.cap_add == ("NET_ADMIN",)
+    assert restored_sb.shm_size == "2g"
+    assert restored_sb.start_timeout_s == 30.0
+    assert restored_sb.readiness_probe == {
+        "type": "http",
+        "port": "api",
+        "path": "/screenshot",
+        "expected_status": [200],
+        "interval_s": 0.05,
+    }
+    assert restored_sb.is_recyclable() is False
+
+    argv = restored_sb.build_run_command(
+        cli="docker",
+        image="happysixd/osworld-docker:latest",
+        workdir=tmp_path,
+        spec=SandboxSpec(instance_id="osw-1", ports={"api": 5000, "vnc": 8006}),
+        network=True,
+        env_vars={"DISPLAY": ":0"},
+    )
+    assert "--entrypoint" not in argv
+    assert argv[-1] == "happysixd/osworld-docker:latest"
+    assert "--shm-size" in argv and "2g" in argv
+    assert "--device" in argv and "/dev/kvm" in argv
+    assert "/data/Ubuntu.qcow2:/System.qcow2:ro" in argv
+    assert "--cap-add" in argv and "NET_ADMIN" in argv
+
+    with pytest.raises(ValueError, match="not declared in ports"):
+        ContainerSandbox(
+            ports={"api": 5000},
+            readiness_probe={"type": "tcp", "port": "missing"},
+        )
+
+    async def _run():
+        # 2. Readiness probes (HTTP + TCP + early container exit rollback + timeout rollback).
+        monkeypatch.setattr(
+            ContainerSandbox,
+            "_detect_cli",
+            staticmethod(lambda: ("/usr/bin/docker", None)),
+        )
+
+        # Start a local HTTP server that returns 503 once, then 200.
+        probe_hits = {"n": 0}
+
+        async def _http_handler(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ):
+            await reader.read(1024)
+            probe_hits["n"] += 1
+            if probe_hits["n"] == 1:
+                writer.write(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"
+                )
+            else:
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        probe_srv = await asyncio.start_server(_http_handler, "127.0.0.1", 0)
+        probe_port = probe_srv.sockets[0].getsockname()[1]
+
+        started_cids: list[str] = []
+        removed_cids: list[str] = []
+        running_state = {"alive": True}
+
+        async def _fake_run_cli(self, cli_argv):
+            if cli_argv[1] == "run":
+                cid = f"svc-{len(started_cids) + 1}"
+                started_cids.append(cid)
+                return 0, f"{cid}\n", ""
+            if cli_argv[1] == "port":
+                return 0, f"127.0.0.1:{probe_port}\n", ""
+            if cli_argv[1] == "inspect":
+                cid = cli_argv[-1]
+                if not running_state["alive"] or cid in removed_cids:
+                    if (
+                        "--format" in cli_argv
+                        and "Paused" in cli_argv[cli_argv.index("--format") + 1]
+                    ):
+                        return 0, "false false\n", ""
+                    return 0, "false\n", ""
+                if (
+                    "--format" in cli_argv
+                    and "Paused" in cli_argv[cli_argv.index("--format") + 1]
+                ):
+                    return 0, "true false\n", ""
+                return 0, "true\n", ""
+            if cli_argv[1] == "rm":
+                removed_cids.append(cli_argv[-1])
+                return 0, "", ""
+            return 0, "", ""
+
+        monkeypatch.setattr(ContainerSandbox, "_run_cli", _fake_run_cli)
+
+        try:
+            http_sb = ContainerSandbox(
+                image="svc:latest",
+                network=True,
+                keep_entrypoint=True,
+                ports={"api": 5000},
+                readiness_probe={
+                    "type": "http",
+                    "port": "api",
+                    "path": "/screenshot",
+                    "interval_s": 0.02,
+                },
+                start_timeout_s=5.0,
+            )
+            await http_sb.start()
+            assert probe_hits["n"] >= 2
+            assert http_sb.endpoints == {"api": f"127.0.0.1:{probe_port}"}
+            assert http_sb.is_recyclable() is False
+            await http_sb.close()
+
+            # Early container exit fails fast and removes the container.
+            running_state["alive"] = False
+            exited_sb = ContainerSandbox(
+                image="svc:latest",
+                network=True,
+                keep_entrypoint=True,
+                ports={"api": 5000},
+                readiness_probe={
+                    "type": "http",
+                    "port": "api",
+                    "path": "/never",
+                    "expected_status": 204,
+                    "interval_s": 0.05,
+                },
+                start_timeout_s=10.0,
+            )
+            with pytest.raises(RuntimeError, match="exited before passing readiness"):
+                await exited_sb.start()
+            assert started_cids[-1] in removed_cids
+
+            # Port-only service container is NOT recycled on release or second reset.
+            running_state["alive"] = True
+
+            class _PortOnlyAgentEnv(AgentEnv):
+                async def setup(self, sample: dict[str, Any]) -> str:
+                    del sample
+                    return self.endpoints["default"]["api"]
+
+                async def evaluate(self, sample: dict[str, Any] | None = None) -> float:
+                    del sample
+                    return 1.0
+
+            started_cids.clear()
+            removed_cids.clear()
+            port_sb = ContainerSandbox(
+                image="svc:latest",
+                network=True,
+                keep_entrypoint=True,
+                ports={"api": 5000},
+                readiness_probe={"type": "tcp", "port": "api", "interval_s": 0.02},
+                start_timeout_s=5.0,
+            )
+            async with EnvServer(
+                _PortOnlyAgentEnv, num_envs=1, sandbox=port_sb, warm_size=1
+            ) as svc_srv:
+                assert len(started_cids) == 1
+                async with svc_srv.client() as c:
+                    await c.reset()
+                    first_cid = started_cids[0]
+                    # Second reset without exec() replaces the port-only container.
+                    await c.reset()
+                    assert first_cid in removed_cids
+                    assert len(started_cids) >= 2
+                # Releasing closes the second container too instead of recycling it.
+                assert started_cids[1] in removed_cids
+        finally:
+            probe_srv.close()
+            await probe_srv.wait_closed()
+
+        # 3. Bounded concurrent warm-pool pre-warming & non-blocking warm_background.
+        active = 0
+        peak = 0
+
+        class _SlowStartSandbox(LocalSandbox):
+            async def start(self, manifest=None, spec=None):
+                nonlocal active, peak
+                active += 1
+                peak = max(peak, active)
+                try:
+                    await asyncio.sleep(0.06)
+                    return await super().start(manifest, spec)
+                finally:
+                    active -= 1
+
+        async with EnvServer(
+            ShellEnv,
+            num_envs=4,
+            sandbox=_SlowStartSandbox(),
+            warm_size=4,
+            warm_concurrency=2,
+        ) as warm_srv:
+            assert warm_srv.warm_count == 4
+            assert peak == 2
+
+        active = 0
+        peak = 0
+        async with EnvServer(
+            ShellEnv,
+            num_envs=2,
+            sandbox=_SlowStartSandbox(),
+            warm_size=3,
+            warm_concurrency=2,
+            warm_background=True,
+        ) as bg_srv:
+            # Non-blocking start returns before slow warm containers finish.
+            assert bg_srv.warm_count < 3
+            deadline = time.monotonic() + 5.0
+            while bg_srv.warm_count < 3 and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            assert bg_srv.warm_count == 3
+            assert peak == 2
+
+        # 4. Per-call timeout_s on EnvClient.reset() / step() / chunk_step() / evaluate().
+        class _TimedEnv(Env):
+            async def reset(self, *, seed=None, options=None):
+                del seed
+                delay = float((options or {}).get("delay", 0.0))
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                return {"ok": True}, {}
+
+            async def step(self, action):
+                delay = (
+                    float(action.get("delay", 0.0)) if isinstance(action, dict) else 0.0
+                )
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                return {"ok": True}, 0.0, False, False, {}
+
+            async def evaluate(self, sample=None):
+                delay = float((sample or {}).get("delay", 0.0))
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                return EvalResult(reward=1.0, success=True)
+
+        async with EnvServer(_TimedEnv, num_envs=1) as timed_srv:
+            # Client default timeout is short (0.08s), but reset() overrides to 2.0s.
+            async with EnvClient(
+                timed_srv.url, transport="http-json", timeout_s=0.08
+            ) as c:
+                obs, _ = await c.reset(options={"delay": 0.15}, timeout_s=2.0)
+                assert obs == {"ok": True}
+                # step() with explicit short per-call timeout fails fast.
+                with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+                    await c.step({"delay": 0.25}, timeout_s=0.05)
+                # Wait briefly for server op to finish, then verify evaluate(timeout_s=2.0).
+                await asyncio.sleep(0.25)
+                ev = await c.evaluate({"delay": 0.15}, timeout_s=2.0)
+                assert ev.success is True
+                with pytest.raises(ValueError, match="positive timeout_s"):
+                    await c.step({}, timeout_s=0.0)
 
     asyncio.run(_run())

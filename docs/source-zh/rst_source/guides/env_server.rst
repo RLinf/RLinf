@@ -67,8 +67,7 @@
 .. code-block:: yaml
 
    cluster:
-     component_placement:
-       env: {node_group: sandbox_cpu, placement: all}
+     component_placement: {env: {node_group: sandbox_cpu, placement: all}}
    sandboxes:
      webapp:
        type: container
@@ -79,6 +78,7 @@
        type: container
        image: "postgres:16-alpine"
        network: true
+       keep_entrypoint: true
        ports: {pg: 5432}
    env:
      train:
@@ -86,7 +86,9 @@
        total_num_envs: 16
        sandbox: {app: webapp, db: postgres}
 
-容器映射端口默认绑定到宿主机回环地址；若容器之间需要通过映射端口互访，请将 ``publish_host`` 设为容器可路由的地址。
+对于依靠镜像默认入口启动守护进程的服务容器，需设置 ``keep_entrypoint: true``，并可通过 ``readiness_probe``\ （支持 TCP、HTTP 或 exec 探测）和 ``start_timeout_s`` 等待服务就绪。
+
+容器沙箱还支持透传宿主机 ``devices``、额外 ``volumes``、Linux 权限（``cap_add``）与 ``shm_size``。映射端口默认绑定到宿主机回环地址；若容器之间需要通过映射端口互访，请将 ``publish_host`` 设为容器可路由的地址。
 
 在单机多卡上分布运行多个模拟器实例时，可在 ``process`` 沙箱（或环境块下的 ``process`` 配置）中设置 ``isolate_device: true``，让每个子进程只看到分配给自己的 GPU 与 EGL 设备。
 

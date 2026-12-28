@@ -195,6 +195,10 @@ Agent Env（多沙箱与 MCP 工具）
 
 ``EnvServer`` 会一次性分配全部沙箱（任一角色启动失败则回滚），并在同一服务地址上通过 MCP Streamable HTTP 暴露 ``@tool`` 方法。客户端在命令和文件接口中传入 ``sandbox="<角色名>"`` 指定目标沙箱，用 ``env.endpoints`` 读取映射端口，用 ``env.mcp_url`` 获取 MCP 地址。
 
+普通 ``Env`` 子类同样可以使用 ``@tool``，并支持附加 MCP 的 ``annotations`` 与 ``output_schema`` 元数据。
+
+如果工具集在运行时动态变化或来自外部工具包，重写 ``list_tools()`` 与 ``call_tool()`` 即可。需要返回图像或结构化 JSON 时，直接返回 ``MCPToolResult``\ （例如 ``MCPToolResult.image(...)``）。
+
 在 ``MultiAgentLoopWorker`` 子类中调用 ``self.open_env()`` 即可直连 runner 管理的环境服务；丢弃分组时，服务端会自动取消该分组的沙箱。
 
 调用流程

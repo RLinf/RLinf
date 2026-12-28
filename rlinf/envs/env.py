@@ -25,6 +25,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 if TYPE_CHECKING:
+    from .agent_env import ToolSpec
     from .sandbox.base import Sandbox, SandboxCapabilities
 
 EnvConfigValidator = Callable[..., None]
@@ -379,6 +380,38 @@ class Env(ABC, metaclass=EnvMeta):
             if step_out[2] or step_out[3]:
                 break
         return self._pack_chunk_steps(results)
+
+    def list_tools(
+        self,
+    ) -> Sequence[ToolSpec] | Awaitable[Sequence[ToolSpec]]:
+        """Return MCP / agent-callable tools exposed by this environment instance.
+
+        Defaults to static ``@tool`` methods declared on this class. Override
+        alongside :meth:`call_tool` to expose dynamic or externally composed tools.
+        """
+        from .agent_env import ToolSpec
+
+        return ToolSpec.collect(self)
+
+    def call_tool(self, name: str, arguments: Mapping[str, Any] | None = None) -> Any:
+        """Invoke a tool exposed by this environment instance.
+
+        Defaults to validating ``arguments`` and calling the matching ``@tool``
+        method. Override alongside :meth:`list_tools` for dynamic tool dispatch.
+        """
+        from .agent_env import ToolSpec
+        from .mcp import MCPInvalidParamsError
+
+        kwargs = dict(arguments) if arguments is not None else {}
+        specs = {spec.name: spec for spec in ToolSpec.collect(self)}
+        spec = specs.get(name)
+        if spec is None or spec.method_name is None:
+            raise MCPInvalidParamsError(
+                f"Unknown tool {name!r} on {type(self).__name__}; "
+                f"available tools: {sorted(specs)}."
+            )
+        spec.validate_arguments(kwargs)
+        return getattr(self, spec.method_name)(**kwargs)
 
     @local_only
     def on_release(self) -> None | Awaitable[None]:

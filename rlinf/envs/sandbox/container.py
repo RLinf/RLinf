@@ -28,6 +28,10 @@ import shutil
 import string
 import subprocess
 import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -53,10 +57,22 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
 
     name = "container"
     DEFAULT_IMAGE: ClassVar[str] = "python:3.11-slim"
+    DEFAULT_START_TIMEOUT_S: ClassVar[float] = 60.0
     _KEEPALIVE_CMD: ClassVar[tuple[str, ...]] = (
         "/bin/sh",
         "-c",
         "trap 'exit 0' TERM INT; while :; do sleep 60 & wait $!; done",
+    )
+    _READINESS_ALLOWED_KEYS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "type",
+            "port",
+            "path",
+            "expected_status",
+            "command",
+            "interval_s",
+            "request_timeout_s",
+        }
     )
 
     def __init__(
@@ -71,6 +87,13 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         warm_size: int | None = None,
         ports: Mapping[str, int] | None = None,
         publish_host: str = "127.0.0.1",
+        keep_entrypoint: bool = False,
+        devices: Sequence[str] | None = None,
+        volumes: Sequence[str] | None = None,
+        cap_add: Sequence[str] | None = None,
+        shm_size: str | None = None,
+        readiness_probe: Mapping[str, Any] | None = None,
+        start_timeout_s: float = DEFAULT_START_TIMEOUT_S,
     ) -> None:
         super().__init__(
             cpu=cpu,
@@ -89,8 +112,43 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
             raise ValueError(
                 f"Expected non-empty string for publish_host, got {publish_host!r}."
             )
+        if not isinstance(keep_entrypoint, bool):
+            raise ValueError(
+                f"Expected bool for keep_entrypoint, got {keep_entrypoint!r}."
+            )
+        if shm_size is not None:
+            if not isinstance(shm_size, str) or not shm_size.strip():
+                raise ValueError(
+                    f"Expected non-empty string for shm_size, got {shm_size!r}."
+                )
+            shm_size = shm_size.strip()
+        if (
+            isinstance(start_timeout_s, bool)
+            or not isinstance(start_timeout_s, (int, float))
+            or start_timeout_s <= 0
+        ):
+            raise ValueError(
+                f"Expected positive number for start_timeout_s, got {start_timeout_s!r}."
+            )
         self.image: str | None = image
         self.publish_host: str = publish_host.strip()
+        self.keep_entrypoint: bool = keep_entrypoint
+        self.devices: tuple[str, ...] = self._normalize_str_sequence(
+            devices, field_name="devices"
+        )
+        self.volumes: tuple[str, ...] = self._normalize_str_sequence(
+            volumes, field_name="volumes"
+        )
+        self.cap_add: tuple[str, ...] = self._normalize_str_sequence(
+            cap_add, field_name="cap_add"
+        )
+        self.shm_size: str | None = shm_size
+        self.readiness_probe: dict[str, Any] | None = (
+            self._normalize_readiness_probe(readiness_probe, ports=self.ports)
+            if readiness_probe is not None
+            else None
+        )
+        self.start_timeout_s: float = float(start_timeout_s)
         self.container_id: str | None = None
         self._cli: str = ""
         self._owns_workdir: bool = False
@@ -99,9 +157,169 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         self._executed: bool = False
         self._active_procs: set[asyncio.subprocess.Process] = set()
 
+    @staticmethod
+    def _normalize_str_sequence(
+        values: Sequence[str] | None, *, field_name: str
+    ) -> tuple[str, ...]:
+        if values is None:
+            return ()
+        if isinstance(values, (str, bytes, bytearray)) or not isinstance(
+            values, Sequence
+        ):
+            raise ValueError(
+                f"Expected sequence of non-empty strings for {field_name}, "
+                f"got {values!r}."
+            )
+        normalized: list[str] = []
+        for item in values:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(
+                    f"Expected non-empty string item in {field_name}, got {item!r}."
+                )
+            normalized.append(item.strip())
+        return tuple(normalized)
+
+    @classmethod
+    def _normalize_readiness_probe(
+        cls,
+        probe: Mapping[str, Any],
+        *,
+        ports: Mapping[str, int],
+    ) -> dict[str, Any]:
+        if not isinstance(probe, Mapping):
+            raise ValueError(
+                f"Expected mapping for readiness_probe, got {type(probe).__name__}."
+            )
+        unknown = sorted(set(probe) - cls._READINESS_ALLOWED_KEYS)
+        if unknown:
+            raise ValueError(
+                f"Unknown readiness_probe field(s) {unknown}; allowed: "
+                f"{sorted(cls._READINESS_ALLOWED_KEYS)}."
+            )
+        raw_type = probe.get("type")
+        if raw_type is None:
+            if "command" in probe:
+                probe_type = "exec"
+            elif "path" in probe:
+                probe_type = "http"
+            elif "port" in probe:
+                probe_type = "tcp"
+            else:
+                raise ValueError(
+                    "readiness_probe requires 'type' ('http', 'tcp', or 'exec'), "
+                    "'port', or 'command'."
+                )
+        elif isinstance(raw_type, str) and raw_type.strip().lower() in (
+            "http",
+            "tcp",
+            "exec",
+        ):
+            probe_type = raw_type.strip().lower()
+        else:
+            raise ValueError(
+                f"Expected readiness_probe.type in ('http', 'tcp', 'exec'), "
+                f"got {raw_type!r}."
+            )
+
+        out: dict[str, Any] = {"type": probe_type}
+        if probe_type in ("http", "tcp"):
+            raw_port = probe.get("port")
+            if not isinstance(raw_port, str) or not raw_port.strip():
+                raise ValueError(
+                    f"readiness_probe (type={probe_type!r}) requires a non-empty "
+                    f"'port' name, got {raw_port!r}."
+                )
+            port_name = raw_port.strip()
+            if ports and port_name not in ports:
+                raise ValueError(
+                    f"readiness_probe.port {port_name!r} is not declared in ports "
+                    f"{sorted(ports)}."
+                )
+            out["port"] = port_name
+            if probe_type == "http":
+                raw_path = probe.get("path", "/")
+                if not isinstance(raw_path, str) or not raw_path.startswith("/"):
+                    raise ValueError(
+                        f"Expected readiness_probe.path starting with '/', got {raw_path!r}."
+                    )
+                out["path"] = raw_path
+                raw_status = probe.get("expected_status", 200)
+                if isinstance(raw_status, int) and not isinstance(raw_status, bool):
+                    statuses = [raw_status]
+                elif isinstance(raw_status, Sequence) and not isinstance(
+                    raw_status, (str, bytes)
+                ):
+                    statuses = []
+                    for code in raw_status:
+                        if isinstance(code, bool) or not isinstance(code, int):
+                            raise ValueError(
+                                f"Expected integer HTTP status code in readiness_probe.expected_status, "
+                                f"got {code!r}."
+                            )
+                        statuses.append(code)
+                    if not statuses:
+                        raise ValueError(
+                            "Expected non-empty readiness_probe.expected_status."
+                        )
+                else:
+                    raise ValueError(
+                        "Expected int or sequence of ints for "
+                        f"readiness_probe.expected_status, got {raw_status!r}."
+                    )
+                out["expected_status"] = statuses
+        else:
+            raw_cmd = probe.get("command")
+            if isinstance(raw_cmd, str):
+                if not raw_cmd.strip():
+                    raise ValueError(
+                        "Expected non-empty command for exec readiness_probe."
+                    )
+                out["command"] = raw_cmd.strip()
+            elif isinstance(raw_cmd, Sequence) and not isinstance(raw_cmd, bytes):
+                cmd_list = list(
+                    cls._normalize_str_sequence(
+                        raw_cmd, field_name="readiness_probe.command"
+                    )
+                )
+                if not cmd_list:
+                    raise ValueError(
+                        "Expected non-empty command list for exec readiness_probe."
+                    )
+                out["command"] = cmd_list
+            else:
+                raise ValueError(
+                    f"Expected str or sequence of str for readiness_probe.command, "
+                    f"got {raw_cmd!r}."
+                )
+
+        for timing_key, default_val in (
+            ("interval_s", 0.5),
+            ("request_timeout_s", 5.0),
+        ):
+            raw_val = probe.get(timing_key, default_val)
+            if (
+                isinstance(raw_val, bool)
+                or not isinstance(raw_val, (int, float))
+                or raw_val <= 0
+            ):
+                raise ValueError(
+                    f"Expected positive number for readiness_probe.{timing_key}, "
+                    f"got {raw_val!r}."
+                )
+            if timing_key in probe:
+                out[timing_key] = float(raw_val)
+        return out
+
     def is_recyclable(self) -> bool:
-        """Executed or paused containers must not be recycled into the warm standby pool."""
-        return not self._tainted and not self._executed and not self._paused
+        """Executed, paused, or service/port-exposing containers must not be recycled."""
+        return (
+            not self._tainted
+            and not self._executed
+            and not self._paused
+            and not self.keep_entrypoint
+            and not self.ports
+            and not self.endpoints
+        )
 
     def to_config(self) -> dict[str, Any]:
         data = super().to_config()
@@ -109,6 +327,20 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
             data["image"] = self.image
         if self.publish_host != "127.0.0.1":
             data["publish_host"] = self.publish_host
+        if self.keep_entrypoint:
+            data["keep_entrypoint"] = True
+        if self.devices:
+            data["devices"] = list(self.devices)
+        if self.volumes:
+            data["volumes"] = list(self.volumes)
+        if self.cap_add:
+            data["cap_add"] = list(self.cap_add)
+        if self.shm_size is not None:
+            data["shm_size"] = self.shm_size
+        if self.readiness_probe is not None:
+            data["readiness_probe"] = dict(self.readiness_probe)
+        if self.start_timeout_s != self.DEFAULT_START_TIMEOUT_S:
+            data["start_timeout_s"] = self.start_timeout_s
         return data
 
     @staticmethod
@@ -201,6 +433,14 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
                 "/workspace",
             ]
         )
+        if self.shm_size is not None:
+            argv.extend(["--shm-size", self.shm_size])
+        for device in self.devices:
+            argv.extend(["--device", device])
+        for volume in self.volumes:
+            argv.extend(["-v", volume])
+        for cap in self.cap_add:
+            argv.extend(["--cap-add", cap])
         if not network:
             if spec.ports:
                 raise ValueError(
@@ -218,9 +458,12 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
                 argv.extend(["-p", f"{host_part}::{container_port}"])
         for key, value in sorted(env_vars.items()):
             argv.extend(["-e", f"{key}={value}"])
-        argv.extend(["--entrypoint", ""])
-        argv.append(image)
-        argv.extend(self._KEEPALIVE_CMD)
+        if self.keep_entrypoint:
+            argv.append(image)
+        else:
+            argv.extend(["--entrypoint", ""])
+            argv.append(image)
+            argv.extend(self._KEEPALIVE_CMD)
         return argv
 
     @staticmethod
@@ -349,6 +592,10 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
                     pout.strip().splitlines()[0],
                     fallback_host=self.publish_host,
                 )
+            if self.readiness_probe is not None:
+                await self._wait_for_readiness(
+                    cli=cli, container_id=container_id, endpoints=endpoints
+                )
         except BaseException:
             try:
                 cleanup_target = created_id or (
@@ -379,6 +626,126 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         self._paused = False
         self._tainted = False
         return self
+
+    async def _is_container_running(self, cli: str, container_id: str) -> bool:
+        rc, stdout, _ = await self._run_cli(
+            [cli, "inspect", "--format", "{{.State.Running}}", container_id]
+        )
+        return rc == 0 and stdout.strip().lower() == "true"
+
+    @staticmethod
+    def _http_probe_sync(url: str, timeout_s: float) -> int:
+        # Bypass environment HTTP proxies when probing local container endpoints.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(url, method="GET")
+        try:
+            with opener.open(req, timeout=timeout_s) as resp:
+                return int(resp.status)
+        except urllib.error.HTTPError as exc:
+            return int(exc.code)
+
+    async def _probe_once(
+        self,
+        *,
+        probe: Mapping[str, Any],
+        cli: str,
+        container_id: str,
+        endpoints: Mapping[str, str],
+        timeout_s: float,
+    ) -> tuple[bool, str | None]:
+        probe_type = probe["type"]
+        if probe_type in ("tcp", "http"):
+            port_name = str(probe["port"])
+            endpoint = endpoints.get(port_name)
+            if not endpoint:
+                raise ValueError(
+                    f"readiness_probe.port {port_name!r} was not published; "
+                    f"available endpoints: {sorted(endpoints)}."
+                )
+            if probe_type == "tcp":
+                parsed = urllib.parse.urlsplit(f"tcp://{endpoint}")
+                host = parsed.hostname or self.publish_host
+                port = parsed.port
+                if port is None:
+                    raise ValueError(f"Invalid published endpoint {endpoint!r}.")
+                try:
+                    _, writer = await asyncio.wait_for(
+                        asyncio.open_connection(host, port), timeout=timeout_s
+                    )
+                    writer.close()
+                    with contextlib.suppress(Exception):
+                        await writer.wait_closed()
+                    return True, None
+                except Exception as exc:
+                    return False, f"tcp://{endpoint}: {exc}"
+
+            path = str(probe.get("path", "/"))
+            expected = set(probe.get("expected_status", (200,)))
+            url = f"http://{endpoint}{path}"
+            try:
+                status = await asyncio.to_thread(self._http_probe_sync, url, timeout_s)
+            except Exception as exc:
+                return False, f"{url}: {exc}"
+            if status in expected:
+                return True, None
+            return False, f"{url} returned HTTP {status} (expected {sorted(expected)})"
+
+        argv = self.build_exec_command(
+            cli=cli, container_id=container_id, command=probe["command"]
+        )
+        try:
+            rc, stdout, stderr = await asyncio.wait_for(
+                self._run_cli(argv), timeout=timeout_s
+            )
+        except Exception as exc:
+            return False, f"exec probe error: {exc}"
+        if rc == 0:
+            return True, None
+        detail = (stderr or stdout).strip()
+        return False, f"exec exited with {rc}" + (f": {detail}" if detail else "")
+
+    async def _wait_for_readiness(
+        self,
+        *,
+        cli: str,
+        container_id: str,
+        endpoints: Mapping[str, str],
+    ) -> None:
+        """Poll ``self.readiness_probe`` until ready, failing fast on container exit."""
+        assert self.readiness_probe is not None
+        probe = self.readiness_probe
+        interval_s = float(probe.get("interval_s", 0.5))
+        req_timeout_s = float(probe.get("request_timeout_s", 5.0))
+        deadline = time.monotonic() + self.start_timeout_s
+        last_err: str | None = None
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Container {container_id} failed readiness probe within "
+                    f"{self.start_timeout_s:g}s"
+                    + (f" (last error: {last_err})" if last_err else "")
+                    + "."
+                )
+            ok, last_err = await self._probe_once(
+                probe=probe,
+                cli=cli,
+                container_id=container_id,
+                endpoints=endpoints,
+                timeout_s=min(req_timeout_s, remaining),
+            )
+            if ok:
+                return
+            if not await self._is_container_running(cli, container_id):
+                raise RuntimeError(
+                    f"Container {container_id} exited before passing readiness probe"
+                    + (f" (last error: {last_err})" if last_err else "")
+                    + "."
+                )
+            sleep_s = min(interval_s, max(0.0, deadline - time.monotonic()))
+            if sleep_s > 0:
+                await asyncio.sleep(sleep_s)
 
     async def exec(
         self,

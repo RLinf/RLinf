@@ -67,8 +67,7 @@ For multi-sandbox agent tasks, enable networking and expose ports under ``sandbo
 .. code-block:: yaml
 
    cluster:
-     component_placement:
-       env: {node_group: sandbox_cpu, placement: all}
+     component_placement: {env: {node_group: sandbox_cpu, placement: all}}
    sandboxes:
      webapp:
        type: container
@@ -79,6 +78,7 @@ For multi-sandbox agent tasks, enable networking and expose ports under ``sandbo
        type: container
        image: "postgres:16-alpine"
        network: true
+       keep_entrypoint: true
        ports: {pg: 5432}
    env:
      train:
@@ -86,7 +86,9 @@ For multi-sandbox agent tasks, enable networking and expose ports under ``sandbo
        total_num_envs: 16
        sandbox: {app: webapp, db: postgres}
 
-Published container ports bind host loopback by default; set ``publish_host`` to a container-routable address when one container connects to another through its published port.
+Set ``keep_entrypoint: true`` on service containers that start a daemon via their image entrypoint, and configure ``readiness_probe`` (TCP, HTTP, or exec) with ``start_timeout_s`` to wait until the service accepts requests.
+
+Container sandboxes also support host ``devices``, extra ``volumes``, Linux capabilities (``cap_add``), and ``shm_size``. Published ports bind host loopback by default; set ``publish_host`` to a container-routable address when one container connects to another through its published port.
 
 Set ``isolate_device: true`` on a ``process`` sandbox (or under an environment's ``process`` block) when spreading multiple simulator instances across GPUs on one host so each child process sees only its assigned GPU and EGL device.
 
