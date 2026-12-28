@@ -1995,9 +1995,13 @@ def _validate_rollout_precision_cfg(
             "or task_type='embodied_eval'."
         )
 
-    from rlinf.models import validate_model_rollout_precision_cfg
+    from rlinf.models import (
+        supports_rollout_precision_match,
+        validate_model_rollout_precision_cfg,
+    )
 
-    validate_model_rollout_precision_cfg(cfg, model_type)
+    if not supports_rollout_precision_match(model_type):
+        validate_model_rollout_precision_cfg(cfg, model_type)
     if rollout_cfg.get("rollout_backend", "huggingface") != "huggingface":
         raise ValueError(
             "rollout.match_actor_precision=True requires "
@@ -2068,6 +2072,7 @@ def _validate_rollout_precision_cfg(
                 f"({rollout_model_cfg.get('precision')!r}) to match "
                 f"actor.model.precision ({actor_model_cfg.get('precision')!r})."
             )
+    validate_model_rollout_precision_cfg(cfg, model_type)
 
 
 def validate_embodied_sglang_weight_sync_cfg(cfg: DictConfig) -> None:

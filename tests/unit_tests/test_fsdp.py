@@ -1982,21 +1982,35 @@ def test_buffer_dtype_compat_skips_redundant_casts_and_dynamic_buffers(
         assert wrapped.module.offset.dtype == torch.bfloat16
 
         # PyTorch < 2.7 resets buffers back to fp32 in _root_pre_forward, so
-        # forward #2 reuses the cached map without rebuilding it.
+        # forward #2 refreshes the live buffer list and re-casts both buffers.
         wrapped(inputs).sum()
-        assert get_calls == 1
+        assert get_calls == 2
         assert cast_calls == 2
         assert cast_batch_sizes == [2, 2]
 
         # When buffers already match target dtypes/device, the hook is a no-op.
-        wrapped.module._forward_pre_hooks[
+        pre_hook = wrapped.module._forward_pre_hooks[
             next(iter(wrapped.module._forward_pre_hooks))
-        ](wrapped.module, (inputs,))
-        assert get_calls == 1
+        ]
+        pre_hook(wrapped.module, (inputs,))
+        assert get_calls == 3
         assert cast_calls == 2
 
-        # Dynamically registered floating-point buffer must not fail state_dict().
-        wrapped.module.register_buffer("dynamic_buf", torch.ones(2))
+        # Reassigning a buffer must be picked up on the next forward instead of
+        # casting a stale cached tensor reference.
+        wrapped.module.register_buffer("offset", torch.full((2,), 3.0))
+        wrapped(inputs).sum()
+        assert get_calls == 4
+        assert cast_calls == 3
+        assert wrapped.module.offset.dtype == torch.bfloat16
+
+        # Dynamically registered floating-point buffers must also be cast by the
+        # pre-forward hook and must not fail state_dict().
+        wrapped.module.register_buffer("dynamic_buf", torch.full((2,), 2.0))
+        pre_hook(wrapped.module, (inputs,))
+        assert get_calls == 5
+        assert cast_calls == 4
+        assert wrapped.module.dynamic_buf.dtype == torch.bfloat16
         state = wrapped.state_dict()
         assert "dynamic_buf" in state
         assert state["offset"].dtype == torch.float32
@@ -5003,6 +5017,51 @@ def test_validate_rollout_match_actor_precision_config(monkeypatch):
             _validate_rollout_precision_cfg(
                 make_cfg(**overrides), SupportedModel.OPENPI, only_eval=False
             )
+
+    # Actor/backend invariants must be checked before OpenPI's embed_dtype hook.
+    for missing_actor_cfg in (
+        OmegaConf.create(
+            {
+                "rollout": {
+                    "match_actor_precision": True,
+                    "model": {"openpi": {"embed_dtype": "bf16"}},
+                }
+            }
+        ),
+        OmegaConf.create(
+            {
+                "rollout": {
+                    "match_actor_precision": True,
+                    "model": {"openpi": {"embed_dtype": "bf16"}},
+                },
+                "actor": None,
+            }
+        ),
+    ):
+        with pytest.raises(ValueError, match="actor.training_backend='fsdp'"):
+            _validate_rollout_precision_cfg(
+                missing_actor_cfg, SupportedModel.OPENPI, only_eval=False
+            )
+    with pytest.raises(ValueError, match="rollout.rollout_backend='huggingface'"):
+        _validate_rollout_precision_cfg(
+            make_cfg(
+                rollout={
+                    "rollout_backend": "phyai",
+                    "model": {"openpi": {"embed_dtype": "fp32"}},
+                }
+            ),
+            SupportedModel.OPENPI,
+            only_eval=False,
+        )
+    with pytest.raises(ValueError, match="actor.fsdp_config.strategy='fsdp'"):
+        _validate_rollout_precision_cfg(
+            make_cfg(
+                actor={"fsdp_config": {"strategy": "fsdp2"}},
+                rollout={"model": {"openpi": {"embed_dtype": "fp32"}}},
+            ),
+            SupportedModel.OPENPI,
+            only_eval=False,
+        )
 
 
 def test_validate_cfg_and_offline_rollout_match_actor_precision(monkeypatch):
