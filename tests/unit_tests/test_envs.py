@@ -285,6 +285,26 @@ def test_rmbench_screens_seeds_and_steps_episode(
     assert task.close_clear_cache == [False, False, False, False, False, True]
 
 
+def test_rmbench_env_applies_software_render_env_with_single_worker(
+    tmp_path, monkeypatch
+):
+    from rlinf.envs.process import ProcessConfig
+
+    calls: list[tuple[str, int | None]] = []
+    real_apply = ProcessConfig.apply_software_render_env
+
+    def spy_apply(api: str, **kwargs):
+        calls.append((api, kwargs.get("total_local_workers")))
+        return real_apply(api, **kwargs)
+
+    monkeypatch.setattr(ProcessConfig, "apply_software_render_env", spy_apply)
+    env = _make_rmbench_env(tmp_path, monkeypatch, _FakeRMBenchTask())
+    try:
+        assert calls == [("vulkan", 1)]
+    finally:
+        env.close()
+
+
 def test_rmbench_env_screening_replay_and_rng_determinism(tmp_path, monkeypatch):
     # Exhausting seed screening attempts raises and closes every attempt.
     fail_task = _FakeRMBenchTask(unstable_seeds={100000}, always_fail=True)

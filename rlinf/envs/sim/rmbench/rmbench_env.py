@@ -29,6 +29,7 @@ import torch
 from omegaconf import DictConfig
 from torch.utils._pytree import tree_map_only
 
+from rlinf.envs.process import ProcessConfig
 from rlinf.envs.utils import (
     parse_short_memory_config,
     sample_short_memory_frames,
@@ -126,6 +127,7 @@ class RMBenchEnv:
             sys.path.insert(0, rmbench_path_str)
             self._added_sys_path = True
         try:
+            ProcessConfig.apply_software_render_env("vulkan", total_local_workers=1)
             with self._rmbench_cwd():
                 from scripts.eval_policy_xpolicylab import (
                     UnStableError,
