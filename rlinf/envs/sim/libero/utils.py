@@ -166,8 +166,9 @@ def _aggregated_libero_benchmark(
 def get_benchmark_overridden(benchmark_name: str) -> type[Benchmark]:
     """
     Return the Benchmark class for a given name.
-    For "libero_130": return a dynamically aggregated class from all suites.
-    For "libero_gso" / "libero_all": return an aggregated class keeping source suites.
+    For "libero_130": return a dynamically aggregated class covering all 130 tasks across all suites.
+    For "libero_gso": return an aggregated class covering the 30 tasks in goal/spatial/object.
+    For "libero_all": return an aggregated class covering the 40 tasks in goal/spatial/object/10 (excluding libero_90).
     For others: delegate to the original LIBERO get_benchmark.
 
     Args:

@@ -92,6 +92,8 @@ def _parse_explicit_egl_device_ids(raw: Any) -> list[int]:
 class LiberoEpisodeBackend:
     """One stateful LIBERO simulator instance driven by unified JSON tool commands."""
 
+    _enable_zoom_crop: bool = True
+
     def __init__(
         self,
         spec: dict[str, Any],
@@ -102,6 +104,7 @@ class LiberoEpisodeBackend:
         num_steps_wait: int | None = None,
         seed: int = 7,
         enable_depth_tools: bool = True,
+        enable_zoom_crop: bool = True,
         overlay_coord_ruler: bool = True,
     ) -> None:
         self._spec = dict(spec)
@@ -111,6 +114,7 @@ class LiberoEpisodeBackend:
         self._num_steps_wait = num_steps_wait
         self._seed = int(self._spec.get("seed", seed))
         self._enable_depth_tools = bool(enable_depth_tools)
+        self._enable_zoom_crop = bool(enable_zoom_crop)
         self._overlay_coord_ruler = bool(overlay_coord_ruler)
         self._env: Any = None
         self._initial_native_budget = 0
@@ -383,6 +387,8 @@ class LiberoEpisodeBackend:
             }
 
         if tool == "zoom_crop":
+            if not self._enable_zoom_crop:
+                return {"error": "zoom_crop_disabled"}
             cam = str(request.get("camera", "")).lower()
             if cam not in self._rgb_disp:
                 return {"error": f"unknown camera {cam!r}"}
@@ -511,6 +517,7 @@ class LiberoRobotUseEnv(RobotUseEnv):
             egl_ids
             and os.environ.get("MUJOCO_GL", "egl").lower() == "egl"
             and not os.environ.get("MUJOCO_EGL_DEVICE_ID", "").strip()
+            and not os.environ.get("EGL_DEVICE_ID", "").strip()
         ):
             egl_device_id = egl_ids[int(seed_offset or 0) % len(egl_ids)]
             os.environ["MUJOCO_EGL_DEVICE_ID"] = str(egl_device_id)
@@ -522,6 +529,7 @@ class LiberoRobotUseEnv(RobotUseEnv):
             "num_steps_wait": cfg_get(cfg, "num_steps_wait", None),
             "seed": int(cfg_get(cfg, "seed", 7)),
             "enable_depth_tools": bool(cfg_get(cfg, "enable_depth_tools", True)),
+            "enable_zoom_crop": bool(cfg_get(cfg, "enable_zoom_crop", True)),
             "overlay_coord_ruler": bool(cfg_get(cfg, "overlay_coord_ruler", True)),
         }
         self._backend: LiberoEpisodeBackend | None = None

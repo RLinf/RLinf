@@ -905,7 +905,6 @@ jobs:
               - 'rlinf/robotics/**'
               - 'rlinf/agents/**'
               - 'rlinf/envs/robot_use/**'
-              - 'rlinf/envs/sim/libero/utils.py'
               - 'rlinf/workers/agent/**'
               - 'rlinf/workers/rollout_buffer/**'
               - 'rlinf/runners/async_agent_runner.py'

@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import threading
@@ -64,7 +63,6 @@ def _load_seed_map(seeds_path: str | None) -> dict[str, list[int]]:
 class _SharedPoolEntry:
     pool: RoboDojoGroupCohortPool
     refcount: int = 0
-    start_task: asyncio.Task[None] | None = None
 
 
 class _SharedCohortPoolRegistry:
@@ -135,6 +133,7 @@ class _SharedCohortPoolRegistry:
                     png_compress_level=int(cfg_dict.get("png_compress_level", 1)),
                     eager_reset=bool(cfg_dict.get("eager_reset", False)),
                     enable_depth_tools=bool(cfg_dict.get("enable_depth_tools", True)),
+                    enable_zoom_crop=bool(cfg_dict.get("enable_zoom_crop", True)),
                     overlay_coord_ruler=bool(cfg_dict.get("overlay_coord_ruler", True)),
                     num_layouts_per_task=int(cfg_dict.get("num_layouts_per_task", 50)),
                     task_layouts=task_layouts or None,
@@ -211,8 +210,6 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
         self._rank = int(getattr(worker_info, "rank", 0) or 0)
         self._owns_registry_ref = False
         self._pool_key: str | None = None
-        self._shared_entry: _SharedPoolEntry | None = None
-        self._start_task: asyncio.Task[None] | None = None
         if pool is not None:
             self._pool = pool
         else:
@@ -222,7 +219,6 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
                 actor_factory=actor_factory,
             )
             self._pool_key = key
-            self._shared_entry = entry
             self._pool = entry.pool
             self._owns_registry_ref = True
         self._active_session_id: str | None = None
@@ -234,22 +230,7 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
         return self._pool
 
     async def _ensure_pool_started(self) -> None:
-        if self._pool._started:
-            return
-        if self._shared_entry is not None:
-            entry = self._shared_entry
-            if entry.start_task is None or (
-                entry.start_task.done() and not self._pool._started
-            ):
-                entry.start_task = asyncio.create_task(self._pool.start())
-            task = entry.start_task
-        else:
-            if self._start_task is None or (
-                self._start_task.done() and not self._pool._started
-            ):
-                self._start_task = asyncio.create_task(self._pool.start())
-            task = self._start_task
-        await asyncio.shield(task)
+        await self._pool.start()
 
     async def reset(
         self,
@@ -260,7 +241,7 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
         """Join the GRPO cohort barrier and return Turn 0 observation."""
         await self.on_release()
         gen = self._release_generation
-        await self._ensure_pool_started()
+        await self._pool.start()
         if self._release_generation != gen:
             raise RuntimeError("RoboDojoRobotUseEnv.reset() cancelled before open.")
 

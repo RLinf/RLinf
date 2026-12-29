@@ -41,12 +41,12 @@ import logging
 import os
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Hashable
 
-from rlinf.envs.robot_use.base import ACTION_TOOLS
 from rlinf.envs.robot_use.overlay import draw_coord_ruler
 from rlinf.envs.robot_use.robodojo.process import (
     UNSTABLE_RESET_ATTEMPTS,
@@ -60,8 +60,7 @@ from rlinf.envs.robot_use.robodojo.process import (
     resolve_visible_gpu_selector,
 )
 from rlinf.envs.robot_use.robodojo.tools import (
-    is_raw_macro_action,
-    validate_raw_macro_action,
+    validate_tool_command,
 )
 
 logger = logging.getLogger(__name__)
@@ -91,20 +90,8 @@ def _is_dead_worker_error(exc: BaseException) -> bool:
 
 
 def _validate_step_command(cmd: dict[str, Any]) -> None:
-    """Validate that ``cmd`` is either a unified motion tool call or raw macro dict."""
-    if not isinstance(cmd, dict):
-        raise ValueError(
-            f"RoboDojo step command must be a dict, got {type(cmd).__name__}"
-        )
-    if is_raw_macro_action(cmd):
-        validate_raw_macro_action(cmd)
-        return
-    tool = cmd.get("tool")
-    if not isinstance(tool, str) or tool.strip() not in ACTION_TOOLS:
-        raise ValueError(
-            f"RoboDojo step command requires 'tool' in {ACTION_TOOLS} "
-            f"(or 4-key macro action), got {tool!r}"
-        )
+    """Validate that ``cmd`` is a well-formed motion tool call or raw macro dict."""
+    validate_tool_command(cmd)
 
 
 def _format_macro_result(
@@ -453,7 +440,14 @@ class _GroupCohortSession:
             flush_task = asyncio.create_task(self._flush_step_batch())
             self.pool._bg_tasks.add(flush_task)
             flush_task.add_done_callback(self.pool._bg_tasks.discard)
-        return await fut
+        try:
+            return await fut
+        except asyncio.CancelledError:
+            async with self.lock:
+                if self.pending_futures.get(slot) is fut:
+                    self.pending_futures.pop(slot, None)
+                    self.pending_actions.pop(slot, None)
+            raise
 
     async def _flush_step_batch(self) -> None:
         while True:
@@ -623,6 +617,7 @@ class RoboDojoGroupCohortPool:
         png_compress_level: int = 1,
         eager_reset: bool = False,
         enable_depth_tools: bool = True,
+        enable_zoom_crop: bool = True,
         overlay_coord_ruler: bool = True,
         num_layouts_per_task: int = 50,
         task_layouts: dict[str, list[int]] | None = None,
@@ -691,6 +686,7 @@ class RoboDojoGroupCohortPool:
         self.cohort_python = cohort_python
         self.png_compress_level = int(png_compress_level)
         self.enable_depth_tools = bool(enable_depth_tools)
+        self.enable_zoom_crop = bool(enable_zoom_crop)
         self.overlay_coord_ruler = bool(overlay_coord_ruler)
         self.num_layouts_per_task = max(1, int(num_layouts_per_task))
         self.task_layouts: dict[str, list[int]] = {
@@ -733,6 +729,9 @@ class RoboDojoGroupCohortPool:
         self._session_to_group: dict[str, tuple[Hashable, int]] = {}
         self._encode_executor: ThreadPoolExecutor | None = None
         self._bg_tasks: set[asyncio.Task] = set()
+        self._start_task: asyncio.Task[None] | None = None
+        self._cleanup_lock = threading.Lock()
+        self._cleanup_threads: set[threading.Thread] = set()
         self._stop_event = threading.Event()
         self._started = False
         self._stopped = False
@@ -786,22 +785,21 @@ class RoboDojoGroupCohortPool:
             self.assets_path,
             source_root=self.source_root,
             cuda_visible_devices=cuda_selector,
+            curobo_cuda_graph=self._curobo_cuda_graph,
         )
-        if self._curobo_cuda_graph is not None:
-            env_vars["ROBODOJO_CUROBO_CUDA_GRAPH"] = (
-                "1" if self._curobo_cuda_graph else "0"
-            )
         return SubprocessCohortClient(
             task_config=cfg,
             num_envs=self.cohort_size,
             env_seeds=list(range(self.cohort_size)),
             enable_depth_tools=self.enable_depth_tools,
+            enable_zoom_crop=self.enable_zoom_crop,
             overlay_coord_ruler=self.overlay_coord_ruler,
             png_compress_level=self.png_compress_level,
             env_vars=env_vars,
             python_executable=self.cohort_python,
             startup_timeout_s=self._startup_timeout_s,
             request_timeout_s=self._request_timeout_s,
+            stop_event=self._stop_event,
         )
 
     def _kill_handles(self, handles: list[_CohortHandle]) -> None:
@@ -809,8 +807,64 @@ class RoboDojoGroupCohortPool:
             with contextlib.suppress(Exception):
                 handle.actor.close(False)
 
+    def _spawn_cleanup_thread(self, actors: list[Any]) -> None:
+        """Close ``actors`` on a tracked background thread drained by ``astop()``/``stop()``."""
+        if not actors:
+            return
+        batch = list(actors)
+        thread_ref: list[threading.Thread] = []
+
+        def _runner() -> None:
+            try:
+                for actor in batch:
+                    with contextlib.suppress(Exception):
+                        actor.close(False)
+            finally:
+                with self._cleanup_lock:
+                    if thread_ref:
+                        self._cleanup_threads.discard(thread_ref[0])
+
+        t = threading.Thread(
+            target=_runner, name="robodojo-cohort-cleanup", daemon=True
+        )
+        thread_ref.append(t)
+        with self._cleanup_lock:
+            self._cleanup_threads.add(t)
+        t.start()
+
+    def _join_cleanup_threads(self, timeout_s: float = 10.0) -> None:
+        deadline = time.monotonic() + float(timeout_s)
+        while True:
+            with self._cleanup_lock:
+                threads = list(self._cleanup_threads)
+            if not threads:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return
+            for t in threads:
+                t.join(timeout=max(0.0, deadline - time.monotonic()))
+                if not t.is_alive():
+                    with self._cleanup_lock:
+                        self._cleanup_threads.discard(t)
+
     async def start(self) -> None:
-        """Spawn persistent cohort worker processes across GPUs without blocking loop."""
+        """Spawn persistent cohort worker processes across GPUs (single-flight)."""
+        if self._started:
+            return
+        if self._stopped or self._stop_event.is_set():
+            raise RuntimeError("RoboDojoGroupCohortPool cannot restart after stop()")
+        if self._start_task is None or self._start_task.done():
+            self._start_task = asyncio.create_task(self._start_impl())
+        task = self._start_task
+        try:
+            await asyncio.shield(task)
+        finally:
+            if self._start_task is task and task.done() and not self._started:
+                self._start_task = None
+
+    async def _start_impl(self) -> None:
+        """Internal single-flight spawn implementation for :meth:`start`."""
         if self._started:
             return
         if self._stopped or self._stop_event.is_set():
@@ -930,7 +984,7 @@ class RoboDojoGroupCohortPool:
             # Guard against stop()/astop() racing with start() before committing state.
             if self._stopped or self._stop_event.is_set():
                 raise RuntimeError("RoboDojoGroupCohortPool stopped during start()")
-        except BaseException:
+        except BaseException as exc:
             cancel_event.set()
             with spawned_lock:
                 seen_ids = {id(a) for a in spawned_actors}
@@ -952,11 +1006,15 @@ class RoboDojoGroupCohortPool:
                         asyncio.to_thread(_kill_raw_actors, actors_to_kill)
                     )
                 except BaseException:
-                    threading.Thread(
-                        target=_kill_raw_actors, args=(actors_to_kill,), daemon=True
-                    ).start()
+                    self._spawn_cleanup_thread(actors_to_kill)
             self._idle_by_task.clear()
             self._live_cohorts_by_task.clear()
+            if isinstance(exc, asyncio.CancelledError) and (
+                self._stopped or self._stop_event.is_set()
+            ):
+                raise RuntimeError(
+                    "RoboDojoGroupCohortPool stopped during start()"
+                ) from None
             raise
 
         self._all_cohorts = handles
@@ -1118,20 +1176,14 @@ class RoboDojoGroupCohortPool:
             with spawned_lock:
                 actors_to_close = list(spawned_actors)
                 spawned_actors.clear()
-            if actors_to_close:
-                threading.Thread(
-                    target=_close_actors, args=(actors_to_close,), daemon=True
-                ).start()
+            self._spawn_cleanup_thread(actors_to_close)
             return
         except Exception as exc:
             cancel_event.set()
             with spawned_lock:
                 actors_to_close = list(spawned_actors)
                 spawned_actors.clear()
-            if actors_to_close:
-                threading.Thread(
-                    target=_close_actors, args=(actors_to_close,), daemon=True
-                ).start()
+            self._spawn_cleanup_thread(actors_to_close)
             logger.error("Failed to respawn RoboDojo cohort %s: %r", cohort_id, exc)
             self._decrement_live_cohorts(dead.task_name)
 
@@ -1431,7 +1483,9 @@ class RoboDojoGroupCohortPool:
         """Return O(1) pool counters (completed groups/steps/queries, retries, respawns)."""
         return dict(self._stats)
 
-    def _detach_for_stop(self) -> list[_CohortHandle]:
+    def _detach_for_stop(
+        self,
+    ) -> tuple[list[_CohortHandle], asyncio.Task[None] | None, list[asyncio.Task]]:
         self._stop_event.set()
         stop_err = RuntimeError("RoboDojoGroupCohortPool stopped")
         for group in list(self._groups.values()):
@@ -1448,21 +1502,41 @@ class RoboDojoGroupCohortPool:
         self._session_to_group.clear()
         self._started = False
         self._stopped = True
-        for task in list(self._bg_tasks):
-            task.cancel()
+        start_task = self._start_task
+        self._start_task = None
+        if start_task is not None and not start_task.done():
+            start_task.cancel()
+        bg_tasks = list(self._bg_tasks)
         self._bg_tasks.clear()
+        for task in bg_tasks:
+            task.cancel()
         if self._encode_executor is not None:
             self._encode_executor.shutdown(wait=False)
             self._encode_executor = None
-        return cohorts
+        return cohorts, start_task, bg_tasks
 
     def stop(self) -> None:
         """Synchronously close and terminate all persistent cohort worker processes."""
-        cohorts = self._detach_for_stop()
+        cohorts, _start_task, _bg_tasks = self._detach_for_stop()
         self._kill_handles(cohorts)
+        self._join_cleanup_threads(timeout_s=10.0)
 
     async def astop(self) -> None:
         """Asynchronously close and terminate all cohort worker processes off-loop."""
-        cohorts = self._detach_for_stop()
+        cohorts, start_task, bg_tasks = self._detach_for_stop()
+        if start_task is not None and not start_task.done():
+            with contextlib.suppress(BaseException):
+                await start_task
+        if bg_tasks:
+            with contextlib.suppress(BaseException):
+                await asyncio.gather(*bg_tasks, return_exceptions=True)
+        # Re-drain any cohorts added right before cancellation completed.
+        if self._all_cohorts or self._dying_cohorts:
+            extra, self._all_cohorts = self._all_cohorts, []
+            dying, self._dying_cohorts = self._dying_cohorts, []
+            for handle in [*extra, *dying]:
+                if handle not in cohorts:
+                    cohorts.append(handle)
         if cohorts:
             await asyncio.to_thread(self._kill_handles, cohorts)
+        await asyncio.to_thread(self._join_cleanup_threads, 10.0)

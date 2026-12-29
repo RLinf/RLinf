@@ -245,20 +245,32 @@ class MotionController:
         target_rot_base = curr_rot_base.copy()
         opening_target: float | None = None
 
+        def _finite_float(val: Any, name: str) -> float:
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(
+                    f"LIBERO tool field {name!r} must be numeric, got {val!r}"
+                )
+            out = float(val)
+            if not math.isfinite(out):
+                raise ValueError(
+                    f"LIBERO tool field {name!r} must be finite, got {val!r}"
+                )
+            return out
+
         if tool == "move_to":
             for idx, axis in enumerate(("x", "y", "z")):
                 if cmd.get(axis) is not None:
-                    target_pos_cm[idx] = float(cmd[axis])
+                    target_pos_cm[idx] = _finite_float(cmd[axis], axis)
             if any(cmd.get(a) is not None for a in ("roll", "pitch", "yaw")):
                 rpy = np.array(
                     [
-                        float(cmd["roll"])
+                        _finite_float(cmd["roll"], "roll")
                         if cmd.get("roll") is not None
                         else measured["roll"],
-                        float(cmd["pitch"])
+                        _finite_float(cmd["pitch"], "pitch")
                         if cmd.get("pitch") is not None
                         else measured["pitch"],
-                        float(cmd["yaw"])
+                        _finite_float(cmd["yaw"], "yaw")
                         if cmd.get("yaw") is not None
                         else measured["yaw"],
                     ],
@@ -266,13 +278,25 @@ class MotionController:
                 )
                 target_rot_base = rpy_to_matrix(rpy)
         elif tool == "move_delta":
-            dx = float(cmd.get("dx", 0.0) or 0.0)
-            dy = float(cmd.get("dy", 0.0) or 0.0)
-            dz = float(cmd.get("dz", 0.0) or 0.0)
+            dx = _finite_float(cmd["dx"], "dx") if cmd.get("dx") is not None else 0.0
+            dy = _finite_float(cmd["dy"], "dy") if cmd.get("dy") is not None else 0.0
+            dz = _finite_float(cmd["dz"], "dz") if cmd.get("dz") is not None else 0.0
             target_pos_cm = target_pos_cm + np.array([dx, dy, dz], dtype=np.float64)
-            droll = float(cmd.get("droll", 0.0) or 0.0)
-            dpitch = float(cmd.get("dpitch", 0.0) or 0.0)
-            dyaw = float(cmd.get("dyaw", 0.0) or 0.0)
+            droll = (
+                _finite_float(cmd["droll"], "droll")
+                if cmd.get("droll") is not None
+                else 0.0
+            )
+            dpitch = (
+                _finite_float(cmd["dpitch"], "dpitch")
+                if cmd.get("dpitch") is not None
+                else 0.0
+            )
+            dyaw = (
+                _finite_float(cmd["dyaw"], "dyaw")
+                if cmd.get("dyaw") is not None
+                else 0.0
+            )
             if abs(droll) > 1e-9 or abs(dpitch) > 1e-9 or abs(dyaw) > 1e-9:
                 target_rot_base = (
                     rpy_to_matrix(np.array([droll, dpitch, dyaw])) @ curr_rot_base

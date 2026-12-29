@@ -88,21 +88,6 @@ def encode_rgb_to_png_b64(image: Any, *, compress_level: int = 1) -> str:
 
 UNSTABLE_RESET_ATTEMPTS = 8
 
-_PASSTHROUGH_ENV_VARS = (
-    "CUDA_VISIBLE_DEVICES",
-    "CUDA_MPS_PIPE_DIRECTORY",
-    "NVIDIA_VISIBLE_DEVICES",
-    "PYTHONPATH",
-    "ROBODOJO_ASSETS_ROOT",
-    "ROBODOJO_SOURCE_ROOT",
-    "ROBODOJO_ROOT",
-    "OMNI_KIT_ACCEPT_EULA",
-    "ISAAC_PATH",
-    "EXP_PATH",
-    "CARB_APP_PATH",
-    "ROBODOJO_CUROBO_CUDA_GRAPH",
-)
-
 _AUTHKEY_ENV_VAR = "RLINF_ROBODOJO_COHORT_AUTHKEY"
 
 
@@ -208,11 +193,15 @@ def build_robodojo_runtime_env_vars(
     cuda_visible_devices: str | None = None,
     cuda_mps_pipe_dir: str | None = None,
     source_root: str | None = None,
+    curobo_cuda_graph: bool | None = None,
 ) -> dict[str, str]:
-    """Build environment variables for a RoboDojo cohort child process."""
-    env_vars = {
-        key: os.environ[key] for key in _PASSTHROUGH_ENV_VARS if key in os.environ
-    }
+    """Build explicit environment overrides for a RoboDojo cohort child process.
+
+    Intentionally omits parent ``PYTHONPATH``, ``ISAAC_PATH``, ``EXP_PATH``, and
+    ``CARB_APP_PATH`` so ``IsolatedVenvProcess.build_env()`` preserves values
+    configured by the target simulator venv's ``bin/activate`` script.
+    """
+    env_vars: dict[str, str] = {}
     if assets_path is not None:
         env_vars["ROBODOJO_ASSETS_ROOT"] = str(assets_path)
     if source_root is not None:
@@ -222,8 +211,8 @@ def build_robodojo_runtime_env_vars(
         env_vars["CUDA_VISIBLE_DEVICES"] = str(cuda_visible_devices)
     if cuda_mps_pipe_dir is not None:
         env_vars["CUDA_MPS_PIPE_DIRECTORY"] = str(cuda_mps_pipe_dir)
-
-    env_vars.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
+    if curobo_cuda_graph is not None:
+        env_vars["ROBODOJO_CUROBO_CUDA_GRAPH"] = "1" if curobo_cuda_graph else "0"
     return env_vars
 
 
@@ -251,6 +240,9 @@ class RoboDojoCohortProcess:
     overlays, structured proprioceptive feedback, and parallel PNG encoding.
     """
 
+    _enable_zoom_crop: bool = True
+    _warned_progress_score_error: bool = False
+
     def __init__(
         self,
         task_config: dict,
@@ -258,6 +250,7 @@ class RoboDojoCohortProcess:
         env_seeds: list[int] | None = None,
         *,
         enable_depth_tools: bool = True,
+        enable_zoom_crop: bool = True,
         overlay_coord_ruler: bool = True,
         png_compress_level: int = 1,
     ):
@@ -266,8 +259,10 @@ class RoboDojoCohortProcess:
         self._num_envs = int(num_envs)
         self._task_config = dict(task_config)
         self._enable_depth_tools = bool(enable_depth_tools)
+        self._enable_zoom_crop = bool(enable_zoom_crop)
         self._overlay_coord_ruler = bool(overlay_coord_ruler)
         self._png_compress_level = int(png_compress_level)
+        self._warned_progress_score_error = False
 
         self.cohort = CohortEnv(
             task_config=self._task_config,
@@ -394,10 +389,12 @@ class RoboDojoCohortProcess:
     def _read_progress_scores(self) -> list[float]:
         """Read normalized ``[0.0, 1.0]`` milestone progress scores from RewardManager.
 
-        Reads the already-evaluated staged progress state (``_score_for_env`` /
-        ``get_score``) without mutating RewardManager or invoking extra PhysX
-        queries. Tasks without ``get_score()`` stages (e.g. ``general_pickup``)
-        naturally return ``0.0``.
+        Prefers the public ``RewardManager.get_score()`` API, which returns the
+        cached success-gated ``_gated_score_lst`` evaluated during ``step_macro``
+        without extra PhysX queries. Falls back to ``_score_for_env(i, 1.0)``
+        (where the second argument is ``reward_val`` matching upstream
+        ``get_score()``'s ungated fallback) only if ``get_score`` is absent.
+        Tasks without ``get_score()`` stages naturally return ``0.0``.
         """
         scores = [0.0] * self._num_envs
         native = getattr(self.cohort, "_backend", None)
@@ -405,26 +402,40 @@ class RoboDojoCohortProcess:
         rm = getattr(env, "reward_manager", None) if env is not None else None
         if rm is None:
             return scores
-        score_for_env = getattr(rm, "_score_for_env", None)
-        if callable(score_for_env):
-            for i in range(self._num_envs):
-                try:
-                    raw = float(score_for_env(i, 1.0))
-                except Exception:
-                    raw = 0.0
-                if np.isfinite(raw):
-                    scores[i] = min(max(raw / 100.0, 0.0), 1.0)
-            return scores
         get_score = getattr(rm, "get_score", None)
         if callable(get_score):
             try:
                 raw_list = get_score()
-            except Exception:
+            except Exception as exc:
+                if not self._warned_progress_score_error:
+                    self._warned_progress_score_error = True
+                    logger.warning(
+                        "Failed to read RoboDojo RewardManager.get_score(): %r; "
+                        "reporting 0.0 progress_score.",
+                        exc,
+                    )
                 return scores
             for i in range(min(self._num_envs, len(raw_list))):
                 try:
                     raw = float(raw_list[i])
                 except (TypeError, ValueError):
+                    raw = 0.0
+                if np.isfinite(raw):
+                    scores[i] = min(max(raw / 100.0, 0.0), 1.0)
+            return scores
+        score_for_env = getattr(rm, "_score_for_env", None)
+        if callable(score_for_env):
+            for i in range(self._num_envs):
+                try:
+                    raw = float(score_for_env(i, 1.0))
+                except Exception as exc:
+                    if not self._warned_progress_score_error:
+                        self._warned_progress_score_error = True
+                        logger.warning(
+                            "Failed to read RoboDojo RewardManager._score_for_env(): "
+                            "%r; reporting 0.0 progress_score.",
+                            exc,
+                        )
                     raw = 0.0
                 if np.isfinite(raw):
                     scores[i] = min(max(raw / 100.0, 0.0), 1.0)
@@ -667,6 +678,8 @@ class RoboDojoCohortProcess:
                 last_state=self._slot_states[idx],
             )
         if tool == "zoom_crop":
+            if not self._enable_zoom_crop:
+                return {"error": "zoom_crop_disabled"}
             return crop_robodojo_zoom(
                 request,
                 rgb_maps=self._slot_rgb[idx],
@@ -696,6 +709,7 @@ class SubprocessCohortClient:
     """
 
     _SIGUSR1_FLUSH_WAIT_S = 0.3
+    _closing: bool = False
 
     def __init__(
         self,
@@ -704,12 +718,14 @@ class SubprocessCohortClient:
         num_envs: int,
         env_seeds: list[int] | None = None,
         enable_depth_tools: bool = True,
+        enable_zoom_crop: bool = True,
         overlay_coord_ruler: bool = True,
         png_compress_level: int = 1,
         env_vars: dict[str, str] | None = None,
         python_executable: str | None = None,
         startup_timeout_s: float = 300.0,
         request_timeout_s: float = 300.0,
+        stop_event: threading.Event | None = None,
     ) -> None:
         self._task_name = str(task_config.get("task_name", ""))
         self._startup_timeout_s = float(startup_timeout_s)
@@ -718,12 +734,16 @@ class SubprocessCohortClient:
         self._rpc_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._closed = False
+        self._closing = False
         self._proc: subprocess.Popen[bytes] | None = None
         self._conn: Any = None
-        self._sock_path = (
-            Path(tempfile.gettempdir())
-            / f"rd_cohort_{os.getpid()}_{uuid4().hex[:8]}.sock"
-        )
+        sock_name = f"rd_cohort_{os.getpid()}_{uuid4().hex[:8]}.sock"
+        sock_path = Path(tempfile.gettempdir()) / sock_name
+        # AF_UNIX sun_path is capped at 104/108 bytes on macOS/Linux; fall back
+        # to /tmp when TMPDIR points into a long cluster scratch path.
+        if len(str(sock_path).encode("utf-8")) >= 100 and Path("/tmp").is_dir():
+            sock_path = Path("/tmp") / sock_name
+        self._sock_path = sock_path
         authkey_hex = secrets.token_hex(16)
         authkey = bytes.fromhex(authkey_hex)
 
@@ -745,6 +765,7 @@ class SubprocessCohortClient:
             child_env = IsolatedVenvProcess.build_env(
                 python_executable, manifest_env_vars=env_vars
             )
+            child_env.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
             _sanitize_vulkan_icd_env(child_env)
             child_env[_AUTHKEY_ENV_VAR] = authkey_hex
 
@@ -763,6 +784,10 @@ class SubprocessCohortClient:
             deadline = time.monotonic() + float(startup_timeout_s)
             conn = None
             while conn is None:
+                if stop_event is not None and stop_event.is_set():
+                    raise CohortProcessError(
+                        "RoboDojo cohort startup aborted by pool stop"
+                    )
                 rc = self._proc.poll()
                 if rc is not None:
                     raise CohortProcessError(
@@ -785,19 +810,32 @@ class SubprocessCohortClient:
                         "num_envs": int(num_envs),
                         "env_seeds": list(env_seeds) if env_seeds is not None else None,
                         "enable_depth_tools": bool(enable_depth_tools),
+                        "enable_zoom_crop": bool(enable_zoom_crop),
                         "overlay_coord_ruler": bool(overlay_coord_ruler),
                         "png_compress_level": int(png_compress_level),
                     },
                 )
             )
-            remaining = max(1.0, deadline - time.monotonic())
-            if not self._conn.poll(remaining):
-                self._dump_hung_child_tracebacks(
-                    self._proc, "init()", startup_timeout_s
-                )
-                raise CohortProcessError(
-                    f"RoboDojo cohort child init timed out after {startup_timeout_s:.1f}s"
-                )
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    raise CohortProcessError(
+                        "RoboDojo cohort init aborted by pool stop"
+                    )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    self._dump_hung_child_tracebacks(
+                        self._proc, "init()", startup_timeout_s
+                    )
+                    raise CohortProcessError(
+                        f"RoboDojo cohort child init timed out after {startup_timeout_s:.1f}s"
+                    )
+                if self._conn.poll(min(0.2, remaining)):
+                    break
+                rc = self._proc.poll()
+                if rc is not None:
+                    raise CohortProcessError(
+                        f"RoboDojo cohort child exited during init with code {rc}"
+                    )
             status, payload = self._conn.recv()
             if status != "ok":
                 raise CohortProcessError(f"RoboDojo cohort init failed: {payload}")
@@ -859,14 +897,10 @@ class SubprocessCohortClient:
         return conn, proc
 
     @staticmethod
-    def _terminate_handles(
-        conn: Any,
+    def _terminate_proc(
         proc: subprocess.Popen[bytes] | None,
         sock_path: Path,
     ) -> None:
-        if conn is not None:
-            with contextlib.suppress(Exception):
-                conn.close()
         if proc is not None:
             pid = proc.pid
             try:
@@ -886,6 +920,20 @@ class SubprocessCohortClient:
         with contextlib.suppress(OSError):
             if sock_path.exists():
                 sock_path.unlink()
+
+    @classmethod
+    def _terminate_handles(
+        cls,
+        conn: Any,
+        proc: subprocess.Popen[bytes] | None,
+        sock_path: Path,
+    ) -> None:
+        # Always terminate the child process first before closing conn so peer
+        # EOF unblocks cleanly and no live fd is closed out from under an RPC.
+        cls._terminate_proc(proc, sock_path)
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
 
     def _call(self, method: str, *args: Any, **kwargs: Any) -> Any:
         with self._rpc_lock:
@@ -930,6 +978,15 @@ class SubprocessCohortClient:
                 raise CohortProcessError(
                     f"RoboDojo cohort process IPC failed during {method}(): {exc}"
                 ) from exc
+            finally:
+                with self._state_lock:
+                    close_conn_now = self._closed and self._conn is not None
+                    stale_conn = self._conn if close_conn_now else None
+                    if close_conn_now:
+                        self._conn = None
+                if stale_conn is not None:
+                    with contextlib.suppress(Exception):
+                        stale_conn.close()
             if status == "ok":
                 if method == "reset_macro":
                     self._warmed_up = True
@@ -981,9 +1038,10 @@ class SubprocessCohortClient:
                 with self._state_lock:
                     if self._closed and self._proc is None and self._conn is None:
                         return
+                    self._closing = True
+                    self._closed = True
                     conn = self._conn
                     proc = self._proc
-                    self._closed = True
                 if conn is not None and proc is not None and proc.poll() is None:
                     with contextlib.suppress(Exception):
                         conn.send(("close", (bool(clear_cache),), {}))
@@ -992,10 +1050,18 @@ class SubprocessCohortClient:
                 c, p = self._detach_handles()
                 self._terminate_handles(c, p, self._sock_path)
             else:
-                # An RPC is currently in flight (possibly hung up to request_timeout_s).
-                # Detach and terminate immediately so poll()/recv() unblocks right away.
-                c, p = self._detach_handles()
-                self._terminate_handles(c, p, self._sock_path)
+                with self._state_lock:
+                    # Another close() already owns shutdown (e.g., graceful RPC);
+                    # do not force-kill out from under it.
+                    if self._closing:
+                        return
+                    self._closing = True
+                    self._closed = True
+                    proc = self._proc
+                    self._proc = None
+                # Terminate the child process first so peer EOF unblocks the
+                # active _call() thread, which safely closes self._conn on exit.
+                self._terminate_proc(proc, self._sock_path)
         finally:
             if acquired_rpc:
                 self._rpc_lock.release()

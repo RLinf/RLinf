@@ -67,7 +67,6 @@ from rlinf.envs.robot_use.robodojo.cohort_pool import RoboDojoGroupCohortPool
 from rlinf.envs.robot_use.robodojo.env import (
     _SHARED_POOL_REGISTRY,
     RoboDojoRobotUseEnv,
-    _SharedPoolEntry,
 )
 from rlinf.envs.robot_use.robodojo.process import (
     CohortProcessError,
@@ -312,7 +311,7 @@ def test_libero_aggregated_benchmarks_and_controller_primitives(monkeypatch):
     assert all_bm.n_tasks == 5
     assert all_bm.task_suite_names[-1] == "libero_10"
 
-    # Regression for F7: libero_130 also populates per-task task_suite_names.
+    # libero_130 also populates per-task task_suite_names.
     bm_130 = get_benchmark_overridden("libero_130")()
     assert bm_130.n_tasks == 5
     assert bm_130.task_suite_names == [
@@ -778,7 +777,7 @@ def test_robodojo_process_helpers_ready_and_done_slot_guard(
     proc._png_executor = ThreadPoolExecutor(max_workers=2)
     proc._init_slot_tracking()
 
-    # Regression for F3: ready() returns True (not None).
+    # ready() returns True (not None).
     assert proc.ready() is True
 
     img = np.full((32, 32, 3), 80, dtype=np.uint8)
@@ -887,7 +886,7 @@ def test_robodojo_process_helpers_ready_and_done_slot_guard(
     assert r1[0]["feedback"]["actual_delta_cm"]["left"]["dx"] == 5.0
     assert r1[1]["feedback"]["gripper_status"]["right"] == "closed_empty"
 
-    # Regression for F6: passing a non-None action to an already-done slot must NOT
+    # Passing a non-None action to an already-done slot must NOT
     # overwrite _slot_gripper_cmds, _slot_states, or attach feedback for that slot.
     proc._slot_done[1] = True
     saved_state_1 = proc._slot_states[1]
@@ -1248,12 +1247,12 @@ def test_robodojo_pool_lifecycle_cancel_group_and_token_abort():
 
 
 def test_robodojo_pool_start_racing_astop_does_not_leak_actors(monkeypatch):
-    """Regression for F1: astop()/stop() racing with start() must close all
-    spawned actors and leave _started=False."""
+    """astop()/stop() racing with start() closes all spawned actors and leaves _started=False."""
     import rlinf.envs.robot_use.robodojo.cohort_pool as cohort_pool_mod
 
     spawned_entered = threading.Event()
     allow_spawn_finish = threading.Event()
+    actor_closed = threading.Event()
     created_actors: list[Any] = []
 
     class _SlowActor:
@@ -1266,6 +1265,7 @@ def test_robodojo_pool_start_racing_astop_does_not_leak_actors(monkeypatch):
         def close(self, clear_cache: bool = False) -> None:
             del clear_cache
             self.closed = True
+            actor_closed.set()
 
     monkeypatch.setattr(cohort_pool_mod, "SubprocessCohortClient", _SlowActor)
 
@@ -1285,6 +1285,7 @@ def test_robodojo_pool_start_racing_astop_does_not_leak_actors(monkeypatch):
         allow_spawn_finish.set()
         with pytest.raises(RuntimeError, match="stopped during start"):
             await asyncio.wait_for(start_task, timeout=3.0)
+        assert await asyncio.to_thread(actor_closed.wait, 2.0)
 
         assert pool._stopped is True
         assert pool._started is False
@@ -1296,8 +1297,8 @@ def test_robodojo_pool_start_racing_astop_does_not_leak_actors(monkeypatch):
 
 
 def test_subprocess_cohort_close_unblocks_hung_call_immediately(tmp_path: Path):
-    """Regression for F2: close() must not block on _rpc_lock behind a hung
-    _call() for request_timeout_s; it terminates the child immediately."""
+    """close() terminates a hung child immediately without blocking on _rpc_lock
+    or closing conn out from under the active _call() thread."""
     from multiprocessing.connection import Pipe
 
     parent_conn, child_conn = Pipe()
@@ -1313,6 +1314,7 @@ def test_subprocess_cohort_close_unblocks_hung_call_immediately(tmp_path: Path):
     client._rpc_lock = threading.Lock()
     client._state_lock = threading.Lock()
     client._closed = False
+    client._closing = False
     client._proc = proc
     client._conn = parent_conn
     client._sock_path = tmp_path / "unused.sock"
@@ -1338,13 +1340,16 @@ def test_subprocess_cohort_close_unblocks_hung_call_immediately(tmp_path: Path):
         assert close_elapsed < 2.0, (
             f"close() blocked for {close_elapsed:.2f}s behind hung _call()"
         )
+        # Child process is killed immediately while parent_conn remains owned by _call().
+        assert proc.poll() is not None
+        assert not parent_conn.closed
 
         # Closing child_conn simulates peer process dying / closing its end of the pipe.
         child_conn.close()
         worker_thread.join(timeout=2.0)
         assert not worker_thread.is_alive()
+        assert parent_conn.closed
         assert len(call_errors) == 1 and isinstance(call_errors[0], CohortProcessError)
-        assert proc.poll() is not None
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -1499,11 +1504,11 @@ def test_cohort_pool_concurrency_retry_and_shielded_boot():
         spawn_count = 0
 
         class _SlowStartPool(RoboDojoGroupCohortPool):
-            async def start(self) -> None:
+            async def _start_impl(self) -> None:
                 nonlocal spawn_count
                 spawn_count += 1
                 await asyncio.sleep(0.15)
-                await super().start()
+                await super()._start_impl()
 
         slow_pool = _SlowStartPool(
             tasks=["stack_bowls"],
@@ -1520,9 +1525,6 @@ def test_cohort_pool_concurrency_retry_and_shielded_boot():
             {"tasks": ["stack_bowls"], "cohorts_per_gpu": 1, "cohort_size": 2},
             pool=slow_pool,
         )
-        shared = _SharedPoolEntry(pool=slow_pool, refcount=2)
-        env_a._shared_entry = shared
-        env_b._shared_entry = shared
         try:
             t_a = asyncio.create_task(env_a._ensure_pool_started())
             t_b = asyncio.create_task(env_b._ensure_pool_started())
@@ -1741,7 +1743,7 @@ def test_subprocess_cohort_cold_reset_uses_startup_timeout_and_ready_true(
 
     client._conn = _FakeConn()
 
-    # F3 regression: ready() returns True when worker returns True.
+    # ready() returns True when worker returns True.
     assert client.ready() is True
 
     with pytest.raises(RuntimeError, match="UnStableError"):
@@ -1998,3 +2000,355 @@ def test_robodojo_sanitize_vulkan_icd_env_drops_stale_paths(tmp_path):
     assert "VK_DRIVER_FILES" not in env
     assert env["VK_ICD_FILENAMES"] == str(real_icd)
     assert env["OTHER"] == "keep"
+
+
+def test_robodojo_runtime_env_preserves_venv_activate_vars(tmp_path: Path, monkeypatch):
+    from rlinf.envs.serving.process import IsolatedVenvProcess
+
+    venv_root = tmp_path / "isaac_venv"
+    bin_dir = venv_root / "bin"
+    bin_dir.mkdir(parents=True)
+    (venv_root / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    py_exe = bin_dir / "python"
+    py_exe.write_text("#!/bin/sh\n")
+    (bin_dir / "activate").write_text(
+        'export PYTHONPATH="/opt/isaac/python:/opt/isaac/exts"\n'
+        'export ISAAC_PATH="/opt/isaac"\n'
+        'export EXP_PATH="/opt/isaac/apps"\n'
+        'export CARB_APP_PATH="/opt/isaac/kit"\n'
+    )
+
+    monkeypatch.setenv("PYTHONPATH", "/parent/rlinf")
+    monkeypatch.setenv("ISAAC_PATH", "/parent/stale_isaac")
+    monkeypatch.setenv("EXP_PATH", "/parent/stale_exp")
+    monkeypatch.setenv("CARB_APP_PATH", "/parent/stale_carb")
+
+    env_vars = build_robodojo_runtime_env_vars(
+        "/opt/assets",
+        source_root="/opt/robodojo_src",
+        cuda_visible_devices="2",
+    )
+    for key in ("PYTHONPATH", "ISAAC_PATH", "EXP_PATH", "CARB_APP_PATH"):
+        assert key not in env_vars
+
+    child_env = IsolatedVenvProcess.build_env(str(py_exe), manifest_env_vars=env_vars)
+    py_parts = child_env["PYTHONPATH"].split(os.pathsep)
+    assert "/opt/isaac/python" in py_parts
+    assert "/opt/isaac/exts" in py_parts
+    assert child_env["ISAAC_PATH"] == "/opt/isaac"
+    assert child_env["EXP_PATH"] == "/opt/isaac/apps"
+    assert child_env["CARB_APP_PATH"] == "/opt/isaac/kit"
+    assert child_env["ROBODOJO_ASSETS_ROOT"] == "/opt/assets"
+    assert child_env["CUDA_VISIBLE_DEVICES"] == "2"
+
+
+def test_robodojo_pool_concurrent_start_single_flight_and_cleanup_drain():
+    img = np.zeros((16, 16, 3), dtype=np.uint8)
+    state0 = _sample_robodojo_state()
+    spawn_calls = 0
+
+    class _CountingWorker:
+        def __init__(self, cohort_size: int) -> None:
+            self.cohort_size = cohort_size
+            self.closed = False
+
+        def reset_macro(self, env_seeds=None):
+            del env_seeds
+            return [
+                {
+                    "state": state0,
+                    "images": [img, img, img],
+                    "instruction": "stack",
+                    "done": False,
+                    "reward": 0.0,
+                    "success": False,
+                    "outcome": None,
+                    "native_steps": 0,
+                }
+                for _ in range(self.cohort_size)
+            ]
+
+        def step_macro(self, actions):
+            return [
+                {
+                    "state": state0 if a is not None else None,
+                    "images": [img, img, img] if a is not None else None,
+                    "done": False,
+                    "reward": 0.0,
+                    "success": False,
+                    "outcome": "reached" if a is not None else "skipped",
+                    "native_steps": 5 if a is not None else 0,
+                }
+                for a in actions
+            ]
+
+        def close(self, clear_cache: bool = False) -> None:
+            del clear_cache
+            self.closed = True
+
+    def _factory(_task, _gpu, cohort_size, _cfg):
+        nonlocal spawn_calls
+        spawn_calls += 1
+        return _CountingWorker(cohort_size)
+
+    async def _run():
+        pool = RoboDojoGroupCohortPool(
+            tasks=["stack_bowls"],
+            gpu_ids=[0],
+            cohorts_per_gpu=1,
+            cohort_size=2,
+            actor_factory=_factory,
+        )
+        # Concurrent reset() across two RoboDojoRobotUseEnv sharing an external pool
+        # must trigger single-flight start() exactly once.
+        env0 = RoboDojoRobotUseEnv({"tasks": ["stack_bowls"]}, pool=pool)
+        env1 = RoboDojoRobotUseEnv({"tasks": ["stack_bowls"]}, pool=pool)
+        await asyncio.gather(
+            env0.reset(
+                options={
+                    "group_id": "g_sf",
+                    "group_size": 2,
+                    "task_name": "stack_bowls",
+                }
+            ),
+            env1.reset(
+                options={
+                    "group_id": "g_sf",
+                    "group_size": 2,
+                    "task_name": "stack_bowls",
+                }
+            ),
+        )
+        assert spawn_calls == 1
+        await env0.on_release()
+        await env1.on_release()
+
+        # Tracked cleanup threads spawned during recovery/cancel are drained by astop().
+        cleanup_done = threading.Event()
+
+        class _SlowCloseActor:
+            def close(self, clear_cache: bool = False) -> None:
+                del clear_cache
+                time.sleep(0.15)
+                cleanup_done.set()
+
+        pool._spawn_cleanup_thread([_SlowCloseActor()])
+        await pool.astop()
+        assert cleanup_done.is_set()
+
+    asyncio.run(_run())
+
+
+def test_robodojo_malformed_args_fail_single_slot_and_cancel_cleans_pending():
+    from rlinf.envs.robot_use.robodojo.tools import validate_tool_command
+
+    # Direct validation catches arm="both" on move_to, non-mapping nested dicts,
+    # non-finite coordinates, bools, and invalid gripper states.
+    for bad_cmd in (
+        {"tool": "move_to", "arm": "both", "x": 10.0},
+        {"tool": "move_to", "left": "not_a_dict"},
+        {"tool": "move_to", "arm": "left", "x": float("nan")},
+        {"tool": "move_delta", "arm": "right", "dx": float("inf")},
+        {"tool": "move_delta", "arm": "left", "dz": True},
+        {"tool": "set_gripper", "arm": "left", "state": "half"},
+        {"tool": "set_gripper", "arm": "invalid", "state": "open"},
+    ):
+        with pytest.raises(ValueError):
+            validate_tool_command(bad_cmd)
+
+    # Valid dual-arm move_to and set_gripper(arm="both") pass.
+    validate_tool_command(
+        {"tool": "move_to", "left": {"x": 20.0}, "right": {"y": -10.0}}
+    )
+    validate_tool_command({"tool": "set_gripper", "arm": "both", "state": "open"})
+
+    img = np.zeros((16, 16, 3), dtype=np.uint8)
+    state0 = _sample_robodojo_state()
+
+    class _StepWorker:
+        def reset_macro(self, env_seeds=None):
+            del env_seeds
+            return [
+                {
+                    "state": state0,
+                    "images": [img, img, img],
+                    "instruction": "stack",
+                    "done": False,
+                    "reward": 0.0,
+                    "success": False,
+                    "outcome": None,
+                    "native_steps": 0,
+                }
+                for _ in range(2)
+            ]
+
+        def step_macro(self, actions):
+            return [
+                {
+                    "state": state0,
+                    "images": [img, img, img],
+                    "done": False,
+                    "reward": 0.0,
+                    "success": False,
+                    "outcome": "reached",
+                    "native_steps": 5,
+                }
+                for _ in actions
+            ]
+
+        def close(self, clear_cache: bool = False) -> None:
+            del clear_cache
+
+    async def _run():
+        pool = RoboDojoGroupCohortPool(
+            tasks=["stack_bowls"],
+            gpu_ids=[0],
+            cohorts_per_gpu=1,
+            cohort_size=2,
+            actor_factory=lambda *_a: _StepWorker(),
+        )
+        await pool.start()
+        spec = {"group_id": "g_val", "group_size": 2, "task_name": "stack_bowls"}
+        await asyncio.gather(
+            pool.open_session("s0", spec), pool.open_session("s1", spec)
+        )
+
+        # Sibling 1 enters barrier while sibling 0 sends a malformed tool payload:
+        # only sibling 0 raises ValueError; sibling 1 stays healthy and completes
+        # once sibling 0 submits a valid command.
+        t1 = asyncio.create_task(
+            pool.step_session("s1", {"tool": "move_delta", "arm": "right", "dz": 2.0})
+        )
+        await asyncio.sleep(0.02)
+        with pytest.raises(ValueError):
+            await pool.step_session("s0", {"tool": "move_to", "arm": "both", "x": 10.0})
+        assert not t1.done()
+
+        r0, r1 = await asyncio.gather(
+            pool.step_session("s0", {"tool": "move_delta", "arm": "left", "dx": 1.0}),
+            t1,
+        )
+        assert r0["outcome"] == "reached" and r1["outcome"] == "reached"
+
+        # Cancelling a single pending step_session cleans up pending slot state.
+        t_cancel = asyncio.create_task(
+            pool.step_session("s0", {"tool": "move_delta", "arm": "left", "dx": 1.0})
+        )
+        await asyncio.sleep(0.02)
+        t_cancel.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_cancel
+
+        # Slot 0 can cleanly submit a new command without duplicate-execute errors.
+        r0_b, r1_b = await asyncio.gather(
+            pool.step_session("s0", {"tool": "move_delta", "arm": "left", "dy": 1.0}),
+            pool.step_session("s1", {"tool": "move_delta", "arm": "right", "dy": -1.0}),
+        )
+        assert r0_b["outcome"] == "reached" and r1_b["outcome"] == "reached"
+        await pool.astop()
+
+    asyncio.run(_run())
+
+
+def test_enable_zoom_crop_false_and_libero_nonfinite_validation(monkeypatch):
+    from rlinf.envs.robot_use.libero.controller import MotionController
+
+    # LiberoEpisodeBackend enforces enable_zoom_crop=False at runtime.
+    backend = LiberoEpisodeBackend(
+        {"task_suite_name": "libero_goal", "task_id": 0, "trial_id": 0},
+        enable_zoom_crop=False,
+    )
+    backend._env = object()
+    backend._done = False
+    backend._rgb_disp = {"agentview": np.zeros((32, 32, 3), dtype=np.uint8)}
+    assert backend.query(
+        {"tool": "zoom_crop", "camera": "agentview", "bbox": [0, 0, 500, 500]}
+    ) == {"error": "zoom_crop_disabled"}
+
+    # RoboDojoCohortProcess enforces enable_zoom_crop=False at runtime.
+    proc = RoboDojoCohortProcess.__new__(RoboDojoCohortProcess)
+    proc._num_envs = 1
+    proc._task_config = {"max_episode_steps": 100}
+    proc._enable_depth_tools = True
+    proc._enable_zoom_crop = False
+    proc._overlay_coord_ruler = True
+    proc._png_compress_level = 1
+    proc._init_slot_tracking()
+    proc._slot_rgb[0] = {"head": np.zeros((32, 32, 3), dtype=np.uint8)}
+    assert proc.query_slot(
+        0, {"tool": "zoom_crop", "camera": "head", "bbox": [0, 0, 500, 500]}
+    ) == {"error": "zoom_crop_disabled"}
+
+    # RoboDojoRobotUseEnv forwards enable_zoom_crop=False into its shared pool.
+    env = RoboDojoRobotUseEnv(
+        {
+            "tasks": ["stack_bowls"],
+            "gpu_ids": [0],
+            "cohorts_per_gpu": 1,
+            "cohort_size": 2,
+            "enable_zoom_crop": False,
+        },
+        actor_factory=lambda *_a: MagicMock(),
+    )
+    assert env.pool.enable_zoom_crop is False
+    assert "zoom_crop" not in env.spec()["query_tools"]
+    asyncio.run(env.close())
+
+    # LIBERO MotionController rejects NaN / Inf / bool coordinates.
+    import types
+
+    fake_transform = types.ModuleType("robosuite.utils.transform_utils")
+    fake_transform.quat2mat = lambda _q: np.eye(3, dtype=np.float64)
+    fake_transform.mat2quat = lambda _m: np.array([0.0, 0.0, 0.0, 1.0])
+    fake_utils = types.ModuleType("robosuite.utils")
+    fake_utils.transform_utils = fake_transform
+    fake_rs = types.ModuleType("robosuite")
+    fake_rs.utils = fake_utils
+    monkeypatch.setitem(sys.modules, "robosuite", fake_rs)
+    monkeypatch.setitem(sys.modules, "robosuite.utils", fake_utils)
+    monkeypatch.setitem(sys.modules, "robosuite.utils.transform_utils", fake_transform)
+
+    fake_scene = MagicMock()
+    fake_scene.sim.model.body_name2id.return_value = 0
+    fake_scene.sim.data.body_xpos = np.zeros((1, 3), dtype=np.float64)
+    fake_scene.sim.data.body_xmat = np.eye(3, dtype=np.float64).reshape(1, 9)
+    fake_obs = {
+        "robot0_eef_pos": np.zeros(3, dtype=np.float64),
+        "robot0_eef_quat": np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64),
+        "robot0_gripper_qpos": np.array([0.04, -0.04], dtype=np.float64),
+    }
+    for bad_cmd in (
+        {"tool": "move_to", "x": float("nan")},
+        {"tool": "move_delta", "dz": float("inf")},
+        {"tool": "move_to", "roll": True},
+    ):
+        with pytest.raises(ValueError):
+            MotionController(fake_scene, fake_obs, bad_cmd)
+
+
+def test_robodojo_progress_score_prefers_get_score_and_warns_once_on_error(caplog):
+    proc = RoboDojoCohortProcess.__new__(RoboDojoCohortProcess)
+    proc._num_envs = 2
+    proc._warned_progress_score_error = False
+
+    # Prefers public get_score() (which applies success gating) over _score_for_env(_, 1.0).
+    rm_public = MagicMock()
+    rm_public.get_score.return_value = [25.0, 100.0]
+    rm_public._score_for_env.side_effect = lambda _i, _r: 100.0
+    proc.cohort = SimpleNamespace(
+        _backend=SimpleNamespace(env=SimpleNamespace(reward_manager=rm_public))
+    )
+    assert proc._read_progress_scores() == [0.25, 1.0]
+    rm_public._score_for_env.assert_not_called()
+
+    # Logs a one-time warning when get_score() raises unexpectedly.
+    rm_broken = MagicMock()
+    rm_broken.get_score.side_effect = RuntimeError("upstream signature changed")
+    proc.cohort = SimpleNamespace(
+        _backend=SimpleNamespace(env=SimpleNamespace(reward_manager=rm_broken))
+    )
+    with caplog.at_level("WARNING", logger="rlinf.envs.robot_use.robodojo.process"):
+        assert proc._read_progress_scores() == [0.0, 0.0]
+        assert proc._read_progress_scores() == [0.0, 0.0]
+    warn_msgs = [r.message for r in caplog.records if "get_score()" in r.message]
+    assert len(warn_msgs) == 1
