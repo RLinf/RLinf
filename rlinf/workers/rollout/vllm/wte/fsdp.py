@@ -31,6 +31,7 @@ from rlinf.scheduler import Worker, WorkerAddress
 from rlinf.scheduler.manager import ConnectionManager
 from rlinf.utils.logging import get_logger
 from rlinf.utils.precision import torch_dtype_from_precision
+from rlinf.workers.rollout.utils import RankMapper
 from rlinf.workers.rollout.vllm.wte.client import WteHttpClient
 from rlinf.workers.rollout.vllm.wte.cuda_ipc import validate_cuda_device
 from rlinf.workers.rollout.vllm.wte.nccl_sender import NcclWteSender
@@ -60,10 +61,10 @@ class WteWeightSyncer:
             bucket_dtype=torch_dtype_from_precision(sync_precision),
             bucket_device=torch.device(Worker.torch_device_type, device),
         )
-        # Only rank zero broadcasts. IPC placement pairs one instance per actor rank.
         if placement.is_disaggregated:
-            instances = (
-                range(placement.rollout_num_model_instances) if rank == 0 else ()
+            senders = RankMapper.get_rollout_instance_to_actor_rank_map(placement)
+            instances = tuple(
+                instance for instance, actor in senders.items() if actor == rank
             )
         else:
             instances = (rank,)
@@ -180,7 +181,7 @@ async def sync_fsdp_buckets(
     pending: asyncio.Future[None] | None = None
     error: Exception | None = None
 
-    # Ranks without receivers follow the same schedule as the broadcaster.
+    # Ranks without receivers follow the same schedule as the broadcasters.
     overlap_ipc = broadcast is None and bool(clients)
     transmit = clients[0].update_weights if overlap_ipc else broadcast
 

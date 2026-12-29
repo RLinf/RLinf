@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
 
 class WtePeerWhitelist:
-    """Limit remote updates to the node hosting actor rank zero."""
+    """Allow remote weight updates only from this instance's assigned actor node."""
 
     def __init__(self, app: ASGIApp) -> None:
         self._local = app

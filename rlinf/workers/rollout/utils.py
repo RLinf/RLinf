@@ -103,6 +103,22 @@ def print_multi_sglang_outputs(prompts, outputs: list[list[dict]], tokenizer):
 
 
 class RankMapper:
+    @staticmethod
+    def get_rollout_instance_to_actor_rank_map(
+        placement: ModelParallelComponentPlacement,
+    ) -> dict[int, int]:
+        """Assign one actor to each disaggregated rollout model instance.
+
+        A server receives full weights for all of its TP and PP ranks, so it
+        counts as one logical receiver.
+        """
+        rank_map = DisaggRankMapper.get_rollout_rank_to_actor_rank_map(
+            actor_world_size=placement.actor_world_size,
+            rollout_tp_size=1,
+            rollout_world_size=placement.rollout_num_model_instances,
+        )
+        return {instance: actor for (instance, _), actor in rank_map.items()}
+
     @classmethod
     def get_actor_rank_to_rollout_rank_map(
         cls,

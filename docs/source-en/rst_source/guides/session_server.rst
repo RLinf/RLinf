@@ -130,7 +130,9 @@ Each group flows through four steps:
 
 Control calls (pause, resume, and weight sync) stay off the router path: rollout workers manage generation pauses while weights transfer directly from the actor to each rollout engine.
 
-With disaggregated vLLM, all FSDP actor ranks gather the weights, but only rank 0 broadcasts each bucket to the rollout servers over NCCL. Adding servers does not add senders. For large models or many replicas, measure weight sync time at your target scale, as rank 0 can limit throughput.
+With disaggregated vLLM, RLinf assigns each rollout instance to one FSDP actor rank. Each sender broadcasts every weight bucket to all the model ranks of its assigned instances in a separate NCCL group. All FSDP ranks participate in weight gathers and error checks, including ranks without an instance.
+
+For example, with two actor ranks and three TP=2 instances, actor 0 updates instances 0 and 1 while actor 1 updates instance 2. Both TP ranks of each instance receive the same broadcast. With a single instance, only actor 0 sends.
 
 .. note::
 
@@ -226,7 +228,7 @@ Multi-Node Deployment
 
 - **Network scope (SGLang):** Rollout engines listen on ``0.0.0.0`` so the router can reach remote nodes. Off-host requests are limited to ``/generate``, ``/health``, ``/server_info``, and ``/model_info``; other control endpoints return HTTP 403 remotely (loopback stays unrestricted).
 
-- **Network scope (vLLM):** Single-node servers listen only on loopback, while multi-node NCCL servers listen on their Ray node IP and filter requests by TCP peer IP. Local requests are unrestricted, and only local clients can pause or resume generation or query the weight version. All remote hosts can call ``/v1/completions``, but only the host running actor rank 0 can send remote weight updates.
+- **Network scope (vLLM):** Single-node servers listen only on loopback, while multi-node NCCL servers listen on their Ray node IP and filter requests by TCP peer IP. Local requests are unrestricted, and only local clients can pause or resume generation or query the weight version. All remote hosts can call ``/v1/completions``, but each server accepts remote weight updates only from the node hosting its assigned actor rank.
 
 - **Idle connections:** Clients must close idle HTTP connections before servers do. Config validation enforces this via ``keep_alive_s`` and ``engine_keep_alive_s``; keep the defaults unless needed.
 

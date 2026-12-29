@@ -25,6 +25,7 @@ from rlinf.scheduler.manager import ConnectionManager, WorkerAddress, WorkerMana
 from rlinf.utils.logging import get_logger
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.utils.precision import torch_dtype_from_precision
+from rlinf.workers.rollout.utils import RankMapper
 from rlinf.workers.rollout.vllm.process import VLLMServerProcess
 
 
@@ -35,7 +36,7 @@ class VLLMServerWorker(Worker):
         self, cfg: DictConfig, placement: ModelParallelComponentPlacement
     ) -> None:
         super().__init__()
-        self._transport = "nccl" if placement.is_disaggregated else "ipc"
+        self._placement = placement
         self._cfg = cfg
         self._process: VLLMServerProcess | None = None
 
@@ -68,7 +69,9 @@ class VLLMServerWorker(Worker):
             "enable_prefix_caching": cfg.enable_prefix_caching
             and rollout.get("pause_mode") != "in_place",
             "attention_backend": cfg.attention_backend,
-            "weight_transfer_config": {"backend": self._transport},
+            "weight_transfer_config": {
+                "backend": "nccl" if self._placement.is_disaggregated else "ipc"
+            },
         }
         if rollout.get("max_running_requests") is not None:
             args["max_num_seqs"] = rollout.max_running_requests
@@ -87,9 +90,11 @@ class VLLMServerWorker(Worker):
             raise RuntimeError("vLLM is already running")
         host = "127.0.0.1"
         args = self._build_server_args()
-        if self._transport == "nccl" and Cluster().num_nodes > 1:
+        if self._placement.is_disaggregated and Cluster().num_nodes > 1:
             # Worker groups register at launch, before model initialization.
-            sender = WorkerAddress(self._cfg.actor.group_name, 0)
+            instance = self._placement.rollout_model_instance_id(self._rank)
+            senders = RankMapper.get_rollout_instance_to_actor_rank_map(self._placement)
+            sender = WorkerAddress(self._cfg.actor.group_name, senders[instance])
             info = WorkerManager.get_proxy().get_worker_info(sender)
             if info is None:
                 raise RuntimeError(f"No WTE sender registered for {sender.get_name()}")

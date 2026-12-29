@@ -781,13 +781,20 @@ def test_disaggregated_server_preserves_pipeline_ranks(server):
     assert args["pipeline_parallel_size"] == 2
 
 
-@pytest.mark.parametrize("num_nodes", [1, 2])
-def test_nccl_listener_uses_discovered_nodes(server, num_nodes):
+@pytest.mark.parametrize("num_nodes,rank,actor_rank", [(1, 0, 0), (2, 1, 0), (2, 2, 1)])
+def test_nccl_listener_uses_discovered_nodes(server, num_nodes, rank, actor_rank):
     cfg = server._cfg
     cfg.cluster = {"num_nodes": 0}
     cfg.actor = {"group_name": "actor"}
-    receiver = VLLMServerWorker(cfg, SimpleNamespace(is_disaggregated=True))
-    receiver._worker_address = server.worker_address
+    placement = SimpleNamespace(
+        is_disaggregated=True,
+        actor_world_size=2,
+        rollout_num_model_instances=3,
+        rollout_model_instance_id=lambda rank: rank,
+    )
+    receiver = VLLMServerWorker(cfg, placement)
+    receiver._rank = rank
+    receiver._worker_address = WorkerAddress("rollout", rank)
     receiver._worker_info = SimpleNamespace(node_ip="10.0.0.1")
     with (
         patch.object(
@@ -811,7 +818,7 @@ def test_nccl_listener_uses_discovered_nodes(server, num_nodes):
                 assert args["middleware"] == [
                     "rlinf.workers.rollout.vllm.process.WtePeerWhitelist"
                 ]
-                sender.assert_called_once_with(WorkerAddress("actor", 0))
+                sender.assert_called_once_with(WorkerAddress("actor", actor_rank))
         finally:
             receiver.stop()
 
@@ -1131,6 +1138,76 @@ async def _check_sender_setup_failure(rank: int, client: WteHttpClient, phase: s
             )
 
 
+def _check_nccl_senders(rank: int, state: dict[str, DTensor]) -> None:
+    manager = ConnectionManager()
+    for i in range(3):
+        manager.register_http_endpoint(
+            WorkerAddress("rollout", i).get_name(), f"http://peer{i}"
+        )
+    for count, groups in [(1, [[0], []]), (3, [[0, 1], [2]])]:
+        placement = SimpleNamespace(
+            is_disaggregated=True,
+            actor_world_size=2,
+            rollout_num_model_instances=count,
+            rollout_gpus_per_process=2,
+            rollout_model_instance_entry_process_rank=lambda i: i,
+        )
+        with (
+            ExitStack() as stack,
+            patch.object(ConnectionManager, "get_proxy", return_value=manager),
+            patch.object(Worker, "torch_device_type", "cpu"),
+            patch("rlinf.workers.rollout.vllm.wte.fsdp.validate_cuda_device"),
+            patch("rlinf.workers.rollout.vllm.wte.fsdp.NcclWteSender") as sender,
+            patch.object(WteHttpClient, "_post", autospec=True) as request,
+        ):
+            wte = WteWeightSyncer(
+                "rollout",
+                placement,
+                rank=rank,
+                device=0,
+                bucket_size=4,
+                sync_precision="bf16",
+                param_names=list(state),
+            )
+            stack.callback(wte.close)
+            wte.sync(state, version=22)
+            if not groups[rank]:
+                sender.assert_not_called()
+                request.assert_not_called()
+                continue
+
+            sender.return_value.init_group.assert_called_once()
+            clients, width = sender.return_value.init_group.call_args.args
+            assert width == 2
+            assert [c.base_url for c in clients] == [
+                f"http://peer{i}" for i in groups[rank]
+            ]
+            starts = [call(c, "/start_weight_update", {}) for c in clients]
+            finishes = [
+                call(c, "/finish_weight_update", {"weight_version": "22"})
+                for c in clients
+            ]
+            assert request.call_args_list == starts + finishes
+            broadcast = sender.return_value.broadcast_tensors
+            for name, sent in zip(sorted(state), broadcast.call_args_list, strict=True):
+                torch.testing.assert_close(
+                    sent.args[0], {name: torch.tensor([0, 1], dtype=torch.bfloat16)}
+                )
+            if count == 1:
+                continue
+
+            # Rank 1 fails its first bucket. Neither group may commit.
+            broadcast.reset_mock()
+            request.reset_mock()
+            if rank == 1:
+                broadcast.side_effect = RuntimeError("broadcast failed")
+            error = "broadcast failed" if rank else "Another FSDP rank"
+            with pytest.raises(RuntimeError, match=error):
+                wte.sync(state, version=23)
+            broadcast.assert_called_once()
+            assert request.call_args_list == starts
+
+
 def _run_sender(rank: int, rendezvous: Path) -> None:
     dist.init_process_group(
         "gloo",
@@ -1152,6 +1229,7 @@ def _run_sender(rank: int, rendezvous: Path) -> None:
             name: DTensor.from_local(torch.tensor([float(rank)]), mesh, [Shard(0)])
             for name in names
         }
+        _check_nccl_senders(rank, state)
         sent = []
         fail_on = None
 
@@ -1190,7 +1268,7 @@ def _run_sender(rank: int, rendezvous: Path) -> None:
                 "/finish_weight_update"
             ) == 1
 
-            # Disaggregated ranks gather together, but only rank zero broadcasts.
+            # With one instance the second actor still joins all FSDP gathers.
             def broadcast(bucket):
                 if fail_on:
                     raise RuntimeError("broadcast failed")
@@ -1252,7 +1330,7 @@ def _run_sender(rank: int, rendezvous: Path) -> None:
             sync()
             assert sent == ["a", "b", "c"]
 
-            # Rank zero owns all the receivers in a disaggregated deployment.
+            # A commit failure must also reach the actor with no receiver.
             with (
                 patch.object(
                     client,
@@ -1464,6 +1542,7 @@ def test_fsdp_cuda_transfer_stream(transport, monkeypatch):
 
     placement = SimpleNamespace(
         is_disaggregated=transport == "nccl",
+        actor_world_size=1,
         rollout_num_model_instances=1,
         rollout_gpus_per_process=1,
         rollout_model_instance_entry_process_rank=lambda instance: instance,

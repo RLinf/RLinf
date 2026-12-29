@@ -973,6 +973,22 @@ class TestDisaggregatedMultiAgentPlacement:
         for actor_rank in range(8):
             assert rank_map[actor_rank] == [(actor_rank, 0)]
 
+    @pytest.mark.parametrize(
+        "tp,pp,senders",
+        [(4, 2, [0]), (2, 2, [0, 1]), (2, 1, [0, 0, 1, 2])],
+    )
+    def test_rollout_instance_senders(self, tp, pp, senders):
+        from rlinf.workers.rollout.utils import RankMapper
+
+        cfg = self._make_config()
+        cfg.cluster.component_placement.actor = "0-2"
+        cfg.rollout.tensor_parallel_size = tp
+        cfg.rollout.pipeline_parallel_size = pp
+        placement = ModelParallelComponentPlacement(cfg, create_fake_cluster(2, 8))
+        assert RankMapper.get_rollout_instance_to_actor_rank_map(placement) == dict(
+            enumerate(senders)
+        )
+
 
 class TestSearchr1DisaggregatedValidation:
     """validate_searchr1_cfg: Megatron and FSDP MA actors may run disaggregated,
