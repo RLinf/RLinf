@@ -1347,6 +1347,237 @@ def build_local_realworld_env(
     return env
 
 
+class _NoOpThread:
+    """Thread double used by local builders to prevent background polling loops."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        del args, kwargs
+
+    def start(self) -> None:
+        return None
+
+    def join(self, timeout: float | None = None) -> None:
+        del timeout
+
+    def is_alive(self) -> bool:
+        return False
+
+
+def build_local_node_manager(
+    nodes: list[Any],
+    node_groups: list[Any],
+    cluster_cfg: Any = None,
+    requested_num_nodes: int = 0,
+):
+    """Construct a real ``NodeManager`` locally without Ray or background threads."""
+    import rlinf.scheduler.manager.node_manager as node_manager_mod
+    from rlinf.scheduler.manager.node_manager import NodeManager
+
+    with (
+        patch.object(Cluster, "get_alive_nodes", staticmethod(lambda: [])),
+        patch.object(node_manager_mod.threading, "Thread", _NoOpThread),
+        patch.object(node_manager_mod.atexit, "register", lambda *a, **kw: None),
+    ):
+        return NodeManager(nodes, node_groups, cluster_cfg, requested_num_nodes)
+
+
+def build_local_cluster(
+    nodes: list[Any],
+    node_groups: list[Any],
+    cluster_cfg: Any = None,
+    *,
+    node_manager: Any = None,
+):
+    """Construct a real ``Cluster`` view locally without touching the global singleton."""
+    import ray as ray_mod
+
+    from rlinf.scheduler.manager.node_manager import NodeManager
+
+    nm = (
+        node_manager
+        if node_manager is not None
+        else build_local_node_manager(nodes, node_groups, cluster_cfg, len(nodes))
+    )
+    had_instance = hasattr(Cluster, "_instance")
+    saved_instance = getattr(Cluster, "_instance", None)
+    if had_instance:
+        delattr(Cluster, "_instance")
+
+    try:
+        with (
+            patch.object(ray_mod, "is_initialized", lambda: True),
+            patch.object(
+                NodeManager,
+                "get_proxy",
+                classmethod(lambda _cls, no_wait=False: nm),
+            ),
+        ):
+            cluster = Cluster()
+    finally:
+        if had_instance:
+            Cluster._instance = saved_instance
+        elif hasattr(Cluster, "_instance"):
+            delattr(Cluster, "_instance")
+    return cluster
+
+
+def build_local_worker(
+    worker_cls: type = Worker,
+    *,
+    group_name: str = "TestWorker",
+    rank: int = 0,
+    world_size: int = 1,
+    worker_manager: Any = None,
+    rendezvous: Any = None,
+    collective_config: Any = None,
+    node_ip: str = "127.0.0.1",
+    unique_id: str | None = None,
+    generation: int = 0,
+    logger: Any = None,
+):
+    """Construct a real ``Worker`` locally via ``Worker.__init__`` without Ray."""
+    import sys
+
+    import ray as ray_mod
+
+    import rlinf.scheduler.worker.worker as worker_mod
+    from rlinf.scheduler.cluster.node import NodeGroupInfo, NodeInfo
+    from rlinf.scheduler.hardware import AcceleratorType
+    from rlinf.scheduler.manager import (
+        CommandManager,
+        ConnectionManager,
+        DeviceLockManager,
+        WorkerManager,
+    )
+    from rlinf.scheduler.worker.worker import WorkerAddress
+
+    prev_current_worker = Worker.current_worker
+    prev_pid = Worker.PID
+    prev_accel_type = Worker.accelerator_type
+    prev_device_type = Worker.torch_device_type
+    prev_platform = Worker.torch_platform
+    prev_namespace = Cluster.NAMESPACE
+    prev_env = {
+        key: os.environ.get(key)
+        for key in (
+            "CLUSTER_NAMESPACE",
+            "CLUSTER_NODE_RANK",
+            "ACCELERATOR_TYPE",
+            "ACCELERATOR_MODEL",
+            "LOCAL_ACCELERATOR_RANK",
+            "NODE_LOCAL_RANK",
+            "NODE_LOCAL_WORLD_SIZE",
+            "NODE_GROUP_LABEL",
+            "LOCAL_HARDWARE_RANKS",
+        )
+    }
+
+    local_node = NodeInfo(
+        node_labels=[],
+        node_rank=0,
+        ray_id="local-test-node",
+        node_ip=node_ip,
+        num_cpus=1,
+        python_interpreter_path=sys.executable,
+        hardware_resources=[],
+        default_env_vars={},
+        env_vars={},
+        alive=True,
+    )
+    local_group = NodeGroupInfo(
+        label=NodeGroupInfo.DEFAULT_GROUP_LABEL,
+        nodes=[local_node],
+        hardware_type=None,
+    )
+    local_cluster_cfg = SimpleNamespace(collective=collective_config)
+    local_cluster = build_local_cluster(
+        [local_node], [local_group], cluster_cfg=local_cluster_cfg
+    )
+    local_wm = _LocalManagerProxy(WorkerManager(start_liveness_thread=False))
+    local_cm = _LocalManagerProxy(ConnectionManager())
+
+    had_cluster_instance = hasattr(Cluster, "_instance")
+    saved_cluster_instance = getattr(Cluster, "_instance", None)
+
+    os.environ["CLUSTER_NAMESPACE"] = prev_namespace
+    os.environ["CLUSTER_NODE_RANK"] = "0"
+    os.environ["ACCELERATOR_TYPE"] = str(AcceleratorType.NO_ACCEL.value)
+    os.environ["ACCELERATOR_MODEL"] = ""
+    os.environ["LOCAL_ACCELERATOR_RANK"] = "-1"
+    os.environ["NODE_LOCAL_RANK"] = "0"
+    os.environ["NODE_LOCAL_WORLD_SIZE"] = "1"
+    os.environ.pop("NODE_GROUP_LABEL", None)
+    os.environ.pop("LOCAL_HARDWARE_RANKS", None)
+
+    try:
+        Cluster._instance = local_cluster
+        with (
+            patch.object(ray_mod, "is_initialized", lambda: True),
+            patch.object(ray_mod.util, "get_node_ip_address", lambda: node_ip),
+            patch.object(worker_mod.signal, "signal", lambda *a, **kw: None),
+            patch.object(worker_mod.threading, "Thread", _NoOpThread),
+            patch.object(
+                DeviceLockManager,
+                "get_proxy",
+                classmethod(lambda _cls, no_wait=False: None),
+            ),
+            patch.object(
+                WorkerManager,
+                "get_proxy",
+                classmethod(lambda _cls, no_wait=False: local_wm),
+            ),
+            patch.object(
+                ConnectionManager,
+                "get_proxy",
+                classmethod(lambda _cls, no_wait=False: local_cm),
+            ),
+            patch.object(
+                CommandManager,
+                "get_proxy",
+                classmethod(
+                    lambda _cls, no_wait=False: SimpleNamespace(
+                        register_worker=lambda *a, **kw: None,
+                    )
+                ),
+            ),
+        ):
+            worker = worker_cls(
+                parent_address=WorkerAddress(group_name, []),
+                world_size=world_size,
+                rank=rank,
+            )
+    finally:
+        if had_cluster_instance:
+            Cluster._instance = saved_cluster_instance
+        elif hasattr(Cluster, "_instance"):
+            delattr(Cluster, "_instance")
+        Worker.current_worker = prev_current_worker
+        Worker.PID = prev_pid
+        Worker.accelerator_type = prev_accel_type
+        Worker.torch_device_type = prev_device_type
+        Worker.torch_platform = prev_platform
+        Cluster.NAMESPACE = prev_namespace
+        for key, value in prev_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    worker._port_lock.close()
+    worker.torch_device_type = "cpu"
+    worker.torch_platform = CpuTorchPlatform()
+    worker._worker_manager = worker_manager
+    if rendezvous is not None:
+        worker._rendezvous = rendezvous
+    if unique_id is not None:
+        worker._unique_id = unique_id
+    if generation:
+        worker._generation = generation
+    if logger is not None:
+        worker._logger = logger
+    return worker
+
+
 def build_local_hf_rollout_worker(
     cfg: dict[str, Any] | DictConfig | None = None,
     *,

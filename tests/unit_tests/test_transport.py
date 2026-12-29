@@ -4367,16 +4367,16 @@ def test_http_handshake_burst_and_cpu_group_timeout_and_wildcard_register():
     # 3. Worker.create_http_server(host="0.0.0.0", register=True) advertises node_ip, not 127.0.0.1.
     from types import SimpleNamespace
 
-    from rlinf.scheduler.worker.worker import Worker
+    from testing_workers import build_local_worker
 
     async def _wildcard_register() -> None:
         mgr = ConnectionManager()
-        worker = Worker.__new__(Worker)
-        worker._worker_name = "WildcardWorker:0"
-        worker._http_servers = {}
-        worker._registered_http_servers = {}
-        worker._worker_info = SimpleNamespace(node_ip="10.20.30.40")
-        worker._rendezvous = SimpleNamespace(connection_manager=mgr)
+        worker = build_local_worker(
+            group_name="WildcardWorker",
+            rank=0,
+            node_ip="10.20.30.40",
+            rendezvous=SimpleNamespace(connection_manager=mgr),
+        )
         worker._setup_managers = lambda: None
         worker._resolve_http_local_device = lambda: None
 
@@ -7699,8 +7699,14 @@ def test_recv_bytes_decode_decoder_error_keeps_transport_healthy_and_presplit_re
             if self.calls == 1:
                 raise TransportError("transient failure")
 
+    from types import SimpleNamespace
+
     flaky = _FlakyTransport()
-    conn = Connection.__new__(Connection)
+    conn = Connection(
+        None,
+        worker=SimpleNamespace(has_accelerator=False),
+        start_work_queues=False,
+    )
     conn._require_contiguous = False
     conn._small_accel_inline_bytes = 0
     conn._wire_codec = codec

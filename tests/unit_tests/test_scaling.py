@@ -65,7 +65,6 @@ from rlinf.scheduler import (
 )
 from rlinf.scheduler.connection import ConnectionWorkQueue
 from rlinf.scheduler.manager.worker_manager import WorkerManager
-from rlinf.scheduler.worker.worker import _TrackedRLock
 from rlinf.scheduler.worker.worker_group import (
     WorkerGroupFunc,
     WorkerGroupFuncExecutionError,
@@ -3279,19 +3278,17 @@ class TestConnectionRaceGuardsDuringScaling:
 
     def test_concurrent_death_notification_and_send(self):
         """on_concerned_worker_death and send are serialized via _comm_lock."""
-        worker = object.__new__(Worker)
-        worker._comm_lock = _TrackedRLock()
-        worker._death_handler_lock = threading.Lock()
-        worker._pending_death_peers = {}
-        worker._handled_dead_unique_ids = {}
+        from testing_workers import build_local_worker
+
         dead_addr = WorkerAddress("peer", 1)
         conn = mock.Mock()
         conn._worker_addresses = [dead_addr]
         conn._spec = None
         conn.get_child_sub_groups.return_value = []
-        worker._rendezvous = mock.Mock()
-        worker._rendezvous._name_conn_map = {"cg-peer": conn}
-        worker._rendezvous.snapshot_local_connections.return_value = [("cg-peer", conn)]
+        rendezvous = mock.Mock()
+        rendezvous._name_conn_map = {"cg-peer": conn}
+        rendezvous.snapshot_local_connections.return_value = [("cg-peer", conn)]
+        worker = build_local_worker(group_name="self", rank=0, rendezvous=rendezvous)
         worker.log_debug = mock.Mock()
         worker.log_info = mock.Mock()
 
@@ -3335,12 +3332,9 @@ class TestConnectionRaceGuardsDuringScaling:
 
     def test_rebuild_retries_after_failure(self):
         """_run_connection_op_with_retry retries until the op succeeds."""
-        worker = object.__new__(Worker)
-        worker._comm_lock = _TrackedRLock()
-        worker._death_handler_lock = threading.Lock()
-        worker._pending_death_peers = {}
-        worker._worker_manager = None
-        worker._worker_address = WorkerAddress("self", 0)
+        from testing_workers import build_local_worker
+
+        worker = build_local_worker(group_name="self", rank=0)
         worker.log_warning = mock.Mock()
 
         addrs = [WorkerAddress("self", 0), WorkerAddress("peer", 1)]
@@ -3361,12 +3355,9 @@ class TestConnectionRaceGuardsDuringScaling:
 
     def test_rebuild_waits_for_comm_lock_between_retries(self):
         """Retries wait for the comm lock instead of racing a reset path."""
-        worker = object.__new__(Worker)
-        worker._comm_lock = _TrackedRLock()
-        worker._death_handler_lock = threading.Lock()
-        worker._pending_death_peers = {}
-        worker._worker_manager = None
-        worker._worker_address = WorkerAddress("self", 0)
+        from testing_workers import build_local_worker
+
+        worker = build_local_worker(group_name="self", rank=0)
         worker.log_warning = mock.Mock()
 
         addrs = [WorkerAddress("self", 0), WorkerAddress("peer", 1)]
@@ -4757,14 +4748,14 @@ class TestRendezvousAbortEscape:
 
         cm.get_connection_barrier_count = _counting_barrier_count  # type: ignore[method-assign]
 
-        rdv = object.__new__(ClusterRendezvous)
-        rdv._cur_worker_address = w0
-        rdv._conn_manager = cm
-        rdv._worker_manager = mock.Mock()
-        rdv._worker_manager.get_worker_info.return_value = mock.Mock(
-            alive=True, actor_name=""
+        wm = mock.Mock()
+        wm.get_worker_info.return_value = mock.Mock(alive=True, actor_name="")
+        rdv = make_local_rendezvous(
+            cur_worker_address=w0,
+            conn_manager=cm,
+            worker_manager=wm,
+            logger=mock.Mock(),
         )
-        rdv._logger = mock.Mock()
 
         def _join_peer_late() -> None:
             first_poll.wait(timeout=5.0)
@@ -4792,7 +4783,11 @@ class TestRendezvousAbortEscape:
         """Rendezvous connect timeout tracks ``RLINF_TIMEOUT`` instead of a 30s cap."""
         from datetime import timedelta
 
-        rdv = object.__new__(ClusterRendezvous)
+        rdv = make_local_rendezvous(
+            cur_worker_address=WorkerAddress("w", 0),
+            conn_manager=ConnectionManager(),
+            worker_manager=WorkerManager(start_liveness_thread=False),
+        )
         monkeypatch.delenv("RLINF_TIMEOUT", raising=False)
         assert rdv.connect_timeout == timedelta(minutes=180)
         assert rdv.connect_timeout == Cluster.get_collective_timeout()
@@ -5446,7 +5441,7 @@ class TestDynamicNodeJoinDiscovery:
 
     def test_cluster_allocate_retains_explicit_env_vars_matching_default(self):
         """Cluster.allocate must keep explicitly passed env_vars even if default_env_vars matches."""
-        from rlinf.scheduler.cluster import Cluster, NodeGroupInfo
+        from rlinf.scheduler.cluster import NodeGroupInfo
 
         node = self._make_node(
             1,
@@ -5468,12 +5463,9 @@ class TestDynamicNodeJoinDiscovery:
             nodes=[node],
             hardware_type="Accelerator",
         )
-        cluster = object.__new__(Cluster)
-        cluster._node_manager = mock.MagicMock()
-        cluster._node_manager.get_nodes.return_value = ([node], [node_group], None)
-        cluster._runtime_code_sync_strip_roots = ()
-        cluster._ray_code_sync_fragment = None
-        cluster._distributed_log_collector = None
+        from testing_workers import build_local_cluster
+
+        cluster = build_local_cluster([node], [node_group])
 
         captured_options: dict = {}
 
@@ -5512,8 +5504,12 @@ class TestDynamicNodeJoinDiscovery:
 
     def test_worker_repr_safe_before_init_completes(self):
         """Worker.__repr__ must not raise AttributeError when init fails early."""
-        bare_worker = Worker.__new__(Worker)
-        assert repr(bare_worker) == "Worker(rank=?)"
+
+        class _HalfInitWorker(Worker):
+            def __init__(self):
+                pass
+
+        assert repr(_HalfInitWorker()) == "_HalfInitWorker(rank=?)"
 
     def test_allocate_with_python_interpreter_override_uses_live_node_count(self):
         """Cluster.allocate with python_interpreter_path must not fail on removed _num_nodes."""
@@ -5527,12 +5523,9 @@ class TestDynamicNodeJoinDiscovery:
             nodes=[node],
             hardware_type="Accelerator",
         )
-        cluster = object.__new__(Cluster)
-        cluster._node_manager = mock.MagicMock()
-        cluster._node_manager.get_nodes.return_value = ([node], [node_group], None)
-        cluster._runtime_code_sync_strip_roots = ()
-        cluster._ray_code_sync_fragment = None
-        cluster._distributed_log_collector = None
+        from testing_workers import build_local_cluster
+
+        cluster = build_local_cluster([node], [node_group])
 
         captured_options: dict = {}
 
@@ -5748,25 +5741,20 @@ class TestDynamicNodeJoinDiscovery:
 
     def test_worker_update_state_preserves_node_port(self):
         """Worker._setup_worker_info must keep node_port stable across update_state."""
-        worker = Worker.__new__(Worker)
+        from testing_workers import build_local_worker
+
+        worker = build_local_worker(
+            group_name="grp",
+            rank=0,
+            world_size=1,
+            unique_id="uid0",
+            generation=1,
+        )
         worker._actor = object()
         worker._is_ray_actor = True
-        worker._worker_name = "grp:0"
-        worker._worker_address = WorkerAddress("grp", 0)
-        worker._rank = 0
-        worker._world_size = 1
-        worker._cluster_node_rank = 0
         worker._accelerator_type = "NO_ACCEL"
-        worker._accelerator_model = ""
-        worker._local_accelerator_rank = -1
-        worker.global_accelerator_ids = []
-        worker._local_hardware_ranks = []
-        worker._unique_id = "uid0"
         worker._auto_recovery = False
-        worker._generation = 1
         worker._node_port = None
-        worker._node_group = mock.MagicMock()
-        worker._node_group.get_hardware_infos.return_value = []
         worker.acquire_free_port = mock.MagicMock(side_effect=[40001, 40002])
 
         with mock.patch("ray.util.get_node_ip_address", return_value="127.0.0.1"):
@@ -5865,12 +5853,7 @@ class TestDynamicNodeJoinDiscovery:
 
     def test_on_concerned_worker_death_returns_removed_groups_dict(self):
         """on_concerned_worker_death must return a summary dict on the reset path."""
-        worker = Worker.__new__(Worker)
-        worker._comm_lock = _TrackedRLock()
-        worker._death_handler_lock = threading.Lock()
-        worker._pending_death_peers = {}
-        worker._handled_dead_unique_ids = {}
-        worker.log_debug = mock.MagicMock()
+        from testing_workers import build_local_worker
 
         dead_addr = WorkerAddress("peer", 1)
         fake_conn = mock.MagicMock()
@@ -5879,11 +5862,13 @@ class TestDynamicNodeJoinDiscovery:
         fake_conn._spec = mock.MagicMock(
             peers=[mock.MagicMock(address=dead_addr, unique_id="dead-uid")]
         )
-        worker._rendezvous = mock.MagicMock()
-        worker._rendezvous._name_conn_map = {"cg-self-peer": fake_conn}
-        worker._rendezvous.snapshot_local_connections.return_value = [
+        rendezvous = mock.MagicMock()
+        rendezvous._name_conn_map = {"cg-self-peer": fake_conn}
+        rendezvous.snapshot_local_connections.return_value = [
             ("cg-self-peer", fake_conn)
         ]
+        worker = build_local_worker(group_name="self", rank=0, rendezvous=rendezvous)
+        worker.log_debug = mock.MagicMock()
 
         fake_cm = mock.MagicMock()
         with mock.patch(
@@ -5945,12 +5930,10 @@ class TestDynamicNodeJoinDiscovery:
 
     def test_check_connection_liveness_resets_on_epoch_advance(self):
         """Alive peer with an advanced connection epoch must still trigger local reset."""
-        worker = Worker.__new__(Worker)
-        worker._comm_lock = _TrackedRLock()
-        worker._self_dispatch_lock = threading.Lock()
-        worker._self_dispatched_groups = set()
-        worker._worker_address = WorkerAddress("self", 0)
+        from testing_workers import build_local_worker
+
         peer_addr = WorkerAddress("peer", 0)
+        self_addr = WorkerAddress("self", 0)
 
         fake_conn = mock.MagicMock()
         fake_conn._initialized_epoch = 0
@@ -5960,15 +5943,21 @@ class TestDynamicNodeJoinDiscovery:
         )
         fake_conn._spec = mock.MagicMock(
             peers=[
-                mock.MagicMock(address=worker._worker_address, unique_id="u-self"),
+                mock.MagicMock(address=self_addr, unique_id="u-self"),
                 mock.MagicMock(address=peer_addr, unique_id="u-peer"),
             ]
         )
-        worker._rendezvous = mock.MagicMock()
-        worker._rendezvous.get_local_connection.return_value = fake_conn
-        worker._worker_manager = mock.MagicMock()
-        worker._worker_manager.get_worker_info.return_value = mock.MagicMock(
+        rendezvous = mock.MagicMock()
+        rendezvous.get_local_connection.return_value = fake_conn
+        worker_manager = mock.MagicMock()
+        worker_manager.get_worker_info.return_value = mock.MagicMock(
             alive=True, actor_name="peer:0", unique_id="u-peer"
+        )
+        worker = build_local_worker(
+            group_name="self",
+            rank=0,
+            rendezvous=rendezvous,
+            worker_manager=worker_manager,
         )
 
         with mock.patch.object(Worker, "check_worker_alive", return_value=True):
@@ -6205,12 +6194,13 @@ class TestDynamicNodeJoinDiscovery:
 
     def test_worker_address_numeric_sort_for_multi_digit_ranks(self):
         """Peer lookup and retry naming must use numeric WorkerAddress ordering."""
+        from testing_workers import build_local_worker
+
         a2 = WorkerAddress("rollout", 2)
         a10 = WorkerAddress("rollout", 10)
         assert sorted([a10, a2]) == [a2, a10]
 
-        worker = Worker.__new__(Worker)
-        worker._worker_address = a10
+        worker = build_local_worker(group_name="rollout", rank=10, world_size=11)
         captured: list[list[WorkerAddress]] = []
         worker._get_or_create_connection = lambda addrs, force_recreate=False: (
             captured.append(list(addrs))
@@ -6218,10 +6208,6 @@ class TestDynamicNodeJoinDiscovery:
         worker._get_peer_connection(a2)
         assert captured == [[a2, a10]]
 
-        worker._comm_lock = _TrackedRLock()
-        worker._death_handler_lock = threading.Lock()
-        worker._pending_death_peers = {}
-        worker._worker_manager = None
         dispatched: list[str] = []
         worker._self_dispatch_dead_peer_check = dispatched.append
         worker.log_warning = mock.Mock()
@@ -6398,12 +6384,11 @@ class TestDynamicNodeJoinDiscovery:
             conn_ac.name: conn_ac,
         }
 
-        worker = Worker.__new__(Worker)
-        worker._comm_lock = _TrackedRLock()
-        worker._death_handler_lock = threading.Lock()
-        worker._pending_death_peers = {}
-        worker._handled_dead_unique_ids = {}
-        worker._rendezvous = rdv
+        from testing_workers import build_local_worker
+
+        worker = build_local_worker(
+            group_name="w", rank=0, world_size=3, rendezvous=rdv
+        )
         worker.log_debug = mock.Mock()
 
         try:

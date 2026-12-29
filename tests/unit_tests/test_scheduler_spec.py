@@ -71,14 +71,12 @@ from rlinf.scheduler.hardware import (
     HardwareResource,
 )
 from rlinf.scheduler.manager.command_manager import CommandManager
-from rlinf.scheduler.manager.node_manager import NodeManager
 from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
 from rlinf.scheduler.trace import TRACE_PATH_ENV, load_scheduler_trace
 from rlinf.scheduler.worker.worker import (
     WorkerCMD,
     WorkerCMDResponse,
     WorkerCMDType,
-    _TrackedRLock,
 )
 
 
@@ -104,23 +102,6 @@ def cluster(cluster_trace_path: str):
         ClusterEnvVar.SCHEDULER_TRACE_PATH
     )
     yield Cluster(num_nodes=1)
-
-
-class ElasticProbeWorker(Worker):
-    """Real worker for API-level elastic scaling model and GPU RV checks."""
-
-    def get_pid(self) -> int:
-        return os.getpid()
-
-    def get_rank_and_world_size(self) -> tuple[int, int]:
-        return (self._rank, self._world_size)
-
-    def sleep_for(self, seconds: float) -> str:
-        time.sleep(seconds)
-        return "done"
-
-    def send_obj(self, dst_group: str, dst_rank: int, payload):
-        self.send(payload, dst_group_name=dst_group, dst_rank=dst_rank, async_op=False)
 
 
 class _ProbeChannelWorker(_BaseChannelWorker):
@@ -209,6 +190,23 @@ def probe_channel_worker(cluster):
         yield wg
     finally:
         wg.shutdown()
+
+
+class ElasticProbeWorker(Worker):
+    """Real worker for API-level elastic scaling model and GPU RV checks."""
+
+    def get_pid(self) -> int:
+        return os.getpid()
+
+    def get_rank_and_world_size(self) -> tuple[int, int]:
+        return (self._rank, self._world_size)
+
+    def sleep_for(self, seconds: float) -> str:
+        time.sleep(seconds)
+        return "done"
+
+    def send_obj(self, dst_group: str, dst_rank: int, payload):
+        self.send(payload, dst_group_name=dst_group, dst_rank=dst_rank, async_op=False)
         return "ok"
 
     def recv_obj_catch(self, src_group: str, src_rank: int):
@@ -978,14 +976,9 @@ class TestSchedulerSpecModels:
             )
 
         def _make_cluster_view(nodes: list[NodeInfo], groups: list[NodeGroupInfo]):
-            nm = object.__new__(NodeManager)
-            nm._state_lock = threading.RLock()
-            nm._nodes = nodes
-            nm._node_groups = groups
-            nm._cluster_cfg = None
-            c = object.__new__(Cluster)
-            c._node_manager = nm
-            return c
+            from testing_workers import build_local_cluster
+
+            return build_local_cluster(nodes, groups)
 
         class TopologyStateMachine(RuleBasedStateMachine):
             def __init__(self):
@@ -4094,31 +4087,28 @@ class TestSchedulerRuntimeVerification:
         assert transport.is_aborted
 
         # Verify check_connection_liveness forwards peer generation to on_concerned_worker_death.
-        worker = Worker.__new__(Worker)
-        worker._comm_lock = _TrackedRLock()
-        worker._self_dispatch_lock = threading.Lock()
-        worker._self_dispatched_groups = set()
-        worker._worker_address = WorkerAddress("self", 0)
+        from testing_workers import build_local_worker
+
+        self_addr = WorkerAddress("self", 0)
         peer_addr = WorkerAddress("peer", 0)
         fake_group = mock.Mock()
         fake_group._initialized_epoch = 0
         fake_group._transport.is_aborted = False
         fake_group._spec = mock.Mock(
             peers=[
-                mock.Mock(
-                    address=worker._worker_address, unique_id="u-s", generation=1
-                ),
+                mock.Mock(address=self_addr, unique_id="u-s", generation=1),
                 mock.Mock(address=peer_addr, unique_id="u-p", generation=3),
             ]
         )
-        worker._rendezvous = mock.Mock(_name_conn_map={"cg": fake_group})
-        worker._rendezvous.snapshot_local_connections.return_value = [
-            ("cg", fake_group)
-        ]
-        worker._rendezvous.get_local_connection.return_value = fake_group
-        worker._worker_manager = mock.Mock()
-        worker._worker_manager.get_worker_info.return_value = mock.Mock(
+        rendezvous = mock.Mock(_name_conn_map={"cg": fake_group})
+        rendezvous.snapshot_local_connections.return_value = [("cg", fake_group)]
+        rendezvous.get_local_connection.return_value = fake_group
+        wm = mock.Mock()
+        wm.get_worker_info.return_value = mock.Mock(
             alive=False, actor_name="peer:0", unique_id="u-p"
+        )
+        worker = build_local_worker(
+            group_name="self", rank=0, rendezvous=rendezvous, worker_manager=wm
         )
         recorded_calls: list[dict] = []
         worker.on_concerned_worker_death = lambda **kw: recorded_calls.append(kw)
@@ -4929,18 +4919,20 @@ class TestSchedulerRuntimeVerification:
         """Broadcast uses numeric-sorted conn_name and recovery guards prevent unbudgeted or cancelled replay."""
         from unittest import mock
 
+        # Worker.broadcast with >=11 ranks passes numeric-sorted conn_name to
+        # _run_connection_op_with_retry so liveness checks match connect.
+        from testing_workers import build_local_worker
+
         from rlinf.scheduler.manager.connection_manager import ConnectionManager
         from rlinf.scheduler.worker.worker_group import WorkerGroup
 
-        # Worker.broadcast with >=11 ranks passes numeric-sorted conn_name to
-        # _run_connection_op_with_retry so liveness checks match connect.
-        w_bcast = Worker.__new__(Worker)
-        w_bcast._worker_address = WorkerAddress("rollout", 2)
-        w_bcast._lock = threading.Lock()
-        w_bcast._rendezvous = make_local_rendezvous(
-            cur_worker_address=w_bcast._worker_address,
+        rdv = make_local_rendezvous(
+            cur_worker_address=WorkerAddress("rollout", 2),
             conn_manager=ConnectionManager(),
             worker_manager=WorkerManager(start_liveness_thread=False),
+        )
+        w_bcast = build_local_worker(
+            group_name="rollout", rank=2, world_size=11, rendezvous=rdv
         )
         captured_conn_names: list[str] = []
         w_bcast._run_connection_op_with_retry = (
@@ -5559,20 +5551,18 @@ class TestSchedulerRuntimeVerification:
         """ChannelWorker.put under _comm_lock and concurrent AsyncChannelWork failure cannot deadlock."""
         from concurrent.futures import Future as ConcurrentFuture
 
+        # ChannelWorker.put() holding _comm_lock must not deadlock with
+        # concurrent on_concerned_worker_death incrementing _pending_death_peers.
+        from testing_workers import build_local_worker
+
         from rlinf.scheduler.connection.async_work import (
             AsyncChannelCommWork,
             AsyncChannelWork,
         )
-        from rlinf.scheduler.worker.worker import _TrackedRLock
 
-        # ChannelWorker.put() holding _comm_lock must not deadlock with
-        # concurrent on_concerned_worker_death incrementing _pending_death_peers.
-        w_deadlock = Worker.__new__(Worker)
-        w_deadlock._comm_lock = _TrackedRLock()
-        w_deadlock._death_handler_lock = threading.Lock()
+        w_deadlock = build_local_worker(group_name="ch", rank=0)
         src_addr = WorkerAddress("prod", 0)
         w_deadlock._pending_death_peers = {src_addr: 1}
-        w_deadlock._worker_address = WorkerAddress("ch", 0)
         with w_deadlock._comm_lock:
             res_locked = w_deadlock._run_connection_op_with_retry(
                 worker_addresses=[w_deadlock._worker_address, src_addr],
@@ -5649,21 +5639,22 @@ class TestSchedulerRuntimeVerification:
         trace_path = str(tmp_path / "close_race.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
 
-        w_abort = Worker.__new__(Worker)
-        w_abort._worker_address = WorkerAddress("prod", 10)
+        from testing_workers import build_local_worker
+
         ch_addr = WorkerAddress("prod", 2)
-        canonical_name = ClusterRendezvous.default_name(
-            sorted([w_abort._worker_address, ch_addr])
-        )
+        w_abort_addr = WorkerAddress("prod", 10)
+        canonical_name = ClusterRendezvous.default_name(sorted([w_abort_addr, ch_addr]))
         assert canonical_name == "cg-prod:2-prod:10"
         fake_conn = mock.Mock()
         rv_abort = make_local_rendezvous(
-            cur_worker_address=w_abort._worker_address,
+            cur_worker_address=w_abort_addr,
             conn_manager=ConnectionManager(),
             worker_manager=WorkerManager(start_liveness_thread=False),
         )
         rv_abort._name_conn_map = {canonical_name: fake_conn}
-        w_abort._rendezvous = rv_abort
+        w_abort = build_local_worker(
+            group_name="prod", rank=10, world_size=11, rendezvous=rv_abort
+        )
 
         ch_obj = Channel()
         ch_obj._initialize(
@@ -5815,7 +5806,6 @@ class TestSchedulerRuntimeVerification:
 
         from rlinf.scheduler.connection.spec import ConnectionSpec, PeerSpec
         from rlinf.scheduler.manager.connection_manager import ConnectionManager
-        from rlinf.scheduler.worker.worker import _TrackedRLock
 
         trace_path = str(tmp_path / "liveness_abort.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
@@ -5864,16 +5854,15 @@ class TestSchedulerRuntimeVerification:
         assert not conn_live._aborted_event.is_set()
 
         # Advance epoch in ConnectionManager so liveness check must abort_local before _comm_lock.
+        from testing_workers import build_local_worker
+
         cm_live.advance_connection_epoch("cg-live-real")
-        w_live = Worker.__new__(Worker)
-        w_live._comm_lock = _TrackedRLock()
-        w_live._self_dispatch_lock = threading.Lock()
-        w_live._self_dispatched_groups = set()
-        w_live._worker_address = a0
-        w_live._rendezvous = rv_live
-        w_live._worker_manager = mock.Mock()
-        w_live._worker_manager.get_worker_info.return_value = mock.Mock(
+        wm_live = mock.Mock()
+        wm_live.get_worker_info.return_value = mock.Mock(
             alive=True, actor_name="", unique_id="u-b0"
+        )
+        w_live = build_local_worker(
+            group_name="bc", rank=0, rendezvous=rv_live, worker_manager=wm_live
         )
         with w_live._comm_lock:
             t_live = threading.Thread(
@@ -6798,23 +6787,20 @@ class TestSchedulerRuntimeVerification:
         assert recv_plan.entries[0].key == send_plan.entries[1].key
 
         # Exercise Worker.get_send_plan_key / get_recv_plan_key with rank 0 pruned.
+        from testing_workers import build_local_worker
+
         wm = SimpleNamespace(
             get_group_ranks=lambda g: [1] if g == "src" else [1, 3],
             get_worker_info=lambda addr: SimpleNamespace(
                 alive=True, group_world_size=1 if addr.root_group_name == "src" else 2
             ),
         )
-        src_worker = Worker.__new__(Worker)
-        src_worker._worker_address = WorkerAddress("src", 1)
-        src_worker._rank = 1
-        src_worker._world_size = 1
-        src_worker._worker_manager = wm
-
-        dst_worker = Worker.__new__(Worker)
-        dst_worker._worker_address = WorkerAddress("dst", 3)
-        dst_worker._rank = 3
-        dst_worker._world_size = 2
-        dst_worker._worker_manager = wm
+        src_worker = build_local_worker(
+            group_name="src", rank=1, world_size=1, worker_manager=wm
+        )
+        dst_worker = build_local_worker(
+            group_name="dst", rank=3, world_size=2, worker_manager=wm
+        )
 
         send_keys = src_worker.get_send_plan_key("dst", tag="t", batch_size=4)
         recv_keys = dst_worker.get_recv_plan_key("src", tag="t", batch_size=4)
@@ -6857,13 +6843,17 @@ class TestSchedulerRuntimeVerification:
         asyncio.run(_run())
 
         # Verify Worker.call_worker_func captures and forwards target identity.
+        from testing_workers import build_local_worker
+
         captured: list[dict] = []
-        caller = Worker.__new__(Worker)
-        caller._group_name = "grp"
-        caller._worker_manager = SimpleNamespace(
-            get_group_ranks=lambda g: [0],
-            get_worker_info=lambda a: SimpleNamespace(
-                unique_id="u2", generation=2, alive=True
+        caller = build_local_worker(
+            group_name="grp",
+            rank=0,
+            worker_manager=SimpleNamespace(
+                get_group_ranks=lambda g: [0],
+                get_worker_info=lambda a: SimpleNamespace(
+                    unique_id="u2", generation=2, alive=True
+                ),
             ),
         )
         caller.dispatch_worker_cmd = lambda **kw: captured.append(kw) or []
@@ -7143,21 +7133,21 @@ class TestSchedulerRuntimeVerification:
         from types import SimpleNamespace
         from typing import Any
 
-        from rlinf.scheduler.trace import emit_scheduler_trace
-
         # After forced scale-down (stale self._world_size=2, active_ranks=[1]),
         # sending a 4-element tensor infers total batch_size=4 (split_sizes=[4]), not [8].
+        from testing_workers import build_local_worker
+
+        from rlinf.scheduler.trace import emit_scheduler_trace
+
         wm = SimpleNamespace(
             get_group_ranks=lambda g: [1] if g == "src" else [0],
             get_worker_info=lambda addr: SimpleNamespace(
                 alive=True, group_world_size=1
             ),
         )
-        sender = Worker.__new__(Worker)
-        sender._worker_address = WorkerAddress("src", 1)
-        sender._rank = 1
-        sender._world_size = 2  # stale world_size after force=True scale_down
-        sender._worker_manager = wm
+        sender = build_local_worker(
+            group_name="src", rank=1, world_size=2, worker_manager=wm
+        )
 
         put_calls: list[tuple[Any, Any]] = []
         fake_channel = SimpleNamespace(
@@ -7802,15 +7792,26 @@ class TestSchedulerRuntimeVerification:
             wg3.shutdown()
 
         # 4. AsyncChannelWork removes per-key chain entry before completing its future.
-        w = AsyncChannelWork.__new__(AsyncChannelWork)
-        w._ordered = True
-        w._channel_key = f"f4_settle_{tag}:k0"
-        w._work_id = f"w-f4-{tag}"
-        w._future = concurrent.futures.Future()
-        w._settled = False
-        w._cancel_event = threading.Event()
-        with AsyncChannelWork.lock:
-            AsyncChannelWork.last_future_per_key[w._channel_key] = w._future
+        rpc_fut: concurrent.futures.Future = concurrent.futures.Future()
+
+        class _Ref:
+            def future(self):
+                return rpc_fut
+
+        class _FakeActor:
+            class _M:
+                def remote(self, *a, **kw):
+                    return _Ref()
+
+            get_op = _M()
+
+        w = AsyncChannelWork(
+            channel_name=f"f4_settle_{tag}",
+            channel_key="k0",
+            channel_actor=_FakeActor(),
+            method="get_op",
+            ordered=True,
+        )
         seen_on_done: list[Any] = []
         w._future.add_done_callback(
             lambda _f: seen_on_done.append(
@@ -7818,7 +7819,8 @@ class TestSchedulerRuntimeVerification:
             )
         )
         try:
-            w._settle_result("ok")
+            rpc_fut.set_result("ok")
+            assert w.wait() == "ok"
             assert seen_on_done == [None]
         finally:
             with AsyncChannelWork.lock:
@@ -7826,9 +7828,10 @@ class TestSchedulerRuntimeVerification:
 
     def test_async_channel_locks_no_abba_deadlock_and_sync_idle_waits_for_reset(self):
         """AsyncChannelWork/AsyncChannelCommWork never AB-BA deadlock; sync waits for reset requeue."""
+        # Stress concurrent _settle_exception (AsyncChannelWork.lock) vs
+        # _store_channel_data (AsyncChannelCommWork.store_lock) across 100 iterations.
+        import concurrent.futures
         from unittest import mock
-
-        from torch.futures import Future
 
         from rlinf.scheduler.connection.async_work import (
             AsyncChannelCommWork,
@@ -7836,20 +7839,28 @@ class TestSchedulerRuntimeVerification:
             AsyncFuncWork,
         )
 
-        # Stress concurrent _settle_exception (AsyncChannelWork.lock) vs
-        # _store_channel_data (AsyncChannelCommWork.store_lock) across 100 iterations.
         for i in range(100):
             peer = (f"abba_ch_{i}", 0)
-            req = AsyncChannelWork.__new__(AsyncChannelWork)
-            req._channel_key = f"abba_ch_{i}:k"
-            req._work_id = f"abba-{i}"
-            req._ordered = False
-            req._future = Future()
-            req._settled = False
-            req._cancel_event = threading.Event()
-            req._prev_future = None
-            req._pending_failure = None
-            req._pending_cancel = False
+            rpc_fut: concurrent.futures.Future = concurrent.futures.Future()
+
+            class _Ref:
+                def future(self, _fut=rpc_fut):
+                    return _fut
+
+            class _FakeActor:
+                class _M:
+                    def remote(self, *a, **kw):
+                        return _Ref()
+
+                get_op = _M()
+
+            req = AsyncChannelWork(
+                channel_name=f"abba_ch_{i}",
+                channel_key="k",
+                channel_actor=_FakeActor(),
+                method="get_op",
+                ordered=False,
+            )
 
             comm_work = AsyncFuncWork(lambda _i=i: (f"payload-{_i}", _i))
             comm = AsyncChannelCommWork(
@@ -7861,9 +7872,9 @@ class TestSchedulerRuntimeVerification:
             )
             barrier = threading.Barrier(2)
             t_req = threading.Thread(
-                target=lambda: (
+                target=lambda _fut=rpc_fut: (
                     barrier.wait(),
-                    req._settle_exception(RuntimeError("rpc failed")),
+                    _fut.set_exception(RuntimeError("rpc failed")),
                 ),
                 daemon=True,
             )
@@ -8854,15 +8865,10 @@ class TestSchedulerRuntimeVerification:
         child_hb._transport.abort.assert_called_once()
         assert child_hb._aborted_event.is_set()
 
-        fake_worker = Worker.__new__(Worker)
-        fake_worker._comm_lock = threading.Lock()
-        fake_worker._death_handler_lock = threading.Lock()
-        fake_worker._pending_death_peers = {}
-        fake_worker._handled_dead_unique_ids = {}
-        fake_worker._logger = mock.Mock()
-        fake_worker._stacklevel = 2
+        from testing_workers import build_local_worker
+
         reset_calls: list[tuple[str, bool]] = []
-        fake_worker._rendezvous = SimpleNamespace(
+        rendezvous = SimpleNamespace(
             snapshot_local_connections=lambda: [
                 (parent_hb.name, parent_hb),
                 (child_hb.name, child_hb),
@@ -8870,6 +8876,13 @@ class TestSchedulerRuntimeVerification:
             reset_local_connection=lambda name, peer_dead=False: reset_calls.append(
                 (name, peer_dead)
             ),
+        )
+        fake_worker = build_local_worker(
+            group_name="hb_grp",
+            rank=1,
+            world_size=3,
+            rendezvous=rendezvous,
+            logger=mock.Mock(),
         )
         fake_conn_mgr = mock.Mock()
         with mock.patch(

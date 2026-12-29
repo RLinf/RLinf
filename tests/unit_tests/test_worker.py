@@ -67,7 +67,6 @@ from rlinf.scheduler.worker.worker import (
     WorkerCMD,
     WorkerCMDResponse,
     WorkerCMDType,
-    _TrackedRLock,
 )
 from rlinf.scheduler.worker.worker_group import WorkerGroup
 
@@ -242,7 +241,9 @@ class TestWorkerMeta:
 
     def test_staticmethod_call_does_not_rebind_self(self):
         """Verify calling a staticmethod through an instance passes no self."""
-        worker = object.__new__(StaticMethodWorker)
+        from testing_workers import build_local_worker
+
+        worker = build_local_worker(StaticMethodWorker)
         assert worker.add(1, 2) == 3
         assert StaticMethodWorker.add(1, 2) == 3
 
@@ -706,9 +707,10 @@ class TestLoadUserExtensions:
     """Tests for the Worker._load_user_extensions method."""
 
     def _create_mock_worker(self):
-        """Create a minimal mock worker instance for testing _load_user_extensions."""
-        worker = object.__new__(Worker)
-        return worker
+        """Create a local worker instance for testing _load_user_extensions."""
+        from testing_workers import build_local_worker
+
+        return build_local_worker()
 
     def test_no_action_when_env_var_not_set(self):
         """Verify no action is taken when RLINF_EXT_MODULE is not set."""
@@ -763,15 +765,15 @@ class TestWorkerShutdown:
 
     def test_shutdown_unregisters_worker_via_manager(self):
         """Verify shutdown delegates full cleanup to WorkerManager.unregister_worker."""
-        worker = object.__new__(Worker)
-        worker._worker_address = WorkerAddress("shutdown_group", 3)
-        worker._worker_name = worker._worker_address.get_name()
-        worker._unique_id = "test_uid_shutdown"
-        worker._worker_manager = mock.Mock()
-        worker._rendezvous = None
-        worker._http_servers = {}
-        worker._registered_http_servers = {}
-        worker._http_clients = {}
+        from testing_workers import build_local_worker
+
+        worker = build_local_worker(
+            group_name="shutdown_group",
+            rank=3,
+            world_size=4,
+            unique_id="test_uid_shutdown",
+            worker_manager=mock.Mock(),
+        )
         worker._stop_cmd_dispatcher = mock.Mock()
         worker.log_warning = mock.Mock()
 
@@ -805,11 +807,12 @@ class TestCommandManager:
 
     def test_self_call_via_command_dispatch_is_rejected(self):
         """Verify command dispatch does not allow targeting the current worker."""
+        from testing_workers import build_local_worker
+
         previous_current_worker = Worker.current_worker
 
         try:
-            worker = object.__new__(Worker)
-            worker._worker_address = WorkerAddress("self_group", 0)
+            worker = build_local_worker(group_name="self_group", rank=0)
             Worker.current_worker = worker
 
             with mock.patch.object(
@@ -944,12 +947,15 @@ class TestCallWorkerFunc:
     """Tests for cross-worker function dispatch helpers."""
 
     def test_call_worker_func_waits_for_target_group_workers(self):
-        worker = object.__new__(Worker)
-        worker._group_name = "caller_group"
-        worker._worker_manager = mock.Mock()
-        worker._worker_manager.get_group_ranks.side_effect = [[], [], [1]]
-        worker._worker_manager.get_worker_info.return_value = types.SimpleNamespace(
+        from testing_workers import build_local_worker
+
+        wm = mock.Mock()
+        wm.get_group_ranks.side_effect = [[], [], [1]]
+        wm.get_worker_info.return_value = types.SimpleNamespace(
             unique_id="target_uid", generation=1, alive=True
+        )
+        worker = build_local_worker(
+            group_name="caller_group", rank=0, worker_manager=wm
         )
 
         with mock.patch.object(
@@ -972,10 +978,9 @@ class TestWorkerCommandDispatcher:
     """Tests for the worker command dispatcher loop."""
 
     def test_no_return_command_does_not_store_response(self):
-        worker = object.__new__(Worker)
-        worker._cmd_dispatcher_stop_event = threading.Event()
-        worker._worker_address = WorkerAddress("cmd_worker", 0)
-        worker._rank = 0
+        from testing_workers import build_local_worker
+
+        worker = build_local_worker(group_name="cmd_worker", rank=0)
         worker._self_cmd_queue = collections.deque(
             [
                 WorkerCMD(
@@ -1004,25 +1009,23 @@ class TestCollectiveRaceGuards:
     """Tests for serialization around collective reset and rebuild paths."""
 
     def test_on_concerned_worker_death_waits_for_comm_lock(self):
-        worker = object.__new__(Worker)
-        worker._comm_lock = _TrackedRLock()
-        worker._death_handler_lock = threading.Lock()
-        worker._pending_death_peers = {}
-        worker._handled_dead_unique_ids = {}
-        worker.log_debug = mock.Mock()
-        worker.log_info = mock.Mock()
-        worker._worker_manager = mock.Mock()
-        worker._worker_manager.get_worker_info.return_value = types.SimpleNamespace(
-            alive=False
-        )
+        from testing_workers import build_local_worker
+
+        wm = mock.Mock()
+        wm.get_worker_info.return_value = types.SimpleNamespace(alive=False)
         dead_worker_address = WorkerAddress("peer_group", 1)
         conn = mock.Mock()
         conn._worker_addresses = [dead_worker_address]
         conn._spec = None  # No spec so guard is bypassed
         conn.get_child_sub_groups.return_value = []
-        worker._rendezvous = mock.Mock()
-        worker._rendezvous._name_conn_map = {"cg-peer": conn}
-        worker._rendezvous.snapshot_local_connections.return_value = [("cg-peer", conn)]
+        rendezvous = mock.Mock()
+        rendezvous._name_conn_map = {"cg-peer": conn}
+        rendezvous.snapshot_local_connections.return_value = [("cg-peer", conn)]
+        worker = build_local_worker(
+            group_name="self_group", rank=0, worker_manager=wm, rendezvous=rendezvous
+        )
+        worker.log_debug = mock.Mock()
+        worker.log_info = mock.Mock()
 
         mock_conn_manager = mock.Mock()
 
@@ -1124,13 +1127,8 @@ class TestCollectiveRaceGuards:
         assert stored_info.alive is False
 
     def test_on_concerned_worker_death_ignores_stale_group_incarnation(self):
-        worker = object.__new__(Worker)
-        worker._comm_lock = _TrackedRLock()
-        worker._death_handler_lock = threading.Lock()
-        worker._pending_death_peers = {}
-        worker._handled_dead_unique_ids = {}
-        worker.log_debug = mock.Mock()
-        worker.log_info = mock.Mock()
+        from testing_workers import build_local_worker
+
         dead_worker_address = WorkerAddress("peer_group", 1)
         replacement_peer = types.SimpleNamespace(
             address=dead_worker_address,
@@ -1139,9 +1137,14 @@ class TestCollectiveRaceGuards:
         conn = mock.Mock()
         conn._worker_addresses = [dead_worker_address]
         conn._spec = types.SimpleNamespace(peers=[replacement_peer])
-        worker._rendezvous = mock.Mock()
-        worker._rendezvous._name_conn_map = {"cg-peer": conn}
-        worker._rendezvous.snapshot_local_connections.return_value = [("cg-peer", conn)]
+        rendezvous = mock.Mock()
+        rendezvous._name_conn_map = {"cg-peer": conn}
+        rendezvous.snapshot_local_connections.return_value = [("cg-peer", conn)]
+        worker = build_local_worker(
+            group_name="self_group", rank=0, rendezvous=rendezvous
+        )
+        worker.log_debug = mock.Mock()
+        worker.log_info = mock.Mock()
 
         result = worker.on_concerned_worker_death(
             dead_worker_address, dead_unique_id="old_unique_id"
@@ -1321,12 +1324,9 @@ class TestCollectiveRaceGuards:
         assert empty_a.rank_path is not empty_b.rank_path
 
     def test_run_connection_op_with_retry_waits_for_comm_lock(self):
-        worker = object.__new__(Worker)
-        worker._comm_lock = _TrackedRLock()
-        worker._death_handler_lock = threading.Lock()
-        worker._pending_death_peers = {}
-        worker._worker_manager = None
-        worker._worker_address = WorkerAddress("self_group", 0)
+        from testing_workers import build_local_worker
+
+        worker = build_local_worker(group_name="self_group", rank=0)
         worker.log_warning = mock.Mock()
 
         worker_addresses = [
@@ -2752,18 +2752,7 @@ def test_worker_manager_liveness_loop_batches_and_confirms_deaths():
     """WorkerManager batches ALIVE checks, confirms missing actors, and handles dashboard-down."""
     from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
 
-    wm = object.__new__(WorkerManager)
-    wm._root_workers = []
-    wm._concerned_worker_map = {}
-    wm._pending_death_notifications = {}
-    wm._slot_generations = {}
-    wm._fenced_generations = {}
-    wm._worker_lifecycle_locks = {}
-    wm._known_dead_workers = set()
-    wm._slot_generations = {}
-    wm._fenced_generations = {}
-    wm._liveness_lock = threading.RLock()
-    wm._liveness_stop_event = threading.Event()
+    wm = WorkerManager(start_liveness_thread=False)
 
     def _make_info(addr: WorkerAddress, actor_name: str, uid: str) -> WorkerInfo:
         return WorkerInfo(
@@ -3252,10 +3241,11 @@ def test_port_lock_abstract_unix_socket_cross_process_and_exit_release():
     from datetime import timedelta
 
     import torch.distributed as dist
+    from testing_workers import build_local_worker
 
     from rlinf.scheduler.worker.lock import PortLock
 
-    worker = object.__new__(Worker)
+    worker = build_local_worker()
     lock = PortLock(worker)
     try:
         port = Cluster.find_free_port()
@@ -3277,9 +3267,9 @@ def test_port_lock_abstract_unix_socket_cross_process_and_exit_release():
 
         # A second independent process in the same netns is rejected while lock is held.
         probe_code = (
+            "from testing_workers import build_local_worker; "
             "from rlinf.scheduler.worker.lock import PortLock; "
-            "from rlinf.scheduler.worker.worker import Worker; "
-            f"lk = PortLock(object.__new__(Worker)); "
+            "lk = PortLock(build_local_worker()); "
             f"ok = lk.acquire({port}); "
             "lk.close(); "
             "print('ACQUIRED' if ok else 'BUSY')"
@@ -3318,9 +3308,9 @@ def test_port_lock_abstract_unix_socket_cross_process_and_exit_release():
         kill_port = Cluster.find_free_port()
         holder_code = (
             "import time; "
+            "from testing_workers import build_local_worker; "
             "from rlinf.scheduler.worker.lock import PortLock; "
-            "from rlinf.scheduler.worker.worker import Worker; "
-            f"lk = PortLock(object.__new__(Worker)); "
+            "lk = PortLock(build_local_worker()); "
             f"assert lk.acquire({kill_port}); "
             "print('READY', flush=True); "
             "time.sleep(60)"
