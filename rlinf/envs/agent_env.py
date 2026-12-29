@@ -156,6 +156,11 @@ class ToolResult:
         info: Mapping[str, Any] | None = None,
     ) -> ToolResult:
         """Create a multimodal tool result carrying one or more image blocks without eager base64 encoding."""
+        if isinstance(images, (str, bytes, bytearray, memoryview)):
+            raise TypeError(
+                "ToolResult.images() expects a sequence of images, not a single "
+                f"{type(images).__name__}; use ToolResult.image() instead."
+            )
         if isinstance(mime_type, str):
             mimes = [mime_type] * len(images)
         else:

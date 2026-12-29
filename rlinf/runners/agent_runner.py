@@ -84,21 +84,6 @@ class RunnerEnvServer:
             return dict(self._endpoint)
         return self._endpoint
 
-    @property
-    def endpoints(self) -> dict[str, Union[str, tuple[str, ...]]]:
-        """Named ``{env_name: endpoint}`` mapping for heterogeneous splits, or ``{}``."""
-        return dict(self._endpoint) if isinstance(self._endpoint, dict) else {}
-
-    @property
-    def server(self) -> Optional["EnvServer[Any]"]:
-        """Sole managed :class:`EnvServer` for a homogeneous split, if any."""
-        return self._servers.get(None)
-
-    @property
-    def servers(self) -> dict[str, "EnvServer[Any]"]:
-        """Managed :class:`EnvServer` instances keyed by env name for heterogeneous splits."""
-        return {name: srv for name, srv in self._servers.items() if name is not None}
-
     @staticmethod
     def _normalize_endpoint(raw: Any) -> Union[str, tuple[str, ...]]:
         if isinstance(raw, str):

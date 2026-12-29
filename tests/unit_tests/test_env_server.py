@@ -3090,13 +3090,13 @@ def test_collocated_placement_container_isolation_teardown_shield_phase_and_asyn
     slices_oc = _YamlConfigLoader.load_slices(
         colloc_yaml, split="train", overrides=None
     )
-    assert slices_oc["has_env_placement"] is True
+    assert slices_oc["placement_component"] == "env"
     with monkeypatch.context() as mp:
         mp.setitem(sys.modules, "omegaconf", None)
         slices_plain = _YamlConfigLoader.load_slices(
             colloc_yaml, split="train", overrides=None
         )
-        assert slices_plain["has_env_placement"] is True
+        assert slices_plain["placement_component"] == "env"
 
     no_env_yaml = tmp_path / "no_env_placement.yaml"
     no_env_yaml.write_text(
@@ -3111,9 +3111,9 @@ def test_collocated_placement_container_isolation_teardown_shield_phase_and_asyn
     )
     assert (
         _YamlConfigLoader.load_slices(no_env_yaml, split="train", overrides=None)[
-            "has_env_placement"
+            "placement_component"
         ]
-        is False
+        is None
     )
 
     # 2. ContainerSandbox marks executed containers non-recyclable while keeping
@@ -11887,7 +11887,7 @@ def test_physical_attr_setsid_timeout_workdir_local_close_container_worker_and_c
                     instance_id="c-cid125", scratch_root=str(tmp_path / "cid125")
                 )
             )
-        assert cmds_cid[1][1:] == ["rm", "-f", "deadbeef1234"]
+        assert cmds_cid[1][1:] == ["rm", "-f", "-v", "deadbeef1234"]
 
     asyncio.run(_run_async())
 
@@ -14454,6 +14454,10 @@ def test_tool_decorator_schema_and_binding():
     assert ToolResult.from_dict(mcp_multi).raw_images() == [b"left", b"right"]
     with pytest.raises(ValueError, match="mime_type sequence"):
         ToolResult.images([b"a", b"b"], mime_type=["image/png"])
+    with pytest.raises(TypeError, match=r"ToolResult\.image\(\)"):
+        ToolResult.images(b"single_png")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match=r"ToolResult\.image\(\)"):
+        ToolResult.images("single_b64")  # type: ignore[arg-type]
 
     assert by_name["static_add"].input_schema["required"] == ["a", "b"]
     assert by_name["cls_name"].input_schema["properties"] == {
@@ -15300,8 +15304,9 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
                 return 0.5
 
         async with EnvServer(_MultiImageRLAgentEnv, num_envs=1) as rl_srv:
-            # Verify raw bytes + RL metadata over both binary and http-json + AgentEnv.step().
-            for transport in ("auto", "http-json"):
+            # Verify raw bytes + RL metadata over binary, http-json, and http-msgpack
+            # across both call_tool() and AgentEnv.step({"tool": ...}) (F5).
+            for transport in ("auto", "http-json", "http-msgpack"):
                 async with EnvClient(rl_srv.url, transport=transport) as rc:
                     await rc.reset()
                     tool_res = await rc.call_tool("move", {"dx": 0.25})
@@ -15317,34 +15322,53 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
                     step_obs, rew, term, trunc, info = await rc.step(
                         {"tool": "move", "arguments": {"dx": 0.25}}
                     )
-                    reconstructed = (
-                        step_obs
-                        if isinstance(step_obs, ToolResult)
-                        else ToolResult.from_dict(step_obs)
-                    )
-                    assert reconstructed.raw_images() == [b"cam_left", b"cam_right"]
+                    assert isinstance(step_obs, ToolResult)
+                    assert step_obs.raw_images() == [b"cam_left", b"cam_right"]
                     assert rew == 0.5 and term is True and trunc is False
                     assert info["tool"] == "move" and info["progress_score"] == 0.5
 
-            # Direct local AgentEnv.step() preserves the ToolResult object and RL fields.
-            local_env = _MultiImageRLAgentEnv()
-            await local_env.reset()
-            local_obs, l_rew, l_term, l_trunc, l_info = await local_env.step(
-                {"tool": "move", "arguments": {"dx": 0.25}}
-            )
-            assert isinstance(local_obs, ToolResult)
-            assert local_obs.raw_images() == [b"cam_left", b"cam_right"]
-            assert l_rew == 0.5 and l_term is True and l_trunc is False
-            assert l_info == {"tool": "move", "progress_score": 0.5, "dx": 0.25}
+            # Factory-wrapped gymnasium.Wrapper exposes inner tools via walk_chain (F4).
+            import gymnasium
 
-            # Verify allocate_wait_s / wait_s backoff through 409 slot saturation.
-            with pytest.raises(ValueError, match="non-negative allocate_wait_s"):
+            class _GymToolEnv(gymnasium.Env):
+                def reset(self, *, seed=None, options=None):
+                    del seed, options
+                    return "ok", {}
+
+                def step(self, action):
+                    del action
+                    return "ok", 0.0, False, False, {}
+
+                @tool
+                def ping(self, x: int) -> int:
+                    """Return x + 1."""
+                    return x + 1
+
+            class _FactoryGymWrapper(gymnasium.Wrapper):
+                pass
+
+            async with EnvServer(
+                lambda: _FactoryGymWrapper(_GymToolEnv()), num_envs=1
+            ) as fw_srv:
+                async with fw_srv.client() as fwc:
+                    await fwc.reset()
+                    assert [t["name"] for t in fwc.tools] == ["ping"]
+                    assert [s.name for s in await fwc.list_tools()] == ["ping"]
+                    assert await fwc.call_tool("ping", {"x": 5}) == 6
+
+            # Verify allocate_wait_s / wait_s validation (finite non-negative) & backoff
+            # on initial allocate, 404 reset retry (F6), and mixed 409+503 shards.
+            with pytest.raises(ValueError, match="finite non-negative allocate_wait_s"):
                 EnvClient(rl_srv.url, allocate_wait_s=-1.0)
-            with pytest.raises(ValueError, match="non-negative allocate_wait_s"):
+            with pytest.raises(ValueError, match="finite non-negative allocate_wait_s"):
                 EnvClient(rl_srv.url, allocate_wait_s=True)
+            with pytest.raises(ValueError, match="finite non-negative allocate_wait_s"):
+                EnvClient(rl_srv.url, allocate_wait_s=float("nan"))
+            with pytest.raises(ValueError, match="finite non-negative allocate_wait_s"):
+                EnvClient(rl_srv.url, allocate_wait_s=float("inf"))
 
             async with rl_srv.client() as holder:
-                await holder.allocate()
+                await holder.allocate(group_id="g_hold")
                 # Fast-fail when allocate_wait_s=0.0 (default).
                 async with EnvClient(rl_srv.url) as fast_fail:
                     with pytest.raises(RPCError) as exc_409:
@@ -15359,10 +15383,49 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
                 releaser = asyncio.create_task(_release_soon())
                 try:
                     async with EnvClient(rl_srv.url, allocate_wait_s=3.0) as waiter:
-                        await waiter.reset()
+                        await waiter.reset(group_id="g_stale")
                         assert waiter.env_index == 0
+                        # Reclaim waiter's slot via cancel_group, occupy it with holder,
+                        # and verify reset(allocate_wait_s=...) waits through 409 on 404 retry (F6).
+                        await waiter.cancel_group("g_stale")
+                        await holder.allocate(group_id="g_occupy")
+
+                        async def _release_again() -> None:
+                            await asyncio.sleep(0.15)
+                            await holder.release()
+
+                        rel2 = asyncio.create_task(_release_again())
+                        try:
+                            await waiter.reset(group_id="g_new", allocate_wait_s=2.0)
+                            assert waiter.env_index == 0
+                        finally:
+                            await rel2
                 finally:
                     await releaser
+
+                # Mixed 409 (healthy saturated shard) + 503/connection-error (dead shard):
+                # waiter still backs off and acquires the healthy shard once freed.
+                dead_srv = EnvServer(_MultiImageRLAgentEnv, num_envs=1)
+                await dead_srv.start()
+                dead_url = dead_srv.url
+                await holder.allocate(group_id="g_mixed")
+                async with EnvClient(
+                    [rl_srv.url, dead_url], allocate_wait_s=3.0
+                ) as mixed_waiter:
+                    await mixed_waiter.connect()
+                    # Stop shard B after discovery so shard A returns 409 and shard B is unreachable.
+                    await dead_srv.close()
+
+                    async def _release_mixed() -> None:
+                        await asyncio.sleep(0.15)
+                        await holder.release()
+
+                    rel3 = asyncio.create_task(_release_mixed())
+                    try:
+                        await mixed_waiter.allocate()
+                        assert mixed_waiter.env_index == 0
+                    finally:
+                        await rel3
 
         # 8. Heterogeneous env.train.envs.<name> support in EnvServer.from_cfg / from_yaml
         #    and per-env placement component resolution (env_<name> -> env fallback).
@@ -15408,6 +15471,33 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
             )
             assert slices_alpha["placement_component"] == "env"
             assert slices_beta["placement_component"] == "env_beta"
+
+            # F8: Selecting env_name resolves only that node, ignoring unset ${oc.env:...}
+            # interpolations in unrelated sibling envs.
+            from omegaconf import OmegaConf
+
+            sibling_oc = OmegaConf.create(
+                {
+                    "env": {
+                        "train": {
+                            "envs": {
+                                "alpha": {
+                                    "env_type": hetero_alpha,
+                                    "bad_path": "${oc.env:RLINF_UNSET_SIBLING_VAR_XYZ}",
+                                },
+                                "beta": {
+                                    "env_type": hetero_beta,
+                                    "total_num_envs": 1,
+                                },
+                            }
+                        }
+                    }
+                }
+            )
+            slices_sib = _YamlConfigLoader.extract_slices_from_cfg(
+                sibling_oc, split="train", env_name="beta"
+            )
+            assert slices_sib["split_dict"]["env_type"] == hetero_beta
 
             async with EnvServer.from_cfg(
                 hetero_cfg, split="train", env_name="beta"
@@ -15734,6 +15824,32 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
             validate_env_sandbox_cfg(
                 OmegaConf.create({"env": {"train": {"warm_concurrency": 0}}})
             )
+        with pytest.raises(ValueError, match="idle_timeout_s"):
+            validate_env_sandbox_cfg(
+                OmegaConf.create(
+                    {
+                        "env": {
+                            "train": {
+                                "idle_timeout_s": 60.0,
+                                "envs": {"a": {"env_type": "shell"}},
+                            }
+                        }
+                    }
+                )
+            )
+        with pytest.raises(ValueError, match="device"):
+            validate_env_sandbox_cfg(
+                OmegaConf.create(
+                    {
+                        "env": {
+                            "train": {
+                                "device": "cpu",
+                                "envs": {"a": {"env_type": "shell"}},
+                            }
+                        }
+                    }
+                )
+            )
         with pytest.raises(ValueError, match="warm_background"):
             EnvServer.from_cfg(
                 OmegaConf.create(
@@ -15866,9 +15982,49 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
                     await s_a.close()
                     await s_b.close()
 
-        # Burst under warm_background=True: queued cold callers reuse warm containers
-        # that finish while waiting on _warm_semaphore, and occupied ALLOCATED slots
-        # count against standby headroom so total boots never exceed num_envs.
+        # Burst under warm_background=True with overlapping cold + warm boots (F3):
+        # live active + standby warm sandboxes never exceed num_envs even when
+        # warm_concurrency > warm_size and cold callers overlap with background warm boots.
+        async with EnvServer(
+            ShellEnv,
+            num_envs=4,
+            sandbox=_SlowStartSandbox(0.08),
+            warm_size=2,
+            warm_background=True,
+            warm_concurrency=4,
+        ) as overlap_srv:
+            await asyncio.sleep(0.02)
+            async with EnvClient(overlap_srv.url) as overlap_root:
+                sessions = [overlap_root.new_session() for _ in range(4)]
+                try:
+                    await asyncio.gather(*(s.reset() for s in sessions))
+                    await asyncio.sleep(0.15)
+                    h = await overlap_root.health()
+                    assert h["active_envs"] == 4
+                    assert h["warm_count"] == 0
+                finally:
+                    await asyncio.gather(*(s.close() for s in sessions))
+
+        # F9: warm_size=0 without explicit warm_concurrency does NOT throttle lightweight
+        # LocalSandbox cold starts to 4.
+        active = 0
+        peak = 0
+        async with EnvServer(
+            ShellEnv,
+            num_envs=6,
+            sandbox=_SlowStartSandbox(0.08),
+            warm_size=0,
+        ) as unthrottled_srv:
+            async with EnvClient(unthrottled_srv.url) as u_root:
+                sessions = [u_root.new_session() for _ in range(6)]
+                try:
+                    await asyncio.gather(*(s.reset() for s in sessions))
+                    assert peak == 6
+                finally:
+                    await asyncio.gather(*(s.close() for s in sessions))
+
+        # Burst under warm_background=True with warm_concurrency=1: queued cold callers
+        # reuse warm containers that finish while waiting on _warm_semaphore.
         boot_count = 0
 
         class _CountingSlowSandbox(_SlowStartSandbox):
@@ -15965,7 +16121,24 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
                     await asyncio.sleep(delay)
                 return EvalResult(reward=1.0, success=True)
 
-        async with EnvServer(_TimedEnv, num_envs=1) as timed_srv:
+        async with EnvServer(_TimedEnv, num_envs=2) as timed_srv:
+            # F2: A short-timeout new_session() behind head discovery must NOT poison
+            # the shared shard HTTPClient timeout for later unlimited sessions.
+            async with EnvServer.from_endpoints([timed_srv.url]) as head_srv:
+                async with EnvClient(
+                    head_srv.url, transport="http-frame", timeout_s=None
+                ) as head_root:
+                    s_short = head_root.new_session(timeout_s=0.12)
+                    s_long = head_root.new_session(timeout_s=None)
+                    try:
+                        await s_short.reset()
+                        await s_long.reset()
+                        obs_l, *_ = await s_long.step({"delay": 0.25})
+                        assert obs_l == {"ok": True}
+                    finally:
+                        await s_short.close()
+                        await s_long.close()
+
             # Invalid timeout_s fails before allocating a server slot.
             async with EnvClient(timed_srv.url, transport="http-json") as bad_c:
                 with pytest.raises(ValueError, match="positive timeout_s"):

@@ -134,6 +134,7 @@ class EnvRuntimeManager:
         self.worker_info: Any = worker_info
         self.rank: int = rank
         self.warm_size: int = warm_size
+        self._explicit_warm_concurrency: bool = warm_concurrency is not None
         self._warm_concurrency: int = (
             self.DEFAULT_WARM_CONCURRENCY
             if warm_concurrency is None
@@ -147,6 +148,7 @@ class EnvRuntimeManager:
 
         self.warm_sandboxes_by_role: dict[str, list[Sandbox]] = {}
         self._warm_inflight_by_role: dict[str, int] = {}
+        self._cold_inflight_by_role: dict[str, int] = {}
         self._warm_semaphore: asyncio.Semaphore | None = None
         self._warm_roles: tuple[str, ...] = ()
         self.warm_refill_task: asyncio.Task[int] | None = None
@@ -252,6 +254,31 @@ class EnvRuntimeManager:
             with contextlib.suppress(Exception):
                 await sb.close()
 
+    async def _create_tracked_cold_sandbox(
+        self,
+        role: str,
+        blueprint: Sandbox,
+        *,
+        instance_id: str,
+        task: dict[str, Any] | None = None,
+    ) -> Sandbox:
+        """Create one cold sandbox while accounting for it in ``_cold_inflight_by_role``."""
+        async with self.pool.lock:
+            self._cold_inflight_by_role[role] = (
+                self._cold_inflight_by_role.get(role, 0) + 1
+            )
+        try:
+            return await self.create_sandbox_instance(
+                blueprint, instance_id=instance_id, task=task
+            )
+        finally:
+            async with self.pool.lock:
+                remaining = self._cold_inflight_by_role.get(role, 1) - 1
+                if remaining > 0:
+                    self._cold_inflight_by_role[role] = remaining
+                else:
+                    self._cold_inflight_by_role.pop(role, None)
+
     async def acquire_sandbox(
         self,
         role: str,
@@ -266,7 +293,10 @@ class EnvRuntimeManager:
             sb = await self._pop_healthy_warm_sandbox(role)
             if sb is not None:
                 return sb
-        if self.sandbox_supports_warm_pool():
+        throttle = self.sandbox_supports_warm_pool() and (
+            self.warm_size > 0 or self._explicit_warm_concurrency
+        )
+        if throttle:
             async with self._get_warm_semaphore():
                 # Re-check warm pool after acquiring a permit in case background
                 # pre-warming completed while this caller waited in the queue.
@@ -274,11 +304,11 @@ class EnvRuntimeManager:
                     sb = await self._pop_healthy_warm_sandbox(role)
                     if sb is not None:
                         return sb
-                return await self.create_sandbox_instance(
-                    blueprint, instance_id=instance_id, task=task
+                return await self._create_tracked_cold_sandbox(
+                    role, blueprint, instance_id=instance_id, task=task
                 )
-        return await self.create_sandbox_instance(
-            blueprint, instance_id=instance_id, task=task
+        return await self._create_tracked_cold_sandbox(
+            role, blueprint, instance_id=instance_id, task=task
         )
 
     async def acquire_sandboxes(
@@ -330,25 +360,19 @@ class EnvRuntimeManager:
         return self._warm_semaphore
 
     def _max_standby_for_role_locked(
-        self, role: str, target: int, *, include_pending: bool = True
+        self, role: str, target: int, *, include_queued: bool = True
     ) -> int:
-        """Cap standby warm count against pool capacity.
-
-        When ``include_pending=True`` (used before starting new background boots),
-        ``ALLOCATED`` and ``RELEASING`` slots count as occupied so bursts do not
-        launch redundant warm boots. When ``include_pending=False`` (used when an
-        already-booted warm sandbox completes), only slots already holding a live
-        sandbox for ``role`` are counted so queued cold callers can reuse it
-        instead of discarding a finished boot.
-        """
-        if include_pending:
+        """Cap standby warm count so live + in-flight + standby sandboxes stay within pool capacity."""
+        if include_queued:
             used = sum(
                 1
                 for entry in self.pool.envs
                 if entry.state is not _EnvState.FREE or role in entry.sandboxes
             )
         else:
-            used = sum(1 for entry in self.pool.envs if role in entry.sandboxes)
+            used = sum(
+                1 for entry in self.pool.envs if role in entry.sandboxes
+            ) + self._cold_inflight_by_role.get(role, 0)
         return min(target, max(0, len(self.pool.envs) - used))
 
     async def fill_warm_pool(self, target: int, *, raise_on_error: bool = True) -> int:
@@ -404,7 +428,7 @@ class EnvRuntimeManager:
                         released_inflight = True
                         role_pool = self.warm_sandboxes_by_role.setdefault(role, [])
                         max_live_standby = self._max_standby_for_role_locked(
-                            role, target, include_pending=False
+                            role, target, include_queued=False
                         )
                         if not self.closed and len(role_pool) < max_live_standby:
                             role_pool.append(sb)
@@ -925,6 +949,13 @@ class EnvRuntimeManager:
                     return idx, fn
         return None
 
+    @staticmethod
+    def tool_layers(env_obj: Any, env_layers: Sequence[Any]) -> tuple[Any, ...]:
+        """Return the ordered wrapper chain from outermost wrapper to inner env."""
+        if env_obj is None:
+            return ()
+        return tuple(_EnvInspector.walk_chain(env_obj, layers=env_layers))
+
     async def resolve_entry_tools(
         self,
         entry: _HostedEnv,
@@ -938,7 +969,7 @@ class EnvRuntimeManager:
         """
         if env_obj is None:
             return []
-        layers = tuple(env_layers) if env_layers else (env_obj,)
+        layers = self.tool_layers(env_obj, env_layers)
         found = self._find_tool_hook_layer(layers, "list_tools")
         if found is None:
             return [
@@ -1024,7 +1055,7 @@ class EnvRuntimeManager:
     ) -> Any:
         """Dispatch a tool call across outer wrapper ``@tool``s and the outermost ``call_tool()`` hook."""
         norm_args = ToolSpec.normalize_arguments(arguments, tool_name=tool_name)
-        layers = tuple(env_layers) if env_layers else (env_obj,)
+        layers = self.tool_layers(env_obj, env_layers)
         found = self._find_tool_hook_layer(layers, "call_tool")
         if found is None:
             _, result = await self._call_static_tool(
@@ -1374,24 +1405,30 @@ class EnvRuntimeManager:
             needs_refill = False
             for role, sb in td.sandboxes.items():
                 recycled = False
-                role_pool = self.warm_sandboxes_by_role.get(role)
-                if (
-                    can_recycle
-                    and sb.is_recyclable()
-                    and not self.closed
-                    and (len(role_pool) if role_pool is not None else 0)
-                    < self.warm_size
-                    and await sb.health()
-                ):
-                    try:
-                        await sb.reset()
-                        async with self.pool.lock:
-                            role_pool = self.warm_sandboxes_by_role.setdefault(role, [])
-                            if not self.closed and len(role_pool) < self.warm_size:
-                                role_pool.append(sb)
-                                recycled = True
-                    except Exception:
-                        recycled = False
+                if can_recycle and sb.is_recyclable() and not self.closed:
+                    async with self.pool.lock:
+                        role_pool = self.warm_sandboxes_by_role.get(role)
+                        max_standby = self._max_standby_for_role_locked(
+                            role, self.warm_size, include_queued=False
+                        )
+                        has_room = (
+                            len(role_pool) if role_pool is not None else 0
+                        ) < max_standby
+                    if has_room and await sb.health():
+                        try:
+                            await sb.reset()
+                            async with self.pool.lock:
+                                role_pool = self.warm_sandboxes_by_role.setdefault(
+                                    role, []
+                                )
+                                max_standby = self._max_standby_for_role_locked(
+                                    role, self.warm_size, include_queued=False
+                                )
+                                if not self.closed and len(role_pool) < max_standby:
+                                    role_pool.append(sb)
+                                    recycled = True
+                        except Exception:
+                            recycled = False
                 if not recycled:
                     try:
                         await sb.close()

@@ -2956,6 +2956,8 @@ def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
         "process",
         "sandbox",
         "endpoint",
+        "device",
+        "idle_timeout_s",
         "warm_size",
         "warm_background",
         "warm_concurrency",

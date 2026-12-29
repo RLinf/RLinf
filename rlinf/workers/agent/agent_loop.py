@@ -286,13 +286,6 @@ class AgentLoopWorker(Worker):
         """Return the ``group_id`` bound to the current rollout task, if any."""
         return self._group_id_binding.get()
 
-    @property
-    def env_endpoints(self) -> dict[str, Union[str, Sequence[str]]]:
-        """Return named ``{env_name: endpoint}`` mapping when configured for multi-env runs."""
-        if isinstance(self.env_endpoint, Mapping):
-            return dict(self.env_endpoint)
-        return {}
-
     @staticmethod
     def _normalize_env_urls(target: Union[str, Sequence[str]]) -> tuple[str, ...]:
         """Normalize a single URL or URL sequence into a hashable cache key."""
@@ -384,9 +377,12 @@ class AgentLoopWorker(Worker):
         from rlinf.envs.serving.client import EnvClient
 
         target = self._resolve_env_target(endpoint=endpoint, env_name=env_name)
-        bound_group_id = group_id if group_id is not None else self.current_group_id
-        if bound_group_id is not None:
-            self._group_env_targets.setdefault(bound_group_id, set()).add(
+        active_group_id = self.current_group_id
+        bound_group_id = group_id if group_id is not None else active_group_id
+        # Only track targets for active group-runner groups (cleaned in their finally:),
+        # avoiding leaks when callers pass ad-hoc group_id outside a group runner.
+        if active_group_id is not None and bound_group_id == active_group_id:
+            self._group_env_targets.setdefault(active_group_id, set()).add(
                 self._normalize_env_urls(target)
             )
         root = self._get_env_root_client(target, transport)
@@ -534,7 +530,20 @@ class AgentLoopWorker(Worker):
                 target_urls[0] if len(target_urls) == 1 else target_urls
             )
             try:
-                root = self._get_env_root_client(target, "auto")
+                # Reuse any already-open root client matching target_urls (regardless of
+                # transport mode) so cancel_group() does not open a duplicate pool.
+                root: Optional["EnvClient[Any]"] = None
+                try:
+                    loop_map = self._env_root_clients.get(asyncio.get_running_loop())
+                except RuntimeError:
+                    loop_map = None
+                if loop_map:
+                    for (cached_urls, _), candidate in loop_map.items():
+                        if cached_urls == target_urls and not candidate.closed:
+                            root = candidate
+                            break
+                if root is None:
+                    root = self._get_env_root_client(target, "auto")
                 if root is not None:
                     await root.cancel_group(group_id)
                 else:

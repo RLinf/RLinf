@@ -1230,7 +1230,7 @@ class TestAgentLoopEnvServerIntegration:
         )
         ctrl_ext = RunnerEnvServer(cfg_ext, split="train")
         assert ctrl_ext.start() == "http://127.0.0.1:9999"
-        assert ctrl_ext.server is None
+        assert not ctrl_ext._servers
 
         # 2. Config with env.train.env_type + sandboxes starts and stops a managed EnvServer cleanly.
         reg_name = f"demo_lc_agent_{uuid4().hex[:8]}"
@@ -1250,7 +1250,7 @@ class TestAgentLoopEnvServerIntegration:
             )
             ctrl = RunnerEnvServer(cfg_managed, split="train")
             endpoint = ctrl.start()
-            assert ctrl.server is not None
+            assert None in ctrl._servers
             try:
                 assert isinstance(endpoint, str) and endpoint.startswith("http://")
                 with EnvClient(endpoint).sync() as client:
@@ -1259,7 +1259,7 @@ class TestAgentLoopEnvServerIntegration:
                     assert client.evaluate().reward == 1.0
             finally:
                 ctrl.stop()
-            assert ctrl.server is None and ctrl.endpoint is None
+            assert not ctrl._servers and ctrl.endpoint is None
 
             # 3. Multi-node cluster.num_nodes > 1 without placement.env or external endpoint fails fast.
             cfg_multi = OmegaConf.create(
@@ -1513,9 +1513,8 @@ class TestAgentLoopEnvServerIntegration:
                 assert isinstance(endpoints, dict)
                 assert set(endpoints) == {"alpha", "beta"}
                 assert endpoints["beta"] == ext_beta_url
-                assert ctrl.server is None
-                assert set(ctrl.servers) == {"alpha"}
-                assert ctrl.endpoints == endpoints
+                assert set(ctrl._servers) == {"alpha"}
+                assert ctrl.endpoint == endpoints
 
                 async def _run_multi_env() -> None:
                     from rlinf.envs import EnvClient
@@ -1530,7 +1529,28 @@ class TestAgentLoopEnvServerIntegration:
                         env_endpoint=endpoints,
                     )
                     try:
-                        assert worker.env_endpoints == endpoints
+                        assert worker.env_endpoint == endpoints
+
+                        # F7: Ad-hoc open_env(group_id=...) outside a group runner must
+                        # not leak keys into _group_env_targets, and _cancel_env_group
+                        # reuses an existing non-auto root client instead of spawning "auto".
+                        async with worker.open_env(
+                            env_name="alpha", group_id="adhoc", transport="http-json"
+                        ) as adhoc_env:
+                            await adhoc_env.reset(options={"id": "adhoc"})
+                        assert not worker._group_env_targets
+                        loop = asyncio.get_running_loop()
+                        before_keys = set(worker._env_root_clients[loop].keys())
+                        await worker._cancel_env_group("adhoc")
+                        assert (
+                            worker._normalize_env_urls(endpoints["alpha"]),
+                            "auto",
+                        ) not in worker._env_root_clients[loop]
+                        # Cleanly remove beta fallback root if _cancel_env_group touched beta.
+                        assert (
+                            worker._normalize_env_urls(endpoints["alpha"]),
+                            "http-json",
+                        ) in before_keys
 
                         # Validation errors on ambiguous / unknown env_name.
                         with pytest.raises(ValueError, match="Multiple EnvServer"):
@@ -1617,7 +1637,7 @@ class TestAgentLoopEnvServerIntegration:
                     asyncio.run(_run_multi_env())
                 finally:
                     ctrl.stop()
-                assert not ctrl.servers and ctrl.endpoint is None
+                assert not ctrl._servers and ctrl.endpoint is None
 
                 # 2. Partial-failure rollback stops already-started server cleanly.
                 cfg_bad_second = OmegaConf.create(
@@ -1638,7 +1658,7 @@ class TestAgentLoopEnvServerIntegration:
                 ctrl_bad = RunnerEnvServer(cfg_bad_second, split="train")
                 with pytest.raises(ValueError, match="endpoint.*env_type"):
                     ctrl_bad.start()
-                assert not ctrl_bad.servers and ctrl_bad.endpoint is None
+                assert not ctrl_bad._servers and ctrl_bad.endpoint is None
 
                 # 3. Mode-level endpoint rejected alongside envs, and multi-node hints env_<name>.
                 cfg_mode_ep = OmegaConf.create(

@@ -39,6 +39,7 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import math
 import random
 import threading
 import time
@@ -291,10 +292,11 @@ class EnvClient(Generic[EnvT]):
         if (
             isinstance(allocate_wait_s, bool)
             or not isinstance(allocate_wait_s, (int, float))
+            or not math.isfinite(allocate_wait_s)
             or allocate_wait_s < 0
         ):
             raise ValueError(
-                f"Expected non-negative allocate_wait_s, got {allocate_wait_s!r}."
+                f"Expected finite non-negative allocate_wait_s, got {allocate_wait_s!r}."
             )
         self._seed_urls: list[str] = seed_urls
         self._requested_env_index: int | None = (
@@ -790,7 +792,7 @@ class EnvClient(Generic[EnvT]):
                     transport=self._transport,
                     compression=self._compression,
                     device=self._device if HTTPServer.has_torch() else None,
-                    timeout_s=self._timeout_s,
+                    timeout_s=self._root_client._timeout_s,
                 )
             self._shared_clients[normalized] = client
         return client
@@ -1379,9 +1381,12 @@ class EnvClient(Generic[EnvT]):
         if wait_s is not None and (
             isinstance(wait_s, bool)
             or not isinstance(wait_s, (int, float))
+            or not math.isfinite(wait_s)
             or wait_s < 0
         ):
-            raise ValueError(f"Expected non-negative wait_s or None, got {wait_s!r}.")
+            raise ValueError(
+                f"Expected finite non-negative wait_s or None, got {wait_s!r}."
+            )
         effective_wait_s = self._allocate_wait_s if wait_s is None else float(wait_s)
         if self._is_closing():
             raise RuntimeError("EnvClient has been closed.")
@@ -1458,6 +1463,7 @@ class EnvClient(Generic[EnvT]):
             tried_urls: set[str] = set()
             unavailable_tried_urls: set[str] = set()
             refreshed = False
+            saw_busy_409 = False
             wait_deadline = (
                 time.monotonic() + effective_wait_s if effective_wait_s > 0.0 else None
             )
@@ -1478,6 +1484,8 @@ class EnvClient(Generic[EnvT]):
                         unavailable_tried_urls.add(target_url)
                         saw_unavailable = True
                         continue
+                    if isinstance(attempt_err, RPCError) and attempt_err.status == 409:
+                        saw_busy_409 = True
                     self._shard_free_envs[target_url] = 0
                     if idx + 1 >= len(candidates):
                         break
@@ -1505,12 +1513,9 @@ class EnvClient(Generic[EnvT]):
                     ]
                     if candidates:
                         continue
-                # Optional jittered backoff on 409 slot saturation (including group_pinned shards).
-                if (
-                    wait_deadline is not None
-                    and isinstance(last_retryable, RPCError)
-                    and last_retryable.status == 409
-                ):
+                # Optional jittered backoff on 409 slot saturation (including group_pinned
+                # shards and mixed busy+unavailable multi-shard clusters).
+                if wait_deadline is not None and saw_busy_409:
                     remaining_wait = wait_deadline - time.monotonic()
                     if remaining_wait > 0.0:
                         sleep_s = min(
@@ -1523,6 +1528,7 @@ class EnvClient(Generic[EnvT]):
                         tried_urls.clear()
                         unavailable_tried_urls.clear()
                         refreshed = False
+                        saw_busy_409 = False
                         candidates = self._candidate_allocation_urls(group_id=group_id)
                         if candidates:
                             continue
@@ -1670,6 +1676,7 @@ class EnvClient(Generic[EnvT]):
                         alloc, allocated_now = await self._ensure_allocated(
                             group_id=effective_group_id,
                             stale_allocation=alloc,
+                            wait_s=allocate_wait_s,
                         )
                         continue
                     await self._clear_stale_allocation(alloc)
@@ -1720,7 +1727,15 @@ class EnvClient(Generic[EnvT]):
             {"action": action},
             timeout_s=self._resolve_call_timeout(timeout_s),
         )
-        return reply["result"]
+        result = reply["result"]
+        if (
+            reply.get("obs_kind") == "tool_result"
+            and isinstance(result, (tuple, list))
+            and result
+            and isinstance(result[0], Mapping)
+        ):
+            return (ToolResult.from_dict(result[0]), *result[1:])
+        return result
 
     async def prepare_actions(
         self, raw_chunk_actions: Any, context: ActionContext

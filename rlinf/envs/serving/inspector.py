@@ -986,12 +986,44 @@ class _YamlConfigLoader:
                 f"Expected 'env.{split}' section in {source}; found keys "
                 f"{list(env_node.keys())}."
             )
-        raw_split = OmegaConf.to_container(split_node, resolve=True)
-        if not isinstance(raw_split, dict):
-            raise ValueError(f"Expected mapping at env.{split} in {source}.")
-        split_dict, config_path = cls._resolve_split_slice(
-            raw_split, source=source, split=split, env_name=env_name
-        )
+        # Select the target node before resolving interpolations so unrelated sibling
+        # entries under env.<split>.envs with node-specific ${oc.env:...} stay untouched.
+        envs_node = OmegaConf.select(split_node, "envs", default=None)
+        if env_name is None:
+            if envs_node is not None:
+                names = (
+                    list(envs_node.keys())
+                    if OmegaConf.is_dict(envs_node)
+                    else envs_node
+                )
+                raise ValueError(
+                    f"env.{split} in {source} defines heterogeneous environments under "
+                    f"env.{split}.envs ({names}); pass env_name=... to select one."
+                )
+            target_node = split_node
+            config_path = f"env.{split}"
+        else:
+            if not isinstance(env_name, str) or not env_name.strip():
+                raise ValueError(
+                    f"Expected non-empty string env_name, got {env_name!r}."
+                )
+            if not OmegaConf.is_dict(envs_node) or env_name not in envs_node:
+                available = (
+                    list(envs_node.keys()) if OmegaConf.is_dict(envs_node) else None
+                )
+                raise ValueError(
+                    f"Expected 'env.{split}.envs.{env_name}' section in {source}; "
+                    f"found keys {available}."
+                )
+            target_node = envs_node[env_name]
+            if not OmegaConf.is_dict(target_node):
+                raise ValueError(
+                    f"Expected mapping at env.{split}.envs.{env_name} in {source}."
+                )
+            config_path = f"env.{split}.envs.{env_name}"
+        split_dict = OmegaConf.to_container(target_node, resolve=True)
+        if not isinstance(split_dict, dict):
+            raise ValueError(f"Expected mapping at {config_path} in {source}.")
 
         sandboxes_node = OmegaConf.select(cfg, "sandboxes", default=None)
         sandboxes = (
@@ -1058,7 +1090,6 @@ class _YamlConfigLoader:
             "stage_num": max(1, int(stage_num_raw if stage_num_raw is not None else 1)),
             "policy_setup": policy_setup,
             "placement_component": placement_component,
-            "has_env_placement": placement_component is not None,
         }
 
     @staticmethod
@@ -1158,5 +1189,4 @@ class _YamlConfigLoader:
             "stage_num": max(1, int(stage_raw if stage_raw is not None else 1)),
             "policy_setup": policy_setup,
             "placement_component": placement_component,
-            "has_env_placement": placement_component is not None,
         }

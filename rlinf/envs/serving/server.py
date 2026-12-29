@@ -1187,9 +1187,10 @@ class EnvServer(Generic[EnvT]):
         if entry.cached_tools is not None:
             tools_list = [dict(spec) for spec in entry.cached_tools]
         elif entry.env is not None:
+            layers = self._runtime.tool_layers(entry.env, entry.env_layers)
             tools_list = [
                 spec.to_mcp_dict()
-                for spec in ToolSpec.collect(entry.env, layers=entry.env_layers)
+                for spec in ToolSpec.collect(entry.env, layers=layers)
             ]
         else:
             tools_list = []
@@ -1340,6 +1341,15 @@ class EnvServer(Generic[EnvT]):
 
         async def _op(snap: _EnvOpSnapshot) -> dict[str, Any]:
             result = await self._runtime.call_env_step(snap.entry, snap.env, action)
+            if (
+                isinstance(result, tuple)
+                and result
+                and isinstance(result[0], ToolResult)
+            ):
+                return {
+                    "result": (result[0].to_dict(), *result[1:]),
+                    "obs_kind": "tool_result",
+                }
             return {"result": result}
 
         return await self._runtime.run_env_op(client_id, env_index, _op)
