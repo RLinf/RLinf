@@ -1036,6 +1036,43 @@ def test_watchdog_stops_service_after_worker_death():
                 child.kill()
 
 
+async def _check_sender_setup_failure(rank: int, client: WteHttpClient, phase: str):
+    loop = asyncio.get_running_loop()
+    submit = loop.run_in_executor
+    operations = iter(("start", "transfer", "finish"))
+
+    def fail_submission(*args):
+        if next(operations) == phase:
+            raise RuntimeError(f"{phase} failed")
+        return submit(*args)
+
+    with ExitStack() as stack:
+        stream = None
+        if rank == 0:
+            if phase == "record_event":
+                stream = torch.Stream(device="cpu")
+                platform = stack.enter_context(patch.object(Worker, "torch_platform"))
+                platform.current_stream.return_value.record_event.side_effect = (
+                    RuntimeError("record_event failed")
+                )
+            else:
+                stack.enter_context(
+                    patch.object(loop, "run_in_executor", fail_submission)
+                )
+        with pytest.raises(
+            RuntimeError, match="Another FSDP rank" if rank else f"{phase} failed"
+        ):
+            await sync_fsdp_buckets(
+                [client] if rank == 0 else [],
+                BucketWeightSyncer(8, None, "cpu"),
+                {"w": torch.ones(1)},
+                ["w"],
+                1,
+                transfer_stream=stream,
+                broadcast=(lambda bucket: None) if rank == 0 else None,
+            )
+
+
 def _run_sender(rank: int, rendezvous: Path) -> None:
     dist.init_process_group(
         "gloo",
@@ -1179,6 +1216,9 @@ def _run_sender(rank: int, rendezvous: Path) -> None:
                         broadcast=broadcast if rank == 0 else None,
                     )
                 )
+
+            for phase in ("start", "record_event", "transfer", "finish"):
+                asyncio.run(_check_sender_setup_failure(rank, client, phase))
 
             # The first send must already be running during the next gather.
             started, gathered = Event(), Event()

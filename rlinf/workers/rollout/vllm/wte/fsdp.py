@@ -18,8 +18,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from collections.abc import Callable
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from typing import TYPE_CHECKING
 
 import torch
@@ -177,14 +177,24 @@ async def sync_fsdp_buckets(
     _check_bucket_plan(state_dict, names, syncer, version)
     loop = asyncio.get_running_loop()
     pending: asyncio.Future[None] | None = None
+    error: Exception | None = None
 
     # Ranks without receivers follow the same schedule as the broadcaster.
     overlap_ipc = broadcast is None and bool(clients)
     transmit = clients[0].update_weights if overlap_ipc else broadcast
 
+    @contextmanager
+    def capture_setup_error() -> Iterator[None]:
+        # A sender can fail before it has a future. Report this at the same
+        # collective as an executor failure so every rank stops together.
+        nonlocal error
+        try:
+            yield
+        except Exception as exc:
+            error = exc
+
     async def wait_for_send() -> None:
-        nonlocal pending
-        error = None
+        nonlocal pending, error
         if pending is not None:
             try:
                 # Cancelling the coroutine cannot stop the executor thread.
@@ -235,7 +245,8 @@ async def sync_fsdp_buckets(
         if first_bucket or overlap_ipc:
             await wait_for_send()
             first_bucket = False
-        submit_bucket(bucket)
+        with capture_setup_error():
+            submit_bucket(bucket)
         if not overlap_ipc:
             # NCCL forbids concurrent launches from the broadcast thread
             # and the next FSDP gather on the same device.
@@ -255,7 +266,8 @@ async def sync_fsdp_buckets(
     # Overlap startup with the first gather. Every rank checks the result before
     # sending its first bucket, including ranks with no local receiver.
     if clients:
-        pending = loop.run_in_executor(None, start)
+        with capture_setup_error():
+            pending = loop.run_in_executor(None, start)
     try:
         # AsyncAgentRunner uses the learner's global step as the rollout version.
         await syncer.sync(
@@ -270,7 +282,8 @@ async def sync_fsdp_buckets(
 
         # A failed commit must also fail ranks with no local receiver.
         if clients:
-            pending = loop.run_in_executor(None, finish)
+            with capture_setup_error():
+                pending = loop.run_in_executor(None, finish)
         await wait_for_send()
     except BaseException:
         # A local staging failure can interrupt a bucket between two gathers.
