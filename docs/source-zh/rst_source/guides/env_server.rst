@@ -86,21 +86,51 @@
        total_num_envs: 16
        sandbox: {app: webapp, db: postgres}
 
-对于依靠镜像默认入口启动守护进程的服务容器，需设置 ``keep_entrypoint: true``，并可通过 ``readiness_probe``\ （支持 TCP、HTTP 或 exec 探测）和 ``start_timeout_s`` 等待服务就绪。对于启动较慢的镜像，可在环境块下设置 ``warm_background: true``，让备用容器在后台并发预热而不阻塞服务启动。
+映射端口默认绑定到宿主机回环地址；若容器之间需要通过映射端口互访，请将 ``publish_host`` 设为容器可路由的地址。
 
-容器沙箱还支持透传宿主机 ``devices``、额外 ``volumes``、Linux 权限（``cap_add``）与 ``shm_size``。映射端口默认绑定到宿主机回环地址；若容器之间需要通过映射端口互访，请将 ``publish_host`` 设为容器可路由的地址。
+.. dropdown:: 服务容器与容器内虚拟机选项（就绪探针、设备透传与后台预热）
+
+   配置守护进程服务或容器内虚拟机（如 OSWorld Docker-in-KVM）时，保留镜像默认入口，配置 ``tcp``、``http`` 或 ``exec`` 就绪探针，按需透传宿主机设备与挂载卷，并开启后台预热以免阻塞服务启动：
+
+   .. code-block:: yaml
+
+      sandboxes:
+        osworld_vm:
+          type: container
+          image: "happysixd/osworld-docker:latest"
+          network: true
+          keep_entrypoint: true
+          ports: {api: 5000, vnc: 8006}
+          devices: ["/dev/kvm"]
+          volumes:
+            - "/data/Ubuntu.qcow2:/System.qcow2:ro"
+            - "/dev/shm:/storage:rw"
+          cap_add: ["NET_ADMIN"]
+          shm_size: "2g"
+          readiness_probe:
+            type: http
+            port: api
+            path: /screenshot
+          start_timeout_s: 60
+      env:
+        train:
+          env_type: osworld
+          total_num_envs: 16
+          warm_size: 8
+          warm_background: true
+          sandbox: osworld_vm
 
 在单机多卡上分布运行多个模拟器实例时，可在 ``process`` 沙箱（或环境块下的 ``process`` 配置）中设置 ``isolate_device: true``，让每个子进程只看到分配给自己的 GPU 与 EGL 设备。
 
 像 ``maniskill`` 这类批量模拟器配置可直接通过 ``rlinf train`` 启动；像 ``shell`` 这类单实例 Agent 配置请用 ``rlinf env serve --config my_config.yaml --split eval`` 启动并通过 Python 客户端连接。
 
-对于内部已自行管理多进程池的单场景 CPU 模拟器（如 LIBERO、CALVIN、RoboCasa），无需再套一层 ``process`` 沙箱；要调整内部工作进程的线程数、绑核或 RPC 超时，直接在该环境块下配置 ``process`` 选项即可。
+内部已自行管理多进程池的单场景 CPU 模拟器（如 LIBERO、CALVIN、RoboCasa）无需再套一层 ``process`` 沙箱；要调整内部工作进程的线程数、绑核或 RPC 超时，直接在该环境块下配置 ``process`` 选项即可。
 
 解释器启动期生效的环境变量（如 ``PYTHONUTF8`` 或 ``LD_LIBRARY_PATH``）需写在 manifest 的 ``env_vars`` 字段中，以便在启动独立解释器前注入；``process.env_vars`` 与 ``process.cwd`` 在子进程启动后、环境构造前生效。
 
 如需挂载自定义服务端 wrapper（位于 ``process`` 沙箱外侧，卸载重启子进程时可保留状态），可在环境块下通过 ``wrappers`` 列表声明目标类与参数，或在 Python 中传给 ``EnvClient.launch``。
 
-具身配置中的 ``video_cfg``、``data_collection`` 与 ``delay_sampler`` 开启时会自动转为对应 wrapper。除非在配置中开启，通过 ``rlinf env serve`` 启动的常驻服务不会额外附加 wrapper；实际挂载的 wrapper 会打印在启动日志并暴露在 ``client.wrappers`` 中。
+具身配置中的 ``video_cfg``、``data_collection`` 与 ``delay_sampler`` 开启时会自动转为对应 wrapper。启用的 wrapper 会打印在 ``rlinf env serve`` 的启动日志并暴露在 ``client.wrappers`` 中。
 
 如需接入已启动的常驻环境服务，将 ``env.train.endpoint``\ （或 ``env.eval.endpoint``）设为对应 HTTP 地址。跨节点带宽受限时，可将 ``env.train.transport_compression`` 设为 ``lz4`` 或 ``zstd``。
 
@@ -187,7 +217,7 @@
 
    同时开启训练与评测时，切勿共用顶层 ``env.endpoint``。请分别配置 ``env.train.endpoint`` 与 ``env.eval.endpoint``，避免训练和评测客户端争抢同一批托管实例。
 
-训练进程正常结束或异常退出时都会主动关闭环境 worker，并立即释放常驻服务上的实例。常驻服务默认不会自动回收空闲实例；若需在进程异常崩溃或被 SIGKILL 强杀后自动回收，请在服务端通过 ``rlinf env serve --idle-timeout <秒数>``、``EnvServer(..., idle_timeout_s=...)`` 或服务端 YAML 配置中的 ``env.<split>.idle_timeout_s`` 设置空闲超时时间。
+训练进程正常结束或异常退出时都会主动关闭环境 worker，并立即释放常驻服务上的实例。常驻服务默认不会自动回收空闲实例；若需在客户端崩溃或强杀后自动回收，请通过 ``rlinf env serve --idle-timeout <秒数>``、``EnvServer(..., idle_timeout_s=...)`` 或服务端 YAML 中的 ``env.<split>.idle_timeout_s`` 设置空闲超时。
 
 延伸阅读
 --------

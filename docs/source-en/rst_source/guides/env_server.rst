@@ -86,9 +86,39 @@ For multi-sandbox agent tasks, enable networking and expose ports under ``sandbo
        total_num_envs: 16
        sandbox: {app: webapp, db: postgres}
 
-Set ``keep_entrypoint: true`` on service containers that start a daemon via their image entrypoint, and configure ``readiness_probe`` (TCP, HTTP, or exec) with ``start_timeout_s`` to wait until the service accepts requests. For slow-booting images, add ``warm_background: true`` under the environment block so standby containers pre-warm concurrently in the background without delaying server startup.
+Published ports bind host loopback by default; set ``publish_host`` to a container-routable address when one container connects to another through its published port.
 
-Container sandboxes also support host ``devices``, extra ``volumes``, Linux capabilities (``cap_add``), and ``shm_size``. Published ports bind host loopback by default; set ``publish_host`` to a container-routable address when one container connects to another through its published port.
+.. dropdown:: Service and VM-in-container options (readiness probes, devices, and background warm pools)
+
+   For service daemons or VM-in-container workloads (such as OSWorld Docker-in-KVM), keep the image's default entrypoint, configure a ``tcp``, ``http``, or ``exec`` readiness probe, pass host devices or volumes, and enable background pre-warming so server startup does not block:
+
+   .. code-block:: yaml
+
+      sandboxes:
+        osworld_vm:
+          type: container
+          image: "happysixd/osworld-docker:latest"
+          network: true
+          keep_entrypoint: true
+          ports: {api: 5000, vnc: 8006}
+          devices: ["/dev/kvm"]
+          volumes:
+            - "/data/Ubuntu.qcow2:/System.qcow2:ro"
+            - "/dev/shm:/storage:rw"
+          cap_add: ["NET_ADMIN"]
+          shm_size: "2g"
+          readiness_probe:
+            type: http
+            port: api
+            path: /screenshot
+          start_timeout_s: 60
+      env:
+        train:
+          env_type: osworld
+          total_num_envs: 16
+          warm_size: 8
+          warm_background: true
+          sandbox: osworld_vm
 
 Set ``isolate_device: true`` on a ``process`` sandbox (or under an environment's ``process`` block) when spreading multiple simulator instances across GPUs on one host so each child process sees only its assigned GPU and EGL device.
 
@@ -100,7 +130,7 @@ Set interpreter startup variables such as ``PYTHONUTF8`` or ``LD_LIBRARY_PATH`` 
 
 To attach custom server-side wrappers (outside any ``process`` sandbox so stateful wrappers survive offload respawns), add a ``wrappers`` list under the environment block with each wrapper's ``target`` and keyword arguments, or pass them directly to ``EnvClient.launch``.
 
-Standard embodied blocks (``video_cfg``, ``data_collection``, and ``delay_sampler``) become server-side wrappers automatically when enabled in YAML. Resident servers launched via ``rlinf env serve`` attach no wrappers unless enabled in config and report active wrappers in the startup banner and ``client.wrappers``.
+Standard embodied blocks (``video_cfg``, ``data_collection``, and ``delay_sampler``) become server-side wrappers automatically when enabled in YAML. Active wrappers appear in the ``rlinf env serve`` startup banner and ``client.wrappers``.
 
 To attach to an existing resident server, set ``env.train.endpoint`` (or ``env.eval.endpoint``) to its HTTP URL. On low-bandwidth cross-node links, set ``env.train.transport_compression`` to ``lz4`` or ``zstd``.
 
