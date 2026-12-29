@@ -15,6 +15,7 @@
 import asyncio
 import os
 import time
+from collections import Counter
 from typing import Any, Optional
 
 import torch
@@ -23,19 +24,23 @@ from omegaconf.dictconfig import DictConfig
 from torch.utils.data import Dataset, RandomSampler, SequentialSampler
 from torchdata.stateful_dataloader import StatefulDataLoader
 
+from rlinf.config import normalize_disk_offload_cfg
 from rlinf.data.schema.reasoning_requests import build_rollout_requests_from_batch
 from rlinf.data.schema.reasoning_results import (
     DiscardedGroup,
     GroupDelivery,
     GroupMetadata,
+    PayloadRef,
 )
 from rlinf.scheduler import Channel, Worker
 from rlinf.utils.down_sampling import rewards_all_equal
 from rlinf.utils.runner_utils import local_mkdir_safe
-from rlinf.workers.rollout.session_server.payload import payload_channel_for
-from rlinf.workers.rollout.session_server.payload_disk_store import (
+from rlinf.workers.rollout.session_server.disk_store import (
     AsyncPayloadBlobCleaner,
+    DiskOffloadCoordinator,
+    RestorableGroupEntry,
 )
+from rlinf.workers.rollout.session_server.payload import payload_channel_for
 
 
 class RolloutBuffer:
@@ -111,6 +116,22 @@ class RolloutBuffer:
         # whether issued yet or not. A resume-relevant quantity, so it is
         # a process-local counter rather than dataloader state.
         self.num_samples_fetched = 0
+        # Cumulative monotonic fetched-sample cursor across resumes, saved
+        # beside data.pt in buffer_cursor.json for exact persisted-group dedup.
+        self.total_samples_fetched = 0
+        # Multi-epoch skip multiset populated on resume ONLY for recovered
+        # groups whose fetch_seq >= fetched_at_ckpt.
+        self._recovered_skip_counts: Counter[int] = Counter()
+        # Optional release priority override for restored groups so an
+        # interrupted step K+1 batch is re-dispatched first.
+        self._release_priority: dict[int, tuple[int, int, int]] = {}
+        # Monotonic fetch sequence number of every active issued/buffered group.
+        self._group_fetch_seqs: dict[int, int] = {}
+        # Restored group accounting so process-local checkpoint skip logs count
+        # only samples fetched in this process (never negative after resume).
+        self._restored_group_ids: set[int] = set()
+        self._num_restored_groups = 0
+        self._num_restored_dropped = 0
         # Version of the release request waiting for a full batch.
         self.pending_release_version: Optional[int] = None
         self.next_group_id = 0
@@ -256,7 +277,11 @@ class RolloutBuffer:
             )
 
     def issue_group(
-        self, sample_idx: int, task_name: Optional[str]
+        self,
+        sample_idx: int,
+        task_name: Optional[str],
+        *,
+        fetch_seq: Optional[int] = None,
     ) -> tuple[int, Optional[int]]:
         """Reserve the next group id and its issue-time loaded version.
 
@@ -271,10 +296,85 @@ class RolloutBuffer:
         self.group_tasks[group_id] = task_name
         self._step_issued_groups += 1
         task["group_sample_indices"][group_id] = sample_idx
+        if fetch_seq is not None:
+            self._group_fetch_seqs[group_id] = int(fetch_seq)
         issue_version = self._min_loaded_version() if self.loaded_versions else None
         if issue_version is not None:
             task["issue_versions"][group_id] = issue_version
         return group_id, issue_version
+
+    def pending_group_tracking_info(
+        self, group_id: Optional[int]
+    ) -> Optional[tuple[Optional[str], int, int, Optional[int]]]:
+        """Return ``(task_name, sample_idx, fetch_seq, issue_version)`` before ``record_result``."""
+        if group_id is None or group_id not in self.group_tasks:
+            return None
+        task_name = self.group_tasks[group_id]
+        task = self.tasks.get(task_name)
+        if task is None:
+            return None
+        sample_idx = task["group_sample_indices"].get(group_id)
+        fetch_seq = self._group_fetch_seqs.get(group_id)
+        if sample_idx is None or fetch_seq is None:
+            return None
+        return (
+            task_name,
+            int(sample_idx),
+            int(fetch_seq),
+            task["issue_versions"].get(group_id),
+        )
+
+    @property
+    def recovered_skip_count(self) -> int:
+        """Total remaining sample skip credits from resumed persisted groups."""
+        return sum(self._recovered_skip_counts.values())
+
+    def should_skip_recovered_sample(self, sample_idx: int) -> bool:
+        """Consume one dedup skip credit if ``sample_idx`` was already recovered."""
+        remaining = self._recovered_skip_counts.get(sample_idx, 0)
+        if remaining <= 0:
+            return False
+        if remaining == 1:
+            del self._recovered_skip_counts[sample_idx]
+        else:
+            self._recovered_skip_counts[sample_idx] = remaining - 1
+        return True
+
+    def restore_group(
+        self,
+        metadata: GroupMetadata,
+        *,
+        sample_idx: int,
+        fetch_seq: int,
+        issue_version: Optional[int],
+        priority_rank: tuple[int, int, int],
+        fetched_at_ckpt: int,
+    ) -> None:
+        """Restore one persisted completed group directly into the buffer.
+
+        Accepts all validated groups even when the restored count exceeds
+        ``max_buffered_groups``; existing admission checks then naturally pause
+        new prompt dispatch until the actor drains the recovered backlog.
+        """
+        group_id = metadata.group_id
+        if group_id is None:
+            raise ValueError("Cannot restore a persisted group without a group_id.")
+        task = self._task(metadata.task_name)
+        task["num_issued_groups"] += 1
+        task["num_finished_groups"] += 1
+        task["buffer"][group_id] = (metadata, None)
+        task["group_sample_indices"][group_id] = int(sample_idx)
+        if issue_version is not None:
+            task["issue_versions"][group_id] = int(issue_version)
+        self._group_fetch_seqs[group_id] = int(fetch_seq)
+        self._release_priority[group_id] = priority_rank
+        self._restored_group_ids.add(group_id)
+        self._num_restored_groups += 1
+        if group_id >= self.next_group_id:
+            self.next_group_id = group_id + 1
+        if fetch_seq >= fetched_at_ckpt:
+            self._recovered_skip_counts[int(sample_idx)] += 1
+        self._admission_event.set()
 
     def record_completed_group(self, metadata: GroupMetadata) -> None:
         """Record pre-filter rollout metrics for one completed query group."""
@@ -369,6 +469,11 @@ class RolloutBuffer:
             self._step_dropped_by_reason.get(reason, 0) + 1
         )
         task["issue_versions"].pop(group_id, None)
+        self._group_fetch_seqs.pop(group_id, None)
+        self._release_priority.pop(group_id, None)
+        if group_id in self._restored_group_ids:
+            self._restored_group_ids.discard(group_id)
+            self._num_restored_dropped += 1
         sample_idx = task["group_sample_indices"].pop(group_id, None)
         if sample_idx is not None:
             counts = task["sample_drop_counts"]
@@ -416,16 +521,25 @@ class RolloutBuffer:
         caller counts drops between consecutive releases.
         """
         buffered = sorted(
-            (group_id, task_name)
-            for task_name, task in self.tasks.items()
-            for group_id in task["buffer"]
+            (
+                (
+                    self._release_priority.get(group_id, (2, 0, group_id)),
+                    group_id,
+                    task_name,
+                )
+                for task_name, task in self.tasks.items()
+                for group_id in task["buffer"]
+            )
         )[: self.rollout_batch_size]
         entries = []
         issue_versions = []
-        for group_id, task_name in buffered:
+        for _, group_id, task_name in buffered:
             task = self.tasks[task_name]
             entries.append(task["buffer"].pop(group_id))
             task["group_sample_indices"].pop(group_id, None)
+            self._group_fetch_seqs.pop(group_id, None)
+            self._release_priority.pop(group_id, None)
+            self._restored_group_ids.discard(group_id)
             issue_versions.append(task["issue_versions"].pop(group_id, None))
         known = [version for version in issue_versions if version is not None]
         if known:
@@ -439,6 +553,25 @@ class RolloutBuffer:
         # may issue replacements while the actor trains.
         self._admission_event.set()
         return entries
+
+    def checkpoint_summary_counts(self) -> tuple[int, int, int]:
+        """Return ``(released, dropped, skipped)`` for checkpoint logging.
+
+        Restored groups from prior runs are excluded from the skip estimate so
+        ``skipped`` reflects only prompts fetched in this process.
+        """
+        dropped = sum(
+            sum(task["num_dropped_groups"].values()) for task in self.tasks.values()
+        )
+        finished = sum(task["num_finished_groups"] for task in self.tasks.values())
+        buffered = self._buffered_groups()
+        released = finished - dropped - buffered
+        fresh_dropped = dropped - self._num_restored_dropped
+        fresh_buffered = buffered - len(self._restored_group_ids)
+        fresh_finished = finished - self._num_restored_groups
+        fresh_released = fresh_finished - fresh_dropped - fresh_buffered
+        skipped = self.num_samples_fetched - fresh_released - fresh_dropped
+        return released, dropped, skipped
 
     def get_step_metrics(self) -> dict:
         """Drain the per-step counters and read the gauges.
@@ -563,6 +696,18 @@ class RolloutBufferWorker(Worker):
         self._payload_channels: list[Channel] = []
         self._blob_cleaner = AsyncPayloadBlobCleaner()
         self._pending_fetch: Optional[asyncio.Future] = None
+        offload_cfg = normalize_disk_offload_cfg(
+            OmegaConf.select(cfg, "session_server.disk_offload", default=None),
+            validate_ranges=False,
+        )
+        self._persist_completed_groups = bool(offload_cfg["persist_completed_groups"])
+        self._offload_dir: Optional[str] = offload_cfg["dir"]
+        self._disk_coordinator: Optional[DiskOffloadCoordinator] = None
+        self._fetched_at_ckpt: Optional[int] = None
+        self._pending_restore_entries: list[RestorableGroupEntry] = []
+        self._group_blob_locators: dict[int, str] = {}
+        self._persisted_groups_restored = 0
+        self._step_persisted_groups_cleaned = 0
 
     async def run_continuously(
         self,
@@ -601,6 +746,8 @@ class RolloutBufferWorker(Worker):
                 task.cancel()
             await asyncio.gather(admission, receive, return_exceptions=True)
             await self._blob_cleaner.aclose()
+            if self._disk_coordinator is not None:
+                await asyncio.to_thread(self._disk_coordinator.close)
 
     async def _next_batch(self) -> Any:
         """Pull the next dataloader batch without blocking the event loop.
@@ -622,41 +769,51 @@ class RolloutBufferWorker(Worker):
         return batch
 
     async def _run_fetch(self, fetch) -> Any:
-        """Run one dataloader access in the executor and record the future.
-
-        `save_checkpoint` awaits the recorded future first: a
-        `state_dict()` taken while a `next()` is still running in the
-        thread pool would race with it (StatefulDataLoader is not
-        thread-safe).
-        """
+        """Run one dataloader access in the default thread executor."""
         loop = asyncio.get_running_loop()
-        future = loop.run_in_executor(None, fetch)
-        self._pending_fetch = future
-        try:
-            return await future
-        finally:
-            if self._pending_fetch is future:
-                self._pending_fetch = None
+        return await loop.run_in_executor(None, fetch)
+
+    async def _fetch_next_batch_with_seq(self) -> tuple[Any, int]:
+        """Fetch one batch and advance fetched counters atomically with the iterator."""
+        batch = await self._next_batch()
+        batch_start_seq = self.buffer.total_samples_fetched
+        batch_size = len(batch["idx"])
+        self.buffer.num_samples_fetched += batch_size
+        self.buffer.total_samples_fetched += batch_size
+        return batch, batch_start_seq
 
     async def _run_admission(self, dataloader_channel: Channel):
         while True:
-            batch = await self._next_batch()
+            fetch_task = asyncio.create_task(self._fetch_next_batch_with_seq())
+            self._pending_fetch = fetch_task
+            try:
+                batch, batch_start_seq = await fetch_task
+            finally:
+                if self._pending_fetch is fetch_task:
+                    self._pending_fetch = None
             sample_indices = batch["idx"].tolist()
-            self.buffer.num_samples_fetched += len(sample_indices)
             # One request carries one group (one prompt): the agent loop
             # starts one task per request and groups complete
             # independently, so a finished group can be buffered as soon
             # as it alone is done.
-            for request, sample_idx in zip(
-                build_rollout_requests_from_batch(
-                    batch,
-                    group_size=self.cfg.algorithm.group_size,
-                    split_size=len(batch["prompt"]),
-                ),
-                sample_indices,
+            for offset, (request, sample_idx) in enumerate(
+                zip(
+                    build_rollout_requests_from_batch(
+                        batch,
+                        group_size=self.cfg.algorithm.group_size,
+                        split_size=len(batch["prompt"]),
+                    ),
+                    sample_indices,
+                )
             ):
+                if self.buffer.should_skip_recovered_sample(sample_idx):
+                    continue
                 await self.buffer.wait_for_admission_slot()
-                group_id, _ = self.buffer.issue_group(sample_idx, self.task_name)
+                group_id, _ = self.buffer.issue_group(
+                    sample_idx,
+                    self.task_name,
+                    fetch_seq=batch_start_seq + offset,
+                )
                 request.group_ids = [group_id]
                 request.task_names = [self.task_name]
                 await dataloader_channel.put(request, async_op=True).async_wait()
@@ -714,12 +871,39 @@ class RolloutBufferWorker(Worker):
                     already_buffered=False,
                 )
                 continue
+            # Persist buffer_state.json BEFORE record_result exposes the group
+            # in task["buffer"] so a concurrent release_batch() cannot call
+            # mark_released() or drop_group() ahead of record_buffered().
+            await self._record_persisted_buffered(metadata)
             self.buffer.record_result(result, metadata)
             if (
                 self.buffer.pending_release_version is not None
                 and self.buffer.can_release()
             ):
                 await self._dispatch_release(rollout_channel)
+
+    async def _record_persisted_buffered(self, metadata: GroupMetadata) -> None:
+        if self._disk_coordinator is None:
+            return
+        ref = metadata.payload_ref
+        if ref is None or not ref.skeleton_relative_path:
+            return
+        tracking = self.buffer.pending_group_tracking_info(metadata.group_id)
+        if tracking is None:
+            return
+        _, sample_idx, fetch_seq, issue_version = tracking
+        assert metadata.group_id is not None
+        if ref.blob_locator:
+            self._group_blob_locators[metadata.group_id] = ref.blob_locator
+        await asyncio.to_thread(
+            self._disk_coordinator.record_buffered,
+            metadata.group_id,
+            sample_idx=sample_idx,
+            fetch_seq=fetch_seq,
+            issue_version=issue_version,
+            skeleton_relative_path=ref.skeleton_relative_path,
+            blob_relative_path=ref.blob_relative_path,
+        )
 
     async def _dispatch_release(self, rollout_channel: Channel):
         version = self.buffer.pending_release_version
@@ -738,6 +922,11 @@ class RolloutBufferWorker(Worker):
                     # payload ref is what tells where to release.
                     metadata = task["buffer"][group_id][0]
                     await self._release_payload(metadata)
+                    if self._disk_coordinator is not None:
+                        self._group_blob_locators.pop(group_id, None)
+                        await asyncio.to_thread(
+                            self._disk_coordinator.remove_group, group_id
+                        )
                     self.buffer.drop_group(
                         group_id,
                         "stale",
@@ -750,7 +939,20 @@ class RolloutBufferWorker(Worker):
             # let the receive coroutine dispatch once replacements arrive.
             self.buffer.pending_release_version = version
             return
-        for metadata, result in self.buffer.release_groups():
+        released_entries = self.buffer.release_groups()
+        if self._disk_coordinator is not None:
+            released_gids = [
+                metadata.group_id
+                for metadata, _ in released_entries
+                if metadata.group_id is not None
+            ]
+            if released_gids:
+                await asyncio.to_thread(
+                    self._disk_coordinator.mark_released,
+                    released_gids,
+                    consumed_step=version + 1,
+                )
+        for metadata, result in released_entries:
             if result is None:
                 delivery = GroupDelivery(
                     group_id=metadata.group_id,
@@ -775,8 +977,19 @@ class RolloutBufferWorker(Worker):
             return
         channel = payload_channel_for(ref.locator, self._payload_channels)
         await channel.remove_key(key=ref.key, async_op=True).async_wait()
+        released_blob_via_locator = False
         if ref.blob_locator:
             await self._blob_cleaner.release_locator(ref.blob_locator)
+            released_blob_via_locator = True
+        if self._disk_coordinator is not None and (
+            ref.skeleton_relative_path or ref.blob_relative_path
+        ):
+            await asyncio.to_thread(
+                self._disk_coordinator.unlink_group_files,
+                ref.skeleton_relative_path,
+                ref.blob_relative_path,
+                skip_blob=released_blob_via_locator,
+            )
 
     async def release_batch(self, version: int):
         """Request a training batch of the oldest buffered groups.
@@ -801,28 +1014,160 @@ class RolloutBufferWorker(Worker):
     async def set_loaded_versions(self, versions: dict[int, int]):
         self.buffer.set_loaded_versions(versions)
 
+    async def initialize_persisted_store(
+        self,
+        *,
+        experiment_name: str,
+        is_resume: bool,
+        resume_step: int,
+        num_servers: int,
+        run_id: Optional[str] = None,
+        allow_step0_auto_resume: bool = False,
+    ) -> list[list[RestorableGroupEntry]]:
+        """Acquire directory lease and scan recoverable groups partitioned by server rank."""
+        partitions: list[list[RestorableGroupEntry]] = [
+            [] for _ in range(max(1, int(num_servers)))
+        ]
+        if not self._persist_completed_groups:
+            return partitions
+        if not self._offload_dir:
+            raise ValueError(
+                "persist_completed_groups=True requires a non-empty "
+                "session_server.disk_offload.dir."
+            )
+        coordinator = DiskOffloadCoordinator(self._offload_dir, run_id=run_id)
+        has_recoverable_data = await asyncio.to_thread(
+            coordinator.acquire,
+            experiment_name,
+            self.task_name,
+            is_resume=is_resume,
+            allow_step0_auto_resume=allow_step0_auto_resume,
+        )
+        self._disk_coordinator = coordinator
+        if not has_recoverable_data:
+            return partitions
+        if not is_resume and allow_step0_auto_resume:
+            # Step-1 preemption before global_step_1 committed: dataloader
+            # restarts from offset 0 so all completed step-0 groups have
+            # fetch_seq >= 0 and enter dedup cleanly.
+            self._fetched_at_ckpt = 0
+        if self._fetched_at_ckpt is None:
+            removed = await asyncio.to_thread(coordinator.clear_committed_groups)
+            self.log_warning(
+                "Checkpoint has no buffer_cursor.json; skipping persisted group "
+                f"restore and cleared {removed} stale file(s)."
+            )
+            return partitions
+        entries = await asyncio.to_thread(
+            coordinator.scan_recoverable_groups,
+            resume_step=int(resume_step),
+            expected_task_name=self.task_name,
+            expected_group_size=int(self.cfg.algorithm.group_size),
+            max_actor_accept_staleness=self.max_actor_accept_staleness,
+            reject_equal_reward=self.reject_equal_reward,
+        )
+        self._pending_restore_entries = entries
+        for entry in entries:
+            partitions[entry.group_id % len(partitions)].append(entry)
+        return partitions
+
+    async def apply_restored_groups(self, payload_refs: dict[int, PayloadRef]) -> int:
+        """Install restored groups into :class:`RolloutBuffer` with exact dedup credits."""
+        entries = self._pending_restore_entries
+        self._pending_restore_entries = []
+        if not entries:
+            return 0
+        if self._fetched_at_ckpt is None:
+            raise RuntimeError(
+                "apply_restored_groups called without a loaded buffer_cursor.json."
+            )
+        restored = 0
+        for entry in entries:
+            ref = payload_refs.get(entry.group_id)
+            if ref is None:
+                # Session server skipped a corrupt .rskel part frame: prune the
+                # entry so subsequent restarts do not retry the corrupt file.
+                self.log_warning(
+                    f"Pruning persisted group {entry.group_id} skipped during "
+                    "session server restore."
+                )
+                if self._disk_coordinator is not None:
+                    await asyncio.to_thread(
+                        self._disk_coordinator.remove_group, entry.group_id
+                    )
+                    await asyncio.to_thread(
+                        self._disk_coordinator.unlink_group_files,
+                        entry.skeleton_relative_path,
+                        entry.blob_relative_path,
+                    )
+                continue
+            metadata = GroupMetadata(
+                group_id=entry.group_id,
+                task_name=entry.task_name,
+                rewards=list(entry.rewards),
+                earliest_version=entry.earliest_version,
+                completion_version=entry.completion_version,
+                num_gen_tokens=entry.num_gen_tokens,
+                num_generate_calls=entry.num_generate_calls,
+                payload_ref=ref,
+            )
+            if ref.blob_locator:
+                self._group_blob_locators[entry.group_id] = ref.blob_locator
+            self.buffer.restore_group(
+                metadata,
+                sample_idx=entry.sample_idx,
+                fetch_seq=entry.fetch_seq,
+                issue_version=entry.issue_version,
+                priority_rank=entry.priority_rank,
+                fetched_at_ckpt=self._fetched_at_ckpt,
+            )
+            restored += 1
+        self._persisted_groups_restored = restored
+        self.log_info(
+            f"Restored {restored} persisted group(s) into RolloutBuffer "
+            f"(skip_samples={self.buffer.recovered_skip_count}, "
+            f"next_group_id={self.buffer.next_group_id})."
+        )
+        return restored
+
+    async def on_checkpoint_committed(self, step: int) -> int:
+        """Delete committed ``.rskel`` / ``.rblob`` files for ``consumed_step <= step``."""
+        if self._disk_coordinator is None:
+            return 0
+        expired = await asyncio.to_thread(
+            self._disk_coordinator.pop_committed_groups, int(step)
+        )
+        for record in expired:
+            blob_locator = self._group_blob_locators.pop(record.group_id, None)
+            deleted_via_http = False
+            if blob_locator and blob_locator.startswith(("http://", "https://")):
+                await self._blob_cleaner.release_locator(blob_locator)
+                deleted_via_http = True
+            await asyncio.to_thread(
+                self._disk_coordinator.unlink_group_files,
+                record.skeleton_relative_path,
+                record.blob_relative_path,
+                skip_blob=deleted_via_http,
+            )
+        self._step_persisted_groups_cleaned += len(expired)
+        return len(expired)
+
     async def get_metrics(self) -> dict:
-        return self.buffer.get_step_metrics()
+        metrics = self.buffer.get_step_metrics()
+        if self._persist_completed_groups:
+            metrics["persisted_groups_restored"] = self._persisted_groups_restored
+            metrics["persisted_groups_cleaned"] = self._step_persisted_groups_cleaned
+            self._step_persisted_groups_cleaned = 0
+        return metrics
 
     async def save_checkpoint(self, path: str):
-        """Write the dataloader state to `path/data.pt` atomically."""
-        if self._pending_fetch is not None:
-            await self._pending_fetch
+        """Write ``buffer_cursor.json`` and the dataloader state to ``path/data.pt`` atomically."""
+        while (pending := self._pending_fetch) is not None:
+            await pending
+            if self._pending_fetch is pending:
+                break
         state_dict = self.buffer.dataloader.state_dict()
-        dropped = sum(
-            sum(task["num_dropped_groups"].values())
-            for task in self.buffer.tasks.values()
-        )
-        finished = sum(
-            task["num_finished_groups"] for task in self.buffer.tasks.values()
-        )
-        released = finished - dropped - self.buffer._buffered_groups()
-        # The dataloader runs ahead of training: a resume restores the
-        # weight checkpoint, so everything this process took beyond the
-        # released groups is skipped (in flight, buffered, or fetched
-        # but not yet issued). Dropped groups are subtracted: their
-        # prompts are never re-issued, resume or not.
-        skipped = self.buffer.num_samples_fetched - released - dropped
+        released, dropped, skipped = self.buffer.checkpoint_summary_counts()
         self.log_info(
             f"RolloutBuffer checkpoint: fetched "
             f"{self.buffer.num_samples_fetched} samples, {released} "
@@ -831,6 +1176,9 @@ class RolloutBufferWorker(Worker):
             f"resume point."
         )
         local_mkdir_safe(path)
+        DiskOffloadCoordinator.write_buffer_cursor(
+            path, self.buffer.total_samples_fetched
+        )
         local_path = os.path.join(path, "data.pt")
         tmp_path = f"{local_path}.tmp"
         try:
@@ -842,13 +1190,7 @@ class RolloutBufferWorker(Worker):
             raise
 
     async def load_checkpoint(self, path: str, start_step: int):
-        """Load the dataloader state; `start_step` is accepted for the
-        synchronous runner's checkpoint interface and unused here (admission
-        does not depend on the training step).
-
-        Only the dataloader state depends on `data.pt` existing; without
-        it the buffer starts from the beginning of the dataset.
-        """
+        """Load the dataloader state and optional ``buffer_cursor.json``."""
         local_path = os.path.join(path, "data.pt")
         if not os.path.exists(local_path):
             self.log_warning(
@@ -858,8 +1200,22 @@ class RolloutBufferWorker(Worker):
             return
         state_dict = torch.load(local_path, weights_only=False)
         self.buffer.dataloader.load_state_dict(state_dict)
+        fetched_at_ckpt = DiskOffloadCoordinator.read_buffer_cursor(path)
+        if fetched_at_ckpt is not None:
+            self._fetched_at_ckpt = fetched_at_ckpt
+            self.buffer.total_samples_fetched = fetched_at_ckpt
 
     async def stop(self):
         """Cancel the resident coroutines; in-flight prompts are dropped."""
         if self._resident_task is not None and not self._resident_task.done():
             self._resident_task.cancel()
+        elif self._disk_coordinator is not None:
+            await asyncio.to_thread(self._disk_coordinator.close)
+
+    def _shutdown(self, unregister: bool = True):
+        """Release any remaining offload directory lease on actor termination."""
+        try:
+            if self._disk_coordinator is not None:
+                self._disk_coordinator.close()
+        finally:
+            super()._shutdown(unregister=unregister)

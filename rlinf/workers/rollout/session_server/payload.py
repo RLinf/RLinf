@@ -26,7 +26,7 @@ the writing side: the puts, their settlements, and the pending-byte budget.
 import asyncio
 import math
 import time
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import fields, is_dataclass
 from typing import Any, Awaitable, Callable, ClassVar, Iterator, Optional
 
 import numpy as np
@@ -41,11 +41,17 @@ from rlinf.scheduler import (
 )
 from rlinf.scheduler.channel.channel import DEFAULT_KEY
 from rlinf.utils.logging import get_logger
-from rlinf.workers.rollout.session_server.payload_disk_store import (
-    BlobRef,
-    OffloadedBlobManifest,
+from rlinf.workers.rollout.session_server.disk_store import (
     PayloadDiskStore,
+    SealedGroupResult,
     blob_nbytes,
+)
+from rlinf.workers.rollout.session_server.payload_schema import (
+    BlobRef,
+    GroupPayload,
+    OffloadedBlobManifest,
+    PayloadDiscard,
+    PayloadPart,
 )
 
 logger = get_logger()
@@ -73,130 +79,6 @@ __all__ = [
     "payload_locator_for",
     "payload_channel_for",
 ]
-
-
-@dataclass
-class PayloadPart:
-    """One generate call's engine view, or the finalize record of a group.
-
-    The engine-view fields (``input_ids``, ``output_ids``, ``logprobs``,
-    ``version_start``, ``weight_version``, ``finish_reason``) record what the
-    engine saw and produced; trimming them to what the agent actually used
-    happens on the read side, from the declared verdicts. The finalize part of
-    a group carries ``last=True`` together with the group's ``rewards`` and
-    ``verdicts``; every other part has ``last=False`` and leaves the three
-    verdict fields empty.
-
-    Attributes:
-        group_id: Group this part belongs to.
-        traj_index: Trajectory within the group.
-        turn_index: Generate call within the trajectory, 0-based.
-        input_ids: Compact token ids sent to the engine for this turn. When
-            ``prefix_len`` is set, holds only the delta tokens appended after
-            ``(prev_input_ids + prev_output_ids)[:prefix_len]``.
-        output_ids: Token ids the engine produced.
-        logprobs: Per-token logprobs of ``output_ids``, engine view, or None
-            when the response carried none.
-        version_start: Lower bound on the weight versions that may have
-            produced this output.
-        weight_version: Weight version the engine reported for this response
-            ("default" is the pre-write sentinel; the session server rejects
-            it before building a part).
-        finish_reason: The engine's finish reason, e.g. ``{"type": "stop"}``.
-        prev_kept_len: Kept length the agent declared for the previous turn
-            when it declares per turn, else None.
-        last: True only on the finalize part.
-        rewards: Group rewards, on the finalize part only.
-        verdicts: Verdicts indexed by traj_index, on the finalize part only:
-            kept lengths, continuity flags, the agent's per-turn is_end flags,
-            and each trajectory's slice of the training extra fields.
-        verify: Assembly-verification record, on the finalize part only and
-            only in verify mode: the reference result fields the agent
-            reported at close, both sides' per-turn sampling params.
-        topk_ids: Optional per-token top-K candidate token ids from the
-            sampler (``[num_output_tokens][K]``), collected when
-            ``session_server.topk_log_probs > 0``.
-        topk_logprobs: Optional per-token top-K logprobs from the sampler
-            (``[num_output_tokens][K]``), collected alongside ``topk_ids``.
-        prompt_tokens: Engine-reported expanded prompt token count for this
-            turn, when available. Used on the read side to verify multimodal
-            placeholder expansion parity.
-        image_hashes: Ordered SHA-256 hex digests of images referenced by this
-            turn's prompt (or only newly appended digests when ``prefix_len``
-            is set), else None.
-        new_images: Raw image bytes first seen on this turn within the group,
-            hoisted into :attr:`GroupPayload.image_blobs` by the collector.
-        prefix_len: When not None, number of leading tokens shared with the
-            previous trained turn's ``input_ids + output_ids``; read-side
-            assembly reconstructs this turn's full prompt from that prefix
-            plus ``input_ids`` in O(L) total storage.
-        extra_blobs: Optional named bulk binary or CPU tensor blobs attached to
-            this turn (for example MoE routed-expert tensors), hoisted into
-            :attr:`GroupPayload.extra_blobs` or offloaded to disk when above the
-            inline memory watermark.
-        offloaded_blobs: Mapping of canonical blob keys to :class:`BlobRef`
-            descriptors for blobs offloaded off this part by :class:`PayloadWriter`.
-        blob_locator: Locator for the group's offloaded blob file, populated on
-            the finalize part only when at least one blob of the group offloaded.
-        blob_shared: True when ``blob_locator`` points to a shared filesystem
-            ``file://`` path, populated on the finalize part only.
-    """
-
-    group_id: int
-    traj_index: int
-    turn_index: int
-    input_ids: list
-    output_ids: list
-    logprobs: Optional[list]
-    version_start: Any
-    weight_version: Any
-    finish_reason: dict
-    prev_kept_len: Optional[int] = None
-    last: bool = False
-    rewards: Optional[list] = None
-    verdicts: Optional[dict] = None
-    verify: Optional[dict] = None
-    topk_ids: Optional[list[list[int]]] = None
-    topk_logprobs: Optional[list[list[float]]] = None
-    prompt_tokens: Optional[int] = None
-    image_hashes: Optional[list[str]] = None
-    new_images: Optional[dict[str, bytes]] = None
-    prefix_len: Optional[int] = None
-    extra_blobs: Optional[dict[str, bytes | torch.Tensor]] = None
-    offloaded_blobs: Optional[dict[str, BlobRef]] = None
-    blob_locator: Optional[str] = None
-    blob_shared: bool = False
-
-
-@dataclass
-class PayloadDiscard:
-    """Marker that voids a group's accumulated payload parts.
-
-    A session server puts it on the group's payload key when the group is
-    discarded. It carries no data: reaching the collector, it drops that key's
-    accumulated parts without emitting anything, so a half-finished group
-    leaves no payload behind.
-    """
-
-    group_id: int
-
-
-@dataclass
-class GroupPayload:
-    """All parts of one group, emitted once its finalize part lands.
-
-    A light container: it holds the parts in the order they were put and does
-    no merging, counting, or task-level interpretation -- assembly is the read
-    side's job. Deduplicated image blobs for the group live in ``image_blobs``,
-    generic bulk blobs live in ``extra_blobs``, and any blobs offloaded to disk
-    are indexed by ``offloaded_blobs``.
-    """
-
-    group_id: int
-    parts: list[PayloadPart]
-    image_blobs: Optional[dict[str, bytes]] = None
-    extra_blobs: Optional[dict[str, bytes | torch.Tensor]] = None
-    offloaded_blobs: Optional[OffloadedBlobManifest] = None
 
 
 @register_collector("payload")
@@ -343,12 +225,21 @@ class PayloadWriter:
         ] = None
         self._pending_bytes = 0
         self._tasks: set[asyncio.Task] = set()
+        self._group_persist_tasks: dict[int, set[asyncio.Task]] = {}
         self._last_error: Optional[BaseException] = None
 
     @property
     def disk_store(self) -> Optional[PayloadDiskStore]:
         """Return the attached :class:`PayloadDiskStore`, if configured."""
         return self._disk_store
+
+    @property
+    def persist_enabled(self) -> bool:
+        """Return True when async completed-group persistence is active."""
+        return (
+            self._disk_store is not None
+            and self._disk_store.config.persist_completed_groups
+        )
 
     @property
     def num_shards(self) -> int:
@@ -492,7 +383,11 @@ class PayloadWriter:
 
     @classmethod
     def _extract_offload_candidates(
-        cls, part: PayloadPart, min_offload_bytes: int
+        cls,
+        part: PayloadPart,
+        min_offload_bytes: int,
+        *,
+        include_empty: bool = False,
     ) -> tuple[
         dict[str, bytes | torch.Tensor],
         dict[str, tuple[bool, list[list[int]] | list[list[float]]]],
@@ -511,7 +406,7 @@ class PayloadWriter:
         if part.extra_blobs:
             for name, value in part.extra_blobs.items():
                 size = blob_nbytes(value)
-                if size > 0 and size >= min_offload_bytes:
+                if (size > 0 or include_empty) and size >= min_offload_bytes:
                     candidates[f"extra:{name}"] = value
                     candidate_bytes += size
         if part.topk_ids and part.topk_logprobs:
@@ -600,6 +495,128 @@ class PayloadWriter:
         """Bound disk-quota backpressure inside ``_put_timeout_s``."""
         return max(0.0, self._put_timeout_s * 0.8)
 
+    @staticmethod
+    def _make_slim_part_copy(
+        part: PayloadPart,
+        offloaded_blobs: Optional[dict[str, BlobRef]],
+    ) -> PayloadPart:
+        """Create a shallow :class:`PayloadPart` copy with bulk fields stripped."""
+        return PayloadPart(
+            group_id=part.group_id,
+            traj_index=part.traj_index,
+            turn_index=part.turn_index,
+            input_ids=part.input_ids,
+            output_ids=part.output_ids,
+            logprobs=part.logprobs,
+            version_start=part.version_start,
+            weight_version=part.weight_version,
+            finish_reason=part.finish_reason,
+            prev_kept_len=part.prev_kept_len,
+            last=part.last,
+            rewards=part.rewards,
+            verdicts=part.verdicts,
+            verify=part.verify,
+            topk_ids=[] if part.topk_ids == [] else None,
+            topk_logprobs=[] if part.topk_logprobs == [] else None,
+            prompt_tokens=part.prompt_tokens,
+            image_hashes=part.image_hashes,
+            prefix_len=part.prefix_len,
+            offloaded_blobs=dict(offloaded_blobs) if offloaded_blobs else None,
+            blob_locator=None,
+            blob_shared=False,
+        )
+
+    def _track_group_persist_task(self, group_id: int, task: asyncio.Task) -> None:
+        self._track(task)
+        group_tasks = self._group_persist_tasks.setdefault(group_id, set())
+        group_tasks.add(task)
+
+        def _cleanup(done: asyncio.Task) -> None:
+            tasks = self._group_persist_tasks.get(group_id)
+            if tasks is not None:
+                tasks.discard(done)
+                if not tasks:
+                    self._group_persist_tasks.pop(group_id, None)
+
+        task.add_done_callback(_cleanup)
+
+    async def _persist_part_shadow(
+        self,
+        group_id: int,
+        slim_part: PayloadPart,
+        extra_candidates: dict[str, bytes | torch.Tensor],
+        extra_topk: dict[str, tuple[bool, list[list[int]] | list[list[float]]]],
+        extra_bytes: int,
+        *,
+        pre_reserved_bytes: int = 0,
+    ) -> bool:
+        """Asynchronously shadow one turn's ``.rblob`` backup and ``.rskel`` frame."""
+        store = self._disk_store
+        assert store is not None
+        channel_key = payload_key_for(group_id)
+        if pre_reserved_bytes > 0:
+            reserved_bytes = pre_reserved_bytes
+        else:
+            reserved_bytes = extra_bytes
+            if reserved_bytes > 0:
+                self._pending_bytes += reserved_bytes
+        persist_error: Optional[BaseException] = None
+
+        async def _prepare_and_append() -> bool:
+            all_blobs: dict[str, bytes | torch.Tensor] = dict(extra_candidates)
+            if extra_topk:
+                converted_topk = await asyncio.to_thread(
+                    self._convert_topk_tables_to_tensors, extra_topk
+                )
+                all_blobs.update(converted_topk)
+            return await store.append_persisted_part(
+                group_id,
+                slim_part,
+                extra_blobs=all_blobs or None,
+                wait_timeout_s=self._quota_wait_timeout_s(),
+            )
+
+        try:
+            written = await asyncio.wait_for(
+                _prepare_and_append(),
+                timeout=self._put_timeout_s,
+            )
+            return written
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            persist_error = exc
+            logger.error(
+                f"Background group persistence failed for group {group_id} ({exc!r})."
+            )
+        finally:
+            if reserved_bytes > 0:
+                self._pending_bytes -= reserved_bytes
+
+        if persist_error is not None:
+            if self._last_error is None:
+                self._last_error = persist_error
+            # Detach current task from _group_persist_tasks before invoking
+            # _on_write_failure -> _void_group -> abort_group so abort_group
+            # never cancels or awaits the currently running task itself.
+            current = asyncio.current_task()
+            group_tasks = self._group_persist_tasks.get(group_id)
+            if group_tasks is not None and current is not None:
+                group_tasks.discard(current)
+                if not group_tasks:
+                    self._group_persist_tasks.pop(group_id, None)
+            await store.abort_group(group_id)
+            await self._on_write_failure(channel_key)
+        return False
+
+    async def _drain_group_persist_tasks(self, group_id: int) -> None:
+        """Await all in-flight background persist tasks for ``group_id``."""
+        while True:
+            tasks = list(self._group_persist_tasks.get(group_id, ()))
+            if not tasks:
+                return
+            await asyncio.gather(*tasks)
+
     async def _offload_and_put(
         self,
         shard: int,
@@ -628,6 +645,7 @@ class PayloadWriter:
                 group_id,
                 all_blobs,
                 wait_timeout_s=self._quota_wait_timeout_s(),
+                hot_offload=True,
             )
 
         try:
@@ -658,6 +676,20 @@ class PayloadWriter:
 
         if refs:
             part.offloaded_blobs = refs
+        # Snapshot any remaining sub-threshold inline blobs before channel
+        # transport so background persistence reuses ``refs`` with zero
+        # duplicate blob writes.
+        if self.persist_enabled:
+            rem_candidates, rem_topk, rem_bytes = self._extract_offload_candidates(
+                part, 0, include_empty=True
+            )
+            slim_copy = self._make_slim_part_copy(part, refs)
+            persist_task = asyncio.create_task(
+                self._persist_part_shadow(
+                    group_id, slim_copy, rem_candidates, rem_topk, rem_bytes
+                )
+            )
+            self._track_group_persist_task(group_id, persist_task)
         # Disk write succeeded; release the transient offloaded-blob RAM budget
         # while the lightweight channel put settles.
         self._pending_bytes -= candidate_bytes
@@ -725,21 +757,85 @@ class PayloadWriter:
             if store.is_group_aborted(part.group_id):
                 return 0, None
 
-        return await self.emit(
+        # Low-watermark hot path: take a shallow snapshot of bulk fields before
+        # emitting to the channel so an in-process collector cannot clear them
+        # before the background persistence task runs.
+        persist_snapshot: Optional[
+            tuple[
+                PayloadPart,
+                dict[str, bytes | torch.Tensor],
+                dict[str, tuple[bool, list[list[int]] | list[list[float]]]],
+                int,
+            ]
+        ] = None
+        if self.persist_enabled:
+            p_candidates, p_topk, p_bytes = self._extract_offload_candidates(
+                part, 0, include_empty=True
+            )
+            slim_copy = self._make_slim_part_copy(part, part.offloaded_blobs)
+            persist_snapshot = (slim_copy, p_candidates, p_topk, p_bytes)
+
+        nbytes, hot_task = await self.emit(
             shard,
             part,
             key=payload_key_for(part.group_id),
             nbytes=_estimate_part_bytes(part),
         )
+        if persist_snapshot is not None:
+            slim_copy, p_candidates, p_topk, p_bytes = persist_snapshot
+            if p_bytes > 0:
+                self._pending_bytes += p_bytes
+            persist_task = asyncio.create_task(
+                self._persist_part_shadow(
+                    part.group_id,
+                    slim_copy,
+                    p_candidates,
+                    p_topk,
+                    p_bytes,
+                    pre_reserved_bytes=p_bytes,
+                )
+            )
+            self._track_group_persist_task(part.group_id, persist_task)
+            if self._pending_bytes > self._max_pending_bytes:
+                await persist_task
+        return nbytes, hot_task
 
-    async def seal_group(self, group_id: int) -> Optional[tuple[str, bool]]:
-        """Seal ``group_id``'s offloaded blob file, if any."""
+    async def seal_group(
+        self,
+        group_id: int,
+        *,
+        finalize_part: Optional[PayloadPart] = None,
+        task_name: Optional[str] = None,
+        group_size: int = 0,
+        num_gen_tokens: int = 0,
+        num_generate_calls: int = 0,
+    ) -> Optional[SealedGroupResult]:
+        """Drain background persist tasks and seal ``group_id``'s on-disk files."""
         if self._disk_store is None:
             return None
-        return await self._disk_store.seal_group(group_id)
+        await self._drain_group_persist_tasks(group_id)
+        return await self._disk_store.seal_group(
+            group_id,
+            finalize_part=finalize_part,
+            task_name=task_name,
+            group_size=group_size,
+            num_gen_tokens=num_gen_tokens,
+            num_generate_calls=num_generate_calls,
+        )
 
     async def abort_group(self, group_id: int) -> None:
-        """Abort ``group_id`` in the disk store and unlink any partial/sealed file."""
+        """Cancel persist tasks, abort ``group_id`` in the disk store, and unlink files."""
+        current = asyncio.current_task()
+        pending_persist = [
+            task
+            for task in self._group_persist_tasks.pop(group_id, ())
+            if task is not current
+        ]
+        for task in pending_persist:
+            if not task.done():
+                task.cancel()
+        if pending_persist:
+            await asyncio.gather(*pending_persist, return_exceptions=True)
         if self._disk_store is None:
             return
         await self._disk_store.abort_group(group_id)

@@ -357,9 +357,11 @@ class CheckpointManager:
         self,
         max_ckpt_to_keep: Optional[int] = None,
         is_complete_fn: Optional[Callable[[str], bool]] = None,
+        on_commit: Optional[Callable[[int], None]] = None,
     ) -> None:
         self.max_ckpt_to_keep = max_ckpt_to_keep
         self.is_complete_fn = is_complete_fn
+        self._on_commit = on_commit
         self._active: CheckpointTransaction | None = None
         self._pending: CheckpointTransaction | None = None
         self._async_workers: dict[int, Any] = {}
@@ -415,6 +417,8 @@ class CheckpointManager:
 
     def _commit(self, checkpoint: CheckpointTransaction) -> None:
         mark_checkpoint_complete(checkpoint.checkpoint_dir)
+        if self._on_commit is not None:
+            self._on_commit(checkpoint.step)
         root = os.path.dirname(checkpoint.checkpoint_dir)
         expired = _expired_temporary_checkpoints(root, checkpoint.step)
         if not checkpoint.is_temporary:

@@ -26,7 +26,7 @@ from rlinf.workers.rollout.session_server.agentic_entry import AgenticHttpRespon
 
 if TYPE_CHECKING:
     from rlinf.workers.rollout.session_server.agentic_entry import AgenticEntry
-    from rlinf.workers.rollout.session_server.payload_disk_store import (
+    from rlinf.workers.rollout.session_server.disk_store import (
         PayloadDiskStore,
     )
 

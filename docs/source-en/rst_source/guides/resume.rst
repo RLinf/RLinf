@@ -240,3 +240,8 @@ Explicit resume rejects any directory containing ``.in_progress``. Reasoning, Ag
 
 * **Reasoning and Agent**: Point ``runner.logger.log_path`` at the original experiment directory (which defaults to ``${runner.output_dir}/${runner.experiment_name}``). RLinf picks the highest complete step under its ``checkpoints/`` folder.
 * **SuperMimic**: RLinf picks the highest step directory under ``checkpoints/`` that contains ``runner_state.json``.
+
+Resume Faster with Persisted Groups
+-----------------------------------
+
+In asynchronous agentic runs using the session server, pair per-step checkpoints (``runner.enable_per_step_save: true`` or ``runner.save_interval: 1``) with ``session_server.disk_offload.persist_completed_groups: true``. On restart, RLinf replays completed rollout groups immediately without re-sending their prompts, and deletes persisted files once each step's checkpoint commits (including under asynchronous saving). See :ref:`session-server-persist-groups` for the full YAML setup, storage modes, and directory isolation rules.

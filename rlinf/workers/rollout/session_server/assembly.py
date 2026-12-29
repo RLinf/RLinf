@@ -32,6 +32,10 @@ from rlinf.data.schema.reasoning_results import (
     RolloutResult,
 )
 from rlinf.scheduler import Channel
+from rlinf.workers.rollout.session_server.disk_store import (
+    PayloadBlobClientPool,
+    load_offloaded_blobs,
+)
 from rlinf.workers.rollout.session_server.multimodal_assembly import (
     expand_segment_multimodal_inputs,
 )
@@ -39,10 +43,6 @@ from rlinf.workers.rollout.session_server.payload import (
     GroupPayload,
     PayloadPart,
     payload_channel_for,
-)
-from rlinf.workers.rollout.session_server.payload_disk_store import (
-    PayloadBlobClientPool,
-    load_offloaded_blobs,
 )
 
 __all__ = [
@@ -791,7 +791,18 @@ def receive_rollout_result(
     # Remove the now-empty keyed queue; the synchronous get above has already
     # consumed the single delivery for this group.
     payload_channel.remove_key(key=result.payload_ref.key, async_op=True)
-    payload = load_offloaded_blobs(payload, client_pool=blob_client_pool)
+    persist_completed_groups = bool(
+        OmegaConf.select(
+            cfg,
+            "session_server.disk_offload.persist_completed_groups",
+            default=False,
+        )
+    )
+    payload = load_offloaded_blobs(
+        payload,
+        client_pool=blob_client_pool,
+        consume=not persist_completed_groups,
+    )
     rollout_cfg = cfg.get("rollout", None)
     return_logprobs = (
         bool(rollout_cfg.return_logprobs)

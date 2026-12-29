@@ -180,6 +180,34 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
 
 设置 ``disk_offload.compression`` 为 ``"lz4"`` 或 ``"zstd"`` 可压缩落盘体积，设置 ``disk_offload.max_disk_bytes`` 可按单 server 限制实时磁盘占用并施加反压。完整配置见下文参考，磁盘占用监控见 :ref:`session-server-metrics`。
 
+.. _session-server-persist-groups:
+
+持久化已完成组用于快速续训
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+异步 Agentic 训练中断后，仅恢复模型 checkpoint 仍需等待 rollout 重新生成整批数据。同时开启每步 checkpoint 与 ``session_server.disk_offload.persist_completed_groups`` 后，session server 会在后台将已完成的 rollout 组落盘，重启后直接恢复供训练使用：
+
+.. code-block:: yaml
+
+   runner:
+     enable_per_step_save: true
+     resume_dir: auto
+   session_server:
+     enable: true
+     disk_offload:
+       dir: /mnt/shared/rlinf_offload
+       persist_completed_groups: true
+
+内存占用低于 ``max_memory_bytes`` 时，正常训练仍直接读内存，session server 在后台将已完成的组写入磁盘；超过水位线后，持久化直接复用现有落盘文件。
+
+使用 ``runner.resume_dir: auto`` 或显式 checkpoint 路径重启后，RLinf 会按恢复步数的权重版本、staleness 上限与任务配置逐组校验，丢弃无效或未来版本的组。校验通过后，RLinf 优先继续训练中断前的批次，不会重复投放已恢复的 prompt。单机使用 ``shared_storage: false`` 时，重启后的 session server 会继续提供本地盘上的数据块。
+
+持久化文件会一直保留，直到对应步数的 checkpoint 提交后再统一删除。查看 ``rollout/buffer/persisted_groups_restored`` 与 ``rollout/buffer/persisted_groups_cleaned`` 确认恢复和清理进度，checkpoint 详细配置见 :doc:`resume`。
+
+.. warning::
+
+   每个实验须使用独立的 ``session_server.disk_offload.dir``。多个任务并发使用同一目录，或未开启续训时遇到残留持久化文件，都会立即报错。多机任务（``cluster.num_nodes > 1``）须保持 ``shared_storage: true``。
+
 选择路由策略
 ------------
 
@@ -329,7 +357,7 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
         - 采样时对视觉特殊 token 施加 ``-100.0`` logit bias（与 ``algorithm.score_centering: true`` 及 ``session_server.verify_assembly: true`` 不兼容）。
       * - ``disk_offload.dir``
         - ``null``
-        - 按组临时落盘文件的根目录（仅限 Agentic HTTP session server；设为 ``null`` 关闭落盘）。
+        - 按组落盘文件的根目录（仅限 Agentic HTTP session server；设为 ``null`` 关闭落盘）。
       * - ``disk_offload.shared_storage``
         - ``True``
         - 设为 ``True`` 时在 rollout、Actor 与 Buffer Worker 所在节点共同挂载的共享文件系统上直接读写并删除；设为 ``False`` 时写入本地盘，通过 session server HTTP 端口拉取并删除。
@@ -348,6 +376,9 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
       * - ``disk_offload.compression``
         - ``"none"``
         - 压缩算法：``"none"``、``"lz4"`` 或 ``"zstd"``\ （压缩后未变小时自动按原始字节存储）。
+      * - ``disk_offload.persist_completed_groups``
+        - ``False``
+        - 异步持久化已完成的 rollout 组，用于重启后快速续训。需同时配置 ``disk_offload.dir`` 与 ``runner.enable_per_step_save: true``\ （或 ``runner.save_interval: 1``），多机训练（``cluster.num_nodes > 1``）须保持 ``shared_storage: true``。
 
    ``rollout.router``\ （与 :doc:`SGLang 服务与路由 <sglang_server>` 中的 ``router_server_args`` 相互独立）：
 
@@ -409,7 +440,7 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
       * - 容错
         - 任一 session server 异常退出时训练直接结束，不自动重启。
       * - payload 落盘
-        - ``session_server.disk_offload.dir`` 仅支持 Agentic HTTP session server；落盘文件为临时数据，停止服务后自动清理。
+        - ``session_server.disk_offload.dir`` 仅支持 Agentic HTTP session server。默认在服务停止后清理落盘文件；开启 ``persist_completed_groups: true`` 后，已完成的组会保留到对应步数的 checkpoint 提交后再删除。
 
 相关扩展
 --------

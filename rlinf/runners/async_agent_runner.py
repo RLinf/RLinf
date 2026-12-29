@@ -17,8 +17,10 @@ import logging
 import os
 import time
 import typing
+import uuid
 from typing import Optional, Union
 
+from omegaconf import OmegaConf
 from omegaconf.dictconfig import DictConfig
 from torch.utils.data import Dataset
 from tqdm import tqdm
@@ -28,7 +30,7 @@ from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.metric_utils import aggregate_agent_metrics
 from rlinf.utils.placement import ModelParallelComponentPlacement
-from rlinf.utils.runner_utils import check_progress
+from rlinf.utils.runner_utils import CheckpointManager, check_progress
 from rlinf.workers.agent.agent_loop import AgentLoopWorker
 from rlinf.workers.agent.tool_worker import ToolWorker, ToolWorkerInfo
 from rlinf.workers.reward.reward_worker import RewardWorker
@@ -114,6 +116,23 @@ class AsyncAgentRunner(AgentRunner):
         )
         self.rollout_buffer = rollout_buffer
         self.pause_mode = cfg.rollout.pause_mode
+        self._persist_completed_groups = bool(
+            OmegaConf.select(
+                cfg,
+                "session_server.disk_offload.persist_completed_groups",
+                default=False,
+            )
+        )
+        self._run_id = uuid.uuid4().hex[:12]
+        self._auto_resume_requested = cfg.runner.get("resume_dir", None) == "auto"
+        self._resumed_from_checkpoint = False
+        self._pending_cleanup_handles: list[Handle] = []
+        if self._persist_completed_groups:
+            self._checkpoint_manager = CheckpointManager(
+                max_ckpt_to_keep=self.cfg.runner.get("max_ckpt_to_keep", None),
+                is_complete_fn=self._is_complete_checkpoint,
+                on_commit=self._on_checkpoint_committed,
+            )
         # With the session server: the entry script (which owns placement)
         # launches a single multi-rank SessionServerGroup plus the router
         # group. Per-rank payload channels are created on each rank's node
@@ -227,6 +246,7 @@ class AsyncAgentRunner(AgentRunner):
             router_url,
             self.agent_output_channel,
             self._session_payload_channels,
+            run_id=self._run_id,
         ).wait()
         self._session_serve_handles = [
             self._session_server.execute_on(rank).wait_until_stopped()
@@ -287,6 +307,56 @@ class AsyncAgentRunner(AgentRunner):
                 os.path.join(checkpoint_dir, "data")
             ).wait()
 
+    def _on_checkpoint_committed(self, step: int) -> None:
+        """Dispatch async disk cleanup on the buffer worker after a checkpoint commits."""
+        still_running: list[Handle] = []
+        for handle in self._pending_cleanup_handles:
+            if handle.done():
+                handle.wait()
+            else:
+                still_running.append(handle)
+        still_running.append(self.rollout_buffer.on_checkpoint_committed(step))
+        self._pending_cleanup_handles = still_running
+
+    def _drain_cleanup_handles(self) -> None:
+        """Await all pending commit-gated disk cleanup RPCs before worker shutdown."""
+        handles = self._pending_cleanup_handles
+        self._pending_cleanup_handles = []
+        for handle in handles:
+            handle.wait()
+
+    def _restore_persisted_groups(self) -> int:
+        """Acquire persistence lease and restore completed groups before admission starts."""
+        if not self._persist_completed_groups or self._session_server is None:
+            return 0
+        num_servers = len(self._session_payload_channels)
+        per_server_entries = self.rollout_buffer.initialize_persisted_store(
+            experiment_name=self.cfg.runner.experiment_name,
+            is_resume=self._resumed_from_checkpoint,
+            resume_step=self.global_steps,
+            num_servers=num_servers,
+            run_id=self._run_id,
+            allow_step0_auto_resume=self._auto_resume_requested,
+        ).wait()[0]
+        if not any(per_server_entries):
+            return 0
+        restore_handles = [
+            self._session_server.execute_on(rank).restore_persisted_groups(entries)
+            for rank, entries in enumerate(per_server_entries)
+            if entries
+        ]
+        restored_refs: dict[int, typing.Any] = {}
+        for handle in restore_handles:
+            restored_refs.update(handle.wait()[0])
+        restored_count = self.rollout_buffer.apply_restored_groups(
+            restored_refs
+        ).wait()[0]
+        logging.info(
+            f"Restored {restored_count} persisted rollout group(s) at "
+            f"global_step={self.global_steps}."
+        )
+        return restored_count
+
     def _load_buffer_checkpoint(self):
         """Hand the resume directory to the buffer worker.
 
@@ -296,6 +366,7 @@ class AsyncAgentRunner(AgentRunner):
         """
         if self.cfg.runner.resume_dir is None:
             return
+        self._resumed_from_checkpoint = True
         self.rollout_buffer.load_checkpoint(
             os.path.join(self.cfg.runner.resume_dir, "data"),
             start_step=self.global_steps,
@@ -321,45 +392,48 @@ class AsyncAgentRunner(AgentRunner):
 
         self.run_timer.start_time()
 
-        # First weight sync, with the version at the resume point. No
-        # pause/continue: neither the rollout serverless loop nor the
-        # session servers have started yet, so there is no generation to
-        # pause. Its timing is discarded so it does not add to the first
-        # step's.
-        self._sync_weights_for_instances(
-            version=self.global_steps, pause_generation=False
-        )
-        self.rollout_buffer.set_loaded_versions(self._rollout_loaded_versions).wait()
-        self._push_loaded_versions_to_session_servers()
-        self.timer.consume_durations()
-
-        # The session server keeps the rollout workers off the data
-        # plane: the engines serve the session servers over HTTP, so no
-        # rollout_serverless loop runs and the serve handles replace its
-        # handle in _wait_actor.
-        rollout_handle: Optional[Handle] = None
-        if self._session_server is None:
-            rollout_handle = self.rollout.rollout_serverless(
-                self.generate_input_channel, self.generate_output_channel
-            )
-        payload_channels = [
-            channel
-            for server_channels in self._session_payload_channels
-            for channel in server_channels
-        ]
-        for solid_rollout_name, solid_rollout in self.solid_rollouts.items():
-            solid_rollout.rollout_serverless(
-                self.solid_generate_input_channels[solid_rollout_name],
-                self.generate_output_channel,
-            )
-        for tool_worker in self.tool_workers:
-            tool_worker.start_server()
-
         agent_handle: Optional[Handle] = None
         buffer_handle: Optional[Handle] = None
         stopped_residents = False
         stopped_rollouts = False
         try:
+            # First weight sync, with the version at the resume point. No
+            # pause/continue: neither the rollout serverless loop nor the
+            # session servers have started yet, so there is no generation to
+            # pause. Its timing is discarded so it does not add to the first
+            # step's.
+            self._sync_weights_for_instances(
+                version=self.global_steps, pause_generation=False
+            )
+            self.rollout_buffer.set_loaded_versions(
+                self._rollout_loaded_versions
+            ).wait()
+            self._push_loaded_versions_to_session_servers()
+            self._restore_persisted_groups()
+            self.timer.consume_durations()
+
+            # The session server keeps the rollout workers off the data
+            # plane: the engines serve the session servers over HTTP, so no
+            # rollout_serverless loop runs and the serve handles replace its
+            # handle in _wait_actor.
+            rollout_handle: Optional[Handle] = None
+            if self._session_server is None:
+                rollout_handle = self.rollout.rollout_serverless(
+                    self.generate_input_channel, self.generate_output_channel
+                )
+            payload_channels = [
+                channel
+                for server_channels in self._session_payload_channels
+                for channel in server_channels
+            ]
+            for solid_rollout_name, solid_rollout in self.solid_rollouts.items():
+                solid_rollout.rollout_serverless(
+                    self.solid_generate_input_channels[solid_rollout_name],
+                    self.generate_output_channel,
+                )
+            for tool_worker in self.tool_workers:
+                tool_worker.start_server()
+
             agent_handle = self.agent_loop.run_agentloop_rollout_continuously(
                 input_channel=self.dataloader_channel,
                 output_channel=self.agent_output_channel,
@@ -530,6 +604,8 @@ class AsyncAgentRunner(AgentRunner):
                     "raw_rollout_reward_mean",
                     "group_equal_reward_rate",
                     "group_mixed_rate",
+                    "persisted_groups_restored",
+                    "persisted_groups_cleaned",
                 ):
                     if key in buffer_metrics:
                         rollout_metrics[f"rollout/buffer/{key}"] = buffer_metrics[key]
@@ -590,6 +666,7 @@ class AsyncAgentRunner(AgentRunner):
 
             # Finish writes before stopping the resident workers and rollout engines.
             self._checkpoint_manager.close()
+            self._drain_cleanup_handles()
             stopped_residents = True
             self._stop_resident_workers(agent_handle, buffer_handle)
             stopped_rollouts = True
