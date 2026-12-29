@@ -20,6 +20,19 @@ import torch
 import torch.nn as nn
 
 
+def build_n1d5_value_head(*, use_vlm_value: bool) -> nn.Module:
+    """Build the N1.5 critic for the actor or its serving weight specification."""
+    from rlinf.models.embodiment.modules.value_head import ValueHead
+
+    return ValueHead(
+        input_dim=2048 if use_vlm_value else 3584,
+        hidden_sizes=(1024, 512, 256),
+        output_dim=1,
+        activation="relu",
+        bias_last=True,
+    )
+
+
 def encode_phrases_to_2d_tensor(phrases, pad_value=-1, fixed_length=200):
     original_max_length = max(len(phrase) for phrase in phrases) if phrases else 0
     if original_max_length > fixed_length:

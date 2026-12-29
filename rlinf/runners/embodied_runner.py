@@ -129,12 +129,8 @@ class EmbodiedRunner:
                 Channel.create("Env") if self.reward is not None else None
             )
             self.rollout_channel = None
-            self.session_req_channel = Channel.create(
-                "SessionReq", producers=[self.env]
-            )
-            self.session_resp_channel = Channel.create(
-                "SessionResp", producers=[self.session_server]
-            )
+            self.session_req_channel = Channel.create("SessionReq")
+            self.session_resp_channel = Channel.create("SessionResp")
         # Trajectory assembly runs on the channel worker, so neither the env
         # nor the rollout worker has to hold partial trajectory state.
         self.actor_channel = None

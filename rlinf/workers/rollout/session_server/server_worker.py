@@ -30,9 +30,7 @@ A single :class:`SessionServerWorker` class mediates between callers
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict
-from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional, Sequence
+from typing import Any, Optional, Sequence
 
 from omegaconf import DictConfig, OmegaConf
 
@@ -57,9 +55,6 @@ from rlinf.workers.rollout.session_server.proxy import (
     SessionProxy,
     build_session_proxy,
 )
-
-if TYPE_CHECKING:
-    import torch
 
 
 class SessionServerGroup(WorkerGroup):
@@ -148,9 +143,6 @@ class SessionServerWorker(Worker):
         self._req_channel: Optional[Channel] = None
         self._resp_channel: Optional[Channel] = None
         self._active_tasks: set[asyncio.Task] = set()
-        self._train_locks: dict[tuple[int, Optional[int]], asyncio.Lock] = defaultdict(
-            asyncio.Lock
-        )
         self._stopping = False
         self._serve_ended = False
         self._serve_error: Optional[BaseException] = None
@@ -705,15 +697,7 @@ class SessionServerWorker(Worker):
             raise
 
     async def _handle_channel_request(self, request: EmbodiedInferRequest) -> None:
-        reply_started = False
-
-        async def reply_early(actions: torch.Tensor) -> None:
-            nonlocal reply_started
-            reply_started = True
-            await self._send_response(
-                request, EmbodiedInferResponse(req_id=request.req_id, actions=actions)
-            )
-
+        assert self._resp_channel is not None
         try:
             if self._stopping:
                 raise RuntimeError("SessionServerWorker is stopping")
@@ -722,27 +706,12 @@ class SessionServerWorker(Worker):
             if request.mode == "train":
                 if request.policy_input is None:
                     raise ValueError("Embodied train request is missing policy_input")
-                # A caller may submit its next action as soon as we reply.
-                # Preserve per-stage order without serializing other environments.
-                lock = (
-                    self._train_locks[request.caller_rank, request.stage_id]
-                    if request.caller_rank is not None
-                    else nullcontext()
+                actions = await self._handle_embodied_train(
+                    request.policy_input,
+                    stage_id=request.stage_id,
+                    routing_key=request.routing_key,
+                    caller_rank=request.caller_rank,
                 )
-                async with lock:
-                    if self._fatal_error is not None:
-                        raise self._fatal_error
-                    actions = await self._handle_embodied_train(
-                        request.policy_input,
-                        stage_id=request.stage_id,
-                        routing_key=request.routing_key,
-                        caller_rank=request.caller_rank,
-                        reply_early=reply_early
-                        if request.caller_rank is not None
-                        else None,
-                    )
-                if reply_started:
-                    return
             elif request.mode == "eval":
                 if request.obs is None:
                     raise ValueError("Embodied eval request is missing obs")
@@ -759,12 +728,6 @@ class SessionServerWorker(Worker):
         except asyncio.CancelledError:
             raise
         except BaseException as exc:
-            if reply_started:
-                if self._fatal_error is not None:
-                    raise
-                # The response slot can already belong to the next request.
-                self._fail_serving(f"terminal value (req_id={request.req_id!r})", exc)
-                return
             self.log_error(
                 f"Embodied request failed (req_id={request.req_id}): "
                 f"{type(exc).__name__}: {exc}"
@@ -773,12 +736,6 @@ class SessionServerWorker(Worker):
                 req_id=request.req_id,
                 error=f"{type(exc).__name__}: {exc}",
             )
-        await self._send_response(request, response)
-
-    async def _send_response(
-        self, request: EmbodiedInferRequest, response: EmbodiedInferResponse
-    ) -> None:
-        assert self._resp_channel is not None
         resp_key = request.resp_key or request.req_id
         try:
             await self._resp_channel.put(
@@ -797,7 +754,6 @@ class SessionServerWorker(Worker):
         stage_id: Optional[int] = None,
         routing_key: Optional[int] = None,
         caller_rank: Optional[int] = None,
-        reply_early: Optional[Callable[[torch.Tensor], Awaitable[None]]] = None,
     ) -> Any:
         if self._embodied_entry is None:
             raise RuntimeError("EmbodiedEntry is not initialized")
@@ -809,7 +765,6 @@ class SessionServerWorker(Worker):
             stage_id=stage_id,
             routing_key=routing_key,
             caller_rank=caller_rank,
-            reply_early=reply_early,
         )
 
     async def _handle_embodied_eval(
@@ -833,9 +788,6 @@ class SessionServerWorker(Worker):
 
     async def flush(self) -> None:
         """Wait for pending payload writes to settle and surface any fatal error."""
-        # An action reply can precede the terminal value and its payload write.
-        if self._active_tasks:
-            await asyncio.gather(*self._active_tasks)
         if self._payload_writer is not None:
             await self._payload_writer.flush()
         if self._fatal_error is not None:

@@ -2281,6 +2281,18 @@ def validate_embodied_cfg(cfg):
                 "GR00T SGLang PPO requires actor recomputation, which "
                 "loss_type=decoupled_actor_critic skips."
             )
+        if algorithm_cfg.get("adv_type") == "gae":
+            if (
+                model_cfg.num_action_chunks > 1
+                and algorithm_cfg.get("reward_type") != "chunk_level"
+            ):
+                raise ValueError(
+                    "GR00T SGLang returns one value per chunk and requires chunk_level rewards"
+                )
+            if not cfg.rollout.get("collect_final_values", True):
+                raise ValueError(
+                    "GR00T SGLang GAE requires rollout.collect_final_values=true"
+                )
 
     if not only_eval and algorithm_cfg.get("recompute_logprobs", False):
         # GR00T's SGLang adapter selects the sampled denoising step. HF

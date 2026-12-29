@@ -39,12 +39,12 @@ from rlinf.models.embodiment.gr00t.simulation_io import (
 )
 from rlinf.models.embodiment.gr00t.utils import (
     backbone_graph_call,
+    build_n1d5_value_head,
     capture_backbone_graph,
     squeeze_dict_values,
     unsqueeze_dict_values,
 )
 from rlinf.models.embodiment.modules.explore_noise_net import ExploreNoiseNet
-from rlinf.models.embodiment.modules.value_head import ValueHead
 
 
 class FlowMatchingActionHeadForRLActionPrediction(FlowmatchingActionHead):
@@ -61,18 +61,9 @@ class FlowMatchingActionHeadForRLActionPrediction(FlowmatchingActionHead):
         self.padding_value = rl_head_config.padding_value
         self.valid_action_dim = valid_action_dim
 
-        if self.rl_config.use_vlm_value:
-            proj_width = 2048
-        else:
-            proj_width = 3584
-
         if self.rl_config.add_value_head:
-            self.value_head = ValueHead(
-                input_dim=proj_width,
-                hidden_sizes=(1024, 512, 256),
-                output_dim=1,
-                activation="relu",
-                bias_last=True,
+            self.value_head = build_n1d5_value_head(
+                use_vlm_value=self.rl_config.use_vlm_value
             )
 
         if self.rl_config.noise_method == "reinflow":

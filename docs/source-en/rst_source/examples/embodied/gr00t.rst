@@ -170,6 +170,14 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
 
       Complete the install step in both tabs of the :doc:`GR00T N1.5 evaluation guide <../../evaluations/guides/gr00t_sglang>`. Download the LIBERO-Spatial checkpoint once and skip the evaluation commands. The actor and simulator use ``.venv``. The rollout and session servers use ``.venv-sglang``. Use the same Ray version and NCCL library in both environments.
 
+      Check the versions that each interpreter loads. The two-node H200 run used Ray 2.54.0 and NCCL 2.29.7 in both environments.
+
+      .. code-block:: bash
+
+         for env in .venv .venv-sglang; do
+           "$env/bin/python" -c 'import ray, torch; print(ray.__version__, torch.cuda.nccl.version())'
+         done
+
       The default placement uses GPUs 0–3 for the actor and GPUs 4–7 for rollout and simulation. Run from the repository root.
 
       .. code-block:: bash
@@ -178,7 +186,7 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
            actor.model.model_path="$PWD/assets/gr00t-spatial" \
            cluster.node_groups.0.env_configs.0.python_interpreter_path="$PWD/.venv-sglang/bin/python"
 
-      The actor recomputes old log probabilities before each PPO update. Monitor ``actor/rollout_train_logprob_gap`` for the mean absolute difference between the actor and server log probabilities.
+      The actor recomputes old log probabilities before each PPO update. Monitor ``train/actor/rollout_train_logprob_gap`` for the mean absolute difference between the actor and server log probabilities.
 
    .. tab-item:: GR00T N1.6
       :sync: gr00t_n1d6

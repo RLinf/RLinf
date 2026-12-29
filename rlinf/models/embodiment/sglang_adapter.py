@@ -35,10 +35,9 @@ from rlinf.config import SupportedModel
 from rlinf.utils.obs_compression import infer_obs_batch_size
 
 if TYPE_CHECKING:
-    from rlinf.hybrid_engines.sglang.common.weight_target import (
-        SGLangWeightTarget,
-        WeightLoader,
-    )
+    from rlinf.hybrid_engines.sglang.common.weight_target import SGLangWeightTarget
+
+    WeightLoader = Callable[[str, list[tuple[str, torch.Tensor]]], None]
 
 _SGLANG_ADAPTER_REGISTRY: dict[str, Callable[[], type]] = {}
 
@@ -107,18 +106,12 @@ class SGLangEmbodiedAdapter:
         *,
         model_config: Mapping[str, Any],
     ) -> "SGLangWeightTarget":
-        """Build the serving target for the rollout model.
-
-        Override this hook when the configuration declares weights absent
-        from the checkpoint, such as a critic initialized by the actor.
-        """
+        """Allow actor-created weights absent from the serving checkpoint."""
         return cls.create_weight_target(load_weights, model_path)
 
     @classmethod
-    def create_weight_target(
-        cls, load_weights: "WeightLoader", model_path: str
-    ) -> "SGLangWeightTarget":
-        """Build a serving weight target from the checkpoint directory."""
+    def create_weight_target(cls, load_weights, model_path: str):
+        """Return a SGLangWeightTarget using the server-local loading callback."""
         raise NotImplementedError(
             f"{cls.__name__} must implement create_weight_target() "
             "to load or synchronize serving weights"

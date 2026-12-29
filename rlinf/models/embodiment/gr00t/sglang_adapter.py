@@ -36,6 +36,7 @@ the sampled step's log probabilities so the actor can recompute them directly.
 from __future__ import annotations
 
 import functools
+import json
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -54,10 +55,8 @@ from rlinf.models.embodiment.sglang_adapter import RequestContext, SGLangEmbodie
 if TYPE_CHECKING:
     from omegaconf import DictConfig
 
-    from rlinf.hybrid_engines.sglang.common.weight_target import (
-        SGLangWeightTarget,
-        WeightLoader,
-    )
+    from rlinf.hybrid_engines.sglang.common.weight_target import SGLangWeightTarget
+    from rlinf.models.embodiment.sglang_adapter import WeightLoader
 
 # Actor tensors the server does not hold: SigLIP pooling head and lm_head.
 _UNSERVED_PREFIXES = (
@@ -94,6 +93,7 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
     def __init__(self, cfg: DictConfig, rank: int) -> None:
         model_cfg = cfg.rollout.model
         del rank
+        self.enable_offload = cfg.rollout.get("enable_offload", False)
         self.num_action_chunks = int(model_cfg.num_action_chunks)
         self.action_dim = int(model_cfg.action_dim)
         self.num_inference_steps = int(model_cfg.denoising_steps)
@@ -166,6 +166,8 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
                 "GR00T SGLang pipeline_config.materialize_dtype must match "
                 "rollout.model.precision for action chain replay"
             )
+        if rollout_model.precision != "bf16":
+            raise ValueError("GR00T SGLang PPO replays bf16 state and pixel values")
         if rollout_model.get("add_value_head", False) and not (
             pipeline_config.get("with_value_head")
             or pipeline_config.get("value_head_path")
@@ -185,12 +187,17 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
             )
 
     @staticmethod
-    def map_weight_name(name: str) -> str | None:
+    def map_weight_name(name: str, *, select_layer: int | None = None) -> str | None:
         """Map an actor key to its GR00T checkpoint key, or None if not served."""
         for wrapper in _WRAPPER_NAMES:
             name = name.replace(wrapper, "")
         if not name.startswith(_SERVED_PREFIXES) or name.startswith(_UNSERVED_PREFIXES):
             return None
+        prefix = "backbone.eagle_model.language_model.model.layers."
+        if select_layer is not None and name.startswith(prefix):
+            layer = int(name.removeprefix(prefix).split(".", 1)[0])
+            if layer >= select_layer:
+                return None
         return name
 
     @classmethod
@@ -206,15 +213,29 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
             SGLangWeightTarget,
         )
 
-        return SGLangWeightTarget(
-            load_weights,
-            shapes=serving_weight_shapes(
-                _local_checkpoint_dir(model_path),
-                value_head=model_config.get("add_value_head", False),
-            ),
-            target_module=cls.target_module,
-            name_mapper=cls.map_weight_name,
+        checkpoint = _local_checkpoint_dir(model_path)
+        # The checkpoint can include language layers beyond the served backbone.
+        config = json.loads((checkpoint / "config.json").read_text())
+        mapper = functools.partial(
+            cls.map_weight_name,
+            select_layer=int(config["backbone_cfg"]["select_layer"]),
         )
+        target = SGLangWeightTarget(
+            load_weights,
+            checkpoint_dir=checkpoint,
+            target_module=cls.target_module,
+            name_mapper=mapper,
+        )
+        target.shapes = {
+            k: shape for k, shape in target.shapes.items() if mapper(k) == k
+        }
+        if not target.shapes:
+            raise ValueError(f"No GR00T N1.5 serving weights found in {checkpoint}")
+        if model_config.get("add_value_head", False) and not any(
+            k.startswith(_VALUE_HEAD_PREFIX) for k in target.shapes
+        ):
+            target.shapes.update(_value_head_shapes())
+        return target
 
     def request_groups(self, env_obs: dict[str, Any]) -> list[list[int]]:
         """Keep the step together even when several servers are available."""
@@ -299,6 +320,9 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
             "parameters": parameters,
             "runtime": {"response_format": "envelope", "output_format": "numpy"},
         }
+        if self.enable_offload:
+            # Reload can change parameter addresses baked into a captured graph.
+            payload["runtime"]["cuda_graph"] = False
         if mode == "train":
             images = payload["input"]["observation"]["images"]
             state["frame_jobs"] = [
@@ -466,43 +490,16 @@ def _check_pixel_fingerprint(
         )
 
 
-def serving_weight_shapes(
-    checkpoint_dir: str | Path, *, value_head: bool
-) -> dict[str, tuple[int, ...]]:
-    """Checkpoint keys the server holds, with shapes, plus RLinf's critic head.
+def _value_head_shapes() -> dict[str, tuple[int, ...]]:
+    """An SFT checkpoint lacks the critic initialized by the RLinf actor."""
+    from rlinf.models.embodiment.gr00t.utils import build_n1d5_value_head
 
-    Args:
-        checkpoint_dir: Local GR00T N1.5 checkpoint directory (``*.safetensors``).
-        value_head: Whether the actor trains (and syncs) a value head.
-
-    Returns:
-        ``{checkpoint key: shape}`` covering every served parameter.
-    """
-    from safetensors import safe_open
-
-    shapes: dict[str, tuple[int, ...]] = {}
-    for path in sorted(Path(checkpoint_dir).glob("*.safetensors")):
-        with safe_open(str(path), framework="pt", device="cpu") as reader:
-            for name in reader.keys():
-                if GR00TSGLangAdapter.map_weight_name(name) == name:
-                    shapes[name] = tuple(reader.get_slice(name).get_shape())
-    if not shapes:
-        raise ValueError(f"No GR00T N1.5 safetensors found in {checkpoint_dir}")
-    if value_head and not any(k.startswith(_VALUE_HEAD_PREFIX) for k in shapes):
-        from rlinf.models.embodiment.modules.value_head import ValueHead
-
-        # Same construction as FlowMatchingActionHeadForRLActionPrediction.
-        with torch.device("meta"):
-            head = ValueHead(
-                input_dim=3584,
-                hidden_sizes=(1024, 512, 256),
-                output_dim=1,
-                activation="relu",
-                bias_last=True,
-            )
-        for name, param in head.named_parameters():
-            shapes[_VALUE_HEAD_PREFIX + name] = tuple(param.shape)
-    return shapes
+    with torch.device("meta"):
+        head = build_n1d5_value_head(use_vlm_value=False)
+    return {
+        _VALUE_HEAD_PREFIX + name: tuple(param.shape)
+        for name, param in head.named_parameters()
+    }
 
 
 def _local_checkpoint_dir(model_path: str) -> Path:

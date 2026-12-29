@@ -7631,6 +7631,8 @@ def _gr00t_predict(adapter, server, obs, mode):
     [
         ("algorithm.loss_type=decoupled_actor_critic", "decoupled_actor_critic"),
         ("algorithm.recompute_logprobs=false", "recompute_logprobs"),
+        ("algorithm.reward_type=action_level", "chunk_level"),
+        ("+rollout.collect_final_values=false", "collect_final_values"),
     ],
 )
 def test_gr00t_sglang_requires_actor_recomputation(monkeypatch, override, error):
@@ -7646,6 +7648,34 @@ def test_gr00t_sglang_requires_actor_recomputation(monkeypatch, override, error)
         )
     with pytest.raises(ValueError, match=error):
         validate_embodied_cfg(cfg)
+
+
+@pytest.mark.parametrize("mode", ["train", "eval"])
+@pytest.mark.parametrize("offload", [True, False])
+def test_gr00t_sglang_offload_disables_graph(mode, offload):
+    from rlinf.models.embodiment.sglang_adapter import get_sglang_adapter_cls
+
+    cfg = _gr00t_sglang_cfg()
+    cfg.rollout.enable_offload = offload
+    adapter = get_sglang_adapter_cls("gr00t")(cfg, rank=0)
+    server = _FakeGR00TActionServer()
+    _gr00t_predict(adapter, server, _gr00t_env_obs(1), mode=mode)
+    runtime = server.requests[0][1]["runtime"]
+    if offload:
+        assert runtime["cuda_graph"] is False
+    else:
+        assert "cuda_graph" not in runtime
+
+
+@pytest.mark.parametrize("precision", ["fp16", "fp32"])
+def test_gr00t_sglang_requires_bf16_replay(precision):
+    from rlinf.models.embodiment.gr00t.sglang_adapter import GR00TSGLangAdapter
+
+    cfg = _gr00t_sglang_cfg()
+    cfg.actor.model.precision = cfg.rollout.model.precision = precision
+    cfg.rollout.sglang.server.pipeline_config.materialize_dtype = precision
+    with pytest.raises(ValueError, match="bf16"):
+        GR00TSGLangAdapter.validate_training(cfg)
 
 
 def test_gr00t_sglang_sends_one_step_of_raw_observations_in_one_request():
@@ -7879,7 +7909,10 @@ def test_gr00t_sglang_weight_target_covers_served_checkpoint_keys(tmp_path):
 
     from rlinf.models.embodiment.gr00t.sglang_adapter import GR00TSGLangAdapter
 
+    (tmp_path / "config.json").write_text('{"backbone_cfg":{"select_layer":1}}')
+    layers = "backbone.eagle_model.language_model.model.layers"
     served = {
+        f"{layers}.0.weight": torch.ones(2, 2),
         "backbone.eagle_model.mlp1.0.weight": torch.ones(2, 3),
         "backbone.eagle_model.language_model.model.norm.weight": torch.ones(3),
         "action_head.vlln.weight": torch.ones(4),
@@ -7888,7 +7921,10 @@ def test_gr00t_sglang_weight_target_covers_served_checkpoint_keys(tmp_path):
         "backbone.eagle_model.language_model.lm_head.weight": torch.ones(5, 3),
         "backbone.eagle_model.vision_model.vision_model.head.probe": torch.ones(1),
     }
-    save_file({**served, **unserved}, str(tmp_path / "model.safetensors"))
+    save_file(
+        {**served, **unserved, f"{layers}.1.weight": torch.ones(2, 2)},
+        str(tmp_path / "model.safetensors"),
+    )
     assert (
         GR00TSGLangAdapter.map_weight_name(
             "_fsdp_wrapped_module.action_head._checkpoint_wrapped_module.vlln.weight"
@@ -7924,6 +7960,32 @@ def test_gr00t_sglang_weight_target_covers_served_checkpoint_keys(tmp_path):
     target.load_state_dict({"action_head.vlln.weight": torch.ones(4)})
     with pytest.raises(ValueError, match="missing"):
         target.finish_sync()
+
+
+def test_gr00t_sglang_weight_target_binds_only_live_language_layers(tmp_path):
+    from safetensors.torch import save_file
+
+    from rlinf.models.embodiment.gr00t.sglang_adapter import GR00TSGLangAdapter
+
+    pytest.importorskip("sglang")
+    (tmp_path / "config.json").write_text('{"backbone_cfg":{"select_layer":1}}')
+    prefix = "backbone.eagle_model.language_model.model.layers"
+    save_file(
+        {f"{prefix}.{i}.weight": torch.ones(2, 2) for i in range(2)},
+        str(tmp_path / "model.safetensors"),
+    )
+    target = GR00TSGLangAdapter.create_weight_target_from_config(
+        lambda module, named: None, str(tmp_path), model_config={}
+    )
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList([torch.nn.Linear(2, 2, bias=False)])
+    model.param_names_mapping = {
+        r"^backbone\.eagle_model\.language_model\.model\.(.*)$": r"\1"
+    }
+    target.bind_patch_model(model)
+    views = target.state_dict()
+    assert set(views) == {f"{prefix}.0.weight"}
+    assert views[f"{prefix}.0.weight"].data_ptr() == model.layers[0].weight.data_ptr()
 
 
 def _gr00t_npu_patch_modules():

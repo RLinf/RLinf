@@ -15,14 +15,14 @@
 
    .. tab-item:: SGLang
 
-      RLinf 以可编辑模式安装 ``FxxxxU/sglang`` 的 ``cf565faf`` 版本。安装后，用下面两条 Git 命令将同一目录快进到 ``b605082e``，添加 GR00T N1.5 推理和 PPO rollout 支持。
+      RLinf 以可编辑模式安装 ``FxxxxU/sglang`` 的 ``cf565faf`` 版本。安装后，用下面两条 Git 命令将同一目录快进到 ``205811f9``，添加 GR00T N1.5 推理和 PPO rollout 支持。
 
       **1. 安装**
 
       .. code-block:: bash
 
          rlinf install embodied --engine sglang --env libero --venv .venv-sglang && source .venv-sglang/bin/activate
-         git -C .venv-sglang/sglang-cosmos3 fetch --no-tags https://github.com/chenchaoxu7575/sglang.git b605082ea2dba1af7b4ce8a293d2a05a4f13b1a4
+         git -C .venv-sglang/sglang-cosmos3 fetch --no-tags https://github.com/chenchaoxu7575/sglang.git 205811f97120a7fb6a201a586fd0db4d1de514d0
          git -C .venv-sglang/sglang-cosmos3 merge --ff-only FETCH_HEAD
 
       **2. 下载模型**
@@ -60,5 +60,7 @@
 
          rlinf eval libero_spatial_gr00t_eval_hf --venv .venv \
            rollout.model.model_path="$PWD/assets/gr00t-spatial"
+
+评测 PPO checkpoint 时，保留指向基础模型的 ``rollout.model.model_path``，在两条评测命令末尾都加上 ``runner.ckpt_path=/path/to/checkpoints/global_step_N/actor/model_state_dict/full_weights.pt``，并指定同一个权重文件。
 
 比较两次评测结束时的 ``success_once`` 值。PPO 训练步骤见 :doc:`GR00T <../../examples/embodied/gr00t>`。
