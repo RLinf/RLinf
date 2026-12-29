@@ -2839,12 +2839,12 @@ def test_env_client_launch_in_process_zero_copy_preserves_server_contracts():
 
 
 def test_shard_worker_derives_non_overlapping_env_and_seed_offsets(
+    _env_server_probe_pool,
     tmp_path: Path,
 ) -> None:
-    """EnvServerShardWorker.build_shard_server assigns unique global/seed offsets per rank."""
+    """Real Ray EnvServerShardWorker.start_shard assigns unique global/seed offsets per rank."""
     from rlinf.envs.serving.cluster import EnvServerShardWorker
-    from rlinf.scheduler.hardware import AcceleratorType
-    from rlinf.scheduler.manager.worker_manager import WorkerInfo
+    from rlinf.scheduler import NodePlacementStrategy
 
     shard_spec = {
         "manifest": EnvManifest(
@@ -2864,39 +2864,25 @@ def test_shard_worker_derives_non_overlapping_env_and_seed_offsets(
         "wrappers": [],
     }
 
-    async def _run() -> None:
-        shard_envs: list[dict[str, Any]] = []
-        for rank in range(2):
-            worker_info = WorkerInfo(
-                address=None,
-                actor_name=f"shard-{rank}",
-                rank=rank,
-                group_world_size=2,
-                cluster_node_rank=0,
-                accelerator_type=AcceleratorType.NO_ACCEL,
-                accelerator_model="",
-                accelerator_rank=0,
-                node_ip="127.0.0.1",
-                node_port=0,
-                available_accelerators=[],
-                hardware_infos=[],
-            )
-            async with EnvServerShardWorker.build_shard_server(
-                shard_spec,
-                rank=rank,
-                world_size=2,
-                worker_info=worker_info,
-            ) as srv:
-                shard_envs.extend(
-                    EnvServerShardWorker.build_shard_env_descriptors(
-                        srv, rank=rank, world_size=2, url=srv.url
-                    )
-                )
+    _env_server_probe_pool.close()
+    wg = EnvServerShardWorker.create_group(shard_spec).launch(
+        cluster=_env_server_probe_pool._cluster,
+        name="test_env_shard_offsets",
+        placement_strategy=NodePlacementStrategy([0, 0]),
+        disable_distributed_log=True,
+        failover=False,
+    )
+    try:
+        shard_results = wg.start_shard().wait()
+        shard_envs = [env for res in shard_results for env in res["envs"]]
         assert [e["global_index"] for e in shard_envs] == list(range(8))
         assert [e["seed_offset"] for e in shard_envs] == list(range(8))
         assert [e["total_num_processes"] for e in shard_envs] == [8] * 8
-
-    asyncio.run(_run())
+    finally:
+        try:
+            wg.stop_shard().wait()
+        finally:
+            wg.shutdown()
 
 
 def test_concurrent_reset_and_async_close_fence_slot_and_physical_env() -> None:
@@ -13563,6 +13549,7 @@ class _PhysicalProbeEnv(CounterEnv):
     ],
 )
 def test_env_pool_stateful_model(
+    monkeypatch: pytest.MonkeyPatch,
     env_sizes: tuple[int, ...],
     manifest_physical: bool,
     idle_timeout_s: float | None,
@@ -13577,15 +13564,19 @@ def test_env_pool_stateful_model(
         run_state_machine_as_test,
     )
 
+    from rlinf.envs.serving import pool as pool_mod
     from rlinf.envs.serving.pool import EnvPool, _EnvState
 
     client_pool = [f"c{i}" for i in range(6)]
     group_pool = ["g0", "g1", "g2"]
     n_slots = len(env_sizes)
+    clock = [100.0]
+    monkeypatch.setattr(pool_mod.time, "monotonic", lambda: clock[0])
 
     class _EnvPoolStateMachine(RuleBasedStateMachine):
         def __init__(self) -> None:
             super().__init__()
+            self._loop = asyncio.new_event_loop()
             self.pool = EnvPool(
                 name="spec-pool",
                 manifest_physical=manifest_physical,
@@ -13598,6 +13589,7 @@ def test_env_pool_stateful_model(
                 total_num_processes=n_slots,
             )
             self.now: float = 100.0
+            clock[0] = self.now
             # Independent reference model state.
             self.model_closed: bool = False
             self.model_allocs: dict[str, dict[str, Any]] = {}
@@ -13699,7 +13691,6 @@ def test_env_pool_stateful_model(
                         pinned_idx,
                         group_id=gid,
                         require_initialized=require_init,
-                        now=self.now,
                     )
                 assert exc_info.value.status == expected_err
                 return
@@ -13709,8 +13700,8 @@ def test_env_pool_stateful_model(
                 pinned_idx,
                 group_id=gid,
                 require_initialized=require_init,
-                now=self.now,
             )
+            alloc.last_heartbeat = self.now
             if cid in self.model_allocs:
                 m_alloc = self.model_allocs[cid]
                 assert entry.env_index == m_alloc["env_index"]
@@ -13822,7 +13813,6 @@ def test_env_pool_stateful_model(
                         cids,
                         source_client_id=source_cid,
                         group_id=gid,
-                        now=self.now,
                     )
                 assert exc_info.value.status == expected_err
                 return
@@ -13831,7 +13821,6 @@ def test_env_pool_stateful_model(
                 cids,
                 source_client_id=source_cid,
                 group_id=gid,
-                now=self.now,
             )
             matching_free = [
                 i
@@ -13853,7 +13842,7 @@ def test_env_pool_stateful_model(
 
         @rule(cid=st.sampled_from(client_pool))
         def heartbeat(self, cid: str) -> None:
-            ok = self.pool.heartbeat_locked(cid, now=self.now)
+            ok = self.pool.heartbeat_locked(cid)
             assert ok is (cid in self.model_allocs)
             if ok:
                 self.model_allocs[cid]["last_heartbeat"] = self.now
@@ -13911,7 +13900,7 @@ def test_env_pool_stateful_model(
 
         @rule(gid=st.sampled_from(group_pool))
         def detach_group(self, gid: str) -> None:
-            cancelled, _ = self.pool.detach_group_locked(gid, now=self.now)
+            cancelled, _ = self.pool.detach_group_locked(gid)
             self.model_cancelled_groups[gid] = self.now
             matching = [
                 cid
@@ -13924,7 +13913,25 @@ def test_env_pool_stateful_model(
         @rule(delta=st.floats(min_value=0.0, max_value=70.0, allow_nan=False))
         def advance_time_and_reap(self, delta: float) -> None:
             self.now += delta
-            self.pool.reap_expired_locked(now=self.now)
+            clock[0] = self.now
+            if idle_timeout_s is not None and not self.pool.closed:
+                ticks = [0]
+
+                async def _one_tick(_interval: float) -> None:
+                    ticks[0] += 1
+                    if ticks[0] > 1:
+                        raise asyncio.CancelledError
+
+                with monkeypatch.context() as mp:
+                    mp.setattr(pool_mod.asyncio, "sleep", _one_tick)
+                    try:
+                        self._loop.run_until_complete(
+                            self.pool._reap_expired_allocations_loop(
+                                on_expired=lambda _td: None
+                            )
+                        )
+                    except asyncio.CancelledError:
+                        pass
             if idle_timeout_s is not None:
                 expired = [
                     cid
@@ -13933,6 +13940,9 @@ def test_env_pool_stateful_model(
                 ]
                 for cid in expired:
                     self._model_detach_client(cid)
+
+        def teardown(self) -> None:
+            self._loop.close()
 
         @rule(idx=st.integers(0, n_slots - 1))
         def finish_teardown(self, idx: int) -> None:

@@ -405,11 +405,7 @@ class EnvPool:
         return body, client_id, self.validate_env_index(raw_idx)
 
     def check_cancelled_group_locked(
-        self,
-        group_id: Any,
-        *,
-        op_name: str,
-        now: float | None = None,
+        self, group_id: Any, *, op_name: str
     ) -> str | None:
         """Validate ``group_id`` against recent ``cancel_group`` tombstones under ``lock``."""
         if group_id is None:
@@ -417,8 +413,7 @@ class EnvPool:
         gid_str = str(group_id)
         cancelled_at = self.cancelled_groups.get(gid_str)
         if cancelled_at is not None:
-            ts = time.monotonic() if now is None else now
-            if ts - cancelled_at < self.CANCELLED_GROUP_TTL_S:
+            if time.monotonic() - cancelled_at < self.CANCELLED_GROUP_TTL_S:
                 raise RPCError(
                     410,
                     f"Group {gid_str!r} was cancelled; rejecting late {op_name}.",
@@ -441,17 +436,13 @@ class EnvPool:
         *,
         group_id: Any = None,
         require_initialized: bool = False,
-        now: float | None = None,
     ) -> tuple[_Allocation, _HostedEnv]:
         """Allocate or confirm one hosted environment for ``client_id`` under ``lock``."""
         if self.closed:
             raise RPCError(503, f"EnvServer({self.name}) is closing.")
         if not client_id:
             raise RPCError(400, "Missing 'client_id' in /allocate request.")
-        ts = time.monotonic() if now is None else now
-        gid_str = self.check_cancelled_group_locked(
-            group_id, op_name="/allocate", now=ts
-        )
+        gid_str = self.check_cancelled_group_locked(group_id, op_name="/allocate")
 
         existing = self.allocations.get(client_id)
         if existing is not None:
@@ -468,7 +459,7 @@ class EnvPool:
                     f"Environment index {entry.env_index} is not initialized; "
                     "call reset() first.",
                 )
-            existing.last_heartbeat = ts
+            existing.last_heartbeat = time.monotonic()
             if gid_str is not None:
                 existing.group_id = gid_str
             return existing, entry
@@ -522,7 +513,6 @@ class EnvPool:
             client_id=client_id,
             env_index=chosen.env_index,
             group_id=gid_str,
-            last_heartbeat=ts,
         )
         self.allocations[client_id] = alloc
         return alloc, chosen
@@ -534,7 +524,6 @@ class EnvPool:
         source_client_id: str | None = None,
         source_env_index: int | None = None,
         group_id: Any = None,
-        now: float | None = None,
     ) -> list[tuple[_Allocation, _HostedEnv]]:
         """Atomically allocate one free instance per entry in ``client_ids`` under ``lock``."""
         if self.closed:
@@ -553,12 +542,11 @@ class EnvPool:
             if cid in self.allocations:
                 raise RPCError(409, f"Client {cid!r} is already allocated.")
 
-        ts = time.monotonic() if now is None else now
         effective_group_id = group_id
         effective_match_num_envs: int | None = None
         if source_client_id is not None:
             source_alloc, source_entry = self.resolve_allocated_env_locked(
-                source_client_id, source_env_index, now=ts
+                source_client_id, source_env_index
             )
             if source_entry.env is None:
                 raise RPCError(
@@ -578,7 +566,7 @@ class EnvPool:
             effective_match_num_envs = source_entry.num_envs
 
         gid_str = self.check_cancelled_group_locked(
-            effective_group_id, op_name="/allocate", now=ts
+            effective_group_id, op_name="/allocate"
         )
         free_entries = [
             e
@@ -604,6 +592,7 @@ class EnvPool:
                 f"{len(self.envs)} are free.",
             )
 
+        now = time.monotonic()
         allocated: list[tuple[_Allocation, _HostedEnv]] = []
         for cid, entry in zip(normalized_ids, free_entries[:count]):
             entry.allocate(cid)
@@ -611,18 +600,14 @@ class EnvPool:
                 client_id=cid,
                 env_index=entry.env_index,
                 group_id=gid_str,
-                last_heartbeat=ts,
+                last_heartbeat=now,
             )
             self.allocations[cid] = alloc
             allocated.append((alloc, entry))
         return allocated
 
     def resolve_allocated_env_locked(
-        self,
-        client_id: str,
-        env_index: int | None,
-        *,
-        now: float | None = None,
+        self, client_id: str, env_index: int | None
     ) -> tuple[_Allocation, _HostedEnv]:
         """Validate existing ``client_id`` ownership under ``lock`` without implicit allocation."""
         if not client_id:
@@ -639,7 +624,7 @@ class EnvPool:
                 409,
                 f"Client {client_id!r} does not own environment index {env_index}.",
             )
-        alloc.last_heartbeat = time.monotonic() if now is None else now
+        alloc.last_heartbeat = time.monotonic()
         return alloc, self.envs[alloc.env_index]
 
     def select_controlled_envs_locked(
@@ -808,15 +793,13 @@ class EnvPool:
     def detach_group_locked(
         self,
         group_id: str,
-        *,
-        now: float | None = None,
     ) -> tuple[int, list[_EnvTeardown]]:
         """Record a cancelled-group tombstone and detach all active allocations in ``group_id``."""
-        ts = time.monotonic() if now is None else now
+        now = time.monotonic()
         self.cancelled_groups.pop(group_id, None)
-        self.cancelled_groups[group_id] = ts
+        self.cancelled_groups[group_id] = now
         if len(self.cancelled_groups) > self.MAX_CANCELLED_GROUPS:
-            cutoff = ts - self.CANCELLED_GROUP_TTL_S
+            cutoff = now - self.CANCELLED_GROUP_TTL_S
             while self.cancelled_groups:
                 oldest_gid, oldest_ts = next(iter(self.cancelled_groups.items()))
                 if (
@@ -850,44 +833,13 @@ class EnvPool:
                 close_work.append(td)
         return close_work
 
-    def heartbeat_locked(
-        self,
-        client_id: str,
-        *,
-        now: float | None = None,
-    ) -> bool:
+    def heartbeat_locked(self, client_id: str) -> bool:
         """Refresh ``last_heartbeat`` for an active ``client_id`` under ``lock``."""
         alloc = self.allocations.get(client_id)
         if alloc is None:
             return False
-        alloc.last_heartbeat = time.monotonic() if now is None else now
+        alloc.last_heartbeat = time.monotonic()
         return True
-
-    def reap_expired_locked(
-        self,
-        now: float | None = None,
-    ) -> list[_EnvTeardown]:
-        """Detach allocations whose heartbeat exceeded ``idle_timeout_s`` under ``lock``."""
-        timeout = self.idle_timeout_s
-        if timeout is None:
-            return []
-        ts = time.monotonic() if now is None else now
-        reap_work: list[_EnvTeardown] = []
-        expired = [
-            cid
-            for cid, alloc in self.allocations.items()
-            if (ts - alloc.last_heartbeat) > timeout
-        ]
-        for cid in expired:
-            logger.warning(
-                "EnvServer(%s) reclaiming idle allocation for client %r after %.1fs",
-                self.name,
-                cid,
-                timeout,
-            )
-            _, work = self.detach_client_locked(cid)
-            reap_work.extend(work)
-        return reap_work
 
     async def await_tracked_op(
         self,
@@ -956,7 +908,22 @@ class EnvPool:
         interval = max(0.2, min(5.0, timeout / 3.0))
         while not self.closed:
             await asyncio.sleep(interval)
+            now = time.monotonic()
+            reap_work: list[_EnvTeardown] = []
             async with self.lock:
-                reap_work = self.reap_expired_locked()
+                expired = [
+                    cid
+                    for cid, alloc in self.allocations.items()
+                    if (now - alloc.last_heartbeat) > timeout
+                ]
+                for cid in expired:
+                    logger.warning(
+                        "EnvServer(%s) reclaiming idle allocation for client %r after %.1fs",
+                        self.name,
+                        cid,
+                        timeout,
+                    )
+                    _, work = self.detach_client_locked(cid)
+                    reap_work.extend(work)
             for td in reap_work:
                 on_expired(td)

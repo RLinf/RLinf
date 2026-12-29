@@ -1264,3 +1264,84 @@ def make_idle_func_result(
     )
     res._wait_thread.join(timeout=5.0)
     return res
+
+
+def build_local_realworld_env(
+    cfg: dict[str, Any] | DictConfig | None = None,
+    *,
+    num_envs: int = 1,
+    env_fns: Any = None,
+    worker_info: Any = None,
+    task_descriptions: list[str] | None = None,
+):
+    """Construct a real ``RealWorldEnv`` without hardware setup side effects."""
+    import numpy as np
+
+    from rlinf.envs.real.env import NoAutoResetSyncVectorEnv, RealWorldEnv
+
+    base = OmegaConf.create(
+        {
+            "video_cfg": None,
+            "seed": 0,
+            "use_fixed_reset_state_ids": False,
+            "auto_reset": True,
+            "ignore_terminations": False,
+            "group_size": 1,
+            "main_image_key": None,
+        }
+    )
+    if cfg is None:
+        full_cfg = base
+    else:
+        user_cfg = (
+            OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
+            if OmegaConf.is_config(cfg)
+            else OmegaConf.create(cfg)
+        )
+        full_cfg = OmegaConf.merge(base, user_cfg)
+
+    class _LocalRealWorldEnv(RealWorldEnv):
+        def _ensure_realworld_setup(self) -> None:
+            return None
+
+        def _create_env(self, env_idx: int):
+            if env_fns is not None:
+                return env_fns[env_idx]()
+            return super()._create_env(env_idx)
+
+        def _init_env(self) -> None:
+            if env_fns is not None:
+                self.env = NoAutoResetSyncVectorEnv(list(env_fns[:1]))
+                if task_descriptions is not None:
+                    self.task_descriptions = list(task_descriptions)
+                else:
+                    try:
+                        self.task_descriptions = list(
+                            self.env.call("get_wrapper_attr", "task_description")
+                        )
+                    except AttributeError:
+                        self.task_descriptions = [""] * len(self.env.envs)
+                return
+            super()._init_env()
+
+    env = _LocalRealWorldEnv(
+        full_cfg,
+        num_envs=1,
+        seed_offset=0,
+        total_num_processes=1,
+        worker_info=worker_info,
+    )
+    if num_envs > 1:
+        assert env_fns is not None and len(env_fns) == num_envs
+        env.env.close()
+        env.num_envs = num_envs
+        env.num_group = num_envs // env.group_size
+        env.env = NoAutoResetSyncVectorEnv(list(env_fns))
+        if task_descriptions is not None:
+            env.task_descriptions = list(task_descriptions)
+        else:
+            env.task_descriptions = [""] * num_envs
+        env._elapsed_steps = np.zeros(num_envs, dtype=np.int32)
+        env._init_metrics()
+        env._init_reset_state_ids()
+    return env

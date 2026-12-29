@@ -47,20 +47,13 @@ class EnvServerShardWorker(Worker):
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
 
-    @staticmethod
-    def build_shard_server(
-        spec: Mapping[str, Any],
-        *,
-        rank: int,
-        world_size: int,
-        device: Any = None,
-        worker_info: Any = None,
-    ) -> Any:
-        """Build the local :class:`EnvServer` shard for ``rank`` from a serialized shard spec."""
+    def start_shard(self) -> dict[str, Any]:
+        """Start the local :class:`EnvServer` shard and return its hosted env descriptors."""
         from ..env import ShardConfig
         from .inspector import _EnvInspector
         from .server import EnvServer
 
+        spec = dict(self._shard_spec)
         manifest = EnvManifest.from_dict(spec["manifest"])
         raw_num_envs = spec["num_envs"]
         shard_num_envs: int | list[int] = (
@@ -71,8 +64,9 @@ class EnvServerShardWorker(Worker):
         envs_per_shard = len(
             EnvServer.normalize_env_sizes(manifest.batched, shard_num_envs)
         )
-        base_seed_offset = int(spec["seed_offset"]) + rank * envs_per_shard
-        total_procs = world_size * envs_per_shard
+        total_shards = self._world_size
+        base_seed_offset = int(spec["seed_offset"]) + self._rank * envs_per_shard
+        total_procs = total_shards * envs_per_shard
         sandbox_cfg = spec.get("sandbox")
         sb = (
             SandboxRegistry.from_config(sandbox_cfg)
@@ -83,7 +77,11 @@ class EnvServerShardWorker(Worker):
         env_cfg = (
             _EnvInspector.to_cfg_obj(raw_env_cfg) if raw_env_cfg is not None else None
         )
-        shard_device = spec["device"] if spec.get("device") is not None else device
+        shard_device = (
+            spec["device"]
+            if spec.get("device") is not None
+            else (self._resolve_http_local_device() if self.has_accelerator else None)
+        )
         raw_wrappers = spec.get("wrappers")
         wrappers = [
             WrapperSpec.from_dict(item)
@@ -91,7 +89,7 @@ class EnvServerShardWorker(Worker):
         ]
         raw_timeout = spec.get("idle_timeout_s")
         idle_timeout_s = float(raw_timeout) if raw_timeout is not None else None
-        return EnvServer.from_manifest(
+        server = EnvServer.from_manifest(
             manifest,
             num_envs=shard_num_envs,
             host="0.0.0.0",
@@ -107,50 +105,10 @@ class EnvServerShardWorker(Worker):
             shard=ShardConfig(
                 seed_offset=base_seed_offset,
                 total_num_processes=total_procs,
-                worker_info=worker_info,
-                rank=rank,
+                worker_info=self.worker_info,
+                rank=self._rank,
             ),
             wrappers=wrappers,
-        )
-
-    @staticmethod
-    def build_shard_env_descriptors(
-        server: Any,
-        *,
-        rank: int,
-        world_size: int,
-        url: str,
-    ) -> list[dict[str, Any]]:
-        """Build cluster-wide env descriptors for one shard's hosted environments."""
-        descs = server.env_descriptors()
-        envs_per_shard = len(descs)
-        total_procs = world_size * envs_per_shard
-        return [
-            {
-                "url": url,
-                "env_index": desc["env_index"],
-                "global_index": rank * envs_per_shard + int(desc["env_index"]),
-                "num_envs": int(desc["num_envs"]),
-                "seed_offset": desc["seed_offset"],
-                "total_num_processes": total_procs,
-                **(
-                    {"device": desc["device"]} if desc.get("device") is not None else {}
-                ),
-            }
-            for desc in descs
-        ]
-
-    def start_shard(self) -> dict[str, Any]:
-        """Start the local :class:`EnvServer` shard and return its hosted env descriptors."""
-        local_device = (
-            self._resolve_http_local_device() if self.has_accelerator else None
-        )
-        server = self.build_shard_server(
-            self._shard_spec,
-            rank=self._rank,
-            world_size=self._world_size,
-            device=local_device,
-            worker_info=self.worker_info,
         )
         loop = asyncio.new_event_loop()
         ready = threading.Event()
@@ -197,12 +155,23 @@ class EnvServerShardWorker(Worker):
             "methods": sorted(server.allowed_methods),
             "meta": dict(server.meta),
             "warm_count": server.warm_count,
-            "envs": self.build_shard_env_descriptors(
-                server,
-                rank=self._rank,
-                world_size=self._world_size,
-                url=advertised_url,
-            ),
+            "envs": [
+                {
+                    "url": advertised_url,
+                    "env_index": desc["env_index"],
+                    "global_index": self._rank * envs_per_shard
+                    + int(desc["env_index"]),
+                    "num_envs": int(desc["num_envs"]),
+                    "seed_offset": desc["seed_offset"],
+                    "total_num_processes": total_procs,
+                    **(
+                        {"device": desc["device"]}
+                        if desc.get("device") is not None
+                        else {}
+                    ),
+                }
+                for desc in server.env_descriptors()
+            ],
         }
 
     def stop_shard(self) -> None:

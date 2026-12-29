@@ -17,9 +17,8 @@ import os
 import pathlib
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
 from functools import partial
-from typing import Any, ClassVar, Optional, OrderedDict, Union
+from typing import Any, ClassVar, Mapping, Optional, OrderedDict, Union
 
 import gymnasium as gym
 import numpy as np
@@ -54,55 +53,44 @@ class RealWorldEnv(gym.Env):
     physical: ClassVar[bool] = True
     _realworld_setup_lock: ClassVar[threading.Lock] = threading.Lock()
     _realworld_setup_done: ClassVar[bool] = False
+    _stop_requested: bool = False
+    _closed: bool = False
 
     def __init__(
         self,
         cfg: DictConfig,
-        num_envs: int = 1,
-        seed_offset: int = 0,
-        total_num_processes: int = 1,
-        worker_info: Optional[WorkerInfo] = None,
-        *,
-        env_fns: Optional[Sequence[Callable[[], gym.Env]]] = None,
-        skip_realworld_setup: bool = False,
-        task_descriptions: Optional[list[str]] = None,
+        num_envs: int,
+        seed_offset: int,
+        total_num_processes: int,
+        worker_info: WorkerInfo,
     ) -> None:
-        if env_fns is None:
-            assert num_envs == 1, (
-                f"Currently, only 1 realworld env can be started per worker, but {num_envs=} is received."
-            )
-        else:
-            assert len(env_fns) == num_envs, (
-                f"Expected {num_envs} env_fns, got {len(env_fns)}."
-            )
+        assert num_envs == 1, (
+            f"Currently, only 1 realworld env can be started per worker, but {num_envs=} is received."
+        )
 
         self.cfg = cfg
         self.override_cfg = OmegaConf.to_container(
             cfg.get("override_cfg", OmegaConf.create({})), resolve=True
         )
 
-        self.video_cfg = cfg.get("video_cfg", None)
+        self.video_cfg = cfg.video_cfg
 
-        self.seed = int(cfg.get("seed", 0)) + seed_offset
+        self.seed = cfg.seed + seed_offset
         self.num_envs = num_envs
         self.total_num_processes = total_num_processes
         self.worker_info = worker_info
-        self.use_fixed_reset_state_ids = bool(
-            cfg.get("use_fixed_reset_state_ids", False)
-        )
-        self.auto_reset = bool(cfg.get("auto_reset", True))
-        self.ignore_terminations = bool(cfg.get("ignore_terminations", False))
-        group_size = int(cfg.get("group_size", 1))
-        self.num_group = num_envs // group_size
-        self.group_size = group_size
-        self.main_image_key = cfg.get("main_image_key", None)
+        self.use_fixed_reset_state_ids = cfg.use_fixed_reset_state_ids
+        self.auto_reset = cfg.auto_reset
+        self.ignore_terminations = cfg.ignore_terminations
+        self.num_group = num_envs // cfg.group_size
+        self.group_size = cfg.group_size
+        self.main_image_key = cfg.main_image_key
         self.manual_episode_control_only = bool(
             self.override_cfg.get("manual_episode_control_only", False)
         )
 
-        if env_fns is None and not skip_realworld_setup:
-            self._ensure_realworld_setup()
-        self._init_env(env_fns=env_fns, task_descriptions=task_descriptions)
+        self._ensure_realworld_setup()
+        self._init_env()
 
         self._is_start = True
         self._closed = False
@@ -165,30 +153,15 @@ class RealWorldEnv(gym.Env):
                     proc.kill()
                     time.sleep(0.5)
 
-    def _init_env(
-        self,
-        *,
-        env_fns: Optional[Sequence[Callable[[], gym.Env]]] = None,
-        task_descriptions: Optional[list[str]] = None,
-    ) -> None:
-        resolved_env_fns = (
-            list(env_fns)
-            if env_fns is not None
-            else [
-                partial(self._create_env, env_idx=env_idx)
-                for env_idx in range(self.num_envs)
-            ]
+    def _init_env(self) -> None:
+        env_fns = [
+            partial(self._create_env, env_idx=env_idx)
+            for env_idx in range(self.num_envs)
+        ]
+        self.env = NoAutoResetSyncVectorEnv(env_fns)
+        self.task_descriptions = list(
+            self.env.call("get_wrapper_attr", "task_description")
         )
-        self.env = NoAutoResetSyncVectorEnv(resolved_env_fns)
-        if task_descriptions is not None:
-            self.task_descriptions = list(task_descriptions)
-        else:
-            try:
-                self.task_descriptions = list(
-                    self.env.call("get_wrapper_attr", "task_description")
-                )
-            except AttributeError:
-                self.task_descriptions = [""] * self.num_envs
 
     @property
     def supports_cooperative_stop(self) -> bool:

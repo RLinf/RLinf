@@ -482,10 +482,10 @@ def test_depth_reaches_the_policy_split_like_the_frames_beside_it():
     The runner never sees the per-camera dict, so depth has to follow the same
     main/extra split as the frames, keyed by the same camera.
     """
-    from rlinf.envs.real.env import RealWorldEnv
+    from testing_workers import build_local_realworld_env
 
     def wrap(raw_observation):
-        env = RealWorldEnv(
+        env = build_local_realworld_env(
             OmegaConf.create({"main_image_key": "wrist_1"}),
             env_fns=[lambda: gym.make("CartPole-v1")],
             task_descriptions=["pick up the cube"],
@@ -1969,10 +1969,10 @@ def test_so101_hg_dagger_selects_its_episode_wrapper():
 
 def test_realworld_env_exposes_optional_wrapper_smooth_control_state(so101_hg_dagger):
     """Forward the SO-101 wrapper's next-chunk decision."""
-    from rlinf.envs.real.env import RealWorldEnv
+    from testing_workers import build_local_realworld_env
 
     wrapper, _, _ = so101_hg_dagger
-    env = RealWorldEnv(OmegaConf.create({}), env_fns=[lambda: wrapper])
+    env = build_local_realworld_env(OmegaConf.create({}), env_fns=[lambda: wrapper])
     wrapper.listener.batches = [["a"]]
     wrapper.step(np.zeros(1))
     assert env.smooth_intervention_active() is False
@@ -1984,10 +1984,11 @@ def test_realworld_env_exposes_optional_wrapper_smooth_control_state(so101_hg_da
 @pytest.mark.parametrize("stop_chunk", [True, False])
 def test_realworld_chunk_retains_the_actual_terminal_step(timeout, stop_chunk):
     """Only explicit stop requests shorten the chunk and preserve the terminal step."""
-    from rlinf.data.schema.embodied_trajectory import LeRobotEpisodeAccumulator
-    from rlinf.envs.real.env import RealWorldEnv
+    from testing_workers import build_local_realworld_env
 
-    env = RealWorldEnv(
+    from rlinf.data.schema.embodied_trajectory import LeRobotEpisodeAccumulator
+
+    env = build_local_realworld_env(
         OmegaConf.create(
             {
                 "auto_reset": True,
@@ -2052,11 +2053,11 @@ def test_realworld_chunk_retains_the_actual_terminal_step(timeout, stop_chunk):
 
 
 def test_real_world_env_multi_env_early_stop_aligns_valid_action_mask_and_dones():
-    from rlinf.envs.real.env import RealWorldEnv
+    from testing_workers import build_local_realworld_env
 
     # Env 0 terminates on step 0 (with overlapping truncation) without end_action_chunk;
     # Env 1 triggers end_action_chunk on step 2 via a per-env array flag.
-    multi_env = RealWorldEnv(
+    multi_env = build_local_realworld_env(
         OmegaConf.create(
             {
                 "auto_reset": True,
@@ -5107,7 +5108,6 @@ def test_dual_franka_preserves_shared_and_per_arm_compliance(
 def test_worker_passes_robot_descriptors_and_allows_dummy_cpu_placement(has_robot):
     from omegaconf import OmegaConf
 
-    from rlinf.envs.real import RealWorldEnv
     from rlinf.robotics import RobotInfo, SO101Config
     from rlinf.scheduler.hardware import HardwareInfo
 
@@ -5120,7 +5120,9 @@ def test_worker_passes_robot_descriptors_and_allows_dummy_cpu_placement(has_robo
         if has_robot
         else HardwareInfo(type="CPU", model="CPU")
     )
-    wrapper = RealWorldEnv(
+    from testing_workers import build_local_realworld_env
+
+    wrapper = build_local_realworld_env(
         OmegaConf.create(
             {
                 "init_params": {"id": "SO101ReachEnv-v1"},
@@ -5131,7 +5133,6 @@ def test_worker_passes_robot_descriptors_and_allows_dummy_cpu_placement(has_robo
         worker_info=SimpleNamespace(
             hardware_infos=[allocated], cluster_node_rank=0, rank=0
         ),
-        skip_realworld_setup=True,
     )
     env = wrapper.env.envs[0]
     try:
@@ -7597,12 +7598,13 @@ def test_arx5_eval_keeps_noncooperative_simulators_on_original_thread(
     async def _scenario(worker, is_coop=cooperative):
         import threading
 
-        from rlinf.envs.real import RealWorldEnv
+        from testing_workers import build_local_realworld_env
+
         from rlinf.envs.real.arx5 import DualARX5Env
         from rlinf.workers.env.env_worker import EnvWorker
 
         env = DualARX5Env({"is_dummy": True}) if is_coop else gym.make("CartPole-v1")
-        wrapped = RealWorldEnv(OmegaConf.create({}), env_fns=[lambda: env])
+        wrapped = build_local_realworld_env(OmegaConf.create({}), env_fns=[lambda: env])
         worker.eval_env_list = [wrapped if is_coop else env]
         worker.eval_assignment = SimpleNamespace(cfg={}, scoped=lambda metrics: {})
         worker.eval_rollout_epoch = 0
@@ -7643,7 +7645,8 @@ def test_eval_budget_steps_decoupled_from_cooperative_and_validated(
     _real_env_probe_pool,
 ):
     def _scenario(worker):
-        from rlinf.envs.real import RealWorldEnv
+        from testing_workers import build_local_realworld_env
+
         from rlinf.envs.real.arx5 import DualARX5Env
         from rlinf.envs.real.wrappers.episode.pico_eval import PicoEvalControlWrapper
 
@@ -7653,7 +7656,9 @@ def test_eval_budget_steps_decoupled_from_cooperative_and_validated(
             with pytest.raises(ValueError, match="positive integer"):
                 pico_env.set_eval_budget_steps(0)
 
-            wrapped = RealWorldEnv(OmegaConf.create({}), env_fns=[lambda: pico_env])
+            wrapped = build_local_realworld_env(
+                OmegaConf.create({}), env_fns=[lambda: pico_env]
+            )
             worker.eval_env_list = [wrapped]
             worker.eval_assignment = SimpleNamespace(
                 cfg=OmegaConf.create({"auto_reset": True}), scoped=lambda metrics: {}
