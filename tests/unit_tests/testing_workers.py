@@ -17,12 +17,17 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import inspect
 import os
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
-from rlinf.scheduler import Channel, Worker
+from omegaconf import DictConfig, OmegaConf
+
+from rlinf.scheduler import Channel, Cluster, NodePlacementStrategy, Worker
 
 
 class AutoRecoveryExitOnceWorker(Worker):
@@ -288,3 +293,189 @@ class CrashOncePutWorker(Worker):
         for i in range(n):
             channel.put(f"post_{i}")
         return {"rank": self._rank, "status": "recovered"}
+
+
+class WorkerReinitGuard(Worker):
+    """Cooperative MRO guard allowing a reused Ray probe actor to re-run
+    its subclass ``__init__`` without re-running :meth:`Worker.__init__`.
+    """
+
+    _probe_worker_ready: bool = False
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        if self._probe_worker_ready:
+            return
+        super().__init__(*args, **kwargs)
+        self._probe_worker_ready = True
+        self._after_worker_init()
+
+    def _after_worker_init(self) -> None:
+        """Hook run once right after :meth:`Worker.__init__` on probe actors."""
+        return None
+
+
+class CpuTorchPlatform:
+    """Minimal CPU-only ``torch_platform`` substitute for CPU Ray probe actors."""
+
+    @staticmethod
+    def current_device() -> str:
+        return "cpu"
+
+    @staticmethod
+    def empty_cache() -> None:
+        return None
+
+    @staticmethod
+    def synchronize() -> None:
+        return None
+
+    @staticmethod
+    def is_available() -> bool:
+        return False
+
+    @staticmethod
+    def set_device(device: Any) -> None:
+        del device
+
+    @staticmethod
+    def device_count() -> int:
+        return 0
+
+
+def make_cpu_placement_cfg(overrides: dict[str, Any] | None = None) -> DictConfig:
+    """Build a minimal config whose ``component_placement`` resolves on CPU-only clusters."""
+    base: dict[str, Any] = {
+        "cluster": {
+            "num_nodes": 1,
+            "component_placement": {
+                "actor,env,rollout": {
+                    "node_group": "node",
+                    "placement": "0",
+                }
+            },
+        },
+        "runner": {"only_eval": False, "val_check_interval": -1},
+        "actor": {"group_name": "ActorGroup", "model": {"num_action_chunks": 1}},
+        "rollout": {
+            "group_name": "RolloutGroup",
+            "pipeline_stage_num": 1,
+            "model": {"num_action_chunks": 1},
+        },
+        "env": {
+            "group_name": "EnvGroup",
+            "train": {
+                "total_num_envs": 1,
+                "max_steps_per_rollout_epoch": 1,
+                "auto_reset": True,
+                "ignore_terminations": False,
+            },
+            "eval": {
+                "total_num_envs": 1,
+                "max_steps_per_rollout_epoch": 1,
+                "auto_reset": True,
+                "ignore_terminations": False,
+            },
+        },
+        "algorithm": {"rollout_epoch": 1},
+    }
+    cfg = OmegaConf.create(base)
+    if overrides:
+        cfg = OmegaConf.merge(cfg, overrides)
+    return cfg
+
+
+class SingleActorProbePool:
+    """Keep at most one live CPU Ray probe actor per test module.
+
+    Reuses the active actor while consecutive tests target the same probe
+    class, and shuts down the previous actor before launching a new class so
+    peak memory stays bounded on small-RAM CI and weak-CPU runners.
+    """
+
+    def __init__(self, cluster: Cluster) -> None:
+        self._cluster = cluster
+        self._active_key: Any = None
+        self._active_wg: Any = None
+
+    def get(
+        self, probe_cls: type, *init_args: Any, key: Any = None, **init_kwargs: Any
+    ):
+        resolved_key = probe_cls if key is None else key
+        if self._active_wg is not None and self._active_key == resolved_key:
+            return self._active_wg
+        self.close()
+        wg = probe_cls.create_group(*init_args, **init_kwargs).launch(
+            cluster=self._cluster,
+            name=f"probe_{probe_cls.__name__.lower()}_{uuid.uuid4().hex[:8]}",
+            placement_strategy=NodePlacementStrategy([0]),
+            disable_distributed_log=True,
+            failover=False,
+        )
+        self._active_key = resolved_key
+        self._active_wg = wg
+        return wg
+
+    def close(self) -> None:
+        if self._active_wg is not None:
+            wg = self._active_wg
+            self._active_wg = None
+            self._active_key = None
+            wg.shutdown()
+
+
+@functools.lru_cache(maxsize=1)
+def make_probe_data_collector_cls():
+    """Return a reusable real Ray ``DataCollector`` probe class."""
+    from examples.embodiment.collect_real_data import DataCollector
+
+    class _ProbeDataCollector(DataCollector, WorkerReinitGuard):
+        _probe_env: Any = None
+        _probe_replay_buffer: Any = None
+
+        def _build_env(self, cfg):
+            if self._probe_env is not None:
+                return self._probe_env
+            return super()._build_env(cfg)
+
+        def _build_replay_buffer(self, cfg):
+            if self._probe_replay_buffer is not None:
+                return self._probe_replay_buffer
+            if self._probe_env is not None:
+                return None
+            return super()._build_replay_buffer(cfg)
+
+        def __init__(self, cfg):
+            from types import SimpleNamespace
+
+            if self._probe_env is None:
+                self._probe_env = SimpleNamespace(
+                    action_space=SimpleNamespace(shape=(1,)),
+                    close=lambda: None,
+                )
+            super().__init__(cfg)
+
+        async def run_scenario(self, cfg, fn, *, env=None, replay_buffer=None):
+            from types import SimpleNamespace
+
+            orig_log_info = self.log_info
+            self._probe_env = (
+                env
+                if env is not None
+                else SimpleNamespace(
+                    action_space=SimpleNamespace(shape=(1,)),
+                    close=lambda: None,
+                )
+            )
+            self._probe_replay_buffer = replay_buffer
+            DataCollector.__init__(self, cfg)
+            try:
+                res = fn(self)
+                if inspect.isawaitable(res):
+                    return await res
+                return res
+            finally:
+                self.log_info = orig_log_info
+                self._probe_env = None
+                self._probe_replay_buffer = None
+
+    return _ProbeDataCollector

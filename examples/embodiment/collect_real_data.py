@@ -60,75 +60,32 @@ from rlinf.scheduler import Cluster, ComponentPlacement, Worker
 from rlinf.utils.logging import get_logger
 
 
-class DataCollectorCore:
-    """Pure-Python demonstration collection loop decoupled from Ray Worker."""
+class DataCollector(Worker):
+    """Step a real robot and write the enabled demonstration stores."""
 
-    def __init__(
-        self,
-        cfg=None,
-        *,
-        env=None,
-        replay_buffer=None,
-        build_env: bool = False,
-        build_replay_buffer: bool = False,
-        action_dim: int | None = None,
-        num_data_episodes: int | None = None,
-        preexisting_success: int = 0,
-        target_step_period: float | None = None,
-        manual_episode_control_only: bool | None = None,
-        worker_info=None,
-        logger=None,
-    ):
+    def __init__(self, cfg):
+        super().__init__()
+
         self.cfg = cfg
-        self._worker_info = worker_info
-        self._logger = logger if logger is not None else get_logger()
-        self.num_data_episodes = (
-            cfg.runner.num_data_episodes
-            if num_data_episodes is None
-            else num_data_episodes
-        )
+        self.num_data_episodes = cfg.runner.num_data_episodes
         self.total_cnt = 0
-        self._preexisting_success = preexisting_success
         self._stop_requested = threading.Event()
         self._run_future = None
         self._resources_closed = False
-        self.replay_buffer = replay_buffer
-        self._export_formats = (
-            self._selected_export_formats(cfg) if cfg is not None else frozenset()
+        self.replay_buffer = None
+        self._export_formats = self._selected_export_formats(cfg)
+        override_cfg = cfg.env.eval.get("override_cfg", {})
+        self.manual_episode_control_only = bool(
+            override_cfg.get("manual_episode_control_only", False)
         )
-        if manual_episode_control_only is None:
-            override_cfg = (
-                cfg.env.eval.get("override_cfg", {}) if cfg is not None else {}
-            )
-            self.manual_episode_control_only = bool(
-                override_cfg.get("manual_episode_control_only", False)
-            )
-        else:
-            self.manual_episode_control_only = bool(manual_episode_control_only)
+        self.env = self._build_env(cfg)
+        # Read from the wrapped action space so GripperCloseEnv / dual-arm all just work.
+        self.action_dim = int(self.env.action_space.shape[-1])
+        self.replay_buffer = self._build_replay_buffer(cfg)
 
-        self.env = self._build_env(cfg) if (env is None and build_env) else env
-        if action_dim is not None:
-            self.action_dim = int(action_dim)
-        elif self.env is not None and hasattr(self.env, "action_space"):
-            # Read from the wrapped action space so GripperCloseEnv / dual-arm all just work.
-            self.action_dim = int(self.env.action_space.shape[-1])
-        else:
-            self.action_dim = 0
-
-        if self.replay_buffer is None and build_replay_buffer:
-            self.replay_buffer = self._build_replay_buffer(cfg)
-
-        if target_step_period is not None:
-            self._target_step_period = target_step_period
-        elif cfg is not None:
-            dc_cfg = self._data_collection_cfg(cfg)
-            fps = dc_cfg.get("fps") if dc_cfg else None
-            self._target_step_period = 1.0 / float(fps) if fps else None
-        else:
-            self._target_step_period = None
-
-    def log_info(self, msg: str) -> None:
-        self._logger.info(msg)
+        dc_cfg = cfg.env.eval.get("data_collection")
+        fps = dc_cfg.get("fps") if dc_cfg else None
+        self._target_step_period = 1.0 / float(fps) if fps else None
 
     def _build_env(self, cfg):
         """Create the real env and attach episode export when configured."""
@@ -137,7 +94,7 @@ class DataCollectorCore:
             num_envs=1,
             seed_offset=0,
             total_num_processes=1,
-            worker_info=self._worker_info,
+            worker_info=self.worker_info,
         )
         dc_cfg = cfg.env.eval.get("data_collection")
         episode_format = self._episode_export_format()
@@ -515,20 +472,6 @@ class DataCollectorCore:
             if self.replay_buffer is not None:
                 self.replay_buffer.close()
         self.log_info("Collection shutdown complete.")
-
-
-class DataCollector(Worker, DataCollectorCore):
-    """Ray Worker wrapper that steps a real robot and writes demonstration stores."""
-
-    def __init__(self, cfg):
-        Worker.__init__(self)
-        DataCollectorCore.__init__(
-            self,
-            cfg,
-            build_env=True,
-            build_replay_buffer=True,
-            worker_info=self.worker_info,
-        )
 
 
 @hydra.main(

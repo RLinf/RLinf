@@ -16,6 +16,7 @@
 
 import asyncio
 import copy
+import functools
 import importlib.util
 import inspect
 import json
@@ -38,6 +39,12 @@ import pytest
 import torch
 from omegaconf import DictConfig, OmegaConf
 from PIL import Image
+from testing_workers import (
+    CpuTorchPlatform,
+    SingleActorProbePool,
+    WorkerReinitGuard,
+    make_probe_data_collector_cls,
+)
 
 import rlinf.data.datasets.d4rl as d4rl_dataset_module
 import rlinf.utils.obs_compression as obs_compression
@@ -81,6 +88,7 @@ from rlinf.envs.layout import EnvLayout
 from rlinf.envs.sim.diffusion import build_reward_dataset
 from rlinf.envs.wrappers.collect_episode import CollectEpisode
 from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
+from rlinf.scheduler import Cluster, Worker
 from rlinf.scheduler.channel.channel import DEFAULT_KEY
 from rlinf.scheduler.channel.hooks import ChannelContext
 from rlinf.scheduler.cluster.utils import (
@@ -114,6 +122,25 @@ from rlinf.workers.rollout.hf.huggingface_worker import (
 def _scalar_trajectory(value: float) -> Trajectory:
     """One-sample trajectory so checkpoint tests write only tiny files."""
     return Trajectory(max_episode_length=1, rewards=torch.full((1, 1, 1), float(value)))
+
+
+@pytest.fixture(scope="module")
+def cluster():
+    yield Cluster(num_nodes=1)
+
+
+@pytest.fixture(scope="module")
+def probe_pool(cluster):
+    pool = SingleActorProbePool(cluster)
+    try:
+        yield pool
+    finally:
+        pool.close()
+
+
+_DATA_COLLECTOR_DEFAULT_CFG = OmegaConf.create(
+    {"runner": {"num_data_episodes": 1}, "env": {"eval": {}}}
+)
 
 
 def _env_trajectory(env_name: str, value: float, length: int = 4) -> Trajectory:
@@ -3970,130 +3997,144 @@ def _load_real_data_collector(monkeypatch):
 
 
 def test_replay_collector_skips_start_preview_and_aborted_transitions(
-    monkeypatch, tmp_path
+    tmp_path, probe_pool
 ):
-    module = _load_real_data_collector(monkeypatch)
+    cfg = OmegaConf.create(
+        {
+            "runner": {
+                "num_data_episodes": 1,
+                "record_task_description": True,
+                "logger": {"log_path": str(tmp_path)},
+            },
+            "env": {"eval": {"max_episode_steps": 100}},
+        }
+    )
+    wg = probe_pool.get(make_probe_data_collector_cls(), _DATA_COLLECTOR_DEFAULT_CFG)
 
-    class Accumulator:
-        def __init__(self, **kwargs):
-            self.samples = []
+    async def _scenario(collector):
+        import examples.embodiment.collect_real_data as collect_mod
 
-        def append(self, step):
-            self.samples.append(
-                (step.curr_obs["states"].item(), step.next_obs["states"].item())
-            )
+        class Accumulator:
+            def __init__(self, **kwargs):
+                self.samples = []
 
-        def to_trajectory(self):
-            return SimpleNamespace(
-                intervene_flags=torch.zeros(1), samples=self.samples.copy()
-            )
+            def append(self, step):
+                self.samples.append(
+                    (step.curr_obs["states"].item(), step.next_obs["states"].item())
+                )
 
-    class Env:
-        index = 0
+            def to_trajectory(self):
+                return SimpleNamespace(
+                    intervene_flags=torch.zeros(1), samples=self.samples.copy()
+                )
 
-        def reset(self, **kwargs):
-            return {"states": torch.tensor([[float(self.index)]])}, {}
+        class Env:
+            index = 0
+            action_space = SimpleNamespace(shape=(14,))
 
-        def step(self, action):
-            self.index += 1
-            start = self.index in (2, 6)
-            abort = self.index == 4
-            invalid_done = self.index == 8
-            success = self.index == 10
-            done = invalid_done or success
-            pre = self.index in (1, 4, 5)
-            info = {
-                "keyboard_event": ["start" if start else "abort" if abort else None],
-                "keyboard_phase": ["pre" if pre else "rec"],
-                "record_reset": [start or abort],
-                "pre_record": [pre],
-                "manual_done": [done],
-                "recording_invalid": [invalid_done],
-            }
-            return (
-                {"states": torch.tensor([[float(self.index)]])},
-                torch.tensor([float(done)]),
-                torch.tensor([done]),
-                torch.tensor([False]),
-                info,
-            )
+            def reset(self, **kwargs):
+                return {"states": torch.tensor([[float(self.index)]])}, {}
 
-        def close(self):
-            pass
+            def step(self, action):
+                self.index += 1
+                start = self.index in (2, 6)
+                abort = self.index == 4
+                invalid_done = self.index == 8
+                success = self.index == 10
+                done = invalid_done or success
+                pre = self.index in (1, 4, 5)
+                info = {
+                    "keyboard_event": [
+                        "start" if start else "abort" if abort else None
+                    ],
+                    "keyboard_phase": ["pre" if pre else "rec"],
+                    "record_reset": [start or abort],
+                    "pre_record": [pre],
+                    "manual_done": [done],
+                    "recording_invalid": [invalid_done],
+                }
+                return (
+                    {"states": torch.tensor([[float(self.index)]])},
+                    torch.tensor([float(done)]),
+                    torch.tensor([done]),
+                    torch.tensor([False]),
+                    info,
+                )
 
-    monkeypatch.setattr(module, "TrajectoryAccumulator", Accumulator)
-    saved = []
-    env = Env()
-    logs = []
-    collector = module.DataCollectorCore(
-        OmegaConf.create(
-            {
-                "runner": {
-                    "num_data_episodes": 1,
-                    "record_task_description": True,
-                    "logger": {"log_path": str(tmp_path)},
-                },
-                "env": {"eval": {"max_episode_steps": 100}},
-            }
-        ),
-        env=env,
-        replay_buffer=SimpleNamespace(
+            def close(self):
+                pass
+
+        saved = []
+        env = Env()
+        logs = []
+        collector.env = env
+        collector.action_dim = 14
+        collector.manual_episode_control_only = True
+        collector.replay_buffer = SimpleNamespace(
             add_trajectories=saved.extend,
             close=lambda: None,
             auto_save_path=str(tmp_path / "demo_buffer"),
-        ),
-        action_dim=14,
-        manual_episode_control_only=True,
-        logger=SimpleNamespace(info=logs.append),
+        )
+        collector.log_info = logs.append
+        with mock.patch.object(collect_mod, "TrajectoryAccumulator", Accumulator):
+            await collector.run()
+        assert env.index == 10
+        assert collector.total_cnt == 2
+        assert len(saved) == 1
+        assert saved[0].samples == [(8.0, 9.0), (9.0, 10.0)]
+        assert any("Recording overflow" in message for message in logs)
+        assert sum("Total: 1/1" in message for message in logs) == 1
+
+    wg.run_scenario(cfg, _scenario).wait()
+
+
+def test_lerobot_only_collector_does_not_build_replay_trajectories(probe_pool):
+    cfg = OmegaConf.create(
+        {
+            "runner": {"num_data_episodes": 1},
+            "env": {"eval": {"override_cfg": {"manual_episode_control_only": True}}},
+        }
     )
-    asyncio.run(collector.run())
-    assert env.index == 10
-    assert collector.total_cnt == 2
-    assert len(saved) == 1
-    assert saved[0].samples == [(8.0, 9.0), (9.0, 10.0)]
-    assert any("Recording overflow" in message for message in logs)
-    assert sum("Total: 1/1" in message for message in logs) == 1
+    wg = probe_pool.get(make_probe_data_collector_cls(), _DATA_COLLECTOR_DEFAULT_CFG)
 
+    async def _scenario(collector):
+        import examples.embodiment.collect_real_data as collect_mod
 
-def test_lerobot_only_collector_does_not_build_replay_trajectories(monkeypatch):
-    module = _load_real_data_collector(monkeypatch)
+        class Accumulator:
+            def __init__(self, **kwargs):
+                raise AssertionError("replay accumulator should stay unused")
 
-    class Accumulator:
-        def __init__(self, **kwargs):
-            raise AssertionError("replay accumulator should stay unused")
+        class Env:
+            resets = 0
+            action_space = SimpleNamespace(shape=(14,))
 
-    class Env:
-        resets = 0
+            def reset(self, **kwargs):
+                self.resets += 1
+                return {"states": torch.tensor([[0.0]])}, {}
 
-        def reset(self, **kwargs):
-            self.resets += 1
-            return {"states": torch.tensor([[0.0]])}, {}
+            def step(self, action):
+                return (
+                    {"states": torch.tensor([[1.0]])},
+                    torch.tensor([1.0]),
+                    torch.tensor([True]),
+                    torch.tensor([False]),
+                    {"manual_done": [True]},
+                )
 
-        def step(self, action):
-            return (
-                {"states": torch.tensor([[1.0]])},
-                torch.tensor([1.0]),
-                torch.tensor([True]),
-                torch.tensor([False]),
-                {"manual_done": [True]},
-            )
+            def close(self):
+                pass
 
-        def close(self):
-            pass
+        logs = []
+        collector.env = Env()
+        collector.action_dim = 14
+        collector.replay_buffer = None
+        collector.log_info = logs.append
+        with mock.patch.object(collect_mod, "TrajectoryAccumulator", Accumulator):
+            await collector.run()
+        assert collector.total_cnt == 1
+        assert all("Replay buffer saved" not in message for message in logs)
 
-    monkeypatch.setattr(module, "TrajectoryAccumulator", Accumulator)
-    logs = []
-    collector = module.DataCollectorCore(
-        env=Env(),
-        replay_buffer=None,
-        num_data_episodes=1,
-        action_dim=14,
-        manual_episode_control_only=True,
-        logger=SimpleNamespace(info=logs.append),
-    )
-    asyncio.run(collector.run())
-    assert collector.total_cnt == 1
-    assert all("Replay buffer saved" not in message for message in logs)
+    wg.run_scenario(cfg, _scenario).wait()
 
 
 def test_lerobot_frame_keeps_last_substep_of_flattened_intervene_chunk():
@@ -9612,26 +9653,24 @@ def test_rmbench_prepare_data_contract(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("phase", ["first_reset", "step", "next_reset"])
-def test_data_collector_stop_requests_stop_and_closes_resources(monkeypatch, phase):
-    DataCollectorCore = _load_real_data_collector(monkeypatch).DataCollectorCore
+def test_data_collector_stop_requests_stop_and_closes_resources(probe_pool, phase):
+    cfg = OmegaConf.create(
+        {
+            "runner": {
+                "num_data_episodes": 2,
+                "record_task_description": False,
+                "logger": {"log_path": "."},
+            },
+            "env": {"eval": {"max_episode_steps": 10}},
+        }
+    )
+    wg = probe_pool.get(make_probe_data_collector_cls(), _DATA_COLLECTOR_DEFAULT_CFG)
 
-    async def run():
-        collector = DataCollectorCore(
-            OmegaConf.create(
-                {
-                    "runner": {
-                        "num_data_episodes": 2,
-                        "record_task_description": False,
-                        "logger": {"log_path": "."},
-                    },
-                    "env": {"eval": {"max_episode_steps": 10}},
-                }
-            ),
-            action_dim=1,
-            target_step_period=60,
-            manual_episode_control_only=False,
-            logger=SimpleNamespace(info=Mock()),
-        )
+    async def _scenario(collector, cur_phase=phase):
+        collector.action_dim = 1
+        collector._target_step_period = 60
+        collector.manual_episode_control_only = False
+        collector.log_info = Mock()
         ready = asyncio.Event()
         loop = asyncio.get_running_loop()
         release = threading.Event()
@@ -9642,15 +9681,15 @@ def test_data_collector_stop_requests_stop_and_closes_resources(monkeypatch, pha
             assert release.wait(3), "collector stop did not interrupt Pico wait"
 
         def reset(**kwargs):
-            if phase == "first_reset" or (phase == "next_reset" and kwargs):
+            if cur_phase == "first_reset" or (cur_phase == "next_reset" and kwargs):
                 wait_for_stop()
                 raise KeyboardInterrupt()
             return obs, {}
 
         def step(action):
-            if phase == "step":
+            if cur_phase == "step":
                 wait_for_stop()
-            done = torch.tensor([phase == "next_reset"])
+            done = torch.tensor([cur_phase == "next_reset"])
             return obs, done.float(), done, torch.tensor([False]), {}
 
         collector.replay_buffer = Mock()
@@ -9668,13 +9707,13 @@ def test_data_collector_stop_requests_stop_and_closes_resources(monkeypatch, pha
         await collector.stop()
 
         assert collector.replay_buffer.add_trajectories.call_count == int(
-            phase == "next_reset"
+            cur_phase == "next_reset"
         )
         collector.env.request_stop.assert_called_once_with()
         collector.env.close.assert_called_once_with()
         collector.replay_buffer.close.assert_called_once_with()
 
-    asyncio.run(run())
+    wg.run_scenario(cfg, _scenario).wait()
 
 
 def test_collect_launcher_skips_cooperative_stop_for_blocking_envs(monkeypatch):
@@ -9839,95 +9878,61 @@ def test_collect_launcher_sigint(tmp_path):
                 import ray
 
                 import rlinf.envs.real as real
-                from rlinf.scheduler.worker.worker_group import (
-                    WorkerGroup,
-                    WorkerGroupFuncResult,
-                )
+                from omegaconf import OmegaConf
+                from rlinf.scheduler import Cluster, NodePlacementStrategy
 
                 real.RealWorldEnv = object
                 from examples.embodiment.collect_real_data import (
                     DataCollector,
-                    DataCollectorCore,
                     _run_collection,
                 )
 
                 markers = Path(os.environ["RLINF_LOG_DIR"])
 
-                @ray.remote
-                class SimulatedCollector:
-                    def __init__(self):
-                        release = threading.Event()
-                        self.collector = DataCollectorCore(
-                            num_data_episodes=1,
-                            env=SimpleNamespace(
-                                supports_cooperative_stop=True,
-                                request_stop=release.set,
-                                close=lambda: (markers / "parked").touch(),
-                            ),
-                            replay_buffer=SimpleNamespace(
-                                close=lambda: (markers / "flushed").touch()
-                            ),
-                            logger=SimpleNamespace(info=print),
+                class SimulatedCollector(DataCollector):
+                    def _build_env(self, cfg):
+                        del cfg
+                        self._release = threading.Event()
+                        return SimpleNamespace(
+                            action_space=SimpleNamespace(shape=(1,)),
+                            supports_cooperative_stop=True,
+                            request_stop=self._release.set,
+                            close=lambda: (markers / "parked").touch(),
                         )
 
-                        def wait_for_b():
-                            (markers / "waiting").touch()
-                            if not release.wait(60):
-                                raise RuntimeError("stop RPC never arrived")
-                            raise KeyboardInterrupt
+                    def _build_replay_buffer(self, cfg):
+                        del cfg
+                        return SimpleNamespace(
+                            close=lambda: (markers / "flushed").touch()
+                        )
 
-                        self.collector._run_collection = wait_for_b
-
-                    def supports_cooperative_stop(self):
-                        return self.collector.supports_cooperative_stop()
-
-                    async def run(self):
-                        return await self.collector.run()
-
-                    async def stop(self):
-                        return await self.collector.stop()
+                    def _run_collection(self):
+                        (markers / "waiting").touch()
+                        if not self._release.wait(60):
+                            raise RuntimeError("stop RPC never arrived")
+                        raise KeyboardInterrupt
 
                 # Use a private Ray instance. Never submit work to an existing robot cluster.
-                import tempfile
-
-                with tempfile.TemporaryDirectory(prefix="ray-sigint-") as ray_dir:
-                    ray.init(
-                        address="local",
-                        num_cpus=1,
-                        num_gpus=0,
-                        include_dashboard=False,
-                        _temp_dir=ray_dir,
-                    )
-                    try:
-                        actor = SimulatedCollector.remote()
-                        group = WorkerGroup(DataCollector, (), {})
-
-                        def handle(method):
-                            return WorkerGroupFuncResult(
-                                group,
-                                {0: method.remote()},
-                                "collection",
-                                "test",
-                                [0],
-                                (),
-                                {},
-                                0,
-                                0,
-                            )
-
-                        _run_collection(
-                            lambda: SimpleNamespace(
-                                supports_cooperative_stop=lambda: handle(
-                                    actor.supports_cooperative_stop
-                                ),
-                                run=lambda: handle(actor.run),
-                                stop=lambda: handle(actor.stop),
-                            )
-                        )
-                        assert (markers / "parked").exists() and (markers / "flushed").exists()
-                        print("parking acknowledged before driver exit", flush=True)
-                    finally:
-                        ray.shutdown()
+                cluster = Cluster(num_nodes=1)
+                cfg = OmegaConf.create(
+                    {"runner": {"num_data_episodes": 1}, "env": {"eval": {}}}
+                )
+                wg = SimulatedCollector.create_group(cfg).launch(
+                    cluster=cluster,
+                    name="collection",
+                    placement_strategy=NodePlacementStrategy([0]),
+                    disable_distributed_log=True,
+                    failover=False,
+                )
+                try:
+                    _run_collection(lambda: wg)
+                    assert (markers / "parked").exists() and (
+                        markers / "flushed"
+                    ).exists()
+                    print("parking acknowledged before driver exit", flush=True)
+                finally:
+                    wg.shutdown()
+                    ray.shutdown()
 
             simulated_driver()
             """
@@ -11776,3 +11781,676 @@ def test_smooth_intervene_controller_state_machine() -> None:
         SmoothInterveneStateMachine,
         settings=settings(max_examples=25, stateful_step_count=15, deadline=None),
     )
+
+
+# ---------------------------------------------------------------------------
+# PhyAI rollout worker tests (on a single reused CPU Ray PhyAIRolloutWorker)
+# ---------------------------------------------------------------------------
+
+_PHYAI_INSTALLED = importlib.util.find_spec("phyai") is not None
+_requires_phyai = pytest.mark.skipif(
+    not _PHYAI_INSTALLED, reason="PhyAI is not installed"
+)
+_PHYAI_IMAGE_KEYS = ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
+
+
+def _phyai_cfg(
+    *,
+    only_eval=False,
+    openpi=None,
+    phyai=None,
+    algorithm=None,
+    collect_transitions=False,
+    rollout_model=None,
+    ckpt_path=None,
+):
+    model = {
+        "model_type": "openpi",
+        "model_path": "/checkpoint",
+        "precision": "bf16",
+        "num_action_chunks": 5,
+        "action_dim": 7,
+        "num_steps": 3,
+        "add_value_head": True,
+        "openpi": {
+            "config_name": "pi05_libero",
+            "action_horizon": 10,
+            "model_action_dim": 32,
+            "max_token_len": 200,
+            "num_images_in_input": 2,
+            "value_after_vlm": True,
+            **(openpi or {}),
+        },
+    }
+    env = {"rollout_epoch": 1, "total_num_envs": 2, "max_steps_per_rollout_epoch": 10}
+    cfg = {
+        "runner": {
+            "only_eval": only_eval,
+            "val_check_interval": -1,
+            "ckpt_path": ckpt_path,
+        },
+        "env": {"group_name": "EnvGroup", "train": env, "eval": dict(env)},
+        "actor": {"group_name": "ActorGroup", "model": model},
+        "rollout": {
+            "group_name": "RolloutGroup",
+            "pipeline_stage_num": 1,
+            "collect_transitions": collect_transitions,
+            "model": {**model, **(rollout_model or {})},
+            "phyai": {"plugin": "pi05", **(phyai or {})},
+        },
+        "weight_syncer": {
+            "type": "bucket",
+            "bucket": {
+                "bucket_size": 1 << 20,
+                "bucket_dtype": None,
+                "bucket_device": "cpu",
+            },
+        },
+    }
+    if algorithm is not None:
+        cfg["algorithm"] = algorithm
+    cfg = OmegaConf.create(cfg)
+    OmegaConf.set_struct(cfg, True)
+    return cfg
+
+
+class _OneGpuPlacement:
+    def __init__(self, cfg=None, cluster=None):
+        del cfg, cluster
+
+    def get_world_size(self, component):
+        del component
+        return 1
+
+
+@functools.lru_cache(maxsize=1)
+def _make_probe_phyai_worker_cls():
+    from rlinf.workers.rollout.phyai.phyai_rollout_worker import PhyAIRolloutWorker
+
+    class _ProbePhyAIRolloutWorker(PhyAIRolloutWorker, WorkerReinitGuard):
+        def _after_worker_init(self) -> None:
+            self.global_accelerator_ids = [0]
+            self.torch_platform = CpuTorchPlatform()
+            self.torch_device_type = "cpu"
+
+        def __init__(self, cfg):
+            super().__init__(cfg, placement=_OneGpuPlacement())
+
+        async def run_scenario(self, cfg, fn):
+            orig_platform = self.torch_platform
+            orig_device_type = self.torch_device_type
+            orig_recv = self.recv_from
+            orig_send = self.send_to
+            orig_predict = self.predict
+            orig_broadcast = self.broadcast
+            self.global_accelerator_ids = [0]
+            self.torch_platform = CpuTorchPlatform()
+            self.torch_device_type = "cpu"
+            try:
+                PhyAIRolloutWorker.__init__(self, cfg, placement=_OneGpuPlacement())
+                res = fn(self)
+                if inspect.isawaitable(res):
+                    res = await res
+                return ("ok", res)
+            except BaseException as exc:
+                return ("err", exc)
+            finally:
+                self.torch_platform = orig_platform
+                self.torch_device_type = orig_device_type
+                self.recv_from = orig_recv
+                self.send_to = orig_send
+                self.predict = orig_predict
+                self.broadcast = orig_broadcast
+
+    return _ProbePhyAIRolloutWorker
+
+
+def _run_phyai_scenario(probe_pool, cfg, fn):
+    wg = probe_pool.get(_make_probe_phyai_worker_cls(), _phyai_cfg())
+    status, payload = wg.run_scenario(cfg, fn).wait()[0]
+    if status == "err":
+        raise payload
+    return payload
+
+
+class _FakePhyAIEngine:
+    def __init__(self, args=None):
+        self.args = args
+        self.kernel_env = os.environ.get("PHYAI_KERNEL_CONFIG")
+        self.result = None
+        self.requests = []
+        self.events = []
+
+    def step(self, request):
+        self.requests.append(request)
+        return self.result
+
+    def rollout_step(self, request):
+        self.requests.append(request)
+        return self.result
+
+    def begin_weight_update(self):
+        self.events.append("begin")
+
+    def update_weights(self, state_dict):
+        self.events.append(("update", state_dict))
+
+    def finish_weight_update(self, version=None):
+        self.events.append(("finish", version))
+        return SimpleNamespace(loaded=[])
+
+    def abort_weight_update(self):
+        self.events.append("abort")
+
+
+def _phyai_input_transform(sample):
+    base = np.asarray(sample["observation/image"], dtype=np.uint8)
+    wrist = np.asarray(sample["observation/wrist_image"], dtype=np.uint8)
+    state = np.asarray(sample["observation/state"], dtype=np.float64) / 10
+    prompt_length = min(len(sample["prompt"]), 8)
+    return {
+        "image": {
+            _PHYAI_IMAGE_KEYS[0]: base,
+            _PHYAI_IMAGE_KEYS[1]: wrist,
+            _PHYAI_IMAGE_KEYS[2]: np.zeros_like(base),
+        },
+        "image_mask": {
+            _PHYAI_IMAGE_KEYS[0]: np.bool_(True),
+            _PHYAI_IMAGE_KEYS[1]: np.bool_(True),
+            _PHYAI_IMAGE_KEYS[2]: np.bool_(False),
+        },
+        "state": state,
+        "tokenized_prompt": np.arange(8, dtype=np.int64),
+        "tokenized_prompt_mask": np.arange(8) < prompt_length,
+    }
+
+
+def _phyai_output_transform(sample):
+    return {"actions": sample["actions"][..., :7] + sample["state"][0]}
+
+
+def _phyai_env_obs(batch_size=2):
+    image_size = batch_size * 224 * 224 * 3
+    main_images = torch.arange(image_size, dtype=torch.int64)
+    wrist_images = torch.arange(image_size, dtype=torch.int64).flip(0)
+    return {
+        "main_images": main_images.remainder(251)
+        .to(torch.uint8)
+        .view(batch_size, 224, 224, 3),
+        "wrist_images": wrist_images.remainder(251)
+        .to(torch.uint8)
+        .view(batch_size, 224, 224, 3),
+        "states": torch.arange(batch_size * 8, dtype=torch.float32).view(batch_size, 8),
+        "task_descriptions": ["pick", "place"][:batch_size],
+    }
+
+
+def _phyai_rollout_result(batch_size=2):
+    return SimpleNamespace(
+        actions=torch.arange(batch_size * 10 * 32, dtype=torch.float32).view(
+            batch_size, 10, 32
+        ),
+        chains=torch.arange(batch_size * 4 * 10 * 32, dtype=torch.float32).view(
+            batch_size, 4, 10, 32
+        ),
+        transition_logprobs=torch.arange(
+            batch_size * 3 * 10 * 32, dtype=torch.float32
+        ).view(batch_size, 3, 10, 32),
+        raw_values=torch.tensor([[1.0], [2.0]]),
+    )
+
+
+def _run_phyai_init_scenario(worker, fn):
+    import phyai.engine
+    import phyai.engine_config
+    import phyai.models.pi05.main_pi05
+
+    from rlinf.workers.rollout.phyai import phyai_rollout_worker
+
+    engines = []
+    transform_calls = []
+
+    def make_engine(args):
+        engines.append(_FakePhyAIEngine(args))
+        return engines[-1]
+
+    def build_transforms(model_path, config_name, data_kwargs=None):
+        transform_calls.append((model_path, config_name, data_kwargs))
+        return [_phyai_input_transform], [_phyai_output_transform]
+
+    with (
+        mock.patch.object(phyai.engine_config, "RuntimeConfig", SimpleNamespace),
+        mock.patch.object(phyai.engine_config, "DeviceConfig", SimpleNamespace),
+        mock.patch.object(phyai.engine_config, "EngineConfig", SimpleNamespace),
+        mock.patch.object(phyai.models.pi05.main_pi05, "PI05Args", SimpleNamespace),
+        mock.patch.object(phyai.engine, "EngineArgs", SimpleNamespace),
+        mock.patch.object(phyai.engine, "Engine", make_engine),
+        mock.patch.object(
+            phyai_rollout_worker, "build_openpi_transforms", build_transforms
+        ),
+        mock.patch.object(Worker, "torch_device_type", "cpu"),
+    ):
+        worker.init_worker()
+        return fn(worker, engines[0], transform_calls)
+
+
+def _phyai_bucket_header(total_buckets, policy_step, version):
+    return {
+        "total_buckets": torch.tensor(total_buckets),
+        "syncer_policy_step": torch.tensor(policy_step),
+        "syncer_version": torch.tensor(version),
+    }
+
+
+def _attach_phyai_broadcast_buckets(worker, buckets):
+    class _Pending:
+        def __init__(self, value):
+            self.value = value
+
+        async def async_wait(self):
+            if isinstance(self.value, Exception):
+                raise self.value
+            return self.value
+
+    pending = iter(buckets)
+    worker.broadcast = lambda *args, **kwargs: _Pending(next(pending))
+
+
+def test_phyai_worker_rejects_an_unknown_engine_plugin(probe_pool):
+    with pytest.raises(NotImplementedError, match="pi05"):
+        _run_phyai_scenario(
+            probe_pool, _phyai_cfg(phyai={"plugin": "unknown"}), lambda _w: None
+        )
+
+
+def test_phyai_eval_worker_accepts_a_config_without_algorithm(probe_pool):
+    def _check(worker):
+        assert worker.only_eval
+        assert not worker.enable_prefix
+        assert worker.weight_syncer is None
+
+    _run_phyai_scenario(probe_pool, _phyai_cfg(only_eval=True), _check)
+
+
+@pytest.mark.parametrize(
+    ("collect_transitions", "loss_type", "expected"),
+    [
+        (False, "actor_critic", False),
+        (True, "actor_critic", True),
+        (True, "prefix_off_policy", False),
+    ],
+)
+def test_phyai_worker_sends_raw_transition_obs_only_when_the_actor_reads_them(
+    probe_pool, collect_transitions, loss_type, expected
+):
+    cfg = _phyai_cfg(
+        collect_transitions=collect_transitions,
+        algorithm={"loss_type": loss_type},
+    )
+    actual = _run_phyai_scenario(
+        probe_pool, cfg, lambda w: w.collect_raw_transition_obs
+    )
+    assert actual is expected
+
+
+def test_phyai_evaluate_routes_each_pipeline_stage_through_the_env_channel(probe_pool):
+    cfg = _phyai_cfg(only_eval=True)
+    cfg.rollout.pipeline_stage_num = 2
+    cfg.env.eval.total_num_envs = 4
+    cfg.env.eval.max_steps_per_rollout_epoch = 5
+
+    async def _scenario(worker):
+        class _AsyncResult:
+            def __init__(self, value):
+                self.value = value
+
+            async def async_wait(self):
+                return self.value
+
+        recv_calls = []
+        send_calls = []
+        predict_calls = []
+
+        def recv_from(**kwargs):
+            recv_calls.append(kwargs)
+            stage_id = kwargs["route_key"]
+            chunks = [
+                {
+                    "obs": {
+                        "states": torch.tensor([[stage_id * 2 + offset]]),
+                        "task_descriptions": [f"stage-{stage_id}-{offset}"],
+                    },
+                    "final_obs": {"states": torch.tensor([[99]])},
+                    "rlt_switch_flags": torch.ones(1, dtype=torch.bool),
+                    "intervene_flags": torch.ones(1, dtype=torch.bool),
+                }
+                for offset in range(2)
+            ]
+            assert all(kwargs["infer_batch_size_fn"](chunk) == 1 for chunk in chunks)
+            merged = kwargs["merge_fn"](chunks)
+            assert set(merged) == {"obs"}
+            return _AsyncResult(merged)
+
+        def predict(obs, mode):
+            predict_calls.append((obs, mode))
+            return torch.zeros(2, 1, 1), {}
+
+        worker.recv_from = recv_from
+        worker.send_to = lambda **kwargs: send_calls.append(kwargs)
+        worker.predict = predict
+        await worker.evaluate("input", "output")
+
+        assert [call["route_key"] for call in recv_calls] == [0, 1]
+        assert all(call["group_name"] == "EnvGroup" for call in recv_calls)
+        assert all(call["channel"] == "input" for call in recv_calls)
+        assert all(call["tag"] == "eval_rollout_results" for call in recv_calls)
+        assert all(call["batch_size"] == 2 for call in recv_calls)
+        assert len(predict_calls) == 2
+        for stage_id, (obs, mode) in enumerate(predict_calls):
+            assert mode == "eval"
+            assert torch.equal(
+                obs["states"], torch.tensor([[stage_id * 2], [stage_id * 2 + 1]])
+            )
+            assert obs["task_descriptions"] == [
+                f"stage-{stage_id}-0",
+                f"stage-{stage_id}-1",
+            ]
+        assert [call["route_key"] for call in send_calls] == [0, 1]
+        assert all(call["group_name"] == "EnvGroup" for call in send_calls)
+        assert all(call["channel"] == "output" for call in send_calls)
+        assert all(call["tag"] == "eval_rollout_results" for call in send_calls)
+        assert all(call["batch_size"] == 2 for call in send_calls)
+        assert all(call["data"].device.type == "cpu" for call in send_calls)
+        assert all(call["data"].is_contiguous() for call in send_calls)
+
+    _run_phyai_scenario(probe_pool, cfg, _scenario)
+
+
+@pytest.mark.parametrize("has_accelerator", [False, True])
+def test_phyai_weight_sync_loads_every_bucket_in_phyai_layout(
+    probe_pool, has_accelerator
+):
+    async def _scenario(worker, with_accel=has_accelerator):
+        from rlinf.workers.rollout.phyai import phyai_rollout_worker
+
+        engine = _FakePhyAIEngine()
+        worker._engine = engine
+        worker._weight_target = phyai_rollout_worker._PhyAIWeightTarget(engine)
+        empty_cache = Mock()
+        worker.torch_platform = (
+            SimpleNamespace(empty_cache=empty_cache) if with_accel else None
+        )
+        qkv = torch.arange(18, dtype=torch.float32).reshape(6, 3)
+        gating = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+        value_bias = torch.ones(4)
+        _attach_phyai_broadcast_buckets(
+            worker,
+            [
+                {
+                    **_phyai_bucket_header(total_buckets=2, policy_step=3, version=7),
+                    "model.img.encoder.layers.0.attn.in_proj_weight": qkv,
+                },
+                {
+                    "model.llm.layers.0.mlps.1.w_gating": gating,
+                    "value_head.mlp.0.bias": value_bias,
+                },
+            ],
+        )
+        await worker.sync_model_from_actor()
+
+        assert engine.events[0] == "begin"
+        assert [event[0] for event in engine.events[1:3]] == ["update", "update"]
+        assert engine.events[3] == ("finish", 7)
+        assert worker.version == 7
+        assert worker.policy_step == 3
+        weights = {**engine.events[1][1], **engine.events[2][1]}
+        vision_prefix = (
+            "paligemma_with_expert.paligemma.model.vision_tower.vision_model."
+            "encoder.layers.0.self_attn"
+        )
+        assert torch.equal(weights[f"{vision_prefix}.q_proj.weight"], qkv[:2])
+        assert torch.equal(weights[f"{vision_prefix}.k_proj.weight"], qkv[2:4])
+        assert torch.equal(weights[f"{vision_prefix}.v_proj.weight"], qkv[4:])
+        expert_prefix = "paligemma_with_expert.gemma_expert.model.layers.0.mlp"
+        assert torch.equal(weights[f"{expert_prefix}.gate_proj.weight"], gating[0].T)
+        assert torch.equal(weights[f"{expert_prefix}.up_proj.weight"], gating[1].T)
+        assert weights["value_head.mlp.0.bias"] is value_bias
+        if with_accel:
+            empty_cache.assert_called_once_with()
+        else:
+            empty_cache.assert_not_called()
+
+    _run_phyai_scenario(probe_pool, _phyai_cfg(), _scenario)
+
+
+def test_phyai_weight_sync_aborts_and_keeps_the_version_when_a_bucket_fails(probe_pool):
+    async def _scenario(worker):
+        from rlinf.workers.rollout.phyai import phyai_rollout_worker
+
+        engine = _FakePhyAIEngine()
+        worker._engine = engine
+        worker._weight_target = phyai_rollout_worker._PhyAIWeightTarget(engine)
+        _attach_phyai_broadcast_buckets(
+            worker,
+            [
+                {
+                    **_phyai_bucket_header(total_buckets=2, policy_step=3, version=7),
+                    "value_head.mlp.0.bias": torch.ones(4),
+                },
+                ConnectionError("actor rank 0 went away"),
+            ],
+        )
+        with pytest.raises(ConnectionError, match="went away"):
+            await worker.sync_model_from_actor()
+        assert [
+            event if isinstance(event, str) else event[0] for event in engine.events
+        ] == ["begin", "update", "abort"]
+        assert worker.version == 0
+        assert worker.policy_step == 0
+
+    _run_phyai_scenario(probe_pool, _phyai_cfg(), _scenario)
+
+
+@_requires_phyai
+@pytest.mark.parametrize("only_eval", [False, True])
+@pytest.mark.parametrize(
+    "kernel_config",
+    [
+        None,
+        "~/phyai-kernel.yaml",
+        {
+            "schema": "phyai.kernel/v1",
+            "profile": "static",
+            "defaults": {"fallback": "error"},
+            "overrides": [],
+        },
+    ],
+)
+def test_phyai_init_builds_the_engine_from_the_model_config(
+    probe_pool, tmp_path, only_eval, kernel_config
+):
+    trained_weight = torch.ones(4, 4)
+    ckpt_path = tmp_path / "trained.pt"
+    torch.save({"model.state_proj.weight": trained_weight}, ckpt_path)
+    cfg = _phyai_cfg(
+        only_eval=only_eval,
+        ckpt_path=str(ckpt_path),
+        phyai={"params_dtype": "bf16", "kernel_config": kernel_config},
+        rollout_model={"model_path": "/rollout-checkpoint", "num_action_chunks": 10},
+    )
+
+    def _scenario(worker, cur_only_eval=only_eval, cur_kcfg=kernel_config):
+        with mock.patch.dict(
+            os.environ, {"PHYAI_KERNEL_CONFIG": "/environment/kernel.yaml"}
+        ):
+
+            def _verify(w, engine, transform_calls):
+                assert engine.kernel_env == (
+                    None if isinstance(cur_kcfg, dict) else "/environment/kernel.yaml"
+                )
+                assert os.environ["PHYAI_KERNEL_CONFIG"] == "/environment/kernel.yaml"
+                engine_args = engine.args
+                if isinstance(cur_kcfg, dict):
+                    assert engine_args.config.kernel.policy_config == cur_kcfg
+                    assert engine_args.config.kernel.config_path is None
+                else:
+                    expected_path = (
+                        str(Path(cur_kcfg).expanduser()) if cur_kcfg else None
+                    )
+                    assert engine_args.config.kernel.config_path == expected_path
+                    assert engine_args.config.kernel.policy_config is None
+                plugin_args = engine_args.plugin_args
+                plugin_cfg = plugin_args.config
+                assert engine_args.config.device.params_dtype is torch.bfloat16
+                assert plugin_args.checkpoint_dir == "/rollout-checkpoint"
+                assert plugin_cfg.chunk_size == 10
+                assert plugin_cfg.max_action_dim == 32
+                assert plugin_cfg.num_inference_steps == 3
+                assert plugin_cfg.critic_action_chunk is None
+                assert plugin_cfg.add_value_head
+                assert plugin_cfg.value_after_vlm
+                assert w.model_cfg.num_action_chunks == (10 if cur_only_eval else 5)
+                assert transform_calls == [("/rollout-checkpoint", "pi05_libero", None)]
+                assert engine.events[0] == "begin"
+                assert engine.events[1][0] == "update"
+                assert torch.equal(
+                    engine.events[1][1]["state_proj.weight"], trained_weight
+                )
+                assert engine.events[2] == ("finish", None)
+
+            _run_phyai_init_scenario(worker, _verify)
+
+    _run_phyai_scenario(probe_pool, cfg, _scenario)
+
+
+@_requires_phyai
+def test_phyai_eval_sends_the_preprocessed_observation_to_the_engine(probe_pool):
+    def _scenario(worker):
+        def _verify(w, engine, _calls):
+            env_obs = _phyai_env_obs()
+            engine.result = _phyai_rollout_result().actions
+            actions, result = w.predict(env_obs, mode="eval")
+            (request,) = engine.requests
+            assert torch.equal(request.input_ids, torch.arange(8).expand(2, -1))
+            assert torch.equal(request.lang_lens, torch.tensor([4, 5]))
+            assert request.pixel_values.shape[1] == 2
+            assert request.pixel_values.dtype is torch.float32
+            assert request.pixel_values.is_contiguous()
+            for index, images in enumerate(
+                (env_obs["main_images"], env_obs["wrist_images"])
+            ):
+                normalized = images.to(torch.float32) / 255 * 2 - 1
+                assert torch.equal(
+                    request.pixel_values[:, index], normalized.permute(0, 3, 1, 2)
+                )
+            normalized_state = env_obs["states"] / 10
+            assert torch.equal(
+                actions, engine.result[:, :5, :7] + normalized_state[:, :1, None]
+            )
+            assert result["prev_logprobs"] is None
+            assert result["prev_values"] is None
+
+        _run_phyai_init_scenario(worker, _verify)
+
+    _run_phyai_scenario(probe_pool, _phyai_cfg(only_eval=True), _scenario)
+
+
+@_requires_phyai
+def test_phyai_train_predict_returns_the_actor_replay_contract(probe_pool):
+    cfg = _phyai_cfg(
+        openpi={"noise_method": "flow_sde", "noise_level": 0.5, "ignore_last": True}
+    )
+
+    def _scenario(worker):
+        import math
+
+        from rlinf.workers.rollout.phyai import phyai_rollout_worker
+
+        def _verify(w, engine, _calls):
+            batch_size = 2
+            env_obs = _phyai_env_obs(batch_size)
+            rollout_result = _phyai_rollout_result(batch_size)
+            engine.result = rollout_result
+
+            def select_denoise_step(low, high):
+                assert (low, high) == (0, 1)
+                return 1
+
+            with mock.patch.object(
+                phyai_rollout_worker.random, "randint", select_denoise_step
+            ):
+                actions, result = w.predict(env_obs, mode="train")
+
+            normalized_state = env_obs["states"] / 10
+            model_actions = rollout_result.actions
+            expected_actions = model_actions[:, :5, :7] + normalized_state[:, :1, None]
+            (request,) = engine.requests
+            assert request.pixel_values.dtype is torch.float32
+            assert request.noise is None
+            assert request.step_noise is None
+            torch.testing.assert_close(
+                request.sigmas,
+                torch.tensor([[0.0, math.sqrt(0.5), 0.0]]).expand(2, -1),
+            )
+            assert actions.shape == (batch_size, 5, 7)
+            assert torch.equal(actions, expected_actions)
+            assert torch.equal(
+                result["prev_logprobs"],
+                rollout_result.transition_logprobs[:, 1, :5, :7],
+            )
+            assert torch.equal(result["prev_values"], torch.tensor([[1.0], [2.0]]))
+            forward_inputs = result["forward_inputs"]
+            assert torch.equal(forward_inputs["chains"], rollout_result.chains)
+            assert forward_inputs["denoise_inds"].eq(1).all()
+            assert torch.equal(
+                forward_inputs["obs_state"],
+                torch.nn.functional.pad(normalized_state, (0, 24)),
+            )
+            assert torch.equal(
+                forward_inputs["tokenized_prompt"], torch.arange(8).expand(2, -1)
+            )
+            assert torch.equal(
+                forward_inputs["tokenized_prompt_mask"],
+                torch.arange(8)[None] < torch.tensor([[4], [5]]),
+            )
+            assert torch.equal(
+                forward_inputs["action"], actions.reshape(batch_size, -1)
+            )
+            assert torch.equal(
+                forward_inputs["model_action"], model_actions.reshape(batch_size, -1)
+            )
+            for key, image in zip(
+                _PHYAI_IMAGE_KEYS,
+                (
+                    env_obs["main_images"],
+                    env_obs["wrist_images"],
+                    torch.zeros_like(env_obs["main_images"]),
+                ),
+                strict=True,
+            ):
+                assert torch.equal(
+                    forward_inputs[f"obs_image__{key}"],
+                    image.to(torch.float32) / 255 * 2 - 1,
+                )
+                assert torch.equal(
+                    forward_inputs[f"obs_image_mask__{key}"],
+                    torch.full((batch_size,), key != _PHYAI_IMAGE_KEYS[2]),
+                )
+
+        _run_phyai_init_scenario(worker, _verify)
+
+    _run_phyai_scenario(probe_pool, cfg, _scenario)
+
+
+@_requires_phyai
+def test_phyai_train_predict_defaults_to_deterministic_denoising(probe_pool):
+    def _scenario(worker):
+        def _verify(w, engine, _calls):
+            engine.result = _phyai_rollout_result()
+            w.predict(_phyai_env_obs(), mode="train")
+            (request,) = engine.requests
+            assert request.sigmas.eq(0).all()
+
+        _run_phyai_init_scenario(worker, _verify)
+
+    _run_phyai_scenario(probe_pool, _phyai_cfg(), _scenario)

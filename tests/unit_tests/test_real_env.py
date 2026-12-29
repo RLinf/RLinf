@@ -44,6 +44,7 @@ import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
+from testing_workers import SingleActorProbePool, make_probe_data_collector_cls
 
 import rlinf.scheduler.hardware.accelerators.amd_gpu as amd_gpu
 import rlinf.scheduler.hardware.accelerators.nvidia_gpu as nvidia_gpu
@@ -75,6 +76,7 @@ from rlinf.robotics import (
     SO101Config,
 )
 from rlinf.robotics.discovery import RobotDiscovery
+from rlinf.scheduler import Cluster
 from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
 from rlinf.scheduler.hardware.accelerators.amd_gpu import DRI_PRIME_ENV, AMDGPUManager
 from rlinf.scheduler.hardware.accelerators.nvidia_gpu import (
@@ -7846,29 +7848,42 @@ def test_env_worker_close_eval_envs_closes_all_stages_and_keeps_active_future():
     asyncio.run(cancel_mid_eval())
 
 
-def test_data_collector_stop_propagates_teardown_exception():
-    import asyncio
+@pytest.fixture(scope="module")
+def _real_env_probe_pool():
+    cluster = Cluster(num_nodes=1)
+    pool = SingleActorProbePool(cluster)
+    try:
+        yield pool
+    finally:
+        pool.close()
 
-    from examples.embodiment.collect_real_data import DataCollectorCore
 
-    collector = DataCollectorCore(
-        num_data_episodes=1,
-        env=SimpleNamespace(
+def test_data_collector_stop_propagates_teardown_exception(_real_env_probe_pool):
+    cfg = OmegaConf.create(
+        {
+            "runner": {"num_data_episodes": 1},
+            "env": {"eval": {}},
+        }
+    )
+    probe_cls = make_probe_data_collector_cls()
+    wg = _real_env_probe_pool.get(probe_cls, cfg)
+
+    async def _scenario(collector):
+        import asyncio
+
+        collector.env = SimpleNamespace(
             request_stop=lambda: None,
             close=lambda: (_ for _ in ()).throw(RuntimeError("park failed")),
-        ),
-        replay_buffer=None,
-        logger=SimpleNamespace(info=lambda *_a, **_kw: None),
-    )
-
-    async def run_and_stop():
+        )
+        collector.replay_buffer = None
+        collector.log_info = lambda *_a, **_kw: None
         loop = asyncio.get_running_loop()
         collector._run_future = loop.create_future()
         collector._run_future.set_exception(RuntimeError("park failed"))
-        await collector.stop()
+        with pytest.raises(RuntimeError, match="park failed"):
+            await collector.stop()
 
-    with pytest.raises(RuntimeError, match="park failed"):
-        asyncio.run(run_and_stop())
+    wg.run_scenario(cfg, _scenario).wait()
 
 
 def _ur_collection_env(hardware=None, **overrides):
