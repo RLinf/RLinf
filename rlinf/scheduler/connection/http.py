@@ -225,6 +225,10 @@ class _ConnectionRuntime(NamedTuple):
     peer_spec: type[PeerSpec]
 
 
+class _SecondaryPortUnreachableError(OSError):
+    """Raised when a secondary Connection rendezvous port is unreachable or firewalled."""
+
+
 class RPCError(RuntimeError):
     """Transport-agnostic application RPC error with an HTTP-style status code."""
 
@@ -2858,7 +2862,12 @@ class HTTPClient:
             device_uuid=dev_uuid,
         )
 
-    async def _open_connection(self, *, timeout_s: float | None = None) -> Connection:
+    async def _open_connection(
+        self,
+        *,
+        timeout_s: float | None = None,
+        allow_fallback: bool = False,
+    ) -> Connection:
         if self._closed:
             raise RuntimeError("HTTPClient has been closed.")
         (
@@ -2945,11 +2954,24 @@ class HTTPClient:
             if store_host == connect_host:
                 rem = probe_deadline - time.monotonic()
                 if rem <= 0:
-                    raise TimeoutError(
+                    err_msg = (
                         f"Connection handshake to {connect_host}:{store_port} timed out"
                     )
-                with socket.create_connection((connect_host, store_port), timeout=rem):
-                    pass
+                    if allow_fallback:
+                        raise _SecondaryPortUnreachableError(err_msg)
+                    raise TimeoutError(err_msg)
+                try:
+                    with socket.create_connection(
+                        (connect_host, store_port), timeout=rem
+                    ):
+                        pass
+                except TimeoutError as exc:
+                    if allow_fallback:
+                        raise _SecondaryPortUnreachableError(
+                            f"Secondary TCPStore port {connect_host}:{store_port} "
+                            "timed out during probe"
+                        ) from exc
+                    raise
             if combined_abort.is_set():
                 raise RuntimeError("HTTPClient handshake cancelled before connect.")
             store = HTTPServer._create_tcp_store(
@@ -3177,7 +3199,7 @@ class HTTPClient:
                 try:
                     async with _acquire_lock(conn_lock, deadline, timeout_msg):
                         rem = _remaining_or_timeout(deadline, timeout_msg)
-                        await self._open_connection(timeout_s=rem)
+                        await self._open_connection(timeout_s=rem, allow_fallback=True)
                     self._negotiated_transport = "connection"
                     return "connection"
                 except Exception as exc:
