@@ -9728,3 +9728,1104 @@ def test_ma_fsdp2_multimodal_mixed_image_video_sync_no_deadlock(tmp_path):
         args=(str(tmp_path / "rendezvous"),),
         nprocs=2,
     )
+
+
+@pytest.mark.cpu_only
+def test_fp32_head_logprobs_entropy_mixed_dtype_and_needs_input_grad():
+    from rlinf.hybrid_engines.fsdp.fp32_head import Fp32HeadLogProbs
+
+    torch.manual_seed(7)
+    num_tokens, hidden_dim, vocab = 10, 12, 23
+    temperature = 1.25
+    ids = torch.randint(0, vocab, (num_tokens, 3))
+
+    # 1. Entropy-only backward (grad_log_probs is None).
+    h_ref = torch.randn(num_tokens, hidden_dim, requires_grad=True)
+    w_ref = torch.randn(vocab, hidden_dim, requires_grad=True)
+    h_chunk = h_ref.detach().clone().requires_grad_(True)
+    w_chunk = w_ref.detach().clone().requires_grad_(True)
+
+    ref_logits = (h_ref @ w_ref.t()) / temperature
+    ref_log_p = torch.log_softmax(ref_logits, dim=-1)
+    ref_entropy = -(ref_log_p.exp() * ref_log_p).sum(-1)
+    ref_entropy.sum().backward()
+
+    _, chunk_entropy = Fp32HeadLogProbs.apply(h_chunk, w_chunk, ids, temperature)
+    assert torch.allclose(chunk_entropy, ref_entropy, atol=1e-5, rtol=1e-5)
+    chunk_entropy.sum().backward()
+
+    assert torch.allclose(h_chunk.grad, h_ref.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(w_chunk.grad, w_ref.grad, atol=1e-5, rtol=1e-5)
+
+    # 2. Combined log_probs + entropy backward.
+    h_ref2 = h_ref.detach().clone().requires_grad_(True)
+    w_ref2 = w_ref.detach().clone().requires_grad_(True)
+    h_chunk2 = h_ref.detach().clone().requires_grad_(True)
+    w_chunk2 = w_ref.detach().clone().requires_grad_(True)
+
+    ref_logits2 = (h_ref2 @ w_ref2.t()) / temperature
+    ref_log_p2 = torch.log_softmax(ref_logits2, dim=-1)
+    ref_gathered = ref_log_p2.gather(1, ids)
+    ref_ent2 = -(ref_log_p2.exp() * ref_log_p2).sum(-1)
+    (ref_gathered.sum() * 0.7 + ref_ent2.sum() * 0.3).backward()
+
+    chunk_lp2, chunk_ent2 = Fp32HeadLogProbs.apply(h_chunk2, w_chunk2, ids, temperature)
+    assert torch.allclose(chunk_lp2, ref_gathered, atol=1e-5, rtol=1e-5)
+    (chunk_lp2.sum() * 0.7 + chunk_ent2.sum() * 0.3).backward()
+
+    assert torch.allclose(h_chunk2.grad, h_ref2.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(w_chunk2.grad, w_ref2.grad, atol=1e-5, rtol=1e-5)
+
+    # 3. Mixed dtypes (bf16 hidden_states, fp32 weight) + frozen weight.
+    h_bf16 = h_ref.detach().to(torch.bfloat16).requires_grad_(True)
+    w_fp32_frozen = w_ref.detach().clone().requires_grad_(False)
+    lp_mix, _ = Fp32HeadLogProbs.apply(h_bf16, w_fp32_frozen, ids, 1.0)
+    lp_mix.sum().backward()
+    assert h_bf16.grad is not None and h_bf16.grad.dtype == torch.bfloat16
+    assert w_fp32_frozen.grad is None
+
+    # 4. Both grad_log_probs and grad_entropy None returns all None without error.
+    assert Fp32HeadLogProbs.backward(None, None, None) == (None, None, None, None)
+
+
+@pytest.mark.cpu_only
+def test_fsdp_model_manager_owns_and_reuses_activation_offload_pool(monkeypatch):
+    from contextlib import nullcontext
+
+    from rlinf.hybrid_engines.fsdp import fsdp_model_manager
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+    from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
+
+    created_pools = []
+    seen_kwargs = []
+
+    class _FakePool:
+        def __init__(self, max_pool_bytes=None):
+            self.max_pool_bytes = max_pool_bytes
+            created_pools.append(self)
+
+    def _fake_offload_ctx(**kwargs):
+        seen_kwargs.append(kwargs)
+        return nullcontext()
+
+    monkeypatch.setattr(fsdp_model_manager, "PinnedActivationPool", _FakePool)
+    monkeypatch.setattr(
+        fsdp_model_manager, "activation_cpu_offload_context", _fake_offload_ctx
+    )
+
+    for actor_cls in (FSDPActor, MAFSDPActor):
+        created_pools.clear()
+        seen_kwargs.clear()
+        actor = actor_cls.__new__(actor_cls)
+        actor._activation_cpu_offload = True
+        actor._activation_cpu_offload_pin_memory = True
+        actor._activation_cpu_offload_gpu_limit_bytes = 0
+        actor._activation_cpu_offload_pinned_pool_bytes = 4 * (1024**3)
+        actor._activation_offload_pool = None
+
+        with actor._activation_offload_context():
+            pass
+        with actor._activation_offload_context():
+            pass
+
+        assert len(created_pools) == 1
+        assert created_pools[0].max_pool_bytes == 4 * (1024**3)
+        assert seen_kwargs[0]["pinned_pool"] is created_pools[0]
+        assert seen_kwargs[1]["pinned_pool"] is created_pools[0]
+        assert seen_kwargs[0]["enabled"] is True
+
+        with torch.no_grad():
+            with actor._activation_offload_context():
+                pass
+        assert seen_kwargs[2]["enabled"] is False
+        assert seen_kwargs[2]["pinned_pool"] is None
+
+    mgr = object.__new__(fsdp_model_manager.FSDPModelManager)
+    mgr._cfg = OmegaConf.create({"sync_fp32_modules": ["actor_mod"]})
+    # Only rollout.sync_fp32_modules is consulted (matching SGLang scheduler).
+    assert mgr._resolve_sync_fp32_modules(None) == ()
+    assert mgr._resolve_sync_fp32_modules(OmegaConf.create({})) == ()
+    assert mgr._resolve_sync_fp32_modules(
+        OmegaConf.create({"sync_fp32_modules": ["visual"]})
+    ) == ("visual",)
+    with pytest.raises(ValueError, match="sequence"):
+        mgr._resolve_sync_fp32_modules(
+            OmegaConf.create({"sync_fp32_modules": "visual"})
+        )
+    with pytest.raises(ValueError, match="non-empty strings"):
+        mgr._resolve_sync_fp32_modules(OmegaConf.create({"sync_fp32_modules": [""]}))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_fp32_head_fsdp_actor_padded_packed_and_inference(dynamic):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+
+    class _PosBackbone(nn.Module):
+        def __init__(self, vocab: int, hidden: int, max_pos: int) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(vocab, hidden)
+            self.pos_embed = nn.Embedding(max_pos, hidden)
+
+        def forward(self, input_ids, position_ids=None):
+            h = self.embed(input_ids)
+            if position_ids is not None:
+                h = h + self.pos_embed(position_ids)
+            return (h,)
+
+    class _RecordingHead(nn.Linear):
+        def __init__(self, in_features: int, out_features: int) -> None:
+            super().__init__(in_features, out_features, bias=False)
+            self.seen_seq_lens: list[int] = []
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.seen_seq_lens.append(int(x.shape[1]))
+            return super().forward(x)
+
+    class _ToyCausalLM(nn.Module):
+        def __init__(self, vocab: int = 19, hidden: int = 8, max_pos: int = 32) -> None:
+            super().__init__()
+            self.model = _PosBackbone(vocab, hidden, max_pos)
+            self.lm_head = _RecordingHead(hidden, vocab)
+            self.forward_calls = 0
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+        def forward(
+            self,
+            input_ids,
+            attention_mask=None,
+            position_ids=None,
+            use_cache=False,
+            **_kwargs,
+        ):
+            self.forward_calls += 1
+            hidden = self.model(input_ids, position_ids=position_ids)[0]
+            logits = self.lm_head(hidden)
+            return SimpleNamespace(logits=logits)
+
+    torch.manual_seed(17)
+    ref_model = _ToyCausalLM()
+    chunk_model = _ToyCausalLM()
+    chunk_model.load_state_dict(ref_model.state_dict())
+
+    max_prompt_len = 4
+    response_len = 4
+    encoder_seq_length = max_prompt_len + response_len
+    cfg = OmegaConf.create(
+        {
+            "actor": {"model": {"encoder_seq_length": encoder_seq_length}},
+            "data": {"max_prompt_length": max_prompt_len},
+            "algorithm": {"sampling_params": {"temperature": 1.2}},
+        }
+    )
+
+    def _make_actor(model: nn.Module, use_fp32_head: bool) -> FSDPActor:
+        actor = FSDPActor.__new__(FSDPActor)
+        actor.cfg = cfg
+        actor.model = model
+        actor.amp_context = nullcontext()
+        actor.response_len = response_len
+        actor.enable_dynamic_batch_size = dynamic
+        actor.variable_seq_lengths = False
+        actor.max_tokens_per_mbs = 16
+        actor.entropy_op_type = "torch"
+        actor.tokenizer = SimpleNamespace(eos_token_id=0)
+        actor._use_fp32_head = use_fp32_head
+        return actor
+
+    ref_actor = _make_actor(ref_model, False)
+    chunk_actor = _make_actor(chunk_model, True)
+
+    # Left-aligned [pad | prompt | response | pad], batch size 2.
+    input_ids = torch.tensor(
+        [
+            [0, 3, 5, 7, 11, 13, 15, 0],
+            [2, 4, 6, 8, 9, 10, 12, 14],
+        ],
+        dtype=torch.long,
+    )
+    position_ids = torch.tensor(
+        [
+            [0, 0, 1, 2, 3, 4, 5, 0],
+            [0, 1, 2, 3, 4, 5, 6, 7],
+        ],
+        dtype=torch.long,
+    )
+    attention_mask = torch.tensor(
+        [
+            [0, 1, 1, 1, 1, 1, 1, 0],
+            [1, 1, 1, 1, 1, 1, 1, 1],
+        ],
+        dtype=torch.long,
+    )
+    response_mask = torch.tensor(
+        [
+            [0, 0, 0, 0, 1, 1, 1, 0],
+            [0, 0, 0, 0, 1, 1, 1, 1],
+        ],
+        dtype=torch.bool,
+    )
+    batch = {
+        "input_ids": input_ids,
+        "position_ids": position_ids,
+        "attention_mask": attention_mask,
+        "response_mask": response_mask,
+        "prompt_lengths": torch.tensor([3, 4], dtype=torch.long),
+        "response_lengths": torch.tensor([3, 4], dtype=torch.long),
+    }
+
+    ref_lp, ref_ent = ref_actor.forward_batch(batch, calculate_entropy=True)
+    chunk_lp, chunk_ent = chunk_actor.forward_batch(batch, calculate_entropy=True)
+
+    assert chunk_model.forward_calls == 1
+    assert chunk_model.lm_head.seen_seq_lens == [0]
+    mask = response_mask[:, -response_len:]
+    assert torch.allclose(chunk_lp[mask], ref_lp[mask], atol=1e-5, rtol=1e-5)
+    assert torch.allclose(chunk_ent[mask], ref_ent[mask], atol=1e-5, rtol=1e-5)
+
+    # Backward parity on backbone and lm_head weights.
+    (ref_lp[mask].sum() * 0.7 + ref_ent[mask].sum() * 0.3).backward()
+    (chunk_lp[mask].sum() * 0.7 + chunk_ent[mask].sum() * 0.3).backward()
+    for (name, p_ref), (_, p_chunk) in zip(
+        ref_model.named_parameters(), chunk_model.named_parameters(), strict=True
+    ):
+        assert p_chunk.grad is not None, f"missing grad for {name}"
+        assert torch.allclose(p_chunk.grad, p_ref.grad, atol=1e-5, rtol=1e-5), name
+
+    # Inference path (torch.no_grad(), calculate_entropy=False) matches training bit-for-bit.
+    with torch.no_grad():
+        inf_lp = chunk_actor.forward_batch(batch, calculate_entropy=False)
+    assert chunk_model.lm_head.seen_seq_lens[-1] == 0
+    assert torch.equal(inf_lp[mask], chunk_lp.detach()[mask])
+
+    # Zero-response-mask batch preserves zero gradients on both backbone and lm_head.
+    chunk_model.zero_grad()
+    zero_batch = dict(batch, response_mask=torch.zeros_like(response_mask))
+    zero_lp, zero_ent = chunk_actor.forward_batch(zero_batch, calculate_entropy=True)
+    assert zero_lp.requires_grad is True
+    assert zero_ent.shape == (2, response_len)
+    zero_lp.sum().backward()
+    for p in chunk_model.parameters():
+        assert p.grad is not None and p.grad.abs().max().item() == 0.0
+
+    # Unsupported model (missing output embeddings or biased lm_head) raises upfront.
+    class _NoHeadModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.linear = nn.Linear(4, 4)
+
+    bad_actor = _make_actor(_NoHeadModel(), True)
+    with pytest.raises(ValueError, match="use_fp32_head"):
+        bad_actor.forward_batch(batch)
+
+    biased_model = _ToyCausalLM()
+    biased_model.lm_head = nn.Linear(8, 19, bias=True)
+    biased_actor = _make_actor(biased_model, True)
+    with pytest.raises(ValueError, match="bias"):
+        biased_actor.forward_batch(batch)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_fp32_head_ma_actor_batched_packed_position_ids_heads_and_inference(dynamic):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
+
+    class _PosBackbone(nn.Module):
+        def __init__(self, vocab: int, hidden: int, max_pos: int) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(vocab, hidden)
+            self.pos_embed = nn.Embedding(max_pos, hidden)
+
+        def forward(self, input_ids, position_ids=None):
+            h = self.embed(input_ids)
+            if position_ids is not None:
+                h = h + self.pos_embed(position_ids)
+            return (h,)
+
+    class _RecordingHead(nn.Linear):
+        def __init__(self, in_features: int, out_features: int) -> None:
+            super().__init__(in_features, out_features, bias=False)
+            self.seen_seq_lens: list[int] = []
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.seen_seq_lens.append(int(x.shape[1]))
+            return super().forward(x)
+
+    class _ToyCausalLM(nn.Module):
+        def __init__(self, vocab: int = 19, hidden: int = 8, max_pos: int = 32) -> None:
+            super().__init__()
+            self.model = _PosBackbone(vocab, hidden, max_pos)
+            self.lm_head = _RecordingHead(hidden, vocab)
+            self.forward_calls = 0
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+        def forward(
+            self,
+            input_ids,
+            attention_mask=None,
+            position_ids=None,
+            use_cache=False,
+            **_kwargs,
+        ):
+            self.forward_calls += 1
+            hidden = self.model(input_ids, position_ids=position_ids)[0]
+            logits = self.lm_head(hidden)
+            return SimpleNamespace(logits=logits)
+
+    torch.manual_seed(23)
+    ref_model = _ToyCausalLM()
+    chunk_model = _ToyCausalLM()
+    chunk_model.load_state_dict(ref_model.state_dict())
+
+    cfg = OmegaConf.create(
+        {
+            "actor": {"model": {"encoder_seq_length": 16}},
+            "algorithm": {"sampling_params": {"temperature": 0.9}},
+        }
+    )
+    cpu_platform = SimpleNamespace(current_device=lambda: torch.device("cpu"))
+
+    def _make_ma_actor(model: nn.Module, use_fp32_head: bool) -> MAFSDPActor:
+        actor = MAFSDPActor.__new__(MAFSDPActor)
+        actor.cfg = cfg
+        actor.model = model
+        actor.amp_context = nullcontext()
+        actor.torch_platform = cpu_platform
+        actor.enable_dynamic_batch_size = dynamic
+        actor.max_tokens_per_mbs = 32
+        actor.entropy_op_type = "torch"
+        actor.tokenizer = SimpleNamespace(eos_token_id=0)
+        actor._use_fp32_head = use_fp32_head
+        return actor
+
+    ref_actor = _make_ma_actor(ref_model, False)
+    chunk_actor = _make_ma_actor(chunk_model, True)
+
+    # Batch size 2 with non-trivial custom position_ids (detects dropped position_ids).
+    batch = {
+        "input_ids": [
+            torch.tensor([1, 4, 7, 10, 12], dtype=torch.long),
+            torch.tensor([2, 5, 8, 11], dtype=torch.long),
+        ],
+        "position_ids": [
+            torch.tensor([3, 4, 5, 6, 7], dtype=torch.long),
+            torch.tensor([10, 11, 12, 13], dtype=torch.long),
+        ],
+        "response_mask": [
+            torch.tensor([False, False, True, True, True], dtype=torch.bool),
+            torch.tensor([False, True, True, True], dtype=torch.bool),
+        ],
+        "rollout_topk_ids": [
+            torch.tensor([[1, 2, 3], [4, 5, 6], [7, 8, 9]], dtype=torch.long),
+            torch.tensor([[2, 4, 6], [3, 5, 7], [8, 9, 10]], dtype=torch.long),
+        ],
+    }
+
+    ref_lp, ref_ent, ref_heads = ref_actor.forward_batch(
+        batch, calculate_entropy=True, collect_heads=True
+    )
+    chunk_lp, chunk_ent, chunk_heads = chunk_actor.forward_batch(
+        batch, calculate_entropy=True, collect_heads=True
+    )
+
+    # Single batched/packed forward call (never a per-sample loop) and zero full logits.
+    assert chunk_model.forward_calls == 1
+    assert chunk_model.lm_head.seen_seq_lens == [0]
+    assert ref_heads is not None and chunk_heads is not None
+
+    ref_loss = torch.tensor(0.0)
+    chunk_loss = torch.tensor(0.0)
+    for row_idx, mask_row in enumerate(batch["response_mask"]):
+        assert torch.allclose(
+            chunk_lp[row_idx][mask_row], ref_lp[row_idx][mask_row], atol=1e-5, rtol=1e-5
+        )
+        assert torch.allclose(
+            chunk_ent[row_idx][mask_row],
+            ref_ent[row_idx][mask_row],
+            atol=1e-5,
+            rtol=1e-5,
+        )
+        assert torch.allclose(
+            chunk_heads[row_idx], ref_heads[row_idx], atol=1e-5, rtol=1e-5
+        )
+        ref_loss = (
+            ref_loss
+            + ref_lp[row_idx][mask_row].sum() * 0.5
+            + ref_ent[row_idx][mask_row].sum() * 0.2
+            + ref_heads[row_idx].sum() * 0.3
+        )
+        chunk_loss = (
+            chunk_loss
+            + chunk_lp[row_idx][mask_row].sum() * 0.5
+            + chunk_ent[row_idx][mask_row].sum() * 0.2
+            + chunk_heads[row_idx].sum() * 0.3
+        )
+
+    ref_loss.backward()
+    chunk_loss.backward()
+    for (name, p_ref), (_, p_chunk) in zip(
+        ref_model.named_parameters(), chunk_model.named_parameters(), strict=True
+    ):
+        assert p_chunk.grad is not None, f"missing grad for {name}"
+        assert torch.allclose(p_chunk.grad, p_ref.grad, atol=1e-5, rtol=1e-5), name
+
+    # Inference (recompute / ref logprobs) runs chunked FP32 head without logits.
+    with torch.no_grad():
+        inf_lp = chunk_actor.forward_batch(batch, calculate_entropy=False)
+    assert chunk_model.forward_calls == 2
+    assert chunk_model.lm_head.seen_seq_lens == [0, 0]
+    for row_idx, mask_row in enumerate(batch["response_mask"]):
+        assert torch.equal(
+            inf_lp[row_idx][mask_row], chunk_lp[row_idx].detach()[mask_row]
+        )
+
+    # Zero-response batch still produces exact zero grads on backbone and lm_head.
+    chunk_model.zero_grad()
+    empty_batch = {
+        "input_ids": [torch.tensor([1, 2], dtype=torch.long)],
+        "position_ids": [torch.tensor([0, 1], dtype=torch.long)],
+        "response_mask": [torch.tensor([False, False], dtype=torch.bool)],
+        "rollout_topk_ids": [torch.zeros((0, 3), dtype=torch.long)],
+    }
+    lp_rows, ent_rows, head_rows = chunk_actor.forward_batch(
+        empty_batch, calculate_entropy=True, collect_heads=True
+    )
+    assert lp_rows[0].shape == (2,)
+    assert lp_rows[0].requires_grad is True
+    assert ent_rows[0].shape == (2,)
+    assert head_rows is not None and head_rows[0].shape == (0, 3)
+    lp_rows[0].sum().backward()
+    for p in chunk_model.parameters():
+        assert p.grad is not None and p.grad.abs().max().item() == 0.0
+
+
+@pytest.mark.cpu_only
+def test_fp32_modules_sync_and_embodied_actor_forwarding():
+    import asyncio
+    from types import SimpleNamespace
+
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+
+    # send_hf_weights keeps non-floating buffers untouched and matches dotted module paths.
+    sent_buffers: list[dict] = []
+
+    class _DummyHandle:
+        def wait(self):
+            return None
+
+    mgr = object.__new__(FSDPModelManager)
+    mgr.device = torch.device("cpu")
+    mgr.bucket_capacity = 1024 * 1024
+    mgr.send = lambda buf, *_a, **_kw: (sent_buffers.append(buf), _DummyHandle())[1]
+    mgr.send_hf_weights(
+        {
+            "model.visual.weight": torch.ones(2, 2, dtype=torch.bfloat16),
+            "model.visual.pos_idx": torch.tensor([0, 1], dtype=torch.int64),
+            "model.visual_other.weight": torch.ones(2, 2, dtype=torch.float32),
+            "model.layers.0.weight": torch.ones(2, 2, dtype=torch.float32),
+        },
+        dst_group_name="RolloutGroup",
+        dst_ranks=[(0, 0)],
+        dtype=torch.bfloat16,
+        cpu_offload=True,
+        fp32_modules=("visual",),
+    )
+    assert len(sent_buffers) == 1
+    assert sent_buffers[0]["model.visual.weight"].dtype == torch.float32
+    assert sent_buffers[0]["model.visual.pos_idx"].dtype == torch.int64
+    assert sent_buffers[0]["model.visual_other.weight"].dtype == torch.bfloat16
+    assert sent_buffers[0]["model.layers.0.weight"].dtype == torch.bfloat16
+
+    # EmbodiedFSDPActor forwards sync_fp32_modules into send_hf_weights.
+    recorded_kwargs: list[dict] = []
+    embodied = EmbodiedFSDPActor.__new__(EmbodiedFSDPActor)
+    embodied._timer_metrics = {}
+    embodied._accelerator_type = None
+    embodied.enable_offload = False
+    embodied.rollout_backend = "sglang"
+    embodied.weight_syncer = None
+    embodied._rollout_group_name = "RolloutGroup"
+    embodied._sglang_weight_targets = [(0, 0)]
+    embodied._cfg = OmegaConf.create({})
+    embodied.cfg = OmegaConf.create(
+        {
+            "actor": {
+                "sync_precision": "bf16",
+                "fsdp_config": {"mixed_precision": {"param_dtype": "bf16"}},
+            },
+            "rollout": {
+                "model": {"model_type": "fake_adapter"},
+                "sync_fp32_modules": ["visual"],
+            },
+        }
+    )
+    embodied.get_rollout_state_dict = lambda: {
+        "model.visual.weight": torch.ones(2, 2, dtype=torch.float32)
+    }
+    embodied.send_hf_weights = lambda *_a, **kw: recorded_kwargs.append(kw)
+
+    import rlinf.models.embodiment.sglang_adapter as sglang_adapter
+
+    orig_getter = sglang_adapter.get_sglang_adapter_cls
+    sglang_adapter.get_sglang_adapter_cls = lambda _mt: SimpleNamespace(
+        map_weight_name=lambda n: n
+    )
+    try:
+        asyncio.run(embodied.sync_model_to_rollout(publication_version=1))
+    finally:
+        sglang_adapter.get_sglang_adapter_cls = orig_getter
+
+    assert len(recorded_kwargs) == 1
+    assert recorded_kwargs[0]["fp32_modules"] == ("visual",)
+
+
+@pytest.mark.cpu_only
+def test_fp32_residual_instance_scoped_rotary_and_validation(monkeypatch):
+    import logging
+
+    from rlinf.config import validate_fsdp_cfg
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
+    from rlinf.hybrid_engines.fsdp.utils import (
+        apply_fsdp2_to_model,
+        install_fp32_residual_stream,
+    )
+
+    class _ToyRotary(nn.Module):
+        def forward(self, x: torch.Tensor, position_ids: torch.Tensor):
+            cos = torch.ones_like(x)
+            sin = torch.zeros_like(x)
+            return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
+
+    class _ToyLayer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.input_layernorm = nn.LayerNorm(4)
+            self.post_attention_layernorm = nn.LayerNorm(4)
+
+    class _ToyVLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.visual = nn.Module()
+            self.visual.rotary_pos_emb = _ToyRotary()
+            self.language_model = nn.Module()
+            self.language_model.embed_tokens = nn.Embedding(8, 4)
+            self.language_model.layers = nn.ModuleList([_ToyLayer()])
+            self.language_model.norm = nn.LayerNorm(4)
+            self.language_model.rotary_emb = _ToyRotary()
+
+        def get_input_embeddings(self):
+            return self.language_model.embed_tokens
+
+    model_a = _ToyVLM()
+    model_b = _ToyVLM()
+    install_fp32_residual_stream(model_a, compute_dtype=torch.bfloat16)
+
+    toks = torch.tensor([[1, 2]], dtype=torch.long)
+    pos = torch.tensor([[0, 1]], dtype=torch.long)
+    emb_a = model_a.get_input_embeddings()(toks)
+    assert emb_a.dtype == torch.float32
+    assert (
+        model_a.language_model.layers[0].input_layernorm(emb_a).dtype == torch.bfloat16
+    )
+    assert model_a.language_model.norm(emb_a).dtype == torch.bfloat16
+
+    # Text rotary_emb on model_a casts to compute_dtype; visual rotary & sibling model_b stay untouched.
+    cos_a, sin_a = model_a.language_model.rotary_emb(emb_a, pos)
+    assert cos_a.dtype == torch.bfloat16 and sin_a.dtype == torch.bfloat16
+    vis_cos_a, vis_sin_a = model_a.visual.rotary_pos_emb(emb_a, pos)
+    assert vis_cos_a.dtype == torch.float32 and vis_sin_a.dtype == torch.float32
+    cos_b, sin_b = model_b.language_model.rotary_emb(emb_a, pos)
+    assert cos_b.dtype == torch.float32 and sin_b.dtype == torch.float32
+
+    # Unsupported architecture (no layer/final norms) fails fast and cleans up embed hook.
+    class _UnsupportedModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(8, 4)
+
+        def get_input_embeddings(self):
+            return self.embed
+
+    bad_model = _UnsupportedModel()
+    with pytest.raises(ValueError, match="not supported"):
+        install_fp32_residual_stream(bad_model, compute_dtype=torch.bfloat16)
+    assert len(bad_model.embed._forward_hooks) == 0
+
+    # apply_fsdp2_to_model rejects unmatched fp32_modules entries upfront.
+    with pytest.raises(ValueError, match="did not match any submodule"):
+        apply_fsdp2_to_model(
+            module=model_b,
+            config={"wrap_policy": {"transformer_layer_cls_to_wrap": ["_ToyLayer"]}},
+            device_mesh=None,
+            mp_policy=None,
+            offload_policy=None,
+            reshard_after_forward=True,
+            fp32_modules=("nonexistent_tower",),
+            fp32_mp_policy=None,
+        )
+
+    # validate_fsdp_cfg rejects FSDP1 with fp32_modules / fp32_residual and invalid types.
+    def _base_fsdp_cfg(**mp_overrides):
+        return OmegaConf.create(
+            {
+                "fsdp_config": {
+                    "strategy": "fsdp",
+                    "mixed_precision": {
+                        "param_dtype": "bf16",
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": "bf16",
+                        **mp_overrides,
+                    },
+                }
+            }
+        )
+
+    with pytest.raises(ValueError, match="strategy='fsdp2'"):
+        validate_fsdp_cfg(_base_fsdp_cfg(fp32_modules=["visual"]))
+    with pytest.raises(ValueError, match="strategy='fsdp2'"):
+        validate_fsdp_cfg(_base_fsdp_cfg(fp32_residual=True))
+
+    bad_str_cfg = _base_fsdp_cfg(fp32_modules="visual")
+    bad_str_cfg.fsdp_config.strategy = "fsdp2"
+    with pytest.raises(ValueError, match="sequence"):
+        validate_fsdp_cfg(bad_str_cfg)
+
+    for bad_entries in ([""], ["   "], [123]):
+        bad_entry_cfg = _base_fsdp_cfg(fp32_modules=bad_entries)
+        bad_entry_cfg.fsdp_config.strategy = "fsdp2"
+        with pytest.raises(ValueError, match="non-empty strings"):
+            validate_fsdp_cfg(bad_entry_cfg)
+
+    from rlinf.config import validate_rollout_cfg
+
+    bad_rollout_cfg = OmegaConf.create(
+        {
+            "model": {"model_type": "qwen2.5", "model_path": "/tmp/m"},
+            "rollout_backend": "sglang",
+            "sync_fp32_modules": "visual",
+            "sglang": {},
+        }
+    )
+    with pytest.raises(ValueError, match="sequence"):
+        validate_rollout_cfg(bad_rollout_cfg, OmegaConf.create({}))
+
+    bad_tf32_cfg = _base_fsdp_cfg(fp32_modules_tf32="false")
+    bad_tf32_cfg.fsdp_config.strategy = "fsdp2"
+    with pytest.raises(ValueError, match="boolean or None"):
+        validate_fsdp_cfg(bad_tf32_cfg)
+
+    valid_cfg = _base_fsdp_cfg(
+        fp32_modules=["visual"], fp32_residual=True, fp32_modules_tf32=None
+    )
+    valid_cfg.fsdp_config.strategy = "fsdp2"
+    validate_fsdp_cfg(valid_cfg)
+
+    # FSDP2Strategy leaves global allow_tf32 untouched when fp32_modules_tf32 is None,
+    # and updates it only when explicitly configured.
+    import rlinf.hybrid_engines.fsdp.strategy.fsdp2 as fsdp2_mod
+
+    monkeypatch.setattr(fsdp2_mod, "apply_fsdp2_to_model", lambda **kw: kw["module"])
+    orig_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+    orig_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+        strat_default = FSDP2Strategy.__new__(FSDP2Strategy)
+        strat_default._logger = logging.getLogger("test_fsdp2_tf32")
+        strat_default.cfg = OmegaConf.create(
+            {
+                "fsdp_config": {
+                    "mixed_precision": {
+                        "param_dtype": "bf16",
+                        "reduce_dtype": "fp32",
+                        "fp32_modules": ["visual"],
+                    },
+                    "cpu_offload": False,
+                    "offload_pin_memory": False,
+                    "reshard_after_forward": True,
+                }
+            }
+        )
+        strat_default.wrap_model(model_b, device_mesh=None)
+        assert torch.backends.cuda.matmul.allow_tf32 is True
+        assert torch.backends.cudnn.allow_tf32 is True
+
+        strat_default.cfg.fsdp_config.mixed_precision.fp32_modules_tf32 = False
+        strat_default.wrap_model(model_b, device_mesh=None)
+        assert torch.backends.cuda.matmul.allow_tf32 is False
+        assert torch.backends.cudnn.allow_tf32 is False
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = orig_matmul_tf32
+        torch.backends.cudnn.allow_tf32 = orig_cudnn_tf32
+
+
+@pytest.mark.cpu_only
+def test_grpo_dynamic_advantages_std_floor():
+    from rlinf.algorithms.advantages import compute_grpo_dynamic_advantages
+    from rlinf.algorithms.utils import build_dynamic_advantage_kwargs
+
+    rewards = torch.tensor([0.0, 0.01, 0.0, 0.0], dtype=torch.float32)
+    loss_mask = [torch.tensor([False, True, True], dtype=torch.bool) for _ in range(4)]
+    idx_to_traj = [0, 1, 2, 3]
+
+    unfloored, _ = compute_grpo_dynamic_advantages(
+        rewards=rewards,
+        loss_mask=loss_mask,
+        group_size=4,
+        idx_to_traj=idx_to_traj,
+        advantage_mode="trajectory",
+        grpo_std_floor=0.0,
+    )
+    floored, _ = compute_grpo_dynamic_advantages(
+        rewards=rewards,
+        loss_mask=loss_mask,
+        group_size=4,
+        idx_to_traj=idx_to_traj,
+        advantage_mode="trajectory",
+        grpo_std_floor=0.25,
+    )
+    assert abs(floored[1][1].item()) < abs(unfloored[1][1].item()) * 0.1
+    assert floored[1][1].item() == pytest.approx(
+        (0.01 - 0.0025) / (0.25 + 1e-6), rel=1e-4
+    )
+
+    kwargs = build_dynamic_advantage_kwargs(
+        {
+            "rewards": rewards,
+            "response_mask": loss_mask,
+            "idx_to_traj": idx_to_traj,
+        },
+        {"adv_type": "grpo_dynamic", "group_size": 4, "grpo_std_floor": 0.25},
+        task_type="reasoning",
+    )
+    assert kwargs["grpo_std_floor"] == pytest.approx(0.25)
+
+    with pytest.raises(ValueError, match="non-negative"):
+        compute_grpo_dynamic_advantages(
+            rewards=rewards,
+            loss_mask=loss_mask,
+            group_size=4,
+            idx_to_traj=idx_to_traj,
+            grpo_std_floor=-0.1,
+        )
+
+    # build_dynamic_advantage_kwargs tolerates explicit grpo_std_floor: None.
+    kwargs_none = build_dynamic_advantage_kwargs(
+        {
+            "rewards": rewards,
+            "response_mask": loss_mask,
+            "idx_to_traj": idx_to_traj,
+        },
+        {"adv_type": "grpo", "group_size": 4, "grpo_std_floor": None},
+        task_type="reasoning",
+    )
+    assert "grpo_std_floor" not in kwargs_none
+
+    # adv_type="grpo" respects grpo_std_floor on both dynamic TokenRows and dense tensors.
+    from rlinf.algorithms.registry import calculate_adv_and_returns
+
+    grpo_dyn_unfloored, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="grpo",
+        rewards=rewards,
+        loss_mask=loss_mask,
+        group_size=4,
+        idx_to_traj=idx_to_traj,
+        advantage_mode="trajectory",
+        grpo_std_floor=0.0,
+    )
+    grpo_dyn_floored, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="grpo",
+        rewards=rewards,
+        loss_mask=loss_mask,
+        group_size=4,
+        idx_to_traj=idx_to_traj,
+        advantage_mode="trajectory",
+        grpo_std_floor=0.25,
+    )
+    assert (
+        abs(grpo_dyn_floored[1][1].item()) < abs(grpo_dyn_unfloored[1][1].item()) * 0.1
+    )
+    assert grpo_dyn_floored[1][1].item() == pytest.approx(
+        (0.01 - 0.0025) / (0.25 + 1e-6), rel=1e-4
+    )
+
+    dense_mask = torch.ones((4, 2), dtype=torch.float32)
+    grpo_dense_unfloored, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="grpo",
+        rewards=rewards,
+        loss_mask=dense_mask,
+        group_size=4,
+        grpo_std_floor=0.0,
+    )
+    grpo_dense_floored, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="grpo",
+        rewards=rewards,
+        loss_mask=dense_mask,
+        group_size=4,
+        grpo_std_floor=0.25,
+    )
+    assert (
+        abs(grpo_dense_floored[1, 0].item())
+        < abs(grpo_dense_unfloored[1, 0].item()) * 0.1
+    )
+    assert grpo_dense_floored[1, 0].item() == pytest.approx(
+        (0.01 - 0.0025) / (0.25 + 1e-6), rel=1e-4
+    )
+
+    # Dense single-turn callers (e.g. fsdp_actor_worker) pass grpo_std_floor via algorithm_cfg.
+    grpo_dense_cfg_floored, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="grpo",
+        rewards=rewards,
+        loss_mask=dense_mask,
+        group_size=4,
+        algorithm_cfg={"grpo_std_floor": 0.25},
+    )
+    assert torch.allclose(grpo_dense_cfg_floored, grpo_dense_floored)
+
+
+@pytest.mark.cpu_only
+def test_fp32_head_handles_2d_flattened_lm_head_input():
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from rlinf.hybrid_engines.fsdp.fp32_head import forward_chunked_fp32_head
+
+    class _FlatHeadLM(nn.Module):
+        def __init__(self, vocab: int = 16, hidden: int = 8) -> None:
+            super().__init__()
+            self.model = nn.Embedding(vocab, hidden)
+            self.lm_head = nn.Linear(hidden, vocab, bias=False)
+            self.seen_shapes: list[tuple[int, ...]] = []
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+        def forward(self, input_ids, use_cache=False):
+            h = self.model(input_ids)
+            flat = h.reshape(-1, h.shape[-1])
+            self.seen_shapes.append(tuple(flat.shape))
+            out = self.lm_head(flat)
+            return SimpleNamespace(logits=out)
+
+    torch.manual_seed(7)
+    model = _FlatHeadLM()
+    input_ids = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=torch.long)
+    b_idx = torch.tensor([0, 0, 1], dtype=torch.long)
+    p_idx = torch.tensor([0, 2, 1], dtype=torch.long)
+    tgt = torch.tensor([2, 4, 7], dtype=torch.long)
+
+    ref_h = model.model(input_ids)
+    ref_logits = model.lm_head(ref_h[b_idx, p_idx]).float()
+    ref_lp = (
+        torch.log_softmax(ref_logits, dim=-1).gather(1, tgt.unsqueeze(-1)).squeeze(-1)
+    )
+
+    sel_lp, sel_ent, _ = forward_chunked_fp32_head(
+        model,
+        {"input_ids": input_ids},
+        batch_indices=b_idx,
+        predict_positions=p_idx,
+        target_ids=tgt,
+        temperature=1.0,
+        amp_context=nullcontext(),
+        calculate_entropy=True,
+    )
+    assert sel_ent is not None
+    assert torch.allclose(sel_lp, ref_lp, atol=1e-5, rtol=1e-5)
+    sel_lp.sum().backward()
+    assert model.lm_head.weight.grad is not None
+
+
+def _fsdp2_fp32_head_and_residual_norm_worker(
+    rank: int, world_size: int, store_path: str
+):
+    import warnings
+    from contextlib import nullcontext
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from torch.distributed.device_mesh import init_device_mesh
+
+    from rlinf.hybrid_engines.fsdp import (
+        FSDPModule,
+        MixedPrecisionPolicy,
+        OffloadPolicy,
+    )
+    from rlinf.hybrid_engines.fsdp.fp32_head import forward_chunked_fp32_head
+    from rlinf.hybrid_engines.fsdp.utils import (
+        apply_fsdp2_to_model,
+        install_fp32_residual_stream,
+    )
+
+    class _ToyBlock(nn.Module):
+        def __init__(self, hidden: int, norm_cls: type[nn.Module]) -> None:
+            super().__init__()
+            self.input_layernorm = norm_cls(hidden)
+            self.proj = nn.Linear(hidden, hidden, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.proj(self.input_layernorm(x)).to(dtype=x.dtype)
+
+    class _ToyBackbone(nn.Module):
+        def __init__(self, vocab: int, hidden: int, norm_cls: type[nn.Module]) -> None:
+            super().__init__()
+            self.embed_tokens = nn.Embedding(vocab, hidden)
+            self.layers = nn.ModuleList([_ToyBlock(hidden, norm_cls)])
+            self.norm = norm_cls(hidden)
+
+        def get_input_embeddings(self):
+            return self.embed_tokens
+
+        def forward(self, input_ids: torch.Tensor):
+            h = self.embed_tokens(input_ids)
+            for layer in self.layers:
+                h = layer(h)
+            return (self.norm(h),)
+
+    class _ToyFSDP2LM(nn.Module):
+        def __init__(
+            self, norm_cls: type[nn.Module], vocab: int = 16, hidden: int = 8
+        ) -> None:
+            super().__init__()
+            self.model = _ToyBackbone(vocab, hidden, norm_cls)
+            self.lm_head = nn.Linear(hidden, vocab, bias=False)
+
+        def get_input_embeddings(self):
+            return self.model.embed_tokens
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+        def forward(self, input_ids: torch.Tensor, use_cache: bool = False):
+            h = self.model(input_ids)[0]
+            return SimpleNamespace(logits=self.lm_head(h))
+
+    torch.distributed.init_process_group(
+        backend="gloo",
+        init_method=f"file://{store_path}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("fsdp",))
+        input_ids = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=torch.long)
+        b_idx = torch.tensor([0, 0, 1, 1], dtype=torch.long)
+        p_idx = torch.tensor([0, 2, 1, 2], dtype=torch.long)
+        tgt = torch.tensor([2, 4, 7, 8], dtype=torch.long)
+
+        # Case 1: lm_head itself is an FSDPModule (e.g. fp32_modules=("lm_head",))
+        # with reshard_after_forward=True — forward and backward succeed without DTensor mismatch.
+        torch.manual_seed(11)
+        m_head = _ToyFSDP2LM(nn.LayerNorm)
+        mp_bf16 = MixedPrecisionPolicy(
+            param_dtype=torch.bfloat16,
+            reduce_dtype=torch.float32,
+            cast_forward_inputs=True,
+        )
+        mp_fp32 = MixedPrecisionPolicy(
+            param_dtype=torch.float32,
+            reduce_dtype=torch.float32,
+            cast_forward_inputs=True,
+        )
+        apply_fsdp2_to_model(
+            module=m_head,
+            config={"wrap_policy": {"transformer_layer_cls_to_wrap": ["_ToyBlock"]}},
+            device_mesh=mesh,
+            mp_policy=mp_bf16,
+            offload_policy=OffloadPolicy(),
+            reshard_after_forward=True,
+            fp32_modules=("lm_head",),
+            fp32_mp_policy=mp_fp32,
+        )
+        assert isinstance(m_head.lm_head, FSDPModule)
+        sel_lp, sel_ent, _ = forward_chunked_fp32_head(
+            m_head,
+            {"input_ids": input_ids},
+            batch_indices=b_idx,
+            predict_positions=p_idx,
+            target_ids=tgt,
+            temperature=1.0,
+            amp_context=nullcontext(),
+            calculate_entropy=True,
+        )
+        assert sel_lp.shape == (4,) and sel_ent is not None
+        (sel_lp.sum() + sel_ent.sum()).backward()
+        assert m_head.lm_head.weight.grad is not None
+        assert torch.isfinite(m_head.lm_head.weight.grad.to_local()).all()
+
+        # Case 2: install_fp32_residual_stream under FSDP2 (param_dtype=bf16,
+        # cast_forward_inputs=False) works cleanly for both nn.LayerNorm and nn.RMSNorm
+        # without mixed-dtype crashes or RMSNorm fused-kernel fallback warnings.
+        for norm_cls in (nn.LayerNorm, nn.RMSNorm):
+            torch.manual_seed(19)
+            m_res = _ToyFSDP2LM(norm_cls)
+            install_fp32_residual_stream(m_res, compute_dtype=torch.bfloat16)
+            mp_res = MixedPrecisionPolicy(
+                param_dtype=torch.bfloat16,
+                reduce_dtype=torch.float32,
+                cast_forward_inputs=False,
+            )
+            apply_fsdp2_to_model(
+                module=m_res,
+                config={
+                    "wrap_policy": {"transformer_layer_cls_to_wrap": ["_ToyBlock"]}
+                },
+                device_mesh=mesh,
+                mp_policy=mp_res,
+                offload_policy=OffloadPolicy(),
+                reshard_after_forward=True,
+            )
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                lp, ent, _ = forward_chunked_fp32_head(
+                    m_res,
+                    {"input_ids": input_ids},
+                    batch_indices=b_idx,
+                    predict_positions=p_idx,
+                    target_ids=tgt,
+                    temperature=1.0,
+                    amp_context=nullcontext(),
+                    calculate_entropy=True,
+                )
+                (lp.sum() + ent.sum()).backward()
+            mismatch_warns = [
+                str(w.message)
+                for w in caught
+                if "Mismatch dtype between input and weight" in str(w.message)
+            ]
+            assert not mismatch_warns, mismatch_warns
+            assert m_res.model.layers[0].input_layernorm.weight.grad is not None
+            assert torch.isfinite(
+                m_res.model.layers[0].input_layernorm.weight.grad.to_local()
+            ).all()
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+@pytest.mark.cpu_only
+def test_fsdp2_2rank_sharded_lm_head_and_fp32_residual_builtin_norms(tmp_path):
+    store_path = str(tmp_path / "fsdp2_fp32_store")
+    torch.multiprocessing.spawn(
+        _fsdp2_fp32_head_and_residual_norm_worker,
+        args=(2, store_path),
+        nprocs=2,
+        join=True,
+    )
