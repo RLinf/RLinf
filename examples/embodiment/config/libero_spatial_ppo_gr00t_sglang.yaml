@@ -98,7 +98,7 @@ env:
     group_size: 1
     is_eval: True
     video_cfg:
-      save_video: False
+      save_video: True
       video_base_dir: ${runner.logger.log_path}/video/eval
 
 rollout:
