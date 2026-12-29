@@ -129,15 +129,17 @@ def compute_gae_advantages_and_returns(
     normalize_returns: bool = False,
     loss_mask: Optional[torch.Tensor | TokenRows] = None,
     dones: Optional[torch.Tensor] = None,
+    valid_action_mask: Optional[torch.Tensor] = None,
     **kwargs,
 ) -> tuple[torch.Tensor | TokenRows, torch.Tensor | TokenRows]:
     """
     Calculate advantages and returns for Proximal Policy Optimization (PPO).
-    NOTE: currently dense embodied mode does not support auto-reset.
-
     Supports both dense ``[seq_len, bsz]`` tensors (embodied and transitional
     dense reasoning) and real-length ``TokenRows`` (unified single-turn and
-    multi-turn actors).
+    multi-turn actors). When ``valid_action_mask`` is provided in dense mode,
+    padded action slots inside shortened chunks are zeroed out while
+    non-terminal shortened chunks continue bootstrapping and propagating GAE
+    across the padding until an explicit ``dones`` boundary.
 
     Args:
         rewards: Rewards per timestep ``[seq_len, bsz]`` for dense mode, or
@@ -145,6 +147,9 @@ def compute_gae_advantages_and_returns(
         values: Value function estimates ``[seq_len + 1, bsz]`` for dense mode,
             or ``TokenRows`` aligned with ``loss_mask`` for ragged mode.
         dones: Done flags (1 if episode ended, else 0) for dense mode.
+        valid_action_mask: Optional executed-action mask of shape
+            ``[seq_len, bsz]`` for dense mode; ``False`` marks unexecuted
+            padding slots.
         gamma: Discount factor. Defaults to 1.0.
         gae_lambda: GAE smoothing factor. Defaults to 1.0.
         normalize_advantages: Whether to normalize advantages. Defaults to True.
@@ -171,32 +176,71 @@ def compute_gae_advantages_and_returns(
     T = rewards.shape[0]
     advantages = torch.zeros_like(rewards)
     returns = torch.zeros_like(rewards)
-    gae = 0
+    gae = torch.zeros_like(rewards[0]) if T > 0 else 0
 
     critic_free = values is None
     if critic_free:
         gae_lambda = 1
         gamma = 1
 
+    if valid_action_mask is not None:
+        valid_action_mask = valid_action_mask.to(
+            device=rewards.device, dtype=torch.bool
+        )
+
+    next_value = values[T] if (not critic_free and T > 0) else None
     for step in reversed(range(T)):
+        next_not_done = ~dones[step + 1]
+
         if critic_free:
             delta = rewards[step]
         else:
-            delta = (
-                rewards[step]
-                + gamma * values[step + 1] * (~dones[step + 1])
-                - values[step]
+            delta = rewards[step] + gamma * next_value * next_not_done - values[step]
+
+        new_gae = delta + gamma * gae_lambda * next_not_done * gae
+        if valid_action_mask is not None:
+            step_valid = valid_action_mask[step]
+            gae = torch.where(step_valid, new_gae, gae)
+            if not critic_free:
+                next_value = torch.where(step_valid, values[step], next_value)
+            returns[step] = torch.where(
+                step_valid,
+                new_gae if critic_free else new_gae + values[step],
+                torch.zeros_like(new_gae),
             )
+        else:
+            gae = new_gae
+            if not critic_free:
+                next_value = values[step]
+            returns[step] = gae if critic_free else gae + values[step]
 
-        gae = delta + gamma * gae_lambda * (~dones[step + 1]) * gae
-        returns[step] = gae if critic_free else gae + values[step]
+    if critic_free:
+        advantages = returns
+    elif valid_action_mask is not None:
+        advantages = torch.where(
+            valid_action_mask, returns - values[:-1], torch.zeros_like(returns)
+        )
+    else:
+        advantages = returns - values[:-1]
 
-    advantages = returns - values[:-1] if not critic_free else returns
+    norm_mask = loss_mask
+    if valid_action_mask is not None:
+        norm_mask = (
+            valid_action_mask
+            if norm_mask is None
+            else norm_mask.to(device=rewards.device, dtype=torch.bool)
+            & valid_action_mask
+        )
 
     if normalize_advantages:
-        advantages = safe_normalize(advantages, loss_mask=loss_mask)
+        advantages = safe_normalize(advantages, loss_mask=norm_mask)
     if normalize_returns:
-        returns = safe_normalize(returns, loss_mask=loss_mask)
+        returns = safe_normalize(returns, loss_mask=norm_mask)
+    if valid_action_mask is not None:
+        advantages = torch.where(
+            valid_action_mask, advantages, torch.zeros_like(advantages)
+        )
+        returns = torch.where(valid_action_mask, returns, torch.zeros_like(returns))
 
     return advantages, returns
 
