@@ -13,12 +13,7 @@
 # limitations under the License.
 
 from .channel import Channel
-from .channel_worker import (
-    ChannelCore,
-    ChannelWorker,
-    StaleGenerationError,
-    WeightedItem,
-)
+from .channel_worker import ChannelWorker, StaleGenerationError, WeightedItem
 from .hooks import (
     ChannelContext,
     Collector,
@@ -36,7 +31,6 @@ from .hooks import (
 __all__ = [
     "Channel",
     "ChannelContext",
-    "ChannelCore",
     "ChannelWorker",
     "Collector",
     "Dispatcher",

@@ -1608,44 +1608,113 @@ def _ctx(consumers=ACTORS, **kwargs):
     return ChannelContext(name="test", consumers=tuple(consumers), **kwargs)
 
 
-def _stub_worker(collector=None, dispatcher=None, ctx=None):
-    """A ChannelCore with hooks wired and no Ray actor behind it."""
-    from rlinf.scheduler.channel.channel_worker import ChannelCore
+class _ProbeChannelWorker(ChannelWorker):
+    """Real Ray ChannelWorker reused across hook and state-machine tests."""
 
-    return ChannelCore(
-        maxsize=0,
-        collector=collector,
-        dispatcher=dispatcher,
-        context=ctx or _ctx(),
+    async def run_scenario(
+        self,
+        fn,
+        *,
+        maxsize: int = 0,
+        collector: Any = None,
+        dispatcher: Any = None,
+        context: ChannelContext | None = None,
+        node_rank_to_channel_rank: dict[int, int] | None = None,
+    ):
+        import inspect
+
+        self._queue_map = {DEFAULT_KEY: PeekQueue(maxsize=maxsize)}
+        self._key_to_channel_rank = {}
+        self._node_rank_to_channel_rank = dict(node_rank_to_channel_rank or {})
+        self._context = context or ChannelContext(name=self.worker_address.get_name())
+        self._collector = resolve_collector(collector)
+        self._dispatcher = resolve_dispatcher(dispatcher)
+        self._collector.setup(self._context)
+        self._dispatcher.setup(self._context)
+        self._deals = self._dispatcher.deals
+        self._consumer_queues = {}
+        with self._generation_fence_lock:
+            self._min_valid_generation_by_sender = {}
+            self._inflight_put_recvs = {}
+
+        orig_send = self.send
+        try:
+            result = fn(self)
+            if inspect.isawaitable(result):
+                return await result
+            return result
+        finally:
+            self.send = orig_send
+
+
+@pytest.fixture(scope="module")
+def probe_channel_worker(cluster):
+    """Single reused CPU ChannelWorker actor for hook and state-machine tests."""
+    wg = _ProbeChannelWorker.create_group().launch(
+        cluster=cluster,
+        name=f"probe_channel_worker_{uuid.uuid4().hex[:8]}",
+        placement_strategy=NodePlacementStrategy([0]),
+        disable_distributed_log=True,
+        failover=False,
+    )
+    try:
+        yield wg
+    finally:
+        wg.shutdown()
+
+
+def _run_on_channel_worker(
+    probe_channel_worker,
+    fn,
+    *,
+    maxsize: int = 0,
+    collector: Any = None,
+    dispatcher: Any = None,
+    ctx: ChannelContext | None = None,
+):
+    return (
+        probe_channel_worker.execute_on(0)
+        .run_scenario(
+            fn,
+            maxsize=maxsize,
+            collector=collector,
+            dispatcher=dispatcher,
+            context=ctx or _ctx(),
+        )
+        .wait()[0]
     )
 
 
 # --- defaults reproduce today's channel -------------------------------------
 
 
-def test_default_hooks_pass_items_through_a_single_shared_queue():
-    worker = _stub_worker()
+def test_default_hooks_pass_items_through_a_single_shared_queue(probe_channel_worker):
+    async def run(worker):
+        assert worker._deals is False
+        assert list(iter_collected(worker._collector, "payload", "k")) == [
+            ("k", "payload")
+        ]
+        assert worker._dispatcher.route("payload", "k") is None
 
-    assert worker._deals is False
-    assert list(iter_collected(worker._collector, "payload", "k")) == [("k", "payload")]
-    assert worker._dispatcher.route("payload", "k") is None
+        await worker._enqueue("k", "payload", 0)
+        # One shared queue, and no per-consumer queues were created.
+        assert worker._queue_map["k"].qsize() == 1
+        assert worker._consumer_queues == {}
 
-    asyncio.run(worker._enqueue("k", "payload", 0))
-    # One shared queue, and no per-consumer queues were created.
-    assert worker._queue_map["k"].qsize() == 1
-    assert worker._consumer_queues == {}
+    _run_on_channel_worker(probe_channel_worker, run)
 
 
-def test_default_dispatcher_serves_every_consumer_from_the_shared_queue():
-    async def run():
-        worker = _stub_worker()
+def test_default_dispatcher_serves_every_consumer_from_the_shared_queue(
+    probe_channel_worker,
+):
+    async def run(worker):
         await worker._enqueue("k", "first", 0)
         await worker._enqueue("k", "second", 0)
         a = await worker._take("k", "actor:0", nowait=False)
         b = await worker._take("k", "actor:1", nowait=False)
         return a.item, b.item
 
-    assert asyncio.run(run()) == ("first", "second")
+    assert _run_on_channel_worker(probe_channel_worker, run) == ("first", "second")
 
 
 # --- collector ---------------------------------------------------------------
@@ -1660,9 +1729,8 @@ class FanOutCollector(Collector):
             yield f"{key}:{index}", part
 
 
-def test_collector_can_fan_one_item_out_across_several_keys():
-    async def run():
-        worker = _stub_worker(collector=FanOutCollector())
+def test_collector_can_fan_one_item_out_across_several_keys(probe_channel_worker):
+    async def run(worker):
         for out_key, out_item in iter_collected(worker._collector, "abc", "k"):
             await worker._enqueue(out_key, out_item, 0)
         return {
@@ -1671,31 +1739,36 @@ def test_collector_can_fan_one_item_out_across_several_keys():
             if key != DEFAULT_KEY
         }
 
-    assert asyncio.run(run()) == {"k:0": 1, "k:1": 1, "k:2": 1}
+    assert _run_on_channel_worker(
+        probe_channel_worker, run, collector=FanOutCollector()
+    ) == {"k:0": 1, "k:1": 1, "k:2": 1}
 
 
-def test_collector_can_drop_items():
+def test_collector_can_drop_items(probe_channel_worker):
     class DropAll(Collector):
         def collect(self, item, key):
             return iter(())
 
-    async def run():
-        worker = _stub_worker(collector=DropAll())
+    async def run(worker):
         for out_key, out_item in iter_collected(worker._collector, "x", "k"):
             await worker._enqueue(out_key, out_item, 0)
         return [key for key in worker._queue_map if key != DEFAULT_KEY]
 
-    assert asyncio.run(run()) == []
+    assert _run_on_channel_worker(probe_channel_worker, run, collector=DropAll()) == []
 
 
-def test_collector_receives_the_channel_context_once():
-    collector = FanOutCollector()
+def test_collector_receives_the_channel_context_once(probe_channel_worker):
     ctx = _ctx(producers=("env",), options={"tuning": 3})
-    _stub_worker(collector=collector, ctx=ctx)
 
-    assert collector.saw_ctx is ctx
-    assert collector.saw_ctx.producers == ("env",)
-    assert collector.saw_ctx.options == {"tuning": 3}
+    def check(worker):
+        saw_ctx = worker._collector.saw_ctx
+        return saw_ctx.producers, saw_ctx.options
+
+    producers, options = _run_on_channel_worker(
+        probe_channel_worker, check, collector=FanOutCollector(), ctx=ctx
+    )
+    assert producers == ("env",)
+    assert options == {"tuning": 3}
 
 
 def test_a_collector_yielding_a_bad_shape_is_rejected_with_its_name():
@@ -1713,9 +1786,10 @@ def test_a_collector_yielding_a_bad_shape_is_rejected_with_its_name():
 @pytest.mark.parametrize(
     "dispatcher", ["round_robin", "least_loaded", "least_loaded_stealing"]
 )
-def test_dealing_dispatchers_split_an_even_stream_exactly_evenly(dispatcher):
-    async def run():
-        worker = _stub_worker(dispatcher=dispatcher)
+def test_dealing_dispatchers_split_an_even_stream_exactly_evenly(
+    probe_channel_worker, dispatcher
+):
+    async def run(worker):
         for index in range(9):
             await worker._enqueue("k", index, 0)
         return {
@@ -1723,14 +1797,17 @@ def test_dealing_dispatchers_split_an_even_stream_exactly_evenly(dispatcher):
             for consumer, queue in worker._consumer_queues["k"].items()
         }
 
-    assert asyncio.run(run()) == {"actor:0": 3, "actor:1": 3, "actor:2": 3}
+    assert _run_on_channel_worker(probe_channel_worker, run, dispatcher=dispatcher) == {
+        "actor:0": 3,
+        "actor:1": 3,
+        "actor:2": 3,
+    }
 
 
-def test_dealing_keeps_a_polling_consumer_from_starving_its_peers():
+def test_dealing_keeps_a_polling_consumer_from_starving_its_peers(probe_channel_worker):
     """The hungry-consumer bug: a nowait poll loop must not drain peers' work."""
 
-    async def run():
-        worker = _stub_worker(dispatcher="least_loaded")
+    async def run(worker):
         for index in range(9):
             await worker._enqueue("k", index, 0)
 
@@ -1747,16 +1824,17 @@ def test_dealing_keeps_a_polling_consumer_from_starving_its_peers():
         }
         return drained, remaining
 
-    drained, remaining = asyncio.run(run())
+    drained, remaining = _run_on_channel_worker(
+        probe_channel_worker, run, dispatcher="least_loaded"
+    )
     assert len(drained) == 3
     assert remaining["actor:1"] == 3 and remaining["actor:2"] == 3
 
 
-def test_a_shared_queue_lets_one_polling_consumer_take_everything():
+def test_a_shared_queue_lets_one_polling_consumer_take_everything(probe_channel_worker):
     """Contrast case: this is exactly what the dealing dispatcher prevents."""
 
-    async def run():
-        worker = _stub_worker()  # SharedDispatcher
+    async def run(worker):
         for index in range(9):
             await worker._enqueue("k", index, 0)
         drained = []
@@ -1767,12 +1845,13 @@ def test_a_shared_queue_lets_one_polling_consumer_take_everything():
                 break
         return drained
 
-    assert len(asyncio.run(run())) == 9
+    assert len(_run_on_channel_worker(probe_channel_worker, run)) == 9
 
 
-def test_least_loaded_deals_to_the_shallowest_queue_after_consumption():
-    async def run():
-        worker = _stub_worker(dispatcher="least_loaded")
+def test_least_loaded_deals_to_the_shallowest_queue_after_consumption(
+    probe_channel_worker,
+):
+    async def run(worker):
         for index in range(3):
             await worker._enqueue("k", index, 0)
         # actor:0 consumes; the next items should still round out fairly by
@@ -1785,12 +1864,13 @@ def test_least_loaded_deals_to_the_shallowest_queue_after_consumption():
             for consumer, queue in worker._consumer_queues["k"].items()
         }
 
-    assert asyncio.run(run()) == {"actor:0": 1, "actor:1": 2, "actor:2": 2}
+    assert _run_on_channel_worker(
+        probe_channel_worker, run, dispatcher="least_loaded"
+    ) == {"actor:0": 1, "actor:1": 2, "actor:2": 2}
 
 
-def test_least_loaded_splits_each_dispatch_group_evenly():
-    async def run():
-        worker = _stub_worker(dispatcher="least_loaded")
+def test_least_loaded_splits_each_dispatch_group_evenly(probe_channel_worker):
+    async def run(worker):
         # Dealt by count alone, this order gives actor:0 two "a" items and
         # actor:2 two "b" items.
         for group in ["a", "a", "b", "a", "b", "b"]:
@@ -1802,12 +1882,15 @@ def test_least_loaded_splits_each_dispatch_group_evenly():
             for consumer, queue in worker._consumer_queues["k"].items()
         }
 
-    assert asyncio.run(run()) == dict.fromkeys(ACTORS, ["a", "b"])
+    assert _run_on_channel_worker(
+        probe_channel_worker, run, dispatcher="least_loaded"
+    ) == dict.fromkeys(ACTORS, ["a", "b"])
 
 
-def test_stealing_lets_a_starved_consumer_take_from_the_deepest_peer():
-    async def run():
-        worker = _stub_worker(dispatcher="least_loaded_stealing")
+def test_stealing_lets_a_starved_consumer_take_from_the_deepest_peer(
+    probe_channel_worker,
+):
+    async def run(worker):
         # Deal everything to one consumer by hand, then starve another.
         worker._consumer_queue("k", "actor:1")
         for index in range(3):
@@ -1816,7 +1899,9 @@ def test_stealing_lets_a_starved_consumer_take_from_the_deepest_peer():
         taken = await worker._take("k", "actor:1", nowait=False)
         return taken.item, worker._consumer_queues["k"]["actor:2"].qsize()
 
-    item, donor_left = asyncio.run(run())
+    item, donor_left = _run_on_channel_worker(
+        probe_channel_worker, run, dispatcher="least_loaded_stealing"
+    )
     assert item == 0
     assert donor_left == 2
 
@@ -1834,7 +1919,7 @@ def test_stealing_dispatcher_waits_when_no_peer_has_work():
 
 
 @pytest.mark.parametrize("dispatcher", ["round_robin", "least_loaded"])
-def test_each_key_is_dealt_independently(dispatcher):
+def test_each_key_is_dealt_independently(probe_channel_worker, dispatcher):
     """Traffic on one key must not move another key's split.
 
     Both dispatchers self-balance, so with per-round counts that are multiples
@@ -1843,8 +1928,7 @@ def test_each_key_is_dealt_independently(dispatcher):
     coincidence, which is what a consumer waiting on a fixed count relies on.
     """
 
-    async def run():
-        worker = _stub_worker(dispatcher=dispatcher)
+    async def run(worker):
         # An odd number on one key leaves its own split uneven, by construction.
         for index in range(4):
             await worker._enqueue("other", index, 0)
@@ -1857,12 +1941,15 @@ def test_each_key_is_dealt_independently(dispatcher):
 
     # Three items across three consumers: exactly one each, regardless of the
     # four items already dealt on "other".
-    assert asyncio.run(run()) == {"actor:0": 1, "actor:1": 1, "actor:2": 1}
+    assert _run_on_channel_worker(probe_channel_worker, run, dispatcher=dispatcher) == {
+        "actor:0": 1,
+        "actor:1": 1,
+        "actor:2": 1,
+    }
 
 
-def test_a_consumer_unknown_at_setup_is_still_dealt_to():
-    async def run():
-        worker = _stub_worker(dispatcher="least_loaded", ctx=_ctx(consumers=()))
+def test_a_consumer_unknown_at_setup_is_still_dealt_to(probe_channel_worker):
+    async def run(worker):
         # No consumers declared, so the first items stay on the shared queue.
         await worker._enqueue("k", "early", 0)
         # A get from an undeclared consumer registers it for later dealing.
@@ -1872,7 +1959,9 @@ def test_a_consumer_unknown_at_setup_is_still_dealt_to():
             "actor:9"
         ].qsize()
 
-    shared, dealt = asyncio.run(run())
+    shared, dealt = _run_on_channel_worker(
+        probe_channel_worker, run, dispatcher="least_loaded", ctx=_ctx(consumers=())
+    )
     assert shared == 1
     assert dealt == 1
 
@@ -1880,35 +1969,36 @@ def test_a_consumer_unknown_at_setup_is_still_dealt_to():
 # --- qsize semantics ---------------------------------------------------------
 
 
-def test_qsize_reports_the_total_and_a_single_consumer_share():
-    async def run():
-        worker = _stub_worker(dispatcher="least_loaded")
-        worker.maxsize = Mock(return_value=0)
+def test_qsize_reports_the_total_and_a_single_consumer_share(probe_channel_worker):
+    async def run(worker):
         for index in range(6):
             await worker._enqueue("k", index, 0)
         return (
-            ChannelWorker.qsize(worker, "k"),
-            ChannelWorker.qsize(worker, "k", consumer="actor:0"),
-            ChannelWorker.empty(worker, "k"),
-            ChannelWorker.empty(worker, "missing"),
+            worker.qsize("k"),
+            worker.qsize("k", consumer="actor:0"),
+            worker.empty("k"),
+            worker.empty("missing"),
         )
 
-    total, share, empty, missing_empty = asyncio.run(run())
+    total, share, empty, missing_empty = _run_on_channel_worker(
+        probe_channel_worker, run, dispatcher="least_loaded"
+    )
     assert total == 6
     assert share == 2
     assert empty is False
     assert missing_empty is True
 
 
-def test_remove_key_clears_dealt_consumer_queues_too():
-    async def run():
-        worker = _stub_worker(dispatcher="least_loaded")
+def test_remove_key_clears_dealt_consumer_queues_too(probe_channel_worker):
+    async def run(worker):
         for index in range(3):
             await worker._enqueue("k", index, 0)
-        dropped = ChannelWorker.remove_key(worker, "k")
+        dropped = worker.remove_key("k")
         return dropped, "k" in worker._queue_map, "k" in worker._consumer_queues
 
-    dropped, shared_left, dealt_left = asyncio.run(run())
+    dropped, shared_left, dealt_left = _run_on_channel_worker(
+        probe_channel_worker, run, dispatcher="least_loaded"
+    )
     assert dropped == 3
     assert not shared_left
     assert not dealt_left
@@ -1981,24 +2071,31 @@ def test_overriding_route_is_what_makes_a_dispatcher_deal():
     assert Active().deals is True
 
 
-def test_peek_queue_and_default_queue_map_are_untouched_by_the_hooks():
-    worker = _stub_worker()
-    asyncio.run(worker._enqueue("k", "payload", weight=7))
-    queue = worker._queue_map["k"]
-    assert isinstance(queue, PeekQueue)
-    assert queue.peek_all()[0].weight == 7
+def test_peek_queue_and_default_queue_map_are_untouched_by_the_hooks(
+    probe_channel_worker,
+):
+    async def run(worker):
+        await worker._enqueue("k", "payload", weight=7)
+        queue = worker._queue_map["k"]
+        return isinstance(queue, PeekQueue), queue.peek_all()[0].weight
+
+    is_peek, weight = _run_on_channel_worker(probe_channel_worker, run)
+    assert is_peek
+    assert weight == 7
 
 
 def test_collector_and_dispatcher_state_is_per_channel_not_global():
-    first = _stub_worker(dispatcher="round_robin")
-    second = _stub_worker(dispatcher="round_robin")
-    assert first._dispatcher is not second._dispatcher
+    first = resolve_dispatcher("round_robin")
+    second = resolve_dispatcher("round_robin")
+    first.setup(_ctx())
+    second.setup(_ctx())
+    assert first is not second
 
     counts = defaultdict(int)
     for _ in range(3):
-        counts[first._dispatcher.route(None, "k")] += 1
+        counts[first.route(None, "k")] += 1
     assert counts == {"actor:0": 1, "actor:1": 1, "actor:2": 1}
-    assert second._dispatcher.route(None, "k") == "actor:0"
+    assert second.route(None, "k") == "actor:0"
 
 
 # --- producer / consumer resolution ------------------------------------------
@@ -2491,7 +2588,9 @@ class TestPeerCommunicationFailure:
         AsyncChannelCommWork.failed_peers.pop(peer, None)
         AsyncChannelCommWork.channel_data_store.pop(peer, None)
 
-    def test_channel_worker_get_and_get_batch_propagate_send_failure(self):
+    def test_channel_worker_get_and_get_batch_propagate_send_failure(
+        self, probe_channel_worker
+    ):
         """ChannelWorker.get and get_batch await their send so send errors
         surface to the remote caller instead of silently stranding its recv."""
 
@@ -2500,9 +2599,8 @@ class TestPeerCommunicationFailure:
             work(None)
             return work
 
-        async def _run():
+        async def _run(worker):
             dst = WorkerAddress("Consumer", ranks=0)
-            worker = _stub_worker()
             worker.send = _failing_send
             await worker._enqueue("k_get", "item", weight=1)
             with pytest.raises(ZeroDivisionError, match="division by zero"):
@@ -2512,7 +2610,7 @@ class TestPeerCommunicationFailure:
             with pytest.raises(ZeroDivisionError, match="division by zero"):
                 await worker.get_batch(dst, query_id=2, target_weight=1, key="k_batch")
 
-        asyncio.run(_run())
+        _run_on_channel_worker(probe_channel_worker, _run)
 
     @pytest.mark.parametrize("async_op", [False, True])
     def test_a_failed_remote_get_fails_the_caller(self, async_op):
@@ -3156,51 +3254,84 @@ def test_local_channel_and_dispatchers_state_machine() -> None:
     )
 
 
-@pytest.mark.cpu_only
-def test_channel_core_fencing_and_queue_state_machine() -> None:
-    """Hypothesis stateful model for ChannelCore queue, removal, and sender-generation fencing."""
-    from hypothesis import settings
-    from hypothesis import strategies as st
-    from hypothesis.stateful import (
-        RuleBasedStateMachine,
-        invariant,
-        rule,
-        run_state_machine_as_test,
-    )
+def test_channel_worker_fencing_and_queue_state_machine(probe_channel_worker) -> None:
+    """Hypothesis stateful model running inside a real Ray ChannelWorker actor."""
 
-    from rlinf.scheduler.channel.channel_worker import (
-        ChannelCore,
-        StaleGenerationError,
-    )
-    from rlinf.scheduler.worker import WorkerAddress
+    async def _run_model(worker: ChannelWorker) -> None:
+        from typing import Any
 
-    senders = [WorkerAddress("prod", 0), WorkerAddress("prod", 1)]
-    keys = [DEFAULT_KEY, "k0", "k1"]
-
-    class ChannelCoreStateMachine(RuleBasedStateMachine):
-        def __init__(self) -> None:
-            super().__init__()
-            self.maxsize = 3
-            self.core = ChannelCore(maxsize=self.maxsize, group_name="ch_prop")
-            self.ref: dict[Any, list[tuple[int, int]]] = {k: [] for k in keys}
-            self.min_gen: dict[WorkerAddress, int] = dict.fromkeys(senders, 0)
-            self.next_val = 0
-
-        @rule(
-            sender=st.sampled_from(senders),
-            gen=st.integers(min_value=1, max_value=5),
-            key=st.sampled_from(keys),
-            weight=st.integers(min_value=0, max_value=4),
+        from hypothesis import settings
+        from hypothesis import strategies as st
+        from hypothesis.stateful import (
+            RuleBasedStateMachine,
+            invariant,
+            rule,
+            run_state_machine_as_test,
         )
-        def put_item(
-            self, sender: WorkerAddress, gen: int, key: Any, weight: int
-        ) -> None:
-            val = self.next_val
-            self.next_val += 1
-            if gen < self.min_gen[sender]:
-                with pytest.raises(StaleGenerationError):
-                    asyncio.run(
-                        self.core.put_via_ray(
+
+        from rlinf.scheduler.channel.channel_worker import StaleGenerationError
+
+        loop = asyncio.get_running_loop()
+        senders = [WorkerAddress("prod", 0), WorkerAddress("prod", 1)]
+        keys = [DEFAULT_KEY, "k0", "k1"]
+        maxsize = 3
+
+        def _await(coro):
+            return asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=5.0)
+
+        class ChannelWorkerStateMachine(RuleBasedStateMachine):
+            def __init__(self) -> None:
+                super().__init__()
+                worker._queue_map = {DEFAULT_KEY: PeekQueue(maxsize=maxsize)}
+                worker._consumer_queues = {}
+                with worker._generation_fence_lock:
+                    worker._min_valid_generation_by_sender = {}
+                    worker._inflight_put_recvs = {}
+                self.ref: dict[Any, list[tuple[int, int]]] = {k: [] for k in keys}
+                self.min_gen: dict[WorkerAddress, int] = dict.fromkeys(senders, 0)
+                self.next_val = 0
+
+            @rule(
+                sender=st.sampled_from(senders),
+                gen=st.integers(min_value=1, max_value=5),
+                key=st.sampled_from(keys),
+                weight=st.integers(min_value=0, max_value=4),
+            )
+            def put_item(
+                self, sender: WorkerAddress, gen: int, key: Any, weight: int
+            ) -> None:
+                val = self.next_val
+                self.next_val += 1
+                if gen < self.min_gen[sender]:
+                    with pytest.raises(StaleGenerationError):
+                        _await(
+                            worker.put_via_ray(
+                                val,
+                                weight=weight,
+                                key=key,
+                                nowait=True,
+                                src_addr=sender,
+                                src_generation=gen,
+                            )
+                        )
+                    return
+
+                self.min_gen[sender] = max(self.min_gen[sender], gen)
+                if len(self.ref[key]) >= maxsize:
+                    with pytest.raises(asyncio.QueueFull):
+                        _await(
+                            worker.put_via_ray(
+                                val,
+                                weight=weight,
+                                key=key,
+                                nowait=True,
+                                src_addr=sender,
+                                src_generation=gen,
+                            )
+                        )
+                else:
+                    _await(
+                        worker.put_via_ray(
                             val,
                             weight=weight,
                             key=key,
@@ -3209,84 +3340,59 @@ def test_channel_core_fencing_and_queue_state_machine() -> None:
                             src_generation=gen,
                         )
                     )
-                return
+                    self.ref[key].append((val, weight))
 
-            # Valid generation advances sender high-water mark before queue check.
-            self.min_gen[sender] = max(self.min_gen[sender], gen)
-            if len(self.ref[key]) >= self.maxsize:
-                with pytest.raises(asyncio.QueueFull):
-                    asyncio.run(
-                        self.core.put_via_ray(
-                            val,
-                            weight=weight,
-                            key=key,
-                            nowait=True,
-                            src_addr=sender,
-                            src_generation=gen,
-                        )
+            @rule(key=st.sampled_from(keys))
+            def get_item(self, key: Any) -> None:
+                if not self.ref[key]:
+                    with pytest.raises(asyncio.QueueEmpty):
+                        _await(worker.get_via_ray(key=key, nowait=True))
+                else:
+                    expected_val, _ = self.ref[key].pop(0)
+                    assert (
+                        _await(worker.get_via_ray(key=key, nowait=True)) == expected_val
                     )
-            else:
-                asyncio.run(
-                    self.core.put_via_ray(
-                        val,
-                        weight=weight,
-                        key=key,
-                        nowait=True,
-                        src_addr=sender,
-                        src_generation=gen,
-                    )
-                )
-                self.ref[key].append((val, weight))
 
-        @rule(key=st.sampled_from(keys))
-        def get_item(self, key: Any) -> None:
-            if not self.ref[key]:
-                with pytest.raises(asyncio.QueueEmpty):
-                    asyncio.run(self.core.get_via_ray(key=key, nowait=True))
-            else:
-                expected_val, _ = self.ref[key].pop(0)
-                assert (
-                    asyncio.run(self.core.get_via_ray(key=key, nowait=True))
-                    == expected_val
-                )
+            @rule(
+                sender=st.sampled_from(senders),
+                fence_gen=st.integers(min_value=1, max_value=5),
+            )
+            def fence(self, sender: WorkerAddress, fence_gen: int) -> None:
+                self.min_gen[sender] = max(self.min_gen[sender], fence_gen)
+                assert worker.fence_sender(sender, fence_gen) == self.min_gen[sender]
 
-        @rule(
-            sender=st.sampled_from(senders),
-            fence_gen=st.integers(min_value=1, max_value=5),
-        )
-        def fence(self, sender: WorkerAddress, fence_gen: int) -> None:
-            self.min_gen[sender] = max(self.min_gen[sender], fence_gen)
-            assert self.core.fence_sender(sender, fence_gen) == self.min_gen[sender]
-
-        @rule(key=st.sampled_from(["k0", "k1"]))
-        def remove_non_default_key(self, key: str) -> None:
-            expected_dropped = len(self.ref[key])
-            assert self.core.remove_key(key) == expected_dropped
-            self.ref[key].clear()
-
-        @rule(key=st.sampled_from([None, *keys]))
-        def clear_queue(self, key: Any) -> None:
-            self.core.clear(key)
-            if key is None:
-                for q in self.ref.values():
-                    q.clear()
-            else:
+            @rule(key=st.sampled_from(["k0", "k1"]))
+            def remove_non_default_key(self, key: str) -> None:
+                expected_dropped = len(self.ref[key])
+                assert worker.remove_key(key) == expected_dropped
                 self.ref[key].clear()
 
-        @invariant()
-        def queue_and_fence_invariants(self) -> None:
-            total_items = 0
-            total_weight = 0
-            for k in keys:
-                q = self.ref[k]
-                assert self.core.qsize(k) == len(q)
-                assert self.core.empty(k) is (len(q) == 0)
-                assert [w.item for w in self.core.peek_all(k)] == [v for v, _ in q]
-                total_items += len(q)
-                total_weight += sum(w for _, w in q)
-            assert self.core.queued_summary() == (total_items, total_weight)
+            @rule(key=st.sampled_from([None, *keys]))
+            def clear_queue(self, key: Any) -> None:
+                worker.clear(key)
+                if key is None:
+                    for q in self.ref.values():
+                        q.clear()
+                else:
+                    self.ref[key].clear()
 
-    run_state_machine_as_test(
-        ChannelCoreStateMachine,
-        settings=settings(max_examples=25, stateful_step_count=20, deadline=None),
-    )
+            @invariant()
+            def queue_and_fence_invariants(self) -> None:
+                total_items = 0
+                total_weight = 0
+                for k in keys:
+                    q = self.ref[k]
+                    assert worker.qsize(k) == len(q)
+                    assert worker.empty(k) is (len(q) == 0)
+                    assert [w.item for w in worker.peek_all(k)] == [v for v, _ in q]
+                    total_items += len(q)
+                    total_weight += sum(w for _, w in q)
+                assert worker.queued_summary() == (total_items, total_weight)
+
+        await asyncio.to_thread(
+            run_state_machine_as_test,
+            ChannelWorkerStateMachine,
+            settings=settings(max_examples=25, stateful_step_count=20, deadline=None),
+        )
+
+    _run_on_channel_worker(probe_channel_worker, _run_model, maxsize=3)
