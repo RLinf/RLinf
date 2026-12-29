@@ -24,7 +24,11 @@ Env 接口
    :members:
    :member-order: bysource
 
-.. autoclass:: rlinf.envs.mcp.MCPToolResult
+.. autoclass:: rlinf.envs.agent_env.ToolResult
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.agent_env.ToolArgumentError
    :members:
    :member-order: bysource
 
@@ -64,7 +68,8 @@ Env 接口
    :member-order: bysource
 
 .. autoclass:: rlinf.envs.serving.client.EnvClient
-   :members: launch, connect, allocate, refresh, release, close, close_env, sync, reset, step, prepare_actions, chunk_step, evaluate, exec, put_file, get_file, pause, resume, prefetch, fork, cancel_group, wrappers, endpoints, tools, mcp_url
+   :members: launch, connect, allocate, refresh, release, close, close_env, sync, reset, step, prepare_actions, chunk_step, evaluate, list_tools, call_tool,
+             exec, put_file, get_file, pause, resume, prefetch, fork, cancel_group, wrappers, endpoints, tools, openai_tools, mcp_url
    :member-order: bysource
 
 .. autoclass:: rlinf.envs.wrappers.spec.WrapperSpec

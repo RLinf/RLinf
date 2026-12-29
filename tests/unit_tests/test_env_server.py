@@ -13878,12 +13878,14 @@ class _SingleSandboxCodeRLVREnv(AgentEnv):
 
 
 def test_agent_env_contract_and_atomic_rollback():
-    """AgentEnv sandboxes-only contract and atomic rollback on partial multi-sandbox failure."""
-    from rlinf.envs import AgentEnv, LocalSandbox
+    """AgentEnv sandbox_mode contract (HOST/NONE/INJECT) and atomic multi-sandbox rollback."""
+    from rlinf.envs import AgentEnv, LocalSandbox, ProcessSandbox, SandboxMode, tool
 
     with pytest.raises(TypeError, match="must not declare"):
 
         class _BadAgentInit(AgentEnv):
+            required_sandboxes = ("code",)
+
             def __init__(self, sandboxes: Any) -> None:
                 self.x = sandboxes
 
@@ -13892,6 +13894,76 @@ def test_agent_env_contract_and_atomic_rollback():
 
             async def evaluate(self, sample: dict[str, Any] | None = None) -> float:
                 return 0.0
+
+    with pytest.raises(TypeError, match="cannot set sandbox_mode"):
+
+        class _ConflictingModeEnv(AgentEnv):
+            sandbox_mode = SandboxMode.HOST
+            required_sandboxes = ("desktop",)
+
+            def setup(self, sample: dict[str, Any]) -> Any:
+                return sample
+
+            def evaluate(self, sample: dict[str, Any] | None = None) -> float:
+                return 0.0
+
+    class _DefaultHostAgentEnv(AgentEnv):
+        def __init__(self) -> None:
+            self.value = 0
+
+        def setup(self, sample: dict[str, Any]) -> dict[str, Any]:
+            self.value = int(sample.get("start", 1))
+            return {"value": self.value}
+
+        @tool
+        def add(self, delta: int) -> int:
+            """Add delta to value."""
+            self.value += delta
+            return self.value
+
+        def evaluate(self, sample: dict[str, Any] | None = None) -> float:
+            del sample
+            return float(self.value)
+
+    class _NoSandboxAgentEnv(AgentEnv):
+        sandbox_mode = SandboxMode.NONE
+
+        def setup(self, sample: dict[str, Any]) -> str:
+            return str(sample.get("q", ""))
+
+        def evaluate(self, sample: dict[str, Any] | None = None) -> float:
+            del sample
+            return 1.0
+
+    assert _DefaultHostAgentEnv.sandbox_mode is SandboxMode.HOST
+    assert _MultiSandboxAppDbEnv.sandbox_mode is SandboxMode.INJECT
+    assert _NoSandboxAgentEnv.sandbox_mode is SandboxMode.NONE
+
+    # Default HOST-mode AgentEnv rejects injected sandboxes but runs in-process or under ProcessSandbox.
+    with pytest.raises(ValueError, match="required_sandboxes"):
+        _DefaultHostAgentEnv.resolve_sandboxes({"default": LocalSandbox()})
+    assert _DefaultHostAgentEnv.resolve_sandboxes(None) == ({}, SandboxMode.NONE)
+    _, proc_mode = _DefaultHostAgentEnv.resolve_sandboxes({"default": ProcessSandbox()})
+    assert proc_mode is SandboxMode.HOST
+    with pytest.raises(ValueError, match="SandboxMode.NONE"):
+        _NoSandboxAgentEnv.resolve_sandboxes({"default": ProcessSandbox()})
+
+    async def _run_host_agent() -> None:
+        async with EnvServer(_DefaultHostAgentEnv, num_envs=1) as host_srv:
+            async with host_srv.client() as hc:
+                obs, info = await hc.reset(options={"start": 10})
+                assert obs == {"value": 10} and info == {}
+                assert [t["function"]["name"] for t in hc.openai_tools] == ["add"]
+                assert await hc.call_tool("add", {"delta": 5}) == 15
+                step_obs, _, _, _, _ = await hc.step(
+                    {"tool": "add", "arguments": '{"delta": 2}'}
+                )
+                assert step_obs == 17
+                assert (await hc.evaluate()).reward == 17.0
+                with pytest.raises(Exception, match="no injected sandboxes"):
+                    await hc.step({"command": "echo hi"})
+
+    asyncio.run(_run_host_agent())
 
     with pytest.raises(TypeError, match="not sandbox="):
         _MultiSandboxAppDbEnv(sandbox=LocalSandbox())  # type: ignore[call-arg]
@@ -14164,11 +14236,17 @@ def test_agent_env_yaml_and_installer(tmp_path: Path):
 
 
 def test_tool_decorator_schema_and_binding():
-    """@tool JSON Schema generation, staticmethod/classmethod composition, **kwargs, and MRO shadowing."""
-    from typing import Literal
+    """@tool JSON Schema, Annotated/Args descriptions, OpenAI conversion, ToolResult, and MRO shadowing."""
+    from typing import Annotated, Literal
 
-    from rlinf.envs import AgentEnv, ToolSpec, local_only, tool
-    from rlinf.envs.mcp import MCPInvalidParamsError
+    from rlinf.envs import (
+        AgentEnv,
+        ToolArgumentError,
+        ToolResult,
+        ToolSpec,
+        local_only,
+        tool,
+    )
 
     class _SchemaEnv(AgentEnv):
         async def setup(self, sample: dict[str, Any]) -> str:
@@ -14180,13 +14258,22 @@ def test_tool_decorator_schema_and_binding():
         @tool
         async def search(
             self,
-            query: str,
+            query: Annotated[str, "Inline query description"],
             limit: int = 5,
             mode: Literal["fast", "full"] = "fast",
             opt_mode: Literal["fast", "full"] | None = None,
-            tags: list[str] | None = None,
+            tags: list[Annotated[str, "tag item"]] | None = None,
         ) -> list[str]:
-            """Search items by query."""
+            """Search items by query.
+
+            Returns matching records ranked by relevance.
+
+            Args:
+                query: Fallback docstring description overridden by Annotated.
+                limit (int): Maximum number of results
+                    returned per call.
+                mode: Search depth mode.
+            """
             return [query, str(limit), mode, str(opt_mode), str(tags)]
 
         @tool
@@ -14209,13 +14296,25 @@ def test_tool_decorator_schema_and_binding():
     by_name = {spec.name: spec for spec in ToolSpec.collect(_SchemaEnv)}
     assert set(by_name) == {"search", "static_add", "cls_name", "flex"}
     search_spec = by_name["search"]
-    assert search_spec.description == "Search items by query."
+    assert search_spec.description == (
+        "Search items by query.\n\nReturns matching records ranked by relevance."
+    )
     assert search_spec.input_schema["required"] == ["query"]
+    assert search_spec.input_schema["properties"]["query"] == {
+        "type": "string",
+        "description": "Inline query description",
+    }
     assert search_spec.input_schema["properties"]["limit"] == {
         "type": "integer",
+        "description": "Maximum number of results returned per call.",
         "default": 5,
     }
-    assert search_spec.input_schema["properties"]["mode"]["enum"] == ["fast", "full"]
+    assert search_spec.input_schema["properties"]["mode"] == {
+        "enum": ["fast", "full"],
+        "type": "string",
+        "description": "Search depth mode.",
+        "default": "fast",
+    }
     assert search_spec.input_schema["properties"]["opt_mode"] == {
         "anyOf": [
             {"enum": ["fast", "full"], "type": "string"},
@@ -14228,13 +14327,50 @@ def test_tool_decorator_schema_and_binding():
         "items": {"type": "string"},
         "default": None,
     }
+    # OpenAI function schema round-trip.
+    openai_dict = search_spec.to_openai_dict()
+    assert openai_dict["type"] == "function"
+    assert openai_dict["function"]["name"] == "search"
+    assert openai_dict["function"]["parameters"] == search_spec.input_schema
+    round_trip = ToolSpec.from_openai_dict(openai_dict)
+    assert round_trip.name == "search"
+    assert round_trip.description == search_spec.description
+    assert round_trip.input_schema == search_spec.input_schema
+
+    # Argument normalization (mapping, JSON string, empty/None, invalid JSON).
+    assert ToolSpec.normalize_arguments('{"query": "hi", "limit": 2}') == {
+        "query": "hi",
+        "limit": 2,
+    }
+    assert ToolSpec.normalize_arguments("  ") == {}
+    assert ToolSpec.normalize_arguments(None) == {}
+    with pytest.raises(ToolArgumentError, match="Invalid JSON"):
+        ToolSpec.normalize_arguments("{bad json", tool_name="search")
+    with pytest.raises(ToolArgumentError, match="Expected JSON object"):
+        ToolSpec.normalize_arguments("[1, 2]", tool_name="search")
+
+    # ToolResult formatting helpers.
+    text_res = ToolResult.from_value({"k": 1})
+    assert text_res.to_text() == '{"k": 1}'
+    assert text_res.to_message(tool_call_id="call_1") == {
+        "role": "tool",
+        "content": '{"k": 1}',
+        "tool_call_id": "call_1",
+    }
+    img_res = ToolResult.image(b"png", text="cam0", structured_content={"w": 64})
+    assert ToolResult.from_dict(img_res.to_dict()) == img_res
+    img_msg = img_res.to_message()
+    assert img_msg["role"] == "tool" and isinstance(img_msg["content"], list)
+    assert img_msg["content"][0] == {"type": "text", "text": "cam0"}
+    assert img_msg["content"][1]["type"] == "image_url"
+
     assert by_name["static_add"].input_schema["required"] == ["a", "b"]
     assert by_name["cls_name"].input_schema["properties"] == {
         "prefix": {"type": "string", "default": ""}
     }
     assert "additionalProperties" not in by_name["flex"].input_schema
     by_name["flex"].validate_arguments({"a": 1, "z": 2})
-    with pytest.raises(MCPInvalidParamsError):
+    with pytest.raises(ToolArgumentError):
         by_name["search"].validate_arguments({"unknown": 1})
 
     class _OverrideWithoutToolEnv(_SchemaEnv):
@@ -14274,7 +14410,7 @@ def test_tool_decorator_schema_and_binding():
 
 def test_mcp_streamable_http_protocol():
     """Live MCP Streamable HTTP (2025-03-26) routing, error semantics, batching, and DELETE ownership."""
-    from rlinf.envs import AgentEnv, LocalSandbox
+    from rlinf.envs import AgentEnv, LocalSandbox, SandboxMode
     from rlinf.envs.mcp import MCPDispatcher
     from rlinf.scheduler.connection.http import HTTPResponse, HTTPServer
 
@@ -14287,6 +14423,8 @@ def test_mcp_streamable_http_protocol():
     ) == {"__ok__": {"ok": 1}}
 
     class _NoToolsEnv(AgentEnv):
+        sandbox_mode = SandboxMode.INJECT
+
         async def setup(self, sample: dict[str, Any]) -> str:
             return "no tools"
 
@@ -14431,23 +14569,27 @@ def test_mcp_streamable_http_protocol():
     asyncio.run(_run())
 
 
-class _ProcessHostedToolEnv(Env):
-    """Module-level Env for verifying @tool + MCPToolResult across ProcessSandbox IPC."""
+class _ProcessHostedToolEnv(AgentEnv):
+    """Module-level HOST-mode AgentEnv for verifying @tool + ToolResult across ProcessSandbox IPC."""
 
     def __init__(self) -> None:
         self.mode = "idle"
         self.extra_enabled = False
 
-    def reset(self, *, seed: int | None = None, options: dict[str, Any] | None = None):
-        del seed
-        self.mode = str((options or {}).get("mode", "ready"))
+    def setup(self, sample: dict[str, Any]) -> dict[str, Any]:
+        self.mode = str(sample.get("mode", "ready"))
         self.extra_enabled = False
-        return {"mode": self.mode}, {}
+        return {"mode": self.mode}
 
-    def step(self, action: Any):
+    def evaluate(self, sample: dict[str, Any] | None = None) -> float:
+        del sample
+        return 1.0
+
+    async def step(self, action: Any):
         if isinstance(action, dict) and action.get("enable_extra"):
             self.extra_enabled = True
-        return {"mode": self.mode}, 0.0, False, False, {}
+            return {"mode": self.mode}, 0.0, False, False, {}
+        return await super().step(action)
 
     def list_tools(self):
         from rlinf.envs import ToolSpec
@@ -14464,11 +14606,11 @@ class _ProcessHostedToolEnv(Env):
             )
         return tuple(specs)
 
-    def call_tool(self, name: str, arguments: dict[str, Any] | None = None):
-        from rlinf.envs import MCPToolResult
+    def call_tool(self, name: str, arguments: dict[str, Any] | str | None = None):
+        from rlinf.envs import ToolResult
 
         if name == "capture_camera" and self.extra_enabled:
-            return MCPToolResult.image(
+            return ToolResult.image(
                 b"\x89PNG\r\n",
                 mime_type="image/png",
                 text=f"mode={self.mode}",
@@ -14489,11 +14631,16 @@ class _ProcessHostedToolEnv(Env):
 
 
 def test_env_tools_dynamic_multimodal_and_process_sandbox():
-    """Plain Env @tool metadata, dynamic list_tools/call_tool, MCPToolResult, and ProcessSandbox MCP."""
+    """@tool metadata, dynamic list_tools/call_tool, ToolResult, EnvClient tool API, and ProcessSandbox."""
     import base64
 
-    from rlinf.envs import MCPToolResult, ProcessSandbox, ToolSpec, tool
-    from rlinf.envs.mcp import MCPInvalidParamsError
+    from rlinf.envs import (
+        ProcessSandbox,
+        ToolArgumentError,
+        ToolResult,
+        ToolSpec,
+        tool,
+    )
 
     class _PlainToolEnv(Env):
         def __init__(self) -> None:
@@ -14562,13 +14709,15 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
         def list_tools(self) -> tuple[ToolSpec, ...]:
             return tuple(self.mounted.values())
 
-        def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
-            args = dict(arguments or {})
+        def call_tool(
+            self, name: str, arguments: dict[str, Any] | str | None = None
+        ) -> Any:
+            args = ToolSpec.normalize_arguments(arguments, tool_name=name)
             if name not in self.mounted:
-                raise MCPInvalidParamsError(f"Unknown dynamic tool {name!r}.")
+                raise ToolArgumentError(f"Unknown dynamic tool {name!r}.")
             if name == "inspect_scene":
                 cam = str(args.get("camera", "front"))
-                return MCPToolResult.image(
+                return ToolResult.image(
                     b"fake-png-bytes",
                     mime_type="image/png",
                     text=f"frame from {cam}",
@@ -14576,11 +14725,11 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
                 )
             if name == "grasp":
                 self.last_target = str(args["target"])
-                return MCPToolResult.text(
+                return ToolResult.text(
                     f"grasped {self.last_target}",
                     structured_content={"target": self.last_target},
                 )
-            return MCPToolResult.text("error", is_error=True)
+            return ToolResult.text("error", is_error=True)
 
     async def _run():
         # 1. Plain unsandboxed Env with @tool annotations/output_schema and dict non-collision.
@@ -14621,15 +14770,36 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
                     assert "plain-dict-field" in call_res["content"][0]["text"]
                     assert "structuredContent" not in call_res
 
-        # 2. Dynamic list_tools/call_tool with mid-episode changes, MCPToolResult.image, and fork.
+        # 2. Dynamic list_tools/call_tool via both EnvClient and MCP, ToolResult.image, and fork.
         async with EnvServer(_DynamicToolkitEnv, num_envs=2) as dyn_srv:
             async with dyn_srv.client() as env, aiohttp.ClientSession() as http:
                 await env.reset()
                 assert env.mcp_url == f"{dyn_srv.url}/mcp/{env.client_id}"
                 assert [t["name"] for t in env.tools] == ["inspect_scene"]
+                assert [t["function"]["name"] for t in env.openai_tools] == [
+                    "inspect_scene"
+                ]
 
-                # Mid-episode tool mount appears immediately on live MCP tools/list.
+                # Mid-episode tool mount refreshes both EnvClient.list_tools()/openai_tools and MCP.
                 await env.step({"mount": "grasp"})
+                fresh_specs = await env.list_tools()
+                assert [s.name for s in fresh_specs] == ["inspect_scene", "grasp"]
+                assert [t["function"]["name"] for t in env.openai_tools] == [
+                    "inspect_scene",
+                    "grasp",
+                ]
+                # Direct EnvClient.call_tool() preserves ToolResult and accepts JSON-string arguments.
+                direct_img = await env.call_tool("inspect_scene", '{"camera": "wrist"}')
+                assert isinstance(direct_img, ToolResult)
+                assert direct_img.structured_content == {
+                    "camera": "wrist",
+                    "objects": ["cup"],
+                }
+                with pytest.raises(ToolArgumentError, match="Unknown dynamic tool"):
+                    await env.call_tool("missing_tool", {})
+                err_res = await env.call_tool("missing_tool", {}, raise_on_error=False)
+                assert isinstance(err_res, ToolResult) and err_res.is_error is True
+
                 async with http.post(
                     env.mcp_url,
                     json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
@@ -14702,17 +14872,34 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
                 finally:
                     await branch.close()
 
-        # 3. ProcessSandbox-hosted Env exposes @tool, dynamic list_tools, MCPToolResult, and -32602.
+        # 3. ProcessSandbox-hosted AgentEnv exposes @tool, dynamic list_tools, ToolResult, and -32602.
         async with EnvServer(
             _ProcessHostedToolEnv, num_envs=1, sandbox=ProcessSandbox()
         ) as proc_srv:
-            async with proc_srv.client() as env, aiohttp.ClientSession() as http:
+            async with (
+                EnvClient(proc_srv.url, transport="http-json") as env,
+                aiohttp.ClientSession() as http,
+            ):
                 await env.reset(options={"mode": "subproc"})
                 assert env.mcp_url == f"{proc_srv.url}/mcp/{env.client_id}"
                 assert [t["name"] for t in env.tools] == ["get_mode"]
+                assert [t["function"]["name"] for t in env.openai_tools] == ["get_mode"]
                 assert env.tools[0]["annotations"] == {"readOnlyHint": True}
 
                 await env.step({"enable_extra": True})
+                # EnvClient.list_tools() & call_tool() preserve ToolResult even over http-json.
+                proc_specs = await env.list_tools()
+                assert [s.name for s in proc_specs] == ["get_mode", "capture_camera"]
+                cam_res = await env.call_tool("capture_camera", {})
+                assert isinstance(cam_res, ToolResult)
+                assert cam_res.structured_content == {"mode": "subproc"}
+                assert cam_res.to_message()["content"][0] == {
+                    "type": "text",
+                    "text": "mode=subproc",
+                }
+                with pytest.raises(ToolArgumentError, match="Unknown tool"):
+                    await env.call_tool("no_such_tool", {})
+
                 async with http.post(
                     env.mcp_url,
                     json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
@@ -14735,7 +14922,7 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
                     assert res["content"][1]["type"] == "image"
                     assert res["structuredContent"] == {"mode": "subproc"}
 
-                # MCPInvalidParamsError survives ProcessEnv IPC as JSON-RPC -32602.
+                # ToolArgumentError survives ProcessEnv IPC as JSON-RPC -32602.
                 async with http.post(
                     env.mcp_url,
                     json={
@@ -14748,7 +14935,7 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
                     assert (await resp.json())["error"]["code"] == -32602
 
         # 4. Dynamic list_tools() -> () suppresses static @tool methods, on_release()
-        #    retirement clears cached_tools, and http-json client.list_tools() serializes cleanly.
+        #    retirement clears cached_tools, and http-json client.list_tools() returns ToolSpec.
         class _SuppressedAndReleaseEnv(Env):
             def __init__(self) -> None:
                 self.suppress = True
@@ -14777,14 +14964,60 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
             async with EnvClient(sup_srv.url, transport="http-json") as sc:
                 await sc.reset(options={"suppress": True})
                 assert sc.tools == ()
+                assert sc.openai_tools == []
                 assert sc.mcp_url is None
                 await sc.reset(options={"suppress": False})
                 assert [t["name"] for t in sc.tools] == ["secret"]
-                # http-json RPC to list_tools() must not fail on inspect.Signature.
                 rpc_tools = await sc.list_tools()
-                assert len(rpc_tools) == 1 and rpc_tools[0]["name"] == "secret"
+                assert len(rpc_tools) == 1 and isinstance(rpc_tools[0], ToolSpec)
+                assert rpc_tools[0].name == "secret"
+                assert sc.openai_tools[0]["function"]["name"] == "secret"
+                assert await sc.call_tool("secret") == "hidden"
             assert sup_srv._pool.envs[0].env is None
             assert sup_srv._pool.envs[0].cached_tools is None
+
+        # 5. Outer wrapper @tool takes precedence through EnvClient.list_tools()/call_tool() and SyncEnvClient.
+        class _WrapperToolOverlay:
+            def __init__(self, inner: Env) -> None:
+                self.env = inner
+
+            def reset(self, *, seed=None, options=None):
+                return self.env.reset(seed=seed, options=options)
+
+            def step(self, action):
+                return self.env.step(action)
+
+            @tool
+            def overlay_ping(self, tag: str) -> str:
+                """Wrapper-provided tool."""
+                return f"overlay:{tag}"
+
+        async with EnvServer(
+            _PlainToolEnv, num_envs=1, wrappers=[_WrapperToolOverlay]
+        ) as wrap_srv:
+            async with wrap_srv.client() as wc:
+                await wc.reset()
+                spec_names = [s.name for s in await wc.list_tools()]
+                assert spec_names == ["overlay_ping", "read_count"]
+                assert await wc.call_tool("overlay_ping", {"tag": "v1"}) == "overlay:v1"
+
+            def _run_sync_check() -> None:
+                with EnvClient(wrap_srv.url).sync() as sync_c:
+                    sync_c.reset()
+                    assert [t["function"]["name"] for t in sync_c.openai_tools] == [
+                        "overlay_ping",
+                        "read_count",
+                    ]
+                    assert [s.name for s in sync_c.list_tools()] == [
+                        "overlay_ping",
+                        "read_count",
+                    ]
+                    assert (
+                        sync_c.call_tool("overlay_ping", {"tag": "sync"})
+                        == "overlay:sync"
+                    )
+
+            await asyncio.to_thread(_run_sync_check)
 
     asyncio.run(_run())
 
@@ -14793,7 +15026,13 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
     tmp_path: Path, monkeypatch
 ):
     """ContainerSandbox service options, readiness probes, non-recycling, warm concurrency, and per-call timeout_s."""
-    from rlinf.envs import AgentEnv, ContainerSandbox, LocalSandbox, SandboxRegistry
+    from rlinf.envs import (
+        AgentEnv,
+        ContainerSandbox,
+        LocalSandbox,
+        SandboxMode,
+        SandboxRegistry,
+    )
     from rlinf.envs.sandbox.base import SandboxSpec
 
     # 1. ContainerSandbox options: build_run_command, to_config/from_config round-trip, validation.
@@ -14984,6 +15223,8 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
             running_state["alive"] = True
 
             class _PortOnlyAgentEnv(AgentEnv):
+                sandbox_mode = SandboxMode.INJECT
+
                 async def setup(self, sample: dict[str, Any]) -> str:
                     del sample
                     return self.endpoints["default"]["api"]

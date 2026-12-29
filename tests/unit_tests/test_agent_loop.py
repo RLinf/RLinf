@@ -1197,10 +1197,18 @@ class TestAgentLoopEnvServerIntegration:
     def test_runner_env_server_endpoint_and_managed_lifecycle(self):
         from uuid import uuid4
 
-        from rlinf.envs import AgentEnv, EnvClient, EnvRegistry, register_env
+        from rlinf.envs import (
+            AgentEnv,
+            EnvClient,
+            EnvRegistry,
+            SandboxMode,
+            register_env,
+        )
         from rlinf.runners.agent_runner import RunnerEnvServer
 
         class _DemoLifecycleAgentEnv(AgentEnv):
+            sandbox_mode = SandboxMode.INJECT
+
             async def setup(self, sample: dict) -> str:
                 del sample
                 return "ready"
@@ -1266,3 +1274,89 @@ class TestAgentLoopEnvServerIntegration:
                 RunnerEnvServer(cfg_multi, split="train").start()
         finally:
             EnvRegistry.unregister(reg_name)
+
+    def test_call_env_tools_whitebox_workflow_and_error_isolation(self):
+        from typing import Annotated
+
+        from rlinf.agents.tool_call.schema import ToolRequest, ToolResponse
+        from rlinf.envs import AgentEnv, EnvServer, ToolResult, tool
+        from rlinf.scheduler.connection.http import RPCError
+
+        class _WhiteBoxSearchEnv(AgentEnv):
+            def setup(self, sample: dict) -> str:
+                return str(sample.get("question", ""))
+
+            @tool
+            def search(
+                self,
+                query: Annotated[str, "Query string"],
+                topk: int = 2,
+            ) -> dict:
+                """Search documents by query."""
+                if query == "boom":
+                    raise RuntimeError("backend failed")
+                return {"query": query, "hits": [f"doc-{i}" for i in range(topk)]}
+
+            @tool
+            def snapshot(self) -> ToolResult:
+                """Return an image observation."""
+                return ToolResult.image(b"pngdata", text="frame0")
+
+            def evaluate(self, sample: dict | None = None) -> float:
+                del sample
+                return 1.0
+
+        async def run():
+            async with EnvServer(_WhiteBoxSearchEnv, num_envs=2) as srv:
+                worker = _make_group_worker(MultiAgentLoopWorker)
+                worker.env_endpoint = srv.url
+                async with worker.open_env() as env:
+                    obs, _ = await env.reset(options={"question": "what is rlinf?"})
+                    assert obs == "what is rlinf?"
+                    openai_tools = env.openai_tools
+                    by_name = {t["function"]["name"]: t for t in openai_tools}
+                    assert (
+                        by_name["search"]["function"]["parameters"]["properties"][
+                            "query"
+                        ]["description"]
+                        == "Query string"
+                    )
+
+                    msgs = await worker.call_env_tools(
+                        env,
+                        [
+                            ToolRequest(name="search", arguments='{"query": "rlinf"}'),
+                            {
+                                "id": "call_abc",
+                                "type": "function",
+                                "function": {
+                                    "name": "search",
+                                    "arguments": {"query": "boom"},
+                                },
+                            },
+                            ToolRequest(name="unknown_tool", arguments={}),
+                            ToolResponse(text="parse failed"),
+                            ToolRequest(name="snapshot", arguments={}),
+                        ],
+                        max_response_chars=24,
+                    )
+                    assert len(msgs) == 5
+                    assert msgs[0]["role"] == "tool" and msgs[0]["content"].endswith(
+                        "...(truncated)"
+                    )
+                    assert msgs[1]["tool_call_id"] == "call_abc"
+                    assert "RuntimeError: backend" in msgs[1]["content"]
+                    assert "Unknown tool" in msgs[2]["content"]
+                    assert msgs[3] == {"role": "tool", "content": "parse failed"}
+                    assert isinstance(msgs[4]["content"], list)
+                    assert msgs[4]["content"][0] == {"type": "text", "text": "frame0"}
+                    assert msgs[4]["content"][1]["type"] == "image_url"
+
+                    # Infrastructure / released-session errors still propagate out of call_env_tools.
+                    await env.release()
+                    with pytest.raises(RPCError):
+                        await worker.call_env_tools(
+                            env, [ToolRequest(name="search", arguments={"query": "x"})]
+                        )
+
+        asyncio.run(run())

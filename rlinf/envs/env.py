@@ -393,20 +393,21 @@ class Env(ABC, metaclass=EnvMeta):
 
         return ToolSpec.collect(self)
 
-    def call_tool(self, name: str, arguments: Mapping[str, Any] | None = None) -> Any:
+    def call_tool(
+        self, name: str, arguments: Mapping[str, Any] | str | None = None
+    ) -> Any:
         """Invoke a tool exposed by this environment instance.
 
         Defaults to validating ``arguments`` and calling the matching ``@tool``
         method. Override alongside :meth:`list_tools` for dynamic tool dispatch.
         """
-        from .agent_env import ToolSpec
-        from .mcp import MCPInvalidParamsError
+        from .agent_env import ToolArgumentError, ToolSpec
 
-        kwargs = dict(arguments) if arguments is not None else {}
+        kwargs = ToolSpec.normalize_arguments(arguments, tool_name=name)
         specs = {spec.name: spec for spec in ToolSpec.collect(self)}
         spec = specs.get(name)
         if spec is None or spec.method_name is None:
-            raise MCPInvalidParamsError(
+            raise ToolArgumentError(
                 f"Unknown tool {name!r} on {type(self).__name__}; "
                 f"available tools: {sorted(specs)}."
             )
@@ -480,8 +481,9 @@ class Env(ABC, metaclass=EnvMeta):
             raise ValueError(
                 f"Environment {label!r} uses hosted mode, and sandbox "
                 f"{sole_sb.sandbox_name!r} does not support host_env() "
-                "(supports_env_host=False). Subclass SandboxedEnv or AgentEnv for "
-                "injected mode, or use ProcessSandbox (type: process)."
+                "(supports_env_host=False). Declare required_sandboxes or "
+                "sandbox_mode=SandboxMode.INJECT on AgentEnv (or subclass "
+                "SandboxedEnv) for injected mode, or use ProcessSandbox (type: process)."
             )
         return normalized, SandboxMode.HOST
 

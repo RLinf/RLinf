@@ -12,7 +12,7 @@ Add an async agent environment or a batched simulator to RLinf so training scrip
      - When to Use
    * - Agent & tool-use task
      - ``AgentEnv`` + ``@tool``
-     - Coding, SWE-bench, web/VM, or tool-use tasks with one or more sandboxes, published ports, and built-in MCP serving
+     - Coding, SWE-bench, desktop/VM, simulator-tool, or search agents with OpenAI-ready tool schemas, direct ``call_tool()``, optional sandboxes, and built-in MCP serving
    * - Batched simulator
      - ``VectorEnv`` (with ``BatchVectorEnv`` for single-scene CPU sims)
      - GPU physics engines stepping ``num_envs`` scenes per call, or CPU simulators parallelized across worker processes
@@ -30,7 +30,7 @@ Add an async agent environment or a batched simulator to RLinf so training scrip
 Agent Env
 ---------
 
-Start with ``AgentEnv`` for asynchronous agent tasks such as Code RLVR, SWE-bench, desktop/VM tasks, or multi-service web apps. It injects one or more named sandboxes per episode, exposes published ports, and serves ``@tool`` methods automatically over MCP Streamable HTTP.
+Start with ``AgentEnv`` for agent and tool-use tasks—both sandboxed tasks (Code RLVR, SWE-bench, desktop/VM, multi-service web apps) and host or subprocess-hosted tasks (search APIs, Python simulator toolkits). By default it runs in-process or inside ``ProcessSandbox``; declare ``required_sandboxes`` to inject one or more named container or exec sandboxes per episode.
 
 Interfaces to Implement
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -44,19 +44,19 @@ Interfaces to Implement
      - Role
    * - ``setup(sample)``
      - Yes
-     - Prepare episode files or services inside ``self.sandboxes`` and return the initial prompt or observation.
+     - Prepare episode state (or files/services inside ``self.sandboxes``) and return the initial prompt or observation. Can be sync or async.
    * - ``evaluate(sample)``
      - Yes
-     - Grade the finished episode on the trusted server side and return a float or ``EvalResult``.
+     - Grade the finished episode on the trusted server side and return a float or ``EvalResult``. Can be sync or async.
    * - ``@tool`` methods
      - Optional
-     - Expose async or sync Python methods over MCP Streamable HTTP with auto-generated JSON Schema, optional ``annotations``, and ``output_schema``.
-   * - ``required_sandboxes``
+     - Expose async or sync Python methods as tools with auto-generated JSON Schema (from type hints, ``Annotated[T, "desc"]``, and docstring ``Args:``), ready for both white-box ``env.openai_tools`` / ``env.call_tool()`` and MCP Streamable HTTP.
+   * - ``required_sandboxes`` / ``sandbox_mode``
      - Optional
-     - Tuple of sandbox role names validated before launch (for example ``("app", "db")``).
+     - Declare injected sandbox role names (for example ``("app", "db")``, which sets ``SandboxMode.INJECT``) or override ``sandbox_mode`` explicitly (``HOST``, ``INJECT``, or ``NONE``).
    * - ``list_tools()`` / ``call_tool()``
      - Optional
-     - Override to expose dynamic or externally composed toolkits and return multimodal ``MCPToolResult`` values.
+     - Override to expose dynamic or externally composed toolkits and return multimodal ``ToolResult`` values.
    * - ``get_state()`` / ``load_state()``
      - Optional
      - Snapshot and restore Python episode state so clients can branch with ``fork(n)``.
@@ -64,9 +64,11 @@ Interfaces to Implement
 Implementation Example
 ~~~~~~~~~~~~~~~~~~~~~~
 
-Subclass ``AgentEnv``, read published ports from ``self.endpoints``, and mark agent-callable methods with ``@tool``:
+Subclass ``AgentEnv``, declare ``required_sandboxes`` when the task needs injected sandboxes (omit it for search APIs or ``ProcessSandbox``-hosted simulators), and mark callable methods with ``@tool``:
 
 .. code-block:: python
+
+   from typing import Annotated
 
    from rlinf.envs import AgentEnv, EvalResult, tool
 
@@ -80,7 +82,9 @@ Subclass ``AgentEnv``, read published ports from ``self.endpoints``, and mark ag
            return str(sample.get("prompt", "Fix the API endpoint."))
 
        @tool(annotations={"readOnlyHint": False})
-       async def run_app_cmd(self, command: str) -> str:
+       async def run_app_cmd(
+           self, command: Annotated[str, "Shell command to run inside the app sandbox"]
+       ) -> str:
            """Run a shell command inside the app sandbox."""
            res = await self.sandboxes["app"].exec(command, timeout_s=30.0)
            return res.stdout
@@ -90,46 +94,52 @@ Subclass ``AgentEnv``, read published ports from ``self.endpoints``, and mark ag
            passed = res.exit_code == 0
            return EvalResult(reward=1.0 if passed else 0.0, success=passed)
 
-``EnvServer`` allocates all configured sandbox roles atomically (rolling back if any role fails) and mounts MCP tools at ``env.mcp_url`` on the same server URL.
+``EnvServer`` allocates all configured sandbox roles atomically (rolling back if any role fails), returns OpenAI-ready schemas in ``env.openai_tools``, and mounts MCP tools at ``env.mcp_url`` on the same server URL.
 
 Connect From AgentLoopWorker
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Agent runners start and stop the environment server automatically from your YAML config. Inside a ``MultiAgentLoopWorker`` subclass, open a per-episode handle with ``self.open_env()``; discarding a rollout group cancels its in-flight sandboxes automatically:
+Agent runners start and stop the environment server automatically from your YAML config. Inside an ``AgentLoopWorker`` subclass, open a per-episode handle with ``self.open_env()``; discarding a rollout group cancels its in-flight instances automatically:
 
 .. code-block:: python
 
    async with self.open_env() as env:
        obs, _ = await env.reset(options=sample, timeout_s=300.0)
-       # Pass env.mcp_url and env.tools to your MCP client, or invoke tools via step():
-       obs, reward, done, truncated, info = await env.step(
-           {"tool": "run_app_cmd", "arguments": {"command": "python3 check.py"}}
+       # White-box agent: feed env.openai_tools to apply_chat_template(tools=...),
+       # then invoke parsed tool calls via call_env_tools() or env.call_tool():
+       prompt_ids = self.tokenizer.apply_chat_template(
+           [{"role": "user", "content": str(obs)}],
+           tools=env.openai_tools,
+           add_generation_prompt=True,
+           tokenize=True,
+           return_dict=False,
        )
+       tool_msgs = await self.call_env_tools(env, tool_requests)
+       # Black-box MCP agent: pass env.mcp_url directly to your external MCP client.
        result = await env.evaluate(sample=sample, timeout_s=120.0)
 
 Call Flow
 ~~~~~~~~~
 
-1. ``EnvServer`` allocates all configured sandboxes atomically for the active client (waiting for any startup readiness probes) and exposes published ports in ``env.endpoints``.
-2. ``reset(options=sample)`` runs ``setup(sample)`` and advertises available tools and ``env.mcp_url`` to the client.
-3. During the episode, agent tool calls hit ``POST /mcp/{client_id}`` (serialized per instance) while grading stays on the trusted server side.
-4. Exiting the client context (or discarding a rollout group) cancels active commands, closes dirty service containers, and recycles clean sandboxes into the warm pool.
+1. ``EnvServer`` allocates the environment (and any configured sandboxes, waiting for readiness probes) and exposes published ports in ``env.endpoints``.
+2. ``reset(options=sample)`` runs ``setup(sample)`` and refreshes ``env.openai_tools``, ``env.tools``, and ``env.mcp_url``.
+3. During the episode, white-box agents call ``env.call_tool()`` (or ``self.call_env_tools()``) over binary RPC and black-box MCP clients call ``POST /mcp/{client_id}``; grading stays on the trusted server side.
+4. Exiting the client context (or discarding a rollout group) cancels active calls, closes dirty service containers, and recycles clean instances into the warm pool.
 
-.. dropdown:: Dynamic and multimodal tools (``list_tools``, ``call_tool``, and ``MCPToolResult``)
+.. dropdown:: Dynamic and multimodal tools (``list_tools``, ``call_tool``, and ``ToolResult``)
 
-   Any environment class can expose MCP tools without subclassing ``AgentEnv``. Override ``list_tools()`` and ``call_tool()`` when the toolset changes at runtime or wraps an external toolkit, and return ``MCPToolResult`` for image or structured JSON outputs:
+   Override ``list_tools()`` and ``call_tool()`` on any ``AgentEnv`` or ``Env`` when the toolset changes at runtime or wraps an external toolkit.
+
+   Use ``ToolSpec.from_openai_dict`` to convert existing OpenAI tool dicts, and return ``ToolResult`` for image or structured JSON outputs:
 
    .. code-block:: python
 
-      from rlinf.envs import Env, MCPToolResult, ToolSpec
+      from rlinf.envs import AgentEnv, ToolResult, ToolSpec
 
 
-      class CameraToolkitEnv(Env):
-          def reset(self, *, seed=None, options=None):
-              return {"status": "ready"}, {}
-
-          def step(self, action):
-              return {"status": "ok"}, 0.0, False, False, {}
+      class CameraToolkitEnv(AgentEnv):
+          def setup(self, sample: dict) -> dict:
+              return {"status": "ready", "task": sample.get("task", "")}
 
           def list_tools(self) -> tuple[ToolSpec, ...]:
               return (
@@ -141,14 +151,17 @@ Call Flow
                   ),
               )
 
-          def call_tool(self, name: str, arguments: dict | None = None) -> MCPToolResult:
+          def call_tool(self, name: str, arguments: dict | str | None = None) -> ToolResult:
               png_bytes = b""  # PNG bytes from your camera
-              return MCPToolResult.image(
+              return ToolResult.image(
                   png_bytes,
                   mime_type="image/png",
                   text="Wrist frame captured.",
                   structured_content={"camera": "wrist"},
               )
+
+          def evaluate(self, sample: dict | None = None) -> float:
+              return 1.0
 
 .. dropdown:: Plain single-instance ``Env`` (no sandbox or ``ProcessSandbox``)
 

@@ -31,10 +31,9 @@ from typing import Any, TypeVar
 
 from rlinf.scheduler.connection.http import RPCError
 
-from ..agent_env import ToolSpec
+from ..agent_env import ToolArgumentError, ToolSpec
 from ..env import ActionContext
 from ..manifest import EnvManifest
-from ..mcp import MCPInvalidParamsError
 from ..process import OffloadMode, ProcessConfig
 from ..sandbox import (
     ProcessSandbox,
@@ -877,7 +876,12 @@ class EnvRuntimeManager:
                 if isinstance(item, ToolSpec):
                     tool_dict = item.to_mcp_dict()
                 elif isinstance(item, Mapping):
-                    tool_dict = ToolSpec.from_mcp_dict(item).to_mcp_dict()
+                    if item.get("type") == "function" and isinstance(
+                        item.get("function"), Mapping
+                    ):
+                        tool_dict = ToolSpec.from_openai_dict(item).to_mcp_dict()
+                    else:
+                        tool_dict = ToolSpec.from_mcp_dict(item).to_mcp_dict()
                 else:
                     raise TypeError(
                         f"Expected ToolSpec or mapping in list_tools(), got "
@@ -910,7 +914,7 @@ class EnvRuntimeManager:
         if spec is None or spec.method_name is None:
             if missing_ok:
                 return False, None
-            raise MCPInvalidParamsError(
+            raise ToolArgumentError(
                 f"Unknown tool {tool_name!r}; available tools: {sorted(specs)}."
             )
         method = _EnvInspector.resolve_method(env_obj, spec.method_name, layers=layers)
@@ -925,9 +929,10 @@ class EnvRuntimeManager:
         env_obj: Any,
         env_layers: Sequence[Any],
         tool_name: str,
-        arguments: Mapping[str, Any],
+        arguments: Mapping[str, Any] | str | None,
     ) -> Any:
-        """Dispatch an MCP ``tools/call`` across outer wrapper ``@tool``s and ``env.call_tool()``."""
+        """Dispatch a tool call across outer wrapper ``@tool``s and ``env.call_tool()``."""
+        norm_args = ToolSpec.normalize_arguments(arguments, tool_name=tool_name)
         # Phase 1: outer wrapper @tool methods take precedence over the inner env.
         outer_layers = tuple(env_layers[:-1]) if len(env_layers) > 1 else ()
         if outer_layers:
@@ -936,7 +941,7 @@ class EnvRuntimeManager:
                 env_obj,
                 outer_layers,
                 tool_name,
-                arguments,
+                norm_args,
                 missing_ok=True,
             )
             if found:
@@ -947,14 +952,14 @@ class EnvRuntimeManager:
         inner = env_layers[-1] if env_layers else env_obj
         call_tool_fn = _EnvInspector.resolve_method(inner, "call_tool")
         if callable(call_tool_fn):
-            return await entry.call(call_tool_fn, tool_name, arguments)
+            return await entry.call(call_tool_fn, tool_name, norm_args)
 
         _, result = await self._call_static_tool(
             entry,
             inner,
             (inner,),
             tool_name,
-            arguments,
+            norm_args,
             missing_ok=False,
         )
         return result

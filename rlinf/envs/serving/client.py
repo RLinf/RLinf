@@ -58,6 +58,7 @@ from rlinf.scheduler.connection.http import (
 from rlinf.scheduler.transport.codec import CompressionCodec
 from rlinf.scheduler.transport.errors import TransportError
 
+from ..agent_env import ToolArgumentError, ToolResult, ToolSpec
 from ..env import ActionContext, EvalResult, ShardConfig
 from ..sandbox import ExecResult, Sandbox
 from ..wrappers.spec import WrapperLike
@@ -726,6 +727,14 @@ class EnvClient(Generic[EnvT]):
         """MCP tool schemas advertised by the allocated environment."""
         alloc = self._allocation
         return tuple(dict(spec) for spec in alloc.tools) if alloc is not None else ()
+
+    @property
+    def openai_tools(self) -> list[dict[str, Any]]:
+        """OpenAI / HuggingFace ``apply_chat_template(tools=...)`` schemas for this env."""
+        alloc = self._allocation
+        if alloc is None:
+            return []
+        return [ToolSpec.from_mcp_dict(spec).to_openai_dict() for spec in alloc.tools]
 
     @property
     def mcp_url(self) -> str | None:
@@ -1682,6 +1691,62 @@ class EnvClient(Generic[EnvT]):
         )
         return EvalResult.from_dict(reply)
 
+    async def list_tools(self, *, timeout_s: float | None = None) -> list[ToolSpec]:
+        """Query fresh tool descriptors from the allocated environment and refresh caches."""
+        effective_timeout = self._resolve_call_timeout(timeout_s)
+        reply = await self._post_op(
+            "/list_tools",
+            {},
+            timeout_s=effective_timeout,
+        )
+        if self._allocation is not None and isinstance(reply, Mapping):
+            self._allocation = self._allocation.with_runtime_info(reply)
+        raw_tools = reply.get("tools") if isinstance(reply, Mapping) else ()
+        return [
+            ToolSpec.from_mcp_dict(spec)
+            for spec in (raw_tools or ())
+            if isinstance(spec, Mapping)
+        ]
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: Mapping[str, Any] | str | None = None,
+        *,
+        timeout_s: float | None = None,
+        raise_on_error: bool = True,
+    ) -> Any:
+        """Invoke a tool on the allocated environment.
+
+        Accepts either a keyword mapping or a JSON object string for ``arguments``.
+        When ``raise_on_error=False``, argument validation and tool execution errors
+        are returned as ``ToolResult(..., is_error=True)`` while infrastructure and
+        cancellation errors (:class:`RPCError`, :class:`TransportError`,
+        ``CancelledError``) still propagate.
+        """
+        effective_timeout = self._resolve_call_timeout(timeout_s)
+        try:
+            norm_args = ToolSpec.normalize_arguments(arguments, tool_name=name)
+        except ToolArgumentError as exc:
+            if raise_on_error:
+                raise
+            return ToolResult.text(str(exc), is_error=True)
+        reply = await self._post_op(
+            "/call_tool",
+            {"name": name, "arguments": norm_args},
+            timeout_s=effective_timeout,
+        )
+        if not reply.get("ok", True):
+            err_msg = str(reply.get("error") or f"Tool {name!r} failed.")
+            if not raise_on_error:
+                return ToolResult.text(err_msg, is_error=True)
+            if reply.get("error_kind") == "invalid_arguments":
+                raise ToolArgumentError(err_msg)
+            raise RuntimeError(err_msg)
+        if reply.get("result_kind") == "tool_result":
+            return ToolResult.from_dict(reply["result"])
+        return reply["result"]
+
     async def fork(self, n: int) -> list[EnvClient[EnvT]]:
         """Allocate ``n`` branch instances and clone the current episode state/workspace."""
         count = int(n)
@@ -2284,6 +2349,11 @@ class SyncEnvClient(Generic[EnvT]):
         return self._client.tools
 
     @property
+    def openai_tools(self) -> list[dict[str, Any]]:
+        """OpenAI / HuggingFace ``apply_chat_template(tools=...)`` schemas for this env."""
+        return self._client.openai_tools
+
+    @property
     def mcp_url(self) -> str | None:
         """Streamable HTTP MCP endpoint URL for this allocation, or ``None`` if no tools."""
         return self._client.mcp_url
@@ -2396,6 +2466,28 @@ class SyncEnvClient(Generic[EnvT]):
         timeout_s: float | None = None,
     ) -> EvalResult:
         return self._runner.run(self._client.evaluate(sample, timeout_s=timeout_s))
+
+    def list_tools(self, *, timeout_s: float | None = None) -> list[ToolSpec]:
+        """Query fresh tool descriptors from the allocated environment."""
+        return self._runner.run(self._client.list_tools(timeout_s=timeout_s))
+
+    def call_tool(
+        self,
+        name: str,
+        arguments: Mapping[str, Any] | str | None = None,
+        *,
+        timeout_s: float | None = None,
+        raise_on_error: bool = True,
+    ) -> Any:
+        """Invoke a tool on the allocated environment."""
+        return self._runner.run(
+            self._client.call_tool(
+                name,
+                arguments,
+                timeout_s=timeout_s,
+                raise_on_error=raise_on_error,
+            )
+        )
 
     def fork(self, n: int) -> list[SyncEnvClient[EnvT]]:
         branches = self._runner.run(self._client.fork(n))

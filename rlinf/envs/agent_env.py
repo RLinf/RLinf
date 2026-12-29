@@ -12,19 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Agent environment base class (:class:`AgentEnv`) and ``@tool`` metadata."""
+"""Agent environment base class (:class:`AgentEnv`), ``@tool`` metadata, and :class:`ToolResult`."""
 
 from __future__ import annotations
 
+import base64
 import functools
 import inspect
+import json
+import re
 import sys
 import types
 import typing
 from abc import abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import InitVar, dataclass
 from typing import (
+    Annotated,
     Any,
     ClassVar,
     Literal,
@@ -38,10 +42,179 @@ from typing import (
 
 from .env import Env, EvalResult, SandboxMode, local_only
 from .manifest import EnvManifest
-from .mcp import MCPInvalidParamsError
 from .sandbox.base import Sandbox, SandboxCapabilities
 
 _ToolTargetT = TypeVar("_ToolTargetT")
+
+_DOC_SECTION_RE = re.compile(
+    r"^(Args|Arguments|Parameters|Params|Returns|Return|Yields|Raises|Note|Notes|Example|Examples)\s*:\s*$"
+)
+_DOC_ARG_RE = re.compile(
+    r"^(\*{0,2}[A-Za-z_][A-Za-z0-9_]*)(?:\s*\([^)]*\))?\s*:\s*(.*)$"
+)
+
+
+class ToolArgumentError(ValueError):
+    """Raised when a tool name is unknown or tool arguments fail validation."""
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    """Structured tool return value supporting text and multimodal content blocks."""
+
+    content: tuple[dict[str, Any], ...] = ()
+    structured_content: dict[str, Any] | None = None
+    is_error: bool = False
+
+    @classmethod
+    def text(
+        cls,
+        text: str,
+        *,
+        structured_content: Mapping[str, Any] | None = None,
+        is_error: bool = False,
+    ) -> ToolResult:
+        """Create a text-only tool result."""
+        return cls(
+            content=({"type": "text", "text": text},),
+            structured_content=(
+                dict(structured_content) if structured_content is not None else None
+            ),
+            is_error=is_error,
+        )
+
+    @classmethod
+    def image(
+        cls,
+        data: bytes | bytearray | memoryview | str,
+        *,
+        mime_type: str = "image/png",
+        text: str | None = None,
+        structured_content: Mapping[str, Any] | None = None,
+        is_error: bool = False,
+    ) -> ToolResult:
+        """Create a multimodal tool result carrying a base64-encoded image block."""
+        encoded = (
+            base64.b64encode(bytes(data)).decode("ascii")
+            if isinstance(data, (bytes, bytearray, memoryview))
+            else data
+        )
+        blocks: list[dict[str, Any]] = []
+        if text is not None:
+            blocks.append({"type": "text", "text": text})
+        blocks.append({"type": "image", "data": encoded, "mimeType": mime_type})
+        return cls(
+            content=tuple(blocks),
+            structured_content=(
+                dict(structured_content) if structured_content is not None else None
+            ),
+            is_error=is_error,
+        )
+
+    @classmethod
+    def from_value(cls, value: Any, *, is_error: bool = False) -> ToolResult:
+        """Normalize any Python tool return value into a :class:`ToolResult`."""
+        if isinstance(value, cls):
+            if is_error and not value.is_error:
+                return cls(
+                    content=value.content,
+                    structured_content=value.structured_content,
+                    is_error=True,
+                )
+            return value
+        if value is None:
+            formatted = ""
+        elif isinstance(value, str):
+            formatted = value
+        elif isinstance(value, (bytes, bytearray, memoryview)):
+            formatted = bytes(value).decode("utf-8", errors="replace")
+        else:
+            try:
+                formatted = json.dumps(value, ensure_ascii=False)
+            except TypeError:
+                formatted = str(value)
+        return cls.text(formatted, is_error=is_error)
+
+    def to_text(self) -> str:
+        """Extract plain text content from text blocks (or serialized ``structured_content``)."""
+        texts = [
+            str(block.get("text", ""))
+            for block in self.content
+            if block.get("type") == "text"
+        ]
+        if texts:
+            return "\n".join(texts)
+        if self.structured_content is not None:
+            return json.dumps(self.structured_content, ensure_ascii=False)
+        return ""
+
+    def to_message(
+        self,
+        *,
+        tool_call_id: str | None = None,
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        """Convert to a chat ``{"role": "tool", ...}`` message for LLMs / ``apply_chat_template``."""
+        has_non_text = any(block.get("type") != "text" for block in self.content)
+        if not has_non_text:
+            content: Any = self.to_text()
+        else:
+            parts: list[dict[str, Any]] = []
+            for block in self.content:
+                btype = block.get("type")
+                if btype == "text":
+                    parts.append({"type": "text", "text": str(block.get("text", ""))})
+                elif btype == "image":
+                    mime = str(block.get("mimeType") or "image/png")
+                    data = str(block.get("data") or "")
+                    parts.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{mime};base64,{data}"},
+                        }
+                    )
+                else:
+                    parts.append(dict(block))
+            content = parts
+        msg: dict[str, Any] = {"role": "tool", "content": content}
+        if tool_call_id is not None:
+            msg["tool_call_id"] = tool_call_id
+        if name is not None:
+            msg["name"] = name
+        return msg
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize losslessly to a JSON-compatible dictionary."""
+        out: dict[str, Any] = {
+            "content": [dict(block) for block in self.content],
+            "is_error": bool(self.is_error),
+        }
+        if self.structured_content is not None:
+            out["structured_content"] = dict(self.structured_content)
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ToolResult:
+        """Reconstruct a :class:`ToolResult` from :meth:`to_dict` or :meth:`to_mcp_dict`."""
+        raw_content = data.get("content") or ()
+        raw_structured = data.get("structured_content", data.get("structuredContent"))
+        return cls(
+            content=tuple(dict(b) for b in raw_content if isinstance(b, Mapping)),
+            structured_content=(
+                dict(raw_structured) if isinstance(raw_structured, Mapping) else None
+            ),
+            is_error=bool(data.get("is_error", data.get("isError", False))),
+        )
+
+    def to_mcp_dict(self) -> dict[str, Any]:
+        """Serialize as an MCP ``tools/call`` result object."""
+        out: dict[str, Any] = {
+            "content": [dict(block) for block in self.content],
+            "isError": bool(self.is_error),
+        }
+        if self.structured_content is not None:
+            out["structuredContent"] = dict(self.structured_content)
+        return out
 
 
 @dataclass(frozen=True)
@@ -50,6 +223,7 @@ class ToolSpec:
 
     TOOL_ATTR: ClassVar[str] = "_rlinf_tool_meta"
     _BASE_TYPING_NS: ClassVar[dict[str, Any]] = {
+        "Annotated": Annotated,
         "Any": Any,
         "Literal": Literal,
         "Mapping": Mapping,
@@ -111,6 +285,66 @@ class ToolSpec:
             output_schema=dict(raw_out) if isinstance(raw_out, Mapping) else None,
         )
 
+    def to_openai_dict(self) -> dict[str, Any]:
+        """Serialize as an OpenAI / HuggingFace ``apply_chat_template(tools=...)`` entry."""
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": dict(self.input_schema),
+            },
+        }
+
+    @classmethod
+    def from_openai_dict(cls, data: Mapping[str, Any]) -> ToolSpec:
+        """Construct a :class:`ToolSpec` from an OpenAI function-tool definition."""
+        fn_spec = (
+            data["function"]
+            if data.get("type") == "function"
+            and isinstance(data.get("function"), Mapping)
+            else data
+        )
+        raw_params = fn_spec.get("parameters")
+        return cls(
+            name=str(fn_spec["name"]),
+            description=str(fn_spec.get("description") or ""),
+            input_schema=(
+                dict(raw_params)
+                if isinstance(raw_params, Mapping)
+                else {"type": "object", "properties": {}}
+            ),
+        )
+
+    @staticmethod
+    def normalize_arguments(
+        arguments: Mapping[str, Any] | str | None, *, tool_name: str = ""
+    ) -> dict[str, Any]:
+        """Normalize mapping, JSON string, or ``None`` tool arguments into a dict."""
+        label = f" for tool {tool_name!r}" if tool_name else ""
+        if arguments is None:
+            return {}
+        if isinstance(arguments, Mapping):
+            return dict(arguments)
+        if isinstance(arguments, str):
+            text = arguments.strip()
+            if not text:
+                return {}
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ToolArgumentError(
+                    f"Invalid JSON arguments{label}: {exc}"
+                ) from None
+            if not isinstance(parsed, Mapping):
+                raise ToolArgumentError(
+                    f"Expected JSON object arguments{label}, got {type(parsed).__name__}."
+                )
+            return dict(parsed)
+        raise ToolArgumentError(
+            f"Expected mapping or JSON string arguments{label}, got {type(arguments).__name__}."
+        )
+
     def validate_arguments(self, arguments: Mapping[str, Any]) -> None:
         """Validate keyword ``arguments`` against the cached tool signature."""
         sig: inspect.Signature | None = self.__dict__.get("_bound_signature")
@@ -119,9 +353,89 @@ class ToolSpec:
         try:
             sig.bind(**arguments)
         except TypeError as exc:
-            raise MCPInvalidParamsError(
+            raise ToolArgumentError(
                 f"Invalid arguments for tool {self.name!r}: {exc}"
             ) from None
+
+    @staticmethod
+    def _parse_docstring(doc: str) -> tuple[str, dict[str, str]]:
+        """Extract the summary text and Google-style ``Args:`` parameter descriptions."""
+        if not doc:
+            return "", {}
+        lines = doc.splitlines()
+        summary_lines: list[str] = []
+        param_descs: dict[str, str] = {}
+        in_args = False
+        section_started = False
+        args_indent: int | None = None
+        current_param: str | None = None
+        current_chunks: list[str] = []
+
+        def _flush_param() -> None:
+            nonlocal current_param, current_chunks
+            if current_param is not None:
+                text = " ".join(chunk for chunk in current_chunks if chunk).strip()
+                if text:
+                    param_descs[current_param] = text
+            current_param = None
+            current_chunks = []
+
+        for line in lines:
+            stripped = line.strip()
+            m_sec = _DOC_SECTION_RE.match(stripped)
+            if m_sec is not None:
+                _flush_param()
+                section_started = True
+                in_args = m_sec.group(1) in (
+                    "Args",
+                    "Arguments",
+                    "Parameters",
+                    "Params",
+                )
+                args_indent = None
+                continue
+            if not section_started:
+                summary_lines.append(line.rstrip())
+                continue
+            if not in_args:
+                continue
+            if not stripped:
+                continue
+            indent = len(line) - len(line.lstrip())
+            if args_indent is None or indent <= args_indent:
+                m_arg = _DOC_ARG_RE.match(stripped)
+                if m_arg is not None:
+                    _flush_param()
+                    args_indent = indent
+                    current_param = m_arg.group(1).lstrip("*")
+                    first = m_arg.group(2).strip()
+                    current_chunks = [first] if first else []
+                    continue
+            if current_param is not None:
+                current_chunks.append(stripped)
+        _flush_param()
+
+        while summary_lines and not summary_lines[-1].strip():
+            summary_lines.pop()
+        summary = "\n".join(summary_lines).strip()
+        return summary, param_descs
+
+    @staticmethod
+    def _unwrap_annotated(annotation: Any) -> tuple[Any, str | None]:
+        """Unwrap ``Annotated[T, ...]`` into ``(base_type, first_str_description)``."""
+        desc: str | None = None
+        current = annotation
+        while get_origin(current) is Annotated:
+            ann_args = get_args(current)
+            if not ann_args:
+                break
+            current = ann_args[0]
+            if desc is None:
+                for meta in ann_args[1:]:
+                    if isinstance(meta, str) and meta.strip():
+                        desc = meta.strip()
+                        break
+        return current, desc
 
     @classmethod
     def mark(
@@ -153,7 +467,7 @@ class ToolSpec:
             tool_desc = str(description).strip()
         else:
             doc = inspect.getdoc(inner) or ""
-            tool_desc = doc.splitlines()[0].strip() if doc else ""
+            tool_desc, _ = cls._parse_docstring(doc)
         tool_annotations = dict(annotations) if annotations is not None else None
         tool_output_schema = dict(output_schema) if output_schema is not None else None
         setattr(
@@ -184,6 +498,7 @@ class ToolSpec:
                 f"Method {method_name!r} cannot combine @tool with @local_only."
             )
         tool_name, tool_desc, tool_annotations, tool_output_schema = meta
+        _, doc_param_descs = cls._parse_docstring(inspect.getdoc(fn) or "")
         sig = inspect.signature(fn)
         hints = cls._resolve_param_hints(fn)
 
@@ -197,7 +512,7 @@ class ToolSpec:
             if param.kind is inspect.Parameter.POSITIONAL_ONLY:
                 raise TypeError(
                     f"@tool method {method_name!r} parameter {param.name!r} cannot be "
-                    "positional-only; MCP tools are invoked with keyword arguments."
+                    "positional-only; tools are invoked with keyword arguments."
                 )
             if param.kind is inspect.Parameter.VAR_POSITIONAL:
                 continue
@@ -205,7 +520,11 @@ class ToolSpec:
                 has_var_kw = True
                 continue
             ann = hints.get(param.name, param.annotation)
-            prop_schema = cls._annotation_to_json_schema(ann)
+            base_ann, ann_desc = cls._unwrap_annotated(ann)
+            prop_schema = cls._annotation_to_json_schema(base_ann)
+            param_desc = ann_desc or doc_param_descs.get(param.name)
+            if param_desc:
+                prop_schema = {**prop_schema, "description": param_desc}
             if param.default is not inspect.Parameter.empty:
                 if (
                     isinstance(param.default, (str, int, float, bool))
@@ -285,6 +604,7 @@ class ToolSpec:
     @classmethod
     def _annotation_to_json_schema(cls, annotation: Any) -> dict[str, Any]:
         """Convert a Python type annotation into a minimal JSON Schema fragment."""
+        annotation, _ = cls._unwrap_annotated(annotation)
         if annotation is inspect.Parameter.empty or annotation is Any:
             return {}
         if annotation is str:
@@ -344,7 +664,7 @@ class ToolSpec:
         if mod is not None:
             globalns.update(vars(mod))
         try:
-            return get_type_hints(fn, globalns=globalns)
+            return get_type_hints(fn, globalns=globalns, include_extras=True)
         except (NameError, TypeError, AttributeError, SyntaxError):
             pass
         resolved: dict[str, Any] = {}
@@ -356,7 +676,9 @@ class ToolSpec:
                 continue
             try:
                 stub = types.SimpleNamespace(__annotations__={key: val})
-                resolved[key] = get_type_hints(stub, globalns=globalns)[key]
+                resolved[key] = get_type_hints(
+                    stub, globalns=globalns, include_extras=True
+                )[key]
             except (NameError, TypeError, AttributeError, SyntaxError):
                 resolved[key] = val
         return resolved
@@ -413,20 +735,37 @@ def tool(
 
 
 class AgentEnv(Env):
-    """Async agent environment backed by one or more named :class:`Sandbox` instances.
+    """Agent environment supporting ``setup``/``evaluate``, ``@tool`` methods, and any :class:`SandboxMode`.
 
-    :class:`EnvMeta` injects :attr:`sandboxes` before ``__init__`` runs, so
-    subclasses never declare ``sandbox`` or ``sandboxes`` in ``__init__``.
-    Single-sandbox and multi-sandbox tasks share the same ``self.sandboxes``
-    mapping contract; declare :attr:`required_sandboxes` to enforce role names.
+    By default, ``AgentEnv`` inherits :attr:`SandboxMode.HOST` from :class:`Env`,
+    so simulator- or API-backed agents work out of the box with
+    :class:`ProcessSandbox` or in-process (no sandbox). Subclasses that operate
+    on injected exec sandboxes declare :attr:`required_sandboxes` (e.g.
+    ``("desktop",)``) or ``sandbox_mode = SandboxMode.INJECT``, and
+    :class:`EnvMeta` injects :attr:`sandboxes` before ``__init__`` runs.
     """
 
-    sandbox_mode: ClassVar[SandboxMode] = SandboxMode.INJECT
-    _sandbox_init_param: ClassVar[str | None] = "sandboxes"
     required_sandboxes: ClassVar[tuple[str, ...]] = ()
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        explicit_mode = cls.__dict__.get("sandbox_mode")
+        if cls.required_sandboxes:
+            if explicit_mode is not None and explicit_mode is not SandboxMode.INJECT:
+                raise TypeError(
+                    f"{cls.__name__} declares required_sandboxes="
+                    f"{cls.required_sandboxes!r} and cannot set "
+                    f"sandbox_mode={explicit_mode.value!r}; use SandboxMode.INJECT."
+                )
+            cls.sandbox_mode = SandboxMode.INJECT
+        cls._sandbox_init_param = (
+            "sandboxes" if cls.sandbox_mode is SandboxMode.INJECT else None
+        )
+        super().__init_subclass__(**kwargs)
 
     @classmethod
     def _bind_sandboxes(cls, kwargs: dict[str, Any]) -> dict[str, Sandbox]:
+        if cls.sandbox_mode is not SandboxMode.INJECT:
+            return super()._bind_sandboxes(kwargs)
         if kwargs.pop("sandbox", None) is not None:
             roles_hint = (
                 f" (required roles: {list(cls.required_sandboxes)})"
@@ -477,12 +816,14 @@ class AgentEnv(Env):
         *,
         env_name: str | None = None,
     ) -> tuple[dict[str, Sandbox], SandboxMode]:
-        """Normalize roles and validate every bound sandbox supports command execution."""
+        """Resolve sandboxes according to this class's declared :attr:`sandbox_mode`."""
+        if cls.sandbox_mode is not SandboxMode.INJECT:
+            return super().resolve_sandboxes(sandboxes, caps_map, env_name=env_name)
         label = env_name or cls.__name__
         if not sandboxes:
             raise ValueError(
-                f"Environment {label!r} subclasses AgentEnv and requires at least one "
-                "injected sandbox; pass sandbox=..."
+                f"Environment {label!r} uses injected mode (SandboxMode.INJECT) and "
+                "requires at least one injected sandbox; pass sandbox=..."
             )
         normalized = dict(sandboxes)
         if (
@@ -516,13 +857,15 @@ class AgentEnv(Env):
     def sandbox_init_kwargs(
         cls, sandboxes: Mapping[str, Sandbox] | None
     ) -> dict[str, Any]:
-        """Pass the sandbox mapping as ``sandboxes=...`` when constructing ``AgentEnv``."""
+        """Pass the sandbox mapping as ``sandboxes=...`` for injected ``AgentEnv`` subclasses."""
+        if cls.sandbox_mode is not SandboxMode.INJECT:
+            return {}
         return {"sandboxes": dict(sandboxes)} if sandboxes else {}
 
     @property
     def sandboxes(self) -> Mapping[str, Sandbox]:
         """Read-only mapping of ``{role_name: Sandbox}`` bound to this instance."""
-        if not self._sandboxes:
+        if self.sandbox_mode is SandboxMode.INJECT and not self._sandboxes:
             raise RuntimeError(
                 f"{type(self).__name__}.sandboxes is not initialized; "
                 "pass sandboxes={...} when constructing this environment."
@@ -531,19 +874,19 @@ class AgentEnv(Env):
 
     @property
     def endpoints(self) -> dict[str, dict[str, str]]:
-        """Published ``{role_name: {port_name: host:port}}`` map across sandboxes."""
-        return {name: dict(sb.endpoints) for name, sb in self.sandboxes.items()}
+        """Published ``{role_name: {port_name: host:port}}`` map across injected sandboxes."""
+        return {name: dict(sb.endpoints) for name, sb in self._sandboxes.items()}
 
     @local_only
     @abstractmethod
-    async def setup(self, sample: dict[str, Any]) -> Any:
-        """Initialize sandbox state for ``sample`` and return the task instruction."""
+    def setup(self, sample: dict[str, Any]) -> Any | Awaitable[Any]:
+        """Initialize episode state for ``sample`` and return the task instruction/observation."""
 
     @abstractmethod
-    async def evaluate(
+    def evaluate(
         self, sample: dict[str, Any] | None = None
-    ) -> float | EvalResult:
-        """Grade the current sandbox state and return a scalar reward or :class:`EvalResult`."""
+    ) -> float | EvalResult | Awaitable[float | EvalResult]:
+        """Grade the current episode state and return a scalar reward or :class:`EvalResult`."""
 
     async def reset(
         self,
@@ -551,27 +894,26 @@ class AgentEnv(Env):
         seed: int | None = None,
         options: dict[str, Any] | None = None,
     ) -> tuple[Any, dict[str, Any]]:
-        """Reset all bound sandboxes, call :meth:`setup`, and return ``(instruction, info)``."""
+        """Reset any injected sandboxes, call :meth:`setup`, and return ``(instruction, info)``."""
         del seed
         sample = dict(options) if isinstance(options, Mapping) else {}
-        for name in sorted(self.sandboxes):
-            await self.sandboxes[name].reset()
-        instruction = await self.setup(sample)
-        return instruction, {"endpoints": self.endpoints}
+        for name in sorted(self._sandboxes):
+            await self._sandboxes[name].reset()
+        instruction = self.setup(sample)
+        if inspect.isawaitable(instruction):
+            instruction = await instruction
+        info: dict[str, Any] = {}
+        if self._sandboxes:
+            info["endpoints"] = self.endpoints
+        return instruction, info
 
     async def step(self, action: Any) -> tuple[Any, float, bool, bool, dict[str, Any]]:
         """Execute a structured ``@tool`` or shell command action."""
         if isinstance(action, Mapping) and "tool" in action:
             tool_name = str(action["tool"])
-            raw_args = action.get("arguments")
-            if raw_args is None:
-                kwargs: dict[str, Any] = {}
-            elif isinstance(raw_args, Mapping):
-                kwargs = dict(raw_args)
-            else:
-                raise ValueError(
-                    f"Expected mapping for action['arguments'], got {raw_args!r}."
-                )
+            kwargs = ToolSpec.normalize_arguments(
+                action.get("arguments"), tool_name=tool_name
+            )
             res = self.call_tool(tool_name, kwargs)
             if inspect.isawaitable(res):
                 res = await res
@@ -601,7 +943,13 @@ class AgentEnv(Env):
         )
 
     def _pick_step_sandbox(self, role: str | None) -> Sandbox:
-        sbs = self.sandboxes
+        sbs = self._sandboxes
+        if not sbs:
+            raise RuntimeError(
+                f"{type(self).__name__} has no injected sandboxes "
+                f"(sandbox_mode={self.sandbox_mode.value!r}); command actions require "
+                "required_sandboxes or sandbox_mode=SandboxMode.INJECT."
+            )
         if role is not None:
             if role not in sbs:
                 raise KeyError(
@@ -619,6 +967,8 @@ class AgentEnv(Env):
 
 __all__ = [
     "AgentEnv",
+    "ToolArgumentError",
+    "ToolResult",
     "ToolSpec",
     "tool",
 ]

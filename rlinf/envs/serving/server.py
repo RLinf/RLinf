@@ -55,7 +55,7 @@ from rlinf.scheduler.connection.http import (
 )
 from rlinf.scheduler.transport.codec import CompressionCodec
 
-from ..agent_env import ToolSpec
+from ..agent_env import ToolArgumentError, ToolResult, ToolSpec
 from ..env import EvalResult, ShardConfig
 from ..manifest import EnvManifest
 from ..mcp import MCPDispatcher
@@ -1633,6 +1633,98 @@ class EnvServer(Generic[EnvT]):
             await self._runtime.finalize_detached_envs(cancel_work)
         return {"cancelled": cancelled}
 
+    async def _list_client_tools(
+        self, client_id: str, env_index: int | None
+    ) -> list[dict[str, Any]]:
+        """Resolve and cache tool schemas for an allocated environment."""
+
+        async def _list_op(snap: _EnvOpSnapshot) -> list[dict[str, Any]]:
+            if snap.env is None:
+                raise RPCError(
+                    400,
+                    f"Environment for client {client_id!r} is not initialized; "
+                    "call reset() first.",
+                )
+            tools = await self._runtime.resolve_entry_tools(
+                snap.entry, snap.env, snap.env_layers
+            )
+            async with self._pool.lock:
+                if snap.entry.env is snap.env:
+                    snap.entry.cached_tools = tuple(tools)
+            return tools
+
+        return await self._runtime.run_env_op(client_id, env_index, _list_op)
+
+    async def _call_client_tool(
+        self,
+        client_id: str,
+        env_index: int | None,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+    ) -> Any:
+        """Invoke a tool on an allocated environment."""
+
+        async def _op(snap: _EnvOpSnapshot) -> Any:
+            if snap.env is None:
+                raise RPCError(
+                    400,
+                    f"Environment for client {client_id!r} is not initialized.",
+                )
+            return await self._runtime.call_entry_tool(
+                snap.entry, snap.env, snap.env_layers, tool_name, arguments
+            )
+
+        return await self._runtime.run_env_op(client_id, env_index, _op)
+
+    async def _handle_list_tools(self, payload: Any) -> dict[str, Any]:
+        """Return fresh tool schemas for an allocated environment and refresh server cache."""
+        _, client_id, env_index = self._pool.parse_client_request(payload)
+        tools = await self._list_client_tools(client_id, env_index)
+        return {
+            "tools": tools,
+            "mcp_path": f"/mcp/{client_id}" if tools else None,
+        }
+
+    async def _handle_call_tool(self, payload: Any) -> dict[str, Any]:
+        """Invoke a tool on an allocated environment while separating tool errors from infra errors."""
+        body, client_id, env_index = self._pool.parse_client_request(payload)
+        raw_name = body.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            return {
+                "ok": False,
+                "error_kind": "invalid_arguments",
+                "error": "call_tool requires a non-empty string 'name'.",
+            }
+        tool_name = raw_name.strip()
+        try:
+            arguments = ToolSpec.normalize_arguments(
+                body.get("arguments"), tool_name=tool_name
+            )
+            result = await self._call_client_tool(
+                client_id, env_index, tool_name, arguments
+            )
+        except ToolArgumentError as exc:
+            return {
+                "ok": False,
+                "error_kind": "invalid_arguments",
+                "error": str(exc),
+            }
+        except RPCError:
+            raise
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error_kind": "execution_error",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        if isinstance(result, ToolResult):
+            return {
+                "ok": True,
+                "result_kind": "tool_result",
+                "result": result.to_dict(),
+            }
+        return {"ok": True, "result_kind": "value", "result": result}
+
     async def _handle_mcp_post(
         self, payload: Any, params: dict[str, str]
     ) -> HTTPResponse:
@@ -1645,35 +1737,10 @@ class EnvServer(Generic[EnvT]):
 
         # Phase 2: bind tool discovery and serialized tool execution to this allocation.
         async def _list_tools() -> list[dict[str, Any]]:
-            async def _list_op(snap: _EnvOpSnapshot) -> list[dict[str, Any]]:
-                if snap.env is None:
-                    raise RPCError(
-                        400,
-                        f"Environment for client {client_id!r} is not initialized; "
-                        "call reset() first.",
-                    )
-                tools = await self._runtime.resolve_entry_tools(
-                    snap.entry, snap.env, snap.env_layers
-                )
-                async with self._pool.lock:
-                    if snap.entry.env is snap.env:
-                        snap.entry.cached_tools = tuple(tools)
-                return tools
-
-            return await self._runtime.run_env_op(client_id, None, _list_op)
+            return await self._list_client_tools(client_id, None)
 
         async def _call_tool(tool_name: str, arguments: dict[str, Any]) -> Any:
-            async def _op(snap: _EnvOpSnapshot) -> Any:
-                if snap.env is None:
-                    raise RPCError(
-                        400,
-                        f"Environment for client {client_id!r} is not initialized.",
-                    )
-                return await self._runtime.call_entry_tool(
-                    snap.entry, snap.env, snap.env_layers, tool_name, arguments
-                )
-
-            return await self._runtime.run_env_op(client_id, None, _op)
+            return await self._call_client_tool(client_id, None, tool_name, arguments)
 
         # Phase 3: dispatch JSON-RPC payload and encode status/body without leaking aiohttp.
         dispatcher = MCPDispatcher(
@@ -1710,6 +1777,8 @@ class EnvServer(Generic[EnvT]):
         http.post("/put_file", self._handle_put_file)
         http.post("/get_file", self._handle_get_file)
         http.post("/evaluate", self._handle_evaluate)
+        http.post("/list_tools", self._handle_list_tools)
+        http.post("/call_tool", self._handle_call_tool)
         http.post("/fork", self._handle_fork)
         http.post("/rpc", self._handle_rpc)
         http.post("/stop", self._handle_stop)

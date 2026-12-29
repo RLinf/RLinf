@@ -18,7 +18,7 @@ import contextvars
 import copy
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional, Union
 from uuid import uuid4
@@ -286,6 +286,73 @@ class AgentLoopWorker(Worker):
             timeout_s=timeout_s,
             default_group_id=bound_group_id,
         )
+
+    async def call_env_tools(
+        self,
+        env: "EnvClient[Any]",
+        tool_requests: Sequence[Union[ToolRequest, ToolResponse, Mapping[str, Any]]],
+        *,
+        max_response_chars: Optional[int] = None,
+        timeout_s: Optional[float] = None,
+    ) -> list[dict[str, Any]]:
+        """Execute parsed tool requests concurrently on ``env`` and format chat ``tool`` messages.
+
+        Accepts :class:`ToolRequest`, :class:`ToolResponse` (pass-through parse
+        errors), or OpenAI-style tool-call dicts. Argument validation and
+        tool-body exceptions are returned as text tool messages so the LLM can
+        recover, while infrastructure and cancellation errors still propagate.
+        """
+        from rlinf.envs.agent_env import ToolResult
+
+        if max_response_chars is not None and max_response_chars <= 0:
+            raise ValueError(
+                f"Expected positive max_response_chars or None, got {max_response_chars!r}."
+            )
+
+        def _truncate(msg: dict[str, Any]) -> dict[str, Any]:
+            if (
+                max_response_chars is not None
+                and isinstance(msg.get("content"), str)
+                and len(msg["content"]) > max_response_chars
+            ):
+                msg["content"] = msg["content"][:max_response_chars] + "...(truncated)"
+            return msg
+
+        async def _run_one(
+            req: Union[ToolRequest, ToolResponse, Mapping[str, Any]],
+        ) -> dict[str, Any]:
+            if isinstance(req, ToolResponse):
+                return _truncate({"role": "tool", "content": req.text})
+            tool_call_id: Optional[str] = None
+            if isinstance(req, ToolRequest):
+                tool_name = req.name
+                arguments: Any = req.arguments
+            elif isinstance(req, Mapping):
+                raw_id = req.get("id")
+                tool_call_id = str(raw_id) if raw_id is not None else None
+                fn_obj = req.get("function")
+                if isinstance(fn_obj, Mapping):
+                    tool_name = str(fn_obj.get("name") or "")
+                    arguments = fn_obj.get("arguments")
+                else:
+                    tool_name = str(req.get("name") or "")
+                    arguments = req.get("arguments")
+            else:
+                raise TypeError(
+                    f"Expected ToolRequest, ToolResponse, or mapping, got {type(req).__name__}."
+                )
+            raw = await env.call_tool(
+                tool_name,
+                arguments,
+                timeout_s=timeout_s,
+                raise_on_error=False,
+            )
+            result = ToolResult.from_value(raw)
+            return _truncate(result.to_message(tool_call_id=tool_call_id))
+
+        if not tool_requests:
+            return []
+        return list(await asyncio.gather(*(_run_one(req) for req in tool_requests)))
 
     async def _cancel_env_group(self, group_id: Optional[Union[str, int]]) -> None:
         """Best-effort cancel of all EnvServer allocations tagged with ``group_id``."""

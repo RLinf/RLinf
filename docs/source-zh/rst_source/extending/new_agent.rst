@@ -5,7 +5,7 @@
 
 .. note::
 
-   如果任务需要沙箱隔离或 MCP 工具服务，可以直接编写带 ``@tool`` 的 ``AgentEnv`` 并在 rollout 中调用 ``self.open_env()``，无需单独实现 ``ToolWorker``\ （参见 :doc:`new_env`）。
+   如果想只定义一次工具就自动生成 OpenAI 与 MCP 工具 schema 和参数校验（无论是否使用沙箱），可以直接继承 ``AgentEnv`` 并用 ``@tool`` 标记方法，无需单独实现 ``ToolWorker``。在 rollout 中用 ``self.open_env()`` 连接环境，用 ``self.call_env_tools()`` 调用工具（参见 :doc:`new_env`）。
 
 接入速览
 --------

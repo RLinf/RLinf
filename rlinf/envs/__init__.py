@@ -26,7 +26,7 @@ from rlinf.utils.robosuite_compat import install_robosuite_egl_device_shim
 install_robosuite_egl_device_shim()
 
 if TYPE_CHECKING:
-    from .agent_env import AgentEnv, ToolSpec, tool
+    from .agent_env import AgentEnv, ToolArgumentError, ToolResult, ToolSpec, tool
     from .env import (
         ActionContext,
         Env,
@@ -40,7 +40,6 @@ if TYPE_CHECKING:
     from .host import HostCapabilities
     from .install import EnvInstaller
     from .manifest import EnvManifest, LazyEnvLoader, ResourceSpec
-    from .mcp import MCPToolResult
     from .process import (
         OffloadMode,
         ProcessConfig,
@@ -89,6 +88,8 @@ _LAZY_EXPORTS: dict[str, str] = {
     "SandboxMode": ".env",
     "ShardConfig": ".env",
     "ShellEnv": ".shell",
+    "ToolArgumentError": ".agent_env",
+    "ToolResult": ".agent_env",
     "ToolSpec": ".agent_env",
     "VectorEnv": ".vector_env",
     "local_only": ".env",
@@ -97,7 +98,6 @@ _LAZY_EXPORTS: dict[str, str] = {
     "EnvManifest": ".manifest",
     "EnvRegistry": ".registry",
     "LazyEnvLoader": ".manifest",
-    "MCPToolResult": ".mcp",
     "ResourceSpec": ".manifest",
     "register_env": ".registry",
     # host capabilities & installer
@@ -152,7 +152,6 @@ __all__ = [
     "LazyEnvLoader",
     "LocalSandbox",
     "LocalWorkspaceSandbox",
-    "MCPToolResult",
     "NonoSandbox",
     "OffloadMode",
     "OpenEnvAdapter",
@@ -169,6 +168,8 @@ __all__ = [
     "ShellEnv",
     "StartMethod",
     "SyncEnvClient",
+    "ToolArgumentError",
+    "ToolResult",
     "ToolSpec",
     "VectorEnv",
     "WrapperContext",

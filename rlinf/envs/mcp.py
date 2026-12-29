@@ -16,83 +16,14 @@
 
 from __future__ import annotations
 
-import base64
-import json
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from rlinf.scheduler.connection.http import RPCError
 
+from .agent_env import ToolArgumentError, ToolResult
+
 JsonRpcId = str | int | None
-
-
-class MCPInvalidParamsError(ValueError):
-    """Raised when MCP ``tools/call`` arguments do not match the tool signature."""
-
-
-@dataclass(frozen=True)
-class MCPToolResult:
-    """Structured MCP ``tools/call`` result supporting multimodal content blocks."""
-
-    content: tuple[dict[str, Any], ...] = ()
-    structured_content: dict[str, Any] | None = None
-    is_error: bool = False
-
-    @classmethod
-    def text(
-        cls,
-        text: str,
-        *,
-        structured_content: Mapping[str, Any] | None = None,
-        is_error: bool = False,
-    ) -> MCPToolResult:
-        """Create a text-only MCP tool result."""
-        return cls(
-            content=({"type": "text", "text": text},),
-            structured_content=(
-                dict(structured_content) if structured_content is not None else None
-            ),
-            is_error=is_error,
-        )
-
-    @classmethod
-    def image(
-        cls,
-        data: bytes | bytearray | memoryview | str,
-        *,
-        mime_type: str = "image/png",
-        text: str | None = None,
-        structured_content: Mapping[str, Any] | None = None,
-        is_error: bool = False,
-    ) -> MCPToolResult:
-        """Create a multimodal MCP tool result carrying a base64-encoded image block."""
-        encoded = (
-            base64.b64encode(bytes(data)).decode("ascii")
-            if isinstance(data, (bytes, bytearray, memoryview))
-            else data
-        )
-        blocks: list[dict[str, Any]] = []
-        if text is not None:
-            blocks.append({"type": "text", "text": text})
-        blocks.append({"type": "image", "data": encoded, "mimeType": mime_type})
-        return cls(
-            content=tuple(blocks),
-            structured_content=(
-                dict(structured_content) if structured_content is not None else None
-            ),
-            is_error=is_error,
-        )
-
-    def to_mcp_dict(self) -> dict[str, Any]:
-        """Serialize as an MCP ``tools/call`` result object."""
-        out: dict[str, Any] = {
-            "content": [dict(block) for block in self.content],
-            "isError": bool(self.is_error),
-        }
-        if self.structured_content is not None:
-            out["structuredContent"] = dict(self.structured_content)
-        return out
 
 
 class MCPDispatcher:
@@ -219,7 +150,7 @@ class MCPDispatcher:
             )
         try:
             result = await self._call_tool(tool_name, arguments)
-        except MCPInvalidParamsError as exc:
+        except ToolArgumentError as exc:
             return self._jsonrpc_error(req_id, self.ERR_INVALID_PARAMS, str(exc))
         except RPCError as exc:
             return self._jsonrpc_error(
@@ -232,22 +163,11 @@ class MCPDispatcher:
             # Per MCP spec, tool execution errors return a tool result with isError=True.
             return self._jsonrpc_result(
                 req_id,
-                {
-                    "content": [
-                        {"type": "text", "text": f"{type(exc).__name__}: {exc}"}
-                    ],
-                    "isError": True,
-                },
+                ToolResult.text(
+                    f"{type(exc).__name__}: {exc}", is_error=True
+                ).to_mcp_dict(),
             )
-        if isinstance(result, MCPToolResult):
-            return self._jsonrpc_result(req_id, result.to_mcp_dict())
-        return self._jsonrpc_result(
-            req_id,
-            {
-                "content": [{"type": "text", "text": self._format_tool_output(result)}],
-                "isError": False,
-            },
-        )
+        return self._jsonrpc_result(req_id, ToolResult.from_value(result).to_mcp_dict())
 
     @staticmethod
     def _jsonrpc_result(req_id: JsonRpcId, result: dict[str, Any]) -> dict[str, Any]:
@@ -262,19 +182,5 @@ class MCPDispatcher:
             err["data"] = data
         return {"jsonrpc": "2.0", "id": req_id, "error": err}
 
-    @staticmethod
-    def _format_tool_output(value: Any) -> str:
-        """Format a Python tool return value into MCP text content."""
-        if value is None:
-            return ""
-        if isinstance(value, str):
-            return value
-        if isinstance(value, (bytes, bytearray, memoryview)):
-            return bytes(value).decode("utf-8", errors="replace")
-        try:
-            return json.dumps(value, ensure_ascii=False)
-        except TypeError:
-            return str(value)
 
-
-__all__ = ["JsonRpcId", "MCPDispatcher", "MCPInvalidParamsError", "MCPToolResult"]
+__all__ = ["JsonRpcId", "MCPDispatcher"]

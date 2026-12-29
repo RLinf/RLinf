@@ -210,10 +210,10 @@ class _ProcessWorker:
         remote_tb: str,
     ) -> Exception:
         """Reconstruct a remote worker exception with its original traceback."""
-        if exc_type_name == "MCPInvalidParamsError":
-            from ..mcp import MCPInvalidParamsError
+        if exc_type_name == "ToolArgumentError":
+            from ..agent_env import ToolArgumentError
 
-            exc_cls: type[Exception] = MCPInvalidParamsError
+            exc_cls: type[Exception] = ToolArgumentError
         else:
             exc_cls = cls._BUILTIN_ERRORS.get(exc_type_name, RuntimeError)
         return exc_cls(

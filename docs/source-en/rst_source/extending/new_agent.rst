@@ -5,7 +5,7 @@ A **white-box agent** implements its multi-turn interaction and tool execution d
 
 .. note::
 
-   For sandboxed or MCP-based agent environments, you can implement an ``AgentEnv`` with ``@tool`` methods and connect via ``self.open_env()`` instead of writing a separate ``ToolWorker`` (see :doc:`new_env`).
+   To define tools once with automatic OpenAI/MCP schemas and parameter validation (with or without sandboxes), subclass ``AgentEnv`` with ``@tool`` methods instead of writing a separate ``ToolWorker``. Open the env with ``self.open_env()`` and invoke tools with ``self.call_env_tools()`` (see :doc:`new_env`).
 
 At a Glance
 -----------

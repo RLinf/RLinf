@@ -1,7 +1,7 @@
 新增 Env
 ========
 
-本页介绍如何向 RLinf 接入异步 Agent 环境或批量模拟器，用 ``EnvServer`` 与 ``EnvClient`` 统一驱动训练脚本、rollout 循环和 Hydra 配置。多数接入只需继承 ``AgentEnv``\ （Agent 与工具调用任务）或 ``VectorEnv``\ （批量具身与 RL 模拟器），无需 fork 仓库即可在外部项目中注册运行。
+向 RLinf 接入异步 Agent 环境或批量模拟器后，训练脚本、rollout 循环和 Hydra 配置即可通过 ``EnvServer`` 与 ``EnvClient`` 统一驱动它。多数接入只需继承 ``AgentEnv``\ （Agent 与工具调用任务）或 ``VectorEnv``\ （批量具身与 RL 模拟器），无需 fork 仓库即可在外部项目中注册运行。
 
 .. list-table::
    :header-rows: 1
@@ -12,7 +12,7 @@
      - 适用场景
    * - Agent 与工具调用任务
      - ``AgentEnv`` + ``@tool``
-     - 代码评测、SWE-bench、Web/VM 或工具调用任务，支持单/多沙箱、端口映射与自动 MCP 服务
+     - 代码评测、SWE-bench、桌面/VM、模拟器工具或检索类 Agent，支持 OpenAI 工具列表、直接调用 ``call_tool()``、可选沙箱与内置 MCP 服务
    * - 批量模拟器
      - ``VectorEnv``\ （单场景 CPU 模拟器配合 ``BatchVectorEnv``）
      - 一次步进 ``num_envs`` 个场景的 GPU 物理引擎，或跨多进程并行的 CPU 模拟器
@@ -30,7 +30,7 @@
 Agent Env
 ---------
 
-编写异步 Agent 任务（如 Code RLVR、SWE-bench、桌面/VM 任务或多服务应用）时，从 ``AgentEnv`` 开始。服务端会为每条轨迹注入一个或多个具名沙箱、暴露映射端口，并自动将 ``@tool`` 方法通过 MCP Streamable HTTP 对外提供。
+编写 Agent 与工具调用任务时，统一从 ``AgentEnv`` 开始，涵盖需要沙箱的任务（Code RLVR、SWE-bench、桌面/VM、多服务应用）以及无沙箱或子进程托管的任务（检索 API、Python 模拟器工具集）。默认在进程内或 ``ProcessSandbox`` 中运行；需要为每条轨迹注入容器或命令沙箱时，声明 ``required_sandboxes`` 即可。
 
 需要实现的接口
 ~~~~~~~~~~~~~~
@@ -44,19 +44,19 @@ Agent Env
      - 作用
    * - ``setup(sample)``
      - 是
-     - 在 ``self.sandboxes`` 中准备当前轨迹的文件或服务，返回初始 prompt 或观测。
+     - 准备当前轨迹的状态（或 ``self.sandboxes`` 中的文件与服务），返回初始 prompt 或观测，支持同步或异步。
    * - ``evaluate(sample)``
      - 是
-     - 在可信的服务端侧评测轨迹结果，返回浮点数或 ``EvalResult``。
+     - 在可信的服务端侧评测轨迹结果，返回浮点数或 ``EvalResult``，支持同步或异步。
    * - ``@tool`` 方法
      - 可选
-     - 通过 MCP Streamable HTTP 暴露同步或异步工具，自动生成 JSON Schema，支持附加 ``annotations`` 与 ``output_schema``。
-   * - ``required_sandboxes``
+     - 将同步或异步 Python 方法暴露为工具，并根据类型注解、``Annotated[T, "desc"]`` 与 docstring ``Args:`` 自动生成 JSON Schema，同时供白盒 ``env.openai_tools`` / ``env.call_tool()`` 和 MCP Streamable HTTP 使用。
+   * - ``required_sandboxes`` / ``sandbox_mode``
      - 可选
-     - 声明必需的沙箱角色名元组（例如 ``("app", "db")``），启动前自动校验。
+     - 声明要注入的沙箱角色名（如 ``("app", "db")``，自动启用 ``SandboxMode.INJECT``），或显式指定 ``sandbox_mode``\ （``HOST``、``INJECT`` 或 ``NONE``）。
    * - ``list_tools()`` / ``call_tool()``
      - 可选
-     - 重写后可暴露动态或外部工具包，并返回多模态 ``MCPToolResult``。
+     - 重写后可暴露动态或外部工具包，并返回多模态 ``ToolResult``。
    * - ``get_state()`` / ``load_state()``
      - 可选
      - 保存与恢复 Python 侧轨迹状态，供客户端通过 ``fork(n)`` 分叉。
@@ -64,9 +64,11 @@ Agent Env
 实现示例
 ~~~~~~~~
 
-继承 ``AgentEnv``，通过 ``self.endpoints`` 读取映射端口，并用 ``@tool`` 标记供 Agent 调用的方法：
+继承 ``AgentEnv``，需要注入沙箱时声明 ``required_sandboxes``\ （检索 API 或 ``ProcessSandbox`` 托管的模拟器可直接省略），并用 ``@tool`` 标记工具方法：
 
 .. code-block:: python
+
+   from typing import Annotated
 
    from rlinf.envs import AgentEnv, EvalResult, tool
 
@@ -80,7 +82,9 @@ Agent Env
            return str(sample.get("prompt", "Fix the API endpoint."))
 
        @tool(annotations={"readOnlyHint": False})
-       async def run_app_cmd(self, command: str) -> str:
+       async def run_app_cmd(
+           self, command: Annotated[str, "Shell command to run inside the app sandbox"]
+       ) -> str:
            """Run a shell command inside the app sandbox."""
            res = await self.sandboxes["app"].exec(command, timeout_s=30.0)
            return res.stdout
@@ -90,46 +94,52 @@ Agent Env
            passed = res.exit_code == 0
            return EvalResult(reward=1.0 if passed else 0.0, success=passed)
 
-``EnvServer`` 会一次性分配全部沙箱角色（任一角色启动失败则回滚），并在同一服务地址的 ``env.mcp_url`` 上暴露 MCP 工具。
+``EnvServer`` 会一次性分配全部沙箱角色（任一角色启动失败则回滚），在 ``env.openai_tools`` 中提供 OpenAI 格式工具列表，并在同一服务地址的 ``env.mcp_url`` 上暴露 MCP 工具。
 
 从 AgentLoopWorker 连接
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-Agent runner 会按 YAML 配置自动启停环境服务。在 ``MultiAgentLoopWorker`` 子类中调用 ``self.open_env()`` 获取当前轨迹的独占连接；丢弃 rollout 分组时，服务端会自动取消该分组正在运行的沙箱：
+Agent runner 会按 YAML 配置自动启停环境服务。在 ``AgentLoopWorker`` 子类中调用 ``self.open_env()`` 获取当前轨迹的独占连接；丢弃 rollout 分组时，服务端会自动取消该分组正在运行的实例：
 
 .. code-block:: python
 
    async with self.open_env() as env:
        obs, _ = await env.reset(options=sample, timeout_s=300.0)
-       # 将 env.mcp_url 与 env.tools 交给 MCP 客户端，或直接通过 step() 调用工具：
-       obs, reward, done, truncated, info = await env.step(
-           {"tool": "run_app_cmd", "arguments": {"command": "python3 check.py"}}
+       # 白盒 Agent：将 env.openai_tools 传给 apply_chat_template(tools=...)，
+       # 解析出工具调用后通过 call_env_tools() 或 env.call_tool() 执行：
+       prompt_ids = self.tokenizer.apply_chat_template(
+           [{"role": "user", "content": str(obs)}],
+           tools=env.openai_tools,
+           add_generation_prompt=True,
+           tokenize=True,
+           return_dict=False,
        )
+       tool_msgs = await self.call_env_tools(env, tool_requests)
+       # 黑盒 MCP Agent：直接把 env.mcp_url 交给外部 MCP 客户端。
        result = await env.evaluate(sample=sample, timeout_s=120.0)
 
 调用流程
 ~~~~~~~~
 
-1. ``EnvServer`` 为当前客户端一次性分配全部沙箱（等待配置的就绪探针通过），并将映射端口写入 ``env.endpoints``。
-2. ``reset(options=sample)`` 执行 ``setup(sample)``，同时向客户端返回可用工具列表与 ``env.mcp_url``。
-3. 交互期间，Agent 的工具调用发往 ``POST /mcp/{client_id}``\ （按实例串行执行），评测逻辑始终保留在可信的服务端侧。
-4. 退出客户端上下文（或丢弃 rollout 分组）后，服务端中止残留命令，销毁已用过的服务容器，并将干净的可复用沙箱回收到预热池。
+1. ``EnvServer`` 为当前客户端分配环境实例（以及配置的沙箱并等待就绪探针通过），并将映射端口写入 ``env.endpoints``。
+2. ``reset(options=sample)`` 执行 ``setup(sample)``，并刷新 ``env.openai_tools``、``env.tools`` 与 ``env.mcp_url``。
+3. 交互期间，白盒 Agent 通过二进制 RPC 调用 ``env.call_tool()``\ （或 ``self.call_env_tools()``），黑盒 MCP 客户端访问 ``POST /mcp/{client_id}``，评测逻辑始终留在可信服务端。
+4. 退出客户端上下文（或丢弃 rollout 分组）后，服务端中止残留调用，销毁已用过的服务容器，并将干净实例回收到预热池。
 
-.. dropdown:: 动态工具与多模态结果（``list_tools``、``call_tool`` 与 ``MCPToolResult``）
+.. dropdown:: 动态工具与多模态结果（``list_tools``、``call_tool`` 与 ``ToolResult``）
 
-   无需继承 ``AgentEnv``，任意环境类都可以直接暴露 MCP 工具。工具集在运行时动态变化或来自外部工具包时，重写 ``list_tools()`` 与 ``call_tool()``，需要返回图像或结构化 JSON 时直接返回 ``MCPToolResult``：
+   任意 ``AgentEnv`` 或 ``Env`` 都可以暴露动态工具。工具集在运行时变化或需要包装外部工具包时，重写 ``list_tools()`` 与 ``call_tool()``。
+
+   已有 OpenAI 工具字典可用 ``ToolSpec.from_openai_dict`` 转换；需要返回图像或结构化 JSON 时直接返回 ``ToolResult``：
 
    .. code-block:: python
 
-      from rlinf.envs import Env, MCPToolResult, ToolSpec
+      from rlinf.envs import AgentEnv, ToolResult, ToolSpec
 
 
-      class CameraToolkitEnv(Env):
-          def reset(self, *, seed=None, options=None):
-              return {"status": "ready"}, {}
-
-          def step(self, action):
-              return {"status": "ok"}, 0.0, False, False, {}
+      class CameraToolkitEnv(AgentEnv):
+          def setup(self, sample: dict) -> dict:
+              return {"status": "ready", "task": sample.get("task", "")}
 
           def list_tools(self) -> tuple[ToolSpec, ...]:
               return (
@@ -141,14 +151,17 @@ Agent runner 会按 YAML 配置自动启停环境服务。在 ``MultiAgentLoopWo
                   ),
               )
 
-          def call_tool(self, name: str, arguments: dict | None = None) -> MCPToolResult:
+          def call_tool(self, name: str, arguments: dict | str | None = None) -> ToolResult:
               png_bytes = b""  # 相机采集的 PNG 字节流
-              return MCPToolResult.image(
+              return ToolResult.image(
                   png_bytes,
                   mime_type="image/png",
                   text="Wrist frame captured.",
                   structured_content={"camera": "wrist"},
               )
+
+          def evaluate(self, sample: dict | None = None) -> float:
+              return 1.0
 
 .. dropdown:: 普通单实例 ``Env``\ （无沙箱或 ``ProcessSandbox`` 托管）
 
