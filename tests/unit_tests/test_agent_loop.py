@@ -24,6 +24,7 @@ skip when those are absent.
 
 import asyncio
 import contextvars
+import weakref
 from types import SimpleNamespace
 from unittest import mock
 
@@ -67,7 +68,7 @@ def _make_worker() -> AgentLoopWorker:
     worker = AgentLoopWorker.__new__(AgentLoopWorker)
     worker.session_proxy = None
     worker.env_endpoint = None
-    worker._env_root_clients = {}
+    worker._env_root_clients = weakref.WeakKeyDictionary()
     worker._group_id_binding = contextvars.ContextVar(
         "rlinf_agent_group_id_test", default=None
     )
@@ -95,7 +96,7 @@ def _make_group_worker(worker_cls=AgentLoopWorker):
     worker = worker_cls.__new__(worker_cls)
     worker.session_proxy = None
     worker.env_endpoint = None
-    worker._env_root_clients = {}
+    worker._env_root_clients = weakref.WeakKeyDictionary()
     worker._agentloop_task = None
     worker._group_id_binding = contextvars.ContextVar(
         "rlinf_agent_group_id_test", default=None
@@ -434,7 +435,7 @@ class TestGroupDiscarded:
         worker = AgentLoopWorker.__new__(AgentLoopWorker)
         worker.session_proxy = None
         worker.env_endpoint = None
-        worker._env_root_clients = {}
+        worker._env_root_clients = weakref.WeakKeyDictionary()
         worker._agentloop_task = None
         worker._group_id_binding = contextvars.ContextVar(
             "rlinf_agent_group_id_test", default=None
@@ -639,7 +640,7 @@ def _make_multi_worker():
     worker = MultiAgentLoopWorker.__new__(MultiAgentLoopWorker)
     worker.session_proxy = None
     worker.env_endpoint = None
-    worker._env_root_clients = {}
+    worker._env_root_clients = weakref.WeakKeyDictionary()
     worker._agentloop_task = None
     worker._group_id_binding = contextvars.ContextVar(
         "rlinf_agent_group_id_test", default=None
@@ -712,7 +713,7 @@ class TestIdleStats:
         worker = AgentLoopWorker.__new__(AgentLoopWorker)
         worker.session_proxy = None
         worker.env_endpoint = None
-        worker._env_root_clients = {}
+        worker._env_root_clients = weakref.WeakKeyDictionary()
         worker._group_id_binding = contextvars.ContextVar(
             "rlinf_agent_group_id_test", default=None
         )
@@ -1285,6 +1286,7 @@ class TestAgentLoopEnvServerIntegration:
 
         class _WhiteBoxSearchEnv(AgentEnv):
             def setup(self, sample: dict) -> str:
+                self._trace: list[str] = []
                 return str(sample.get("question", ""))
 
             @tool
@@ -1303,6 +1305,19 @@ class TestAgentLoopEnvServerIntegration:
                 """Return an image observation."""
                 return ToolResult.image(b"pngdata", text="frame0 " + "A" * 40)
 
+            @tool
+            async def slow_step(self, label: str) -> str:
+                """Stateful async tool used to verify parallel=False ordering."""
+                self._trace.append(f"start:{label}")
+                await asyncio.sleep(0.03)
+                self._trace.append(f"end:{label}")
+                return label
+
+            @tool
+            def get_trace(self) -> list[str]:
+                """Return recorded slow_step start/end trace."""
+                return list(self._trace)
+
             def evaluate(self, sample: dict | None = None) -> float:
                 del sample
                 return 1.0
@@ -1313,10 +1328,14 @@ class TestAgentLoopEnvServerIntegration:
                 worker.env_endpoint = srv.url
                 try:
                     # Concurrent open_env() sessions share a single worker-scoped root client.
-                    async with worker.open_env() as env, worker.open_env() as env2:
+                    async with (
+                        worker.open_env(allocate_wait_s=1.0) as env,
+                        worker.open_env() as env2,
+                    ):
                         assert env._root_client is env2._root_client
                         assert env._shared_clients is env2._shared_clients
                         assert env.client_id != env2.client_id
+                        assert env._allocate_wait_s == 1.0
                         obs, _ = await env.reset(options={"question": "what is rlinf?"})
                         assert obs == "what is rlinf?"
                         openai_tools = env.openai_tools
@@ -1354,17 +1373,36 @@ class TestAgentLoopEnvServerIntegration:
                             max_response_chars=24,
                         )
                         assert len(msgs) == 5
-                        assert msgs[0]["role"] == "tool" and msgs[0][
-                            "content"
-                        ].endswith("...(truncated)")
+                        assert msgs[0]["role"] == "tool" and msgs[0]["name"] == "search"
+                        assert msgs[0]["content"].endswith("...(truncated)")
                         assert msgs[1]["tool_call_id"] == "call_abc"
+                        assert msgs[1]["name"] == "search"
                         assert "RuntimeError: backend" in msgs[1]["content"]
+                        assert msgs[2]["name"] == "unknown_tool"
                         assert "Unknown tool" in msgs[2]["content"]
                         assert msgs[3] == {"role": "tool", "content": "parse failed"}
+                        assert msgs[4]["name"] == "snapshot"
                         assert isinstance(msgs[4]["content"], list)
                         assert msgs[4]["content"][0]["type"] == "text"
                         assert msgs[4]["content"][0]["text"].endswith("...(truncated)")
                         assert msgs[4]["content"][1]["type"] == "image_url"
+
+                        # parallel=False executes stateful tools strictly sequentially.
+                        seq_msgs = await worker.call_env_tools(
+                            env,
+                            [
+                                ToolRequest(name="slow_step", arguments={"label": "a"}),
+                                ToolRequest(name="slow_step", arguments={"label": "b"}),
+                            ],
+                            parallel=False,
+                        )
+                        assert [m["content"] for m in seq_msgs] == ["a", "b"]
+                        assert await env.call_tool("get_trace") == [
+                            "start:a",
+                            "end:a",
+                            "start:b",
+                            "end:b",
+                        ]
 
                         # Released/cancelled sessions propagate RPCError even on empty name or bad JSON.
                         await env.release()
@@ -1378,3 +1416,29 @@ class TestAgentLoopEnvServerIntegration:
                 assert not worker._env_root_clients
 
         asyncio.run(run())
+
+        # WeakKeyDictionary loop isolation: sequential asyncio.run() calls on the same
+        # worker never reuse a closed-loop root client and evict closed loops automatically.
+        srv = EnvServer(_WhiteBoxSearchEnv, num_envs=2)
+        srv_url = srv.start_background()
+        try:
+            worker = _make_group_worker(MultiAgentLoopWorker)
+            worker.env_endpoint = srv_url
+
+            async def _step_once() -> str:
+                async with worker.open_env() as env:
+                    obs, _ = await env.reset(options={"question": "q"})
+                    return obs
+
+            assert asyncio.run(_step_once()) == "q"
+            assert asyncio.run(_step_once()) == "q"
+
+            async def _step_and_close() -> None:
+                async with worker.open_env() as env:
+                    await env.reset(options={"question": "q3"})
+                await worker.aclose_env_clients()
+
+            asyncio.run(_step_and_close())
+            assert not worker._env_root_clients
+        finally:
+            srv.stop_background()

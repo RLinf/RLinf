@@ -18,6 +18,7 @@ import contextvars
 import copy
 import json
 import time
+import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional, Union
@@ -202,11 +203,13 @@ class AgentLoopWorker(Worker):
         # Unified EnvServer endpoint(s), injected by init_worker when the run
         # uses EnvServer-backed environments.
         self.env_endpoint: Optional[Union[str, Sequence[str]]] = None
-        # Worker-scoped root EnvClient pool keyed by (endpoints, transport, loop_id)
-        # so concurrent trajectories share transports, discovery, and round-robin state.
-        self._env_root_clients: dict[
-            tuple[tuple[str, ...], str, int], "EnvClient[Any]"
-        ] = {}
+        # Worker-scoped root EnvClient pool keyed weakly by event loop and
+        # (endpoints, transport) so concurrent trajectories share transports,
+        # discovery, and round-robin state without stale id(loop) collisions.
+        self._env_root_clients: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop,
+            dict[tuple[tuple[str, ...], str], "EnvClient[Any]"],
+        ] = weakref.WeakKeyDictionary()
         # The session of the trajectory whose task is currently running;
         # set per trajectory by the session-path group runner, read by
         # generate.
@@ -275,19 +278,25 @@ class AgentLoopWorker(Worker):
         from rlinf.envs.serving.client import EnvClient
 
         try:
-            loop_id = id(asyncio.get_running_loop())
+            loop = asyncio.get_running_loop()
         except RuntimeError:
             return None
+        if loop.is_closed():
+            return None
+        for cached_loop in list(self._env_root_clients.keys()):
+            if cached_loop.is_closed():
+                self._env_root_clients.pop(cached_loop, None)
         urls_key = (
             (target.rstrip("/"),)
             if isinstance(target, str)
             else tuple(str(u).rstrip("/") for u in target)
         )
-        key = (urls_key, str(transport), loop_id)
-        root = self._env_root_clients.get(key)
+        key = (urls_key, str(transport))
+        loop_map = self._env_root_clients.setdefault(loop, {})
+        root = loop_map.get(key)
         if root is None or root.closed:
             root = EnvClient(target, transport=transport)
-            self._env_root_clients[key] = root
+            loop_map[key] = root
         return root
 
     def open_env(
@@ -297,6 +306,7 @@ class AgentLoopWorker(Worker):
         transport: "TransportMode" = "auto",
         timeout_s: Optional[float] = None,
         group_id: Optional[Union[str, int]] = None,
+        allocate_wait_s: Optional[float] = None,
     ) -> "EnvClient[Any]":
         """Create an :class:`EnvClient` session sharing this worker's transports and bound to ``group_id``."""
         from rlinf.envs.serving.client import EnvClient
@@ -310,19 +320,32 @@ class AgentLoopWorker(Worker):
         bound_group_id = group_id if group_id is not None else self.current_group_id
         root = self._get_env_root_client(target, transport)
         if root is not None:
-            return root.new_session(group_id=bound_group_id, timeout_s=timeout_s)
+            return root.new_session(
+                group_id=bound_group_id,
+                timeout_s=timeout_s,
+                allocate_wait_s=allocate_wait_s,
+            )
         return EnvClient(
             target,
             transport=transport,
             timeout_s=timeout_s,
             default_group_id=bound_group_id,
+            allocate_wait_s=0.0 if allocate_wait_s is None else allocate_wait_s,
         )
 
     async def aclose_env_clients(self) -> None:
-        """Close all worker-scoped root :class:`EnvClient` transport pools."""
-        roots = list(self._env_root_clients.values())
-        self._env_root_clients.clear()
-        for root in roots:
+        """Close worker-scoped root :class:`EnvClient` transport pools for the active loop."""
+        for cached_loop in list(self._env_root_clients.keys()):
+            if cached_loop.is_closed():
+                self._env_root_clients.pop(cached_loop, None)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop_map = self._env_root_clients.pop(loop, None)
+        if not loop_map:
+            return
+        for root in list(loop_map.values()):
             with contextlib.suppress(Exception):
                 await root.close()
 
@@ -333,13 +356,16 @@ class AgentLoopWorker(Worker):
         *,
         max_response_chars: Optional[int] = None,
         timeout_s: Optional[float] = None,
+        parallel: bool = True,
     ) -> list[dict[str, Any]]:
-        """Execute parsed tool requests concurrently on ``env`` and format chat ``tool`` messages.
+        """Execute parsed tool requests on ``env`` and format chat ``tool`` messages.
 
         Accepts :class:`ToolRequest`, :class:`ToolResponse` (pass-through parse
-        errors), or OpenAI-style tool-call dicts. Argument validation and
-        tool-body exceptions are returned as text tool messages so the LLM can
-        recover, while infrastructure and cancellation errors still propagate.
+        errors), or OpenAI-style tool-call dicts. Pass ``parallel=False`` for
+        stateful sequential tools (such as physical robot actions). Argument
+        validation and tool-body exceptions are returned as text tool messages
+        so the LLM can recover, while infrastructure and cancellation errors
+        still propagate.
         """
         from rlinf.envs.agent_env import ToolResult
 
@@ -404,11 +430,15 @@ class AgentLoopWorker(Worker):
                 raise_on_error=False,
             )
             result = ToolResult.from_value(raw)
-            return _truncate(result.to_message(tool_call_id=tool_call_id))
+            return _truncate(
+                result.to_message(tool_call_id=tool_call_id, name=tool_name or None)
+            )
 
         if not tool_requests:
             return []
-        return list(await asyncio.gather(*(_run_one(req) for req in tool_requests)))
+        if parallel:
+            return list(await asyncio.gather(*(_run_one(req) for req in tool_requests)))
+        return [await _run_one(req) for req in tool_requests]
 
     async def _cancel_env_group(self, group_id: Optional[Union[str, int]]) -> None:
         """Best-effort cancel of all EnvServer allocations tagged with ``group_id``."""

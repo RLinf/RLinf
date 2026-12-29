@@ -39,7 +39,9 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import random
 import threading
+import time
 import uuid
 import zlib
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
@@ -223,6 +225,7 @@ class EnvClient(Generic[EnvT]):
         timeout_s: float | None = None,
         heartbeat_interval_s: float | None = None,
         default_group_id: str | int | None = None,
+        allocate_wait_s: float = 0.0,
     ) -> None:
         """Connect to an existing :class:`EnvServer` at ``endpoint``.
 
@@ -257,6 +260,7 @@ class EnvClient(Generic[EnvT]):
             target=None,
             allocation=None,
             default_group_id=default_group_id,
+            allocate_wait_s=allocate_wait_s,
         )
 
     def _init_state(
@@ -282,7 +286,16 @@ class EnvClient(Generic[EnvT]):
         server_idle_timeout_s: float | None = None,
         wrappers: Sequence[str] | None = None,
         default_group_id: str | int | None = None,
+        allocate_wait_s: float = 0.0,
     ) -> None:
+        if (
+            isinstance(allocate_wait_s, bool)
+            or not isinstance(allocate_wait_s, (int, float))
+            or allocate_wait_s < 0
+        ):
+            raise ValueError(
+                f"Expected non-negative allocate_wait_s, got {allocate_wait_s!r}."
+            )
         self._seed_urls: list[str] = seed_urls
         self._requested_env_index: int | None = (
             int(env_index) if env_index is not None else None
@@ -298,6 +311,7 @@ class EnvClient(Generic[EnvT]):
             float(heartbeat_interval_s) if heartbeat_interval_s is not None else None
         )
         self._default_group_id: str | int | None = default_group_id
+        self._allocate_wait_s: float = float(allocate_wait_s)
         self._server_idle_timeout_s: float | None = (
             float(server_idle_timeout_s) if server_idle_timeout_s is not None else None
         )
@@ -417,6 +431,7 @@ class EnvClient(Generic[EnvT]):
             server_idle_timeout_s=parent._server_idle_timeout_s,
             wrappers=parent._wrappers,
             default_group_id=parent._default_group_id,
+            allocate_wait_s=parent._allocate_wait_s,
         )
         return inst
 
@@ -1037,6 +1052,7 @@ class EnvClient(Generic[EnvT]):
         *,
         group_id: str | int | None = None,
         timeout_s: float | None = None,
+        allocate_wait_s: float | None = None,
     ) -> EnvClient[EnvT]:
         """Spawn a lightweight independent-allocation handle sharing this client's transports and topology."""
         root = self._root_client
@@ -1062,6 +1078,9 @@ class EnvClient(Generic[EnvT]):
             target=None,
             allocation=None,
             default_group_id=group_id,
+            allocate_wait_s=(
+                root._allocate_wait_s if allocate_wait_s is None else allocate_wait_s
+            ),
         )
         if root._discovered:
             inst._sync_from_root()
@@ -1354,8 +1373,16 @@ class EnvClient(Generic[EnvT]):
         require_initialized: bool = False,
         refresh_existing: bool = False,
         stale_allocation: _ClientAllocation | None = None,
+        wait_s: float | None = None,
     ) -> tuple[_ClientAllocation, bool]:
         """Ensure this client owns a confirmed server allocation and return ``(alloc, created)``."""
+        if wait_s is not None and (
+            isinstance(wait_s, bool)
+            or not isinstance(wait_s, (int, float))
+            or wait_s < 0
+        ):
+            raise ValueError(f"Expected non-negative wait_s or None, got {wait_s!r}.")
+        effective_wait_s = self._allocate_wait_s if wait_s is None else float(wait_s)
         if self._is_closing():
             raise RuntimeError("EnvClient has been closed.")
         if self._alloc_lock is None:
@@ -1431,6 +1458,10 @@ class EnvClient(Generic[EnvT]):
             tried_urls: set[str] = set()
             unavailable_tried_urls: set[str] = set()
             refreshed = False
+            wait_deadline = (
+                time.monotonic() + effective_wait_s if effective_wait_s > 0.0 else None
+            )
+            backoff_s = 0.05
 
             while True:
                 saw_unavailable = not candidates
@@ -1455,23 +1486,47 @@ class EnvClient(Generic[EnvT]):
                     break
                 if self._is_closing():
                     raise RuntimeError("EnvClient has been closed.")
-                if refreshed or not self._seed_urls or not saw_unavailable:
-                    break
-                refreshed = True
-                try:
-                    await self.refresh()
-                except Exception:
-                    break
-                if self._target is not None:
-                    payload["env_index"] = self._target.env_index
-                candidates = [
-                    u
-                    for u in self._candidate_allocation_urls(group_id=group_id)
-                    if (u not in tried_urls)
-                    or (u in unavailable_tried_urls and u not in self._unhealthy_urls)
-                ]
-                if not candidates:
-                    break
+                if not refreshed and self._seed_urls and saw_unavailable:
+                    refreshed = True
+                    try:
+                        await self.refresh()
+                    except Exception:
+                        break
+                    if self._target is not None:
+                        payload["env_index"] = self._target.env_index
+                    candidates = [
+                        u
+                        for u in self._candidate_allocation_urls(group_id=group_id)
+                        if (u not in tried_urls)
+                        or (
+                            u in unavailable_tried_urls
+                            and u not in self._unhealthy_urls
+                        )
+                    ]
+                    if candidates:
+                        continue
+                # Optional jittered backoff on 409 slot saturation (including group_pinned shards).
+                if (
+                    wait_deadline is not None
+                    and isinstance(last_retryable, RPCError)
+                    and last_retryable.status == 409
+                ):
+                    remaining_wait = wait_deadline - time.monotonic()
+                    if remaining_wait > 0.0:
+                        sleep_s = min(
+                            backoff_s * random.uniform(0.7, 1.3), remaining_wait
+                        )
+                        await asyncio.sleep(sleep_s)
+                        if self._is_closing():
+                            raise RuntimeError("EnvClient has been closed.")
+                        backoff_s = min(backoff_s * 1.5, 2.0)
+                        tried_urls.clear()
+                        unavailable_tried_urls.clear()
+                        refreshed = False
+                        candidates = self._candidate_allocation_urls(group_id=group_id)
+                        if candidates:
+                            continue
+                break
 
             if reply is None:
                 if last_retryable is not None:
@@ -1504,13 +1559,16 @@ class EnvClient(Generic[EnvT]):
         self,
         *,
         group_id: str | int | None = None,
+        wait_s: float | None = None,
     ) -> EnvClient[EnvT]:
         """Explicitly allocate or confirm a hosted environment instance and return ``self``."""
         await self.connect()
         effective_group_id = (
             group_id if group_id is not None else self._default_group_id
         )
-        await self._ensure_allocated(group_id=effective_group_id, refresh_existing=True)
+        await self._ensure_allocated(
+            group_id=effective_group_id, refresh_existing=True, wait_s=wait_s
+        )
         return self
 
     def _resolve_call_timeout(self, timeout_s: float | None) -> float | None:
@@ -1534,6 +1592,7 @@ class EnvClient(Generic[EnvT]):
         group_id: str | int | None = None,
         is_start: bool | None = None,
         timeout_s: float | None = None,
+        allocate_wait_s: float | None = None,
         **kwargs: Any,
     ) -> tuple[Any, Any]:
         """Reset this client's environment, allocating an instance first if needed.
@@ -1578,7 +1637,9 @@ class EnvClient(Generic[EnvT]):
                 "group_id": str(effective_group_id),
             }
 
-        alloc, allocated_now = await self._ensure_allocated(group_id=effective_group_id)
+        alloc, allocated_now = await self._ensure_allocated(
+            group_id=effective_group_id, wait_s=allocate_wait_s
+        )
         base_payload: dict[str, Any] = {"client_id": self._client_id}
         if seed is not None:
             base_payload["seed"] = seed
@@ -2454,9 +2515,10 @@ class SyncEnvClient(Generic[EnvT]):
         self,
         *,
         group_id: str | int | None = None,
+        wait_s: float | None = None,
     ) -> SyncEnvClient[EnvT]:
         """Explicitly allocate a hosted environment instance and return ``self``."""
-        self._runner.run(self._client.allocate(group_id=group_id))
+        self._runner.run(self._client.allocate(group_id=group_id, wait_s=wait_s))
         return self
 
     def refresh(self) -> SyncEnvClient[EnvT]:
@@ -2476,6 +2538,7 @@ class SyncEnvClient(Generic[EnvT]):
         group_id: str | int | None = None,
         is_start: bool | None = None,
         timeout_s: float | None = None,
+        allocate_wait_s: float | None = None,
         **kwargs: Any,
     ) -> tuple[Any, Any]:
         return self._runner.run(
@@ -2486,6 +2549,7 @@ class SyncEnvClient(Generic[EnvT]):
                 group_id=group_id,
                 is_start=is_start,
                 timeout_s=timeout_s,
+                allocate_wait_s=allocate_wait_s,
                 **kwargs,
             )
         )

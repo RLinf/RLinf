@@ -60,11 +60,34 @@ class ToolArgumentError(ValueError):
 
 @dataclass(frozen=True)
 class ToolResult:
-    """Structured tool return value supporting text and multimodal content blocks."""
+    """Structured tool return value supporting text, raw-byte images, and optional RL step metadata."""
 
     content: tuple[dict[str, Any], ...] = ()
     structured_content: dict[str, Any] | None = None
     is_error: bool = False
+    reward: float | None = None
+    terminated: bool = False
+    truncated: bool = False
+    info: dict[str, Any] | None = None
+
+    @staticmethod
+    def _normalize_image_data(
+        data: bytes | bytearray | memoryview | str,
+    ) -> bytes | str:
+        """Keep raw image bytes unencoded on binary paths; preserve existing base64 strings."""
+        if isinstance(data, (bytes, bytearray, memoryview)):
+            return bytes(data)
+        return data
+
+    @staticmethod
+    def _encode_block_base64(block: Mapping[str, Any]) -> dict[str, Any]:
+        """Return a shallow copy of ``block`` with any raw-byte image encoded as base64 ASCII."""
+        out = dict(block)
+        if out.get("type") == "image":
+            raw = out.get("data")
+            if isinstance(raw, (bytes, bytearray, memoryview)):
+                out["data"] = base64.b64encode(bytes(raw)).decode("ascii")
+        return out
 
     @classmethod
     def text(
@@ -73,6 +96,10 @@ class ToolResult:
         *,
         structured_content: Mapping[str, Any] | None = None,
         is_error: bool = False,
+        reward: float | None = None,
+        terminated: bool = False,
+        truncated: bool = False,
+        info: Mapping[str, Any] | None = None,
     ) -> ToolResult:
         """Create a text-only tool result."""
         return cls(
@@ -81,6 +108,10 @@ class ToolResult:
                 dict(structured_content) if structured_content is not None else None
             ),
             is_error=is_error,
+            reward=None if reward is None else float(reward),
+            terminated=bool(terminated),
+            truncated=bool(truncated),
+            info=dict(info) if info is not None else None,
         )
 
     @classmethod
@@ -92,23 +123,68 @@ class ToolResult:
         text: str | None = None,
         structured_content: Mapping[str, Any] | None = None,
         is_error: bool = False,
+        reward: float | None = None,
+        terminated: bool = False,
+        truncated: bool = False,
+        info: Mapping[str, Any] | None = None,
     ) -> ToolResult:
-        """Create a multimodal tool result carrying a base64-encoded image block."""
-        encoded = (
-            base64.b64encode(bytes(data)).decode("ascii")
-            if isinstance(data, (bytes, bytearray, memoryview))
-            else data
+        """Create a multimodal tool result carrying a single image (raw bytes kept until JSON/MCP encoding)."""
+        return cls.images(
+            (data,),
+            mime_type=mime_type,
+            text=text,
+            structured_content=structured_content,
+            is_error=is_error,
+            reward=reward,
+            terminated=terminated,
+            truncated=truncated,
+            info=info,
         )
+
+    @classmethod
+    def images(
+        cls,
+        images: Sequence[bytes | bytearray | memoryview | str],
+        *,
+        mime_type: str | Sequence[str] = "image/png",
+        text: str | None = None,
+        structured_content: Mapping[str, Any] | None = None,
+        is_error: bool = False,
+        reward: float | None = None,
+        terminated: bool = False,
+        truncated: bool = False,
+        info: Mapping[str, Any] | None = None,
+    ) -> ToolResult:
+        """Create a multimodal tool result carrying one or more image blocks without eager base64 encoding."""
+        if isinstance(mime_type, str):
+            mimes = [mime_type] * len(images)
+        else:
+            mimes = [str(m) for m in mime_type]
+            if len(mimes) != len(images):
+                raise ValueError(
+                    f"Expected mime_type sequence of length {len(images)}, got {len(mimes)}."
+                )
         blocks: list[dict[str, Any]] = []
         if text is not None:
             blocks.append({"type": "text", "text": text})
-        blocks.append({"type": "image", "data": encoded, "mimeType": mime_type})
+        for raw, mime in zip(images, mimes, strict=True):
+            blocks.append(
+                {
+                    "type": "image",
+                    "data": cls._normalize_image_data(raw),
+                    "mimeType": mime,
+                }
+            )
         return cls(
             content=tuple(blocks),
             structured_content=(
                 dict(structured_content) if structured_content is not None else None
             ),
             is_error=is_error,
+            reward=None if reward is None else float(reward),
+            terminated=bool(terminated),
+            truncated=bool(truncated),
+            info=dict(info) if info is not None else None,
         )
 
     @classmethod
@@ -120,6 +196,10 @@ class ToolResult:
                     content=value.content,
                     structured_content=value.structured_content,
                     is_error=True,
+                    reward=value.reward,
+                    terminated=value.terminated,
+                    truncated=value.truncated,
+                    info=value.info,
                 )
             return value
         if value is None:
@@ -134,6 +214,19 @@ class ToolResult:
             except TypeError:
                 formatted = str(value)
         return cls.text(formatted, is_error=is_error)
+
+    def raw_images(self) -> list[bytes]:
+        """Extract all image blocks as raw ``bytes`` (for multimodal TITO / ``SessionServer``)."""
+        out: list[bytes] = []
+        for block in self.content:
+            if block.get("type") != "image":
+                continue
+            raw = block.get("data")
+            if isinstance(raw, (bytes, bytearray, memoryview)):
+                out.append(bytes(raw))
+            elif isinstance(raw, str):
+                out.append(base64.b64decode(raw))
+        return out
 
     def to_text(self) -> str:
         """Extract plain text content from text blocks (or serialized ``structured_content``)."""
@@ -165,8 +258,9 @@ class ToolResult:
                 if btype == "text":
                     parts.append({"type": "text", "text": str(block.get("text", ""))})
                 elif btype == "image":
-                    mime = str(block.get("mimeType") or "image/png")
-                    data = str(block.get("data") or "")
+                    encoded_block = self._encode_block_base64(block)
+                    mime = str(encoded_block.get("mimeType") or "image/png")
+                    data = str(encoded_block.get("data") or "")
                     parts.append(
                         {
                             "type": "image_url",
@@ -184,13 +278,21 @@ class ToolResult:
         return msg
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize losslessly to a JSON-compatible dictionary."""
+        """Serialize losslessly (preserving raw ``bytes`` image blocks for binary transports)."""
         out: dict[str, Any] = {
             "content": [dict(block) for block in self.content],
             "is_error": bool(self.is_error),
         }
         if self.structured_content is not None:
             out["structured_content"] = dict(self.structured_content)
+        if self.reward is not None:
+            out["reward"] = float(self.reward)
+        if self.terminated:
+            out["terminated"] = True
+        if self.truncated:
+            out["truncated"] = True
+        if self.info is not None:
+            out["info"] = dict(self.info)
         return out
 
     @classmethod
@@ -198,18 +300,24 @@ class ToolResult:
         """Reconstruct a :class:`ToolResult` from :meth:`to_dict` or :meth:`to_mcp_dict`."""
         raw_content = data.get("content") or ()
         raw_structured = data.get("structured_content", data.get("structuredContent"))
+        raw_reward = data.get("reward")
+        raw_info = data.get("info")
         return cls(
             content=tuple(dict(b) for b in raw_content if isinstance(b, Mapping)),
             structured_content=(
                 dict(raw_structured) if isinstance(raw_structured, Mapping) else None
             ),
             is_error=bool(data.get("is_error", data.get("isError", False))),
+            reward=None if raw_reward is None else float(raw_reward),
+            terminated=bool(data.get("terminated", False)),
+            truncated=bool(data.get("truncated", False)),
+            info=dict(raw_info) if isinstance(raw_info, Mapping) else None,
         )
 
     def to_mcp_dict(self) -> dict[str, Any]:
-        """Serialize as an MCP ``tools/call`` result object."""
+        """Serialize as an MCP ``tools/call`` result object (encoding raw-byte images to base64)."""
         out: dict[str, Any] = {
-            "content": [dict(block) for block in self.content],
+            "content": [self._encode_block_base64(block) for block in self.content],
             "isError": bool(self.is_error),
         }
         if self.structured_content is not None:
@@ -970,6 +1078,10 @@ class AgentEnv(Env):
             res = self.call_tool(tool_name, kwargs)
             if inspect.isawaitable(res):
                 res = await res
+            if isinstance(res, ToolResult):
+                reward = 0.0 if res.reward is None else float(res.reward)
+                step_info = {"tool": tool_name, **(res.info or {})}
+                return res, reward, res.terminated, res.truncated, step_info
             return res, 0.0, False, False, {"tool": tool_name}
 
         if isinstance(action, Mapping) and "command" in action:

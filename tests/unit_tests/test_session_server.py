@@ -54,6 +54,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from collections import defaultdict
 from dataclasses import replace
 from types import SimpleNamespace
@@ -626,7 +627,7 @@ def _make_worker(worker_cls, verify, base_url):
     worker._group_id_binding = contextvars.ContextVar(
         "rlinf_agent_group_id", default=None
     )
-    worker._env_root_clients = {}
+    worker._env_root_clients = weakref.WeakKeyDictionary()
     worker._agentloop_task = None
     worker.init_worker(
         None,
@@ -2485,7 +2486,7 @@ class TestChatCompletionsAgentLoop:
         worker._group_id_binding = contextvars.ContextVar(
             "rlinf_agent_group_id", default=None
         )
-        worker._env_root_clients = {}
+        worker._env_root_clients = weakref.WeakKeyDictionary()
         worker._agentloop_task = None
         worker.init_worker(
             None,

@@ -14272,6 +14272,7 @@ def test_agent_env_yaml_and_installer(tmp_path: Path):
 
 def test_tool_decorator_schema_and_binding():
     """@tool JSON Schema, Annotated/Args descriptions, OpenAI conversion, ToolResult, and MRO shadowing."""
+    import base64
     from typing import Annotated, Literal
 
     from rlinf.envs import (
@@ -14412,20 +14413,47 @@ def test_tool_decorator_schema_and_binding():
     with pytest.raises(ToolArgumentError, match="Expected JSON object"):
         ToolSpec.normalize_arguments("[1, 2]", tool_name="search")
 
-    # ToolResult formatting helpers.
+    # ToolResult formatting helpers: raw-byte multi-image blocks + optional RL step metadata.
     text_res = ToolResult.from_value({"k": 1})
     assert text_res.to_text() == '{"k": 1}'
-    assert text_res.to_message(tool_call_id="call_1") == {
+    assert text_res.to_message(tool_call_id="call_1", name="lookup") == {
         "role": "tool",
         "content": '{"k": 1}',
         "tool_call_id": "call_1",
+        "name": "lookup",
     }
     img_res = ToolResult.image(b"png", text="cam0", structured_content={"w": 64})
+    assert img_res.content[1]["data"] == b"png"
+    assert img_res.raw_images() == [b"png"]
     assert ToolResult.from_dict(img_res.to_dict()) == img_res
     img_msg = img_res.to_message()
     assert img_msg["role"] == "tool" and isinstance(img_msg["content"], list)
     assert img_msg["content"][0] == {"type": "text", "text": "cam0"}
     assert img_msg["content"][1]["type"] == "image_url"
+    assert img_msg["content"][1]["image_url"]["url"] == (
+        f"data:image/png;base64,{base64.b64encode(b'png').decode('ascii')}"
+    )
+
+    multi_res = ToolResult.images(
+        [b"left", b"right"],
+        mime_type=["image/png", "image/jpeg"],
+        text="dual",
+        reward=0.75,
+        terminated=True,
+        truncated=False,
+        info={"progress_score": 0.75},
+    )
+    assert multi_res.raw_images() == [b"left", b"right"]
+    assert ToolResult.from_dict(multi_res.to_dict()) == multi_res
+    assert ToolResult.from_value(multi_res, is_error=True).reward == 0.75
+    mcp_multi = multi_res.to_mcp_dict()
+    assert "reward" not in mcp_multi and "terminated" not in mcp_multi
+    assert "truncated" not in mcp_multi and "info" not in mcp_multi
+    assert mcp_multi["content"][1]["data"] == base64.b64encode(b"left").decode("ascii")
+    assert mcp_multi["content"][2]["mimeType"] == "image/jpeg"
+    assert ToolResult.from_dict(mcp_multi).raw_images() == [b"left", b"right"]
+    with pytest.raises(ValueError, match="mime_type sequence"):
+        ToolResult.images([b"a", b"b"], mime_type=["image/png"])
 
     assert by_name["static_add"].input_schema["required"] == ["a", "b"]
     assert by_name["cls_name"].input_schema["properties"] == {
@@ -14857,9 +14885,11 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
                     "inspect_scene",
                     "grasp",
                 ]
-                # Direct EnvClient.call_tool() preserves ToolResult and accepts JSON-string arguments.
+                # Direct EnvClient.call_tool() preserves raw bytes in ToolResult and accepts JSON-string arguments.
                 direct_img = await env.call_tool("inspect_scene", '{"camera": "wrist"}')
                 assert isinstance(direct_img, ToolResult)
+                assert direct_img.content[1]["data"] == b"fake-png-bytes"
+                assert direct_img.raw_images() == [b"fake-png-bytes"]
                 assert direct_img.structured_content == {
                     "camera": "wrist",
                     "objects": ["cup"],
@@ -14964,6 +14994,8 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
                 ]
                 cam_res = await env.call_tool("capture_camera", {})
                 assert isinstance(cam_res, ToolResult)
+                assert isinstance(cam_res.content[1]["data"], bytes)
+                assert cam_res.raw_images() == [b"\x89PNG\r\n"]
                 assert cam_res.structured_content == {"mode": "subproc"}
                 assert cam_res.to_message()["content"][0] == {
                     "type": "text",
@@ -15202,7 +15234,137 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
                         assert batch[1]["error"]["code"] == -32000
                         assert "tool registry down" in batch[1]["error"]["message"]
 
-        # 7. F1: agent_env and mcp import cleanly with aiohttp/msgpack/torch/ray blocked.
+        # 7. Env-subclassed passthrough wrapper does not shadow inner dynamic tools,
+        #    duck-typed non-Env class with @tool still resolves, ToolResult RL step
+        #    metadata + multi-image raw bytes round-trip, and allocate_wait_s backs off on 409.
+        class _EnvPassthroughWrapper(Env):
+            def __init__(self, inner: Env) -> None:
+                self.env = inner
+
+            def reset(self, *, seed=None, options=None):
+                return self.env.reset(seed=seed, options=options)
+
+            def step(self, action):
+                return self.env.step(action)
+
+        async with EnvServer(
+            _DynamicToolkitEnv, num_envs=1, wrappers=[_EnvPassthroughWrapper]
+        ) as pass_srv:
+            async with pass_srv.client() as pc:
+                await pc.reset()
+                assert [t["name"] for t in pc.tools] == ["inspect_scene"]
+                res = await pc.call_tool("inspect_scene", {"camera": "head"})
+                assert isinstance(res, ToolResult)
+                assert res.raw_images() == [b"fake-png-bytes"]
+
+        class _DuckTypedToolEnv:
+            def reset(self, *, seed=None, options=None):
+                del seed, options
+                return "ok", {}
+
+            def step(self, action):
+                del action
+                return "ok", 0.0, False, False, {}
+
+            @tool
+            def ping(self, x: int) -> int:
+                """Return x + 1."""
+                return x + 1
+
+        async with EnvServer(_DuckTypedToolEnv, num_envs=1) as duck_srv:
+            async with duck_srv.client() as dc:
+                await dc.reset()
+                assert [s.name for s in await dc.list_tools()] == ["ping"]
+                assert await dc.call_tool("ping", {"x": 4}) == 5
+
+        class _MultiImageRLAgentEnv(AgentEnv):
+            def setup(self, sample: dict[str, Any]) -> str:
+                del sample
+                return "ready"
+
+            @tool
+            def move(self, dx: float) -> ToolResult:
+                """Move and return two camera frames plus step RL metadata."""
+                return ToolResult.images(
+                    [b"cam_left", b"cam_right"],
+                    mime_type=["image/png", "image/jpeg"],
+                    text=f"moved {dx}",
+                    reward=0.5,
+                    terminated=True,
+                    truncated=False,
+                    info={"progress_score": 0.5, "dx": dx},
+                )
+
+            def evaluate(self, sample: dict[str, Any] | None = None) -> float:
+                del sample
+                return 0.5
+
+        async with EnvServer(_MultiImageRLAgentEnv, num_envs=1) as rl_srv:
+            # Verify raw bytes + RL metadata over both binary and http-json + AgentEnv.step().
+            for transport in ("auto", "http-json"):
+                async with EnvClient(rl_srv.url, transport=transport) as rc:
+                    await rc.reset()
+                    tool_res = await rc.call_tool("move", {"dx": 0.25})
+                    assert isinstance(tool_res, ToolResult)
+                    assert tool_res.content[1]["data"] == b"cam_left"
+                    assert tool_res.content[2]["data"] == b"cam_right"
+                    assert tool_res.raw_images() == [b"cam_left", b"cam_right"]
+                    assert tool_res.reward == 0.5
+                    assert tool_res.terminated is True
+                    assert tool_res.truncated is False
+                    assert tool_res.info == {"progress_score": 0.5, "dx": 0.25}
+
+                    step_obs, rew, term, trunc, info = await rc.step(
+                        {"tool": "move", "arguments": {"dx": 0.25}}
+                    )
+                    reconstructed = (
+                        step_obs
+                        if isinstance(step_obs, ToolResult)
+                        else ToolResult.from_dict(step_obs)
+                    )
+                    assert reconstructed.raw_images() == [b"cam_left", b"cam_right"]
+                    assert rew == 0.5 and term is True and trunc is False
+                    assert info["tool"] == "move" and info["progress_score"] == 0.5
+
+            # Direct local AgentEnv.step() preserves the ToolResult object and RL fields.
+            local_env = _MultiImageRLAgentEnv()
+            await local_env.reset()
+            local_obs, l_rew, l_term, l_trunc, l_info = await local_env.step(
+                {"tool": "move", "arguments": {"dx": 0.25}}
+            )
+            assert isinstance(local_obs, ToolResult)
+            assert local_obs.raw_images() == [b"cam_left", b"cam_right"]
+            assert l_rew == 0.5 and l_term is True and l_trunc is False
+            assert l_info == {"tool": "move", "progress_score": 0.5, "dx": 0.25}
+
+            # Verify allocate_wait_s / wait_s backoff through 409 slot saturation.
+            with pytest.raises(ValueError, match="non-negative allocate_wait_s"):
+                EnvClient(rl_srv.url, allocate_wait_s=-1.0)
+            with pytest.raises(ValueError, match="non-negative allocate_wait_s"):
+                EnvClient(rl_srv.url, allocate_wait_s=True)
+
+            async with rl_srv.client() as holder:
+                await holder.allocate()
+                # Fast-fail when allocate_wait_s=0.0 (default).
+                async with EnvClient(rl_srv.url) as fast_fail:
+                    with pytest.raises(RPCError) as exc_409:
+                        await fast_fail.allocate()
+                    assert exc_409.value.status == 409
+
+                # Waiter backs off across 409s and acquires once holder releases.
+                async def _release_soon() -> None:
+                    await asyncio.sleep(0.15)
+                    await holder.release()
+
+                releaser = asyncio.create_task(_release_soon())
+                try:
+                    async with EnvClient(rl_srv.url, allocate_wait_s=3.0) as waiter:
+                        await waiter.reset()
+                        assert waiter.env_index == 0
+                finally:
+                    await releaser
+
+        # 8. F1: agent_env and mcp import cleanly with aiohttp/msgpack/torch/ray blocked.
         probe_script = (
             "import sys\n"
             "for mod in ('aiohttp', 'msgpack', 'torch', 'ray'):\n"

@@ -862,16 +862,24 @@ class EnvRuntimeManager:
     def _find_tool_hook_layer(
         env_layers: Sequence[Any], method_name: str
     ) -> tuple[int, Callable[..., Any]] | None:
-        """Locate the outermost layer explicitly defining ``method_name`` (or a ``ProcessEnv`` proxy)."""
+        """Locate the outermost layer overriding ``method_name`` (or the core ``Env`` / ``ProcessEnv``)."""
+        from ..env import Env
         from ..process import ProcessEnv
 
+        default_base_hook = inspect.getattr_static(Env, method_name)
+        last_idx = len(env_layers) - 1
         for idx, layer in enumerate(env_layers):
             if isinstance(layer, ProcessEnv):
                 fn = _EnvInspector.resolve_method(layer, method_name, layers=(layer,))
                 if callable(fn):
                     return idx, fn
                 continue
-            if inspect.getattr_static(layer, method_name, None) is not None:
+            raw_attr = inspect.getattr_static(layer, method_name, None)
+            if raw_attr is not None:
+                # Skip inherited default Env.list_tools/call_tool on outer wrapper layers so
+                # Env-subclassed wrappers do not shadow the inner env's dynamic tools.
+                if idx < last_idx and raw_attr is default_base_hook:
+                    continue
                 fn = getattr(layer, method_name)
                 if callable(fn):
                     return idx, fn
@@ -893,7 +901,9 @@ class EnvRuntimeManager:
         layers = tuple(env_layers) if env_layers else (env_obj,)
         found = self._find_tool_hook_layer(layers, "list_tools")
         if found is None:
-            return []
+            return [
+                spec.to_mcp_dict() for spec in ToolSpec.collect(env_obj, layers=layers)
+            ]
         hook_idx, list_tools_fn = found
 
         merged: list[dict[str, Any]] = []
@@ -977,9 +987,15 @@ class EnvRuntimeManager:
         layers = tuple(env_layers) if env_layers else (env_obj,)
         found = self._find_tool_hook_layer(layers, "call_tool")
         if found is None:
-            raise ToolArgumentError(
-                f"Unknown tool {tool_name!r}; environment defines no tools."
+            _, result = await self._call_static_tool(
+                entry,
+                env_obj,
+                layers,
+                tool_name,
+                norm_args,
+                missing_ok=False,
             )
+            return result
         hook_idx, call_tool_fn = found
 
         # Phase 1: static @tool methods on wrappers above the call_tool() hook take precedence.

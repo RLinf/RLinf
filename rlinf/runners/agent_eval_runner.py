@@ -233,6 +233,13 @@ class AgentEvalRunner(ReasoningEvalRunner):
 
             self._stop_rollouts()
         finally:
+            if self._env_server.endpoint is not None:
+                try:
+                    self.agent_loop.aclose_env_clients().wait()
+                except Exception as exc:
+                    logging.warning(
+                        f"Failed closing agent loop EnvClient pools: {exc!r}"
+                    )
             self._env_server.stop()
             for tool_worker in self.tool_workers:
                 tool_worker.stop_server()
