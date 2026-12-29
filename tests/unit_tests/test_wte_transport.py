@@ -296,7 +296,7 @@ def test_nccl_wte_sender_path_resolution_and_mocked_init(
 
 @pytest.mark.parametrize("operation", ["init", "broadcast"])
 @pytest.mark.usefixtures("cuda_trainer")
-def test_nccl_cleanup_preserves_original_failure(operation, caplog):
+def test_nccl_cleanup_preserves_original_failure(operation, caplog, monkeypatch):
     client = MagicMock()
     client.post_collective = AsyncMock(return_value={})
     with (
@@ -315,6 +315,7 @@ def test_nccl_cleanup_preserves_original_failure(operation, caplog):
             return 3
 
         if operation == "init":
+            monkeypatch.delenv("NCCL_COMM_BLOCKING", raising=False)
             lib.ncclCommInitRankConfig.side_effect = fail_init
             with pytest.raises(
                 RuntimeError, match=r"collective failed \(rc=3\): unknown error"
@@ -599,13 +600,14 @@ def _stop_process(process):
     process.close()
 
 
-def test_nccl_init_failure_restores_trainer_device():
+def test_nccl_init_failure_restores_trainer_device(monkeypatch):
     if (
         Worker.accelerator_type != AcceleratorType.NV_GPU
         or not Worker.torch_platform.is_available()
         or Worker.torch_platform.device_count() < 2
     ):
         pytest.skip("Device restoration requires two visible NVIDIA GPUs")
+    monkeypatch.delenv("NCCL_COMM_BLOCKING", raising=False)
     original = torch.cuda.current_device()
     target = (original + 1) % torch.cuda.device_count()
 
