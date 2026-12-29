@@ -309,19 +309,17 @@ LIBERO 相机画面全黑
 
 **原因：** LIBERO 默认为每个环境启动一个子进程。在某些 GPU 和驱动组合下，多个进程同时在同一张 GPU 上用 EGL 渲染时，可能会出现黑帧。
 
-**修复：** 每张 GPU 只分配一个环境 worker。在 YAML 配置中按需为训练或评估开启共享渲染。如果训练期间还要评估，两处都要开启。
+**修复：** 每张 GPU 只分配一个环境 worker，并在 YAML 配置中设置 ``use_subproc_vector_env: false``，让环境在 worker 进程内运行。训练期间还要评估时，两处都要设置。
 
 .. code-block:: yaml
 
    env:
      train:
-       share_render_process: true
+       use_subproc_vector_env: false
      eval:
-       share_render_process: true
+       use_subproc_vector_env: false
 
-``process.offload`` 保持默认值 ``none``\ 。训练和评估共用渲染子进程时，两者的 ``process`` 配置要一致。
-
-每个 worker 用一个渲染子进程依次推进各个环境，吞吐量可能下降。如需保留独立进程，可按上文说明改用 OSMesa 在 CPU 上渲染。
+该模式在单个 worker 进程内依次推进各个环境，吞吐量可能下降。如果同一进程里的其他代码需要并发生成随机数，请使用 ``np.random.default_rng()`` 或将环境放到独立进程沙箱中运行。如需保留独立仿真子进程，可更换 GPU 驱动版本，或按上文说明改用 OSMesa 在 CPU 上渲染。
 
 Vulkan 驱动不兼容
 ~~~~~~~~~~~~~~~~~

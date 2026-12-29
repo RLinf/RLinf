@@ -268,10 +268,9 @@ class OffScreenRenderEnv(gym.Env):
     observation_space = gym.spaces.Box(-np.inf, np.inf, shape=(2,))
     action_space = gym.spaces.Box(-1.0, 1.0, shape=(1,))
 
-    def __init__(self, ready=None, resume=None, close_log=None, bddl_file_name="", **kwargs):
+    def __init__(self, close_log=None, bddl_file_name="", **kwargs):
         if bddl_file_name.endswith("task1.bddl"):
             raise ValueError("invalid simulator")
-        self.ready, self.resume = ready, resume
         self.close_log = close_log
         self.fixture_pos = np.zeros(3)
         self.dynamic_state = np.zeros(2)
@@ -293,9 +292,6 @@ class OffScreenRenderEnv(gym.Env):
     def reset(self):
         assert Context.current is self.context
         self.new_context()
-        if self.ready is not None and not self.ready.is_set():
-            self.ready.set()
-            assert self.resume.wait(30)
         self.fixture_pos = np.random.uniform(size=3)
         self.dynamic_state = np.zeros(2)
         return self.fixture_pos[0]
@@ -309,7 +305,6 @@ class OffScreenRenderEnv(gym.Env):
     def get_sim_state(self):
         return {
             "pid": os.getpid(),
-            "render_env": os.environ.get("LIBERO_TEST_RENDERER"),
             "reset_seed": self.reset_seed,
             "fixture_pos": self.fixture_pos.copy(),
             "dynamic_state": self.dynamic_state.copy(),
@@ -376,62 +371,33 @@ class OffScreenRenderEnv(gym.Env):
                     del sys.modules[name]
 
 
-def _shared_libero_env(template, **params):
+def _in_process_libero_env(template, **params):
     env = copy(template)
     env.num_envs = 2
     env.is_eval = False
     env.cfg = OmegaConf.create(
         OmegaConf.to_container(template.cfg), flags={"allow_objects": True}
     )
-    env.cfg.share_render_process = True
+    env.cfg.use_subproc_vector_env = False
     env.cfg.init_params = params
     env.task_ids = template.task_ids[:2].copy()
     env.trial_ids = template.trial_ids[:2].copy()
     return env
 
 
-def test_libero_grouped_reset_isolates_concurrent_numpy_draw(libero_reset_env):
-    parent = np.random.get_state()
-    with multiprocessing.get_context("spawn").Manager() as manager:
-        ready, resume = manager.Event(), manager.Event()
-        env = _shared_libero_env(libero_reset_env, ready=ready, resume=resume)
-        env.cfg.art_grouped_reset = True
-        env._init_env()
-        try:
-            np.random.seed(31415)
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                reset = executor.submit(env._reconfigure, [0, 0], [0, 1])
-                try:
-                    assert ready.wait(30)
-                    during = np.random.random()
-                finally:
-                    resume.set()
-                reset.result(timeout=30)
-            after = np.random.random()
-            left, right = env.env.get_sim_state()
-            np.testing.assert_array_equal(
-                [during, after], np.random.RandomState(31415).random(2)
-            )
-            np.testing.assert_array_equal(left["fixture_pos"], right["fixture_pos"])
-            np.testing.assert_array_equal(
-                left["fixture_pos"], np.random.RandomState(84).uniform(size=3)
-            )
-        finally:
-            env.close()
-            np.random.set_state(parent)
-
-
-def test_libero_shared_renderer_switches_context_and_rng(libero_reset_env, tmp_path):
+def test_libero_in_process_switches_context_and_rng(libero_reset_env, tmp_path):
     from rlinf.envs.process import per_env
 
     log = str(tmp_path / "closed")
-    env = _shared_libero_env(libero_reset_env, close_log=log)
+    env = _in_process_libero_env(libero_reset_env, close_log=log)
     parent = np.random.get_state()
     first, second = np.random.RandomState(11), np.random.RandomState(12)
     third = np.random.RandomState(13)
     try:
         env._init_env()
+        assert env.env.in_process
         with env.env as batch:
+            assert {s["pid"] for s in batch.get_sim_state()} == {os.getpid()}
             batch.seed(per_env([11, 12]))
             assert batch.on([1, 0]).reset() == [
                 second.uniform(size=3)[0],
@@ -454,35 +420,37 @@ def test_libero_shared_renderer_switches_context_and_rng(libero_reset_env, tmp_p
         np.random.set_state(parent)
 
 
-def test_libero_batches_share_one_renderer_until_last_close(libero_reset_env):
+def test_libero_in_process_batches_share_current_process(libero_reset_env):
     pids = {s["pid"] for s in libero_reset_env.env.get_sim_state()}
     assert len(pids) == libero_reset_env.num_envs
     assert os.getpid() not in pids
 
-    train, evaluation, stage = [_shared_libero_env(libero_reset_env) for _ in range(3)]
+    before = {proc.pid for proc in multiprocessing.active_children()}
+    train, evaluation, stage = [
+        _in_process_libero_env(libero_reset_env) for _ in range(3)
+    ]
     evaluation.is_eval = True
     batches = [train, evaluation, stage]
     with ThreadPoolExecutor(max_workers=3) as executor:
         list(executor.map(lambda env: env._init_env(), batches))
     try:
-        pids = {s["pid"] for env in batches for s in env.env.get_sim_state()}
-        assert len(pids) == 1
-        pid = pids.pop()
-        assert pid != os.getpid()
+        assert {s["pid"] for env in batches for s in env.env.get_sim_state()} == {
+            os.getpid()
+        }
+        assert {proc.pid for proc in multiprocessing.active_children()} == before
         train.close()
         train.close()
         stage.close()
         evaluation.env.on([1, 0]).reset()
-        assert evaluation.env[0].get_sim_state()["pid"] == pid
+        assert evaluation.env[0].get_sim_state()["pid"] == os.getpid()
     finally:
         for env in batches:
             env.close()
-    assert pid not in {proc.pid for proc in multiprocessing.active_children()}
 
 
-def test_libero_shared_renderer_rolls_back_failed_batch(libero_reset_env, tmp_path):
+def test_libero_in_process_rolls_back_failed_batch(libero_reset_env, tmp_path):
     log = tmp_path / "closed"
-    env = _shared_libero_env(libero_reset_env, close_log=str(log))
+    env = _in_process_libero_env(libero_reset_env, close_log=str(log))
     env.task_ids[1] = 1
     before = {proc.pid for proc in multiprocessing.active_children()}
     with pytest.raises(ValueError, match="invalid simulator"):
@@ -491,68 +459,16 @@ def test_libero_shared_renderer_rolls_back_failed_batch(libero_reset_env, tmp_pa
     assert {proc.pid for proc in multiprocessing.active_children()} == before
 
 
-def test_libero_share_render_process_config():
-    pytest.importorskip("gymnasium")
-    from rlinf.envs.sim.libero.libero_env import LiberoEnv
-
-    env = LiberoEnv.__new__(LiberoEnv)
-    env.cfg = OmegaConf.create({"share_render_process": "true"})
-    with pytest.raises(TypeError, match="share_render_process"):
-        env._init_env()
-    env.cfg.share_render_process = True
-    env.cfg.process = {"offload": "process_respawn"}
-    with pytest.raises(ValueError, match="process_respawn"):
+def test_libero_in_process_config_validation(libero_reset_env):
+    env = _in_process_libero_env(libero_reset_env)
+    env.cfg.use_subproc_vector_env = "false"
+    with pytest.raises(TypeError, match="use_subproc_vector_env"):
         env._init_env()
 
 
-def test_libero_shared_renderer_process_settings(libero_reset_env):
-    train = _shared_libero_env(libero_reset_env)
-    train.cfg.process = {
-        "rpc_timeout_s": 30,
-        "num_threads": 1,
-        "env_vars": {"LIBERO_TEST_RENDERER": "shared"},
-    }
-    evaluation = _shared_libero_env(libero_reset_env)
-    evaluation.is_eval = True
-    evaluation.cfg.process = train.cfg.process
-    train._init_env()
-    with train.env as batch:
-        state = batch[0].get_sim_state()
-        assert state["render_env"] == "shared"
-        assert batch.process_config.rpc_timeout_s == 30
-        evaluation._init_env()
-        with evaluation.env as other:
-            assert other[0].get_sim_state()["pid"] == state["pid"]
-        evaluation.cfg.process.rpc_timeout_s = 60
-        with pytest.raises(ValueError, match="process settings"):
-            evaluation._init_env()
-        assert batch[0].get_sim_state()["pid"] == state["pid"]
-
-
-def test_libero_shared_renderer_closes_dead_process(libero_reset_env):
-    from rlinf.envs.sim.libero.libero_env import _LiberoWorkerProxy
-
-    first = _shared_libero_env(libero_reset_env)
-    first._init_env()
-    with first.env as batch:
-        old = _LiberoWorkerProxy._shared
-        pid = batch[0].get_sim_state()["pid"]
-        child = next(p for p in multiprocessing.active_children() if p.pid == pid)
-        child.kill()
-        child.join(timeout=10)
-        assert not child.is_alive()
-
-        replacement = _shared_libero_env(libero_reset_env)
-        replacement._init_env()
-        with replacement.env as current:
-            assert old.is_closed
-            first.close()
-            assert current[0].get_sim_state()["pid"] != pid
-
-
-def test_libero_shared_renderer_failed_reconfigure(libero_reset_env, tmp_path):
+def test_libero_in_process_failed_reconfigure(libero_reset_env, tmp_path):
     log = tmp_path / "closed"
-    env = _shared_libero_env(libero_reset_env, close_log=str(log))
+    env = _in_process_libero_env(libero_reset_env, close_log=str(log))
     env._init_env()
     with env.env as batch:
         batch[0].seed(11)
@@ -562,6 +478,24 @@ def test_libero_shared_renderer_failed_reconfigure(libero_reset_env, tmp_path):
         batch[0].close()
         assert batch[1].get_sim_state()["reset_seed"] == 12
     assert log.read_text().splitlines() == ["11", "12"]
+
+
+def test_libero_in_process_art_grouped_reset(libero_reset_env):
+    parent = np.random.get_state()
+    env = _in_process_libero_env(libero_reset_env)
+    env.cfg.art_grouped_reset = True
+    env._init_env()
+    try:
+        env._reconfigure([0, 0], [0, 1])
+        left, right = env.env.get_sim_state()
+        np.testing.assert_array_equal(left["fixture_pos"], right["fixture_pos"])
+        np.testing.assert_array_equal(
+            left["fixture_pos"], np.random.RandomState(84).uniform(size=3)
+        )
+        np.testing.assert_equal(np.random.get_state(), parent)
+    finally:
+        env.close()
+        np.random.set_state(parent)
 
 
 def test_art_grouped_reset_matches_static_fixtures(libero_reset_env):

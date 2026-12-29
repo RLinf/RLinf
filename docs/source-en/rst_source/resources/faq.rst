@@ -309,19 +309,17 @@ Black Frames in LIBERO
 
 **Cause:** LIBERO starts one subprocess per environment by default. On some GPU and driver combinations, EGL can return black frames when multiple processes render on the same GPU.
 
-**Fix:** Assign one environment worker per GPU. In your YAML config, enable shared rendering for training or evaluation as needed. If you evaluate during training, enable both settings.
+**Fix:** Assign one environment worker per GPU and run LIBERO environments inside the worker process by setting ``use_subproc_vector_env: false`` for training or evaluation as needed. If you evaluate during training, set both.
 
 .. code-block:: yaml
 
    env:
      train:
-       share_render_process: true
+       use_subproc_vector_env: false
      eval:
-       share_render_process: true
+       use_subproc_vector_env: false
 
-Leave ``process.offload`` at its default of ``none``. If you run both training and evaluation, use the same ``process`` settings for both.
-
-Each worker uses one rendering subprocess that steps environments in sequence, which can reduce throughput. To keep separate processes, follow the OSMesa instructions above to render on the CPU.
+Each worker steps its environments in sequence inside one process, which can reduce throughput. If your own code shares that process and draws random numbers concurrently, use ``np.random.default_rng()`` or run the environment in a separate process sandbox. To keep separate simulator subprocesses, switch the GPU driver version or follow the OSMesa instructions above to render on the CPU.
 
 Vulkan Incompatible GPU Driver
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
