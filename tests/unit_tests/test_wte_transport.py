@@ -37,7 +37,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 import requests
@@ -440,6 +440,53 @@ def test_rejected_ipc_bucket_propagates_to_sender():
         with pytest.raises(requests.HTTPError, match="rejected"):
             client.update_weights({"w": torch.ones(1)})
     post.assert_called_once_with("/update_weights", {"update_info": {"names": ["w"]}})
+
+
+@pytest.mark.parametrize("phase", ["export", "sync", "pickle", "base64", "post"])
+def test_cuda_ipc_counter_ownership_on_failure(phase, monkeypatch):
+    client = WteHttpClient("http://receiver", device_index=1)
+    weights = torch.ones(2)
+    tensors = {"a": weights[:1], "b": weights[1:], "empty": torch.empty(0)}
+    error = RuntimeError(f"{phase} failed")
+    # Exercise PyTorch's real reduce_tensor. Views share the allocation but
+    # export separate counters. Empty storage exports no counter.
+    exports = [
+        (1, b"shared", 8, 0, b"counter", 5, b"event", False),
+        (1, b"shared", 8, 0, b"counter", 6, b"event", False),
+        error if phase == "export" else (1, None, 0, 0, None, 0, None, False),
+    ]
+    with (
+        patch.object(torch.Tensor, "to", lambda self, **kwargs: self),
+        patch.object(torch.UntypedStorage, "device", torch.device("cuda:1")),
+        patch.object(torch.storage.TypedStorage, "_share_cuda_", side_effect=exports),
+        patch.object(
+            torch.storage.TypedStorage,
+            "_release_ipc_counter",
+            side_effect=[RuntimeError("cleanup failed"), None],
+        ) as release,
+        patch.object(Worker, "torch_platform") as platform,
+        patch.object(client, "_post", side_effect=error) as post,
+    ):
+        if phase == "sync":
+            platform.current_stream.return_value.synchronize.side_effect = error
+        elif phase == "pickle":
+            monkeypatch.setattr(pickle, "dumps", MagicMock(side_effect=error))
+        elif phase == "base64":
+            monkeypatch.setattr(base64, "b64encode", MagicMock(side_effect=error))
+        with pytest.raises(RuntimeError) as caught:
+            client.update_weights(tensors)
+        assert caught.value is error
+    client.close()
+    if phase == "post":
+        post.assert_called_once()
+        release.assert_not_called()
+    else:
+        post.assert_not_called()
+        assert release.call_count == 2
+        release.assert_has_calls(
+            [call(b"counter", 5, device=1), call(b"counter", 6, device=1)],
+            any_order=True,
+        )
 
 
 def test_nccl_invalid_layout_fails_before_broadcast(cuda_trainer):

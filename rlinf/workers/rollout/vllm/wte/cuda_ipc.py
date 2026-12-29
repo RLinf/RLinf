@@ -21,6 +21,7 @@ from typing import Any
 import torch
 
 from rlinf.scheduler import AcceleratorType, Worker
+from rlinf.utils.logging import get_logger
 
 
 def validate_cuda_device(device_index: int) -> None:
@@ -55,24 +56,39 @@ def _encode_cuda_ipc_handles(
     handle_dicts: list[dict[str, tuple]] = []
     live_tensors: list[torch.Tensor] = []
 
-    for name, tensor in tensors.items():
-        t = tensor.detach().to(device=target_device).contiguous()
-        live_tensors.append(t)
-        dev_uuid = str(Worker.torch_platform.get_device_properties(t.device).uuid)
-        _, args = reduce_tensor(t)
-        names.append(name)
-        dtype_names.append(str(t.dtype).replace("torch.", ""))
-        shapes.append(list(t.shape))
-        handle_dicts.append({dev_uuid: args})
+    try:
+        for name, tensor in tensors.items():
+            t = tensor.detach().to(device=target_device).contiguous()
+            live_tensors.append(t)
+            dev_uuid = str(Worker.torch_platform.get_device_properties(t.device).uuid)
+            names.append(name)
+            dtype_names.append(str(t.dtype).replace("torch.", ""))
+            shapes.append(list(t.shape))
+            _, args = reduce_tensor(t)
+            handle_dicts.append({dev_uuid: args})
 
-    # Publish IPC handles once this bucket's copies are visible to the receiver.
-    Worker.torch_platform.current_stream(target_device).synchronize()
-    payload = {
-        "names": names,
-        "dtype_names": dtype_names,
-        "shapes": shapes,
-        "ipc_handles_pickled": base64.b64encode(pickle.dumps(handle_dicts)).decode(
-            "ascii"
-        ),
-    }
-    return payload, live_tensors
+        # Publish IPC handles once this bucket's copies are visible to the receiver.
+        Worker.torch_platform.current_stream(target_device).synchronize()
+        payload = {
+            "names": names,
+            "dtype_names": dtype_names,
+            "shapes": shapes,
+            "ipc_handles_pickled": base64.b64encode(pickle.dumps(handle_dicts)).decode(
+                "ascii"
+            ),
+        }
+        return payload, live_tensors
+    except BaseException:
+        # No request has been dispatched. Each export owns a counter, even
+        # when several tensors share the same storage.
+        for by_device in handle_dicts:
+            (args,) = by_device.values()
+            try:
+                # Match torch.multiprocessing.reductions.rebuild_cuda_tensor.
+                storage_cls, device = args[4], args[6]
+                handle, offset = args[11:13]
+                if handle is not None:
+                    storage_cls._release_ipc_counter(handle, offset, device=device)
+            except Exception:
+                get_logger().exception("Failed to release a CUDA IPC counter")
+        raise
