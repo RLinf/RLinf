@@ -42,7 +42,7 @@ jobs:
           # Pure-CPU suites run on unit-tests-cpu; test_scaling.py, test_scheduler_spec.py, and test_utils.py run only their GPU subsets below.
           for file in tests/unit_tests/test_*.py; do
               case "$(basename "$file")" in
-                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_utils.py|test_world_model_env.py)
+                  test_agent_loop.py|test_agentic_tokenizer.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_utils.py)
                       continue
                       ;;
               esac
@@ -118,7 +118,7 @@ jobs:
               base="$(basename "$file")"
               if grep -qE '\bCluster\(|@pytest\.mark\.placement|\bray\.init\b' "$file"; then
                   case "$base" in
-                      test_channel.py|test_channel_recovery.py|test_cluster_config.py|test_comm.py|test_session_server.py|test_worker.py)
+                      test_channel.py|test_cluster_config.py|test_comm.py|test_session_server.py|test_worker.py)
                           if [ "$shard" = "core-and-comm" ]; then ray_files+=("$file"); fi
                           ;;
                       test_scaling.py|test_utils.py)
@@ -175,7 +175,7 @@ jobs:
           # Pure-CPU suites run on unit-tests-cpu; test_scaling.py, test_scheduler_spec.py, and test_utils.py run only their GPU subsets below.
           for file in tests/unit_tests/test_*.py; do
               case "$(basename "$file")" in
-                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_env_server.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_utils.py|test_world_model_env.py)
+                  test_agent_loop.py|test_agentic_tokenizer.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_env_server.py|test_envs.py|test_geniesim_env.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_utils.py)
                       continue
                       ;;
               esac
@@ -236,10 +236,10 @@ jobs:
           source .venv/bin/activate
           no_ray_files=()
           ray_files=()
-          # Pure-CPU suites run on unit-tests-cpu; CUDA-only subsets in test_scaling.py, test_scheduler_spec.py, test_supermimic.py, and test_utils.py are skipped on Ascend.
+          # Pure-CPU suites run on unit-tests-cpu; CUDA-only subsets in test_scaling.py, test_scheduler_spec.py, and test_utils.py are skipped on Ascend.
           for file in tests/unit_tests/test_*.py; do
               case "$(basename "$file")" in
-                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_env_server.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_supermimic.py|test_utils.py|test_world_model_env.py)
+                  test_agent_loop.py|test_agentic_tokenizer.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_env_server.py|test_envs.py|test_geniesim_env.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_utils.py)
                       continue
                       ;;
               esac
@@ -299,10 +299,10 @@ jobs:
           target_files=()
           no_ray_files=()
           ray_files=()
-          # Pure-CPU suites run on unit-tests-cpu; CUDA-only subsets in test_scaling.py, test_scheduler_spec.py, test_supermimic.py, and test_utils.py are skipped on MUSA.
+          # Pure-CPU suites run on unit-tests-cpu; CUDA-only subsets in test_scaling.py, test_scheduler_spec.py, and test_utils.py are skipped on MUSA.
           for file in tests/unit_tests/test_*.py; do
               case "$(basename "$file")" in
-                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_env_server.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_supermimic.py|test_utils.py|test_world_model_env.py)
+                  test_agent_loop.py|test_agentic_tokenizer.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_env_server.py|test_envs.py|test_geniesim_env.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_utils.py)
                       continue
                       ;;
               esac

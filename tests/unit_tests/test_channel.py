@@ -3396,3 +3396,268 @@ def test_channel_worker_fencing_and_queue_state_machine(probe_channel_worker) ->
         )
 
     _run_on_channel_worker(probe_channel_worker, _run_model, maxsize=3)
+
+
+def _unique_channel_name(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:8]}"
+
+
+def _wait_for_channel_recovery(
+    channel: Channel, rank: int = 0, timeout_s: float = 15.0
+) -> None:
+    """Poll until the channel actor at rank is alive again."""
+    waiter = threading.Event()
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            if channel._is_channel_rank_alive(rank):
+                return
+        except Exception:
+            pass
+        waiter.wait(0.2)
+    raise TimeoutError(f"Channel rank {rank} did not recover within {timeout_s}s")
+
+
+def _wait_until_channel(predicate, timeout_s: float = 5.0, interval_s: float = 0.05):
+    """Wait until ``predicate()`` returns True or raise TimeoutError."""
+    waiter = threading.Event()
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            if predicate():
+                return
+        except Exception:
+            pass
+        waiter.wait(interval_s)
+    raise TimeoutError(f"Condition not satisfied within {timeout_s}s")
+
+
+def _drain_channel(channel: Channel) -> list[Any]:
+    """Drain all currently queued items from a channel without blocking."""
+    items = []
+    try:
+        while True:
+            items.append(channel.get_nowait())
+    except Exception:
+        pass
+    return items
+
+
+@pytest.mark.cpu_only
+class TestChannelRecovery:
+    """Real-actor integration tests for channel auto-recovery after actor death."""
+
+    def test_channel_death_loop_put_no_failures(self, cluster: Cluster) -> None:
+        """Channel actor killed mid-loop recovers transparently with no put errors."""
+        from testing_workers import LoopPutWorker
+
+        channel = Channel.create(_unique_channel_name("ch"), auto_recovery=True)
+        worker = LoopPutWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name=_unique_channel_name("loop_put"),
+        )
+        try:
+            result_ref = worker.execute_on(0).put_loop(
+                channel, duration_s=9.0, interval_s=0.2
+            )
+            _wait_until_channel(lambda: channel.qsize() >= 3, timeout_s=5.0)
+            ray.kill(channel._get_channel_actor(0), no_restart=True)
+
+            result = result_ref.wait()[0]
+            assert result["failures"] == [], (
+                f"Unexpected put failures: {result['failures']}"
+            )
+            assert result["count"] >= 5, (
+                f"Too few puts ({result['count']}); result={result}"
+            )
+        finally:
+            worker.shutdown()
+            channel.close()
+
+    def test_single_worker_single_channel_pre_post_kill(self, cluster: Cluster) -> None:
+        """Items put before and after channel kill are both retrievable."""
+        from testing_workers import LoopPutWorker
+
+        channel = Channel.create(_unique_channel_name("ch"), auto_recovery=True)
+        worker = LoopPutWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name=_unique_channel_name("batch_put"),
+        )
+        try:
+            worker.execute_on(0).put_batch(channel, 4, tag="pre_").wait()
+            pre_items = [channel.get() for _ in range(4)]
+            assert len(pre_items) == 4
+            assert all(str(it).startswith("pre_") for it in pre_items)
+
+            ray.kill(channel._get_channel_actor(0), no_restart=True)
+            _wait_for_channel_recovery(channel, 0)
+
+            worker.execute_on(0).put_batch(channel, 4, tag="post_").wait()
+            post_items = [channel.get() for _ in range(4)]
+            assert len(post_items) == 4
+            assert all(str(it).startswith("post_") for it in post_items)
+        finally:
+            worker.shutdown()
+            channel.close()
+
+    def test_multiple_workers_single_channel_pre_post_kill(
+        self, cluster: Cluster
+    ) -> None:
+        """Producer and consumer workers survive a mid-run channel actor kill."""
+        from testing_workers import LoopGetWorker, LoopPutWorker
+
+        channel = Channel.create(_unique_channel_name("ch"), auto_recovery=True)
+        producer = LoopPutWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name=_unique_channel_name("producer"),
+        )
+        consumer = LoopGetWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name=_unique_channel_name("consumer"),
+        )
+        try:
+            producer.execute_on(0).put_batch(channel, 3, tag="pre_").wait()
+            pre_items = consumer.execute_on(0).get_batch(channel, 3).wait()[0]
+            assert len(pre_items) == 3
+            assert all(str(it).startswith("pre_") for it in pre_items)
+
+            ray.kill(channel._get_channel_actor(0), no_restart=True)
+            _wait_for_channel_recovery(channel, 0)
+
+            producer.execute_on(0).put_batch(channel, 3, tag="post_").wait()
+            post_items = consumer.execute_on(0).get_batch(channel, 3).wait()[0]
+            assert len(post_items) == 3
+            assert all(str(it).startswith("post_") for it in post_items)
+        finally:
+            producer.shutdown()
+            consumer.shutdown()
+            channel.close()
+
+    def test_multiple_workers_multiple_channels_selective_kill(
+        self, cluster: Cluster
+    ) -> None:
+        """Killing one channel leaves sibling channels operational while it recovers."""
+        from testing_workers import LoopPutWorker
+
+        channel_a = Channel.create(_unique_channel_name("ch_a"), auto_recovery=True)
+        channel_b = Channel.create(_unique_channel_name("ch_b"), auto_recovery=True)
+        worker = LoopPutWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name=_unique_channel_name("worker"),
+        )
+        try:
+            worker.execute_on(0).put_batch(channel_a, 2, tag="a_").wait()
+            worker.execute_on(0).put_batch(channel_b, 2, tag="b_").wait()
+            assert channel_a.qsize() == 2
+            assert channel_b.qsize() == 2
+            _drain_channel(channel_a)
+            _drain_channel(channel_b)
+
+            ray.kill(channel_a._get_channel_actor(0), no_restart=True)
+
+            worker.execute_on(0).put_batch(channel_b, 2, tag="b_live_").wait()
+            b_items = [channel_b.get(), channel_b.get()]
+            assert all(str(it).startswith("b_live_") for it in b_items)
+
+            _wait_for_channel_recovery(channel_a, 0)
+            worker.execute_on(0).put_batch(channel_a, 2, tag="a_recovered_").wait()
+            a_items = [channel_a.get(), channel_a.get()]
+            assert all(str(it).startswith("a_recovered_") for it in a_items)
+        finally:
+            worker.shutdown()
+            channel_a.close()
+            channel_b.close()
+
+    def test_worker_death_channel_survives(self, cluster: Cluster) -> None:
+        """Worker crash and restart leaves the channel alive with pre and post items."""
+        import tempfile
+        from pathlib import Path
+
+        from testing_workers import CrashOncePutWorker
+
+        channel = Channel.create(_unique_channel_name("ch"), auto_recovery=True)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            marker = str(Path(tmpdir) / "crashed.txt")
+            worker = CrashOncePutWorker.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0]),
+                name=_unique_channel_name("crash_worker"),
+                max_restarts=1,
+                max_func_retries=1,
+            )
+            try:
+                result = (
+                    worker.execute_on(0).put_crash_recover(channel, 3, marker).wait()[0]
+                )
+                assert result["status"] == "recovered"
+                all_items = _drain_channel(channel)
+                pre = [it for it in all_items if str(it).startswith("pre_")]
+                post = [it for it in all_items if str(it).startswith("post_")]
+                assert len(pre) == 3, f"Expected 3 pre-crash items, got {pre}"
+                assert len(post) == 3, f"Expected 3 post-crash items, got {post}"
+            finally:
+                worker.shutdown()
+                channel.close()
+
+    def test_both_worker_and_channel_death(self, cluster: Cluster) -> None:
+        """Worker crash concurrent with channel kill recovers both independently."""
+        import tempfile
+        from pathlib import Path
+
+        from testing_workers import CrashOncePutWorker
+
+        channel = Channel.create(_unique_channel_name("ch"), auto_recovery=True)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            marker = str(Path(tmpdir) / "crashed.txt")
+            worker = CrashOncePutWorker.create_group().launch(
+                cluster=cluster,
+                placement_strategy=NodePlacementStrategy([0]),
+                name=_unique_channel_name("crash_worker"),
+                max_restarts=1,
+                max_func_retries=1,
+            )
+            try:
+                result_ref = worker.execute_on(0).put_crash_recover(channel, 2, marker)
+                threading.Event().wait(0.3)
+                ray.kill(channel._get_channel_actor(0), no_restart=True)
+
+                result = result_ref.wait()[0]
+                assert result["status"] == "recovered"
+
+                _wait_for_channel_recovery(channel, 0)
+                all_items = _drain_channel(channel)
+                post = [it for it in all_items if str(it).startswith("post_")]
+                assert len(post) == 2, (
+                    f"Expected 2 post-recovery items, got {all_items}"
+                )
+            finally:
+                worker.shutdown()
+                channel.close()
+
+    def test_default_auto_recovery_disabled_fails_fast(self, cluster: Cluster) -> None:
+        """Default Channel.create() disables auto-recovery and fails fast on actor death."""
+        del cluster
+        channel = Channel.create(_unique_channel_name("ch_default"))
+        try:
+            assert channel._recovery_thread is None
+            channel.put("before_kill")
+            assert channel.get() == "before_kill"
+
+            ray.kill(channel._get_channel_actor(0), no_restart=True)
+
+            start = time.monotonic()
+            with pytest.raises(ray.exceptions.RayActorError):
+                channel.put("after_kill")
+            elapsed = time.monotonic() - start
+            assert elapsed < 5.0, (
+                f"Expected fast failure with auto_recovery=False, took {elapsed:.2f}s"
+            )
+            with pytest.raises(ray.exceptions.RayActorError):
+                channel.qsize()
+        finally:
+            channel.close()

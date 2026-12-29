@@ -455,14 +455,6 @@ jobs:
           pip install -U --pre rlinf-cli
           rlinf install embodied --env supermimic
 
-      - name: SuperMimic unit tests with mjlab
-        timeout-minutes: 10
-        run: |
-          export PYTHONPATH=$(pwd):$(pwd)/tests/unit_tests
-          export MUJOCO_GL=egl
-          source .venv/bin/activate
-          pytest tests/unit_tests/test_supermimic.py
-
       - name: Write a standing G1 clip
         run: |
           rm -rf /workspace/results/g1_mimic_supermimic*

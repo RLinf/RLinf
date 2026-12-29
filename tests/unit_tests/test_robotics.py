@@ -10210,3 +10210,78 @@ def test_pico_transport_clutch_and_calibration_state_machine() -> None:
             PicoClutchStateMachine,
             settings=settings(max_examples=15, stateful_step_count=12, deadline=None),
         )
+
+
+_AUTOCONFIG_SCENARIO = os.path.join(
+    os.path.dirname(__file__), "_robot_autoconfig_cluster.py"
+)
+_AUTOCONFIG_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+_AUTOCONFIG_MODES = (
+    "create_multi",
+    "create_single",
+    "explicit_fill",
+    "gim_create",
+    "so101_create",
+    "gating",
+    "mismatch_low",
+    "mismatch_high",
+    "mismatch_secondary",
+    "yaml_single",
+    "yaml_multi",
+    "yaml_dosw1",
+)
+
+
+def _run_autoconfig_scenario(mode: str):
+    import subprocess
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        path for path in (_AUTOCONFIG_REPO_ROOT, env.get("PYTHONPATH")) if path
+    )
+    env["RAY_ADDRESS"] = "local"
+    env["RAY_USAGE_STATS_ENABLED"] = "0"
+    return subprocess.run(
+        [sys.executable, _AUTOCONFIG_SCENARIO, mode],
+        capture_output=True,
+        text=True,
+        timeout=420,
+        env=env,
+    )
+
+
+def _max_parallel_autoconfig_scenarios() -> int:
+    cpus = os.cpu_count() or 1
+    try:
+        mem_bytes = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (AttributeError, ValueError, OSError):
+        return min(3, cpus)
+    if mem_bytes <= 0:
+        return min(3, cpus)
+    return max(1, min(3, cpus, mem_bytes // (10 * 1024**3)))
+
+
+@pytest.fixture(scope="module")
+def autoconfig_scenario_results():
+    """Run isolated robot-autoconfig scenario subprocesses with bounded concurrency."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    workers = _max_parallel_autoconfig_scenarios()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return dict(
+            zip(
+                _AUTOCONFIG_MODES,
+                pool.map(_run_autoconfig_scenario, _AUTOCONFIG_MODES),
+                strict=True,
+            )
+        )
+
+
+@pytest.mark.placement
+@pytest.mark.parametrize("mode", _AUTOCONFIG_MODES)
+def test_real_cluster_robot_autoconfig(mode: str, autoconfig_scenario_results):
+    result = autoconfig_scenario_results[mode]
+    assert f"{mode}:OK" in result.stdout, (
+        f"scenario {mode} failed\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
+    assert result.returncode == 0

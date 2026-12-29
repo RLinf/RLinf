@@ -4970,3 +4970,88 @@ def test_batch_vector_env_differential_state_machine() -> None:
         BatchVectorEnvStateMachine,
         settings=settings(max_examples=20, stateful_step_count=15, deadline=None),
     )
+
+
+def test_embodied_runners_delegate_eval_finalization_to_env_hook():
+    from types import SimpleNamespace
+
+    from rlinf.runners.embodied_eval_runner import EmbodiedEvalRunner
+    from rlinf.runners.embodied_runner import EmbodiedRunner
+
+    class _Handle:
+        def __init__(self, value):
+            self._value = value
+
+        def done(self):
+            return True
+
+        def wait(self):
+            return self._value
+
+    class _FakeEnv:
+        def __init__(self, finalized):
+            self._finalized = finalized
+            self.calls = []
+
+        def evaluate(self, **_kwargs):
+            return _Handle([{"success_once": torch.tensor([1.0, 0.0])}])
+
+        def execute_on(self, *ranks):
+            self._ranks = ranks
+            return self
+
+        def finalize_eval_results(self, env_results, step=None):
+            self.calls.append((self._ranks, len(env_results), step))
+            return _Handle([self._finalized])
+
+    class _FakeRollout:
+        def evaluate(self, **_kwargs):
+            return _Handle([None])
+
+    cfg = OmegaConf.create(
+        {
+            "cluster": {},
+            "rollout": {},
+            "env": {},
+            "runner": {
+                "enable_decoupled_mode": False,
+                "max_epochs": 1,
+                "weight_sync_interval": 1,
+            },
+        }
+    )
+    logged = []
+    fake_logger = SimpleNamespace(info=logged.append)
+
+    eval_runner = EmbodiedEvalRunner(
+        cfg,
+        rollout=_FakeRollout(),
+        env=_FakeEnv(({"normalized_return": 0.85}, "/tmp/eval_out")),
+        create_channels=False,
+        logger=fake_logger,
+    )
+    assert eval_runner.evaluate() == {"normalized_return": 0.85}
+    assert eval_runner.env.calls == [((0,), 1, None)]
+    assert any("/tmp/eval_out" in msg for msg in logged)
+
+    train_runner = EmbodiedRunner(
+        cfg,
+        actor=None,
+        rollout=_FakeRollout(),
+        env=_FakeEnv(({"normalized_return": 0.80}, None)),
+        create_channels=False,
+        start_log_thread=False,
+        logger=fake_logger,
+    )
+    train_runner.global_step = 2000
+    assert train_runner.evaluate() == {"normalized_return": 0.80}
+    assert train_runner.env.calls == [((0,), 1, 2000)]
+
+    fallback_runner = EmbodiedEvalRunner(
+        cfg,
+        rollout=_FakeRollout(),
+        env=_FakeEnv(None),
+        create_channels=False,
+        logger=fake_logger,
+    )
+    assert fallback_runner.evaluate()["success_once"] == pytest.approx(0.5)
