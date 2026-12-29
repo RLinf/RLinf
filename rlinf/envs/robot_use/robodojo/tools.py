@@ -119,16 +119,101 @@ def validate_raw_macro_action(action: dict[str, dict[str, float]]) -> None:
                 raise ValueError(f"RoboDojo macro action {part}.{key} must be finite")
 
 
-def _extract_arm_targets(cmd: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Extract per-arm axis dicts from either single-arm or dual-arm tool syntax."""
+def _require_finite_float(value: Any, field: str) -> float:
+    """Validate that ``value`` is a non-bool finite numeric value and return float."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"RoboDojo tool field {field!r} must be numeric, got {value!r}"
+        )
+    out = float(value)
+    if not math.isfinite(out):
+        raise ValueError(f"RoboDojo tool field {field!r} must be finite, got {value!r}")
+    return out
+
+
+def _extract_arm_targets(cmd: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    """Extract per-arm axis dicts from single-arm or nested dual-arm tool syntax.
+
+    ``move_to`` and ``move_delta`` accept either single-arm syntax
+    (``{"arm": "left"|"right", ...}``) or simultaneous dual-arm syntax
+    (``{"left": {...}, "right": {...}}``).
+    """
     if any(arm in cmd and cmd[arm] is not None for arm in ROBODOJO_ARMS):
-        return {
-            arm: dict(cmd[arm]) for arm in ROBODOJO_ARMS if cmd.get(arm) is not None
-        }
+        targets: dict[str, Mapping[str, Any]] = {}
+        for arm in ROBODOJO_ARMS:
+            sub = cmd.get(arm)
+            if sub is None:
+                continue
+            if not isinstance(sub, Mapping):
+                raise ValueError(
+                    f"Expected mapping for {arm!r} arm target, got {type(sub).__name__}"
+                )
+            targets[arm] = dict(sub)
+        return targets
     arm = str(cmd.get("arm", "")).strip().lower()
     if arm not in ROBODOJO_ARMS:
-        raise ValueError(f"Expected arm in {ROBODOJO_ARMS}, got {arm!r}")
+        raise ValueError(
+            f"Expected arm in {ROBODOJO_ARMS} (or nested 'left'/'right' target dicts), "
+            f"got {arm!r}"
+        )
     return {arm: cmd}
+
+
+def validate_tool_command(cmd: Any) -> None:
+    """Validate one RoboDojo motion tool call or raw 4-key macro action.
+
+    Runs in pure Python on the host before entering a cohort step barrier so
+    malformed arguments from a single trajectory fail only that trajectory
+    instead of aborting all siblings during batch translation.
+    """
+    if not isinstance(cmd, Mapping):
+        raise ValueError(
+            f"RoboDojo step command must be a dict, got {type(cmd).__name__}"
+        )
+    if is_raw_macro_action(cmd):
+        validate_raw_macro_action(cmd)
+        return
+
+    tool = cmd.get("tool")
+    if not isinstance(tool, str):
+        raise ValueError(f"RoboDojo step command requires string 'tool', got {tool!r}")
+    tool = tool.strip()
+
+    if tool == "move_to":
+        arm_targets = _extract_arm_targets(cmd)
+        for arm, target in arm_targets.items():
+            for axis in ("x", "y", "z", "roll", "pitch", "yaw"):
+                if target.get(axis) is not None:
+                    _require_finite_float(target[axis], f"{arm}.{axis}")
+        return
+
+    if tool == "move_delta":
+        arm_targets = _extract_arm_targets(cmd)
+        for arm, target in arm_targets.items():
+            for dkey in ("dx", "dy", "dz", "droll", "dpitch", "dyaw"):
+                if target.get(dkey) is not None:
+                    _require_finite_float(target[dkey], f"{arm}.{dkey}")
+        return
+
+    if tool == "set_gripper":
+        has_dual = any(arm in cmd and cmd[arm] is not None for arm in ROBODOJO_ARMS)
+        if has_dual:
+            for arm in ROBODOJO_ARMS:
+                if cmd.get(arm) is None:
+                    continue
+                gstate = str(cmd[arm]).strip().lower()
+                if gstate not in ("open", "close"):
+                    raise ValueError(f"Unsupported gripper state {gstate!r}")
+            return
+        arm_sel = str(cmd.get("arm", "")).strip().lower()
+        gstate = str(cmd.get("state", "")).strip().lower()
+        if gstate not in ("open", "close"):
+            raise ValueError(f"Unsupported gripper state {gstate!r}")
+        if arm_sel not in (*ROBODOJO_ARMS, "both"):
+            raise ValueError(f"Unsupported arm {arm_sel!r}")
+        return
+
+    raise ValueError(f"Unsupported RoboDojo motion tool: {tool!r}")
 
 
 def translate_tool_cmd_to_macro_action(
@@ -167,12 +252,14 @@ def translate_tool_cmd_to_macro_action(
             out_arm = macro[f"{arm}_arm"]
             for idx, axis in enumerate(("x", "y", "z")):
                 if target.get(axis) is not None:
+                    val = _require_finite_float(target[axis], f"{arm}.{axis}")
                     lo, hi = ROBODOJO_WORKSPACE_LIMITS_CM[idx]
-                    clipped = float(np.clip(float(target[axis]), lo, hi))
+                    clipped = float(np.clip(val, lo, hi))
                     out_arm[axis] = clipped - float(cur[axis])
             for axis in ("roll", "pitch", "yaw"):
                 if target.get(axis) is not None:
-                    out_arm[axis] = float(target[axis]) - float(cur[axis])
+                    val = _require_finite_float(target[axis], f"{arm}.{axis}")
+                    out_arm[axis] = val - float(cur[axis])
         return macro, gripper_cmds
 
     if tool == "move_delta":
@@ -182,10 +269,9 @@ def translate_tool_cmd_to_macro_action(
             out_arm = macro[f"{arm}_arm"]
             for idx, (axis, dkey) in enumerate((("x", "dx"), ("y", "dy"), ("z", "dz"))):
                 if target.get(dkey) is not None:
+                    delta = _require_finite_float(target[dkey], f"{arm}.{dkey}")
                     lo, hi = ROBODOJO_WORKSPACE_LIMITS_CM[idx]
-                    clipped = float(
-                        np.clip(float(cur[axis]) + float(target[dkey]), lo, hi)
-                    )
+                    clipped = float(np.clip(float(cur[axis]) + delta, lo, hi))
                     out_arm[axis] = clipped - float(cur[axis])
             for axis, dkey in (
                 ("roll", "droll"),
@@ -193,7 +279,7 @@ def translate_tool_cmd_to_macro_action(
                 ("yaw", "dyaw"),
             ):
                 if target.get(dkey) is not None:
-                    out_arm[axis] = float(target[dkey])
+                    out_arm[axis] = _require_finite_float(target[dkey], f"{arm}.{dkey}")
         return macro, gripper_cmds
 
     if tool == "set_gripper":
