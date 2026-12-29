@@ -560,7 +560,8 @@ def test_prefix_chunk_replay_handles_missing_rewards_or_dones():
 def test_prefix_schedule_waits_for_every_env_buffer_before_training(
     monkeypatch, tmp_path
 ):
-    from rlinf.algorithms.prefix_off_policy.schedule import PrefixUpdateSchedule
+    from testing_workers import build_local_embodied_fsdp_actor
+
     from rlinf.scheduler import Worker
     from rlinf.workers.actor.fsdp_prefix_off_policy_worker import (
         AsyncPrefixOffPolicyFSDPPolicy,
@@ -575,11 +576,18 @@ def test_prefix_schedule_waits_for_every_env_buffer_before_training(
             empty_cache=lambda: None,
         ),
     )
-    worker = object.__new__(AsyncPrefixOffPolicyFSDPPolicy)
-    worker.cfg = OmegaConf.create(
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{tmp_path / 'prefix-schedule'}",
+        rank=0,
+        world_size=1,
+    )
+    worker = build_local_embodied_fsdp_actor(
+        AsyncPrefixOffPolicyFSDPPolicy,
         {
             "actor": {},
             "algorithm": {
+                "loss_type": "prefix_ac",
                 "update_epoch": 2,
                 "replay_buffer": {"min_buffer_size": 1},
                 "rlt_schedule": {
@@ -589,26 +597,15 @@ def test_prefix_schedule_waits_for_every_env_buffer_before_training(
                     "train_every_transitions": 1,
                 },
             },
-        }
+        },
     )
-    worker.update_schedule = PrefixUpdateSchedule(worker.cfg)
     worker.update_schedule.record_ingest(transitions=4, completed_episodes=1)
-    worker.demo_buffer = None
-    worker.update_step = 0
-    worker.cfg.env = {"train": {}}
-    worker.replay_service = PrefixReplayService(worker.cfg)
     worker.replay_buffer = EnvReplayBuffer(
         {
             name: TrajectoryReplayBuffer(seed=0, sample_window_size=100)
             for name in ("fast", "slow")
         },
         {"fast": 1.0, "slow": 1.0},
-    )
-    torch.distributed.init_process_group(
-        "gloo",
-        init_method=f"file://{tmp_path / 'prefix-schedule'}",
-        rank=0,
-        world_size=1,
     )
     try:
         worker.replay_buffer.add_trajectories([_env_trajectory("fast", 1.0)])
@@ -3637,10 +3634,17 @@ def test_online_lerobot_finishes_recorded_frames_on_an_idle_terminal(only_succes
 
 
 def test_dagger_sync_receive_waits_for_delayed_and_empty_shards(monkeypatch):
+    from testing_workers import build_local_embodied_fsdp_actor
+
     from rlinf.workers.actor.fsdp_dagger_policy_worker import EmbodiedDAGGERFSDPPolicy
 
-    actor = object.__new__(EmbodiedDAGGERFSDPPolicy)
-    actor.enable_online_lerobot = True
+    actor = build_local_embodied_fsdp_actor(
+        EmbodiedDAGGERFSDPPolicy,
+        {
+            "algorithm": {"dagger": {"online_lerobot": {"enabled": True}}},
+            "rollout": {"pipeline_stage_num": 2},
+        },
+    )
     monkeypatch.setattr(
         "rlinf.workers.actor.fsdp_dagger_policy_worker.clear_memory", lambda sync: None
     )
@@ -3663,8 +3667,7 @@ def test_dagger_sync_receive_waits_for_delayed_and_empty_shards(monkeypatch):
             return SimpleNamespace(async_wait=queue.get)
 
         channel = SimpleNamespace(get=get, get_nowait=queue.get_nowait)
-        receive = inspect.unwrap(EmbodiedDAGGERFSDPPolicy.recv_rollout_trajectories)
-        task = asyncio.create_task(receive(actor, channel))
+        task = asyncio.create_task(actor.recv_rollout_trajectories(channel))
         await asyncio.sleep(0)
         assert not task.done()
         queue.put_nowait([])
@@ -4449,16 +4452,16 @@ def test_lerobot_v3_archive_metadata_can_resume(tmp_path):
 def test_lerobot_resume_reserves_incomplete_shard_ids(tmp_path, caplog):
     import logging
 
+    from testing_workers import build_local_embodied_fsdp_actor
+
     from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
     from rlinf.workers.actor.fsdp_dagger_policy_worker import EmbodiedDAGGERFSDPPolicy
 
-    actor = object.__new__(EmbodiedDAGGERFSDPPolicy)
-    actor.cfg = OmegaConf.create(
-        {"algorithm": {"dagger": {"online_lerobot": {"data_path": str(tmp_path)}}}}
+    actor = build_local_embodied_fsdp_actor(
+        EmbodiedDAGGERFSDPPolicy,
+        {"algorithm": {"dagger": {"online_lerobot": {"data_path": str(tmp_path)}}}},
+        logger=logging.getLogger(__name__),
     )
-    actor._rank = actor._next_lerobot_archive_id = 0
-    actor._stacklevel = 1
-    actor._logger = logging.getLogger(__name__)
     actor.dataset = RollingLeRobotDataset(root_dir=tmp_path, in_memory_mode=True)
     partial = tmp_path / "rank_0" / "id_5"
     partial.mkdir(parents=True)
@@ -4470,14 +4473,15 @@ def test_lerobot_resume_reserves_incomplete_shard_ids(tmp_path, caplog):
 def test_lerobot_archive_error_preserves_pending_episodes(tmp_path):
     """Keep the pending episode and original error when the archive cannot be written."""
     import logging
-    import threading
+
+    from testing_workers import build_local_embodied_fsdp_actor
 
     from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
     from rlinf.workers.actor.fsdp_dagger_policy_worker import EmbodiedDAGGERFSDPPolicy
 
     pytest.importorskip("lerobot")
-    actor = object.__new__(EmbodiedDAGGERFSDPPolicy)
-    actor.cfg = OmegaConf.create(
+    actor = build_local_embodied_fsdp_actor(
+        EmbodiedDAGGERFSDPPolicy,
         {
             "algorithm": {
                 "dagger": {
@@ -4487,17 +4491,9 @@ def test_lerobot_archive_error_preserves_pending_episodes(tmp_path):
                     }
                 }
             }
-        }
+        },
+        logger=logging.getLogger(__name__),
     )
-    actor._rank = 0
-    actor._logger = logging.getLogger(__name__)
-    actor._accelerator_type = None
-    actor._timer_metrics = {}
-    actor._lerobot_archive_error = None
-    actor._last_lerobot_episode_time = actor._pending_archive_path = None
-    actor._pending_archive_episodes = []
-    actor._pending_archive_lock = threading.RLock()
-    actor._next_lerobot_archive_id = 0
     actor.dataset = RollingLeRobotDataset(
         root_dir=tmp_path, chunk_size=1, in_memory_mode=True
     )

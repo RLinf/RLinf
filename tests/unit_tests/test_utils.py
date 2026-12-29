@@ -750,11 +750,13 @@ def test_importance_sampling_correction_scales_advantages_by_clipped_weight():
 def test_embodied_actor_recompute_preserves_behavior_logprobs_when_enabled(
     monkeypatch, importance_sampling_fix
 ):
+    from testing_workers import build_local_embodied_fsdp_actor
+
     monkeypatch.setattr(
         "rlinf.workers.actor.embodied_fsdp_actor_worker.clear_memory", lambda: None
     )
-    worker = object.__new__(EmbodiedFSDPActor)
-    worker.cfg = OmegaConf.create(
+    worker = build_local_embodied_fsdp_actor(
+        EmbodiedFSDPActor,
         {
             "actor": {
                 "micro_batch_size": 3,
@@ -762,9 +764,8 @@ def test_embodied_actor_recompute_preserves_behavior_logprobs_when_enabled(
             },
             "algorithm": {"importance_sampling_fix": importance_sampling_fix},
             "rollout": {},
-        }
+        },
     )
-    worker.device = torch.device("cpu")
     worker.amp_context = nullcontext()
     worker.is_weight_offloaded = False
     worker.model = _ReplayModel()
@@ -775,7 +776,7 @@ def test_embodied_actor_recompute_preserves_behavior_logprobs_when_enabled(
         "forward_inputs": {"expected_logprobs": expected},
     }
 
-    metrics = inspect.unwrap(EmbodiedFSDPActor.recompute_prev_logprobs)(worker, batch)
+    metrics = worker.recompute_prev_logprobs(batch)
 
     assert worker.model.batch_sizes == [3, 3]
     assert all("temperature" not in kwargs for kwargs in worker.model.kwargs)
@@ -790,11 +791,13 @@ def test_embodied_actor_recompute_preserves_behavior_logprobs_when_enabled(
 
 
 def test_lingbot_recompute_restores_action_layout_before_masking(monkeypatch):
+    from testing_workers import build_local_embodied_fsdp_actor
+
     monkeypatch.setattr(
         "rlinf.workers.actor.embodied_fsdp_actor_worker.clear_memory", lambda: None
     )
-    worker = object.__new__(EmbodiedFSDPActor)
-    worker.cfg = OmegaConf.create(
+    worker = build_local_embodied_fsdp_actor(
+        EmbodiedFSDPActor,
         {
             "actor": {
                 "micro_batch_size": 3,
@@ -802,9 +805,8 @@ def test_lingbot_recompute_restores_action_layout_before_masking(monkeypatch):
             },
             "algorithm": {"max_recompute_logprob_gap": 1.0e-3},
             "rollout": {},
-        }
+        },
     )
-    worker.device = torch.device("cpu")
     worker.amp_context = nullcontext()
     worker.is_weight_offloaded = False
     worker.model = _ReplayModel(offset=0.0)
@@ -818,17 +820,19 @@ def test_lingbot_recompute_restores_action_layout_before_masking(monkeypatch):
         "loss_mask": torch.ones(6, 1, dtype=torch.bool),
     }
 
-    metrics = inspect.unwrap(EmbodiedFSDPActor.recompute_prev_logprobs)(worker, batch)
+    metrics = worker.recompute_prev_logprobs(batch)
 
     assert metrics["actor/rollout_train_joint_logprob_gap_max"] == pytest.approx(8.0e-4)
 
 
 def test_recompute_prev_logprobs_excludes_unexecuted_actions_from_gap(monkeypatch):
+    from testing_workers import build_local_embodied_fsdp_actor
+
     monkeypatch.setattr(
         "rlinf.workers.actor.embodied_fsdp_actor_worker.clear_memory", lambda: None
     )
-    worker = object.__new__(EmbodiedFSDPActor)
-    worker.cfg = OmegaConf.create(
+    worker = build_local_embodied_fsdp_actor(
+        EmbodiedFSDPActor,
         {
             "actor": {
                 "micro_batch_size": 2,
@@ -839,9 +843,8 @@ def test_recompute_prev_logprobs_excludes_unexecuted_actions_from_gap(monkeypatc
                 "max_recompute_logprob_gap": 0.5,
             },
             "rollout": {},
-        }
+        },
     )
-    worker.device = torch.device("cpu")
     worker.amp_context = nullcontext()
     worker.is_weight_offloaded = False
     worker.model = _ReplayModel(offset=0.0)
@@ -863,7 +866,7 @@ def test_recompute_prev_logprobs_excludes_unexecuted_actions_from_gap(monkeypatc
         "valid_action_mask": valid_action_mask,
     }
 
-    metrics = inspect.unwrap(EmbodiedFSDPActor.recompute_prev_logprobs)(worker, batch)
+    metrics = worker.recompute_prev_logprobs(batch)
 
     # Row 0 has 4 valid elements (0.20 joint gap); row 1 has 8 valid elements (0.40).
     assert metrics["actor/rollout_train_logprob_gap"] == pytest.approx(0.05)
@@ -1429,18 +1432,10 @@ def test_kl_clip_actor_multi_epoch_flow():
         def scale(self, loss):
             return loss
 
-    actor_worker = EmbodiedFSDPActor.__new__(EmbodiedFSDPActor)
-    actor_worker.model = _FakeActorModel()
-    actor_worker.device = torch.device("cpu")
-    actor_worker.gradient_accumulation = 1
-    actor_worker.amp_context = nullcontext()
-    actor_worker.grad_scaler = _NoopScaler()
-    actor_worker.enable_sft_co_train = False
-    actor_worker.optimizer_steps = 0
-    actor_worker.critic_warmup_steps = 0
-    actor_worker._kl_controller = OpenPIKLController(kl_clip_target=0.05)
-    actor_worker.before_micro_batch = lambda model, is_last_micro_batch: nullcontext()
-    actor_worker.cfg = OmegaConf.create(
+    from testing_workers import build_local_embodied_fsdp_actor
+
+    actor_worker = build_local_embodied_fsdp_actor(
+        EmbodiedFSDPActor,
         {
             "runner": {"task_type": "embodied"},
             "actor": {"model": {"model_type": "openpi", "action_dim": 1}},
@@ -1455,8 +1450,15 @@ def test_kl_clip_actor_multi_epoch_flow():
                 "importance_sampling_fix": False,
                 "kl_clip_target": 0.05,
             },
-        }
+        },
     )
+    actor_worker.model = _FakeActorModel()
+    actor_worker.amp_context = nullcontext()
+    actor_worker.grad_scaler = _NoopScaler()
+    actor_worker.optimizer_steps = 0
+    actor_worker.critic_warmup_steps = 0
+    actor_worker._kl_controller = OpenPIKLController(kl_clip_target=0.05)
+    actor_worker.before_micro_batch = lambda model, is_last_micro_batch: nullcontext()
 
     micro_batch = {
         "advantages": torch.ones(2, 1),
@@ -4398,14 +4400,17 @@ def test_embodied_fsdp_actor_run_policy_updates_kl_stop(monkeypatch):
     probe = OpenPIUpdateKLProbe(_score, target_kl=1.5, group=None)
     controller = OpenPIKLController(probe=probe)
 
-    worker = object.__new__(EmbodiedFSDPActor)
-    worker.cfg = OmegaConf.create({"actor": {"global_batch_size": 4}})
-    worker._world_size = 1
-    worker.update_epoch = 2
+    from testing_workers import build_local_embodied_fsdp_actor
+
+    worker = build_local_embodied_fsdp_actor(
+        EmbodiedFSDPActor,
+        {
+            "actor": {"global_batch_size": 4, "micro_batch_size": 1},
+            "algorithm": {"update_epoch": 2},
+        },
+    )
     worker._kl_controller = controller
     worker._global_batch_plan = [[0], [1]]
-    worker.torch_platform = SimpleNamespace(empty_cache=lambda: None)
-    worker.worker_timer = lambda _name: nullcontext()
 
     def _zero_grad():
         nonlocal zero_grad_calls

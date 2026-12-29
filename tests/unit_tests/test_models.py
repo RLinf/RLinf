@@ -4900,17 +4900,19 @@ def test_phyai_gateway_auto_launch_config_validation(phyai_example_cfg):
 
 
 def test_dagger_worker_uses_model_training_window_and_default_chunk(tmp_path):
+    from testing_workers import build_local_embodied_fsdp_actor
+
     from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
     from rlinf.workers.actor.async_fsdp_dagger_policy_worker import (
         AsyncEmbodiedDAGGERFSDPPolicy,
     )
 
-    worker = object.__new__(AsyncEmbodiedDAGGERFSDPPolicy)
-    worker.cfg = OmegaConf.create(
+    worker = build_local_embodied_fsdp_actor(
+        AsyncEmbodiedDAGGERFSDPPolicy,
         {
             "actor": {"model": {"num_action_chunks": 10, "num_frames": 17}},
             "algorithm": {"dagger": {"online_lerobot": {"data_path": str(tmp_path)}}},
-        }
+        },
     )
     worker._build_lerobot_dataset()
     assert type(worker.dataset) is RollingLeRobotDataset
@@ -6219,8 +6221,10 @@ def test_prefix_losses_use_fsdp_forward(tmp_path, algorithm_name, critic_head):
         # A second microbatch must not let accumulated critic gradients change clipping.
         second_loss, _, _ = algorithm.actor_loss(context, batch)
         second_loss.backward()
+        from testing_workers import build_local_embodied_fsdp_actor
+
         from rlinf.workers.actor.fsdp_prefix_off_policy_worker import (
-            PrefixOffPolicyRuntime,
+            PrefixOffPolicyFSDPPolicy,
         )
 
         actor_params = list(raw_model.actor_head.parameters())
@@ -6229,7 +6233,28 @@ def test_prefix_losses_use_fsdp_forward(tmp_path, algorithm_name, critic_head):
         for p in raw_model.q_head.parameters():
             p.grad.mul_(1000)
         optimizer = torch.optim.SGD(actor_params, lr=0.01)
-        worker = object.__new__(PrefixOffPolicyRuntime)
+        prefix_cfg = OmegaConf.merge(
+            context.cfg,
+            OmegaConf.create(
+                {
+                    "actor": {
+                        "global_batch_size": 3,
+                        "micro_batch_size": 3,
+                        "optim": {"clip_grad": 10.0},
+                        "critic_optim": {"clip_grad": 10.0},
+                    },
+                    "algorithm": {
+                        "loss_type": "prefix_td3"
+                        if algorithm_name == "td3"
+                        else "prefix_ac",
+                        "critic_actor_ratio": 2,
+                        "target_update_freq": 2 if algorithm_name == "td3" else 1,
+                        "tau": 0.5,
+                    },
+                }
+            ),
+        )
+        worker = build_local_embodied_fsdp_actor(PrefixOffPolicyFSDPPolicy, prefix_cfg)
         worker.model = context.model
         norm = worker.clip_optimizer_grad_norm(optimizer, max_norm=0.01)
         torch.testing.assert_close(norm, expected_norm)
@@ -6237,13 +6262,6 @@ def test_prefix_losses_use_fsdp_forward(tmp_path, algorithm_name, critic_head):
         assert torch.stack([p.grad.norm() for p in actor_params]).norm() <= 0.01001
         assert all(m.steps.item() == 1 for m in renorms)
 
-        from rlinf.scheduler.hardware.accelerators.accelerator import AcceleratorType
-        from rlinf.workers.actor.fsdp_prefix_off_policy_worker import (
-            PrefixOffPolicyFSDPPolicy,
-        )
-
-        worker = object.__new__(PrefixOffPolicyFSDPPolicy)
-        worker.cfg = context.cfg
         from rlinf.data.schema.embodied_trajectory import RolloutGeometry
         from rlinf.envs.layout import EnvLayout
 
@@ -6253,18 +6271,9 @@ def test_prefix_losses_use_fsdp_forward(tmp_path, algorithm_name, critic_head):
             num_action_chunks=2,
             actor_world_size=1,
         )
-        worker.cfg.actor.global_batch_size = worker.cfg.actor.micro_batch_size = 3
-        worker.cfg.actor.optim = worker.cfg.actor.critic_optim = {"clip_grad": 10.0}
-        worker.cfg.algorithm.critic_actor_ratio = 2
-        worker.cfg.algorithm.target_update_freq = 2 if algorithm_name == "td3" else 1
-        worker.cfg.algorithm.tau = 0.5
         worker.algorithm_component = algorithm
         worker.model, worker.target_model = context.model, context.target_model
-        worker.device = torch.device("cpu")
         worker.torch_dtype = torch.float32
-        worker._world_size = worker.gradient_accumulation = 1
-        worker._accelerator_type = AcceleratorType.NO_ACCEL
-        worker._timer_metrics = {}
         worker.enable_drq = False
         worker.target_model_initialized = True
         worker.target_update_type = "all"

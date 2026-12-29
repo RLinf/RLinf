@@ -14,7 +14,6 @@
 
 import asyncio
 import copy
-import inspect
 import logging
 import unittest
 from collections import OrderedDict
@@ -3096,20 +3095,21 @@ def test_sglang_weight_target_bind_patch_model_edge_cases(tmp_path, monkeypatch)
 
 @pytest.mark.parametrize("backend", ["sglang", "huggingface"])
 def test_embodied_actor_sync_version(backend):
+    from testing_workers import build_local_embodied_fsdp_actor
+
     from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
 
-    actor = EmbodiedFSDPActor.__new__(EmbodiedFSDPActor)
-    actor.cfg = OmegaConf.create(
-        {"actor": {}, "rollout": {"model": {"model_type": "cosmos3"}}}
+    actor = build_local_embodied_fsdp_actor(
+        EmbodiedFSDPActor,
+        {"actor": {}, "rollout": {"model": {"model_type": "cosmos3"}}},
     )
     actor.enable_offload = False
     actor.rollout_backend = backend
     actor.version = 18
     actor.get_rollout_state_dict = lambda: {"omni.net.weight": torch.ones(2, 2)}
-    sync = inspect.unwrap(EmbodiedFSDPActor.sync_model_to_rollout)
 
     with pytest.raises(TypeError):
-        asyncio.run(sync(actor))
+        asyncio.run(actor.sync_model_to_rollout())
 
     if backend == "sglang":
         transport = _WeightBucketTransport()
@@ -3117,7 +3117,7 @@ def test_embodied_actor_sync_version(backend):
         actor._sglang_weight_targets = [(0, 0)]
         actor.send_hf_weights = transport.send_hf_weights
         actor.weight_syncer = None
-        asyncio.run(sync(actor, publication_version=3))
+        asyncio.run(actor.sync_model_to_rollout(publication_version=3))
         loaded = {}
         assert receive_hf_weights(transport, "ActorGroup", 0, loaded.update) == 3
         torch.testing.assert_close(loaded["omni.net.weight"], torch.ones(2, 2))
@@ -3127,17 +3127,20 @@ def test_embodied_actor_sync_version(backend):
     actor.weight_syncer = SimpleNamespace(
         sender_initialized=lambda: True, sync=AsyncMock()
     )
-    asyncio.run(sync(actor, publication_version=3))
+    asyncio.run(actor.sync_model_to_rollout(publication_version=3))
     assert actor.weight_syncer.sync.await_args.kwargs["policy_step"] == 18
     assert actor.weight_syncer.sync.await_args.kwargs["version"] == 3
     assert actor.version == 18
 
 
-def test_iql_weight_sync_uses_global_step():
+def test_iql_weight_sync_uses_global_step(monkeypatch):
+    from testing_workers import CpuTorchPlatform, build_local_embodied_fsdp_actor
+
+    from rlinf.scheduler import Worker
     from rlinf.workers.actor.fsdp_iql_policy_worker import EmbodiedIQLFSDPPolicy
 
-    actor = EmbodiedIQLFSDPPolicy.__new__(EmbodiedIQLFSDPPolicy)
-    actor.version = 0
+    monkeypatch.setattr(Worker, "torch_platform", CpuTorchPlatform())
+    actor = build_local_embodied_fsdp_actor(EmbodiedIQLFSDPPolicy)
     actor.set_global_step(37)
     actor.enable_offload = False
     actor._use_fsdp_wrap = False
@@ -3154,8 +3157,7 @@ def test_iql_weight_sync_uses_global_step():
         async_wait=lambda: transport.send(data)
     )
 
-    sync = inspect.unwrap(EmbodiedIQLFSDPPolicy.sync_model_to_rollout)
-    asyncio.run(sync(actor, publication_version=4))
+    asyncio.run(actor.sync_model_to_rollout(publication_version=4))
     receiver = BucketWeightSyncer(128, None, "cpu")
     model = torch.nn.Linear(2, 1, bias=False)
     assert asyncio.run(receiver.apply(model, transport.recv)) == 4
@@ -3273,31 +3275,37 @@ def test_weight_syncer_transports_version_and_policy_step_independently():
 
 
 def test_rollout_decouples_publication_version_from_policy_step_and_staleness():
+    from testing_workers import build_local_embodied_fsdp_actor
+
     from rlinf.workers.actor.fsdp_prefix_off_policy_worker import (
-        PrefixOffPolicyRuntime,
+        PrefixOffPolicyFSDPPolicy,
     )
-    from rlinf.workers.actor.fsdp_rlt_ac_policy_worker import RLTACLossMixin
+    from rlinf.workers.actor.fsdp_rlt_ac_policy_worker import RLTACFSDPPolicy
 
     # Off-policy schedules expose update_step via policy_step without polluting version.
-    prefix_actor = object.__new__(PrefixOffPolicyRuntime)
+    prefix_actor = build_local_embodied_fsdp_actor(
+        PrefixOffPolicyFSDPPolicy,
+        {"algorithm": {"loss_type": "prefix_ac", "rlt_schedule": {"enable": True}}},
+    )
     prefix_actor.version = 4
     prefix_actor.update_step = 37
-    prefix_actor.update_schedule = SimpleNamespace(
-        rollout_version=lambda *, model_version, update_step: update_step
-    )
     assert prefix_actor.get_rollout_policy_step() == 37
 
-    rlt_actor = object.__new__(RLTACLossMixin)
+    rlt_actor = build_local_embodied_fsdp_actor(
+        RLTACFSDPPolicy,
+        {"algorithm": {"rlt_schedule": {"enable": True}}},
+    )
     rlt_actor.version = 4
     rlt_actor.update_step = 29
-    rlt_actor.use_rlt_schedule = True
     assert rlt_actor.get_rollout_policy_step() == 29
 
 
 def test_prepare_sglang_patch_state_reshapes_promoted_scalars():
+    from testing_workers import build_local_embodied_fsdp_actor
+
     from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
 
-    actor = EmbodiedFSDPActor.__new__(EmbodiedFSDPActor)
+    actor = build_local_embodied_fsdp_actor(EmbodiedFSDPActor)
     actor._sglang_patch_keys = ["scale", "weight"]
     actor._sglang_patch_shapes = {"scale": (), "weight": (2, 2)}
     prepared = actor._prepare_sglang_patch_state(

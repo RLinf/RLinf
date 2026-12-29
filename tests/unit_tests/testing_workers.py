@@ -346,6 +346,10 @@ class CpuTorchPlatform:
         return None
 
     @staticmethod
+    def ipc_collect() -> None:
+        return None
+
+    @staticmethod
     def is_available() -> bool:
         return False
 
@@ -1430,6 +1434,7 @@ def local_worker_env(
     collective_config: Any = None,
     node_ip: str = "127.0.0.1",
     cpu_torch: bool = False,
+    num_accelerators: int = 0,
 ):
     """Run any ``Worker`` or ``Worker`` subclass constructor locally without Ray.
 
@@ -1442,7 +1447,13 @@ def local_worker_env(
 
     import rlinf.scheduler.worker.worker as worker_mod
     from rlinf.scheduler.cluster.node import NodeGroupInfo, NodeInfo
-    from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
+    from rlinf.scheduler.hardware import (
+        Accelerator,
+        AcceleratorType,
+        AcceleratorUtil,
+        HardwareInfo,
+        HardwareResource,
+    )
     from rlinf.scheduler.manager import (
         CommandManager,
         ConnectionManager,
@@ -1479,14 +1490,30 @@ def local_worker_env(
         )
     }
 
+    hardware_resources = (
+        [
+            HardwareResource(
+                type=Accelerator.HW_TYPE,
+                infos=[
+                    HardwareInfo(
+                        type=Accelerator.HW_TYPE,
+                        model=f"{AcceleratorType.NV_GPU.value}:CPU_TEST",
+                    )
+                    for _ in range(num_accelerators)
+                ],
+            )
+        ]
+        if num_accelerators > 0
+        else []
+    )
     local_node = NodeInfo(
         node_labels=[],
         node_rank=0,
         ray_id="local-test-node",
         node_ip=node_ip,
-        num_cpus=1,
+        num_cpus=max(1, num_accelerators),
         python_interpreter_path=sys.executable,
-        hardware_resources=[],
+        hardware_resources=hardware_resources,
         default_env_vars={},
         env_vars={},
         alive=True,
@@ -1494,7 +1521,7 @@ def local_worker_env(
     local_group = NodeGroupInfo(
         label=NodeGroupInfo.DEFAULT_GROUP_LABEL,
         nodes=[local_node],
-        hardware_type=None,
+        hardware_type=Accelerator.HW_TYPE if num_accelerators > 0 else None,
     )
     local_cluster_cfg = SimpleNamespace(collective=collective_config)
     local_cluster = build_local_cluster(
@@ -1765,22 +1792,174 @@ def build_local_async_agent_runner(
 def build_local_hf_rollout_worker(
     cfg: dict[str, Any] | DictConfig | None = None,
     *,
+    worker_cls: type | None = None,
     placement: Any = None,
     rank: int = 0,
     world_size: int = 1,
 ):
-    """Construct a real ``MultiStepRolloutWorker`` locally without Ray."""
+    """Construct a real ``MultiStepRolloutWorker`` (or subclass) locally without Ray."""
+    import torch
+
     from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 
+    cls = worker_cls or MultiStepRolloutWorker
     full_cfg = make_cpu_placement_cfg(cfg, min_num_envs=world_size)
     if placement is None:
         placement = SimpleNamespace(get_world_size=lambda _role: world_size)
 
-    def _local_worker_init(self) -> None:
-        _set_local_worker_attrs(self, rank=rank, world_size=world_size)
+    with local_worker_env(
+        group_name="RolloutGroup", rank=rank, world_size=world_size, cpu_torch=True
+    ):
+        worker = cls(full_cfg, placement=placement)
+    worker._port_lock.close()
+    worker.torch_device_type = "cpu"
+    worker.torch_platform = CpuTorchPlatform()
+    worker.device = torch.device("cpu")
+    return worker
 
-    with patch.object(Worker, "__init__", _local_worker_init):
-        return MultiStepRolloutWorker(full_cfg, placement=placement)
+
+def build_local_embodied_fsdp_actor(
+    actor_cls: type | None = None,
+    cfg: dict[str, Any] | DictConfig | None = None,
+    *,
+    rank: int = 0,
+    world_size: int = 1,
+    logger: Any = None,
+):
+    """Construct a real ``EmbodiedFSDPActor`` (or subclass) locally on CPU without Ray."""
+    import torch
+    import torch.distributed as dist
+
+    from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+    from rlinf.workers.actor.fsdp_prefix_off_policy_worker import (
+        PrefixOffPolicyRuntime,
+    )
+
+    cls = actor_cls or EmbodiedFSDPActor
+    user_cfg = (
+        OmegaConf.create(
+            OmegaConf.to_container(cfg, resolve=False)
+            if OmegaConf.is_config(cfg)
+            else cfg
+        )
+        if cfg is not None
+        else OmegaConf.create({})
+    )
+    user_actor = user_cfg.get("actor", {}) or {}
+    actor_mbs = int(user_actor.get("micro_batch_size", 1))
+    pg_world_size = dist.get_world_size() if dist.is_initialized() else 1
+    pg_rank = dist.get_rank() if dist.is_initialized() else 0
+    default_gbs = int(
+        user_actor.get("global_batch_size", actor_mbs * max(world_size, pg_world_size))
+    )
+    if default_gbs % (actor_mbs * pg_world_size) != 0:
+        default_gbs = actor_mbs * pg_world_size
+
+    is_prefix = issubclass(cls, PrefixOffPolicyRuntime)
+    model_defaults: dict[str, Any] = {
+        "model_type": "openpi",
+        "action_dim": 1,
+        "num_action_chunks": 1,
+    }
+    if is_prefix:
+        model_defaults["actor_head"] = {"name": "fixed_std_mlp"}
+        model_defaults["critic_head"] = {"name": "multi_q_mlp", "num_q_heads": 2}
+    actor_defaults = make_fsdp_model_manager_cfg(
+        {
+            "seed": 0,
+            "micro_batch_size": actor_mbs,
+            "global_batch_size": default_gbs,
+            "enable_offload": False,
+            "fsdp_config": {"amp_autocast": {"enabled": False, "precision": "bf16"}},
+            "model": model_defaults,
+        }
+    )
+    slot_spec = "0" if pg_world_size == 1 else f"0-{pg_world_size - 1}"
+    default_algo: dict[str, Any] = {
+        "loss_type": "prefix_off_policy" if is_prefix else "actor_critic",
+        "adv_type": "gae",
+        "reward_type": "action_level",
+        "group_size": 1,
+        "update_epoch": 1,
+    }
+    if is_prefix:
+        default_algo["name"] = "ac"
+        default_algo["entropy_tuning"] = {"alpha_type": "fixed_alpha"}
+    user_env = user_cfg.get("env", None)
+    user_train_env = user_env.get("train", None) if user_env is not None else None
+    user_multi_envs = (
+        user_train_env.get("envs", None) if user_train_env is not None else None
+    )
+    env_slot_spec = (
+        f"0:0-{len(user_multi_envs) - 1}"
+        if user_multi_envs and len(user_multi_envs) > 1
+        else "0"
+    )
+    base_dict: dict[str, Any] = {
+        "cluster": {
+            "num_nodes": 1,
+            "component_placement": {
+                "actor": slot_spec,
+                "env": env_slot_spec,
+                "rollout": "0",
+            },
+        },
+        "runner": {"task_type": "embodied"},
+        "actor": OmegaConf.to_container(actor_defaults, resolve=False),
+        "rollout": {
+            "group_name": "RolloutGroup",
+            "rollout_backend": "huggingface",
+            "pipeline_stage_num": 1,
+            "model": {"model_type": "openpi"},
+        },
+        "env": {"group_name": "EnvGroup"},
+        "algorithm": default_algo,
+        "weight_syncer": {
+            "type": "bucket",
+            "bucket": {
+                "bucket_size": 16 * 1024 * 1024,
+                "bucket_dtype": None,
+                "bucket_device": "cpu",
+            },
+        },
+    }
+    if user_train_env is None:
+        base_dict["env"]["train"] = {
+            "env_type": "maniskill",
+            "total_num_envs": 1,
+            "rollout_epoch": 1,
+            "max_steps_per_rollout_epoch": 1,
+            "max_episode_steps": 1,
+            "auto_reset": False,
+            "ignore_terminations": False,
+        }
+    full_cfg = OmegaConf.merge(OmegaConf.create(base_dict), user_cfg)
+
+    with contextlib.ExitStack() as stack:
+        if not dist.is_initialized():
+            stack.enter_context(local_cpu_fsdp_env(rank=0, world_size=1))
+        stack.enter_context(
+            local_worker_env(
+                group_name="ActorGroup",
+                rank=pg_rank,
+                world_size=pg_world_size,
+                cpu_torch=True,
+                num_accelerators=max(1, pg_world_size),
+            )
+        )
+        actor = cls(full_cfg)
+
+    actor._port_lock.close()
+    actor.device = torch.device("cpu")
+    actor.torch_device_type = "cpu"
+    actor.torch_platform = CpuTorchPlatform()
+    if world_size != pg_world_size or rank != pg_rank:
+        actor._rank = rank
+        actor._world_size = world_size
+        actor._actor_world_size = world_size
+    if logger is not None:
+        actor._logger = logger
+    return actor
 
 
 def build_local_embodied_runner(

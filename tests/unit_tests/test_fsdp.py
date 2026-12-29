@@ -1476,34 +1476,40 @@ def _setup_worker_torch():
 
 
 def _embodied_actor(mode_cfg, *, mix_envs=True, rank=0, world_size=1, actor_cls=None):
-    """An embodied FSDP actor holding only the state its batch planning reads."""
+    """Build a real embodied FSDP actor locally on CPU for batch/advantage tests."""
+    from testing_workers import build_local_embodied_fsdp_actor
+
     from rlinf.data.schema.embodied_trajectory import RolloutGeometry
     from rlinf.envs.layout import EnvLayout
     from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
 
+    num_envs_groups = len(mode_cfg.get("envs", {})) or 1
     cfg = OmegaConf.create(
         {
             "actor": {
                 "seed": 3,
                 "global_batch_size": 4 * world_size,
                 "micro_batch_size": 2,
-                "model": {},
+                "mix_envs": mix_envs,
+                "model": {"num_action_chunks": 1},
             },
-            "algorithm": {"loss_type": "actor_critic", "reward_type": "action_level"},
+            "algorithm": {
+                "loss_type": "actor_critic",
+                "reward_type": "action_level",
+                "rollout_store_size_per_rank": num_envs_groups,
+            },
             "env": {"train": mode_cfg},
         }
     )
-    cfg.actor.mix_envs = mix_envs
     layout = EnvLayout(cfg.env.train, len(mode_cfg.get("envs", {})) or 1, "p")
-    actor = object.__new__(actor_cls or EmbodiedFSDPActor)
-    actor.cfg = cfg
-    actor._rank, actor._world_size = rank, world_size
-    actor._training_round = 0
+    actor = build_local_embodied_fsdp_actor(
+        actor_cls or EmbodiedFSDPActor, cfg, rank=rank, world_size=world_size
+    )
     actor._rollout_geometry = RolloutGeometry(
         layout=layout, stage_num=1, num_action_chunks=1, actor_world_size=world_size
     )
     actor._env_algorithm_cfgs = {
-        spec.name: spec.algorithm_cfg(cfg.algorithm) for spec in layout.specs
+        spec.name: spec.algorithm_cfg(actor.cfg.algorithm) for spec in layout.specs
     }
     return actor
 
@@ -1696,7 +1702,9 @@ def test_off_policy_targets_discount_each_sample_with_its_envs_gamma():
 
 
 def test_off_policy_bf16_gamma_exponentiates_in_fp32_before_casting():
-    from rlinf.workers.actor.fsdp_rlt_ac_policy_worker import RLTACLossMixin
+    from testing_workers import build_local_embodied_fsdp_actor
+
+    from rlinf.workers.actor.fsdp_rlt_ac_policy_worker import RLTACFSDPPolicy
 
     actor = _embodied_actor(
         OmegaConf.create({"envs": {"a": _embodied_env(2), "b": _embodied_env(2)}})
@@ -1716,7 +1724,9 @@ def test_off_policy_bf16_gamma_exponentiates_in_fp32_before_casting():
     assert discount[0].item() == pytest.approx(expected_a.item())
     assert discount[0].item() < 1.0
 
-    rlt = object.__new__(RLTACLossMixin)
+    rlt = build_local_embodied_fsdp_actor(
+        RLTACFSDPPolicy, {"actor": {"model": {"precision": "bf16"}}}
+    )
     rlt.torch_dtype = torch.bfloat16
     rewards = torch.ones((2, 8), dtype=torch.bfloat16)
     discounted = rlt._discounted_chunk_rewards(rewards, gamma)
@@ -2703,7 +2713,8 @@ def test_embodied_fsdp_forwards_algorithm_cfg_to_custom_advantage(
         captured["scale"] = algorithm_cfg["custom_scale"]
         return rewards * algorithm_cfg["custom_scale"], None
 
-    actor = object.__new__(EmbodiedFSDPActor)
+    from testing_workers import build_local_embodied_fsdp_actor
+
     algo_cfg = OmegaConf.create(
         {
             "adv_type": "test_embodied_custom_adv",
@@ -2715,35 +2726,33 @@ def test_embodied_fsdp_forwards_algorithm_cfg_to_custom_advantage(
             "custom_scale": 3.0,
         }
     )
-    actor.cfg = OmegaConf.create(
-        {
-            "runner": {"task_type": "embodied"},
-            "actor": {"model": {"num_action_chunks": 1}},
-            "algorithm": algo_cfg,
-        }
-    )
-    actor._rollout_geometry = SimpleNamespace(
-        layout=SimpleNamespace(
-            specs=[SimpleNamespace(name="default", scoped=lambda _metrics: {})],
-            reference_lengths=lambda _weighting: {"default": 1},
-        )
-    )
-    actor._env_algorithm_cfgs = {"default": algo_cfg}
-    actor._accelerator_type = None
-    actor._timer_metrics = {}
-    actor._group_success_metrics = {}
-    actor.env_batches = {
-        "default": {
-            "rewards": torch.tensor([[[1.0], [2.0]]]),
-            "dones": torch.zeros((2, 2, 1), dtype=torch.bool),
-            "loss_mask": torch.ones((1, 2, 1), dtype=torch.bool),
-            "prev_logprobs": torch.zeros((1, 2, 1)),
-        }
-    }
     dist.init_process_group(
         "gloo", init_method=f"file://{tmp_path / 'rendezvous'}", rank=0, world_size=1
     )
     try:
+        actor = build_local_embodied_fsdp_actor(
+            EmbodiedFSDPActor,
+            {
+                "runner": {"task_type": "embodied"},
+                "actor": {"model": {"num_action_chunks": 1}},
+                "algorithm": algo_cfg,
+            },
+        )
+        actor._rollout_geometry = SimpleNamespace(
+            layout=SimpleNamespace(
+                specs=[SimpleNamespace(name="default", scoped=lambda _metrics: {})],
+                reference_lengths=lambda _weighting: {"default": 1},
+            )
+        )
+        actor._env_algorithm_cfgs = {"default": actor.cfg.algorithm}
+        actor.env_batches = {
+            "default": {
+                "rewards": torch.tensor([[[1.0], [2.0]]]),
+                "dones": torch.zeros((2, 2, 1), dtype=torch.bool),
+                "loss_mask": torch.ones((1, 2, 1), dtype=torch.bool),
+                "prev_logprobs": torch.zeros((1, 2, 1)),
+            }
+        }
         actor.compute_advantages_and_returns()
         assert captured["scale"] == 3.0
         torch.testing.assert_close(
@@ -2778,20 +2787,14 @@ def _prefix_async_uneven_replay(rank, rendezvous):
     from types import SimpleNamespace
     from unittest.mock import patch
 
-    from rlinf.algorithms.prefix_off_policy.replay import PrefixReplayService
-    from rlinf.algorithms.prefix_off_policy.schedule import PrefixUpdateSchedule
+    from testing_workers import build_local_embodied_fsdp_actor
+
     from rlinf.data.schema.embodied_types import Trajectory
     from rlinf.data.storage.replay import TrajectoryReplayBuffer
     from rlinf.workers.actor.fsdp_prefix_off_policy_worker import (
         AsyncPrefixOffPolicyFSDPPolicy,
     )
 
-    cfg = OmegaConf.create({"algorithm": {}, "env": {"train": {}}})
-    worker = object.__new__(AsyncPrefixOffPolicyFSDPPolicy)
-    worker.replay_service = PrefixReplayService(cfg)
-    worker.replay_service.bind_buffers(TrajectoryReplayBuffer(), None)
-    worker.update_schedule = PrefixUpdateSchedule(cfg)
-    worker._recv_queue = queue.Queue()
     dist.init_process_group(
         "gloo",
         init_method=f"file://{rendezvous}",
@@ -2799,6 +2802,14 @@ def _prefix_async_uneven_replay(rank, rendezvous):
         world_size=2,
         timeout=timedelta(seconds=15),
     )
+    worker = build_local_embodied_fsdp_actor(
+        AsyncPrefixOffPolicyFSDPPolicy,
+        {"algorithm": {"loss_type": "prefix_ac"}},
+        rank=rank,
+        world_size=2,
+    )
+    worker.replay_service.bind_buffers(TrajectoryReplayBuffer(), None)
+    worker._recv_queue = queue.Queue()
     try:
         with patch.object(
             Worker, "torch_platform", SimpleNamespace(current_device=lambda: "cpu")
@@ -4337,17 +4348,10 @@ def test_embodied_fsdp_actor_forwards_algorithm_cfg_to_policy_loss(monkeypatch):
         def forward(self, **kwargs):
             return {"logprobs": self.w}
 
-    actor = object.__new__(EmbodiedFSDPActor)
-    actor.device = torch.device("cpu")
-    actor.amp_context = nullcontext()
-    actor.before_micro_batch = lambda *_args, **_kwargs: nullcontext()
-    actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
-    actor.gradient_accumulation = 1
-    actor.optimizer_steps = 0
-    actor.critic_warmup_steps = 0
-    actor.enable_sft_co_train = False
-    actor.model = _TinyEmbodiedPolicy()
-    actor.cfg = OmegaConf.create(
+    from testing_workers import build_local_embodied_fsdp_actor
+
+    actor = build_local_embodied_fsdp_actor(
+        EmbodiedFSDPActor,
         {
             "runner": {"task_type": "embodied"},
             "actor": {"model": {"model_type": "mlp_policy", "action_dim": 2}},
@@ -4361,8 +4365,14 @@ def test_embodied_fsdp_actor_forwards_algorithm_cfg_to_policy_loss(monkeypatch):
                 "entropy_bonus": 0.0,
                 "custom_embodied_weight": 3.5,
             },
-        }
+        },
     )
+    actor.amp_context = nullcontext()
+    actor.before_micro_batch = lambda *_args, **_kwargs: nullcontext()
+    actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+    actor.optimizer_steps = 0
+    actor.critic_warmup_steps = 0
+    actor.model = _TinyEmbodiedPolicy()
     micro_batch = {
         "prev_logprobs": torch.zeros((2, 1, 2)),
         "advantages": torch.ones((2,)),
@@ -4656,19 +4666,12 @@ def test_embodied_fsdp_actor_honors_clip_ratio_c_and_fallback_across_models(
             (0.2, 0.2, 2.5, None, None),
         ),
     )
+    from testing_workers import build_local_embodied_fsdp_actor
+
     with _capture_policy_loss_clip_kwargs(loss_name) as seen:
         for model_type, alg_overrides, expected in cases:
-            actor = object.__new__(EmbodiedFSDPActor)
-            actor.device = torch.device("cpu")
-            actor.amp_context = nullcontext()
-            actor.before_micro_batch = lambda *_args, **_kwargs: nullcontext()
-            actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
-            actor.gradient_accumulation = 1
-            actor.optimizer_steps = 0
-            actor.critic_warmup_steps = 0
-            actor.enable_sft_co_train = False
-            actor.model = _TinyEmbodiedClipPolicy()
-            actor.cfg = OmegaConf.create(
+            actor = build_local_embodied_fsdp_actor(
+                EmbodiedFSDPActor,
                 {
                     "runner": {"task_type": "embodied"},
                     "actor": {"model": {"model_type": model_type, "action_dim": 2}},
@@ -4680,8 +4683,14 @@ def test_embodied_fsdp_actor_honors_clip_ratio_c_and_fallback_across_models(
                         "entropy_bonus": 0.0,
                         **alg_overrides,
                     },
-                }
+                },
             )
+            actor.amp_context = nullcontext()
+            actor.before_micro_batch = lambda *_args, **_kwargs: nullcontext()
+            actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+            actor.optimizer_steps = 0
+            actor.critic_warmup_steps = 0
+            actor.model = _TinyEmbodiedClipPolicy()
             micro_batch = {
                 "prev_logprobs": torch.zeros((2, 1, 2)),
                 "advantages": torch.ones((2,)),
@@ -4825,9 +4834,26 @@ def test_async_ppo_embodied_fsdp_actor_delegates_clip_kwargs(monkeypatch):
             (0.1, 0.2, 3.0, -20.0, 20.0),
         ),
     )
+    from testing_workers import build_local_embodied_fsdp_actor
+
     with _capture_policy_loss_clip_kwargs(loss_name) as seen:
         for model_type, alg_overrides, expected in cases:
-            async_actor = object.__new__(AsyncPPOEmbodiedFSDPActor)
+            async_actor = build_local_embodied_fsdp_actor(
+                AsyncPPOEmbodiedFSDPActor,
+                {
+                    "runner": {"task_type": "embodied"},
+                    "actor": {"model": {"model_type": model_type, "action_dim": 2}},
+                    "algorithm": {
+                        "adv_type": "grpo",
+                        "loss_type": loss_name,
+                        "logprob_type": "chunk_level",
+                        "reward_type": "chunk_level",
+                        "normalize_advantages": False,
+                        "entropy_bonus": 0.0,
+                        **alg_overrides,
+                    },
+                },
+            )
             async_actor.is_weight_offloaded = False
             async_actor.is_optimizer_offloaded = False
             async_actor.amp_context = nullcontext()
@@ -4842,23 +4868,7 @@ def test_async_ppo_embodied_fsdp_actor_delegates_clip_kwargs(monkeypatch):
             ]
             async_actor.optimizer_steps = 0
             async_actor.critic_warmup_steps = 0
-            async_actor.version = 0
             async_actor.model = _TinyEmbodiedClipPolicy()
-            async_actor.cfg = OmegaConf.create(
-                {
-                    "runner": {"task_type": "embodied"},
-                    "actor": {"model": {"model_type": model_type, "action_dim": 2}},
-                    "algorithm": {
-                        "adv_type": "grpo",
-                        "loss_type": loss_name,
-                        "logprob_type": "chunk_level",
-                        "reward_type": "chunk_level",
-                        "normalize_advantages": False,
-                        "entropy_bonus": 0.0,
-                        **alg_overrides,
-                    },
-                }
-            )
             async_actor.run_training()
             assert seen[-1] == {
                 "clip_ratio_low": expected[0],
@@ -6656,10 +6666,7 @@ def test_fsdp2_strategy_wrap_model_delegates_to_model_apply_fsdp2_hook(monkeypat
     strategy = FSDP2Strategy(cfg=cfg, world_size=1)
     sentinel_mesh = object()
 
-    class FakeFSDPModel(torch.nn.Module, FSDPModule):
-        def __new__(cls, *args, **kwargs):
-            return torch.nn.Module.__new__(cls)
-
+    class FakeFSDPModel(torch.nn.Module):
         def __init__(self, return_mode: str):
             super().__init__()
             self.return_mode = return_mode
@@ -6668,10 +6675,14 @@ def test_fsdp2_strategy_wrap_model_delegates_to_model_apply_fsdp2_hook(monkeypat
         def apply_fsdp2(self, device_mesh, fsdp_config):
             self.seen_args = (device_mesh, fsdp_config)
             if self.return_mode == "fsdp":
+                self.__class__ = _WrappedFakeFSDPModel
                 return self
             if self.return_mode == "plain":
                 return torch.nn.Linear(2, 2)
             return None
+
+    class _WrappedFakeFSDPModel(FakeFSDPModel, FSDPModule):
+        pass
 
     fallback_calls = []
 
