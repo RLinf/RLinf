@@ -45,30 +45,10 @@ class AsyncPPOEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
         env: "AsyncEnvWorker",
         critic=None,
         reward=None,
-        *,
-        create_channels: bool = True,
-        metric_logger=None,
-        start_log_thread: bool = True,
-        logger=None,
     ):
-        super().__init__(
-            cfg,
-            actor,
-            rollout,
-            env,
-            reward=reward,
-            critic=critic,
-            create_channels=create_channels,
-            metric_logger=metric_logger,
-            start_log_thread=start_log_thread,
-            logger=logger,
-        )
-        if create_channels:
-            self.env_metric_channel = Channel.create("EnvMetric")
-            self.rollout_metric_channel = Channel.create("RolloutMetric")
-        else:
-            self.env_metric_channel = None
-            self.rollout_metric_channel = None
+        super().__init__(cfg, actor, rollout, env, reward=reward, critic=critic)
+        self.env_metric_channel = Channel.create("EnvMetric")
+        self.rollout_metric_channel = Channel.create("RolloutMetric")
         self.recompute_logprobs = bool(
             self.cfg.rollout.get("recompute_logprobs", False)
         )

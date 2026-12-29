@@ -4789,7 +4789,10 @@ def test_async_runner_reuses_decoupled_evaluation_service_across_validations():
     rollout.ensure_evaluate_service.return_value = Mock(wait=Mock(return_value=None))
     env = Mock()
     env.evaluate.return_value = Mock(wait=Mock(return_value=[{}]))
-    runner = AsyncEmbodiedRunner(
+    from testing_workers import build_local_embodied_runner
+
+    runner = build_local_embodied_runner(
+        AsyncEmbodiedRunner,
         OmegaConf.create(
             {
                 "cluster": {},
@@ -4807,8 +4810,6 @@ def test_async_runner_reuses_decoupled_evaluation_service_across_validations():
         rollout=rollout,
         env=env,
         reward=None,
-        create_channels=False,
-        start_log_thread=False,
     )
     runner.env_channel = Mock()
     runner.rollout_channel = Mock()
@@ -4904,11 +4905,13 @@ def test_embodied_eval_runner_stops_decoupled_evaluation_service():
         env.execute_on.return_value.finalize_eval_results.return_value = Mock(
             wait=Mock(return_value=[None])
         )
-        runner = EmbodiedEvalRunner(
+        from testing_workers import build_local_embodied_runner
+
+        runner = build_local_embodied_runner(
+            EmbodiedEvalRunner,
             OmegaConf.create({"runner": {"enable_decoupled_mode": True}}),
             rollout=rollout,
             env=env,
-            create_channels=False,
             logger=Mock(),
         )
         runner.env_channel = Mock()
@@ -5189,8 +5192,11 @@ def test_decoupled_nonzero_resume_syncs_step_through_async_runners(probe_pool):
             },
         }
     )
+    from testing_workers import build_local_embodied_runner
+
     for runner_cls in (AsyncEmbodiedRunner, AsyncPPOEmbodiedRunner):
-        runner = runner_cls(
+        runner = build_local_embodied_runner(
+            runner_cls,
             runner_cfg,
             actor=SimpleNamespace(
                 set_global_step=Mock(return_value=SimpleNamespace(wait=Mock()))
@@ -5202,9 +5208,7 @@ def test_decoupled_nonzero_resume_syncs_step_through_async_runners(probe_pool):
                 set_global_step=Mock(return_value=SimpleNamespace(wait=Mock())),
                 shutdown=Mock(),
             ),
-            create_channels=False,
             metric_logger=SimpleNamespace(finish=Mock()),
-            start_log_thread=False,
             logger=SimpleNamespace(warning=Mock()),
         )
         runner.global_step = 7
@@ -5267,7 +5271,11 @@ def test_decoupled_nonzero_resume_syncs_step_through_async_runners(probe_pool):
     _run_rollout_scenario(
         probe_pool,
         OmegaConf.create(
-            {"env": {"group_name": "EnvGroup"}, "rollout": {"rollout_queue_size": 1}}
+            {
+                "runner": {"enable_decoupled_mode": True},
+                "env": {"group_name": "EnvGroup"},
+                "rollout": {"rollout_queue_size": 1},
+            }
         ),
         _scenario,
     )

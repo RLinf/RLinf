@@ -3938,8 +3938,11 @@ def test_session_server_and_runners_isolate_teardown_errors(probe_session_worker
             finish=lambda: events.append("metric_logger.finish")
         )
         logger_stub = SimpleNamespace(warning=lambda msg: None)
+        from testing_workers import build_local_embodied_runner
+
         if runner_cls is EmbodiedRunner:
-            runner = EmbodiedRunner(
+            runner = build_local_embodied_runner(
+                EmbodiedRunner,
                 OmegaConf.create(
                     {
                         "cluster": {},
@@ -3953,9 +3956,7 @@ def test_session_server_and_runners_isolate_teardown_errors(probe_session_worker
                 env=env_stub,
                 session_server=session_server_stub,
                 session_router=session_router_stub,
-                create_channels=False,
                 metric_logger=metric_logger_stub,
-                start_log_thread=False,
                 logger=logger_stub,
             )
             runner._log_stopped = False
@@ -3965,13 +3966,13 @@ def test_session_server_and_runners_isolate_teardown_errors(probe_session_worker
             )
             runner.log_thread = SimpleNamespace(join=lambda timeout=1.0: None)
         else:
-            runner = EmbodiedEvalRunner(
+            runner = build_local_embodied_runner(
+                EmbodiedEvalRunner,
                 OmegaConf.create({}),
                 rollout=rollout_stub,
                 env=env_stub,
                 session_server=session_server_stub,
                 session_router=session_router_stub,
-                create_channels=False,
                 metric_logger=metric_logger_stub,
                 logger=logger_stub,
             )
@@ -4876,7 +4877,10 @@ def test_embodied_runner_publishes_once_per_sync(with_session_server, bad_reply)
             sent.append(publication_version)
             return SimpleNamespace(wait=lambda: None)
 
-    runner = EmbodiedRunner(
+    from testing_workers import build_local_embodied_runner
+
+    runner = build_local_embodied_runner(
+        EmbodiedRunner,
         OmegaConf.create(
             {
                 "cluster": {},
@@ -4900,8 +4904,6 @@ def test_embodied_runner_publishes_once_per_sync(with_session_server, bad_reply)
             if with_session_server
             else None
         ),
-        create_channels=False,
-        start_log_thread=False,
     )
     for step in (0, 1, 1, 8):
         runner.global_step = step
@@ -5019,7 +5021,10 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
     session_server.worker_group_name = "SessionServer"
     env = _Env()
     env.worker_group_name = "EnvGroup"
-    runner = EmbodiedRunner(
+    from testing_workers import build_local_embodied_runner
+
+    runner = build_local_embodied_runner(
+        EmbodiedRunner,
         OmegaConf.create(
             {
                 "cluster": {},
@@ -5038,12 +5043,10 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
         reward=None,
         session_server=session_server,
         session_router=_SessionRouter(),
-        create_channels=False,
         metric_logger=SimpleNamespace(
             log=lambda metrics, step: logged.append(dict(metrics)),
             finish=lambda: events.append(("log.finish",)),
         ),
-        start_log_thread=False,
         logger=SimpleNamespace(warning=lambda msg: None),
     )
     runner._log_stopped = False
@@ -5261,8 +5264,11 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
     assert runner._log_stopped is True
 
     # (b) EmbodiedEvalRunner.init_workers fails in env.init_worker().wait() after serve().
+    from testing_workers import build_local_embodied_runner
+
     eval_events: list[str] = []
-    eval_runner = EmbodiedEvalRunner(
+    eval_runner = build_local_embodied_runner(
+        EmbodiedEvalRunner,
         OmegaConf.create({}),
         rollout=SimpleNamespace(
             init_worker=lambda: _Done(),
@@ -5287,7 +5293,6 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
         session_router=SimpleNamespace(
             stop=lambda: eval_events.append("session_router.stop") or _Done(),
         ),
-        create_channels=False,
         metric_logger=SimpleNamespace(finish=lambda: None),
         logger=SimpleNamespace(warning=lambda msg: None),
     )
@@ -5839,7 +5844,10 @@ def test_embodied_eval_runner_shutdown_and_crash_propagation():
 
         return SimpleNamespace(stop=_stop)
 
-    eval_runner = EmbodiedEvalRunner(
+    from testing_workers import build_local_embodied_runner
+
+    eval_runner = build_local_embodied_runner(
+        EmbodiedEvalRunner,
         OmegaConf.create({}),
         rollout=_rec("rollout.stop"),
         env=SimpleNamespace(
@@ -5850,7 +5858,6 @@ def test_embodied_eval_runner_shutdown_and_crash_propagation():
         ),
         session_server=_rec("session_server.stop"),
         session_router=_rec("session_router.stop"),
-        create_channels=False,
         metric_logger=SimpleNamespace(finish=lambda: eval_events.append("log.finish")),
         logger=SimpleNamespace(warning=lambda msg: None),
     )

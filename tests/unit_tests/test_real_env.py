@@ -7782,7 +7782,10 @@ def test_embodied_eval_runner_logs_metrics_before_close_eval_envs(tmp_path):
                 raise self._error
             return self._value
 
-    runner = EmbodiedEvalRunner(
+    from testing_workers import build_local_embodied_runner
+
+    runner = build_local_embodied_runner(
+        EmbodiedEvalRunner,
         OmegaConf.create({}),
         rollout=None,
         env=SimpleNamespace(
@@ -7793,7 +7796,6 @@ def test_embodied_eval_runner_logs_metrics_before_close_eval_envs(tmp_path):
             ),
             shutdown=lambda: events.append(("env_shutdown", None)),
         ),
-        create_channels=False,
         metric_logger=SimpleNamespace(
             log_path=str(tmp_path),
             log=lambda step, data: events.append(("metric_log", data)),

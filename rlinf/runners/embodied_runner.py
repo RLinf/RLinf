@@ -79,11 +79,6 @@ class EmbodiedRunner:
         critic=None,
         session_server=None,
         session_router=None,
-        *,
-        create_channels: bool = True,
-        metric_logger=None,
-        start_log_thread: bool = True,
-        logger=None,
     ):
         self.cfg = cfg
         self.actor = actor
@@ -124,42 +119,34 @@ class EmbodiedRunner:
         )
 
         # Data channels
-        if not create_channels:
-            self.env_channel = None
-            self.rollout_channel = None
+        if self.session_server is None:
+            self.env_channel = Channel.create("Env")
+            self.rollout_channel = Channel.create("Rollout")
             self.session_req_channel = None
             self.session_resp_channel = None
-            self.actor_channel = None
-            self.reward_channel = None
         else:
-            if self.session_server is None:
-                self.env_channel = Channel.create("Env")
-                self.rollout_channel = Channel.create("Rollout")
-                self.session_req_channel = None
-                self.session_resp_channel = None
-            else:
-                self.env_channel = (
-                    Channel.create("Env") if self.reward is not None else None
-                )
-                self.rollout_channel = None
-                self.session_req_channel = Channel.create("SessionReq")
-                self.session_resp_channel = Channel.create("SessionResp")
-            # Trajectory assembly runs on the channel worker, so neither the env
-            # nor the rollout worker has to hold partial trajectory state.
-            self.actor_channel = None
-            if self.cfg.env.get("train") is not None:
-                self.actor_channel = Channel.create(
-                    "Actor",
-                    collector=select_trajectory_collector(self.cfg),
-                    dispatcher=select_trajectory_dispatcher(self.cfg),
-                    cfg=self.cfg,
-                    producers=[self._rollout_data_worker],
-                    consumers=[self.actor],
-                )
-            if self.reward is not None:
-                self.reward_channel = Channel.create("Reward")
-            else:
-                self.reward_channel = None
+            self.env_channel = (
+                Channel.create("Env") if self.reward is not None else None
+            )
+            self.rollout_channel = None
+            self.session_req_channel = Channel.create("SessionReq")
+            self.session_resp_channel = Channel.create("SessionResp")
+        # Trajectory assembly runs on the channel worker, so neither the env
+        # nor the rollout worker has to hold partial trajectory state.
+        self.actor_channel = None
+        if self.cfg.env.get("train") is not None:
+            self.actor_channel = Channel.create(
+                "Actor",
+                collector=select_trajectory_collector(self.cfg),
+                dispatcher=select_trajectory_dispatcher(self.cfg),
+                cfg=self.cfg,
+                producers=[self._rollout_data_worker],
+                consumers=[self.actor],
+            )
+        if self.reward is not None:
+            self.reward_channel = Channel.create("Reward")
+        else:
+            self.reward_channel = None
 
         # this timer checks if we should stop training
         self.run_timer = Timer(None)  # Timer that checks if we should stop training
@@ -174,25 +161,16 @@ class EmbodiedRunner:
 
         self.timer = ScopedTimer(reduction="max", sync_cuda=False)
 
-        self.logger = logger if logger is not None else get_logger()
-        if metric_logger is not None:
-            self.metric_logger = metric_logger
-        elif create_channels:
-            self.metric_logger = MetricLogger(cfg)
-        else:
-            self.metric_logger = None
+        self.logger = get_logger()
+        self.metric_logger = MetricLogger(cfg)
         self.enable_per_worker_metric_log = bool(
             self.cfg.runner.get("per_worker_log", False)
         )
 
         # Async logging setup
         self.log_queue = queue.Queue()
-        self.log_thread: threading.Thread | None = None
-        if start_log_thread:
-            self.log_thread = threading.Thread(target=self._log_worker, daemon=True)
-            self.log_thread.start()
-        else:
-            self._log_stopped = True
+        self.log_thread = threading.Thread(target=self._log_worker, daemon=True)
+        self.log_thread.start()
 
     def _log_worker(self):
         """Background thread for processing log messages."""

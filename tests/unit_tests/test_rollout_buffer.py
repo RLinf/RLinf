@@ -34,9 +34,6 @@ from torch.utils.data import Dataset
 from rlinf.data.datasets.common.item import DatasetItem
 from rlinf.data.schema import DiscardedGroup, GroupMetadata, PayloadRef
 from rlinf.scheduler import Cluster, NodePlacementStrategy
-from rlinf.workers.rollout.session_server.payload_disk_store import (
-    AsyncPayloadBlobCleaner,
-)
 from rlinf.workers.rollout_buffer.rollout_buffer_worker import (
     RolloutBuffer,
     RolloutBufferWorker,
@@ -207,7 +204,8 @@ class _BufferFixture:
                 rollout_batch_size,
                 max_inflight_groups=max_inflight_groups,
                 max_buffered_groups=max_buffered_groups,
-            )
+            ),
+            _ToyDataset(8),
         )
         if loaded_versions is not None:
             buffer.loaded_versions = dict(loaded_versions)
@@ -220,16 +218,11 @@ class _ProbeRolloutBufferWorker(RolloutBufferWorker):
     async def run_scenario(self, cfg, num_samples: int, fn):
         import inspect
 
-        self.cfg = cfg
-        self.buffer = RolloutBuffer(cfg, _ToyDataset(num_samples))
-        self._resident_task = None
-        self._data_iter = None
-        self._rollout_channel = None
-        self._payload_channels = []
-        self._blob_cleaner = AsyncPayloadBlobCleaner()
-        self._pending_fetch = None
+        from testing_workers import reinit_probe_worker
+
         orig_info = self.log_info
         orig_warn = self.log_warning
+        reinit_probe_worker(RolloutBufferWorker, self, cfg, _ToyDataset(num_samples))
         try:
             res = fn(self)
             if inspect.isawaitable(res):
@@ -1289,17 +1282,27 @@ class TestDiscard:
 class TestRejectEqualReward:
     """The equal-reward group filter in the receive path."""
 
-    def test_reject_equal_flag_is_parsed_from_repo_shape(self):
+    def test_reject_equal_flag_is_parsed_from_repo_shape(self, probe_buffer_worker):
         """The flag is read from down_sampling_config, RLinf's own shape."""
         cfg = _cfg(rollout_batch_size=2, reject_equal_reward=True)
-        assert RolloutBuffer(cfg).reject_equal_reward is True
+        assert (
+            probe_buffer_worker.run_scenario(
+                cfg, 4, lambda w: w.reject_equal_reward
+            ).wait()[0]
+            is True
+        )
 
-    def test_reject_equal_flag_defaults_to_off(self):
+    def test_reject_equal_flag_defaults_to_off(self, probe_buffer_worker):
         """Without down_sampling the buffer keeps every group."""
         cfg = _cfg(rollout_batch_size=2)
-        assert RolloutBuffer(cfg).reject_equal_reward is False
+        assert (
+            probe_buffer_worker.run_scenario(
+                cfg, 4, lambda w: w.reject_equal_reward
+            ).wait()[0]
+            is False
+        )
 
-    def test_reject_equal_flag_respects_master_switch(self):
+    def test_reject_equal_flag_respects_master_switch(self, probe_buffer_worker):
         """A set sub-option with do_down_sampling off stays inert."""
         cfg = _cfg(rollout_batch_size=2)
         with open_dict(cfg.algorithm):
@@ -1307,7 +1310,12 @@ class TestRejectEqualReward:
                 "do_down_sampling": False,
                 "down_sampling_config": {"reject_equal_reward": True},
             }
-        assert RolloutBuffer(cfg).reject_equal_reward is False
+        assert (
+            probe_buffer_worker.run_scenario(
+                cfg, 4, lambda w: w.reject_equal_reward
+            ).wait()[0]
+            is False
+        )
 
     def test_all_equal_rewards_are_dropped(self, probe_buffer_worker):
         """A group whose trajectories share one reward never buffers."""
@@ -1553,10 +1561,17 @@ class TestIssuedRequestTaskName:
             num_samples=8,
         )
 
-    def test_max_actor_accept_staleness_is_read_from_agentloop(self):
+    def test_max_actor_accept_staleness_is_read_from_agentloop(
+        self, probe_buffer_worker
+    ):
         """The staleness cap moved from algorithm to agentloop."""
         cfg = _cfg(rollout_batch_size=2, max_actor_accept_staleness=3)
-        assert RolloutBuffer(cfg).max_actor_accept_staleness == 3
+        assert (
+            probe_buffer_worker.run_scenario(
+                cfg, 4, lambda w: w.max_actor_accept_staleness
+            ).wait()[0]
+            == 3
+        )
 
 
 def test_real_length_groups_keep_versions_through_buffer_release():
@@ -1752,7 +1767,7 @@ def test_rollout_buffer_state_machine(
                 max_actor_accept_staleness=max_actor_accept_staleness,
                 max_dropped_groups_per_step=10_000,
             )
-            self.buf = RolloutBuffer(self.cfg)
+            self.buf = RolloutBuffer(self.cfg, _ToyDataset(8))
             self.inflight: dict[int, tuple[str, int, int | None]] = {}
             self.buffered: dict[int, tuple[str, GroupMetadata]] = {}
             self.released_count_by_task: dict[str, int] = dict.fromkeys(task_names, 0)
@@ -1818,12 +1833,22 @@ def test_rollout_buffer_state_machine(
             )
             self.buf.record_completed_group(metadata)
             self.total_completed += 1
-            reason = self.buf.receive_drop_reason(metadata)
+            reason: str | None = None
+            if reject_equal_reward and rewards_all_equal(metadata.rewards):
+                reason = "equal_reward"
+            elif (
+                max_actor_accept_staleness is not None
+                and metadata.earliest_version is not None
+                and self.buf.min_loaded_version() is not None
+                and self.buf.min_loaded_version() - metadata.earliest_version
+                > max_actor_accept_staleness
+            ):
+                reason = "stale"
             if reason is not None:
                 self.buf.drop_group(
                     gid,
                     reason,
-                    self.buf.max_dropped_groups_per_step,
+                    10_000,
                     already_buffered=False,
                 )
                 self.dropped_count_by_task[task_name] += 1
@@ -1848,7 +1873,7 @@ def test_rollout_buffer_state_machine(
             self.buf.drop_group(
                 gid,
                 reason,
-                self.buf.max_dropped_groups_per_step,
+                10_000,
                 already_buffered=False,
             )
             self.dropped_count_by_task[task_name] += 1
@@ -1859,28 +1884,31 @@ def test_rollout_buffer_state_machine(
 
         @rule(train_version=st.integers(min_value=0, max_value=8))
         def attempt_release(self, train_version: int) -> None:
-            stale = self.buf.stale_buffered_entries(train_version)
-            for task_name, gid, metadata in stale:
-                assert max_actor_accept_staleness is not None
-                assert metadata.earliest_version is not None
-                assert train_version - metadata.earliest_version > (
-                    max_actor_accept_staleness
-                )
-                self.buf.drop_group(
-                    gid,
-                    "stale",
-                    self.buf.max_dropped_groups_per_step,
-                    already_buffered=True,
-                    task_name=task_name,
-                )
-                popped_task, _ = self.buffered.pop(gid)
-                assert popped_task == task_name
-                self.dropped_count_by_task[popped_task] += 1
-                self.total_dropped += 1
-                # Record drop count matching the original sample_idx from buffer history.
-                self.sample_drops_by_task[popped_task] = dict(
-                    self.buf.tasks[popped_task]["sample_drop_counts"]
-                )
+            if max_actor_accept_staleness is not None:
+                for task_name, task in list(self.buf.tasks.items()):
+                    for gid in self.buf.stale_group_ids(
+                        task, train_version, max_actor_accept_staleness
+                    ):
+                        metadata = task["buffer"][gid][0]
+                        assert metadata.earliest_version is not None
+                        assert train_version - metadata.earliest_version > (
+                            max_actor_accept_staleness
+                        )
+                        self.buf.drop_group(
+                            gid,
+                            "stale",
+                            10_000,
+                            already_buffered=True,
+                            task_name=task_name,
+                        )
+                        popped_task, _ = self.buffered.pop(gid)
+                        assert popped_task == task_name
+                        self.dropped_count_by_task[popped_task] += 1
+                        self.total_dropped += 1
+                        # Record drop count matching the original sample_idx from buffer history.
+                        self.sample_drops_by_task[popped_task] = dict(
+                            self.buf.tasks[popped_task]["sample_drop_counts"]
+                        )
             if not self.buf.can_release():
                 return
             expected_gids = sorted(self.buffered)[:rollout_batch_size]

@@ -1345,3 +1345,68 @@ def build_local_realworld_env(
         env._init_metrics()
         env._init_reset_state_ids()
     return env
+
+
+def build_local_embodied_runner(
+    runner_cls: type,
+    cfg: Any,
+    *,
+    actor: Any = None,
+    rollout: Any = None,
+    env: Any = None,
+    reward: Any = None,
+    critic: Any = None,
+    session_server: Any = None,
+    session_router: Any = None,
+    metric_logger: Any = None,
+    logger: Any = None,
+):
+    """Construct a real embodied runner locally without creating Ray channels or log threads."""
+    import rlinf.runners.embodied_eval_runner as eval_runner_mod
+    import rlinf.runners.embodied_runner as runner_mod
+
+    params = inspect.signature(runner_cls.__init__).parameters
+    kwargs: dict[str, Any] = {}
+    candidates = {
+        "actor": actor,
+        "rollout": rollout,
+        "env": env,
+        "reward": reward,
+        "critic": critic,
+        "session_server": session_server,
+        "session_router": session_router,
+    }
+    for name, value in candidates.items():
+        if name in params:
+            kwargs[name] = value
+
+    class _NoOpThread:
+        def __init__(self, *args: Any, **kw: Any) -> None:
+            del args, kw
+
+        def start(self) -> None:
+            return None
+
+        def join(self, timeout: float | None = None) -> None:
+            del timeout
+
+    with (
+        patch.object(Channel, "create", staticmethod(lambda *a, **kw: None)),
+        patch.object(runner_mod, "MetricLogger", lambda _cfg: metric_logger),
+        patch.object(eval_runner_mod, "MetricLogger", lambda _cfg: metric_logger),
+        patch.object(runner_mod.threading, "Thread", _NoOpThread),
+    ):
+        runner = runner_cls(cfg, **kwargs)
+
+    if hasattr(runner, "log_thread"):
+        runner.log_thread = None
+        runner._log_stopped = True
+    if logger is not None:
+        runner.logger = logger
+    return runner
+
+
+def reinit_probe_worker(worker_cls: type, worker: Any, *args: Any, **kwargs: Any):
+    """Re-run ``worker_cls.__init__`` on a live probe actor without re-running ``Worker.__init__``."""
+    with patch.object(Worker, "__init__", lambda _self: None):
+        worker_cls.__init__(worker, *args, **kwargs)

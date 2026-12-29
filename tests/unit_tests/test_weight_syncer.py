@@ -2026,7 +2026,10 @@ class _Rollout:
 
 def _make_runner(runner_cls, actor: _Actor, rollout: _Rollout, no_wait: bool = False):
     """Build a runner with only the attributes the weight-sync path touches."""
-    runner = runner_cls(
+    from testing_workers import build_local_embodied_runner
+
+    runner = build_local_embodied_runner(
+        runner_cls,
         OmegaConf.create(
             {
                 "cluster": {},
@@ -2043,8 +2046,6 @@ def _make_runner(runner_cls, actor: _Actor, rollout: _Rollout, no_wait: bool = F
         actor=actor,
         rollout=rollout,
         env=None,
-        create_channels=False,
-        start_log_thread=False,
         logger=logging.getLogger("test_async_weight_sync"),
     )
     rollout._runner = runner
@@ -2111,9 +2112,12 @@ def test_blocking_weight_sync_allows_bucket_syncer() -> None:
 
 
 def test_async_embodied_runner_startup_sync_is_blocking() -> None:
+    from testing_workers import build_local_embodied_runner
+
     env = _LifecycleWorker()
     env.shutdown = MagicMock()
-    runner = AsyncEmbodiedRunner(
+    runner = build_local_embodied_runner(
+        AsyncEmbodiedRunner,
         OmegaConf.create(
             {
                 "cluster": {},
@@ -2130,9 +2134,7 @@ def test_async_embodied_runner_startup_sync_is_blocking() -> None:
         rollout=_LifecycleWorker(),
         env=env,
         reward=None,
-        create_channels=False,
         metric_logger=MagicMock(),
-        start_log_thread=False,
         logger=MagicMock(),
     )
     runner.update_rollout_weights = MagicMock()
@@ -4131,7 +4133,10 @@ def test_embodied_sglang_requires_fresh_integer_version(reply):
     )
     sync = inspect.unwrap(SGLangWorker.sync_model_from_actor)
 
-    runner = EmbodiedRunner(
+    from testing_workers import build_local_embodied_runner
+
+    runner = build_local_embodied_runner(
+        EmbodiedRunner,
         OmegaConf.create(
             {
                 "cluster": {},
@@ -4149,8 +4154,6 @@ def test_embodied_sglang_requires_fresh_integer_version(reply):
         ),
         env=None,
         session_server=MagicMock(),
-        create_channels=False,
-        start_log_thread=False,
     )
 
     # A mismatched first reply leaves the next expected version in the worker cache.
@@ -5812,7 +5815,10 @@ def test_embodied_weight_sync_drains_buckets_on_resume_failure_and_polls_handles
             if self._err is not None:
                 raise self._err
 
-    runner = EmbodiedRunner(
+    from testing_workers import build_local_embodied_runner
+
+    runner = build_local_embodied_runner(
+        EmbodiedRunner,
         OmegaConf.create(
             {
                 "cluster": {},
@@ -5839,8 +5845,6 @@ def test_embodied_weight_sync_drains_buckets_on_resume_failure_and_polls_handles
             ),
         ),
         env=None,
-        create_channels=False,
-        start_log_thread=False,
     )
     runner._session_rollout_offload = True
     with pytest.raises(RuntimeError, match="rollout sync boom"):

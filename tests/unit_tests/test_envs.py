@@ -5053,35 +5053,36 @@ def test_embodied_runners_delegate_eval_finalization_to_env_hook():
     logged = []
     fake_logger = SimpleNamespace(info=logged.append)
 
-    eval_runner = EmbodiedEvalRunner(
+    from testing_workers import build_local_embodied_runner
+
+    eval_runner = build_local_embodied_runner(
+        EmbodiedEvalRunner,
         cfg,
         rollout=_FakeRollout(),
         env=_FakeEnv(({"normalized_return": 0.85}, "/tmp/eval_out")),
-        create_channels=False,
         logger=fake_logger,
     )
     assert eval_runner.evaluate() == {"normalized_return": 0.85}
     assert eval_runner.env.calls == [((0,), 1, None)]
     assert any("/tmp/eval_out" in msg for msg in logged)
 
-    train_runner = EmbodiedRunner(
+    train_runner = build_local_embodied_runner(
+        EmbodiedRunner,
         cfg,
         actor=None,
         rollout=_FakeRollout(),
         env=_FakeEnv(({"normalized_return": 0.80}, None)),
-        create_channels=False,
-        start_log_thread=False,
         logger=fake_logger,
     )
     train_runner.global_step = 2000
     assert train_runner.evaluate() == {"normalized_return": 0.80}
     assert train_runner.env.calls == [((0,), 1, 2000)]
 
-    fallback_runner = EmbodiedEvalRunner(
+    fallback_runner = build_local_embodied_runner(
+        EmbodiedEvalRunner,
         cfg,
         rollout=_FakeRollout(),
         env=_FakeEnv(None),
-        create_channels=False,
         logger=fake_logger,
     )
     assert fallback_runner.evaluate()["success_once"] == pytest.approx(0.5)
