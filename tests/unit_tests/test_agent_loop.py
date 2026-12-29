@@ -30,6 +30,7 @@ import pytest
 from omegaconf import OmegaConf
 
 from rlinf.data.schema import DiscardedGroup
+from rlinf.scheduler import ErrorPolicy
 from rlinf.workers.agent.agent_loop import (
     AgentLoopWorker,
     GroupDiscarded,
@@ -715,23 +716,29 @@ class TestVllmServerWeightSync:
             with pytest.raises(StopIteration):
                 runner.run()
         assert runner._rollout_loaded_versions == {0: 3, 1: 3}
-        # Record completions, so dispatch without waiting would fail the test.
-        assert [call[0] for call in groups.mock_calls if call[0].endswith(".wait")] == [
-            "servers.pause_generation().wait",
-            "actor.sync_model_to_rollout().wait",
-            "servers.sync_model_from_actor().wait",
-            "servers.continue_generation().wait",
-            "buffer.set_loaded_versions().wait",
-            "session.set_loaded_versions().wait",
+        # Only the two weight update calls bypass failover and return failures
+        # to the runner. The injected exit must still wait for server shutdown.
+        assert groups.mock_calls == [
+            mock.call.servers.pause_generation("retract"),
+            mock.call.servers.pause_generation().wait(),
+            mock.call.actor.on_error(ErrorPolicy.RAISE),
+            mock.call.actor.on_error().sync_model_to_rollout(version=3),
+            mock.call.actor.on_error().sync_model_to_rollout().wait(),
+            mock.call.servers.on_error(ErrorPolicy.RAISE),
+            mock.call.servers.on_error().sync_model_from_actor(version=3),
+            mock.call.servers.on_error().sync_model_from_actor().wait(),
+            mock.call.servers.continue_generation(),
+            mock.call.servers.continue_generation().wait(),
+            mock.call.buffer.set_loaded_versions({0: 3, 1: 3}),
+            mock.call.buffer.set_loaded_versions().wait(),
+            mock.call.session.set_loaded_versions({0: 3, 1: 3}),
+            mock.call.session.set_loaded_versions().wait(),
+            mock.call.session.stop(),
+            mock.call.session.stop().wait(),
+            mock.call.session.execute_on().wait_until_stopped().wait(),
+            mock.call.servers.stop(),
+            mock.call.servers.stop().wait(),
         ]
-        groups.servers.pause_generation.assert_called_once_with("retract")
-        groups.actor.sync_model_to_rollout.assert_called_once_with(version=3)
-        groups.servers.sync_model_from_actor.assert_called_once_with(version=3)
-        groups.actor.del_reshard_state_dict.assert_not_called()
-        groups.servers.finish_weight_update.assert_not_called()
-        groups.servers.start_weight_update.assert_not_called()
-        groups.session.set_loaded_versions.assert_called_once_with({0: 3, 1: 3})
-        groups.buffer.set_loaded_versions.assert_called_once_with({0: 3, 1: 3})
 
     def test_handshake_failure_prevents_publication(self, runner):
         runner, groups = runner
@@ -761,8 +768,8 @@ class TestVllmServerWeightSync:
         groups.reset_mock()
         failure = {
             "pause": groups.servers.pause_generation,
-            "transfer": groups.actor.sync_model_to_rollout,
-            "readback": groups.servers.sync_model_from_actor,
+            "transfer": groups.actor.on_error.return_value.sync_model_to_rollout,
+            "readback": groups.servers.on_error.return_value.sync_model_from_actor,
             "resume": groups.servers.continue_generation,
             "buffer": groups.buffer.set_loaded_versions,
             "publish": groups.session.set_loaded_versions,
@@ -772,6 +779,8 @@ class TestVllmServerWeightSync:
         runner.max_steps = 2
         with pytest.raises(RuntimeError, match="injected failure"):
             runner.run()
+        groups.session.stop.return_value.wait.assert_called_once_with()
+        groups.servers.stop.return_value.wait.assert_called_once_with()
         if stage in ("pause", "transfer", "readback"):
             groups.servers.continue_generation.assert_not_called()
         if stage not in ("buffer", "publish"):

@@ -20,7 +20,7 @@ from typing import Any
 
 from omegaconf import DictConfig, OmegaConf
 
-from rlinf.scheduler import Cluster, Worker, WorkerGroup
+from rlinf.scheduler import Cluster, ErrorPolicy, Worker, WorkerGroup
 from rlinf.scheduler.manager import ConnectionManager, WorkerAddress, WorkerManager
 from rlinf.utils.logging import get_logger
 from rlinf.utils.placement import ModelParallelComponentPlacement
@@ -229,8 +229,12 @@ class VLLMServerWorker(Worker):
         cls, actor: Any, rollout_target: Any, version: int
     ) -> None:
         """Push weights directly through WTE, then verify the committed version."""
-        actor.sync_model_to_rollout(version=version).wait()
-        rollout_target.sync_model_from_actor(version=version).wait()
+        # A partially applied update cannot be retried safely. Return failures
+        # to the runner so it can stop the managed servers before Ray exits.
+        actor.on_error(ErrorPolicy.RAISE).sync_model_to_rollout(version=version).wait()
+        rollout_target.on_error(ErrorPolicy.RAISE).sync_model_from_actor(
+            version=version
+        ).wait()
 
 
 def connect_session_server(

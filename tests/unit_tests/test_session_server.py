@@ -14417,6 +14417,7 @@ class TestTieredPayloadOffload:
         """A failed initial transfer leaves vLLM paused until the runner stops it."""
         pytest.importorskip("pandas", exc_type=ImportError)
         from rlinf.runners.async_agent_runner import AsyncAgentRunner
+        from rlinf.scheduler import ErrorPolicy
         from rlinf.utils.distributed import ScopedTimer
         from rlinf.utils.timers import Timer
         from rlinf.workers.rollout.vllm.server_worker import VLLMServerWorker
@@ -14441,9 +14442,14 @@ class TestTieredPayloadOffload:
         runner._rollout_worker_cls = VLLMServerWorker
         runner._rollout_loaded_versions = {0: 0}
         runner.pause_mode = "retract"
-        runner.actor = SimpleNamespace(
-            sync_model_to_rollout=lambda version: rpc("transfer", transfer_error)
-        )
+
+        def actor_on_error(policy: ErrorPolicy) -> SimpleNamespace:
+            assert policy is ErrorPolicy.RAISE
+            return SimpleNamespace(
+                sync_model_to_rollout=lambda version: rpc("transfer", transfer_error)
+            )
+
+        runner.actor = SimpleNamespace(on_error=actor_on_error)
         runner.rollout = SimpleNamespace(
             pause_generation=lambda mode: rpc("pause"),
             continue_generation=lambda: rpc("resume"),
