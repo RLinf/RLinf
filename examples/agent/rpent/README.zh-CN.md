@@ -97,7 +97,7 @@ RLinf 每 13 步保存一次 checkpoint。请为 Stage 2 保留完整的 `$RPENT
 
 ## Stage 2
 
-从你保存的 **Stage 1 第 65 步 checkpoint** 续训 135 步（第 66–200 步）。表 8 列出了 7 个仿真器每步的采样组数范围。[论文中的 Stage 2](../../../README.zh-CN.md#论文结果) 从另一次 Stage 1 训练的第 65 步续训。
+从 **Stage 1 第 65 步的 checkpoint** 续训 135 步（第 66–200 步）。表 8 列出了 7 个仿真器每步的采样组数范围。
 
 [第二阶段](config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) 保留第一阶段的 5 份数据，新增 LIBERO-10（Long）、RoboPaint S2、RoboTwin 2.0 和 RoboDojo，共 **332 项任务、13,890 个场景**。按 [RPent 说明](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#stage-2) 准备两个新增仿真器和 RoboTwin 的 2,000 条训练种子表，再在头节点运行以下命令。
 

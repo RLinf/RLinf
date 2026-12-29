@@ -97,7 +97,7 @@ For [evaluation](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/
 
 ## Stage 2
 
-Continue from **your step 65 checkpoint** for 135 more updates (steps 66–200). The seven simulators use the group quotas in Table 8. For [Table 2](../../../README.md#paper-results), we continued from step 65 of a separate Stage 1 run.
+Resume training from the **Stage 1 checkpoint at step 65** for 135 more updates (steps 66–200). Table 8 lists the minimum and maximum number of groups per update for each of the seven simulators.
 
 [Stage 2](config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) keeps all five splits and adds LIBERO-10 (Long), RoboPaint S2, RoboTwin 2.0 and RoboDojo for **332 tasks and 13,890 scenarios**. [Install the two additional simulators and supply the 2,000-entry RoboTwin training split](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#stage-2), then run this on the head.
 
