@@ -300,7 +300,6 @@ class EmbodiedEntry:
             if part is not None and part.next_obs is not None:
                 part.next_obs = decompress_obs(part.next_obs)
 
-        observation_value = None
         reply_actions: Optional[torch.Tensor] = None
         if not policy_input.is_last:
             version = float(self._get_min_loaded_version() or 0)
@@ -314,8 +313,6 @@ class EmbodiedEntry:
                     routing_key=routing_key,
                     caller_rank=caller_rank,
                 )
-                if self.adapter.can_reuse_observation_value:
-                    observation_value = result.get("prev_values")
                 logprobs = result["prev_logprobs"] if self._collect_prev_infos else None
                 output = PolicyOutput(
                     forward_inputs=result["forward_inputs"],
@@ -346,7 +343,6 @@ class EmbodiedEntry:
         await self._publish_env_parts(
             policy_input,
             payload_writer,
-            observation_value=observation_value,
             stage_id=stage_id,
             routing_key=routing_key,
             caller_rank=caller_rank,
@@ -362,7 +358,6 @@ class EmbodiedEntry:
         policy_input: PolicyInput,
         payload_writer: Any,
         *,
-        observation_value: Optional[torch.Tensor] = None,
         stage_id: Optional[int] = None,
         routing_key: Optional[int] = None,
         caller_rank: Optional[int] = None,
@@ -387,15 +382,7 @@ class EmbodiedEntry:
                 continue
             next_obs = part.next_obs if part.next_obs is not None else obs
             final_values = None
-            if (
-                part.requires_inference
-                and part.next_obs is None
-                and len(policy_input.env_parts) == 1
-                and observation_value is not None
-            ):
-                # No reset observation overrides the exact batch just scored.
-                final_values = observation_value
-            elif part.requires_inference:
+            if part.requires_inference:
                 if next_obs is None:
                     raise ValueError(
                         "Terminal inference requires a post-action observation"

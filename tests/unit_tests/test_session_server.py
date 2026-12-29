@@ -3515,19 +3515,8 @@ def test_embodied_entry_direct_sharding_uses_explicit_context_and_no_private_obs
     assert clients[0].calls[0][2:] == (True, False)
 
 
-@pytest.mark.parametrize(
-    "reuse, override, expected_calls, expected_values",
-    [
-        (False, False, 3, [[0.5], [1.0]]),
-        (True, False, 2, [[0.5], [1.0]]),
-        (True, True, 3, [[3.0], [4.0]]),
-    ],
-)
-def test_embodied_entry_train_emits_parts_and_runs_bootstrap_only_when_required(
-    reuse, override, expected_calls, expected_values
-):
+def test_embodied_entry_train_emits_parts_and_runs_bootstrap_only_when_required():
     adapter = _DemoAdapter()
-    adapter.can_reuse_observation_value = reuse
     client = _FakeHTTPClient(0)
     actor_channel = _MemoryChannel()
     cfg = OmegaConf.create({"rollout": {"collect_prev_infos": True}})
@@ -3573,18 +3562,6 @@ def test_embodied_entry_train_emits_parts_and_runs_bootstrap_only_when_required(
         assert client.calls[0][0] == "/v1/train"
         assert client.calls[0][2:] == (False, True)
 
-        # Reuse requires an opt-in critic and exactly the same observation.
-        policy_in.env_parts = [
-            EnvPart(
-                sources=[source0],
-                transition=EnvTransition(rewards=torch.ones(2, 1)),
-                next_obs={"ids": torch.tensor([6, 8])} if override else None,
-                requires_inference=True,
-            )
-        ]
-        await entry.handle_train_request(policy_in, writer)
-        assert len(client.calls) == expected_calls
-
         # Final step (is_last=True) with EnvPart requiring bootstrap inference.
         env_part_boot = EnvPart(
             sources=[source0],
@@ -3601,7 +3578,7 @@ def test_embodied_entry_train_emits_parts_and_runs_bootstrap_only_when_required(
         )
         final_reply = await entry.handle_train_request(final_in, writer)
         assert final_reply is None
-        assert len(client.calls) == expected_calls + 1
+        assert len(client.calls) == 2
 
         await writer.flush()
         emitted = [item for _, item in actor_channel.items]
@@ -3609,10 +3586,9 @@ def test_embodied_entry_train_emits_parts_and_runs_bootstrap_only_when_required(
         assert emitted[0].output.versions.unique().tolist() == [7.0]
         assert isinstance(emitted[1], EnvPart)
         assert emitted[1].final_prev_values is None
-        assert emitted[3].final_prev_values.tolist() == expected_values
-        assert emitted[3].bootstrap_values.tolist() == expected_values
-        assert emitted[4].final_prev_values.tolist() == [[4.0], [5.0]]
-        assert emitted[4].bootstrap_values.tolist() == [[4.0], [5.0]]
+        assert isinstance(emitted[2], EnvPart)
+        assert emitted[2].final_prev_values.tolist() == [[4.0], [5.0]]
+        assert emitted[2].bootstrap_values.tolist() == [[4.0], [5.0]]
         assert failures == []
         await writer.aclose()
 
