@@ -2,9 +2,11 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Paper results](../../../README.md#paper-results) · [Evaluate on four benchmarks](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#four-benchmark-evaluation)
 
-Train [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) for **65 steps** on LIBERO, RoboLab-120, ManiSkill 3, Meta-World and ArkPaint (RoboPaint in the code) with the [Stage 1 configuration](config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml). Evaluate the checkpoint or [continue to step 200](#stage-2).
+Train [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) for **65 updates** with the [five-simulator configuration](config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml). You can then evaluate your checkpoint or [continue to step 200](#stage-2).
 
-Both stages use **128 H100s on 16 training nodes** and **64 H100s on 8 simulator nodes**. Only the training nodes join the Ray cluster. Mount the workspace at the same path on all nodes. Check [SAM 3 access and Isaac Sim assets](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#required-assets) before you start. Stage 2 also requires a separate [RoboTwin training seed list](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#stage-2). Stage 1 and evaluation do not need it.
+To try the released weights, skip training and [run two LIBERO episodes](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#quick-start) with [Stage 1 · step 65](https://huggingface.co/RLinf/RUA-R1-Stage1) or [Stage 2 · step 200](https://huggingface.co/RLinf/RUA-R1).
+
+Both stages use **128 H100s on 16 training nodes** and **64 H100s on 8 simulator nodes**. Only the training nodes join the Ray cluster. Mount the workspace at the same path on all nodes. Check [SAM 3 access and Isaac Sim assets](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#required-assets) before you start. Only Stage 2 requires a separate [RoboTwin training seed list](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#stage-2).
 
 ## 1. Set up training
 
@@ -34,14 +36,23 @@ hf download Qwen/Qwen3.8-27B --local-dir "$RPENT_ROOT/models/Qwen3.8-27B"
 
 ## 2. Prepare the five training splits
 
-Follow the [RPent setup](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#prepare-the-simulator-nodes) through both Stage 1 sections, then [generate the RoboPaint images](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#robopaint-training-images). In the training shell, run the [data script](prepare_rua_r1.sh) for the tasks and seeds in Table 8.
+Follow the [RPent setup](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#prepare-the-simulator-nodes) through both Stage 1 sections, then [generate the RoboPaint images](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#robopaint-training-images). In the training shell, run the [data script](prepare_rua_r1.sh) to generate the five splits.
 
 ```bash
 cd "$RPENT_ROOT/repos/RLinf"
 bash examples/agent/rpent/prepare_rua_r1.sh stage1
 ```
 
-The script writes JSONL files and manifests to `$RPENT_ROOT/data` and checks the size of each split.
+The script writes JSONL files and manifests to `$RPENT_ROOT/data` and checks the scenario counts in Table 8.
+
+| Stage 1 simulator | Tasks | Scenarios |
+| --- | ---: | ---: |
+| LIBERO | 30 | 1,500 |
+| RoboLab-120 | 120 | 2,400 |
+| ManiSkill 3 | 22 | 1,100 |
+| Meta-World | 45 | 2,250 |
+| ArkPaint (`robopaint`) | 1 | 400 |
+| **Total** | **218** | **7,650** |
 
 ## 3. Start the simulators and Ray
 
@@ -78,15 +89,17 @@ bash examples/agent/rpent/run_train.sh \
   runner.experiment_name=rua-stage1
 ```
 
-RLinf saves a checkpoint every 13 steps. At step 65, check for `data/data.pt` and `actor/hf_checkpoint/` under `$RPENT_ROOT/runs/rua-stage1/checkpoints/global_step_65/`. Use `actor/hf_checkpoint/` for [evaluation](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#four-benchmark-evaluation).
+RLinf saves a checkpoint every 13 steps. Keep the full `$RPENT_ROOT/runs/rua-stage1/checkpoints/global_step_65/` directory for Stage 2. Check that it contains `data/data.pt` and `actor/hf_checkpoint/`.
+
+For [evaluation](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#choose-a-checkpoint), use `actor/hf_checkpoint/` or the released BF16 weights. These weights alone lack the optimizer state needed to resume training.
 
 **Resume after interruption** · Repeat the same command with `runner.resume_dir=auto` to load the latest checkpoint with both `actor/` and `data/data.pt`. Without a complete checkpoint, training starts from the base model.
 
 ## Stage 2
 
-Resume from **your step 65 checkpoint**. This guide uses the group quotas in the last column of Table 8 for steps 66–200. For the Stage 2 result in [Table 2](../../../README.md#paper-results), we resumed at step 65 of a separate five-simulator run.
+Continue from **your step 65 checkpoint** for 135 more updates (steps 66–200). The seven simulators use the group quotas in Table 8. For [Table 2](../../../README.md#paper-results), we continued from step 65 of a separate Stage 1 run.
 
-[Stage 2](config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) keeps all five splits and adds LIBERO-10 (Long), RoboPaint S2, RoboTwin 2.0 and RoboDojo for **13,890 scenes**. [Install the two additional simulators and supply the 2,000-entry RoboTwin training split](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#stage-2), then run this on the head.
+[Stage 2](config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) keeps all five splits and adds LIBERO-10 (Long), RoboPaint S2, RoboTwin 2.0 and RoboDojo for **332 tasks and 13,890 scenarios**. [Install the two additional simulators and supply the 2,000-entry RoboTwin training split](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#stage-2), then run this on the head.
 
 ```bash
 cd "$RPENT_ROOT/repos/RLinf"

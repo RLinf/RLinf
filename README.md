@@ -4,11 +4,11 @@
 
 # RUA-R1: Scaling Reinforcement Learning across Heterogeneous Simulators for Robot-Use Agents
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [Project](https://rua-r1.github.io) · [Quick Start](#quick-start) · [Checkpoints and results](#paper-results) · [Cite RUA-R1](https://rua-r1.github.io/#citation)
+[English](README.md) · [简体中文](README.zh-CN.md) · [Project](https://rua-r1.github.io) · [arXiv](https://arxiv.org/abs/2612.41437) · [Hugging Face](https://huggingface.co/collections/RLinf/rua-r1-6b2cfa2f56c128bcc099da37) · [Quick Start](#quick-start) · [Results](#paper-results)
 
-We trained **RUA-R1** from Qwen3.8-27B with online reinforcement learning across 13,890 scenarios in seven simulators, without robot demonstrations or supervised fine-tuning. RUA-Infra schedules rollouts across simulators.
+We trained **RUA-R1** from Qwen3.8-27B using online reinforcement learning, without robot demonstrations or supervised fine-tuning. Training covered 13,890 scenarios across 332 tasks, seven simulators and ten robot embodiments.
 
-![RUA-R1 architecture and results. Training expands from five to seven simulators before zero-shot transfer to physical robots.](https://raw.githubusercontent.com/rua-r1/rua-r1.github.io/f437f2a2ac365651d8cad020795cb50f28f67d84/assets/figures/overview.png)
+![RUA-R1 architecture and results. Training expands from five to seven simulators before zero-shot transfer to physical robots.](https://raw.githubusercontent.com/rua-r1/rua-r1.github.io/4f469670bfe6e1296e230c7e83bcd7399eca8e83/assets/figures/overview.png)
 
 ## Quick Start
 
@@ -28,7 +28,7 @@ Use the `reproduce/rua-r1` branch of both repositories. [RLinf](https://github.c
 | --- | --- | --- |
 | Updates | 1–65 | 66–200 |
 | Simulators | LIBERO, RoboLab-120, ManiSkill 3, Meta-World, ArkPaint (`robopaint`) | All five plus RoboTwin 2.0 and RoboDojo |
-| Training scenarios | 7,650 | 13,890 |
+| Tasks / scenarios | 218 / 7,650 | 332 / 13,890 |
 | Task sampling | Uniform within each simulator | Frontier sampling |
 | Checkpoints | Every 13 steps | Every 10 steps |
 
@@ -38,33 +38,40 @@ Both configurations use 128 groups of 8 episodes per update and a constant learn
 
 ## Paper Results
 
-[Table 2](https://rua-r1.github.io/#results) averages eight success rates (%) and the ArkPaint visual similarity score (0–100) with equal weight. The four-benchmark report averages success rates on LIBERO, LIBERO-PRO, RoboLab-120 and RoboTwin 2.0.
+[Table 2](https://rua-r1.github.io/#results) gives equal weight to eight success rates (%) and the ArkPaint visual similarity score (0–100). The four-benchmark evaluation reports the mean success rate across LIBERO, LIBERO-PRO, RoboLab-120 and RoboTwin 2.0.
 
-| Weights | Training step | Simulators | Nine-benchmark average |
-| --- | ---: | ---: | ---: |
-| [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) + RUA-Harness | 0 | 0 | 19.7 |
-| [RUA-R1-Stage1](https://huggingface.co/RLinf/RUA-R1-Stage1) | [65](examples/agent/rpent/config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml) | 5 | 52.2 |
-| [RUA-R1](https://huggingface.co/RLinf/RUA-R1) | [200](examples/agent/rpent/config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) | 7 | **57.3** |
-
-For Stage 2, we resumed training from the step 65 checkpoint of a separate five-simulator run.
+| Weights | Step | Simulators | LIBERO (ID) | LIBERO-PRO (OOD) | 9-benchmark avg. |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) + RUA-Harness | 0 | 0 | 13.0% | 15.0% | 19.7 |
+| [RUA-R1-Stage1](https://huggingface.co/RLinf/RUA-R1-Stage1) | [65](examples/agent/rpent/config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml) | 5 | 78.5% | 73.2% | 52.2 |
+| [RUA-R1](https://huggingface.co/RLinf/RUA-R1) | [200](examples/agent/rpent/config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) | 7 | **89.0%** | **83.8%** | **57.3** |
 
 ### Simulator Scaling
 
-Table 4 compares the Spatial, Object and Goal suites of LIBERO (150 ID episodes) and LIBERO-PRO (590 OOD episodes). Table 2 also includes LIBERO-10.
+Table 4 compares only the Spatial, Object and Goal suites (150 LIBERO episodes and 590 LIBERO-PRO episodes). Table 2 also includes LIBERO-10.
 
-| Training configuration | Checkpoint steps | Training scenarios |
-| --- | ---: | ---: |
-| [1-Sim](examples/agent/rpent/config/ablations/train_qwen3.8_27b_rpent_async_grpo_stage1_1env_libero_rua_r1_128gpu.yaml) | 65 | 1,500 |
-| [2-Sim](examples/agent/rpent/config/ablations/train_qwen3.8_27b_rpent_async_grpo_stage1_2env_libero_robodojo2_rua_r1_128gpu.yaml) | 65 | 1,818 |
-| [5-Sim](examples/agent/rpent/README.md#simulator-scaling) | 65, 104, 130 | 7,650 |
-| [7-Sim](examples/agent/rpent/README.md#stage-2) | 200 | 13,890 |
+| Training | Step | Scenarios | LIBERO (ID) | LIBERO-PRO (OOD) |
+| --- | ---: | ---: | ---: | ---: |
+| [1-Sim](examples/agent/rpent/config/ablations/train_qwen3.8_27b_rpent_async_grpo_stage1_1env_libero_rua_r1_128gpu.yaml) | 65 | 1,500 | 93.3% | 85.1% |
+| [2-Sim](examples/agent/rpent/config/ablations/train_qwen3.8_27b_rpent_async_grpo_stage1_2env_libero_robodojo2_rua_r1_128gpu.yaml) | 65 | 1,818 | 93.3% | 86.6% |
+| [5-Sim](examples/agent/rpent/README.md#simulator-scaling) | 65 | 7,650 | 92.7% | 84.9% |
+| [5-Sim](examples/agent/rpent/README.md#simulator-scaling) | 104 | 7,650 | 95.3% | 89.5% |
+| [5-Sim](examples/agent/rpent/README.md#simulator-scaling) | 130 | 7,650 | 98.7% | 89.7% |
+| [7-Sim](examples/agent/rpent/README.md#stage-2) | 200 | 13,890 | 93.3% | 90.7% |
 
 [RLinf docs](https://rlinf.readthedocs.io/en/latest/) · [RPent docs](https://rpent.readthedocs.io/en/latest/) · [WeChat](https://github.com/RLinf/misc/blob/main/pic/wechat.jpg?raw=true) · [Slack](https://github.com/RLinf/misc/blob/main/pic/slack.jpg?raw=true) · [Discord](https://github.com/RLinf/misc/blob/main/pic/discord.jpg?raw=true)
 
 <details>
-<summary>Cite the underlying frameworks</summary>
+<summary>Cite RUA-R1 and the underlying frameworks</summary>
 
 ```bibtex
+@article{xu2026ruar1,
+  title={RUA-R1: Scaling Reinforcement Learning across Heterogeneous Simulators for Robot-Use Agents},
+  author={Xu, Zhexuan and Yan, Yuchen and Li, Zuojun and Cheng, Ke and Peng, Changwei and Lin, Hao and Zhu, Chunyang and Guo, Zhen and Huang, Zhanpeng and Jia, Ranwen and Shen, Caizimu and Zhang, Jialin and Fu, Xu and Ke, Lei and Chen, Zhijun and Li, Yanghao and Tang, Wenhao and Li, Wenbo and Chen, Yinuo and Yao, Qi and Yang, Ke and Wang, Weiyang and Liu, Shengbang and Chen, Yufan and Yu, Haoyang and Li, Tianlin and Zhang, Quanlu and Li, Boxun and Gao, Feng and Yu, Chao and Wang, Yu},
+  journal={arXiv preprint arXiv:2612.41437},
+  year={2026}
+}
+
 @article{yu2025rlinf,
   title={RLinf: Flexible and Efficient Large-scale Reinforcement Learning via Macro-to-Micro Flow Transformation},
   author={Yu, Chao and Wang, Yuanqing and Guo, Zhen and Lin, Hao and Xu, Si and Zang, Hongzhi and Zhang, Quanlu and Wu, Yongji and Zhu, Chunyang and Hu, Junhao and others},

@@ -2,9 +2,11 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [论文结果](../../../README.zh-CN.md#论文结果) · [四项评测](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#four-benchmark-evaluation)
 
-从 [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) 开始，用 [Stage 1 配置](config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml) 在 LIBERO、RoboLab-120、ManiSkill 3、Meta-World 和 ArkPaint（代码中称 RoboPaint）上训练 **65 步**。保存的 checkpoint 可直接评测，也可以[继续训练到第 200 步](#stage-2)。
+按 [Stage 1 配置](config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml) 在 5 个仿真器上从 [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) 开始训练 **65 步**。完成后可以评测模型，或[续训到第 200 步](#stage-2)。
 
-两个阶段都用 **16 台训练机（128 张 H100）** 和 **8 台仿真机（64 张 H100）**。只有训练机加入 Ray 集群。所有节点都要把共享目录挂载到相同路径。开始前先确认 [SAM 3 权限和 Isaac Sim 资源](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#required-assets)。Stage 2 另需自备 [RoboTwin 训练种子表](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#stage-2)。Stage 1 和评测不需要这份表。
+只想试用模型，可以直接用 [Stage 1（第 65 步）](https://huggingface.co/RLinf/RUA-R1-Stage1) 或 [Stage 2（第 200 步）](https://huggingface.co/RLinf/RUA-R1) 的权重[在 LIBERO 上试跑 2 个回合](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#quick-start)。
+
+两个阶段都用 **16 台训练机（128 张 H100）** 和 **8 台仿真机（64 张 H100）**。只有训练机加入 Ray 集群。所有节点都要把共享目录挂载到相同路径。开始前先确认 [SAM 3 权限和 Isaac Sim 资源](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#required-assets)。仅 Stage 2 需要另备 [RoboTwin 训练种子表](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#stage-2)。
 
 ## 1. 准备训练环境
 
@@ -34,14 +36,23 @@ hf download Qwen/Qwen3.8-27B --local-dir "$RPENT_ROOT/models/Qwen3.8-27B"
 
 ## 2. 准备 5 个环境的训练数据
 
-按 [RPent 安装说明](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#prepare-the-simulator-nodes) 完成公共步骤和两个 Stage 1 小节，再[生成 RoboPaint 参考图](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#robopaint-training-images)。回到训练终端运行[数据脚本](prepare_rua_r1.sh)，它按表 8 设置任务和种子范围。
+按 [RPent 安装说明](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#prepare-the-simulator-nodes) 完成公共步骤和两个 Stage 1 小节，再[生成 RoboPaint 参考图](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#robopaint-training-images)。回到训练终端运行[数据脚本](prepare_rua_r1.sh)。
 
 ```bash
 cd "$RPENT_ROOT/repos/RLinf"
 bash examples/agent/rpent/prepare_rua_r1.sh stage1
 ```
 
-脚本会在 `$RPENT_ROOT/data` 下生成 JSONL 文件和校验清单，并逐项检查场景数。
+脚本将 JSONL 文件和数据清单写入 `$RPENT_ROOT/data`，并按表 8 校验各仿真器的场景数。
+
+| Stage 1 仿真器 | 任务数 | 场景数 |
+| --- | ---: | ---: |
+| LIBERO | 30 | 1,500 |
+| RoboLab-120 | 120 | 2,400 |
+| ManiSkill 3 | 22 | 1,100 |
+| Meta-World | 45 | 2,250 |
+| ArkPaint（`robopaint`） | 1 | 400 |
+| **合计** | **218** | **7,650** |
 
 ## 3. 启动仿真服务和 Ray
 
@@ -78,15 +89,17 @@ bash examples/agent/rpent/run_train.sh \
   runner.experiment_name=rua-stage1
 ```
 
-RLinf 每 13 步保存一次 checkpoint。第 65 步保存完成后，`$RPENT_ROOT/runs/rua-stage1/checkpoints/global_step_65/` 下应有 `data/data.pt` 和 `actor/hf_checkpoint/`。用后者[评测四项基准](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#four-benchmark-evaluation)。
+RLinf 每 13 步保存一次 checkpoint。请为 Stage 2 保留完整的 `$RPENT_ROOT/runs/rua-stage1/checkpoints/global_step_65/` 目录，确认其中有 `data/data.pt` 和 `actor/hf_checkpoint/`。
+
+[评测](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#choose-a-checkpoint)可用 `actor/hf_checkpoint/` 或 Hugging Face 上的 BF16 权重。单独下载的权重不含续训所需的优化器状态。
 
 **中断后恢复训练**时，保留原配置和实验名，在训练命令末尾加上 `runner.resume_dir=auto`。它会读取最近一个同时包含 `actor/` 和 `data/data.pt` 的完整 checkpoint。找不到时会从基座模型开始。
 
 ## Stage 2
 
-从刚保存的第 65 步 checkpoint 续训。这里第 66–200 步统一采用表 8 最后一列的配额。[论文表 2](../../../README.zh-CN.md#论文结果) 中的 Stage 2 用的是另一次五环境训练在第 65 步保存的 checkpoint。
+从你保存的 **Stage 1 第 65 步 checkpoint** 续训 135 步（第 66–200 步）。表 8 列出了 7 个仿真器每步的采样组数范围。[论文中的 Stage 2](../../../README.zh-CN.md#论文结果) 从另一次 Stage 1 训练的第 65 步续训。
 
-[第二阶段](config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) 保留第一阶段的 5 份数据，新增 LIBERO-10（Long）、RoboPaint S2、RoboTwin 2.0 和 RoboDojo，共 **13,890 个场景**。按 [RPent 说明](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#stage-2) 准备两个新增仿真器和 RoboTwin 的 2,000 条训练种子表，再在头节点运行以下命令。
+[第二阶段](config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) 保留第一阶段的 5 份数据，新增 LIBERO-10（Long）、RoboPaint S2、RoboTwin 2.0 和 RoboDojo，共 **332 项任务、13,890 个场景**。按 [RPent 说明](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#stage-2) 准备两个新增仿真器和 RoboTwin 的 2,000 条训练种子表，再在头节点运行以下命令。
 
 ```bash
 cd "$RPENT_ROOT/repos/RLinf"
