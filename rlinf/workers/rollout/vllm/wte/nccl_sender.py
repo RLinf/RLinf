@@ -334,6 +334,11 @@ class NcclWteSender:
             raise RuntimeError("Cannot reuse an NCCL sender")
         if not clients or workers_per_server < 1:
             raise ValueError("Expected at least one server and a positive worker count")
+        if os.environ.get("NCCL_COMM_BLOCKING") == "1":
+            raise ValueError(
+                "NCCL_COMM_BLOCKING=1 disables WTE timeout handling. "
+                "Unset NCCL_COMM_BLOCKING or set it to 0 on the trainer."
+            )
         validate_cuda_device(self.device_index)
         with Worker.torch_platform.device(self.device_index):
             uid = _NcclUniqueId()

@@ -256,6 +256,15 @@ def test_nccl_wte_sender_path_resolution_and_mocked_init(
         second.post_collective = AsyncMock(return_value={})
         with pytest.raises(ValueError, match="positive worker count"):
             sender.init_group([fake_cli], 0)
+
+        monkeypatch.setenv("NCCL_COMM_BLOCKING", "1")
+        with pytest.raises(ValueError, match="NCCL_COMM_BLOCKING=1"):
+            sender.init_group([fake_cli, second], 2)
+        fake_cli.post_collective.assert_not_called()
+        second.post_collective.assert_not_called()
+        mock_cdll.ncclCommInitRankConfig.assert_not_called()
+
+        monkeypatch.setenv("NCCL_COMM_BLOCKING", "0")
         sender.init_group([fake_cli, second], 2)
         assert sender.is_initialized
         init_payload = fake_cli.post_collective.call_args.args[1]["init_info"]
