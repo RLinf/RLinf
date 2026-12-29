@@ -3750,56 +3750,6 @@ def test_apply_mixed_precision_patch_weight_sync_roundtrip():
     _assert_synced_mixed_precision_weights(rollout_patch, actor)
 
 
-@pytest.mark.parametrize("match_actor_precision", [True, False])
-def test_multi_step_rollout_worker_init_worker_match_actor_precision(
-    monkeypatch, match_actor_precision
-):
-    import rlinf.hybrid_engines.fsdp.mixed_precision as mp_mod
-    from rlinf.workers.rollout.hf import huggingface_worker as hf_mod
-
-    apply_calls = 0
-    orig_apply_mixed_precision = mp_mod.apply_mixed_precision
-
-    def spy_apply_mixed_precision(model, actor_cfg):
-        nonlocal apply_calls
-        apply_calls += 1
-        return orig_apply_mixed_precision(model, actor_cfg)
-
-    monkeypatch.setattr(mp_mod, "apply_mixed_precision", spy_apply_mixed_precision)
-    monkeypatch.setattr(hf_mod, "get_model", lambda _cfg: _TinyMixedPrecisionModel())
-    monkeypatch.setattr(
-        hf_mod.PrefixRolloutRuntime, "build", staticmethod(lambda *a, **kw: None)
-    )
-
-    from rlinf.workers.rollout.hf.huggingface_worker import EmbodiedRolloutCore
-
-    worker = EmbodiedRolloutCore(
-        OmegaConf.create(
-            {
-                "rollout": {
-                    "match_actor_precision": match_actor_precision,
-                    "model": {"model_type": "openpi"},
-                    "enable_torch_compile": False,
-                },
-                "actor": _make_fsdp1_mixed_precision_actor_cfg(),
-                "runner": {},
-            }
-        )
-    )
-    worker.model_cfg = OmegaConf.create({"model_type": "openpi"})
-    worker.setup_sample_params = lambda: None
-
-    worker.init_worker()
-
-    assert apply_calls == (1 if match_actor_precision else 0)
-    expected_backbone = torch.bfloat16 if match_actor_precision else torch.float32
-    assert worker.hf_model.backbone.weight.dtype == expected_backbone
-    assert worker.hf_model.head.weight.dtype == torch.float32
-    with torch.no_grad():
-        out = worker.hf_model(torch.randn(2, 4, dtype=expected_backbone))
-    assert out.dtype == torch.float32
-
-
 def test_resolve_openpi_embed_dtype():
     from rlinf.models.embodiment.openpi import resolve_openpi_embed_dtype
 

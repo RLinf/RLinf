@@ -301,6 +301,7 @@ class WorkerReinitGuard(Worker):
     """
 
     _probe_worker_ready: bool = False
+    _probe_base_keys: frozenset[str] | None = None
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         if self._probe_worker_ready:
@@ -312,6 +313,18 @@ class WorkerReinitGuard(Worker):
     def _after_worker_init(self) -> None:
         """Hook run once right after :meth:`Worker.__init__` on probe actors."""
         return None
+
+    def _reset_probe_attrs(self) -> None:
+        """Drop scenario-added attributes while preserving post-launch ``Worker`` state."""
+        if self._probe_base_keys is None:
+            self._probe_base_keys = frozenset(self.__dict__.keys()) | {
+                "_probe_base_keys"
+            }
+            return
+        keep = self._probe_base_keys
+        for attr in list(self.__dict__.keys()):
+            if attr not in keep:
+                delattr(self, attr)
 
 
 class CpuTorchPlatform:
@@ -342,46 +355,91 @@ class CpuTorchPlatform:
         return 0
 
 
-def make_cpu_placement_cfg(overrides: dict[str, Any] | None = None) -> DictConfig:
-    """Build a minimal config whose ``component_placement`` resolves on CPU-only clusters."""
-    base: dict[str, Any] = {
-        "cluster": {
-            "num_nodes": 1,
-            "component_placement": {
-                "actor,env,rollout": {
-                    "node_group": "node",
-                    "placement": "0",
-                }
+def make_cpu_placement_cfg(
+    overrides: dict[str, Any] | DictConfig | None = None,
+    *,
+    min_num_envs: int = 1,
+) -> DictConfig:
+    """Build a minimal config whose ``component_placement`` resolves on CPU-only clusters.
+
+    Preserves ``env.train`` / ``env.eval`` absence when the caller omits them,
+    and fills only required default sub-keys when a partial block is supplied.
+    """
+    base = OmegaConf.create(
+        {
+            "cluster": {
+                "num_nodes": 1,
+                "component_placement": {
+                    "actor,env,rollout": {
+                        "node_group": "node",
+                        "placement": "0",
+                    }
+                },
             },
-        },
-        "runner": {"only_eval": False, "val_check_interval": -1},
-        "actor": {"group_name": "ActorGroup", "model": {"num_action_chunks": 1}},
-        "rollout": {
-            "group_name": "RolloutGroup",
-            "pipeline_stage_num": 1,
-            "model": {"num_action_chunks": 1},
-        },
-        "env": {
-            "group_name": "EnvGroup",
-            "train": {
-                "total_num_envs": 1,
-                "max_steps_per_rollout_epoch": 1,
-                "auto_reset": True,
-                "ignore_terminations": False,
+            "runner": {"only_eval": False, "val_check_interval": -1},
+            "actor": {"group_name": "ActorGroup", "model": {"num_action_chunks": 1}},
+            "rollout": {
+                "group_name": "RolloutGroup",
+                "pipeline_stage_num": 1,
+                "model": {"num_action_chunks": 1},
             },
-            "eval": {
-                "total_num_envs": 1,
-                "max_steps_per_rollout_epoch": 1,
-                "auto_reset": True,
-                "ignore_terminations": False,
+            "env": {"group_name": "EnvGroup"},
+            "algorithm": {"rollout_epoch": 1},
+            "weight_syncer": {
+                "type": "bucket",
+                "bucket": {
+                    "bucket_size": 1 << 20,
+                    "bucket_dtype": None,
+                    "bucket_device": "cpu",
+                },
             },
-        },
-        "algorithm": {"rollout_epoch": 1},
-    }
-    cfg = OmegaConf.create(base)
-    if overrides:
-        cfg = OmegaConf.merge(cfg, overrides)
+        }
+    )
+    if overrides is None:
+        return base
+    user_cfg = (
+        OmegaConf.create(OmegaConf.to_container(overrides, resolve=False))
+        if OmegaConf.is_config(overrides)
+        else OmegaConf.create(overrides)
+    )
+    cfg = OmegaConf.merge(base, user_cfg)
+    if (
+        OmegaConf.select(user_cfg, "env.eval", default=None) is not None
+        and OmegaConf.select(user_cfg, "runner.val_check_interval", default=None)
+        is None
+        and not cfg.runner.get("only_eval", False)
+    ):
+        cfg.runner.val_check_interval = 1
+    for split in ("train", "eval"):
+        split_cfg = cfg.env.get(split, None)
+        if split_cfg is not None and split_cfg.get("envs", None) is None:
+            if split_cfg.get("total_num_envs", None) is None:
+                split_cfg.total_num_envs = max(
+                    int(min_num_envs), int(cfg.rollout.pipeline_stage_num)
+                )
+            if split_cfg.get("max_steps_per_rollout_epoch", None) is None:
+                split_cfg.max_steps_per_rollout_epoch = 1
+            if split_cfg.get("rollout_epoch", None) is None:
+                split_cfg.rollout_epoch = 1
+            if split_cfg.get("auto_reset", None) is None:
+                split_cfg.auto_reset = True
+            if split_cfg.get("ignore_terminations", None) is None:
+                split_cfg.ignore_terminations = False
     return cfg
+
+
+class _StaticWorldSizePlacement:
+    """Minimal placement stub for CPU probe actors testing multi-rank layouts."""
+
+    def __init__(self, *, env_world_size: int = 1, rollout_world_size: int = 1) -> None:
+        self._sizes = {
+            "env": int(env_world_size),
+            "rollout": int(rollout_world_size),
+            "actor": 1,
+        }
+
+    def get_world_size(self, component: str) -> int:
+        return self._sizes.get(component, 1)
 
 
 class SingleActorProbePool:
@@ -415,6 +473,20 @@ class SingleActorProbePool:
         self._active_wg = wg
         return wg
 
+    def run(
+        self,
+        probe_cls: type,
+        init_args: tuple[Any, ...],
+        *call_args: Any,
+        **call_kwargs: Any,
+    ) -> Any:
+        """Run ``run_scenario`` on the pooled actor and re-raise errors cleanly."""
+        wg = self.get(probe_cls, *init_args)
+        status, payload = wg.run_scenario(*call_args, **call_kwargs).wait()[0]
+        if status == "err":
+            raise payload
+        return payload
+
     def close(self) -> None:
         if self._active_wg is not None:
             wg = self._active_wg
@@ -434,6 +506,7 @@ def make_probe_data_collector_cls():
 
         def _build_env(self, cfg):
             if self._probe_env is not None:
+                self._preexisting_success = 0
                 return self._probe_env
             return super()._build_env(cfg)
 
@@ -458,6 +531,7 @@ def make_probe_data_collector_cls():
             from types import SimpleNamespace
 
             orig_log_info = self.log_info
+            self._reset_probe_attrs()
             self._probe_env = (
                 env
                 if env is not None
@@ -474,8 +548,237 @@ def make_probe_data_collector_cls():
                     return await res
                 return res
             finally:
+                self._reset_probe_attrs()
                 self.log_info = orig_log_info
                 self._probe_env = None
                 self._probe_replay_buffer = None
 
     return _ProbeDataCollector
+
+
+@functools.lru_cache(maxsize=1)
+def make_probe_env_worker_cls():
+    """Return a reusable real Ray ``EnvWorker`` probe class."""
+    from rlinf.workers.env.env_worker import EnvWorker
+
+    class _ProbeEnvWorker(EnvWorker, WorkerReinitGuard):
+        def _after_worker_init(self) -> None:
+            self.torch_platform = CpuTorchPlatform()
+            self.torch_device_type = "cpu"
+
+        async def run_scenario(
+            self,
+            cfg: DictConfig | None,
+            fn,
+            *,
+            rank: int = 0,
+            world_size: int = 1,
+            cluster_node_rank: int = 0,
+            group_name: str = "EnvGroup",
+        ):
+            orig_rank = self._rank
+            orig_ws = self._world_size
+            orig_node_rank = self._cluster_node_rank
+            orig_group = self._group_name
+            orig_log_info = self.log_info
+            orig_log_warn = self.log_warning
+            orig_log_err = self.log_error
+            full_cfg = make_cpu_placement_cfg(cfg, min_num_envs=world_size)
+            self._reset_probe_attrs()
+            self._rank = int(rank)
+            self._world_size = int(world_size)
+            self._cluster_node_rank = int(cluster_node_rank)
+            self._group_name = str(group_name)
+            self.torch_platform = CpuTorchPlatform()
+            self.torch_device_type = "cpu"
+            try:
+                EnvWorker.__init__(self, full_cfg)
+                res = fn(self)
+                if inspect.isawaitable(res):
+                    res = await res
+                return ("ok", res)
+            except BaseException as exc:
+                return ("err", exc)
+            finally:
+                try:
+                    self._close_env_clients()
+                except Exception:
+                    pass
+                self._reset_probe_attrs()
+                self._rank = orig_rank
+                self._world_size = orig_ws
+                self._cluster_node_rank = orig_node_rank
+                self._group_name = orig_group
+                self.log_info = orig_log_info
+                self.log_warning = orig_log_warn
+                self.log_error = orig_log_err
+
+    return _ProbeEnvWorker
+
+
+@functools.lru_cache(maxsize=1)
+def make_probe_async_env_worker_cls():
+    """Return a reusable real Ray ``AsyncEnvWorker`` probe class."""
+    from rlinf.workers.env.async_env_worker import AsyncEnvWorker
+
+    class _ProbeAsyncEnvWorker(AsyncEnvWorker, WorkerReinitGuard):
+        def _after_worker_init(self) -> None:
+            self.torch_platform = CpuTorchPlatform()
+            self.torch_device_type = "cpu"
+
+        async def run_scenario(
+            self,
+            cfg: DictConfig | None,
+            fn,
+            *,
+            rank: int = 0,
+            world_size: int = 1,
+            cluster_node_rank: int = 0,
+        ):
+            orig_rank = self._rank
+            orig_ws = self._world_size
+            orig_node_rank = self._cluster_node_rank
+            orig_log_info = self.log_info
+            full_cfg = make_cpu_placement_cfg(cfg, min_num_envs=world_size)
+            self._reset_probe_attrs()
+            self._rank = int(rank)
+            self._world_size = int(world_size)
+            self._cluster_node_rank = int(cluster_node_rank)
+            self.torch_platform = CpuTorchPlatform()
+            self.torch_device_type = "cpu"
+            try:
+                AsyncEnvWorker.__init__(self, full_cfg)
+                res = fn(self)
+                if inspect.isawaitable(res):
+                    res = await res
+                return ("ok", res)
+            except BaseException as exc:
+                return ("err", exc)
+            finally:
+                try:
+                    self._close_env_clients()
+                except Exception:
+                    pass
+                self._reset_probe_attrs()
+                self._rank = orig_rank
+                self._world_size = orig_ws
+                self._cluster_node_rank = orig_node_rank
+                self.log_info = orig_log_info
+
+    return _ProbeAsyncEnvWorker
+
+
+@functools.lru_cache(maxsize=1)
+def make_probe_rollout_worker_cls():
+    """Return a reusable real Ray ``MultiStepRolloutWorker`` probe class."""
+    from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+
+    class _ProbeRolloutWorker(MultiStepRolloutWorker, WorkerReinitGuard):
+        def _after_worker_init(self) -> None:
+            self.torch_platform = CpuTorchPlatform()
+            self.torch_device_type = "cpu"
+
+        async def run_scenario(
+            self,
+            cfg: DictConfig | None,
+            fn,
+            *,
+            rank: int = 0,
+            world_size: int = 1,
+            env_world_size: int = 1,
+            rollout_world_size: int | None = None,
+        ):
+            orig_rank = self._rank
+            orig_ws = self._world_size
+            orig_log_info = self.log_info
+            orig_platform = self.torch_platform
+            orig_device_type = self.torch_device_type
+            r_ws = world_size if rollout_world_size is None else rollout_world_size
+            full_cfg = make_cpu_placement_cfg(
+                cfg, min_num_envs=max(world_size, env_world_size)
+            )
+            self._reset_probe_attrs()
+            self._rank = int(rank)
+            self._world_size = int(world_size)
+            self.torch_platform = CpuTorchPlatform()
+            self.torch_device_type = "cpu"
+            placement = _StaticWorldSizePlacement(
+                env_world_size=env_world_size, rollout_world_size=r_ws
+            )
+            try:
+                MultiStepRolloutWorker.__init__(self, full_cfg, placement=placement)
+                res = fn(self)
+                if inspect.isawaitable(res):
+                    res = await res
+                return ("ok", res)
+            except BaseException as exc:
+                return ("err", exc)
+            finally:
+                self._reset_probe_attrs()
+                self._rank = orig_rank
+                self._world_size = orig_ws
+                self.log_info = orig_log_info
+                self.torch_platform = orig_platform
+                self.torch_device_type = orig_device_type
+
+    return _ProbeRolloutWorker
+
+
+@functools.lru_cache(maxsize=1)
+def make_probe_async_rollout_worker_cls():
+    """Return a reusable real Ray ``AsyncMultiStepRolloutWorker`` probe class."""
+    from rlinf.workers.rollout.hf.async_huggingface_worker import (
+        AsyncMultiStepRolloutWorker,
+    )
+
+    class _ProbeAsyncRolloutWorker(AsyncMultiStepRolloutWorker, WorkerReinitGuard):
+        def _after_worker_init(self) -> None:
+            self.torch_platform = CpuTorchPlatform()
+            self.torch_device_type = "cpu"
+
+        async def run_scenario(
+            self,
+            cfg: DictConfig | None,
+            fn,
+            *,
+            rank: int = 0,
+            world_size: int = 1,
+            env_world_size: int = 1,
+            rollout_world_size: int | None = None,
+        ):
+            orig_rank = self._rank
+            orig_ws = self._world_size
+            orig_log_info = self.log_info
+            orig_platform = self.torch_platform
+            orig_device_type = self.torch_device_type
+            r_ws = world_size if rollout_world_size is None else rollout_world_size
+            full_cfg = make_cpu_placement_cfg(
+                cfg, min_num_envs=max(world_size, env_world_size)
+            )
+            self._reset_probe_attrs()
+            self._rank = int(rank)
+            self._world_size = int(world_size)
+            self.torch_platform = CpuTorchPlatform()
+            self.torch_device_type = "cpu"
+            placement = _StaticWorldSizePlacement(
+                env_world_size=env_world_size, rollout_world_size=r_ws
+            )
+            try:
+                AsyncMultiStepRolloutWorker.__init__(
+                    self, full_cfg, placement=placement
+                )
+                res = fn(self)
+                if inspect.isawaitable(res):
+                    res = await res
+                return ("ok", res)
+            except BaseException as exc:
+                return ("err", exc)
+            finally:
+                self._reset_probe_attrs()
+                self._rank = orig_rank
+                self._world_size = orig_ws
+                self.log_info = orig_log_info
+                self.torch_platform = orig_platform
+                self.torch_device_type = orig_device_type
+
+    return _ProbeAsyncRolloutWorker

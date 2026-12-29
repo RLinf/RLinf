@@ -84,6 +84,12 @@ if _HAS_SESSION_SERVER_DEPS:
         find_available_port,
     )
 
+from testing_workers import (  # noqa: E402
+    SingleActorProbePool,
+    make_cpu_placement_cfg,
+    make_probe_env_worker_cls,
+)
+
 from rlinf.config import (  # noqa: E402
     validate_reasoning_eval_cfg,
     validate_session_server_cfg,
@@ -290,6 +296,15 @@ def probe_session_worker(cluster):
         yield wg
     finally:
         wg.shutdown()
+
+
+@pytest.fixture(scope="module")
+def probe_env_pool(cluster):
+    pool = SingleActorProbePool(cluster)
+    try:
+        yield pool
+    finally:
+        pool.close()
 
 
 _CHAT_FAMILIES = {
@@ -4005,12 +4020,8 @@ class _FakeProxyEvalEnv:
         return {"state": torch.zeros(2, 3)}, {}
 
 
-def _make_proxy_env_worker():
-    pytest.importorskip("gymnasium")
-
-    from rlinf.workers.env.env_worker import EmbodiedEnvCore
-
-    cfg = OmegaConf.create(
+def _proxy_env_worker_cfg():
+    return OmegaConf.create(
         {
             "env": {
                 "train": {
@@ -4034,20 +4045,23 @@ def _make_proxy_env_worker():
             },
         }
     )
-    worker = EmbodiedEnvCore(cfg, cluster_node_rank=1)
+
+
+def _configure_proxy_env_worker(worker):
     worker._trajectory_step = 3
     worker._train_policy_obs_spec = None
     worker._eval_policy_obs_spec = None
     worker.eval_rollout_epoch = 2
     worker.finish_rollout = lambda mode="train": None
-    return worker
 
 
-def test_env_worker_proxy_prefetch_and_train_interact_steps():
-    from rlinf.data.schema.embodied_types import EnvOutput
+def test_env_worker_proxy_prefetch_and_train_interact_steps(probe_env_pool):
+    pytest.importorskip("gymnasium")
 
-    async def run():
-        worker = _make_proxy_env_worker()
+    async def _scenario(worker):
+        from rlinf.data.schema.embodied_types import EnvOutput
+
+        _configure_proxy_env_worker(worker)
         proxy = _FakeEnvWorkerProxy()
         worker.set_session_proxy(proxy)
         assert proxy.bound == (0, 1)
@@ -4089,15 +4103,23 @@ def test_env_worker_proxy_prefetch_and_train_interact_steps():
         await worker.close_session_proxy()
         assert proxy.closed is True and worker._session_proxy is None
 
-    asyncio.run(run())
+    probe_env_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        _proxy_env_worker_cfg(),
+        _scenario,
+        cluster_node_rank=1,
+    )
 
 
-def test_env_worker_proxy_eval_auto_reset_and_early_stop():
-    from rlinf.data.schema.embodied_types import EnvOutput
-    from rlinf.workers.env.env_worker import EnvAssignment
+def test_env_worker_proxy_eval_auto_reset_and_early_stop(probe_env_pool):
+    pytest.importorskip("gymnasium")
 
-    async def run():
-        worker = _make_proxy_env_worker()
+    async def _scenario(worker):
+        from rlinf.data.schema.embodied_types import EnvOutput
+        from rlinf.workers.env.env_worker import EnvAssignment
+
+        _configure_proxy_env_worker(worker)
         proxy = _FakeEnvWorkerProxy()
         worker.set_session_proxy(proxy)
         eval_env = _FakeProxyEvalEnv()
@@ -4153,14 +4175,24 @@ def test_env_worker_proxy_eval_auto_reset_and_early_stop():
         assert len(proxy.eval_calls) == 1 and proxy.eval_calls[0][2] is True
         assert all("eval_epoch_done" not in obs for obs, _, _ in proxy.eval_calls)
 
-    asyncio.run(run())
+    probe_env_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        _proxy_env_worker_cfg(),
+        _scenario,
+        cluster_node_rank=1,
+    )
 
 
-def test_env_worker_proxy_cooperative_stop_and_error_cancel_siblings():
-    from rlinf.data.schema.embodied_types import EnvOutput
+def test_env_worker_proxy_cooperative_stop_and_error_cancel_siblings(probe_env_pool):
+    pytest.importorskip("gymnasium")
 
-    async def run():
-        worker = _make_proxy_env_worker()
+    async def _scenario(worker):
+        from typing import Any
+
+        from rlinf.data.schema.embodied_types import EnvOutput
+
+        _configure_proxy_env_worker(worker)
         worker.stage_num = 2
         worker.eval_env_list = [_FakeProxyEvalEnv(), _FakeProxyEvalEnv()]
         worker.eval_prev_done = [
@@ -4239,7 +4271,13 @@ def test_env_worker_proxy_cooperative_stop_and_error_cancel_siblings():
         assert worker._pending_proxy_tasks == {}
         assert worker._pending_proxy_commits == []
 
-    asyncio.run(run())
+    probe_env_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        _proxy_env_worker_cfg(),
+        _scenario,
+        cluster_node_rank=1,
+    )
 
 
 def test_multi_env_worker_caller_rank_isolates_backend_sharding_and_dreamzero_sessions(
@@ -6327,8 +6365,8 @@ class _HangingEvalProxy:
         return None
 
 
-def _make_coop_proxy_worker():
-    worker = _make_proxy_env_worker()
+def _configure_coop_proxy_worker(worker):
+    _configure_proxy_env_worker(worker)
     worker.log_info = lambda msg: None
     worker.should_stop = False
     worker.eval_rollout_epoch = 1
@@ -6336,12 +6374,13 @@ def _make_coop_proxy_worker():
     worker.eval_num_envs_per_stage = 1
     worker.eval_prev_done = [torch.zeros(1, dtype=torch.bool)]
     worker._build_rollout_input_data = lambda batch: batch
-    return worker
 
 
-def test_env_worker_close_eval_envs_and_proxy_cancel_inflight_eval():
-    async def _run():
-        worker = _make_coop_proxy_worker()
+def test_env_worker_close_eval_envs_and_proxy_cancel_inflight_eval(probe_env_pool):
+    pytest.importorskip("gymnasium")
+
+    async def _run(worker):
+        _configure_coop_proxy_worker(worker)
         eval_started = asyncio.Event()
         closed_envs: list[str] = []
         proxy = _HangingEvalProxy(eval_started)
@@ -6371,14 +6410,22 @@ def test_env_worker_close_eval_envs_and_proxy_cancel_inflight_eval():
         await worker.close_session_proxy()
         assert stuck.cancelled() and worker._eval_future is None
 
-    asyncio.run(_run())
+    probe_env_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        _proxy_env_worker_cfg(),
+        _run,
+        cluster_node_rank=1,
+    )
 
 
-def test_env_worker_proxy_commit_failure_and_pending_rpc_cancellation():
-    from rlinf.data.schema.embodied_types import EnvOutput, PolicyInput
+def test_env_worker_proxy_commit_failure_and_pending_rpc_cancellation(probe_env_pool):
+    pytest.importorskip("gymnasium")
 
-    async def _run():
-        worker = _make_coop_proxy_worker()
+    async def _run(worker):
+        from rlinf.data.schema.embodied_types import EnvOutput, PolicyInput
+
+        _configure_coop_proxy_worker(worker)
         sibling_cancelled = False
         sibling_started = asyncio.Event()
 
@@ -6437,14 +6484,24 @@ def test_env_worker_proxy_commit_failure_and_pending_rpc_cancellation():
             await recv_task
         assert train_rpc_cancelled is True and worker._pending_proxy_tasks == {}
 
-    asyncio.run(_run())
+    probe_env_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        _proxy_env_worker_cfg(),
+        _run,
+        cluster_node_rank=1,
+    )
 
 
-def test_env_worker_proxy_eval_handles_cooperative_interrupt_and_post_step_stop():
-    from rlinf.data.schema.embodied_types import EnvOutput
+def test_env_worker_proxy_eval_handles_cooperative_interrupt_and_post_step_stop(
+    probe_env_pool,
+):
+    pytest.importorskip("gymnasium")
 
-    async def _run():
-        worker = _make_coop_proxy_worker()
+    async def _run(worker):
+        from rlinf.data.schema.embodied_types import EnvOutput
+
+        _configure_coop_proxy_worker(worker)
 
         class _StopInterrupt(KeyboardInterrupt):
             pass
@@ -6498,14 +6555,24 @@ def test_env_worker_proxy_eval_handles_cooperative_interrupt_and_post_step_stop(
         assert await worker.evaluate() == {}
         assert eval_rpc_calls == 1 and finish_rollout_calls == 0
 
-    asyncio.run(_run())
+    probe_env_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        _proxy_env_worker_cfg(),
+        _run,
+        cluster_node_rank=1,
+    )
 
 
-def test_env_worker_close_session_proxy_cancels_suspended_interact_delay():
-    from rlinf.data.schema.embodied_types import EnvOutput
+def test_env_worker_close_session_proxy_cancels_suspended_interact_delay(
+    probe_env_pool,
+):
+    pytest.importorskip("gymnasium")
 
-    async def _run():
-        worker = _make_coop_proxy_worker()
+    async def _run(worker):
+        from rlinf.data.schema.embodied_types import EnvOutput
+
+        _configure_coop_proxy_worker(worker)
         delay_entered = asyncio.Event()
         delay_release = asyncio.Event()
 
@@ -6537,7 +6604,13 @@ def test_env_worker_close_session_proxy_cancels_suspended_interact_delay():
             await interact_task
         assert worker._interact_future is None and worker._session_proxy is None
 
-    asyncio.run(_run())
+    probe_env_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        _proxy_env_worker_cfg(),
+        _run,
+        cluster_node_rank=1,
+    )
 
 
 def test_agentic_session_server_rejects_max_concurrent_requests():
@@ -6623,32 +6696,33 @@ def test_embodied_entry_bounds_concurrency_across_concurrent_predict_calls():
     assert peak_http == 2
 
 
-def test_env_worker_eval_proxy_per_env_reset_and_early_stop_with_auto_reset():
+def test_env_worker_eval_proxy_per_env_reset_and_early_stop_with_auto_reset(
+    probe_env_pool,
+):
     pytest.importorskip("gymnasium")
 
     from omegaconf import OmegaConf
 
     from rlinf.data.schema.embodied_types import EnvOutput, EnvTransition
 
-    async def _run():
-        cfg = OmegaConf.create(
-            {
-                "env": {
-                    "group_name": "EnvGroup",
-                    "eval": {
-                        "total_num_envs": 2,
-                        "max_steps_per_rollout_epoch": 8,
-                        "auto_reset": True,
-                        "early_stop_on_done": True,
-                    },
+    cfg = OmegaConf.create(
+        {
+            "runner": {"only_eval": True},
+            "env": {
+                "group_name": "EnvGroup",
+                "eval": {
+                    "total_num_envs": 2,
+                    "max_steps_per_rollout_epoch": 8,
+                    "auto_reset": True,
+                    "early_stop_on_done": True,
                 },
-                "rollout": {"group_name": "RolloutGroup", "pipeline_stage_num": 1},
-                "actor": {"model": {"num_action_chunks": 4}},
-            }
-        )
-        from rlinf.workers.env.env_worker import EmbodiedEnvCore
+            },
+            "rollout": {"group_name": "RolloutGroup", "pipeline_stage_num": 1},
+            "actor": {"model": {"num_action_chunks": 4}},
+        }
+    )
 
-        worker = EmbodiedEnvCore(cfg)
+    async def _scenario(worker):
         worker.log_info = lambda msg: None
         worker.eval_rollout_epoch = 2
         worker.n_eval_chunk_steps = 2
@@ -6682,7 +6756,6 @@ def test_env_worker_eval_proxy_per_env_reset_and_early_stop_with_auto_reset():
             nonlocal step_idx
             step_idx += 1
             if step_idx == 1:
-                # Epoch 0 step 0: env 0 done, env 1 still running -> triggers early_stop_on_done
                 dones = torch.tensor([[True], [False]])
                 return (
                     EnvOutput(
@@ -6693,7 +6766,6 @@ def test_env_worker_eval_proxy_per_env_reset_and_early_stop_with_auto_reset():
                     {},
                 )
             if step_idx == 2:
-                # Epoch 1 step 0: neither env done -> submits step 1 with [False, False]
                 dones = torch.tensor([[False], [False]])
                 return (
                     EnvOutput(
@@ -6702,7 +6774,6 @@ def test_env_worker_eval_proxy_per_env_reset_and_early_stop_with_auto_reset():
                     ),
                     {},
                 )
-            # Epoch 1 step 1: env 1 done
             dones = torch.tensor([[False], [True]])
             return (
                 EnvOutput(
@@ -6721,16 +6792,20 @@ def test_env_worker_eval_proxy_per_env_reset_and_early_stop_with_auto_reset():
         assert reset_calls == 2
         assert recorded_resets == [True, True, False]
 
-        # When early_stop_on_done=False and only one env finishes, emit a per-env mask.
         recorded_resets.clear()
         step_idx = 0
-        cfg.env.eval.early_stop_on_done = False
+        worker.eval_assignment.cfg.early_stop_on_done = False
         worker.eval_rollout_epoch = 1
         worker.n_eval_chunk_steps = 2
         await worker.evaluate()
         assert recorded_resets == [True, [True, False]]
 
-    asyncio.run(_run())
+    probe_env_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        cfg,
+        _scenario,
+    )
 
 
 def test_session_server_cfg_bounds_decoupled_mode_and_task_types():

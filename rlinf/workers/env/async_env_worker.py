@@ -13,24 +13,22 @@
 # limitations under the License.
 
 import asyncio
-from typing import Any
 
 from omegaconf.omegaconf import DictConfig
 
 from rlinf.scheduler import Channel, Worker
-from rlinf.workers.env.env_worker import EmbodiedEnvCore, EnvWorker
+from rlinf.workers.env.env_worker import EnvWorker
 
 
-class AsyncEmbodiedEnvCore(EmbodiedEnvCore):
-    """Pure-Python asynchronous environment interaction loop."""
-
-    def __init__(self, cfg: DictConfig, **kwargs: Any):
-        super().__init__(cfg, **kwargs)
-        self._interact_task: asyncio.Task | None = None
+class AsyncEnvWorker(EnvWorker):
+    def __init__(self, cfg: DictConfig):
+        super().__init__(cfg)
+        self._interact_task: asyncio.Task = None
         assert not (self.train_enable_offload or self.eval_enable_offload), (
             "Offload not supported in AsyncEnvWorker"
         )
 
+    @Worker.timer("interact")
     async def interact(
         self,
         input_channel: Channel,
@@ -84,31 +82,3 @@ class AsyncEmbodiedEnvCore(EmbodiedEnvCore):
     async def stop(self):
         if self._interact_task is not None and not self._interact_task.done():
             self._interact_task.cancel()
-
-
-class AsyncEnvWorker(EnvWorker, AsyncEmbodiedEnvCore):
-    def __init__(self, cfg: DictConfig):
-        EnvWorker.__init__(self, cfg)
-        self._interact_task: asyncio.Task | None = None
-        assert not (self.train_enable_offload or self.eval_enable_offload), (
-            "Offload not supported in AsyncEnvWorker"
-        )
-
-    @Worker.timer("interact")
-    async def interact(
-        self,
-        input_channel: Channel,
-        rollout_channel: Channel,
-        reward_channel: Channel | None,
-        metric_channel: Channel,
-    ):
-        return await AsyncEmbodiedEnvCore.interact(
-            self,
-            input_channel,
-            rollout_channel,
-            reward_channel,
-            metric_channel,
-        )
-
-    async def stop(self):
-        return await AsyncEmbodiedEnvCore.stop(self)

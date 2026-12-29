@@ -36,6 +36,11 @@ import numpy as np
 import pytest
 import torch
 from omegaconf import DictConfig, OmegaConf
+from testing_workers import (
+    SingleActorProbePool,
+    make_cpu_placement_cfg,
+    make_probe_env_worker_cls,
+)
 
 from rlinf.envs import (
     BatchVectorEnv,
@@ -64,13 +69,24 @@ from rlinf.envs import (
     VectorEnv,
     register_env,
 )
+from rlinf.envs.layout import EnvLayout
 from rlinf.envs.process.host import ProcessEnv
 from rlinf.envs.sandbox import ExecResult
 from rlinf.envs.sim.g1_mimic.constants import ACTION_DIM
 from rlinf.envs.utils import get_env_attr
+from rlinf.scheduler import Cluster
 from rlinf.scheduler.connection.http import RPCError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(scope="module")
+def _env_server_probe_pool():
+    pool = SingleActorProbePool(Cluster(num_nodes=1))
+    try:
+        yield pool
+    finally:
+        pool.close()
 
 
 def _pid_alive(pid: int) -> bool:
@@ -1019,14 +1035,9 @@ def test_sandboxes_yaml_parsing_and_validation():
         validate_env_sandbox_cfg(bad_cfg)
 
 
-def test_env_worker_server_side_insert_delay_and_resident_server_release(monkeypatch):
-    monkeypatch.setitem(
-        EnvRegistry._MANIFESTS,
-        "maniskill",
-        EnvManifest(name="maniskill", batched=True, loader=VectorSimEnv),
-    )
-
-    # 1. Auto-launched EnvServer with server-side InsertDelay wrapper + async wait_delay.
+def test_env_worker_server_side_insert_delay_and_resident_server_release(
+    _env_server_probe_pool,
+):
     train_cfg = OmegaConf.create(
         {
             "env_type": "maniskill",
@@ -1038,9 +1049,44 @@ def test_env_worker_server_side_insert_delay_and_resident_server_release(monkeyp
             "video_cfg": {"save_video": False},
         }
     )
-    from rlinf.workers.env.env_worker import EmbodiedEnvCore
 
-    worker = EmbodiedEnvCore(
+    async def _run_auto_launch(worker):
+        from unittest import mock
+
+        EnvRegistry.list_envs()
+        with mock.patch.dict(
+            EnvRegistry._MANIFESTS,
+            {
+                "maniskill": EnvManifest(
+                    name="maniskill", batched=True, loader=VectorSimEnv
+                )
+            },
+        ):
+            worker.env_list = await asyncio.to_thread(
+                worker._setup_env_and_wrappers,
+                worker.train_assignment,
+                2,
+                True,
+                split="train",
+            )
+            try:
+                assert len(worker.env_list) == 2
+                assert all(isinstance(e, SyncEnvClient) for e in worker.env_list)
+                assert "wait_delay" in worker.env_list[0].methods
+                assert "insert_delay_metrics" in worker.env_list[0].methods
+                obs, _ = await asyncio.to_thread(worker.env_list[0].reset)
+                assert obs["states"].shape == (2, 4)
+                await worker._maybe_wait_env_delay(0)
+                delays = await asyncio.to_thread(
+                    worker.env_list[0].insert_delay_metrics
+                )
+                assert delays.numel() == 1
+            finally:
+                await asyncio.to_thread(worker._close_env_clients)
+
+    _env_server_probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
         OmegaConf.create(
             {
                 "env": {
@@ -1049,77 +1095,63 @@ def test_env_worker_server_side_insert_delay_and_resident_server_release(monkeyp
                 },
                 "rollout": {"pipeline_stage_num": 2},
             }
-        )
+        ),
+        _run_auto_launch,
     )
 
-    worker.env_list = worker._setup_env_and_wrappers(
-        worker.train_assignment,
-        num_envs_per_stage=2,
-        insert_delay=True,
-        split="train",
-    )
-    try:
-        assert len(worker.env_list) == 2
-        assert all(isinstance(e, SyncEnvClient) for e in worker.env_list)
-        assert "wait_delay" in worker.env_list[0].methods
-        assert "insert_delay_metrics" in worker.env_list[0].methods
-        obs, _ = worker.env_list[0].reset()
-        assert obs["states"].shape == (2, 4)
-        asyncio.run(worker._maybe_wait_env_delay(0))
-        delays = worker.env_list[0].insert_delay_metrics()
-        assert delays.numel() == 1
-    finally:
-        worker._close_env_clients()
+    async def _run_resident(worker):
+        from unittest import mock
 
-    # 2. Connecting EnvWorker to a resident EnvServer and releasing immediately on _close_env_clients().
-    async def _run_resident():
-        async with EnvServer(
-            VectorSimEnv,
-            num_envs=[2, 2],
-            shard=ShardConfig(seed_offset=0, total_num_processes=2),
-            name="maniskill",
-        ) as resident:
-            res_cfg = OmegaConf.create(
-                {
-                    "env_type": "maniskill",
-                    "total_num_envs": 4,
-                    "endpoint": resident.url,
-                    "max_steps_per_rollout_epoch": 4,
-                    "max_episode_steps": 4,
-                    "auto_reset": True,
-                    "ignore_terminations": False,
-                    "video_cfg": {"save_video": False},
-                }
-            )
-            from rlinf.workers.env.env_worker import EmbodiedEnvCore
-
-            w = EmbodiedEnvCore(
-                OmegaConf.create(
+        EnvRegistry.list_envs()
+        with mock.patch.dict(
+            EnvRegistry._MANIFESTS,
+            {
+                "maniskill": EnvManifest(
+                    name="maniskill", batched=True, loader=VectorSimEnv
+                )
+            },
+        ):
+            async with EnvServer(
+                VectorSimEnv,
+                num_envs=[2, 2],
+                shard=ShardConfig(seed_offset=0, total_num_processes=2),
+                name="maniskill",
+            ) as resident:
+                res_cfg = OmegaConf.create(
                     {
-                        "env": {"train": res_cfg},
-                        "rollout": {"pipeline_stage_num": 2},
+                        "env_type": "maniskill",
+                        "total_num_envs": 4,
+                        "endpoint": resident.url,
+                        "max_steps_per_rollout_epoch": 4,
+                        "max_episode_steps": 4,
+                        "auto_reset": True,
+                        "ignore_terminations": False,
+                        "video_cfg": {"save_video": False},
                     }
                 )
-            )
+                worker.train_assignment = EnvLayout(res_cfg, 1, "env.train").assign(0)
+                worker.env_list = await asyncio.to_thread(
+                    worker._setup_env_and_wrappers,
+                    worker.train_assignment,
+                    2,
+                    False,
+                    split="train",
+                )
+                await asyncio.to_thread(worker.env_list[0].reset)
+                await asyncio.to_thread(worker.env_list[1].reset)
+                h_busy = await resident.client().health()
+                assert h_busy["active_envs"] == 2
 
-            w.env_list = await asyncio.to_thread(
-                w._setup_env_and_wrappers,
-                w.train_assignment,
-                2,
-                False,
-                split="train",
-            )
-            await asyncio.to_thread(w.env_list[0].reset)
-            await asyncio.to_thread(w.env_list[1].reset)
-            h_busy = await resident.client().health()
-            assert h_busy["active_envs"] == 2
+                await asyncio.to_thread(worker._close_env_clients)
+                h_free = await resident.client().health()
+                assert h_free["active_envs"] == 0
 
-            # Teardown releases allocations immediately so another client can reset right away.
-            await asyncio.to_thread(w._close_env_clients)
-            h_free = await resident.client().health()
-            assert h_free["active_envs"] == 0
-
-    asyncio.run(_run_resident())
+    _env_server_probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        OmegaConf.create({"rollout": {"pipeline_stage_num": 2}}),
+        _run_resident,
+    )
 
 
 def test_supermimic_worker_drives_env_via_sync_env_client_and_pushes_reset_probs(
@@ -1377,83 +1409,102 @@ def test_lease_release_pause_bounds_and_multi_shard_failover():
     asyncio.run(_run())
 
 
-def test_cooperative_stop_unblocks_eval_and_close_env_and_worker_helpers(monkeypatch):
-    # 1. Cooperative request_stop() unblocks blocked reset() immediately + close_env() surfaces errors.
-    with EnvClient.launch(StoppableEvalEnv, num_envs=1).sync() as root:
-        env0 = root[0]
-        result_box: list[Any] = []
+def test_cooperative_stop_unblocks_eval_and_close_env_and_worker_helpers(
+    _env_server_probe_pool,
+):
+    async def _run_eval_stop_and_close(worker):
+        with EnvClient.launch(StoppableEvalEnv, num_envs=1).sync() as root:
+            env0 = root[0]
+            result_box: list[Any] = []
 
-        def _blocked_reset() -> None:
-            result_box.append(env0.reset(options={"block_s": 10.0}))
+            def _blocked_reset() -> None:
+                result_box.append(env0.reset(options={"block_s": 10.0}))
 
-        t = threading.Thread(target=_blocked_reset)
-        t0 = time.monotonic()
-        t.start()
-        time.sleep(0.15)
-        env0.request_stop()
-        t.join(timeout=3.0)
-        elapsed = time.monotonic() - t0
-        assert not t.is_alive()
-        assert elapsed < 3.0
-        assert result_box and result_box[0][0] == {"interrupted": True}
+            t = threading.Thread(target=_blocked_reset)
+            t0 = time.monotonic()
+            t.start()
+            await asyncio.sleep(0.15)
+            await asyncio.to_thread(env0.request_stop)
+            await asyncio.to_thread(t.join, 3.0)
+            elapsed = time.monotonic() - t0
+            assert not t.is_alive()
+            assert elapsed < 3.0
+            assert result_box and result_box[0][0] == {"interrupted": True}
 
-        # finalize_eval_results passes OmegaConf DictConfig over SyncEnvClient cleanly.
-        from rlinf.workers.env.env_worker import EmbodiedEnvCore
+            worker.eval_env_list = [env0]
+            worker.log_info = lambda *_a, **_kw: None
+            summary, tag = await asyncio.to_thread(
+                worker.finalize_eval_results, [{"ok": 1}], 7
+            )
+            assert summary == {"count": 1.0, "step": 7.0}
+            assert tag == "stoppable_eval"
 
-        w = EmbodiedEnvCore(
-            OmegaConf.create({"env": {"eval": {"env_type": "stoppable_eval"}}})
-        )
-        w.eval_env_list = [env0]
-        w.log_info = lambda *_a, **_kw: None
-        summary, tag = w.finalize_eval_results([{"ok": 1}], step=7)
-        assert summary == {"count": 1.0, "step": 7.0}
-        assert tag == "stoppable_eval"
+            await asyncio.to_thread(env0.set_fail_on_close, True)
+            with pytest.raises(RPCError, match="robot park timeout"):
+                await worker.close_eval_envs()
 
-        # close_eval_envs() calls close_env(), runs server-side close(), and propagates close() error.
-        env0.set_fail_on_close(True)
-        with pytest.raises(RPCError, match="robot park timeout"):
-            asyncio.run(w.close_eval_envs())
-
-    # 2. _maybe_wait_env_delay() works cleanly on ws-stream and http-frame transports (no cross-loop error).
-    monkeypatch.setitem(
-        EnvRegistry._MANIFESTS,
-        "maniskill",
-        EnvManifest(name="maniskill", batched=True, loader=VectorSimEnv),
-    )
-    for transport in ("ws-stream", "http-frame"):
-        train_cfg = OmegaConf.create(
+    _env_server_probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        OmegaConf.create(
             {
-                "env_type": "maniskill",
-                "total_num_envs": 2,
-                "max_steps_per_rollout_epoch": 2,
-                "max_episode_steps": 2,
-                "auto_reset": True,
-                "ignore_terminations": False,
-                "video_cfg": {"save_video": False},
+                "runner": {"only_eval": True},
+                "env": {"eval": {"env_type": "stoppable_eval"}},
             }
-        )
+        ),
+        _run_eval_stop_and_close,
+    )
+
+    async def _run_delay_transports(worker):
+        from unittest import mock
+
         from rlinf.envs.wrappers import build_wrappers_from_cfg
 
-        with EnvClient.launch(
-            VectorSimEnv,
-            num_envs=2,
-            transport=transport,
-            shard=ShardConfig(
-                seed_offset=0,
-                total_num_processes=1,
-            ),
-            wrappers=build_wrappers_from_cfg(
-                {}, delay_sampler={"type": "constant", "delay": 0.005}
-            ),
-        ).sync() as root:
-            assert root.wrappers == ("InsertDelay",)
-            stage = root[0]
-            assert stage.wrappers == ("InsertDelay",)
-            stage.reset()
-            w = EmbodiedEnvCore(OmegaConf.create({"env": {"train": train_cfg}}))
-            w.env_list = [stage]
-            asyncio.run(w._maybe_wait_env_delay(0))
-            assert stage.insert_delay_metrics().numel() == 1
+        EnvRegistry.list_envs()
+        with mock.patch.dict(
+            EnvRegistry._MANIFESTS,
+            {
+                "maniskill": EnvManifest(
+                    name="maniskill", batched=True, loader=VectorSimEnv
+                )
+            },
+        ):
+            for transport in ("ws-stream", "http-frame"):
+                with EnvClient.launch(
+                    VectorSimEnv,
+                    num_envs=2,
+                    transport=transport,
+                    shard=ShardConfig(seed_offset=0, total_num_processes=1),
+                    wrappers=build_wrappers_from_cfg(
+                        {}, delay_sampler={"type": "constant", "delay": 0.005}
+                    ),
+                ).sync() as root:
+                    assert root.wrappers == ("InsertDelay",)
+                    stage = root[0]
+                    assert stage.wrappers == ("InsertDelay",)
+                    await asyncio.to_thread(stage.reset)
+                    worker.env_list = [stage]
+                    await worker._maybe_wait_env_delay(0)
+                    delays = await asyncio.to_thread(stage.insert_delay_metrics)
+                    assert delays.numel() == 1
+
+    train_cfg = OmegaConf.create(
+        {
+            "env_type": "maniskill",
+            "total_num_envs": 2,
+            "max_steps_per_rollout_epoch": 2,
+            "max_episode_steps": 2,
+            "auto_reset": True,
+            "ignore_terminations": False,
+            "video_cfg": {"save_video": False},
+        }
+    )
+    _env_server_probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        OmegaConf.create({"env": {"train": train_cfg}}),
+        _run_delay_transports,
+    )
 
 
 def test_from_yaml_composes_hydra_defaults_and_enforces_sandboxes_schema(
@@ -3342,7 +3393,9 @@ def test_env_client_unpinned_pause_scope_and_async_state_fork():
     asyncio.run(_run())
 
 
-def test_unbounded_timeout_and_nested_omegaconf_interpolation(monkeypatch):
+def test_unbounded_timeout_and_nested_omegaconf_interpolation(
+    _env_server_probe_pool,
+):
     from rlinf.envs.serving.inspector import _EnvInspector
 
     class _SlowResetEnv(Env):
@@ -3382,11 +3435,6 @@ def test_unbounded_timeout_and_nested_omegaconf_interpolation(monkeypatch):
     asyncio.run(_run_timeout_checks())
 
     # EnvWorker local launch disables the 120s request cutoff to match direct calls.
-    monkeypatch.setitem(
-        EnvRegistry._MANIFESTS,
-        "maniskill",
-        EnvManifest(name="maniskill", batched=True, loader=VectorSimEnv),
-    )
     train_cfg = OmegaConf.create(
         {
             "env_type": "maniskill",
@@ -3398,21 +3446,38 @@ def test_unbounded_timeout_and_nested_omegaconf_interpolation(monkeypatch):
             "video_cfg": {"save_video": False},
         }
     )
-    from rlinf.workers.env.env_worker import EmbodiedEnvCore
 
-    worker = EmbodiedEnvCore(OmegaConf.create({"env": {"train": train_cfg}}))
-    worker.env_list = worker._setup_env_and_wrappers(
-        worker.train_assignment,
-        num_envs_per_stage=2,
-        insert_delay=False,
-        split="train",
+    def _check_unbounded_local_launch(worker):
+        from unittest import mock
+
+        EnvRegistry.list_envs()
+        with mock.patch.dict(
+            EnvRegistry._MANIFESTS,
+            {
+                "maniskill": EnvManifest(
+                    name="maniskill", batched=True, loader=VectorSimEnv
+                )
+            },
+        ):
+            worker.env_list = worker._setup_env_and_wrappers(
+                worker.train_assignment,
+                num_envs_per_stage=2,
+                insert_delay=False,
+                split="train",
+            )
+            try:
+                assert worker.env_list[0].async_client._timeout_s is None
+                obs, _ = worker.env_list[0].reset()
+                assert obs["states"].shape == (2, 4)
+            finally:
+                worker._close_env_clients()
+
+    _env_server_probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        OmegaConf.create({"env": {"train": train_cfg}}),
+        _check_unbounded_local_launch,
     )
-    try:
-        assert worker.env_list[0].async_client._timeout_s is None
-        obs, _ = worker.env_list[0].reset()
-        assert obs["states"].shape == (2, 4)
-    finally:
-        worker._close_env_clients()
 
     # _EnvInspector.to_cfg_obj keeps attached DictConfigs bound to root interpolations
     # while still converting plain dicts into DictConfig.
@@ -11697,6 +11762,7 @@ def test_physical_attr_setsid_timeout_workdir_local_close_container_worker_and_c
 
 def test_physical_first_rpc_rollback_and_close_env_drain(
     caplog: pytest.LogCaptureFixture,
+    _env_server_probe_pool,
 ) -> None:
     """First-RPC rollback surfaces physical close() errors on stop and /close_env drains physical ops unboundedly."""
     import contextlib
@@ -11879,31 +11945,55 @@ def test_physical_first_rpc_rollback_and_close_env_drain(
                 assert release_timeouts == [5.0]
 
         # Case 4: EnvWorker.close_eval_envs() surfaces first-RPC rollback close() error from pending _eval_future.
+        async def _run_case4(worker):
+            local_entered = threading.Event()
+            local_stop = threading.Event()
 
-        entered_reset.clear()
-        stop_event.clear()
-        close_calls.clear()
-        sync_root = await asyncio.to_thread(
-            lambda: EnvClient.launch(_ParkingFailOnStopEnv, num_envs=1).sync()
-        )
-        try:
-            await asyncio.to_thread(sync_root.connect)
-            sync_env = sync_root[0]
-            from rlinf.workers.env.env_worker import EmbodiedEnvCore
+            class _LocalParkingFailEnv(Env):
+                physical = True
 
-            worker = EmbodiedEnvCore(OmegaConf.create({}))
-            worker.eval_env_list = [sync_env]
-            worker.log_info = lambda *_a, **_kw: None
-            worker._eval_future = asyncio.get_running_loop().run_in_executor(
-                None, sync_env.reset
+                def reset(self, *, seed=None, options=None):
+                    del seed, options
+                    local_entered.set()
+                    local_stop.wait(timeout=3.0)
+                    raise KeyboardInterrupt("robot stop requested")
+
+                def step(self, action):
+                    del action
+                    return {}, 0.0, False, False, {}
+
+                def request_stop(self) -> None:
+                    local_stop.set()
+
+                def close(self) -> None:
+                    raise RuntimeError("arm parking failed")
+
+            sync_root = await asyncio.to_thread(
+                lambda: EnvClient.launch(_LocalParkingFailEnv, num_envs=1).sync()
             )
-            assert await asyncio.to_thread(entered_reset.wait, 3.0)
-            with pytest.raises(
-                RPCError, match="Environment close failed: arm parking failed"
-            ):
-                await worker.close_eval_envs()
-        finally:
-            await asyncio.to_thread(sync_root.close)
+            try:
+                await asyncio.to_thread(sync_root.connect)
+                sync_env = sync_root[0]
+                worker.eval_env_list = [sync_env]
+                worker.log_info = lambda *_a, **_kw: None
+                worker._eval_future = asyncio.get_running_loop().run_in_executor(
+                    None, sync_env.reset
+                )
+                assert await asyncio.to_thread(local_entered.wait, 3.0)
+                with pytest.raises(
+                    RPCError, match="Environment close failed: arm parking failed"
+                ):
+                    await worker.close_eval_envs()
+            finally:
+                await asyncio.to_thread(sync_root.close)
+
+        await asyncio.to_thread(
+            _env_server_probe_pool.run,
+            make_probe_env_worker_cls(),
+            (make_cpu_placement_cfg(),),
+            OmegaConf.create({}),
+            _run_case4,
+        )
 
         # Case 5: Cancelling schedule_deferred_release() propagates CancelledError without running subsequent sb.close().
         from rlinf.envs.serving.server import _EnvState

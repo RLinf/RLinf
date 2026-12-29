@@ -61,139 +61,100 @@ from rlinf.utils.pinned_offload import pinned_offload_context
 from rlinf.utils.placement import HybridComponentPlacement
 
 
-class EmbodiedRolloutCore:
-    """Pure-Python embodied rollout serving, batching, and routing core.
+class MultiStepRolloutWorker(Worker):
+    """Hugging Face rollout worker for multi-step embodied interaction.
 
-    Holds rollout policy state, observation-format/policy-field batching,
-    decoupled route management, and trajectory-part publication without
-    requiring Ray or accelerator initialization.
+    Owns the inference copy of an embodied policy and exchanges observations
+    and action chunks with env workers over pipelined channels. Synchronizes
+    updated weights from the actor and emits trajectory segments for training.
     """
 
-    def __init__(
-        self,
-        cfg: DictConfig,
-        *,
-        rank: int = 0,
-        world_size: int = 1,
-        device: Any = 0,
-        torch_device_type: str = "cpu",
-        torch_platform: Any = None,
-        placement: Optional[ComponentPlacement] = None,
-        train_layout: Optional[EnvLayout] = None,
-        eval_layout: Optional[EnvLayout] = None,
-        env_world_size: int = 1,
-        rollout_world_size: Optional[int] = None,
-        worker_address: Any = None,
-        worker_manager: Any = None,
-    ):
+    # Class-level defaults for unit tests built with ``object.__new__``.
+    _model_env_names: frozenset[str] = frozenset()
+    _evaluate_task: asyncio.Task | None = None
+
+    def __init__(self, cfg: DictConfig, placement: Optional[ComponentPlacement] = None):
+        super().__init__()
+
         self.cfg = cfg
-        self._rank = int(rank)
-        self._world_size = int(world_size)
-        self.torch_device_type = torch_device_type
-        self._torch_platform = torch_platform
-        self._worker_address = worker_address
-        self._worker_manager = worker_manager
         self.should_stop = False
-        self._evaluate_task: asyncio.Task | None = None
+        self._evaluate_task = None
 
-        runner_cfg = cfg.get("runner", {}) if cfg is not None else {}
-        rollout_cfg = cfg.get("rollout", {}) if cfg is not None else {}
-        actor_cfg = cfg.get("actor", None) if cfg is not None else None
-        env_cfg = cfg.get("env", {}) if cfg is not None else {}
-
-        self.only_eval = bool(runner_cfg.get("only_eval", False))
-        self.algorithm_cfg = cfg.get("algorithm", {}) if cfg is not None else {}
-        if self.only_eval:
-            self.model_cfg = rollout_cfg.get("model", {})
-        elif actor_cfg is not None and actor_cfg.get("model", None) is not None:
-            self.model_cfg = actor_cfg.model
-        else:
-            self.model_cfg = rollout_cfg.get("model", {})
-        self._model_env_names: frozenset[str] = frozenset(
-            (self.model_cfg.get("envs") if self.model_cfg is not None else None) or ()
-        )
+        self.only_eval = cfg.runner.get("only_eval", False)
+        self.algorithm_cfg = cfg.get("algorithm", {})
+        self.model_cfg = cfg.rollout.model if self.only_eval else cfg.actor.model
+        self._model_env_names = frozenset(self.model_cfg.get("envs") or ())
         self.actor_group_name = (
-            actor_cfg.get("group_name", None) if actor_cfg is not None else None
+            cfg.actor.get("group_name", None)
+            if cfg.get("actor", None) is not None
+            else None
         )
-        self.device = device
+        self.device = self.torch_platform.current_device()
 
-        self.num_pipeline_stages = int(rollout_cfg.get("pipeline_stage_num", 1))
-        self.enable_offload = bool(rollout_cfg.get("enable_offload", False))
-        self.placement = placement
+        self.num_pipeline_stages = cfg.rollout.pipeline_stage_num
+        self.enable_offload = self.cfg.rollout.get("enable_offload", False)
 
-        resolved_rollout_ws = (
-            int(rollout_world_size)
-            if rollout_world_size is not None
-            else self._world_size
+        self.placement = (
+            placement
+            if placement is not None
+            else HybridComponentPlacement(cfg, Cluster())
         )
+
+        rollout_world_size = self.placement.get_world_size("rollout")
         self.actor_weight_src_rank = 0
-        self._weight_sync_rollout_ranks = list(range(resolved_rollout_ws))
+        self._weight_sync_rollout_ranks = list(range(rollout_world_size))
         self._weight_sync_is_sender = self._rank == 0
-
-        train_env_cfg = env_cfg.get("train", None)
-        eval_env_cfg = env_cfg.get("eval", None)
-        self.enable_train = not self.only_eval and (
-            train_layout is not None or train_env_cfg is not None
-        )
+        train_env_cfg = cfg.env.get("train", None)
+        eval_env_cfg = cfg.env.get("eval", None)
+        self.enable_train = not self.only_eval and train_env_cfg is not None
         self.enable_eval = (
-            runner_cfg.get("val_check_interval", -1) > 0
-            or self.only_eval
-            or eval_layout is not None
+            cfg.runner.get("val_check_interval", -1) > 0 or self.only_eval
         )
+        env_world_size = self.placement.get_world_size("env")
         self.train_layout = (
-            train_layout
-            if train_layout is not None
-            else (
-                EnvLayout(train_env_cfg, env_world_size, "env.train")
-                if self.enable_train and train_env_cfg is not None
-                else None
-            )
+            EnvLayout(train_env_cfg, env_world_size, "env.train")
+            if self.enable_train
+            else None
         )
         self.eval_layout = (
-            eval_layout
-            if eval_layout is not None
-            else (
-                EnvLayout(eval_env_cfg, env_world_size, "env.eval")
-                if self.enable_eval and eval_env_cfg is not None
-                else None
-            )
+            EnvLayout(eval_env_cfg, env_world_size, "env.eval")
+            if self.enable_eval
+            else None
         )
-        self.collect_transitions = bool(rollout_cfg.get("collect_transitions", False))
-        loss_type = self.algorithm_cfg.get("loss_type")
-        self.enable_dagger = loss_type == "embodied_dagger"
+        self.collect_transitions = self.cfg.rollout.get("collect_transitions", False)
+        self.enable_dagger = self.algorithm_cfg.get("loss_type") == "embodied_dagger"
         self.enable_opd = self.algorithm_cfg.get("adv_type") == "opd"
-        self.enable_rlt = loss_type in {"rlt_ac", "rlt_td3"}
-        self.enable_prefix = is_prefix_off_policy_loss(loss_type)
-        self.batch_bootstrap_inference = bool(
-            rollout_cfg.get("batch_bootstrap_inference", False)
+        self.enable_rlt = self.algorithm_cfg.get("loss_type") in {"rlt_ac", "rlt_td3"}
+        self.enable_prefix = is_prefix_off_policy_loss(
+            self.algorithm_cfg.get("loss_type")
         )
-        self.value_only_bootstrap = bool(rollout_cfg.get("value_only_bootstrap", False))
-        self.hf_model = None
+        self.batch_bootstrap_inference = bool(
+            self.cfg.rollout.get("batch_bootstrap_inference", False)
+        )
+        self.value_only_bootstrap = bool(
+            self.cfg.rollout.get("value_only_bootstrap", False)
+        )
         self.expert_model = None
         self.prefix_runtime = None
         self.rlt_feature_model = None
         self.rlt_route = None
 
         self.total_num_train_envs = (
-            int(train_env_cfg.get("total_num_envs", 0))
-            if (self.enable_train and train_env_cfg is not None)
-            else 0
+            cfg.env.train.total_num_envs if self.enable_train else 0
         )
         # Trajectories one training step produces over all env configurations.
         self.train_trajectories_per_step = (
             sum(
-                int(spec.cfg.get("total_num_envs", 0))
-                * int(spec.cfg.get("rollout_epoch", 1))
+                spec.cfg.total_num_envs * spec.cfg.rollout_epoch
                 for spec in self.train_layout.specs
             )
-            if self.train_layout is not None
+            if self.enable_train
             else 0
         )
         self.total_num_eval_envs = (
-            int(eval_env_cfg.get("total_num_envs", 0))
-            if (self.enable_eval and eval_env_cfg is not None)
-            else 0
+            cfg.env.eval.total_num_envs if self.enable_eval else 0
         )
+        self.num_pipeline_stages = cfg.rollout.pipeline_stage_num
 
         self.train_batch_size = self.total_num_train_envs // self.num_pipeline_stages
         self.eval_batch_size = self.total_num_eval_envs // self.num_pipeline_stages
@@ -205,10 +166,11 @@ class EmbodiedRolloutCore:
             self.eval_batch_size // self._world_size if self.enable_eval else 0
         )
 
-        self.enable_cuda_graph = bool(rollout_cfg.get("enable_cuda_graph", False))
-        self.collect_prev_infos = bool(rollout_cfg.get("collect_prev_infos", True))
-        self.collect_final_values = bool(rollout_cfg.get("collect_final_values", True))
-        self.gc_after_weight_sync = bool(rollout_cfg.get("gc_after_weight_sync", True))
+        self.enable_cuda_graph = cfg.rollout.get("enable_cuda_graph", False)
+
+        self.collect_prev_infos = self.cfg.rollout.get("collect_prev_infos", True)
+        self.collect_final_values = self.cfg.rollout.get("collect_final_values", True)
+        self.gc_after_weight_sync = self.cfg.rollout.get("gc_after_weight_sync", True)
         self.version = 0
         self.policy_step = 0
         self.global_step = 0
@@ -216,16 +178,16 @@ class EmbodiedRolloutCore:
 
         self.weight_syncer = None
         self._sync_weight_comm_options = None
+        if not self.only_eval:
+            weight_syncer_cfg = OmegaConf.select(cfg, "weight_syncer", default=None)
+            assert weight_syncer_cfg is not None, (
+                "rollout.weight_syncer config must be provided"
+            )
+            self.weight_syncer = WeightSyncer.create(weight_syncer_cfg)
+            self._sync_weight_comm_options = self.weight_syncer.comm_options
 
-        self.env_decoupled_mode = bool(runner_cfg.get("enable_decoupled_mode", False))
-        self.decoupled_requests_per_step = 0
-        if (
-            self.env_decoupled_mode
-            and self.enable_train
-            and self.train_layout is not None
-            and self.model_cfg is not None
-            and self.model_cfg.get("num_action_chunks", None) is not None
-        ):
+        self.env_decoupled_mode = self.cfg.runner.get("enable_decoupled_mode", False)
+        if self.env_decoupled_mode and self.enable_train:
             # Every source sends one action request per chunk step plus one
             # epoch-closing final message on route_key=step_id.
             requests_per_step = sum(
@@ -239,19 +201,15 @@ class EmbodiedRolloutCore:
                 requests_per_step, self._world_size, self._rank
             )
 
-        self.batch_router: dict[str, list[Any]] = {
-            "policy": [],
-            "rollout_results": [],
-        }
+        if self.env_decoupled_mode:
+            # save the run-time imformation in communicate channel for decoupled mode
+            # The batch_router is a dictionary that maps the tag to the list of batch_index.
+            self.batch_router = {
+                "policy": [],
+                "rollout_results": [],
+            }
         self._decoupled_step = 0
-        self.rollout_queue_size = int(rollout_cfg.get("rollout_queue_size", 0))
-        self._train_sampling_params: dict[str, Any] = {}
-        self._eval_sampling_params: dict[str, Any] = {}
-        self._dagger_sampling_params: dict[str, Any] = {}
-
-    @property
-    def worker_address(self) -> Any:
-        return self._worker_address
+        self.rollout_queue_size = self.cfg.rollout.get("rollout_queue_size", 0)
 
     @property
     def collect_raw_transition_obs(self) -> bool:
@@ -666,6 +624,7 @@ class EmbodiedRolloutCore:
             init_beta * (self._dagger_sampling_params["beta_decay"] ** epoch_index),
         )
 
+    @Worker.timer("predict")
     def predict(
         self,
         env_obs: dict[str, Any],
@@ -865,6 +824,7 @@ class EmbodiedRolloutCore:
             else None,
         )
 
+    @Worker.timer("sync_model_from_actor")
     async def sync_model_from_actor(self) -> int:
         """Sync model parameters from the actor worker.
 
@@ -914,8 +874,7 @@ class EmbodiedRolloutCore:
 
         if self.gc_after_weight_sync:
             gc.collect()
-            if self._torch_platform is not None:
-                self._torch_platform.empty_cache()
+            self.torch_platform.empty_cache()
         return int(self.version)
 
     @classmethod
@@ -1474,6 +1433,7 @@ class EmbodiedRolloutCore:
             for item, (_, policy_fields) in zip(finals, final_keys):
                 self._publish_env_parts(item, None, actor_channel, dict(policy_fields))
 
+    @Worker.timer("serve_decoupled_step")
     async def _serve_decoupled_step(
         self,
         input_channel: Channel,
@@ -1631,6 +1591,7 @@ class EmbodiedRolloutCore:
             for fields, indices in groups.items()
         }
 
+    @Worker.timer("serve_step")
     async def _serve_step(
         self,
         input_channel: Channel,
@@ -1701,6 +1662,7 @@ class EmbodiedRolloutCore:
         else:
             await self._serve_step(input_channel, output_channel, actor_channel)
 
+    @Worker.timer("rollout/generate")
     async def generate(
         self,
         input_channel: Channel,
@@ -1782,6 +1744,7 @@ class EmbodiedRolloutCore:
         except asyncio.CancelledError:
             pass
 
+    @Worker.timer("evaluate")
     async def evaluate(self, input_channel: Channel, output_channel: Channel):
         if self.enable_offload:
             self.reload_model()
@@ -2002,8 +1965,8 @@ class EmbodiedRolloutCore:
         # image markers (inference runs before decompression on the recv path).
         return infer_obs_batch_size(obs_batch)
 
-    @staticmethod
     def _merge_optional_flag_tensors(
+        self,
         obs_dicts: list[dict[str, Any]],
         flags_list: list[torch.Tensor | None],
     ) -> torch.Tensor | None:
@@ -2013,15 +1976,14 @@ class EmbodiedRolloutCore:
         filled_flags = []
         for obs_dict, flags in zip(obs_dicts, flags_list):
             if flags is None:
-                batch_size = EmbodiedRolloutCore._infer_env_batch_size(obs_dict)
+                batch_size = self._infer_env_batch_size(obs_dict)
                 fill_shape = (batch_size, *ref_flags.shape[1:])
                 filled_flags.append(torch.zeros(fill_shape, dtype=ref_flags.dtype))
             else:
                 filled_flags.append(flags)
         return torch.cat(filled_flags, dim=0)
 
-    @staticmethod
-    def _merge_obs_batches(obs_batches: list[dict[str, Any]]) -> dict[str, Any]:
+    def _merge_obs_batches(self, obs_batches: list[dict[str, Any]]) -> dict[str, Any]:
         if not obs_batches:
             return {}
         # Reconstruct any image tensors compressed by the env workers. This is a
@@ -2039,9 +2001,7 @@ class EmbodiedRolloutCore:
             obs_batch.get("intervene_flags", None) for obs_batch in obs_batches
         ]
         dones_list = [
-            dones.reshape(EmbodiedRolloutCore._infer_env_batch_size(obs_batch), -1).any(
-                dim=1
-            )
+            dones.reshape(self._infer_env_batch_size(obs_batch), -1).any(dim=1)
             if (dones := obs_batch.get("dones")) is not None
             else None
             for obs_batch in obs_batches
@@ -2078,15 +2038,13 @@ class EmbodiedRolloutCore:
         return {
             "obs": merged_obs,
             "final_obs": merged_final_obs,
-            "rlt_switch_flags": EmbodiedRolloutCore._merge_optional_flag_tensors(
+            "rlt_switch_flags": self._merge_optional_flag_tensors(
                 obs_dicts, rlt_switch_flags_list
             ),
-            "intervene_flags": EmbodiedRolloutCore._merge_optional_flag_tensors(
+            "intervene_flags": self._merge_optional_flag_tensors(
                 obs_dicts, intervene_flags_list
             ),
-            "dones": EmbodiedRolloutCore._merge_optional_flag_tensors(
-                obs_dicts, dones_list
-            ),
+            "dones": self._merge_optional_flag_tensors(obs_dicts, dones_list),
             "eval_epoch_done": any(
                 bool(obs_batch.get("eval_epoch_done")) for obs_batch in obs_batches
             ),
@@ -2109,132 +2067,3 @@ class EmbodiedRolloutCore:
         self._decoupled_step = global_step
         if hasattr(self.hf_model, "set_global_step"):
             self.hf_model.set_global_step(global_step)
-
-
-class MultiStepRolloutWorker(Worker, EmbodiedRolloutCore):
-    """Hugging Face rollout worker for multi-step embodied interaction.
-
-    Owns the inference copy of an embodied policy and exchanges observations
-    and action chunks with env workers over pipelined channels. Synchronizes
-    updated weights from the actor and emits trajectory segments for training.
-    """
-
-    def __init__(self, cfg: DictConfig, placement: Optional[ComponentPlacement] = None):
-        Worker.__init__(self)
-        resolved_placement = (
-            placement
-            if placement is not None
-            else HybridComponentPlacement(cfg, Cluster())
-        )
-        EmbodiedRolloutCore.__init__(
-            self,
-            cfg,
-            rank=self._rank,
-            world_size=self._world_size,
-            device=self.torch_platform.current_device(),
-            torch_device_type=self.torch_device_type,
-            torch_platform=self.torch_platform,
-            placement=resolved_placement,
-            env_world_size=resolved_placement.get_world_size("env"),
-            rollout_world_size=resolved_placement.get_world_size("rollout"),
-            worker_address=self._worker_address,
-            worker_manager=self._worker_manager,
-        )
-        if not self.only_eval:
-            weight_syncer_cfg = OmegaConf.select(cfg, "weight_syncer", default=None)
-            assert weight_syncer_cfg is not None, (
-                "rollout.weight_syncer config must be provided"
-            )
-            self.weight_syncer = WeightSyncer.create(weight_syncer_cfg)
-            self._sync_weight_comm_options = self.weight_syncer.comm_options
-
-    def init_worker(self):
-        return EmbodiedRolloutCore.init_worker(self)
-
-    @Worker.timer("predict")
-    def predict(
-        self,
-        env_obs: dict[str, Any],
-        mode: Literal["train", "eval"] = "train",
-        policy_kwargs: dict[str, Any] | None = None,
-        dagger_beta: float | None = None,
-    ) -> tuple[torch.Tensor, dict[str, Any]]:
-        return EmbodiedRolloutCore.predict(
-            self,
-            env_obs,
-            mode=mode,
-            policy_kwargs=policy_kwargs,
-            dagger_beta=dagger_beta,
-        )
-
-    @Worker.timer("sync_model_from_actor")
-    async def sync_model_from_actor(self) -> int:
-        return await EmbodiedRolloutCore.sync_model_from_actor(self)
-
-    @Worker.timer("serve_decoupled_step")
-    async def _serve_decoupled_step(
-        self,
-        input_channel: Channel,
-        output_channel: Channel,
-        actor_channel: Channel,
-    ) -> None:
-        await EmbodiedRolloutCore._serve_decoupled_step(
-            self, input_channel, output_channel, actor_channel
-        )
-
-    @Worker.timer("serve_step")
-    async def _serve_step(
-        self,
-        input_channel: Channel,
-        output_channel: Channel,
-        actor_channel: Channel,
-    ) -> None:
-        await EmbodiedRolloutCore._serve_step(
-            self, input_channel, output_channel, actor_channel
-        )
-
-    async def generate_one_step(
-        self,
-        input_channel: Channel,
-        output_channel: Channel,
-        actor_channel: Channel,
-    ) -> None:
-        await EmbodiedRolloutCore.generate_one_step(
-            self, input_channel, output_channel, actor_channel
-        )
-
-    @Worker.timer("rollout/generate")
-    async def generate(
-        self,
-        input_channel: Channel,
-        output_channel: Channel,
-        actor_channel: Channel,
-    ):
-        await EmbodiedRolloutCore.generate(
-            self, input_channel, output_channel, actor_channel
-        )
-
-    async def ensure_evaluate_service(
-        self,
-        input_channel: Channel,
-        output_channel: Channel,
-    ) -> None:
-        await EmbodiedRolloutCore.ensure_evaluate_service(
-            self, input_channel, output_channel
-        )
-
-    async def stop_evaluate_service(self) -> None:
-        await EmbodiedRolloutCore.stop_evaluate_service(self)
-
-    @Worker.timer("evaluate")
-    async def evaluate(self, input_channel: Channel, output_channel: Channel):
-        return await EmbodiedRolloutCore.evaluate(self, input_channel, output_channel)
-
-    def offload_model(self):
-        return EmbodiedRolloutCore.offload_model(self)
-
-    def reload_model(self):
-        return EmbodiedRolloutCore.reload_model(self)
-
-    def set_global_step(self, global_step: int):
-        return EmbodiedRolloutCore.set_global_step(self, global_step)

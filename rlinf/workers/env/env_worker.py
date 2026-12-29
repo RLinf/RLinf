@@ -45,7 +45,6 @@ from rlinf.envs.utils import get_env_attr, get_rollout_info_receiver
 from rlinf.scheduler import Channel, Cluster, Worker, merge_batches
 from rlinf.scheduler.transport.codec import CompressionCodec
 from rlinf.utils.env_helpers import HistoryManager, SmoothInterveneController
-from rlinf.utils.logging import get_logger
 from rlinf.utils.nested_dict_process import (
     clone_nested_to_cpu,
     update_nested_cfg,
@@ -54,39 +53,35 @@ from rlinf.utils.obs_compression import compress_obs, is_compression_enabled
 from rlinf.utils.placement import EmbodiedComponentPlacement
 
 
-class EmbodiedEnvCore:
-    """Pure-Python embodied environment orchestration core.
+class EnvWorker(Worker):
+    """Distributed environment worker for embodied training and evaluation.
 
-    Manages train/eval layouts, action preparation, policy-input and transition
-    construction, observation compression, smooth intervention, and session
-    proxy loops without requiring Ray or accelerator initialization.
+    Owns one or more simulator or real-world environment instances per rank.
+    Steps environments with actions from rollout workers, applies optional
+    reward models or wrappers, and streams observations and transitions over
+    channels.
     """
 
-    def __init__(
-        self,
-        cfg: DictConfig,
-        *,
-        rank: int = 0,
-        world_size: int = 1,
-        cluster_node_rank: int = 0,
-        group_name: str = "EnvGroup",
-        placement: Any = None,
-        logger: Any = None,
-        torch_platform: Any = None,
-        torch_device_type: str = "cpu",
-        worker_info: Any = None,
-    ):
-        self.cfg = cfg
-        self._rank = int(rank)
-        self._world_size = int(world_size)
-        self._cluster_node_rank = int(cluster_node_rank)
-        self._group_name = str(group_name)
-        self._logger = logger if logger is not None else get_logger()
-        self._torch_platform = torch_platform
-        self._torch_device_type = torch_device_type
-        self._worker_info = worker_info
-        self._timer_metrics: dict[str, Any] = {}
+    # Class-level default so the observation send path is safe even when the
+    # instance is built without running ``__init__`` (e.g. ``object.__new__`` in
+    # unit tests). ``None`` means "use the scheduler's default split"; when
+    # ``env.obs_compression`` is enabled, ``__init__`` installs the compressing
+    # ``split_fn`` (see ``_split_and_compress_obs``).
+    _obs_split_fn = None
+    _policy_input_split_fn = None
+    obs_compression_cfg = None
+    # Same reason; ``__init__`` installs the specs ``env.<mode>.policy_obs`` gives.
+    _train_policy_obs_spec = PolicyObsSpec()
+    _eval_policy_obs_spec = PolicyObsSpec()
+    collect_final_values = True
+    should_stop = False
+    _session_proxy = None
+    _root_env_clients: list[SyncEnvClient] | None = None
 
+    def __init__(self, cfg: DictConfig):
+        super().__init__()
+
+        self.cfg = cfg
         self._session_proxy = None
         self._pending_proxy_tasks: dict[tuple[str, int], asyncio.Task] = {}
         self._pending_proxy_commits: list[asyncio.Task] = []
@@ -98,26 +93,20 @@ class EmbodiedEnvCore:
         self._interact_future: asyncio.Future | None = None
         self._eval_future: asyncio.Future | None = None
 
-        self.env_list: list[Any] = []
-        self.eval_env_list: list[Any] = []
-        self._root_env_clients: list[SyncEnvClient] = []
+        self.env_list = []
+        self.eval_env_list = []
+        self._root_env_clients = []
 
-        self.last_obs_list: list[Any] = []
-        self.last_intervened_info_list: list[Any] = []
+        self.last_obs_list = []
+        self.last_intervened_info_list = []
         self._prefetched_train_bootstrap: list[EnvOutput] | None = None
         self._trajectory_step = 0
-        self._component_placement = placement
+        self._component_placement = EmbodiedComponentPlacement(cfg, Cluster())
 
-        runner_cfg = cfg.get("runner", {}) if cfg is not None else {}
-        rollout_cfg = cfg.get("rollout", {}) if cfg is not None else {}
-        actor_cfg = cfg.get("actor", {}) if cfg is not None else {}
-        env_cfg = cfg.get("env", {}) if cfg is not None else {}
-        reward_cfg = cfg.get("reward", {}) if cfg is not None else {}
-
-        self.collect_transitions = bool(rollout_cfg.get("collect_transitions", False))
-        self.collect_prev_infos = bool(rollout_cfg.get("collect_prev_infos", True))
-        self.collect_final_values = bool(rollout_cfg.get("collect_final_values", True))
-        self.stage_num = int(rollout_cfg.get("pipeline_stage_num", 1))
+        self.collect_transitions = self.cfg.rollout.get("collect_transitions", False)
+        self.collect_prev_infos = self.cfg.rollout.get("collect_prev_infos", True)
+        self.collect_final_values = self.cfg.rollout.get("collect_final_values", True)
+        self.stage_num = self.cfg.rollout.pipeline_stage_num
         loss_type = OmegaConf.select(self.cfg, "algorithm.loss_type", default="")
         self.enable_prefix = is_prefix_off_policy_loss(loss_type) or loss_type in {
             "rlt_ac",
@@ -127,9 +116,7 @@ class EmbodiedEnvCore:
         self.export_trajectory_infos = self.enable_prefix and is_gate_trace_enabled(
             self.cfg
         )
-        self.use_training_pipeline = bool(
-            runner_cfg.get("use_training_pipeline", False)
-        )
+        self.use_training_pipeline = self.cfg.runner.get("use_training_pipeline", False)
         # Optional lossless compression of image observations before they are
         # sent to the rollout workers. Disabled unless `env.obs_compression`
         # is present and `enable: true`. Compression runs inside a custom
@@ -146,35 +133,34 @@ class EmbodiedEnvCore:
             self._obs_split_fn = None
             self._policy_input_split_fn = PolicyInput.split
 
-        self.reward_mode = reward_cfg.get("reward_mode", "per_step")
-        self.history_reward_assign = bool(
-            reward_cfg.get("history_reward_assign", False)
+        self.reward_mode = self.cfg.get("reward", {}).get("reward_mode", "per_step")
+        self.history_reward_assign = self.cfg.get("reward", {}).get(
+            "history_reward_assign", False
         )
-        self.use_reward_model = bool(reward_cfg.get("use_reward_model", False))
-        self.use_realworld_reward = bool(reward_cfg.get("standalone_realworld", False))
+        self.use_reward_model = self.cfg.get("reward", {}).get(
+            "use_reward_model", False
+        )
+        self.use_realworld_reward = self.cfg.get("reward", {}).get(
+            "standalone_realworld", False
+        )
         self.use_external_reward_model = (
             self.use_reward_model and not self.use_realworld_reward
         )
         self.env_infos_reward_keys = ("success", "episode", "final_info", "_final_info")
         if self.use_external_reward_model:
-            self.reward_weight = reward_cfg.get("reward_weight", 1.0)
-            self.env_reward_weight = reward_cfg.get("env_reward_weight", 0.0)
+            self.reward_weight = self.cfg.reward.get("reward_weight", 1.0)
+            self.env_reward_weight = self.cfg.reward.get("env_reward_weight", 0.0)
 
         # Env configurations
-        self.only_eval = bool(runner_cfg.get("only_eval", False))
-        if self.only_eval:
-            self.model_cfg = rollout_cfg.get("model", OmegaConf.create({}))
-        elif actor_cfg and actor_cfg.get("model", None) is not None:
-            self.model_cfg = actor_cfg.model
-        else:
-            self.model_cfg = rollout_cfg.get("model", OmegaConf.create({}))
-        train_env_cfg = env_cfg.get("train", None)
-        eval_env_cfg = env_cfg.get("eval", None)
+        self.only_eval = getattr(self.cfg.runner, "only_eval", False)
+        self.model_cfg = (
+            self.cfg.rollout.model if self.only_eval else self.cfg.actor.model
+        )
+        train_env_cfg = self.cfg.env.get("train", None)
+        eval_env_cfg = self.cfg.env.get("eval", None)
         self.enable_train = not self.only_eval and train_env_cfg is not None
         self.enable_eval = (
-            runner_cfg.get("val_check_interval", -1) > 0
-            or self.only_eval
-            or eval_env_cfg is not None
+            self.cfg.runner.get("val_check_interval", -1) > 0 or self.only_eval
         )
         # The assignment holds the env this rank runs, including its loop.
         self.train_assignment: EnvAssignment | None = (
@@ -184,28 +170,24 @@ class EmbodiedEnvCore:
         )
         self.eval_assignment: EnvAssignment | None = (
             EnvLayout(eval_env_cfg, self._world_size, "env.eval").assign(self._rank)
-            if self.enable_eval and eval_env_cfg is not None
+            if self.enable_eval
             else None
         )
         self.rollout_epoch = (
-            int(self.train_assignment.cfg.get("rollout_epoch", 1))
-            if self.train_assignment is not None
-            else 1
+            self.train_assignment.cfg.rollout_epoch if self.enable_train else 1
         )
         self.eval_rollout_epoch = (
-            int(self.eval_assignment.cfg.get("rollout_epoch", 1))
-            if self.eval_assignment is not None
-            else 1
+            self.eval_assignment.cfg.rollout_epoch if self.enable_eval else 1
         )
         self._train_policy_obs_spec = PolicyObsSpec.from_cfg(train_env_cfg)
         self._eval_policy_obs_spec = PolicyObsSpec.from_cfg(eval_env_cfg)
         self.train_enable_offload = (
-            bool(self.train_assignment.cfg.get("enable_offload", False))
+            self.train_assignment.cfg.get("enable_offload", False)
             if self.train_assignment is not None
             else False
         )
         self.eval_enable_offload = (
-            bool(self.eval_assignment.cfg.get("enable_offload", False))
+            self.eval_assignment.cfg.get("enable_offload", False)
             if self.eval_assignment is not None
             else False
         )
@@ -217,68 +199,48 @@ class EmbodiedEnvCore:
                     default=False,
                 )
             )
-            train_total = int(train_env_cfg.get("total_num_envs", 0))
             self.train_num_envs_per_stage = (
-                train_total // self._world_size // self.stage_num
+                self.cfg.env.train.total_num_envs // self._world_size // self.stage_num
             )
-            self.train_batch_size = train_total // self.stage_num
+            self.train_batch_size = self.cfg.env.train.total_num_envs // self.stage_num
         else:
             self.enable_online_lerobot = False
-            self.train_num_envs_per_stage = 0
-            self.train_batch_size = 0
-        if self.enable_eval and eval_env_cfg is not None:
-            eval_total = int(eval_env_cfg.get("total_num_envs", 0))
+        if self.enable_eval:
             self.eval_num_envs_per_stage = (
-                eval_total // self._world_size // self.stage_num
+                self.cfg.env.eval.total_num_envs // self._world_size // self.stage_num
             )
-            self.eval_batch_size = eval_total // self.stage_num
-        else:
-            self.eval_num_envs_per_stage = 0
-            self.eval_batch_size = 0
-        num_action_chunks = (
-            int(self.model_cfg.get("num_action_chunks", 0))
-            if self.model_cfg is not None
-            else 0
-        )
+            self.eval_batch_size = self.cfg.env.eval.total_num_envs // self.stage_num
         self.n_train_chunk_steps = 0
-        if self.enable_train and num_action_chunks > 0:
-            max_steps = int(
-                self.train_assignment.cfg.get("max_steps_per_rollout_epoch", 0)
+        if self.enable_train:
+            self.n_train_chunk_steps = (
+                self.train_assignment.cfg.max_steps_per_rollout_epoch
+                // self.model_cfg.num_action_chunks
             )
-            self.n_train_chunk_steps = max_steps // num_action_chunks
         self.n_eval_chunk_steps = 0
-        if (
-            self.enable_eval
-            and self.eval_assignment is not None
-            and num_action_chunks > 0
-        ):
-            max_eval_steps = int(
-                self.eval_assignment.cfg.get("max_steps_per_rollout_epoch", 0)
+        if self.enable_eval:
+            self.n_eval_chunk_steps = (
+                self.eval_assignment.cfg.max_steps_per_rollout_epoch
+                // self.model_cfg.num_action_chunks
             )
-            self.n_eval_chunk_steps = max_eval_steps // num_action_chunks
-        self.train_prev_done: list[torch.Tensor] = (
-            [
+        if self.enable_train:
+            self.train_prev_done: list[torch.Tensor] = [
                 torch.zeros(self.train_num_envs_per_stage, dtype=torch.bool)
                 for _ in range(self.stage_num)
             ]
-            if self.enable_train
-            else []
-        )
-        self.eval_prev_done: list[torch.Tensor] = (
-            [
+        if self.enable_eval:
+            self.eval_prev_done: list[torch.Tensor] = [
                 torch.zeros(self.eval_num_envs_per_stage, dtype=torch.bool)
                 for _ in range(self.stage_num)
             ]
-            if self.enable_eval
-            else []
-        )
-        self.env_decoupled_mode = bool(runner_cfg.get("enable_decoupled_mode", False))
+        self.env_decoupled_mode = self.cfg.runner.get("enable_decoupled_mode", False)
 
         self.smooth_intervene = SmoothInterveneController.from_cfg(
             self.cfg,
             stage_num=self.stage_num,
             enable_train=self.enable_train,
-            train_num_envs_per_stage=self.train_num_envs_per_stage,
+            train_num_envs_per_stage=(
+                self.train_num_envs_per_stage if self.enable_train else 0
+            ),
         )
         if self.smooth_intervene.enabled and self.env_decoupled_mode:
             raise ValueError("smooth_intervene does not support decoupled env mode")
@@ -288,32 +250,12 @@ class EmbodiedEnvCore:
         if self.env_decoupled_mode:
             # Init the batch_router for env decoupled mode
             # The batch_router is a dictionary that maps the tag to the list of batch_index.
-            self.batch_router: dict[str, Any] = {}
-            if self._component_placement is not None:
-                assert self._component_placement.get_world_size(
-                    "env"
-                ) >= self._component_placement.get_world_size("rollout"), (
-                    "the world size of env must be greater than the world size of rollout in env_decoupled_mode"
-                )
-
-    @property
-    def worker_info(self) -> Any:
-        return self._worker_info
-
-    @property
-    def torch_platform(self) -> Any:
-        return self._torch_platform
-
-    @property
-    def torch_device_type(self) -> str:
-        return self._torch_device_type
-
-    def log_info(self, msg: str) -> None:
-        self._logger.info(msg)
-
-    def worker_timer(self, *args: Any, **kwargs: Any) -> Any:
-        del args, kwargs
-        return contextlib.nullcontext()
+            self.batch_router = {}
+            assert self._component_placement.get_world_size(
+                "env"
+            ) >= self._component_placement.get_world_size("rollout"), (
+                "the world size of env must be greater than the world size of rollout in env_decoupled_mode"
+            )
 
     def set_global_step(self, global_step: int) -> None:
         """Set the trajectory step used to correlate distributed events."""
@@ -570,20 +512,6 @@ class EmbodiedEnvCore:
             stage_clients.append(stage_client)
         return stage_clients, stage_clients
 
-    @staticmethod
-    def resolve_local_env_cfg(cfg: DictConfig, assignment_cfg: Any) -> Any:
-        """Return ``assignment_cfg`` with top-level ``env.process`` inherited when unset."""
-        top_process = cfg.env.get("process", None)
-        if top_process is not None and assignment_cfg.get("process", None) is None:
-            env_cfg = copy.deepcopy(assignment_cfg)
-            if OmegaConf.is_config(env_cfg):
-                with open_dict(env_cfg):
-                    env_cfg["process"] = copy.deepcopy(top_process)
-            else:
-                env_cfg["process"] = copy.deepcopy(top_process)
-            return env_cfg
-        return assignment_cfg
-
     def _launch_local_env(
         self,
         *,
@@ -598,7 +526,15 @@ class EmbodiedEnvCore:
         from rlinf.envs.sandbox import SandboxRegistry
         from rlinf.envs.wrappers import build_wrappers_from_cfg
 
-        env_cfg = self.resolve_local_env_cfg(self.cfg, assignment.cfg)
+        env_cfg = assignment.cfg
+        top_process = self.cfg.env.get("process", None)
+        if top_process is not None and env_cfg.get("process", None) is None:
+            env_cfg = copy.deepcopy(env_cfg)
+            if OmegaConf.is_config(env_cfg):
+                with open_dict(env_cfg):
+                    env_cfg["process"] = copy.deepcopy(top_process)
+            else:
+                env_cfg["process"] = copy.deepcopy(top_process)
 
         env_path = (
             f"env.{split}.{EnvLayout.ENVS_KEY}.{assignment.name}"
@@ -777,6 +713,7 @@ class EmbodiedEnvCore:
         )
         return exec_actions, env.chunk_step(step_input)
 
+    @Worker.timer("env_interact_step")
     def env_interact_step(
         self, chunk_actions: torch.Tensor, stage_id: int
     ) -> tuple[EnvOutput, dict[str, Any], dict[str, Any]]:
@@ -953,8 +890,7 @@ class EmbodiedEnvCore:
         )
         return env_output, env_info
 
-    @staticmethod
-    def _build_chunk_final_obs(obs_list, infos_list):
+    def _build_chunk_final_obs(self, obs_list, infos_list):
         """Copy the last observation and restore completed environments' terminal rows."""
         if not isinstance(obs_list, (list, tuple)) or len(obs_list) == 0:
             return None
@@ -1053,6 +989,7 @@ class EmbodiedEnvCore:
                 ):
                     self.eval_env_list[i].update_reset_state_ids()
 
+    @Worker.timer("get_reward_model_output")
     def get_reward_model_output(
         self,
         env_output: EnvOutput,
@@ -1131,8 +1068,8 @@ class EmbodiedEnvCore:
             reward_env_infos[key] = clone_nested_to_cpu(env_infos[key])
         return reward_env_infos
 
-    @staticmethod
     def _scatter_terminal_reward_output(
+        self,
         env_output: EnvOutput,
         reward_output: torch.Tensor,
     ) -> torch.Tensor:
@@ -1150,6 +1087,7 @@ class EmbodiedEnvCore:
         )
         return sparse_rewards
 
+    @Worker.timer("env/bootstrap_step")
     def bootstrap_step(self) -> list[EnvOutput]:
         def get_zero_dones() -> torch.Tensor:
             return (
@@ -1556,8 +1494,8 @@ class EmbodiedEnvCore:
             # and rollout reload finish.
             self._prefetched_train_bootstrap = self.bootstrap_step()
 
-    @staticmethod
     def record_env_metrics(
+        self,
         env_metrics: dict[str, list],
         env_info: dict[str, Any],
     ):
@@ -1647,6 +1585,7 @@ class EmbodiedEnvCore:
                     self._pending_proxy_tasks.pop(key, None)
         return actions
 
+    @Worker.timer("run_interact_once")
     async def _run_interact_once(
         self,
         input_channel: Channel,
@@ -1847,6 +1786,7 @@ class EmbodiedEnvCore:
             self._session_proxy = None
             await proxy.aclose()
 
+    @Worker.timer("interact")
     async def interact(
         self,
         input_channel: Channel,
@@ -1876,6 +1816,7 @@ class EmbodiedEnvCore:
             )
         )
 
+    @Worker.timer("evaluate")
     async def evaluate(
         self,
         input_channel: Channel | None = None,
@@ -2325,143 +2266,6 @@ class EmbodiedEnvCore:
             self._root_env_clients.clear()
         self.env_list.clear()
         self.eval_env_list.clear()
-
-    def _shutdown(self, unregister: bool = True) -> None:
-        """Release remote allocations and shut down owned EnvServers before worker teardown."""
-        self._close_env_clients()
-
-
-class EnvWorker(Worker, EmbodiedEnvCore):
-    """Distributed environment worker for embodied training and evaluation.
-
-    Owns one or more simulator or real-world environment instances per rank.
-    Steps environments with actions from rollout workers, applies optional
-    reward models or wrappers, and streams observations and transitions over
-    channels.
-    """
-
-    def __init__(self, cfg: DictConfig):
-        Worker.__init__(self)
-        placement = EmbodiedComponentPlacement(cfg, Cluster())
-        EmbodiedEnvCore.__init__(
-            self,
-            cfg,
-            rank=self._rank,
-            world_size=self._world_size,
-            cluster_node_rank=self._cluster_node_rank,
-            group_name=self._group_name,
-            placement=placement,
-            logger=self._logger,
-            torch_platform=self.torch_platform,
-            torch_device_type=self.torch_device_type,
-            worker_info=self._worker_info,
-        )
-
-    def set_global_step(self, global_step: int) -> None:
-        return EmbodiedEnvCore.set_global_step(self, global_step)
-
-    def init_worker(self):
-        return EmbodiedEnvCore.init_worker(self)
-
-    def update_env_cfg(self):
-        return EmbodiedEnvCore.update_env_cfg(self)
-
-    @Worker.timer("env_interact_step")
-    def env_interact_step(
-        self, chunk_actions: torch.Tensor, stage_id: int
-    ) -> tuple[EnvOutput, dict[str, Any], dict[str, Any]]:
-        return EmbodiedEnvCore.env_interact_step(self, chunk_actions, stage_id)
-
-    def env_evaluate_step(
-        self, raw_actions: torch.Tensor, stage_id: int
-    ) -> tuple[EnvOutput, dict[str, Any]]:
-        return EmbodiedEnvCore.env_evaluate_step(self, raw_actions, stage_id)
-
-    def finish_rollout(self, mode="train"):
-        return EmbodiedEnvCore.finish_rollout(self, mode=mode)
-
-    @Worker.timer("get_reward_model_output")
-    def get_reward_model_output(
-        self,
-        env_output: EnvOutput,
-        send_channel: Channel,
-        recv_channel: Channel,
-        stage_id: int | None = None,
-        last_run: bool = False,
-        last_obs_list: list[Any] | None = None,
-    ):
-        return EmbodiedEnvCore.get_reward_model_output(
-            self,
-            env_output,
-            send_channel,
-            recv_channel,
-            stage_id=stage_id,
-            last_run=last_run,
-            last_obs_list=last_obs_list,
-        )
-
-    @Worker.timer("env/bootstrap_step")
-    def bootstrap_step(self) -> list[EnvOutput]:
-        return EmbodiedEnvCore.bootstrap_step(self)
-
-    def prefetch_train_bootstrap(self, rollout_channel: Channel) -> None:
-        return EmbodiedEnvCore.prefetch_train_bootstrap(self, rollout_channel)
-
-    def store_last_obs_and_intervened_info(self, env_output_list: list[EnvOutput]):
-        return EmbodiedEnvCore.store_last_obs_and_intervened_info(self, env_output_list)
-
-    @Worker.timer("run_interact_once")
-    async def _run_interact_once(
-        self,
-        input_channel: Channel,
-        rollout_channel: Channel,
-        reward_channel: Channel | None,
-        *,
-        cooperative_yield: bool,
-    ):
-        return await EmbodiedEnvCore._run_interact_once(
-            self,
-            input_channel,
-            rollout_channel,
-            reward_channel,
-            cooperative_yield=cooperative_yield,
-        )
-
-    def set_session_proxy(self, session_proxy: Any) -> None:
-        return EmbodiedEnvCore.set_session_proxy(self, session_proxy)
-
-    async def close_session_proxy(self) -> None:
-        return await EmbodiedEnvCore.close_session_proxy(self)
-
-    @Worker.timer("interact")
-    async def interact(
-        self,
-        input_channel: Channel,
-        rollout_channel: Channel,
-        reward_channel: Channel | None,
-    ):
-        return await EmbodiedEnvCore.interact(
-            self, input_channel, rollout_channel, reward_channel
-        )
-
-    def supports_cooperative_stop(self) -> bool:
-        return EmbodiedEnvCore.supports_cooperative_stop(self)
-
-    @Worker.timer("evaluate")
-    async def evaluate(
-        self,
-        input_channel: Channel | None = None,
-        rollout_channel: Channel | None = None,
-    ):
-        return await EmbodiedEnvCore.evaluate(self, input_channel, rollout_channel)
-
-    def finalize_eval_results(
-        self, env_results: list[dict | None], step: int | None = None
-    ) -> tuple[dict[str, float], str | None] | None:
-        return EmbodiedEnvCore.finalize_eval_results(self, env_results, step=step)
-
-    async def close_eval_envs(self) -> None:
-        return await EmbodiedEnvCore.close_eval_envs(self)
 
     def _shutdown(self, unregister: bool = True) -> None:
         """Release remote allocations and shut down owned EnvServers before worker teardown."""

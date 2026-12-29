@@ -27,6 +27,11 @@ import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
+from testing_workers import (
+    SingleActorProbePool,
+    make_cpu_placement_cfg,
+    make_probe_env_worker_cls,
+)
 
 from rlinf.config import (
     resolve_embodied_env_defaults,
@@ -42,8 +47,18 @@ from rlinf.envs.layout import EnvLayout
 from rlinf.envs.policy_obs import PolicyObsSpec
 from rlinf.envs.sim.rmbench import sim_worker as rmbench
 from rlinf.models.embodiment.maniskill_eef import EEFNormalizer, decode_eef_actions
+from rlinf.scheduler import Cluster
 from rlinf.utils.metric_utils import compute_evaluate_metrics
 from rlinf.utils.rot6d import canonicalize_rot6d, tensor_rot6d_to_matrix
+
+
+@pytest.fixture(scope="module")
+def _envs_probe_pool():
+    pool = SingleActorProbePool(Cluster(num_nodes=1))
+    try:
+        yield pool
+    finally:
+        pool.close()
 
 
 def _env(env_type: str, total_num_envs: int, **fields) -> dict:
@@ -744,64 +759,69 @@ def test_each_env_reports_its_own_metrics_beside_the_overall_ones():
     assert metrics["num_trajectories"] == 6
 
 
-def test_env_worker_runs_its_env_on_the_workers_hosting_that_env(monkeypatch):
-    created = []
-
-    class Simulator:
-        def __init__(self, cfg, num_envs, seed_offset, total_num_processes, **_):
-            created.append((cfg.env_type, num_envs, seed_offset, total_num_processes))
-
-    requested = []
-
-    def _make_resolver(name):
-        def _resolve(_env_cfg):
-            requested.append(name)
-            return Simulator
-
-        return _resolve
-
-    import rlinf.envs as envs_module
-    from rlinf.envs import EnvManifest, EnvRegistry, LazyEnvLoader
-
-    for name in ("libero", "maniskill"):
-        monkeypatch.setitem(
-            EnvRegistry._MANIFESTS,
-            name,
-            EnvManifest(
-                name=name,
-                batched=True,
-                loader=LazyEnvLoader(_make_resolver(name)),
-            ),
-        )
+def test_env_worker_runs_its_env_on_the_workers_hosting_that_env(_envs_probe_pool):
     mode_cfg = _hetero_mode(
         libero=_env("libero", 8),
         maniskill=_env(
             "maniskill", 8, override_cfgs=[{"scene": "first"}, {"scene": "second"}]
         ),
     )
-    from rlinf.workers.env.env_worker import EmbodiedEnvCore
 
-    worker = EmbodiedEnvCore(
+    def _scenario(worker, m_cfg=mode_cfg):
+        from unittest import mock
+
+        import rlinf.envs as envs_module
+        from rlinf.envs import EnvManifest, EnvRegistry, LazyEnvLoader
+
+        created = []
+        requested = []
+
+        class Simulator:
+            def __init__(self, cfg, num_envs, seed_offset, total_num_processes, **_):
+                created.append(
+                    (cfg.env_type, num_envs, seed_offset, total_num_processes)
+                )
+
+        def _make_resolver(name):
+            def _resolve(_env_cfg):
+                requested.append(name)
+                return Simulator
+
+            return _resolve
+
+        patched = {
+            name: EnvManifest(
+                name=name,
+                batched=True,
+                loader=LazyEnvLoader(_make_resolver(name)),
+            )
+            for name in ("libero", "maniskill")
+        }
+        EnvRegistry.list_envs()
+        with mock.patch.dict(EnvRegistry._MANIFESTS, patched):
+            worker.train_assignment = EnvLayout(m_cfg, 4, "env.train").assign(3)
+            worker.eval_assignment = None
+            worker.update_env_cfg()
+            envs = worker._setup_env_and_wrappers(
+                worker.train_assignment,
+                num_envs_per_stage=2,
+                insert_delay=False,
+            )
+            try:
+                assert requested == ["maniskill"]
+                assert all(isinstance(env, envs_module.SyncEnvClient) for env in envs)
+                assert created == [("maniskill", 2, 2, 4), ("maniskill", 2, 3, 4)]
+                assert m_cfg.envs.maniskill.override_cfg.scene == "second"
+            finally:
+                worker._close_env_clients()
+
+    _envs_probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
         OmegaConf.create({"env": {}, "rollout": {"pipeline_stage_num": 2}}),
+        _scenario,
         rank=3,
     )
-    # The last of 4 workers is the second of the 2 hosting ManiSkill.
-    worker.train_assignment = EnvLayout(mode_cfg, 4, "env.train").assign(3)
-    worker.eval_assignment = None
-
-    worker.update_env_cfg()
-    envs = worker._setup_env_and_wrappers(
-        worker.train_assignment,
-        num_envs_per_stage=2,
-        insert_delay=False,
-    )
-    try:
-        assert requested == ["maniskill"]
-        assert all(isinstance(env, envs_module.SyncEnvClient) for env in envs)
-        assert created == [("maniskill", 2, 2, 4), ("maniskill", 2, 3, 4)]
-        assert mode_cfg.envs.maniskill.override_cfg.scene == "second"
-    finally:
-        worker._close_env_clients()
 
 
 def test_config_gives_a_heterogeneous_mode_the_loop_fields_rollout_reads():
@@ -2527,79 +2547,83 @@ def test_maniskill_configure_software_render_compute_only_vs_hardware_gpu(
     assert nvidia_soft_args["sim_backend"] == "physx_cuda"
 
 
-def test_env_worker_bootstrap_step_concurrent_vs_serial_by_policy():
-    import threading
-    import time
-
-    from rlinf.workers.env.env_worker import EmbodiedEnvCore
-
-    class _TimedResetEnv:
-        def __init__(self, stage_id: int, barrier: threading.Barrier | None):
-            self.stage_id = stage_id
-            self.barrier = barrier
-
-        def update_reset_state_ids(self) -> None:
-            return None
-
-        def reset(self):
-            if self.barrier is not None:
-                self.barrier.wait(timeout=2.0)
-            else:
-                time.sleep(0.05)
-            return {"stage": torch.tensor([self.stage_id])}, {}
-
-    def _make_worker(env_type: str, envs: list[_TimedResetEnv]) -> EmbodiedEnvCore:
-        worker = EmbodiedEnvCore(
-            OmegaConf.create(
-                {
-                    "rollout": {"pipeline_stage_num": len(envs)},
-                    "actor": {"model": {"num_action_chunks": 2}},
-                    "env": {
-                        "train": {
-                            "env_type": env_type,
-                            "auto_reset": False,
-                            "total_num_envs": len(envs),
-                            "enable_offload": False,
-                        }
-                    },
-                }
-            )
+def test_env_worker_bootstrap_step_concurrent_vs_serial_by_policy(_envs_probe_pool):
+    def _cfg(env_type: str, num_stages: int):
+        return OmegaConf.create(
+            {
+                "rollout": {"pipeline_stage_num": num_stages},
+                "actor": {"model": {"num_action_chunks": 2}},
+                "env": {
+                    "train": {
+                        "env_type": env_type,
+                        "auto_reset": False,
+                        "total_num_envs": num_stages,
+                        "enable_offload": False,
+                    }
+                },
+            }
         )
-        worker.env_list = envs
-        return worker
 
-    # Concurrent-capable env ("libero") hits the 2-thread barrier simultaneously
-    # and returns outputs in stage order.
-    barrier = threading.Barrier(2)
-    concurrent_worker = _make_worker(
-        "libero", [_TimedResetEnv(0, barrier), _TimedResetEnv(1, barrier)]
+    def _run_concurrent(worker):
+        import threading
+
+        class _TimedResetEnv:
+            def __init__(self, stage_id: int, barrier: threading.Barrier):
+                self.stage_id = stage_id
+                self.barrier = barrier
+
+            def update_reset_state_ids(self) -> None:
+                return None
+
+            def reset(self):
+                self.barrier.wait(timeout=2.0)
+                return {"stage": torch.tensor([self.stage_id])}, {}
+
+        barrier = threading.Barrier(2)
+        worker.env_list = [_TimedResetEnv(0, barrier), _TimedResetEnv(1, barrier)]
+        outputs = worker.bootstrap_step()
+        assert [int(out.obs["stage"].item()) for out in outputs] == [0, 1]
+
+    _envs_probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        _cfg("libero", 2),
+        _run_concurrent,
     )
-    outputs = concurrent_worker.bootstrap_step()
-    assert [int(out.obs["stage"].item()) for out in outputs] == [0, 1]
 
-    # Non-concurrent env ("maniskill") runs stages serially on the calling thread.
-    active = 0
-    max_active = 0
+    def _run_serial(worker):
+        import threading
 
-    class _SerialCheckEnv:
-        def __init__(self, stage_id: int):
-            self.stage_id = stage_id
+        active = 0
+        max_active = 0
+        gate = threading.Event()
 
-        def update_reset_state_ids(self) -> None:
-            return None
+        class _SerialCheckEnv:
+            def __init__(self, stage_id: int):
+                self.stage_id = stage_id
 
-        def reset(self):
-            nonlocal active, max_active
-            active += 1
-            max_active = max(max_active, active)
-            time.sleep(0.03)
-            active -= 1
-            return {"stage": torch.tensor([self.stage_id])}, {}
+            def update_reset_state_ids(self) -> None:
+                return None
 
-    serial_worker = _make_worker("maniskill", [_SerialCheckEnv(0), _SerialCheckEnv(1)])
-    serial_outputs = serial_worker.bootstrap_step()
-    assert max_active == 1
-    assert [int(out.obs["stage"].item()) for out in serial_outputs] == [0, 1]
+            def reset(self):
+                nonlocal active, max_active
+                active += 1
+                max_active = max(max_active, active)
+                gate.wait(0.03)
+                active -= 1
+                return {"stage": torch.tensor([self.stage_id])}, {}
+
+        worker.env_list = [_SerialCheckEnv(0), _SerialCheckEnv(1)]
+        serial_outputs = worker.bootstrap_step()
+        assert max_active == 1
+        assert [int(out.obs["stage"].item()) for out in serial_outputs] == [0, 1]
+
+    _envs_probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        _cfg("maniskill", 2),
+        _run_serial,
+    )
 
 
 @pytest.mark.parametrize(
@@ -3510,70 +3534,76 @@ def test_local_worker_layout_stage_context_lp_recompute_and_numa_remainder(
     assert flat == list(range(43))
 
 
-def test_env_server_stage_context_and_concurrent_bootstrap_real_client(monkeypatch):
-    import threading
-
-    from rlinf.envs.process import ProcessConfig
-    from rlinf.envs.serving import EnvClient
-    from rlinf.workers.env.env_worker import EmbodiedEnvCore
-
-    barrier = threading.Barrier(2)
-    seen_layouts: list[tuple[int, int]] = []
-
-    class _RealStageEnv:
-        def __init__(self, cfg, num_envs, seed_offset, total_num_processes):
-            self.seed_offset = seed_offset
-            seen_layouts.append(
-                ProcessConfig.local_worker_layout(
-                    num_envs,
-                    seed_offset=seed_offset,
-                    total_num_processes=total_num_processes,
-                    worker_info=None,
-                )
-            )
-
-        def update_reset_state_ids(self) -> None:
-            return None
-
-        def reset(self):
-            barrier.wait(timeout=5.0)
-            return {"stage": torch.tensor([self.seed_offset])}, {}
-
-        def close(self) -> None:
-            return None
-
-    monkeypatch.setenv("NODE_LOCAL_WORLD_SIZE", "4")
-    monkeypatch.setenv("NODE_LOCAL_RANK", "1")
-    with EnvClient.launch(
-        _RealStageEnv,
-        num_envs=[2, 2],
-        batched=True,
-    ).sync() as root:
-        # Real EnvServer propagates stage_context (stage_id=0,1; stages_per_worker=2)
-        # even when worker_info=None and total_num_processes=1.
-        assert seen_layouts == [(4, 16), (6, 16)]
-
-        worker = EmbodiedEnvCore(
-            OmegaConf.create(
-                {
-                    "rollout": {"pipeline_stage_num": 2},
-                    "env": {
-                        "train": {
-                            "env_type": "libero",
-                            "auto_reset": False,
-                            "total_num_envs": 4,
-                        }
-                    },
-                    "actor": {"model": {"num_action_chunks": 2}},
+def test_env_server_stage_context_and_concurrent_bootstrap_real_client(
+    _envs_probe_pool,
+):
+    cfg = OmegaConf.create(
+        {
+            "rollout": {"pipeline_stage_num": 2},
+            "env": {
+                "train": {
+                    "env_type": "libero",
+                    "auto_reset": False,
+                    "total_num_envs": 4,
                 }
-            ),
-            rank=0,
-            world_size=1,
-        )
-        worker.env_list = [root[0], root[1]]
+            },
+            "actor": {"model": {"num_action_chunks": 2}},
+        }
+    )
 
-        outputs = worker.bootstrap_step()
-        assert [int(out.obs["stage"].item()) for out in outputs] == [0, 1]
+    def _scenario(worker):
+        import threading
+        from unittest import mock
+
+        from rlinf.envs.process import ProcessConfig
+        from rlinf.envs.serving import EnvClient
+
+        barrier = threading.Barrier(2)
+        seen_layouts: list[tuple[int, int]] = []
+
+        class _RealStageEnv:
+            def __init__(self, cfg, num_envs, seed_offset, total_num_processes):
+                self.seed_offset = seed_offset
+                seen_layouts.append(
+                    ProcessConfig.local_worker_layout(
+                        num_envs,
+                        seed_offset=seed_offset,
+                        total_num_processes=total_num_processes,
+                        worker_info=None,
+                    )
+                )
+
+            def update_reset_state_ids(self) -> None:
+                return None
+
+            def reset(self):
+                barrier.wait(timeout=5.0)
+                return {"stage": torch.tensor([self.seed_offset])}, {}
+
+            def close(self) -> None:
+                return None
+
+        with mock.patch.dict(
+            os.environ, {"NODE_LOCAL_WORLD_SIZE": "4", "NODE_LOCAL_RANK": "1"}
+        ):
+            with EnvClient.launch(
+                _RealStageEnv,
+                num_envs=[2, 2],
+                batched=True,
+            ).sync() as root:
+                assert seen_layouts == [(4, 16), (6, 16)]
+                worker.env_list = [root[0], root[1]]
+                outputs = worker.bootstrap_step()
+                assert [int(out.obs["stage"].item()) for out in outputs] == [0, 1]
+
+    _envs_probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        cfg,
+        _scenario,
+        rank=0,
+        world_size=1,
+    )
 
 
 @pytest.fixture

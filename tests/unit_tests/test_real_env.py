@@ -44,7 +44,12 @@ import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
-from testing_workers import SingleActorProbePool, make_probe_data_collector_cls
+from testing_workers import (
+    SingleActorProbePool,
+    make_cpu_placement_cfg,
+    make_probe_data_collector_cls,
+    make_probe_env_worker_cls,
+)
 
 import rlinf.scheduler.hardware.accelerators.amd_gpu as amd_gpu
 import rlinf.scheduler.hardware.accelerators.nvidia_gpu as nvidia_gpu
@@ -7535,141 +7540,153 @@ def test_arx5_pico_eval_stops_chunk_and_closes_owned_reader(
 
 
 @pytest.mark.parametrize("failed", [False, True])
-def test_arx5_eval_worker_closes_resources_after_result_or_error(monkeypatch, failed):
-    import asyncio
-    import logging
+def test_arx5_eval_worker_closes_resources_after_result_or_error(
+    _real_env_probe_pool, failed
+):
+    tests_root = str(Path(__file__).resolve().parents[1])
 
-    from robot_mocks.sdks import arx5
+    async def _scenario(worker, is_failed=failed, t_root=tests_root):
+        import asyncio
+        from unittest import mock
 
-    from rlinf.envs.real.arx5 import DualARX5Env
-    from rlinf.robotics import DualARX5Config
+        if t_root not in sys.path:
+            sys.path.insert(0, t_root)
+        from robot_mocks.sdks import arx5
 
-    sdk = arx5()["bimanual"]
-    monkeypatch.setitem(sys.modules, "bimanual", sdk)
-    base = DualARX5Env(
-        {"require_camera": False}, robot_info=_robot_info(DualARX5Config(node_rank=0))
-    )
-    from rlinf.workers.env.env_worker import EmbodiedEnvCore
+        from rlinf.envs.real.arx5 import DualARX5Env
+        from rlinf.robotics import DualARX5Config
 
-    worker = EmbodiedEnvCore(
+        sdk = arx5()["bimanual"]
+        with mock.patch.dict(sys.modules, {"bimanual": sdk}):
+            base = DualARX5Env(
+                {"require_camera": False},
+                robot_info=_robot_info(DualARX5Config(node_rank=0)),
+            )
+            worker.eval_env_list = [base]
+            try:
+                worker._eval_future = asyncio.get_running_loop().create_future()
+                if is_failed:
+                    worker._eval_future.set_exception(RuntimeError("evaluation failed"))
+                    await worker.close_eval_envs()
+                    assert isinstance(worker._eval_future.exception(), RuntimeError)
+                else:
+                    worker._eval_future.set_result({})
+                    await worker.close_eval_envs()
+                assert worker.should_stop
+                assert base._closed
+                assert all(
+                    device.close_count == 1 for device in sdk.SingleArm.instances
+                )
+                assert await worker.evaluate(None, None) == {}
+                assert worker.should_stop
+            finally:
+                base.close()
+
+    _real_env_probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
         OmegaConf.create({}),
-        logger=logging.getLogger("arx5-cleanup-test"),
+        _scenario,
     )
-    worker.eval_env_list = [base]
-
-    async def close():
-        worker._eval_future = asyncio.get_running_loop().create_future()
-        if failed:
-            worker._eval_future.set_exception(RuntimeError("evaluation failed"))
-            await worker.close_eval_envs()
-            assert isinstance(worker._eval_future.exception(), RuntimeError)
-        else:
-            worker._eval_future.set_result({})
-            await worker.close_eval_envs()
-
-    try:
-        asyncio.run(close())
-        assert worker.should_stop
-        assert base._closed
-        assert all(device.close_count == 1 for device in sdk.SingleArm.instances)
-        # Calling evaluate() after close_eval_envs() must return immediately
-        # without resetting should_stop or touching closed envs.
-        assert asyncio.run(worker.evaluate(None, None)) == {}
-        assert worker.should_stop
-    finally:
-        base.close()
 
 
 @pytest.mark.parametrize("cooperative", [False, True])
-def test_arx5_eval_keeps_noncooperative_simulators_on_original_thread(cooperative):
-    import asyncio
-    import threading
+def test_arx5_eval_keeps_noncooperative_simulators_on_original_thread(
+    _real_env_probe_pool, cooperative
+):
+    async def _scenario(worker, is_coop=cooperative):
+        import threading
 
-    from rlinf.envs.real import RealWorldEnv
-    from rlinf.envs.real.arx5 import DualARX5Env
-    from rlinf.workers.env.env_worker import EmbodiedEnvCore
+        from rlinf.envs.real import RealWorldEnv
+        from rlinf.envs.real.arx5 import DualARX5Env
+        from rlinf.workers.env.env_worker import EnvWorker
+
+        env = DualARX5Env({"is_dummy": True}) if is_coop else gym.make("CartPole-v1")
+        wrapped = RealWorldEnv(OmegaConf.create({}), env_fns=[lambda: env])
+        worker.eval_env_list = [wrapped if is_coop else env]
+        worker.eval_assignment = SimpleNamespace(cfg={}, scoped=lambda metrics: {})
+        worker.eval_rollout_epoch = 0
+        worker.n_eval_chunk_steps = 1
+        caller_thread = threading.current_thread()
+        eval_threads = []
+        orig_evaluate = EnvWorker._evaluate
+
+        def record_thread(self, *args, **kwargs):
+            eval_threads.append(threading.current_thread())
+            return orig_evaluate(self, *args, **kwargs)
+
+        worker._evaluate = record_thread.__get__(worker, type(worker))
+        try:
+            result = await worker.evaluate(object(), object())
+            assert result == {}
+            assert worker._eval_future is None
+            assert (eval_threads[0] is not caller_thread) == is_coop
+        finally:
+            env.close()
+
+    _real_env_probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        OmegaConf.create({"actor": {"model": {"num_action_chunks": 1}}}),
+        _scenario,
+    )
+
+    # Subclasses with a sync evaluate() override never report cooperative stop.
+    import inspect
+
     from rlinf.workers.env.rtc_env_worker import RTCEnvWorker
 
-    env = DualARX5Env({"is_dummy": True}) if cooperative else gym.make("CartPole-v1")
-    wrapped = RealWorldEnv(OmegaConf.create({}), env_fns=[lambda: env])
-    worker = EmbodiedEnvCore(
-        OmegaConf.create({"actor": {"model": {"num_action_chunks": 1}}})
+    assert not inspect.iscoroutinefunction(RTCEnvWorker.evaluate)
+
+
+def test_eval_budget_steps_decoupled_from_cooperative_and_validated(
+    _real_env_probe_pool,
+):
+    def _scenario(worker):
+        from rlinf.envs.real import RealWorldEnv
+        from rlinf.envs.real.arx5 import DualARX5Env
+        from rlinf.envs.real.wrappers.episode.pico_eval import PicoEvalControlWrapper
+
+        base = DualARX5Env({"is_dummy": True})
+        pico_env = PicoEvalControlWrapper(base, budget_steps=100)
+        try:
+            with pytest.raises(ValueError, match="positive integer"):
+                pico_env.set_eval_budget_steps(0)
+
+            wrapped = RealWorldEnv(OmegaConf.create({}), env_fns=[lambda: pico_env])
+            worker.eval_env_list = [wrapped]
+            worker.eval_assignment = SimpleNamespace(
+                cfg=OmegaConf.create({"auto_reset": True}), scoped=lambda metrics: {}
+            )
+            worker.eval_rollout_epoch = 1
+            worker.n_eval_chunk_steps = 0
+            with pytest.raises(ValueError, match="positive integer"):
+                worker._evaluate(None, None, cooperative=False)
+
+            seen_reset_kwargs = []
+
+            def fake_reset(**kwargs):
+                seen_reset_kwargs.append(kwargs)
+                raise RuntimeError("stop after reset")
+
+            wrapped.reset = fake_reset
+            worker.eval_rollout_epoch = 2
+            worker.n_eval_chunk_steps = 3
+            worker.eval_num_envs_per_stage = 1
+            worker.eval_prev_done = [None]
+            with pytest.raises(RuntimeError, match="stop after reset"):
+                worker._evaluate(None, None, cooperative=False)
+            assert pico_env.budget_steps == 30
+            assert seen_reset_kwargs == [{}]
+        finally:
+            pico_env.close()
+
+    _real_env_probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        OmegaConf.create({"actor": {"model": {"num_action_chunks": 5}}}),
+        _scenario,
     )
-    worker.eval_env_list = [wrapped if cooperative else env]
-    worker.eval_assignment = SimpleNamespace(cfg={}, scoped=lambda metrics: {})
-    worker.eval_rollout_epoch = 0
-    worker.n_eval_chunk_steps = 1
-    caller_thread = threading.current_thread()
-    eval_threads = []
-    orig_evaluate = EmbodiedEnvCore._evaluate
-
-    def record_thread(self, *args, **kwargs):
-        eval_threads.append(threading.current_thread())
-        return orig_evaluate(self, *args, **kwargs)
-
-    worker._evaluate = record_thread.__get__(worker, EmbodiedEnvCore)
-    try:
-        result = asyncio.run(worker.evaluate(object(), object()))
-        assert result == {}
-        assert worker._eval_future is None
-        assert (eval_threads[0] is not caller_thread) == cooperative
-
-        # Subclasses with a sync evaluate() override never report cooperative stop.
-        rtc_worker = object.__new__(RTCEnvWorker)
-        rtc_worker.eval_env_list = [wrapped]
-        assert not rtc_worker.supports_cooperative_stop()
-    finally:
-        env.close()
-
-
-def test_eval_budget_steps_decoupled_from_cooperative_and_validated():
-    from rlinf.envs.real import RealWorldEnv
-    from rlinf.envs.real.arx5 import DualARX5Env
-    from rlinf.envs.real.wrappers.episode.pico_eval import PicoEvalControlWrapper
-    from rlinf.workers.env.env_worker import EmbodiedEnvCore
-
-    base = DualARX5Env({"is_dummy": True})
-    pico_env = PicoEvalControlWrapper(base, budget_steps=100)
-    try:
-        with pytest.raises(ValueError, match="positive integer"):
-            pico_env.set_eval_budget_steps(0)
-
-        wrapped = RealWorldEnv(OmegaConf.create({}), env_fns=[lambda: pico_env])
-        worker = EmbodiedEnvCore(
-            OmegaConf.create({"actor": {"model": {"num_action_chunks": 5}}})
-        )
-        worker.eval_env_list = [wrapped]
-        worker.eval_assignment = SimpleNamespace(
-            cfg=OmegaConf.create({"auto_reset": True}), scoped=lambda metrics: {}
-        )
-        worker.eval_rollout_epoch = 2
-        worker.n_eval_chunk_steps = 3
-
-        # Even with cooperative=False, _evaluate() propagates the floor-divided
-        # budget via set_eval_budget_steps without passing options to reset().
-        worker.eval_rollout_epoch = 1
-        worker.n_eval_chunk_steps = 0
-        with pytest.raises(ValueError, match="positive integer"):
-            worker._evaluate(None, None, cooperative=False)
-
-        # Positive budget propagates cleanly and rejects reset(options=...).
-        seen_reset_kwargs = []
-
-        def fake_reset(**kwargs):
-            seen_reset_kwargs.append(kwargs)
-            raise RuntimeError("stop after reset")
-
-        wrapped.reset = fake_reset
-        worker.eval_rollout_epoch = 2
-        worker.n_eval_chunk_steps = 3
-        worker.eval_num_envs_per_stage = 1
-        worker.eval_prev_done = [None]
-        with pytest.raises(RuntimeError, match="stop after reset"):
-            worker._evaluate(None, None, cooperative=False)
-        assert pico_env.budget_steps == 30
-        assert seen_reset_kwargs == [{}]
-    finally:
-        pico_env.close()
 
 
 def test_record_video_close_flushes_to_subdir_and_is_idempotent(tmp_path, monkeypatch):
@@ -7797,55 +7814,60 @@ def test_embodied_eval_runner_logs_metrics_before_close_eval_envs(tmp_path):
     ]
 
 
-def test_env_worker_close_eval_envs_closes_all_stages_and_keeps_active_future():
-    import asyncio
-    import logging
-    import threading
+def test_env_worker_close_eval_envs_closes_all_stages_and_keeps_active_future(
+    _real_env_probe_pool,
+):
+    async def _run_close_stages(worker):
+        closed = []
 
-    from rlinf.workers.env.env_worker import EmbodiedEnvCore
+        def fail_close():
+            closed.append("stage0")
+            raise RuntimeError("stage0 close failed")
 
-    closed = []
+        worker.eval_env_list = [
+            SimpleNamespace(close=fail_close),
+            SimpleNamespace(close=lambda: closed.append("stage1")),
+        ]
+        with pytest.raises(RuntimeError, match="stage0 close failed"):
+            await worker.close_eval_envs()
+        assert closed == ["stage0", "stage1"]
 
-    def fail_close():
-        closed.append("stage0")
-        raise RuntimeError("stage0 close failed")
-
-    worker = EmbodiedEnvCore(
+    _real_env_probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
         OmegaConf.create({}),
-        logger=logging.getLogger("eval-close-stages-test"),
+        _run_close_stages,
     )
-    worker.eval_env_list = [
-        SimpleNamespace(close=fail_close),
-        SimpleNamespace(close=lambda: closed.append("stage1")),
-    ]
 
-    with pytest.raises(RuntimeError, match="stage0 close failed"):
-        asyncio.run(worker.close_eval_envs())
-    assert closed == ["stage0", "stage1"]
+    async def _run_cancel_mid_eval(worker):
+        import asyncio
+        import threading
 
-    # Cancelling evaluate() must keep _eval_future until the executor thread finishes.
-    entered = threading.Event()
-    release = threading.Event()
+        entered = threading.Event()
+        release = threading.Event()
 
-    def blocked_eval(*_args, **_kwargs):
-        entered.set()
-        release.wait(5)
-        return {}
+        def blocked_eval(*_args, **_kwargs):
+            entered.set()
+            release.wait(5)
+            return {}
 
-    async def cancel_mid_eval():
-        worker2 = EmbodiedEnvCore(OmegaConf.create({}))
-        worker2.eval_env_list = [SimpleNamespace(supports_cooperative_stop=True)]
-        worker2._evaluate_stoppable = blocked_eval
-        task = asyncio.create_task(worker2.evaluate(object(), object()))
+        worker.eval_env_list = [SimpleNamespace(supports_cooperative_stop=True)]
+        worker._evaluate_stoppable = blocked_eval
+        task = asyncio.create_task(worker.evaluate(object(), object()))
         await asyncio.to_thread(entered.wait, 5)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert worker2._eval_future is not None and not worker2._eval_future.done()
+        assert worker._eval_future is not None and not worker._eval_future.done()
         release.set()
-        await asyncio.wait([worker2._eval_future])
+        await asyncio.wait([worker._eval_future])
 
-    asyncio.run(cancel_mid_eval())
+    _real_env_probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        OmegaConf.create({}),
+        _run_cancel_mid_eval,
+    )
 
 
 @pytest.fixture(scope="module")
