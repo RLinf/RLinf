@@ -41,6 +41,7 @@ from scheduler_spec import (
     SpecViolationError,
     validate_scheduler_trace,
 )
+from testing_workers import make_idle_func_result, make_local_rendezvous
 
 from rlinf.scheduler import (
     AsyncChannelWork,
@@ -79,7 +80,6 @@ from rlinf.scheduler.worker.worker import (
     WorkerCMDType,
     _TrackedRLock,
 )
-from rlinf.scheduler.worker.worker_group import CallRecoveryState
 
 
 @pytest.fixture(scope="module")
@@ -1760,18 +1760,17 @@ class TestSchedulerRuntimeVerification:
                 max_func_retries: int,
             ) -> WorkerGroupFuncResult:
                 active = set(self.wg._active_ranks())
-                res = WorkerGroupFuncResult(
-                    worker_group=self.wg,
-                    results={r: f"init-{r}" for r in target_ranks if r in active},
-                    func_name="step",
-                    cls_name="ModelWorker",
-                    target_ranks=list(target_ranks),
-                    args=(),
-                    kwargs={},
+                res = make_idle_func_result(
+                    self.wg,
+                    {r: f"init-{r}" for r in target_ranks if r in active},
+                    "step",
+                    "ModelWorker",
+                    list(target_ranks),
+                    (),
+                    {},
                     max_restarts=max_restarts,
                     max_func_retries=max_func_retries,
                     failover=False,
-                    start_wait_thread=False,
                 )
 
                 def _sched(ranks: list[int]) -> dict[int, str]:
@@ -1819,15 +1818,15 @@ class TestSchedulerRuntimeVerification:
                     for c in self.calls
                     if not c._wait_done
                     and rank in c._target_ranks
-                    and rank not in c._recovery.resolved_ranks
-                    and rank not in c._recovery.terminal_ranks
+                    and rank not in c._resolved_ranks
+                    and rank not in c._terminal_ranks
                 ]
                 if not live_calls:
                     return
                 call = data.draw(st.sampled_from(live_calls))
                 with call._state_lock:
-                    call._recovery.pending_replay_refs.pop(rank, None)
-                    call._recovery.failed_ranks.add(rank)
+                    call._pending_replay_refs.pop(rank, None)
+                    call._failed_ranks.add(rank)
                     from rlinf.scheduler.trace import emit_scheduler_trace
 
                     emit_scheduler_trace(
@@ -1849,13 +1848,13 @@ class TestSchedulerRuntimeVerification:
                     for c in self.calls
                     if not c._wait_done
                     and rank in c._target_ranks
-                    and rank not in c._recovery.resolved_ranks
-                    and rank not in c._recovery.terminal_ranks
+                    and rank not in c._resolved_ranks
+                    and rank not in c._terminal_ranks
                     and (
-                        rank in c._recovery.pending_replay_refs
+                        rank in c._pending_replay_refs
                         or (
-                            rank not in c._recovery.failed_ranks
-                            and rank not in c._recovery.ranks_waiting_for_replay
+                            rank not in c._failed_ranks
+                            and rank not in c._ranks_waiting_for_replay
                         )
                     )
                 ]
@@ -1863,8 +1862,9 @@ class TestSchedulerRuntimeVerification:
                     return
                 call = data.draw(st.sampled_from(live_calls))
                 with call._state_lock:
-                    call._recovery.pending_replay_refs.pop(rank, None)
-                    call._recovery.record_resolved(rank)
+                    call._pending_replay_refs.pop(rank, None)
+                    call._resolved_ranks.add(rank)
+                    call._failed_ranks.discard(rank)
                     from rlinf.scheduler.trace import emit_scheduler_trace
 
                     emit_scheduler_trace(
@@ -1895,7 +1895,7 @@ class TestSchedulerRuntimeVerification:
                 # Consume any queued replay refs as if _wait_for_results picked them up.
                 for call in self.calls:
                     with call._state_lock:
-                        call._recovery.pending_replay_refs.clear()
+                        call._pending_replay_refs.clear()
                 self._sync()
 
             @precondition(lambda self: len(self.calls) > 0)
@@ -1941,11 +1941,10 @@ class TestSchedulerRuntimeVerification:
                 self._sync()
                 for call in self.calls:
                     with call._state_lock:
-                        rec = call._recovery
-                        assert not (rec.resolved_ranks & rec.terminal_ranks)
+                        assert not (call._resolved_ranks & call._terminal_ranks)
                         for r in call._target_ranks:
-                            assert rec.restart_counts[r] <= call._max_restarts
-                            assert rec.func_retry_counts[r] <= call._max_func_retries
+                            assert call._restart_counts[r] <= call._max_restarts
+                            assert call._func_retry_counts[r] <= call._max_func_retries
                 if self.wg._is_shut_down:
                     assert not self.wg._snapshot_pending_recovery_ranks()
 
@@ -3667,7 +3666,6 @@ class TestSchedulerRuntimeVerification:
         """Transient abort_local must not livelock future init; final shutdown must stay latched."""
         from unittest import mock
 
-        from rlinf.scheduler.connection.rendezvous import ClusterRendezvous
         from rlinf.scheduler.connection.spec import ConnectionSpec, PeerSpec
 
         addr0 = WorkerAddress("w", 0)
@@ -3698,7 +3696,7 @@ class TestSchedulerRuntimeVerification:
         conn_mgr = mock.Mock()
         conn_mgr.get_connection_epoch.return_value = 1
         worker_mgr = mock.Mock()
-        rendezvous = ClusterRendezvous(
+        rendezvous = make_local_rendezvous(
             cur_worker_address=addr0,
             conn_manager=conn_mgr,
             worker_manager=worker_mgr,
@@ -4246,7 +4244,6 @@ class TestSchedulerRuntimeVerification:
         """_lifecycle_lock serializes _scale_down_if_active and _recover_inflight_ranks (AR-6)."""
         from rlinf.scheduler.worker.worker_group import (
             WorkerGroup,
-            WorkerGroupFuncResult,
         )
 
         trace_path = str(tmp_path / "ar6_lifecycle_lock.jsonl")
@@ -4257,20 +4254,19 @@ class TestSchedulerRuntimeVerification:
         wg._pending_recovery_ranks = {0}
         wg._workers = [WorkerGroup.WorkerRank(rank=0, worker="actor-v0")]
 
-        res = WorkerGroupFuncResult(
-            worker_group=wg,
-            results={0: "ref-init-0"},
-            func_name="step",
-            cls_name="Worker",
-            target_ranks=[0],
-            args=(),
-            kwargs={},
+        res = make_idle_func_result(
+            wg,
+            {0: "ref-init-0"},
+            "step",
+            "Worker",
+            [0],
+            (),
+            {},
             max_restarts=2,
             max_func_retries=2,
             failover=False,
-            start_wait_thread=False,
         )
-        res._recovery.failed_ranks.add(0)
+        res._failed_ranks.add(0)
         res._schedule_on_ranks = lambda ranks: {r: f"ref-{r}" for r in ranks}
 
         entered_shutdown_worker = threading.Event()
@@ -4782,7 +4778,6 @@ class TestSchedulerRuntimeVerification:
         trace_path = str(tmp_path / "epoch_guard.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
 
-        from rlinf.scheduler.connection.rendezvous import ClusterRendezvous
         from rlinf.scheduler.connection.spec import ConnectionOptions, ConnectionSpec
         from rlinf.scheduler.manager.connection_manager import ConnectionManager
 
@@ -4802,7 +4797,7 @@ class TestSchedulerRuntimeVerification:
         w0_addr = WorkerAddress("w0", 0)
         w1_addr = WorkerAddress("w1", 0)
         worker_mgr = mock.Mock(get_worker_info=mock.Mock(return_value=None))
-        rendezvous = ClusterRendezvous(
+        rendezvous = make_local_rendezvous(
             cur_worker_address=w0_addr,
             conn_manager=conn_mgr,
             worker_manager=worker_mgr,
@@ -4934,7 +4929,6 @@ class TestSchedulerRuntimeVerification:
         """Broadcast uses numeric-sorted conn_name and recovery guards prevent unbudgeted or cancelled replay."""
         from unittest import mock
 
-        from rlinf.scheduler.connection.rendezvous import ClusterRendezvous
         from rlinf.scheduler.manager.connection_manager import ConnectionManager
         from rlinf.scheduler.worker.worker_group import WorkerGroup
 
@@ -4943,7 +4937,7 @@ class TestSchedulerRuntimeVerification:
         w_bcast = Worker.__new__(Worker)
         w_bcast._worker_address = WorkerAddress("rollout", 2)
         w_bcast._lock = threading.Lock()
-        w_bcast._rendezvous = ClusterRendezvous(
+        w_bcast._rendezvous = make_local_rendezvous(
             cur_worker_address=w_bcast._worker_address,
             conn_manager=ConnectionManager(),
             worker_manager=WorkerManager(start_liveness_thread=False),
@@ -4958,14 +4952,24 @@ class TestSchedulerRuntimeVerification:
         w_bcast.broadcast(object="x", groups=[("rollout", [10, 2])])
         assert captured_conn_names == ["cg-rollout:2-rollout:10"]
 
-        # 6. CallRecoveryState.mark_ranks_terminal_if_exhausted must NOT mark a
+        # 6. WorkerGroupFuncResult._mark_ranks_terminal_if_exhausted must NOT mark a
         #    rank terminal while its popped replay ref is actively executing
         #    (neither failed nor waiting), preventing AR-3 violations on success.
-        rec_ex = CallRecoveryState([0], max_restarts=1, max_func_retries=1)
-        rec_ex.restart_counts[0] = 1
-        rec_ex.func_retry_counts[0] = 1
-        assert rec_ex.mark_ranks_terminal_if_exhausted([0]) == []
-        assert 0 not in rec_ex.terminal_ranks
+        wg_rec = WorkerGroup(Worker, (), {})
+        wg_rec._worker_group_name = "wg_rec_checks"
+        rec_ex = make_idle_func_result(
+            wg_rec,
+            {0: "init-0"},
+            "step",
+            "Worker",
+            [0],
+            max_restarts=1,
+            max_func_retries=1,
+        )
+        rec_ex._restart_counts[0] = 1
+        rec_ex._func_retry_counts[0] = 1
+        rec_ex._mark_ranks_terminal_if_exhausted([0])
+        assert 0 not in rec_ex._terminal_ranks
 
         # 7. _recover_inflight_ranks must conjoin _still_needs_recovery and
         #    _can_attempt_recovery on the SAME call (an already-resolved sibling
@@ -4988,45 +4992,45 @@ class TestSchedulerRuntimeVerification:
         wg_bud._recover_failed_workers.assert_not_called()
         c_exhausted._mark_ranks_terminal_if_exhausted.assert_called_once_with([0])
 
-        # commit_scheduled_replays drops replay if rank became cancelled/terminal
-        # while popped for scheduling (AR-3), both when failed and wait-only.
-        rec_term = CallRecoveryState(
-            [0], max_restarts=2, max_func_retries=2, initial_dispatched_ranks=[]
+        # _schedule_replay_on_recovered_ranks drops replay if rank became
+        # cancelled/terminal while popped for scheduling (AR-3), both when
+        # failed and wait-only.
+        rec_term = make_idle_func_result(
+            wg_rec, {}, "step", "Worker", [0], max_restarts=2, max_func_retries=2
         )
-        rec_term.restart_counts[0] = 1
-        rec_term.failed_ranks.add(0)
-        claimed = rec_term.claim_replayable_ranks([0])
-        assert claimed == [0]
-        rec_term.mark_ranks_terminal_forced([0])
-        replayed, newly_terminal = rec_term.commit_scheduled_replays(
-            claimed, {0: object()}
-        )
-        assert replayed == []
-        assert newly_terminal == [] or 0 in rec_term.terminal_ranks
-        assert rec_term.pending_replay_refs == {}
-        assert rec_term.func_retry_counts[0] == 0
-        assert 0 in rec_term.terminal_ranks
+        rec_term._restart_counts[0] = 1
+        rec_term._failed_ranks.add(0)
 
-        rec_wait_only = CallRecoveryState(
-            [0], max_restarts=2, max_func_retries=2, initial_dispatched_ranks=[]
+        def _cancel_during_sched(ranks):
+            assert ranks == [0]
+            rec_term._mark_ranks_terminal_forced([0])
+            return {0: object()}
+
+        rec_term._schedule_on_ranks = _cancel_during_sched
+        rec_term._schedule_replay_on_recovered_ranks([0])
+        assert rec_term._pending_replay_refs == {}
+        assert rec_term._func_retry_counts[0] == 0
+        assert 0 in rec_term._terminal_ranks
+
+        rec_wait_only = make_idle_func_result(
+            wg_rec, {}, "step", "Worker", [0], max_restarts=2, max_func_retries=2
         )
-        claimed_wait = rec_wait_only.claim_replayable_ranks([0])
-        assert claimed_wait == [0]
-        rec_wait_only.mark_ranks_terminal_forced([0])
-        replayed_w, newly_term_w = rec_wait_only.commit_scheduled_replays(
-            claimed_wait, {0: object()}
-        )
-        assert replayed_w == []
-        assert newly_term_w == [0]
-        assert rec_wait_only.pending_replay_refs == {}
-        assert 0 in rec_wait_only.terminal_ranks
+
+        def _cancel_wait_only_during_sched(ranks):
+            assert ranks == [0]
+            rec_wait_only._mark_ranks_terminal_forced([0])
+            return {0: object()}
+
+        rec_wait_only._schedule_on_ranks = _cancel_wait_only_during_sched
+        rec_wait_only._schedule_replay_on_recovered_ranks([0])
+        assert rec_wait_only._pending_replay_refs == {}
+        assert 0 in rec_wait_only._terminal_ranks
 
     def test_transport_ready_check_and_broadcast_retryable_error(self):
         """Uncommitted/aborted transports and unregistered accel PGs raise retryable TransportError."""
         from datetime import timedelta
         from unittest import mock
 
-        from rlinf.scheduler.connection.rendezvous import ClusterRendezvous
         from rlinf.scheduler.connection.spec import ConnectionSpec, PeerSpec
         from rlinf.scheduler.hardware import AcceleratorType
         from rlinf.scheduler.manager.connection_manager import ConnectionManager
@@ -5035,7 +5039,7 @@ class TestSchedulerRuntimeVerification:
 
         w0_addr = WorkerAddress("w0", 0)
         w1_addr = WorkerAddress("w1", 0)
-        rendezvous = ClusterRendezvous(
+        rendezvous = make_local_rendezvous(
             cur_worker_address=w0_addr,
             conn_manager=ConnectionManager(),
             worker_manager=WorkerManager(start_liveness_thread=False),
@@ -5653,7 +5657,7 @@ class TestSchedulerRuntimeVerification:
         )
         assert canonical_name == "cg-prod:2-prod:10"
         fake_conn = mock.Mock()
-        rv_abort = ClusterRendezvous(
+        rv_abort = make_local_rendezvous(
             cur_worker_address=w_abort._worker_address,
             conn_manager=ConnectionManager(),
             worker_manager=WorkerManager(start_liveness_thread=False),
@@ -5768,7 +5772,7 @@ class TestSchedulerRuntimeVerification:
         # 6. MAJOR-1: _ensure_initialized advances ConnectionManager epoch when
         #    retiring a committed aborted transport (prevents T4 same-epoch rebuild).
         cm_ep = ConnectionManager()
-        rv_ep = ClusterRendezvous(
+        rv_ep = make_local_rendezvous(
             cur_worker_address=a0,
             conn_manager=cm_ep,
             worker_manager=WorkerManager(start_liveness_thread=False),
@@ -5809,7 +5813,6 @@ class TestSchedulerRuntimeVerification:
         """check_connection_liveness executes epoch-fenced abort_local without touching rebuilt epochs."""
         from unittest import mock
 
-        from rlinf.scheduler.connection.rendezvous import ClusterRendezvous
         from rlinf.scheduler.connection.spec import ConnectionSpec, PeerSpec
         from rlinf.scheduler.manager.connection_manager import ConnectionManager
         from rlinf.scheduler.worker.worker import _TrackedRLock
@@ -5835,7 +5838,7 @@ class TestSchedulerRuntimeVerification:
             )
         )
         assert spec_live is not None
-        rv_live = ClusterRendezvous(
+        rv_live = make_local_rendezvous(
             cur_worker_address=a0,
             conn_manager=cm_live,
             worker_manager=WorkerManager(start_liveness_thread=False),
@@ -8330,18 +8333,17 @@ class TestSchedulerRuntimeVerification:
         w1 = object()
         w2 = object()
         wg2._workers = [WorkerGroup.WorkerRank(worker=w2, rank=1, unique_id="u2")]
-        sibling = WorkerGroupFuncResult(
-            worker_group=wg2,
-            results={1: object()},
-            func_name="work",
-            cls_name="Worker",
-            target_ranks=[1],
-            args=(),
-            kwargs={},
+        sibling = make_idle_func_result(
+            wg2,
+            {1: object()},
+            "work",
+            "Worker",
+            [1],
+            (),
+            {},
             max_restarts=0,
             max_func_retries=0,
             failover=False,
-            start_wait_thread=False,
         )
 
         stale_ref = object()
@@ -8371,7 +8373,7 @@ class TestSchedulerRuntimeVerification:
             )
             assert r_stale.wait() == [None]
         assert 1 not in wg2._cancelled_recovery_ranks
-        assert 1 not in sibling._recovery.cancelled_ranks
+        assert 1 not in sibling._cancelled_ranks
         assert wg2._active_ranks() == [1]
 
         # 3. _unregister_dead_rank_on_raise skips WorkerManager when rank already removed.

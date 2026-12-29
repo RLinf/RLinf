@@ -1171,3 +1171,96 @@ def make_probe_vla_sft_worker_cls():
                 self._reset_probe_attrs()
 
     return _ProbeFSDPVlaSftWorker
+
+
+class _LocalManagerProxy:
+    """Thin adapter letting local ``ConnectionManager`` / ``WorkerManager``
+    instances accept ``_manager_call_timeout`` kwargs from ``ClusterRendezvous``.
+    """
+
+    def __init__(self, target: Any) -> None:
+        self._target = target
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._target, name)
+        if not callable(attr):
+            return attr
+
+        def _wrapped(*args: Any, _manager_call_timeout: Any = None, **kwargs: Any):
+            del _manager_call_timeout
+            return attr(*args, **kwargs)
+
+        return _wrapped
+
+
+def make_local_rendezvous(
+    *,
+    cur_worker_address: Any,
+    conn_manager: Any,
+    worker_manager: Any,
+    logger: Any = None,
+):
+    """Build a real ``ClusterRendezvous`` backed by local managers (no Ray)."""
+    from unittest.mock import NonCallableMock
+
+    from rlinf.scheduler.connection.rendezvous import ClusterRendezvous
+    from rlinf.scheduler.manager.connection_manager import ConnectionManager
+    from rlinf.utils.logging import get_logger
+
+    cm = (
+        conn_manager
+        if isinstance(conn_manager, NonCallableMock)
+        else _LocalManagerProxy(conn_manager)
+    )
+    wm = (
+        worker_manager
+        if isinstance(worker_manager, NonCallableMock)
+        else _LocalManagerProxy(worker_manager)
+    )
+    cur_worker = SimpleNamespace(
+        worker_address=cur_worker_address,
+        manager_proxy=wm,
+        _logger=logger if logger is not None else get_logger(),
+    )
+    with patch.object(ConnectionManager, "get_proxy", return_value=cm):
+        return ClusterRendezvous(cur_worker)
+
+
+def make_idle_func_result(
+    worker_group: Any,
+    results: dict[int, Any],
+    func_name: str,
+    cls_name: str,
+    target_ranks: list[int],
+    args: tuple[Any, ...] = (),
+    kwargs: dict[str, Any] | None = None,
+    *,
+    max_restarts: int = 0,
+    max_func_retries: int = 0,
+    failover: bool = False,
+    dispatched_workers: dict[int, Any] | None = None,
+    on_error: Any = None,
+):
+    """Build a real ``WorkerGroupFuncResult`` whose wait thread exits immediately."""
+    from rlinf.scheduler.worker.worker_group import WorkerGroupFuncResult
+
+    class _IdleWaitResult(WorkerGroupFuncResult):
+        def _wait_for_results(self) -> None:
+            return None
+
+    res = _IdleWaitResult(
+        worker_group=worker_group,
+        results=results,
+        func_name=func_name,
+        cls_name=cls_name,
+        target_ranks=target_ranks,
+        args=args,
+        kwargs={} if kwargs is None else kwargs,
+        max_restarts=max_restarts,
+        max_func_retries=max_func_retries,
+        failover=failover,
+        dispatched_workers=dispatched_workers,
+        on_error=on_error,
+    )
+    res._wait_thread.join(timeout=5.0)
+    return res

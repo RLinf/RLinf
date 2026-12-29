@@ -42,6 +42,8 @@ from testing_workers import (
     FlakeyCollectiveSender,
     MultiFuncPartialFailureWorker,
     SlowWorker,
+    make_idle_func_result,
+    make_local_rendezvous,
 )
 
 from rlinf.scheduler import (
@@ -2669,40 +2671,55 @@ class TestWorkerGroupAutoRecovery:
         """Fan-out reaches every inflight call, so a call that already has an
         un-consumed replay queued for a rank must not re-spend budget, overwrite
         the queued ref, or dispatch a duplicate when reached again."""
-        from rlinf.scheduler.worker.worker_group import CallRecoveryState
+        from rlinf.scheduler.worker.worker_group import WorkerGroup
 
-        state = CallRecoveryState([0], max_restarts=-1, max_func_retries=-1)
+        wg = WorkerGroup(Worker, (), {})
+        wg._worker_group_name = "idempotent_queue_grp"
+        res = make_idle_func_result(
+            wg,
+            {0: "init-0"},
+            "step",
+            "Worker",
+            [0],
+            max_restarts=-1,
+            max_func_retries=-1,
+        )
         existing_ref = object()
-        state.failed_ranks.add(0)
-        state.pending_replay_refs[0] = existing_ref
-        state.restart_counts[0] = 1
-        state.func_retry_counts[0] = 1
+        res._failed_ranks.add(0)
+        res._pending_replay_refs[0] = existing_ref
+        res._restart_counts[0] = 1
+        res._func_retry_counts[0] = 1
+        dispatched: list[list[int]] = []
+        res._schedule_on_ranks = lambda ranks: (dispatched.append(list(ranks)) or {})
 
-        assert state.begin_recovery_attempt([0]) == []
-        assert state.claim_replayable_ranks([0]) == []
-        assert state.pending_replay_refs[0] is existing_ref
-        assert state.restart_counts[0] == 1
-        assert state.func_retry_counts[0] == 1
-        assert state.still_needs_recovery(0) is False
+        res._begin_recovery_attempt([0])
+        res._schedule_replay_on_recovered_ranks([0])
+        assert dispatched == []
+        assert res._pending_replay_refs[0] is existing_ref
+        assert res._restart_counts[0] == 1
+        assert res._func_retry_counts[0] == 1
+        assert res._still_needs_recovery(0) is False
 
     def test_mark_terminal_keeps_recoverable_rank_owed(self):
         """A rank a cycle could not recover but still has budget must stay owed."""
-        from rlinf.scheduler.worker.worker_group import CallRecoveryState
+        from rlinf.scheduler.worker.worker_group import WorkerGroup
 
-        recoverable = CallRecoveryState(
-            [0], max_restarts=-1, max_func_retries=-1, initial_dispatched_ranks=[]
+        wg = WorkerGroup(Worker, (), {})
+        wg._worker_group_name = "keep_owed_grp"
+        recoverable = make_idle_func_result(
+            wg, {}, "step", "Worker", [0], max_restarts=-1, max_func_retries=-1
         )
-        assert recoverable.mark_ranks_terminal_if_exhausted([0]) == []
-        assert 0 in recoverable.ranks_waiting_for_replay
-        assert 0 not in recoverable.terminal_ranks
+        recoverable._mark_ranks_terminal_if_exhausted([0])
+        assert 0 in recoverable._ranks_waiting_for_replay
+        assert 0 not in recoverable._terminal_ranks
 
-        exhausted = CallRecoveryState(
-            [0], max_restarts=1, max_func_retries=1, initial_dispatched_ranks=[]
+        exhausted = make_idle_func_result(
+            wg, {}, "step", "Worker", [0], max_restarts=1, max_func_retries=1
         )
-        exhausted.restart_counts[0] = 1
-        assert exhausted.mark_ranks_terminal_if_exhausted([0]) == [0]
-        assert 0 not in exhausted.ranks_waiting_for_replay
-        assert 0 in exhausted.terminal_ranks
+        exhausted._restart_counts[0] = 1
+        exhausted._mark_ranks_terminal_if_exhausted([0])
+        assert 0 not in exhausted._ranks_waiting_for_replay
+        assert 0 in exhausted._terminal_ranks
 
 
 @pytest.mark.cpu_only
@@ -2711,7 +2728,7 @@ class TestWorkerGroupAutoRecovery:
     [(0, 0), (0, 1), (1, 0), (1, 1), (2, 1), (1, 3), (-1, -1)],
 )
 def test_call_recovery_state_machine(max_restarts: int, max_func_retries: int) -> None:
-    """Hypothesis stateful model verifying CallRecoveryState safety and budget invariants."""
+    """Hypothesis stateful model verifying WorkerGroupFuncResult recovery invariants."""
     from hypothesis import HealthCheck, settings
     from hypothesis import strategies as st
     from hypothesis.stateful import (
@@ -2721,20 +2738,25 @@ def test_call_recovery_state_machine(max_restarts: int, max_func_retries: int) -
         run_state_machine_as_test,
     )
 
-    from rlinf.scheduler.worker.worker_group import CallRecoveryState
+    from rlinf.scheduler.worker.worker_group import WorkerGroup
 
     ranks_all = (0, 1, 2)
 
     class _CallRecoveryMachine(RuleBasedStateMachine):
         def __init__(self) -> None:
             super().__init__()
-            self.state = CallRecoveryState(
-                ranks_all,
+            self.wg = WorkerGroup(Worker, (), {})
+            self.wg._worker_group_name = "recovery_state_machine"
+            self.res = make_idle_func_result(
+                self.wg,
+                {0: "init-0", 1: "init-1"},  # rank 2 starts missing/waiting
+                "step",
+                "Worker",
+                list(ranks_all),
                 max_restarts=max_restarts,
                 max_func_retries=max_func_retries,
-                initial_dispatched_ranks=(0, 1),  # rank 2 starts missing/waiting
             )
-            self.unresolved: set[int] = {2} if self.state.recovery_enabled else set()
+            self.unresolved: set[int] = {2} if self.res._recovery_enabled() else set()
             self.executing: set[int] = {0, 1}
             self.ref_seq: int = 0
             self.ever_resolved: set[int] = set()
@@ -2746,25 +2768,32 @@ def test_call_recovery_state_machine(max_restarts: int, max_func_retries: int) -
             if rank not in self.executing:
                 return
             self.executing.remove(rank)
-            if self.state.recovery_enabled:
-                _, became_terminal = self.state.record_recovery_failure(
-                    rank, group_shut_down=group_shut_down
-                )
-                if became_terminal:
-                    self.ever_terminal.add(rank)
+            with self.res._state_lock:
+                if self.res._recovery_enabled():
+                    if (
+                        rank in self.res._pending_replay_refs
+                        or rank in self.res._terminal_ranks
+                    ):
+                        return
+                    if rank in self.res._cancelled_ranks or group_shut_down:
+                        self.res._terminal_ranks.add(rank)
+                        self.ever_terminal.add(rank)
+                    else:
+                        self.res._failed_ranks.add(rank)
+                        self.unresolved.add(rank)
                 else:
-                    self.unresolved.add(rank)
-            else:
-                self.state.failed_ranks.add(rank)
-                self.state.terminal_ranks.add(rank)
-                self.ever_terminal.add(rank)
+                    self.res._failed_ranks.add(rank)
+                    self.res._terminal_ranks.add(rank)
+                    self.ever_terminal.add(rank)
 
         @rule(rank=st.sampled_from(ranks_all))
         def resolve_executing_rank(self, rank: int) -> None:
             if rank not in self.executing:
                 return
             self.executing.remove(rank)
-            self.state.record_resolved(rank)
+            with self.res._state_lock:
+                self.res._resolved_ranks.add(rank)
+                self.res._failed_ranks.discard(rank)
             self.ever_resolved.add(rank)
 
         @rule(
@@ -2774,20 +2803,18 @@ def test_call_recovery_state_machine(max_restarts: int, max_func_retries: int) -
             charge_restart=st.booleans(),
         )
         def begin_recovery(self, ranks: list[int], charge_restart: bool) -> None:
-            prev_restarts = dict(self.state.restart_counts)
-            prev_refs = dict(self.state.pending_replay_refs)
-            spent = self.state.begin_recovery_attempt(
-                ranks, charge_restart=charge_restart
-            )
+            prev_restarts = dict(self.res._restart_counts)
+            prev_refs = dict(self.res._pending_replay_refs)
+            self.res._begin_recovery_attempt(ranks, charge_restart=charge_restart)
             if not charge_restart:
-                assert spent == []
-                assert self.state.restart_counts == prev_restarts
-            for r, cnt in spent:
-                assert cnt == prev_restarts[r] + 1
-                assert r not in prev_refs
-                assert r not in self.ever_resolved
-                assert r not in self.ever_terminal
-                assert r not in self.ever_cancelled
+                assert self.res._restart_counts == prev_restarts
+            for r in ranks:
+                if self.res._restart_counts[r] > prev_restarts[r]:
+                    assert self.res._restart_counts[r] == prev_restarts[r] + 1
+                    assert r not in prev_refs
+                    assert r not in self.ever_resolved
+                    assert r not in self.ever_terminal
+                    assert r not in self.ever_cancelled
 
         @rule(
             ranks=st.lists(
@@ -2802,38 +2829,49 @@ def test_call_recovery_state_machine(max_restarts: int, max_func_retries: int) -
             cancel_mid_schedule: bool,
             drop_second: bool,
         ) -> None:
-            prev_retries = dict(self.state.func_retry_counts)
-            claimed = self.state.claim_replayable_ranks(ranks)
-            assert len(claimed) == len(set(claimed))
-            for r in claimed:
-                assert r not in self.state.ranks_waiting_for_replay
-                assert r not in self.state.pending_replay_refs
-            if cancel_mid_schedule and claimed:
-                forced = self.state.mark_ranks_terminal_forced([claimed[0]])
-                self.ever_cancelled.add(claimed[0])
-                self.ever_terminal.update(forced)
-            replay_refs: dict[int, str] = {}
-            for idx, r in enumerate(claimed):
-                if drop_second and idx == 1:
-                    continue
-                self.ref_seq += 1
-                replay_refs[r] = f"ref-{self.ref_seq}"
-            replayed, newly_terminal = self.state.commit_scheduled_replays(
-                claimed, replay_refs
-            )
-            self.ever_terminal.update(newly_terminal)
-            for r, retry_cnt in replayed:
-                assert retry_cnt == prev_retries[r] + 1
-                assert r not in self.ever_cancelled
-                assert r not in self.ever_resolved
-                assert r not in self.ever_terminal
-                assert r in self.state.pending_replay_refs
+            prev_retries = dict(self.res._func_retry_counts)
+            prev_terminal = set(self.res._terminal_ranks)
+
+            def _sched(claimed: list[int]) -> dict[int, str]:
+                assert len(claimed) == len(set(claimed))
+                for r in claimed:
+                    assert r not in self.res._ranks_waiting_for_replay
+                    assert r not in self.res._pending_replay_refs
+                if cancel_mid_schedule and claimed:
+                    self.res._mark_ranks_terminal_forced([claimed[0]])
+                    self.ever_cancelled.add(claimed[0])
+                replay_refs: dict[int, str] = {}
+                for idx, r in enumerate(claimed):
+                    if drop_second and idx == 1:
+                        continue
+                    self.ref_seq += 1
+                    replay_refs[r] = f"ref-{self.ref_seq}"
+                return replay_refs
+
+            self.res._schedule_on_ranks = _sched
+            self.res._schedule_replay_on_recovered_ranks(ranks)
+            self.ever_terminal.update(self.res._terminal_ranks - prev_terminal)
+            for r in ranks:
+                if self.res._func_retry_counts[r] > prev_retries[r]:
+                    assert self.res._func_retry_counts[r] == prev_retries[r] + 1
+                    assert r not in self.ever_cancelled
+                    assert r not in self.ever_resolved
+                    assert r not in self.ever_terminal
+                    assert r in self.res._pending_replay_refs
 
         @rule()
         def consume_decisions(self) -> None:
             if not self.unresolved:
                 return
-            refs, term = self.state.consume_replay_decision(sorted(self.unresolved))
+            with self.res._state_lock:
+                refs = {
+                    r: self.res._pending_replay_refs.pop(r)
+                    for r in sorted(self.unresolved)
+                    if r in self.res._pending_replay_refs
+                }
+                term = [
+                    r for r in sorted(self.unresolved) if r in self.res._terminal_ranks
+                ]
             for r in term:
                 self.unresolved.discard(r)
                 self.ever_terminal.add(r)
@@ -2847,11 +2885,13 @@ def test_call_recovery_state_machine(max_restarts: int, max_func_retries: int) -
             )
         )
         def mark_exhausted(self, ranks: list[int]) -> None:
-            newly = self.state.mark_ranks_terminal_if_exhausted(ranks)
+            prev_terminal = set(self.res._terminal_ranks)
+            self.res._mark_ranks_terminal_if_exhausted(ranks)
+            newly = self.res._terminal_ranks - prev_terminal
             for r in newly:
                 assert r not in self.executing
                 assert r not in self.ever_resolved
-                assert not self.state.can_attempt_recovery(r)
+                assert not self.res._can_attempt_recovery(r)
             self.ever_terminal.update(newly)
 
         @rule(
@@ -2860,39 +2900,40 @@ def test_call_recovery_state_machine(max_restarts: int, max_func_retries: int) -
             )
         )
         def force_cancel(self, ranks: list[int]) -> None:
-            newly = self.state.mark_ranks_terminal_forced(ranks)
+            prev_terminal = set(self.res._terminal_ranks)
+            self.res._mark_ranks_terminal_forced(ranks)
             for r in ranks:
                 if r not in self.ever_resolved:
                     self.ever_cancelled.add(r)
-            self.ever_terminal.update(newly)
+            self.ever_terminal.update(self.res._terminal_ranks - prev_terminal)
 
         @invariant()
         def check_recovery_invariants(self) -> None:
-            s = self.state
+            s = self.res
             # 1. Resolved and terminal are strictly disjoint and monotonic.
-            assert not (s.resolved_ranks & s.terminal_ranks)
-            assert self.ever_resolved == s.resolved_ranks
-            assert self.ever_terminal.issubset(s.terminal_ranks)
+            assert not (s._resolved_ranks & s._terminal_ranks)
+            assert self.ever_resolved == s._resolved_ranks
+            assert self.ever_terminal.issubset(s._terminal_ranks)
 
             # 2. Budget conservation.
             for r in ranks_all:
                 if max_restarts >= 0:
-                    assert s.restart_counts[r] <= max_restarts
+                    assert s._restart_counts[r] <= max_restarts
                 if max_func_retries >= 0:
-                    assert s.func_retry_counts[r] <= max_func_retries
+                    assert s._func_retry_counts[r] <= max_func_retries
 
             # 3. Resolved ranks never sit in failed/waiting/pending sets.
-            assert not (s.resolved_ranks & s.failed_ranks)
-            assert not (s.resolved_ranks & s.ranks_waiting_for_replay)
-            assert not (s.resolved_ranks & set(s.pending_replay_refs))
+            assert not (s._resolved_ranks & s._failed_ranks)
+            assert not (s._resolved_ranks & s._ranks_waiting_for_replay)
+            assert not (s._resolved_ranks & set(s._pending_replay_refs))
 
             # 4. Terminal ranks never sit in waiting/pending sets.
-            assert not (s.terminal_ranks & s.ranks_waiting_for_replay)
-            assert not (s.terminal_ranks & set(s.pending_replay_refs))
+            assert not (s._terminal_ranks & s._ranks_waiting_for_replay)
+            assert not (s._terminal_ranks & set(s._pending_replay_refs))
 
             # 5. Cancelled ranks cannot attempt recovery.
-            for r in s.cancelled_ranks:
-                assert s.can_attempt_recovery(r) is False
+            for r in s._cancelled_ranks:
+                assert s._can_attempt_recovery(r) is False
 
     run_state_machine_as_test(
         _CallRecoveryMachine,
@@ -3589,7 +3630,7 @@ class TestRendezvousCacheInvalidation:
     def test_reset_local_connection_keeps_cache_entry(self):
         """reset_local_connection resets the connection in place and keeps it cached."""
         mock_conn = mock.Mock(spec=Connection)
-        rendezvous = ClusterRendezvous(
+        rendezvous = make_local_rendezvous(
             cur_worker_address=WorkerAddress("self", 0),
             conn_manager=ConnectionManager(),
             worker_manager=WorkerManager(start_liveness_thread=False),
@@ -3606,7 +3647,7 @@ class TestRendezvousCacheInvalidation:
         conn_a = mock.Mock(spec=Connection)
         conn_b = mock.Mock(spec=Connection)
 
-        rendezvous = ClusterRendezvous(
+        rendezvous = make_local_rendezvous(
             cur_worker_address=WorkerAddress("self", 0),
             conn_manager=ConnectionManager(),
             worker_manager=WorkerManager(start_liveness_thread=False),
@@ -3961,7 +4002,7 @@ class TestFailureRecoveryConcurrency:
         worker_manager = mock.Mock()
         worker_manager.get_worker_info.side_effect = lambda _addr, **_kw: returns.pop(0)
 
-        rendezvous = ClusterRendezvous(
+        rendezvous = make_local_rendezvous(
             cur_worker_address=WorkerAddress("self", 0),
             conn_manager=ConnectionManager(),
             worker_manager=worker_manager,
@@ -3983,7 +4024,7 @@ class TestFailureRecoveryConcurrency:
         worker_manager = mock.Mock()
         worker_manager.get_worker_info.return_value = live_info
 
-        rendezvous = ClusterRendezvous(
+        rendezvous = make_local_rendezvous(
             cur_worker_address=WorkerAddress("self", 0),
             conn_manager=ConnectionManager(),
             worker_manager=worker_manager,
@@ -4055,7 +4096,7 @@ class TestFailureRecoveryConcurrency:
         _spec_reads = iter([stale_spec, stale_spec, fresh_spec])
         conn_manager.get_connection.side_effect = lambda _name, **_kw: next(_spec_reads)
 
-        rendezvous = ClusterRendezvous(
+        rendezvous = make_local_rendezvous(
             cur_worker_address=self_addr,
             conn_manager=conn_manager,
             worker_manager=worker_manager,
@@ -4099,7 +4140,7 @@ class TestFailureRecoveryConcurrency:
         conn_manager = mock.Mock()
         conn_manager.get_connection.return_value = spec
 
-        rendezvous = ClusterRendezvous(
+        rendezvous = make_local_rendezvous(
             cur_worker_address=peer_addr,
             conn_manager=conn_manager,
             worker_manager=worker_manager,
@@ -4139,7 +4180,7 @@ class TestFailureRecoveryConcurrency:
         conn_manager = mock.Mock()
         conn_manager.get_connection.return_value = spec
 
-        rendezvous = ClusterRendezvous(
+        rendezvous = make_local_rendezvous(
             cur_worker_address=peer_addr,
             conn_manager=conn_manager,
             worker_manager=worker_manager,
@@ -4176,7 +4217,7 @@ class TestFailureRecoveryConcurrency:
         worker_manager = mock.Mock()
         worker_manager.get_worker_info.return_value = current
 
-        rendezvous = ClusterRendezvous(
+        rendezvous = make_local_rendezvous(
             cur_worker_address=peer_addr,
             conn_manager=ConnectionManager(),
             worker_manager=worker_manager,
@@ -4226,7 +4267,7 @@ class TestFailureRecoveryConcurrency:
         conn_manager = mock.Mock()
         conn_manager.get_connection.return_value = stale_spec
 
-        rendezvous = ClusterRendezvous(
+        rendezvous = make_local_rendezvous(
             cur_worker_address=cur_addr,
             conn_manager=conn_manager,
             worker_manager=worker_manager,
@@ -4594,7 +4635,7 @@ class TestRendezvousAbortEscape:
             ),
             master_addr="127.0.0.1",
         )
-        rdv = ClusterRendezvous(
+        rdv = make_local_rendezvous(
             cur_worker_address=cur_addr,
             conn_manager=mock.Mock(),
             worker_manager=mock.Mock(),
@@ -4793,7 +4834,7 @@ class TestMasterPortLifecycleOnFailedInit:
         conn_mgr.get_connection_barrier_count.return_value = world_size
         worker_mgr = mock.Mock()
         worker_mgr.get_worker_info.return_value = mock.Mock(alive=True)
-        rdv = ClusterRendezvous(
+        rdv = make_local_rendezvous(
             cur_worker_address=cur_addr,
             conn_manager=conn_mgr,
             worker_manager=worker_mgr,
@@ -6033,7 +6074,7 @@ class TestDynamicNodeJoinDiscovery:
                 *conn._collective_work_queues,
             )
         ]
-        rdv = ClusterRendezvous(
+        rdv = make_local_rendezvous(
             cur_worker_address=WorkerAddress("self", 0),
             conn_manager=ConnectionManager(),
             worker_manager=WorkerManager(start_liveness_thread=False),
@@ -6108,7 +6149,7 @@ class TestDynamicNodeJoinDiscovery:
             alive=True,
             unique_id="u-self" if addr == cur_addr else "u-new",
         )
-        rdv = ClusterRendezvous(
+        rdv = make_local_rendezvous(
             cur_worker_address=cur_addr,
             conn_manager=cm,
             worker_manager=worker_mgr,
@@ -6346,7 +6387,7 @@ class TestDynamicNodeJoinDiscovery:
         bcast_sub_ac._initialized_epoch = registered_bcast.epoch
         cm.register_connection(spec_ac)
 
-        rdv = ClusterRendezvous(
+        rdv = make_local_rendezvous(
             cur_worker_address=a,
             conn_manager=cm,
             worker_manager=WorkerManager(start_liveness_thread=False),
@@ -7134,7 +7175,7 @@ def test_connection_manager_and_rendezvous_state_machine() -> None:
             super().__init__()
             self.cm = ConnectionManager()
             self.wm = WorkerManager(start_liveness_thread=False)
-            self.rdv = ClusterRendezvous(
+            self.rdv = make_local_rendezvous(
                 cur_worker_address=addrs[0],
                 conn_manager=self.cm,
                 worker_manager=self.wm,
