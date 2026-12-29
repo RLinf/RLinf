@@ -2995,23 +2995,21 @@ def test_dynamic_scheduler_worker_module_and_state_isolation():
     assert managers_b["actor"]._get_scheduler_state().available_gpu_num == 0
 
 
-def test_online_rollout_and_router_workers_http_server_routes():
-    """ServerRolloutWorker and OnlineRouterWorker serve JSON, SSE, and upgraded HTTPClient."""
+def test_server_rollout_worker_http_submit_route(tmp_path, monkeypatch):
+    """ServerRolloutWorker serves /api/training/submit over upgraded HTTPClient."""
     import asyncio
     from types import SimpleNamespace
 
-    import aiohttp
     from omegaconf import OmegaConf
     from testing_workers import local_worker_env
 
-    import rlinf.workers.rollout.server.online_router_worker as online_router_mod
     import rlinf.workers.rollout.server.server_rollout_worker as server_rollout_mod
     from rlinf.scheduler import HTTPClient
-    from rlinf.workers.rollout.server.online_router_worker import OnlineRouterWorker
     from rlinf.workers.rollout.server.server_rollout_worker import ServerRolloutWorker
 
+    monkeypatch.chdir(tmp_path)
+
     async def _run():
-        # 1. ServerRolloutWorker /api/training/submit over HTTPServer
         rollout_cfg = OmegaConf.create(
             {
                 "rollout": {"model": {"model_path": "unused"}},
@@ -3056,7 +3054,22 @@ def test_online_rollout_and_router_workers_http_server_routes():
         finally:
             await rollout_w.server_stop()
 
-        # 2. OnlineRouterWorker /v1/completions (JSON + SSE + 422 validation)
+    asyncio.run(_run())
+
+
+def test_online_router_worker_http_completion_routes():
+    """OnlineRouterWorker serves JSON, SSE, and 422 validation on /v1/completions."""
+    import asyncio
+    from types import SimpleNamespace
+
+    import aiohttp
+    from omegaconf import OmegaConf
+    from testing_workers import local_worker_env
+
+    import rlinf.workers.rollout.server.online_router_worker as online_router_mod
+    from rlinf.workers.rollout.server.online_router_worker import OnlineRouterWorker
+
+    async def _run():
         router_cfg = OmegaConf.create(
             {
                 "rollout_server": {"online_router": {"host": "127.0.0.1", "port": 0}},
