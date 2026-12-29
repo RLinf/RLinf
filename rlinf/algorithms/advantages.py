@@ -188,6 +188,11 @@ def compute_gae_advantages_and_returns(
             device=rewards.device, dtype=torch.bool
         )
 
+    decay = gamma * gae_lambda
+    if rewards.dtype == torch.float64:
+        # A Python float times a bool mask rounds to the default float dtype.
+        decay = rewards.new_tensor(decay)
+
     next_value = values[T] if (not critic_free and T > 0) else None
     for step in reversed(range(T)):
         next_not_done = ~dones[step + 1]
@@ -197,7 +202,7 @@ def compute_gae_advantages_and_returns(
         else:
             delta = rewards[step] + gamma * next_value * next_not_done - values[step]
 
-        new_gae = delta + gamma * gae_lambda * next_not_done * gae
+        new_gae = delta + decay * next_not_done * gae
         if valid_action_mask is not None:
             step_valid = valid_action_mask[step]
             gae = torch.where(step_valid, new_gae, gae)

@@ -2348,6 +2348,50 @@ def test_loss_weights_count_every_step_of_an_unmasked_trajectory_and_keep_filter
     assert torch.allclose(batch["loss_mask_ratio"], torch.full((3, 2, 1), 0.25))
 
 
+def test_dense_gae_keeps_double_precision_across_padding_and_resets():
+    from rlinf.algorithms.advantages import compute_gae_advantages_and_returns
+
+    rewards = torch.tensor([[0.0, 0.0], [0.0, 0.0], [1.0, 1.0]], dtype=torch.float64)
+    values = rewards.new_zeros(4, 2)
+    dones = torch.zeros(4, 2, dtype=torch.bool)
+    dones[1, 1] = True
+    gamma, gae_lambda = 0.99, 0.95
+    decay = gamma * gae_lambda
+    valid = torch.tensor([[True, True], [False, True], [True, True]])
+    for mask, first in [(None, decay**2), (valid, decay)]:
+        advantages, returns = compute_gae_advantages_and_returns(
+            rewards=rewards,
+            values=values,
+            dones=dones,
+            gamma=gamma,
+            gae_lambda=gae_lambda,
+            normalize_advantages=False,
+            valid_action_mask=mask,
+        )
+        expected = rewards.new_tensor(
+            [[first, 0.0], [decay if mask is None else 0.0, decay], [1.0, 1.0]]
+        )
+        torch.testing.assert_close(returns, expected, rtol=1e-13, atol=0.0)
+        torch.testing.assert_close(advantages, expected, rtol=1e-13, atol=0.0)
+
+
+def test_dense_gae_preserves_critic_free_half_precision_accumulation():
+    from rlinf.algorithms.advantages import compute_gae_advantages_and_returns
+
+    # Two increments below the resolution of the final reward are rounded
+    # separately in the critic-free recurrence.
+    for dtype, end in [(torch.bfloat16, 256.0), (torch.float16, 2048.0)]:
+        rewards = torch.tensor([[1.0], [1.0], [end]], dtype=dtype)
+        advantages, returns = compute_gae_advantages_and_returns(
+            rewards=rewards,
+            dones=torch.zeros(4, 1, dtype=torch.bool),
+            normalize_advantages=False,
+        )
+        expected = torch.full_like(rewards, end)
+        torch.testing.assert_close(returns, expected, rtol=0, atol=0)
+        torch.testing.assert_close(advantages, expected, rtol=0, atol=0)
+
+
 def test_action_level_gae_and_loss_mask_align_with_mid_chunk_valid_action_mask():
     from rlinf.utils.utils import (
         add_loss_weights,
