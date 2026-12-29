@@ -709,7 +709,9 @@ class SubprocessCohortClient:
     """
 
     _SIGUSR1_FLUSH_WAIT_S = 0.3
+    _closed: bool = False
     _closing: bool = False
+    _in_rpc: bool = False
 
     def __init__(
         self,
@@ -735,6 +737,7 @@ class SubprocessCohortClient:
         self._state_lock = threading.Lock()
         self._closed = False
         self._closing = False
+        self._in_rpc = False
         self._proc: subprocess.Popen[bytes] | None = None
         self._conn: Any = None
         sock_name = f"rd_cohort_{os.getpid()}_{uuid4().hex[:8]}.sock"
@@ -940,46 +943,49 @@ class SubprocessCohortClient:
             with self._state_lock:
                 if self._closed or self._conn is None:
                     raise CohortProcessError("RoboDojo cohort process is closed")
+                self._in_rpc = True
                 conn = self._conn
                 proc = self._proc
-            if proc is not None and proc.poll() is not None:
-                rc = proc.returncode
-                c, p = self._detach_handles()
-                self._terminate_handles(c, p, self._sock_path)
-                raise CohortProcessError(
-                    f"RoboDojo cohort process exited unexpectedly (code={rc})"
-                )
-            is_cold_reset = method == "reset_macro" and not self._warmed_up
-            timeout_s = (
-                max(self._request_timeout_s, self._startup_timeout_s)
-                if is_cold_reset
-                else self._request_timeout_s
-            )
-            phase = f"{method}()[cold]" if is_cold_reset else f"{method}()"
             try:
-                conn.send((method, args, kwargs))
-                if not conn.poll(timeout_s):
-                    with self._state_lock:
-                        still_open = not self._closed
-                    if still_open:
-                        self._dump_hung_child_tracebacks(proc, phase, timeout_s)
+                if proc is not None and proc.poll() is not None:
+                    rc = proc.returncode
                     c, p = self._detach_handles()
                     self._terminate_handles(c, p, self._sock_path)
                     raise CohortProcessError(
-                        f"RoboDojo cohort process timed out after "
-                        f"{timeout_s:.1f}s during {phase}"
+                        f"RoboDojo cohort process exited unexpectedly (code={rc})"
                     )
-                status, payload = conn.recv()
-            except CohortProcessError:
-                raise
-            except (EOFError, BrokenPipeError, OSError, ValueError) as exc:
-                c, p = self._detach_handles()
-                self._terminate_handles(c, p, self._sock_path)
-                raise CohortProcessError(
-                    f"RoboDojo cohort process IPC failed during {method}(): {exc}"
-                ) from exc
+                is_cold_reset = method == "reset_macro" and not self._warmed_up
+                timeout_s = (
+                    max(self._request_timeout_s, self._startup_timeout_s)
+                    if is_cold_reset
+                    else self._request_timeout_s
+                )
+                phase = f"{method}()[cold]" if is_cold_reset else f"{method}()"
+                try:
+                    conn.send((method, args, kwargs))
+                    if not conn.poll(timeout_s):
+                        with self._state_lock:
+                            still_open = not self._closed
+                        if still_open:
+                            self._dump_hung_child_tracebacks(proc, phase, timeout_s)
+                        c, p = self._detach_handles()
+                        self._terminate_handles(c, p, self._sock_path)
+                        raise CohortProcessError(
+                            f"RoboDojo cohort process timed out after "
+                            f"{timeout_s:.1f}s during {phase}"
+                        )
+                    status, payload = conn.recv()
+                except CohortProcessError:
+                    raise
+                except (EOFError, BrokenPipeError, OSError, ValueError) as exc:
+                    c, p = self._detach_handles()
+                    self._terminate_handles(c, p, self._sock_path)
+                    raise CohortProcessError(
+                        f"RoboDojo cohort process IPC failed during {method}(): {exc}"
+                    ) from exc
             finally:
                 with self._state_lock:
+                    self._in_rpc = False
                     close_conn_now = self._closed and self._conn is not None
                     stale_conn = self._conn if close_conn_now else None
                     if close_conn_now:
@@ -1059,9 +1065,14 @@ class SubprocessCohortClient:
                     self._closed = True
                     proc = self._proc
                     self._proc = None
-                # Terminate the child process first so peer EOF unblocks the
-                # active _call() thread, which safely closes self._conn on exit.
-                self._terminate_proc(proc, self._sock_path)
+                    # If _call() has already exited its IPC finally block while
+                    # still holding _rpc_lock to return, close() owns _conn.
+                    conn = None if self._in_rpc else self._conn
+                    if not self._in_rpc:
+                        self._conn = None
+                # Terminate the child process first so peer EOF unblocks any
+                # active _call() thread, then close conn if close() took ownership.
+                self._terminate_handles(conn, proc, self._sock_path)
         finally:
             if acquired_rpc:
                 self._rpc_lock.release()

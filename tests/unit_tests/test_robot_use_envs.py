@@ -2321,9 +2321,18 @@ def test_enable_zoom_crop_false_and_libero_nonfinite_validation(monkeypatch):
         {"tool": "move_to", "x": float("nan")},
         {"tool": "move_delta", "dz": float("inf")},
         {"tool": "move_to", "roll": True},
+        {"tool": "set_gripper"},
+        {"tool": "set_gripper", "state": None},
+        {},
+        "not_a_mapping",
     ):
         with pytest.raises(ValueError):
-            MotionController(fake_scene, fake_obs, bad_cmd)
+            MotionController(fake_scene, fake_obs, bad_cmd)  # type: ignore[arg-type]
+
+    from rlinf.envs.robot_use.libero.controller import execute_command
+
+    with pytest.raises(ValueError, match="mapping"):
+        execute_command(object(), ["bad"], native_budget=10)  # type: ignore[arg-type]
 
 
 def test_robodojo_progress_score_prefers_get_score_and_warns_once_on_error(caplog):
@@ -2352,3 +2361,85 @@ def test_robodojo_progress_score_prefers_get_score_and_warns_once_on_error(caplo
         assert proc._read_progress_scores() == [0.0, 0.0]
     warn_msgs = [r.message for r in caplog.records if "get_score()" in r.message]
     assert len(warn_msgs) == 1
+
+
+def test_subprocess_cohort_close_closes_conn_when_rpc_already_finished():
+    """close() closes _conn when _rpc_lock is still held after _call() cleared _in_rpc."""
+    from pathlib import Path
+
+    from rlinf.envs.robot_use.robodojo import tools as rd_tools
+    from rlinf.envs.robot_use.robodojo.process import SubprocessCohortClient
+
+    assert "validate_tool_command" in rd_tools.__all__
+
+    client = SubprocessCohortClient.__new__(SubprocessCohortClient)
+    client._rpc_lock = threading.Lock()
+    client._state_lock = threading.Lock()
+    client._closed = False
+    client._closing = False
+    client._in_rpc = False
+    client._proc = None
+    client._sock_path = Path("/tmp/nonexistent_test_rd_cohort.sock")
+    fake_conn = MagicMock()
+    client._conn = fake_conn
+
+    # Simulate _call() having exited its IPC finally block (_in_rpc=False)
+    # while still holding _rpc_lock to return its payload.
+    assert client._rpc_lock.acquire(blocking=False)
+    try:
+        client.close(False)
+    finally:
+        client._rpc_lock.release()
+
+    assert client._closed is True
+    assert client._conn is None
+    fake_conn.close.assert_called_once()
+
+
+def test_cohort_session_execute_shields_cancel_cleanup_on_double_cancel():
+    """A second cancellation while waiting on session.lock still clears pending entries."""
+    from rlinf.envs.robot_use.robodojo.cohort_pool import _GroupCohortSession
+
+    async def _run():
+        pool = SimpleNamespace(_bg_tasks=set())
+        session = _GroupCohortSession(
+            group_id="g-double-cancel",
+            barrier_key="g-double-cancel",
+            sub_key=("g-double-cancel", 0),
+            task_name="align_blocks",
+            expected_size=2,
+            cohort=None,
+            pool=pool,  # type: ignore[arg-type]
+            session_to_slot={"s0": 0, "s1": 1},
+            alive_slots={0, 1},
+        )
+
+        exec_task = asyncio.create_task(
+            session.execute(
+                "s0", {"tool": "set_gripper", "arm": "both", "state": "open"}
+            )
+        )
+        await asyncio.sleep(0)
+        assert 0 in session.pending_futures
+
+        # Hold session.lock while cancelling exec_task twice so the first cancel
+        # enters the cleanup handler and blocks on session.lock, then a second
+        # cancel hits while shielded cleanup is waiting.
+        await session.lock.acquire()
+        try:
+            exec_task.cancel()
+            await asyncio.sleep(0)
+            exec_task.cancel()
+            await asyncio.sleep(0)
+        finally:
+            session.lock.release()
+
+        with pytest.raises(asyncio.CancelledError):
+            await exec_task
+        if pool._bg_tasks:
+            await asyncio.gather(*list(pool._bg_tasks), return_exceptions=True)
+
+        assert 0 not in session.pending_futures
+        assert 0 not in session.pending_actions
+
+    asyncio.run(_run())

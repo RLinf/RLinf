@@ -22,6 +22,7 @@ reached, the arm is blocked, the task ends, or the native-step budget expires.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -227,8 +228,12 @@ class MotionController:
     MAX_ACTION_STEP_N = 100
 
     def __init__(
-        self, scene: Any, observation: dict[str, np.ndarray], cmd: dict[str, Any]
+        self, scene: Any, observation: dict[str, np.ndarray], cmd: Mapping[str, Any]
     ) -> None:
+        if not isinstance(cmd, Mapping):
+            raise ValueError(
+                f"LIBERO tool command must be a mapping, got {type(cmd).__name__}"
+            )
         import robosuite.utils.transform_utils as transform
 
         self.scene = scene
@@ -238,7 +243,8 @@ class MotionController:
         tool_pos, tool_quat, _ = _tool(observation)
         curr_rot_base = base_rot.T @ transform.quat2mat(tool_quat)
 
-        tool = str(cmd["tool"])
+        raw_tool = cmd.get("tool")
+        tool = raw_tool.strip() if isinstance(raw_tool, str) else ""
         target_pos_cm = np.array(
             [measured["x"], measured["y"], measured["z"]], dtype=np.float64
         )
@@ -302,15 +308,16 @@ class MotionController:
                     rpy_to_matrix(np.array([droll, dpitch, dyaw])) @ curr_rot_base
                 )
         elif tool == "set_gripper":
-            gstate = str(cmd["state"]).strip().lower()
+            raw_state = cmd.get("state")
+            gstate = raw_state.strip().lower() if isinstance(raw_state, str) else ""
             if gstate == "open":
                 opening_target = 1.0
             elif gstate == "close":
                 opening_target = -1.0
             else:
-                raise ValueError(f"Unsupported gripper state: {gstate!r}")
+                raise ValueError(f"Unsupported gripper state: {raw_state!r}")
         else:
-            raise ValueError(f"Unsupported motion tool: {tool!r}")
+            raise ValueError(f"Unsupported motion tool: {raw_tool!r}")
 
         for idx, (lo, hi) in enumerate(self.WORKSPACE_LIMITS_CM):
             target_pos_cm[idx] = float(np.clip(target_pos_cm[idx], lo, hi))
@@ -470,7 +477,7 @@ class MotionController:
 
 def execute_command(
     env: Any,
-    cmd: dict[str, Any] | None,
+    cmd: Mapping[str, Any] | None,
     *,
     native_budget: int,
     last_gripper_cmd: str = "open",
@@ -487,6 +494,10 @@ def execute_command(
             "native_actions": [],
             "feedback": None,
         }
+    if not isinstance(cmd, Mapping):
+        raise ValueError(
+            f"LIBERO tool command must be a mapping, got {type(cmd).__name__}"
+        )
     scene = _robosuite_env(env)
     observation = scene._get_observations()
     prev_state = _round_state(measure_quantities(scene, observation))
@@ -513,7 +524,7 @@ def execute_command(
     success = bool(done) and sum(rewards) > 0.0
     curr_state = _round_state(measure_quantities(scene, observation))
     eff_cmd = (
-        str(cmd["state"]).lower()
+        str(cmd.get("state", "")).strip().lower()
         if cmd.get("tool") == "set_gripper"
         else last_gripper_cmd
     )
