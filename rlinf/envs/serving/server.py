@@ -118,6 +118,7 @@ class EnvServer(Generic[EnvT]):
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
         warm_background: bool = False,
+        warm_concurrency: int | None = None,
         env_cfg: Any = None,
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
@@ -147,6 +148,7 @@ class EnvServer(Generic[EnvT]):
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
         warm_background: bool = False,
+        warm_concurrency: int | None = None,
         env_cfg: Any = None,
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
@@ -175,6 +177,7 @@ class EnvServer(Generic[EnvT]):
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
         warm_background: bool = False,
+        warm_concurrency: int | None = None,
         env_cfg: Any = None,
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
@@ -245,6 +248,7 @@ class EnvServer(Generic[EnvT]):
             dir=dir,
             warm_size=warm_size,
             warm_background=warm_background,
+            warm_concurrency=warm_concurrency,
             env_cfg=env_cfg,
             cluster=cluster,
             placement=placement,
@@ -310,6 +314,7 @@ class EnvServer(Generic[EnvT]):
         dir: str | Path,
         warm_size: int,
         warm_background: bool = False,
+        warm_concurrency: int | None = None,
         env_cfg: Any,
         cluster: Cluster | None,
         placement: PlacementStrategy | None,
@@ -327,6 +332,14 @@ class EnvServer(Generic[EnvT]):
         if not isinstance(warm_background, bool):
             raise ValueError(
                 f"Expected bool for warm_background, got {warm_background!r}."
+            )
+        if warm_concurrency is not None and (
+            isinstance(warm_concurrency, bool)
+            or not isinstance(warm_concurrency, int)
+            or warm_concurrency <= 0
+        ):
+            raise ValueError(
+                f"Expected positive int or None for warm_concurrency, got {warm_concurrency!r}."
             )
         if idle_timeout_s is not None and idle_timeout_s <= 0:
             raise ValueError(
@@ -412,6 +425,7 @@ class EnvServer(Generic[EnvT]):
             blueprint_warm if (warm_size == 0 and blueprint_warm) else warm_size
         )
         self._warm_background: bool = warm_background
+        self._warm_concurrency: int | None = warm_concurrency
 
         if (
             not self._federated_endpoints
@@ -460,6 +474,7 @@ class EnvServer(Generic[EnvT]):
             worker_info=self._worker_info,
             rank=self._rank,
             warm_size=self._warm_size,
+            warm_concurrency=self._warm_concurrency,
             sandbox_blueprints=sandbox_blueprints,
             sandbox_caps_map=sandbox_caps_map,
             explicit_sandbox_override=self._explicit_sandbox_override,
@@ -547,6 +562,7 @@ class EnvServer(Generic[EnvT]):
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
         warm_background: bool = False,
+        warm_concurrency: int | None = None,
         env_cfg: Any = None,
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
@@ -573,6 +589,7 @@ class EnvServer(Generic[EnvT]):
             dir=dir,
             warm_size=warm_size,
             warm_background=warm_background,
+            warm_concurrency=warm_concurrency,
             env_cfg=env_cfg,
             cluster=cluster,
             placement=placement,
@@ -655,6 +672,7 @@ class EnvServer(Generic[EnvT]):
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
         warm_background: bool = False,
+        warm_concurrency: int | None = None,
         env_cfg: Any = None,
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
@@ -680,6 +698,7 @@ class EnvServer(Generic[EnvT]):
             dir=dir,
             warm_size=warm_size,
             warm_background=warm_background,
+            warm_concurrency=warm_concurrency,
             env_cfg=env_cfg,
             cluster=cluster,
             placement=placement,
@@ -812,7 +831,11 @@ class EnvServer(Generic[EnvT]):
         raw_warm_bg = split_dict_mutable.get("warm_background")
         if raw_warm_bg is None:
             raw_warm_bg = slices.get("env_warm_background")
-        warm_background = bool(raw_warm_bg) if raw_warm_bg is not None else False
+        warm_background = raw_warm_bg if raw_warm_bg is not None else False
+        raw_warm_conc = split_dict_mutable.get("warm_concurrency")
+        if raw_warm_conc is None:
+            raw_warm_conc = slices.get("env_warm_concurrency")
+        warm_concurrency = raw_warm_conc
         resolved_wrappers: Sequence[WrapperLike] = (
             wrappers
             if wrappers is not None
@@ -861,6 +884,7 @@ class EnvServer(Generic[EnvT]):
             dir=resolved_dir,
             warm_size=warm_size,
             warm_background=warm_background,
+            warm_concurrency=warm_concurrency,
             env_cfg=split_env_cfg,
             cluster=cluster,
             placement=resolved_placement,
@@ -1659,10 +1683,10 @@ class EnvServer(Generic[EnvT]):
         self,
         client_id: str,
         env_index: int | None,
-        tool_name: str,
-        arguments: Mapping[str, Any],
+        tool_name: Any,
+        arguments: Any,
     ) -> Any:
-        """Invoke a tool on an allocated environment."""
+        """Invoke a tool on an allocated environment, turning dead ProcessEnv faults into RPCError(503)."""
 
         async def _op(snap: _EnvOpSnapshot) -> Any:
             if snap.env is None:
@@ -1670,9 +1694,21 @@ class EnvServer(Generic[EnvT]):
                     400,
                     f"Environment for client {client_id!r} is not initialized.",
                 )
-            return await self._runtime.call_entry_tool(
-                snap.entry, snap.env, snap.env_layers, tool_name, arguments
-            )
+            if not isinstance(tool_name, str) or not tool_name.strip():
+                raise ToolArgumentError("call_tool requires a non-empty string 'name'.")
+            norm_args = ToolSpec.normalize_arguments(arguments, tool_name=tool_name)
+            try:
+                return await self._runtime.call_entry_tool(
+                    snap.entry, snap.env, snap.env_layers, tool_name, norm_args
+                )
+            except RPCError:
+                raise
+            except Exception as exc:
+                if _EnvInspector.is_unhealthy_process_env(
+                    snap.env, layers=snap.env_layers
+                ):
+                    raise RPCError(503, str(exc)) from exc
+                raise
 
         return await self._runtime.run_env_op(client_id, env_index, _op)
 
@@ -1689,19 +1725,9 @@ class EnvServer(Generic[EnvT]):
         """Invoke a tool on an allocated environment while separating tool errors from infra errors."""
         body, client_id, env_index = self._pool.parse_client_request(payload)
         raw_name = body.get("name")
-        if not isinstance(raw_name, str) or not raw_name.strip():
-            return {
-                "ok": False,
-                "error_kind": "invalid_arguments",
-                "error": "call_tool requires a non-empty string 'name'.",
-            }
-        tool_name = raw_name.strip()
         try:
-            arguments = ToolSpec.normalize_arguments(
-                body.get("arguments"), tool_name=tool_name
-            )
             result = await self._call_client_tool(
-                client_id, env_index, tool_name, arguments
+                client_id, env_index, raw_name, body.get("arguments")
             )
         except ToolArgumentError as exc:
             return {
@@ -1826,6 +1852,7 @@ class EnvServer(Generic[EnvT]):
             "dir": str(self._env_dir),
             "warm_size": self._warm_size,
             "warm_background": self._warm_background,
+            "warm_concurrency": self._warm_concurrency,
             "env_cfg": _EnvInspector.to_plain_data(self._env_cfg),
             "compression": self._compression,
             "device": (

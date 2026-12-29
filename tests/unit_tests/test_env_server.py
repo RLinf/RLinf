@@ -13907,6 +13907,41 @@ def test_agent_env_contract_and_atomic_rollback():
             def evaluate(self, sample: dict[str, Any] | None = None) -> float:
                 return 0.0
 
+    # M2: Catch classic missing-comma string typo in required_sandboxes and validate sandbox_mode.
+    with pytest.raises(TypeError, match="sequence of role name"):
+
+        class _StrReqTypoEnv(AgentEnv):
+            required_sandboxes = "app"  # type: ignore[assignment]
+
+            def setup(self, sample: dict[str, Any]) -> Any:
+                return sample
+
+            def evaluate(self, sample: dict[str, Any] | None = None) -> float:
+                return 0.0
+
+    with pytest.raises(TypeError, match="must be a SandboxMode"):
+
+        class _BadModeEnv(AgentEnv):
+            sandbox_mode = "bogus"  # type: ignore[assignment]
+
+            def setup(self, sample: dict[str, Any]) -> Any:
+                return sample
+
+            def evaluate(self, sample: dict[str, Any] | None = None) -> float:
+                return 0.0
+
+    class _StrInjectModeEnv(AgentEnv):
+        sandbox_mode = "inject"  # type: ignore[assignment]
+
+        def setup(self, sample: dict[str, Any]) -> Any:
+            return sample
+
+        def evaluate(self, sample: dict[str, Any] | None = None) -> float:
+            return 0.0
+
+    assert _StrInjectModeEnv.sandbox_mode is SandboxMode.INJECT
+    assert _StrInjectModeEnv._sandbox_init_param == "sandboxes"
+
     class _DefaultHostAgentEnv(AgentEnv):
         def __init__(self) -> None:
             self.value = 0
@@ -14293,8 +14328,36 @@ def test_tool_decorator_schema_and_binding():
             """Accept arbitrary keyword options."""
             return {"a": a, **extra}
 
+        @tool
+        def bare_containers(self, items: list, cfg: dict) -> int:
+            """Process bare list and dict containers.
+
+            Args:
+                items: Input items.
+                cfg: Config mapping.
+
+            Trailing paragraph outside Args must not attach to cfg.
+            """
+            return len(items) + len(cfg)
+
     by_name = {spec.name: spec for spec in ToolSpec.collect(_SchemaEnv)}
-    assert set(by_name) == {"search", "static_add", "cls_name", "flex"}
+    assert set(by_name) == {
+        "search",
+        "static_add",
+        "cls_name",
+        "flex",
+        "bare_containers",
+    }
+    bare_props = by_name["bare_containers"].input_schema["properties"]
+    assert bare_props["items"] == {
+        "type": "array",
+        "items": {},
+        "description": "Input items.",
+    }
+    assert bare_props["cfg"] == {
+        "type": "object",
+        "description": "Config mapping.",
+    }
     search_spec = by_name["search"]
     assert search_spec.description == (
         "Search items by query.\n\nReturns matching records ranked by relevance."
@@ -14629,6 +14692,11 @@ class _ProcessHostedToolEnv(AgentEnv):
         """Return current mode."""
         return {"mode": self.mode}
 
+    @tool
+    def crash_child(self) -> str:
+        """Crash the subprocess worker to test infra error propagation."""
+        os._exit(137)
+
 
 def test_env_tools_dynamic_multimodal_and_process_sandbox():
     """@tool metadata, dynamic list_tools/call_tool, ToolResult, EnvClient tool API, and ProcessSandbox."""
@@ -14641,6 +14709,7 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
         ToolSpec,
         tool,
     )
+    from rlinf.scheduler.connection.http import RPCError
 
     class _PlainToolEnv(Env):
         def __init__(self) -> None:
@@ -14882,14 +14951,17 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
             ):
                 await env.reset(options={"mode": "subproc"})
                 assert env.mcp_url == f"{proc_srv.url}/mcp/{env.client_id}"
-                assert [t["name"] for t in env.tools] == ["get_mode"]
-                assert [t["function"]["name"] for t in env.openai_tools] == ["get_mode"]
                 assert env.tools[0]["annotations"] == {"readOnlyHint": True}
+                assert [t["name"] for t in env.tools] == ["get_mode", "crash_child"]
 
                 await env.step({"enable_extra": True})
                 # EnvClient.list_tools() & call_tool() preserve ToolResult even over http-json.
                 proc_specs = await env.list_tools()
-                assert [s.name for s in proc_specs] == ["get_mode", "capture_camera"]
+                assert [s.name for s in proc_specs] == [
+                    "get_mode",
+                    "crash_child",
+                    "capture_camera",
+                ]
                 cam_res = await env.call_tool("capture_camera", {})
                 assert isinstance(cam_res, ToolResult)
                 assert cam_res.structured_content == {"mode": "subproc"}
@@ -14905,7 +14977,7 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
                     json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
                 ) as resp:
                     names = [t["name"] for t in (await resp.json())["result"]["tools"]]
-                    assert names == ["get_mode", "capture_camera"]
+                    assert names == ["get_mode", "crash_child", "capture_camera"]
 
                 async with http.post(
                     env.mcp_url,
@@ -14933,6 +15005,23 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
                     },
                 ) as resp:
                     assert (await resp.json())["error"]["code"] == -32602
+
+                # M1: Crashed ProcessEnv raises RPCError(503) even with raise_on_error=False,
+                # and subsequent MCP tools/call returns JSON-RPC -32000 instead of isError=True.
+                with pytest.raises(RPCError) as crash_exc:
+                    await env.call_tool("crash_child", {}, raise_on_error=False)
+                assert crash_exc.value.status == 503
+                async with http.post(
+                    env.mcp_url,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {"name": "get_mode", "arguments": {}},
+                    },
+                ) as resp:
+                    dead_body = await resp.json()
+                    assert dead_body["error"]["code"] == -32000
 
         # 4. Dynamic list_tools() -> () suppresses static @tool methods, on_release()
         #    retirement clears cached_tools, and http-json client.list_tools() returns ToolSpec.
@@ -15019,6 +15108,120 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
 
             await asyncio.to_thread(_run_sync_check)
 
+        # 6. Dynamic list_tools/call_tool wrapper (F3), warm on_release tool refresh (m1),
+        #    and MCP tools/list exception handling in single/batch requests (M3).
+        class _DynamicWrapperOverlay:
+            def __init__(self, inner: Env) -> None:
+                self.env = inner
+
+            def reset(self, *, seed=None, options=None):
+                return self.env.reset(seed=seed, options=options)
+
+            def step(self, action):
+                return self.env.step(action)
+
+            def list_tools(self) -> tuple[ToolSpec, ...]:
+                return (
+                    ToolSpec(
+                        name="wrapped_dyn",
+                        description="Wrapper dynamic tool.",
+                        input_schema={"type": "object", "properties": {}},
+                    ),
+                )
+
+            def call_tool(self, name: str, arguments: dict[str, Any] | None = None):
+                del arguments
+                if name == "wrapped_dyn":
+                    return "from-dynamic-wrapper"
+                raise ToolArgumentError(f"Unknown wrapped tool {name!r}.")
+
+        async with EnvServer(
+            _PlainToolEnv, num_envs=1, wrappers=[_DynamicWrapperOverlay]
+        ) as dyn_wrap_srv:
+            async with dyn_wrap_srv.client() as dwc:
+                await dwc.reset()
+                assert [t["name"] for t in dwc.tools] == ["wrapped_dyn"]
+                assert await dwc.call_tool("wrapped_dyn") == "from-dynamic-wrapper"
+
+        class _WarmReleaseDynamicEnv(Env):
+            def __init__(self) -> None:
+                self.unlocked = False
+                self.fail_list = False
+
+            def reset(self, *, seed=None, options=None):
+                del seed
+                self.unlocked = bool((options or {}).get("unlock", False))
+                self.fail_list = bool((options or {}).get("fail_list", False))
+                return {}, {}
+
+            def step(self, action):
+                del action
+                return {}, 0.0, False, False, {}
+
+            def list_tools(self):
+                if self.fail_list:
+                    raise RuntimeError("tool registry down")
+                if not self.unlocked:
+                    return ()
+                return (
+                    ToolSpec(
+                        name="ep_secret",
+                        description="Episode-only tool.",
+                        input_schema={"type": "object", "properties": {}},
+                    ),
+                )
+
+            def on_release(self) -> None:
+                self.unlocked = False
+                self.fail_list = False
+
+        async with EnvServer(_WarmReleaseDynamicEnv, num_envs=1) as rel_srv:
+            async with rel_srv.client() as c1:
+                await c1.reset(options={"unlock": True})
+                assert [t["name"] for t in c1.tools] == ["ep_secret"]
+            # Warm instance ran on_release(); next client allocate() must NOT see stale ep_secret.
+            async with rel_srv.client() as c2:
+                await c2.allocate()
+                assert c2.tools == () and c2.mcp_url is None
+                await c2.reset(options={"unlock": True})
+                assert c2.mcp_url is not None
+                # Now induce a dynamic list_tools() exception and verify JSON-RPC -32000 in batch.
+                rel_srv._pool.envs[0].env.fail_list = True
+                async with aiohttp.ClientSession() as http:
+                    async with http.post(
+                        c2.mcp_url,
+                        json=[
+                            {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                        ],
+                    ) as resp:
+                        assert resp.status == 200
+                        batch = await resp.json()
+                        assert batch[0] == {"jsonrpc": "2.0", "id": 1, "result": {}}
+                        assert batch[1]["id"] == 2
+                        assert batch[1]["error"]["code"] == -32000
+                        assert "tool registry down" in batch[1]["error"]["message"]
+
+        # 7. F1: agent_env and mcp import cleanly with aiohttp/msgpack/torch/ray blocked.
+        probe_script = (
+            "import sys\n"
+            "for mod in ('aiohttp', 'msgpack', 'torch', 'ray'):\n"
+            "    sys.modules[mod] = None\n"
+            "from rlinf.envs import AgentEnv, ToolArgumentError, ToolResult, ToolSpec, tool\n"
+            "from rlinf.envs.mcp import MCPDispatcher\n"
+            "assert MCPDispatcher.PROTOCOL_VERSION == '2025-03-26'\n"
+            "print('PURE_IMPORT_OK')\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe_script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0 and "PURE_IMPORT_OK" in proc.stdout, (
+            f"Pure import probe failed: {proc.stderr}"
+        )
+
     asyncio.run(_run())
 
 
@@ -15042,7 +15245,8 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
         ports={"api": 5000, "vnc": 8006},
         keep_entrypoint=True,
         devices=["/dev/kvm"],
-        volumes=["/data/Ubuntu.qcow2:/System.qcow2:ro", "/dev/shm:/storage:rw"],
+        volumes=["/data/Ubuntu.qcow2:/System.qcow2:ro"],
+        tmpfs=["/storage:rw,size=8g"],
         cap_add=["NET_ADMIN"],
         shm_size="2g",
         readiness_probe={
@@ -15059,10 +15263,8 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
     assert isinstance(restored_sb, ContainerSandbox)
     assert restored_sb.keep_entrypoint is True
     assert restored_sb.devices == ("/dev/kvm",)
-    assert restored_sb.volumes == (
-        "/data/Ubuntu.qcow2:/System.qcow2:ro",
-        "/dev/shm:/storage:rw",
-    )
+    assert restored_sb.volumes == ("/data/Ubuntu.qcow2:/System.qcow2:ro",)
+    assert restored_sb.tmpfs == ("/storage:rw,size=8g",)
     assert restored_sb.cap_add == ("NET_ADMIN",)
     assert restored_sb.shm_size == "2g"
     assert restored_sb.start_timeout_s == 30.0
@@ -15089,6 +15291,7 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
     assert "--shm-size" in argv and "2g" in argv
     assert "--device" in argv and "/dev/kvm" in argv
     assert "/data/Ubuntu.qcow2:/System.qcow2:ro" in argv
+    assert "--tmpfs" in argv and "/storage:rw,size=8g" in argv
     assert "--cap-add" in argv and "NET_ADMIN" in argv
 
     default_argv = ContainerSandbox(image="python:3.11-slim").build_run_command(
@@ -15148,6 +15351,7 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
 
         started_cids: list[str] = []
         removed_cids: list[str] = []
+        rm_argvs: list[list[str]] = []
         running_state = {"alive": True}
 
         async def _fake_run_cli(self, cli_argv):
@@ -15173,6 +15377,7 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
                     return 0, "true false\n", ""
                 return 0, "true\n", ""
             if cli_argv[1] == "rm":
+                rm_argvs.append(list(cli_argv))
                 removed_cids.append(cli_argv[-1])
                 return 0, "", ""
             return 0, "", ""
@@ -15180,6 +15385,13 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
         monkeypatch.setattr(ContainerSandbox, "_run_cli", _fake_run_cli)
 
         try:
+            # F4: Failing in build_run_command() before container start must NOT invoke docker rm.
+            bad_net_sb = ContainerSandbox(
+                image="svc:latest", network=False, ports={"api": 5000}
+            )
+            with pytest.raises(ValueError, match="network=False"):
+                await bad_net_sb.start()
+            assert rm_argvs == []
             http_sb = ContainerSandbox(
                 image="svc:latest",
                 network=True,
@@ -15254,18 +15466,43 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
                     await c.reset()
                     assert first_cid in removed_cids
                     assert len(started_cids) >= 2
-                # Releasing closes the second container too instead of recycling it.
+                # Releasing closes the second container too instead of recycling it, with -v.
                 assert started_cids[1] in removed_cids
+                assert rm_argvs and all("-v" in cmd for cmd in rm_argvs)
         finally:
             probe_srv.close()
             await probe_srv.wait_closed()
 
-        # 3. Bounded concurrent warm-pool pre-warming, warm_background, and fast close() cancellation.
-        from rlinf.envs.serving.runtime import EnvRuntimeManager
+        # 3. Configurable warm_concurrency, cold-start throttling, headroom OOM cap,
+        #    concurrent close_all(), warm_background validation, and EnvClient.new_session().
+        from omegaconf import OmegaConf
 
-        monkeypatch.setattr(EnvRuntimeManager, "DEFAULT_WARM_CONCURRENCY", 2)
+        from rlinf.config import validate_env_sandbox_cfg
+
+        with pytest.raises(ValueError, match="warm_background"):
+            validate_env_sandbox_cfg(
+                OmegaConf.create({"env": {"train": {"warm_background": "false"}}})
+            )
+        with pytest.raises(ValueError, match="warm_concurrency"):
+            validate_env_sandbox_cfg(
+                OmegaConf.create({"env": {"train": {"warm_concurrency": 0}}})
+            )
+        with pytest.raises(ValueError, match="warm_background"):
+            EnvServer.from_cfg(
+                OmegaConf.create(
+                    {
+                        "env": {
+                            "train": {"env_type": "shell", "warm_background": "false"}
+                        }
+                    }
+                ),
+                split="train",
+            )
+
         active = 0
         peak = 0
+        close_active = 0
+        close_peak = 0
 
         class _SlowStartSandbox(LocalSandbox):
             def __init__(self, delay_s: float = 0.06) -> None:
@@ -15285,31 +15522,102 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
                 finally:
                     active -= 1
 
+            async def close(self) -> None:
+                nonlocal close_active, close_peak
+                close_active += 1
+                close_peak = max(close_peak, close_active)
+                try:
+                    await asyncio.sleep(0.05)
+                    await super().close()
+                finally:
+                    close_active -= 1
+
         async with EnvServer(
             ShellEnv,
             num_envs=4,
             sandbox=_SlowStartSandbox(0.06),
             warm_size=4,
+            warm_concurrency=2,
         ) as warm_srv:
             assert warm_srv.warm_count == 4
             assert peak == 2
+        # close_all() tears down warm sandboxes concurrently.
+        assert close_peak >= 2
 
+        # Cold starts on an empty warm pool respect warm_concurrency, and refill caps standby
+        # at (num_envs - active) so total active + warm never exceeds num_envs.
         active = 0
         peak = 0
         async with EnvServer(
             ShellEnv,
-            num_envs=2,
+            num_envs=4,
             sandbox=_SlowStartSandbox(0.06),
             warm_size=3,
             warm_background=True,
+            warm_concurrency=2,
         ) as bg_srv:
-            # Non-blocking start returns before slow warm containers finish.
             assert bg_srv.warm_count < 3
             deadline = time.monotonic() + 5.0
             while bg_srv.warm_count < 3 and time.monotonic() < deadline:
                 await asyncio.sleep(0.02)
             assert bg_srv.warm_count == 3
             assert peak == 2
+
+        active = 0
+        peak = 0
+        async with EnvServer(
+            ShellEnv,
+            num_envs=3,
+            sandbox=_SlowStartSandbox(0.06),
+            warm_size=3,
+            warm_concurrency=2,
+        ) as cap_srv:
+            async with cap_srv.client() as c1, cap_srv.client() as c2:
+                await c1.reset()
+                await c2.reset()
+                # 2 active out of 3 total -> headroom is 1, refill must NOT overshoot to 3.
+                await cap_srv._runtime.fill_warm_pool(3)
+                assert cap_srv.warm_count == 1
+
+        # Cold burst with warm_size=0 still respects warm_concurrency semaphore.
+        active = 0
+        peak = 0
+        async with EnvServer(
+            ShellEnv,
+            num_envs=4,
+            sandbox=_SlowStartSandbox(0.06),
+            warm_size=0,
+            warm_concurrency=2,
+        ) as cold_srv:
+            async with EnvClient(cold_srv.url) as root_c:
+                sessions = [root_c.new_session() for _ in range(4)]
+                try:
+                    await asyncio.gather(*(s.reset() for s in sessions))
+                    assert peak <= 2
+                finally:
+                    await asyncio.gather(*(s.close() for s in sessions))
+                assert len(root_c._child_views) == 0
+
+        # Multi-shard EnvClient.new_session() shares discovery & round-robins across shards.
+        async with (
+            EnvServer(ShellEnv, num_envs=2, sandbox=LocalSandbox()) as s1,
+            EnvServer(ShellEnv, num_envs=2, sandbox=LocalSandbox()) as s2,
+        ):
+            async with EnvClient([s1.url, s2.url]) as multi_root:
+                s_a = multi_root.new_session()
+                s_b = multi_root.new_session()
+                try:
+                    await s_a.allocate()
+                    await s_b.allocate()
+                    assert s_a._allocation is not None and s_b._allocation is not None
+                    assert {s_a._allocation.url, s_b._allocation.url} == {
+                        s1.url.rstrip("/"),
+                        s2.url.rstrip("/"),
+                    }
+                    assert s_a._shared_clients is multi_root._shared_clients
+                finally:
+                    await s_a.close()
+                    await s_b.close()
 
         # close() cancels an in-flight background warm refill immediately instead of hanging.
         cancel_srv = EnvServer(

@@ -104,7 +104,7 @@
           devices: ["/dev/kvm"]
           volumes:
             - "/data/Ubuntu.qcow2:/System.qcow2:ro"
-            - "/dev/shm:/storage:rw"
+          tmpfs: ["/storage:rw,size=8g"]
           cap_add: ["NET_ADMIN"]
           shm_size: "2g"
           readiness_probe:
@@ -118,6 +118,7 @@
           total_num_envs: 16
           warm_size: 8
           warm_background: true
+          warm_concurrency: 8
           sandbox: osworld_vm
 
 .. dropdown:: 进阶 YAML 选项（多卡隔离、进程调优、wrapper 与压缩）

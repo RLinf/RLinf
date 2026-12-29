@@ -553,6 +553,7 @@ Because Ray workers run in separate processes, make your environment discoverabl
 
      name: app_db_agent
      loader: "my_pkg.app_db_env:AppDbAgentEnv"
+     sandbox: {app: container, db: container}
      deps:
        - "./my_env"
      verify_import: "my_pkg.app_db_env"

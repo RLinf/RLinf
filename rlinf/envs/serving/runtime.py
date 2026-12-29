@@ -118,6 +118,7 @@ class EnvRuntimeManager:
         worker_info: Any,
         rank: int,
         warm_size: int,
+        warm_concurrency: int | None = None,
         sandbox_blueprints: Mapping[str, Sandbox],
         sandbox_caps_map: Mapping[str, SandboxCapabilities],
         explicit_sandbox_override: bool,
@@ -133,7 +134,11 @@ class EnvRuntimeManager:
         self.worker_info: Any = worker_info
         self.rank: int = rank
         self.warm_size: int = warm_size
-        self._warm_concurrency: int = self.DEFAULT_WARM_CONCURRENCY
+        self._warm_concurrency: int = (
+            self.DEFAULT_WARM_CONCURRENCY
+            if warm_concurrency is None
+            else warm_concurrency
+        )
         self.sandbox_blueprints: dict[str, Sandbox] = dict(sandbox_blueprints)
         self.sandbox_caps_map: dict[str, SandboxCapabilities] = dict(sandbox_caps_map)
         self.explicit_sandbox_override: bool = explicit_sandbox_override
@@ -254,6 +259,11 @@ class EnvRuntimeManager:
                     return sb
                 with contextlib.suppress(Exception):
                     await sb.close()
+        if self.sandbox_supports_warm_pool():
+            async with self._get_warm_semaphore():
+                return await self.create_sandbox_instance(
+                    blueprint, instance_id=instance_id, task=task
+                )
         return await self.create_sandbox_instance(
             blueprint, instance_id=instance_id, task=task
         )
@@ -306,7 +316,12 @@ class EnvRuntimeManager:
             self._warm_semaphore = asyncio.Semaphore(self._warm_concurrency)
         return self._warm_semaphore
 
-    async def fill_warm_pool(self, target: int) -> int:
+    def _max_standby_for_role_locked(self, role: str, target: int) -> int:
+        """Cap standby warm count so active + warm sandboxes never exceed total pool capacity."""
+        active_for_role = sum(1 for entry in self.pool.envs if role in entry.sandboxes)
+        return min(target, max(0, len(self.pool.envs) - active_for_role))
+
+    async def fill_warm_pool(self, target: int, *, raise_on_error: bool = True) -> int:
         """Start standby sandboxes up to ``target`` per role with bounded concurrency."""
         if not self.sandbox_supports_warm_pool() or target <= 0:
             return 0
@@ -314,7 +329,7 @@ class EnvRuntimeManager:
         sem = self._get_warm_semaphore()
 
         # Phase 1: reserve exact per-role deficits under pool.lock so overlapping
-        # fill/refill calls do not overshoot target.
+        # fill/refill calls do not overshoot target or total pool capacity.
         work_items: list[tuple[str, Sandbox]] = []
         async with self.pool.lock:
             if self.closed:
@@ -322,7 +337,8 @@ class EnvRuntimeManager:
             for role in sorted(effective_bps):
                 role_pool = self.warm_sandboxes_by_role.setdefault(role, [])
                 inflight = self._warm_inflight_by_role.get(role, 0)
-                deficit = max(0, target - len(role_pool) - inflight)
+                max_standby = self._max_standby_for_role_locked(role, target)
+                deficit = max(0, max_standby - len(role_pool) - inflight)
                 if deficit > 0:
                     self._warm_inflight_by_role[role] = inflight + deficit
                     bp = effective_bps[role]
@@ -349,7 +365,8 @@ class EnvRuntimeManager:
                     )
                     released_inflight = True
                     role_pool = self.warm_sandboxes_by_role.setdefault(role, [])
-                    if not self.closed and len(role_pool) < target:
+                    max_standby = self._max_standby_for_role_locked(role, target)
+                    if not self.closed and len(role_pool) < max_standby:
                         role_pool.append(sb)
                         kept = True
                 if kept:
@@ -379,7 +396,7 @@ class EnvRuntimeManager:
             return_exceptions=True,
         )
 
-        # Phase 3: tally successes and propagate the first startup error unless closing.
+        # Phase 3: tally successes and propagate or log the first startup error.
         created = 0
         first_error: BaseException | None = None
         for res in results:
@@ -389,7 +406,14 @@ class EnvRuntimeManager:
             else:
                 created += res
         if first_error is not None and not self.closed:
-            raise first_error
+            if raise_on_error:
+                raise first_error
+            logger.warning(
+                "EnvServer(%s) background warm-pool boot failed (%d succeeded): %s",
+                self.name,
+                created,
+                first_error,
+            )
         return created
 
     async def _run_warm_refill_loop(self) -> int:
@@ -397,7 +421,9 @@ class EnvRuntimeManager:
         total_created = 0
         while not self.closed:
             try:
-                created = await self.fill_warm_pool(self.warm_size)
+                created = await self.fill_warm_pool(
+                    self.warm_size, raise_on_error=False
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -832,69 +858,84 @@ class EnvRuntimeManager:
             self._on_env_committed(entry, committed_meta)
         return displaced_env, displaced_layers, displaced_sbs
 
+    @staticmethod
+    def _find_tool_hook_layer(
+        env_layers: Sequence[Any], method_name: str
+    ) -> tuple[int, Callable[..., Any]] | None:
+        """Locate the outermost layer explicitly defining ``method_name`` (or a ``ProcessEnv`` proxy)."""
+        from ..process import ProcessEnv
+
+        for idx, layer in enumerate(env_layers):
+            if isinstance(layer, ProcessEnv):
+                fn = _EnvInspector.resolve_method(layer, method_name, layers=(layer,))
+                if callable(fn):
+                    return idx, fn
+                continue
+            if inspect.getattr_static(layer, method_name, None) is not None:
+                fn = getattr(layer, method_name)
+                if callable(fn):
+                    return idx, fn
+        return None
+
     async def resolve_entry_tools(
         self,
         entry: _HostedEnv,
         env_obj: Any,
         env_layers: Sequence[Any],
     ) -> list[dict[str, Any]]:
-        """Resolve MCP tool descriptors from outer wrapper ``@tool``s and ``env.list_tools()``.
+        """Resolve tool descriptors across wrapper ``@tool``s and the outermost ``list_tools()`` hook.
 
         Must be called outside ``pool.lock`` because ``list_tools()`` may be
         async or run over ``ProcessEnv`` IPC.
         """
         if env_obj is None:
             return []
+        layers = tuple(env_layers) if env_layers else (env_obj,)
+        found = self._find_tool_hook_layer(layers, "list_tools")
+        if found is None:
+            return []
+        hook_idx, list_tools_fn = found
+
         merged: list[dict[str, Any]] = []
         seen_names: set[str] = set()
 
-        # Phase 1: outer wrapper @tool methods take precedence over the inner env.
-        outer_layers = tuple(env_layers[:-1]) if len(env_layers) > 1 else ()
-        if outer_layers:
-            for spec in ToolSpec.collect(env_obj, layers=outer_layers):
+        # Phase 1: static @tool methods on wrappers above the list_tools() hook take precedence.
+        if hook_idx > 0:
+            for spec in ToolSpec.collect(env_obj, layers=layers[:hook_idx]):
                 seen_names.add(spec.name)
                 merged.append(spec.to_mcp_dict())
 
-        # Phase 2: query the core env's list_tools() hook (static or dynamic),
-        # falling back to static @tool collection for non-Env instances.
-        inner = env_layers[-1] if env_layers else env_obj
-        list_tools_fn = _EnvInspector.resolve_method(inner, "list_tools")
-        if callable(list_tools_fn):
-            raw_tools = await entry.call(list_tools_fn)
-            if raw_tools is None:
-                raw_specs: Sequence[Any] = ()
-            elif isinstance(raw_tools, Sequence) and not isinstance(
-                raw_tools, (str, bytes)
-            ):
-                raw_specs = raw_tools
+        # Phase 2: invoke the outermost list_tools() hook (wrapper override or core Env).
+        raw_tools = await entry.call(list_tools_fn)
+        if raw_tools is None:
+            raw_specs: Sequence[Any] = ()
+        elif isinstance(raw_tools, Sequence) and not isinstance(
+            raw_tools, (str, bytes)
+        ):
+            raw_specs = raw_tools
+        else:
+            raise TypeError(
+                f"Expected sequence of ToolSpec or tool dicts from "
+                f"list_tools(), got {type(raw_tools).__name__}."
+            )
+        for item in raw_specs:
+            if isinstance(item, ToolSpec):
+                tool_dict = item.to_mcp_dict()
+            elif isinstance(item, Mapping):
+                if item.get("type") == "function" and isinstance(
+                    item.get("function"), Mapping
+                ):
+                    tool_dict = ToolSpec.from_openai_dict(item).to_mcp_dict()
+                else:
+                    tool_dict = ToolSpec.from_mcp_dict(item).to_mcp_dict()
             else:
                 raise TypeError(
-                    f"Expected sequence of ToolSpec or MCP tool dicts from "
-                    f"list_tools(), got {type(raw_tools).__name__}."
+                    f"Expected ToolSpec or mapping in list_tools(), got "
+                    f"{type(item).__name__}."
                 )
-            for item in raw_specs:
-                if isinstance(item, ToolSpec):
-                    tool_dict = item.to_mcp_dict()
-                elif isinstance(item, Mapping):
-                    if item.get("type") == "function" and isinstance(
-                        item.get("function"), Mapping
-                    ):
-                        tool_dict = ToolSpec.from_openai_dict(item).to_mcp_dict()
-                    else:
-                        tool_dict = ToolSpec.from_mcp_dict(item).to_mcp_dict()
-                else:
-                    raise TypeError(
-                        f"Expected ToolSpec or mapping in list_tools(), got "
-                        f"{type(item).__name__}."
-                    )
-                if tool_dict["name"] not in seen_names:
-                    seen_names.add(tool_dict["name"])
-                    merged.append(tool_dict)
-        else:
-            for spec in ToolSpec.collect(inner):
-                if spec.name not in seen_names:
-                    seen_names.add(spec.name)
-                    merged.append(spec.to_mcp_dict())
+            if tool_dict["name"] not in seen_names:
+                seen_names.add(tool_dict["name"])
+                merged.append(tool_dict)
 
         return merged
 
@@ -931,38 +972,31 @@ class EnvRuntimeManager:
         tool_name: str,
         arguments: Mapping[str, Any] | str | None,
     ) -> Any:
-        """Dispatch a tool call across outer wrapper ``@tool``s and ``env.call_tool()``."""
+        """Dispatch a tool call across outer wrapper ``@tool``s and the outermost ``call_tool()`` hook."""
         norm_args = ToolSpec.normalize_arguments(arguments, tool_name=tool_name)
-        # Phase 1: outer wrapper @tool methods take precedence over the inner env.
-        outer_layers = tuple(env_layers[:-1]) if len(env_layers) > 1 else ()
-        if outer_layers:
-            found, result = await self._call_static_tool(
+        layers = tuple(env_layers) if env_layers else (env_obj,)
+        found = self._find_tool_hook_layer(layers, "call_tool")
+        if found is None:
+            raise ToolArgumentError(
+                f"Unknown tool {tool_name!r}; environment defines no tools."
+            )
+        hook_idx, call_tool_fn = found
+
+        # Phase 1: static @tool methods on wrappers above the call_tool() hook take precedence.
+        if hook_idx > 0:
+            matched, result = await self._call_static_tool(
                 entry,
                 env_obj,
-                outer_layers,
+                layers[:hook_idx],
                 tool_name,
                 norm_args,
                 missing_ok=True,
             )
-            if found:
+            if matched:
                 return result
 
-        # Phase 2: delegate to the core env's call_tool() hook (static or dynamic),
-        # falling back to static @tool collection for non-Env instances.
-        inner = env_layers[-1] if env_layers else env_obj
-        call_tool_fn = _EnvInspector.resolve_method(inner, "call_tool")
-        if callable(call_tool_fn):
-            return await entry.call(call_tool_fn, tool_name, norm_args)
-
-        _, result = await self._call_static_tool(
-            entry,
-            inner,
-            (inner,),
-            tool_name,
-            norm_args,
-            missing_ok=False,
-        )
-        return result
+        # Phase 2: delegate to the outermost call_tool() hook (wrapper override or core Env).
+        return await entry.call(call_tool_fn, tool_name, norm_args)
 
     async def ensure_env_instance(
         self,
@@ -1217,6 +1251,22 @@ class EnvRuntimeManager:
                         proc_env = _EnvInspector.find_process_env(
                             env_to_close, layers=env_layers
                         )
+                else:
+                    # Refresh cached_tools after on_release() so warm instances never
+                    # advertise stale dynamic tools from the previous episode.
+                    try:
+                        refreshed_tools = await self.resolve_entry_tools(
+                            td.entry, td.env_to_release, env_layers
+                        )
+                    except Exception:
+                        refreshed_tools = None
+                    async with self.pool.lock:
+                        if td.entry.env is td.env_to_release:
+                            td.entry.cached_tools = (
+                                tuple(refreshed_tools)
+                                if refreshed_tools is not None
+                                else None
+                            )
 
             # Phase 3: close retired/detached env and recycle or destroy sandbox.
             deferred_env: Any | None = None
@@ -2216,8 +2266,12 @@ class EnvRuntimeManager:
         self.pool.envs.clear()
         self.pool.allocations.clear()
 
-        for role_pool in self.warm_sandboxes_by_role.values():
-            for sb in role_pool:
-                with contextlib.suppress(Exception):
-                    await sb.close()
+        warm_sbs = [
+            sb for role_pool in self.warm_sandboxes_by_role.values() for sb in role_pool
+        ]
         self.warm_sandboxes_by_role.clear()
+        if warm_sbs:
+            await asyncio.gather(
+                *(sb.close() for sb in warm_sbs),
+                return_exceptions=True,
+            )

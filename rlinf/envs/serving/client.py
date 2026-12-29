@@ -638,6 +638,11 @@ class EnvClient(Generic[EnvT]):
             yield self[idx]
 
     @property
+    def closed(self) -> bool:
+        """Whether this client handle has been closed."""
+        return self._closed
+
+    @property
     def url(self) -> str:
         """Active shard URL (or primary discovery URL before allocation)."""
         if self._allocation is not None:
@@ -986,8 +991,10 @@ class EnvClient(Generic[EnvT]):
             self._meta = merge_env_meta(self._meta, snapshot.meta)
         self._server_idle_timeout_s = snapshot.idle_timeout_s
         self._ordered_shard_urls = list(snapshot.ordered_shard_urls)
-        self._shard_free_envs = dict(snapshot.shard_free_envs)
-        self._unhealthy_urls = set(snapshot.unhealthy_urls)
+        self._shard_free_envs.clear()
+        self._shard_free_envs.update(snapshot.shard_free_envs)
+        self._unhealthy_urls.clear()
+        self._unhealthy_urls.update(snapshot.unhealthy_urls)
 
         if self._requested_env_index is not None:
             if self._requested_env_index < 0 or self._requested_env_index >= len(
@@ -1012,6 +1019,55 @@ class EnvClient(Generic[EnvT]):
         }
         await self._evict_stale_http_clients(active_urls)
 
+    def _sync_from_root(self) -> None:
+        """Mirror discovered topology and bind shared health/free-count state from ``_root_client``."""
+        root = self._root_client
+        self._env_table = list(root._env_table)
+        self._ordered_shard_urls = list(root._ordered_shard_urls)
+        self._methods = root._methods
+        self._wrappers = root._wrappers
+        self._meta = dict(root._meta)
+        self._server_idle_timeout_s = root._server_idle_timeout_s
+        self._unhealthy_urls = root._unhealthy_urls
+        self._shard_free_envs = root._shard_free_envs
+        self._discovered = root._discovered
+
+    def new_session(
+        self,
+        *,
+        group_id: str | int | None = None,
+        timeout_s: float | None = None,
+    ) -> EnvClient[EnvT]:
+        """Spawn a lightweight independent-allocation handle sharing this client's transports and topology."""
+        root = self._root_client
+        if root._closed:
+            raise RuntimeError("EnvClient has been closed.")
+        inst = cast(EnvClient[EnvT], type(self).__new__(type(self)))
+        inst._init_state(
+            seed_urls=list(root._seed_urls),
+            env_index=None,
+            client_id=None,
+            transport=root._transport,
+            compression=root._compression,
+            device=root._device,
+            timeout_s=timeout_s if timeout_s is not None else root._timeout_s,
+            heartbeat_interval_s=root._heartbeat_interval_s,
+            managed_server=None,
+            shared_clients=root._shared_clients,
+            root_owner=False,
+            root_client=root,
+            env_table=None,
+            methods=None,
+            meta=None,
+            target=None,
+            allocation=None,
+            default_group_id=group_id,
+        )
+        if root._discovered:
+            inst._sync_from_root()
+        root._child_views.add(inst)
+        return inst
+
     async def connect(
         self,
         *,
@@ -1023,6 +1079,14 @@ class EnvClient(Generic[EnvT]):
         if self._closed:
             raise RuntimeError("EnvClient has been closed.")
         if self._discovered:
+            return self
+        if not self._root_owner and self._target is None:
+            await self._root_client.connect(
+                expected_env_name=expected_env_name,
+                expected_seed_offset=expected_seed_offset,
+                expected_total_num_processes=expected_total_num_processes,
+            )
+            self._sync_from_root()
             return self
         if self._connect_lock is None:
             self._connect_lock = asyncio.Lock()
@@ -1072,6 +1136,10 @@ class EnvClient(Generic[EnvT]):
         """Re-query seed endpoints to refresh live shard URLs, health, and free counts."""
         if self._closed:
             raise RuntimeError("EnvClient has been closed.")
+        if not self._root_owner and self._target is None:
+            await self._root_client.refresh()
+            self._sync_from_root()
+            return self
         if not self._root_owner and self._parent_view_index is not None:
             await self._root_client.refresh()
             self._unhealthy_urls = set(self._root_client._unhealthy_urls)
@@ -1165,11 +1233,13 @@ class EnvClient(Generic[EnvT]):
             if not self._unique_shard_urls(include_unhealthy=True):
                 raise RuntimeError("No EnvServer shard URLs available.")
             return []
-        start = self._rr_counter % len(urls)
-        self._rr_counter += 1
+        rr_owner = self._root_client
+        start = rr_owner._rr_counter % len(urls)
+        rr_owner._rr_counter += 1
         rotated = urls[start:] + urls[:start]
-        if self._shard_free_envs:
-            rotated.sort(key=lambda u: -self._shard_free_envs.get(u, 1))
+        free_envs = rr_owner._shard_free_envs
+        if free_envs:
+            rotated.sort(key=lambda u: -free_envs.get(u, 1))
         return rotated
 
     def _require_target_url(self) -> str:
@@ -1725,15 +1795,15 @@ class EnvClient(Generic[EnvT]):
         ``CancelledError``) still propagate.
         """
         effective_timeout = self._resolve_call_timeout(timeout_s)
-        try:
-            norm_args = ToolSpec.normalize_arguments(arguments, tool_name=name)
-        except ToolArgumentError as exc:
-            if raise_on_error:
-                raise
-            return ToolResult.text(str(exc), is_error=True)
+        if raise_on_error:
+            payload_args: Any = ToolSpec.normalize_arguments(arguments, tool_name=name)
+        else:
+            # Let the server check allocation liveness first so cancelled/released
+            # sessions always raise RPCError instead of returning a synthetic ToolResult.
+            payload_args = arguments
         reply = await self._post_op(
             "/call_tool",
-            {"name": name, "arguments": norm_args},
+            {"name": name, "arguments": payload_args},
             timeout_s=effective_timeout,
         )
         if not reply.get("ok", True):
@@ -2309,6 +2379,11 @@ class SyncEnvClient(Generic[EnvT]):
     def __iter__(self) -> Iterator[SyncEnvClient[EnvT]]:
         for child in self._client:
             yield SyncEnvClient._wrap_child(child, self._runner)
+
+    @property
+    def closed(self) -> bool:
+        """Whether this client handle has been closed."""
+        return self._closed
 
     @property
     def url(self) -> str:

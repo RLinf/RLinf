@@ -258,8 +258,9 @@ class Env(ABC, metaclass=EnvMeta):
         ):
             raise TypeError(
                 f"{cls.__name__} does not accept an injected sandbox "
-                f"(sandbox_mode={cls.sandbox_mode.value!r}); subclass SandboxedEnv or "
-                "AgentEnv for injected mode, or host it via ProcessSandbox."
+                f"(sandbox_mode={cls.sandbox_mode.value!r}); declare "
+                "required_sandboxes or sandbox_mode=SandboxMode.INJECT on AgentEnv "
+                "(or subclass SandboxedEnv) for injected mode, or host it via ProcessSandbox."
             )
         return {}
 
@@ -461,7 +462,8 @@ class Env(ABC, metaclass=EnvMeta):
         if len(normalized) > 1:
             raise ValueError(
                 f"Environment {label!r} does not accept multiple sandboxes "
-                f"({sorted(normalized)}); subclass AgentEnv for multi-sandbox tasks."
+                f"({sorted(normalized)}); declare required_sandboxes or "
+                "sandbox_mode=SandboxMode.INJECT on AgentEnv for multi-sandbox tasks."
             )
         if cls.sandbox_mode is SandboxMode.NONE:
             if normalized:

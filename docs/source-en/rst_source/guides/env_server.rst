@@ -104,7 +104,7 @@ Published ports bind host loopback by default; set ``publish_host`` to a contain
           devices: ["/dev/kvm"]
           volumes:
             - "/data/Ubuntu.qcow2:/System.qcow2:ro"
-            - "/dev/shm:/storage:rw"
+          tmpfs: ["/storage:rw,size=8g"]
           cap_add: ["NET_ADMIN"]
           shm_size: "2g"
           readiness_probe:
@@ -118,6 +118,7 @@ Published ports bind host loopback by default; set ``publish_host`` to a contain
           total_num_envs: 16
           warm_size: 8
           warm_background: true
+          warm_concurrency: 8
           sandbox: osworld_vm
 
 .. dropdown:: Advanced YAML options (multi-GPU, process tuning, wrappers, and compression)

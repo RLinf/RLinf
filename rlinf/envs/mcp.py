@@ -19,8 +19,6 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, ClassVar
 
-from rlinf.scheduler.connection.http import RPCError
-
 from .agent_env import ToolArgumentError, ToolResult
 
 JsonRpcId = str | int | None
@@ -110,6 +108,8 @@ class MCPDispatcher:
             return self._jsonrpc_result(req_id, {})
 
         if method == "tools/list":
+            from rlinf.scheduler.connection.http import RPCError
+
             try:
                 tools = await self._list_tools()
             except RPCError as exc:
@@ -118,6 +118,12 @@ class MCPDispatcher:
                     self.ERR_SERVER_ERROR,
                     exc.message,
                     data={"status": exc.status},
+                )
+            except Exception as exc:
+                return self._jsonrpc_error(
+                    req_id,
+                    self.ERR_SERVER_ERROR,
+                    f"{type(exc).__name__}: {exc}",
                 )
             return self._jsonrpc_result(req_id, {"tools": tools})
 
@@ -148,6 +154,8 @@ class MCPDispatcher:
                 self.ERR_INVALID_PARAMS,
                 f"Expected object for params.arguments, got {type(raw_args).__name__}.",
             )
+        from rlinf.scheduler.connection.http import RPCError
+
         try:
             result = await self._call_tool(tool_name, arguments)
         except ToolArgumentError as exc:

@@ -626,7 +626,7 @@ def _make_worker(worker_cls, verify, base_url):
     worker._group_id_binding = contextvars.ContextVar(
         "rlinf_agent_group_id", default=None
     )
-    worker._env_control_client = None
+    worker._env_root_clients = {}
     worker._agentloop_task = None
     worker.init_worker(
         None,
@@ -2485,7 +2485,7 @@ class TestChatCompletionsAgentLoop:
         worker._group_id_binding = contextvars.ContextVar(
             "rlinf_agent_group_id", default=None
         )
-        worker._env_control_client = None
+        worker._env_root_clients = {}
         worker._agentloop_task = None
         worker.init_worker(
             None,

@@ -402,7 +402,11 @@ class ToolSpec:
             if not stripped:
                 continue
             indent = len(line) - len(line.lstrip())
-            if args_indent is None or indent <= args_indent:
+            if args_indent is not None and indent < args_indent:
+                _flush_param()
+                in_args = False
+                continue
+            if args_indent is None or indent == args_indent:
                 m_arg = _DOC_ARG_RE.match(stripped)
                 if m_arg is not None:
                     _flush_param()
@@ -410,6 +414,10 @@ class ToolSpec:
                     current_param = m_arg.group(1).lstrip("*")
                     first = m_arg.group(2).strip()
                     current_chunks = [first] if first else []
+                    continue
+                if args_indent is not None:
+                    _flush_param()
+                    in_args = False
                     continue
             if current_param is not None:
                 current_chunks.append(stripped)
@@ -617,6 +625,10 @@ class ToolSpec:
             return {"type": "number"}
         if annotation is type(None):
             return {"type": "null"}
+        if annotation in (list, tuple, set, frozenset, Sequence):
+            return {"type": "array", "items": {}}
+        if annotation in (dict, Mapping):
+            return {"type": "object"}
 
         origin = get_origin(annotation)
         args = get_args(annotation)
@@ -748,7 +760,48 @@ class AgentEnv(Env):
     required_sandboxes: ClassVar[tuple[str, ...]] = ()
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
-        explicit_mode = cls.__dict__.get("sandbox_mode")
+        raw_req = cls.required_sandboxes
+        if isinstance(raw_req, (str, bytes)) or not isinstance(raw_req, Sequence):
+            raise TypeError(
+                f"{cls.__name__}.required_sandboxes must be a sequence of role name "
+                f"strings (for example ('app',)), got {raw_req!r}."
+            )
+        normalized_req: list[str] = []
+        for role in raw_req:
+            if not isinstance(role, str) or not role.strip():
+                raise TypeError(
+                    f"{cls.__name__}.required_sandboxes entries must be non-empty "
+                    f"strings, got {role!r}."
+                )
+            role_name = role.strip()
+            EnvManifest.validate_safe_name(
+                role_name, field_name=f"{cls.__name__}.required_sandboxes role"
+            )
+            normalized_req.append(role_name)
+        cls.required_sandboxes = tuple(normalized_req)
+
+        explicit_raw = cls.__dict__.get("sandbox_mode")
+        explicit_mode: SandboxMode | None = None
+        if explicit_raw is not None:
+            if isinstance(explicit_raw, SandboxMode):
+                explicit_mode = explicit_raw
+            elif isinstance(explicit_raw, str):
+                try:
+                    explicit_mode = SandboxMode(explicit_raw)
+                except ValueError as exc:
+                    raise TypeError(
+                        f"{cls.__name__}.sandbox_mode must be a SandboxMode "
+                        f"({[m.value for m in SandboxMode]}), got {explicit_raw!r}."
+                    ) from exc
+            else:
+                raise TypeError(
+                    f"{cls.__name__}.sandbox_mode must be a SandboxMode, "
+                    f"got {explicit_raw!r}."
+                )
+            cls.sandbox_mode = explicit_mode
+        elif not isinstance(cls.sandbox_mode, SandboxMode):
+            cls.sandbox_mode = SandboxMode(cls.sandbox_mode)
+
         if cls.required_sandboxes:
             if explicit_mode is not None and explicit_mode is not SandboxMode.INJECT:
                 raise TypeError(

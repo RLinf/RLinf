@@ -68,7 +68,7 @@ Env 接口
    :member-order: bysource
 
 .. autoclass:: rlinf.envs.serving.client.EnvClient
-   :members: launch, connect, allocate, refresh, release, close, close_env, sync, reset, step, prepare_actions, chunk_step, evaluate, list_tools, call_tool,
+   :members: launch, connect, new_session, allocate, refresh, release, close, close_env, sync, reset, step, prepare_actions, chunk_step, evaluate, list_tools, call_tool,
              exec, put_file, get_file, pause, resume, prefetch, fork, cancel_group, wrappers, endpoints, tools, openai_tools, mcp_url
    :member-order: bysource
 

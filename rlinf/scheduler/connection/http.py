@@ -2937,7 +2937,10 @@ class HTTPClient:
         def _connect_client() -> Connection:
             if combined_abort.is_set():
                 raise RuntimeError("HTTPClient handshake cancelled before connect.")
-            probe_deadline = time.monotonic() + min(1.0, remaining)
+            probe_budget = (
+                min(1.0, remaining * 0.5) if allow_fallback else min(1.0, remaining)
+            )
+            probe_deadline = time.monotonic() + probe_budget
             store_host = connect_host
             if (
                 connect_host in ("127.0.0.1", "localhost")

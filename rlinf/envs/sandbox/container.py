@@ -278,6 +278,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         keep_entrypoint: bool = False,
         devices: Sequence[str] | None = None,
         volumes: Sequence[str] | None = None,
+        tmpfs: Sequence[str] | None = None,
         cap_add: Sequence[str] | None = None,
         shm_size: str | None = None,
         readiness_probe: Mapping[str, Any] | None = None,
@@ -319,6 +320,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         self.volumes: tuple[str, ...] = _normalize_str_sequence(
             volumes, field_name="volumes"
         )
+        self.tmpfs: tuple[str, ...] = _normalize_str_sequence(tmpfs, field_name="tmpfs")
         self.cap_add: tuple[str, ...] = _normalize_str_sequence(
             cap_add, field_name="cap_add"
         )
@@ -367,6 +369,8 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
             data["devices"] = list(self.devices)
         if self.volumes:
             data["volumes"] = list(self.volumes)
+        if self.tmpfs:
+            data["tmpfs"] = list(self.tmpfs)
         if self.cap_add:
             data["cap_add"] = list(self.cap_add)
         if self.shm_size is not None:
@@ -473,6 +477,8 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
             argv.extend(["--device", device])
         for volume in self.volumes:
             argv.extend(["-v", volume])
+        for tmpfs_spec in self.tmpfs:
+            argv.extend(["--tmpfs", tmpfs_spec])
         for cap in self.cap_add:
             argv.extend(["--cap-add", cap])
         if not network:
@@ -577,6 +583,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
             cid_path.unlink()
         created_id: str | None = None
         run_rc: int | None = None
+        run_started = False
         try:
             network = self._resolve_network(manifest, resolved)
             merged_env: dict[str, str] = {}
@@ -595,6 +602,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
                 container_name=container_name,
                 cidfile=cid_path,
             )
+            run_started = True
             rc, stdout, stderr = await self._run_cli(argv)
             run_rc = rc
             if cid_path.is_file():
@@ -633,12 +641,12 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         except BaseException:
             try:
                 cleanup_target = created_id or (
-                    container_name if run_rc != 125 else None
+                    container_name if run_started and run_rc != 125 else None
                 )
                 if cleanup_target is not None:
                     with contextlib.suppress(Exception):
                         await asyncio.shield(
-                            self._run_cli([cli, "rm", "-f", cleanup_target])
+                            self._run_cli([cli, "rm", "-f", "-v", cleanup_target])
                         )
             finally:
                 with contextlib.suppress(OSError):
@@ -930,7 +938,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         self.container_id = None
         if cid is not None and self._cli:
             with contextlib.suppress(Exception):
-                await self._run_cli([self._cli, "rm", "-f", cid])
+                await self._run_cli([self._cli, "rm", "-f", "-v", cid])
         if self._owns_workdir and self.workdir is not None:
             self.remove_workspace(self.workdir)
         self._owns_workdir = False

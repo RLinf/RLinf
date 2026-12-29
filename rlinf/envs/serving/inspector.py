@@ -949,6 +949,9 @@ class _YamlConfigLoader:
         )
         env_warm_size = OmegaConf.select(cfg, "env.warm_size", default=None)
         env_warm_background = OmegaConf.select(cfg, "env.warm_background", default=None)
+        env_warm_concurrency = OmegaConf.select(
+            cfg, "env.warm_concurrency", default=None
+        )
         env_idle_timeout_s = OmegaConf.select(cfg, "env.idle_timeout_s", default=None)
         env_compression = OmegaConf.select(
             cfg, "env.transport_compression", default=None
@@ -973,6 +976,7 @@ class _YamlConfigLoader:
             "env_sandbox": env_sandbox,
             "env_warm_size": env_warm_size,
             "env_warm_background": env_warm_background,
+            "env_warm_concurrency": env_warm_concurrency,
             "env_idle_timeout_s": env_idle_timeout_s,
             "env_compression": env_compression,
             "delay_sampler": delay_sampler,
@@ -1065,6 +1069,7 @@ class _YamlConfigLoader:
             "env_sandbox": env_root.get("sandbox"),
             "env_warm_size": env_root.get("warm_size"),
             "env_warm_background": env_root.get("warm_background"),
+            "env_warm_concurrency": env_root.get("warm_concurrency"),
             "env_idle_timeout_s": env_root.get("idle_timeout_s"),
             "env_compression": env_root.get("transport_compression"),
             "delay_sampler": env_root.get("delay_sampler"),

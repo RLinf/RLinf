@@ -202,7 +202,11 @@ class AgentLoopWorker(Worker):
         # Unified EnvServer endpoint(s), injected by init_worker when the run
         # uses EnvServer-backed environments.
         self.env_endpoint: Optional[Union[str, Sequence[str]]] = None
-        self._env_control_client: Optional["EnvClient[Any]"] = None
+        # Worker-scoped root EnvClient pool keyed by (endpoints, transport, loop_id)
+        # so concurrent trajectories share transports, discovery, and round-robin state.
+        self._env_root_clients: dict[
+            tuple[tuple[str, ...], str, int], "EnvClient[Any]"
+        ] = {}
         # The session of the trajectory whose task is currently running;
         # set per trajectory by the session-path group runner, read by
         # generate.
@@ -262,6 +266,30 @@ class AgentLoopWorker(Worker):
         """Return the ``group_id`` bound to the current rollout task, if any."""
         return self._group_id_binding.get()
 
+    def _get_env_root_client(
+        self,
+        target: Union[str, Sequence[str]],
+        transport: "TransportMode",
+    ) -> Optional["EnvClient[Any]"]:
+        """Return a worker-scoped root :class:`EnvClient` for the active event loop, if any."""
+        from rlinf.envs.serving.client import EnvClient
+
+        try:
+            loop_id = id(asyncio.get_running_loop())
+        except RuntimeError:
+            return None
+        urls_key = (
+            (target.rstrip("/"),)
+            if isinstance(target, str)
+            else tuple(str(u).rstrip("/") for u in target)
+        )
+        key = (urls_key, str(transport), loop_id)
+        root = self._env_root_clients.get(key)
+        if root is None or root.closed:
+            root = EnvClient(target, transport=transport)
+            self._env_root_clients[key] = root
+        return root
+
     def open_env(
         self,
         *,
@@ -270,7 +298,7 @@ class AgentLoopWorker(Worker):
         timeout_s: Optional[float] = None,
         group_id: Optional[Union[str, int]] = None,
     ) -> "EnvClient[Any]":
-        """Create an :class:`EnvClient` bound to this worker's :class:`EnvServer` and active ``group_id``."""
+        """Create an :class:`EnvClient` session sharing this worker's transports and bound to ``group_id``."""
         from rlinf.envs.serving.client import EnvClient
 
         target = endpoint if endpoint is not None else self.env_endpoint
@@ -280,12 +308,23 @@ class AgentLoopWorker(Worker):
                 "'env:' in YAML or pass env_endpoint to init_worker()."
             )
         bound_group_id = group_id if group_id is not None else self.current_group_id
+        root = self._get_env_root_client(target, transport)
+        if root is not None:
+            return root.new_session(group_id=bound_group_id, timeout_s=timeout_s)
         return EnvClient(
             target,
             transport=transport,
             timeout_s=timeout_s,
             default_group_id=bound_group_id,
         )
+
+    async def aclose_env_clients(self) -> None:
+        """Close all worker-scoped root :class:`EnvClient` transport pools."""
+        roots = list(self._env_root_clients.values())
+        self._env_root_clients.clear()
+        for root in roots:
+            with contextlib.suppress(Exception):
+                await root.close()
 
     async def call_env_tools(
         self,
@@ -304,18 +343,35 @@ class AgentLoopWorker(Worker):
         """
         from rlinf.envs.agent_env import ToolResult
 
-        if max_response_chars is not None and max_response_chars <= 0:
+        if max_response_chars is not None and (
+            isinstance(max_response_chars, bool)
+            or not isinstance(max_response_chars, int)
+            or max_response_chars <= 0
+        ):
             raise ValueError(
-                f"Expected positive max_response_chars or None, got {max_response_chars!r}."
+                f"Expected positive int max_response_chars or None, got {max_response_chars!r}."
             )
 
         def _truncate(msg: dict[str, Any]) -> dict[str, Any]:
-            if (
-                max_response_chars is not None
-                and isinstance(msg.get("content"), str)
-                and len(msg["content"]) > max_response_chars
-            ):
-                msg["content"] = msg["content"][:max_response_chars] + "...(truncated)"
+            if max_response_chars is None:
+                return msg
+            content = msg.get("content")
+            if isinstance(content, str):
+                if len(content) > max_response_chars:
+                    msg["content"] = content[:max_response_chars] + "...(truncated)"
+            elif isinstance(content, list):
+                remaining = max_response_chars
+                for part in content:
+                    if not isinstance(part, dict) or part.get("type") != "text":
+                        continue
+                    text = str(part.get("text", ""))
+                    if remaining <= 0:
+                        part["text"] = ""
+                    elif len(text) > remaining:
+                        part["text"] = text[:remaining] + "...(truncated)"
+                        remaining = 0
+                    else:
+                        remaining -= len(text)
             return msg
 
         async def _run_one(
@@ -359,10 +415,9 @@ class AgentLoopWorker(Worker):
         if self.env_endpoint is None or group_id is None:
             return
         try:
-            if self._agentloop_task is not None:
-                if self._env_control_client is None:
-                    self._env_control_client = self.open_env()
-                await self._env_control_client.cancel_group(group_id)
+            root = self._get_env_root_client(self.env_endpoint, "auto")
+            if root is not None:
+                await root.cancel_group(group_id)
             else:
                 async with self.open_env() as ctrl:
                     await ctrl.cancel_group(group_id)
@@ -658,11 +713,7 @@ class AgentLoopWorker(Worker):
                     task.cancel()
                 if self._inflight_groups:
                     await asyncio.gather(*self._inflight_groups, return_exceptions=True)
-                if self._env_control_client is not None:
-                    ctrl = self._env_control_client
-                    self._env_control_client = None
-                    with contextlib.suppress(Exception):
-                        await ctrl.close()
+                await self.aclose_env_clients()
                 if self.session_proxy is not None:
                     try:
                         await self.session_proxy.aclose()
