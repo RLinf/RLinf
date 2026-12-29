@@ -3006,7 +3006,13 @@ def test_dynamic_scheduler_worker_module_and_state_isolation():
     assert managers_b["actor"]._get_scheduler_state().available_gpu_num == 0
 
 
-def test_online_rollout_and_router_workers_http_server_routes():
+@pytest.mark.parametrize(
+    "rollout, expected_sampling",
+    [({}, {"min_new_tokens": 1}), ({"detokenize": False}, {})],
+)
+def test_online_rollout_and_router_workers_http_server_routes(
+    rollout, expected_sampling
+):
     """ServerRolloutWorker and OnlineRouterWorker serve JSON, SSE, and upgraded HTTPClient."""
     import asyncio
     from types import SimpleNamespace
@@ -3068,21 +3074,24 @@ def test_online_rollout_and_router_workers_http_server_routes():
             await rollout_w.server_stop()
 
         # 2. OnlineRouterWorker /v1/completions (JSON + SSE + 422 validation)
-        router_w = OnlineRouterWorker.__new__(OnlineRouterWorker)
-        router_w._server_host = "127.0.0.1"
-        router_w._server_port = 0
-        router_w._http_server_name = "online_router"
-        router_w._http_server = None
-        router_w._server_started = False
-        router_w._rollout_instance_num = 1
-        router_w._rollout_entry_ranks = [0]
-        router_w._sampling_params = {"temperature": 0.7}
-        router_w._sync_in_progress = False
-        router_w._old_requests_complete = asyncio.Event()
-        router_w._new_requests_blocked = asyncio.Event()
-        router_w._new_requests_blocked.set()
-        router_w._active_requests = {}
-        router_w._http_servers = {}
+        cfg = OmegaConf.create(
+            {
+                "rollout_server": {"online_router": {"host": "127.0.0.1", "port": 0}},
+                "rollout": rollout,
+                "algorithm": {"sampling_params": {"min_new_tokens": 1}},
+            }
+        )
+        placement = SimpleNamespace(
+            rollout_num_model_instances=1,
+            rollout_model_instance_entry_process_rank=lambda i: i,
+        )
+        server = HTTPServer(host="127.0.0.1", port=0)
+        with (
+            patch.object(Worker, "__init__", return_value=None),
+            patch.object(Worker, "create_http_server", return_value=server),
+        ):
+            router_w = OnlineRouterWorker(cfg, placement)
+        router_w._http_servers = {"online_router": server}
         router_w.log_info = lambda _msg: None
 
         class _FakeGenHandle:
@@ -3096,28 +3105,13 @@ def test_online_rollout_and_router_workers_http_server_routes():
                     ]
                 ]
 
+        def _generate(*, prompt, sampling_params):
+            assert sampling_params == expected_sampling
+            return _FakeGenHandle()
+
         router_w.rollout_worker = SimpleNamespace(
-            execute_on=lambda _rank: SimpleNamespace(
-                async_generate=lambda **_kw: _FakeGenHandle()
-            )
+            execute_on=lambda _rank: SimpleNamespace(async_generate=_generate)
         )
-
-        def _make_router_server(
-            name, *, host="127.0.0.1", port=0, register=False, **_kw
-        ):
-            del register
-            srv = HTTPServer(host=host, port=port)
-            router_w._http_servers[name] = srv
-            return srv
-
-        async def _close_router_server(name):
-            srv = router_w._http_servers.pop(name, None)
-            if srv is not None:
-                await srv.close()
-
-        router_w.create_http_server = _make_router_server
-        router_w.close_http_server = _close_router_server
-        router_w._setup_routes()
         await router_w.server_start()
         try:
             url = f"http://127.0.0.1:{router_w._server_port}"

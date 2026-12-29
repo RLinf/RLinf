@@ -1477,7 +1477,7 @@ class AgenticEntry:
                 int(merged_params["max_new_tokens"]),
                 max_len - prompt_len,
             )
-            if "min_new_tokens" in merged_params:
+            if merged_params.get("min_new_tokens") is not None:
                 overrides["min_new_tokens"] = min(
                     merged_params["min_new_tokens"], overrides["max_new_tokens"]
                 )

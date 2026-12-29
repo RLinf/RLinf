@@ -73,7 +73,7 @@ class OnlineRouterWorker(Worker):
         ]
         self._sampling_params = SGLangWorker.get_sampling_param_from_config(
             self._cfg.algorithm.sampling_params,
-            detokenize=self._cfg.rollout.detokenize,
+            detokenize=self._cfg.rollout.get("detokenize", True),
         )
 
         # Sync weight state management

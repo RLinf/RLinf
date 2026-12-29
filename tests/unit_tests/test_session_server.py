@@ -10524,7 +10524,10 @@ class TestMultimodalChatAndSegmentFolding:
         with pytest.raises(ValueError, match="suppress_visual_special_tokens"):
             validate_score_centering_cfg(sc_cfg)
 
-    def test_chat_caps_inherited_minimum_per_request(self):
+    @pytest.mark.parametrize(
+        "minimum, expected_minima", [(4, [1, 2, 4]), (None, [None, None, None])]
+    )
+    def test_chat_caps_inherited_minimum_per_request(self, minimum, expected_minima):
         chat, proc = self._make_vision_chat()
         long_prompt = [{"role": "user", "content": "word " * 10}]
         short_prompt = [{"role": "user", "content": "hi"}]
@@ -10548,7 +10551,7 @@ class TestMultimodalChatAndSegmentFolding:
             router_client=_Backend(),
             detokenize=True,
             seq_length=prompt_len + 1,
-            sampling_params={"min_new_tokens": 4, "max_new_tokens": 8},
+            sampling_params={"min_new_tokens": minimum, "max_new_tokens": 8},
         )
         entry._chat_entry = chat
 
@@ -10574,9 +10577,8 @@ class TestMultimodalChatAndSegmentFolding:
 
         asyncio.run(run())
         assert sent == [
-            {"min_new_tokens": 1, "max_new_tokens": 1},
-            {"min_new_tokens": 2, "max_new_tokens": 2},
-            {"min_new_tokens": 4, "max_new_tokens": 8},
+            {"min_new_tokens": min_tokens, "max_new_tokens": max_tokens}
+            for min_tokens, max_tokens in zip(expected_minima, [1, 2, 8])
         ]
 
     def test_chat_completions_enforces_expanded_visual_length_and_usage(self, tmp_path):
