@@ -846,13 +846,12 @@ def _reduce_sum(values: torch.Tensor, axis=None):
 
 
 def masked_mean(values: torch.Tensor, mask: torch.Tensor, axis=None):
-    """Compute mean of tensor with a masked values."""
+    """Average valid entries and return differentiable zero for each empty slice."""
     if mask is None:
         return _reduce_mean(values, axis)
-    elif (~mask).all():
-        return _reduce_sum(values * mask, axis)
-    else:
-        return _reduce_sum(values * mask, axis) / _reduce_sum(mask, axis)
+    masked = torch.where(mask.bool(), values, 0)
+    count = _reduce_sum(mask, axis).clamp_min(1)
+    return _reduce_sum(masked, axis) / count
 
 
 def masked_sum(values: torch.Tensor, mask: torch.Tensor, axis=None):

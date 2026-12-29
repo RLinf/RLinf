@@ -5578,6 +5578,40 @@ def test_config_policy_loss_spec_validation_with_ext_module(monkeypatch):
         LOSS_AGG_REGISTRY.pop("ext_mean_agg", None)
 
 
+def test_masked_mean_skips_nonfinite_padding_and_empty_rows():
+    values = torch.tensor(
+        [[2.0, 4.0, float("nan")], [7.0, float("inf"), 1.0]],
+        requires_grad=True,
+    )
+    mask = torch.tensor([[True, True, False], [False, False, False]])
+
+    row_means = masked_mean(values, mask, axis=-1)
+    torch.testing.assert_close(row_means, torch.tensor([3.0, 0.0]))
+    torch.testing.assert_close(masked_mean(values, mask), torch.tensor(3.0))
+    torch.testing.assert_close(
+        masked_mean(values, mask, axis=0), torch.tensor([2.0, 4.0, 0.0])
+    )
+    row_means.sum().backward()
+    torch.testing.assert_close(
+        values.grad, torch.tensor([[0.5, 0.5, 0.0], [0.0, 0.0, 0.0]])
+    )
+
+
+def test_masked_mean_keeps_valid_nonfinite_values_and_mask_counts():
+    values = torch.tensor([[2.0, 4.0], [8.0, 12.0]], requires_grad=True)
+    mask = torch.tensor([[True], [False]])
+    torch.testing.assert_close(masked_mean(values, mask), torch.tensor(6.0))
+    torch.testing.assert_close(masked_mean(values, None), values.mean())
+
+    empty = masked_mean(values, torch.zeros_like(mask))
+    torch.testing.assert_close(empty, torch.tensor(0.0))
+    empty.backward()
+    torch.testing.assert_close(values.grad, torch.zeros_like(values))
+
+    invalid = torch.tensor([float("nan"), 1.0])
+    assert masked_mean(invalid, torch.tensor([True, False])).isnan()
+
+
 def test_sequence_masked_primitives_and_hub_parity():
     from rlinf.utils.utils import (
         seq_mean_token_mean,
