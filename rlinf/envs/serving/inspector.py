@@ -841,6 +841,7 @@ class _YamlConfigLoader:
         *,
         split: str,
         overrides: Sequence[str] | None,
+        env_name: str | None = None,
     ) -> dict[str, Any]:
         """Compose ``yaml_path`` and resolve only the env, sandbox, and rollout slices."""
         probe_raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
@@ -861,7 +862,9 @@ class _YamlConfigLoader:
                         config_name=yaml_path.stem,
                         overrides=list(overrides or ()),
                     )
-                return cls._extract_omegaconf_slices(cfg, yaml_path, split)
+                return cls._extract_omegaconf_slices(
+                    cfg, yaml_path, split, env_name=env_name
+                )
 
             try:
                 from omegaconf import OmegaConf
@@ -870,10 +873,16 @@ class _YamlConfigLoader:
                 if overrides:
                     normalized = [item.lstrip("+") for item in overrides]
                     cfg = OmegaConf.merge(cfg, OmegaConf.from_dotlist(normalized))
-                return cls._extract_omegaconf_slices(cfg, yaml_path, split)
+                return cls._extract_omegaconf_slices(
+                    cfg, yaml_path, split, env_name=env_name
+                )
             except ImportError:
                 return cls._extract_plain_slices(
-                    probe_raw, yaml_path, split, overrides=overrides
+                    probe_raw,
+                    yaml_path,
+                    split,
+                    overrides=overrides,
+                    env_name=env_name,
                 )
 
     @staticmethod
@@ -889,22 +898,82 @@ class _YamlConfigLoader:
         return False
 
     @classmethod
+    def _resolve_placement_component(
+        cls, placement_cfg: Any, env_name: str | None
+    ) -> str | None:
+        """Resolve per-env ``env_<name>`` placement with fallback to shared ``env``."""
+        if env_name is not None and cls._has_component_placement(
+            placement_cfg, f"env_{env_name}"
+        ):
+            return f"env_{env_name}"
+        if cls._has_component_placement(placement_cfg, "env"):
+            return "env"
+        return None
+
+    @staticmethod
+    def _resolve_split_slice(
+        split_dict: Mapping[Any, Any],
+        *,
+        source: str | Path,
+        split: str,
+        env_name: str | None,
+    ) -> tuple[dict[str, Any], str]:
+        """Select a homogeneous ``env.<split>`` or named ``env.<split>.envs.<env_name>`` dict."""
+        envs_map = split_dict.get("envs")
+        if env_name is None:
+            if envs_map is not None:
+                names = (
+                    list(envs_map.keys()) if isinstance(envs_map, Mapping) else envs_map
+                )
+                raise ValueError(
+                    f"env.{split} in {source} defines heterogeneous environments under "
+                    f"env.{split}.envs ({names}); pass env_name=... to select one."
+                )
+            return dict(split_dict), f"env.{split}"
+        if not isinstance(env_name, str) or not env_name.strip():
+            raise ValueError(f"Expected non-empty string env_name, got {env_name!r}.")
+        if not isinstance(envs_map, Mapping) or env_name not in envs_map:
+            available = list(envs_map.keys()) if isinstance(envs_map, Mapping) else None
+            raise ValueError(
+                f"Expected 'env.{split}.envs.{env_name}' section in {source}; "
+                f"found keys {available}."
+            )
+        entry = envs_map[env_name]
+        if not isinstance(entry, Mapping):
+            raise ValueError(
+                f"Expected mapping at env.{split}.envs.{env_name} in {source}."
+            )
+        return dict(entry), f"env.{split}.envs.{env_name}"
+
+    @classmethod
     def extract_slices_from_cfg(
-        cls, cfg: Any, *, split: str, source: str = "<cfg>"
+        cls,
+        cfg: Any,
+        *,
+        split: str,
+        source: str = "<cfg>",
+        env_name: str | None = None,
     ) -> dict[str, Any]:
         """Extract serving slices from an in-memory OmegaConf ``DictConfig`` or plain mapping."""
         try:
             from omegaconf import OmegaConf
 
             if OmegaConf.is_config(cfg):
-                return cls._extract_omegaconf_slices(cfg, source, split)
+                return cls._extract_omegaconf_slices(
+                    cfg, source, split, env_name=env_name
+                )
         except ImportError:
             pass
-        return cls._extract_plain_slices(cfg, source, split)
+        return cls._extract_plain_slices(cfg, source, split, env_name=env_name)
 
     @classmethod
     def _extract_omegaconf_slices(
-        cls, cfg: Any, source: str | Path, split: str
+        cls,
+        cfg: Any,
+        source: str | Path,
+        split: str,
+        *,
+        env_name: str | None = None,
     ) -> dict[str, Any]:
         from omegaconf import OmegaConf
 
@@ -917,9 +986,12 @@ class _YamlConfigLoader:
                 f"Expected 'env.{split}' section in {source}; found keys "
                 f"{list(env_node.keys())}."
             )
-        split_dict = OmegaConf.to_container(split_node, resolve=True)
-        if not isinstance(split_dict, dict):
+        raw_split = OmegaConf.to_container(split_node, resolve=True)
+        if not isinstance(raw_split, dict):
             raise ValueError(f"Expected mapping at env.{split} in {source}.")
+        split_dict, config_path = cls._resolve_split_slice(
+            raw_split, source=source, split=split, env_name=env_name
+        )
 
         sandboxes_node = OmegaConf.select(cfg, "sandboxes", default=None)
         sandboxes = (
@@ -963,11 +1035,14 @@ class _YamlConfigLoader:
         placement_node = OmegaConf.select(
             cfg, "cluster.component_placement", default=None
         )
-        has_env_placement = OmegaConf.is_dict(
-            placement_node
-        ) and cls._has_component_placement(placement_node, "env")
+        placement_component = (
+            cls._resolve_placement_component(placement_node, env_name)
+            if OmegaConf.is_dict(placement_node)
+            else None
+        )
         return {
             "cfg": cfg,
+            "config_path": config_path,
             "split_dict": split_dict,
             "sandboxes": sandboxes,
             "env_dir": env_dir,
@@ -982,7 +1057,8 @@ class _YamlConfigLoader:
             "delay_sampler": delay_sampler,
             "stage_num": max(1, int(stage_num_raw if stage_num_raw is not None else 1)),
             "policy_setup": policy_setup,
-            "has_env_placement": has_env_placement,
+            "placement_component": placement_component,
+            "has_env_placement": placement_component is not None,
         }
 
     @staticmethod
@@ -1026,6 +1102,7 @@ class _YamlConfigLoader:
         split: str,
         *,
         overrides: Sequence[str] | None = None,
+        env_name: str | None = None,
     ) -> dict[str, Any]:
         if not isinstance(raw_dict, Mapping):
             raise ValueError(f"Expected YAML mapping in {source}.")
@@ -1037,9 +1114,12 @@ class _YamlConfigLoader:
                 f"Expected 'env.{split}' section in {source}; found keys "
                 f"{list(env_root.keys()) if isinstance(env_root, Mapping) else None}."
             )
-        split_dict = env_root[split]
-        if not isinstance(split_dict, Mapping):
+        raw_split = env_root[split]
+        if not isinstance(raw_split, Mapping):
             raise ValueError(f"Expected mapping at env.{split} in {source}.")
+        split_dict, config_path = cls._resolve_split_slice(
+            raw_split, source=source, split=split, env_name=env_name
+        )
         rollout_cfg = raw_dict.get("rollout") or {}
         stage_raw = (
             rollout_cfg.get("pipeline_stage_num", 1)
@@ -1059,9 +1139,11 @@ class _YamlConfigLoader:
             if isinstance(cluster_cfg, Mapping)
             else None
         )
+        placement_component = cls._resolve_placement_component(placement_cfg, env_name)
         return {
             "cfg": raw_dict,
-            "split_dict": dict(split_dict),
+            "config_path": config_path,
+            "split_dict": split_dict,
             "sandboxes": raw_dict.get("sandboxes"),
             "env_dir": env_root.get("dir"),
             "env_python": env_root.get("python"),
@@ -1075,5 +1157,6 @@ class _YamlConfigLoader:
             "delay_sampler": env_root.get("delay_sampler"),
             "stage_num": max(1, int(stage_raw if stage_raw is not None else 1)),
             "policy_setup": policy_setup,
-            "has_env_placement": cls._has_component_placement(placement_cfg, "env"),
+            "placement_component": placement_component,
+            "has_env_placement": placement_component is not None,
         }

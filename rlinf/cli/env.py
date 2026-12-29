@@ -186,6 +186,15 @@ class EnvCLI:
             help="Config slice under env.* to serve (default: train).",
         )
         p_serve.add_argument(
+            "--env-name",
+            dest="env_name",
+            default=None,
+            help=(
+                "Named environment under env.<split>.envs.<name> to serve when "
+                "using a heterogeneous multi-env config."
+            ),
+        )
+        p_serve.add_argument(
             "--host",
             default="0.0.0.0",
             help="Bind host address (default: 0.0.0.0).",
@@ -499,13 +508,14 @@ class EnvCLI:
                 )
             if has_backends and (
                 args.cluster
+                or args.env_name is not None
                 or args.device is not None
                 or args.idle_timeout_s is not None
                 or bool(args.overrides)
             ):
                 raise ValueError(
-                    "'--backends' cannot be combined with '--cluster', '--device', "
-                    "'--idle-timeout', or positional overrides."
+                    "'--backends' cannot be combined with '--cluster', '--env-name', "
+                    "'--device', '--idle-timeout', or positional overrides."
                 )
             parsed_device: str | list[str] | None = None
             if args.device is not None:
@@ -537,6 +547,7 @@ class EnvCLI:
                 server = EnvServer.from_yaml(
                     args.config,
                     split=args.split,
+                    env_name=args.env_name,
                     host=args.host,
                     port=args.port,
                     dir=args.env_dir,

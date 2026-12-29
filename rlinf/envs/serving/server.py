@@ -727,9 +727,10 @@ class EnvServer(Generic[EnvT]):
         wrappers: Sequence[WrapperLike] | None,
     ) -> EnvServer[Any]:
         split_dict = slices["split_dict"]
+        config_path = str(slices.get("config_path") or f"env.{split}")
         env_name = str(split_dict.get("env_type") or "")
         if not env_name:
-            raise ValueError(f"Missing 'env.{split}.env_type' in {source}.")
+            raise ValueError(f"Missing '{config_path}.env_type' in {source}.")
 
         # Derive embodied defaults (such as ManiSkill control_mode) without resolving
         # unrelated actor/runner config keys.
@@ -767,18 +768,19 @@ class EnvServer(Generic[EnvT]):
             else slices.get("env_sandbox")
         )
         sandbox_override = SandboxRegistry.resolve_named_ref(
-            sandbox_ref, sandboxes, path=f"env.{split}"
+            sandbox_ref, sandboxes, path=config_path
         )
 
         resolved_placement = placement
         shard_count = 1
+        placement_component = slices.get("placement_component")
         if cluster is not None:
-            if resolved_placement is None and slices["has_env_placement"]:
+            if resolved_placement is None and placement_component is not None:
                 from rlinf.utils.placement import HybridComponentPlacement
 
                 resolved_placement = HybridComponentPlacement(
                     _EnvInspector.to_cfg_obj(slices["cfg"]), cluster
-                ).get_strategy("env")
+                ).get_strategy(str(placement_component))
             if resolved_placement is not None:
                 shard_count = max(1, len(resolved_placement.get_placement(cluster)))
             else:
@@ -791,7 +793,7 @@ class EnvServer(Generic[EnvT]):
                 or total_num_envs % total_instances != 0
             ):
                 raise ValueError(
-                    f"env.{split}.total_num_envs ({total_num_envs}) must be a positive "
+                    f"{config_path}.total_num_envs ({total_num_envs}) must be a positive "
                     f"multiple of shard_count * stage_num "
                     f"({shard_count} * {stage_num} = {total_instances})."
                 )
@@ -804,13 +806,13 @@ class EnvServer(Generic[EnvT]):
         else:
             if total_num_envs < shard_count or total_num_envs % shard_count != 0:
                 raise ValueError(
-                    f"env.{split}.total_num_envs ({total_num_envs}) must be a positive "
+                    f"{config_path}.total_num_envs ({total_num_envs}) must be a positive "
                     f"multiple of shard_count ({shard_count})."
                 )
             envs_per_shard = total_num_envs // shard_count
             if envs_per_shard < stage_num:
                 raise ValueError(
-                    f"env.{split}.total_num_envs ({total_num_envs}) yields "
+                    f"{config_path}.total_num_envs ({total_num_envs}) yields "
                     f"{envs_per_shard} env(s) per shard, which is less than "
                     f"rollout.pipeline_stage_num ({stage_num})."
                 )
@@ -904,6 +906,7 @@ class EnvServer(Generic[EnvT]):
         cfg: DictConfig | Mapping[str, Any],
         *,
         split: str = "train",
+        env_name: str | None = None,
         host: str = "127.0.0.1",
         port: int = 0,
         dir: str | Path | None = None,
@@ -918,8 +921,14 @@ class EnvServer(Generic[EnvT]):
         idle_timeout_s: float | None = None,
         wrappers: Sequence[WrapperLike] | None = None,
     ) -> EnvServer[Any]:
-        """Build an :class:`EnvServer` from an in-memory RLinf config (``DictConfig`` or dict)."""
-        slices = _YamlConfigLoader.extract_slices_from_cfg(cfg, split=split)
+        """Build an :class:`EnvServer` from an in-memory RLinf config (``DictConfig`` or dict).
+
+        Pass ``env_name`` to select one named entry from a heterogeneous
+        ``env.<split>.envs.<env_name>`` configuration.
+        """
+        slices = _YamlConfigLoader.extract_slices_from_cfg(
+            cfg, split=split, env_name=env_name
+        )
         return cls._build_from_slices(
             slices,
             source="<cfg>",
@@ -941,6 +950,7 @@ class EnvServer(Generic[EnvT]):
         path: str | Path,
         *,
         split: str = "train",
+        env_name: str | None = None,
         host: str = "127.0.0.1",
         port: int = 0,
         dir: str | Path | None = None,
@@ -956,12 +966,16 @@ class EnvServer(Generic[EnvT]):
         overrides: Sequence[str] | None = None,
         wrappers: Sequence[WrapperLike] | None = None,
     ) -> EnvServer[Any]:
-        """Build an :class:`EnvServer` from an RLinf training or evaluation YAML file."""
+        """Build an :class:`EnvServer` from an RLinf training or evaluation YAML file.
+
+        Pass ``env_name`` to select one named entry from a heterogeneous
+        ``env.<split>.envs.<env_name>`` configuration.
+        """
         yaml_path = Path(path).expanduser().resolve()
         if not yaml_path.is_file():
             raise FileNotFoundError(f"YAML config not found: {yaml_path}")
         slices = _YamlConfigLoader.load_slices(
-            yaml_path, split=split, overrides=overrides
+            yaml_path, split=split, overrides=overrides, env_name=env_name
         )
         return cls._build_from_slices(
             slices,

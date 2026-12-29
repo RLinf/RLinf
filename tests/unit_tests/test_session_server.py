@@ -628,6 +628,7 @@ def _make_worker(worker_cls, verify, base_url):
         "rlinf_agent_group_id", default=None
     )
     worker._env_root_clients = weakref.WeakKeyDictionary()
+    worker._group_env_targets = {}
     worker._agentloop_task = None
     worker.init_worker(
         None,
@@ -2487,6 +2488,7 @@ class TestChatCompletionsAgentLoop:
             "rlinf_agent_group_id", default=None
         )
         worker._env_root_clients = weakref.WeakKeyDictionary()
+        worker._group_env_targets = {}
         worker._agentloop_task = None
         worker.init_worker(
             None,

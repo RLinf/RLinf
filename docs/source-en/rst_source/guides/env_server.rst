@@ -128,6 +128,7 @@ Published ports bind host loopback by default; set ``publish_host`` to a contain
    - **Startup vs. child env vars:** Put interpreter-startup variables (such as ``PYTHONUTF8``) under ``env_vars`` in the manifest; put child-only variables under ``process.env_vars`` and ``process.cwd``.
    - **Server-side wrappers:** Add a ``wrappers`` list under the environment block to run stateful wrappers outside any ``process`` sandbox (standard video, data-collection, and delay-sampler blocks convert automatically, and active wrappers appear in the startup banner and ``client.wrappers``).
    - **Cross-cluster bandwidth:** Set ``env.train.transport_compression`` to ``lz4`` or ``zstd`` on low-bandwidth links; when only a single HTTP port is open across clusters, clients automatically fall back to single-port binary WebSocket streaming.
+   - **Heterogeneous multi-environment runs:** List named environments under ``env.train.envs.<name>`` (mixing managed servers and external endpoints freely), place each one independently with ``cluster.component_placement.env_<name>`` (falling back to ``env``), and serve a single entry standalone with ``rlinf env serve --config my_config.yaml --env-name <name>``.
 
 Use ``rlinf train`` for batched simulator splits such as ``maniskill``; serve single-instance agent splits such as ``shell`` with ``rlinf env serve --config my_config.yaml --split eval`` and connect with ``env.train.endpoint`` or the Python client.
 

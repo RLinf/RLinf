@@ -201,8 +201,14 @@ class AgentLoopWorker(Worker):
         # a unified SessionServerGroup instead of a generate channel pair.
         self.session_proxy: Optional[SessionProxy] = None
         # Unified EnvServer endpoint(s), injected by init_worker when the run
-        # uses EnvServer-backed environments.
-        self.env_endpoint: Optional[Union[str, Sequence[str]]] = None
+        # uses EnvServer-backed environments (single target or {env_name: target}).
+        self.env_endpoint: Optional[
+            Union[
+                str,
+                Sequence[str],
+                Mapping[str, Union[str, Sequence[str]]],
+            ]
+        ] = None
         # Worker-scoped root EnvClient pool keyed weakly by event loop and
         # (endpoints, transport) so concurrent trajectories share transports,
         # discovery, and round-robin state without stale id(loop) collisions.
@@ -210,6 +216,9 @@ class AgentLoopWorker(Worker):
             asyncio.AbstractEventLoop,
             dict[tuple[tuple[str, ...], str], "EnvClient[Any]"],
         ] = weakref.WeakKeyDictionary()
+        # EnvServer target URLs opened per active group_id so discard cancellation
+        # only contacts the servers touched by that group.
+        self._group_env_targets: dict[Union[str, int], set[tuple[str, ...]]] = {}
         # The session of the trajectory whose task is currently running;
         # set per trajectory by the session-path group runner, read by
         # generate.
@@ -237,7 +246,13 @@ class AgentLoopWorker(Worker):
         tool_worker_output_channel: Channel,
         solid_generate_input_channels: dict[str, Channel] = {},
         session_proxy: Optional[SessionProxy] = None,
-        env_endpoint: Optional[Union[str, Sequence[str]]] = None,
+        env_endpoint: Optional[
+            Union[
+                str,
+                Sequence[str],
+                Mapping[str, Union[str, Sequence[str]]],
+            ]
+        ] = None,
     ):
         self.generate_input_channel = generate_input_channel
         self.generate_output_channel = generate_output_channel
@@ -251,7 +266,9 @@ class AgentLoopWorker(Worker):
         # With a SessionProxy, generate and group lifecycle calls go through
         # the unified session server transport instead of the generate channel pair.
         self.session_proxy = session_proxy
-        self.env_endpoint = env_endpoint
+        self.env_endpoint = (
+            dict(env_endpoint) if isinstance(env_endpoint, Mapping) else env_endpoint
+        )
         if self.session_proxy is not None:
             self.session_proxy.bind_caller(
                 rank=self._rank,
@@ -268,6 +285,60 @@ class AgentLoopWorker(Worker):
     def current_group_id(self) -> Optional[Union[str, int]]:
         """Return the ``group_id`` bound to the current rollout task, if any."""
         return self._group_id_binding.get()
+
+    @property
+    def env_endpoints(self) -> dict[str, Union[str, Sequence[str]]]:
+        """Return named ``{env_name: endpoint}`` mapping when configured for multi-env runs."""
+        if isinstance(self.env_endpoint, Mapping):
+            return dict(self.env_endpoint)
+        return {}
+
+    @staticmethod
+    def _normalize_env_urls(target: Union[str, Sequence[str]]) -> tuple[str, ...]:
+        """Normalize a single URL or URL sequence into a hashable cache key."""
+        if isinstance(target, str):
+            return (target.rstrip("/"),)
+        return tuple(str(u).rstrip("/") for u in target)
+
+    def _resolve_env_target(
+        self,
+        *,
+        endpoint: Optional[Union[str, Sequence[str]]] = None,
+        env_name: Optional[str] = None,
+    ) -> Union[str, Sequence[str]]:
+        """Resolve the target EnvServer URL(s) from explicit ``endpoint``, ``env_name``, or default."""
+        if endpoint is not None:
+            if env_name is not None:
+                raise ValueError(
+                    "Pass either 'endpoint' or 'env_name' to open_env(), not both."
+                )
+            return endpoint
+        configured = self.env_endpoint
+        if configured is None or (isinstance(configured, Mapping) and not configured):
+            raise RuntimeError(
+                "No EnvServer endpoint configured on AgentLoopWorker; configure "
+                "'env:' in YAML or pass env_endpoint to init_worker()."
+            )
+        if isinstance(configured, Mapping):
+            if env_name is not None:
+                if env_name not in configured:
+                    raise KeyError(
+                        f"Unknown env_name {env_name!r} on AgentLoopWorker; "
+                        f"configured envs: {sorted(configured)}."
+                    )
+                return configured[env_name]
+            if len(configured) == 1:
+                return next(iter(configured.values()))
+            raise ValueError(
+                f"Multiple EnvServer endpoints configured ({sorted(configured)}); "
+                "pass env_name=... to open_env()."
+            )
+        if env_name is not None:
+            raise ValueError(
+                f"Single EnvServer endpoint is configured; env_name={env_name!r} "
+                "requires a named env_endpoint mapping."
+            )
+        return configured
 
     def _get_env_root_client(
         self,
@@ -286,11 +357,7 @@ class AgentLoopWorker(Worker):
         for cached_loop in list(self._env_root_clients.keys()):
             if cached_loop.is_closed():
                 self._env_root_clients.pop(cached_loop, None)
-        urls_key = (
-            (target.rstrip("/"),)
-            if isinstance(target, str)
-            else tuple(str(u).rstrip("/") for u in target)
-        )
+        urls_key = self._normalize_env_urls(target)
         key = (urls_key, str(transport))
         loop_map = self._env_root_clients.setdefault(loop, {})
         root = loop_map.get(key)
@@ -302,22 +369,26 @@ class AgentLoopWorker(Worker):
     def open_env(
         self,
         *,
+        env_name: Optional[str] = None,
         endpoint: Optional[Union[str, Sequence[str]]] = None,
         transport: "TransportMode" = "auto",
         timeout_s: Optional[float] = None,
         group_id: Optional[Union[str, int]] = None,
         allocate_wait_s: Optional[float] = None,
     ) -> "EnvClient[Any]":
-        """Create an :class:`EnvClient` session sharing this worker's transports and bound to ``group_id``."""
+        """Create an :class:`EnvClient` session sharing this worker's transports and bound to ``group_id``.
+
+        Pass ``env_name`` when the worker is configured with multiple named
+        environments under ``env.<split>.envs.<name>``.
+        """
         from rlinf.envs.serving.client import EnvClient
 
-        target = endpoint if endpoint is not None else self.env_endpoint
-        if target is None:
-            raise RuntimeError(
-                "No EnvServer endpoint configured on AgentLoopWorker; configure "
-                "'env:' in YAML or pass env_endpoint to init_worker()."
-            )
+        target = self._resolve_env_target(endpoint=endpoint, env_name=env_name)
         bound_group_id = group_id if group_id is not None else self.current_group_id
+        if bound_group_id is not None:
+            self._group_env_targets.setdefault(bound_group_id, set()).add(
+                self._normalize_env_urls(target)
+            )
         root = self._get_env_root_client(target, transport)
         if root is not None:
             return root.new_session(
@@ -441,18 +512,42 @@ class AgentLoopWorker(Worker):
         return [await _run_one(req) for req in tool_requests]
 
     async def _cancel_env_group(self, group_id: Optional[Union[str, int]]) -> None:
-        """Best-effort cancel of all EnvServer allocations tagged with ``group_id``."""
-        if self.env_endpoint is None or group_id is None:
+        """Best-effort cancel of EnvServer allocations tagged with ``group_id``."""
+        if group_id is None:
             return
-        try:
-            root = self._get_env_root_client(self.env_endpoint, "auto")
-            if root is not None:
-                await root.cancel_group(group_id)
-            else:
-                async with self.open_env() as ctrl:
-                    await ctrl.cancel_group(group_id)
-        except Exception as exc:
-            self.log_warning(f"Failed to cancel EnvServer group {group_id!r}: {exc!r}")
+        recorded = self._group_env_targets.pop(group_id, None)
+        if recorded:
+            targets = list(recorded)
+        elif isinstance(self.env_endpoint, Mapping):
+            targets = list(
+                dict.fromkeys(
+                    self._normalize_env_urls(ep) for ep in self.env_endpoint.values()
+                )
+            )
+        elif self.env_endpoint is not None:
+            targets = [self._normalize_env_urls(self.env_endpoint)]
+        else:
+            return
+
+        async def _cancel_one(target_urls: tuple[str, ...]) -> None:
+            target: Union[str, Sequence[str]] = (
+                target_urls[0] if len(target_urls) == 1 else target_urls
+            )
+            try:
+                root = self._get_env_root_client(target, "auto")
+                if root is not None:
+                    await root.cancel_group(group_id)
+                else:
+                    from rlinf.envs.serving.client import EnvClient
+
+                    async with EnvClient(target) as ctrl:
+                        await ctrl.cancel_group(group_id)
+            except Exception as exc:
+                self.log_warning(
+                    f"Failed to cancel EnvServer group {group_id!r} on {target!r}: {exc!r}"
+                )
+
+        await asyncio.gather(*(_cancel_one(t) for t in targets))
 
     async def generate(
         self,
@@ -653,6 +748,8 @@ class AgentLoopWorker(Worker):
                     async_op=True,
                 ).async_wait()
         finally:
+            if group_id is not None:
+                self._group_env_targets.pop(group_id, None)
             self._group_id_binding.reset(token)
 
     async def run_agentloop_rollout(
@@ -1063,6 +1160,8 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                 ).async_wait()
             return agent_metrics
         finally:
+            if group_id is not None:
+                self._group_env_targets.pop(group_id, None)
             self._group_id_binding.reset(token)
 
     async def _run_session_server_group(
@@ -1111,6 +1210,8 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                 await self.session_proxy.abort(group_id, exc.reason)
                 return {}
         finally:
+            if group_id is not None:
+                self._group_env_targets.pop(group_id, None)
             self._group_id_binding.reset(token)
         outputs = [output for _, output, _, _ in trajectories]
         agent_side = [output is not None for output in outputs]

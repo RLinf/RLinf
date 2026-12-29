@@ -15364,7 +15364,62 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
                 finally:
                     await releaser
 
-        # 8. F1: agent_env and mcp import cleanly with aiohttp/msgpack/torch/ray blocked.
+        # 8. Heterogeneous env.train.envs.<name> support in EnvServer.from_cfg / from_yaml
+        #    and per-env placement component resolution (env_<name> -> env fallback).
+        from rlinf.envs.serving.inspector import _YamlConfigLoader
+
+        hetero_alpha = f"hetero_cfg_a_{uuid.uuid4().hex[:8]}"
+        hetero_beta = f"hetero_cfg_b_{uuid.uuid4().hex[:8]}"
+        register_env(hetero_alpha, override=True)(_PlainToolEnv)
+        register_env(hetero_beta, override=True)(_DynamicToolkitEnv)
+        try:
+            hetero_cfg = {
+                "cluster": {
+                    "component_placement": {
+                        "env": "0",
+                        "env_beta": "1",
+                    }
+                },
+                "env": {
+                    "train": {
+                        "envs": {
+                            "alpha": {
+                                "env_type": hetero_alpha,
+                                "total_num_envs": 1,
+                            },
+                            "beta": {
+                                "env_type": hetero_beta,
+                                "total_num_envs": 2,
+                            },
+                        }
+                    }
+                },
+            }
+            with pytest.raises(ValueError, match="pass env_name="):
+                EnvServer.from_cfg(hetero_cfg, split="train")
+            with pytest.raises(ValueError, match="env.train.envs.missing"):
+                EnvServer.from_cfg(hetero_cfg, split="train", env_name="missing")
+
+            slices_alpha = _YamlConfigLoader.extract_slices_from_cfg(
+                hetero_cfg, split="train", env_name="alpha"
+            )
+            slices_beta = _YamlConfigLoader.extract_slices_from_cfg(
+                hetero_cfg, split="train", env_name="beta"
+            )
+            assert slices_alpha["placement_component"] == "env"
+            assert slices_beta["placement_component"] == "env_beta"
+
+            async with EnvServer.from_cfg(
+                hetero_cfg, split="train", env_name="beta"
+            ) as h_srv:
+                async with h_srv.client() as hc:
+                    await hc.reset()
+                    assert [t["name"] for t in hc.tools] == ["inspect_scene"]
+        finally:
+            EnvRegistry.unregister(hetero_alpha)
+            EnvRegistry.unregister(hetero_beta)
+
+        # 9. F1: agent_env and mcp import cleanly with aiohttp/msgpack/torch/ray blocked.
         probe_script = (
             "import sys\n"
             "for mod in ('aiohttp', 'msgpack', 'torch', 'ray'):\n"

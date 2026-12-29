@@ -69,6 +69,7 @@ def _make_worker() -> AgentLoopWorker:
     worker.session_proxy = None
     worker.env_endpoint = None
     worker._env_root_clients = weakref.WeakKeyDictionary()
+    worker._group_env_targets = {}
     worker._group_id_binding = contextvars.ContextVar(
         "rlinf_agent_group_id_test", default=None
     )
@@ -97,6 +98,7 @@ def _make_group_worker(worker_cls=AgentLoopWorker):
     worker.session_proxy = None
     worker.env_endpoint = None
     worker._env_root_clients = weakref.WeakKeyDictionary()
+    worker._group_env_targets = {}
     worker._agentloop_task = None
     worker._group_id_binding = contextvars.ContextVar(
         "rlinf_agent_group_id_test", default=None
@@ -436,6 +438,7 @@ class TestGroupDiscarded:
         worker.session_proxy = None
         worker.env_endpoint = None
         worker._env_root_clients = weakref.WeakKeyDictionary()
+        worker._group_env_targets = {}
         worker._agentloop_task = None
         worker._group_id_binding = contextvars.ContextVar(
             "rlinf_agent_group_id_test", default=None
@@ -641,6 +644,7 @@ def _make_multi_worker():
     worker.session_proxy = None
     worker.env_endpoint = None
     worker._env_root_clients = weakref.WeakKeyDictionary()
+    worker._group_env_targets = {}
     worker._agentloop_task = None
     worker._group_id_binding = contextvars.ContextVar(
         "rlinf_agent_group_id_test", default=None
@@ -714,6 +718,7 @@ class TestIdleStats:
         worker.session_proxy = None
         worker.env_endpoint = None
         worker._env_root_clients = weakref.WeakKeyDictionary()
+        worker._group_env_targets = {}
         worker._group_id_binding = contextvars.ContextVar(
             "rlinf_agent_group_id_test", default=None
         )
@@ -1442,3 +1447,234 @@ class TestAgentLoopEnvServerIntegration:
             assert not worker._env_root_clients
         finally:
             srv.stop_background()
+
+    def test_heterogeneous_multi_env_runner_and_targeted_group_cancel(self):
+        import time
+        from uuid import uuid4
+
+        from rlinf.envs import AgentEnv, EnvRegistry, EnvServer, register_env
+        from rlinf.runners.agent_runner import RunnerEnvServer
+        from rlinf.scheduler.connection.http import RPCError
+
+        class _AlphaEnv(AgentEnv):
+            def setup(self, sample: dict) -> str:
+                return f"alpha:{sample.get('id', '')}"
+
+            async def step(self, action):
+                if action == "hang":
+                    await asyncio.sleep(30.0)
+                return f"alpha:{action}", 0.0, False, False, {}
+
+            def evaluate(self, sample: dict | None = None) -> float:
+                del sample
+                return 1.0
+
+        class _BetaEnv(AgentEnv):
+            def setup(self, sample: dict) -> str:
+                return f"beta:{sample.get('id', '')}"
+
+            async def step(self, action):
+                if action == "hang":
+                    await asyncio.sleep(30.0)
+                return f"beta:{action}", 0.0, False, False, {}
+
+            def evaluate(self, sample: dict | None = None) -> float:
+                del sample
+                return 2.0
+
+        alpha_name = f"hetero_alpha_{uuid4().hex[:8]}"
+        beta_name = f"hetero_beta_{uuid4().hex[:8]}"
+        register_env(alpha_name, override=True)(_AlphaEnv)
+        register_env(beta_name, override=True)(_BetaEnv)
+        try:
+            # 1. Heterogeneous RunnerEnvServer mixing managed + external endpoints.
+            ext_beta = EnvServer(_BetaEnv, num_envs=2)
+            ext_beta_url = ext_beta.start_background()
+            try:
+                cfg_hetero = OmegaConf.create(
+                    {
+                        "env": {
+                            "train": {
+                                "envs": {
+                                    "alpha": {
+                                        "env_type": alpha_name,
+                                        "total_num_envs": 2,
+                                    },
+                                    "beta": {
+                                        "endpoint": ext_beta_url,
+                                    },
+                                }
+                            }
+                        }
+                    }
+                )
+                ctrl = RunnerEnvServer(cfg_hetero, split="train")
+                endpoints = ctrl.start()
+                assert isinstance(endpoints, dict)
+                assert set(endpoints) == {"alpha", "beta"}
+                assert endpoints["beta"] == ext_beta_url
+                assert ctrl.server is None
+                assert set(ctrl.servers) == {"alpha"}
+                assert ctrl.endpoints == endpoints
+
+                async def _run_multi_env() -> None:
+                    from rlinf.envs import EnvClient
+
+                    worker = _make_group_worker(AgentLoopWorker)
+                    worker.init_worker(
+                        None,
+                        None,
+                        {},
+                        {},
+                        None,
+                        env_endpoint=endpoints,
+                    )
+                    try:
+                        assert worker.env_endpoints == endpoints
+
+                        # Validation errors on ambiguous / unknown env_name.
+                        with pytest.raises(ValueError, match="Multiple EnvServer"):
+                            worker.open_env()
+                        with pytest.raises(KeyError, match="Unknown env_name"):
+                            worker.open_env(env_name="gamma")
+                        with pytest.raises(ValueError, match="not both"):
+                            worker.open_env(env_name="alpha", endpoint=ext_beta_url)
+
+                        # Concurrent open_env(env_name=...) routes to distinct servers.
+                        async with (
+                            worker.open_env(env_name="alpha") as a_env,
+                            worker.open_env(env_name="beta") as b_env,
+                        ):
+                            obs_a, _ = await a_env.reset(options={"id": "1"})
+                            obs_b, _ = await b_env.reset(options={"id": "2"})
+                            assert obs_a == "alpha:1"
+                            assert obs_b == "beta:2"
+
+                        # Discard on group 88 (which touched alpha via open_env) cancels
+                        # alpha server-side without sending /cancel_group to beta.
+                        async with EnvClient(
+                            ext_beta_url, default_group_id=88
+                        ) as b_untouched:
+                            await b_untouched.reset(options={"id": "untouched"})
+
+                            sibling_started = asyncio.Event()
+                            sibling_errors: list[BaseException] = []
+                            call_idx = 0
+
+                            async def _query(prompt_ids):
+                                del prompt_ids
+                                nonlocal call_idx
+                                idx = call_idx
+                                call_idx += 1
+                                if idx == 0:
+                                    async with worker.open_env(
+                                        env_name="alpha"
+                                    ) as a_hang:
+                                        await a_hang.reset(options={"id": "hang"})
+                                        sibling_started.set()
+                                        step_task = asyncio.create_task(
+                                            a_hang.step("hang")
+                                        )
+                                        try:
+                                            await asyncio.shield(step_task)
+                                        except asyncio.CancelledError:
+                                            try:
+                                                await asyncio.wait_for(
+                                                    step_task, timeout=4.0
+                                                )
+                                            except BaseException as exc:
+                                                sibling_errors.append(exc)
+                                            raise
+                                await asyncio.wait_for(
+                                    sibling_started.wait(), timeout=3.0
+                                )
+                                await asyncio.sleep(0.1)
+                                raise GroupDiscarded("alpha_discard")
+
+                            worker.run_one_query = _query
+                            out_ch = _QueueChannel()
+                            t0 = time.monotonic()
+                            await worker.run_agentloop_rollout_group(
+                                [1, 2],
+                                "ok",
+                                group_size=2,
+                                output_channel=out_ch,
+                                group_id=88,
+                            )
+                            assert time.monotonic() - t0 < 5.0
+                            assert len(sibling_errors) == 1
+                            assert isinstance(sibling_errors[0], RPCError)
+                            assert isinstance(out_ch.get_nowait(), DiscardedGroup)
+                            assert 88 not in worker._group_env_targets
+                            # Beta was not touched by group 88 through worker.open_env,
+                            # so its allocation remains intact.
+                            b_out, *_ = await b_untouched.step("ping")
+                            assert b_out == "beta:ping"
+                    finally:
+                        await worker.aclose_env_clients()
+
+                try:
+                    asyncio.run(_run_multi_env())
+                finally:
+                    ctrl.stop()
+                assert not ctrl.servers and ctrl.endpoint is None
+
+                # 2. Partial-failure rollback stops already-started server cleanly.
+                cfg_bad_second = OmegaConf.create(
+                    {
+                        "env": {
+                            "train": {
+                                "envs": {
+                                    "alpha": {
+                                        "env_type": alpha_name,
+                                        "total_num_envs": 1,
+                                    },
+                                    "broken": {},
+                                }
+                            }
+                        }
+                    }
+                )
+                ctrl_bad = RunnerEnvServer(cfg_bad_second, split="train")
+                with pytest.raises(ValueError, match="endpoint.*env_type"):
+                    ctrl_bad.start()
+                assert not ctrl_bad.servers and ctrl_bad.endpoint is None
+
+                # 3. Mode-level endpoint rejected alongside envs, and multi-node hints env_<name>.
+                cfg_mode_ep = OmegaConf.create(
+                    {
+                        "env": {
+                            "train": {
+                                "endpoint": ext_beta_url,
+                                "envs": {"beta": {"endpoint": ext_beta_url}},
+                            }
+                        }
+                    }
+                )
+                with pytest.raises(ValueError, match="env.train.endpoint"):
+                    RunnerEnvServer(cfg_mode_ep, split="train").start()
+
+                cfg_multi = OmegaConf.create(
+                    {
+                        "cluster": {"num_nodes": 2},
+                        "env": {
+                            "train": {
+                                "envs": {
+                                    "alpha": {
+                                        "env_type": alpha_name,
+                                        "total_num_envs": 2,
+                                    }
+                                }
+                            }
+                        },
+                    }
+                )
+                with pytest.raises(
+                    ValueError, match="cluster.component_placement.env_alpha"
+                ):
+                    RunnerEnvServer(cfg_multi, split="train").start()
+            finally:
+                ext_beta.stop_background()
+        finally:
+            EnvRegistry.unregister(alpha_name)
+            EnvRegistry.unregister(beta_name)

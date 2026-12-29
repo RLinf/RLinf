@@ -128,6 +128,7 @@
    - **启动期与子进程环境变量**：解释器启动前生效的变量（如 ``PYTHONUTF8``）写在 manifest 的 ``env_vars`` 中；子进程内生效的变量写在 ``process.env_vars`` 与 ``process.cwd`` 中。
    - **服务端 wrapper**：在环境块下通过 ``wrappers`` 列表挂载有状态 wrapper（位于 ``process`` 沙箱外侧，卸载重启可保留状态；具身配置里的录像、数据采集与延迟采样块会自动转换，启用的 wrapper 会显示在启动日志与 ``client.wrappers`` 中）。
    - **跨集群带宽与受限端口**：低带宽链路可将 ``env.train.transport_compression`` 设为 ``lz4`` 或 ``zstd``；跨集群仅开放单个 HTTP 端口时，客户端会自动降级为同端口的二进制 WebSocket 流。
+   - **异构多环境共训**：在 ``env.train.envs.<name>`` 下列出多个命名环境（可自由混用托管服务与外部地址），按需通过 ``cluster.component_placement.env_<name>`` 为各环境独立配置放置策略（未设置时回退到 ``env``）；单独启动其中某个环境服务时传入 ``rlinf env serve --config my_config.yaml --env-name <name>``。
 
 批量模拟器配置（如 ``maniskill``）可直接用 ``rlinf train`` 启动；单实例 Agent 配置（如 ``shell``）可用 ``rlinf env serve --config my_config.yaml --split eval`` 启动，再通过 ``env.train.endpoint`` 或 Python 客户端连接。
 

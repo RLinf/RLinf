@@ -99,7 +99,7 @@ Subclass ``AgentEnv``, declare ``required_sandboxes`` when the task needs inject
 Connect From AgentLoopWorker
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Agent runners start and stop the environment server automatically from your YAML config. Inside an ``AgentLoopWorker`` subclass, open a per-episode handle with ``self.open_env()``; discarding a rollout group cancels its in-flight instances automatically:
+Agent runners start and stop the environment server automatically from your YAML config. Inside an ``AgentLoopWorker`` subclass, open a per-episode handle with ``self.open_env()`` (pass ``env_name=...`` when using heterogeneous ``env.train.envs.<name>`` configs); discarding a rollout group cancels its in-flight instances automatically:
 
 .. code-block:: python
 

@@ -99,7 +99,7 @@ Agent Env
 从 AgentLoopWorker 连接
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-Agent runner 会按 YAML 配置自动启停环境服务。在 ``AgentLoopWorker`` 子类中调用 ``self.open_env()`` 获取当前轨迹的独占连接；丢弃 rollout 分组时，服务端会自动取消该分组正在运行的实例：
+Agent runner 会按 YAML 配置自动启停环境服务。在 ``AgentLoopWorker`` 子类中调用 ``self.open_env()`` 获取该轨迹的独占连接（异构 ``env.train.envs.<name>`` 配置下传入 ``env_name=...``）；丢弃 rollout 分组后，服务端会自动取消该分组正在运行的实例：
 
 .. code-block:: python
 

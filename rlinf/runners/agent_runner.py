@@ -47,7 +47,14 @@ logging.getLogger().setLevel(logging.INFO)
 
 
 class RunnerEnvServer:
-    """Owns the runner-managed :class:`EnvServer` lifecycle for one split."""
+    """Owns the runner-managed :class:`EnvServer` lifecycle for one split.
+
+    Supports both homogeneous ``env.<split>`` configs (returning a single
+    endpoint string or shard URL tuple) and heterogeneous
+    ``env.<split>.envs.<name>`` configs (returning ``{name: endpoint}``,
+    allowing managed and external servers with independent per-env
+    ``cluster.component_placement.env_<name>`` placement).
+    """
 
     def __init__(
         self,
@@ -59,34 +66,41 @@ class RunnerEnvServer:
         self._cfg = cfg
         self._split = split
         self._placement = placement
-        self._server: Optional["EnvServer[Any]"] = None
-        self._endpoint: Optional[Union[str, tuple[str, ...]]] = None
+        self._servers: dict[Optional[str], "EnvServer[Any]"] = {}
+        self._endpoint: Optional[
+            Union[
+                str,
+                tuple[str, ...],
+                dict[str, Union[str, tuple[str, ...]]],
+            ]
+        ] = None
 
     @property
-    def endpoint(self) -> Optional[Union[str, tuple[str, ...]]]:
+    def endpoint(
+        self,
+    ) -> Optional[Union[str, tuple[str, ...], dict[str, Union[str, tuple[str, ...]]]]]:
         """Advertised HTTP endpoint(s) after :meth:`start`, or ``None``."""
+        if isinstance(self._endpoint, dict):
+            return dict(self._endpoint)
         return self._endpoint
 
     @property
+    def endpoints(self) -> dict[str, Union[str, tuple[str, ...]]]:
+        """Named ``{env_name: endpoint}`` mapping for heterogeneous splits, or ``{}``."""
+        return dict(self._endpoint) if isinstance(self._endpoint, dict) else {}
+
+    @property
     def server(self) -> Optional["EnvServer[Any]"]:
-        """Managed :class:`EnvServer` started by this controller, if any."""
-        return self._server
+        """Sole managed :class:`EnvServer` for a homogeneous split, if any."""
+        return self._servers.get(None)
+
+    @property
+    def servers(self) -> dict[str, "EnvServer[Any]"]:
+        """Managed :class:`EnvServer` instances keyed by env name for heterogeneous splits."""
+        return {name: srv for name, srv in self._servers.items() if name is not None}
 
     @staticmethod
-    def _resolve_external_endpoint(
-        cfg: Union[DictConfig, Mapping[str, Any]], *, split: str
-    ) -> Optional[Union[str, tuple[str, ...]]]:
-        env_cfg = cfg.get("env", None)
-        if not isinstance(env_cfg, Mapping):
-            return None
-        split_cfg = env_cfg.get(split, None)
-        raw = (
-            split_cfg.get("endpoint", None) if isinstance(split_cfg, Mapping) else None
-        )
-        if raw is None:
-            raw = env_cfg.get("endpoint", None)
-        if raw is None:
-            return None
+    def _normalize_endpoint(raw: Any) -> Union[str, tuple[str, ...]]:
         if isinstance(raw, str):
             return raw
         from rlinf.envs.manifest import to_plain_data
@@ -96,32 +110,39 @@ class RunnerEnvServer:
             return tuple(str(u) for u in plain)
         return str(plain)
 
-    def start(self) -> Optional[Union[str, tuple[str, ...]]]:
-        """Resolve an external endpoint or start a background :class:`EnvServer`."""
-        if self._endpoint is not None:
-            return self._endpoint
+    def _start_one(
+        self,
+        *,
+        env_name: Optional[str],
+        item_cfg: Optional[Mapping[str, Any]],
+        fallback_endpoint: Any = None,
+    ) -> Optional[Union[str, tuple[str, ...]]]:
+        """Resolve an external endpoint or start one managed :class:`EnvServer`."""
+        raw_ext = (
+            item_cfg.get("endpoint", None) if isinstance(item_cfg, Mapping) else None
+        )
+        if raw_ext is None:
+            raw_ext = fallback_endpoint
+        if raw_ext is not None:
+            return self._normalize_endpoint(raw_ext)
 
-        # Phase 1: honor an explicit external endpoint without spawning a server.
-        external = self._resolve_external_endpoint(self._cfg, split=self._split)
-        if external is not None:
-            self._endpoint = external
-            return self._endpoint
-
-        env_cfg = self._cfg.get("env", None)
-        if not isinstance(env_cfg, Mapping):
+        if not isinstance(item_cfg, Mapping) or not item_cfg.get("env_type", None):
             return None
-        split_cfg = env_cfg.get(self._split, None)
-        if not isinstance(split_cfg, Mapping) or not split_cfg.get("env_type", None):
-            return None
 
-        # Phase 2: resolve optional Ray cluster placement and validate multi-node config.
+        # Phase 1: resolve optional Ray cluster placement (env_<name> -> env fallback).
         cluster = None
         env_placement = None
-        if self._placement is not None and "env" in self._placement.components:
-            from rlinf.scheduler.cluster import Cluster
+        if self._placement is not None:
+            placement_key: Optional[str] = None
+            if env_name is not None and f"env_{env_name}" in self._placement.components:
+                placement_key = f"env_{env_name}"
+            elif "env" in self._placement.components:
+                placement_key = "env"
+            if placement_key is not None:
+                from rlinf.scheduler.cluster import Cluster
 
-            cluster = Cluster()
-            env_placement = self._placement.get_strategy("env")
+                cluster = Cluster()
+                env_placement = self._placement.get_strategy(placement_key)
 
         cluster_cfg = self._cfg.get("cluster", None)
         num_nodes = (
@@ -129,27 +150,43 @@ class RunnerEnvServer:
             if isinstance(cluster_cfg, Mapping)
             else 1
         )
+        config_path = (
+            f"env.{self._split}.envs.{env_name}"
+            if env_name is not None
+            else f"env.{self._split}"
+        )
         if cluster is None and num_nodes > 1:
+            placement_hint = (
+                f"cluster.component_placement.env_{env_name} (or env)"
+                if env_name is not None
+                else "cluster.component_placement.env"
+            )
             raise ValueError(
                 f"Multi-node run (cluster.num_nodes={num_nodes}) with managed "
-                f"env.{self._split}.env_type requires cluster.component_placement.env "
-                f"or an external env.{self._split}.endpoint."
+                f"{config_path}.env_type requires {placement_hint} "
+                f"or an external {config_path}.endpoint."
             )
         host = "0.0.0.0" if cluster is not None else "127.0.0.1"
 
-        # Phase 3: start the server on a daemon event-loop thread and cache its URL.
+        # Phase 2: start the server on a daemon event-loop thread and compute its URL.
         from rlinf.envs.serving.server import EnvServer
 
         server = EnvServer.from_cfg(
             self._cfg,
             split=self._split,
+            env_name=env_name,
             host=host,
             port=0,
             cluster=cluster,
             placement=env_placement,
         )
-        server.start_background(thread_name=f"rlinf-agent-envsrv-{self._split}")
-        self._server = server
+        thread_name = (
+            f"rlinf-agent-envsrv-{self._split}-{env_name}"
+            if env_name is not None
+            else f"rlinf-agent-envsrv-{self._split}"
+        )
+        server.start_background(thread_name=thread_name)
+        self._servers[env_name] = server
         if cluster is not None:
             from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
 
@@ -160,18 +197,79 @@ class RunnerEnvServer:
                 else head_ip
             )
             parsed = urlsplit(server.url)
-            self._endpoint = f"{parsed.scheme}://{host_part}:{parsed.port}"
-        else:
-            self._endpoint = server.url
-        return self._endpoint
+            return f"{parsed.scheme}://{host_part}:{parsed.port}"
+        return server.url
+
+    def start(
+        self,
+    ) -> Optional[Union[str, tuple[str, ...], dict[str, Union[str, tuple[str, ...]]]]]:
+        """Resolve external endpoint(s) or start background :class:`EnvServer` instance(s)."""
+        if self._endpoint is not None:
+            return self.endpoint
+
+        env_cfg = self._cfg.get("env", None)
+        if not isinstance(env_cfg, Mapping):
+            return None
+        split_cfg = env_cfg.get(self._split, None)
+
+        # Heterogeneous split: start or attach one endpoint per named entry under envs:.
+        if isinstance(split_cfg, Mapping) and split_cfg.get("envs", None) is not None:
+            envs_map = split_cfg.get("envs")
+            if not isinstance(envs_map, Mapping) or not envs_map:
+                raise ValueError(
+                    f"Expected non-empty mapping at env.{self._split}.envs, "
+                    f"got {envs_map!r}."
+                )
+            if split_cfg.get("endpoint", None) is not None:
+                raise ValueError(
+                    f"env.{self._split} lists envs under env.{self._split}.envs; "
+                    f"set endpoint on each named env instead of env.{self._split}.endpoint."
+                )
+            endpoints: dict[str, Union[str, tuple[str, ...]]] = {}
+            try:
+                for raw_name, item_cfg in envs_map.items():
+                    env_name = str(raw_name)
+                    if not isinstance(item_cfg, Mapping):
+                        raise ValueError(
+                            f"Expected mapping at env.{self._split}.envs.{env_name}, "
+                            f"got {type(item_cfg).__name__}."
+                        )
+                    ep = self._start_one(env_name=env_name, item_cfg=item_cfg)
+                    if ep is None:
+                        raise ValueError(
+                            f"env.{self._split}.envs.{env_name} must specify either "
+                            "'endpoint' or 'env_type'."
+                        )
+                    endpoints[env_name] = ep
+            except BaseException:
+                self.stop()
+                raise
+            self._endpoint = endpoints
+            return dict(endpoints)
+
+        # Homogeneous split: single endpoint or managed server.
+        ep = self._start_one(
+            env_name=None,
+            item_cfg=split_cfg if isinstance(split_cfg, Mapping) else None,
+            fallback_endpoint=env_cfg.get("endpoint", None),
+        )
+        self._endpoint = ep
+        return ep
 
     def stop(self, *, timeout_s: float = 30.0) -> None:
-        """Idempotently stop any :class:`EnvServer` owned by this controller."""
-        server = self._server
-        self._server = None
+        """Idempotently stop all :class:`EnvServer` instances owned by this controller."""
+        servers = list(reversed(self._servers.values()))
+        self._servers.clear()
         self._endpoint = None
-        if server is not None:
-            server.stop_background(timeout_s=timeout_s)
+        first_err: Optional[Exception] = None
+        for server in servers:
+            try:
+                server.stop_background(timeout_s=timeout_s)
+            except Exception as exc:
+                if first_err is None:
+                    first_err = exc
+        if first_err is not None:
+            raise first_err
 
 
 class AgentRunner(ReasoningRunner):
