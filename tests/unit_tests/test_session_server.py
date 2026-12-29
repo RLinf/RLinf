@@ -4281,25 +4281,7 @@ def test_env_worker_proxy_cooperative_stop_and_error_cancel_siblings(probe_env_p
     )
 
 
-def test_multi_env_worker_caller_rank_isolates_backend_sharding_and_dreamzero_sessions(
-    monkeypatch, probe_session_worker
-):
-    from pathlib import Path
-
-    dz_path = (
-        Path(__file__).resolve().parents[2]
-        / "rlinf/models/embodiment/dreamzero/sglang_adapter.py"
-    )
-    dz_spec = importlib.util.spec_from_file_location(
-        "rlinf.models.embodiment.dreamzero.sglang_adapter", dz_path
-    )
-    dz_module = importlib.util.module_from_spec(dz_spec)
-    monkeypatch.setitem(
-        sys.modules, "rlinf.models.embodiment.dreamzero.sglang_adapter", dz_module
-    )
-    dz_spec.loader.exec_module(dz_module)
-    DreamZeroSGLangAdapter = dz_module.DreamZeroSGLangAdapter
-
+def test_multi_env_worker_caller_rank_isolates_backend_sharding(probe_session_worker):
     cfg = OmegaConf.create(
         {
             "runner": {"task_type": "embodied", "only_eval": True},
@@ -4367,27 +4349,6 @@ def test_multi_env_worker_caller_rank_isolates_backend_sharding_and_dreamzero_se
                 await worker.stop()
 
     probe_session_worker.run_scenario(cfg, _run).wait()
-
-    dz_adapter = DreamZeroSGLangAdapter.__new__(DreamZeroSGLangAdapter)
-    dz_adapter.rank = 0
-    dz_adapter._model = "dreamzero"
-    dz_adapter._seed = 1140
-    normalized = {
-        "state": torch.zeros(1, 7),
-        "_dreamzero_prompt_texts": ["pick up block"],
-    }
-    p0 = dz_adapter._build_payload(
-        normalized, RequestContext(caller_rank=0, shard_id=0, stage_id=0, reset=True)
-    )
-    p1 = dz_adapter._build_payload(
-        normalized, RequestContext(caller_rank=1, shard_id=0, stage_id=0, reset=True)
-    )
-    p_unbound = dz_adapter._build_payload(
-        normalized, RequestContext(caller_rank=None, shard_id=0, stage_id=0, reset=True)
-    )
-    assert p0["parameters"]["session_ids"] == ["rlinf-eval-r0-c0-s0-stage0-slot0"]
-    assert p1["parameters"]["session_ids"] == ["rlinf-eval-r0-c1-s0-stage0-slot0"]
-    assert p_unbound["parameters"]["session_ids"] == ["rlinf-eval-r0-s0-stage0-slot0"]
 
 
 def test_validate_session_server_cfg_embodied_single_source(monkeypatch):

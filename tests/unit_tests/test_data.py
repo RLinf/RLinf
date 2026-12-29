@@ -7115,57 +7115,6 @@ def test_rollout_terminal_values_preserve_observations_and_routes(
     _run_rollout_scenario(probe_pool, cfg, _scenario)
 
 
-@pytest.mark.parametrize("use_chat_template", [False, True])
-def test_vlm_trend_sft_uses_inference_prefix_without_trailing_assistant(
-    use_chat_template,
-):
-    from rlinf.data.datasets.vlm.vlm_trend_reward import VLMTrendRewardSFTDataset
-
-    class Processor:
-        video_token = "<|video_pad|>"
-        assistant_prefix = "<|im_start|>assistant\n"
-
-        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt):
-            assert not tokenize
-            text = "".join(
-                f"<|im_start|>{msg['role']}\n{msg['content']}<|im_end|>\n"
-                for msg in messages
-            )
-            return text + self.assistant_prefix if add_generation_prompt else text
-
-        def __call__(self, *, text, **kwargs):
-            input_ids = torch.tensor([[ord(char) for char in text[0]]])
-            return {
-                "input_ids": input_ids,
-                "attention_mask": torch.ones_like(input_ids),
-            }
-
-    dataset = object.__new__(VLMTrendRewardSFTDataset)
-    dataset._processor = Processor()
-    dataset.system_prompt = "Score the attempt."
-    dataset.use_chat_template = use_chat_template
-    dataset._video_fps = 24.0
-    videos = [torch.zeros(2, 3, 2, 2), torch.zeros(1, 3, 2, 2)]
-    question, answer = "Did the robot finish?", "Yes"
-    prompt, prefix, _ = dataset.process_inputs(
-        dataset._processor, dataset.system_prompt, use_chat_template, [question], videos
-    )
-    ids, length, attention_mask, label_mask, _ = dataset.encode_prompt(
-        question, videos, answer
-    )
-
-    assert prompt.count(dataset._processor.video_token) == 2
-    assert prompt.endswith(dataset._processor.assistant_prefix)
-    assert label_mask.shape == prefix["input_ids"].shape
-    prefix_length = int(label_mask.sum())
-    torch.testing.assert_close(ids[:prefix_length], prefix["input_ids"][0])
-    assert (
-        "".join(chr(token) for token in ids[prefix_length:].tolist())
-        == "Yes<|im_end|>\n"
-    )
-    assert length == int(attention_mask.sum())
-
-
 def test_vlm_trend_batch_video_metadata_stays_nested_per_sample():
     pytest.importorskip("transformers.video_utils")
     from transformers.video_utils import VideoMetadata

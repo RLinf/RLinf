@@ -1347,6 +1347,27 @@ def build_local_realworld_env(
     return env
 
 
+def build_local_hf_rollout_worker(
+    cfg: dict[str, Any] | DictConfig | None = None,
+    *,
+    placement: Any = None,
+    rank: int = 0,
+    world_size: int = 1,
+):
+    """Construct a real ``MultiStepRolloutWorker`` locally without Ray."""
+    from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+
+    full_cfg = make_cpu_placement_cfg(cfg, min_num_envs=world_size)
+    if placement is None:
+        placement = SimpleNamespace(get_world_size=lambda _role: world_size)
+
+    def _local_worker_init(self) -> None:
+        _set_local_worker_attrs(self, rank=rank, world_size=world_size)
+
+    with patch.object(Worker, "__init__", _local_worker_init):
+        return MultiStepRolloutWorker(full_cfg, placement=placement)
+
+
 def build_local_embodied_runner(
     runner_cls: type,
     cfg: Any,
@@ -1364,6 +1385,7 @@ def build_local_embodied_runner(
     """Construct a real embodied runner locally without creating Ray channels or log threads."""
     import rlinf.runners.embodied_eval_runner as eval_runner_mod
     import rlinf.runners.embodied_runner as runner_mod
+    import rlinf.runners.offline_runner as offline_runner_mod
 
     params = inspect.signature(runner_cls.__init__).parameters
     kwargs: dict[str, Any] = {}
@@ -1394,6 +1416,7 @@ def build_local_embodied_runner(
         patch.object(Channel, "create", staticmethod(lambda *a, **kw: None)),
         patch.object(runner_mod, "MetricLogger", lambda _cfg: metric_logger),
         patch.object(eval_runner_mod, "MetricLogger", lambda _cfg: metric_logger),
+        patch.object(offline_runner_mod, "MetricLogger", lambda _cfg: metric_logger),
         patch.object(runner_mod.threading, "Thread", _NoOpThread),
     ):
         runner = runner_cls(cfg, **kwargs)

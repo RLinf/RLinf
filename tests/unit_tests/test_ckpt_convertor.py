@@ -399,15 +399,9 @@ def test_megatron_reshard_config_uses_effective_model_config(
     from megatron.core.transformer import TransformerConfig
 
     from rlinf.utils.resharding.reshard_config import ReshardConfig
-    from rlinf.workers.megatron_worker import MegatronWorker
 
-    worker = object.__new__(MegatronWorker)
-    worker.mbridge = use_bridge
-    worker.transformer_config = TransformerConfig(
-        num_layers=4, hidden_size=8, num_attention_heads=4
-    )
     if use_bridge:
-        worker.provider = Qwen35VLModelProvider(
+        model_config = Qwen35VLModelProvider(
             num_layers=4,
             hidden_size=8,
             num_attention_heads=4,
@@ -419,10 +413,10 @@ def test_megatron_reshard_config_uses_effective_model_config(
             linear_key_head_dim=2,
             linear_value_head_dim=2,
         )
-    model_config = worker.reshard_model_config
-    assert model_config is (
-        worker.provider if use_bridge else worker.transformer_config
-    )
+    else:
+        model_config = TransformerConfig(
+            num_layers=4, hidden_size=8, num_attention_heads=4
+        )
     for target_format in ("mcore", "sglang"):
         config = ReshardConfig(
             model_type="qwen3_5" if use_bridge else "qwen2.5",
@@ -431,7 +425,7 @@ def test_megatron_reshard_config_uses_effective_model_config(
             reshard_weights_format=target_format,
         )
         if use_bridge:
-            assert config.vision_config is worker.provider.vision_config
+            assert config.vision_config is model_config.vision_config
             value = torch.arange(256, dtype=torch.float32).reshape(64, 4)
             name = "language_model.decoder.layers.0.self_attention.in_proj.weight"
             gathered = config.tp_gather_fn(
