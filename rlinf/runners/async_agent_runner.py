@@ -334,45 +334,52 @@ class AsyncAgentRunner(AgentRunner):
             ncols=620,
         )
 
-        self.run_timer.start_time()
-
-        # First weight sync, with the version at the resume point. Its timing
-        # is discarded so it does not add to the first step's.
-        self._sync_weights_for_instances(
-            version=self.global_steps,
-            pause_generation=self._rollout_worker_cls.pause_before_initial_sync(),
-        )
-        self.rollout_buffer.set_loaded_versions(self._rollout_loaded_versions).wait()
-        self._push_loaded_versions_to_session_servers()
-        self.timer.consume_durations()
-
-        # The session server keeps the rollout workers off the data
-        # plane: the engines serve the session servers over HTTP, so no
-        # rollout_serverless loop runs and the serve handles replace its
-        # handle in _wait_actor.
-        rollout_handle: Optional[Handle] = None
-        if self._session_server is None:
-            rollout_handle = self.rollout.rollout_serverless(
-                self.generate_input_channel, self.generate_output_channel
-            )
-        payload_channels = [
-            channel
-            for server_channels in self._session_payload_channels
-            for channel in server_channels
-        ]
-        for solid_rollout_name, solid_rollout in self.solid_rollouts.items():
-            solid_rollout.rollout_serverless(
-                self.solid_generate_input_channels[solid_rollout_name],
-                self.generate_output_channel,
-            )
-        for tool_worker in self.tool_workers:
-            tool_worker.start_server()
-
         agent_handle: Optional[Handle] = None
         buffer_handle: Optional[Handle] = None
-        stopped_residents = False
-        stopped_rollouts = False
+        started_tools: list[ToolWorker] = []
+        # Rollouts are already running when the first weight transfer begins.
+        stop_rollouts = True
+        stop_residents = False
+        run_completed = False
         try:
+            self.run_timer.start_time()
+
+            # First weight sync, with the version at the resume point. Its timing
+            # is discarded so it does not add to the first step's.
+            self._sync_weights_for_instances(
+                version=self.global_steps,
+                pause_generation=self._rollout_worker_cls.pause_before_initial_sync(),
+            )
+            self.rollout_buffer.set_loaded_versions(
+                self._rollout_loaded_versions
+            ).wait()
+            self._push_loaded_versions_to_session_servers()
+            self.timer.consume_durations()
+
+            # The session server keeps the rollout workers off the data
+            # plane: the engines serve the session servers over HTTP, so no
+            # rollout_serverless loop runs and the serve handles replace its
+            # handle in _wait_actor.
+            rollout_handle: Optional[Handle] = None
+            if self._session_server is None:
+                rollout_handle = self.rollout.rollout_serverless(
+                    self.generate_input_channel, self.generate_output_channel
+                )
+            payload_channels = [
+                channel
+                for server_channels in self._session_payload_channels
+                for channel in server_channels
+            ]
+            for solid_rollout_name, solid_rollout in self.solid_rollouts.items():
+                solid_rollout.rollout_serverless(
+                    self.solid_generate_input_channels[solid_rollout_name],
+                    self.generate_output_channel,
+                )
+            for tool_worker in self.tool_workers:
+                tool_worker.start_server()
+                started_tools.append(tool_worker)
+
+            stop_residents = True
             agent_handle = self.agent_loop.run_agentloop_rollout_continuously(
                 input_channel=self.dataloader_channel,
                 output_channel=self.agent_output_channel,
@@ -604,25 +611,26 @@ class AsyncAgentRunner(AgentRunner):
 
             # Normal exit: stop the buffer worker and the agent loop,
             # confirm both have exited, then stop the rollout engines.
-            stopped_residents = True
+            stop_residents = False
             self._stop_resident_workers(agent_handle, buffer_handle)
-            stopped_rollouts = True
+            stop_rollouts = False
             self._stop_rollouts()
+            run_completed = True
         finally:
             # Failure path: stop any resident workers and rollout/session
             # servers not yet torn down so disk-offload stores release
             # temporary files. Wrap errors so the original exception surfaces.
-            if not stopped_residents:
+            if stop_residents:
                 try:
                     self._stop_resident_workers(agent_handle, buffer_handle)
                 except Exception as e:
                     logging.error(f"Stopping the resident workers failed: {e}")
-            if not stopped_rollouts:
+            if stop_rollouts:
                 try:
                     self._stop_rollouts()
                 except Exception as e:
                     logging.error(f"Stopping rollouts failed: {e}")
-            for tool_worker in self.tool_workers:
+            for tool_worker in started_tools:
                 try:
                     tool_worker.stop_server()
                 except Exception as e:
@@ -631,7 +639,12 @@ class AsyncAgentRunner(AgentRunner):
                 global_pbar.close()
             except Exception as e:
                 logging.error(f"Closing the progress bar failed: {e}")
-            self.metric_logger.finish()
+            try:
+                self.metric_logger.finish()
+            except Exception as e:
+                if run_completed:
+                    raise
+                logging.error(f"Finishing the metric logger failed: {e}")
 
     def _push_loaded_versions_to_session_servers(self):
         """Send the loaded versions to every session server rank.

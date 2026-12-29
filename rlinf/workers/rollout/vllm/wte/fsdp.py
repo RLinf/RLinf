@@ -90,7 +90,8 @@ class WteWeightSyncer:
             if placement.is_disaggregated and clients:
                 sender = NcclWteSender(device_index=device)
                 # On normal exit RLinf stops the server processes before actors.
-                # Failed collectives abort both ends immediately in the sender.
+                # After a failed collective, peer shutdown is best effort.
+                # A receiver with an open update requires server shutdown.
                 resources.callback(sender.destroy, shutdown_receivers=False)
                 sender.init_group(clients, placement.rollout_gpus_per_process)
                 broadcast = sender.broadcast_tensors

@@ -14413,6 +14413,72 @@ class TestTieredPayloadOffload:
 
         asyncio.run(_run_collect_race())
 
+    def test_async_agent_runner_stops_rollouts_on_initial_sync_failure(self):
+        """A failed initial transfer leaves vLLM paused until the runner stops it."""
+        pytest.importorskip("pandas", exc_type=ImportError)
+        from rlinf.runners.async_agent_runner import AsyncAgentRunner
+        from rlinf.utils.distributed import ScopedTimer
+        from rlinf.utils.timers import Timer
+        from rlinf.workers.rollout.vllm.server_worker import VLLMServerWorker
+
+        events: list[str] = []
+        transfer_error = RuntimeError("lost weight update")
+
+        def rpc(name: str, error: Optional[Exception] = None) -> SimpleNamespace:
+            events.append(name)
+
+            def wait() -> None:
+                if error is not None:
+                    raise error
+
+            return SimpleNamespace(wait=wait)
+
+        runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
+        runner.global_steps = 0
+        runner.max_steps = 1
+        runner.run_timer = Timer(None)
+        runner.timer = ScopedTimer(trace=False)
+        runner._rollout_worker_cls = VLLMServerWorker
+        runner._rollout_loaded_versions = {0: 0}
+        runner.pause_mode = "retract"
+        runner.actor = SimpleNamespace(
+            sync_model_to_rollout=lambda version: rpc("transfer", transfer_error)
+        )
+        runner.rollout = SimpleNamespace(
+            pause_generation=lambda mode: rpc("pause"),
+            continue_generation=lambda: rpc("resume"),
+            stop=lambda: rpc("stop_rollout", RuntimeError("shutdown failed")),
+        )
+        runner.solid_rollouts = {}
+        runner._session_server = SimpleNamespace(
+            set_loaded_versions=lambda versions: rpc("publish_session"),
+            stop=lambda: rpc("stop_session"),
+        )
+        runner._session_router = None
+        runner._session_serve_handles = []
+        runner.agent_loop = SimpleNamespace(stop=lambda: rpc("stop_agent"))
+        runner.rollout_buffer = SimpleNamespace(
+            set_loaded_versions=lambda versions: rpc("publish_buffer"),
+            stop=lambda: rpc("stop_buffer"),
+        )
+        runner.tool_workers = [
+            SimpleNamespace(
+                start_server=lambda: rpc("start_tool"),
+                stop_server=lambda: rpc("stop_tool"),
+            )
+        ]
+
+        def finish() -> None:
+            events.append("finish")
+            raise RuntimeError("logging failed")
+
+        runner.metric_logger = SimpleNamespace(finish=finish)
+
+        with pytest.raises(RuntimeError) as exc:
+            runner.run()
+        assert exc.value is transfer_error
+        assert events == ["pause", "transfer", "stop_session", "stop_rollout", "finish"]
+
     def test_async_agent_runner_teardown_on_abnormal_and_normal_exit(self):
         """AsyncAgentRunner.run() cleans up rollouts on failure without double-stopping."""
         pytest.importorskip("pandas", exc_type=ImportError)
@@ -14430,7 +14496,7 @@ class TestTieredPayloadOffload:
             def consume_durations(self):
                 return {}
 
-        for fail_in_stop_rollouts in (False, True):
+        for failure in ("step", "teardown", "finish"):
             events: list[str] = []
             runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
             runner.global_steps = 0
@@ -14451,8 +14517,13 @@ class TestTieredPayloadOffload:
             runner.agent_output_channel = None
             runner.agent_metric_channel = None
             runner.rollout_channel = None
+
+            def _finish(when=failure):
+                if when == "finish":
+                    raise RuntimeError("finish_err")
+
             runner.metric_logger = SimpleNamespace(
-                log=lambda *a, **kw: None, finish=lambda: None
+                log=lambda *a, **kw: None, finish=_finish
             )
             runner._sync_weights_for_instances = lambda **kw: None
             runner._push_loaded_versions_to_session_servers = lambda: None
@@ -14461,14 +14532,14 @@ class TestTieredPayloadOffload:
             )
             runner._stop_resident_workers = lambda a, b: events.append("stop_residents")
 
-            def _stop_rollouts_spy(raise_err=fail_in_stop_rollouts, log=events):
+            def _stop_rollouts_spy(when=failure, log=events):
                 log.append("stop_rollouts")
-                if raise_err:
+                if when == "teardown":
                     raise RuntimeError("teardown_err")
 
             runner._stop_rollouts = _stop_rollouts_spy
 
-            if fail_in_stop_rollouts:
+            if failure != "step":
                 runner.cfg = OmegaConf.create(
                     {
                         "runner": {"val_check_interval": -1, "save_interval": -1},
@@ -14495,8 +14566,12 @@ class TestTieredPayloadOffload:
                     num_inflight_groups=lambda: SimpleNamespace(wait=lambda: [0]),
                 )
                 runner.get_agent_metrics = lambda: {}
-                with pytest.raises(RuntimeError, match="teardown_err"):
-                    runner.run()
+                # A retry can start inside the previous run's exception handler.
+                try:
+                    raise ValueError("previous run failed")
+                except ValueError:
+                    with pytest.raises(RuntimeError, match=f"{failure}_err"):
+                        runner.run()
                 assert events == ["stop_residents", "stop_rollouts"]
             else:
                 runner.rollout_buffer = SimpleNamespace(
