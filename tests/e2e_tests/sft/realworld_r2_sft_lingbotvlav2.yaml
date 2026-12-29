@@ -21,7 +21,7 @@ runner:
   type: sft/vla
   task_type: sft
   logger:
-    log_path: /workspace/results/realworld_r2_sft_lingbotvlav2_smoke
+    log_path: ../results/realworld_r2_sft_lingbotvlav2_smoke
     project_name: rlinf
     experiment_name: ci-test
     logger_backends: null
@@ -32,7 +32,7 @@ runner:
   resume_dir: null
 
 data:
-  train_data_paths: /workspace/results/realworld_r2_sft_lingbotvlav2_fixture/dataset
+  train_data_paths: ${oc.env:REPO_PATH}/../results/realworld_r2_sft_lingbotvlav2_fixture/dataset
   num_workers: 0
 
 actor:
@@ -55,8 +55,8 @@ actor:
     log_detailed_sft_metrics: false
     lingbotvlav2:
       config_path: ${oc.env:LINGBOT_VLA_V2_PATH}
-      training_config_path: ${oc.env:REPO_PATH}/examples/sft/config/lingbotvlav2_r2_real.yaml
-      robot_config_root: /workspace/results/realworld_r2_sft_lingbotvlav2_fixture/robot_configs
+      training_config_path: ${oc.env:REPO_PATH}/examples/sft/config/model/lingbotvlav2_r2_real.yaml
+      robot_config_root: ${oc.env:REPO_PATH}/../results/realworld_r2_sft_lingbotvlav2_fixture/robot_configs
       data_name: r2
 
   fsdp_config:

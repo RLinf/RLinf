@@ -455,9 +455,10 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
             inputs["sde_steps"],
             self.noise_level,
         )
-        decoded = self._decoded_coordinates(logprobs, inputs).flatten(1)
         return {
-            "logprobs": decoded,
+            "logprobs": self._decoded_coordinates(logprobs, inputs).flatten(1),
             "values": self._values(context[-1]) if compute_values else None,
-            "entropy": torch.zeros_like(decoded),
+            # The transition std depends only on the noise schedule, so entropy
+            # is a constant; None makes an entropy bonus fail instead of no-op.
+            "entropy": None,
         }

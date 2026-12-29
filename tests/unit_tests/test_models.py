@@ -8209,13 +8209,20 @@ def test_lingbotvlav2_read_checkpoint_metadata(monkeypatch, tmp_path):
         ) == {"max_action_dim": 55, "max_state_dim": 55, "chunk_size": 50}
 
 
-def test_lingbotvlav2_sft_config_validation(monkeypatch):
+def test_lingbotvlav2_sft_config_validation(monkeypatch, tmp_path):
     from hydra import compose, initialize_config_dir
 
+    from rlinf.cli.catalog import RecipeCatalog
     from rlinf.config import validate_fsdp_cfg, validate_sft_cfg
 
     root = Path(__file__).resolve().parents[2]
     monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/sft"))
+    monkeypatch.delenv("REPO_PATH", raising=False)
+
+    recipe_names = {spec.name for spec in RecipeCatalog(root).discover()}
+    assert "realworld_r2_sft_lingbotvlav2" in recipe_names
+    assert "robotwin_sft_lingbotvlav2" in recipe_names
+    assert "lingbotvlav2_r2_real" not in recipe_names
 
     with initialize_config_dir(
         config_dir=str(root / "examples/sft/config"), version_base="1.1"
@@ -8303,7 +8310,7 @@ def test_lingbotvlav2_sft_config_validation(monkeypatch):
     assert real_cfg.actor.model.lingbotvlav2.data_name == "r2"
     assert (
         real_cfg.actor.model.lingbotvlav2.training_config_path
-        == "examples/sft/config/lingbotvlav2_r2_real.yaml"
+        == "./examples/sft/config/model/lingbotvlav2_r2_real.yaml"
     )
     assert (
         real_cfg.actor.model.lingbotvlav2.robot_config_root
@@ -8320,8 +8327,30 @@ def test_lingbotvlav2_sft_config_validation(monkeypatch):
     validate_fsdp_cfg(real_cfg.actor)
     assert real_cfg.actor.model.is_sft is True
 
+    # Invoking from outside the repo root with REPO_PATH set (matching rlinf CLI)
+    # resolves training_config_path to the repo-tracked YAML.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REPO_PATH", str(root))
+    with initialize_config_dir(
+        config_dir=str(root / "examples/sft/config"), version_base="1.1"
+    ):
+        oot_sft_cfg = compose(config_name="realworld_r2_sft_lingbotvlav2")
+    OmegaConf.resolve(oot_sft_cfg)
+    assert Path(oot_sft_cfg.actor.model.lingbotvlav2.training_config_path).is_file()
 
-def test_lingbotvlav2_realworld_r2_eval_config_composes(monkeypatch):
+    monkeypatch.setenv("LINGBOT_VLA_V2_PATH", "/tmp/lingbot-vla-v2")
+    with initialize_config_dir(
+        config_dir=str(root / "tests/e2e_tests/sft"), version_base="1.1"
+    ):
+        e2e_sft_cfg = compose(config_name="realworld_r2_sft_lingbotvlav2")
+    OmegaConf.resolve(e2e_sft_cfg)
+    assert Path(e2e_sft_cfg.actor.model.lingbotvlav2.training_config_path).is_file()
+    assert e2e_sft_cfg.runner.logger.log_path.startswith("../results/")
+    validate_sft_cfg(e2e_sft_cfg)
+    validate_fsdp_cfg(e2e_sft_cfg.actor)
+
+
+def test_lingbotvlav2_realworld_r2_eval_config_composes(monkeypatch, tmp_path):
     from hydra import compose, initialize_config_dir
 
     import rlinf.config as config_module
@@ -8388,13 +8417,25 @@ def test_lingbotvlav2_realworld_r2_eval_config_composes(monkeypatch):
     assert (root / cfg.rollout.model.lingbotvlav2.robot_config_path).is_file()
     validate_embodied_cfg(cfg)
 
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("REPO_PATH", str(root))
+    with initialize_config_dir(
+        config_dir=str(root / "evaluations/realworld"), version_base="1.1"
+    ):
+        oot_eval_cfg = compose(config_name="realworld_r2_lingbotvlav2_eval")
+    OmegaConf.resolve(oot_eval_cfg)
+    assert Path(oot_eval_cfg.rollout.model.lingbotvlav2.training_config_path).is_file()
+    assert Path(oot_eval_cfg.rollout.model.lingbotvlav2.robot_config_path).is_file()
+
     with initialize_config_dir(
         config_dir=str(root / "tests/e2e_tests/evaluations"), version_base="1.1"
     ):
         mock_cfg = compose(config_name="realworld_r2_lingbotvlav2_mock_eval")
     OmegaConf.resolve(mock_cfg)
     assert mock_cfg.rollout.model.num_action_chunks == 5
+    assert mock_cfg.runner.logger.log_path.startswith("../results/")
+    assert Path(mock_cfg.rollout.model.lingbotvlav2.training_config_path).is_file()
+    assert Path(mock_cfg.rollout.model.lingbotvlav2.robot_config_path).is_file()
     assert Path(mock_cfg.rollout.model.lingbotvlav2.stats_path).is_file()
     validate_embodied_cfg(mock_cfg)
 
@@ -8482,6 +8523,28 @@ def test_lingbotvlav2_eval_zero_noise_and_chunk_slicing(monkeypatch):
         model.default_forward(
             {"sde_states": torch.zeros((1, 2, 4, 6), dtype=torch.float32)}
         )
+
+    # RL actor forward keeps entropy=None so entropy_bonus > 0 fails fast instead of no-op.
+    model.forward_micro_batch_size = 1
+    model.config = OmegaConf.create({"action_dim": 4, "num_action_chunks": 4})
+    monkeypatch.setattr(
+        mod,
+        "score_sde_step",
+        lambda states, velocity_fn, times, sde_steps, noise_level: torch.ones_like(
+            states[:, 0]
+        ),
+    )
+    scored = model.default_forward(
+        {
+            **prepared,
+            "sde_states": torch.zeros((1, 2, 4, 6), dtype=torch.float32),
+            "sde_steps": torch.zeros((1,), dtype=torch.long),
+        },
+        compute_values=True,
+    )
+    assert scored["entropy"] is None
+    assert tuple(scored["logprobs"].shape) == (1, 16)
+    assert tuple(scored["values"].shape) == (1, 1)
 
 
 def test_lingbotvlav2_r2_real_and_sim_robot_configs_share_canonical_slots():
@@ -8641,30 +8704,94 @@ def test_lingbotvlav2_robot_io_adapters_handle_r2_variants_and_camera_order():
     assert tuple(info["prev_logprobs"].shape) == (2, 12)
 
     # Disabling mobile base (28-D live R2 state, 16-D action): gripper_position
-    # at [14:16) is shifted to [20:22) rather than slicing tcp_pose.
+    # at [14:16) scatters into [20:22) for the 34-D real-robot schema.
     no_base_adapter = R2RobotIOAdapter(
         r2_schema, env_action_dim=16, image_size=8, enable_base=False
     )
     state_28 = torch.zeros((1, 28), dtype=torch.float32)
-    state_28[0, :14] = torch.arange(1, 15, dtype=torch.float32)
+    state_28[0, :7] = torch.arange(1, 8, dtype=torch.float32)
+    state_28[0, 7:14] = torch.arange(11, 18, dtype=torch.float32)
     state_28[0, 14:16] = torch.tensor([0.25, 0.75])  # gripper_position
     state_28[0, 16:28] = 99.0  # tcp_pose
-    no_base_raw = no_base_adapter.build_raw_samples(
-        {
-            "states": state_28,
-            "main_images": torch.zeros((1, 8, 8, 3), dtype=torch.uint8),
-            "extra_view_images": torch.zeros((1, 2, 8, 8, 3), dtype=torch.uint8),
-            "task_descriptions": ["grasp"],
-        }
-    )[0]
-    assert tuple(no_base_raw["state"].shape) == (34,)
-    assert torch.allclose(no_base_raw["state"][20:22], torch.tensor([0.25, 0.75]))
+    dummy_imgs = {
+        "main_images": torch.zeros((1, 8, 8, 3), dtype=torch.uint8),
+        "extra_view_images": torch.zeros((1, 2, 8, 8, 3), dtype=torch.uint8),
+        "task_descriptions": ["grasp"],
+    }
+    no_base_raw = no_base_adapter.build_raw_samples({"states": state_28, **dummy_imgs})[
+        0
+    ]
+    assert tuple(no_base_raw["state"].shape) == (22,)
+    assert torch.equal(no_base_raw["state"][:14], state_28[0, :14])
     assert torch.all(no_base_raw["state"][14:20] == 0.0)
+    assert torch.allclose(no_base_raw["state"][20:22], torch.tensor([0.25, 0.75]))
     assert tuple(no_base_adapter.format_env_action(torch.ones(1, 4, 16)).shape) == (
         1,
         4,
         16,
     )
+
+    # Non-interleaved no-base R2 schema (min_state_dim == 16) must NOT interleave
+    # L_gripper into R_arm[0], and must accept offline 28-D replay states.
+    contiguous_no_base_schema = RobotConfigSchema(
+        state_column="state",
+        min_state_dim=16,
+        action_column="actions",
+        decoded_action_dim=16,
+        camera_columns=r2_schema.camera_columns,
+        state_slices={
+            "observation.state.arm.position": ((0, 7), (7, 14)),
+            "observation.state.effector.position": ((14, 15), (15, 16)),
+        },
+        action_slices=r2_schema.action_slices,
+    )
+    contig_no_base = R2RobotIOAdapter(
+        contiguous_no_base_schema, env_action_dim=16, image_size=8, enable_base=False
+    )
+    contig_raw = contig_no_base.build_raw_samples({"states": state_28, **dummy_imgs})[0]
+    assert tuple(contig_raw["state"].shape) == (16,)
+    assert torch.equal(contig_raw["state"][:14], state_28[0, :14])
+    assert torch.allclose(contig_raw["state"][14:16], torch.tensor([0.25, 0.75]))
+
+    replay_with_base = R2RobotIOAdapter(
+        contiguous_no_base_schema, env_action_dim=19, image_size=8, enable_base=True
+    )
+    replay_28_raw = replay_with_base.build_raw_samples(
+        {"states": state_28, **dummy_imgs}
+    )[0]
+    assert tuple(replay_28_raw["state"].shape) == (28,)
+    assert torch.equal(replay_28_raw["state"][:16], state_28[0, :16])
+
+    # Interleaved sim R2 schema scatters live 28-D and 34-D states into [L_arm, L_ee, R_arm, R_ee].
+    sim_schema = RobotConfigSchema.from_yaml(
+        root / "examples/embodiment/config/model/lingbotvlav2_r2_sim_robot.yaml"
+    )
+    sim_no_base = R2RobotIOAdapter(
+        sim_schema, env_action_dim=16, image_size=8, enable_base=False
+    )
+    sim_raw = sim_no_base.build_raw_samples({"states": state_28, **dummy_imgs})[0]
+    assert tuple(sim_raw["state"].shape) == (16,)
+    assert torch.equal(sim_raw["state"][:7], state_28[0, :7])
+    assert torch.allclose(sim_raw["state"][7:8], torch.tensor([0.25]))
+    assert torch.equal(sim_raw["state"][8:15], state_28[0, 7:14])
+    assert torch.allclose(sim_raw["state"][15:16], torch.tensor([0.75]))
+
+    bad_overlap_schema = RobotConfigSchema(
+        state_column="state",
+        min_state_dim=15,
+        action_column="actions",
+        decoded_action_dim=16,
+        camera_columns=r2_schema.camera_columns,
+        state_slices={
+            "observation.state.arm.position": ((0, 7), (7, 14)),
+            "observation.state.effector.position": ((13, 15),),
+        },
+        action_slices=r2_schema.action_slices,
+    )
+    with pytest.raises(ValueError, match="Overlapping R2 state slices"):
+        R2RobotIOAdapter(
+            bad_overlap_schema, env_action_dim=16, image_size=8, enable_base=False
+        )
 
     # Generic single-camera adapter requires no extra_view_images / wrist_images.
     one_cam_schema = RobotConfigSchema(

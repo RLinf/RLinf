@@ -2021,82 +2021,51 @@ jobs:
         run: |
           unset PYTHONPATH
           export LINGBOT_VLA_V2_PATH="/workspace/dataset/lingbot-vla-v2"
-          FIXTURE_DIR="/workspace/results/realworld_r2_sft_lingbotvlav2_fixture"
+          FIXTURE_DIR="../results/realworld_r2_sft_lingbotvlav2_fixture"
           rm -rf "${FIXTURE_DIR}"
-          .venv/bin/python - <<'PY'
-          import io, json, shutil
+          PYTHONPATH="$PWD" .venv/bin/python - <<'PY'
+          import shutil
           from pathlib import Path
-          import pyarrow as pa
-          import pyarrow.parquet as pq
-          from PIL import Image
+          import numpy as np
+          from lerobot.datasets.lerobot_dataset import LeRobotDataset
+          from rlinf.data.storage.lerobot import add_frame_to_dataset
 
-          root = Path("/workspace/results/realworld_r2_sft_lingbotvlav2_fixture")
-          ds = root / "dataset"
-          (ds / "data/chunk-000").mkdir(parents=True)
-          (ds / "meta").mkdir(parents=True)
-          buf = io.BytesIO()
-          Image.new("RGB", (64, 64), color=(80, 120, 160)).save(buf, format="PNG")
-          cell = {"bytes": buf.getvalue(), "path": "frame.png"}
-          n = 6
-          pq.write_table(
-              pa.table(
-                  {
-                      "episode_index": [0, 0, 0, 1, 1, 1],
-                      "frame_index": [0, 1, 2, 0, 1, 2],
-                      "timestamp": [0.0, 0.033, 0.066, 0.0, 0.033, 0.066],
-                      "index": list(range(n)),
-                      "task_index": [0] * n,
-                      "state": [[0.01 * i] * 34 for i in range(n)],
-                      "actions": [[0.01 * i + 0.02] * 19 for i in range(n)],
-                      "image": [cell] * n,
-                      "extra_view_image-0": [cell] * n,
-                      "extra_view_image-1": [cell] * n,
-                  }
-              ),
-              ds / "data/chunk-000/file-000.parquet",
+          root = (Path.cwd().parent / "results/realworld_r2_sft_lingbotvlav2_fixture").resolve()
+          ds_dir = root / "dataset"
+          root.mkdir(parents=True, exist_ok=True)
+          dataset = LeRobotDataset.create(
+              repo_id="r2_smoke",
+              root=ds_dir,
+              fps=30,
+              robot_type="robbyant_r2",
+              use_videos=False,
+              features={
+                  "state": {"dtype": "float32", "shape": (34,)},
+                  "actions": {"dtype": "float32", "shape": (19,)},
+                  "image": {"dtype": "image", "shape": (64, 64, 3)},
+                  "extra_view_image-0": {"dtype": "image", "shape": (64, 64, 3)},
+                  "extra_view_image-1": {"dtype": "image", "shape": (64, 64, 3)},
+              },
           )
-          pq.write_table(
-              pa.table({"task_index": [0], "task": ["pick up the cube"]}),
-              ds / "meta/tasks.parquet",
-          )
-          pq.write_table(
-              pa.table(
-                  {
-                      "episode_index": [0, 1],
-                      "length": [3, 3],
-                      "tasks": [["pick up the cube"], ["pick up the cube"]],
-                      "data/chunk_index": [0, 0],
-                      "data/file_index": [0, 0],
-                      "dataset_from_index": [0, 3],
-                      "dataset_to_index": [3, 6],
-                  }
-              ),
-              ds / "meta/episodes_000.parquet",
-          )
-          (ds / "meta/info.json").write_text(
-              json.dumps(
-                  {
-                      "codebase_version": "v3.0",
-                      "robot_type": "robbyant_r2",
-                      "total_episodes": 2,
-                      "total_frames": n,
-                      "total_tasks": 1,
-                      "chunks_size": 1000,
-                      "fps": 30,
-                      "splits": {"train": "0:2"},
-                      "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
-                      "video_path": None,
-                      "features": {
-                          "state": {"dtype": "float32", "shape": [34]},
-                          "actions": {"dtype": "float32", "shape": [19]},
-                          "image": {"dtype": "image", "shape": [64, 64, 3]},
-                          "extra_view_image-0": {"dtype": "image", "shape": [64, 64, 3]},
-                          "extra_view_image-1": {"dtype": "image", "shape": [64, 64, 3]},
+          img = np.full((64, 64, 3), (80, 120, 160), dtype=np.uint8)
+          for ep in range(2):
+              for frame_idx in range(4):
+                  val = 0.01 * (ep * 4 + frame_idx)
+                  add_frame_to_dataset(
+                      dataset,
+                      {
+                          "task": "pick up the cube",
+                          "state": np.full((34,), val, dtype=np.float32),
+                          "actions": np.full((19,), val + 0.02, dtype=np.float32),
+                          "image": img,
+                          "extra_view_image-0": img,
+                          "extra_view_image-1": img,
                       },
-                  },
-                  indent=2,
-              )
-          )
+                  )
+              dataset.save_episode()
+          if hasattr(dataset, "finalize"):
+              dataset.finalize()
+
           rc_dir = root / "robot_configs"
           rc_dir.mkdir(parents=True)
           stats_src = Path("tests/e2e_tests/evaluations/assets/r2_mock_norm_stats.json").resolve()

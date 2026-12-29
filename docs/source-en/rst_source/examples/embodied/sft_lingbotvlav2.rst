@@ -210,7 +210,7 @@ Setup and Run
 
       **4. Train**
 
-      Fill in the data and model paths in ``examples/sft/config/realworld_r2_sft_lingbotvlav2.yaml`` (paired with ``examples/sft/config/lingbotvlav2_r2_real.yaml``):
+      Fill in the data and model paths in ``examples/sft/config/realworld_r2_sft_lingbotvlav2.yaml`` (paired with ``examples/sft/config/model/lingbotvlav2_r2_real.yaml``):
 
       .. code-block:: yaml
 

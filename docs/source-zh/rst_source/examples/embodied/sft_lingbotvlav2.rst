@@ -210,7 +210,7 @@ LingbotVLA 2.0 监督微调
 
       **4. 训练**
 
-      在 ``examples/sft/config/realworld_r2_sft_lingbotvlav2.yaml``\ （配套 ``examples/sft/config/lingbotvlav2_r2_real.yaml``）中填写数据与模型路径：
+      在 ``examples/sft/config/realworld_r2_sft_lingbotvlav2.yaml``\ （配套 ``examples/sft/config/model/lingbotvlav2_r2_real.yaml``）中填写数据与模型路径：
 
       .. code-block:: yaml
 

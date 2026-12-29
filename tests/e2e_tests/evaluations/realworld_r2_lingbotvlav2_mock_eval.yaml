@@ -35,7 +35,7 @@ runner:
   type: embodied
   task_type: embodied_eval
   logger:
-    log_path: /workspace/results/realworld_r2_lingbotvlav2_mock_eval
+    log_path: ../results/realworld_r2_lingbotvlav2_mock_eval
     project_name: rlinf
     experiment_name: ci-test
     logger_backends: null
@@ -82,7 +82,7 @@ rollout:
     num_action_chunks: 5
     action_dim: 19
     lingbotvlav2:
-      training_config_path: ${oc.env:REPO_PATH}/examples/sft/config/lingbotvlav2_r2_real.yaml
+      training_config_path: ${oc.env:REPO_PATH}/examples/sft/config/model/lingbotvlav2_r2_real.yaml
       robot_config_path: ${oc.env:REPO_PATH}/examples/embodiment/config/model/lingbotvlav2_r2_robot.yaml
       stats_path: ${oc.env:REPO_PATH}/tests/e2e_tests/evaluations/assets/r2_mock_norm_stats.json
       eval_zero_noise: true

@@ -46,8 +46,9 @@ class R2RobotIOAdapter(GenericRobotIOAdapter):
     - ``enable_base=False``: ``[arm(7*A), ee(E*A), tcp(6*A)]``
       (28-D for dual arms + grippers, shifting ``gripper_position`` left by 6).
 
-    This adapter maps both live R2 layouts (and offline 16-D/34-D replay
-    datasets) into ``robot_config_path``'s expected state layout, maps camera
+    This adapter scatters live R2 state segments directly into the slices
+    declared by ``robot_config_path`` (and passes offline 16-D/28-D/34-D replay
+    datasets through when their width satisfies ``min_state_dim``), maps camera
     views by explicit ``camera_names`` order, and appends zero base-velocity
     channels only when ``enable_base=True``.
     """
@@ -97,6 +98,8 @@ class R2RobotIOAdapter(GenericRobotIOAdapter):
         self.canonical_full_state_dim = (
             self.arm_dim + _R2_BASE_STATE_DIM + self.ee_dim + self.tcp_dim
         )
+        self._validate_state_slices()
+
         expected_decoded = (_R2_ARM_DOF + self.ee_dim_per_arm) * num_arms
         self.decoded_action_dim = (
             int(schema.decoded_action_dim)
@@ -129,19 +132,80 @@ class R2RobotIOAdapter(GenericRobotIOAdapter):
             len(schema.camera_columns), resolved_cameras
         )
 
-    def _interleave_arm_and_ee(
-        self, arms: torch.Tensor, ee: torch.Tensor
-    ) -> torch.Tensor:
-        parts: list[torch.Tensor] = []
-        for idx in range(len(self.active_arms)):
-            arm_slice = arms[:, idx * _R2_ARM_DOF : (idx + 1) * _R2_ARM_DOF]
-            parts.append(arm_slice)
-            if self.ee_dim_per_arm > 0:
-                ee_slice = ee[
-                    :, idx * self.ee_dim_per_arm : (idx + 1) * self.ee_dim_per_arm
-                ]
-                parts.append(ee_slice)
-        return torch.cat(parts, dim=-1)
+    def _validate_state_slices(self) -> None:
+        if not self.schema.state_slices:
+            return
+        expected_dims = {
+            "observation.state.arm.position": (self.arm_dim,),
+            "observation.state.effector.position": (self.ee_dim,),
+            "observation.state.hand.position": (self.ee_dim,),
+            "observation.state.base.position": (3, _R2_BASE_STATE_DIM),
+            "observation.state.end.position": (self.tcp_dim,),
+        }
+        occupied: list[tuple[int, int, str]] = []
+        for feature, bounds in self.schema.state_slices.items():
+            if feature not in expected_dims:
+                raise ValueError(
+                    f"Unsupported R2 state feature {feature!r} in robot_config_path; "
+                    f"expected a subset of {sorted(expected_dims)}."
+                )
+            total_width = 0
+            for start, end in bounds:
+                if start < 0 or end <= start:
+                    raise ValueError(
+                        f"Invalid state slice ({start}, {end}) for {feature!r}."
+                    )
+                for prev_start, prev_end, prev_feat in occupied:
+                    if start < prev_end and prev_start < end:
+                        raise ValueError(
+                            f"Overlapping R2 state slices ({start}, {end}) for "
+                            f"{feature!r} and ({prev_start}, {prev_end}) for "
+                            f"{prev_feat!r}."
+                        )
+                occupied.append((start, end, feature))
+                total_width += end - start
+            allowed = expected_dims[feature]
+            if total_width not in allowed:
+                raise ValueError(
+                    f"R2 state feature {feature!r} has slice width {total_width}, "
+                    f"but active_arms={list(self.active_arms)} and "
+                    f"end_effector_type={self.end_effector_type!r} require {allowed}."
+                )
+
+    def _scatter_live_states(self, states: torch.Tensor) -> torch.Tensor:
+        if not self.schema.state_slices:
+            return states
+        arms = states[:, : self.arm_dim]
+        base = states[:, self.arm_dim : self.arm_dim + self.base_state_dim]
+        ee_start = self.arm_dim + self.base_state_dim
+        ee = states[:, ee_start : ee_start + self.ee_dim]
+        tcp_start = ee_start + self.ee_dim
+        tcp = states[:, tcp_start : tcp_start + self.tcp_dim]
+
+        out = states.new_zeros((len(states), self.schema.min_state_dim))
+        for feature, bounds in self.schema.state_slices.items():
+            width = sum(end - start for start, end in bounds)
+            if feature == "observation.state.arm.position":
+                source = arms
+            elif feature in (
+                "observation.state.effector.position",
+                "observation.state.hand.position",
+            ):
+                source = ee
+            elif feature == "observation.state.base.position":
+                source = (
+                    base[:, :width]
+                    if self.enable_base
+                    else states.new_zeros((len(states), width))
+                )
+            else:
+                source = tcp
+            offset = 0
+            for start, end in bounds:
+                span = end - start
+                out[:, start:end] = source[:, offset : offset + span]
+                offset += span
+        return out
 
     def _translate_states(self, states: torch.Tensor) -> torch.Tensor:
         if states.ndim != 2:
@@ -149,36 +213,20 @@ class R2RobotIOAdapter(GenericRobotIOAdapter):
                 f"Expected 2-D R2 states [batch, dim], got {tuple(states.shape)}."
             )
         width = states.shape[-1]
-        interleaved_dim = self.arm_dim + self.ee_dim
 
         # Live R2Env observation (e.g. 34-D with base or 28-D without base).
         if width == self.live_env_state_dim:
-            if self.schema.min_state_dim == interleaved_dim:
-                arms = states[:, : self.arm_dim]
-                ee_start = self.arm_dim + self.base_state_dim
-                ee = states[:, ee_start : ee_start + self.ee_dim]
-                return self._interleave_arm_and_ee(arms, ee)
-            if not self.enable_base and self.schema.min_state_dim > interleaved_dim:
-                zeros = states.new_zeros((len(states), _R2_BASE_STATE_DIM))
-                return torch.cat(
-                    (states[:, : self.arm_dim], zeros, states[:, self.arm_dim :]),
-                    dim=-1,
-                )
-            return states
+            return self._scatter_live_states(states)
 
         # Offline dataset replay already matching robot_config_path's raw schema
-        # (e.g. 16-D interleaved simulation parquet or 34-D real-robot parquet).
-        if (
-            self.schema.min_state_dim > 0
-            and width >= self.schema.min_state_dim
-            and width in {interleaved_dim, self.canonical_full_state_dim}
-        ):
+        # (e.g. 16-D sim, 28-D no-base real, or 34-D with-base real parquet).
+        if self.schema.min_state_dim > 0 and width >= self.schema.min_state_dim:
             return states
 
         raise ValueError(
             f"Expected R2 states of width {self.live_env_state_dim} "
-            f"(live R2 with enable_base={self.enable_base}) or matching "
-            f"robot_config_path (min_state_dim={self.schema.min_state_dim}), "
+            f"(live R2 with enable_base={self.enable_base}) or >= "
+            f"robot_config_path min_state_dim ({self.schema.min_state_dim}), "
             f"got {tuple(states.shape)}."
         )
 

@@ -16,7 +16,7 @@ lingbotvlav2:
   enable_base: true
   active_arms: [left, right]
   end_effector_type: gripper
-  training_config_path: examples/sft/config/lingbotvlav2_r2_real.yaml
-  robot_config_path: examples/embodiment/config/model/lingbotvlav2_r2_robot.yaml
+  training_config_path: ${oc.env:REPO_PATH,.}/examples/sft/config/model/lingbotvlav2_r2_real.yaml
+  robot_config_path: ${oc.env:REPO_PATH,.}/examples/embodiment/config/model/lingbotvlav2_r2_robot.yaml
   stats_path: /path/to/r2_norm_stats.json
   attention_implementation: eager

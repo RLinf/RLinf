@@ -457,6 +457,7 @@ jobs:
               - 'examples/embodiment/config/env/realworld_r2_joint.yaml'
               - 'examples/embodiment/config/model/*lingbot*'
               - 'examples/sft/config/*lingbotvlav2*'
+              - 'examples/sft/config/model/*lingbotvlav2*'
               - 'evaluations/realworld/realworld_r2_lingbotvlav2_eval.yaml'
               - 'tests/e2e_tests/evaluations/realworld_r2_lingbotvlav2_mock_eval.yaml'
               - 'tests/e2e_tests/evaluations/assets/r2_mock_norm_stats.json'
@@ -811,8 +812,7 @@ jobs:
               - *shared
               - 'examples/embodiment/config/env/realworld_r2_joint.yaml'
               - 'examples/embodiment/config/model/lingbotvlav2*.yaml'
-              - 'examples/sft/config/lingbotvlav2_r2_real.yaml'
-              - 'examples/sft/config/model/lingbotvlav2.yaml'
+              - 'examples/sft/config/model/lingbotvlav2*.yaml'
               - 'examples/sft/config/realworld_r2_sft_lingbotvlav2.yaml'
               - 'examples/sft/config/robotwin_sft_lingbotvlav2.yaml'
               - 'evaluations/realworld/realworld_r2_lingbotvlav2_eval.yaml'
