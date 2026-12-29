@@ -36,6 +36,7 @@ from rlinf.hybrid_engines.fsdp.utils import (
     get_grad_norm,
     install_fp32_residual_stream,
 )
+from rlinf.utils.precision import normalize_fp32_modules
 from rlinf.utils.utils import clear_memory
 
 
@@ -82,7 +83,10 @@ class FSDP2Strategy(FSDPStrategyBase):
                 model,
                 compute_dtype=param_dtype or torch.bfloat16,
             )
-        fp32_modules = tuple(mixed_precision_config.get("fp32_modules", None) or ())
+        fp32_modules = normalize_fp32_modules(
+            mixed_precision_config.get("fp32_modules", None),
+            field_name="fsdp_config.mixed_precision.fp32_modules",
+        )
         fp32_modules_tf32 = mixed_precision_config.get("fp32_modules_tf32", None)
         if fp32_modules and fp32_modules_tf32 is not None:
             allow_tf32 = bool(fp32_modules_tf32)

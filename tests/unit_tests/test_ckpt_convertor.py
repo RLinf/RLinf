@@ -1120,18 +1120,29 @@ def test_load_model_for_conversion_selects_vlm_for_auto_map(monkeypatch):
         _load_model_for_conversion,
     )
 
-    class _RemoteVlmConfig:
+    class _RemoteImageTextConfig:
         auto_map = {"AutoModelForImageTextToText": "modeling_custom.CustomVLM"}
+
+    class _RemoteVision2SeqConfig:
+        auto_map = {"AutoModelForVision2Seq": "modeling_custom.CustomV2S"}
 
     called: list[str] = []
 
-    class _FakeAutoVLM:
+    class _FakeAutoImageText:
         _model_mapping = {}
 
         @classmethod
         def from_config(cls, config, **kwargs):
-            called.append("vlm")
-            return SimpleNamespace(kind="vlm", config=config, kwargs=kwargs)
+            called.append("image_text")
+            return SimpleNamespace(kind="image_text", config=config, kwargs=kwargs)
+
+    class _FakeAutoVision2Seq:
+        _model_mapping = {}
+
+        @classmethod
+        def from_config(cls, config, **kwargs):
+            called.append("vision2seq")
+            return SimpleNamespace(kind="vision2seq", config=config, kwargs=kwargs)
 
     class _FakeAutoCausalLM:
         @classmethod
@@ -1140,15 +1151,10 @@ def test_load_model_for_conversion_selects_vlm_for_auto_map(monkeypatch):
             return SimpleNamespace(kind="causal", config=config, kwargs=kwargs)
 
     monkeypatch.setattr(
-        transformers.AutoConfig,
-        "from_pretrained",
-        staticmethod(lambda path, trust_remote_code=True: _RemoteVlmConfig()),
+        transformers, "AutoModelForImageTextToText", _FakeAutoImageText, raising=False
     )
     monkeypatch.setattr(
-        transformers, "AutoModelForImageTextToText", _FakeAutoVLM, raising=False
-    )
-    monkeypatch.setattr(
-        transformers, "AutoModelForVision2Seq", _FakeAutoVLM, raising=False
+        transformers, "AutoModelForVision2Seq", _FakeAutoVision2Seq, raising=False
     )
     monkeypatch.setattr(
         transformers, "AutoModelForCausalLM", _FakeAutoCausalLM, raising=False
@@ -1162,6 +1168,24 @@ def test_load_model_for_conversion_selects_vlm_for_auto_map(monkeypatch):
             "trust_remote_code": True,
         }
     )
+
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        staticmethod(lambda path, trust_remote_code=True: _RemoteImageTextConfig()),
+    )
     model = _load_model_for_conversion(model_cfg)
-    assert called == ["vlm"]
-    assert model.kind == "vlm"
+    assert called == ["image_text"]
+    assert model.kind == "image_text"
+
+    # A remote-code VLM declaring only AutoModelForVision2Seq dispatches to
+    # AutoModelForVision2Seq even when AutoModelForImageTextToText exists.
+    called.clear()
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        staticmethod(lambda path, trust_remote_code=True: _RemoteVision2SeqConfig()),
+    )
+    model_v2s = _load_model_for_conversion(model_cfg)
+    assert called == ["vision2seq"]
+    assert model_v2s.kind == "vision2seq"

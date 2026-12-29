@@ -162,110 +162,6 @@ class Fp32HeadLogProbs(torch.autograd.Function):
             yield slice(start, min(start + Fp32HeadLogProbs.CHUNK_ROWS, count))
 
 
-def response_logprobs_from_hidden(
-    hidden: torch.Tensor,
-    weight: torch.Tensor,
-    input_ids: torch.Tensor,
-    response_index: torch.Tensor,
-    temperature: float = 1.0,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Log-prob and entropy of the response tokens, without storing the logits.
-
-    ``response_index`` addresses ``input_ids``. The token at that position is
-    predicted by the hidden state one step earlier. A nonpositive index is
-    padding and both returned values there are zero.
-
-    Args:
-        hidden: Backbone states, ``[batch, sequence, hidden]``.
-        weight: ``lm_head`` weight, ``[vocab, hidden]``. Read inside the FSDP
-            forward so the gathered parameter, not a shard, is what this sees.
-        input_ids: Token ids, ``[batch, sequence]``.
-        response_index: Positions in ``input_ids``, ``[batch, responses]``.
-        temperature: Divides the fp32 logits. Training uses 1.
-
-    Returns:
-        Log-probs and entropy, each ``[batch, responses]`` in fp32.
-    """
-    valid = response_index > 0
-    log_probs = hidden.new_zeros(response_index.shape, dtype=torch.float32)
-    entropy = hidden.new_zeros(response_index.shape, dtype=torch.float32)
-    if not bool(valid.any()):
-        if torch.is_grad_enabled() and (hidden.requires_grad or weight.requires_grad):
-            zero_anchor = hidden.float().sum() * 0.0 + weight.float().sum() * 0.0
-            log_probs = log_probs + zero_anchor
-        return log_probs, entropy
-
-    batch_index = torch.arange(hidden.shape[0], device=hidden.device)[:, None]
-    predict_from = response_index.clamp(min=1) - 1
-    token_ids = input_ids.gather(1, response_index.clamp(min=1))
-    selected_hidden = hidden[batch_index, predict_from][valid]
-    selected_ids = token_ids[valid].unsqueeze(-1)
-    selected_log_probs, selected_entropy = Fp32HeadLogProbs.apply(
-        selected_hidden.to(dtype=weight.dtype),
-        weight,
-        selected_ids,
-        float(temperature),
-    )
-    log_probs[valid] = selected_log_probs[:, 0]
-    entropy[valid] = selected_entropy
-    return log_probs, entropy
-
-
-def response_logprobs_and_heads_from_hidden(
-    hidden: torch.Tensor,
-    weight: torch.Tensor,
-    input_ids: torch.Tensor,
-    response_index: torch.Tensor,
-    head_ids: torch.Tensor,
-    temperature: float = 1.0,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute response log-probs, entropy, and top-K head log-probs in one chunked fp32 GEMM.
-
-    Args:
-        hidden: Backbone states, ``[batch, sequence, hidden]``.
-        weight: ``lm_head`` weight, ``[vocab, hidden]``.
-        input_ids: Token ids, ``[batch, sequence]``.
-        response_index: Positions in ``input_ids``, ``[batch, responses]``.
-        head_ids: Sampler top-K head token ids, ``[batch, responses, K]``.
-        temperature: Divides the fp32 logits. Training uses 1.
-
-    Returns:
-        ``(log_probs, entropy, train_head_log_probs)`` in fp32 with shapes
-        ``[batch, responses]``, ``[batch, responses]``, and
-        ``[batch, responses, K]``.
-    """
-    valid = response_index > 0
-    k = int(head_ids.shape[-1])
-    log_probs = hidden.new_zeros(response_index.shape, dtype=torch.float32)
-    entropy = hidden.new_zeros(response_index.shape, dtype=torch.float32)
-    train_head_log_probs = hidden.new_zeros(
-        (*response_index.shape, k), dtype=torch.float32
-    )
-    if not bool(valid.any()):
-        if torch.is_grad_enabled() and (hidden.requires_grad or weight.requires_grad):
-            zero_anchor = hidden.float().sum() * 0.0 + weight.float().sum() * 0.0
-            log_probs = log_probs + zero_anchor
-        return log_probs, entropy, train_head_log_probs
-
-    batch_index = torch.arange(hidden.shape[0], device=hidden.device)[:, None]
-    predict_from = response_index.clamp(min=1) - 1
-    token_ids = input_ids.gather(1, response_index.clamp(min=1))
-    selected_hidden = hidden[batch_index, predict_from][valid]
-    selected_target = token_ids[valid].unsqueeze(-1)
-    selected_heads = head_ids[valid].to(device=selected_target.device, dtype=torch.long)
-    combined_ids = torch.cat([selected_target, selected_heads], dim=-1)
-    combined_log_probs, selected_entropy = Fp32HeadLogProbs.apply(
-        selected_hidden.to(dtype=weight.dtype),
-        weight,
-        combined_ids,
-        float(temperature),
-    )
-    log_probs[valid] = combined_log_probs[:, 0]
-    entropy[valid] = selected_entropy
-    train_head_log_probs[valid] = combined_log_probs[:, 1:]
-    return log_probs, entropy, train_head_log_probs
-
-
 def _chunked_fp32_logprobs_no_grad(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -407,15 +303,12 @@ def forward_chunked_fp32_head(
         captured_hidden.append(_extract_hidden_states(output))
 
     def _slice_empty_lm_head_input(_module, args):
-        # Guarantee lm_head never materializes [B, S, V] logits even on models
-        # whose forward() ignores logits_to_keep.
-        if (
-            args
-            and torch.is_tensor(args[0])
-            and args[0].ndim >= 2
-            and args[0].shape[1] > 0
-        ):
-            return (args[0][:, :0, :], *args[1:])
+        # Guarantee lm_head never materializes [B, S, V] / [N, V] logits even
+        # on models whose forward() ignores logits_to_keep or flattens hidden states.
+        if args and torch.is_tensor(args[0]) and args[0].ndim >= 2:
+            seq_dim = args[0].ndim - 2
+            if args[0].shape[seq_dim] > 0:
+                return (args[0].narrow(seq_dim, 0, 0), *args[1:])
         return None
 
     def _chunked_head_hook(_module, _args, _output):
@@ -496,9 +389,12 @@ def forward_chunked_fp32_head(
     # Call the root module so FSDP2 unshards root-level parameters (final
     # norm and lm_head) and attaches pre-/post-backward hooks to the returned
     # chunked logprob tensors, while never allocating [B, S, V] logits.
+    # Register _chunked_head_hook with prepend=True so it runs before FSDP2's
+    # _post_forward when lm_head is itself an FSDPModule (keeping lm_head.weight
+    # unsharded and letting FSDP2 attach backward hooks to the chunked outputs).
     backbone_hook = backbone.register_forward_hook(_capture_backbone)
     head_pre_hook = lm_head.register_forward_pre_hook(_slice_empty_lm_head_input)
-    head_hook = lm_head.register_forward_hook(_chunked_head_hook)
+    head_hook = lm_head.register_forward_hook(_chunked_head_hook, prepend=True)
     offload_ctx = (
         activation_offload_context
         if activation_offload_context is not None
