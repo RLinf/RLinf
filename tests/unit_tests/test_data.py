@@ -4012,9 +4012,10 @@ def test_lingbotvlav2_sft_future_targets_require_future_images(align_params):
         build_lingbotvlav2_sft_dataset(cfg, "robotwin.txt", training_config)
 
 
-def test_offline_lerobot_export_reuses_canonical_frame_conversion():
-    collector = object.__new__(CollectEpisode)
-    collector.num_envs = 1
+def test_offline_lerobot_export_reuses_canonical_frame_conversion(tmp_path):
+    collector = CollectEpisode(
+        SimpleNamespace(num_envs=1), save_dir=str(tmp_path), num_envs=1
+    )
     buffer = {
         "observations": [
             {
@@ -4207,13 +4208,14 @@ def test_lerobot_only_collector_does_not_build_replay_trajectories(probe_pool):
     wg.run_scenario(cfg, _scenario).wait()
 
 
-def test_lerobot_frame_keeps_last_substep_of_flattened_intervene_chunk():
+def test_lerobot_frame_keeps_last_substep_of_flattened_intervene_chunk(tmp_path):
     action_dim = 20
     chunk = 20
     policy = np.arange(action_dim, dtype=np.float32)
     expert = np.arange(chunk * action_dim, dtype=np.float32) + 100
-    collector = object.__new__(CollectEpisode)
-    collector.num_envs = 1
+    collector = CollectEpisode(
+        SimpleNamespace(num_envs=1), save_dir=str(tmp_path), num_envs=1
+    )
     buffer = {
         "observations": [{"state": np.zeros(32, dtype=np.float32)}],
         "actions": [policy],
@@ -7301,22 +7303,42 @@ def _build_reward_loaders(
     world_size: int,
     val_check_interval: int,
 ):
-    """Run ``FSDPRewardWorker.build_dataloader`` as rank 0 without launching it."""
-    worker = object.__new__(FSDPRewardWorker)
-    worker.cfg = OmegaConf.create(
+    """Run ``FSDPRewardWorker`` initialization locally to build its dataloaders."""
+    from testing_workers import (
+        local_cpu_fsdp_env,
+        local_worker_env,
+        make_fsdp_model_manager_cfg,
+    )
+
+    actor_cfg = make_fsdp_model_manager_cfg(
+        {
+            "micro_batch_size": micro_batch_size,
+            "global_batch_size": micro_batch_size,
+        }
+    )
+    cfg = OmegaConf.create(
         {
             "data": {
                 "train_data_paths": str(train_path),
                 "val_data_paths": str(val_path),
                 "num_workers": 0,
             },
-            "actor": {"micro_batch_size": micro_batch_size},
+            "actor": actor_cfg,
             "runner": {"val_check_interval": val_check_interval},
         }
     )
-    worker._world_size = world_size
-    worker._rank = 0
-    return worker.build_dataloader()
+    with (
+        local_cpu_fsdp_env(rank=0, world_size=1),
+        local_worker_env(
+            group_name="RewardGroup", rank=0, world_size=1, cpu_torch=True
+        ),
+    ):
+        worker = FSDPRewardWorker(cfg)
+    worker._port_lock.close()
+    if world_size != 1:
+        worker._world_size = world_size
+        return worker.build_dataloader()
+    return worker.data_loader, worker.val_loader
 
 
 @pytest.mark.parametrize(

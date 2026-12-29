@@ -43,7 +43,6 @@ channel worker or the shared stack.
 """
 
 import asyncio
-import contextvars
 import importlib.util
 import io
 import json
@@ -681,15 +680,18 @@ def _make_http_proxy(
 
 
 def _make_worker(worker_cls, verify, base_url):
-    """A loop worker built without Worker.__init__, set up against the
-    session server at ``base_url``.
+    """Build a local loop worker via ``AgentLoopWorker.__init__`` and bind it to ``base_url``."""
+    from unittest import mock
 
-    return_logprobs starts as AgentLoopWorker.__init__ sets it, and
-    init_worker applies the session server rule: with ``verify`` off, the
-    worker must not ask for agent-side logprobs.
-    """
+    from testing_workers import local_worker_env
+
+    import rlinf.workers.agent.agent_loop as agent_loop_mod
+
     cfg = OmegaConf.create(
         {
+            "runner": {"task_type": "agent"},
+            "rollout": {"model": {"model_path": "unused", "trust_remote_code": False}},
+            "agentloop": {"print_outputs": False},
             "algorithm": {"group_size": GROUP_SIZE, "recompute_logprobs": False},
             "session_server": {"enable": False, "verify_assembly": verify},
         }
@@ -699,17 +701,14 @@ def _make_worker(worker_cls, verify, base_url):
     # actor and rollout config these tests do not build.
     cfg = validate_session_server_cfg(cfg)
     cfg.session_server.enable = True
-    worker = worker_cls.__new__(worker_cls)
-    worker.print_outputs = False
-    worker.cfg = cfg
-    worker.return_logprobs = not cfg.algorithm.recompute_logprobs
+    with (
+        local_worker_env(group_name="AgentLoopGroup", rank=0),
+        mock.patch.object(agent_loop_mod, "hf_tokenizer", lambda *a, **kw: None),
+    ):
+        worker = worker_cls(cfg, SimpleNamespace())
+    worker._port_lock.close()
     worker.extra_keys_turn = None
     worker.extra_keys_traj = None
-    worker._rank = 0
-    worker._cluster_node_rank = 0
-    worker._session_binding = contextvars.ContextVar(
-        "rlinf_agent_session_binding", default=None
-    )
     worker.init_worker(
         None,
         None,
@@ -3133,7 +3132,6 @@ class TestVoidCleanup:
         """Voiding drops each session's turns, prefix, chat conversation and
         declared verdict state, and the group's verification reference, so a
         discarded group holds no token buffers until its record expires."""
-        entry = AgenticEntry.__new__(AgenticEntry)
         recorded = []
 
         async def record_discard(group_id, reason):
@@ -3147,12 +3145,29 @@ class TestVoidCleanup:
                 del group_id
                 return None
 
-        from rlinf.workers.rollout.session_server.media_store import SessionMediaStore
-
-        entry._groups = {}
-        entry._metrics = {}
-        entry._media_store = SessionMediaStore()
-        entry._retained_history_bytes = 0
+        cfg = validate_session_server_cfg(
+            OmegaConf.create(
+                {
+                    "runner": {"seq_length": 64},
+                    "rollout": {
+                        "return_logprobs": False,
+                        "router": {"max_idle_secs": 60.0},
+                    },
+                    "algorithm": {"group_size": 1},
+                    "session_server": {"enable": False},
+                }
+            )
+        )
+        entry = AgenticEntry(
+            cfg,
+            rank=0,
+            select_backend_client=lambda _idx=None: None,
+            get_min_loaded_version=lambda: 0,
+            record_forward=lambda _dt, _tok: None,
+            fail_serving=lambda _ctx, _exc: None,
+            metrics={},
+            sampling_params={},
+        )
         entry._report_discard = record_discard
         entry._payload_writer = _Writer()
 
@@ -3541,7 +3556,7 @@ def test_session_server_group_get_proxy_collects_endpoints():
             resp_channel=resp_ch,
         ),
     ]
-    group = SessionServerGroup.__new__(SessionServerGroup)
+    group = SessionServerGroup(SessionServerWorker, (), {})
     group.get_endpoint_spec = lambda: SimpleNamespace(wait=lambda: specs)
     proxy = group.get_proxy()
     assert isinstance(proxy, ChannelSessionProxy)
@@ -13715,8 +13730,7 @@ class TestTieredPayloadOffload:
         from collections import defaultdict
         from types import SimpleNamespace
 
-        from rlinf.runners.async_agent_runner import AsyncAgentRunner
-        from rlinf.utils.runner_utils import CheckpointManager
+        from testing_workers import build_local_async_agent_runner
 
         class _NoopTimer:
             def __call__(self, _name):
@@ -13727,33 +13741,65 @@ class TestTieredPayloadOffload:
 
         for fail_in_stop_rollouts in (False, True):
             events: list[str] = []
-            runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
-            runner._checkpoint_manager = CheckpointManager()
-            runner.global_steps = 0
-            runner.max_steps = 1
+            if fail_in_stop_rollouts:
+                rollout_buffer = SimpleNamespace(
+                    set_loaded_versions=lambda v: SimpleNamespace(wait=lambda: None),
+                    run_continuously=lambda **kw: "buf_h",
+                    release_batch=lambda version: SimpleNamespace(wait=lambda: None),
+                    get_metrics=lambda: SimpleNamespace(
+                        wait=lambda: [defaultdict(int)]
+                    ),
+                )
+                actor = SimpleNamespace(
+                    run_training=lambda **kw: SimpleNamespace(
+                        consume_duration=lambda: 0.0
+                    )
+                )
+                agent_loop = SimpleNamespace(
+                    _workers=[None],
+                    run_agentloop_rollout_continuously=lambda **kw: "agent_h",
+                    pop_idle_stats=lambda: SimpleNamespace(wait=lambda: []),
+                    num_inflight_groups=lambda: SimpleNamespace(wait=lambda: [0]),
+                )
+            else:
+                rollout_buffer = SimpleNamespace(
+                    set_loaded_versions=lambda v: SimpleNamespace(wait=lambda: None),
+                    run_continuously=lambda **kw: "buf_h",
+                    release_batch=lambda version: (_ for _ in ()).throw(
+                        RuntimeError("boom")
+                    ),
+                )
+                actor = None
+                agent_loop = SimpleNamespace(
+                    _workers=[None],
+                    run_agentloop_rollout_continuously=lambda **kw: "agent_h",
+                )
+
+            runner = build_local_async_agent_runner(
+                {
+                    "runner": {
+                        "val_check_interval": -1,
+                        "save_interval": -1,
+                        "max_steps": 1,
+                    },
+                    "algorithm": {"n_minibatches": 1},
+                },
+                rollout=SimpleNamespace(
+                    rollout_serverless=lambda *a, **kw: "rollout_h"
+                ),
+                actor=actor,
+                agent_loop=agent_loop,
+                rollout_buffer=rollout_buffer,
+                metric_logger=SimpleNamespace(
+                    log=lambda *a, **kw: None, finish=lambda: None
+                ),
+            )
             runner.run_timer = SimpleNamespace(
                 start_time=lambda: None, is_finished=lambda: False
             )
             runner.timer = _NoopTimer()
-            runner._rollout_loaded_versions = {0: 0}
-            runner._session_server = None
-            runner._session_payload_channels = []
-            runner.solid_rollouts = {}
-            runner.tool_workers = []
-            runner.generate_input_channel = None
-            runner.generate_output_channel = None
-            runner.dataloader_channel = None
-            runner.agent_output_channel = None
-            runner.agent_metric_channel = None
-            runner.rollout_channel = None
-            runner.metric_logger = SimpleNamespace(
-                log=lambda *a, **kw: None, finish=lambda: None
-            )
             runner._sync_weights_for_instances = lambda **kw: None
             runner._push_loaded_versions_to_session_servers = lambda: None
-            runner.rollout = SimpleNamespace(
-                rollout_serverless=lambda *a, **kw: "rollout_h"
-            )
             runner._stop_resident_workers = lambda a, b: events.append("stop_residents")
 
             def _stop_rollouts_spy(raise_err=fail_in_stop_rollouts, log=events):
@@ -13764,46 +13810,12 @@ class TestTieredPayloadOffload:
             runner._stop_rollouts = _stop_rollouts_spy
 
             if fail_in_stop_rollouts:
-                runner.cfg = OmegaConf.create(
-                    {
-                        "runner": {"val_check_interval": -1, "save_interval": -1},
-                        "algorithm": {"n_minibatches": 1},
-                    }
-                )
-                runner.rollout_buffer = SimpleNamespace(
-                    set_loaded_versions=lambda v: SimpleNamespace(wait=lambda: None),
-                    run_continuously=lambda **kw: "buf_h",
-                    release_batch=lambda version: SimpleNamespace(wait=lambda: None),
-                    get_metrics=lambda: SimpleNamespace(
-                        wait=lambda: [defaultdict(int)]
-                    ),
-                )
-                runner.actor = SimpleNamespace(
-                    run_training=lambda **kw: SimpleNamespace(
-                        consume_duration=lambda: 0.0
-                    )
-                )
                 runner._wait_actor = lambda *a, **kw: [({}, [{}])]
-                runner.agent_loop = SimpleNamespace(
-                    run_agentloop_rollout_continuously=lambda **kw: "agent_h",
-                    pop_idle_stats=lambda: SimpleNamespace(wait=lambda: []),
-                    num_inflight_groups=lambda: SimpleNamespace(wait=lambda: [0]),
-                )
                 runner.get_agent_metrics = lambda: {}
                 with pytest.raises(RuntimeError, match="teardown_err"):
                     runner.run()
                 assert events == ["stop_residents", "stop_rollouts"]
             else:
-                runner.rollout_buffer = SimpleNamespace(
-                    set_loaded_versions=lambda v: SimpleNamespace(wait=lambda: None),
-                    run_continuously=lambda **kw: "buf_h",
-                    release_batch=lambda version: (_ for _ in ()).throw(
-                        RuntimeError("boom")
-                    ),
-                )
-                runner.agent_loop = SimpleNamespace(
-                    run_agentloop_rollout_continuously=lambda **kw: "agent_h"
-                )
                 with pytest.raises(RuntimeError, match="boom"):
                     runner.run()
                 assert events == ["stop_residents", "stop_rollouts"]

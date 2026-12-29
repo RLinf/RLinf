@@ -1421,32 +1421,33 @@ def build_local_cluster(
     return cluster
 
 
-def build_local_worker(
-    worker_cls: type = Worker,
+@contextlib.contextmanager
+def local_worker_env(
     *,
     group_name: str = "TestWorker",
     rank: int = 0,
     world_size: int = 1,
-    worker_manager: Any = None,
-    rendezvous: Any = None,
     collective_config: Any = None,
     node_ip: str = "127.0.0.1",
-    unique_id: str | None = None,
-    generation: int = 0,
-    logger: Any = None,
+    cpu_torch: bool = False,
 ):
-    """Construct a real ``Worker`` locally via ``Worker.__init__`` without Ray."""
+    """Run any ``Worker`` or ``Worker`` subclass constructor locally without Ray.
+
+    Fakes only external cluster/Ray/thread/signal boundaries so ``Worker.__init__``
+    and every subclass ``__init__`` run their full initialization contract.
+    """
     import sys
 
     import ray as ray_mod
 
     import rlinf.scheduler.worker.worker as worker_mod
     from rlinf.scheduler.cluster.node import NodeGroupInfo, NodeInfo
-    from rlinf.scheduler.hardware import AcceleratorType
+    from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
     from rlinf.scheduler.manager import (
         CommandManager,
         ConnectionManager,
         DeviceLockManager,
+        WorkerInfo,
         WorkerManager,
     )
     from rlinf.scheduler.worker.worker import WorkerAddress
@@ -1462,6 +1463,10 @@ def build_local_worker(
         for key in (
             "CLUSTER_NAMESPACE",
             "CLUSTER_NODE_RANK",
+            "WORKER_NAME",
+            "RANK",
+            "WORLD_SIZE",
+            "ISOLATE_ACCELERATOR",
             "ACCELERATOR_TYPE",
             "ACCELERATOR_MODEL",
             "LOCAL_ACCELERATOR_RANK",
@@ -1469,6 +1474,8 @@ def build_local_worker(
             "NODE_LOCAL_WORLD_SIZE",
             "NODE_GROUP_LABEL",
             "LOCAL_HARDWARE_RANKS",
+            "MASTER_ADDR",
+            "MASTER_PORT",
         )
     }
 
@@ -1493,7 +1500,27 @@ def build_local_worker(
     local_cluster = build_local_cluster(
         [local_node], [local_group], cluster_cfg=local_cluster_cfg
     )
-    local_wm = _LocalManagerProxy(WorkerManager(start_liveness_thread=False))
+    raw_wm = WorkerManager(start_liveness_thread=False)
+    if rank != 0:
+        master_addr = WorkerAddress(group_name, 0)
+        raw_wm.register_worker(
+            master_addr,
+            WorkerInfo(
+                address=master_addr,
+                actor_name=master_addr.get_name(),
+                rank=0,
+                group_world_size=world_size,
+                cluster_node_rank=0,
+                accelerator_type=AcceleratorType.NO_ACCEL,
+                accelerator_model="",
+                accelerator_rank=-1,
+                node_ip=node_ip,
+                node_port=29500,
+                available_accelerators=[],
+                hardware_infos=[],
+            ),
+        )
+    local_wm = _LocalManagerProxy(raw_wm)
     local_cm = _LocalManagerProxy(ConnectionManager())
 
     had_cluster_instance = hasattr(Cluster, "_instance")
@@ -1501,6 +1528,10 @@ def build_local_worker(
 
     os.environ["CLUSTER_NAMESPACE"] = prev_namespace
     os.environ["CLUSTER_NODE_RANK"] = "0"
+    os.environ["WORKER_NAME"] = f"{group_name}:{rank}"
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["ISOLATE_ACCELERATOR"] = "1"
     os.environ["ACCELERATOR_TYPE"] = str(AcceleratorType.NO_ACCEL.value)
     os.environ["ACCELERATOR_MODEL"] = ""
     os.environ["LOCAL_ACCELERATOR_RANK"] = "-1"
@@ -1511,41 +1542,71 @@ def build_local_worker(
 
     try:
         Cluster._instance = local_cluster
-        with (
-            patch.object(ray_mod, "is_initialized", lambda: True),
-            patch.object(ray_mod.util, "get_node_ip_address", lambda: node_ip),
-            patch.object(worker_mod.signal, "signal", lambda *a, **kw: None),
-            patch.object(worker_mod.threading, "Thread", _NoOpThread),
-            patch.object(
-                DeviceLockManager,
-                "get_proxy",
-                classmethod(lambda _cls, no_wait=False: None),
-            ),
-            patch.object(
-                WorkerManager,
-                "get_proxy",
-                classmethod(lambda _cls, no_wait=False: local_wm),
-            ),
-            patch.object(
-                ConnectionManager,
-                "get_proxy",
-                classmethod(lambda _cls, no_wait=False: local_cm),
-            ),
-            patch.object(
-                CommandManager,
-                "get_proxy",
-                classmethod(
-                    lambda _cls, no_wait=False: SimpleNamespace(
-                        register_worker=lambda *a, **kw: None,
-                    )
+        cpu_patches = (
+            [
+                patch.object(
+                    AcceleratorUtil,
+                    "get_device_type",
+                    classmethod(lambda _cls, _acc: "cpu"),
                 ),
-            ),
-        ):
-            worker = worker_cls(
-                parent_address=WorkerAddress(group_name, []),
-                world_size=world_size,
-                rank=rank,
+                patch.object(
+                    AcceleratorUtil,
+                    "get_torch_platform",
+                    classmethod(lambda _cls, _acc: CpuTorchPlatform()),
+                ),
+            ]
+            if cpu_torch
+            else []
+        )
+        with contextlib.ExitStack() as stack:
+            for p in cpu_patches:
+                stack.enter_context(p)
+            stack.enter_context(patch.object(ray_mod, "is_initialized", lambda: True))
+            stack.enter_context(
+                patch.object(ray_mod, "get_actor", lambda *a, **kw: object())
             )
+            stack.enter_context(
+                patch.object(ray_mod.util, "get_node_ip_address", lambda: node_ip)
+            )
+            stack.enter_context(
+                patch.object(worker_mod.signal, "signal", lambda *a, **kw: None)
+            )
+            stack.enter_context(
+                patch.object(worker_mod.threading, "Thread", _NoOpThread)
+            )
+            stack.enter_context(
+                patch.object(
+                    DeviceLockManager,
+                    "get_proxy",
+                    classmethod(lambda _cls, no_wait=False: None),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    WorkerManager,
+                    "get_proxy",
+                    classmethod(lambda _cls, no_wait=False: local_wm),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    ConnectionManager,
+                    "get_proxy",
+                    classmethod(lambda _cls, no_wait=False: local_cm),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    CommandManager,
+                    "get_proxy",
+                    classmethod(
+                        lambda _cls, no_wait=False: SimpleNamespace(
+                            register_worker=lambda *a, **kw: None,
+                        )
+                    ),
+                )
+            )
+            yield local_wm, local_cm
     finally:
         if had_cluster_instance:
             Cluster._instance = saved_cluster_instance
@@ -1563,6 +1624,37 @@ def build_local_worker(
             else:
                 os.environ[key] = value
 
+
+def build_local_worker(
+    worker_cls: type = Worker,
+    *,
+    group_name: str = "TestWorker",
+    rank: int = 0,
+    world_size: int = 1,
+    worker_manager: Any = None,
+    rendezvous: Any = None,
+    collective_config: Any = None,
+    node_ip: str = "127.0.0.1",
+    unique_id: str | None = None,
+    generation: int = 0,
+    logger: Any = None,
+):
+    """Construct a real ``Worker`` locally via ``Worker.__init__`` without Ray."""
+    from rlinf.scheduler.worker.worker import WorkerAddress
+
+    with local_worker_env(
+        group_name=group_name,
+        rank=rank,
+        world_size=world_size,
+        collective_config=collective_config,
+        node_ip=node_ip,
+    ):
+        worker = worker_cls(
+            parent_address=WorkerAddress(group_name, []),
+            world_size=world_size,
+            rank=rank,
+        )
+
     worker._port_lock.close()
     worker.torch_device_type = "cpu"
     worker.torch_platform = CpuTorchPlatform()
@@ -1576,6 +1668,98 @@ def build_local_worker(
     if logger is not None:
         worker._logger = logger
     return worker
+
+
+def build_local_sft_runner(
+    cfg: Any,
+    *,
+    actor: Any,
+    metric_logger: Any = None,
+):
+    """Construct a real ``SFTRunner`` locally without initializing external loggers."""
+    import rlinf.runners.sft_runner as sft_runner_mod
+    from rlinf.runners.sft_runner import SFTRunner
+
+    with patch.object(sft_runner_mod, "MetricLogger", lambda _cfg: metric_logger):
+        return SFTRunner(cfg=cfg, actor=actor)
+
+
+def build_local_async_agent_runner(
+    cfg: dict[str, Any] | DictConfig | None = None,
+    *,
+    placement: Any = None,
+    train_dataset: Any = None,
+    val_dataset: Any = None,
+    rollout: Any = None,
+    actor: Any = None,
+    agent_loop: Any = None,
+    rollout_buffer: Any = None,
+    metric_logger: Any = None,
+    **kwargs: Any,
+):
+    """Construct a real ``AsyncAgentRunner`` locally without creating Ray channels."""
+    import rlinf.runners.reasoning_runner as reasoning_runner_mod
+    from rlinf.runners.async_agent_runner import AsyncAgentRunner
+
+    base_cfg = OmegaConf.create(
+        {
+            "cluster": {},
+            "runner": {
+                "output_dir": "/tmp/rlinf_async_agent_test",
+                "experiment_name": "test_async_agent",
+                "max_epochs": 1,
+                "max_steps": 1,
+                "val_check_interval": -1,
+                "save_interval": -1,
+                "max_ckpt_to_keep": None,
+            },
+            "data": {
+                "rollout_batch_size": 1,
+                "val_rollout_batch_size": None,
+                "num_workers": 0,
+                "shuffle": False,
+            },
+            "algorithm": {
+                "kl_beta": 0.0,
+                "recompute_logprobs": False,
+                "n_minibatches": 1,
+                "group_size": 1,
+            },
+            "rollout": {
+                "pause_mode": "sync",
+            },
+        }
+    )
+    full_cfg = OmegaConf.merge(base_cfg, cfg) if cfg is not None else base_cfg
+    if placement is None:
+        placement = SimpleNamespace(
+            is_disaggregated=True,
+            is_pipeline=False,
+            rollout_num_model_instances=1,
+            rollout_nnodes_per_model_instance=1,
+        )
+    if train_dataset is None:
+        train_dataset = [{"prompt": [1]}]
+    if agent_loop is None:
+        agent_loop = SimpleNamespace(_workers=[None])
+
+    with (
+        patch.object(Channel, "create", staticmethod(lambda *a, **kw: None)),
+        patch.object(reasoning_runner_mod, "MetricLogger", lambda _cfg: metric_logger),
+    ):
+        return AsyncAgentRunner(
+            cfg=full_cfg,
+            placement=placement,
+            train_dataset=train_dataset,
+            val_dataset=val_dataset,
+            rollout=rollout,
+            inference=None,
+            actor=actor,
+            reward=None,
+            agent_loop=agent_loop,
+            rollout_buffer=rollout_buffer,
+            **kwargs,
+        )
 
 
 def build_local_hf_rollout_worker(

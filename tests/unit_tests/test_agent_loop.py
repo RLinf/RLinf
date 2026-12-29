@@ -262,10 +262,10 @@ class TestGetAgentMetrics:
 
     @staticmethod
     def _make_runner():
-        pytest.importorskip("megatron.core")
-        from rlinf.runners.async_agent_runner import AsyncAgentRunner
+        pytest.importorskip("pandas")
+        from testing_workers import build_local_async_agent_runner
 
-        runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
+        runner = build_local_async_agent_runner()
         runner.agent_metric_channel = _QueueChannel()
         return runner
 
@@ -676,10 +676,10 @@ class TestSyncWeightsInstanceSubset:
 
     def test_instance_subset_rejected(self):
         """Passing instance ids fails: the actor pushes to all instances."""
-        pytest.importorskip("megatron.core")
-        from rlinf.runners.async_agent_runner import AsyncAgentRunner
+        pytest.importorskip("pandas")
+        from testing_workers import build_local_async_agent_runner
 
-        runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
+        runner = build_local_async_agent_runner()
         try:
             runner._sync_weights_for_instances(version=0, instance_ids={0})
             raise AssertionError("expected the sync to fail")
@@ -995,7 +995,6 @@ def test_agent_http_clients_use_pooled_http_client(monkeypatch):
         AsyncSearchClient as WideSeekSearchClient,
     )
     from rlinf.agents.wideseek_r1.wideseek_r1 import WideSeekR1AgentLoopWorker
-    from rlinf.utils.http_client import InferenceHTTPClient
 
     monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
@@ -1051,8 +1050,28 @@ def test_agent_http_clients_use_pooled_http_client(monkeypatch):
         await web.TCPSite(runner, "127.0.0.1", 0).start()
         port = runner.addresses[0][1]
 
+        from testing_workers import local_worker_env
+
+        import rlinf.workers.agent.agent_loop as agent_loop_mod
+
         cfg = OmegaConf.create(
             {
+                "runner": {"task_type": "agent", "seq_length": 128},
+                "data": {"max_prompt_length": 64},
+                "rollout": {
+                    "model": {"model_path": "unused", "trust_remote_code": False},
+                    "use_fixed_worker": False,
+                },
+                "algorithm": {"recompute_logprobs": False},
+                "agentloop": {
+                    "print_outputs": False,
+                    "toolcall_parser": "wideseek_r1-qwen",
+                    "use_llm_judge": True,
+                    "use_local_judge": False,
+                    "llm_ip": "127.0.0.1",
+                    "llm_port": port,
+                    "llm_type": "qwen3-judge",
+                },
                 "tools": {
                     "search": {"server_addr": f"127.0.0.1:{port}", "topk": 2},
                     "codejudge": {
@@ -1060,23 +1079,18 @@ def test_agent_http_clients_use_pooled_http_client(monkeypatch):
                         "host_port": port,
                         "concurrency_limit": 4,
                     },
-                }
+                },
             }
         )
         search_r1 = SearchR1Client(cfg)
         wideseek = WideSeekSearchClient(cfg)
-        http_worker = HttpToolWorker.__new__(HttpToolWorker)
-        http_worker._http_clients = {}
-        http_worker.concurrency_limit = 4
-        http_worker.active_tasks = set()
-        http_worker.request_processor_task = None
-        http_worker._logger = None
-        http_worker._stacklevel = 1
-        http_worker.is_running = False
-        ws_agent = WideSeekR1AgentLoopWorker.__new__(WideSeekR1AgentLoopWorker)
-        ws_agent._agentloop_task = None
-        ws_agent.llm_type = "qwen3-judge"
-        ws_agent.sgl_client = InferenceHTTPClient(f"http://127.0.0.1:{port}")
+        monkeypatch.setattr(agent_loop_mod, "hf_tokenizer", lambda *a, **kw: None)
+        with local_worker_env(group_name="HttpTool", rank=0):
+            http_worker = HttpToolWorker(cfg)
+        http_worker._port_lock.close()
+        with local_worker_env(group_name="WideSeek", rank=0):
+            ws_agent = WideSeekR1AgentLoopWorker(cfg, SimpleNamespace())
+        ws_agent._port_lock.close()
         try:
             r1 = await search_r1.query_async({"queries": ["q1"]})
             assert r1[0]["documents"] == ["doc for q1"]

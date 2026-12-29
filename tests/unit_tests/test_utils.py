@@ -390,15 +390,13 @@ def test_graph_manager_rejects_unsupported_devices_before_initialization():
         CUDAGraphManager(device=torch.device("cpu"))
 
 
-def test_graph_manager_destroy_named_graph_keeps_shared_pool_until_empty():
+def test_graph_manager_destroy_named_graph_keeps_shared_pool_until_empty(monkeypatch):
     from rlinf.utils.cuda_graph import CUDAGraphManager
 
     pool = object()
-    manager = object.__new__(CUDAGraphManager)
-    manager.backend = SimpleNamespace(
-        synchronize=lambda: None,
-        empty_cache=lambda: None,
-    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    manager = CUDAGraphManager(device=torch.device("cuda:0"), create_graph_pool=False)
     manager.graphs = {"g1": object(), "g2": object()}
     manager.graph_pool = pool
 

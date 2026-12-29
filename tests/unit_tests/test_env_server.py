@@ -2557,8 +2557,6 @@ def test_maniskill_offload_forwarding_worker_info_serialization_and_resolve_env_
 def test_lock_free_ttl_reap_displaced_fork_close_recursive_fork_and_tainted_container(
     tmp_path: Path, monkeypatch
 ):
-    from types import SimpleNamespace
-
     from rlinf.envs.serving.cluster import EnvServerShardWorker
 
     # 1. TTL expiry on a wedged physical slot interrupts via request_stop() and closes
@@ -2680,16 +2678,8 @@ def test_lock_free_ttl_reap_displaced_fork_close_recursive_fork_and_tainted_cont
 
     # F6: EnvServerShardWorker.start_shard() injects shard rank via ShardConfig/WrapperContext
     # without mutating spec.
-    w = object.__new__(EnvServerShardWorker)
-    w._rank = 2
-    w._world_size = 3
-    w._worker_info = SimpleNamespace(node_ip="127.0.0.1")
-    w._server = None
-    w._loop = None
-    w._thread = None
-    monkeypatch.setattr(
-        EnvServerShardWorker, "has_accelerator", property(lambda _s: False)
-    )
+    from testing_workers import local_worker_env
+
     spec = {
         "manifest": EnvManifest(
             name="shard_rank_test",
@@ -2709,7 +2699,9 @@ def test_lock_free_ttl_reap_displaced_fork_close_recursive_fork_and_tainted_cont
             }
         ],
     }
-    w._shard_spec = spec
+    with local_worker_env(group_name="EnvShard", rank=2, world_size=3):
+        w = EnvServerShardWorker(spec)
+    w._port_lock.close()
     try:
         info = w.start_shard()
         assert info["rank"] == 2
@@ -11171,9 +11163,14 @@ def test_realworld_env_request_stop_interrupts_chunk_step() -> None:
     finally:
         env_mid.close()
 
+    class _PartialRealWorldEnv(RealWorldEnv):
+        def __init__(self, inner: Any) -> None:
+            self.env = inner
+
     partial_closed: list[str] = []
-    partial_env = object.__new__(RealWorldEnv)
-    partial_env.env = SimpleNamespace(close=lambda: partial_closed.append("closed"))
+    partial_env = _PartialRealWorldEnv(
+        SimpleNamespace(close=lambda: partial_closed.append("closed"))
+    )
     partial_env.close()
     partial_env.close()
     assert partial_closed == ["closed"]

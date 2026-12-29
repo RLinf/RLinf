@@ -3001,45 +3001,45 @@ def test_online_rollout_and_router_workers_http_server_routes():
     from types import SimpleNamespace
 
     import aiohttp
+    from omegaconf import OmegaConf
+    from testing_workers import local_worker_env
 
-    from rlinf.scheduler import HTTPClient, HTTPServer
+    import rlinf.workers.rollout.server.online_router_worker as online_router_mod
+    import rlinf.workers.rollout.server.server_rollout_worker as server_rollout_mod
+    from rlinf.scheduler import HTTPClient
     from rlinf.workers.rollout.server.online_router_worker import OnlineRouterWorker
-    from rlinf.workers.rollout.server.server_rollout_worker import (
-        ServerRolloutWorker,
-        TrainingDataStorage,
-    )
+    from rlinf.workers.rollout.server.server_rollout_worker import ServerRolloutWorker
 
     async def _run():
         # 1. ServerRolloutWorker /api/training/submit over HTTPServer
-        rollout_w = ServerRolloutWorker.__new__(ServerRolloutWorker)
-        rollout_w._server_host = "127.0.0.1"
-        rollout_w._server_port = 0
-        rollout_w._http_server_name = "tracking_rollout"
-        rollout_w._http_server = None
-        rollout_w._server_started = False
-        rollout_w._data_source = asyncio.Queue()
-        rollout_w._storage = TrainingDataStorage({"enabled": False})
-        rollout_w._track_data_enable = True
-        rollout_w._http_servers = {}
-        rollout_w.log_info = lambda _msg: None
-        rollout_w.log_debug = lambda _msg: None
-
-        def _make_local_server(
-            name, *, host="127.0.0.1", port=0, register=False, **_kw
+        rollout_cfg = OmegaConf.create(
+            {
+                "rollout": {"model": {"model_path": "unused"}},
+                "rollout_server": {
+                    "tracking_rollout": {
+                        "host": "127.0.0.1",
+                        "port": 0,
+                        "enable_dummy_data": False,
+                    }
+                },
+                "algorithm": {
+                    "sampling_params": {"max_new_tokens": 16},
+                    "group_size": 1,
+                },
+                "data": {"rollout_batch_size": 1},
+            }
+        )
+        with (
+            local_worker_env(group_name="TrackingRollout", rank=0),
+            mock.patch.object(
+                server_rollout_mod.AutoTokenizer,
+                "from_pretrained",
+                return_value=SimpleNamespace(),
+            ),
         ):
-            del register
-            srv = HTTPServer(host=host, port=port)
-            rollout_w._http_servers[name] = srv
-            return srv
-
-        async def _close_local_server(name):
-            srv = rollout_w._http_servers.pop(name, None)
-            if srv is not None:
-                await srv.close()
-
-        rollout_w.create_http_server = _make_local_server
-        rollout_w.close_http_server = _close_local_server
-        rollout_w._setup_routes()
+            rollout_w = ServerRolloutWorker(rollout_cfg)
+        rollout_w._port_lock.close()
+        rollout_w._track_data_enable = True
         await rollout_w.server_start()
         try:
             url = f"http://127.0.0.1:{rollout_w._server_port}"
@@ -3057,22 +3057,26 @@ def test_online_rollout_and_router_workers_http_server_routes():
             await rollout_w.server_stop()
 
         # 2. OnlineRouterWorker /v1/completions (JSON + SSE + 422 validation)
-        router_w = OnlineRouterWorker.__new__(OnlineRouterWorker)
-        router_w._server_host = "127.0.0.1"
-        router_w._server_port = 0
-        router_w._http_server_name = "online_router"
-        router_w._http_server = None
-        router_w._server_started = False
-        router_w._rollout_instance_num = 1
-        router_w._rollout_entry_ranks = [0]
-        router_w._sampling_params = {"temperature": 0.7}
-        router_w._sync_in_progress = False
-        router_w._old_requests_complete = asyncio.Event()
-        router_w._new_requests_blocked = asyncio.Event()
-        router_w._new_requests_blocked.set()
-        router_w._active_requests = {}
-        router_w._http_servers = {}
-        router_w.log_info = lambda _msg: None
+        router_cfg = OmegaConf.create(
+            {
+                "rollout_server": {"online_router": {"host": "127.0.0.1", "port": 0}},
+                "algorithm": {"sampling_params": {"temperature": 0.7}},
+            }
+        )
+        router_placement = SimpleNamespace(
+            rollout_num_model_instances=1,
+            rollout_model_instance_entry_process_rank=lambda _idx: 0,
+        )
+        with (
+            local_worker_env(group_name="OnlineRouter", rank=0),
+            mock.patch.object(
+                online_router_mod.SGLangWorker,
+                "get_sampling_param_from_config",
+                staticmethod(lambda params: {"temperature": float(params.temperature)}),
+            ),
+        ):
+            router_w = OnlineRouterWorker(router_cfg, router_placement)
+        router_w._port_lock.close()
 
         class _FakeGenHandle:
             async def async_wait(self):
@@ -3090,23 +3094,6 @@ def test_online_rollout_and_router_workers_http_server_routes():
                 async_generate=lambda **_kw: _FakeGenHandle()
             )
         )
-
-        def _make_router_server(
-            name, *, host="127.0.0.1", port=0, register=False, **_kw
-        ):
-            del register
-            srv = HTTPServer(host=host, port=port)
-            router_w._http_servers[name] = srv
-            return srv
-
-        async def _close_router_server(name):
-            srv = router_w._http_servers.pop(name, None)
-            if srv is not None:
-                await srv.close()
-
-        router_w.create_http_server = _make_router_server
-        router_w.close_http_server = _close_router_server
-        router_w._setup_routes()
         await router_w.server_start()
         try:
             url = f"http://127.0.0.1:{router_w._server_port}"
