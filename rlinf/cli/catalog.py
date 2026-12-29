@@ -65,6 +65,15 @@ RUNNER_SPECS: dict[str, RunnerSpec] = {
         searchpath=("examples/embodiment/config",),
         inject_log_path=True,
     ),
+    "embodied/rua": RunnerSpec(
+        name="embodied/rua",
+        entries={
+            RecipeMode.TRAIN: "examples/embodiment/train_rua_agent.py",
+        },
+        env_profile="embodied_sim",
+        searchpath=("examples/embodiment/config",),
+        inject_log_path=True,
+    ),
     "sft/vla": RunnerSpec(
         name="sft/vla",
         entries={
@@ -530,6 +539,51 @@ class RecipeCatalog:
             return True
         return cls._is_eval_only_embodied_yaml(cls._read_yaml_dict(cfg_file))
 
+    @classmethod
+    def _is_rua_embodied_config(
+        cls,
+        cfg_file: Path,
+        *,
+        _seen: set[Path] | None = None,
+    ) -> bool:
+        """Return True if ``cfg_file`` (or its local ``defaults``) configures RUA."""
+        resolved = cfg_file.resolve()
+        seen = set() if _seen is None else _seen
+        if resolved in seen or not resolved.is_file():
+            return False
+        seen.add(resolved)
+
+        parsed = cls._read_yaml_dict(resolved)
+        if parsed:
+            agentloop_cfg = parsed.get("agentloop")
+            if isinstance(agentloop_cfg, dict) and (
+                str(agentloop_cfg.get("task_name") or "").strip().lower() == "rua"
+            ):
+                return True
+            reward_cfg = parsed.get("reward")
+            if isinstance(reward_cfg, dict) and (
+                str(reward_cfg.get("reward_type") or "").strip().lower() == "rua"
+            ):
+                return True
+            for default_file in cls._collect_default_yaml_files(
+                resolved, [resolved.parent]
+            ):
+                if cls._is_rua_embodied_config(default_file, _seen=seen):
+                    return True
+            return False
+
+        try:
+            text = resolved.read_text(encoding="utf-8")
+        except OSError:
+            return False
+        return bool(
+            re.search(
+                r"^\s*(?:task_name|reward_type)\s*:\s*['\"]?rua['\"]?\s*(?:#.*)?$",
+                text,
+                re.MULTILINE,
+            )
+        )
+
     def _classify_embodied_config(self, cfg_file: Path) -> RecipeSpec:
         stem = cfg_file.stem
         lower = stem.lower()
@@ -589,6 +643,19 @@ class RecipeCatalog:
                 config_dir=cfg_file.parent,
                 entry_script=self.repo_root
                 / RUNNER_SPECS["embodied"].entries[RecipeMode.EVAL],
+                env_profile=env_profile,
+                inject_log_path=True,
+            )
+
+        if self._is_rua_embodied_config(cfg_file):
+            return RecipeSpec(
+                name=stem,
+                runner="embodied/rua",
+                mode=RecipeMode.TRAIN,
+                config_file=cfg_file,
+                config_dir=cfg_file.parent,
+                entry_script=self.repo_root
+                / RUNNER_SPECS["embodied/rua"].entries[RecipeMode.TRAIN],
                 env_profile=env_profile,
                 inject_log_path=True,
             )
@@ -1321,7 +1388,7 @@ class RecipeCatalog:
             embodied_pool = [
                 r
                 for r in all_recipes
-                if self.runner_matches(r.runner, "embodied")
+                if r.runner in ("embodied", "embodied/async")
                 and r.config_dir == self.repo_root / "examples/embodiment/config"
                 and r.name == lookup_name
             ]

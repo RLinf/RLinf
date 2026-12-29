@@ -1091,6 +1091,109 @@ class MAFSDPActor(FSDPActor):
             m_batch=m_batch,
         )
 
+    def _compute_extra_rollout_metrics(
+        self,
+        batch: DynamicActorBatch,
+        metrics_group: torch.distributed.ProcessGroup,
+    ) -> dict[str, float]:
+        """Aggregate optional agent-emitted ``extra:*`` scalar rollout metrics across DP ranks."""
+        reduce_device: torch.device | str = self.torch_platform.current_device()
+        if (
+            torch.distributed.is_initialized()
+            and torch.distributed.get_backend(metrics_group) == "gloo"
+        ):
+            reduce_device = "cpu"
+
+        extra_metrics: dict[str, float] = {}
+        for extra_key, metric_key in (
+            ("extra:episode_success", "episode_success"),
+            ("extra:progress_score", "progress_score"),
+            ("extra:gen_tokens", "gen_tokens"),
+            ("extra:query_turns", "query_turns"),
+            ("extra:format_errors", "format_errors"),
+            ("extra:is_robodojo", "robodojo_ratio"),
+        ):
+            if extra_key in batch:
+                vals = batch[extra_key].to(device=reduce_device, dtype=torch.float64)
+                stat = torch.tensor(
+                    [float(vals.sum().item()), float(vals.numel())],
+                    dtype=torch.float64,
+                    device=reduce_device,
+                )
+                if torch.distributed.is_initialized():
+                    torch.distributed.all_reduce(
+                        stat,
+                        op=torch.distributed.ReduceOp.SUM,
+                        group=metrics_group,
+                    )
+                if stat[1].item() > 0:
+                    extra_metrics[metric_key] = float(stat[0].item() / stat[1].item())
+
+        if "extra:is_robodojo" in batch:
+            rd_mask = (
+                batch["extra:is_robodojo"].reshape(-1).to(device=reduce_device) > 0.5
+            )
+            lib_mask = ~rd_mask
+            succ_t = (
+                batch["extra:episode_success"]
+                .reshape(-1)
+                .to(device=reduce_device, dtype=torch.float64)
+                if "extra:episode_success" in batch
+                else None
+            )
+            tok_t = (
+                batch["extra:gen_tokens"]
+                .reshape(-1)
+                .to(device=reduce_device, dtype=torch.float64)
+                if "extra:gen_tokens" in batch
+                else None
+            )
+            prog_t = (
+                batch["extra:progress_score"]
+                .reshape(-1)
+                .to(device=reduce_device, dtype=torch.float64)
+                if "extra:progress_score" in batch
+                else None
+            )
+            emb_stats = torch.tensor(
+                [
+                    float(rd_mask.sum().item()),
+                    float(succ_t[rd_mask].sum().item()) if succ_t is not None else 0.0,
+                    float(tok_t[rd_mask].sum().item()) if tok_t is not None else 0.0,
+                    float(prog_t[rd_mask].sum().item()) if prog_t is not None else 0.0,
+                    float(lib_mask.sum().item()),
+                    float(succ_t[lib_mask].sum().item()) if succ_t is not None else 0.0,
+                    float(tok_t[lib_mask].sum().item()) if tok_t is not None else 0.0,
+                ],
+                dtype=torch.float64,
+                device=reduce_device,
+            )
+            if torch.distributed.is_initialized():
+                torch.distributed.all_reduce(
+                    emb_stats,
+                    op=torch.distributed.ReduceOp.SUM,
+                    group=metrics_group,
+                )
+            rd_n, rd_succ, rd_tok, rd_prog, lib_n, lib_succ, lib_tok = (
+                emb_stats.tolist()
+            )
+            extra_metrics["robodojo/traj_count"] = float(rd_n)
+            extra_metrics["libero/traj_count"] = float(lib_n)
+            if rd_n > 0:
+                if succ_t is not None:
+                    extra_metrics["robodojo/episode_success"] = float(rd_succ / rd_n)
+                if tok_t is not None:
+                    extra_metrics["robodojo/gen_tokens"] = float(rd_tok / rd_n)
+                if prog_t is not None:
+                    extra_metrics["robodojo/progress_score"] = float(rd_prog / rd_n)
+            if lib_n > 0:
+                if succ_t is not None:
+                    extra_metrics["libero/episode_success"] = float(lib_succ / lib_n)
+                if tok_t is not None:
+                    extra_metrics["libero/gen_tokens"] = float(lib_tok / lib_n)
+
+        return extra_metrics
+
     def run_training(
         self,
         input_channel: Channel,
@@ -1114,6 +1217,11 @@ class MAFSDPActor(FSDPActor):
             )
 
         metrics_group = self.get_rollout_metrics_group(global_batch)
+        extra_rollout_metrics = (
+            self._compute_extra_rollout_metrics(global_batch, metrics_group)
+            if metrics_group is not None
+            else None
+        )
         flops_calculator = (
             self.flops_calculator
             if self.cfg.actor.get("calculate_flops", False)
@@ -1140,6 +1248,10 @@ class MAFSDPActor(FSDPActor):
             version=version,
             timer_ctx=self.worker_timer,
         )
+        if extra_rollout_metrics:
+            if rollout_metrics is None:
+                rollout_metrics = {}
+            rollout_metrics.update(extra_rollout_metrics)
         del rollout_results
 
         self._load_weight_and_optimizer()

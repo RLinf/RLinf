@@ -36,6 +36,12 @@
 
       用世界模型作为模拟器做 VLA 闭环强化学习——OpenSora、Wan 与 BWM。
 
+   .. grid-item-card:: 具身智能体
+      :link: embodied_agent/index
+      :link-type: doc
+
+      通过工具调用控制机器人的多轮推理型 VLM——LIBERO 与 RoboDojo 上的 RUA 白盒 Agent。
+
 模型 × 模拟器速查矩阵
 ---------------------
 

@@ -124,6 +124,7 @@ jobs:
               - 'requirements/embodied/models/dreamzero.txt'
               - 'requirements/embodied/models/evo1.txt'
               - 'requirements/embodied/models/openwam.txt'
+              - 'requirements/embodied/models/qwen3_8.txt'
               - 'requirements/embodied/models/starvla.txt'
             docker_openpi: &docker_openpi
               - 'requirements/embodied/models/openpi.txt'
@@ -385,6 +386,8 @@ jobs:
               - 'examples/embodiment/config/env/gsenv*.yaml'
               - 'examples/embodiment/config/env/geniesim*.yaml'
               - 'examples/embodiment/config/env/habitat*.yaml'
+              - 'examples/embodiment/config/model/qwen3_8*.yaml'
+              - 'examples/embodiment/config/libero_*qwen3_8*.yaml'
               - 'evaluations/libero/**'
               - 'evaluations/maniskill/**'
               - 'evaluations/geniesim/**'
@@ -590,6 +593,7 @@ jobs:
               - 'rlinf/algorithms/rewards/vqa/**'
             agent_common: &agent_common
               - 'rlinf/agents/__init__.py'
+              - 'rlinf/agents/rua/**'
               - 'rlinf/agents/tool_call/**'
               - 'rlinf/workers/agent/**'
               - 'rlinf/runners/agent_runner.py'
