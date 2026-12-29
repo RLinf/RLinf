@@ -4742,3 +4742,128 @@ def test_simple_process_chunk_step_emits_aligned_valid_action_mask():
     assert not pad_rewards.any()
     assert not pad_terms.any()
     assert not pad_truncs.any()
+
+
+def test_find_all_zero_image_views_covers_batch_multiview_and_strides():
+    from rlinf.envs.utils import find_all_zero_image_views
+
+    ok_obs = {
+        "main_images": torch.ones((2, 4, 4, 3), dtype=torch.uint8),
+        "wrist_images": np.ones((2, 4, 4, 3), dtype=np.uint8),
+        "states": torch.zeros((2, 7)),
+        "task_descriptions": ["pick up cube", "place cube"],
+    }
+    assert find_all_zero_image_views(ok_obs) == {}
+    assert find_all_zero_image_views(None) == {}
+
+    partial_main = torch.ones((3, 4, 4, 3), dtype=torch.uint8)
+    partial_main[1].zero_()
+    multiview_extra = torch.ones((2, 2, 4, 4, 3), dtype=torch.float32)
+    multiview_extra[0, 1].zero_()
+    non_contig_wrist = torch.zeros((2, 4, 4, 3), dtype=torch.uint8).permute(0, 3, 1, 2)
+    assert not non_contig_wrist.is_contiguous()
+    assert find_all_zero_image_views(
+        {
+            "main_images": partial_main,
+            "wrist_images": non_contig_wrist,
+            "extra_view_images": multiview_extra,
+        }
+    ) == {
+        "main_images": (1, 3),
+        "wrist_images": (2, 2),
+        "extra_view_images": (1, 4),
+    }
+
+    # Negative-stride numpy views (such as flipped camera buffers) work too.
+    flipped_zero = np.zeros((4, 4, 3), dtype=np.uint8)[::-1, ::-1]
+    assert find_all_zero_image_views({"main_images": flipped_zero}) == {
+        "main_images": (1, 1)
+    }
+    assert (
+        find_all_zero_image_views(
+            {"main_images": torch.empty((0, 4, 4, 3), dtype=torch.uint8)}
+        )
+        == {}
+    )
+
+
+def test_warn_on_all_zero_images_logs_backend_and_recovery_hint(monkeypatch, caplog):
+    import logging
+
+    from rlinf.envs.utils import warn_on_all_zero_images
+    from rlinf.utils.logging import get_logger
+
+    monkeypatch.setenv("MUJOCO_GL", "egl")
+    monkeypatch.setenv("PYOPENGL_PLATFORM", "egl")
+    caplog.set_level(logging.WARNING, logger=get_logger().name)
+
+    assert (
+        warn_on_all_zero_images(
+            {"main_images": torch.ones((2, 4, 4, 3), dtype=torch.uint8)},
+            context="LiberoEnv",
+        )
+        == {}
+    )
+    assert not caplog.records
+
+    offending = warn_on_all_zero_images(
+        {
+            "main_images": torch.zeros((2, 4, 4, 3), dtype=torch.uint8),
+            "wrist_images": torch.zeros((2, 4, 4, 3), dtype=torch.uint8),
+        },
+        context="LiberoEnv",
+    )
+    assert offending == {"main_images": (2, 2), "wrist_images": (2, 2)}
+    assert len(caplog.records) == 1
+    msg = caplog.records[0].getMessage()
+    assert "LiberoEnv" in msg
+    assert "MUJOCO_GL=egl" in msg
+    assert "main_images=2/2" in msg
+    assert "wrist_images=2/2" in msg
+    assert "MUJOCO_GL=osmesa" in msg
+
+
+def test_env_worker_warns_once_per_env_on_initial_reset_black_frames(caplog):
+    import logging
+
+    from rlinf.utils.logging import get_logger
+
+    class _DummyVisualEnv:
+        def __init__(self, frames: torch.Tensor):
+            self._frames = frames
+            self.is_start = False
+
+        def reset(self):
+            return {"main_images": self._frames}, {}
+
+    caplog.set_level(logging.WARNING, logger=get_logger().name)
+
+    worker = object.__new__(EnvWorker)
+    black_env = _DummyVisualEnv(torch.zeros((2, 4, 4, 3), dtype=torch.uint8))
+    good_env = _DummyVisualEnv(torch.full((2, 4, 4, 3), 128, dtype=torch.uint8))
+
+    # First reset of black_env warns once; subsequent resets do not spam logs.
+    worker._reset_env_start(black_env)
+    worker._reset_env_start(black_env)
+    worker._reset_env_start(good_env)
+    assert len(caplog.records) == 1
+    assert "main_images=2/2" in caplog.records[0].getMessage()
+
+    # The auto_reset=True _init_env path checks each env once as well.
+    caplog.clear()
+    init_worker = object.__new__(EnvWorker)
+    init_worker.stage_num = 1
+    init_worker.enable_train = True
+    init_worker.enable_eval = False
+    init_worker.train_enable_offload = False
+    init_worker.train_assignment = SimpleNamespace(
+        cfg=OmegaConf.create({"auto_reset": True})
+    )
+    init_worker.env_list = [
+        _DummyVisualEnv(torch.zeros((1, 4, 4, 3), dtype=torch.uint8))
+    ]
+    init_worker.last_obs_list = []
+    init_worker.last_intervened_info_list = []
+    init_worker._init_env()
+    assert len(caplog.records) == 1
+    assert "main_images=1/1" in caplog.records[0].getMessage()

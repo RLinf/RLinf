@@ -658,3 +658,85 @@ def sample_short_memory_frames(
             deltas = np.arange(-(len(selected) - 1), 1, dtype=np.float32) * stride
         time_offsets[missing:] = deltas / fps
     return selected, missing, frame_mask, time_offsets
+
+
+def find_all_zero_image_views(obs: Any) -> dict[str, tuple[int, int]]:
+    """Return ``{view_key: (zero_frames, total_frames)}`` for all-zero image views.
+
+    Inspects canonical image entries declared by :attr:`PolicyObsSpec.IMAGE_KEYS`.
+    Leading dimensions before the final three image axes are flattened so each
+    individual ``(env, view)`` frame is checked independently.
+    """
+    if not isinstance(obs, Mapping):
+        return {}
+
+    from .policy_obs import PolicyObsSpec
+
+    offending: dict[str, tuple[int, int]] = {}
+    for key in PolicyObsSpec.IMAGE_KEYS:
+        value = obs.get(key)
+        if isinstance(value, torch.Tensor):
+            if value.ndim < 3 or value.numel() == 0:
+                continue
+            frame_elems = value.shape[-3] * value.shape[-2] * value.shape[-1]
+            flat = value.reshape(-1, frame_elems)
+            zero_count = int((flat == 0).all(dim=1).sum().item())
+            total = int(flat.shape[0])
+        elif isinstance(value, np.ndarray):
+            if value.ndim < 3 or value.size == 0:
+                continue
+            frame_elems = value.shape[-3] * value.shape[-2] * value.shape[-1]
+            flat = value.reshape(-1, frame_elems)
+            zero_count = int((flat == 0).all(axis=1).sum())
+            total = int(flat.shape[0])
+        else:
+            continue
+        if zero_count > 0:
+            offending[key] = (zero_count, total)
+    return offending
+
+
+def warn_on_all_zero_images(
+    obs: Any,
+    *,
+    context: str = "",
+) -> dict[str, tuple[int, int]]:
+    """Log an actionable warning if ``obs`` contains any all-zero image frame.
+
+    Args:
+        obs: Observation mapping returned by an environment reset.
+        context: Optional short label (such as the environment class name)
+            included in the warning message.
+
+    Returns:
+        Mapping of offending image keys to ``(zero_frames, total_frames)``;
+        empty when every image frame contains at least one non-zero pixel.
+    """
+    offending = find_all_zero_image_views(obs)
+    if not offending:
+        return offending
+
+    from rlinf.utils.logging import get_logger
+
+    summary = ", ".join(
+        f"{key}={zero}/{total}" for key, (zero, total) in offending.items()
+    )
+    backend_parts = [
+        f"{var}={os.environ[var]}"
+        for var in ("MUJOCO_GL", "PYOPENGL_PLATFORM")
+        if os.environ.get(var)
+    ]
+    backend_hint = f" [{', '.join(backend_parts)}]" if backend_parts else ""
+    scope = f" ({context})" if context else ""
+    get_logger().warning(
+        "All-zero (black) image frame(s) detected on initial reset%s%s: %s. "
+        "Offscreen rendering may be returning blank frames silently "
+        "(for example, due to GPU driver or multi-process EGL context "
+        "interference). Check MUJOCO_GL/PYOPENGL_PLATFORM (try "
+        "MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa), verify the GPU "
+        "driver, or run a standalone EGL rendering check.",
+        scope,
+        backend_hint,
+        summary,
+    )
+    return offending
