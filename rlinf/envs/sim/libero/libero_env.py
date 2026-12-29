@@ -278,6 +278,17 @@ class _InProcessLiberoWorkerEnv(_LiberoWorkerEnv):
                 is_libero_mem=is_libero_mem,
             )
 
+    @staticmethod
+    def _release_egl_context() -> None:
+        egl_mod = sys.modules.get("robosuite.renderers.context.egl_context")
+        if egl_mod is not None and egl_mod.EGL_DISPLAY is not None:
+            egl_mod.EGL.eglMakeCurrent(
+                egl_mod.EGL_DISPLAY,
+                egl_mod.EGL.EGL_NO_SURFACE,
+                egl_mod.EGL.EGL_NO_SURFACE,
+                egl_mod.EGL.EGL_NO_CONTEXT,
+            )
+
     @contextmanager
     def _activate(self, *, render: bool = True) -> Iterator[None]:
         # LIBERO/robosuite seeds and draws from NumPy's global generator, and
@@ -292,6 +303,9 @@ class _InProcessLiberoWorkerEnv(_LiberoWorkerEnv):
                     sim._render_context_offscreen.gl_ctx.make_current()
                 yield
             finally:
+                # Unbind the EGL context before releasing the lock so another
+                # thread (e.g. concurrent stage resets) does not hit EGL_BAD_ACCESS.
+                self._release_egl_context()
                 self._rng_state = np.random.get_state()
                 np.random.set_state(parent_state)
 

@@ -249,6 +249,47 @@ def libero_reset_env(tmp_path_factory):
         "    def get_task_init_states(self, task_id):\n"
         "        return np.arange(6).reshape(3, 2)\n"
     )
+    robosuite_ctx = root / "robosuite" / "renderers" / "context"
+    robosuite_ctx.mkdir(parents=True)
+    for pkg_dir in (
+        root / "robosuite",
+        root / "robosuite" / "renderers",
+        robosuite_ctx,
+    ):
+        (pkg_dir / "__init__.py").write_text("")
+    (robosuite_ctx / "egl_context.py").write_text(
+        """
+import threading
+
+EGL_DISPLAY = object()
+_bound_by_thread = {}
+_owner_by_ctx = {}
+
+
+class EGL:
+    EGL_NO_SURFACE = None
+    EGL_NO_CONTEXT = None
+
+    @staticmethod
+    def eglMakeCurrent(display, draw, read, ctx):
+        assert display is EGL_DISPLAY
+        tid = threading.get_ident()
+        prev = _bound_by_thread.pop(tid, None)
+        if prev is not None and _owner_by_ctx.get(prev) == tid:
+            del _owner_by_ctx[prev]
+        if ctx is not None:
+            owner = _owner_by_ctx.get(ctx)
+            if owner is not None and owner != tid:
+                raise RuntimeError("EGL_BAD_ACCESS: context current on another thread")
+            _bound_by_thread[tid] = ctx
+            _owner_by_ctx[ctx] = tid
+        return True
+
+
+def current_context():
+    return _bound_by_thread.get(threading.get_ident())
+"""
+    )
     (package / "envs.py").write_text(
         """
 import os
@@ -256,12 +297,16 @@ from types import SimpleNamespace
 
 import gymnasium as gym
 import numpy as np
+from robosuite.renderers.context import egl_context
 
 class Context:
-    current = None
-
     def make_current(self):
-        Context.current = self
+        egl_context.EGL.eglMakeCurrent(
+            egl_context.EGL_DISPLAY,
+            egl_context.EGL.EGL_NO_SURFACE,
+            egl_context.EGL.EGL_NO_SURFACE,
+            self,
+        )
 
 
 class OffScreenRenderEnv(gym.Env):
@@ -290,14 +335,14 @@ class OffScreenRenderEnv(gym.Env):
         return [seed]
 
     def reset(self):
-        assert Context.current is self.context
+        assert egl_context.current_context() is self.context
         self.new_context()
         self.fixture_pos = np.random.uniform(size=3)
         self.dynamic_state = np.zeros(2)
         return self.fixture_pos[0]
 
     def set_init_state(self, state):
-        assert Context.current is self.context
+        assert egl_context.current_context() is self.context
         # Like LIBERO, restoring dynamic state leaves fixture poses alone.
         self.dynamic_state = np.array(state, copy=True)
         return self.dynamic_state.copy()
@@ -311,18 +356,24 @@ class OffScreenRenderEnv(gym.Env):
         }
 
     def step(self, action):
-        assert Context.current is self.context
+        assert egl_context.current_context() is self.context
         if action is None:
             np.random.random()
             raise ValueError("missing action")
         return np.random.random(), 0.0, False, {}
 
     def render(self, **kwargs):
-        assert Context.current is self.context
+        assert egl_context.current_context() is self.context
         return self.dynamic_state.copy()
 
     def close(self):
-        assert Context.current is self.context
+        assert egl_context.current_context() is self.context
+        egl_context.EGL.eglMakeCurrent(
+            egl_context.EGL_DISPLAY,
+            egl_context.EGL.EGL_NO_SURFACE,
+            egl_context.EGL.EGL_NO_SURFACE,
+            egl_context.EGL.EGL_NO_CONTEXT,
+        )
         del self.sim
         if self.close_log is not None:
             with open(self.close_log, "a") as log:
@@ -331,6 +382,7 @@ class OffScreenRenderEnv(gym.Env):
     )
     module_names = (
         "libero",
+        "robosuite",
         "rlinf.envs.sim.libero.libero_env",
         "rlinf.envs.sim.libero.utils",
     )
@@ -438,6 +490,9 @@ def test_libero_in_process_batches_share_current_process(libero_reset_env):
             os.getpid()
         }
         assert {proc.pid for proc in multiprocessing.active_children()} == before
+        # Concurrent resets on different threads mirror EnvWorker.bootstrap_step().
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            list(executor.map(lambda env: env.env.reset(), batches))
         train.close()
         train.close()
         stage.close()
