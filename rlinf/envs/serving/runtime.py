@@ -239,6 +239,19 @@ class EnvRuntimeManager:
             raise
         return inst
 
+    async def _pop_healthy_warm_sandbox(self, role: str) -> Sandbox | None:
+        """Pop and return the first healthy standby sandbox for ``role``, closing dead ones."""
+        while True:
+            async with self.pool.lock:
+                role_pool = self.warm_sandboxes_by_role.get(role)
+                sb = role_pool.pop() if role_pool else None
+            if sb is None:
+                return None
+            if await sb.health():
+                return sb
+            with contextlib.suppress(Exception):
+                await sb.close()
+
     async def acquire_sandbox(
         self,
         role: str,
@@ -248,19 +261,19 @@ class EnvRuntimeManager:
         task: dict[str, Any] | None = None,
     ) -> Sandbox:
         """Pop a healthy standby sandbox for ``role`` from the warm pool or create one."""
-        if not blueprint.requires_task_start(self.manifest):
-            while True:
-                async with self.pool.lock:
-                    role_pool = self.warm_sandboxes_by_role.get(role)
-                    sb = role_pool.pop() if role_pool else None
-                if sb is None:
-                    break
-                if await sb.health():
-                    return sb
-                with contextlib.suppress(Exception):
-                    await sb.close()
+        reusable = not blueprint.requires_task_start(self.manifest)
+        if reusable:
+            sb = await self._pop_healthy_warm_sandbox(role)
+            if sb is not None:
+                return sb
         if self.sandbox_supports_warm_pool():
             async with self._get_warm_semaphore():
+                # Re-check warm pool after acquiring a permit in case background
+                # pre-warming completed while this caller waited in the queue.
+                if reusable:
+                    sb = await self._pop_healthy_warm_sandbox(role)
+                    if sb is not None:
+                        return sb
                 return await self.create_sandbox_instance(
                     blueprint, instance_id=instance_id, task=task
                 )
@@ -316,10 +329,27 @@ class EnvRuntimeManager:
             self._warm_semaphore = asyncio.Semaphore(self._warm_concurrency)
         return self._warm_semaphore
 
-    def _max_standby_for_role_locked(self, role: str, target: int) -> int:
-        """Cap standby warm count so active + warm sandboxes never exceed total pool capacity."""
-        active_for_role = sum(1 for entry in self.pool.envs if role in entry.sandboxes)
-        return min(target, max(0, len(self.pool.envs) - active_for_role))
+    def _max_standby_for_role_locked(
+        self, role: str, target: int, *, include_pending: bool = True
+    ) -> int:
+        """Cap standby warm count against pool capacity.
+
+        When ``include_pending=True`` (used before starting new background boots),
+        ``ALLOCATED`` and ``RELEASING`` slots count as occupied so bursts do not
+        launch redundant warm boots. When ``include_pending=False`` (used when an
+        already-booted warm sandbox completes), only slots already holding a live
+        sandbox for ``role`` are counted so queued cold callers can reuse it
+        instead of discarding a finished boot.
+        """
+        if include_pending:
+            used = sum(
+                1
+                for entry in self.pool.envs
+                if entry.state is not _EnvState.FREE or role in entry.sandboxes
+            )
+        else:
+            used = sum(1 for entry in self.pool.envs if role in entry.sandboxes)
+        return min(target, max(0, len(self.pool.envs) - used))
 
     async def fill_warm_pool(self, target: int, *, raise_on_error: bool = True) -> int:
         """Start standby sandboxes up to ``target`` per role with bounded concurrency."""
@@ -352,23 +382,33 @@ class EnvRuntimeManager:
             sb: Sandbox | None = None
             released_inflight = False
             try:
+                kept = False
                 async with sem:
-                    if self.closed:
-                        return 0
+                    # Re-check headroom once a permit is acquired so queued warm
+                    # items bail out before booting when a cold burst filled slots.
+                    async with self.pool.lock:
+                        role_pool = self.warm_sandboxes_by_role.setdefault(role, [])
+                        if self.closed or len(
+                            role_pool
+                        ) >= self._max_standby_for_role_locked(role, target):
+                            return 0
                     sb = await self.create_sandbox_instance(
                         bp, instance_id=f"warm-{role}-{uuid.uuid4().hex[:10]}"
                     )
-                kept = False
-                async with self.pool.lock:
-                    self._warm_inflight_by_role[role] = max(
-                        0, self._warm_inflight_by_role.get(role, 1) - 1
-                    )
-                    released_inflight = True
-                    role_pool = self.warm_sandboxes_by_role.setdefault(role, [])
-                    max_standby = self._max_standby_for_role_locked(role, target)
-                    if not self.closed and len(role_pool) < max_standby:
-                        role_pool.append(sb)
-                        kept = True
+                    # Park the ready sandbox before releasing sem so any queued
+                    # acquire_sandbox() waking up next sees and reuses it immediately.
+                    async with self.pool.lock:
+                        self._warm_inflight_by_role[role] = max(
+                            0, self._warm_inflight_by_role.get(role, 1) - 1
+                        )
+                        released_inflight = True
+                        role_pool = self.warm_sandboxes_by_role.setdefault(role, [])
+                        max_live_standby = self._max_standby_for_role_locked(
+                            role, target, include_pending=False
+                        )
+                        if not self.closed and len(role_pool) < max_live_standby:
+                            role_pool.append(sb)
+                            kept = True
                 if kept:
                     sb = None
                     return 1

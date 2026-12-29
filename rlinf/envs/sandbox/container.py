@@ -281,6 +281,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         tmpfs: Sequence[str] | None = None,
         cap_add: Sequence[str] | None = None,
         shm_size: str | None = None,
+        enforce_resource_limits: bool = True,
         readiness_probe: Mapping[str, Any] | None = None,
         start_timeout_s: float = DEFAULT_START_TIMEOUT_S,
     ) -> None:
@@ -305,6 +306,11 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
             raise ValueError(
                 f"Expected bool for keep_entrypoint, got {keep_entrypoint!r}."
             )
+        if not isinstance(enforce_resource_limits, bool):
+            raise ValueError(
+                "Expected bool for enforce_resource_limits, "
+                f"got {enforce_resource_limits!r}."
+            )
         if shm_size is not None:
             if not isinstance(shm_size, str) or not shm_size.strip():
                 raise ValueError(
@@ -325,6 +331,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
             cap_add, field_name="cap_add"
         )
         self.shm_size: str | None = shm_size
+        self.enforce_resource_limits: bool = enforce_resource_limits
         self._readiness_probe: _ReadinessProbe | None = (
             _ReadinessProbe.from_mapping(readiness_probe, ports=self.ports)
             if readiness_probe is not None
@@ -375,6 +382,8 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
             data["cap_add"] = list(self.cap_add)
         if self.shm_size is not None:
             data["shm_size"] = self.shm_size
+        if not self.enforce_resource_limits:
+            data["enforce_resource_limits"] = False
         if self._readiness_probe is not None:
             data["readiness_probe"] = self._readiness_probe.to_dict()
         if self.start_timeout_s != self.DEFAULT_START_TIMEOUT_S:
@@ -457,18 +466,18 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         ]
         if cidfile is not None:
             argv.extend(["--cidfile", str(cidfile)])
-        argv.extend(
-            [
-                "--cpus",
-                f"{spec.resources.cpu:g}",
-                "--memory",
-                f"{spec.resources.memory_mb}m",
-                "--pids-limit",
-                str(spec.resources.pids_limit),
-                "-v",
-                f"{workdir}:/workspace:rw",
-            ]
-        )
+        if self.enforce_resource_limits:
+            argv.extend(
+                [
+                    "--cpus",
+                    f"{spec.resources.cpu:g}",
+                    "--memory",
+                    f"{spec.resources.memory_mb}m",
+                    "--pids-limit",
+                    str(spec.resources.pids_limit),
+                ]
+            )
+        argv.extend(["-v", f"{workdir}:/workspace:rw"])
         if not self.keep_entrypoint:
             argv.extend(["-w", "/workspace"])
         if self.shm_size is not None:

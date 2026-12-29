@@ -121,6 +121,8 @@ Published ports bind host loopback by default; set ``publish_host`` to a contain
           warm_concurrency: 8
           sandbox: osworld_vm
 
+   On Docker-in-Docker or rootless clusters without delegated cgroup v2 controllers, set ``enforce_resource_limits: false`` on the container sandbox to omit ``--cpus``, ``--memory``, and ``--pids-limit``.
+
 .. dropdown:: Advanced YAML options (multi-GPU, process tuning, wrappers, and compression)
 
    - **Multi-GPU child processes:** Set ``isolate_device: true`` on a ``process`` sandbox (or under the environment's ``process`` block) so each child process sees only its assigned GPU and EGL device.

@@ -395,6 +395,28 @@ class HTTPServer:
         """Return ``True`` when PyTorch is importable in this process."""
         return _torch is not None
 
+    @classmethod
+    def _has_connection_runtime(cls) -> bool:
+        """Return ``True`` when 2-rank ``Connection`` dependencies are importable."""
+        if _torch is None:
+            return False
+        try:
+            cls._import_connection_runtime()
+        except ImportError:
+            return False
+        return True
+
+    @staticmethod
+    def _current_accel_device() -> torch.device | None:
+        """Return the active accelerator device when ``AccelPlane`` is importable, else ``None``."""
+        if _torch is None:
+            return None
+        try:
+            from ..transport.accel_plane import AccelPlane
+        except ImportError:
+            return None
+        return AccelPlane.current_device(init_if_needed=False)
+
     @staticmethod
     def _import_connection_runtime() -> _ConnectionRuntime:
         """Lazily import PyTorch-backed connection primitives for 2-rank upgrade."""
@@ -725,9 +747,7 @@ class HTTPServer:
             if self._explicit_device is not None:
                 self._local_device = self._explicit_device
             else:
-                from ..transport.accel_plane import AccelPlane
-
-                self._local_device = AccelPlane.current_device(init_if_needed=False)
+                self._local_device = self._current_accel_device()
         self._connection_timeout_s: float | None = (
             float(timeout_s) if timeout_s is not None else None
         )
@@ -897,9 +917,7 @@ class HTTPServer:
             return None
         if self._explicit_device is not None:
             return self._explicit_device
-        from ..transport.accel_plane import AccelPlane
-
-        cur = AccelPlane.current_device(init_if_needed=False)
+        cur = self._current_accel_device()
         if cur is not None:
             self._local_device = cur
         return self._local_device
@@ -960,7 +978,7 @@ class HTTPServer:
         """Return server transport capability metadata for discovery and diagnostics."""
         protocols = (
             ["connection", "ws-stream", "http-frame", "http-msgpack", "http-json"]
-            if self.has_torch()
+            if self._has_connection_runtime()
             else ["ws-stream", "http-frame", "http-msgpack", "http-json"]
         )
         return {
@@ -1085,12 +1103,12 @@ class HTTPServer:
             return web.json_response(self.transport_capabilities())
 
         async def _handshake(request: web.Request) -> web.Response:
-            if not self.has_torch():
+            if not self._has_connection_runtime():
                 return web.json_response(
                     {
                         "error": (
-                            "Connection upgrade requires PyTorch on the server; "
-                            "use ws-stream or http-frame."
+                            "Connection upgrade requires the RLinf scheduler "
+                            "connection runtime on the server; use ws-stream or http-frame."
                         )
                     },
                     status=501,
@@ -2681,9 +2699,7 @@ class HTTPClient:
             if self._explicit_device is not None:
                 self._local_device = self._explicit_device
             else:
-                from ..transport.accel_plane import AccelPlane
-
-                self._local_device = AccelPlane.current_device(init_if_needed=False)
+                self._local_device = HTTPServer._current_accel_device()
         self._headers = dict(headers) if headers else {}
 
         self._client_id = f"http-cli-{os.getpid()}-{uuid.uuid4().hex[:8]}"
@@ -2817,9 +2833,7 @@ class HTTPClient:
             and threading.current_thread() is self._sync_thread
         ):
             return self._local_device
-        from ..transport.accel_plane import AccelPlane
-
-        cur = AccelPlane.current_device(init_if_needed=False)
+        cur = HTTPServer._current_accel_device()
         if cur is not None:
             self._local_device = cur
         return self._local_device
@@ -3198,7 +3212,7 @@ class HTTPClient:
                 raise RuntimeError("HTTPClient has been closed.")
             if self._negotiated_transport is not None:
                 return self._negotiated_transport
-            if HTTPServer.has_torch():
+            if HTTPServer._has_connection_runtime():
                 try:
                     async with _acquire_lock(conn_lock, deadline, timeout_msg):
                         rem = _remaining_or_timeout(deadline, timeout_msg)
@@ -4113,9 +4127,7 @@ class HTTPClient:
 
     def _run_sync(self, coro: Coroutine[Any, Any, _T]) -> _T:
         if HTTPServer.has_torch() and self._explicit_device is None:
-            from ..transport.accel_plane import AccelPlane
-
-            cur = AccelPlane.current_device(init_if_needed=False)
+            cur = HTTPServer._current_accel_device()
             if cur is not None:
                 self._local_device = cur
         try:

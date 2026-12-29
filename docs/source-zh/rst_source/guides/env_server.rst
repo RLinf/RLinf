@@ -121,6 +121,8 @@
           warm_concurrency: 8
           sandbox: osworld_vm
 
+   在未委托 cgroup v2 控制器的 Docker-in-Docker 或 rootless 集群上，可将容器沙箱的 ``enforce_resource_limits`` 设为 ``false`` 以跳过 ``--cpus``、``--memory`` 与 ``--pids-limit`` 参数。
+
 .. dropdown:: 进阶 YAML 选项（多卡隔离、进程调优、wrapper 与压缩）
 
    - **单机多卡子进程**：在 ``process`` 沙箱（或环境块下的 ``process`` 配置）中设置 ``isolate_device: true``，让每个子进程只看到分配给自己的 GPU 与 EGL 设备。

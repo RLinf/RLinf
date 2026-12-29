@@ -15520,6 +15520,36 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
         env_vars={},
     )
     assert "-w" in default_argv and "/workspace" in default_argv
+    assert "--cpus" in default_argv and "--memory" in default_argv
+    assert "--pids-limit" in default_argv
+
+    # DinD / non-delegated cgroup v2 opt-out: enforce_resource_limits=False omits cgroup flags.
+    dind_sb = ContainerSandbox(
+        image="happysixd/osworld-docker:latest",
+        devices=["/dev/kvm"],
+        tmpfs=["/storage:rw,size=8g"],
+        shm_size="2g",
+        enforce_resource_limits=False,
+    )
+    dind_restored = SandboxRegistry.from_config(dind_sb.to_config())
+    assert isinstance(dind_restored, ContainerSandbox)
+    assert dind_restored.enforce_resource_limits is False
+    assert dind_restored.clone().enforce_resource_limits is False
+    dind_argv = dind_restored.build_run_command(
+        cli="docker",
+        image="happysixd/osworld-docker:latest",
+        workdir=tmp_path,
+        spec=SandboxSpec(instance_id="dind-1"),
+        network=True,
+        env_vars={},
+    )
+    assert "--cpus" not in dind_argv
+    assert "--memory" not in dind_argv
+    assert "--pids-limit" not in dind_argv
+    assert "--device" in dind_argv and "--tmpfs" in dind_argv
+    assert "--shm-size" in dind_argv
+    with pytest.raises(ValueError, match="enforce_resource_limits"):
+        ContainerSandbox(enforce_resource_limits="false")  # type: ignore[arg-type]
 
     with pytest.raises(ValueError, match="not declared in ports"):
         ContainerSandbox(
@@ -15835,6 +15865,68 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
                 finally:
                     await s_a.close()
                     await s_b.close()
+
+        # Burst under warm_background=True: queued cold callers reuse warm containers
+        # that finish while waiting on _warm_semaphore, and occupied ALLOCATED slots
+        # count against standby headroom so total boots never exceed num_envs.
+        boot_count = 0
+
+        class _CountingSlowSandbox(_SlowStartSandbox):
+            def clone(self):
+                return _CountingSlowSandbox(self._delay_s)
+
+            async def start(self, manifest=None, spec=None):
+                nonlocal boot_count
+                boot_count += 1
+                return await super().start(manifest, spec)
+
+        async with EnvServer(
+            ShellEnv,
+            num_envs=2,
+            sandbox=_CountingSlowSandbox(0.12),
+            warm_size=2,
+            warm_background=True,
+            warm_concurrency=1,
+        ) as burst_srv:
+            # Let the first background warm boot acquire the single semaphore slot.
+            await asyncio.sleep(0.03)
+            async with EnvClient(burst_srv.url) as burst_root:
+                s1 = burst_root.new_session()
+                s2 = burst_root.new_session()
+                try:
+                    await asyncio.gather(s1.reset(), s2.reset())
+                    assert boot_count == 2
+                    assert burst_srv.warm_count == 0
+                finally:
+                    await asyncio.gather(s1.close(), s2.close())
+
+        # Isolated env venv with torch installed but without omegaconf starts HTTPServer
+        # cleanly and negotiates ws-stream instead of failing on AccelPlane/omegaconf.
+        no_omegaconf_script = (
+            "import asyncio, sys\n"
+            "sys.modules['omegaconf'] = None\n"
+            "from rlinf.scheduler.connection.http import HTTPServer, HTTPClient\n"
+            "async def main():\n"
+            "    srv = HTTPServer(host='127.0.0.1', port=0)\n"
+            "    srv.post('/ping', lambda p: {'ok': True, 'n': p['n']})\n"
+            "    assert 'connection' not in srv.transport_capabilities()['protocols']\n"
+            "    async with srv:\n"
+            "        async with HTTPClient(srv.url, transport='auto') as cli:\n"
+            "            res = await cli.post('/ping', {'n': 7})\n"
+            "            assert res == {'ok': True, 'n': 7}\n"
+            "            assert cli._negotiated_transport == 'ws-stream'\n"
+            "    print('TORCH_WITHOUT_OMEGACONF_OK')\n"
+            "asyncio.run(main())\n"
+        )
+        probe = subprocess.run(
+            [sys.executable, "-c", no_omegaconf_script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert probe.returncode == 0 and "TORCH_WITHOUT_OMEGACONF_OK" in probe.stdout, (
+            f"torch-without-omegaconf probe failed: {probe.stderr}"
+        )
 
         # close() cancels an in-flight background warm refill immediately instead of hanging.
         cancel_srv = EnvServer(
