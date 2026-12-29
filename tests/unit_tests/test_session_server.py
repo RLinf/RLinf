@@ -55,6 +55,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
+from contextlib import ExitStack
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -377,6 +378,7 @@ def _build_env(
         server_cfg=server_cfg,
         mock=mock,
         buffer=buffer,
+        agent_output=agent_output,
         dataloader=dataloader,
         rollout=rollout,
         payload_channels=payload_channels,
@@ -384,9 +386,20 @@ def _build_env(
 
 
 def _stop_env(env):
-    env.buffer.stop().wait()
-    env.server.stop().wait()
-    env.mock.stop()
+    # Stop services before releasing the actors and their command dispatchers.
+    with ExitStack() as cleanup:
+        for channel in (
+            env.agent_output,
+            env.dataloader,
+            env.rollout,
+            *env.payload_channels,
+        ):
+            cleanup.callback(channel.close)
+        cleanup.callback(env.server.shutdown)
+        cleanup.callback(env.buffer.shutdown)
+        cleanup.callback(env.mock.stop)
+        cleanup.callback(lambda: env.server.stop().wait())
+        cleanup.callback(lambda: env.buffer.stop().wait())
 
 
 @pytest.fixture(scope="module")
