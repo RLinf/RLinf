@@ -1,12 +1,16 @@
+<h1 align="center">
+  <a href="https://rua-r1.github.io/" title="RUA-R1 项目主页"><img src="https://raw.githubusercontent.com/rua-r1/rua-r1.github.io/4f469670bfe6e1296e230c7e83bcd7399eca8e83/assets/rua-r1.png" alt="RUA-R1" width="260"></a>
+</h1>
+
 <div align="center">
-  <img src="https://raw.githubusercontent.com/RLinf/misc/main/pic/logo_white.svg" alt="RLinf" width="260"/>
+
+**Scaling Reinforcement Learning across Heterogeneous Simulators for Robot-Use Agents**
+
+我们以 Qwen3.8-27B 为基座，在 7 个仿真器中用在线强化学习训练 **RUA-R1**，未使用机器人示范数据或监督微调。
+
+[快速开始](#快速开始) &emsp; [论文](https://arxiv.org/abs/2612.41437) &emsp; [RPent](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/README.zh-CN.md) &emsp; [English](README.md)
+
 </div>
-
-# RUA-R1: Scaling Reinforcement Learning across Heterogeneous Simulators for Robot-Use Agents
-
-[English](README.md) · [简体中文](README.zh-CN.md) · [项目主页](https://rua-r1.github.io) · [arXiv](https://arxiv.org/abs/2612.41437) · [Hugging Face](https://huggingface.co/collections/RLinf/rua-r1-6b2cfa2f56c128bcc099da37) · [快速开始](#快速开始) · [论文结果](#论文结果)
-
-**RUA-R1** 以 Qwen3.8-27B 为基座，只用在线强化学习训练，无需机器人示范或监督微调。训练覆盖 7 个仿真器、10 种机器人形态、332 项任务和 13,890 个场景。
 
 ![RUA-R1 架构与实验结果。训练先后使用 5 个和 7 个仿真器，模型可直接迁移到真机。](https://raw.githubusercontent.com/rua-r1/rua-r1.github.io/4f469670bfe6e1296e230c7e83bcd7399eca8e83/assets/figures/overview.png)
 
@@ -40,7 +44,7 @@
 
 [表 2](https://rua-r1.github.io/#results) 对八项任务成功率（%）和 ArkPaint 图像相似度（0–100 分）取算术平均。四项评测单独计算 LIBERO、LIBERO-PRO、RoboLab-120 和 RoboTwin 2.0 的平均成功率。
 
-| 模型权重 | 步数 | 仿真器数 | LIBERO（ID） | LIBERO-PRO（OOD） | 九项均分 |
+| [模型权重](https://huggingface.co/collections/RLinf/rua-r1-6b2cfa2f56c128bcc099da37) | 步数 | 仿真器数 | LIBERO（ID） | LIBERO-PRO（OOD） | 九项均分 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) + RUA-Harness | 0 | 0 | 13.0% | 15.0% | 19.7 |
 | [RUA-R1-Stage1](https://huggingface.co/RLinf/RUA-R1-Stage1) | [65](examples/agent/rpent/config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml) | 5 | 78.5% | 73.2% | 52.2 |

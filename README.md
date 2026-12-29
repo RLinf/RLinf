@@ -1,12 +1,16 @@
+<h1 align="center">
+  <a href="https://rua-r1.github.io/" title="RUA-R1 project page"><img src="https://raw.githubusercontent.com/rua-r1/rua-r1.github.io/4f469670bfe6e1296e230c7e83bcd7399eca8e83/assets/rua-r1.png" alt="RUA-R1" width="260"></a>
+</h1>
+
 <div align="center">
-  <img src="https://raw.githubusercontent.com/RLinf/misc/main/pic/logo_white.svg" alt="RLinf" width="260"/>
+
+**Scaling Reinforcement Learning across Heterogeneous Simulators for Robot-Use Agents**
+
+We trained **RUA-R1** from Qwen3.8-27B with online RL in seven simulators, without demonstrations or supervised fine-tuning.
+
+[Quick Start](#quick-start) &emsp; [Paper](https://arxiv.org/abs/2612.41437) &emsp; [RPent](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/README.md) &emsp; [简体中文](README.zh-CN.md)
+
 </div>
-
-# RUA-R1: Scaling Reinforcement Learning across Heterogeneous Simulators for Robot-Use Agents
-
-[English](README.md) · [简体中文](README.zh-CN.md) · [Project](https://rua-r1.github.io) · [arXiv](https://arxiv.org/abs/2612.41437) · [Hugging Face](https://huggingface.co/collections/RLinf/rua-r1-6b2cfa2f56c128bcc099da37) · [Quick Start](#quick-start) · [Results](#paper-results)
-
-We trained **RUA-R1** from Qwen3.8-27B using online reinforcement learning, without robot demonstrations or supervised fine-tuning. Training covered 13,890 scenarios across 332 tasks, seven simulators and ten robot embodiments.
 
 ![RUA-R1 architecture and results. Training expands from five to seven simulators before zero-shot transfer to physical robots.](https://raw.githubusercontent.com/rua-r1/rua-r1.github.io/4f469670bfe6e1296e230c7e83bcd7399eca8e83/assets/figures/overview.png)
 
@@ -40,7 +44,7 @@ Both configurations use 128 groups of 8 episodes per update and a constant learn
 
 [Table 2](https://rua-r1.github.io/#results) gives equal weight to eight success rates (%) and the ArkPaint visual similarity score (0–100). The four-benchmark evaluation reports the mean success rate across LIBERO, LIBERO-PRO, RoboLab-120 and RoboTwin 2.0.
 
-| Weights | Step | Simulators | LIBERO (ID) | LIBERO-PRO (OOD) | 9-benchmark avg. |
+| [Weights](https://huggingface.co/collections/RLinf/rua-r1-6b2cfa2f56c128bcc099da37) | Step | Simulators | LIBERO (ID) | LIBERO-PRO (OOD) | 9-benchmark avg. |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) + RUA-Harness | 0 | 0 | 13.0% | 15.0% | 19.7 |
 | [RUA-R1-Stage1](https://huggingface.co/RLinf/RUA-R1-Stage1) | [65](examples/agent/rpent/config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml) | 5 | 78.5% | 73.2% | 52.2 |
