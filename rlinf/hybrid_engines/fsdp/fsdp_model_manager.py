@@ -12,16 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import logging
 import math
 import os
 import warnings
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from typing import ContextManager, Optional, Union
 
 import torch
 import torch.nn as nn
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig
 from torch.distributed.fsdp.sharded_grad_scaler import ShardedGradScaler
 from torch.distributed.tensor import DTensor
 from torch.multiprocessing.reductions import reduce_tensor
@@ -86,42 +85,20 @@ class FSDPModelManager:
 
     _critic_param_group_idx: int | None = None
 
-    def __init__(
-        self,
-        cfg: Optional[DictConfig] = None,
-        world_size: int = 1,
-        rank: int = 0,
-        *,
-        init_distributed: bool = True,
-        device: Optional[Union[torch.device, str, int]] = None,
-        strategy: Optional[FSDPStrategyBase] = None,
-        logger: Optional[logging.Logger] = None,
-    ) -> None:
+    def __init__(self, cfg: DictConfig, world_size: int, rank: int) -> None:
         """
         Initialize FSDP Model Manager.
 
         Args:
             cfg: actor config in yaml file.
             world_size: total number of FSDP actor processes.
-            rank: rank of this FSDP actor process.
-            init_distributed: whether to create the FSDP device mesh, strategy,
-                and bind the process to ``LOCAL_RANK``. Set to ``False`` for
-                standalone CPU/unit usage without a process group.
-            device: explicit device when ``init_distributed=False`` (defaults to CPU).
-            strategy: optional FSDP strategy instance when ``init_distributed=False``.
-            logger: optional logger; defaults to :func:`get_logger`.
         """
-        self._cfg = cfg if cfg is not None else OmegaConf.create({})
-        self._logger = logger if logger is not None else get_logger()
-        model_cfg = self._cfg.get("model", {}) or {}
-        optim_cfg = self._cfg.get("optim", {}) or {}
-        fsdp_cfg = self._cfg.get("fsdp_config", {}) or {}
-
-        precision = model_cfg.get("precision", "fp32")
-        self.torch_dtype = torch_dtype_from_precision(precision)
-        if optim_cfg.get("use_fp32_master_params", False) or optim_cfg.get(
-            "streamed_adamw", False
-        ):
+        self._cfg = cfg
+        self._logger = get_logger()
+        self.torch_dtype = torch_dtype_from_precision(self._cfg.model.precision)
+        if self._cfg.get("optim", {}).get(
+            "use_fp32_master_params", False
+        ) or self._cfg.get("optim", {}).get("streamed_adamw", False):
             self._logger.info(
                 "[FSDP] Using AdamW with FP32 optimizer state and master weights "
                 "while preserving model parameter dtypes."
@@ -138,61 +115,50 @@ class FSDPModelManager:
 
         self.optimizer_steps = 0
         self.critic_warmup_steps = 0
-        if optim_cfg.get("critic_warmup_steps", None) and model_cfg.get(
-            "add_value_head", False
-        ):
-            self.critic_warmup_steps = optim_cfg.critic_warmup_steps
+        if self._cfg.get("optim", {}).get(
+            "critic_warmup_steps", None
+        ) and self._cfg.model.get("add_value_head", False):
+            self.critic_warmup_steps = self._cfg.optim.critic_warmup_steps
         self.store_requires_grad_param_name = []
         self._critic_param_group_idx = None
 
-        if self._cfg.get("tokenizer", {}).get("tokenizer_model", None) is not None:
-            self.tokenizer = hf_tokenizer(self._cfg.tokenizer.tokenizer_model)
+        if cfg.get("tokenizer", {}).get("tokenizer_model", None) is not None:
+            self.tokenizer = hf_tokenizer(cfg.tokenizer.tokenizer_model)
 
-        if init_distributed:
-            fsdp_strategy = fsdp_cfg.get("strategy", "fsdp")
-            mesh_sharding = (
-                str(fsdp_cfg.get("sharding_strategy", "full_shard"))
-                .strip()
-                .lower()
-                .replace("-", "_")
-                if fsdp_strategy == "fsdp2"
-                else "full_shard"
-            )
-            self._device_mesh = create_device_mesh(
-                world_size, sharding_strategy=mesh_sharding
-            )
-            self._dp_group = gradient_reduction_group(self._device_mesh)
+        fsdp_strategy = self._cfg.fsdp_config.get("strategy", "fsdp")
+        mesh_sharding = (
+            str(self._cfg.fsdp_config.get("sharding_strategy", "full_shard"))
+            .strip()
+            .lower()
+            .replace("-", "_")
+            if fsdp_strategy == "fsdp2"
+            else "full_shard"
+        )
+        self._device_mesh = create_device_mesh(
+            world_size, sharding_strategy=mesh_sharding
+        )
+        self._dp_group = gradient_reduction_group(self._device_mesh)
 
-            self._strategy = FSDPStrategyBase.create(
-                self._cfg, world_size, self._dp_group, self._logger
-            )
-            self.amp_context = self._create_amp_context()
+        self._strategy = FSDPStrategyBase.create(
+            self._cfg, world_size, self._dp_group, self._logger
+        )
+        self.amp_context = self._create_amp_context()
 
-            Worker.torch_platform.set_device(int(os.environ["LOCAL_RANK"]))
-            self.device = Worker.torch_platform.current_device()
-        else:
-            self._device_mesh = None
-            self._dp_group = None
-            self._strategy = strategy
-            self.amp_context = (
-                self._create_amp_context()
-                if fsdp_cfg.get("amp_autocast", None) is not None
-                else nullcontext()
-            )
-            self.device = device if device is not None else torch.device("cpu")
+        Worker.torch_platform.set_device(int(os.environ["LOCAL_RANK"]))
+        self.device = Worker.torch_platform.current_device()
 
         self.is_weight_offloaded = False
         self.is_optimizer_offloaded = False
 
         # Bucket capacity for weight sync (in bytes), default 512 MiB
-        self.bucket_capacity = self._cfg.get("sync_bucket_capacity", 512 * 1024 * 1024)
+        self.bucket_capacity = cfg.get("sync_bucket_capacity", 512 * 1024 * 1024)
 
         self.param_names_need_sync: list[str] = None
         self.ema: Optional[FSDPEMA] = None
 
         self._checkpoint_task = FSDPCheckpointTask(
-            pin_memory=fsdp_cfg.get("async_save_pinned_memory", True),
-            thread_count=fsdp_cfg.get("async_save_thread_count", 1),
+            pin_memory=cfg.fsdp_config.get("async_save_pinned_memory", True),
+            thread_count=cfg.fsdp_config.get("async_save_thread_count", 1),
         )
 
     def _create_amp_context(self) -> ContextManager:

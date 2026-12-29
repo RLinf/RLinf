@@ -1468,121 +1468,6 @@ def test_fp32_trainable_weights_beside_frozen_bf16_keep_small_updates(
 # --- OpenWAM SFT worker reuse ----------------------------------------------
 
 
-@pytest.mark.parametrize("param_dtype", ["bf16", None])
-def test_openwam_sft_model_provider_preserves_config_references(
-    monkeypatch, param_dtype
-):
-    """The shared SFT worker keeps root references and accepts null mixed precision."""
-    from pathlib import Path
-
-    import hydra
-
-    import rlinf.models as models
-    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftCore
-
-    config_dir = Path(__file__).resolve().parents[2] / "examples/sft/config"
-    with hydra.initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
-        cfg = hydra.compose(config_name="libero_sft_openwam")
-    cfg.actor.model.model_path = "${runner.logger.log_path}/model"
-    if param_dtype is None:
-        cfg.actor.fsdp_config.mixed_precision = None
-    else:
-        cfg.actor.fsdp_config.mixed_precision.param_dtype = param_dtype
-
-    def build_model(model_cfg, torch_dtype):
-        assert model_cfg.model_path == cfg.runner.logger.log_path + "/model"
-        assert model_cfg.runtime_dtype == param_dtype
-        assert torch_dtype == torch.float32
-        return torch.nn.Linear(1, 1)
-
-    monkeypatch.setitem(models._MODEL_REGISTRY, "openwam", build_model)
-    worker = FSDPVlaSftCore(cfg)
-    assert isinstance(worker.model_provider_func(), torch.nn.Linear)
-
-
-def test_openwam_sft_resume_forwards_the_epoch_via_shared_vla_worker(
-    tmp_path, monkeypatch
-):
-    """FSDPVlaSftWorker restores OpenWAM mixture epochs through forward_set_epoch."""
-    import sys
-    from types import ModuleType
-
-    pytest.importorskip("torchdata")
-    from rlinf.data.datasets.common.epoch import forward_set_epoch
-    from rlinf.utils.utils import get_rng_state
-    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftCore
-
-    class _FakeMixture(torch.utils.data.Dataset):
-        def __init__(self):
-            self.epochs = []
-
-        def __len__(self):
-            return 6
-
-        def __getitem__(self, index):
-            return {"index": index, "epoch": self.epochs[-1] if self.epochs else 0}
-
-        def set_epoch(self, epoch):
-            self.epochs.append(int(epoch))
-
-    built = []
-
-    def fake_build_dataset(dl_cfg, split):
-        built.append(_FakeMixture())
-        return built[-1]
-
-    registry = ModuleType("openwam.dataloader.registry")
-    registry.build_dataset = fake_build_dataset
-    monkeypatch.setitem(sys.modules, "openwam", ModuleType("openwam"))
-    monkeypatch.setitem(
-        sys.modules, "openwam.dataloader", ModuleType("openwam.dataloader")
-    )
-    monkeypatch.setitem(sys.modules, "openwam.dataloader.registry", registry)
-    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
-
-    ckpt_src = tmp_path / "src_ckpt"
-    ckpt_src.mkdir()
-    (ckpt_src / "config.yaml").write_text(
-        "dataloader:\n"
-        "  type: mixture\n"
-        "  datasets:\n"
-        "    libero: {enabled: true, dataset_dir: /train-host/libero}\n"
-    )
-    cfg = OmegaConf.create(
-        {
-            "actor": {
-                "model": {"model_type": "openwam", "model_path": str(ckpt_src)},
-                "micro_batch_size": 2,
-                "seed": 3,
-            },
-            "data": {"num_workers": 0},
-        }
-    )
-
-    worker = FSDPVlaSftCore(cfg, rank=0, world_size=1)
-    source, _ = worker.build_dataloader("/root")
-    forward_set_epoch(source, 2)
-    iterator = iter(source)
-    next(iterator)
-
-    ckpt = tmp_path / "global_step_1" / "actor"
-    ckpt.mkdir(parents=True)
-    state = source.state_dict()
-    state["_rlinf_data_epoch"] = 2
-    torch.save([state], ckpt / "data.pt")
-    torch.save([get_rng_state()], ckpt / "rng.pt")
-
-    resumed_worker = FSDPVlaSftCore(cfg, rank=0, world_size=1)
-    resumed_worker.data_loader, _ = resumed_worker.build_dataloader("/root")
-    resumed_worker.data_iter = None
-    resumed_worker._load_data_checkpoint(str(ckpt))
-    assert resumed_worker._data_epoch == 2
-    assert built[-1].epochs[-1] == 2
-    remaining = [sample for batch in resumed_worker.data_iter for sample in batch]
-    assert len(remaining) == 4
-    assert {sample["epoch"] for sample in remaining} == {2}
-
-
 def _setup_worker_torch():
     """Run the local accelerator's Worker torch setup for actors built via ``object.__new__``."""
     from rlinf.scheduler.hardware import AcceleratorUtil
@@ -2299,9 +2184,9 @@ class _CausalLanguageModel(nn.Module):
 def _multi_turn_actor(dynamic):
     from types import SimpleNamespace
 
-    from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActorCore
+    from testing_workers import build_local_ma_fsdp_actor
 
-    actor = MAFSDPActorCore(
+    actor = build_local_ma_fsdp_actor(
         OmegaConf.create(
             {
                 "algorithm": {
@@ -2315,8 +2200,7 @@ def _multi_turn_actor(dynamic):
                     "max_tokens_per_mbs": 20,
                 },
             }
-        ),
-        create_blob_pool=False,
+        )
     )
     actor.tokenizer = SimpleNamespace(eos_token_id=0)
     torch.manual_seed(42)
@@ -2762,9 +2646,11 @@ def test_single_turn_fsdp_forwards_algorithm_cfg_to_custom_advantage(monkeypatch
             None,
         )
 
-    from rlinf.workers.actor.fsdp_actor_worker import FSDPActorCore
+    from testing_workers import build_local_fsdp_actor
 
-    actor = FSDPActorCore(
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+    actor = build_local_fsdp_actor(
         OmegaConf.create(
             {
                 "algorithm": {
@@ -3066,7 +2952,6 @@ def _make_ema_model_manager(
     from unittest.mock import MagicMock
 
     from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
-    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
     from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
 
     cfg = OmegaConf.create(
@@ -3080,9 +2965,10 @@ def _make_ema_model_manager(
             },
         }
     )
-    mgr = FSDPModelManager(
+    from testing_workers import build_local_fsdp_model_manager
+
+    mgr = build_local_fsdp_model_manager(
         cfg,
-        init_distributed=False,
         device=torch.device("cpu"),
         logger=MagicMock(),
     )
@@ -3307,9 +3193,9 @@ def test_fsdp_ema_checkpoint_reshard_across_world_sizes(tmp_path):
 def test_build_lr_scheduler_ignores_legacy_warmup_style_with_warning():
     from unittest.mock import MagicMock
 
-    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from testing_workers import build_local_fsdp_model_manager
 
-    mgr = FSDPModelManager(init_distributed=False, logger=MagicMock())
+    mgr = build_local_fsdp_model_manager(logger=MagicMock())
     param = torch.nn.Parameter(torch.zeros(2))
     optimizer = torch.optim.AdamW([param], lr=1e-3)
     optim_cfg = OmegaConf.create(
@@ -4354,10 +4240,10 @@ def test_fsdp_actors_forward_algorithm_cfg_and_seq_mean_token_sum_norm(monkeypat
             for p in ma_actor.model.parameters()
         )
 
-        # 2. Single-turn FSDPActorCore
-        from rlinf.workers.actor.fsdp_actor_worker import FSDPActorCore
+        # 2. Single-turn FSDPActor
+        from testing_workers import build_local_fsdp_actor
 
-        st_actor = FSDPActorCore(
+        st_actor = build_local_fsdp_actor(
             OmegaConf.create(
                 {
                     "algorithm": {
@@ -4538,10 +4424,10 @@ def test_fsdp_actors_forward_ref_rollout_logprobs_and_handle_is_fix(monkeypatch)
         return loss, {"actor/policy_loss": loss.detach()}
 
     try:
-        # 1. Single-turn FSDPActorCore
-        from rlinf.workers.actor.fsdp_actor_worker import FSDPActorCore
+        # 1. Single-turn FSDPActor
+        from testing_workers import build_local_fsdp_actor
 
-        st_actor = FSDPActorCore(
+        st_actor = build_local_fsdp_actor(
             OmegaConf.create(
                 {
                     "algorithm": {
@@ -4814,13 +4700,16 @@ def test_embodied_fsdp_actor_honors_clip_ratio_c_and_fallback_across_models(
 
 
 def test_fsdp_and_ma_fsdp_actors_default_omitted_clip_ratio_c_to_none(monkeypatch):
+    from testing_workers import build_local_fsdp_actor
+
     from rlinf.algorithms.registry import get_loss_agg_func
     from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
-    from rlinf.workers.actor.fsdp_actor_worker import FSDPActorCore
 
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
     loss_name = "test_unified_clip_ratio_c_capture"
     with _capture_policy_loss_clip_kwargs(loss_name) as seen:
-        st_actor = FSDPActorCore(
+        st_actor = build_local_fsdp_actor(
             OmegaConf.create(
                 {
                     "algorithm": {
@@ -5307,7 +5196,6 @@ def test_fsdp_model_manager_build_optimizer_dispatch_and_validation():
     from unittest.mock import MagicMock
 
     from rlinf.config import validate_fsdp_cfg
-    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
     from rlinf.hybrid_engines.fsdp.muon import Muon
     from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer
 
@@ -5331,9 +5219,10 @@ def test_fsdp_model_manager_build_optimizer_dispatch_and_validation():
             )
 
     def make_mgr(optim_cfg, fsdp_cfg):
-        return FSDPModelManager(
+        from testing_workers import build_local_fsdp_model_manager
+
+        return build_local_fsdp_model_manager(
             OmegaConf.create({"optim": optim_cfg, "fsdp_config": fsdp_cfg}),
-            init_distributed=False,
             logger=MagicMock(),
         )
 
@@ -7342,7 +7231,6 @@ def test_fsdp_model_manager_load_checkpoint_preserves_streamed_adamw(monkeypatch
     from unittest.mock import MagicMock
 
     pytest.importorskip("transformers")
-    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
     from rlinf.hybrid_engines.fsdp.optim import build_adamw
     from rlinf.scheduler import Worker
 
@@ -7351,7 +7239,9 @@ def test_fsdp_model_manager_load_checkpoint_preserves_streamed_adamw(monkeypatch
     p = torch.nn.Parameter(torch.randn(8, dtype=torch.bfloat16, device=device))
     opt = build_adamw([p], eps=1e-8, weight_decay=0.01, streamed_adamw=True)
 
-    mgr = FSDPModelManager(init_distributed=False)
+    from testing_workers import build_local_fsdp_model_manager
+
+    mgr = build_local_fsdp_model_manager()
     mgr.model = torch.nn.Module()
     mgr.optimizer = opt
     mgr.lr_scheduler = MagicMock()
@@ -7392,7 +7282,6 @@ def test_fsdp_model_manager_streamed_adamw_ema_and_critic_warmup():
     from unittest.mock import MagicMock
 
     pytest.importorskip("transformers")
-    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
     from rlinf.hybrid_engines.fsdp.optim import StreamedAdamW, build_adamw
 
     model = torch.nn.Linear(4, 4, bias=False).to(torch.bfloat16)
@@ -7405,7 +7294,9 @@ def test_fsdp_model_manager_streamed_adamw_ema_and_critic_warmup():
     for p in model.parameters():
         p.grad = torch.ones_like(p)
 
-    mgr = FSDPModelManager(
+    from testing_workers import build_local_fsdp_model_manager
+
+    mgr = build_local_fsdp_model_manager(
         OmegaConf.create(
             {
                 "optim": {
@@ -7425,7 +7316,6 @@ def test_fsdp_model_manager_streamed_adamw_ema_and_critic_warmup():
                 },
             }
         ),
-        init_distributed=False,
         strategy=MagicMock(),
         logger=MagicMock(),
     )
@@ -7895,9 +7785,9 @@ def _make_single_turn_fsdp_actor(
 ):
     from types import SimpleNamespace
 
-    from rlinf.workers.actor.fsdp_actor_worker import FSDPActorCore
+    from testing_workers import build_local_fsdp_actor
 
-    actor = FSDPActorCore(
+    actor = build_local_fsdp_actor(
         OmegaConf.create(
             {
                 "algorithm": {
@@ -8485,7 +8375,9 @@ def test_selective_gradient_checkpointing_ratios_and_safety():
 
     # 3. Skipped submodules (gradient_checkpointing=False, no _gradient_checkpointing_func)
     # are never flipped to True and forward/backward runs cleanly via _configure_gradient_checkpointing.
-    mgr = FSDPModelManager(
+    from testing_workers import build_local_fsdp_model_manager
+
+    mgr = build_local_fsdp_model_manager(
         OmegaConf.create(
             {
                 "fsdp_config": {
@@ -8495,7 +8387,6 @@ def test_selective_gradient_checkpointing_ratios_and_safety():
                 }
             }
         ),
-        init_distributed=False,
         logger=MagicMock(),
     )
     composite = _CompositeModel(num_enabled=8, num_skipped=2)

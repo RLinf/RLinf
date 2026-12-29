@@ -17,13 +17,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import inspect
 import os
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 from omegaconf import DictConfig, OmegaConf
 
@@ -782,3 +785,389 @@ def make_probe_async_rollout_worker_cls():
                 self.torch_device_type = orig_device_type
 
     return _ProbeAsyncRolloutWorker
+
+
+def make_fsdp_model_manager_cfg(
+    overrides: dict[str, Any] | DictConfig | None = None,
+) -> DictConfig:
+    """Build a minimal valid ``actor`` config for ``FSDPModelManager``."""
+    base = OmegaConf.create(
+        {
+            "model": {"precision": "fp32"},
+            "fsdp_config": {
+                "strategy": "fsdp",
+                "sharding_strategy": "full_shard",
+                "amp_autocast": {"enabled": False},
+                "mixed_precision": {
+                    "param_dtype": "fp32",
+                    "reduce_dtype": "fp32",
+                    "buffer_dtype": "fp32",
+                },
+                "cpu_offload": False,
+                "offload_pin_memory": False,
+                "use_orig_params": False,
+                "backward_prefetch": "backward_pre",
+                "forward_prefetch": False,
+                "limit_all_gathers": True,
+                "enable_gradient_accumulation": False,
+                "grad_scaler": {"enabled": False},
+            },
+        }
+    )
+    if overrides is None:
+        return base
+    user_cfg = (
+        OmegaConf.create(OmegaConf.to_container(overrides, resolve=False))
+        if OmegaConf.is_config(overrides)
+        else OmegaConf.create(overrides)
+    )
+    return OmegaConf.merge(base, user_cfg)
+
+
+def make_fsdp_actor_cfg(
+    overrides: dict[str, Any] | DictConfig | None = None,
+    *,
+    multi_agent: bool = False,
+) -> DictConfig:
+    """Build a minimal valid config for ``FSDPActor`` or ``MAFSDPActor``."""
+    base = OmegaConf.create(
+        {
+            "runner": {"task_type": "reasoning"},
+            "data": {"max_prompt_length": 6, "rollout_batch_size": 1},
+            "rollout": {"group_name": "RolloutGroup"},
+            "algorithm": {
+                "calculate_entropy": False,
+                "entropy_bonus": 0.0,
+                "kl_beta": 0.0,
+                "kl_penalty_type": "low_var_kl",
+                "group_size": 1,
+                "loss_agg_func": "token-mean",
+                "n_minibatches": 1,
+                "sampling_params": {"temperature": 1.0},
+            },
+            "actor": OmegaConf.merge(
+                make_fsdp_model_manager_cfg(),
+                OmegaConf.create(
+                    {
+                        "micro_batch_size": 1,
+                        "model": {"encoder_seq_length": 12},
+                    }
+                ),
+            ),
+        }
+    )
+    if multi_agent:
+        base.agentloop = OmegaConf.create({"is_dynamic_rollout_batch": True})
+    if overrides is None:
+        return base
+    user_cfg = (
+        OmegaConf.create(OmegaConf.to_container(overrides, resolve=False))
+        if OmegaConf.is_config(overrides)
+        else OmegaConf.create(overrides)
+    )
+    return OmegaConf.merge(base, user_cfg)
+
+
+@contextlib.contextmanager
+def local_cpu_fsdp_env(*, rank: int = 0, world_size: int = 1):
+    """Provide a real 1-rank (or existing multi-rank) CPU gloo PG for FSDP init."""
+    import torch.distributed as dist
+
+    orig_local_rank = os.environ.get("LOCAL_RANK")
+    orig_device_type = Worker.torch_device_type
+    orig_platform = Worker.torch_platform
+    created_pg = False
+    os.environ["LOCAL_RANK"] = str(rank)
+    Worker.torch_device_type = "cpu"
+    Worker.torch_platform = CpuTorchPlatform()
+    if not dist.is_initialized():
+        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+        created_pg = True
+    try:
+        effective_ws = dist.get_world_size()
+        effective_rank = dist.get_rank()
+        yield effective_ws, effective_rank
+    finally:
+        if created_pg and dist.is_initialized():
+            dist.destroy_process_group()
+        Worker.torch_device_type = orig_device_type
+        Worker.torch_platform = orig_platform
+        if orig_local_rank is None:
+            os.environ.pop("LOCAL_RANK", None)
+        else:
+            os.environ["LOCAL_RANK"] = orig_local_rank
+
+
+def build_local_fsdp_model_manager(
+    cfg: dict[str, Any] | DictConfig | None = None,
+    *,
+    device: Any = None,
+    strategy: Any = None,
+    logger: Any = None,
+):
+    """Construct a real ``FSDPModelManager`` on a local CPU gloo process group."""
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+    full_cfg = make_fsdp_model_manager_cfg(cfg)
+    with local_cpu_fsdp_env() as (ws, rk):
+        mgr = FSDPModelManager(full_cfg, ws, rk)
+    if device is not None:
+        mgr.device = device
+    if strategy is not None:
+        mgr._strategy = strategy
+    if logger is not None:
+        mgr._logger = logger
+    return mgr
+
+
+def _set_local_worker_attrs(actor: Any, *, rank: int, world_size: int) -> None:
+    from rlinf.scheduler.hardware import AcceleratorType
+
+    actor._rank = rank
+    actor._world_size = world_size
+    actor._timer_metrics = {}
+    actor._stacklevel = 1
+    actor._has_initialized = True
+    actor._accelerator_type = AcceleratorType.NO_ACCEL
+    actor.accelerator_type = AcceleratorType.NO_ACCEL
+    actor.torch_device_type = "cpu"
+    actor.torch_platform = CpuTorchPlatform()
+
+
+def _build_local_fsdp_actor_impl(
+    actor_cls: type,
+    cfg: dict[str, Any] | DictConfig | None = None,
+    placement: Any = None,
+    cfg_fsdp: dict[str, Any] | DictConfig | None = None,
+    *,
+    multi_agent: bool = False,
+    rank: int = 0,
+    world_size: int = 1,
+    logger: Any = None,
+):
+    from rlinf.utils.placement import PlacementMode
+
+    full_cfg = make_fsdp_actor_cfg(cfg, multi_agent=multi_agent)
+    if placement is None:
+        placement = SimpleNamespace(
+            is_disaggregated=False,
+            has_dedicated_actor_inference=False,
+            placement_mode=PlacementMode.COLLOCATED,
+        )
+
+    with local_cpu_fsdp_env(rank=rank, world_size=world_size) as (ws, rk):
+
+        def _local_worker_init(self) -> None:
+            _set_local_worker_attrs(self, rank=rk, world_size=ws)
+
+        with patch.object(Worker, "__init__", _local_worker_init):
+            actor = actor_cls(full_cfg, placement, cfg_fsdp)
+
+    actor.torch_device_type = "cpu"
+    actor.torch_platform = CpuTorchPlatform()
+    actor.device = "cpu"
+    if logger is not None:
+        actor._logger = logger
+    return actor
+
+
+def init_local_fsdp_actor(
+    actor: Any,
+    cfg: dict[str, Any] | DictConfig | None = None,
+    placement: Any = None,
+    cfg_fsdp: dict[str, Any] | DictConfig | None = None,
+    *,
+    rank: int = 0,
+    world_size: int = 1,
+    logger: Any = None,
+) -> None:
+    """Initialize an ``FSDPActor`` subclass instance on a local CPU gloo PG."""
+    from rlinf.utils.placement import PlacementMode
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+
+    full_cfg = make_fsdp_actor_cfg(cfg, multi_agent=False)
+    if placement is None:
+        placement = SimpleNamespace(
+            is_disaggregated=False,
+            has_dedicated_actor_inference=False,
+            placement_mode=PlacementMode.COLLOCATED,
+        )
+    with local_cpu_fsdp_env(rank=rank, world_size=world_size) as (ws, rk):
+
+        def _local_worker_init(self) -> None:
+            _set_local_worker_attrs(self, rank=rk, world_size=ws)
+
+        with patch.object(Worker, "__init__", _local_worker_init):
+            FSDPActor.__init__(actor, full_cfg, placement, cfg_fsdp)
+    if logger is not None:
+        actor._logger = logger
+
+
+def build_local_fsdp_actor(
+    cfg: dict[str, Any] | DictConfig | None = None,
+    placement: Any = None,
+    cfg_fsdp: dict[str, Any] | DictConfig | None = None,
+    *,
+    rank: int = 0,
+    world_size: int = 1,
+    logger: Any = None,
+):
+    """Construct a real ``FSDPActor`` on a local CPU gloo process group (no Ray)."""
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+
+    return _build_local_fsdp_actor_impl(
+        FSDPActor,
+        cfg,
+        placement,
+        cfg_fsdp,
+        multi_agent=False,
+        rank=rank,
+        world_size=world_size,
+        logger=logger,
+    )
+
+
+def build_local_ma_fsdp_actor(
+    cfg: dict[str, Any] | DictConfig | None = None,
+    placement: Any = None,
+    cfg_fsdp: dict[str, Any] | DictConfig | None = None,
+    *,
+    rank: int = 0,
+    world_size: int = 1,
+    logger: Any = None,
+):
+    """Construct a real ``MAFSDPActor`` on a local CPU gloo process group (no Ray)."""
+    from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
+
+    return _build_local_fsdp_actor_impl(
+        MAFSDPActor,
+        cfg,
+        placement,
+        cfg_fsdp,
+        multi_agent=True,
+        rank=rank,
+        world_size=world_size,
+        logger=logger,
+    )
+
+
+def make_cpu_vla_sft_cfg(
+    overrides: dict[str, Any] | DictConfig | None = None,
+) -> DictConfig:
+    """Build a minimal valid config for a CPU Ray ``FSDPVlaSftWorker`` probe."""
+    base = OmegaConf.create(
+        {
+            "cluster": {
+                "num_nodes": 1,
+                "component_placement": {
+                    "actor": {"node_group": "node", "placement": "0"}
+                },
+            },
+            "runner": {"logger": {"log_path": "/tmp/rlinf_vla_sft_probe"}},
+            "actor": OmegaConf.merge(
+                make_fsdp_model_manager_cfg(),
+                OmegaConf.create(
+                    {
+                        "global_batch_size": 1,
+                        "micro_batch_size": 1,
+                        "seed": 0,
+                        "model": {"model_type": "openpi"},
+                    }
+                ),
+            ),
+            "data": {"train_data_paths": "/tmp/probe_train", "num_workers": 0},
+        }
+    )
+    if overrides is None:
+        return base
+    user_cfg = (
+        OmegaConf.create(OmegaConf.to_container(overrides, resolve=False))
+        if OmegaConf.is_config(overrides)
+        else OmegaConf.create(overrides)
+    )
+    return OmegaConf.merge(base, user_cfg)
+
+
+@functools.lru_cache(maxsize=1)
+def make_probe_vla_sft_worker_cls():
+    """Return a reusable real Ray ``FSDPVlaSftWorker`` probe class."""
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+
+    class _ProbeFSDPVlaSftWorker(FSDPVlaSftWorker):
+        _probe_base_keys: frozenset[str] | None = None
+        _probe_build_dataloader: Any = None
+
+        def build_dataloader(self, data_paths: Any, eval_dataset: bool = False):
+            if self._probe_build_dataloader is not None:
+                return self._probe_build_dataloader(self, data_paths, eval_dataset)
+            return super().build_dataloader(data_paths, eval_dataset=eval_dataset)
+
+        def __init__(self, cfg: DictConfig):
+            import torch.distributed as dist
+
+            os.environ["LOCAL_RANK"] = "0"
+            Worker.torch_device_type = "cpu"
+            Worker.torch_platform = CpuTorchPlatform()
+            if not dist.is_initialized():
+                dist.init_process_group(
+                    "gloo", store=dist.HashStore(), rank=0, world_size=1
+                )
+            self._probe_build_dataloader = lambda _self, _p, _e: ([], None)
+            try:
+                FSDPVlaSftWorker.__init__(self, cfg)
+            finally:
+                self._probe_build_dataloader = None
+                self.torch_device_type = "cpu"
+                self.torch_platform = CpuTorchPlatform()
+
+        def _reset_probe_attrs(self) -> None:
+            if self._probe_base_keys is None:
+                self._probe_base_keys = frozenset(self.__dict__.keys()) | {
+                    "_probe_base_keys",
+                    "_probe_build_dataloader",
+                }
+                return
+            keep = self._probe_base_keys
+            for attr in list(self.__dict__.keys()):
+                if attr not in keep:
+                    delattr(self, attr)
+
+        async def run_scenario(
+            self,
+            cfg: DictConfig | None,
+            fn,
+            *,
+            stub_dataloader: bool = True,
+        ):
+            import torch.distributed as dist
+
+            self._reset_probe_attrs()
+            os.environ["LOCAL_RANK"] = "0"
+            Worker.torch_device_type = "cpu"
+            Worker.torch_platform = CpuTorchPlatform()
+            self.torch_device_type = "cpu"
+            self.torch_platform = CpuTorchPlatform()
+            if not dist.is_initialized():
+                dist.init_process_group(
+                    "gloo", store=dist.HashStore(), rank=0, world_size=1
+                )
+            full_cfg = make_cpu_vla_sft_cfg(cfg)
+            self._probe_build_dataloader = (
+                (lambda _self, _p, _e: ([], None)) if stub_dataloader else None
+            )
+            try:
+                with patch.object(Worker, "__init__", lambda _self: None):
+                    FSDPVlaSftWorker.__init__(self, full_cfg)
+                self.torch_device_type = "cpu"
+                self.torch_platform = CpuTorchPlatform()
+                res = fn(self)
+                if inspect.isawaitable(res):
+                    res = await res
+                return ("ok", res)
+            except BaseException as exc:
+                return ("err", exc)
+            finally:
+                self._probe_build_dataloader = None
+                self._reset_probe_attrs()
+
+    return _ProbeFSDPVlaSftWorker

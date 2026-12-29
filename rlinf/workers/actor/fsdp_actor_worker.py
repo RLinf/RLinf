@@ -12,13 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import contextlib
 import time
 from functools import partial
 from typing import Any, Optional
 
 import torch
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig
 from torch.distributed.tensor import DTensor
 
 import rlinf.algorithms  # noqa: F401
@@ -53,7 +52,6 @@ from rlinf.utils.distributed import (
 from rlinf.utils.distributed import (
     compute_rollout_metrics as compute_math_rollout_metrics,
 )
-from rlinf.utils.logging import get_logger
 from rlinf.utils.metric_utils import (
     CRITIC_EXPLAINED_VARIANCE_KEY,
     append_to_dict,
@@ -111,97 +109,60 @@ def compute_rollout_train_kl(
     return masked_mean(kl, loss_mask)
 
 
-class FSDPActorCore:
-    """Pure-Python FSDP actor orchestration core.
+class FSDPActor(FSDPModelManager, Worker):
+    """FSDP-backed actor worker for reasoning and agentic RL training.
 
-    Holds config validation, batching, logprob/advantage/loss computation,
-    and weight-sync orchestration without requiring Ray or distributed
-    FSDP initialization.
+    Owns the sharded policy model, optimizer, and optional CPU reference copy.
+    Receives rollout batches over channels, computes logprobs, advantages, and
+    policy updates, and syncs updated weights to rollout workers.
     """
 
     def __init__(
         self,
-        cfg: Optional[DictConfig] = None,
-        placement: Optional[ModelParallelComponentPlacement] = None,
+        cfg: DictConfig,
+        placement: ModelParallelComponentPlacement,
         cfg_fsdp: Optional[DictConfig] = None,
-        *,
-        rank: int = 0,
-        world_size: int = 1,
-        device: Any = "cpu",
-        torch_platform: Any = torch.cpu,
-        torch_device_type: str = "cpu",
-        amp_context: Any = None,
-        strategy: Any = None,
-        logger: Any = None,
     ) -> None:
-        self.cfg = cfg if cfg is not None else OmegaConf.create({})
-        actor_cfg = self.cfg.get("actor", {}) or {}
+        """
+        FSDPActor worker used to train the model with data from rollout workers.
+
+        Args:
+            cfg (DictConfig): The global yaml configuration.
+            placement (ModelParallelComponentPlacement): The accelerator placement for actor worker.
+        """
         if cfg_fsdp is None:
-            cfg_fsdp = actor_cfg
-        self._cfg = cfg_fsdp
-        self._rank = int(rank)
-        self._world_size = int(world_size)
-        self.device = device
-        self._torch_platform = torch_platform
-        self._torch_device_type = torch_device_type
-        self.amp_context = (
-            amp_context if amp_context is not None else contextlib.nullcontext()
-        )
-        self._strategy = strategy
-        self._logger = logger if logger is not None else get_logger()
-        self.is_weight_offloaded = False
-        self.is_optimizer_offloaded = False
-        self.bucket_capacity = (
-            self._cfg.get("sync_bucket_capacity", 512 * 1024 * 1024)
-            if self._cfg is not None
-            else 512 * 1024 * 1024
-        )
+            cfg_fsdp = cfg.actor
+        Worker.__init__(self)
+        super().__init__(cfg_fsdp, self._world_size, self._rank)
 
-        data_cfg = self.cfg.get("data", {}) or {}
-        algo_cfg = self.cfg.get("algorithm", {}) or {}
-        rollout_cfg = self.cfg.get("rollout", {}) or {}
-        runner_cfg = self.cfg.get("runner", {}) or {}
-        model_cfg = actor_cfg.get("model", {}) or {}
+        self.cfg = cfg
 
-        encoder_seq_len = model_cfg.get("encoder_seq_length", None)
-        max_prompt_len = data_cfg.get("max_prompt_length", None)
         self.response_len = (
-            int(encoder_seq_len) - int(max_prompt_len)
-            if encoder_seq_len is not None and max_prompt_len is not None
-            else 0
+            cfg.actor.model.encoder_seq_length - cfg.data.max_prompt_length
         )
-        self.calculate_entropy = bool(algo_cfg.get("calculate_entropy", False))
+        self.calculate_entropy = cfg.algorithm.calculate_entropy
         self.calculate_entropy_loss = (
-            float(algo_cfg.get("entropy_bonus", 0.0)) > 0 and self.calculate_entropy
+            cfg.algorithm.entropy_bonus > 0 and self.calculate_entropy
         )
-        self.kl_beta = algo_cfg.get("kl_beta", 0.0)
-        self.kl_penalty_type = algo_cfg.get("kl_penalty_type", "low_var_kl")
-        self.reinpp_kl_beta = algo_cfg.get("reinpp_kl_beta", 0.0)
-        self.combine_reference_model = actor_cfg.get("combine_reference_model", True)
+        self.kl_beta = cfg.algorithm.kl_beta
+        self.kl_penalty_type = cfg.algorithm.kl_penalty_type
+        self.reinpp_kl_beta = cfg.algorithm.get("reinpp_kl_beta", 0.0)
+        self.combine_reference_model = cfg.actor.get("combine_reference_model", True)
 
-        rollout_bs = data_cfg.get("rollout_batch_size", None)
-        group_size = algo_cfg.get("group_size", None)
         self.total_batch_size_per_dp = (
-            int(rollout_bs) * int(group_size) // self._world_size
-            if rollout_bs is not None and group_size is not None
-            else 0
+            cfg.data.rollout_batch_size * cfg.algorithm.group_size // self._world_size
         )
 
-        self._rollout_group_name = rollout_cfg.get("group_name", "RolloutGroup")
+        self._rollout_group_name = cfg.rollout.group_name
         self._component_placement = placement
-        self.is_disaggregated = (
-            bool(self._component_placement.is_disaggregated)
-            if self._component_placement is not None
-            else False
-        )
+        self.is_disaggregated = self._component_placement.is_disaggregated
         self.is_pipeline = self._use_streaming_pipeline()
         self.ref_policy_state_dict = None
         if (
             self.is_disaggregated
-            and self._component_placement is not None
             and self._component_placement.has_dedicated_actor_inference
         ):
-            self._inference_group_name = self.cfg.inference.group_name
+            self._inference_group_name = cfg.inference.group_name
             self._inference_world_size = self._component_placement.get_world_size(
                 "inference"
             )
@@ -210,31 +171,22 @@ class FSDPActorCore:
             self._inference_group_name = None
             self._inference_world_size = 0
             self._inference_dst_map = None
-        loss_agg_name = algo_cfg.get("loss_agg_func", None)
-        self.loss_agg_func = (
-            get_loss_agg_func(
-                loss_agg_name,
-                algorithm_cfg=algo_cfg,
-                default_norm_constant=self.response_len,
-            )
-            if loss_agg_name is not None
-            else None
+        self.loss_agg_func = get_loss_agg_func(
+            cfg.algorithm.loss_agg_func,
+            algorithm_cfg=cfg.algorithm,
+            default_norm_constant=self.response_len,
         )
-        self.enable_offload = not self.is_disaggregated and bool(
-            actor_cfg.get("enable_offload", False)
+        self.enable_offload = not self.is_disaggregated and cfg.actor.get(
+            "enable_offload", False
         )
-        self.micro_batch_size = int(actor_cfg.get("micro_batch_size", 1))
-        self.n_mini_batches = int(algo_cfg.get("n_minibatches", 1))
-        self.task_type = runner_cfg.get("task_type", "reasoning")
-        self.entropy_op_type = algo_cfg.get("entropy_op_type", "flash_attn")
-        self.enable_dp_load_balance = bool(
-            actor_cfg.get("enable_dp_load_balance", False)
-        )
-        self.lr_sched_sync_with_optim = bool(
-            actor_cfg.get("lr_sched_sync_with_optim", True)
-        )
-        self.enable_dynamic_batch_size = bool(
-            runner_cfg.get("enable_dynamic_batch_size", False)
+        self.micro_batch_size = cfg.actor.micro_batch_size
+        self.n_mini_batches = cfg.algorithm.n_minibatches
+        self.task_type = cfg.runner.task_type
+        self.entropy_op_type = cfg.algorithm.get("entropy_op_type", "flash_attn")
+        self.enable_dp_load_balance = cfg.actor.get("enable_dp_load_balance", False)
+        self.lr_sched_sync_with_optim = cfg.actor.get("lr_sched_sync_with_optim", True)
+        self.enable_dynamic_batch_size = cfg.runner.get(
+            "enable_dynamic_batch_size", False
         )
         if self.is_pipeline:
             assert not self.enable_dp_load_balance, (
@@ -243,35 +195,10 @@ class FSDPActorCore:
             assert not self.enable_dynamic_batch_size, (
                 "Dynamic batch size is not supported in pipeline mode."
             )
-        self.max_tokens_per_mbs = int(runner_cfg.get("max_tokens_per_mbs", 2048))
-        self.variable_seq_lengths = bool(model_cfg.get("variable_seq_lengths", False))
-
-    @property
-    def torch_platform(self) -> Any:
-        return self._torch_platform
-
-    @torch_platform.setter
-    def torch_platform(self, value: Any) -> None:
-        self._torch_platform = value
-
-    @property
-    def torch_device_type(self) -> str:
-        return self._torch_device_type
-
-    def log_info(self, msg: str) -> None:
-        self._logger.info(msg)
-
-    def log_debug(self, msg: str) -> None:
-        self._logger.debug(msg)
-
-    def worker_timer(self, *args: Any, **kwargs: Any):
-        del args, kwargs
-        return contextlib.nullcontext()
-
-    def before_micro_batch(self, model: Any, is_last_micro_batch: bool):
-        if self._strategy is None:
-            return contextlib.nullcontext()
-        return self._strategy.before_micro_batch(model, is_last_micro_batch)
+        self.max_tokens_per_mbs = cfg.runner.get("max_tokens_per_mbs", 2048)
+        self.variable_seq_lengths = self.cfg.actor.model.get(
+            "variable_seq_lengths", False
+        )
 
     def _use_streaming_pipeline(self) -> bool:
         """Whether this actor streams rollout chunks through the base pipeline path."""
@@ -363,6 +290,7 @@ class FSDPActorCore:
 
         torch.distributed.barrier()
 
+    @Worker.timer("actor/sync_model_to_rollout")
     def sync_model_to_rollout(self):
         """
         Sync the model's full state dict to the rollout worker.
@@ -545,7 +473,7 @@ class FSDPActorCore:
                 multi_modal_inputs[key] = torch.cat(
                     [inputs[key] for inputs in m_batch["multi_modal_inputs"]],
                     dim=0,
-                ).to(self.torch_device_type)
+                ).to(Worker.torch_device_type)
 
         if self.enable_dynamic_batch_size or self.variable_seq_lengths:
             max_seq_len_pack = self.max_tokens_per_mbs
@@ -825,7 +753,7 @@ class FSDPActorCore:
         )
         for k, v in m_batch.items():
             m_batch[k] = (
-                v.to(self.torch_device_type) if isinstance(v, torch.Tensor) else v
+                v.to(Worker.torch_device_type) if isinstance(v, torch.Tensor) else v
             )
 
         # batch for forward
@@ -897,6 +825,7 @@ class FSDPActorCore:
             m_batch=m_batch,
         )
 
+    @Worker.timer("training_step")
     def training_step(
         self, batch: DynamicActorBatch | dict[str, torch.Tensor] | BatchResizingIterator
     ) -> tuple[dict[str, torch.Tensor], float, list[float]]:
@@ -1023,6 +952,7 @@ class FSDPActorCore:
         )
         return batch
 
+    @Worker.timer("run_training")
     def run_training(
         self, input_channel: Channel, do_offload=False
     ) -> tuple[dict, list]:
@@ -1096,6 +1026,7 @@ class FSDPActorCore:
         return rollout_metrics, training_metrics_list
 
     # Advantages and returns
+    @Worker.timer("compute_advantages_and_returns")
     def compute_advantages_and_returns(self, batch: dict[str, torch.Tensor]):
         """Compute the advantages and returns.
 
@@ -1104,23 +1035,22 @@ class FSDPActorCore:
         """
         with self.worker_timer():
             if batch.get("advantages", None) is None:
-                device_type = self.torch_device_type
                 mask = batch["response_mask"][:, -self.response_len :]
                 logprob = batch.get("recomputed_logprobs")
                 if logprob is None:
                     logprob = batch.get("rollout_logprobs")
-                logprob = logprob.to(device_type)
+                logprob = logprob.to(Worker.torch_device_type)
 
                 advantages, _ = calculate_adv_and_returns(
                     task_type=self.task_type,
                     adv_type=self.cfg.algorithm.adv_type,
-                    rewards=batch["rewards"].to(device_type),
-                    loss_mask=mask.to(device_type),
+                    rewards=batch["rewards"].to(Worker.torch_device_type),
+                    loss_mask=mask.to(Worker.torch_device_type),
                     group_size=self.cfg.algorithm.group_size,
                     kl_beta=self.reinpp_kl_beta,
                     kl_penalty_type=self.kl_penalty_type,
                     logprob=logprob,
-                    ref_logprob=batch["ref_logprobs"].to(device_type)
+                    ref_logprob=batch["ref_logprobs"].to(Worker.torch_device_type)
                     if "ref_logprobs" in batch
                     else None,
                     use_reinpp_baseline=self.cfg.algorithm.get(
@@ -1130,94 +1060,3 @@ class FSDPActorCore:
                 )
                 batch["advantages"] = advantages
         return batch
-
-
-class FSDPActor(FSDPModelManager, Worker, FSDPActorCore):
-    """FSDP-backed actor worker for reasoning and agentic RL training.
-
-    Owns the sharded policy model, optimizer, and optional CPU reference copy.
-    Receives rollout batches over channels, computes logprobs, advantages, and
-    policy updates, and syncs updated weights to rollout workers.
-    """
-
-    def __init__(
-        self,
-        cfg: DictConfig,
-        placement: ModelParallelComponentPlacement,
-        cfg_fsdp: Optional[DictConfig] = None,
-    ) -> None:
-        """
-        FSDPActor worker used to train the model with data from rollout workers.
-
-        Args:
-            cfg (DictConfig): The global yaml configuration.
-            placement (ModelParallelComponentPlacement): The accelerator placement for actor worker.
-        """
-        if cfg_fsdp is None:
-            cfg_fsdp = cfg.actor
-        Worker.__init__(self)
-        FSDPModelManager.__init__(self, cfg_fsdp, self._world_size, self._rank)
-        FSDPActorCore.__init__(
-            self,
-            cfg,
-            placement,
-            cfg_fsdp,
-            rank=self._rank,
-            world_size=self._world_size,
-            device=self.device,
-            torch_platform=self.torch_platform,
-            torch_device_type=self.torch_device_type,
-            amp_context=self.amp_context,
-            strategy=self._strategy,
-            logger=self._logger,
-        )
-
-    def init_worker(self) -> None:
-        return FSDPActorCore.init_worker(self)
-
-    def del_reshard_state_dict(self) -> None:
-        return FSDPActorCore.del_reshard_state_dict(self)
-
-    def sync_model_to_inference(self) -> None:
-        return FSDPActorCore.sync_model_to_inference(self)
-
-    @Worker.timer("actor/sync_model_to_rollout")
-    def sync_model_to_rollout(self):
-        return FSDPActorCore.sync_model_to_rollout(self)
-
-    def offload_weight_and_optimizer(self) -> None:
-        return FSDPActorCore.offload_weight_and_optimizer(self)
-
-    def run_inference(
-        self,
-        input_channel: Channel,
-        output_channel: Channel,
-        compute_ref_logprobs: bool,
-        do_offload: bool = False,
-    ) -> None:
-        return FSDPActorCore.run_inference(
-            self,
-            input_channel,
-            output_channel,
-            compute_ref_logprobs,
-            do_offload=do_offload,
-        )
-
-    @Worker.timer("training_step")
-    def training_step(
-        self, batch: DynamicActorBatch | dict[str, torch.Tensor] | BatchResizingIterator
-    ) -> tuple[dict[str, torch.Tensor], float, list[float]]:
-        return FSDPActorCore.training_step(self, batch)
-
-    def run_training_pipeline(self, input_channel: Channel) -> tuple[dict, list]:
-        return FSDPActorCore.run_training_pipeline(self, input_channel)
-
-    @Worker.timer("run_training")
-    def run_training(
-        self, input_channel: Channel, do_offload=False
-    ) -> tuple[dict, list]:
-        return FSDPActorCore.run_training(self, input_channel, do_offload=do_offload)
-
-    @Worker.timer("compute_advantages_and_returns")
-    def compute_advantages_and_returns(self, batch: dict[str, torch.Tensor]):
-        return FSDPActorCore.compute_advantages_and_returns(self, batch)

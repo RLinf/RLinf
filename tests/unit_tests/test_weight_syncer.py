@@ -2461,8 +2461,9 @@ def test_actor_weight_dst_mapping_is_a_tuple_sent_as_a_list(
 def test_fsdp_llm_actor_cuda_ipc_weight_sync():
     from types import SimpleNamespace
 
-    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
-    from rlinf.workers.actor.fsdp_actor_worker import FSDPActorCore
+    from testing_workers import init_local_fsdp_actor
+
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
 
     sent = []
     events = []
@@ -2471,11 +2472,11 @@ def test_fsdp_llm_actor_cuda_ipc_weight_sync():
     sender, receiver = ctx.Pipe()
     process = ctx.Process(target=_receive_test_cuda_weight_buckets, args=(receiver,))
 
-    class LocalActor(FSDPModelManager, FSDPActorCore):
+    class LocalActor(FSDPActor):
         """Exercise actor synchronization with a pipe to the IPC receiver."""
 
         def __init__(self):
-            FSDPActorCore.__init__(
+            init_local_fsdp_actor(
                 self,
                 OmegaConf.create(
                     {
@@ -2489,9 +2490,9 @@ def test_fsdp_llm_actor_cuda_ipc_weight_sync():
                     }
                 ),
                 rank=0,
-                device=Worker.torch_platform.current_device(),
                 logger=logging.getLogger(__name__),
             )
+            self.device = Worker.torch_platform.current_device()
             self.model = _TinyWeightSyncModel().to(self.device)
             self._weight_dst_rank_in_rollout = (0, 0)
 
@@ -5677,13 +5678,14 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
     """Disaggregated non-pipeline actors (e.g. MAFSDPActor) must pass flat target
     ranks and disable CUDA IPC when syncing weights to rollout."""
 
+    from testing_workers import build_local_fsdp_actor
+
     import rlinf.workers.actor.fsdp_actor_worker as fsdp_actor_mod
 
     monkeypatch.setattr(fsdp_actor_mod, "clear_memory", lambda sync=False: None)
-    FSDPActorCore = fsdp_actor_mod.FSDPActorCore
 
     captured: dict = {}
-    worker = FSDPActorCore(
+    worker = build_local_fsdp_actor(
         OmegaConf.create(
             {
                 "rollout": {"group_name": "RolloutGroup"},
@@ -7144,11 +7146,10 @@ def _materialize_tensors_gloo_worker(rank: int, world_size: int, store_path: str
         assert discarded == [None] * len(inputs)
 
         # Verify divide_model_to_bucket uses global target-dtype bytes without world_size overcounting.
-        from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+        from testing_workers import build_local_fsdp_model_manager
 
-        mgr = FSDPModelManager(
-            OmegaConf.create({"sync_bucket_capacity": 100}),
-            init_distributed=False,
+        mgr = build_local_fsdp_model_manager(
+            OmegaConf.create({"sync_bucket_capacity": 100})
         )
         # 2 tensors x (6*4 elems * 2 bytes fp16 = 48 B) = 96 B -> fits in one 100 B bucket
         # (old buggy formula counted 6*4*4*3 = 288 B per tensor -> 2 buckets).
@@ -7343,6 +7344,8 @@ def test_materialize_tensors_coalesced_dtensor_and_bucket_sizing(tmp_path):
 def test_fsdp_actor_sync_model_to_rollout_clear_memory_policy(monkeypatch):
     """Disaggregated non-offload and offload paths must skip redundant clear_memory."""
 
+    from testing_workers import build_local_fsdp_actor
+
     import rlinf.workers.actor.fsdp_actor_worker as fsdp_actor_mod
 
     clear_calls: list[bool] = []
@@ -7350,10 +7353,9 @@ def test_fsdp_actor_sync_model_to_rollout_clear_memory_policy(monkeypatch):
     monkeypatch.setattr(
         fsdp_actor_mod, "clear_memory", lambda sync=True: clear_calls.append(sync)
     )
-    FSDPActorCore = fsdp_actor_mod.FSDPActorCore
 
     def _make_worker(*, is_disaggregated: bool, enable_offload: bool):
-        worker = FSDPActorCore(
+        worker = build_local_fsdp_actor(
             OmegaConf.create(
                 {
                     "rollout": {"group_name": "RolloutGroup"},

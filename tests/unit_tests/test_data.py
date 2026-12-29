@@ -44,11 +44,13 @@ from testing_workers import (
     SingleActorProbePool,
     WorkerReinitGuard,
     make_cpu_placement_cfg,
+    make_cpu_vla_sft_cfg,
     make_probe_async_env_worker_cls,
     make_probe_async_rollout_worker_cls,
     make_probe_data_collector_cls,
     make_probe_env_worker_cls,
     make_probe_rollout_worker_cls,
+    make_probe_vla_sft_worker_cls,
 )
 
 import rlinf.data.datasets.d4rl as d4rl_dataset_module
@@ -177,6 +179,16 @@ def _run_async_rollout_scenario(probe_pool, cfg, fn, **kwargs):
     return probe_pool.run(
         make_probe_async_rollout_worker_cls(),
         (make_cpu_placement_cfg(),),
+        cfg,
+        fn,
+        **kwargs,
+    )
+
+
+def _run_vla_sft_scenario(probe_pool, cfg, fn, **kwargs):
+    return probe_pool.run(
+        make_probe_vla_sft_worker_cls(),
+        (make_cpu_vla_sft_cfg(),),
         cfg,
         fn,
         **kwargs,
@@ -1898,75 +1910,76 @@ def test_env_worker_restores_terminal_observations(probe_pool, array_type, later
     _run_env_scenario(probe_pool, None, _scenario)
 
 
-def test_vla_sft_checkpoint_restores_data_order_and_rng(tmp_path, monkeypatch):
-    from torch.utils.data.distributed import DistributedSampler
-    from torchdata.stateful_dataloader import StatefulDataLoader
+def test_vla_sft_checkpoint_restores_data_order_and_rng(probe_pool, tmp_path):
+    tmp_dir = str(tmp_path)
 
-    from rlinf.data.datasets.common.epoch import forward_set_epoch
-    from rlinf.utils.utils import get_rng_state, set_rng_state
-    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftCore
+    def _scenario(worker):
+        from torch.utils.data.distributed import DistributedSampler
+        from torchdata.stateful_dataloader import StatefulDataLoader
 
-    def gather_object(gathered, state):
-        gathered[0] = state
+        from rlinf.data.datasets.common.epoch import forward_set_epoch
+        from rlinf.utils.utils import get_rng_state, set_rng_state
 
-    monkeypatch.setattr(torch.distributed, "all_gather_object", gather_object)
-    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+        def _reset_loader():
+            dataset = torch.arange(40)
+            sampler = DistributedSampler(
+                dataset, num_replicas=1, rank=0, shuffle=True, seed=19
+            )
+            worker.data_loader = StatefulDataLoader(
+                dataset,
+                batch_size=4,
+                sampler=sampler,
+            )
+            worker.data_iter = iter(worker.data_loader)
 
-    def make_worker():
-        dataset = torch.arange(40)
-        sampler = DistributedSampler(
-            dataset, num_replicas=1, rank=0, shuffle=True, seed=19
-        )
-        worker = FSDPVlaSftCore(rank=0, world_size=1)
-        worker.data_loader = StatefulDataLoader(
-            dataset,
-            batch_size=4,
-            sampler=sampler,
-        )
-        worker.data_iter = iter(worker.data_loader)
-        return worker
+        original_rng = get_rng_state()
+        try:
+            _reset_loader()
+            worker._data_epoch = 2
+            forward_set_epoch(worker.data_loader, worker._data_epoch)
+            worker.data_iter = iter(worker.data_loader)
+            for _ in range(3):
+                next(worker.data_iter)
+            worker._save_data_checkpoint(tmp_dir)
 
-    original_rng = get_rng_state()
-    try:
-        uninterrupted = make_worker()
-        uninterrupted._data_epoch = 2
-        forward_set_epoch(uninterrupted.data_loader, uninterrupted._data_epoch)
-        uninterrupted.data_iter = iter(uninterrupted.data_loader)
-        for _ in range(3):
-            next(uninterrupted.data_iter)
-        uninterrupted._save_data_checkpoint(str(tmp_path))
+            expected_torch = torch.rand(3)
+            expected_numpy = np.random.random(3)
+            expected_python = random.random()
+            expected_remaining = torch.cat(list(worker.data_iter))
+            worker._data_epoch += 1
+            forward_set_epoch(worker.data_loader, worker._data_epoch)
+            expected_next_epoch = torch.cat(list(worker.data_loader))
 
-        expected_torch = torch.rand(3)
-        expected_numpy = np.random.random(3)
-        expected_python = random.random()
-        expected_remaining = torch.cat(list(uninterrupted.data_iter))
-        uninterrupted._data_epoch += 1
-        forward_set_epoch(uninterrupted.data_loader, uninterrupted._data_epoch)
-        expected_next_epoch = torch.cat(list(uninterrupted.data_loader))
+            _reset_loader()
+            worker._data_epoch = 0
+            torch.manual_seed(101)
+            np.random.seed(101)
+            random.seed(101)
+            worker._load_data_checkpoint(tmp_dir)
 
-        resumed = make_worker()
-        torch.manual_seed(101)
-        np.random.seed(101)
-        random.seed(101)
-        resumed._load_data_checkpoint(str(tmp_path))
+            assert worker._data_epoch == 2
+            torch.testing.assert_close(torch.rand(3), expected_torch, rtol=0, atol=0)
+            np.testing.assert_array_equal(np.random.random(3), expected_numpy)
+            assert random.random() == expected_python
+            first_batch = next(worker.data_iter)
+            torch.testing.assert_close(
+                first_batch, expected_remaining[:4], rtol=0, atol=0
+            )
+            actual_remaining = torch.cat([first_batch, *list(worker.data_iter)])
+            torch.testing.assert_close(
+                actual_remaining, expected_remaining, rtol=0, atol=0
+            )
 
-        assert resumed._data_epoch == 2
-        torch.testing.assert_close(torch.rand(3), expected_torch, rtol=0, atol=0)
-        np.testing.assert_array_equal(np.random.random(3), expected_numpy)
-        assert random.random() == expected_python
-        first_batch = next(resumed.data_iter)
-        torch.testing.assert_close(first_batch, expected_remaining[:4], rtol=0, atol=0)
-        actual_remaining = torch.cat([first_batch, *list(resumed.data_iter)])
-        torch.testing.assert_close(actual_remaining, expected_remaining, rtol=0, atol=0)
+            worker._data_epoch += 1
+            forward_set_epoch(worker.data_loader, worker._data_epoch)
+            actual_next_epoch = torch.cat(list(worker.data_loader))
+            torch.testing.assert_close(
+                actual_next_epoch, expected_next_epoch, rtol=0, atol=0
+            )
+        finally:
+            set_rng_state(original_rng)
 
-        resumed._data_epoch += 1
-        forward_set_epoch(resumed.data_loader, resumed._data_epoch)
-        actual_next_epoch = torch.cat(list(resumed.data_loader))
-        torch.testing.assert_close(
-            actual_next_epoch, expected_next_epoch, rtol=0, atol=0
-        )
-    finally:
-        set_rng_state(original_rng)
+    _run_vla_sft_scenario(probe_pool, None, _scenario)
 
 
 @pytest.mark.parametrize("with_policy_inputs", [False, True])
@@ -3910,43 +3923,40 @@ def test_robotwin_converter_cli_writes_hwc_lerobot_dataset(tmp_path):
     assert image[1:, 240, 320].max() < 0.2
 
 
-def test_lingbotvlav2_sft_restores_loader_and_rng(tmp_path, monkeypatch):
-    from rlinf.data.datasets.lingbotvlav2 import _MicroBatchDataLoader
-    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftCore
+def test_lingbotvlav2_sft_restores_loader_and_rng(probe_pool, tmp_path):
+    tmp_dir = str(tmp_path)
 
-    class _SplitCollator:
-        num_micro_batch = 2
+    def _scenario(worker):
+        from rlinf.data.datasets.lingbotvlav2 import _MicroBatchDataLoader
 
-        def __call__(self, samples):
-            return torch.stack(samples).split(2)
+        class _SplitCollator:
+            num_micro_batch = 2
 
-    def make_worker():
-        worker = FSDPVlaSftCore(rank=0, world_size=1)
-        worker.data_loader = _MicroBatchDataLoader(
-            torch.arange(12),
-            batch_size=4,
-            collate_fn=_SplitCollator(),
-        )
-        worker.data_iter = iter(worker.data_loader)
-        return worker
+            def __call__(self, samples):
+                return torch.stack(samples).split(2)
 
-    def gather_one_rank(output, value):
-        output[0] = value
+        def _reset_loader():
+            worker.data_loader = _MicroBatchDataLoader(
+                torch.arange(12),
+                batch_size=4,
+                collate_fn=_SplitCollator(),
+            )
+            worker.data_iter = iter(worker.data_loader)
 
-    monkeypatch.setattr(torch.distributed, "all_gather_object", gather_one_rank)
-    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
-    baseline = make_worker()
-    assert len(baseline.data_loader) == 6
-    assert torch.equal(next(baseline.data_iter), torch.arange(2))
-    assert torch.equal(next(baseline.data_iter), torch.arange(2, 4))
-    baseline._save_data_checkpoint(str(tmp_path))
-    expected_batch = next(baseline.data_iter)
-    expected_noise = torch.rand(4)
+        _reset_loader()
+        assert len(worker.data_loader) == 6
+        assert torch.equal(next(worker.data_iter), torch.arange(2))
+        assert torch.equal(next(worker.data_iter), torch.arange(2, 4))
+        worker._save_data_checkpoint(tmp_dir)
+        expected_batch = next(worker.data_iter)
+        expected_noise = torch.rand(4)
 
-    resumed = make_worker()
-    resumed._load_data_checkpoint(str(tmp_path))
-    assert torch.equal(next(resumed.data_iter), expected_batch)
-    assert torch.equal(torch.rand(4), expected_noise)
+        _reset_loader()
+        worker._load_data_checkpoint(tmp_dir)
+        assert torch.equal(next(worker.data_iter), expected_batch)
+        assert torch.equal(torch.rand(4), expected_noise)
+
+    _run_vla_sft_scenario(probe_pool, None, _scenario)
 
 
 def test_lingbotvlav2_sft_dataloader_validation(tmp_path):
@@ -13154,3 +13164,124 @@ def test_env_worker_overlap_bootstrap_prefetch_and_metrics(probe_pool):
         assert worker.record_env_metrics.call_count == 1
 
     _run_env_scenario(probe_pool, cfg, _scenario_prefetch)
+
+
+@pytest.mark.parametrize("param_dtype", ["bf16", None])
+def test_openwam_sft_model_provider_preserves_config_references(
+    probe_pool, param_dtype
+):
+    """The shared SFT worker keeps root references and accepts null mixed precision."""
+    import hydra
+
+    config_dir = Path(__file__).resolve().parents[2] / "examples/sft/config"
+    with hydra.initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        cfg = hydra.compose(config_name="libero_sft_openwam")
+    cfg.cluster.num_nodes = 1
+    cfg.cluster.component_placement = OmegaConf.create(
+        {"actor": {"node_group": "node", "placement": "0"}}
+    )
+    cfg.actor.global_batch_size = 1
+    cfg.actor.micro_batch_size = 1
+    cfg.actor.model.model_path = "${runner.logger.log_path}/model"
+    if param_dtype is None:
+        cfg.actor.fsdp_config.mixed_precision = None
+    else:
+        cfg.actor.fsdp_config.mixed_precision.param_dtype = param_dtype
+    expected_model_path = cfg.runner.logger.log_path + "/model"
+
+    def _scenario(worker):
+        import rlinf.models as models
+
+        def build_model(model_cfg, torch_dtype):
+            assert model_cfg.model_path == expected_model_path
+            assert model_cfg.runtime_dtype == param_dtype
+            assert torch_dtype == torch.float32
+            return torch.nn.Linear(1, 1)
+
+        with mock.patch.dict(models._MODEL_REGISTRY, {"openwam": build_model}):
+            assert isinstance(worker.model_provider_func(), torch.nn.Linear)
+
+    _run_vla_sft_scenario(probe_pool, cfg, _scenario)
+
+
+def test_openwam_sft_resume_forwards_the_epoch_via_shared_vla_worker(
+    probe_pool, tmp_path
+):
+    """FSDPVlaSftWorker restores OpenWAM mixture epochs through forward_set_epoch."""
+    pytest.importorskip("torchdata")
+    ckpt_src = tmp_path / "src_ckpt"
+    ckpt_src.mkdir()
+    (ckpt_src / "config.yaml").write_text(
+        "dataloader:\n"
+        "  type: mixture\n"
+        "  datasets:\n"
+        "    libero: {enabled: true, dataset_dir: /train-host/libero}\n"
+    )
+    ckpt = tmp_path / "global_step_1" / "actor"
+    ckpt.mkdir(parents=True)
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "model": {"model_type": "openwam", "model_path": str(ckpt_src)},
+                "global_batch_size": 2,
+                "micro_batch_size": 2,
+                "seed": 3,
+            },
+            "data": {"num_workers": 0},
+        }
+    )
+    ckpt_dir = str(ckpt)
+
+    def _scenario(worker):
+        from rlinf.data.datasets.common.epoch import forward_set_epoch
+        from rlinf.utils.utils import get_rng_state
+
+        class _FakeMixture(torch.utils.data.Dataset):
+            def __init__(self):
+                self.epochs = []
+
+            def __len__(self):
+                return 6
+
+            def __getitem__(self, index):
+                return {"index": index, "epoch": self.epochs[-1] if self.epochs else 0}
+
+            def set_epoch(self, epoch):
+                self.epochs.append(int(epoch))
+
+        built = []
+
+        def fake_build_dataset(dl_cfg, split):
+            built.append(_FakeMixture())
+            return built[-1]
+
+        registry = ModuleType("openwam.dataloader.registry")
+        registry.build_dataset = fake_build_dataset
+        fake_mods = {
+            "openwam": ModuleType("openwam"),
+            "openwam.dataloader": ModuleType("openwam.dataloader"),
+            "openwam.dataloader.registry": registry,
+        }
+        with mock.patch.dict(sys.modules, fake_mods):
+            worker._probe_build_dataloader = None
+            source, _ = worker.build_dataloader("/root")
+            forward_set_epoch(source, 2)
+            iterator = iter(source)
+            next(iterator)
+
+            state = source.state_dict()
+            state["_rlinf_data_epoch"] = 2
+            torch.save([state], Path(ckpt_dir) / "data.pt")
+            torch.save([get_rng_state()], Path(ckpt_dir) / "rng.pt")
+
+            worker.data_loader, _ = worker.build_dataloader("/root")
+            worker.data_iter = None
+            worker._data_epoch = 0
+            worker._load_data_checkpoint(ckpt_dir)
+            assert worker._data_epoch == 2
+            assert built[-1].epochs[-1] == 2
+            remaining = [sample for batch in worker.data_iter for sample in batch]
+            assert len(remaining) == 4
+            assert {sample["epoch"] for sample in remaining} == {2}
+
+    _run_vla_sft_scenario(probe_pool, cfg, _scenario)

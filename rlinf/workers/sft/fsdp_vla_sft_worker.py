@@ -22,17 +22,18 @@ from rlinf.config import SupportedModel
 from rlinf.data.datasets.common.epoch import forward_set_epoch
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.utils.utils import get_rng_state, seed_everything, set_rng_state
-from rlinf.workers.sft.fsdp_sft_worker import FSDPSftCore, FSDPSftWorker
+from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
 
 
-class FSDPVlaSftCore(FSDPSftCore):
-    """Pure-Python VLA supervised fine-tuning core."""
+class FSDPVlaSftWorker(FSDPSftWorker):
+    def __init__(self, cfg: DictConfig):
+        super().__init__(cfg)
 
     def init_worker(self):
         # SFT forwards draw augmentation, noise and time from the global RNGs;
         # seed them per rank so runs follow actor.seed.
         seed_everything(self.cfg.actor.seed + self._rank)
-        FSDPSftCore.init_worker(self)
+        super().init_worker()
 
     def build_dataloader(self, data_paths: Any, eval_dataset: bool = False):
         model_type = SupportedModel(self.cfg.actor.model.model_type)
@@ -197,24 +198,5 @@ class FSDPVlaSftCore(FSDPSftCore):
                 else len(self.data_loader)
             )
         else:
-            return FSDPSftCore.get_max_steps_per_epoch(self)
+            return super().get_max_steps_per_epoch()
         return max(1, num_batches // self.gradient_accumulation)
-
-
-class FSDPVlaSftWorker(FSDPSftWorker, FSDPVlaSftCore):
-    def __init__(self, cfg: DictConfig):
-        FSDPSftWorker.__init__(self, cfg)
-
-    def init_worker(self):
-        return FSDPVlaSftCore.init_worker(self)
-
-    def save_checkpoint(self, save_path: str, step: int = 0) -> None:
-        FSDPSftWorker.save_checkpoint(self, save_path, step)
-        self._save_data_checkpoint(save_path)
-
-    def load_checkpoint(self, load_path: str) -> None:
-        FSDPSftWorker.load_checkpoint(self, load_path)
-        self._load_data_checkpoint(load_path)
-
-    def get_max_steps_per_epoch(self):
-        return FSDPVlaSftCore.get_max_steps_per_epoch(self)

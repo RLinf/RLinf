@@ -339,19 +339,18 @@ def test_get_step_batch_assembles_delivered_groups(monkeypatch):
 
 
 def test_ma_fsdp_actor_get_step_batch_assembles_delivered_groups(monkeypatch):
-    """MAFSDPActorCore.get_step_batch assembles a GroupDelivery through the shared
+    """MAFSDPActor.get_step_batch assembles a GroupDelivery through the shared
     read-side helpers."""
-    from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActorCore
+    from testing_workers import build_local_ma_fsdp_actor
 
-    actor = MAFSDPActorCore(
+    actor = build_local_ma_fsdp_actor(
         OmegaConf.create(
             {
                 "data": {"rollout_batch_size": 1},
                 "algorithm": {"group_size": 1, "recompute_logprobs": False},
                 "actor": {"enable_dp_load_balance": False},
             }
-        ),
-        create_blob_pool=False,
+        )
     )
     payload_channel = _StubPayloadChannel("Payload", {7: _sample_group_payload(7)})
     actor._payload_channels = [payload_channel]
@@ -373,14 +372,14 @@ def test_ma_fsdp_actor_get_step_batch_assembles_delivered_groups(monkeypatch):
 
 
 def test_fsdp_streaming_pipeline_decoupled_from_disaggregated_placement(monkeypatch):
-    """Base FSDPActorCore enables streaming pipeline under disaggregated placement,
-    while MAFSDPActorCore keeps is_disaggregated=True and is_pipeline=False so
+    """Base FSDPActor enables streaming pipeline under disaggregated placement,
+    while MAFSDPActor keeps is_disaggregated=True and is_pipeline=False so
     DP load balance, dynamic batching, and disaggregated run_inference work."""
     from types import SimpleNamespace
 
+    from testing_workers import build_local_fsdp_actor, build_local_ma_fsdp_actor
+
     from rlinf.utils.placement import PlacementMode
-    from rlinf.workers.actor.fsdp_actor_worker import FSDPActorCore
-    from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActorCore
 
     def _make_cfg(*, dp_balance: bool, dynamic_bs: bool):
         return OmegaConf.create(
@@ -417,31 +416,24 @@ def test_fsdp_streaming_pipeline_decoupled_from_disaggregated_placement(monkeypa
     placement.has_dedicated_actor_inference = False
     placement.placement_mode = PlacementMode.DISAGGREGATED
 
-    # Base FSDPActorCore still rejects DP load balance and dynamic batching in pipeline mode.
+    # Base FSDPActor still rejects DP load balance and dynamic batching in pipeline mode.
     with pytest.raises(AssertionError, match="DP load balance"):
-        FSDPActorCore(
+        build_local_fsdp_actor(
             _make_cfg(dp_balance=True, dynamic_bs=False),
             placement,
-            world_size=4,
-            rank=0,
         )
 
     with pytest.raises(AssertionError, match="Dynamic batch size"):
-        FSDPActorCore(
+        build_local_fsdp_actor(
             _make_cfg(dp_balance=False, dynamic_bs=True),
             placement,
-            world_size=4,
-            rank=0,
         )
 
-    # MAFSDPActorCore is disaggregated without streaming pipeline: offload is disabled,
+    # MAFSDPActor is disaggregated without streaming pipeline: offload is disabled,
     # cfg.inference is not required, and both DP balance & dynamic batching are allowed.
-    actor = MAFSDPActorCore(
+    actor = build_local_ma_fsdp_actor(
         _make_cfg(dp_balance=True, dynamic_bs=True),
         placement,
-        world_size=4,
-        rank=0,
-        create_blob_pool=False,
     )
 
     assert actor.is_disaggregated is True
@@ -451,7 +443,7 @@ def test_fsdp_streaming_pipeline_decoupled_from_disaggregated_placement(monkeypa
     assert actor._inference_world_size == 0
     assert actor._payload_channels is None
 
-    # Disaggregated MAFSDPActorCore.run_inference succeeds (e.g. synchronous disaggregated
+    # Disaggregated MAFSDPActor.run_inference succeeds (e.g. synchronous disaggregated
     # runs with recompute_logprobs=True and no dedicated inference group).
     group = _versioned_group(0)
     out_items = []

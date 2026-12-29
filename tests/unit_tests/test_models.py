@@ -10856,7 +10856,6 @@ def test_lingbotvlav2_sft_muon_optimizer_groups(monkeypatch):
 
     from hydra import compose, initialize_config_dir
 
-    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
     from rlinf.hybrid_engines.fsdp.muon import Muon
     from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer
     from rlinf.models.embodiment.lingbotvlav2.utils import build_moe_lr_multipliers
@@ -10901,7 +10900,9 @@ def test_lingbotvlav2_sft_muon_optimizer_groups(monkeypatch):
                 )
             )
 
-    worker = FSDPModelManager(cfg.actor, init_distributed=False, logger=MagicMock())
+    from testing_workers import build_local_fsdp_model_manager
+
+    worker = build_local_fsdp_model_manager(cfg.actor, logger=MagicMock())
 
     model = Policy()
     optimizer = worker.build_optimizer(model)
