@@ -39,10 +39,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
         launch_sglang_router_and_server,
         launch_sglang_session_server,
     )
-    from rlinf.workers.rollout.sglang.router_worker import (
-        SGLangRouter,
-        SGLangRouterWorker,
-    )
+    from rlinf.workers.rollout.sglang.router_worker import SGLangRouterWorker
     from rlinf.workers.rollout.sglang.server_worker import SGLangServerWorker
 
 # The patched Engine and io_struct are imported lazily: callers that only
@@ -51,10 +48,6 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 _LAZY_ATTRS = {
     "Engine": ("rlinf.hybrid_engines.sglang.common.sgl_engine", "Engine"),
     "io_struct": ("rlinf.hybrid_engines.sglang.common.io_struct", None),
-    "SGLangRouter": (
-        "rlinf.workers.rollout.sglang.router_worker",
-        "SGLangRouter",
-    ),
     "SGLangRouterWorker": (
         "rlinf.workers.rollout.sglang.router_worker",
         "SGLangRouterWorker",
@@ -87,7 +80,6 @@ _LAZY_ATTRS = {
 
 __all__ = [
     "Engine",
-    "SGLangRouter",
     "SGLangRouterWorker",
     "SGLangServerWorker",
     "attach_workers_to_router",
